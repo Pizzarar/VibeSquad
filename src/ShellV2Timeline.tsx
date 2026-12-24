@@ -729,6 +729,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
     unplacedIdeas,
     history: scheduler.status?.history ?? null,
   }) : null, [finalMock, scheduler.status, project, pending.rows, view, now, previewHits.hits, unplacedIdeas]);
+  const groupsExtra = useMemo(() => ({ status: scheduler.status, projectId: project, views: view ? [view] : [], history: scheduler.status?.history ?? null }),
+    [scheduler.status, project, view]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
   // A "no Overlord" note is out of date as soon as one appears or the project changes.
   useEffect(() => setAskNote(note => note?.error ? null : note), [overlord?.id]);
@@ -969,6 +971,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view="final-mock">
       <FeatureGantt
         timing={timing}
+        groupsExtra={groupsExtra}
         projectName={view?.team.name ?? ""}
         projectId={project}
         live={gate.known}

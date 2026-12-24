@@ -1,19 +1,12 @@
-// Final Mock Skin — Timeline Gantt view (docs/PLAN_FINAL_MOCK_1222.md, Block B2).
-// Pure rendering over buildFeatureTimelineTiming (src/featureTimelineTiming.ts).
-// Never invents starts, ETAs, providers, dependencies, gaps, or counts.
+// Final Mock Skin: the Timeline page. One row per feature; its bar is progress (one segment per piece), never time.
+// Rendering only: rows come from featureTimelineTiming.ts, features and pieces from featureGroups.ts.
+// Never invents starts, estimates, providers, dependencies, gaps, or counts.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
-  endOfThisWeekEtMs,
-  endOfTonightEtMs,
-  etParts,
   formatAgoShort,
-  formatDurationShort,
-  formatEtDateTimeShort,
-  formatEtHour,
   formatEtTime,
   gapsToShow,
   ideaInProject,
-  HOUR_MS,
   NO_GUESS_LABEL,
   plainOwnerReason,
   type FeatureAgentBadge,
@@ -21,60 +14,48 @@ import {
   type FeatureTimelineTiming,
   type TimelineGap,
 } from "./featureTimelineTiming";
-import { BUILT_REASON, finishedSubLabel, ownerText, type ActionableItem, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
+import { ownerText, type ActionableItem, type FeatureRow } from "./featureTimelineLogic";
+import { groupFeatures, type FeatureGroup, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
 // @ts-expect-error The shared JS module has no declarations.
 import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
 import type { InboxCard } from "./types";
 import { openAgent } from "./panes";
-import { finishedFoldLabel, orderGanttRows, readFinishedOpen, writeFinishedOpen } from "./featureGanttOrder";
+import {
+  barPieces, FINISHED_FOLD_KEY, foldedLabel, groupCategory, leadPiece, MORE_FOLD_KEY, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
+  type GroupCategory,
+} from "./featureGanttOrder";
 import "./featureGantt.css";
 
-export type GanttCategory = "moving" | "frozen" | "waiting" | "planned" | "finished";
+type RowCategory = "moving" | "frozen" | "waiting" | "planned" | "finished";
 
-export const GANTT_NOW_PCT = 46;
-export const GANTT_HOUR_PCT = 12.8;
-const PAST_SPAN_HOURS = GANTT_NOW_PCT / GANTT_HOUR_PCT;
-const STUB_WIDTH_PCT = 6;
-const MAX_MASCOTS = 3;
-const FOLD_FOCUS_KEY = "\u0000finished-fold";
+/** Used until the page has been measured, and as the least shown in a very short window (which then scrolls). */
+const FIRST_ROWS = 7;
+const MIN_ROWS = 3;
+const ROW_HEIGHT = 42;
+const LINE_HEIGHT = 28;
+const MAX_PIECES = 8;
 const storage = () => localStorage;
 
-type LabelClear = { leftPx?: number; vertical?: "above" | "below" };
+const STATE_WORD: Record<PieceState, string> = {
+  built: "Built", building: "Building", idle: "Idle", notStarted: "Not started",
+  neverStarted: "Never started", frozen: "Frozen", waiting: "Waiting on you", live: "Live",
+};
 
-/** Chart columns right of Now: Next hour 46-60, Tonight 60-74, This week 74-88. A real estimate lands inside its column. */
-export function futurePct(ts: number, now: number): number {
-  const hourEnd = now + HOUR_MS;
-  const tonightEnd = Math.max(hourEnd, endOfTonightEtMs(now));
-  const weekEnd = Math.max(tonightEnd, endOfThisWeekEtMs(now));
-  const within = (from: number, to: number, left: number) => left + (to > from ? clamp((ts - from) / (to - from), 0, 1) : 1) * 14;
-  if (ts <= hourEnd) return within(now, hourEnd, GANTT_NOW_PCT);
-  if (ts <= tonightEnd) return within(hourEnd, tonightEnd, 60);
-  return within(tonightEnd, weekEnd, 74);
-}
-/** Room between a blocker's bar and the bar waiting on it, so the connector can turn there (mock: 57 -> 60). */
-const DEP_GAP_PCT = 3;
-/** The connector turns this far before the waiting bar starts (mock: 58.5 for a bar at 60). */
-const ELBOW_BACK_PCT = 1.5;
-
-export type GanttRow = {
+/** What the page knows about one timeline row, for the panel and its actions. */
+type RowInfo = {
   key: string;
   name: string;
-  category: GanttCategory;
-  subLabel: string;
-  startedAt: number | null;
-  endedAt: number | null;
+  category: RowCategory;
   lastSignAt: number | null;
-  frozenMs: number | null;
   providers: string[];
   agentBadges: FeatureAgentBadge[];
   dependsOn: string[];
   holdsUp: string[];
-  estimate: FeatureRowTiming["estimate"];
+  estimate: FeatureRowTiming["estimate"] | null;
   awaitingOwnerOk: boolean;
   isReadyToTry: boolean;
   isIdle: boolean;
-  neverStarted: boolean;
   plainReason: string | null;
   reason: string | null;
   reasonCode: string | null;
@@ -82,23 +63,9 @@ export type GanttRow = {
   ask: FeatureRow["ask"];
   actionableItems: ActionableItem[];
   actionableWorkId: string | null;
-  agentIds: string[];
-  laneIds: string[];
-  sourceRow?: FeatureRow;
-  comingRow?: ComingRow;
-  liveWord?: "Live since" | "Finished";
 };
 
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
-}
-
-function pastPct(ts: number, now: number): number {
-  const hoursAgo = (now - ts) / HOUR_MS;
-  return clamp(GANTT_NOW_PCT - hoursAgo * GANTT_HOUR_PCT, 0, GANTT_NOW_PCT);
-}
-
-function categoryOfFeature(row: FeatureRow, t: FeatureRowTiming | undefined): GanttCategory {
+function categoryOfFeature(row: FeatureRow, t: FeatureRowTiming | undefined): RowCategory {
   if (row.state === "done") return "finished";
   if (row.state === "needs-owner") return "waiting";
   if (row.state === "errored" || row.stopped || (t?.frozenMs !== null && t?.frozenMs !== undefined)) return "frozen";
@@ -138,51 +105,6 @@ export function joinGanttProviderNames(names: readonly string[]): string {
   return `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
 }
 
-function subLabelFor(cat: GanttCategory, opts: {
-  isChecking?: boolean;
-  providers: string[];
-  endedAt: number | null;
-  lastSignAt: number | null;
-  todayStartEtMs: number;
-  now: number;
-  liveWord?: "Live since" | "Finished";
-  awaitingOwnerOk?: boolean;
-  isReadyToTry?: boolean;
-  isIdle?: boolean;
-  isBuilt?: boolean;
-  neverStarted?: boolean;
-  frozenMs: number | null;
-}): string {
-  const windowStartMs = opts.now - PAST_SPAN_HOURS * HOUR_MS;
-  const prov = joinGanttProviderNames(opts.providers);
-  if (cat === "finished") {
-    const word = opts.liveWord ?? "Finished";
-    if (opts.endedAt === null) return finishedSubLabel(word, null);
-    return finishedSubLabel(word, opts.endedAt < opts.todayStartEtMs
-      ? `${formatEtDateTimeShort(opts.endedAt, opts.todayStartEtMs)} ET`
-      : formatEtTime(opts.endedAt));
-  }
-  if (cat === "moving") {
-    const verb = opts.isChecking ? "Checking" : "Building";
-    return prov ? `${verb}, ${prov}` : verb;
-  }
-  if (cat === "frozen") {
-    if (opts.neverStarted) return "Not started";
-    return opts.frozenMs !== null ? "Building, frozen" : "Stopped";
-  }
-  if (cat === "waiting") {
-    if (opts.isIdle) {
-      if (opts.isBuilt) return BUILT_REASON;
-      if (opts.lastSignAt !== null && opts.lastSignAt < windowStartMs) {
-        return `Idle, last active ${formatEtDateTimeShort(opts.lastSignAt, opts.todayStartEtMs)} ET`;
-      }
-      return "Idle, no running worker confirmed";
-    }
-    return opts.isReadyToTry ? "Ready for you to try" : "Blocked, waiting on you";
-  }
-  return opts.awaitingOwnerOk ? "Planned, needs your OK" : "Planned";
-}
-
 function mascotSrcFor(role: FeatureAgentBadge["role"]): string {
   if (role === "reviewer") return "/ui/shell-v2/mascot-reviewer-dark@2x.png";
   if (role === "lead") return "/ui/shell-v2/mascot-art-spatial-dark@2x.png";
@@ -197,333 +119,67 @@ function ideaTitle(card: InboxCard): string {
   return firstLine.length > 56 ? `${firstLine.slice(0, 55).trimEnd()}…` : firstLine || "Untitled idea";
 }
 
-function buildRows(timing: FeatureTimelineTiming, now: number): GanttRow[] {
-  const { timeline, rows: tMap, finishedRows, landedTodayRows, todayStartEtMs } = timing;
-  const out: GanttRow[] = [];
-  const seen = new Set<string>();
-
-  const pushFeature = (row: FeatureRow) => {
-    if (seen.has(row.key)) return;
-    seen.add(row.key);
-    const t = tMap[row.key];
-    const cat = categoryOfFeature(row, t);
-    const providers = t?.providers ?? [];
-    const isIdle = row.state === "idle" && cat === "waiting";
-    const isReadyToTry = cat === "waiting" && !isIdle && /ready for you to try/i.test(row.ask?.text ?? row.reason ?? "");
-    const neverStarted = t?.neverStarted === true;
-    out.push({
-      key: row.key,
-      name: row.name,
-      category: cat,
-      subLabel: subLabelFor(cat, {
-        isChecking: t?.isChecking,
-        providers,
-        endedAt: t?.endedAt ?? null,
-        lastSignAt: t?.lastSignAt ?? null,
-        todayStartEtMs,
-        now,
-        awaitingOwnerOk: false,
-        isReadyToTry,
-        isIdle,
-        isBuilt: !!row.built,
-        neverStarted,
-        frozenMs: t?.frozenMs ?? null,
-      }),
-      startedAt: t?.startedAt ?? null,
-      endedAt: t?.endedAt ?? null,
+function rowInfo(timing: FeatureTimelineTiming): Map<string, RowInfo> {
+  const { timeline, rows, finishedRows, landedTodayRows } = timing;
+  const out = new Map<string, RowInfo>();
+  const add = (key: string, name: string, category: RowCategory, over: Partial<RowInfo> = {}) => {
+    if (out.has(key)) return;
+    const t = rows[key];
+    out.set(key, {
+      key, name, category,
       lastSignAt: t?.lastSignAt ?? null,
-      frozenMs: t?.frozenMs ?? null,
-      providers,
+      providers: t?.providers ?? [],
       agentBadges: t?.agentBadges ?? [],
       dependsOn: t?.dependsOn ?? [],
       holdsUp: t?.holdsUp ?? [],
-      estimate: t?.estimate ?? { bucket: null, samples: 0, medianMs: null, projectedEndMs: null, placedAfterMs: null, label: NO_GUESS_LABEL },
-      awaitingOwnerOk: false,
-      isReadyToTry,
-      isIdle,
-      neverStarted,
+      estimate: t?.estimate ?? null,
+      awaitingOwnerOk: false, isReadyToTry: false, isIdle: false,
       plainReason: t?.plainReason ?? null,
-      reason: row.reason,
-      reasonCode: row.reasonCode,
-      next: row.next,
-      ask: row.ask,
-      actionableItems: row.actionableItems ?? [],
-      actionableWorkId: row.actionableWorkId ?? null,
-      agentIds: row.agentIds,
-      laneIds: row.laneIds,
-      sourceRow: row,
+      reason: null, reasonCode: null, next: null, ask: null, actionableItems: [], actionableWorkId: null,
+      ...over,
     });
   };
-
-  // 1. Finished rows with owner-readable names (recent / today first).
-  const sortedFinished = [...finishedRows, ...landedTodayRows].sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0));
-  for (const fr of sortedFinished) {
-    if (seen.has(fr.key)) continue;
-    seen.add(fr.key);
-    const t = tMap[fr.key];
-    out.push({
-      key: fr.key,
-      name: fr.name,
-      category: "finished",
-      subLabel: subLabelFor("finished", {
-        providers: t?.providers ?? [],
-        endedAt: fr.endedAt,
-        lastSignAt: t?.lastSignAt ?? fr.endedAt,
-        todayStartEtMs,
-        now,
-        liveWord: fr.liveWord,
-        frozenMs: null,
-      }),
-      startedAt: t?.startedAt ?? null,
-      endedAt: fr.endedAt,
-      lastSignAt: t?.lastSignAt ?? fr.endedAt,
-      frozenMs: null,
-      providers: t?.providers ?? [],
-      agentBadges: [],
-      dependsOn: t?.dependsOn ?? [],
-      holdsUp: t?.holdsUp ?? [],
-      estimate: t?.estimate ?? { bucket: null, samples: 0, medianMs: null, projectedEndMs: null, placedAfterMs: null, label: "" },
-      awaitingOwnerOk: false,
-      isReadyToTry: false,
-      isIdle: false,
-      neverStarted: false,
-      plainReason: null,
-      reason: null,
-      reasonCode: null,
-      next: null,
-      ask: null,
-      actionableItems: [],
-      actionableWorkId: null,
-      agentIds: [],
-      laneIds: [],
-      liveWord: fr.liveWord,
+  for (const row of [...timeline.shown, ...timeline.quiet]) {
+    const category = categoryOfFeature(row, rows[row.key]);
+    const isIdle = row.state === "idle" && category === "waiting";
+    add(row.key, row.name, category, {
+      isIdle,
+      isReadyToTry: category === "waiting" && !isIdle && /ready for you to try/i.test(row.ask?.text ?? row.reason ?? ""),
+      reason: row.reason, reasonCode: row.reasonCode, next: row.next, ask: row.ask,
+      actionableItems: row.actionableItems ?? [], actionableWorkId: row.actionableWorkId ?? null,
     });
   }
-
-  // 2. Active / waiting / errored shown rows + quiet stopped/errored/idle rows (e.g. an in-progress promise whose only linked worker is idle).
-  for (const r of timeline.shown) pushFeature(r);
-  for (const r of timeline.quiet) {
-    if (r.stopped || r.state === "errored" || r.state === "needs-owner" || r.state === "idle") pushFeature(r);
-  }
-
-  // 3. Planned rows. Approved work is listed first: it is nearer to starting than work still coming.
-  for (const c of [...timeline.approved, ...timeline.coming]) {
-    if (seen.has(c.key)) continue;
-    seen.add(c.key);
-    const t = tMap[c.key];
-    out.push({
-      key: c.key,
-      name: c.name,
-      category: "planned",
-      subLabel: subLabelFor("planned", {
-        providers: t?.providers ?? [],
-        endedAt: null,
-        lastSignAt: t?.lastSignAt ?? null,
-        todayStartEtMs,
-        now,
-        awaitingOwnerOk: c.awaitingOwnerOk,
-        frozenMs: null,
-      }),
-      startedAt: t?.startedAt ?? null,
-      endedAt: null,
-      lastSignAt: t?.lastSignAt ?? null,
-      frozenMs: null,
-      providers: t?.providers ?? [],
-      agentBadges: [],
-      dependsOn: t?.dependsOn ?? [],
-      holdsUp: t?.holdsUp ?? [],
-      estimate: t?.estimate ?? { bucket: null, samples: 0, medianMs: null, projectedEndMs: null, placedAfterMs: null, label: NO_GUESS_LABEL },
-      awaitingOwnerOk: c.awaitingOwnerOk,
-      isReadyToTry: false,
-      isIdle: false,
-      neverStarted: false,
-      plainReason: null,
-      reason: null,
-      reasonCode: null,
-      next: null,
-      ask: null,
-      actionableItems: [],
-      actionableWorkId: null,
-      agentIds: [],
-      laneIds: c.laneId ? [c.laneId] : [],
-      comingRow: c,
-    });
-  }
-
-  return orderGanttRows(out);
+  for (const c of [...timeline.approved, ...timeline.coming]) add(c.key, c.name, "planned", { awaitingOwnerOk: c.awaitingOwnerOk });
+  for (const f of [...finishedRows, ...landedTodayRows]) add(f.key, f.name, "finished", { lastSignAt: rows[f.key]?.lastSignAt ?? f.endedAt });
+  return out;
 }
 
-type BarGeometry = {
-  solidLeftPct: number | null;
-  solidWidthPct: number | null;
-  isStub: boolean;
-  edgePct: number | null;
-  dashedLeftPct: number | null;
-  dashedWidthPct: number | null;
-  dashedLabel: string;
-  dashedLabelLeftPct: number | null;
-  dashedLabelMuted: boolean;
-};
-
-function computeBar(row: GanttRow, now: number): BarGeometry {
-  const empty: BarGeometry = {
-    solidLeftPct: null,
-    solidWidthPct: null,
-    isStub: false,
-    edgePct: null,
-    dashedLeftPct: null,
-    dashedWidthPct: null,
-    dashedLabel: "",
-    dashedLabelLeftPct: null,
-    dashedLabelMuted: false,
-  };
-
-  const windowStartMs = now - PAST_SPAN_HOURS * HOUR_MS;
-
-  if (row.category === "finished") {
-    if (row.endedAt === null || row.endedAt < windowStartMs) return empty;
-    const endPct = pastPct(row.endedAt, now);
-    if (row.startedAt !== null) {
-      const startPct = pastPct(row.startedAt, now);
-      return { ...empty, solidLeftPct: startPct, solidWidthPct: Math.max(1.5, endPct - startPct), edgePct: endPct };
-    }
-    const stubStart = Math.max(0, endPct - STUB_WIDTH_PCT);
-    return { ...empty, solidLeftPct: stubStart, solidWidthPct: Math.max(1.5, endPct - stubStart), isStub: true, edgePct: endPct };
-  }
-
-  if (row.category === "planned") {
-    const b = row.estimate.bucket;
-    const endMs = row.estimate.projectedEndMs;
-    if (endMs !== null && (b === "under an hour" || b === "tonight" || b === "this week")) {
-      const e = Math.max(GANTT_NOW_PCT + 1.5, futurePct(endMs, now));
-      const after = row.estimate.placedAfterMs;
-      const from = after !== null && after > now ? futurePct(after, now) + DEP_GAP_PCT : GANTT_NOW_PCT;
-      const s = Math.max(GANTT_NOW_PCT, Math.min(from, e - 1.5));
-      return { ...empty, dashedLeftPct: s, dashedWidthPct: e - s, dashedLabel: b, dashedLabelLeftPct: e };
-    }
-    return {
-      ...empty,
-      dashedLabel: NO_GUESS_LABEL,
-      dashedLabelLeftPct: GANTT_NOW_PCT,
-      dashedLabelMuted: true,
-    };
-  }
-
-  if (row.category === "frozen") {
-    if (row.neverStarted) {
-      return {
-        ...empty,
-        dashedLabel: row.plainReason || "not started",
-        dashedLabelLeftPct: GANTT_NOW_PCT,
-        dashedLabelMuted: true,
-      };
-    }
-    const lastPct = row.lastSignAt !== null ? pastPct(row.lastSignAt, now) : GANTT_NOW_PCT - STUB_WIDTH_PCT;
-    const edgePct = clamp(lastPct, STUB_WIDTH_PCT, GANTT_NOW_PCT - 2);
-    const hasStart = row.startedAt !== null;
-    const startPct = hasStart ? Math.min(pastPct(row.startedAt!, now), edgePct - 1.5) : Math.max(0, edgePct - STUB_WIDTH_PCT);
-    return {
-      solidLeftPct: startPct,
-      solidWidthPct: Math.max(1.5, edgePct - startPct),
-      isStub: !hasStart,
-      edgePct,
-      dashedLeftPct: edgePct,
-      dashedWidthPct: Math.max(2, GANTT_NOW_PCT - edgePct),
-      dashedLabel: "can't say until it moves",
-      dashedLabelLeftPct: GANTT_NOW_PCT,
-      dashedLabelMuted: false,
-    };
-  }
-
-  if (row.category === "waiting") {
-    if (row.isIdle) {
-      if (row.lastSignAt !== null && row.lastSignAt < windowStartMs) return empty;
-      if (row.lastSignAt !== null) {
-        const endPct = pastPct(row.lastSignAt, now);
-        if (row.startedAt !== null) {
-          const startPct = pastPct(row.startedAt, now);
-          return { ...empty, solidLeftPct: startPct, solidWidthPct: Math.max(1.5, endPct - startPct), edgePct: endPct };
-        }
-        const stubStart = Math.max(0, endPct - STUB_WIDTH_PCT);
-        return { ...empty, solidLeftPct: stubStart, solidWidthPct: Math.max(1.5, endPct - stubStart), isStub: true, edgePct: endPct };
-      }
-      const startPct = GANTT_NOW_PCT - STUB_WIDTH_PCT;
-      return { ...empty, solidLeftPct: startPct, solidWidthPct: STUB_WIDTH_PCT, isStub: true, edgePct: GANTT_NOW_PCT };
-    }
-    const hasStart = row.startedAt !== null;
-    const startPct = hasStart ? pastPct(row.startedAt!, now) : GANTT_NOW_PCT - STUB_WIDTH_PCT;
-    if (row.isReadyToTry || row.lastSignAt === null || row.lastSignAt >= now - 60_000) {
-      return {
-        ...empty,
-        solidLeftPct: startPct,
-        solidWidthPct: Math.max(1.5, GANTT_NOW_PCT - startPct),
-        isStub: !hasStart,
-        edgePct: GANTT_NOW_PCT,
-      };
-    }
-    const lastPct = clamp(pastPct(row.lastSignAt, now), startPct + 1.5, GANTT_NOW_PCT - 2);
-    return {
-      solidLeftPct: startPct,
-      solidWidthPct: Math.max(1.5, lastPct - startPct),
-      isStub: !hasStart,
-      edgePct: lastPct,
-      dashedLeftPct: lastPct,
-      dashedWidthPct: Math.max(2, GANTT_NOW_PCT - lastPct),
-      dashedLabel: "",
-      dashedLabelLeftPct: null,
-      dashedLabelMuted: false,
-    };
-  }
-
-  // moving
-  const hasStart = row.startedAt !== null;
-  const startPct = hasStart ? Math.min(pastPct(row.startedAt!, now), GANTT_NOW_PCT - 1.5) : GANTT_NOW_PCT - STUB_WIDTH_PCT;
-  const b = row.estimate.bucket;
-  const endMs = row.estimate.projectedEndMs;
-  if (endMs !== null && (b === "under an hour" || b === "tonight" || b === "this week")) {
-    const e = Math.max(GANTT_NOW_PCT + 1.5, futurePct(endMs, now));
-    return {
-      solidLeftPct: startPct,
-      solidWidthPct: Math.max(1.5, GANTT_NOW_PCT - startPct),
-      isStub: !hasStart,
-      edgePct: GANTT_NOW_PCT,
-      dashedLeftPct: GANTT_NOW_PCT,
-      dashedWidthPct: e - GANTT_NOW_PCT,
-      dashedLabel: b,
-      dashedLabelLeftPct: e,
-      dashedLabelMuted: false,
-    };
-  }
-  return {
-    solidLeftPct: startPct,
-    solidWidthPct: Math.max(1.5, GANTT_NOW_PCT - startPct),
-    isStub: !hasStart,
-    edgePct: GANTT_NOW_PCT,
-    dashedLeftPct: null,
-    dashedWidthPct: null,
-    dashedLabel: b === "longer than usual" ? b : NO_GUESS_LABEL,
-    dashedLabelLeftPct: GANTT_NOW_PCT,
-    dashedLabelMuted: true,
-  };
+/** The row's own words for why it stands where it does. */
+function rowNote(row: RowInfo): string {
+  if (row.plainReason) return row.plainReason;
+  if (row.ask?.text) return plainOwnerReason(row.ask.text);
+  if (row.reason) return plainOwnerReason(row.reason, row.reasonCode, { askOpen: row.category === "waiting" && !row.isIdle });
+  return row.next ?? "";
 }
 
-function pastHourTicks(now: number): Array<{ leftPct: number; label: string }> {
-  const parts = etParts(now);
-  const fracHour = parts.minute / 60 + parts.second / 3600;
-  const out: Array<{ leftPct: number; label: string }> = [];
-  const baseHourMs = now - (parts.minute * 60 + parts.second) * 1000;
-  for (let h = 1; h <= 4; h++) {
-    const hoursAgo = h + fracHour - 1;
-    if (hoursAgo < 0.35 || hoursAgo > PAST_SPAN_HOURS + 0.05) continue;
-    const leftPct = GANTT_NOW_PCT - hoursAgo * GANTT_HOUR_PCT;
-    if (leftPct < -1 || leftPct > GANTT_NOW_PCT - 12) continue;
-    const ts = baseHourMs - (h - 1) * HOUR_MS;
-    out.push({ leftPct: Math.max(0, leftPct), label: formatEtHour(ts) });
-  }
-  return out.reverse();
+function ProgressBar({ pieces, rowOf }: { pieces: readonly FeaturePiece[]; rowOf: (key: string | null) => RowInfo | undefined }) {
+  const ordered = barPieces(pieces);
+  const lastBuilding = ordered.map(p => p.state).lastIndexOf("building");
+  return (
+    <span className="fg-bar" data-many={pieces.length > 20 || undefined} aria-hidden="true">
+      {ordered.map((p, i) => (
+        <span key={p.key} className="fg-seg" data-state={p.state} title={`${p.title}: ${STATE_WORD[p.state]}`}>
+          {p.state === "building" && (
+            <img className="fg-scarab" data-last={i === lastBuilding || undefined} src={mascotSrcFor(rowOf(p.rowKey)?.agentBadges[0]?.role ?? "worker")} alt="" width={26} height={26} />
+          )}
+          {(p.state === "neverStarted" || p.state === "frozen" || p.state === "waiting") && <span className="fg-seg-label">{STATE_WORD[p.state]}</span>}
+        </span>
+      ))}
+    </span>
+  );
 }
 
-type DepEdge = { key: string; d: string; active: boolean };
+type MissingItem = { key: string; title: string; description: string; actionLabel: string; ask: string };
 
 export type TimelineDecideTarget = {
   askId?: string | null;
@@ -536,6 +192,8 @@ export type TimelineDecideTarget = {
 
 export type FeatureGanttProps = {
   timing: FeatureTimelineTiming;
+  /** The feed the timing was built from, so pieces can be grouped by plan and promise. */
+  groupsExtra?: FeatureGroupsExtra;
   projectName: string;
   /** Only this project's ideas are offered; an idea with no project recorded stays. */
   projectId?: string;
@@ -543,6 +201,7 @@ export type FeatureGanttProps = {
   loading?: boolean;
   now: number;
   asOfMs: number | null;
+  /** The picked piece's timeline row; the shell's Hold menu acts on it. */
   selectedKey: string | null;
   onSelect: (key: string | null) => void;
   onAskOverlord: (text?: string) => void;
@@ -557,34 +216,21 @@ export type FeatureGanttProps = {
 };
 
 export function FeatureGantt({
-  timing,
-  projectName,
-  projectId,
-  live,
-  loading = false,
-  now,
-  asOfMs,
-  selectedKey,
-  onSelect,
-  onAskOverlord,
-  onOpenDecide,
-  onOpenTry,
-  onOpenFeature,
-  problems,
-  askNote,
-  onRetry,
+  timing, groupsExtra, projectName, projectId, live, loading = false, now, asOfMs, selectedKey, onSelect,
+  onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry,
 }: FeatureGanttProps) {
-  const [filter, setFilter] = useState<GanttCategory | null>(null);
-  const [detailOpen, setDetailOpen] = useState(false);
+  const [filter, setFilter] = useState<GroupCategory | null>(null);
+  const [openKey, setOpenKey] = useState<string | null>(null);
+  const [allPieces, setAllPieces] = useState(false);
   const [ideaNote, setIdeaNote] = useState<string | null>(null);
   const [busyIdeaId, setBusyIdeaId] = useState<string | null>(null);
-  const [edges, setEdges] = useState<DepEdge[]>([]);
-  const [labelClear, setLabelClear] = useState<Readonly<Record<string, LabelClear>>>({});
-  const [svgSize, setSvgSize] = useState<{ w: number; h: number }>({ w: 1000, h: 400 });
+  const [moreOpen, setMoreOpen] = useState(() => readFold(storage, MORE_FOLD_KEY));
+  const [liveOpen, setLiveOpen] = useState(() => readFold(storage, FINISHED_FOLD_KEY));
+  const [fit, setFit] = useState(FIRST_ROWS);
 
-  const chartInnerRef = useRef<HTMLDivElement>(null);
-  const rowRefs = useRef(new Map<string, HTMLButtonElement>());
-  const barAnchorRefs = useRef(new Map<string, HTMLSpanElement>());
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const bottomRef = useRef<HTMLElement>(null);
 
   const inboxCards = useInboxCards();
   // refreshInboxCards never rejects: still not loaded once it settles means the request failed.
@@ -597,187 +243,95 @@ export function FeatureGantt({
   const inboxLoaded = isInboxLoadedOnce() || inboxCards.length > 0;
   const openIdeas = useMemo(() => {
     const mine = inboxCards.filter(c => c.status === "parked" && ideaInProject(c, projectId));
-    const waiting = mine.filter(c => !c.parkedAt);
-    const deferred = mine.filter(c => !!c.parkedAt);
-    return [...waiting, ...deferred];
+    return [...mine.filter(c => !c.parkedAt), ...mine.filter(c => !!c.parkedAt)];
   }, [inboxCards, projectId]);
 
   const known = live && timing.timeline.known;
-  const allRows = useMemo(() => buildRows(timing, now), [timing, now]);
-  const rowByKey = useMemo(() => new Map(allRows.map(r => [r.key, r])), [allRows]);
-  const barsByKey = useMemo(() => new Map(allRows.map(r => [r.key, computeBar(r, now)])), [allRows, now]);
+  const { groups, live: liveGroups, counts } = useMemo(() => groupFeatures(timing, groupsExtra), [timing, groupsExtra]);
+  const infoByKey = useMemo(() => rowInfo(timing), [timing]);
+  const rowOf = (key: string | null) => (key ? infoByKey.get(key) : undefined);
+  const groupByRow = useMemo(() => new Map([...groups, ...liveGroups].flatMap(g => g.pieces.flatMap(p => p.rowKey ? [[p.rowKey, g] as const] : []))), [groups, liveGroups]);
 
-  const counts = useMemo<Record<GanttCategory, number | null>>(() => {
-    if (!known) return { moving: null, frozen: null, waiting: null, planned: null, finished: null };
-    return {
-      moving: allRows.filter(r => r.category === "moving").length,
-      frozen: allRows.filter(r => r.category === "frozen").length,
-      waiting: allRows.filter(r => r.category === "waiting" && !r.isIdle).length,
-      planned: allRows.filter(r => r.category === "planned").length,
-      // Count the rows the owner can see, so "finished today" never promises more than the list shows.
-      finished: allRows.filter(r => r.category === "finished" && r.endedAt !== null && r.endedAt >= timing.todayStartEtMs && r.endedAt <= now).length,
-    };
-  }, [known, allRows, timing.todayStartEtMs, now]);
-
-  const hasFutureEstimate = useMemo(() => allRows.some(r =>
-    r.estimate.bucket === "under an hour" || r.estimate.bucket === "tonight" || r.estimate.bucket === "this week",
-  ), [allRows]);
-
-  const selected = selectedKey ? rowByKey.get(selectedKey) ?? null : null;
+  const pickedGroup = selectedKey ? groupByRow.get(selectedKey) ?? null : null;
+  const selected: FeatureGroup | null = pickedGroup ?? [...groups, ...liveGroups].find(g => g.key === openKey) ?? null;
+  const selectedLive = !!selected && liveGroups.includes(selected);
   useEffect(() => {
-    if (selectedKey && !rowByKey.has(selectedKey)) onSelect(null);
-  }, [selectedKey, rowByKey, onSelect]);
-  useEffect(() => { setDetailOpen(false); }, [selectedKey]);
+    if (selectedKey && !groupByRow.has(selectedKey)) onSelect(null);
+  }, [selectedKey, groupByRow, onSelect]);
+  useEffect(() => { setAllPieces(false); }, [selected?.key]);
 
-  const finishedRows = useMemo(() => allRows.filter(r => r.category === "finished"), [allRows]);
-  const activeRows = useMemo(() => allRows.filter(r => r.category !== "finished"), [allRows]);
-  const selectedFinished = selected?.category === "finished";
-  // Only a press on the fold line is remembered. Selecting a finished feature or filtering to finished work opens it for now.
-  const [finishedOpen, setFinishedOpen] = useState(() => selectedFinished || readFinishedOpen(storage));
-  useLayoutEffect(() => { if (selectedFinished) setFinishedOpen(true); }, [selectedKey, selectedFinished]);
-  const toggleFinished = () => {
-    writeFinishedOpen(storage, !finishedOpen);
-    setFinishedOpen(!finishedOpen);
+  // The first feature with pieces starts open, once per project. After that only the owner opens or closes.
+  const startedFor = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!known || !groups.length || startedFor.current === (projectId ?? "")) return;
+    startedFor.current = projectId ?? "";
+    if (!selectedKey) setOpenKey(groups.find(g => g.pieces.length > 1)?.key ?? null);
+  }, [known, groups, projectId, selectedKey]);
+
+  // Only a press on the Live line is remembered. Picking a live feature opens it for now.
+  useLayoutEffect(() => { if (selectedLive) setLiveOpen(true); }, [selected?.key, selectedLive]);
+  const toggleLive = () => { writeFold(storage, FINISHED_FOLD_KEY, !liveOpen); setLiveOpen(!liveOpen); };
+  const toggleMore = () => { writeFold(storage, MORE_FOLD_KEY, !moreOpen); setMoreOpen(!moreOpen); };
+
+  const listed = filter ? groups.filter(g => groupCategory(g) === filter) : groups;
+  const { shown, folded } = splitGroups(listed, fit, selected?.key ?? null);
+  const visible = moreOpen ? listed : shown;
+
+  // Fit the rows to the window: the panels below stay on screen and the rest folds into one line.
+  const listedCount = listed.length;
+  const hasLiveLine = liveGroups.length > 0;
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    const list = listRef.current;
+    const bottom = bottomRef.current;
+    if (!scroll || !list || !bottom) return;
+    const measure = () => {
+      const detail = list.querySelector<HTMLElement>(":scope > .fg-pieces")?.offsetHeight ?? 0;
+      const extraLines = (hasLiveLine ? 1 : 0) + (filter ? 1 : 0);
+      setFit(rowsThatFit({
+        total: listedCount,
+        room: scroll.clientHeight - bottom.offsetHeight - detail - extraLines * LINE_HEIGHT - list.offsetTop,
+        rowHeight: list.querySelector<HTMLElement>(".fg-row")?.offsetHeight || ROW_HEIGHT, lineHeight: LINE_HEIGHT, min: MIN_ROWS,
+      }));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    for (const el of [scroll, list, bottom]) ro.observe(el);
+    return () => ro.disconnect();
+  }, [listedCount, hasLiveLine, filter, selected?.key, allPieces]);
+
+  // Bring a feature picked elsewhere into view; a refresh does not move the list.
+  useLayoutEffect(() => {
+    if (selected) listRef.current?.querySelector(`[data-feature="${CSS.escape(selected.key)}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [selected?.key]);
+
+  const close = () => { setOpenKey(null); onSelect(null); };
+  const pressGroup = (group: FeatureGroup) => {
+    if (selected?.key === group.key) return close();
+    setOpenKey(group.key);
+    // A feature of several pieces picks none of them, so Hold never lands on a piece nobody chose.
+    onSelect(group.pieces.length === 1 ? group.pieces[0].rowKey : null);
   };
-  // Bring a selected finished row into view once its fold is open; a refresh does not move the list.
-  useLayoutEffect(() => {
-    if (selectedKey && selectedFinished && finishedOpen) rowRefs.current.get(selectedKey)?.scrollIntoView({ block: "nearest" });
-  }, [selectedKey, selectedFinished, finishedOpen]);
-  const focusKeys = [
-    ...activeRows.map(r => r.key),
-    ...(finishedRows.length ? [FOLD_FOCUS_KEY] : []),
-    ...(finishedOpen ? finishedRows.map(r => r.key) : []),
-  ];
-
-  const hourTicks = useMemo(() => pastHourTicks(now), [now]);
-
-  // Redraw SVG elbow connectors from recorded dependencies only, on layout/resize/selection change.
-  const depSignature = useMemo(() => allRows.map(r => `${r.key}:${r.dependsOn.join(",")}`).join("|"), [allRows]);
-  useLayoutEffect(() => {
-    const recompute = () => {
-      const container = chartInnerRef.current;
-      if (!container) return;
-      const cRect = container.getBoundingClientRect();
-      const w = Math.max(1, Math.round(cRect.width));
-      const h = Math.max(1, Math.round(cRect.height));
-      setSvgSize(prev => (prev.w === w && prev.h === h ? prev : { w, h }));
-
-      const nextEdges: DepEdge[] = [];
-      const nextLabelClear: Record<string, LabelClear> = {};
-      const turns: Array<{ x: number; top: number; bottom: number }> = [];
-      for (const child of allRows) {
-        if (!child.dependsOn.length) continue;
-        const childAnchor = barAnchorRefs.current.get(child.key);
-        const childRowEl = rowRefs.current.get(child.key);
-        if (!childAnchor || !childRowEl) continue;
-        const chRect = childRowEl.getBoundingClientRect();
-        const chBarRect = childAnchor.getBoundingClientRect();
-        const y2 = chRect.top - cRect.top + chRect.height / 2;
-        const x2 = chBarRect.left - cRect.left;
-
-        const trackRect = childAnchor.parentElement?.getBoundingClientRect();
-        const turnBack = ((trackRect?.width ?? 0) * ELBOW_BACK_PCT) / 100;
-        const trackLeft = (trackRect?.left ?? cRect.left) - cRect.left;
-        const clearLabel = (key: string, turnX: number, vertical: "above" | "below") => {
-          const bar = barsByKey.get(key);
-          if (!trackRect || !bar?.dashedLabel || bar.dashedLabelLeftPct === null) return;
-          const px = Math.ceil(turnX - trackLeft);
-          if (px <= (bar.dashedLabelLeftPct / 100) * trackRect.width || px <= (nextLabelClear[key]?.leftPx ?? 0)) return;
-          nextLabelClear[key] = trackRect.width - px >= 96 ? { leftPx: px } : { vertical };
-        };
-
-        for (const parentKey of child.dependsOn) {
-          if (!rowByKey.has(parentKey)) continue;
-          const parentAnchor = barAnchorRefs.current.get(parentKey);
-          const parentRowEl = rowRefs.current.get(parentKey);
-          if (!parentAnchor || !parentRowEl) continue;
-          const pRect = parentRowEl.getBoundingClientRect();
-          const pBarRect = parentAnchor.getBoundingClientRect();
-          const y1 = pRect.top - cRect.top + pRect.height / 2;
-          const x1 = pBarRect.right - cRect.left;
-          const active = selectedKey === parentKey || selectedKey === child.key;
-          // Finished work no longer holds anything up, and its line would cross the whole chart: draw it only when asked about.
-          if (!active && rowByKey.get(parentKey)?.category === "finished") continue;
-          // Turn just before the waiting bar; only when it starts no later than the blocker ends, turn right after the blocker.
-          const elbowX = x2 - turnBack > x1 ? x2 - turnBack : x1 + 8;
-          const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y1.toFixed(1)} L ${elbowX.toFixed(1)} ${y2.toFixed(1)} L ${Math.max(0, x2).toFixed(1)} ${y2.toFixed(1)}`;
-          nextEdges.push({ key: `${parentKey}->${child.key}`, d, active });
-          turns.push({ x: elbowX, top: Math.min(y1, y2), bottom: Math.max(y1, y2) });
-          // The line leaves the blocker toward the waiting row, so a label with no room beside it goes on the other side.
-          clearLabel(parentKey, elbowX, y2 < y1 ? "below" : "above");
-          if (x2 <= elbowX) clearLabel(child.key, elbowX, y2 < y1 ? "above" : "below");
-        }
-      }
-      // A line can also pass rows it does not belong to: move their labels past it when they would sit on it.
-      turns.sort((a, b) => a.x - b.x);
-      for (const row of allRows) {
-        const bar = barsByKey.get(row.key);
-        const rowEl = rowRefs.current.get(row.key);
-        const track = barAnchorRefs.current.get(row.key)?.parentElement?.getBoundingClientRect();
-        const label = rowEl?.querySelector<HTMLElement>(".fg-bar-label");
-        if (!rowEl || !track || !label || !bar || bar.dashedLabelLeftPct === null || nextLabelClear[row.key]?.vertical) continue;
-        const mid = rowEl.getBoundingClientRect().top - cRect.top + rowEl.offsetHeight / 2;
-        const natural = (bar.dashedLabelLeftPct / 100) * track.width;
-        let left = nextLabelClear[row.key]?.leftPx ?? natural;
-        for (const turn of turns) {
-          const x = turn.x - (track.left - cRect.left);
-          if (turn.top >= mid - 1 || turn.bottom <= mid + 1 || x < left || x > left + label.scrollWidth) continue;
-          if (track.width - x >= label.scrollWidth) left = Math.ceil(x) + 1;
-        }
-        if (left > natural) nextLabelClear[row.key] = { leftPx: left };
-      }
-      // Draw inactive lines first, active selected lines last (on top).
-      nextEdges.sort((a, b) => Number(a.active) - Number(b.active));
-      setEdges(nextEdges);
-      setLabelClear(prev => {
-        const prevKeys = Object.keys(prev);
-        const nextKeys = Object.keys(nextLabelClear);
-        if (prevKeys.length !== nextKeys.length) return nextLabelClear;
-        for (const k of nextKeys) {
-          if (prev[k]?.leftPx !== nextLabelClear[k]?.leftPx || prev[k]?.vertical !== nextLabelClear[k]?.vertical) {
-            return nextLabelClear;
-          }
-        }
-        return prev;
-      });
-    };
-
-    recompute();
-    const el = chartInnerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", recompute);
-      return () => window.removeEventListener("resize", recompute);
-    }
-    const ro = new ResizeObserver(recompute);
-    ro.observe(el);
-    window.addEventListener("resize", recompute);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener("resize", recompute);
-    };
-  }, [allRows, rowByKey, selectedKey, depSignature, barsByKey, finishedOpen]);
-
-  const toggleFilter = (cat: GanttCategory) => {
-    const next = filter === cat ? null : cat;
-    setFilter(next);
-    if (next === "finished") setFinishedOpen(true);
-    else if (filter === "finished") setFinishedOpen(selectedFinished || readFinishedOpen(storage));
+  const pressPiece = (group: FeatureGroup, piece: FeaturePiece) => {
+    setOpenKey(group.key);
+    onSelect(piece.rowKey === selectedKey ? null : piece.rowKey);
   };
 
-  const onRowKeyDown = (e: KeyboardEvent<HTMLButtonElement>, key: string) => {
+  const onListKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const list = listRef.current;
+    if (!list) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const stops = [...list.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+      const at = stops.indexOf(document.activeElement as HTMLButtonElement);
+      if (at < 0) return;
       e.preventDefault();
-      const targetKey = focusKeys[focusKeys.indexOf(key) + (e.key === "ArrowDown" ? 1 : -1)];
-      if (targetKey) rowRefs.current.get(targetKey)?.focus();
-    } else if (e.key === "Escape" && selectedKey) {
+      stops[at + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
+    } else if (e.key === "Escape" && selected) {
       e.preventDefault();
-      onSelect(null);
+      list.querySelector<HTMLButtonElement>(`[data-feature="${CSS.escape(selected.key)}"]`)?.focus();
+      close();
     }
-  };
-
-  const askForGap = (gap: TimelineGap) => {
-    const verb = gap.actionLabel === "Plan it" ? "Plan this:" : gap.actionLabel === "Ask what happened" ? "What happened here?" : "Suggest the next feature:";
-    onAskOverlord(`${verb} ${gap.title}\n${gap.description}`);
   };
 
   const startIdea = (card: InboxCard) => {
@@ -797,23 +351,7 @@ export function FeatureGantt({
     }
   };
 
-  const asOfText = !known
-    ? (loading ? "Checking status…" : "Status unknown")
-    : asOfMs !== null
-      ? `As of ${formatEtTime(asOfMs)} ET${hasFutureEstimate ? ". Times after now are guesses" : ""}`
-      : hasFutureEstimate
-        ? "Times after now are guesses"
-        : "";
-
-  const kpiDefs: Array<{ id: GanttCategory; label: string; title: string }> = [
-    { id: "moving", label: "moving", title: "Filter to features actively moving" },
-    { id: "frozen", label: "frozen", title: "Filter to stopped or stalled features" },
-    { id: "waiting", label: "waiting on you", title: "Filter to features waiting on your answer or ready to try" },
-    { id: "planned", label: "planned", title: "Filter to planned and approved features" },
-    { id: "finished", label: "finished today", title: "Count of features finished since midnight ET" },
-  ];
-
-  const targetForActionable = (row: GanttRow, item: ActionableItem): TimelineDecideTarget => {
+  const targetForActionable = (row: RowInfo, item: ActionableItem): TimelineDecideTarget => {
     if (item.kind === "held-work") {
       return { kind: "held-work", workId: item.id, askId: `held:${item.id}`, key: row.key };
     }
@@ -829,7 +367,7 @@ export function FeatureGantt({
     return label.length > 28 ? `${label.slice(0, 27).trimEnd()}…` : label;
   };
 
-  const renderPrimaryAction = (row: GanttRow): ReactNode => {
+  const renderPrimaryAction = (row: RowInfo): ReactNode => {
     if (row.category === "waiting") {
       if (row.isIdle) return null;
       if (row.isReadyToTry && onOpenTry) {
@@ -887,152 +425,133 @@ export function FeatureGantt({
     return null;
   };
 
-  const selectedNote = (() => {
+  // The panel speaks for the picked piece, or for the piece that matters most in the open feature.
+  const pickedPiece = selected && selectedKey ? selected.pieces.find(p => p.rowKey === selectedKey) ?? null : null;
+  const speaker = selected ? pickedPiece ?? leadPiece(selected.pieces) : null;
+  const speakerRow = rowOf(speaker?.rowKey ?? null);
+  const onlyPicked = selected && selected.pieces.length > 1 && pickedPiece;
+  const panelRows = (onlyPicked ? [pickedPiece] : selected?.pieces ?? []).flatMap(p => rowOf(p.rowKey) ?? []);
+  const workersOn = new Set(panelRows.filter(r => r.category === "moving").flatMap(r => r.agentBadges.filter(b => !b.frozen).map(b => b.id))).size;
+
+  /** Names of other features (or, for a picked piece, of its sisters), never a raw key. */
+  const linkedNames = (pick: (r: RowInfo) => string[]): string => {
+    const names = panelRows.flatMap(pick).flatMap(k => {
+      const g = groupByRow.get(k);
+      if (g && g !== selected) return g.title;
+      return g && onlyPicked ? rowOf(k)?.name ?? [] : [];
+    });
+    return [...new Set(names)].join(", ");
+  };
+  const waitsFor = [speakerRow?.category === "waiting" && !speakerRow.isIdle && !speakerRow.isReadyToTry ? "You" : "", linkedNames(r => r.dependsOn)].filter(Boolean).join(", ");
+  const holdsUp = linkedNames(r => r.holdsUp);
+  const lastSign = Math.max(0, ...panelRows.map(r => r.lastSignAt ?? 0));
+  // One guess for a whole feature only when every unfinished piece has one; the last to finish decides it.
+  const openRows = panelRows.filter(r => r.category !== "finished");
+  const guesses = openRows.map(r => r.estimate).filter(e => e && e.label && e.label !== NO_GUESS_LABEL);
+  const guess = openRows.length > 0 && guesses.length === openRows.length && openRows.length === panelRows.length
+    ? guesses.sort((a, b) => (b!.projectedEndMs ?? 0) - (a!.projectedEndMs ?? 0))[0]!.label : "";
+
+  const panelNote = (() => {
     if (!selected) return "";
-    const plannedBlocked = selected.holdsUp.filter(k => rowByKey.get(k)?.category === "planned").length;
-    if (plannedBlocked > 0) {
-      return `${plannedBlocked} planned ${plannedBlocked === 1 ? "feature" : "features"} can't start until this is live.`;
+    const urgent = speaker && (speaker.state === "waiting" || speaker.state === "frozen" || speaker.state === "neverStarted");
+    if (!urgent && workersOn > 0) {
+      const names = joinGanttProviderNames(panelRows.filter(r => r.category === "moving").flatMap(r => r.providers));
+      return `${workersOn === 1 ? "1 worker is" : `${workersOn} workers are`} on this now${names ? ` (${names})` : ""}.`;
     }
-    if (selected.plainReason) return selected.plainReason;
-    if (selected.ask?.text) return plainOwnerReason(selected.ask.text);
-    if (selected.reason) return plainOwnerReason(selected.reason, selected.reasonCode, { askOpen: selected.category === "waiting" && !selected.isIdle });
-    if (selected.next) return selected.next;
-    return "";
+    const note = speakerRow ? rowNote(speakerRow) : "";
+    if (!note) return "";
+    return selected.pieces.length > 1 && speaker && !pickedPiece ? `${speaker.title}: ${note}` : note;
   })();
 
-  const renderRow = (row: GanttRow): ReactNode => {
-    const bar = barsByKey.get(row.key)!;
-    const isSelected = selectedKey === row.key;
-    const isDim = filter !== null && (row.category !== filter || (filter === "waiting" && row.isIdle));
-    const showWorkingPill = row.category === "moving"
-      && row.startedAt !== null
-      && row.estimate.medianMs !== null
-      && now - row.startedAt > row.estimate.medianMs;
-    const showFrozenPill = row.category === "frozen" && !row.neverStarted && row.frozenMs !== null;
-    const badges = row.agentBadges.slice(0, MAX_MASCOTS);
-    const extraBadges = Math.max(0, row.agentBadges.length - MAX_MASCOTS);
+  const pieceTotal = groups.reduce((n, g) => n + g.pieces.length, 0);
+  const totalText = !known
+    ? (loading ? "Checking status…" : "Status unknown")
+    : `${plural(pieceTotal, "piece")} of work in ${plural(groups.length, "feature")}`;
 
-    // Anchor span used by SVG connector measurement: left edge = start of dashed/solid bar, right edge = end of estimate/solid bar.
-    const anchorLeft = bar.dashedLeftPct ?? bar.solidLeftPct ?? GANTT_NOW_PCT;
-    const anchorRight = bar.dashedLeftPct !== null && bar.dashedWidthPct !== null
-      ? bar.dashedLeftPct + bar.dashedWidthPct
-      : bar.solidLeftPct !== null && bar.solidWidthPct !== null
-        ? bar.solidLeftPct + bar.solidWidthPct
-        : GANTT_NOW_PCT;
+  const kpiDefs: Array<{ id: GroupCategory; label: string; title: string }> = [
+    { id: "moving", label: "moving", title: "Show only features being built now" },
+    { id: "frozen", label: "frozen", title: "Show only features with work that stopped or never started" },
+    { id: "waiting", label: "waiting on you", title: "Show only features waiting on your answer or ready to try" },
+    { id: "builtNotLive", label: "built, not live", title: "Show only features that are built but not live yet" },
+    { id: "planned", label: "planned", title: "Show only features that are idle or not started" },
+  ];
 
-    return (
+  const missing = useMemo<MissingItem[]>(() => {
+    const gapItem = (gap: TimelineGap): MissingItem => {
+      const verb = gap.actionLabel === "Plan it" ? "Plan this:" : gap.actionLabel === "Ask what happened" ? "What happened here?" : "Suggest the next feature:";
+      return {
+        key: gap.key, title: gap.title, description: plainOwnerReason(gap.description, undefined, { askOpen: false }),
+        actionLabel: gap.actionLabel, ask: `${verb} ${gap.title}\n${gap.description}`,
+      };
+    };
+    const items = gapsToShow(timing.gaps).map(gapItem);
+    if (!known) return items;
+    const built = groups.flatMap(g => g.pieces.filter(p => p.state === "built"));
+    if (built.length) {
+      items.splice(Math.min(items.length, 2), 0, {
+        key: "built-not-live",
+        title: built.length === 1 ? "1 built piece isn't live" : `${built.length} built pieces aren't live`,
+        description: "Finished and waiting to ship.",
+        actionLabel: built.length === 1 ? "Ask to ship it" : "Ask to ship them",
+        ask: `These pieces are built but not live. Please ship them, or say what is in the way:\n${built.map(p => `- ${p.title}`).join("\n")}`,
+      });
+    }
+    return items.slice(0, 3);
+  }, [timing.gaps, groups, known]);
+
+  const renderGroup = (group: FeatureGroup): ReactNode => {
+    const isSelected = selected?.key === group.key;
+    const several = group.pieces.length > 1;
+    const piecesId = `fg-pieces-${group.key}`;
+    const listedPieces = allPieces ? barPieces(group.pieces) : shownPieces(group.pieces, MAX_PIECES, pickedPiece?.key);
+    const hiddenPieces = group.pieces.length - listedPieces.length;
+    return [
       <button
-        key={row.key}
-        ref={el => {
-          if (el) rowRefs.current.set(row.key, el);
-          else rowRefs.current.delete(row.key);
-        }}
+        key={group.key}
         type="button"
-        className="fg-row mock-row"
+        className="fg-row"
         data-testid="fg-row"
-        data-feature={row.key}
-        data-cat={row.category}
-        data-idle={row.isIdle || undefined}
-        data-dim={isDim || undefined}
-        aria-pressed={isSelected}
-        onClick={() => onSelect(isSelected ? null : row.key)}
-        onKeyDown={e => onRowKeyDown(e, row.key)}
+        data-feature={group.key}
+        data-cat={group.live ? "live" : groupCategory(group)}
+        data-open={isSelected || undefined}
+        aria-pressed={several ? undefined : isSelected}
+        aria-expanded={several ? isSelected : undefined}
+        aria-controls={several && isSelected ? piecesId : undefined}
+        onClick={() => pressGroup(group)}
       >
         <span className="fg-row-label">
-          <span className="fg-row-title">{row.name}</span>
-          <span className="fg-row-sub">{row.subLabel}</span>
+          <span className="fg-row-title" title={group.title}>
+            <span className="fg-row-name">{group.title}</span>
+            {several && <span className="fg-caret" aria-hidden="true">{isSelected ? "▾" : "▸"}</span>}
+          </span>
+          <span className="fg-row-sub" title={group.statusLine}>{group.statusLine}</span>
         </span>
-        <span className="fg-row-track">
-          <span
-            ref={el => {
-              if (el) barAnchorRefs.current.set(row.key, el);
-              else barAnchorRefs.current.delete(row.key);
-            }}
-            aria-hidden="true"
-            style={{
-              position: "absolute",
-              top: 17,
-              height: 14,
-              left: `${anchorLeft}%`,
-              width: `${Math.max(0.5, anchorRight - anchorLeft)}%`,
-              pointerEvents: "none",
-            }}
-          />
-
-          {bar.solidLeftPct !== null && bar.solidWidthPct !== null && (
-            <span
-              className={bar.isStub ? "fg-bar-stub" : "fg-bar-solid"}
-              data-cat={row.category}
-              data-idle={row.isIdle || undefined}
-              data-stub={bar.isStub || undefined}
-              style={{ left: `${bar.solidLeftPct}%`, width: `${bar.solidWidthPct}%` }}
-              aria-hidden="true"
-            />
+        <ProgressBar pieces={group.pieces} rowOf={rowOf} />
+        <span className="fg-row-count">{group.live ? "Live" : `${group.builtCount} of ${group.pieces.length} built`}</span>
+      </button>,
+      several && isSelected && (
+        <div key={`${group.key}:pieces`} className="fg-pieces" id={piecesId} role="group" aria-label={`Pieces of ${group.title}`} data-testid="fg-pieces">
+          {listedPieces.map(p => (
+            <button key={p.key} type="button" className="fg-piece" data-testid="fg-piece" data-piece={p.rowKey ?? p.key} data-state={p.state}
+              aria-pressed={!!p.rowKey && p.rowKey === selectedKey} disabled={!p.rowKey} onClick={() => pressPiece(group, p)}>
+              <span className="fg-mark" aria-hidden="true" />
+              <span className="fg-piece-title" title={p.title}>{p.title}</span>
+              <span className="fg-piece-state">{STATE_WORD[p.state]}</span>
+            </button>
+          ))}
+          {group.pieces.length > MAX_PIECES && (
+            <button type="button" className="mock-t fg-all-pieces" aria-expanded={allPieces} onClick={() => setAllPieces(v => !v)}>
+              {allPieces ? "Show fewer pieces" : `Show ${plural(hiddenPieces, "more piece")}`}
+            </button>
           )}
-
-          {bar.dashedLeftPct !== null && bar.dashedWidthPct !== null && (
-            <span
-              className="fg-bar-dashed"
-              data-cat={row.category}
-              data-idle={row.isIdle || undefined}
-              style={{ left: `${bar.dashedLeftPct}%`, width: `${bar.dashedWidthPct}%` }}
-              aria-hidden="true"
-            />
-          )}
-
-          {bar.edgePct !== null && (showWorkingPill || showFrozenPill || badges.length > 0) && (
-            <span className="fg-edge-cluster" style={{ width: `${bar.edgePct}%` }} aria-hidden="true">
-              {showFrozenPill && (
-                <span className="fg-pill" data-tone="frozen">
-                  Frozen {formatDurationShort(row.frozenMs!)}
-                </span>
-              )}
-              {!showFrozenPill && showWorkingPill && (
-                <span className="fg-pill">
-                  Working {formatDurationShort(now - row.startedAt!)}
-                </span>
-              )}
-              {badges.map(badge => (
-                <img
-                  key={badge.id}
-                  className="fg-mascot"
-                  data-frozen={badge.frozen || undefined}
-                  src={mascotSrcFor(badge.role)}
-                  alt=""
-                  width={32}
-                  height={32}
-                />
-              ))}
-              {extraBadges > 0 && <span className="fg-mascot-more">+{extraBadges}</span>}
-            </span>
-          )}
-
-          {bar.dashedLabel && bar.dashedLabelLeftPct !== null && (() => {
-            const clear = labelClear[row.key];
-            const style = clear?.leftPx !== undefined
-              ? { left: `${clear.leftPx}px` }
-              : clear?.vertical
-                ? { left: `${bar.dashedLabelLeftPct}%`, top: clear.vertical === "above" ? 0 : 28 }
-                : { left: `${bar.dashedLabelLeftPct}%` };
-            return (
-              <span
-                className="fg-bar-label"
-                data-muted={bar.dashedLabelMuted || undefined}
-                style={style}
-                title={bar.dashedLabel}
-              >
-                {bar.dashedLabel}
-              </span>
-            );
-          })()}
-        </span>
-      </button>
-    );
+        </div>
+      ),
+    ];
   };
 
+  const featureKey = speaker?.rowKey ?? null;
   return (
     <section className="fg-win mock-win" data-testid="feature-gantt" aria-label="Timeline">
-      {/* 1. Window title bar */}
       <header className="mock-ramp fg-ramp">
         <span className="mock-px fg-ramp-title">{projectName ? `Timeline: ${projectName}` : "Timeline"}</span>
         <span className="mock-win-btns" aria-hidden="true">
@@ -1042,14 +561,9 @@ export function FeatureGantt({
         </span>
       </header>
 
-      {/* 2. Sub-toolbar */}
       <div className="fg-subbar">
-        <div className="fg-subbar-left">
-          <button type="button" className="mock-t" onClick={() => onAskOverlord()} data-testid="fg-ask-overlord">
-            Ask Overlord
-          </button>
-        </div>
-        {asOfText && <span className="fg-asof" data-testid="fg-asof">{asOfText}</span>}
+        <button type="button" className="mock-t" onClick={() => onAskOverlord()} data-testid="fg-ask-overlord">Ask Overlord</button>
+        <span className="fg-asof" data-testid="fg-asof" title={known && asOfMs !== null ? `As of ${formatEtTime(asOfMs)} ET` : undefined}>{totalText}</span>
       </div>
 
       {problems && problems.length > 0 && (
@@ -1061,278 +575,126 @@ export function FeatureGantt({
 
       {askNote && <div className="fg-notice" role={askNote.error ? "alert" : "status"} data-testid="fg-ask-note">{askNote.text}</div>}
 
-      {/* 3. KPI filter strip */}
-      <div className="fg-kpis" role="group" aria-label="Filter timeline rows">
-        {kpiDefs.map(def => {
-          const val = counts[def.id];
-          const pressed = filter === def.id;
-          return (
-            <button
-              key={def.id}
-              type="button"
-              className="mock-t fg-kpi"
-              data-cat={def.id}
-              data-testid={`fg-kpi-${def.id}`}
-              aria-pressed={pressed}
-              title={def.title}
-              onClick={() => toggleFilter(def.id)}
-            >
-              <span className="mock-px-kpi fg-kpi-num">{val === null ? "—" : String(val)}</span>
-              <span className="fg-kpi-label">{def.label}</span>
-            </button>
-          );
-        })}
+      <div className="fg-kpis" role="group" aria-label="Show only one kind of feature">
+        {kpiDefs.map(def => (
+          <button key={def.id} type="button" className="mock-t fg-kpi" data-cat={def.id} data-testid={`fg-kpi-${def.id}`}
+            aria-pressed={filter === def.id} title={def.title} onClick={() => setFilter(filter === def.id ? null : def.id)}>
+            <span className="mock-px-kpi fg-kpi-num">{known ? String(counts[def.id]) : "—"}</span>
+            <span className="fg-kpi-label">{def.label}</span>
+          </button>
+        ))}
       </div>
 
-      {/* 4–10. Scrollable Gantt chart with sticky time axis */}
-      <div className="fg-chart-slot">
-      <div
-        className="fg-chart-scroll"
-        data-testid="fg-chart-scroll"
-      >
-        <div className="fg-chart-inner" ref={chartInnerRef}>
-          <div className="fg-grid-layer" aria-hidden="true">
-            <div className="fg-future-tint" />
-            {hourTicks.filter(tick => tick.leftPct >= 1).map(tick => (
-              <span key={tick.label} className="fg-grid-line" style={{ left: `${tick.leftPct}%` }} />
-            ))}
-            <span className="fg-grid-line" style={{ left: "60%" }} />
-            <span className="fg-grid-line" style={{ left: "74%" }} />
-            <span className="fg-grid-line" style={{ left: "88%" }} />
-            <span className="fg-now-line" />
-          </div>
-
-          <div className="fg-axis" role="presentation">
-            <div className="fg-axis-label" />
-            <div className="fg-axis-track">
-              {hourTicks.map(tick => (
-                <span key={tick.label} className="fg-axis-tick" style={{ left: `${tick.leftPct}%` }}>{tick.label}</span>
-              ))}
-              <span className="mock-px fg-axis-now">Now</span>
-              <span className="fg-axis-tick" style={{ left: "48.5%" }}>Next hour</span>
-              <span className="fg-axis-tick" style={{ left: "61%" }}>Tonight</span>
-              <span className="fg-axis-tick" style={{ left: "75%" }}>This week</span>
-              <span className="fg-axis-tick" style={{ left: "89%" }}>Later</span>
-            </div>
-          </div>
-
-          {edges.length > 0 && (
-            <svg
-              className="fg-deps-svg"
-              viewBox={`0 0 ${svgSize.w} ${svgSize.h}`}
-              width={svgSize.w}
-              height={svgSize.h}
-              aria-hidden="true"
-              data-testid="fg-deps-svg"
-            >
-              {edges.map(edge => (
-                <path
-                  key={edge.key}
-                  d={edge.d}
-                  fill="none"
-                  stroke={edge.active ? "var(--text, #f7f0ff)" : "var(--edge-dim, #7d68b8)"}
-                  strokeWidth={edge.active ? 3 : 2}
-                  strokeLinejoin="miter"
-                  data-active={edge.active || undefined}
-                />
-              ))}
-            </svg>
+      <div className="fg-scroll" data-testid="fg-scroll" ref={scrollRef}>
+        <div className="fg-rows" role="group" aria-label="Features" ref={listRef} onKeyDown={onListKeyDown}>
+          {!groups.length && !liveGroups.length && (
+            <p className="fg-empty-chart" data-testid="fg-empty">
+              {!known
+                ? (loading ? "Loading timeline…" : "Status unknown: no timeline rows confirmed yet.")
+                : "Nothing is active, blocked, planned or finished yet."}
+            </p>
           )}
-
-          <div className="fg-rows" role="group" aria-label="Features">
-            {!allRows.length && (
-              <p className="fg-empty-chart" data-testid="fg-empty">
-                {!known
-                  ? (loading ? "Loading timeline…" : "Status unknown: no timeline rows confirmed yet.")
-                  : "Nothing is active, blocked, planned or finished yet."}
-              </p>
-            )}
-            {activeRows.map(renderRow)}
-            {finishedRows.length > 0 && (
-              <button
-                ref={el => {
-                  if (el) rowRefs.current.set(FOLD_FOCUS_KEY, el);
-                  else rowRefs.current.delete(FOLD_FOCUS_KEY);
-                }}
-                type="button"
-                className="fg-row mock-row"
-                data-testid="fg-finished-fold"
-                data-cat="finished"
-                data-dim={(filter !== null && filter !== "finished") || undefined}
-                aria-expanded={finishedOpen}
-                aria-controls={finishedOpen ? "fg-finished-rows" : undefined}
-                onClick={toggleFinished}
-                onKeyDown={e => onRowKeyDown(e, FOLD_FOCUS_KEY)}
-              >
-                <span className="fg-row-label">
-                  <span className="fg-row-title"><span aria-hidden="true">{finishedOpen ? "▾" : "▸"} </span>{finishedFoldLabel(finishedRows)}</span>
-                </span>
-              </button>
-            )}
-            {finishedOpen && finishedRows.length > 0 && (
-              <div id="fg-finished-rows" role="group" aria-label="Finished features">{finishedRows.map(renderRow)}</div>
-            )}
-          </div>
+          {filter && (
+            <button type="button" className="fg-line" data-testid="fg-filter-clear" onClick={() => setFilter(null)}>
+              {listed.length ? `Showing ${listed.length} of ${plural(groups.length, "feature")}` : `No feature is ${kpiDefs.find(d => d.id === filter)!.label}`} · Show all
+            </button>
+          )}
+          {visible.map(renderGroup)}
+          {folded.length > 0 && (
+            <button type="button" className="fg-line" data-testid="fg-more-fold" aria-expanded={moreOpen} onClick={toggleMore}>
+              <span aria-hidden="true">{moreOpen ? "▾" : "▸"}</span> {moreOpen ? "Show only the most urgent" : foldedLabel(folded)}
+            </button>
+          )}
+          {liveGroups.length > 0 && (
+            <button type="button" className="fg-line" data-testid="fg-finished-fold" aria-expanded={liveOpen}
+              aria-controls={liveOpen ? "fg-finished-rows" : undefined} onClick={toggleLive}>
+              <span aria-hidden="true">{liveOpen ? "▾" : "▸"}</span> Live {liveGroups.length}
+            </button>
+          )}
+          {liveOpen && liveGroups.length > 0 && (
+            <div id="fg-finished-rows" role="group" aria-label="Live features">{liveGroups.map(renderGroup)}</div>
+          )}
         </div>
 
-      {/* 11–13. Bottom 3-column inspector strip */}
-      <footer className="fg-bottom">
-        {/* 11. Selected feature */}
-        <section className="fg-col-left" aria-label="Selected feature" data-testid="fg-selected">
-          {selected ? (
-            <>
-              <div className="fg-sec-head">
-                <h2 className="mock-px" title={selected.name}>{selected.name}</h2>
-                <span className="mock-rule" aria-hidden="true" />
-              </div>
-              {selectedNote && <p className="fg-note">{selectedNote}</p>}
-              <dl className="fg-dl">
-                <dt>Last sign of life</dt>
-                <dd data-tone={selected.category === "frozen" ? "frozen" : undefined}>
-                  {selected.lastSignAt !== null ? formatAgoShort(selected.lastSignAt, now) : "Not recorded"}
-                </dd>
-                <dt>Waits for</dt>
-                <dd>
-                  {selected.dependsOn.length > 0
-                    ? selected.dependsOn.map(k => rowByKey.get(k)?.name ?? k).join(", ")
-                    : selected.category === "waiting" && !selected.isReadyToTry && !selected.isIdle
-                      ? "You"
-                      : "Nothing"}
-                </dd>
-                <dt>Holds up</dt>
-                <dd>
-                  {selected.holdsUp.length > 0
-                    ? selected.holdsUp.map(k => rowByKey.get(k)?.name ?? k).join(", ")
-                    : "Nothing"}
-                </dd>
-              </dl>
-              <div className="fg-sel-actions">
-                {renderPrimaryAction(selected)}
-                <button
-                  type="button"
-                  className="mock-t"
-                  data-testid="fg-open-feature"
-                  aria-expanded={onOpenFeature ? undefined : detailOpen}
-                  onClick={() => (onOpenFeature ? onOpenFeature(selected.key) : setDetailOpen(v => !v))}
-                >
-                  {!onOpenFeature && detailOpen ? "Hide detail" : "Open feature"}
-                </button>
-              </div>
-              {detailOpen && (
-                <div className="fg-detail-inline" data-testid="fg-detail-inline">
-                  <dl className="fg-dl">
-                    <dt>Status</dt>
-                    <dd>{selected.subLabel}</dd>
-                    <dt>Started</dt>
-                    <dd>{selected.startedAt !== null ? `${formatEtTime(selected.startedAt)} ET` : "Not recorded"}</dd>
-                    <dt>Estimate</dt>
-                    <dd>
-                      {selected.estimate.label || "—"}
-                      {selected.estimate.samples > 0 ? ` (${selected.estimate.samples} similar)` : ""}
-                    </dd>
-                    {selected.providers.length > 0 && (
-                      <>
-                        <dt>Providers</dt>
-                        <dd>{joinGanttProviderNames(selected.providers)}</dd>
-                      </>
-                    )}
-                    {selected.next && (
-                      <>
-                        <dt>Next</dt>
-                        <dd>{selected.next}</dd>
-                      </>
-                    )}
-                  </dl>
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              <div className="fg-sec-head">
-                <h2 className="mock-px">Selected feature</h2>
-                <span className="mock-rule" aria-hidden="true" />
-              </div>
-              <p className="fg-quiet-line">Select a row to see details.</p>
-            </>
-          )}
-        </section>
-
-        {/* 12. What looks missing */}
-        <section className="fg-col-mid" aria-label="What looks missing" data-testid="fg-missing">
-          <div className="fg-sec-head">
-            <h2 className="mock-px">What looks missing</h2>
-            <span className="mock-rule" aria-hidden="true" />
-          </div>
-          {timing.gaps.length === 0 ? (
-            <p className="fg-quiet-line">Nothing obvious missing right now.</p>
-          ) : (
-            <ul className="fg-gap-list">
-              {gapsToShow(timing.gaps).map(gap => (
-                <li key={gap.key} className="fg-gap-item">
-                  <div className="fg-gap-copy">
-                    <div className="fg-gap-title">{gap.title}</div>
-                    <div className="fg-gap-desc">{plainOwnerReason(gap.description, undefined, { askOpen: false })}</div>
-                  </div>
-                  <button type="button" className="mock-t" onClick={() => askForGap(gap)}>
-                    {gap.actionLabel}
+        <footer className="fg-bottom" ref={bottomRef}>
+          <section className="fg-col-left" aria-label="Selected feature" data-testid="fg-selected">
+            <div className="fg-sec-head">
+              <h2 className="mock-px" title={selected ? (onlyPicked ? pickedPiece.title : selected.title) : undefined}>{selected ? (onlyPicked ? pickedPiece.title : selected.title) : "Selected feature"}</h2>
+              <span className="mock-rule" aria-hidden="true" />
+            </div>
+            {!selected ? <p className="fg-quiet-line">Pick a feature to see its details.</p> : (
+              <>
+                {panelNote && <p className="fg-note" title={panelNote}>{panelNote}</p>}
+                <dl className="fg-dl">
+                  {guess && <><dt>Time guess</dt><dd>{guess.charAt(0).toUpperCase() + guess.slice(1)}</dd></>}
+                  {waitsFor && <><dt>Waits for</dt><dd title={waitsFor}>{waitsFor}</dd></>}
+                  {holdsUp && <><dt>Holds up</dt><dd title={holdsUp}>{holdsUp}</dd></>}
+                  {lastSign > 0 && !workersOn && <><dt>Last activity</dt><dd>{formatAgoShort(lastSign, now)}</dd></>}
+                </dl>
+                <div className="fg-sel-actions">
+                  {speakerRow && renderPrimaryAction(speakerRow)}
+                  <button type="button" className="mock-t" data-testid="fg-open-feature" disabled={!featureKey || !onOpenFeature}
+                    title={selected.pieces.length > 1 && speaker ? `Opens ${speaker.title}` : undefined}
+                    onClick={() => featureKey && onOpenFeature?.(featureKey)}>
+                    {featureKey && onOpenFeature ? "Open feature" : "Open feature (Coming soon)"}
                   </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
+                </div>
+              </>
+            )}
+          </section>
 
-        {/* 13. Ideas, not placed yet */}
-        <section className="fg-col-right" aria-label="Ideas, not placed yet" data-testid="fg-ideas">
-          <div className="fg-sec-head">
-            <h2 className="mock-px">Ideas, not placed yet</h2>
-            <span className="mock-rule" aria-hidden="true" />
-          </div>
-          {!inboxLoaded && ideasFailed ? (
-            <p className="fg-quiet-line" role="alert">
-              Ideas could not load <button type="button" className="mock-t" onClick={loadIdeas}>Retry</button>
-            </p>
-          ) : !inboxLoaded ? (
-            <p className="fg-quiet-line">Loading ideas…</p>
-          ) : openIdeas.length === 0 ? (
-            <p className="fg-quiet-line">No ideas waiting right now.</p>
-          ) : (
-            <>
-              <ul className="fg-idea-list">
-                {openIdeas.slice(0, 4).map(card => {
-                  const isDeferred = Boolean(card.parkedAt);
-                  return (
+          <section className="fg-col-mid" aria-label="What looks missing" data-testid="fg-missing">
+            <div className="fg-sec-head">
+              <h2 className="mock-px">What looks missing</h2>
+              <span className="mock-rule" aria-hidden="true" />
+            </div>
+            {missing.length === 0 ? <p className="fg-quiet-line">Nothing obvious missing right now.</p> : (
+              <ul className="fg-gap-list">
+                {missing.map(item => (
+                  <li key={item.key} className="fg-gap-item">
+                    <div className="fg-gap-copy">
+                      <div className="fg-gap-title" title={item.title}>{item.title}</div>
+                      <div className="fg-gap-desc" title={item.description}>{item.description}</div>
+                    </div>
+                    <button type="button" className="mock-t" onClick={() => onAskOverlord(item.ask)}>{item.actionLabel}</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="fg-col-right" aria-label="Ideas, not placed yet" data-testid="fg-ideas">
+            <div className="fg-sec-head">
+              <h2 className="mock-px">Ideas, not placed yet</h2>
+              <span className="mock-rule" aria-hidden="true" />
+            </div>
+            {!inboxLoaded && ideasFailed ? (
+              <p className="fg-quiet-line" role="alert">
+                Ideas could not load <button type="button" className="mock-t" onClick={loadIdeas}>Retry</button>
+              </p>
+            ) : !inboxLoaded ? (
+              <p className="fg-quiet-line">Loading ideas…</p>
+            ) : openIdeas.length === 0 ? (
+              <p className="fg-quiet-line">No ideas waiting right now.</p>
+            ) : (
+              <>
+                <p className="fg-idea-count">{openIdeas.length} waiting{openIdeas.length > 2 ? ". First two:" : "."}</p>
+                <ul className="fg-idea-list">
+                  {openIdeas.slice(0, 2).map(card => (
                     <li key={card.id} className="fg-idea-item">
                       <span className="fg-idea-title" title={card.text}>{ideaTitle(card)}</span>
-                      {isDeferred ? (
-                        <button
-                          type="button"
-                          className="mock-t"
-                          disabled={busyIdeaId === card.id}
-                          onClick={() => void unparkIdea(card)}
-                        >
-                          Unpark
-                        </button>
-                      ) : (
-                        <button type="button" className="mock-t" onClick={() => startIdea(card)}>
-                          Start
-                        </button>
-                      )}
+                      {card.parkedAt
+                        ? <button type="button" className="mock-t" disabled={busyIdeaId === card.id} onClick={() => void unparkIdea(card)}>Unpark</button>
+                        : <button type="button" className="mock-t" onClick={() => startIdea(card)}>Start</button>}
                     </li>
-                  );
-                })}
-              </ul>
-              {openIdeas.length > 4 && (
-                <button type="button" className="mock-t" onClick={() => openAgent("station:inbox")}>
-                  View all {openIdeas.length} in Inbox
-                </button>
-              )}
-              {ideaNote && <p className="fg-action-note" role="alert">{ideaNote}</p>}
-            </>
-          )}
-        </section>
-      </footer>
-      </div>
+                  ))}
+                </ul>
+                <button type="button" className="mock-t fg-view-all" onClick={() => openAgent("station:inbox")}>View all in Inbox</button>
+                {ideaNote && <p className="fg-action-note" role="alert">{ideaNote}</p>}
+              </>
+            )}
+          </section>
+        </footer>
       </div>
     </section>
   );
