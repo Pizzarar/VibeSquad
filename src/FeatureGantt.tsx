@@ -15,15 +15,14 @@ import {
   type TimelineGap,
 } from "./featureTimelineTiming";
 import { ownerText, type ActionableItem, type FeatureRow } from "./featureTimelineLogic";
-import { groupFeatures, type FeatureGroup, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
+import { groupCategory, groupFeatures, type FeatureGroup, type FeatureGroupCategory, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
 // @ts-expect-error The shared JS module has no declarations.
 import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
 import type { InboxCard } from "./types";
 import { openAgent } from "./panes";
 import {
-  barPieces, FINISHED_FOLD_KEY, foldedLabel, groupCategory, leadPiece, MORE_FOLD_KEY, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
-  type GroupCategory,
+  barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
 } from "./featureGanttOrder";
 import "./featureGantt.css";
 
@@ -154,6 +153,12 @@ function rowInfo(timing: FeatureTimelineTiming): Map<string, RowInfo> {
   return out;
 }
 
+/** Agents recorded as working right now. */
+function agentsWorking(extra?: FeatureGroupsExtra): Set<string> {
+  return new Set((extra?.views ?? []).flatMap(v => v.members).map(m => m.agent)
+    .filter(a => a.status === "running" || a.status === "initializing").map(a => a.id));
+}
+
 /** The row's own words for why it stands where it does. */
 function rowNote(row: RowInfo): string {
   if (row.plainReason) return row.plainReason;
@@ -161,6 +166,9 @@ function rowNote(row: RowInfo): string {
   if (row.reason) return plainOwnerReason(row.reason, row.reasonCode, { askOpen: row.category === "waiting" && !row.isIdle });
   return row.next ?? "";
 }
+
+/** A picked piece that is only part of its timeline row: its own unit ("" when none is recorded) and name. */
+export type PickedPart = { unit: string; title: string };
 
 function ProgressBar({ pieces, rowOf }: { pieces: readonly FeaturePiece[]; rowOf: (key: string | null) => RowInfo | undefined }) {
   const ordered = barPieces(pieces);
@@ -170,7 +178,7 @@ function ProgressBar({ pieces, rowOf }: { pieces: readonly FeaturePiece[]; rowOf
       {ordered.map((p, i) => (
         <span key={p.key} className="fg-seg" data-state={p.state} title={`${p.title}: ${STATE_WORD[p.state]}`}>
           {p.state === "building" && (
-            <img className="fg-scarab" data-last={i === lastBuilding || undefined} src={mascotSrcFor(rowOf(p.rowKey)?.agentBadges[0]?.role ?? "worker")} alt="" width={26} height={26} />
+            <img className="fg-scarab" data-last={i === lastBuilding || undefined} src={mascotSrcFor(rowOf(p.rowKey)?.agentBadges.find(b => p.agentIds.includes(b.id))?.role ?? "worker")} alt="" width={26} height={26} />
           )}
           {(p.state === "neverStarted" || p.state === "frozen" || p.state === "waiting") && <span className="fg-seg-label">{STATE_WORD[p.state]}</span>}
         </span>
@@ -201,9 +209,9 @@ export type FeatureGanttProps = {
   loading?: boolean;
   now: number;
   asOfMs: number | null;
-  /** The picked piece's timeline row; the shell's Hold menu acts on it. */
+  /** The picked piece's timeline row; the shell's Hold menu acts on it, or only on `part` when the row holds other pieces too. */
   selectedKey: string | null;
-  onSelect: (key: string | null) => void;
+  onSelect: (key: string | null, part?: PickedPart | null) => void;
   onAskOverlord: (text?: string) => void;
   onOpenDecide?: (target?: TimelineDecideTarget) => void;
   onOpenTry?: () => void;
@@ -219,8 +227,9 @@ export function FeatureGantt({
   timing, groupsExtra, projectName, projectId, live, loading = false, now, asOfMs, selectedKey, onSelect,
   onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry,
 }: FeatureGanttProps) {
-  const [filter, setFilter] = useState<GroupCategory | null>(null);
+  const [filter, setFilter] = useState<FeatureGroupCategory | null>(null);
   const [openKey, setOpenKey] = useState<string | null>(null);
+  const [pieceKey, setPieceKey] = useState<string | null>(null);
   const [allPieces, setAllPieces] = useState(false);
   const [ideaNote, setIdeaNote] = useState<string | null>(null);
   const [busyIdeaId, setBusyIdeaId] = useState<string | null>(null);
@@ -250,14 +259,21 @@ export function FeatureGantt({
   const { groups, live: liveGroups, counts } = useMemo(() => groupFeatures(timing, groupsExtra), [timing, groupsExtra]);
   const infoByKey = useMemo(() => rowInfo(timing), [timing]);
   const rowOf = (key: string | null) => (key ? infoByKey.get(key) : undefined);
-  const groupByRow = useMemo(() => new Map([...groups, ...liveGroups].flatMap(g => g.pieces.flatMap(p => p.rowKey ? [[p.rowKey, g] as const] : []))), [groups, liveGroups]);
+  const allGroups = useMemo(() => [...groups, ...liveGroups], [groups, liveGroups]);
+  // One row can hold several pieces, even of different features.
+  const piecesByRow = useMemo(() => {
+    const out = new Map<string, { group: FeatureGroup; piece: FeaturePiece }[]>();
+    for (const group of allGroups) for (const piece of group.pieces) {
+      if (piece.rowKey) out.set(piece.rowKey, [...(out.get(piece.rowKey) ?? []), { group, piece }]);
+    }
+    return out;
+  }, [allGroups]);
 
-  const pickedGroup = selectedKey ? groupByRow.get(selectedKey) ?? null : null;
-  const selected: FeatureGroup | null = pickedGroup ?? [...groups, ...liveGroups].find(g => g.key === openKey) ?? null;
+  const onRow = (selectedKey && piecesByRow.get(selectedKey)) || [];
+  const picked = (pieceKey ? onRow.find(x => x.piece.key === pieceKey) : onRow.length === 1 ? onRow[0] : undefined) ?? null;
+  const pickedPiece = picked?.piece ?? null;
+  const selected: FeatureGroup | null = picked?.group ?? allGroups.find(g => g.key === openKey) ?? null;
   const selectedLive = !!selected && liveGroups.includes(selected);
-  useEffect(() => {
-    if (selectedKey && !groupByRow.has(selectedKey)) onSelect(null);
-  }, [selectedKey, groupByRow, onSelect]);
   useEffect(() => { setAllPieces(false); }, [selected?.key]);
 
   // The first feature with pieces starts open, once per project. After that only the owner opens or closes.
@@ -306,16 +322,30 @@ export function FeatureGantt({
     if (selected) listRef.current?.querySelector(`[data-feature="${CSS.escape(selected.key)}"]`)?.scrollIntoView({ block: "nearest" });
   }, [selected?.key]);
 
-  const close = () => { setOpenKey(null); onSelect(null); };
+  const pick = (piece: FeaturePiece | null) => {
+    setPieceKey(piece?.key ?? null);
+    const part = piece?.rowKey && (piecesByRow.get(piece.rowKey)?.length ?? 0) > 1 ? { unit: pieceUnit(piece), title: piece.title } : null;
+    sentAsPart.current = !!part;
+    onSelect(piece?.rowKey ?? null, part);
+  };
+  // A refresh can take the picked piece away, or split its row. Hold must never slide onto a sister nobody chose.
+  const partOfRow = onRow.length > 1;
+  const sentAsPart = useRef(partOfRow);
+  useLayoutEffect(() => {
+    if (!selectedKey) return;
+    if (!pickedPiece) { if (onRow[0]) setOpenKey(onRow[0].group.key); pick(null); }
+    else if (partOfRow !== sentAsPart.current) pick(pickedPiece);
+  }, [selectedKey, pickedPiece?.key, partOfRow]);
+  const close = () => { setOpenKey(null); pick(null); };
   const pressGroup = (group: FeatureGroup) => {
     if (selected?.key === group.key) return close();
     setOpenKey(group.key);
     // A feature of several pieces picks none of them, so Hold never lands on a piece nobody chose.
-    onSelect(group.pieces.length === 1 ? group.pieces[0].rowKey : null);
+    pick(group.pieces.length === 1 ? group.pieces[0] : null);
   };
   const pressPiece = (group: FeatureGroup, piece: FeaturePiece) => {
     setOpenKey(group.key);
-    onSelect(piece.rowKey === selectedKey ? null : piece.rowKey);
+    pick(piece.key === pickedPiece?.key ? null : piece);
   };
 
   const onListKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -351,6 +381,10 @@ export function FeatureGantt({
     }
   };
 
+  /** The row behind a piece, when no other piece shares it: only then are the row's words about this piece. */
+  const ownRow = (piece: FeaturePiece): RowInfo | undefined =>
+    (piece.rowKey && piecesByRow.get(piece.rowKey)?.length === 1 ? rowOf(piece.rowKey) : undefined);
+
   const targetForActionable = (row: RowInfo, item: ActionableItem): TimelineDecideTarget => {
     if (item.kind === "held-work") {
       return { kind: "held-work", workId: item.id, askId: `held:${item.id}`, key: row.key };
@@ -367,8 +401,8 @@ export function FeatureGantt({
     return label.length > 28 ? `${label.slice(0, 27).trimEnd()}…` : label;
   };
 
-  const renderPrimaryAction = (row: RowInfo): ReactNode => {
-    if (row.category === "waiting") {
+  const renderPrimaryAction = (piece: FeaturePiece, row: RowInfo): ReactNode => {
+    if (piece.state === "waiting") {
       if (row.isIdle) return null;
       if (row.isReadyToTry && onOpenTry) {
         return <button type="button" className="mock-b1" onClick={onOpenTry}>Try it</button>;
@@ -416,8 +450,9 @@ export function FeatureGantt({
         );
       }
     }
-    if (row.category === "frozen") {
-      return <button type="button" className="mock-b1" onClick={() => onAskOverlord(`What happened with "${row.name}"? ${row.reason ?? ""}`.trim())}>Ask what happened</button>;
+    if (piece.state === "frozen" || piece.state === "neverStarted") {
+      const why = ownRow(piece)?.reason ?? "";
+      return <button type="button" className="mock-b1" onClick={() => onAskOverlord(`What happened with "${piece.title}"? ${why}`.trim())}>Ask what happened</button>;
     }
     if (row.category === "planned" && row.awaitingOwnerOk && onOpenDecide) {
       return <button type="button" className="mock-b1" onClick={() => onOpenDecide({ kind: "proposal", askId: row.key, key: row.key })}>Go to Decide</button>;
@@ -426,23 +461,26 @@ export function FeatureGantt({
   };
 
   // The panel speaks for the picked piece, or for the piece that matters most in the open feature.
-  const pickedPiece = selected && selectedKey ? selected.pieces.find(p => p.rowKey === selectedKey) ?? null : null;
   const speaker = selected ? pickedPiece ?? leadPiece(selected.pieces) : null;
   const speakerRow = rowOf(speaker?.rowKey ?? null);
-  const onlyPicked = selected && selected.pieces.length > 1 && pickedPiece;
-  const panelRows = (onlyPicked ? [pickedPiece] : selected?.pieces ?? []).flatMap(p => rowOf(p.rowKey) ?? []);
-  const workersOn = new Set(panelRows.filter(r => r.category === "moving").flatMap(r => r.agentBadges.filter(b => !b.frozen).map(b => b.id))).size;
+  const onlyPicked = selected && selected.pieces.length > 1 ? pickedPiece : null;
+  const panelPieces = onlyPicked ? [onlyPicked] : selected?.pieces ?? [];
+  // A row's own facts count only when all its pieces are the ones the panel is about.
+  const panelRows = [...new Set(panelPieces.map(p => p.rowKey))].flatMap(key =>
+    (key && piecesByRow.get(key)?.every(x => panelPieces.some(p => p.key === x.piece.key)) && rowOf(key)) || []);
+  const buildingIds = new Set(panelPieces.filter(p => p.state === "building").flatMap(p => p.agentIds));
+  const running = agentsWorking(groupsExtra);
+  const workersOn = [...buildingIds].filter(id => running.has(id)).length;
 
   /** Names of other features (or, for a picked piece, of its sisters), never a raw key. */
-  const linkedNames = (pick: (r: RowInfo) => string[]): string => {
-    const names = panelRows.flatMap(pick).flatMap(k => {
-      const g = groupByRow.get(k);
-      if (g && g !== selected) return g.title;
-      return g && onlyPicked ? rowOf(k)?.name ?? [] : [];
-    });
+  const linkedNames = (pickKeys: (r: RowInfo) => string[]): string => {
+    const names = panelRows.flatMap(pickKeys).flatMap(k => (piecesByRow.get(k) ?? []).flatMap(x => {
+      if (x.group !== selected) return x.group.title;
+      return onlyPicked && x.piece.key !== onlyPicked.key ? x.piece.title : [];
+    }));
     return [...new Set(names)].join(", ");
   };
-  const waitsFor = [speakerRow?.category === "waiting" && !speakerRow.isIdle && !speakerRow.isReadyToTry ? "You" : "", linkedNames(r => r.dependsOn)].filter(Boolean).join(", ");
+  const waitsFor = [speaker?.state === "waiting" && speakerRow && !speakerRow.isReadyToTry ? "You" : "", linkedNames(r => r.dependsOn)].filter(Boolean).join(", ");
   const holdsUp = linkedNames(r => r.holdsUp);
   const lastSign = Math.max(0, ...panelRows.map(r => r.lastSignAt ?? 0));
   // One guess for a whole feature only when every unfinished piece has one; the last to finish decides it.
@@ -458,7 +496,8 @@ export function FeatureGantt({
       const names = joinGanttProviderNames(panelRows.filter(r => r.category === "moving").flatMap(r => r.providers));
       return `${workersOn === 1 ? "1 worker is" : `${workersOn} workers are`} on this now${names ? ` (${names})` : ""}.`;
     }
-    const note = speakerRow ? rowNote(speakerRow) : "";
+    const own = speaker ? ownRow(speaker) : undefined;
+    const note = own ? rowNote(own) : "";
     if (!note) return "";
     return selected.pieces.length > 1 && speaker && !pickedPiece ? `${speaker.title}: ${note}` : note;
   })();
@@ -468,7 +507,7 @@ export function FeatureGantt({
     ? (loading ? "Checking status…" : "Status unknown")
     : `${plural(pieceTotal, "piece")} of work in ${plural(groups.length, "feature")}`;
 
-  const kpiDefs: Array<{ id: GroupCategory; label: string; title: string }> = [
+  const kpiDefs: Array<{ id: FeatureGroupCategory; label: string; title: string }> = [
     { id: "moving", label: "moving", title: "Show only features being built now" },
     { id: "frozen", label: "frozen", title: "Show only features with work that stopped or never started" },
     { id: "waiting", label: "waiting on you", title: "Show only features waiting on your answer or ready to try" },
@@ -532,8 +571,8 @@ export function FeatureGantt({
       several && isSelected && (
         <div key={`${group.key}:pieces`} className="fg-pieces" id={piecesId} role="group" aria-label={`Pieces of ${group.title}`} data-testid="fg-pieces">
           {listedPieces.map(p => (
-            <button key={p.key} type="button" className="fg-piece" data-testid="fg-piece" data-piece={p.rowKey ?? p.key} data-state={p.state}
-              aria-pressed={!!p.rowKey && p.rowKey === selectedKey} disabled={!p.rowKey} onClick={() => pressPiece(group, p)}>
+            <button key={p.key} type="button" className="fg-piece" data-testid="fg-piece" data-piece={p.key} data-state={p.state}
+              aria-pressed={p.key === pickedPiece?.key} disabled={!p.rowKey} onClick={() => pressPiece(group, p)}>
               <span className="fg-mark" aria-hidden="true" />
               <span className="fg-piece-title" title={p.title}>{p.title}</span>
               <span className="fg-piece-state">{STATE_WORD[p.state]}</span>
@@ -549,7 +588,10 @@ export function FeatureGantt({
     ];
   };
 
+  // The Feature page shows one timeline row. When that is not the whole feature, the button names what it opens.
   const featureKey = speaker?.rowKey ?? null;
+  const opensWhole = !!selected && selected.pieces.every(p => p.rowKey === featureKey);
+  const opensName = speakerRow?.name ?? speaker?.title ?? "";
   return (
     <section className="fg-win mock-win" data-testid="feature-gantt" aria-label="Timeline">
       <header className="mock-ramp fg-ramp">
@@ -619,7 +661,7 @@ export function FeatureGantt({
         <footer className="fg-bottom" ref={bottomRef}>
           <section className="fg-col-left" aria-label="Selected feature" data-testid="fg-selected">
             <div className="fg-sec-head">
-              <h2 className="mock-px" title={selected ? (onlyPicked ? pickedPiece.title : selected.title) : undefined}>{selected ? (onlyPicked ? pickedPiece.title : selected.title) : "Selected feature"}</h2>
+              <h2 className="mock-px" title={selected ? (onlyPicked ?? selected).title : undefined}>{selected ? (onlyPicked ?? selected).title : "Selected feature"}</h2>
               <span className="mock-rule" aria-hidden="true" />
             </div>
             {!selected ? <p className="fg-quiet-line">Pick a feature to see its details.</p> : (
@@ -632,11 +674,11 @@ export function FeatureGantt({
                   {lastSign > 0 && !workersOn && <><dt>Last activity</dt><dd>{formatAgoShort(lastSign, now)}</dd></>}
                 </dl>
                 <div className="fg-sel-actions">
-                  {speakerRow && renderPrimaryAction(speakerRow)}
+                  {speaker && speakerRow && renderPrimaryAction(speaker, speakerRow)}
                   <button type="button" className="mock-t" data-testid="fg-open-feature" disabled={!featureKey || !onOpenFeature}
-                    title={selected.pieces.length > 1 && speaker ? `Opens ${speaker.title}` : undefined}
+                    title={opensWhole ? undefined : `Opens ${opensName}`}
                     onClick={() => featureKey && onOpenFeature?.(featureKey)}>
-                    {featureKey && onOpenFeature ? "Open feature" : "Open feature (Coming soon)"}
+                    {featureKey && onOpenFeature ? (opensWhole ? "Open feature" : `Open “${opensName}”`) : "Open feature (Coming soon)"}
                   </button>
                 </div>
               </>
@@ -678,7 +720,10 @@ export function FeatureGantt({
               <p className="fg-quiet-line">No ideas waiting right now.</p>
             ) : (
               <>
-                <p className="fg-idea-count">{openIdeas.length} waiting{openIdeas.length > 2 ? ". First two:" : "."}</p>
+                <div className="fg-idea-head">
+                  <p className="fg-idea-count">{openIdeas.length} waiting{openIdeas.length > 2 ? ". First two:" : "."}</p>
+                  <button type="button" className="mock-t fg-view-all" onClick={() => openAgent("station:inbox")}>View all in Inbox</button>
+                </div>
                 <ul className="fg-idea-list">
                   {openIdeas.slice(0, 2).map(card => (
                     <li key={card.id} className="fg-idea-item">
@@ -689,7 +734,6 @@ export function FeatureGantt({
                     </li>
                   ))}
                 </ul>
-                <button type="button" className="mock-t fg-view-all" onClick={() => openAgent("station:inbox")}>View all in Inbox</button>
                 {ideaNote && <p className="fg-action-note" role="alert">{ideaNote}</p>}
               </>
             )}

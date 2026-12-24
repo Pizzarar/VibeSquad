@@ -506,6 +506,7 @@ test("real saved data fits 1440x780 without scrolling, in dark and light", { ski
       assert.equal(at.pageWide, false);
       if (SHOTS) { fs.mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: path.join(SHOTS, `timeline-real-1440x780-${theme}.png`) }); }
     }
+    console.log("PIECES", await page.$$eval(".fg-row", r => r.map(x => x.innerText.replace(/\n/g, " | "))));
     assert.ok(await gantt.getByTestId("fg-row").count() >= 3);
     assert.doesNotMatch(await gantt.innerText(), /PROMISE_|\brn-|\bwrk_/);
   });

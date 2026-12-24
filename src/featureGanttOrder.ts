@@ -1,7 +1,5 @@
 // What fits, what folds and what a segment means on the Timeline page. Pure, so it can be tested without a browser.
-import type { FeatureGroup, FeaturePiece, PieceState } from "./featureGroups";
-
-export type GroupCategory = "moving" | "frozen" | "waiting" | "builtNotLive" | "planned";
+import { groupCategory, type FeatureGroup, type FeatureGroupCategory, type FeaturePiece, type PieceState } from "./featureGroups.ts";
 
 export const FINISHED_FOLD_KEY = "vs.timeline.finished.v1";
 export const MORE_FOLD_KEY = "vs.timeline.more.v1";
@@ -16,15 +14,6 @@ export function writeFold(store: () => Store, key: string, open: boolean) {
 
 const isBuilt = (p: Pick<FeaturePiece, "state">) => p.state === "built" || p.state === "live";
 
-/** The one header count a feature belongs to. What needs the owner or has stopped comes before what is moving. */
-export function groupCategory(group: Pick<FeatureGroup, "pieces">): GroupCategory {
-  const has = (...states: PieceState[]) => group.pieces.some(p => states.includes(p.state));
-  if (has("waiting")) return "waiting";
-  if (has("frozen", "neverStarted")) return "frozen";
-  if (has("building")) return "moving";
-  return group.pieces.length > 0 && group.pieces.every(isBuilt) ? "builtNotLive" : "planned";
-}
-
 /** Left to right in the bar: built, then moving, then what needs attention, then what has not begun. */
 const BAR_ORDER: PieceState[] = ["live", "built", "building", "waiting", "frozen", "neverStarted", "idle", "notStarted"];
 export function barPieces<T extends Pick<FeaturePiece, "state">>(pieces: readonly T[]): T[] {
@@ -35,6 +24,12 @@ const URGENCY: PieceState[] = ["waiting", "frozen", "neverStarted", "building", 
 /** The piece that speaks for its feature: what needs the owner first, then what has stopped, then what is moving. */
 export function leadPiece<T extends Pick<FeaturePiece, "state">>(pieces: readonly T[]): T | null {
   return [...pieces].sort((a, b) => URGENCY.indexOf(a.state) - URGENCY.indexOf(b.state))[0] ?? null;
+}
+
+/** The recorded unit a piece stands for, "" when none is named. Pieces of one row are keyed `row#unit`, pieces from history `unit:name`. */
+export function pieceUnit(piece: Pick<FeaturePiece, "key" | "rowKey">): string {
+  if (piece.rowKey && piece.key.startsWith(`${piece.rowKey}#`)) return piece.key.slice(piece.rowKey.length + 1);
+  return /^(?:unit|work):(.+)$/.exec(piece.key)?.[1] ?? "";
 }
 
 /** An open feature lists at most `max` pieces until asked for all; built ones give way first, and a picked piece always shows. */
@@ -60,11 +55,11 @@ export function splitGroups<T extends { key: string }>(groups: readonly T[], lim
   return { shown, folded: groups.filter(g => !keys.has(g.key)) };
 }
 
-const FOLD_WORDS: [GroupCategory, string][] = [
+const FOLD_WORDS: [FeatureGroupCategory, string][] = [
   ["waiting", "waiting on you"], ["frozen", "frozen"], ["moving", "moving"], ["builtNotLive", "built, not live"], ["planned", "planned"],
 ];
 /** "9 more features: 2 frozen, 7 planned", so nothing disappears silently. */
-export function foldedLabel(folded: readonly Pick<FeatureGroup, "pieces">[], categoryOf: (g: Pick<FeatureGroup, "pieces">) => GroupCategory = groupCategory): string {
+export function foldedLabel(folded: readonly Pick<FeatureGroup, "pieces">[], categoryOf: (g: Pick<FeatureGroup, "pieces">) => FeatureGroupCategory = groupCategory): string {
   const parts = FOLD_WORDS.map(([cat, word]) => [folded.filter(g => categoryOf(g) === cat).length, word] as const)
     .filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`);
   return `${folded.length} more ${folded.length === 1 ? "feature" : "features"}: ${parts.join(" · ")}`;
