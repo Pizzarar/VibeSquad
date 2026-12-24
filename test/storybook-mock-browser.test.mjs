@@ -499,8 +499,9 @@ test("B10 Storybook final-mock dark 1920x1040: layout, Follow filter, playthroug
     assert.match(await page.getByTestId("sb-mock-scene").textContent() || "", /Customs desk/);
     assert.doesNotMatch(await page.getByTestId("sb-mock-flags").textContent() || "", /Stamped manifest/);
 
-    // Play from the start resets trail & memory
+    // Play from the start resets trail & memory, then greys out: there is nothing left to restart
     await page.getByTestId("sb-mock-restart").click();
+    assert.equal(await page.getByTestId("sb-mock-restart").isDisabled(), true);
     assert.match(await page.getByTestId("sb-mock-trail").textContent() || "", /^Night arrival$/);
     assert.match(await page.getByTestId("sb-mock-flags-note").textContent() || "", /Nothing remembered yet/);
 

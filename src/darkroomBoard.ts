@@ -126,6 +126,10 @@ export function takeVerdict(asset: BoardAsset, verdicts: Readonly<Record<string,
   return assetStatus(asset, verdicts) === "Good" ? "PASS" : "NEEDS_REVIEW";
 }
 
+/** What a person reads for a take's state. The saved values stay PASS / NEEDS_REVIEW. */
+export const verdictWords = (verdict: ReturnType<typeof takeVerdict>) =>
+  ({ PASS: "Good", NEEDS_REVIEW: "To review", REJECTED: "Turned down", pruned: "Deleted" })[verdict];
+
 export function switchTake(takes: readonly BoardAsset[], index: number, viewport?: StageTransform) {
   const take = takes[index];
   return take && { key: assetKey(take), viewport };

@@ -18,7 +18,7 @@ import {
 } from "./darkroomLogic";
 import {
   addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, cleanupTakeLabel, clearAskedSlots, isBeingPainted, isBoardArt, keptTake, takeAskId, takesToRelease, waitingTakeId, filterAudioTracks, filterSubjects, isPrunable, loadMissingSlots,
-  loadAskedSlots, markSlotsAsked, mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, slotsWithoutArt, subjectTitle, switchTake, takeLabels, takeVerdict, unresolvedSlots,
+  loadAskedSlots, markSlotsAsked, mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, slotsWithoutArt, subjectTitle, switchTake, takeLabels, takeVerdict, verdictWords, unresolvedSlots,
   pieceName, withoutDoubles,
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
@@ -1036,7 +1036,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       const canPrune = isPrunable(asset);
       const labels = tab === "Old / Cleanup" ? takeLabels(card.takes) : [];
       const details = [boardKind(asset), card.takes.length > 1 && card.takes.length + " takes",
-        manifest?.pinned && "Pinned", verdicts[assetKey(asset)] ?? manifest?.verdict].filter(Boolean).join(" · ");
+        manifest?.pinned && "Pinned", (verdicts[assetKey(asset)] ?? manifest?.verdict) && verdictWords(takeVerdict(asset, verdicts))].filter(Boolean).join(" · ");
       return <article key={card.id} className="dr-board-card">
         <div className="dr-board-art">
           <button type="button" className="dr-board-open" aria-label={card.title} aria-description={details}
@@ -1954,9 +1954,9 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
               {takes.map((take, i) => {
                 const key = assetKey(take);
                 const verdict = pending?.action === "status" && pending.key === key ? "PASS" : takeVerdict(take, verdicts);
-                return <button key={key} type="button" aria-pressed={selected === key} aria-description={verdict}
+                return <button key={key} type="button" aria-pressed={selected === key} aria-description={verdictWords(verdict)}
                   disabled={pending?.action === "prune"} aria-keyshortcuts={i < 9 ? String(i + 1) : undefined}
-                  title={take.path + " · " + verdict} onClick={() => selectTake(i)}>
+                  title={take.path + " · " + verdictWords(verdict)} onClick={() => selectTake(i)}>
                   {i < 9 && <kbd>{i + 1}</kbd>}
                   {labels[i]}
                   <span className="dr-take-dot" aria-hidden="true" data-verdict={verdict} />

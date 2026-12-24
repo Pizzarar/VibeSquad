@@ -625,7 +625,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
     await boss.click();
     await triage.getByRole("button", { name: "✓ Good" }).click();
     await triage.getByText("Marked Good.").waitFor();
-    assert.equal(await gemini.getAttribute("aria-description"), "PASS");
+    assert.equal(await gemini.getAttribute("aria-description"), "Good");
     await backToBoard.click();
     assert.equal(await boss.count(), 0);
     assert.equal(mutations.at(-1).body.verdict, "PASS");
