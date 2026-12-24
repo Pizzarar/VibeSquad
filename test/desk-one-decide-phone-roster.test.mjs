@@ -290,3 +290,111 @@ test("idea-3612: worker opened from Decide keeps gone message and Back to Decide
     },
   );
 });
+
+test("idea-3612 (Hub457 repro): /?agent=station:timeline without team= opens selected project Overlord with no finished note", { skip, timeout: 60_000 }, async (t) => {
+  const agents = [lead("alpha"), lead("beta")];
+  const timelineByAgent = {
+    "lead-alpha": [{ timestamp: new Date().toISOString(), seqStart: 1, item: { type: "assistant_message", text: "Alpha Overlord for timeline" } }],
+    "lead-beta": [{ timestamp: new Date().toISOString(), seqStart: 1, item: { type: "assistant_message", text: "Beta Overlord for timeline" } }],
+  };
+  await openPhoneWithControlledStream(
+    t,
+    { path: "/?agent=station:timeline", agents, registry: TWO_TEAM_REGISTRY, localTeam: "alpha", timelineByAgent },
+    async (page) => {
+      await page.getByText("Loading…").waitFor({ timeout: 5_000 });
+      assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
+      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await page.getByText("Alpha Overlord for timeline").waitFor({ timeout: 5_000 });
+      assert.equal(await page.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
+      assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0, "station link must not show finished worker note");
+      assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
+      assert.equal(await page.getByText("Beta Overlord for timeline").count(), 0);
+      await page.waitForFunction(() => !new URLSearchParams(location.search).has("agent"), null, { timeout: 5_000 });
+    },
+  );
+});
+
+test("idea-3612: /?team=beta&agent=station:timeline opens Beta Overlord with no finished note and Back does not bounce", { skip, timeout: 60_000 }, async (t) => {
+  const agents = [lead("alpha"), lead("beta")];
+  const timelineByAgent = {
+    "lead-alpha": [{ timestamp: new Date().toISOString(), seqStart: 1, item: { type: "assistant_message", text: "Alpha Overlord for timeline" } }],
+    "lead-beta": [{ timestamp: new Date().toISOString(), seqStart: 1, item: { type: "assistant_message", text: "Beta Overlord for timeline" } }],
+  };
+  await openPhoneWithControlledStream(
+    t,
+    { path: "/?team=alpha", agents, registry: TWO_TEAM_REGISTRY, timelineByAgent },
+    async (page) => {
+      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await page.getByTestId("phone-squad-pill").waitFor({ timeout: 5_000 });
+      assert.match(await page.getByTestId("phone-squad-pill").innerText(), /Alpha/);
+
+      await page.evaluate(() => {
+        history.pushState(null, "", "/?team=beta&agent=station:timeline");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      await page.getByText("Beta Overlord for timeline").waitFor({ timeout: 5_000 });
+      assert.match(await page.getByTestId("phone-squad-pill").innerText(), /Beta/);
+      assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
+      assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
+      await page.waitForFunction(() => !new URLSearchParams(location.search).has("agent"), null, { timeout: 5_000 });
+
+      await page.goBack();
+      await page.waitForFunction(() => new URLSearchParams(location.search).get("team") === "alpha", null, { timeout: 5_000 });
+      assert.equal(await page.evaluate(() => new URLSearchParams(location.search).has("agent")), false);
+      assert.match(await page.getByTestId("phone-squad-pill").innerText(), /Alpha/);
+    },
+  );
+});
+
+test("idea-3612: station:timeline with known project and no Overlord shows Start Overlord without finished note", { skip, timeout: 60_000 }, async (t) => {
+  const agents = [lead("alpha")];
+  await openPhoneWithControlledStream(
+    t,
+    { path: "/?team=beta&agent=station:timeline", agents, registry: TWO_TEAM_REGISTRY, localTeam: "alpha" },
+    async (page) => {
+      await page.evaluate((list) => window.__emitRoster(list), agents);
+      const empty = page.getByTestId("phone-empty");
+      await empty.waitFor({ timeout: 5_000 });
+      assert.match(await empty.innerText(), /Beta has no Overlord running\./);
+      assert.equal(await empty.getByRole("button", { name: "Start Overlord" }).count(), 1);
+      assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
+      assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
+    },
+  );
+});
+
+test("idea-3612: station:timeline with unknown project keeps gone message", { skip, timeout: 60_000 }, async (t) => {
+  const agents = [lead("alpha"), lead("beta")];
+  await openPhoneWithControlledStream(
+    t,
+    { path: "/?team=zzz&agent=station:timeline", agents, registry: TWO_TEAM_REGISTRY },
+    async (page) => {
+      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await page.getByText("That worker isn't running anymore.").waitFor({ timeout: 5_000 });
+      assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
+      assert.equal(await page.locator(".drawer-shell").count(), 0);
+    },
+  );
+});
+
+test("idea-3612: station:try, station:projects, and station:decide open their own phone screens", { skip, timeout: 60_000 }, async (t) => {
+  const agents = [lead("alpha")];
+  await openPhoneWithControlledStream(t, { path: "/?team=alpha&agent=station:try", agents, registry: TWO_TEAM_REGISTRY }, async (page) => {
+    await page.getByRole("region", { name: "Playable results" }).waitFor({ timeout: 5_000 });
+    assert.equal(await page.locator("#shell-v2-phone-tab-try").getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
+    assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
+  });
+  await openPhoneWithControlledStream(t, { path: "/?team=alpha&agent=station:projects", agents, registry: TWO_TEAM_REGISTRY }, async (page) => {
+    await page.getByRole("region", { name: "Projects" }).waitFor({ timeout: 5_000 });
+    assert.equal(await page.locator("#shell-v2-phone-tab-projects").getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
+    assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
+  });
+  await openPhoneWithControlledStream(t, { path: "/?team=alpha&agent=station:decide", agents, registry: TWO_TEAM_REGISTRY }, async (page) => {
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 5_000 });
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
+    assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
+  });
+});

@@ -19,6 +19,7 @@ import { providerSpec } from "./pixel";
 import { drawerSpawnWhy, spawnReasonLabel } from "./roleSpawn";
 import { setPref, usePref } from "./prefs";
 import { setBoringLandedGen, setBoringShownAgent } from "./pinFocus";
+import { resolveTabKind } from "./panes";
 import { isAndroidUserAgent } from "./remoteSession";
 import {
   defaultSurface,
@@ -444,27 +445,70 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     el?.focus({ preventScroll: true });
   }, [popFocusSeq]);
 
+  const stationRoute = shellV2 ? resolveTabKind(workerAgentId) : null;
+  const stationId = stationRoute?.kind === "station" ? (stationRoute.stationId?.toLowerCase() ?? null) : null;
+  const stationTarget: "Try" | "Projects" | "Decide" | null =
+    stationId === "try" ? "Try" : stationId === "projects" ? "Projects" : stationId === "decide" ? "Decide" : null;
   const requestedTeamView = useMemo(() => {
     if (!workerTeamParam) return null;
     return views.find((v) => v.team.id.toLowerCase() === workerTeamParam.toLowerCase()) ?? null;
   }, [workerTeamParam, views]);
   const requestedTeamKnown = !workerTeamParam || Boolean(requestedTeamView);
   const waitingForTeams = Boolean(shellV2 && workerAgentId && !teamsLoaded);
-  const waitingForRoster = Boolean(shellV2 && workerAgentId && teamsLoaded && requestedTeamKnown && !rosterLoaded && runnerConn !== "down");
+  const waitingForRoster = Boolean(shellV2 && workerAgentId && teamsLoaded && requestedTeamKnown && !rosterLoaded && runnerConn !== "down" && !stationTarget);
 
   // Resolve the opened worker (from Waiting in chat or ?agent= deep link) across all loaded squads.
   const workerMatch = useMemo(() => {
-    if (!shellV2 || !workerAgentId || !teamsLoaded) return null;
+    if (!shellV2 || !workerAgentId || stationId || !teamsLoaded) return null;
     if (workerTeamParam && !requestedTeamKnown) return null;
     for (const v of views) {
       const member = v.members.find((m) => m.agent.id === workerAgentId);
       if (member) return { view: v, member };
     }
     return null;
-  }, [shellV2, workerAgentId, teamsLoaded, workerTeamParam, requestedTeamKnown, views]);
+  }, [shellV2, workerAgentId, stationId, teamsLoaded, workerTeamParam, requestedTeamKnown, views]);
+
+  // idea-3612: agent=station:<name> is never a worker. Open the phone's own screen (Try, Projects, Decide) when it has one;
+  // otherwise open that project's Overlord chat (or Start Overlord) with no finished-worker note.
+  const stationFallbackTargetView = requestedTeamView ?? view ?? null;
+  const stationFallback = shellV2 && stationId && teamsLoaded && requestedTeamKnown && !waitingForRoster && (stationTarget || stationFallbackTargetView)
+    ? { target: stationTarget, view: stationFallbackTargetView }
+    : null;
+
+  useEffect(() => {
+    if (!stationFallback) return;
+    const targetId = stationFallback.view?.team.id ?? null;
+    if (targetId && view?.team.id.toLowerCase() !== targetId.toLowerCase()) {
+      onSquad(targetId);
+      return;
+    }
+    if (typeof history !== "undefined" && typeof location !== "undefined") {
+      const params = new URLSearchParams(location.search);
+      params.delete("agent");
+      if (stationFallback.target === "Decide") params.set("view", "decisions");
+      else params.delete("view");
+      if (targetId) params.set("team", targetId);
+      const qs = params.toString();
+      history.replaceState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+    }
+    setBoringShownAgent(null);
+    setWorkerAgentId(null);
+    setWorkerTeamParam(null);
+    setWorkerFromDecide(false);
+    setFinishedWorkerNote(null);
+    if (stationFallback.target === "Try" || stationFallback.target === "Projects") {
+      setUtilityTab(stationFallback.target);
+    } else if (stationFallback.target === "Decide") {
+      setUtilityTab(null);
+      setSurface("decide");
+    } else {
+      setUtilityTab(null);
+      setSurface("overlord");
+    }
+  }, [stationFallback, view?.team.id, onSquad]);
 
   // idea-3612: once teams and roster have loaded, a gone worker in a known project opens that project's Overlord chat (or Start Overlord).
-  const workerFallbackView = shellV2 && workerAgentId && teamsLoaded && rosterLoaded && !workerMatch && !workerFromDecide
+  const workerFallbackView = shellV2 && workerAgentId && !stationId && teamsLoaded && rosterLoaded && !workerMatch && !workerFromDecide
     ? requestedTeamView
     : null;
 
@@ -723,7 +767,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     const m = waitingForTeams ? null : workerMatch?.member;
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
-    ) : waitingForTeams || waitingForRoster || workerFallbackView ? (
+    ) : waitingForTeams || waitingForRoster || workerFallbackView || stationFallback ? (
       <Empty what="Loading…" action="" />
     ) : (
       <Empty
@@ -947,7 +991,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               {workerFromDecide ? "← Back to Decide" : "← Back"}
             </button>
             <span className="phone-buddy-name">
-              {waitingForTeams || waitingForRoster || workerFallbackView ? "" : workerMatch ? cleanTitle(workerMatch.member.agent.title) : "Worker not found"}
+              {waitingForTeams || waitingForRoster || workerFallbackView || stationFallback ? "" : workerMatch ? cleanTitle(workerMatch.member.agent.title) : "Worker not found"}
             </span>
           </div>
         )}
