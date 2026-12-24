@@ -247,6 +247,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       const panel = aside.querySelector<HTMLElement>(".chat-tools-panel");
       if (!panel || panel.checkVisibility?.({ visibilityProperty: true }) === false) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
+      if ([...document.querySelectorAll<HTMLElement>('[role="menu"]')].some(el => el.checkVisibility?.({ visibilityProperty: true }) !== false)) return;
       if (e.target instanceof Element && e.target.closest(".shell-v2-cockpit-menu[open], [data-owns-escape]")) return;
       e.preventDefault();
       e.stopPropagation();

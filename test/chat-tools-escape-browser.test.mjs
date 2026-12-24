@@ -188,6 +188,44 @@ test("idea-3609: Escape yields to an open dialog even when focus is outside the 
   });
 });
 
+test("idea-3638: Escape closes an open context menu before chat Tools", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page, chat, tools, panel } = await open(openPage, baseUrl, { skin: "final-mock" });
+    const msg = chat.locator(".tl-assistant").last();
+    await msg.waitFor();
+    const menu = page.getByTestId("custom-context-menu");
+
+    // Focus inside the chat drawer (right-clicked message)
+    await tools.click();
+    await panel.waitFor();
+    await msg.scrollIntoViewIfNeeded();
+    await msg.click({ button: "right" });
+    await menu.waitFor();
+    assert.equal(await menu.getAttribute("role"), "menu");
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "detached", timeout: 5_000 });
+    assert.equal(await panel.count(), 1, "first Escape closes only the context menu, not Tools");
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "detached", timeout: 5_000 });
+    assert.ok(await focused(tools), "second Escape closes Tools");
+
+    // Focus moved onto a menuitem (outside #shell-v2-overlord-chat)
+    await tools.click();
+    await panel.waitFor();
+    await msg.scrollIntoViewIfNeeded();
+    await msg.click({ button: "right" });
+    await menu.waitFor();
+    await menu.locator('[role="menuitem"]').first().focus();
+    assert.equal(await page.evaluate(() => !!document.activeElement?.closest("#shell-v2-overlord-chat")), false, "focus is on the menu outside the chat drawer");
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "detached", timeout: 5_000 });
+    assert.equal(await panel.count(), 1, "first Escape from menuitem closes only the context menu, not Tools");
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "detached", timeout: 5_000 });
+    assert.ok(await focused(tools), "second Escape from menuitem closes Tools");
+  });
+});
+
 test("idea-3611: composer row does not clip in short windows and keeps visual Tab order at <=300px mid-turn", { skip }, async t => {
   await session(t, async ({ openPage, baseUrl }) => {
     for (const skin of ["off", "final-mock"]) {
