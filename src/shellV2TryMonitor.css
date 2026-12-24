@@ -367,6 +367,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-side, html[
   font-weight: 700;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-side {
+  pointer-events: none;
   position: absolute;
   left: 12px;
   bottom: 12px;
@@ -484,11 +485,19 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-mark:is([da
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-mark[data-ghost] svg { stroke-dasharray: 16 12; }
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-mark-label {
   position: absolute;
+  inset-inline: 0;
   display: flex;
   align-items: center;
-  max-width: min(320px, 60%);
+}
+/* Room before the label. It gives way first, so a label near the right edge moves in instead of being cut. */
+html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-mark-label::before {
+  content: "";
+  flex: 0 1 var(--mark-x);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-mark-text {
+  flex: none;
+  box-sizing: border-box;
+  max-width: min(300px, 60%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

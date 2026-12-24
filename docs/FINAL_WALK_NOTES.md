@@ -8,12 +8,12 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 
 ## Not walked
 - Feature page states: parked, stopped, finished, could not load
-- Try with a new build waiting, and Try comparing two builds
 - Decide in light: most clicks came back GONE (the test data's mock stream), so only the look was checked there
 - Wireframe steps Riff, Make, Implement and Diff
 - Top bar, More menu, left project rail, Settings and the chat column
 
 ## Fixed on this branch
+- Try, new build waiting and comparing (branch hub-final-walk-try, dark and light): every button did something. In src/ShellV2TryMonitor.tsx and src/shellV2TryMonitor.css: a mark's label near the right edge was cut and now moves in; comparing now names "This build" as well as "Last build"; Play no longer stops comparing; "N landed since the last build" is now "N changes since the last build"
 - Timeline: pointing at a count (moving, frozen, waiting...) turned it violet with unreadable coloured text (1.3 to 2.4 to 1). src/featureGantt.css:102
 - Conference: with more than four models the rest were off the page and unreachable; the row now scrolls. src/ConferenceRoom.css:709
 - All station pages: "Send to lane" is now "Send to"; "No live lanes" is now "No agent chat is open". src/ShellV2StationFrame.tsx:275,311
@@ -50,6 +50,12 @@ Not an app bug as far as seen: Feature page > Go to Decide drew the error screen
 
 Already labelled "Coming soon": Try > Live tuning; Blueprint > Open screen.
 
+### Feature page: seen in the code, not walked or fixed
+- "Made so far" shows a commit id ("change abc1234") | src/FeatureDetailView.tsx madeSection
+- Stopped reasons say "branch", "merging", "worker" | PLAIN_CODE_REASON, src/featureTimelineTiming.ts (the Timeline shares it)
+- A failed Park or Resume shows the server's raw error, such as "request failed (500)" | src/featurePageActions.ts sendParkRequests; test/feature-detail-view.test.mjs:870 expects the raw text
+- Test data for the states: makeDemoFixture in test/timeline-mock-gantt-browser.test.mjs has w-team-actions (stopped) and w-rail-group (finished); openFixture in test/feature-detail-view.test.mjs can fail the load
+
 ## Old cards
 - idea-3607 Darkroom "Make the N missing": the button, the list and the confirm step work. The Painting state was not checked.
 - idea-3598 Timeline light: nothing below 4.45 to 1 at rest; the hover case is fixed; the picked row (4.32) is left.
@@ -64,5 +70,5 @@ WALK_KIDS and WALK_MAX limit the clicks; WALK_THEMES=light does one theme.
 Run `npx vite build` first: the walker clicks the built pages in dist, not the source.
 Feature page: `walk.sh feature timeline-mock-gantt gantt-1440 'Unpark clears'` with WALK_SCOPE='[data-testid=feature-detail-frame]' and a WALK_PREP that goes to `agent=feature%3Awork%3Aw-layout`.
 Decide: `walk.sh decide decide-mock 'decide.*dark' 'layout, lean box'` with WALK_SCOPE='[data-testid=boring-decisions-view]' and a WALK_PREP that clicks shell-v2-decide-open.
-Try, not run yet: try-mock test "polling offers a new build", shots try-newbuild-dark (new build waiting) and try-compare-dark (comparing). Each click reloads the page and that loses the state, so WALK_PREP must set it up again (pick the older build; press Compare with last).
-False alarms: "focus only" on an already picked choice or an input; "GONE" when an earlier click changed the test data.
+Try: `~/.vibesquad/scratch/VibeSquad/hub-final-walk-try/try-new.sh` walks both states (`new` or `cmp` for one). try-shots.sh there takes the full screen and shown-mark pictures.
+False alarms: CUT lines after Full screen on Try (the picture shows it fits); "Disconnected" (test data stream); "focus only" on an already picked choice or an input; "GONE" when an earlier click changed the test data.
