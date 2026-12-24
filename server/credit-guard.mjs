@@ -18,11 +18,28 @@ function reached(spend, limit) {
   return Object.entries(SPEND_DIMENSIONS).some(([k, max]) => limit?.[max] != null && (spend?.[k] ?? 0) >= limit[max]);
 }
 
+function promiseSpend(state, project, w) {
+  if (!w?.promiseRef) return w?.spend;
+  const total = { units: 0, tokens: 0, usd: 0, minutes: 0 };
+  const proj = String(w.project ?? project ?? "").toLowerCase();
+  const lane = String(w.lane ?? "").toLowerCase();
+  let seen = false;
+  for (const x of Object.values(state?.work ?? {})) {
+    if (!x?.spend || x.promiseRef !== w.promiseRef) continue;
+    if (String(x.project ?? "").toLowerCase() !== proj || String(x.lane ?? "").toLowerCase() !== lane) continue;
+    if (x.workId === w.workId) seen = true;
+    for (const k of Object.keys(SPEND_DIMENSIONS)) total[k] += x.spend[k] ?? 0;
+  }
+  if (!seen && w.spend) for (const k of Object.keys(SPEND_DIMENSIONS)) total[k] += w.spend[k] ?? 0;
+  return total;
+}
+
 export function studioSpendCapReached(state, config, project, w, promise) {
   const p = state.projects[project?.toLowerCase()];
   return reached(state.spend, config.spendingLimit) || reached(state.spend, { maxUsd: config.spendCapUsd }) ||
     reached(p?.spend, config.projectSpendingLimit) || reached(p?.spend, { maxUsd: config.projectSpendCapUsd }) ||
-    reached(p?.spend, p?.spendingLimit) || reached(w?.spend, w?.spendingLimit) || reached(w?.spend, promise?.spendingLimit);
+    reached(p?.spend, p?.spendingLimit) || reached(w?.spend, w?.spendingLimit) ||
+    reached(promiseSpend(state, project, w), promise?.spendingLimit);
 }
 
 // Unlike cumulative counters a tier ceiling applies to a particular launch.

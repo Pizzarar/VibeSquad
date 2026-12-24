@@ -640,17 +640,46 @@ export function revokeProposalBuild(teamId, laneId, input, actor, rootDir, baseD
 /**
  * idea-3408 (feature waves): drafts one open deliver Promise for a wave, bound to the integration tip it starts from,
  * in a single write. Never authorizes: the owner authorizes it once on the Desk (authorizeProposalBuild). Idempotent per
- * id: an existing proposal with the same id is returned as it is (created: false), never rebound or revised.
+ * id: an existing proposal with the same id is returned as it is (created: false, never rebound or revised) only when its
+ * kind, targetSha, refs, spendingLimit and deliver promise terms match the draft input; otherwise refuses with
+ * PROPOSAL_WAVE_MISMATCH.
  */
 export function draftWavePromise(teamId, laneId, input, actor, rootDir, baseDir) {
   checkObject(input, "wave promise");
   const id = checkId(input.id);
   if (actor?.kind !== "agent") fail("A wave Promise is drafted by the wave loop", "PROPOSAL_INVALID");
   if (!isTargetSha(input.targetSha)) fail("Invalid target SHA");
+  const expectedTarget = input.targetSha.toLowerCase();
+  const expectedRefs = input.refs !== undefined ? refs(input.refs) : [];
+  const expectedPromise = promiseFrom({ ...input.promise, kind: "deliver" });
+  const sameLimits = (a, b) => {
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    const ak = Object.keys(a), bk = Object.keys(b);
+    return ak.length === bk.length && ak.every(k => Object.hasOwn(b, k) && a[k] === b[k]);
+  };
+  const checkExisting = found => {
+    const foundRefs = found?.refs === undefined ? [] : found.refs;
+    const sameRefs = Array.isArray(foundRefs) &&
+      new Set(foundRefs).size === expectedRefs.length &&
+      expectedRefs.every(r => foundRefs.includes(r));
+    const p = found?.promise;
+    const samePromise = p?.kind === "deliver" &&
+      p.direction === expectedPromise.direction &&
+      p.accountableLead === expectedPromise.accountableLead &&
+      p.acceptanceScene === expectedPromise.acceptanceScene &&
+      p.completionCondition === expectedPromise.completionCondition &&
+      p.deadlineAt === expectedPromise.deadlineAt &&
+      sameLimits(p.spendingLimit, expectedPromise.spendingLimit);
+    if (!found || found.kind !== "deliver" || !samePromise ||
+        !isTargetSha(found.targetSha) || found.targetSha.toLowerCase() !== expectedTarget || !sameRefs) {
+      fail(`Existing proposal ${id} does not match the wave Promise shape`, "PROPOSAL_WAVE_MISMATCH", 409);
+    }
+    return { proposal: found, created: false };
+  };
   const existing = readLaneProposals(teamId, laneId, rootDir, baseDir);
   if (existing.unreadable) fail(UNREADABLE_MESSAGE, "PROPOSALS_UNREADABLE", 409);
   const found = existing.proposals.find(p => p.id === id);
-  if (found) return { proposal: found, created: false };
+  if (found) return checkExisting(found);
   try {
     const { proposal } = mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
       if (records.some(p => p.id === id)) fail("Proposal exists", "PROPOSAL_EXISTS", 409);
@@ -658,15 +687,15 @@ export function draftWavePromise(teamId, laneId, input, actor, rootDir, baseDir)
       applyFields(proposal, input, ["title", "summary"]);
       proposal.status = "open";
       proposal.kind = "deliver";
-      proposal.promise = promiseFrom({ ...input.promise, kind: "deliver" });
-      if (input.refs !== undefined) proposal.refs = refs(input.refs);
-      bindTarget(proposal, input.targetSha);
+      proposal.promise = expectedPromise;
+      if (input.refs !== undefined) proposal.refs = expectedRefs;
+      bindTarget(proposal, expectedTarget);
       return { proposal };
     });
     return { proposal, created: true };
   } catch (e) {
     if (e?.code !== "PROPOSAL_EXISTS") throw e;
-    return { proposal: readLaneProposals(teamId, laneId, rootDir, baseDir).proposals.find(p => p.id === id), created: false };
+    return checkExisting(readLaneProposals(teamId, laneId, rootDir, baseDir).proposals.find(p => p.id === id));
   }
 }
 
