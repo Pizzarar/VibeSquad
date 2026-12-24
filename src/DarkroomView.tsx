@@ -380,7 +380,9 @@ function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annot
   const media = useMedia(cwd, asset);
   const [failed, setFailed] = useState(false);
   const manifest = asset.manifest;
-  const details = manifest && [manifest.lane, manifest.unit, roundToken(manifest.round), manifest.verdict].filter(Boolean).join(" · ");
+  const mockSkin = useSkin();
+  const details = manifest && [mockSkin ? undefined : manifest.lane, manifest.unit, roundToken(manifest.round),
+    mockSkin ? undefined : manifest.verdict].filter(Boolean).join(" · ");
   return <>
     <div className="dr-preview-heading">
       <strong title={asset.path}>{asset.path}</strong>
@@ -1153,11 +1155,12 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           <button type="button" className="mock-b2" disabled={batchSending} onClick={() => setConfirming(undefined)}>Cancel</button>
         </div>
       </form>}
-      {(blockedNote || waitingCount > 0 || arrived.length > 0) && <div className="dr-mock-progress">
+      {(blockedNote || waitingCount > 0 || arrived.length > 0 || (notice && mockMode !== "status" && !showMockFilters)) && <div className="dr-mock-progress">
         {blockedNote && <span className="dr-mock-blocked" role="note">{blockedNote}</span>}
         {waitingCount > 0 && <span role="status" data-testid="dr-mock-waiting">
           Waiting for {pieces(waitingCount)}. {lookFailed ? "Could not check for new art just now. Trying again soon." : "New art shows up here by itself."}
         </span>}
+        {notice && mockMode !== "status" && !showMockFilters && <span role="status" className="dr-mock-notice">{notice}</span>}
         {arrived.length > 0 && <span className="dr-mock-arrived" role="group" aria-label="Just arrived">
           <b>Just arrived:</b>
           {arrived.slice(0, 6).map((slot) => <button key={slot.id} type="button" className="mock-t" onClick={() => {
@@ -1179,13 +1182,12 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         {filterBar}
         {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
         {actionError && <div role="alert">{actionError}</div>}
-        {truncated && <div role="status">Media index limit reached. Some files are omitted.</div>}
+        {truncated && <div role="status">There are too many pictures to list them all, so some are left out here.</div>}
       </div>}
-      {!(mockMode === "status" || showMockFilters) && (error || actionError || truncated || notice) && <div className="dr-mock-alerts">
+      {!(mockMode === "status" || showMockFilters) && (error || actionError || truncated) && <div className="dr-mock-alerts">
         {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
         {actionError && <div role="alert">{actionError}</div>}
-        {truncated && <div role="status">Media index limit reached. Some files are omitted.</div>}
-        {notice && <div role="status">{notice}</div>}
+        {truncated && <div role="status">There are too many pictures to list them all, so some are left out here.</div>}
       </div>}
       <div className="dr-mock-body">
         <div className="dr-board-scroll dr-mock-main" ref={scroll} tabIndex={-1}>
@@ -1810,13 +1812,15 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   });
   const mutateStage = async (action: BoardAction, items: BoardAsset[]) => {
     if (!canSend || !cwd || pending || DEMO) return;
+    const release = mockSkin && action === "status" ? takesToRelease({ takes }, items[0], verdicts) : [];
     setPending({ action, key: assetKey(items[0]) });
     setFeedback(undefined);
     try {
       const { change, result } = await mutateBoardAssets(cwd, action, items);
       applyChange(items, change);
+      for (const other of release) applyChange([other], (await mutateBoardAssets(cwd, "status", [other], "NEEDS_REVIEW")).change);
       const message = action === "prune" ? "Reclaimed " + formatFileSize(result.reclaimedBytes) + "."
-        : action === "status" ? "Marked Good." : change.pinned ? "Pinned." : "Unpinned.";
+        : action === "status" ? (mockSkin ? "Keeping this take." : "Marked Good.") : change.pinned ? "Pinned." : "Unpinned.";
       setFeedback({ message });
     } catch (error) {
       setFeedback({ message: error instanceof Error ? error.message : "Could not update this asset.", error: true });
@@ -1927,7 +1931,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           <div className="dr-toolbar dr-stage-triage" role="group" aria-label="Take triage">
             {!asset.manifest?.pruned && asset.manifest?.source !== "repo-scratch" &&
               <button type="button" disabled={!canSend || !!pending || DEMO}
-                onClick={() => void mutateStage("status", [asset])}>✓ Good</button>}
+                onClick={() => void mutateStage("status", [asset])}>{mockSkin ? "✓ Keep this take" : "✓ Good"}</button>}
             {!asset.manifest?.pruned && asset.manifest?.source === "generated" &&
               <button type="button" disabled={!canSend || !!pending || DEMO} aria-pressed={!!asset.manifest.pinned}
                 onClick={() => void mutateStage("pin", [asset])}>★ Pin</button>}
@@ -1955,9 +1959,9 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
               overlay={stageOverlay && ((image, transform) => stageOverlay(asset, image, transform))} />
           </section>
           {(asset?.kind === "image" || footer != null) && <aside className="dr-inspector" aria-label="Annotations">
-            <h2>Annotations</h2>
+            <h2>{mockSkin ? "What’s off" : "Annotations"}</h2>
             <div className="dr-annotation-list" key={selected}>
-              {!annotations.length && <p>Use Box or Pin on the image to add an annotation.</p>}
+              {!annotations.length && <p>Use Box or Pin on the image {mockSkin ? "to mark what’s off." : "to add an annotation."}</p>}
               {annotations.map((annotation) => {
                 const label = annotationLabel(annotation);
                 return <article className="dr-annotation-card" key={annotation.id} data-selected={annotation.id === selectedId}>

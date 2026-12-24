@@ -298,7 +298,7 @@ export function keptTake(card: SubjectCard, verdicts: Readonly<Record<string, st
 }
 
 /** Takes that must give up their mark when another one is picked, so a subject never keeps two. */
-export function takesToRelease(card: SubjectCard, picked: BoardAsset, verdicts: Readonly<Record<string, string>> = {}): BoardAsset[] {
+export function takesToRelease(card: Pick<SubjectCard, "takes">, picked: BoardAsset, verdicts: Readonly<Record<string, string>> = {}): BoardAsset[] {
   return card.takes.filter((take) => assetKey(take) !== assetKey(picked) && !take.manifest?.pruned
     && take.manifest?.source !== "repo-scratch" && explicitGood(take, verdicts));
 }

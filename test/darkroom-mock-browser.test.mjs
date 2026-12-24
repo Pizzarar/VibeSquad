@@ -340,11 +340,14 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
 
     assert.equal(generationPosts, 0, "Nothing is sent until the owner asks");
 
+    await page.evaluate(() => { delete document.documentElement.dataset.plain; });
+    await page.setViewportSize({ width: 1440, height: 900 });
     // The button lists what goes out first. Esc and Cancel send nothing.
     const make = page.getByRole("button", { name: "Make the 3 missing", exact: true });
     const list = page.getByRole("form", { name: "Ask for the missing art" });
     await make.click();
     assert.equal(await list.getByRole("checkbox").count(), 3);
+    await page.screenshot({ path: join(shotsDir, "darkroom-confirm-1440x900.png") });
     await page.keyboard.press("Escape");
     await list.waitFor({ state: "detached" });
     await make.click();
@@ -381,7 +384,6 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "9 made, 1 to review, 2 asked for, 0 missing");
     assert.equal(await page.getByRole("button", { name: /^Make the/ }).count(), 0);
     await page.getByTestId("dr-mock-waiting").getByText(/Waiting for 2 pieces/).waitFor();
-    await page.setViewportSize({ width: 1440, height: 900 });
     await page.screenshot({ path: join(shotsDir, "darkroom-waiting-1440x900.png") });
 
     // "Painting" is only said while a painter is running a job that names the piece.
@@ -415,6 +417,16 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.equal(await big.locator("figure[data-keeping]").count(), 1);
     await page.keyboard.press("Escape");
     await page.locator(".dr-mock-groups").waitFor();
+
+    // The big single view picks the same way: the earlier pick gives up its mark.
+    await compare.getByRole("button").nth(1).click();
+    await page.getByRole("button", { name: "Say what’s off", exact: true }).click();
+    await page.getByTestId("darkroom-stage").waitFor();
+    await page.getByRole("button", { name: "✓ Keep this take", exact: true }).click();
+    await page.getByText("Keeping this take.", { exact: true }).waitFor();
+    assert.deepEqual(statusPosts.slice(2).map(({ path, verdict }) => [path, verdict]),
+      [["art/alpha/signal_shed_v1.png", "PASS"], ["art/alpha/signal_shed_v2.png", "NEEDS_REVIEW"]]);
+    await page.getByRole("button", { name: "← Board", exact: true }).click();
 
     // A refused pick says why and changes nothing.
     refuseStatus = true;
@@ -544,6 +556,7 @@ for (const localAccess of ["owner", "read-only"]) {
       await check(root.getByRole("button", { name: "✓ Keep this take", exact: true }));
       await root.getByRole("button", { name: "Say what’s off", exact: true }).click();
       await page.getByTestId("darkroom-stage").waitFor();
+      await page.screenshot({ path: join(shotsDir, `darkroom-stage-${localAccess}.png`) });
       await check(root.locator(".dr-send"));
       await check(root.getByRole("button", { name: "✎ Send Fixes" }));
       await check(root.getByRole("button", { name: "↻ New Take" }));
