@@ -131,7 +131,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
   const name = screenName ?? current?.title?.trim() ?? "this mock";
   const at: LoopStep = current ? step : "mock";
 
-  const [start, setStart] = useState<StartKind>("screen");
+  const [startPick, setStart] = useState<StartKind | null>(null);
   const [page, setPage] = useState("");
   const [words, setWords] = useState("");
   const [scaleMode, setScaleMode] = useState<"fit" | "actual">("fit");
@@ -167,6 +167,8 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
 
   const captures = useMemo(() => loadLiveCaptures(project), [project, captureVersion]);
   const canCapture = project === APP_PROJECT;
+  // "A real screen" is a dead end while a project has no pictures, so begin on words there. Pictures that load late never pull the owner off words already typed.
+  const start: StartKind = startPick ?? (canCapture || (screens.length > 0 && !words) ? "screen" : "words");
   const takePicture = async (screen: LiveScreen, startNew: boolean) => {
     setLocalError(null);
     setTaking(true);

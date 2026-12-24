@@ -25,7 +25,7 @@ export type MockStationProps = {
   onOpenExistingScreen?: (screenId: string, capture: { screenEntryId: string; name: string; theme: "dark" | "light" }) => void;
   onSelectHistoryMock?: (artifactId: string) => void;
   onVersionMeta?: (meta: { createdBy?: string | null; hasSnapshot?: boolean }) => void;
-  onArtifactId?: (artifactId: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null }) => void;
+  onArtifactId?: (artifactId: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null; ownScreen?: boolean }) => void;
   onClearLink?: () => void;
   /** Final-mock look: the page owns the step and the step bar; this station draws the matching step. */
   finalMock?: {
@@ -211,6 +211,11 @@ export default function MockStation({
     try { made = pasted ? await createMock(project, text) : await createMockFromSpec(project, text, undefined, stoppable()); }
     catch (e) { if (!pasted && !isRunStale()) setFailed({ text, kind: "create" }); throw e; }
     if (isRunStale()) return;
+    // New look: a mock drawn from words or HTML never takes over the open screen's own mock. It opens as a screen of its own.
+    if (finalMock && onArtifactId && (!screenId || (initialArtifactId && !missingLink))) {
+      onArtifactId(made.artifactId, { ownScreen: true });
+      return;
+    }
     setSpec(pasted ? "" : text);
     if (!(await load(made.artifactId, made.version, isRunStale))) return;
     onArtifactId?.(made.artifactId);

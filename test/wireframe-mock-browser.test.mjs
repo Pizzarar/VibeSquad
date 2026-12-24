@@ -406,3 +406,70 @@ test("Wireframe final-mock: a page of the running app goes through the whole loo
     assert.deepEqual(pageErrors, []);
   });
 });
+
+test("Wireframe final-mock: a mock from pasted HTML or a description is a screen of its own in Mock, Boxes and Diff", { skip, timeout: 150_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 140_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const api = makeApi();
+    api.state.screens = false;
+    const { page } = await openPage({ label: "wireframe-own-screen", ...contextFor(api, { width: 1440, height: 900 }) });
+    const body = page.getByTestId("wireframe-unified");
+    const at = (screen, artifact) => page.waitForFunction(([s, a]) => {
+      const el = document.querySelector('[data-testid="wireframe-unified"]');
+      return el?.getAttribute("data-screen") === s && (a === null || el.getAttribute("data-artifact") === a);
+    }, [screen, artifact]);
+    const picked = () => page.getByTestId("wf-screen-picker").evaluate((el) => el.selectedOptions[0]?.textContent);
+    const paste = async (title) => {
+      await page.getByTestId("wfl-start-html").filter({ visible: true }).click();
+      await page.getByTestId("wfl-html").filter({ visible: true }).fill(`<!doctype html><html><body><h1>${title}</h1></body></html>`);
+      await page.getByTestId("wfl-html-start").filter({ visible: true }).click();
+    };
+    await openWireframe(page, baseUrl);
+    const drawn = () => page.locator("[data-grid-slot]").filter({ visible: true }).getAttribute("data-grid-slot");
+    // Nothing open yet: Blank boxes and the Boxes tab are empty, not another screen's layout.
+    await page.getByTestId("wfl-start-boxes").click();
+    await at("new-screen", null);
+    assert.equal(await drawn(), "new-screen");
+    assert.equal(await page.locator("[data-box]").filter({ visible: true }).count(), 0);
+    await page.evaluate(() => localStorage.removeItem("vibesquad.wireframe.last.v1:vibesquad"));
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openWireframe(page, baseUrl);
+    await paste("Raid board");
+    await at("new-screen", "ma_one");
+    await page.getByTestId("wfl-riff").filter({ visible: true }).waitFor();
+    assert.equal(await picked(), "New Screen");
+    const options = () => page.getByTestId("wf-screen-picker").locator("option").allTextContents();
+    assert.deepEqual(await options(), ["Blank", "New Screen"], "this project's screens, no samples");
+    for (const view of ["boxes", "diff"]) {
+      await page.getByTestId(`wf-view-${view}`).click();
+      assert.equal(await drawn(), "new-screen", view);
+    }
+
+    // A second one leaves the first alone.
+    await page.getByTestId("wf-step-mock").click();
+    await page.getByTestId("wfl-start-boxes").filter({ visible: true }).click();
+    assert.equal(await drawn(), "new-screen-2", "Blank boxes is not the open mock's boxes");
+    await page.getByTestId("wf-screen-picker").selectOption("new-screen");
+    await page.getByTestId("wf-step-mock").click();
+    await paste("Loot table");
+    await at("new-screen-2", "ma_new2");
+    await page.getByTestId("wfl-riff").filter({ visible: true }).waitFor();
+    await page.getByTestId("wf-screen-picker").selectOption("new-screen");
+    await at("new-screen", "ma_one");
+    await page.getByTestId("wfl-riff").filter({ visible: true }).waitFor();
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openWireframe(page, baseUrl);
+    await at("new-screen", "ma_one");
+    assert.deepEqual(await options(), ["Blank", "New Screen", "New Screen 2"], "a screen with a mock is listed before it is opened again");
+
+    // A mock left open from before mocks had screens gets one when it is opened again.
+    await page.evaluate(() => {
+      for (const k of Object.keys(localStorage)) if (k.startsWith("vibesquad.wireframe.mock")) localStorage.removeItem(k);
+      localStorage.setItem("vibesquad.wireframe.last.v1:vibesquad", JSON.stringify({ artifactId: "ma_new2", view: "mock", step: "make", at: Date.now() }));
+    });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openWireframe(page, baseUrl);
+    await at("new-screen", "ma_new2");
+    await page.getByTestId("wfl-make").filter({ visible: true }).waitFor();
+    assert.doesNotMatch(await body.innerText(), /Unlinked mock/);
+  });
+});

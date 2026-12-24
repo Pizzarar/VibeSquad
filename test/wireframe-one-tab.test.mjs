@@ -346,6 +346,14 @@ test("mounted WireframeBody: items 1-5 (unlinked mocks, hidden views, screen A->
     const linksAfterClear = await page.evaluate(() => globalThis.__loadMockLinks("p1"));
     assert.equal(linksAfterClear.blank, undefined, "Start fresh clears stale link from localStorage");
 
+    // The page is taken down and put back (Project overview and back): a link that was cleared stays cleared.
+    const cleared = { project: "p1", screenId: "blank", artifactId: "mock_deleted_998" };
+    await page.evaluate((props) => globalThis.__mountBody({ ...props, key: "before" }), cleared);
+    await page.locator('[data-slot="screen:blank"] [data-testid="mock-clear-missing"]').click();
+    await page.locator('[data-testid="wireframe-unified"]:not([data-artifact])').waitFor();
+    await page.evaluate((props) => globalThis.__mountBody({ ...props, key: "after" }), cleared);
+    assert.equal(await page.locator('[data-testid="wireframe-unified"]').getAttribute("data-artifact"), null, "the cleared mock must not come back");
+
     // --- ITEM 5: Picking a captured screen opens/links that screen's tab (not Settings) ---
     await page.evaluate(() => {
       localStorage.clear();

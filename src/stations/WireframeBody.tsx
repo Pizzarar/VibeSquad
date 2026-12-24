@@ -6,9 +6,12 @@ import WireframeStation, { DEFAULT_SCREEN } from "../WireframeStation";
 import { listUiPackScreens } from "../mockApi";
 import type { UiPackScreen } from "../mockArtifactView";
 import {
+  freshMockScreenId,
+  hasSavedBoxes,
   linkScreenMock,
   loadLastOpen,
   loadLiveCaptures,
+  loadMockLinks,
   saveLastOpen,
   linkedArtifactForScreen,
   linkedScreenForArtifact,
@@ -31,6 +34,9 @@ const BASE_SCREENS: readonly { id: string; label: string }[] = [
   { id: "mobile", label: "Phone" },
   { id: "blank", label: "Blank" },
 ];
+
+/** New look: with no screen open, Boxes and Diff open an empty screen, never somebody else's layout. */
+const BLANK_SCREEN = "blank";
 
 const UNLINKED_OPTION = "__unlinked__";
 
@@ -57,6 +63,10 @@ type RemountState = {
   view: WireframeView;
   visitedSlots: Slot[];
   steps: Record<string, LoopStep>;
+  linkedOverrides?: Record<string, string | null>;
+  customScreenNames?: Record<string, string>;
+  pendingCaptures?: Record<string, PendingCapture | null>;
+  snapshotScreens?: Record<string, boolean>;
   at: number;
 };
 
@@ -75,13 +85,14 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     });
 
   const routeKey = routeKeyOf(props.project, props.screenId, props.artifactId);
+  const keptOf = (c?: RemountState) => ({ linkedOverrides: c?.linkedOverrides, customScreenNames: c?.customScreenNames, pendingCaptures: c?.pendingCaptures, snapshotScreens: c?.snapshotScreens });
   // Opened without a screen: go back to where the owner left off, also after a reload or a trip to take a picture.
   const fromLast = (): RemountState | undefined => {
     const cached = remountCache.get(routeKey);
     const last = inMockFrame && !props.screenId && !props.artifactId ? loadLastOpen(props.project) : null;
     if (!last || (cached && cached.at >= last.at)) return cached;
     const slot = initialSlot(last);
-    return { activeScreenId: last.screenId, unlinkedArtifactId: last.artifactId, view: last.view, visitedSlots: [slot], steps: { ...cached?.steps, [`${props.project}\0${slot.key}`]: last.step }, at: last.at };
+    return { activeScreenId: last.screenId, unlinkedArtifactId: last.artifactId, view: last.view, visitedSlots: [slot], ...keptOf(cached), steps: { ...cached?.steps, [`${props.project}\0${slot.key}`]: last.step }, at: last.at };
   };
   const restored = useRef<RemountState | undefined>(undefined);
   if (restored.current === undefined) restored.current = fromLast();
@@ -98,16 +109,20 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     restored.current ? restored.current.view : initial.current.defaultView,
   );
   // null value means explicitly unlinked in this session (do not fall back to initial route)
-  const [linkedOverrides, setLinkedOverrides] = useState<Record<string, string | null>>({});
-  const [customScreenNames, setCustomScreenNames] = useState<Record<string, string>>({});
+  const [linkedOverrides, setLinkedOverrides] = useState<Record<string, string | null>>(() => {
+    // A link saved while this page was closed (a new picture) is newer than what we kept.
+    const saved = loadMockLinks(props.project);
+    return Object.fromEntries(Object.entries(restored.current?.linkedOverrides ?? {}).map(([id, kept]) => [id, saved[id] ?? kept]));
+  });
+  const [customScreenNames, setCustomScreenNames] = useState<Record<string, string>>(() => restored.current?.customScreenNames ?? {});
   const [visitedSlots, setVisitedSlots] = useState<Slot[]>(() =>
     restored.current?.visitedSlots.length ? restored.current.visitedSlots : [initialSlot(initial.current)],
   );
   const [uiPackScreens, setUiPackScreens] = useState<UiPackScreen[]>([]);
   const [uiPackLoading, setUiPackLoading] = useState(false);
   const [uiPackError, setUiPackError] = useState<string | null>(null);
-  const [pendingCaptures, setPendingCaptures] = useState<Record<string, PendingCapture | null>>({});
-  const [snapshotScreens, setSnapshotScreens] = useState<Record<string, boolean>>({});
+  const [pendingCaptures, setPendingCaptures] = useState<Record<string, PendingCapture | null>>(() => restored.current?.pendingCaptures ?? {});
+  const [snapshotScreens, setSnapshotScreens] = useState<Record<string, boolean>>(() => restored.current?.snapshotScreens ?? {});
   // Final-mock loop, per project and slot: the step the owner is on, and whether that slot really has a mock on screen (a linked one can be missing).
   const [steps, setSteps] = useState<Record<string, LoopStep>>(() => restored.current?.steps ?? {});
   const [loadedSlots, setLoadedSlots] = useState<Record<string, boolean>>({});
@@ -140,8 +155,8 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   useEffect(() => {
     if (!isRouteSynced) return;
     if (inMockFrame && (activeScreenId || unlinkedArtifactId)) saveLastOpen(props.project, { screenId: activeScreenId, artifactId: unlinkedArtifactId, view, step: steps[loopKey(activeSlotKey)] ?? "riff" });
-    remountCache.set(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots, steps, at: Date.now() });
-  }, [isRouteSynced, routeKey, activeScreenId, unlinkedArtifactId, view, visitedSlots, steps]);
+    remountCache.set(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots, steps, linkedOverrides, customScreenNames, pendingCaptures, snapshotScreens, at: Date.now() });
+  }, [isRouteSynced, routeKey, activeScreenId, unlinkedArtifactId, view, visitedSlots, steps, linkedOverrides, customScreenNames, pendingCaptures, snapshotScreens]);
 
   useEffect(() => {
     const prev = prevProps.current;
@@ -220,7 +235,30 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const activeArtifactId = activeScreenId ? artifactForScreen(activeScreenId) : unlinkedArtifactId;
 
-  const handleArtifactId = (id: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null }) => {
+  const freshScreen = () => freshMockScreenId(props.project, Object.keys(linkedOverrides).filter((id) => linkedOverrides[id]));
+
+  /** New look: Mock, Boxes and Diff always show one screen, so a mock that came from none gets its own. */
+  const openOwnScreen = (artifactId: string, step: LoopStep) => {
+    const screenId = linkedScreenForArtifact(props.project, artifactId)
+      ?? freshScreen();
+    linkScreenMock(props.project, screenId, artifactId);
+    setLinkedOverrides((prev) => ({ ...prev, [screenId]: artifactId }));
+    setUnlinkedArtifactId(undefined);
+    setActiveScreenId(screenId);
+    setVisitedSlots((list) => {
+      const rest = list.filter((s) => !(s.kind === "unlinked" && s.artifactId === artifactId));
+      return rest.some((s) => s.key === `screen:${screenId}`) ? rest : [...rest, screenSlot(screenId)];
+    });
+    setStep(`screen:${screenId}`, step);
+    setHistoryVersion((v) => v + 1);
+  };
+
+  const handleArtifactId = (id: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null; ownScreen?: boolean }) => {
+    if (inMockFrame && !meta?.screenId && (meta?.ownScreen || !activeScreenId)) {
+      if (activeScreenId) setStep(activeSlotKey, "riff"); // the screen we leave goes back to its own mock
+      openOwnScreen(id, "riff");
+      return;
+    }
     const pickedScreen = meta?.screenId && /^[a-z][a-z0-9-]{0,63}$/.test(meta.screenId) ? meta.screenId : undefined;
     setStep(pickedScreen ? `screen:${pickedScreen}` : activeScreenId ? `screen:${activeScreenId}` : `unlinked:${id}`, "riff");
     if (pickedScreen) {
@@ -281,11 +319,19 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     }
   };
 
-  const handleScreenChange = (nextScreenId: string) => {
-    if (!nextScreenId || nextScreenId === UNLINKED_OPTION) return;
+  const handleScreenChange = (pickedScreenId: string) => {
+    if (!pickedScreenId || pickedScreenId === UNLINKED_OPTION) return;
+    // New look: "Blank" is a new screen each time, so what is made there never sits under the name Blank. Only one already in use opens as it was.
+    const reuse = !inMockFrame || pickedScreenId !== BLANK_SCREEN || hasSavedBoxes(props.project, BLANK_SCREEN) || artifactForScreen(BLANK_SCREEN);
+    const nextScreenId = reuse ? pickedScreenId : freshScreen();
     setUnlinkedArtifactId(undefined);
     setActiveScreenId(nextScreenId);
     ensureSlot(screenSlot(nextScreenId));
+  };
+
+  const openView = (next: WireframeView, fresh = false) => {
+    if (inMockFrame && next !== "mock" && (fresh || activeSlotKey === "picker")) handleScreenChange(freshScreen());
+    setView(next);
   };
 
   const handlePin = (pinned: boolean) => {
@@ -303,7 +349,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     if (nextIdx === null) return;
     e.preventDefault();
     const next = VIEWS[nextIdx].id;
-    setView(next);
+    openView(next);
     tabRefs.current[next]?.focus();
   };
 
@@ -320,7 +366,11 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const screenOptions = useMemo(() => {
     const map = new Map<string, string>();
-    for (const s of BASE_SCREENS) map.set(s.id, s.label);
+    if (inMockFrame) {
+      // Only this project's own screens: the samples are VibeSquad's, so one shows up only if the owner drew on it here.
+      for (const s of BASE_SCREENS) if (s.id === BLANK_SCREEN || hasSavedBoxes(props.project, s.id)) map.set(s.id, s.label);
+      for (const id of Object.keys(loadMockLinks(props.project))) if (!map.has(id)) map.set(id, displayLabel(id));
+    } else for (const s of BASE_SCREENS) map.set(s.id, s.label);
     for (const s of uiPackScreens) {
       if (!map.has(s.screenId)) map.set(s.screenId, s.name);
     }
@@ -334,7 +384,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
       map.set(activeScreenId, displayLabel(activeScreenId));
     }
     return [...map.entries()].map(([id, label]) => ({ id, label }));
-  }, [uiPackScreens, customScreenNames, visitedSlots, activeScreenId]);
+  }, [inMockFrame, props.project, uiPackScreens, customScreenNames, visitedSlots, activeScreenId, historyVersion, captureVersion]);
 
   const mockTabId = `${baseId}-tab-mock`;
   const boxesTabId = `${baseId}-tab-boxes`;
@@ -345,14 +395,15 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   const diffPanelId = `${baseId}-panel-diff`;
   const panelIdOf = (v: WireframeView) => (v === "mock" ? mockPanelId : v === "boxes" ? boxesPanelId : diffPanelId);
 
+  const activeGridScreenId = activeScreenId ?? (inMockFrame ? BLANK_SCREEN : DEFAULT_SCREEN);
   const visitedScreenIds = useMemo(() => {
     const ids: string[] = [];
     for (const slot of visitedSlots) {
       if (slot.kind === "screen" && !ids.includes(slot.screenId)) ids.push(slot.screenId);
     }
-    if (!ids.length && view !== "mock") ids.push(activeScreenId ?? DEFAULT_SCREEN);
+    if (view !== "mock" && (inMockFrame ? !ids.includes(activeGridScreenId) : !ids.length)) ids.push(activeGridScreenId);
     return ids;
-  }, [visitedSlots, activeScreenId, view]);
+  }, [visitedSlots, activeGridScreenId, inMockFrame, view]);
 
   const screenHistories = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -364,7 +415,6 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     return map;
   }, [props.project, visitedSlots, historyVersion]);
 
-  const activeGridScreenId = activeScreenId ?? DEFAULT_SCREEN;
   const selectValue = activeScreenId ?? (unlinkedArtifactId ? UNLINKED_OPTION : "");
 
   const screenPicker = (
@@ -398,7 +448,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
             tabIndex={active ? 0 : -1}
             className={inMockFrame ? "mock-t" : `wf-viewtab${active ? " on" : ""}`}
             data-testid={`wf-view-${item.id}`}
-            onClick={() => setView(item.id)}
+            onClick={() => openView(item.id)}
             onKeyDown={(e) => onTabKeyDown(e, idx)}
           >
             {item.label}
@@ -506,8 +556,13 @@ export default function WireframeBody(props: { project: string; screenId?: strin
                   step: stepOf(slot.key),
                   screenName: slotScreen ? displayLabel(slotScreen) : undefined,
                   onStep: (step) => setStep(slot.key, step),
-                  onLoaded: (on) => setSlotLoaded(slot.key, on),
-                  onOpenBoxes: () => setView("boxes"),
+                  onLoaded: (on) => {
+                    setSlotLoaded(slot.key, on);
+                    // Opened by its link, or left over from before mocks had screens.
+                    if (on && isCurrent && slot.kind === "unlinked") openOwnScreen(slot.artifactId, steps[loopKey(slot.key)] ?? "riff");
+                  },
+                  // "Blank boxes" on the start page is a new drawing; "Draw a change" stays on the open mock.
+                  onOpenBoxes: () => openView("boxes", stepOf(slot.key) === "mock" && Boolean(loadedSlots[loopKey(slot.key)])),
                   onCompare: () => setView("diff"),
                   request: request?.slot === slot.key ? request : null,
                   onRequestTaken: () => { setRequest(null); if (loadedSlots[loopKey(slot.key)]) setStep(slot.key, "riff"); },
