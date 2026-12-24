@@ -292,3 +292,12 @@ html[data-skin="final-mock"] .wf-station .wf-grid { isolation: isolate; --wf-lin
 html[data-skin="final-mock"] .wf-station .wf-capture-bg { z-index: -1; opacity: 1; border-radius: 0; }
 html[data-skin="final-mock"] .wf-station .wf-grid:has(> .wf-capture-bg)::before { content: ""; position: absolute; inset: 0; z-index: 0; background: var(--wf-lines), color-mix(in srgb, var(--bg) 78%, transparent); pointer-events: none; }
 html[data-skin="final-mock"] .wf-station .wf-box.live { opacity: 1; }
+
+/* Start from a page of the running app */
+html[data-skin="final-mock"] .wfl-live { display: flex; flex-direction: column; }
+html[data-skin="final-mock"] .wfl-live li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 4px; border-top: 1px solid var(--line); }
+html[data-skin="final-mock"] .wfl-live .wfl-cap { flex: 1 1 180px; }
+html[data-skin="final-mock"] .wfl-error:has(> button) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+html[data-skin="final-mock"] .wfl-error > span { flex: 1 1 200px; }
+html[data-skin="final-mock"] .wf-station .wf-toast:not(.top) { left: auto; right: 14px; transform: none; max-width: 236px; }
+.wfl-capturing { position: fixed; inset: 0; z-index: 2147483000; display: grid; place-items: end center; padding-bottom: 32px; color: var(--text); font-size: 16px; font-weight: 700; text-shadow: 0 0 6px var(--bg), 0 0 2px var(--bg); cursor: progress; }

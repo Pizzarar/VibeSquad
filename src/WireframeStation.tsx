@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import WireframeCanvas from "./WireframeCanvas";
 import "./wireframeStation.css";
 import {
-  ARCH, STEER, archOf, createScreenSync, exportBrief, exportJSON, freshId, hasScreenSeeded, initState, markScreenSeeded, boxesLabel, overlapIds, parseImport, parseStored, pockets, reduce, specErrors as specErrorsOf, storageKey, syncChipText, usedPct,
+  ARCH, STEER, archOf, boxesInstruction, createScreenSync, exportBrief, exportJSON, freshId, hasScreenSeeded, initState, markScreenSeeded, boxesLabel, overlapIds, parseImport, parseStored, pockets, reduce, specErrors as specErrorsOf, storageKey, syncChipText, usedPct,
   type Box, type Rect, type SyncState,
 } from "./wireframeStationLogic";
 import { getWireframe, putWireframe } from "./wireframeApi";
@@ -28,6 +28,10 @@ export type WireframeBodyProps = {
   onDiffModeChange?: (on: boolean) => void;
   onScreenChange?: (screenId: string) => void;
   onPin?: (pinned: boolean) => void;
+  /** Turn the boxes into the mock: `text` is the instruction for the agent. */
+  onUseBoxes?: (text: string) => void;
+  /** This screen already has a mock, so the boxes change it instead of starting one. */
+  hasMock?: boolean;
 };
 export const DEFAULT_SCREEN = "settings";
 const SCREEN_NAMES = new Map([
@@ -73,7 +77,7 @@ function loadDraft(project: string, screenId: string) {
   };
 }
 
-function Editor({ project, screenId, screenLabel, artifactId, active = true, diffMode, hideScreenPicker = false, hideDiffToggle = false, captureBgUrl, captureRegions, captureViewport, hasCaptureMock = false, onDiffModeChange, onPin, onScreen }: {
+function Editor({ project, screenId, screenLabel, artifactId, active = true, diffMode, hideScreenPicker = false, hideDiffToggle = false, captureBgUrl, captureRegions, captureViewport, hasCaptureMock = false, onDiffModeChange, onPin, onUseBoxes, hasMock = false, onScreen }: {
   project: string;
   screenId: string;
   screenLabel?: string;
@@ -88,6 +92,8 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
   hasCaptureMock?: boolean;
   onDiffModeChange?: (on: boolean) => void;
   onPin?: (pinned: boolean) => void;
+  onUseBoxes?: (text: string) => void;
+  hasMock?: boolean;
   onScreen: (id: string) => void;
 }) {
   const [st, dispatch] = useReducer(reduce, undefined, () => initState(loadDraft(project, screenId)));
@@ -179,7 +185,7 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
   const diffNotes = useMemo(() => (mism && yours ? new Map(mism.map((m) => [m.boxId, m.notes])) : undefined), [mism, yours]);
   const builtOnly = useMemo(() => builtOnlyNotes(mism), [mism]);
   // The sentence is derived on every render, so the mismatch count follows edits made while diff is on.
-  const diffNote = !yours || diff.dismissed ? null : diff.nobuilt ? diffToast(name, null) : mism ? diffToast(name, mism) : null;
+  const diffNote = !yours || diff.dismissed ? null : diff.nobuilt ? diffToast(name, null) : mism ? (onUseBoxes && !mism.length ? `Your boxes match ${name} as it looks today. Move one in Boxes and the difference shows here.` : diffToast(name, mism)) : null;
   const showBanner = !!diffNote || (diff.on && yours && !diff.dismissed && builtOnly.length > 0);
   const [bpMsg, setBpMsg] = useState<string | null>(null);
   const openBlueprint = () => {
@@ -258,7 +264,13 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
         {!hideDiffToggle ? <button type="button" className={`wf-btn sm${diff.on ? " danger" : ""}`} aria-pressed={diff.on} onClick={toggleDiff} data-testid="wf-diff">Diff vs built</button> : null}
         <button type="button" className="wf-btn sm" onClick={openBlueprint} title="Open the Blueprint station: the live map of screens" data-testid="wf-blueprint">Blueprint</button>
         <button type="button" className={`wf-btn sm${showBrief ? " go" : ""}`} aria-pressed={showBrief} onClick={() => setShowBrief(!showBrief)}>Agent brief</button>
-        <button type="button" className="wf-btn sm primary" onClick={() => { dispatch({ type: "pin" }); onPin?.(!d.pinned); }}>{d.pinned ? "Unpin" : "Pin layout"}</button>
+        {onUseBoxes ? (
+          <button type="button" className="wf-btn sm primary" data-testid="wf-use-boxes" disabled={!shown.length} title={shown.length ? undefined : "Draw a box first"}
+            onClick={() => onUseBoxes(hasMock ? boxesInstruction(name, d.cols, d.rows, shown) : exportBrief(name, d.cols, d.rows, shown))}>
+            {hasMock ? "Change the mock to match" : "Make a mock from this"}
+          </button>
+        ) : null}
+        <button type="button" className={`wf-btn sm${onUseBoxes ? "" : " primary"}`} onClick={() => { dispatch({ type: "pin" }); onPin?.(!d.pinned); }}>{d.pinned ? "Unpin" : "Pin layout"}</button>
       </div>
 
       {bpMsg ? <div className="wf-toast top" role="status" data-testid="wf-bp-toast"><span>{bpMsg}</span><button type="button" className="wf-lnk" onClick={() => setBpMsg(null)}>Dismiss</button></div> : null}
@@ -376,12 +388,12 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
 }
 
 /** Station body. `screenId` is the open screen (tab kind `wireframe:<screenId>`); `artifactId` rides along for the linked mock. */
-export default function WireframeStation({ project, screenId, screenLabel, artifactId, active = true, diffMode, hideScreenPicker = false, hideDiffToggle = false, captureBgUrl, captureRegions, captureViewport, hasCaptureMock = false, onDiffModeChange, onScreenChange, onPin }: WireframeBodyProps) {
+export default function WireframeStation({ project, screenId, screenLabel, artifactId, active = true, diffMode, hideScreenPicker = false, hideDiffToggle = false, captureBgUrl, captureRegions, captureViewport, hasCaptureMock = false, onDiffModeChange, onScreenChange, onPin, onUseBoxes, hasMock }: WireframeBodyProps) {
   const [scr, setScr] = useState(screenId || DEFAULT_SCREEN);
   useEffect(() => { if (screenId) setScr(screenId); }, [screenId]);
   const handleScreen = (next: string) => {
     setScr(next);
     onScreenChange?.(next);
   };
-  return <Editor key={`${project}\u0000${scr}`} project={project} screenId={scr} screenLabel={screenLabel} artifactId={artifactId} active={active} diffMode={diffMode} hideScreenPicker={hideScreenPicker} hideDiffToggle={hideDiffToggle} captureBgUrl={captureBgUrl} captureRegions={captureRegions} captureViewport={captureViewport} hasCaptureMock={hasCaptureMock} onDiffModeChange={onDiffModeChange} onPin={onPin} onScreen={handleScreen} />;
+  return <Editor key={`${project}\u0000${scr}`} project={project} screenId={scr} screenLabel={screenLabel} artifactId={artifactId} active={active} diffMode={diffMode} hideScreenPicker={hideScreenPicker} hideDiffToggle={hideDiffToggle} captureBgUrl={captureBgUrl} captureRegions={captureRegions} captureViewport={captureViewport} hasCaptureMock={hasCaptureMock} onDiffModeChange={onDiffModeChange} onPin={onPin} onUseBoxes={onUseBoxes} hasMock={hasMock} onScreen={handleScreen} />;
 }

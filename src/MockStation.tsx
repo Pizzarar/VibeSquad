@@ -35,8 +35,26 @@ export type MockStationProps = {
     onLoaded: (loaded: boolean) => void;
     onOpenBoxes: () => void;
     onCompare: () => void;
+    /** Work handed over from Boxes: `n` changes for every new request. */
+    request?: { n: number; text: string } | null;
+    /** The request with this number was taken. */
+    onRequestTaken?: (n: number) => void;
+    onContinue?: (screenId: string) => void;
+    captureVersion?: number;
   };
 };
+
+/** Server words for a failed drawing, said plainly. */
+export function plainMockError(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (/already running/i.test(msg)) return "A change to this mock is still being made. It will show up here when it is done.";
+  if (/timed out|SEAT_TIMEOUT/i.test(msg)) return "This took too long, so it was stopped. Nothing was changed.";
+  if (/seat|dispatcher/i.test(msg)) return "No agent could draw this right now. Nothing was changed.";
+  if (/no complete HTML|NOT_HTML/i.test(msg)) return "The agent did not send back a usable page. Nothing was changed.";
+  if (/size cap|too large|TOO_LARGE/i.test(msg)) return "That page is too big. The limit is 512 KB.";
+  if (/failed to fetch|networkerror/i.test(msg)) return "VibeSquad did not answer. Check that it is running, then try again.";
+  return msg;
+}
 
 const isMissingMockError = (msg: string) =>
   /unknown mock artifact|not found|404/i.test(msg);
@@ -76,6 +94,16 @@ export default function MockStation({
   // @Dra seat fix H2 + L2: versions the owner chose to run ("Run scripts"). Every version renders script-less until approved here.
   const [approved, setApproved] = useState<ReadonlySet<string>>(() => new Set());
 
+  // The running agent call, so Stop can end it. Closing the request makes the server cancel the agent and save nothing.
+  const stopRef = useRef<AbortController | null>(null);
+  const [failed, setFailed] = useState<{ text: string; kind: "create" | "riff" } | null>(null);
+  const stoppable = (): typeof fetch => {
+    const ctl = new AbortController();
+    stopRef.current = ctl;
+    return (input, init) => fetch(input, { ...init, signal: ctl.signal });
+  };
+  const onStop = () => stopRef.current?.abort();
+
   const activeArtifactRef = useRef<string | null>(initialArtifactId ?? null);
   const artifactSwitchRef = useRef(0);
   const prevProjectRef = useRef(project);
@@ -83,8 +111,12 @@ export default function MockStation({
   const run = useCallback(async (fn: (isStale: () => boolean) => Promise<void>) => {
     const startedSwitch = artifactSwitchRef.current;
     const isStale = () => artifactSwitchRef.current !== startedSwitch;
-    setBusy(true); setError(null); setNote(null); setWorking(null);
-    try { await fn(isStale); } catch (e) { if (!isStale()) setError(e instanceof Error ? e.message : String(e)); } finally { if (!isStale()) setBusy(false); }
+    setBusy(true); setError(null); setNote(null); setWorking(null); setFailed(null);
+    try { await fn(isStale); } catch (e) {
+      if (isStale()) return;
+      if (e instanceof DOMException && e.name === "AbortError") setNote("Stopped. Nothing was changed.");
+      else setError(plainMockError(e));
+    } finally { if (!isStale()) { setBusy(false); setWorking(null); stopRef.current = null; } }
   }, []);
 
   // Refresh the version list and fetch html for the newly added one (list rows carry no html).
@@ -175,7 +207,9 @@ export default function MockStation({
   const onCreate = (text: string) => run(async (isRunStale) => {
     const pasted = looksLikeHtml(text);
     if (!pasted) setWorking("Drawing the first version. This can take a few minutes.");
-    const made = pasted ? await createMock(project, text) : await createMockFromSpec(project, text);
+    let made: { artifactId: string; version: number };
+    try { made = pasted ? await createMock(project, text) : await createMockFromSpec(project, text, undefined, stoppable()); }
+    catch (e) { if (!pasted && !isRunStale()) setFailed({ text, kind: "create" }); throw e; }
     if (isRunStale()) return;
     setSpec(pasted ? "" : text);
     if (!(await load(made.artifactId, made.version, isRunStale))) return;
@@ -217,9 +251,12 @@ export default function MockStation({
     const startedId = artifactId;
     const isStale = () => isRunStale() || activeArtifactRef.current !== startedId;
     setWorking("Making the next version. This can take a few minutes.");
-    const added = looksLikeHtml(text)
-      ? await addMockVersion(project, startedId, text)
-      : await riffMock(project, startedId, text, spec || undefined, selected ?? undefined);
+    let added: { artifactId: string; version: number };
+    try {
+      added = looksLikeHtml(text)
+        ? await addMockVersion(project, startedId, text)
+        : await riffMock(project, startedId, text, spec || undefined, selected ?? undefined, stoppable());
+    } catch (e) { if (!isStale()) setFailed({ text, kind: "riff" }); throw e; }
     if (isStale()) return;
     if (await load(startedId, added.version, isStale)) finalMock?.onStep("riff");
   });
@@ -243,8 +280,19 @@ export default function MockStation({
     const v = versions.find(x => x.version === version);
     const r = await pinMock(project, artifactId, version, pinMockAsSpec({ artifactId, version, title: v?.title }));
     if (isRunStale()) return;
-    setNote(`Saved v${version} as layout: ${r.file}`);
+    setNote(finalMock ? `Version ${version} is saved as the layout for this screen.` : `Saved v${version} as layout: ${r.file}`);
   });
+
+  // Boxes hands its drawing over here: it changes the open mock, or starts one when there is none.
+  const request = finalMock?.request ?? null;
+  const takenRef = useRef(0);
+  const linking = !!initialArtifactId && !missingLink && versions.length === 0 && !error;
+  useEffect(() => {
+    if (!request || busy || linking || request.n === takenRef.current) return;
+    takenRef.current = request.n;
+    finalMock?.onRequestTaken?.(request.n);
+    if (artifactId && versions.length) void onRiff(request.text); else void onCreate(request.text);
+  }, [request?.n, busy, linking]);
 
   const handleClearMissingLink = () => {
     artifactSwitchRef.current += 1;
@@ -279,6 +327,11 @@ export default function MockStation({
           onOpenBoxes={finalMock.onOpenBoxes}
           onCompare={finalMock.onCompare}
           working={busy ? working : null}
+          onStop={busy && working ? onStop : undefined}
+          onRetry={failed && !busy ? () => { if (failed.kind === "riff") void onRiff(failed.text); else void onCreate(failed.text); } : undefined}
+          onContinue={finalMock.onContinue}
+          linkedArtifactFor={existingArtifactForScreen}
+          captureVersion={finalMock.captureVersion}
             versions={versions}
             selectedVersion={selected}
             busy={busy}

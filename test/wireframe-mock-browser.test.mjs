@@ -15,24 +15,35 @@ const PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="90
 const FILE = (v) => `/data/mock-artifacts/ma_one/v${v}.html`;
 
 function makeApi() {
-  const state = { versions: [], riffs: [], prompts: [], failList: false, holdRiff: null };
+  const state = { versions: [], riffs: [], prompts: [], failList: false, holdRiff: null, failRiff: false, screens: true, made: [], extra: {} };
   const row = (version, createdBy, note, accent) => ({ version, title: null, createdAt: "2026-12-20T19:00:00.000Z", createdBy, note, file: FILE(version), html: PAGE(accent) });
   const handle = async (route, url) => {
     const base = "/__vibesquad/mock-artifacts";
     const method = route.request().method();
     const rest = url.pathname.slice(base.length);
     if (rest === "/screens") {
-      return route.fulfill({ json: { ok: true, screens: [{ id: "decide-dark", screenId: "decide", name: "Decide", theme: "dark", capturedAt: "2026-12-20T19:00:00.000Z", pngUrl: `${base}/picture.svg` }] } });
+      return route.fulfill({ json: { ok: true, screens: !state.screens ? [] : [{ id: "decide-dark", screenId: "decide", name: "Decide", theme: "dark", capturedAt: "2026-12-20T19:00:00.000Z", pngUrl: `${base}/picture.svg` }] } });
     }
     if (rest === "/picture.svg") return route.fulfill({ contentType: "image/svg+xml", body: PICTURE });
     if (rest === "/from-screen" && method === "POST") {
       state.versions = [row(1, "snapshot", null, "#b5a5d8")];
       return route.fulfill({ json: { ok: true, artifactId: "ma_one", version: 1, screenId: "decide" } });
     }
+    if (rest === "" && method === "POST") { // a pasted page or a picture of the running app
+      const body = route.request().postDataJSON();
+      state.made.push({ title: body.title ?? null, bytes: body.html.length, html: body.html });
+      const id = `ma_new${state.made.length}`;
+      if (state.made.length === 1) state.versions = [{ ...row(1, "import", null, "#fff"), title: body.title ?? null, html: body.html }];
+      state.extra[id] = { ...row(1, "import", null, "#fff"), title: body.title ?? null, html: body.html };
+      return route.fulfill({ json: { ok: true, artifactId: state.made.length === 1 ? "ma_one" : id, version: 1 } });
+    }
+    const other = /^\/(ma_new\d+)$/.exec(rest);
+    if (other && state.extra[other[1]]) return route.fulfill({ json: { ok: true, ...state.extra[other[1]] } });
     if (rest === "/ma_one/riff") {
       const body = route.request().postDataJSON();
       state.riffs.push(body.instruction);
       if (state.holdRiff) await state.holdRiff;
+      if (state.failRiff) return route.fulfill({ status: 504, json: { ok: false, error: "SEAT_TIMEOUT", message: "Seat timed out" } });
       const version = state.versions.length + 1;
       state.versions.push(row(version, "seat", body.instruction, version === 2 ? "#ffc46c" : "#4fd6cf"));
       return route.fulfill({ json: { ok: true, artifactId: "ma_one", version } });
@@ -293,5 +304,89 @@ test("Wireframe final-mock: light, the narrowest desktop width, a missing mock, 
     assert.equal(await off.page.locator(".wf-steps, .wfl").count(), 0);
     assert.equal(await off.page.locator(".wf-viewbar").count(), 1);
     await shot(off.page, "wireframe-skin-off");
+  });
+});
+
+test("Wireframe final-mock: a page of the running app goes through the whole loop, by talking and by drawing, and survives a reload", { skip, timeout: 150_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 140_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const api = makeApi();
+    api.state.screens = false; // as on a machine where nobody ran the capture script
+    const { page } = await openPage({ label: "wireframe-live", ...contextFor(api, { width: 1440, height: 900 }) });
+    const pageErrors = [];
+    page.on("pageerror", (e) => pageErrors.push(e.message));
+    await openWireframe(page, baseUrl);
+    await page.getByTestId("wfl-live").waitFor();
+    assert.doesNotMatch(await page.getByTestId("wireframe-unified").innerText(), /node scripts/, "never sends the owner to a terminal");
+    assert.deepEqual(await lowContrast(page), []);
+    await shot(page, "live-start");
+
+    // Usage as it looks now becomes version 1, and we are back in Wireframe.
+    await page.getByTestId("wfl-live-usage").click();
+    await page.getByTestId("wfl-riff").filter({ visible: true }).waitFor({ timeout: 25_000 });
+    assert.equal(await page.locator(".wfl-capturing").count(), 0);
+    const [made] = api.state.made;
+    assert.equal(made.title, "Usage as it looks today");
+    assert.ok(made.bytes > 5_000 && made.bytes < 400_000, `size ${made.bytes}`);
+    assert.doesNotMatch(made.html, /<script|<iframe|\son[a-z]+=/i);
+    assert.match(made.html, /Usage/);
+    await page.waitForFunction(() => /Usage/.test(document.querySelector('[data-testid="wf-screen-picker"]')?.selectedOptions[0]?.textContent ?? ""));
+    assert.match(await page.getByTestId("wfl-version-1").innerText(), /Usage as it looks today/);
+    await shot(page, "live-riff");
+
+    // One arm, two changes: the chat stays on the mock.
+    await page.getByTestId("mock-riff-arm").click();
+    await page.getByText("Riffing on Usage, version 1").first().waitFor();
+    await composer(page).fill("Bigger numbers"); await composer(page).press("Enter");
+    await page.getByTestId("wfl-version-2").waitFor();
+    await page.getByText("Riffing on Usage, version 2").first().waitFor();
+
+    // Draw: the boxes start from the picture; moving one changes the mock.
+    await page.getByTestId("wfl-draw").click();
+    await page.locator("[data-box]").filter({ visible: true }).first().waitFor();
+    assert.ok(await page.locator("[data-box]").filter({ visible: true }).count() >= 2, "boxes start from the picture");
+    await shot(page, "live-boxes");
+    assert.deepEqual(await lowContrast(page), []);
+    const box = page.locator("[data-box]").filter({ visible: true }).last();
+    await box.focus(); await box.press("Shift+ArrowUp"); await box.press("Shift+ArrowLeft");
+    await page.getByTestId("wf-use-boxes").filter({ visible: true }).click();
+    await page.getByTestId("wfl-version-3").waitFor();
+    assert.match(api.state.riffs.at(-1), /^Rearrange this screen to match my boxes\.[\s\S]*columns \d+/);
+    assert.match(await page.getByTestId("wfl-version-3").innerText(), /Rearranged to match your boxes/);
+
+    // A change that fails says so plainly and can be sent again; one that runs can be stopped.
+    api.state.failRiff = true;
+    await page.getByTestId("mock-riff-arm").click();
+    await composer(page).fill("Hide the table"); await composer(page).press("Enter");
+    await page.getByText("This took too long, so it was stopped. Nothing was changed.").waitFor();
+    api.state.failRiff = false;
+    let release; api.state.holdRiff = new Promise((r) => { release = r; });
+    await page.getByTestId("wfl-retry").click();
+    await page.getByTestId("wfl-stop").click();
+    await page.getByText("Stopped. Nothing was changed.").waitFor();
+    assert.equal(await page.getByTestId("wfl-version-4").count(), 0);
+    release(); api.state.holdRiff = null;
+
+    // Pick, then come back after a reload to the same step.
+    await page.getByTestId("wfl-to-make").click();
+    await page.getByTestId("wfl-pick-3").click();
+    await page.getByTestId("wfl-to-implement").click();
+    await page.getByTestId("wfl-implement").waitFor();
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openWireframe(page, baseUrl);
+    await page.getByTestId("wfl-implement").filter({ visible: true }).waitFor();
+    await shot(page, "live-implement");
+
+    // After the build: a new picture replaces Today, and the mock and the pick stay.
+    await page.getByTestId("wfl-recapture").click();
+    await page.waitForFunction(() => !document.querySelector(".wfl-capturing") && document.querySelector('[data-testid="wfl-recapture"]')?.disabled === false, null, { timeout: 25_000 });
+    assert.equal(api.state.made.length, 2);
+    assert.match(await page.getByTestId("wfl-implement").innerText(), /Your pick, version 3/);
+    await page.getByTestId("wfl-compare").click();
+    await page.getByTestId("wf-diff-toast").filter({ visible: true }).waitFor();
+    await shot(page, "live-diff");
+    await page.getByTestId("wf-step-mock").click();
+    await page.getByTestId("wfl-continue-usage").filter({ visible: true }).waitFor();
+    assert.deepEqual(api.state.prompts, []);
+    assert.deepEqual(pageErrors, []);
   });
 });

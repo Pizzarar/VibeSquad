@@ -947,3 +947,62 @@ export function markScreenSeeded(project: string, screenId: string, store: Store
     // ignore storage errors
   }
 }
+
+// ---- Pictures taken of the running app, and where the owner left off ----
+export type LiveCapture = { artifactId: string; name: string; at: string; regions: { id: string; title: string; kind: string; x: number; y: number; w: number; h: number }[]; viewport: { width: number; height: number } };
+const captureKey = (project: string) => `vibesquad.wireframe.captures.v1:${project}`;
+const isRegion = (r: unknown): r is LiveCapture["regions"][number] => isObj(r) && typeof r.id === "string" && typeof r.title === "string" && typeof r.kind === "string" && ["x", "y", "w", "h"].every((k) => Number.isFinite(r[k]));
+/** Newest picture of each screen, by screen id. Broken entries are left out. */
+export function loadLiveCaptures(project: string, store: Store | null = defaultStore()): Record<string, LiveCapture> {
+  try {
+    const parsed = JSON.parse(store?.getItem(captureKey(project)) ?? "null") as unknown;
+    if (!isObj(parsed)) return {};
+    const out: Record<string, LiveCapture> = {};
+    for (const [id, c] of Object.entries(parsed)) {
+      if (!SCREEN_ID_RE.test(id) || !isObj(c) || typeof c.artifactId !== "string" || !MOCK_ARTIFACT_ID_RE.test(c.artifactId) || typeof c.at !== "string" || Number.isNaN(Date.parse(c.at))) continue;
+      const v = isObj(c.viewport) ? c.viewport : {};
+      out[id] = {
+        artifactId: c.artifactId, name: typeof c.name === "string" ? c.name : id, at: c.at,
+        regions: Array.isArray(c.regions) ? c.regions.filter(isRegion).slice(0, 40) : [],
+        viewport: { width: Number(v.width) > 0 ? Number(v.width) : 1440, height: Number(v.height) > 0 ? Number(v.height) : 900 },
+      };
+    }
+    return out;
+  } catch { return {}; }
+}
+export function saveLiveCapture(project: string, screenId: string, capture: LiveCapture, store: Store | null = defaultStore()): boolean {
+  if (!store || !SCREEN_ID_RE.test(screenId)) return false;
+  try { store.setItem(captureKey(project), JSON.stringify({ ...loadLiveCaptures(project, store), [screenId]: capture })); return true; } catch { return false; }
+}
+
+export type LastOpen = { screenId?: string; artifactId?: string; view: "mock" | "boxes" | "diff"; step: "mock" | "riff" | "make" | "implement"; at: number };
+const lastOpenKey = (project: string) => `vibesquad.wireframe.last.v1:${project}`;
+export function loadLastOpen(project: string, store: Store | null = defaultStore()): LastOpen | null {
+  try {
+    const p = JSON.parse(store?.getItem(lastOpenKey(project)) ?? "null") as unknown;
+    if (!isObj(p)) return null;
+    const screenId = typeof p.screenId === "string" && SCREEN_ID_RE.test(p.screenId) ? p.screenId : undefined;
+    const artifactId = !screenId && typeof p.artifactId === "string" && MOCK_ARTIFACT_ID_RE.test(p.artifactId) ? p.artifactId : undefined;
+    if (!screenId && !artifactId) return null;
+    return {
+      ...(screenId ? { screenId } : null), ...(artifactId ? { artifactId } : null),
+      view: p.view === "boxes" || p.view === "diff" ? p.view : "mock",
+      step: p.step === "mock" || p.step === "make" || p.step === "implement" ? p.step : "riff",
+      at: Number.isFinite(p.at) ? (p.at as number) : 0,
+    };
+  } catch { return null; }
+}
+export function saveLastOpen(project: string, last: Omit<LastOpen, "at">, store: Store | null = defaultStore()): void {
+  try { store?.setItem(lastOpenKey(project), JSON.stringify({ ...last, at: Date.now() })); } catch { /* it only saves a click next time */ }
+}
+
+/** First line of an instruction made from the boxes: the version list shows it in plain words instead of the whole list. */
+export const BOXES_INSTRUCTION = "Rearrange this screen to match my boxes.";
+export const boxesInstruction = (name: string, cols: number, rows: number, boxes: readonly Box[]) =>
+  `${BOXES_INSTRUCTION} Keep its look and its content.\n${exportBrief(name, cols, rows, boxes)}`;
+/** A version's note as one short line. */
+export function shortNote(note: string): string {
+  if (note.startsWith(BOXES_INSTRUCTION)) return "Rearranged to match your boxes";
+  const line = note.trim().split("\n")[0];
+  return `“${line.length > 140 ? `${line.slice(0, 139)}…` : line}”`;
+}

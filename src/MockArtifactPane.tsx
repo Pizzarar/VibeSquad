@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { focusOneChat } from "./prefillOverlordChat";
 import { openOneChat } from "./openOneChat";
 import { armRiffChip, clearRiffChip, makeRiffChip, oneChatOnScreen, riffChipLabel } from "./mockRiffChip";
-import { oneChatFoldOn, type OneChatChip } from "./oneChatPrefill";
+import { getOneChatArmed, oneChatFoldOn, type OneChatChip } from "./oneChatPrefill";
 import MockFrame from "./MockFrame";
 import {
   formatCapturedAt,
@@ -95,6 +95,13 @@ export function useRiffChip({ active, current, currentArtifactId, busy, chipLabe
   // Only this pane's own chip (by identity) is cleared on the way out.
   useEffect(() => () => { clearRiffChip(chipRef.current); chipRef.current = null; }, []);
 
+  /** After a change made from chat: keep the next message pointed at the mock, unless the owner is already writing something else or another chip is waiting. */
+  const keepRiffing = () => {
+    const box = document.querySelector<HTMLTextAreaElement>("#shell-v2-overlord-chat .composer textarea");
+    if (!oneChatFoldOn("f7") || !box || box.value.trim() || getOneChatArmed().chip || getOneChatArmed().recipient) return;
+    chipRef.current = armRiffChip(makeRiffChip(chipLabel, () => busyRef.current, t => riffRef.current(t)));
+  };
+
   const armRiff = () => {
     const chip = armRiffChip(makeRiffChip(chipLabel, () => busyRef.current, t => riffRef.current(t)));
     if (!chip) { setChatOn(false); return false; }
@@ -115,7 +122,7 @@ export function useRiffChip({ active, current, currentArtifactId, busy, chipLabe
     setChatHint("Open the right-side chat panel to riff on this mock.");
   };
 
-  return { folded, chatHint, armRiff, handleOpenChat };
+  return { folded, chatHint, armRiff, handleOpenChat, keepRiffing };
 }
 
 /** The mock preview: 1440px full pages scale to the stage width ("fit") or scroll at full size ("actual"); other HTML is fluid. */

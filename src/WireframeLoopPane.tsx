@@ -1,5 +1,5 @@
 // Final-mock Wireframe: one mock drawn as Mock -> Riff -> Make -> Implement. The page owns the step; MockStation owns the data.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getDraft } from "./drafts";
 import { CapturedScreenGrid, MockStage, useRiffChip, type MockArtifactPaneProps } from "./MockArtifactPane";
 import MockFrame from "./MockFrame";
@@ -10,7 +10,8 @@ import { setOneChatChip } from "./oneChatPrefill";
 import { openOneChat } from "./openOneChat";
 import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import type { LoopStep } from "./stations/wireframeRoute";
-import { buildRequestText, loadChosenVersions, saveChosenVersion } from "./wireframeStationLogic";
+import { APP_PROJECT, captureLiveScreen, liveScreens, type LiveScreen } from "./wireframeLiveCapture";
+import { buildRequestText, loadChosenVersions, loadLiveCaptures, saveChosenVersion, shortNote } from "./wireframeStationLogic";
 
 export type WireframeLoopPaneProps = MockArtifactPaneProps & {
   project: string;
@@ -22,6 +23,14 @@ export type WireframeLoopPaneProps = MockArtifactPaneProps & {
   onCompare: () => void;
   /** What a slow request is doing, in plain words. */
   working?: string | null;
+  onStop?: () => void;
+  /** Send the instruction that just failed again. */
+  onRetry?: () => void;
+  /** Open the mock this screen already has. */
+  onContinue?: (screenId: string) => void;
+  linkedArtifactFor?: (screenId: string) => string | undefined;
+  /** Goes up when a new picture was taken, so the page rereads them. */
+  captureVersion?: number;
 };
 
 type StartKind = "screen" | "html" | "words";
@@ -96,9 +105,9 @@ function VersionPicture({ project, artifactId, version }: { project: string; art
 }
 
 function captionOf(v: MockVersion): string {
-  if (v.note) return `“${v.note}”`;
+  if (v.note) return shortNote(v.note);
   if (v.createdBy === "snapshot") return "The real screen, as captured";
-  if (isOutsideVersion(v)) return "Pasted from outside";
+  if (isOutsideVersion(v)) return v.title ? `${v.title}${v.createdAt ? `, ${formatCapturedAt(v.createdAt)}` : ""}` : "Pasted from outside";
   if (v.version === 1) return "Drawn from your description";
   return v.createdAt ? `Made ${formatCapturedAt(v.createdAt)}` : "";
 }
@@ -112,7 +121,7 @@ function screenPicture(screens: readonly UiPackScreen[], screenId?: string): UiP
 
 export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
   const {
-    project, screenId, screenName, step, onStep, onOpenBoxes, onCompare, working,
+    project, screenId, screenName, step, onStep, onOpenBoxes, onCompare, working, onStop, onRetry, onContinue, linkedArtifactFor, captureVersion = 0,
     versions, selectedVersion, busy = false, error, missingLink = false, onClearMissingLink, active = true,
     screens = [], screensLoading = false, screensError = null, currentArtifactId = null, mockHistory = [], onSelectHistoryMock,
     pendingCapture = null, onStartFreshCapture, onDismissPendingCapture, onPickScreen, onCreate, onRiff, onPin, onSelect,
@@ -129,8 +138,10 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
   const [chosenMap, setChosenMap] = useState(() => loadChosenVersions(project));
   const [localError, setLocalError] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
+  const [taking, setTaking] = useState(false);
   const [drafted, setDrafted] = useState<string | null>(null);
 
+  const fromChat = useRef(false);
   // Leaving Riff drops our chip, so the next Send in chat is never swallowed as a riff.
   const riff = useRiffChip({
     active: active && at === "riff",
@@ -138,8 +149,14 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
     currentArtifactId,
     busy,
     chipLabel: current ? `Riffing on ${name}, version ${current.version}` : "",
-    onRiff,
+    onRiff: (text) => { fromChat.current = true; onRiff(text); },
   });
+  // A change asked for in chat keeps the chat on this mock: the next message is the next change.
+  useEffect(() => {
+    if (busy || !fromChat.current || !current || at !== "riff" || !active) return;
+    fromChat.current = false;
+    riff.keepRiffing();
+  }, [busy, current?.version, at, active]);
   useEffect(() => { setLocalError(null); setDrafted(null); }, [at, currentArtifactId]);
   // A new step starts at its top, not at the last step's scroll position.
   const root = useRef<HTMLDivElement>(null);
@@ -147,6 +164,16 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
     const panel = active ? root.current?.closest(".wf-viewpanel") : null;
     if (panel) panel.scrollTop = 0;
   }, [at]);
+
+  const captures = useMemo(() => loadLiveCaptures(project), [project, captureVersion]);
+  const canCapture = project === APP_PROJECT;
+  const takePicture = async (screen: LiveScreen, startNew: boolean) => {
+    setLocalError(null);
+    setTaking(true);
+    try { await captureLiveScreen(project, screen, startNew); }
+    catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { setTaking(false); }
+  };
 
   const chosen = currentArtifactId ? versions.find((v) => v.version === chosenMap[currentArtifactId]) ?? null : null;
   const newest = [...versions].sort((a, b) => b.version - a.version);
@@ -178,7 +205,8 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
   };
 
   const problem = localError ?? error;
-  const errorLine = problem ? <div className="wfl-error" role="alert" data-testid="mock-error">{problem}</div> : null;
+  const errorLine = problem ? <div className="wfl-error" role="alert" data-testid="mock-error"><span>{problem}</span>{onRetry && error ? <button type="button" className="mock-b2" data-testid="wfl-retry" onClick={onRetry}>Try again</button> : null}</div> : null;
+  const stopButton = onStop ? <button type="button" className="mock-b2" data-testid="wfl-stop" onClick={onStop}>Stop</button> : null;
 
   if (at === "mock") {
     const startWith = (text: string) => { setLocalError(null); onCreate(text); };
@@ -210,10 +238,36 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
               {onClearMissingLink ? <button type="button" className="mock-b2" data-testid="mock-clear-missing" onClick={onClearMissingLink}>Start fresh</button> : null}
             </div>
           ) : null}
-          {busy ? <p className="wfl-quiet" role="status">{working ?? "Loading"}</p> : null}
+          {busy ? <div className="wfl-row"><span className="wfl-quiet" role="status">{working ?? "Loading"}</span>{stopButton}</div> : null}
           {errorLine}
           {start === "screen" ? (
-            <CapturedScreenGrid screens={screens} screensLoading={screensLoading} screensError={screensError} busy={busy} onPickScreen={onPickScreen} />
+            <>
+              {canCapture ? (
+                <>
+                  <p className="wfl-quiet">Pick a page. VibeSquad opens it, takes a picture of it as it looks now, and comes back here.</p>
+                  <ul className="wfl-live" data-testid="wfl-live" aria-label="Pages of this app">
+                    {liveScreens().map((s) => {
+                      const has = linkedArtifactFor?.(s.id);
+                      return (
+                        <li key={s.id}>
+                          <span className="wfl-cap"><b>{s.name}</b><span>{has ? "You have a mock of this" : captures[s.id] ? `Last picture ${formatCapturedAt(captures[s.id].at)}` : "No picture yet"}</span></span>
+                          {has && onContinue ? <button type="button" className="mock-b1" data-testid={`wfl-continue-${s.id}`} disabled={busy || taking} onClick={() => onContinue(s.id)}>Keep going</button> : null}
+                          <button type="button" className={has ? "mock-b2" : "mock-b1"} data-testid={`wfl-live-${s.id}`} aria-label={`Start a new mock from ${s.name} as it looks now`} disabled={busy || taking} onClick={() => void takePicture(s, true)}>{has ? "Start over" : "Start"}</button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              ) : !screens.length && !screensLoading && !screensError ? (
+                <p className="wfl-quiet" data-testid="wfl-no-live">There are no pictures of this project&apos;s screens yet. Paste its HTML or describe the screen instead.</p>
+              ) : null}
+              {screens.length || (!canCapture && (screensLoading || screensError)) ? (
+                <>
+                  {canCapture ? <h3 className="wfl-head"><span className="mock-px">Saved pictures</span><span className="mock-rule" aria-hidden="true" /></h3> : null}
+                  <CapturedScreenGrid screens={screens} screensLoading={screensLoading} screensError={screensError} busy={busy} onPickScreen={onPickScreen} />
+                </>
+              ) : null}
+            </>
           ) : start === "html" ? (
             <>
               <textarea className="wfl-text" data-testid="wfl-html" aria-label="Paste HTML" placeholder="Paste the whole page here" value={page} onChange={(e) => setPage(e.target.value)} />
@@ -271,7 +325,9 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
   }
 
   if (at === "implement") {
-    const today = screenPicture(screens, screenId);
+    const live = screenId ? captures[screenId] : undefined;
+    const today = live ? undefined : screenPicture(screens, screenId);
+    const page = canCapture ? liveScreens().find((s) => s.id === screenId) : undefined;
     if (!chosen) {
       return (
         <div ref={root} className="wfl wfl-make" data-testid="wfl-implement">
@@ -286,8 +342,11 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
       <div ref={root} className="wfl wfl-make" data-testid="wfl-implement">
         <ul className="wfl-pair" aria-label="Before and after">
           <li className="wfl-card">
-            {today ? <img className="wfl-pic wfl-shot" src={today.pngUrl} alt={`${name} as it looks today`} /> : <div className="wfl-pic"><span className="wfl-pic-note">No picture of this screen has been captured.</span></div>}
-            <span className="wfl-cap"><b>Today</b><span>{today ? `Captured ${formatCapturedAt(today.capturedAt)}` : ""}</span></span>
+            {live ? <VersionPicture project={project} artifactId={live.artifactId} version={{ version: 1, createdBy: "snapshot" }} /> : today ? <img className="wfl-pic wfl-shot" src={today.pngUrl} alt={`${name} as it looks today`} /> : <div className="wfl-pic"><span className="wfl-pic-note">No picture of this screen has been captured.</span></div>}
+            <div className="wfl-row">
+              <span className="wfl-cap"><b>Today</b><span>{live ? `Picture taken ${formatCapturedAt(live.at)}` : today ? `Captured ${formatCapturedAt(today.capturedAt)}` : ""}</span></span>
+              {page ? <button type="button" className="mock-b2" data-testid="wfl-recapture" disabled={taking} onClick={() => void takePicture(page, false)}>Take a new picture</button> : null}
+            </div>
           </li>
           <li className="wfl-card" data-picked="true">
             <VersionPicture project={project} artifactId={currentArtifactId} version={chosen} />
@@ -320,19 +379,21 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
         <div className="wfl-row">
           <span className="wfl-line" role="status">
             {`Version ${current.version}. `}
-            {working ?? (
+            {working ?? (busy ? "Loading" : (
               <button type="button" className="wfl-link" data-testid="mock-riff-arm" disabled={busy} onClick={() => { if (riff.folded) riff.armRiff(); else void riff.handleOpenChat(); }}>
                 Say the next change in chat.
               </button>
-            )}
+            ))}
           </span>
+          {stopButton}
+          <button type="button" className="mock-b2" data-testid="wfl-draw" disabled={busy} onClick={onOpenBoxes}>Draw a change</button>
           <button type="button" className="mock-b2" data-testid="mock-undo" disabled={busy || prev === null} onClick={() => prev !== null && onSelect(prev)}>Undo</button>
           <button type="button" className="mock-b1" data-testid="wfl-to-make" disabled={busy} onClick={() => onStep("make")}>Pick one</button>
         </div>
         {riff.chatHint ? <div className="wfl-quiet" role="status" data-testid="mock-chat-hint">{riff.chatHint}</div> : null}
         {errorLine}
         <div className="wfl-tools" role="group" aria-label="Preview options">
-          <span className="wfl-quiet">{`${isOutsideVersion(current) ? "From outside. " : ""}${scriptsAllowed ? "Scripts are on." : "Scripts are off."}`}</span>
+          <span className="wfl-quiet">{`${isOutsideVersion(current) && !current.title ? "From outside. " : ""}${scriptsAllowed ? "Scripts are on." : "Scripts are off."}`}</span>
           {scriptsAllowed
             ? onPauseScripts ? <button type="button" className="mock-t" data-testid="mock-pause-scripts" onClick={() => onPauseScripts(current.version)}>Turn off</button> : null
             : onRunScripts ? <button type="button" className="mock-t" data-testid="mock-run-scripts" onClick={() => onRunScripts(current.version)}>Run scripts</button> : null}
