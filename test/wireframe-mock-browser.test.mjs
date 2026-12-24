@@ -473,3 +473,25 @@ test("Wireframe final-mock: a mock from pasted HTML or a description is a screen
     assert.doesNotMatch(await body.innerText(), /Unlinked mock/);
   });
 });
+
+test("Wireframe final-mock: every screen drawn on in this project stays in the picker after a reload", { skip, timeout: 90_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 80_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const api = makeApi();
+    api.state.screens = false;
+    const { page } = await openPage({ label: "wireframe-saved-boxes", ...contextFor(api, { width: 1440, height: 900 }) });
+    await openWireframe(page, baseUrl);
+    await page.evaluate(() => {
+      const box = { id: "b1", title: "My raid list", kind: "list", x: 0, y: 0, w: 6, h: 4, intent: "", steer: [] };
+      const saved = JSON.stringify({ v: 1, data: { name: "Mine", cols: 24, rows: 16, boxes: [box], versions: [], riffs: [], pinned: false, ver: null } });
+      for (const key of ["vibesquad:new-screen", "vibesquad:new-screen-2", "other:not-mine", "vibesquad:sub:not-mine-either"]) localStorage.setItem(`vibesquad.wireframe.v1:${key}`, saved);
+      localStorage.setItem("vibesquad.wireframe.mockHistory.v1:vibesquad", JSON.stringify({ v: 1, history: { "new-screen-3": ["ma_old"] } })); // its link was cleared
+    });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openWireframe(page, baseUrl);
+    const picker = page.getByTestId("wf-screen-picker");
+    assert.deepEqual((await picker.locator("option").allTextContents()).filter((s) => s !== "Pick a screen"), ["Blank", "New Screen", "New Screen 2", "New Screen 3"]);
+    await picker.selectOption("new-screen");
+    await page.getByTestId("wf-view-boxes").click();
+    await page.locator('[data-grid-slot="new-screen"] [data-box]').filter({ visible: true }).waitFor();
+  });
+});

@@ -16,6 +16,7 @@ import {
   linkedArtifactForScreen,
   linkedScreenForArtifact,
   loadScreenMockHistory,
+  madeScreenIds,
   screenLabel,
   unlinkScreenMock,
 } from "../wireframeStationLogic";
@@ -369,7 +370,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     if (inMockFrame) {
       // Only this project's own screens: the samples are VibeSquad's, so one shows up only if the owner drew on it here.
       for (const s of BASE_SCREENS) if (s.id === BLANK_SCREEN || hasSavedBoxes(props.project, s.id)) map.set(s.id, s.label);
-      for (const id of Object.keys(loadMockLinks(props.project))) if (!map.has(id)) map.set(id, displayLabel(id));
+      for (const id of madeScreenIds(props.project)) if (!map.has(id)) map.set(id, displayLabel(id));
     } else for (const s of BASE_SCREENS) map.set(s.id, s.label);
     for (const s of uiPackScreens) {
       if (!map.has(s.screenId)) map.set(s.screenId, s.name);
