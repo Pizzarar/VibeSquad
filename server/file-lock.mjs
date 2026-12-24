@@ -53,7 +53,7 @@ const isDeletePending = (e) => e?.code === "EPERM" || e?.code === "EACCES";
 /** Opt-in for locks without an age cutoff. Only compare stable OS identities,
  * never a start time estimated by subtracting elapsed seconds from Date.now(). */
 let ownStart;
-function processStart(pid) {
+export function processStart(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (pid === process.pid && ownStart) return ownStart;
   let id;
@@ -77,13 +77,13 @@ function processStart(pid) {
 }
 
 const sameLock = (a, b) => (!a || !b ? !a && !b :
-  a.pid === b.pid && a.startedAt === b.startedAt && a.token === b.token && a.processStart === b.processStart);
+  a.pid === b.pid && a.startedAt === b.startedAt && a.token === b.token && a.processStart === b.processStart && a.bootId === b.bootId);
 
 /** Stale = holder pid dead, or held longer than staleMs; an unreadable lock is stale only once its mtime is old. */
-function isStale(info, mtime, { staleMs, alive, checkProcessStart }) {
+export function isLockStale(info, mtime, { staleMs, alive = pidAlive, checkProcessStart, getProcessStart = processStart }) {
   if (!info) return Date.now() - mtime > UNREADABLE_GRACE_MS;
   if (checkProcessStart && typeof info.processStart === "string" && info.processStart) {
-    const current = processStart(info.pid);
+    const current = getProcessStart(info.pid);
     if (current && current !== info.processStart) return true;
   }
   if (info.pid === process.pid) return false; // re-entry or another task here
@@ -98,7 +98,7 @@ function isStale(info, mtime, { staleMs, alive, checkProcessStart }) {
  * fresh pid liveness check. Returns true when the lock is gone (retry the create now), false to keep waiting.
  * Exported for tests.
  */
-export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_STALE_MS, alive = pidAlive, checkProcessStart } = {}) {
+export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_STALE_MS, alive = pidAlive, checkProcessStart, getProcessStart = processStart } = {}) {
   const reap = `${lockFile}.reap`;
   let guarded = false;
   try {
@@ -117,7 +117,7 @@ export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_S
     if (mtime !== seenMtime) return false; // rewritten or re-created since we judged it
     const now = readLock(lockFile);
     if (!sameLock(now, seen)) return false; // a different holder, or it became readable: judge it afresh
-    if (!isStale(now, mtime, { staleMs, alive, checkProcessStart })) return false; // e.g. the holder pid answers again
+    if (!isLockStale(now, mtime, { staleMs, alive, checkProcessStart, getProcessStart })) return false; // e.g. the holder pid answers again
     rmSync(lockFile, { force: true });
     return true;
   } finally {
@@ -165,7 +165,7 @@ function lockAttempt(targetPath, { timeoutMs, staleMs, alive, checkProcessStart,
     if (Date.now() >= deadline) throw timedOut(info);
     const mtime = mtimeOf(lockFile);
     if (mtime === null) return "retry"; // vanished between create and stat
-    if (!isStale(info, mtime, staleOptions)) return "wait";
+    if (!isLockStale(info, mtime, staleOptions)) return "wait";
     return reapStaleLock(lockFile, info, mtime, staleOptions) ? "retry" : "wait";
   }
 

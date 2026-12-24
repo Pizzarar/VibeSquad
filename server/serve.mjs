@@ -3,13 +3,16 @@ import { createServer, get } from "node:http";
 import { guardHandler, installUncaughtGuard } from "./safe-handler.mjs";
 import { createServer as createHttpsServer } from "node:https";
 import { createServer as createTcpServer } from "node:net";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { openUrlPosix } from "./open-url.mjs";
 import { startLoopLagMonitor } from "../runner/loop-lag.mjs";
 import { sharedSchedules, vsHome } from "./schedules.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
-import { extname, join, normalize, resolve, sep } from "node:path";
+import { dirname, extname, join, normalize, resolve, sep } from "node:path";
+import { isLockStale, processStart, reapStaleLock } from "./file-lock.mjs";
+import { pidAlive, readLock, tryCreateLock } from "../runner/lock.mjs";
 import {
   createVibesquadMiddleware,
   handleAndroidApk,
@@ -492,7 +495,133 @@ server.on("error", async (e) => {
 });
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename);
 
+export const SERVER_LOCK_HELD = "SERVER_LOCK_HELD";
+const SERVER_LOCK_RETRIES = 4;
+let activeServerLock = null;
+
+export function serverLockPath(homeDir = vsHome()) {
+  return join(homeDir, "studio-scheduler", "server.lock");
+}
+
+export function getServerLockState() {
+  return {
+    held: Boolean(activeServerLock?.stillOwned()),
+    bootId: activeServerLock?.bootId ?? null,
+    file: activeServerLock?.file ?? null,
+  };
+}
+
+/**
+ * Process-lifetime exclusivity lock (`<vsHome>/studio-scheduler/server.lock`, H-1 / M3).
+ * Reuses server/file-lock.mjs semantics (staleMs: Infinity, checkProcessStart: true):
+ * an unknown processStart is never death; reaps only on !pidAlive or a processStart mismatch.
+ */
+export function acquireServerLock({
+  homeDir = vsHome(),
+  bootId = randomUUID(),
+  alive = pidAlive,
+  getProcessStart = processStart,
+} = {}) {
+  const lockFile = serverLockPath(homeDir);
+  mkdirSync(dirname(lockFile), { recursive: true });
+  const start = getProcessStart(process.pid);
+  const body = { bootId, ...(start ? { processStart: start } : {}) };
+  const staleOptions = { staleMs: Infinity, alive, checkProcessStart: true, getProcessStart };
+
+  const heldError = (info) =>
+    Object.assign(
+      new Error(`${SERVER_LOCK_HELD}: server lock ${lockFile} is held by live process pid=${info?.pid ?? "unknown"} bootId=${info?.bootId ?? "unknown"}`),
+      { code: SERVER_LOCK_HELD, lockFile, holder: info ?? null },
+    );
+
+  for (let attempt = 0; attempt <= SERVER_LOCK_RETRIES; attempt++) {
+    if (tryCreateLock(lockFile, process.pid, { body })) {
+      const stillOwned = () => {
+        const now = readLock(lockFile);
+        return now?.pid === process.pid && now?.bootId === bootId;
+      };
+      const release = () => {
+        if (stillOwned()) rmSync(lockFile, { force: true });
+        if (activeServerLock === handle) activeServerLock = null;
+      };
+      const handle = { file: lockFile, bootId, pid: process.pid, processStart: start, stillOwned, release };
+      activeServerLock = handle;
+      return handle;
+    }
+    let mtime = null;
+    try {
+      mtime = statSync(lockFile).mtimeMs;
+    } catch {
+      mtime = null;
+    }
+    if (mtime === null) continue;
+    const info = readLock(lockFile);
+    if (!isLockStale(info, mtime, staleOptions)) throw heldError(info);
+    if (reapStaleLock(lockFile, info, mtime, staleOptions)) continue;
+    const after = readLock(lockFile);
+    let afterMtime = null;
+    try {
+      afterMtime = statSync(lockFile).mtimeMs;
+    } catch {
+      afterMtime = null;
+    }
+    if (afterMtime === null) continue;
+    if (!isLockStale(after, afterMtime, staleOptions)) throw heldError(after);
+  }
+  throw heldError(readLock(lockFile));
+}
+
+/**
+ * Acquire server.lock before starting the runner lifecycle, wave migration, boot reconcile, or wave routes (H-1 / M3).
+ * If a live holder owns the lock, exits immediately via `onLockHeld` without touching the runner or any state.
+ */
+export async function bootServerWithLock({
+  homeDir = vsHome(),
+  bootId,
+  alive,
+  getProcessStart,
+  startRunner = () => {},
+  migrateWaves = () => {},
+  reconcileWaves = () => {},
+  enableWaveRoutes = () => {},
+  onLockHeld = (err) => {
+    console.error(err?.message ?? String(err));
+    process.exit(1);
+  },
+} = {}) {
+  let lock;
+  try {
+    lock = acquireServerLock({ homeDir, bootId, alive, getProcessStart });
+  } catch (err) {
+    if (err?.code === SERVER_LOCK_HELD) {
+      onLockHeld(err);
+      return null;
+    }
+    throw err;
+  }
+  await startRunner(lock);
+  await migrateWaves(lock);
+  await reconcileWaves(lock);
+  await enableWaveRoutes(lock);
+  return lock;
+}
+
 if (isMain) {
+  let serverLock;
+  try {
+    serverLock = acquireServerLock({ homeDir: vsHome() });
+  } catch (err) {
+    console.error(err?.code === SERVER_LOCK_HELD ? err.message : `Failed to acquire server.lock: ${err?.message ?? err}`);
+    process.exit(1);
+  }
+  const releaseServerLock = () => {
+    try {
+      serverLock.release();
+    } catch {}
+  };
+  process.once("exit", releaseServerLock);
+  server.once("close", releaseServerLock);
+  server.once("error", releaseServerLock);
   try {
     installVsShim();
   } catch {}
