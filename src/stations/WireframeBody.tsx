@@ -21,6 +21,7 @@ import {
   unlinkScreenMock,
 } from "../wireframeStationLogic";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../ShellV2StationFrame";
+import { openAgent } from "../panes";
 import { LOOP_STEPS, resolveWireframeRoute, type LoopStep, type WireframeView } from "./wireframeRoute";
 
 const VIEWS: readonly { id: WireframeView; label: string }[] = [
@@ -246,6 +247,13 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   takenIds.current = [...Object.keys(linkedOverrides).filter((id) => linkedOverrides[id]), ...visitedSlots.flatMap((s) => (s.kind === "screen" ? [s.screenId] : []))];
   const freshScreen = () => freshMockScreenId(props.project, takenIds.current);
 
+  const syncWireframeUrl = (screenId?: string, artifactId?: string) => {
+    if (!inMockFrame) return;
+    if (screenId) openAgent(`wireframe:${screenId}`);
+    else if (artifactId) openAgent(`wireframe:mock:${artifactId}`);
+    else openAgent("station:wireframe");
+  };
+
   /** New look: Mock, Boxes and Diff always show one screen, so a mock that came from none gets its own. */
   const openOwnScreen = (artifactId: string, step: LoopStep) => {
     const screenId = linkedScreenForArtifact(props.project, artifactId)
@@ -260,6 +268,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     });
     setStep(`screen:${screenId}`, step);
     setHistoryVersion((v) => v + 1);
+    syncWireframeUrl(screenId);
   };
 
   const handleArtifactId = (id: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null; ownScreen?: boolean }) => {
@@ -283,6 +292,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
       setActiveScreenId(pickedScreen);
       ensureSlot(screenSlot(pickedScreen));
       setHistoryVersion((v) => v + 1);
+      syncWireframeUrl(pickedScreen);
       return;
     }
     if (activeScreenId) {
@@ -295,6 +305,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     } else {
       setUnlinkedArtifactId(id);
       ensureSlot(unlinkedSlot(id));
+      syncWireframeUrl(undefined, id);
     }
   };
 
@@ -306,6 +317,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     ensureSlot(screenSlot(pickedScreenId));
     setStep(`screen:${pickedScreenId}`, "riff");
     setView("mock");
+    syncWireframeUrl(pickedScreenId);
   };
 
   const handleSelectHistoryMock = (screenId: string, artifactId: string) => {
@@ -336,6 +348,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     setUnlinkedArtifactId(undefined);
     setActiveScreenId(nextScreenId);
     ensureSlot(screenSlot(nextScreenId));
+    syncWireframeUrl(nextScreenId);
   };
 
   const openView = (next: WireframeView, fresh = false) => {

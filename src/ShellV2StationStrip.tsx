@@ -104,7 +104,7 @@ function stationAccent(id: string): CSSProperties {
   return { "--station-accent": `hsl(${Math.abs(hash) % 360} 82% 58%)` } as CSSProperties;
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, mockBar, onNeedsProject }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, overviewRequest, mockBar, onNeedsProject, onStationOpen }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
@@ -120,6 +120,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   overviewRequest?: number;
   /** No project is chosen (Home): opens the last used one, for a station that works on a project. */
   onNeedsProject?: () => void;
+  /** New look: called when a station is opened so Home/Decide/Return exit and the URL tracks the station. */
+  onStationOpen?: (stationId: string) => void;
   /** Final mock skin: renders a single 50px top bar spanning left chrome, station tabs + More, and right cluster. */
   mockBar?: MockBarChrome;
 }) {
@@ -208,20 +210,21 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     window.addEventListener(SHOW_DECIDE_EVENT, onShowDecide);
     return () => window.removeEventListener(SHOW_DECIDE_EVENT, onShowDecide);
   }, [setHiddenByDecide]);
-  // The Timeline leads to Feature pages, so in the new look's cockpit it goes in the URL: Back from a feature then lands on it.
+  // In the new look, every station goes into the URL via the existing pane route so reload, Back/Forward and pasted addresses work.
   const timelineInUrl = isMock && cockpit;
   const showStation = useCallback((stationId: string) => {
     const openProject = !project && !NO_PROJECT_STATIONS.has(stationId) ? onNeedsProject : undefined;
     openProject?.();
-    if ((timelineInUrl || openProject) && stationId === "timeline") {
+    if (isMock || (openProject && stationId === "timeline")) {
       commitSelection(undefined);
-      openAgent("station:timeline");
+      openAgent(`station:${stationId}`);
+      if (isMock) onStationOpen?.(stationId);
     } else {
       commitSelection({ id: stationId, routeId });
     }
     setHiddenByDecide(false);
     setOverviewStation(true);
-  }, [timelineInUrl, project, onNeedsProject, routeId, commitSelection, setHiddenByDecide]);
+  }, [isMock, project, onNeedsProject, onStationOpen, routeId, commitSelection, setHiddenByDecide]);
   useEffect(() => {
     const onOpenStation = (event: Event) => {
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
@@ -242,20 +245,22 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   useEffect(() => {
     const onPop = () => {
       const p = new URLSearchParams(location.search);
-      if (p.get("view") === "home") {
+      const view = p.get("view");
+      if (view === "home" || view === "decisions" || view === "return") {
         const active = readActiveTab();
         commitSelection(active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined);
         setBackedOutTab(null);
+        if (view === "decisions" || view === "return") setHiddenByDecide(true);
         return;
       }
       const urlAgent = p.get("agent");
       if (urlAgent && resolveTabKind(urlAgent)) {
         const cur = selectionRef.current;
-        if (cur?.id === "__closed__" && cur.routeId === urlAgent) commitSelection(undefined);
+        if (cur?.id === "__closed__") commitSelection(undefined);
         setBackedOutTab(null);
         setHiddenByDecide(false);
-      } else if (timelineInUrl && !urlAgent && !p.get("view")) {
-        // Back past the Timeline: its tab is still the active one, so close it here or this step would do nothing.
+      } else if (timelineInUrl && !urlAgent && !view) {
+        // Back past the station: its tab is still the active one, so close it here or this step would do nothing.
         const active = readActiveTab();
         if (active && resolveTabKind(active)) {
           commitSelection({ id: "__closed__", routeId: active });
@@ -273,9 +278,19 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     onDirectionOpened();
   }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit, commitSelection]);
   const [host, setHost] = useState<Element | null>(null);
+  const [dismissedMissingStation, setDismissedMissingStation] = useState<string | null>(null);
   const chosen = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
-  // The new look has no Build page: a project with no page open shows its Timeline. The selection itself stays closed, so Back and Forward still work.
-  const selected = timelineInUrl && (!chosen || chosen === "__closed__") ? "timeline" : chosen;
+  const unknownStationId = isMock && cockpit && route?.kind === "station" && route.stationId && !selection && !orderedTabs.some(item => item.id === route.stationId)
+    ? route.stationId
+    : null;
+  // The new look has no Build page: a project with no page open (or a dead station address) shows Timeline. The selection itself stays closed, so Back and Forward still work.
+  const selected = timelineInUrl && (!chosen || chosen === "__closed__" || !!unknownStationId) ? "timeline" : chosen;
+  const missingStationNotice = unknownStationId && dismissedMissingStation !== routeId ? (
+    <div className="shell-v2-missing-notice" role="status" data-testid="station-missing-notice">
+      <span>{`Couldn't find the "${unknownStationId}" page. Showing Timeline instead.`}</span>
+      <button type="button" className="mock-t" onClick={() => setDismissedMissingStation(routeId)}>Dismiss</button>
+    </div>
+  ) : null;
   const matchedTab = selected ? orderedTabs.find(item => item.id === selected) : undefined;
   const tab = matchedTab ?? stationTabs[0];
   // Final mock: a Feature page is opened from the Timeline, so that tab stays lit. Home and Decide are not the cockpit, so it never lights there.
@@ -724,9 +739,10 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       <ShellV2TryPanel projectId={null} />
     </section>
   ) : <ShellV2StationFrame
-    key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
+    key={JSON.stringify([project?.id, tab.id, tab.id === "wireframe" ? "" : routeId])} tab={tab} station={station}
     project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner} hideTitle={cockpit}
     hidden={panelHidden}
+    notice={missingStationNotice}
     screenId={tab.id === route?.kind ? route?.screenId : undefined}
     artifactId={tab.id === route?.kind ? route?.artifactId : undefined} />) : null;
 

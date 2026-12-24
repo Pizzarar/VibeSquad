@@ -582,10 +582,13 @@ type Props = {
   banners?: ReactNode;
   /** App's URL routing generation: bumps on popstate so BoringAde re-derives mode + selection from the URL (B1). */
   navGen?: number;
+  /** Requested ?team= that no longer exists, shown as a plain notice with a Dismiss button. */
+  missingProject?: string | null;
+  onDismissMissingProject?: () => void;
 };
 
 
-export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanFlip = false, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, overlordError = null, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
+export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanFlip = false, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, overlordError = null, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0, missingProject = null, onDismissMissingProject }: Props) {
   // U1: a reload / shared link restores the screen its URL names: an empty Desk slot card (?slot=) or an Overview sub-tab (?tab=).
   const [url0] = useState(() => (typeof location === "undefined" ? null : parseUrlState(location.search)));
   // U1 r2 (Review-Gemini Major 1/2): the URL's ?slot= / ?tab= name a screen of the URL's team only. Mounting on another view (a cold
@@ -1599,6 +1602,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // App provides its health banners as siblings in a fragment.
   const bannerItems = Children.toArray(isValidElement<{ children: ReactNode }>(banners) && banners.type === Fragment
     ? banners.props.children : banners);
+  const missingProjectNotice = missingProject && view ? (
+    <div className="shell-v2-missing-notice" role="status" data-testid="project-missing-notice">
+      <span>{`Couldn't find the project "${missingProject}". Showing ${view.team.name || view.team.id} instead.`}</span>
+      {onDismissMissingProject && <button type="button" className="mock-t" onClick={onDismissMissingProject}>Dismiss</button>}
+    </div>
+  ) : null;
   const exposure = bannerItems.find(banner => isValidElement<{ className?: string }>(banner)
     && banner.props.className === "exposed-network-banner");
   const squadState: "idle" | "busy" = view && !activeAsleep && (view.running ?? 0) > 0 ? "busy" : "idle";
@@ -1864,6 +1873,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         onProject={openProjectOverview} onNewProject={ownerCanEdit ? onNewSquad : undefined} onSettings={onSettings} onSuccessor={onSuccessor}
         onHome={owner ? () => setMode("home") : undefined}
         onNeedsProject={mockSingleBar && mode === "home" && view ? () => openProjectOverview(view.team.id) : undefined}
+        onStationOpen={mockSingleBar ? () => { if (mode === "home" || mode === "decisions" || mode === "return") setMode("project"); } : undefined}
         onSearch={() => openOverlay("palette")}
         onSearchChats={() => openOverlay("search")}
         onShortcuts={() => openOverlay("shortcuts")}
@@ -1881,7 +1891,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         decideMode={mode === "decisions"}
         setSelected={setShellCardId}
         cockpit={cockpit ? {
-          mainRef, banners: <>{!mockSingleBar && bannerItems.filter(banner => banner !== exposure)}{!mockSingleBar && asleepBar}</>,
+          mainRef, banners: <>{missingProjectNotice}{!mockSingleBar && bannerItems.filter(banner => banner !== exposure)}{!mockSingleBar && asleepBar}</>,
           exposure,
           overview: overviewOpen ? projectView : undefined,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],
