@@ -46,6 +46,7 @@ const options = (viewport, { decisions = [] } = {}) => ({
       if (pathname.includes("/scheduler/")) return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
       if (pathname.endsWith("/leave")) return route.fulfill({ json: { ok: true, projects: [] } });
       if (pathname.includes("/conference/")) return route.fulfill({ json: { ok: true, rooms: [] } });
+      if (pathname.endsWith("/timeline-promises")) return route.fulfill({ json: { promises: [] } });
       return route.fulfill({ json: { ok: true } });
     }],
   ],

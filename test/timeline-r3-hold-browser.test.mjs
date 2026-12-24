@@ -82,6 +82,7 @@ async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, 
           if (u.pathname.endsWith("/leave")) return r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: true }] } });
           if (u.pathname.endsWith("/return")) return r.fulfill({ json: { projects: [] } });
           if (u.pathname.endsWith("/log")) return r.fulfill({ json: [] });
+          if (u.pathname.endsWith("/__vibesquad/timeline-promises")) return r.fulfill({ json: { promises: [] } });
           return r.fulfill({ json: { ok: true } });
         }],
         [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
