@@ -228,6 +228,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const [ctxPanelOpen, toggleCtxPanel] = useContextPanel();
   // One Chat's Tools panel: open state lives here only, so chatOnly still leaves the shared dock/panel state alone.
   const [toolsOpen, setToolsOpen] = useState(false);
+  const drawerRef = useRef<HTMLElement>(null);
   const toolsButton = useRef<HTMLButtonElement>(null);
   const toolsId = useId();
   const toolsDocked = useContext(MockChatContext) !== null; // new look: under the conversation, not over it
@@ -235,6 +236,25 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     setToolsOpen(false);
     toolsButton.current?.focus();
   };
+  useEffect(() => {
+    if (!compactOverlordChat || !toolsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      const aside = drawerRef.current;
+      if (!aside) return;
+      // Focus inside the drawer is handled by <aside>'s onKeyDown (leaving inputs/dialogs inside Tools alone).
+      if (e.target instanceof Node && aside.contains(e.target)) return;
+      const panel = aside.querySelector<HTMLElement>(".chat-tools-panel");
+      if (!panel || panel.checkVisibility?.({ visibilityProperty: true }) === false) return;
+      if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
+      if (e.target instanceof Element && e.target.closest(".shell-v2-cockpit-menu[open], [data-owns-escape]")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeTools();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [compactOverlordChat, toolsOpen]);
   const isBs = isBrainstormAgent(agent);
   const isTopicBs = isTopicBrainstorm(agent);
   const { team, laneId: resolvedLaneId } = teamForAgent(agent);
@@ -766,6 +786,7 @@ ${draft}`);
   return (
     <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly || stickyDecisions, sticky: stickyDecisions && !decisionsInRail, decisionStates, pinnedAnswerId: pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
     <aside
+      ref={drawerRef}
       className={boringChat ? "drawer boring-drawer" : "drawer"}
       style={boringChat ? (boringChatVars(agent) as CSSProperties) : undefined}
       tabIndex={compactOverlordChat && toolsOpen && toolsDocked ? -1 : undefined /* a click on a message keeps focus in the chat, so Esc still closes Tools */}
