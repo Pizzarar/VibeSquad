@@ -539,7 +539,8 @@ export function buildFeatureDetailModel(input: {
       workIds: [],
       proposalId: null,
       proposalRevision: null,
-      askContext: `About feature ${featureKey}: `,
+      // The name is unknown here, so the id is the only way for the Overlord to tell which one is meant.
+      askContext: `About a feature that would not open (its id is ${featureKey.replace(/^.*:/, "")}): `,
     };
   }
 

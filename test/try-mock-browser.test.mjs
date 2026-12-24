@@ -343,6 +343,11 @@ test("Try mock: polling offers a new build without loading it, Switch waits for 
     assert.equal(await monitor.locator("iframe").count(), 2);
     await page.waitForTimeout(200);
     await shot("try-compare-dark-1920x1040");
+    assert.deepEqual((await monitor.locator(".try-mock-side").allInnerTexts()).map(s => s.trim()), ["This build", "Last build"], "both sides are named");
+    await monitor.getByRole("toolbar", { name: "Marking tools" }).getByRole("button", { name: "Play", exact: true }).click();
+    await page.waitForTimeout(100);
+    assert.equal(await monitor.locator("iframe").count(), 2, "Play keeps comparing");
+    assert.equal(await button("Stop comparing").count(), 1);
     await button("Stop comparing").click();
     await monitor.locator(".try-mock-verdict").getByRole("button", { name: "Keep it" }).click();
     await monitor.getByText("You kept this build").waitFor();

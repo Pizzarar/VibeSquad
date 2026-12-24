@@ -290,6 +290,7 @@ test("buildFeatureDetailModel: planned and unknown features omit empty sections 
     live: true,
   });
   assert.equal(missing.found, false);
+  assert.doesNotMatch(missing.askContext, /\b(work|next|promise|proposal):/, "no raw feature key in the chat box");
 });
 
 test("buildFeatureDetailModel: stalled/errored feature uses bad stage tone", () => {
@@ -973,6 +974,7 @@ test("Feature page: a failed load says so and Retry loads it at once", { skip, t
     // Still failing: the message stays, and the next press is not dropped even though it follows within a second.
     await page.getByTestId("fd-retry").click();
     await page.getByTestId("fd-retry").getByText("Retry").waitFor();
+    await page.getByTestId("fd-load-error").getByText("Still couldn't load this feature. Check that VibeSquad is running").waitFor();
     down = false;
     await page.getByTestId("fd-retry").click();
     await page.getByTestId("fd-title").waitFor({ timeout: 5_000 });
