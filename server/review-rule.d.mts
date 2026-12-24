@@ -12,9 +12,11 @@ export type ReviewRule = {
   order: string[];
   reviewers: string[];
   self: { family: string; provider: string; capFamilies: string[] }[];
+  pair?: { family: string; provider: string; capFamilies: string[] }[];
 };
 export function writerTokensOf(writers: unknown): unknown[];
-export function reviewRuleFor(writers: string | readonly (string | null | undefined)[] | null | undefined, opts?: { chain?: readonly string[]; ladder?: object; role?: string; routeOf?: (route: string) => string }): ReviewRule;
+export function pairReviewWriters(writers: string | readonly (string | null | undefined)[] | null | undefined, opts?: { stakes?: string; writersUnresolved?: boolean }): string[] | null;
+export function reviewRuleFor(writers: string | readonly (string | null | undefined)[] | null | undefined, opts?: { chain?: readonly string[]; ladder?: object; role?: string; routeOf?: (route: string) => string; stakes?: string; allowPair?: boolean }): ReviewRule;
 export function andList(items: readonly string[]): string;
 export function renderReviewRule(): string;
 export const WRITER_BLOCK: string;

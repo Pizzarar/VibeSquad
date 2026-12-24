@@ -18,9 +18,9 @@ import path from "node:path";
 import { isTemporaryExclusion } from "./headroom-spill.mjs";
 import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, disabledRoutePools, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
-import { isReviewerAgent } from "./verdict.mjs";
+import { CROSS_LABEL, isReviewerAgent, parseCrossStamp } from "./verdict.mjs";
 import { isGitWriteLongOption } from "../runner/git-guard.mjs";
-import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
+import { crossCapFamilies as ruleCrossCapFamilies, pairReviewWriters, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 import { normalizeStakes, stakesTier, reviewModelRequiresTierA } from "./stakes-ladder.mjs";
 
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
@@ -1267,10 +1267,36 @@ export function claudeCrossVerdict(opts = {}) {
  * runs and a meta patch may not write it) on a claude-cross Review: before(agent.create) stamps it, agent.created reads it
  * to queue the Gemini spot-check with the reviewer's id.
  */
-export const CLAUDE_CROSS_LABEL = "vs.claude-cross";
+export const CLAUDE_CROSS_LABEL = CROSS_LABEL;
 
-/** Only explicit self or owner-waived stamps change the legacy cross mode. */
-const crossMode = (mode) => (mode === "waived" || mode === "self" ? mode : "cross");
+/**
+ * Pair cross-review admission (idea-3583): whether a `family` reviewer on `reviewerModel` may review
+ * a mixed-writer range (2+ known writer families, non-tierA-security, none unresolved) as `mode=pair`.
+ * Each reviewer reviews the FULL base..tip; verdict & push-guard require every writer family present to
+ * be covered by a PASS from another present family at the same base and tip.
+ * @param {{family?: string, reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean}} [opts]
+ * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "pair", family: string}}
+ */
+export function pairReviewVerdict({ family = "", reviewerModel = "", stakes = "", writers = [], writersUnresolved = false } = {}) {
+  const fam = canonicalFamily(family);
+  const no = (reason, reviewer = "") => ({ ok: false, reason, reviewer, mode: /** @type {""} */ (""), family: fam });
+  const pairWriters = pairReviewWriters(writers, { stakes, writersUnresolved });
+  if (!pairWriters) return no(writersUnresolved ? "writer-family-unknown" : "pair-ineligible");
+  if (!fam || !pairWriters.includes(fam)) return no(`writer-not-${fam || "?"}`);
+  const reviewer = familyModelKeyOf(fam, reviewerModel);
+  if (!reviewer) return no("reviewer-model-unknown");
+  if (MODEL_FAMILIES[fam]?.tierAOnlyReviewLines && reviewModelRequiresTierA(reviewerModel, stakes)) {
+    return no(MODEL_FAMILIES[fam].tierAOnlyReviewReason ?? "reviewer-model-tierA-only", reviewer);
+  }
+  const { tierAArms } = familyLines(fam);
+  const lines = familyReviewLines(fam, stakes);
+  if (!lines.length) return no("reviewer-model-unknown", reviewer);
+  if (isTierAStakes(stakes) && !lines.includes(reviewer) && !tierAArms.includes(reviewer)) return no(`tierA-no-${reviewer}`, reviewer);
+  return { ok: true, reason: "", reviewer, mode: "pair", family: fam };
+}
+
+/** Only explicit self, pair or owner-waived stamps change the legacy cross mode. */
+const crossMode = (mode) => (mode === "waived" || mode === "self" || mode === "pair" ? mode : "cross");
 
 /** B3: a cross-line family token ("" / unknown = claude, the idea-1798 label had none). */
 const crossFamily = (family) => canonicalFamily(family) || DEFAULT_REVIEW_FAMILY;
@@ -1288,24 +1314,7 @@ export function claudeCrossLabelText({ family = DEFAULT_REVIEW_FAMILY, reviewer 
 
 /** Parse a CLAUDE_CROSS_LABEL value; null when it is not one. `family` = "claude" when the label names none (idea-1798). */
 export function parseClaudeCrossLabel(raw) {
-  const out = {};
-  for (const tok of clean(String(raw ?? "")).split(/\s+/)) {
-    const i = tok.indexOf("=");
-    if (i > 0) out[tok.slice(0, i)] = tok.slice(i + 1);
-  }
-  if (!out.reviewer || !out.branch) return null;
-  // B3: a family token naming no known family is not a cross-line label (fail closed: no spot-check, no grant read).
-  if (out.family !== undefined && !canonicalFamily(out.family)) return null;
-  return {
-    family: crossFamily(out.family),
-    reviewer: out.reviewer,
-    mode: crossMode(out.mode),
-    model: out.model === "?" ? "" : out.model ?? "",
-    writers: String(out.writers ?? "").split("+").filter((w) => w && w !== "?"),
-    scope: out.scope ?? "",
-    branch: out.branch,
-    tip: out.tip ?? "",
-  };
+  return parseCrossStamp(raw);
 }
 
 /** B3: the families named in a cross-line metric's caps= (the claude one keeps the idea-1798 "gemini,opencode"). */
@@ -1318,10 +1327,13 @@ const capsText = (fam) => (MODEL_FAMILIES[fam]?.legacyCrossMetricCaps ?? crossCa
  */
 export function claudeCrossMetricText({ family = DEFAULT_REVIEW_FAMILY, reviewer, mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
   const fam = crossFamily(family);
-  const head = MODEL_FAMILIES[fam]?.legacyCrossReview ? "review-writer: claude-cross" : `review-writer: cross-line family=${fam}`;
+  const m = crossMode(mode);
+  const head = m === "pair"
+    ? `review-writer: pair family=${fam}`
+    : MODEL_FAMILIES[fam]?.legacyCrossReview ? "review-writer: claude-cross" : `review-writer: cross-line family=${fam}`;
   return (
-    `${head} mode=${crossMode(mode)} reviewer=${reviewer || "?"}${model ? `(${model})` : ""} writers=${writers.join("+") || "?"}` +
-    ` scope=${scope || "branch"} caps=${mode === "waived" ? "waived" : capsText(fam)} branch=${branch || "?"} tip=${tip || "unknown"}`
+    `${head} mode=${m} reviewer=${reviewer || "?"}${model ? `(${model})` : ""} writers=${writers.join("+") || "?"}` +
+    ` scope=${scope || "branch"} caps=${m === "waived" ? "waived" : m === "pair" ? "pair" : capsText(fam)} branch=${branch || "?"} tip=${tip || "unknown"}`
   );
 }
 
@@ -1400,6 +1412,7 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
     return { families, branch, tipBranch: branch, source: fromLabel.length ? "label+branch" : "branch",
       scope: "promise", tips: { [branch]: tip }, writerModels: [], records: [], writerModelsKnown: false,
       lines: {}, invalid, unresolved: false,
+      ...(perFamily ? { evidencedFamilies: [...families] } : {}),
       ...(promiseContext ? { promiseContext } : {}),
       ...(typeof loadPromiseContext === "function" ? { loadPromiseContext } : {}) };
   }
@@ -1547,7 +1560,7 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
     lines[fam] = { writerModels: fModels, records: fRecords, writerModelsKnown: everyHas && everyBranchExplained && unknownLines === 0 };
   }
   // tipBranch (above) = the branch the Review actually reads: the spot-check card's target (never a verdict input).
-  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips, ...(rangeFailures.length ? { rangeFailures } : {}), ...(perFamily ? { lines, unresolved, crossUnresolved, invalid } : {}) };
+  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips, ...(rangeFailures.length ? { rangeFailures } : {}), ...(perFamily ? { lines, unresolved, crossUnresolved, invalid, evidencedFamilies: [...fromBranch] } : {}) };
   return scopes.length ? { ...out, scope: scopes.join("+") } : out;
 }
 

@@ -5,9 +5,39 @@
 // reviewVerdict below).
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
-import { canonicalFamily } from "./provider-registry.mjs";
-import { FINDING_CATEGORIES } from "./review-rule.mjs";
+import { DEFAULT_REVIEW_FAMILY, canonicalFamily, familyOfProviderModel } from "./provider-registry.mjs";
+import { FINDING_CATEGORIES, pairReviewWriters } from "./review-rule.mjs";
 import { coalesceReplies } from "./reply-coalesce.mjs";
+
+/** Hook-only spawn label carrying cross-line / self / waived / pair review admission provenance. */
+export const CROSS_LABEL = "vs.claude-cross";
+
+/** Only explicit self, pair or owner-waived stamps change the legacy cross mode. */
+const parseCrossMode = (mode) => (mode === "waived" || mode === "self" || mode === "pair" ? mode : "cross");
+
+/**
+ * Parse a `vs.claude-cross` label value (shared by review-writer.mjs and verdict.mjs).
+ * Returns null when invalid or when `family=` names no known family (fail closed).
+ */
+export function parseCrossStamp(raw) {
+  const out = {};
+  for (const tok of String(raw ?? "").replace(/[\x00-\x1f\x7f]+/g, " ").trim().split(/\s+/)) {
+    const i = tok.indexOf("=");
+    if (i > 0) out[tok.slice(0, i)] = tok.slice(i + 1);
+  }
+  if (!out.reviewer || !out.branch) return null;
+  if (out.family !== undefined && !canonicalFamily(out.family)) return null;
+  return {
+    family: canonicalFamily(out.family) || DEFAULT_REVIEW_FAMILY,
+    reviewer: out.reviewer,
+    mode: parseCrossMode(out.mode),
+    model: out.model === "?" ? "" : out.model ?? "",
+    writers: String(out.writers ?? "").split("+").filter((w) => w && w !== "?"),
+    scope: out.scope ?? "",
+    branch: out.branch,
+    tip: out.tip ?? "",
+  };
+}
 /** rn-f1a71bf4c7cd M1: the one emphasis-marker set. A PASS line accepts each character doubled (bold `**` / `__`); the FAIL-attempt
  * check accepts each one single or doubled, so every wrapper a PASS accepts is also a FAIL attempt, for asterisks and underscores alike. */
 export const EMPHASIS_CHARS = Object.freeze(["*", "_"]);
@@ -694,9 +724,21 @@ export function attestedVerdict({ worker, workerText }) {
     if (!review || !matchesStamp(worker, review)) return null;
   }
   const profile = String(worker?.labels?.profile ?? worker?.profile ?? "").trim() || null;
+  const stamp = parseCrossStamp(worker?.labels?.[CROSS_LABEL]);
+  const cleanStr = (value) => (typeof value === "string" ? value.trim() || null : null);
+  const pairMeta = stamp?.mode === "pair"
+    ? {
+        mode: "pair",
+        reviewer_family: canonicalFamily(familyOfProviderModel(worker?.provider, worker?.model || worker?.labels?.["vs.model"]) || stamp.family) || null,
+        review_base: cleanStr(worker?.labels?.["vs.review-base"]),
+        review_tip: cleanStr(worker?.labels?.["vs.review-tip"]),
+        review_writers: stamp.writers.length ? stamp.writers.map((w) => canonicalFamily(w) || w).join("+") : null,
+      }
+    : {};
   return {
     reviewer: String(worker?.id ?? ""), profile, line: match.line,
     ...reviewEvidence(worker?.labels),
+    ...pairMeta,
     findings: reviewFindings(workerText, match.verdict),
   };
 }
@@ -714,7 +756,158 @@ export function entryVerdict(entry) {
   if (/[\r\n]/.test(line)) return null;
   const v = parseVerdictLine(line);
   if (v?.verdict === "PASS" && !typedReview({ line, verdict: v })) return null;
-  return v ? { verdict: v.verdict, hash: v.hash.toLowerCase(), line, reviewer: String(att.reviewer), v } : null;
+  if (!v) return null;
+  const base = { verdict: v.verdict, hash: v.hash.toLowerCase(), line, reviewer: String(att.reviewer), v };
+  if (att.mode !== "pair") return base;
+  const writers = typeof att.review_writers === "string" && att.review_writers.trim()
+    ? att.review_writers.split("+").map((w) => w.trim()).filter(Boolean)
+    : [];
+  return {
+    ...base,
+    mode: "pair",
+    reviewerFamily: typeof att.reviewer_family === "string" ? canonicalFamily(att.reviewer_family) || "" : "",
+    writers,
+    reviewBase: typeof att.review_base === "string" ? att.review_base.trim().toLowerCase() : "",
+    reviewTip: typeof att.review_tip === "string" ? att.review_tip.trim().toLowerCase() : "",
+  };
+}
+
+/** Collect every attested `done` verdict in `entries` whose hash resolves to `tip`. */
+export function recordedVerdictsForTip(entries, tip, { resolve } = {}) {
+  const t = String(tip ?? "").trim().toLowerCase();
+  if (!/^[0-9a-f]{7,64}$/.test(t)) return [];
+  const names = new Map();
+  const namesTip = (hash, base) => {
+    const key = base ? base + ".." + hash : hash;
+    if (!names.has(key)) names.set(key, typeof resolve !== "function" || String(resolve(hash, base) ?? "").trim().toLowerCase() === t);
+    return names.get(key);
+  };
+  const out = [];
+  for (const e of entries ?? []) {
+    const r = entryVerdict(e);
+    if (!r || !t.startsWith(r.hash) || !namesTip(r.hash, r.verdict === "PASS" ? r.v.base : undefined)) continue;
+    out.push({
+      verdict: r.verdict,
+      line: r.line,
+      ts: e.ts ?? null,
+      agent: e.agent ?? null,
+      reviewer: r.reviewer,
+      ...(r.mode === "pair"
+        ? { mode: "pair", reviewerFamily: r.reviewerFamily, writers: r.writers, reviewBase: r.reviewBase, reviewTip: r.reviewTip }
+        : {}),
+    });
+  }
+  return out;
+}
+
+const isFullHexSha = (s) => /^[0-9a-f]{40,64}$/.test(String(s ?? "").toLowerCase());
+const tsOf = (v) => Date.parse(v?.ts ?? "") || 0;
+
+/**
+ * Combine all recorded verdicts (attested log entries + runner records) for one tip, fail-closed:
+ * - A non-pair verdict behaves as before (latest decides; FAIL beats PASS on a ts tie).
+ * - A single `mode=pair` PASS alone is insufficient (`null`, treated as `no-verdict`).
+ * - A `mode=pair` group completes only when every writer family in its validated `writers` set (2+ known
+ *   families) has a latest `PASS` from a reviewer of that family at the exact same `reviewBase` and `reviewTip`
+ *   (matching `coveredFrom || targetTip`), with no newer/tied un-cleared `FAIL` from that family or globally.
+ * - Any `FAIL` (pair, malformed pair, or non-pair) fails closed unless cleared by a newer valid pass.
+ */
+export function resolveTipVerdict(records, targetTip = "") {
+  const list = (records ?? []).filter(Boolean);
+  if (!list.length) return null;
+  const target = String(targetTip ?? "").trim().toLowerCase();
+  const ordered = list
+    .map((v, i) => ({ v, i, at: tsOf(v) }))
+    .sort((a, b) => a.at - b.at || a.i - b.i);
+
+  let latestSinglePass = null;
+  let latestSinglePassAt = -Infinity;
+  let latestSinglePassIdx = -1;
+  let latestFail = null;
+  let latestFailAt = -Infinity;
+  let latestFailIdx = -1;
+  const failByFamily = new Map();
+  const groups = new Map();
+
+  for (const { v, i, at } of ordered) {
+    if (v.verdict === "FAIL") {
+      latestFail = v;
+      latestFailAt = at;
+      latestFailIdx = i;
+      if (v.mode === "pair" && v.reviewerFamily) failByFamily.set(v.reviewerFamily, at);
+      else failByFamily.set("*", at);
+      continue;
+    }
+    if (v.mode !== "pair") {
+      latestSinglePass = v;
+      latestSinglePassAt = at;
+      latestSinglePassIdx = i;
+      continue;
+    }
+    const fam = canonicalFamily(v.reviewerFamily);
+    const writers = pairReviewWriters(v.writers);
+    const base = String(v.reviewBase ?? "").toLowerCase();
+    const rtip = String(v.reviewTip ?? "").toLowerCase();
+    const expectedTip = String(v.coveredFrom ?? target).toLowerCase();
+    if (!fam || !writers || !writers.includes(fam) || !isFullHexSha(base) || !isFullHexSha(rtip)) continue;
+    if (expectedTip && rtip !== expectedTip) continue;
+    const sortedWriters = [...writers].sort();
+    const key = `${base}|${rtip}|${sortedWriters.join("+")}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { writers: sortedWriters, base, tip: rtip, byFamily: new Map() };
+      groups.set(key, group);
+    }
+    group.byFamily.set(fam, { v, at });
+  }
+
+  let bestPass = latestSinglePass;
+  let bestPassAt = latestSinglePassAt;
+  let bestPassIdx = latestSinglePassIdx;
+  const globalFailAt = failByFamily.get("*") ?? -Infinity;
+
+  for (const group of groups.values()) {
+    let groupAt = -Infinity;
+    let complete = true;
+    const members = [];
+    for (const w of group.writers) {
+      const hit = group.byFamily.get(w);
+      if (!hit) {
+        complete = false;
+        break;
+      }
+      const famFailAt = failByFamily.get(w) ?? -Infinity;
+      if (hit.at <= famFailAt || hit.at <= globalFailAt) {
+        complete = false;
+        break;
+      }
+      if (hit.at > groupAt) groupAt = hit.at;
+      members.push(hit.v);
+    }
+    if (!complete || members.length < 2) continue;
+    if (!bestPass || groupAt > bestPassAt) {
+      const newest = members.reduce((a, b) => (tsOf(b) >= tsOf(a) ? b : a));
+      bestPass = {
+        ...newest,
+        mode: "pair",
+        reviewers: [...new Set(members.map((m) => m.reviewer).filter(Boolean))],
+        families: [...group.writers],
+      };
+      bestPassAt = groupAt;
+      bestPassIdx = -1;
+    }
+  }
+
+  if (!bestPass) return latestFail;
+  if (!latestFail) return bestPass;
+  if (latestFailAt > bestPassAt) return latestFail;
+  if (latestFailAt < bestPassAt) return bestPass;
+  // Tie on timestamp: for same-source non-pair entries (append-ordered log), the later entry wins.
+  // For pair reviews or cross-source ties (log vs runner), FAIL wins (fail closed).
+  if (bestPass.mode !== "pair" && latestFail.mode !== "pair" && (bestPass.source ?? "") === (latestFail.source ?? "") && bestPassIdx >= 0 && latestFailIdx >= 0) {
+    return latestFailIdx > bestPassIdx ? latestFail : bestPass;
+  }
+  return latestFail;
 }
 
 /**
@@ -725,21 +918,7 @@ export function entryVerdict(entry) {
  * reviewer } or null.
  */
 export function latestRecordedVerdict(entries, tip, { resolve } = {}) {
-  const t = String(tip ?? "").trim().toLowerCase();
-  if (!/^[0-9a-f]{7,64}$/.test(t)) return null;
-  const names = new Map();
-  const namesTip = (hash, base) => {
-    const key = base ? base + ".." + hash : hash;
-    if (!names.has(key)) names.set(key, typeof resolve !== "function" || String(resolve(hash, base) ?? "").trim().toLowerCase() === t);
-    return names.get(key);
-  };
-  let best = null;
-  for (const e of entries ?? []) {
-    const r = entryVerdict(e);
-    if (!r || !t.startsWith(r.hash) || !namesTip(r.hash, r.verdict === "PASS" ? r.v.base : undefined)) continue;
-    best = { verdict: r.verdict, line: r.line, ts: e.ts ?? null, agent: e.agent ?? null, reviewer: r.reviewer };
-  }
-  return best;
+  return resolveTipVerdict(recordedVerdictsForTip(entries, tip, { resolve }), tip);
 }
 
 /**
@@ -761,8 +940,18 @@ export function runnerRecordVerdict({ agent, lastMessage, tip, resolve, ts = nul
   };
   const mine = scanVerdicts(lastMessage).entries.filter((x) => namesTip(x.verdict.hash));
   if (!mine.length) return null;
+  const stamp = parseCrossStamp(agent?.labels?.[CROSS_LABEL]);
+  const pairFields = stamp?.mode === "pair"
+    ? {
+        mode: "pair",
+        reviewerFamily: canonicalFamily(familyOfProviderModel(agent?.provider, agent?.model || agent?.labels?.["vs.model"]) || stamp.family) || "",
+        writers: stamp.writers.map((w) => canonicalFamily(w) || w),
+        reviewBase: typeof agent?.labels?.["vs.review-base"] === "string" ? agent.labels["vs.review-base"].trim().toLowerCase() : "",
+        reviewTip: typeof agent?.labels?.["vs.review-tip"] === "string" ? agent.labels["vs.review-tip"].trim().toLowerCase() : "",
+      }
+    : {};
   const when = ts == null || ts === "" ? null : new Date(typeof ts === "number" ? ts : Date.parse(ts));
-  const out = (verdict, line) => ({ verdict, line, ts: when && !Number.isNaN(when.getTime()) ? when.toISOString() : null, agent: null, reviewer: String(agent?.id ?? ""), source: "runner" });
+  const out = (verdict, line) => ({ verdict, line, ts: when && !Number.isNaN(when.getTime()) ? when.toISOString() : null, agent: null, reviewer: String(agent?.id ?? ""), source: "runner", ...pairFields });
   const fail = mine.find((x) => x.verdict.verdict === "FAIL");
   if (fail) return out("FAIL", fail.line);
   const gate = evaluateVerdictGate({ agent, lastMessage, tip: t });

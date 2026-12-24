@@ -543,8 +543,15 @@ test("Tier A Review excludes every recorded writer family across base..tip", asy
     assert.deepEqual([out.config.provider, out.config.model], ["claude", "claude-opus-5-5"]);
     assert.equal(out.labels["vs.review-base"], base);
   }, caps);
-  await withHook([gpt, GEM_NEON], async ({ create }) => {
+  await withHook([gpt, GEM_NEON], async ({ create, base, tip }) => {
     const out = await create({}, { profile: "Review", stakes: "tierA-invariant" }, { authorized: false });
+    assert.ifError(out.refused);
+    assert.match(String(out.labels["vs.claude-cross"] ?? ""), /\bmode=pair\b/);
+    assert.equal(out.labels["vs.review-base"], base);
+    assert.equal(out.labels["vs.review-tip"], tip);
+  }, [...caps, "claude"]);
+  await withHook([gpt, GEM_NEON], async ({ create }) => {
+    const out = await create({}, { profile: "Review", stakes: "tierA-security" }, { authorized: false });
     assert.equal(out.refused?.code, "REVIEW_WAITS_WRITER_FAMILY");
   }, [...caps, "claude"]);
 });
