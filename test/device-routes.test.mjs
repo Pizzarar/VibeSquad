@@ -789,7 +789,8 @@ async function makeStuck(port, host, routes, id = ID) {
   await a.next((m) => m.t === "config");
   host.fail.stop = 1000;
   a.close();
-  await until(() => host.leaseState(id) === "stuck" && !routes.sessions.has(id));
+  await until(() => host.leaseState(id) === "stuck");
+  await tick(20); // the session settles a few microtasks after its lease ends stuck
   host.fail.stop = 0;
 }
 
@@ -857,7 +858,6 @@ test("RP3 stuck locks only its device: 503 TEARDOWN_FAILED on /session and /stre
   const { port, routes } = await start({ host }); // maxStreams = 1
   const spare = await session(port, ID); // minted before the failure
   await makeStuck(port, host, routes);
-  assert.equal(routes.sessions.size, 0, "the stuck session left the stream slots");
   const m = await http(port, "POST", `${DEVICE_PREFIX}${ID}/session`, LOCAL);
   assert.deepEqual([m.status, m.body.code], [503, "TEARDOWN_FAILED"]);
   assert.match(m.body.error, /\/reset retries/);
@@ -865,8 +865,11 @@ test("RP3 stuck locks only its device: 503 TEARDOWN_FAILED on /session and /stre
   assert.equal(up.status, 503);
   assert.equal(JSON.parse(up.body).code, "TEARDOWN_FAILED");
   // the other device is not locked and the stuck lease takes no stream slot
-  const b = await openStream(port, ID2);
+  const t2 = await session(port, ID2);
+  const b = await wsConnect(port, `${DEVICE_PREFIX}${ID2}/stream`, { protocols: [WS_PROTOCOL, `vs-token.${t2}`], headers: LOCAL });
+  assert.equal(b.status, 101, `another device streams while ${ID} is stuck (maxStreams 1): ${b.body}`);
   await b.next((x) => x.t === "config");
+  assert.deepEqual([...routes.sessions.keys()], [ID2], "the stuck session left the stream slots");
   b.close();
   await until(() => routes.sessions.size === 0 && host.leaseState(ID2) === "none");
   assert.equal(host.leaseState(ID), "stuck", "a stream on another device does not touch it");
