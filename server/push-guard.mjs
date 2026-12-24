@@ -32,7 +32,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { checkPushedSyntax, checkStagedSyntax, failClosed, formatSyntaxRefusal, GIT_MAX_BUFFER } from "./syntax-guard.mjs";
-import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, isUnitMergeSubject, newestVerdict, parseVerdictLine, recordedVerdictsForTip, resolveTipVerdict, reviewTurnText, runnerRecordVerdict } from "./verdict.mjs";
+import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, incompletePairCoverage, isUnitMergeSubject, newestVerdict, parseVerdictLine, recordedVerdictsForTip, resolveTipVerdict, reviewTurnText, runnerRecordVerdict } from "./verdict.mjs";
 import { reviewAliases, reviewCoversTip } from "./review-equivalence.mjs";
 
 export const GUARDED_REFS = Object.freeze(["refs/heads/master", "refs/heads/main"]);
@@ -340,7 +340,7 @@ export function readRecordedVerdicts({ tips = [], home = verdictHome(), squads =
     ...(runnerAll?.get(t) ?? (runner?.get(t) ? [runner.get(t)] : [])),
   ];
   const direct = (t) => resolveTipVerdict(directList(t), t);
-  return (tip) => {
+  const fn = (tip) => {
     const t = String(tip ?? "").toLowerCase();
     // idea-2834: the newest PASS on each earlier commit counts only when its review covers the tip (`covers(base)`). Fail
     // closed: the newest non-PASS (FAIL) on any alias always counts, whatever range its line names or whether the alias
@@ -353,6 +353,11 @@ export function readRecordedVerdicts({ tips = [], home = verdictHome(), squads =
     });
     return newestVerdict(direct(t), ...via);
   };
+  fn.incompletePair = (tip) => {
+    const t = String(tip ?? "").toLowerCase();
+    return incompletePairCoverage(directList(t), t);
+  };
+  return fn;
 }
 
 const aliasTips = (aliases) => [...(aliases?.values() ?? [])].flatMap((list) => list.map((a) => a.alias));
