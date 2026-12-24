@@ -1,8 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseSchedulerStatus, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, type SchedulerStatus } from "./shellV2Logic";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
 
 export type HomeProjectStatus = { status: SchedulerStatus | null; error: boolean };
+
+function pruneByProject(current: ReadonlyMap<string, HomeProjectStatus>, allowed: ReadonlySet<string>): ReadonlyMap<string, HomeProjectStatus> {
+  for (const id of current.keys()) {
+    if (!allowed.has(id)) {
+      const next = new Map<string, HomeProjectStatus>();
+      for (const [key, value] of current) {
+        if (allowed.has(key)) next.set(key, value);
+      }
+      return next;
+    }
+  }
+  return current;
+}
 
 /**
  * The same per-project status the Timeline reads. Only a request that names a project carries its landing history,
@@ -15,6 +28,8 @@ export function useHomeProjectStatuses(projectIds: readonly string[]) {
   const key = projectIds.join("\n");
   useEffect(() => {
     const ids = key ? key.split("\n") : [];
+    const allowed = new Set(ids);
+    setByProject(current => pruneByProject(current, allowed));
     const controller = new AbortController();
     const revisions = new Map<string, number>();
     const loadOne = async (id: string) => {
@@ -41,5 +56,9 @@ export function useHomeProjectStatuses(projectIds: readonly string[]) {
       window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     };
   }, [key]);
-  return { byProject, refresh: useCallback(() => reload.current(), []) };
+  const visible = useMemo(() => {
+    const allowed = new Set(key ? key.split("\n") : []);
+    return pruneByProject(byProject, allowed);
+  }, [byProject, key]);
+  return { byProject: visible, refresh: useCallback(() => reload.current(), []) };
 }

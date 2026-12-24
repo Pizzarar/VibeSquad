@@ -925,6 +925,49 @@ test("Home final-mock: with nothing to decide, Start here offers the first resul
   });
 });
 
+test("Home final-mock: Retry clears the banner after old default project ids fail before /api/teams arrives", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    let failing = true;
+    const oldIdsFailed = [];
+    let markOldFailed;
+    const oldFailed = new Promise(resolve => { markOldFailed = resolve; });
+    const { page } = await openPage({
+      routeHandlers: [
+        ...makeRoutes(),
+        ["**/api/teams", async route => {
+          await Promise.race([oldFailed, new Promise(resolve => setTimeout(resolve, 2000))]);
+          await new Promise(resolve => setTimeout(resolve, 150));
+          await route.fulfill({ json: SYNTHETIC_TEAMS });
+        }],
+        ["**/__vibesquad/scheduler/status?project=*", async route => {
+          const project = new URL(route.request().url()).searchParams.get("project");
+          if (failing) {
+            await route.fulfill({ status: 500, json: {} });
+            if (project && !["alpha", "beta", "gamma"].includes(project)) {
+              oldIdsFailed.push(project);
+              markOldFailed();
+            }
+            return;
+          }
+          await route.fallback();
+        }],
+      ],
+      url: baseUrl + "/?view=home",
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: skinInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    const note = page.getByTestId("home-status-feed-error");
+    await note.waitFor();
+    assert.ok(oldIdsFailed.length > 0, "expected default project ids to fail before /api/teams resolved");
+    await page.getByTestId("home-project-gamma").getByText("Features could not load.").waitFor();
+    failing = false;
+    await note.getByRole("button", { name: /^Retry/ }).click();
+    await note.waitFor({ state: "detached" });
+    await page.getByTestId("home-project-alpha").getByText("Background indexing gate").waitFor();
+  });
+});
+
 test("Home final-mock shows honest fallbacks when feeds are empty", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
