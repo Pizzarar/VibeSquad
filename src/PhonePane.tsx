@@ -42,7 +42,8 @@ import {
   type DeviceInfo,
   type PanePhase,
 } from "./phonePaneLogic";
-import { PhoneDeployCard } from "./PhoneDeployCard";
+import { getActivePhoneScroller, PhoneDeployCard } from "./PhoneDeployCard";
+import type { DeployTopSummary } from "./phoneDeployLogic";
 import "./phone-pane.css";
 
 const HTTP_TIMEOUT_MS = 10_000;
@@ -173,11 +174,14 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const [resetting, setResetting] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [reconnectAttempt, setReconnectAttempt] = useState<number>(0);
-  const [panelHasMoreBelow, setPanelHasMoreBelow] = useState<boolean>(false);
+  const [scrollCueMode, setScrollCueMode] = useState<"none" | "panel" | "body">("none");
+  const [deploySummary, setDeploySummary] = useState<DeployTopSummary | null>(null);
+  const [deployScrollTick, setDeployScrollTick] = useState<number>(0);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const screenRef = useRef<HTMLDivElement | null>(null);
   const leaveFocusRef = useRef<HTMLButtonElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -870,27 +874,41 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const onlineDevices = devices.filter((d) => d.state === "device");
   const activeDevice = devices.find((d) => d.id === selectedId) ?? null;
 
-  // Track whether the side panel has scrollable content below the visible area.
+  // Track whether the active scroller (.pp-panel on wide, .pp-body on <= 680px) has more content below.
   useEffect(() => {
     if (!isStreaming) {
-      setPanelHasMoreBelow(false);
+      setScrollCueMode("none");
+      setDeploySummary(null);
       return;
     }
-    const el = panelRef.current;
-    if (!el) return;
+    const panelEl = panelRef.current;
+    const bodyEl = bodyRef.current;
+    if (!panelEl && !bodyEl) return;
     const update = () => {
-      const hasMore = el.scrollHeight - el.clientHeight - el.scrollTop > 8;
-      setPanelHasMoreBelow(hasMore);
+      const scroller = getActivePhoneScroller(panelEl ?? bodyEl);
+      if (!scroller) {
+        setScrollCueMode("none");
+        return;
+      }
+      const hasMore = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 8;
+      if (!hasMore) {
+        setScrollCueMode("none");
+      } else {
+        setScrollCueMode(scroller === bodyEl ? "body" : "panel");
+      }
     };
     update();
-    el.addEventListener("scroll", update, { passive: true });
+    panelEl?.addEventListener("scroll", update, { passive: true });
+    bodyEl?.addEventListener("scroll", update, { passive: true });
     window.addEventListener("resize", update);
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
-    ro?.observe(el);
+    if (panelEl) ro?.observe(panelEl);
+    if (bodyEl) ro?.observe(bodyEl);
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(update) : null;
-    mo?.observe(el, { childList: true, subtree: true, attributes: true });
+    if (panelEl) mo?.observe(panelEl, { childList: true, subtree: true, attributes: true });
     return () => {
-      el.removeEventListener("scroll", update);
+      panelEl?.removeEventListener("scroll", update);
+      bodyEl?.removeEventListener("scroll", update);
       window.removeEventListener("resize", update);
       ro?.disconnect();
       mo?.disconnect();
@@ -945,6 +963,18 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
         )}
 
         <div className="pp-bar-actions">
+          {isStreaming && deploySummary && (
+            <button
+              type="button"
+              className={`pp-deploy-top-btn is-${deploySummary.tone}`}
+              data-testid="phone-deploy-top-status"
+              title={`${deploySummary.text} ${deploySummary.actionLabel}`}
+              onClick={() => setDeployScrollTick((t) => t + 1)}
+            >
+              <span className="pp-deploy-top-text">{deploySummary.text}</span>
+              <span className="pp-deploy-top-action">{deploySummary.actionLabel}</span>
+            </button>
+          )}
           {isStreaming || phase === "connecting" || phase === "reconnecting" ? (
             <button
               type="button"
@@ -981,7 +1011,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
         </div>
       )}
 
-      <div className="pp-body">
+      <div ref={bodyRef} className="pp-body">
         <div className="pp-stage" data-testid="phone-stage">
           <div className="pp-frame-wrap">
             <div
@@ -1079,7 +1109,12 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
           <div className="pp-panel-wrap">
             <aside ref={panelRef} className="pp-panel" data-testid="phone-panel" aria-label="Phone controls">
               {isValidDeviceId(selectedId) && (
-                <PhoneDeployCard deviceId={selectedId} project={props.project} />
+                <PhoneDeployCard
+                  deviceId={selectedId}
+                  project={props.project}
+                  onStatusSummaryChange={setDeploySummary}
+                  scrollRequestTick={deployScrollTick}
+                />
               )}
 
               <section className="pp-card">
@@ -1201,7 +1236,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                 </div>
               </section>
             </aside>
-            {panelHasMoreBelow && (
+            {scrollCueMode === "panel" && (
               <div className="pp-panel-scroll-cue" data-testid="phone-panel-scroll-cue" aria-hidden="true">
                 <span className="pp-panel-scroll-pill">More below ↓</span>
               </div>
@@ -1231,6 +1266,11 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
           })()
         )}
       </div>
+      {scrollCueMode === "body" && (
+        <div className="pp-panel-scroll-cue is-body" data-testid="phone-panel-scroll-cue" aria-hidden="true">
+          <span className="pp-panel-scroll-pill">More below ↓</span>
+        </div>
+      )}
     </div>
   );
 }

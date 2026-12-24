@@ -4,7 +4,10 @@ import test from "node:test";
 import {
   buildDeployStatusAnnouncement,
   buildDeploySteps,
+  buildDeployTopSummary,
   classifyDeployPollResponse,
+  classifyDeployReconcileResponse,
+  describeCancelFailure,
   describeDeployFailure,
   describeDeployPhase,
   formatBuildSource,
@@ -286,4 +289,39 @@ test("shouldPollDeploy and shouldAcceptDeployResponse gate polling and ignore st
 
   assert.ok(buildDeployStatusAnnouncement(doneJob, null).includes("Opened unit-and-phone-p5b on the phone"));
   assert.equal(sanitizeErrorDetails("a\x00b\nc\x07d"), "a b\nc d");
+});
+
+test("otherBranch phase copy, top summary, cancel failure, and reconcile classifier", () => {
+  assert.equal(describeDeployPhase("building", { otherBranch: true }), "Another build is running…");
+  assert.equal(describeDeployPhase("preparing", { otherBranch: true }), "Another build is getting ready…");
+
+  const activeJob = parseDeployJob(SAMPLE_JOB);
+  const doneJob = parseDeployJob({ ...SAMPLE_JOB, phase: "done" });
+  const failedJob = parseDeployJob({ ...SAMPLE_JOB, phase: "failed", code: "BUILD_FAILED" });
+
+  assert.equal(buildDeployTopSummary({ job: null, requestError: null }), null);
+  const sActive = buildDeployTopSummary({ job: activeJob, requestError: null });
+  assert.deepEqual(sActive, { text: "Building unit-and-phone-p5b…", actionLabel: "Show progress", tone: "active" });
+  const sOther = buildDeployTopSummary({ job: activeJob, requestError: null, isBusyOtherBranch: true });
+  assert.deepEqual(sOther, { text: "Another build (unit-and-phone-p5b) running…", actionLabel: "Show progress", tone: "warn" });
+  const sDone = buildDeployTopSummary({ job: doneJob, requestError: null });
+  assert.deepEqual(sDone, { text: "Opened unit-and-phone-p5b.", actionLabel: "Show result", tone: "ok" });
+  const sFail = buildDeployTopSummary({ job: failedJob, requestError: null });
+  assert.deepEqual(sFail, { text: "Build failed.", actionLabel: "Show details", tone: "err" });
+
+  const c500 = describeCancelFailure({ status: 500, error: "adb busy" });
+  assert.equal(c500.title, "Could not cancel the build");
+  const c403 = describeCancelFailure({ status: 403, error: "owner only" });
+  assert.equal(c403.title, "Access refused");
+
+  assert.deepEqual(classifyDeployReconcileResponse({ ok: true, status: 200 }), { action: "reconcile" });
+  assert.deepEqual(classifyDeployReconcileResponse({ ok: false, status: 500 }), { action: "retry_backoff" });
+  assert.deepEqual(classifyDeployReconcileResponse({ ok: false, status: 503 }), { action: "retry_backoff" });
+  assert.deepEqual(classifyDeployReconcileResponse({ ok: false, networkError: true }), { action: "retry_backoff" });
+  const rec401 = classifyDeployReconcileResponse({ ok: false, status: 401 });
+  assert.equal(rec401.action, "stop_error");
+  assert.equal(rec401.error.title, "Sign in to continue");
+  const rec403 = classifyDeployReconcileResponse({ ok: false, status: 403 });
+  assert.equal(rec403.action, "stop_error");
+  assert.equal(rec403.error.title, "Access refused");
 });

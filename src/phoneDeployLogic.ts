@@ -59,6 +59,120 @@ export function classifyDeployPollResponse(opts: {
     error: describeDeployFailure({ code: opts.code, error: opts.error, status }),
   };
 }
+export type DeployReconcileOutcome =
+  | { action: "reconcile" }
+  | { action: "stop_error"; error: DeployErrorView }
+  | { action: "retry_backoff" };
+
+/** Classifies a GET /deploy reconcile response after a 404 poll so network/5xx retry and 401/403 show access errors. */
+export function classifyDeployReconcileResponse(opts: {
+  ok: boolean;
+  status?: number;
+  networkError?: boolean;
+  code?: string | null;
+  error?: string | null;
+}): DeployReconcileOutcome {
+  if (opts.networkError) return { action: "retry_backoff" };
+  if (opts.ok) return { action: "reconcile" };
+  const status = opts.status ?? 0;
+  if (status === 401 || status === 403) {
+    return {
+      action: "stop_error",
+      error: describeDeployFailure({ code: opts.code, error: opts.error, status }),
+    };
+  }
+  if (status >= 500 || status === 0) {
+    return { action: "retry_backoff" };
+  }
+  return {
+    action: "stop_error",
+    error: describeDeployFailure({ code: opts.code || "NOT_FOUND", error: opts.error, status }),
+  };
+}
+
+export type DeployTopSummary = {
+  text: string;
+  actionLabel: string;
+  tone: "active" | "ok" | "warn" | "err";
+};
+
+/** One-line top-of-pane status summary while a job is active or has just ended. */
+export function buildDeployTopSummary(opts: {
+  job: DeployJob | null;
+  requestError: DeployErrorView | null;
+  isBusyOtherBranch?: boolean;
+}): DeployTopSummary | null {
+  const { job, requestError, isBusyOtherBranch } = opts;
+  if (job && isActiveDeployPhase(job.phase)) {
+    if (isBusyOtherBranch) {
+      return {
+        text: `Another build (${job.ref}) running…`,
+        actionLabel: "Show progress",
+        tone: "warn",
+      };
+    }
+    let verb = "Building";
+    if (job.phase === "queued" || job.phase === "preparing") verb = "Preparing";
+    else if (job.phase === "installing") verb = "Installing";
+    else if (job.phase === "launching") verb = "Opening";
+    return {
+      text: `${verb} ${job.ref}…`,
+      actionLabel: "Show progress",
+      tone: "active",
+    };
+  }
+  if (requestError) {
+    return {
+      text: `${requestError.title}.`,
+      actionLabel: "Show details",
+      tone: requestError.tone,
+    };
+  }
+  if (job) {
+    if (job.phase === "done") {
+      return {
+        text: `Opened ${job.ref}.`,
+        actionLabel: "Show result",
+        tone: "ok",
+      };
+    }
+    if (job.phase === "failed") {
+      return {
+        text: job.code === "INTERRUPTED" ? "Stopped during restart." : "Build failed.",
+        actionLabel: "Show details",
+        tone: job.code === "INTERRUPTED" ? "warn" : "err",
+      };
+    }
+    if (job.phase === "cancelled") {
+      return {
+        text: "Build cancelled.",
+        actionLabel: "Show details",
+        tone: "warn",
+      };
+    }
+  }
+  return null;
+}
+
+/** Plain-language error view when a Cancel request itself fails while the build keeps running. */
+export function describeCancelFailure(opts: {
+  code?: string | null;
+  error?: string | null;
+  status?: number;
+}): DeployErrorView {
+  if (opts.status === 401 || opts.status === 403) {
+    return describeDeployFailure(opts);
+  }
+  const details = typeof opts.error === "string" ? sanitizeErrorDetails(opts.error) || null : null;
+  return {
+    title: "Could not cancel the build",
+    nextStep: "The build is still running. You can try cancelling again.",
+    missingItems: [],
+    details,
+    tone: "err",
+  };
+}
+
 const JOB_ID_RE = /^dep_[A-Za-z0-9_-]{4,64}$/;
 const HEX_COMMIT_RE = /^[0-9a-f]{7,40}$/i;
 const PROJECT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -228,8 +342,24 @@ export function formatElapsedMs(
 /** Plain-words summary for the current deploy stage (no internal phase names). */
 export function describeDeployPhase(
   phase: DeployPhase,
-  opts: { reusedApk?: boolean; code?: string | null } = {},
+  opts: { reusedApk?: boolean; code?: string | null; otherBranch?: boolean } = {},
 ): string {
+  if (opts.otherBranch) {
+    switch (phase) {
+      case "queued":
+        return "Another build is waiting…";
+      case "preparing":
+        return "Another build is getting ready…";
+      case "building":
+        return "Another build is running…";
+      case "installing":
+        return "Another build is installing…";
+      case "launching":
+        return "Another build is opening…";
+      default:
+        break;
+    }
+  }
   switch (phase) {
     case "queued":
       return "Waiting to start…";

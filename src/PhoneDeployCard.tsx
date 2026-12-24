@@ -3,8 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   buildDeployStatusAnnouncement,
   buildDeploySteps,
+  buildDeployTopSummary,
   classifyDeployPollResponse,
+  classifyDeployReconcileResponse,
   DEPLOY_POLL_INTERVAL_MS,
+  describeCancelFailure,
   describeDeployFailure,
   describeDeployPhase,
   formatBuildSource,
@@ -21,10 +24,57 @@ import {
   type BranchSuggestion,
   type DeployErrorView,
   type DeployJob,
+  type DeployTopSummary,
 } from "./phoneDeployLogic";
 import { DEVICE_API_PREFIX, isValidDeviceId } from "./phonePaneLogic";
 
 const HTTP_TIMEOUT_MS = 10_000;
+
+/** Finds the element that actually scrolls the phone pane controls (.pp-panel on wide, .pp-body on <= 680px). */
+export function getActivePhoneScroller(el: HTMLElement | null): HTMLElement | null {
+  if (!el) return null;
+  const panel = (el.classList.contains("pp-panel") ? el : el.closest(".pp-panel")) as HTMLElement | null;
+  if (panel) {
+    const panelStyle = window.getComputedStyle(panel);
+    if (
+      (panelStyle.overflowY === "auto" || panelStyle.overflowY === "scroll") &&
+      panel.clientHeight > 0
+    ) {
+      return panel;
+    }
+  }
+  const body = el.closest(".pp-body") as HTMLElement | null;
+  if (body) {
+    const bodyStyle = window.getComputedStyle(body);
+    if (bodyStyle.overflowY === "auto" || bodyStyle.overflowY === "scroll") {
+      return body;
+    }
+  }
+  return panel ?? body;
+}
+
+function scrollTargetIntoScroller(scroller: HTMLElement, target: HTMLElement, margin = 12): number {
+  if (scroller.scrollHeight <= scroller.clientHeight + 1) return 0;
+  const scrollerRect = scroller.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  let nextTop: number | null = null;
+  if (targetRect.height > scrollerRect.height - 2 * margin) {
+    nextTop = scroller.scrollTop + (targetRect.top - scrollerRect.top) - margin;
+  } else if (targetRect.bottom > scrollerRect.bottom - margin) {
+    nextTop = scroller.scrollTop + (targetRect.bottom - scrollerRect.bottom) + margin;
+  } else if (targetRect.top < scrollerRect.top + margin) {
+    nextTop = scroller.scrollTop + (targetRect.top - scrollerRect.top) - margin;
+  }
+  if (nextTop === null) return 0;
+  const reduced =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  scroller.scrollTo({
+    top: Math.max(0, nextTop),
+    behavior: reduced ? "auto" : "smooth",
+  });
+  return reduced ? 120 : 600;
+}
 
 async function fetchJson(
   url: string,
@@ -92,14 +142,20 @@ async function copyPlainText(text: string): Promise<boolean> {
   }
 }
 
-export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
-  const { deviceId, project } = props;
+export function PhoneDeployCard(props: {
+  deviceId: string;
+  project?: string;
+  onStatusSummaryChange?: (summary: DeployTopSummary | null) => void;
+  scrollRequestTick?: number;
+}) {
+  const { deviceId, project, onStatusSummaryChange, scrollRequestTick = 0 } = props;
 
   const [branchDraft, setBranchDraft] = useState<string>("");
   const [suggestions, setSuggestions] = useState<BranchSuggestion[]>([]);
   const [job, setJob] = useState<DeployJob | null>(null);
   const [busyConflictRef, setBusyConflictRef] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<DeployErrorView | null>(null);
+  const [cancelError, setCancelError] = useState<DeployErrorView | null>(null);
   const [pollConnectionLost, setPollConnectionLost] = useState<boolean>(false);
   const [pollRestartTick, setPollRestartTick] = useState<number>(0);
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -113,7 +169,12 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
 
   const cardRef = useRef<HTMLElement | null>(null);
   const progressRef = useRef<HTMLDivElement | null>(null);
+  const doneRef = useRef<HTMLDivElement | null>(null);
+  const errorRef = useRef<HTMLDivElement | null>(null);
   const prevActiveJobIdRef = useRef<string | null>(null);
+  const lastScrolledOutcomeKeyRef = useRef<string | null>(null);
+  const userScrolledSinceStartRef = useRef<boolean>(false);
+  const programmaticScrollUntilRef = useRef<number>(0);
   const copyTimerRef = useRef<number | null>(null);
 
   const mountedRef = useRef<boolean>(true);
@@ -195,6 +256,7 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
       setJob(parsed.job);
       if (parsed.job) {
         setRequestError(null);
+        setCancelError(null);
         setPollConnectionLost(false);
         setNowMs(Date.now());
       }
@@ -213,11 +275,14 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
     submittingRef.current = false;
     cancellingRef.current = false;
     prevActiveJobIdRef.current = null;
+    lastScrolledOutcomeKeyRef.current = null;
+    userScrolledSinceStartRef.current = false;
     setSubmitting(false);
     setCancelling(false);
     setJob(null);
     setBusyConflictRef(null);
     setRequestError(null);
+    setCancelError(null);
     setPollConnectionLost(false);
     setShowDetails(false);
     setCopyState("idle");
@@ -244,8 +309,8 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
     let cancelled = false;
     let consecutiveFailures = 0;
 
-    const reconcileAfterNotFound = async () => {
-      if (cancelled || !mountedRef.current) return;
+    const reconcileAfterNotFound = async (): Promise<"done" | "retry_backoff"> => {
+      if (cancelled || !mountedRef.current) return "done";
       const ctl = new AbortController();
       pollAbortRef.current = ctl;
       try {
@@ -253,7 +318,7 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
           `${DEVICE_API_PREFIX}/${encodeURIComponent(targetDeviceId)}/deploy`,
           { method: "GET", signal: ctl.signal },
         );
-        if (cancelled || !mountedRef.current || ctl.signal.aborted) return;
+        if (cancelled || !mountedRef.current || ctl.signal.aborted) return "done";
         if (
           !shouldAcceptDeployResponse({
             responseDeviceId: targetDeviceId,
@@ -262,33 +327,60 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
             currentSeq: requestSeqRef.current,
           })
         ) {
-          return;
+          return "done";
         }
-        if (latestResp.ok) {
-          const parsed = parseDeployJobResponse(latestResp.body);
-          const latestJob = parsed?.job ?? null;
-          if (
-            latestJob &&
-            latestJob.deviceId === targetDeviceId &&
-            (latestJob.jobId !== targetJobId || !isActiveDeployPhase(latestJob.phase))
-          ) {
-            setJob(latestJob);
-            setRequestError(null);
-            setPollConnectionLost(false);
-            if (!isActiveDeployPhase(latestJob.phase)) {
-              setBusyConflictRef(null);
-            }
-            setNowMs(Date.now());
-            return;
+
+        const code = typeof latestResp.body?.code === "string" ? latestResp.body.code : null;
+        const error = typeof latestResp.body?.error === "string" ? latestResp.body.error : null;
+        const recOutcome = classifyDeployReconcileResponse({
+          ok: latestResp.ok,
+          status: latestResp.status,
+          code,
+          error,
+        });
+
+        if (recOutcome.action === "retry_backoff") {
+          consecutiveFailures++;
+          setPollConnectionLost(true);
+          return "retry_backoff";
+        }
+
+        if (recOutcome.action === "stop_error") {
+          setJob(null);
+          setBusyConflictRef(null);
+          setCancelError(null);
+          setPollConnectionLost(false);
+          setRequestError(recOutcome.error);
+          return "done";
+        }
+
+        const parsed = parseDeployJobResponse(latestResp.body);
+        const latestJob = parsed?.job ?? null;
+        if (
+          latestJob &&
+          latestJob.deviceId === targetDeviceId &&
+          (latestJob.jobId !== targetJobId || !isActiveDeployPhase(latestJob.phase))
+        ) {
+          setJob(latestJob);
+          setRequestError(null);
+          setCancelError(null);
+          setPollConnectionLost(false);
+          if (!isActiveDeployPhase(latestJob.phase)) {
+            setBusyConflictRef(null);
           }
+          setNowMs(Date.now());
+          return "done";
         }
-        // No active job found after 404: stop polling, re-enable Build & open, and say plainly.
+
+        // Confirmed no active job after 404: stop polling, re-enable Build & open, and say plainly.
         setJob(null);
         setBusyConflictRef(null);
+        setCancelError(null);
         setPollConnectionLost(false);
         setRequestError(describeDeployFailure({ code: "NOT_FOUND", status: 404 }));
+        return "done";
       } catch {
-        if (cancelled || !mountedRef.current || ctl.signal.aborted) return;
+        if (cancelled || !mountedRef.current || ctl.signal.aborted) return "done";
         if (
           !shouldAcceptDeployResponse({
             responseDeviceId: targetDeviceId,
@@ -297,12 +389,11 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
             currentSeq: requestSeqRef.current,
           })
         ) {
-          return;
+          return "done";
         }
-        setJob(null);
-        setBusyConflictRef(null);
-        setPollConnectionLost(false);
-        setRequestError(describeDeployFailure({ code: "NOT_FOUND", status: 404 }));
+        consecutiveFailures++;
+        setPollConnectionLost(true);
+        return "retry_backoff";
       } finally {
         if (pollAbortRef.current === ctl) pollAbortRef.current = null;
       }
@@ -367,18 +458,24 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
             })
           ) {
             setJob(parsed.job);
+            setRequestError(null);
             setNowMs(Date.now());
+            if (!isActiveDeployPhase(parsed.job.phase) || parsed.job.jobId !== targetJobId) {
+              setCancelError(null);
+            }
             if (!isActiveDeployPhase(parsed.job.phase)) {
               setBusyConflictRef(null);
               return; // Terminal phase reached: stop polling.
             }
           }
         } else if (outcome.action === "reconcile_not_found") {
-          await reconcileAfterNotFound();
-          return;
+          const recResult = await reconcileAfterNotFound();
+          if (recResult !== "retry_backoff") return;
+          outcomeAction = "retry_backoff";
         } else if (outcome.action === "stop_error") {
           setJob(null);
           setBusyConflictRef(null);
+          setCancelError(null);
           setPollConnectionLost(false);
           setRequestError(outcome.error);
           return;
@@ -431,8 +528,49 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
 
   const jobIsActive = job !== null && isActiveDeployPhase(job.phase);
 
-  // When a job starts, bring progress and Cancel into view inside the side panel only.
-  // Never scrolls the page or the phone, never steals focus, and respects reduced motion.
+  // Track user-initiated scrolls on the active scroller while a job is running so we never yank them back on completion.
+  useEffect(() => {
+    if (!jobIsActive) return;
+    const card = cardRef.current;
+    if (!card) return;
+    const panel = card.closest(".pp-panel") as HTMLElement | null;
+    const body = card.closest(".pp-body") as HTMLElement | null;
+    const targets = [panel, body].filter((el): el is HTMLElement => el !== null);
+    if (targets.length === 0) return;
+
+    const onUserIntent = () => {
+      userScrolledSinceStartRef.current = true;
+    };
+    const onScroll = () => {
+      if (Date.now() > programmaticScrollUntilRef.current) {
+        userScrolledSinceStartRef.current = true;
+      }
+    };
+    for (const el of targets) {
+      el.addEventListener("wheel", onUserIntent, { passive: true });
+      el.addEventListener("touchmove", onUserIntent, { passive: true });
+      el.addEventListener("scroll", onScroll, { passive: true });
+    }
+    return () => {
+      for (const el of targets) {
+        el.removeEventListener("wheel", onUserIntent);
+        el.removeEventListener("touchmove", onUserIntent);
+        el.removeEventListener("scroll", onScroll);
+      }
+    };
+  }, [jobIsActive]);
+
+  const scrollIntoActiveScroller = useCallback((target: HTMLElement | null, margin = 16) => {
+    const scroller = getActivePhoneScroller(cardRef.current);
+    if (!scroller || !target) return;
+    const guardMs = scrollTargetIntoScroller(scroller, target, margin);
+    if (guardMs > 0) {
+      programmaticScrollUntilRef.current = Date.now() + guardMs;
+    }
+  }, []);
+
+  // When a job starts, bring progress and Cancel into view inside whichever element actually scrolls.
+  // Never scrolls the page or steals focus, and respects reduced motion.
   useEffect(() => {
     if (!job || !jobIsActive) {
       prevActiveJobIdRef.current = null;
@@ -440,32 +578,60 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
     }
     if (prevActiveJobIdRef.current === job.jobId) return;
     prevActiveJobIdRef.current = job.jobId;
+    userScrolledSinceStartRef.current = false;
 
-    const rafId = window.requestAnimationFrame(() => {
-      const target = progressRef.current;
-      const panel = cardRef.current?.closest(".pp-panel") as HTMLElement | null;
-      if (!target || !panel) return;
-      if (panel.scrollHeight <= panel.clientHeight + 1) return;
-      const panelRect = panel.getBoundingClientRect();
-      const targetRect = target.getBoundingClientRect();
-      const margin = 8;
-      let nextTop: number | null = null;
-      if (targetRect.bottom > panelRect.bottom - margin) {
-        nextTop = panel.scrollTop + (targetRect.bottom - panelRect.bottom) + margin;
-      } else if (targetRect.top < panelRect.top + margin) {
-        nextTop = panel.scrollTop + (targetRect.top - panelRect.top) - margin;
-      }
-      if (nextTop !== null) {
-        const reduced = typeof window.matchMedia === "function"
-          && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        panel.scrollTo({
-          top: Math.max(0, nextTop),
-          behavior: reduced ? "auto" : "smooth",
-        });
-      }
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        scrollIntoActiveScroller(progressRef.current, 16);
+      });
     });
-    return () => window.cancelAnimationFrame(rafId);
-  }, [job, jobIsActive]);
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [job, jobIsActive, scrollIntoActiveScroller]);
+
+  // Also bring done, failed, cancelled, and missing-tools/error results into view when a job ends,
+  // unless the user scrolled the panel themselves since the job started.
+  const outcomeScrollKey = requestError
+    ? `err:${requestError.title}:${requestError.missingItems.length}`
+    : job && !jobIsActive
+      ? `job:${job.jobId}:${job.phase}`
+      : null;
+
+  useEffect(() => {
+    if (!outcomeScrollKey) {
+      lastScrolledOutcomeKeyRef.current = null;
+      return;
+    }
+    if (lastScrolledOutcomeKeyRef.current === outcomeScrollKey) return;
+    lastScrolledOutcomeKeyRef.current = outcomeScrollKey;
+    if (userScrolledSinceStartRef.current) return;
+
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        const target = doneRef.current ?? errorRef.current ?? cardRef.current;
+        scrollIntoActiveScroller(target, 16);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [outcomeScrollKey, scrollIntoActiveScroller]);
+
+  // Explicit user click on the top-of-pane status button always scrolls to the card/status box.
+  const lastScrollTickRef = useRef<number>(scrollRequestTick);
+  useEffect(() => {
+    if (scrollRequestTick === lastScrollTickRef.current) return;
+    lastScrollTickRef.current = scrollRequestTick;
+    const target = progressRef.current ?? doneRef.current ?? errorRef.current ?? cardRef.current;
+    scrollIntoActiveScroller(target, 16);
+  }, [scrollRequestTick, scrollIntoActiveScroller]);
 
   const handleStart = async (ev: FormEvent) => {
     ev.preventDefault();
@@ -473,8 +639,10 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
     if (!ref || !isValidDeviceId(deviceId) || submittingRef.current || jobIsActive) return;
 
     submittingRef.current = true;
+    userScrolledSinceStartRef.current = false;
     setSubmitting(true);
     setRequestError(null);
+    setCancelError(null);
     setBusyConflictRef(null);
     setPollConnectionLost(false);
     setShowDetails(false);
@@ -574,6 +742,7 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
     if (!isValidDeviceId(deviceId) || !job || !isActiveDeployPhase(job.phase) || cancellingRef.current) return;
     cancellingRef.current = true;
     setCancelling(true);
+    setCancelError(null);
     const targetDeviceId = deviceId;
     // Invalidate any in-flight poll started before Cancel so a late response cannot flash back to building.
     const seq = ++requestSeqRef.current;
@@ -602,6 +771,7 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
       const code = typeof resp.body?.code === "string" ? resp.body.code : undefined;
       if (resp.ok || (resp.status === 409 && code === "NO_ACTIVE_DEPLOY")) {
         setBusyConflictRef(null);
+        setCancelError(null);
         setPollConnectionLost(false);
         const returnedJob = parseDeployJob(resp.body?.job);
         if (returnedJob && returnedJob.deviceId === targetDeviceId) {
@@ -614,8 +784,8 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
         return;
       }
 
-      setRequestError(
-        describeDeployFailure({
+      setCancelError(
+        describeCancelFailure({
           code,
           error: typeof resp.body?.error === "string" ? resp.body.error : null,
           status: resp.status,
@@ -624,7 +794,7 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
       setPollRestartTick((t) => t + 1);
     } catch {
       if (!mountedRef.current || ctl.signal.aborted) return;
-      setRequestError(describeDeployFailure({ code: "HOST_ERROR", error: "Cancel request failed." }));
+      setCancelError(describeCancelFailure({ code: "HOST_ERROR", error: "Cancel request failed." }));
       setPollRestartTick((t) => t + 1);
     } finally {
       if (actionAbortRef.current === ctl) actionAbortRef.current = null;
@@ -652,11 +822,25 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
   }, [requestError, job]);
 
   const announcement = useMemo(
-    () => buildDeployStatusAnnouncement(job, requestError),
-    [job, requestError],
+    () => buildDeployStatusAnnouncement(job, requestError ?? (jobIsActive ? cancelError : null)),
+    [job, jobIsActive, requestError, cancelError],
   );
 
   const isBusyOtherBranch = Boolean(busyConflictRef && job && jobIsActive && job.ref !== busyConflictRef);
+  const topSummary = useMemo(
+    () => buildDeployTopSummary({ job, requestError, isBusyOtherBranch }),
+    [job, requestError, isBusyOtherBranch],
+  );
+
+  useEffect(() => {
+    onStatusSummaryChange?.(topSummary);
+  }, [onStatusSummaryChange, topSummary]);
+
+  useEffect(() => {
+    return () => {
+      onStatusSummaryChange?.(null);
+    };
+  }, [onStatusSummaryChange]);
   const shortCommit = job ? formatShortCommit(job.sha) : null;
   const elapsed = job ? formatElapsedMs(job.startedAt, nowMs, job.finishedAt) : null;
   const steps = job && jobIsActive ? buildDeploySteps(job.phase, job.reusedApk) : null;
@@ -758,7 +942,11 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
             )}
             <div className="pp-deploy-row">
               <strong className="pp-deploy-status" data-testid="phone-deploy-status">
-                {describeDeployPhase(job.phase, { reusedApk: job.reusedApk, code: job.code })}
+                {describeDeployPhase(job.phase, {
+                  reusedApk: job.reusedApk,
+                  code: job.code,
+                  otherBranch: isBusyOtherBranch,
+                })}
               </strong>
               <button
                 type="button"
@@ -767,7 +955,7 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
                 disabled={cancelling}
                 onClick={() => void handleCancel()}
               >
-                {cancelling ? "Cancelling…" : "Cancel"}
+                {cancelling ? "Cancelling…" : isBusyOtherBranch ? "Cancel that build" : "Cancel"}
               </button>
             </div>
             <div className="pp-deploy-branch-meta" data-testid="phone-deploy-job-branch">
@@ -776,6 +964,11 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
             {pollConnectionLost && (
               <p className="pp-deploy-conn-lost" role="status" data-testid="phone-deploy-conn-lost">
                 Connection lost — retrying…
+              </p>
+            )}
+            {cancelError && (
+              <p className="pp-deploy-cancel-err" role="alert" data-testid="phone-deploy-cancel-error">
+                <strong>{cancelError.title}.</strong> {cancelError.nextStep}
               </p>
             )}
             {steps && (
@@ -807,7 +1000,7 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
         )}
 
         {job && job.phase === "done" && !requestError && (
-          <div className="pp-deploy-box pp-deploy-box-ok" data-testid="phone-deploy-done">
+          <div ref={doneRef} className="pp-deploy-box pp-deploy-box-ok" data-testid="phone-deploy-done">
             <div className="pp-deploy-row">
               <strong className="pp-deploy-status" data-testid="phone-deploy-status">
                 {describeDeployPhase("done")}
@@ -839,6 +1032,7 @@ export function PhoneDeployCard(props: { deviceId: string; project?: string }) {
 
         {failureView && (
           <div
+            ref={errorRef}
             className={`pp-deploy-box ${failureView.tone === "warn" ? "pp-deploy-box-warn" : "pp-deploy-box-err"}`}
             data-testid="phone-deploy-error"
           >

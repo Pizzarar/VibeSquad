@@ -208,7 +208,87 @@ async function assertNoHorizontalOverflow(page, label) {
   assert.equal(res.panelOverflow, false, `${label}: phone-panel must not overflow horizontally`);
 }
 
-async function captureShots(page, pane, shotDir, stateName) {
+async function assertCueClearOfPhoneAndControls(page, label) {
+  const res = await page.evaluate(() => {
+    const cue = document.querySelector('[data-testid="phone-panel-scroll-cue"]');
+    if (!cue) return { visible: false };
+    const cr = cue.getBoundingClientRect();
+    const overlaps = (a, b) =>
+      a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0 &&
+      a.left < b.right - 0.5 && a.right > b.left + 0.5 &&
+      a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+
+    const panel = document.querySelector('[data-testid="phone-panel"]');
+    const body = document.querySelector(".pp-body");
+    const panelStyle = panel ? getComputedStyle(panel) : null;
+    const scroller =
+      panel && panelStyle && (panelStyle.overflowY === "auto" || panelStyle.overflowY === "scroll") && panel.clientHeight > 0
+        ? panel
+        : body;
+    const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
+    const cueOverlapsScroller = scrollerRect ? overlaps(cr, scrollerRect) : false;
+
+    const clipToScroller = (r, el) => {
+      if (!scroller || !scrollerRect || !scroller.contains(el)) return r;
+      const left = Math.max(r.left, scrollerRect.left);
+      const right = Math.min(r.right, scrollerRect.right);
+      const top = Math.max(r.top, scrollerRect.top);
+      const bottom = Math.min(r.bottom, scrollerRect.bottom);
+      return { left, right, top, bottom, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
+    };
+
+    const frame = document.querySelector('[data-testid="phone-screen-frame"]');
+    const frameOverlap = frame ? overlaps(cr, clipToScroller(frame.getBoundingClientRect(), frame)) : false;
+
+    const overlappingControls = [];
+    const controls = document.querySelectorAll(
+      '[data-testid="phone-panel"] button, [data-testid="phone-panel"] input, [data-testid="phone-panel"] .pp-deploy-step, [data-testid="phone-panel"] .pp-card-head',
+    );
+    for (const el of controls) {
+      if (overlaps(cr, clipToScroller(el.getBoundingClientRect(), el))) {
+        overlappingControls.push(el.textContent?.trim() || el.tagName);
+      }
+    }
+    return { visible: true, frameOverlap, cueOverlapsScroller, overlappingControls };
+  });
+  if (!res.visible) return;
+  assert.equal(res.frameOverlap, false, `${label}: scroll cue must not overlap phone frame`);
+  assert.equal(res.cueOverlapsScroller, false, `${label}: scroll cue must sit outside the active scroller`);
+  assert.deepEqual(res.overlappingControls, [], `${label}: scroll cue must not overlap any control`);
+}
+
+async function assertCueHiddenAtScrollEnd(page, label) {
+  const result = await page.evaluate(() => {
+    const panel = document.querySelector('[data-testid="phone-panel"]');
+    const body = document.querySelector(".pp-body");
+    const panelStyle = panel ? getComputedStyle(panel) : null;
+    const scroller =
+      panel && panelStyle && (panelStyle.overflowY === "auto" || panelStyle.overflowY === "scroll") && panel.clientHeight > 0
+        ? panel
+        : body;
+    if (!scroller) return { ok: false, reason: "no scroller" };
+    const prevTop = scroller.scrollTop;
+    scroller.scrollTop = scroller.scrollHeight;
+    return { ok: true, prevTop, isBody: scroller === body };
+  });
+  assert.equal(result.ok, true, `${label}: expected active scroller`);
+  await page.waitForTimeout(80);
+  const cueCount = await page.getByTestId("phone-panel-scroll-cue").count();
+  assert.equal(cueCount, 0, `${label}: scroll cue must be hidden at the end of scroll`);
+  await page.evaluate((prevTop) => {
+    const panel = document.querySelector('[data-testid="phone-panel"]');
+    const body = document.querySelector(".pp-body");
+    const panelStyle = panel ? getComputedStyle(panel) : null;
+    const scroller =
+      panel && panelStyle && (panelStyle.overflowY === "auto" || panelStyle.overflowY === "scroll") && panel.clientHeight > 0
+        ? panel
+        : body;
+    if (scroller) scroller.scrollTop = prevTop;
+  }, result.prevTop);
+  await page.waitForTimeout(80);
+}
+
+async function captureShots(page, _pane, shotDir, stateName) {
   if (!shotDir) return;
   fs.mkdirSync(shotDir, { recursive: true });
   for (const theme of ["dark", "light"]) {
@@ -216,44 +296,17 @@ async function captureShots(page, pane, shotDir, stateName) {
     for (const vp of [
       { width: 1440, height: 900, tag: "1440" },
       { width: 1085, height: 800, tag: "1085" },
+      { width: 601, height: 844, tag: "601" },
     ]) {
       await page.setViewportSize({ width: vp.width, height: vp.height });
-      await page.evaluate(() => {
-        const el = document.querySelector('[data-testid="phone-pane"]');
-        if (el) {
-          el.style.width = "";
-          el.style.height = "";
-          el.style.maxWidth = "";
-        }
-      });
-      await page.waitForTimeout(100);
+      await page.waitForTimeout(120);
       await assertNoHorizontalOverflow(page, `${stateName} (${theme}) ${vp.tag}`);
       // Take screenshot WITHOUT scrolling first.
       await page.screenshot({ path: path.join(shotDir, `deploy-${stateName}-${theme}-${vp.tag}.png`), animations: "disabled" });
     }
-    // Note: real 390px viewport triggers isPhoneShell (<= 600px in src/phoneShell.ts:5) and mounts PhoneCockpit without stations,
-    // so 390px shots capture the 390x844 container layout of PhonePane without scrolling first.
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="phone-pane"]');
-      if (el) {
-        el.style.width = "390px";
-        el.style.height = "844px";
-        el.style.maxWidth = "390px";
-      }
-    });
-    await page.waitForTimeout(100);
-    await assertNoHorizontalOverflow(page, `${stateName} (${theme}) 390`);
-    await pane.screenshot({ path: path.join(shotDir, `deploy-${stateName}-${theme}-390.png`), animations: "disabled" });
   }
   await page.evaluate(() => {
     document.documentElement.setAttribute("data-theme", "dark");
-    const el = document.querySelector('[data-testid="phone-pane"]');
-    if (el) {
-      el.style.width = "";
-      el.style.height = "";
-      el.style.maxWidth = "";
-    }
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.waitForTimeout(60);
@@ -300,42 +353,42 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
         const datalistValues = await pane.getByTestId("phone-deploy-branch-list").locator("option").evaluateAll((opts) => opts.map((o) => o.value));
         assert.deepEqual(datalistValues, ["master", "unit-and-phone-p5b"]);
 
-        // Record baseline phone frame at 1440, 1085, and narrow 390 container
+        // Record baseline phone frame at 1440, 1085, and 601 (narrowest reachable desktop viewport)
         const frame1440 = await measureFrame(pane);
         await page.setViewportSize({ width: 1085, height: 800 });
-        await page.waitForTimeout(80);
+        await page.waitForTimeout(100);
         const frame1085 = await measureFrame(pane);
-        // At 1085, scroll cue shows when panel has more content below
+        // At 1085, scroll cue shows when panel has more content below, overlaps nothing, and hides at scroll end
         const cueVisible1085 = await pane.getByTestId("phone-panel-scroll-cue").isVisible();
         assert.equal(cueVisible1085, true, "Scroll cue should be visible at 1085 when panel has more content below");
+        await assertCueClearOfPhoneAndControls(page, "idle 1085");
+        await assertCueHiddenAtScrollEnd(page, "idle 1085");
 
-        // Verify narrowest reachable real desktop viewport (601px -> @container pp <= 680px) keeps PhonePane reachable
+        // Verify narrowest reachable real desktop viewport (601px -> @container pp <= 680px)
         await page.setViewportSize({ width: 601, height: 844 });
-        await page.waitForTimeout(80);
+        await page.waitForTimeout(100);
         assert.equal(await pane.isVisible(), true, "Phone pane must be visible at 601px real viewport");
         await assertNoHorizontalOverflow(page, "idle 601");
+        const frame601 = await measureFrame(pane);
+        assert.equal(await pane.getByTestId("phone-panel-scroll-cue").isVisible(), true, "Scroll cue should be visible at 601 when body has more content below");
+        await assertCueClearOfPhoneAndControls(page, "idle 601");
+        await assertCueHiddenAtScrollEnd(page, "idle 601");
 
-        // Record baseline frame at 390px container width
+        // Verify every idle control in the card is >= 44px tall at 601px (<= 680px)
+        const idleHeights601 = await page.evaluate(() => {
+          const card = document.querySelector('[data-testid="phone-deploy-card"]');
+          if (!card) return [];
+          return Array.from(card.querySelectorAll("input, button")).map((el) => ({
+            testId: el.getAttribute("data-testid") || el.tagName,
+            height: Math.round(el.getBoundingClientRect().height * 10) / 10,
+          }));
+        });
+        assert.ok(idleHeights601.length >= 4, `Expected input, start, and recent buttons at 601px: ${JSON.stringify(idleHeights601)}`);
+        for (const item of idleHeights601) {
+          assert.ok(item.height >= 44, `Control ${item.testId} must be >= 44px tall at 601px, got ${item.height}`);
+        }
+
         await page.setViewportSize({ width: 1440, height: 900 });
-        await page.evaluate(() => {
-          const el = document.querySelector('[data-testid="phone-pane"]');
-          if (el) {
-            el.style.width = "390px";
-            el.style.height = "844px";
-            el.style.maxWidth = "390px";
-          }
-        });
-        await page.waitForTimeout(80);
-        await assertNoHorizontalOverflow(page, "idle 390");
-        const frame390 = await measureFrame(pane);
-        await page.evaluate(() => {
-          const el = document.querySelector('[data-testid="phone-pane"]');
-          if (el) {
-            el.style.width = "";
-            el.style.height = "";
-            el.style.maxWidth = "";
-          }
-        });
         await page.waitForTimeout(80);
 
         await captureShots(page, pane, shotDir, "idle");
@@ -398,11 +451,12 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
 
         await page.setViewportSize({ width: 1085, height: 800 });
         await page.waitForTimeout(80);
+        const pageScrollBefore1085 = await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }));
         await pane.getByTestId("phone-deploy-start-btn").click();
         await pane.getByTestId("phone-deploy-progress").waitFor();
-        await page.waitForTimeout(100);
+        await page.waitForTimeout(160);
 
-        // Verify WITHOUT scrolling first that progress and Cancel are inside the panel's visible area
+        // Verify WITHOUT scrolling first that progress and Cancel are inside the panel's visible area and cue overlaps nothing
         const vis1085 = await page.evaluate(() => {
           const panel = document.querySelector('[data-testid="phone-panel"]');
           const prog = document.querySelector('[data-testid="phone-deploy-progress"]');
@@ -418,9 +472,13 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
             progBottom: pgr.bottom,
             cancelTop: cr.top,
             cancelBottom: cr.bottom,
+            winX: window.scrollX,
+            winY: window.scrollY,
           };
         });
         assert.ok(vis1085, "Panel, progress, and cancel must exist");
+        assert.equal(vis1085.winX, pageScrollBefore1085.x, "Page must not scroll horizontally");
+        assert.equal(vis1085.winY, pageScrollBefore1085.y, "Page must not scroll vertically");
         assert.ok(
           vis1085.progTop >= vis1085.panelTop - 1 && vis1085.progBottom <= vis1085.panelBottom + 1,
           `At 1085 without scrolling, progress must be inside panel visible area: ${JSON.stringify(vis1085)}`,
@@ -429,6 +487,13 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
           vis1085.cancelTop >= vis1085.panelTop - 1 && vis1085.cancelBottom <= vis1085.panelBottom + 1,
           `At 1085 without scrolling, Cancel must be inside panel visible area: ${JSON.stringify(vis1085)}`,
         );
+        await assertCueClearOfPhoneAndControls(page, "building 1085");
+        await assertCueHiddenAtScrollEnd(page, "building 1085");
+
+        // Top-of-pane status button is visible without scrolling
+        const topStatus1085 = pane.getByTestId("phone-deploy-top-status");
+        assert.equal(await topStatus1085.isVisible(), true, "Top deploy status line must be visible at 1085");
+        assert.ok((await topStatus1085.innerText()).includes("Building master…"));
 
         // Verify accessible step markers (aria-current="step", text/icon marks for done and active)
         const stepCheck = await pane.locator(".pp-deploy-steps li").evaluateAll((lis) =>
@@ -442,36 +507,61 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
         assert.equal(stepCheck[1].ariaCurrent, "step");
         assert.ok(stepCheck[1].text.includes("●") && stepCheck[1].cls.includes("is-active"), `Step 1 active mark: ${JSON.stringify(stepCheck[1])}`);
 
+        // Verify light-mode Done/Prepare contrast is >= 4.5:1
+        await page.evaluate(() => document.documentElement.setAttribute("data-theme", "light"));
+        await page.waitForTimeout(60);
+        const doneStepContrast = await page.evaluate(() => {
+          const el = document.querySelector(".pp-deploy-step.is-done");
+          if (!el) return 0;
+          const st = getComputedStyle(el);
+          const parseRgb = (s) => {
+            const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+            return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+          };
+          const lum = ([r, g, b]) => {
+            const [rs, gs, bs] = [r, g, b].map((v) => {
+              const c = v / 255;
+              return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+            });
+            return 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
+          };
+          const l1 = lum(parseRgb(st.color));
+          const l2 = lum(parseRgb(st.backgroundColor));
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        });
+        assert.ok(doneStepContrast >= 4.5, `Light-mode Done/Prepare contrast must be >= 4.5:1, got ${doneStepContrast.toFixed(2)}:1`);
+        await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
+        await page.waitForTimeout(60);
+
         await assertFrameUnchanged(pane, frame1085, "building 1085");
 
-        // Verify Cancel is >= 44px tall at narrow widths (real 601px viewport and 390px container) and frame unchanged
+        // Verify at 601px: top status line visible without scrolling, frame unchanged, cue overlaps neither phone nor controls, cue hidden at end, Cancel >= 44px
         await page.setViewportSize({ width: 601, height: 844 });
-        await page.waitForTimeout(80);
+        await page.waitForTimeout(100);
+        await assertFrameUnchanged(pane, frame601, "building 601");
+        assert.equal(await pane.getByTestId("phone-deploy-top-status").isVisible(), true, "Top deploy status must be visible at 601 without scrolling");
+        await assertCueClearOfPhoneAndControls(page, "building 601");
+        await assertCueHiddenAtScrollEnd(page, "building 601");
+        // Clicking the top status button scrolls .pp-body to bring progress into view
+        await pane.getByTestId("phone-deploy-top-status").click();
+        await page.waitForFunction(
+          () => {
+            const body = document.querySelector(".pp-body");
+            const prog = document.querySelector('[data-testid="phone-deploy-progress"]');
+            if (!body || !prog) return false;
+            const br = body.getBoundingClientRect();
+            const pr = prog.getBoundingClientRect();
+            return pr.top >= br.top - 1 && pr.bottom <= br.bottom + 1;
+          },
+          null,
+          { timeout: 2_000 },
+        );
         const cancelBox601 = await pane.getByTestId("phone-deploy-cancel-btn").boundingBox();
         assert.ok(cancelBox601 && cancelBox601.height >= 44, `Cancel button must be >= 44px tall at 601px, got ${JSON.stringify(cancelBox601)}`);
 
         await page.setViewportSize({ width: 1440, height: 900 });
-        await page.evaluate(() => {
-          const el = document.querySelector('[data-testid="phone-pane"]');
-          if (el) {
-            el.style.width = "390px";
-            el.style.height = "844px";
-            el.style.maxWidth = "390px";
-          }
-        });
         await page.waitForTimeout(80);
-        const cancelBox390 = await pane.getByTestId("phone-deploy-cancel-btn").boundingBox();
-        assert.ok(cancelBox390 && cancelBox390.height >= 44, `Cancel button must be >= 44px tall at 390px, got ${JSON.stringify(cancelBox390)}`);
-        await assertFrameUnchanged(pane, frame390, "building 390");
-        await page.evaluate(() => {
-          const el = document.querySelector('[data-testid="phone-pane"]');
-          if (el) {
-            el.style.width = "";
-            el.style.height = "";
-            el.style.maxWidth = "";
-          }
-        });
-        await page.waitForTimeout(60);
+        await assertFrameUnchanged(pane, frame1440, "building 1440");
 
         await captureShots(page, pane, shotDir, "building");
         await page.unroute("**/__vibesquad/device/*/deploy", ownBuildPost);
@@ -493,6 +583,80 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
         );
         await page.unroute("**/__vibesquad/device/*/deploy/cancel", cancelOwn);
 
+        // Also test starting Build & open directly at 601px: active build state (top line + auto-scrolled progress) is visible without scrolling first
+        await page.route("**/__vibesquad/device/*/deploy", ownBuildPost);
+        await page.route("**/__vibesquad/device/*/deploy/dep_ownbuild01", ownBuildPoll);
+        await page.setViewportSize({ width: 601, height: 844 });
+        await page.waitForTimeout(80);
+        await pane.getByTestId("phone-deploy-start-btn").scrollIntoViewIfNeeded();
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await pane.getByTestId("phone-deploy-progress").waitFor();
+        await page.waitForFunction(
+          () => {
+            const body = document.querySelector(".pp-body");
+            const prog = document.querySelector('[data-testid="phone-deploy-progress"]');
+            const cancel = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+            if (!body || !prog || !cancel) return false;
+            const br = body.getBoundingClientRect();
+            const pr = prog.getBoundingClientRect();
+            const cr = cancel.getBoundingClientRect();
+            return (
+              pr.top >= br.top - 1 &&
+              pr.bottom <= br.bottom + 1 &&
+              cr.top >= br.top - 1 &&
+              cr.bottom <= br.bottom + 1
+            );
+          },
+          null,
+          { timeout: 2_000 },
+        );
+        const vis601Start = await page.evaluate(() => {
+          const body = document.querySelector(".pp-body");
+          const prog = document.querySelector('[data-testid="phone-deploy-progress"]');
+          const cancel = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+          const topBtn = document.querySelector('[data-testid="phone-deploy-top-status"]');
+          if (!body || !prog || !cancel || !topBtn) return null;
+          const br = body.getBoundingClientRect();
+          const pr = prog.getBoundingClientRect();
+          const cr = cancel.getBoundingClientRect();
+          const tr = topBtn.getBoundingClientRect();
+          return {
+            bodyTop: br.top,
+            bodyBottom: br.bottom,
+            progTop: pr.top,
+            progBottom: pr.bottom,
+            cancelTop: cr.top,
+            cancelBottom: cr.bottom,
+            topBtnVisible: tr.width > 0 && tr.height > 0 && tr.top >= 0 && tr.bottom <= window.innerHeight,
+          };
+        });
+        assert.ok(vis601Start, "Expected 601px build visibility measurements");
+        assert.equal(vis601Start.topBtnVisible, true, "At 601, top status line must be visible in viewport");
+        assert.ok(
+          vis601Start.progTop >= vis601Start.bodyTop - 1 && vis601Start.progBottom <= vis601Start.bodyBottom + 1,
+          `At 601 after Build & open, progress must auto-scroll into .pp-body: ${JSON.stringify(vis601Start)}`,
+        );
+        assert.ok(
+          vis601Start.cancelTop >= vis601Start.bodyTop - 1 && vis601Start.cancelBottom <= vis601Start.bodyBottom + 1,
+          `At 601 after Build & open, Cancel must be visible in .pp-body: ${JSON.stringify(vis601Start)}`,
+        );
+        await page.unroute("**/__vibesquad/device/*/deploy", ownBuildPost);
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_ownbuild01", ownBuildPoll);
+        await page.route("**/__vibesquad/device/*/deploy/cancel", cancelOwn);
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "cancelled",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.unroute("**/__vibesquad/device/*/deploy/cancel", cancelOwn);
+        await page.evaluate(() => {
+          const body = document.querySelector(".pp-body");
+          if (body) body.scrollTop = 0;
+        });
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.waitForTimeout(80);
+
         // 3. Success (new build + reused) + verify unchanged frame
         await branchInput.fill("master");
         await pane.getByTestId("phone-deploy-start-btn").click();
@@ -507,6 +671,11 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
         assert.ok(srv.fakeHost.installLog.length >= 1, "Fake host received install");
         assert.ok(srv.fakeHost.shellLog.length >= 1, "Fake host received am start launch");
         await assertFrameUnchanged(pane, frame1440, "done 1440");
+        await page.setViewportSize({ width: 601, height: 844 });
+        await page.waitForTimeout(80);
+        await assertFrameUnchanged(pane, frame601, "done 601");
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.waitForTimeout(80);
 
         await captureShots(page, pane, shotDir, "done");
 
@@ -528,8 +697,10 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
         );
         assert.equal(await pane.getByTestId("phone-deploy-error-title").innerText(), "The app could not be built");
         assert.equal(await pane.getByTestId("phone-deploy-details").count(), 0, "Details must start collapsed");
+        await page.waitForTimeout(80);
         await page.setViewportSize({ width: 601, height: 844 });
         await page.waitForTimeout(80);
+        await assertFrameUnchanged(pane, frame601, "failed 601");
         const detailsBox601 = await pane.getByTestId("phone-deploy-details-btn").boundingBox();
         assert.ok(detailsBox601 && detailsBox601.height >= 44, `Details button must be >= 44px tall at 601px, got ${JSON.stringify(detailsBox601)}`);
         await page.setViewportSize({ width: 1440, height: 900 });
@@ -582,6 +753,11 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
         await page.setViewportSize({ width: 1085, height: 800 });
         await page.waitForTimeout(80);
         await assertFrameUnchanged(pane, frame1085, "missing-tools 1085");
+        await page.setViewportSize({ width: 601, height: 844 });
+        await page.waitForTimeout(80);
+        await assertFrameUnchanged(pane, frame601, "missing-tools 601");
+        const copyBox601 = await pane.getByTestId("phone-deploy-copy-missing-btn").boundingBox();
+        assert.ok(copyBox601 && copyBox601.height >= 44, `Copy list button must be >= 44px tall at 601px, got ${JSON.stringify(copyBox601)}`);
         await page.setViewportSize({ width: 1440, height: 900 });
         await page.waitForTimeout(80);
 
@@ -632,6 +808,9 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
           busyNotice.includes("Another branch (feature-busy) is already building. Yours hasn't started."),
           `Unexpected busy notice: ${busyNotice}`,
         );
+        // Title must not read as user's own, and button must say "Cancel that build"
+        assert.equal(await pane.getByTestId("phone-deploy-status").innerText(), "Another build is running…");
+        assert.equal(await pane.getByTestId("phone-deploy-cancel-btn").innerText(), "Cancel that build");
         // Typed branch is kept in the input so user can try it afterwards
         assert.equal(await branchInput.inputValue(), "another-branch");
         // Branch name has the same weight as the status
@@ -648,6 +827,9 @@ test("Try a branch: suggestions, 1085 no-scroll visibility, busy-other-branch, s
         await page.setViewportSize({ width: 1085, height: 800 });
         await page.waitForTimeout(80);
         await assertFrameUnchanged(pane, frame1085, "busy-other-branch 1085");
+        await page.setViewportSize({ width: 601, height: 844 });
+        await page.waitForTimeout(80);
+        await assertFrameUnchanged(pane, frame601, "busy-other-branch 601");
         await page.setViewportSize({ width: 1440, height: 900 });
         await page.waitForTimeout(80);
 
@@ -974,6 +1156,159 @@ test("Try a branch polling edge cases: 404 reconcile, 401/403 stop, network loss
         assert.equal(polls401, pollsAfter401, "Must stop polling after 401");
         await page.unroute("**/__vibesquad/device/*/deploy", post401);
         await page.unroute("**/__vibesquad/device/*/deploy/dep_poll401a", get401);
+
+        // 2b. Poll 403 -> stops polling, shows Access refused, enables Build & open
+        let polls403 = 0;
+        const post403 = (route) => {
+          if (route.request().method() === "POST") {
+            return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ job: makeJob("dep_poll403a") }) });
+          }
+          return route.continue();
+        };
+        const get403 = (route) => {
+          polls403++;
+          return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: "owner only" }) });
+        };
+        await page.route("**/__vibesquad/device/*/deploy", post403);
+        await page.route("**/__vibesquad/device/*/deploy/dep_poll403a", get403);
+        await startBtn.click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-error-title"]')?.textContent === "Access refused",
+          null,
+          { timeout: 5_000 },
+        );
+        assert.equal(await startBtn.isDisabled(), false, "Build & open must be re-enabled after 403");
+        const pollsAfter403 = polls403;
+        await page.waitForTimeout(1500);
+        assert.equal(polls403, pollsAfter403, "Must stop polling after 403");
+        await page.unroute("**/__vibesquad/device/*/deploy", post403);
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_poll403a", get403);
+
+        // 2c. Cancel fails while job keeps running, then later finishes -> shows cancel error while running, then "Opened on the phone"
+        let cancelFailPolls = 0;
+        const postCancelFail = (route) => {
+          if (route.request().method() === "POST") {
+            return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ job: makeJob("dep_canfail1") }) });
+          }
+          return route.continue();
+        };
+        const cancelFailHandler = (route) =>
+          route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "adb busy" }) });
+        const getCancelFail = (route) => {
+          cancelFailPolls++;
+          // First poll after failed cancel is still building; second poll finishes as done
+          const phase = cancelFailPolls >= 2 ? "done" : "building";
+          return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job: makeJob("dep_canfail1", phase) }) });
+        };
+        await page.route("**/__vibesquad/device/*/deploy", postCancelFail);
+        await page.route("**/__vibesquad/device/*/deploy/cancel", cancelFailHandler);
+        await page.route("**/__vibesquad/device/*/deploy/dep_canfail1", getCancelFail);
+        await startBtn.click();
+        await pane.getByTestId("phone-deploy-progress").waitFor();
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await pane.getByTestId("phone-deploy-cancel-error").waitFor({ timeout: 5_000 });
+        const cancelErrText = await pane.getByTestId("phone-deploy-cancel-error").innerText();
+        assert.ok(cancelErrText.includes("Could not cancel the build"), `Unexpected cancel error: ${cancelErrText}`);
+        // Wait for the job to finish -> cancel error clears and "Opened on the phone" shows
+        await pane.getByTestId("phone-deploy-done").waitFor({ timeout: 6_000 });
+        assert.equal(await pane.getByTestId("phone-deploy-status").innerText(), "Opened on the phone");
+        assert.equal(await pane.getByTestId("phone-deploy-cancel-error").count(), 0);
+        await page.unroute("**/__vibesquad/device/*/deploy", postCancelFail);
+        await page.unroute("**/__vibesquad/device/*/deploy/cancel", cancelFailHandler);
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_canfail1", getCancelFail);
+
+        // 2d. Poll 404 + reconcile 503 fails -> retries with backoff (does NOT treat build as gone), then adopts a different latest job
+        let reconcileAttempts = 0;
+        const adoptedJob = makeJob("dep_adopted9", "done", { ref: "adopted-branch" });
+        const postReconcile = (route) => {
+          if (route.request().method() === "POST") {
+            return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ job: makeJob("dep_old404x") }) });
+          }
+          if (route.request().method() === "GET") {
+            reconcileAttempts++;
+            if (reconcileAttempts === 1) {
+              return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "temporary outage" }) });
+            }
+            return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job: adoptedJob }) });
+          }
+          return route.continue();
+        };
+        const getOld404 = (route) =>
+          route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ code: "NOT_FOUND", error: "job not found" }) });
+        await page.route("**/__vibesquad/device/*/deploy", postReconcile);
+        await page.route("**/__vibesquad/device/*/deploy/dep_old404x", getOld404);
+        await startBtn.click();
+        await pane.getByTestId("phone-deploy-conn-lost").waitFor({ timeout: 5_000 });
+        assert.equal(await pane.getByTestId("phone-deploy-error").count(), 0, "Reconcile 503 must retry, not treat build as gone");
+        await pane.getByTestId("phone-deploy-done").waitFor({ timeout: 6_000 });
+        assert.equal(await pane.getByTestId("phone-deploy-result-branch").innerText(), "adopted-branch");
+        assert.ok(reconcileAttempts >= 2, `Expected reconcile retry then adopt, saw ${reconcileAttempts}`);
+        await page.unroute("**/__vibesquad/device/*/deploy", postReconcile);
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_old404x", getOld404);
+
+        // 2e. Poll 404 + reconcile 403 -> shows Access refused instead of "no longer known"
+        const postReconcile403 = (route) => {
+          if (route.request().method() === "POST") {
+            return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ job: makeJob("dep_old404y") }) });
+          }
+          if (route.request().method() === "GET") {
+            return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: "owner only" }) });
+          }
+          return route.continue();
+        };
+        const getOld404y = (route) =>
+          route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ code: "NOT_FOUND", error: "job not found" }) });
+        await page.route("**/__vibesquad/device/*/deploy", postReconcile403);
+        await page.route("**/__vibesquad/device/*/deploy/dep_old404y", getOld404y);
+        await startBtn.click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-error-title"]')?.textContent === "Access refused",
+          null,
+          { timeout: 5_000 },
+        );
+        await page.unroute("**/__vibesquad/device/*/deploy", postReconcile403);
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_old404y", getOld404y);
+
+        // 2f. Completion auto-scroll respects user scroll: if user scrolls panel down while running, done does NOT yank them back up
+        await page.setViewportSize({ width: 1085, height: 800 });
+        await page.waitForTimeout(80);
+        let userScrollPolls = 0;
+        const postUserScroll = (route) => {
+          if (route.request().method() === "POST") {
+            return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ job: makeJob("dep_uscroll1") }) });
+          }
+          return route.continue();
+        };
+        const getUserScroll = (route) => {
+          userScrollPolls++;
+          const phase = userScrollPolls >= 2 ? "done" : "building";
+          return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job: makeJob("dep_uscroll1", phase) }) });
+        };
+        await page.route("**/__vibesquad/device/*/deploy", postUserScroll);
+        await page.route("**/__vibesquad/device/*/deploy/dep_uscroll1", getUserScroll);
+        await startBtn.click();
+        await pane.getByTestId("phone-deploy-progress").waitFor();
+        await page.waitForTimeout(200);
+        // Simulate user scrolling to the bottom of the panel
+        const scrolledTop = await page.evaluate(() => {
+          const panel = document.querySelector('[data-testid="phone-panel"]');
+          if (!panel) return 0;
+          panel.dispatchEvent(new WheelEvent("wheel", { deltaY: 200 }));
+          panel.scrollTop = panel.scrollHeight;
+          return panel.scrollTop;
+        });
+        assert.ok(scrolledTop > 0, `Expected panel to scroll down at 1085, got ${scrolledTop}`);
+        await pane.getByTestId("phone-deploy-done").waitFor({ timeout: 6_000 });
+        await page.waitForTimeout(200);
+        const topAfterDone = await page.evaluate(() => document.querySelector('[data-testid="phone-panel"]')?.scrollTop ?? 0);
+        assert.ok(
+          topAfterDone >= scrolledTop - 4,
+          `Panel must not auto-scroll back up after user scrolled it themselves: ${scrolledTop} -> ${topAfterDone}`,
+        );
+        await page.unroute("**/__vibesquad/device/*/deploy", postUserScroll);
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_uscroll1", getUserScroll);
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.waitForTimeout(60);
 
         // 3. Network loss then recovery -> shows connection lost, retries with backoff, clears notice on recovery
         let netPollCount = 0;
