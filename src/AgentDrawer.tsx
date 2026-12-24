@@ -1,6 +1,7 @@
 import { stageHandoffDraft, type HandoffDraft } from "./handoffDraft";
 import { useProfiles } from "./profiles";
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { MockChatContext } from "./mockChat";
 import { expandFolderMentions } from "./projectContext";
 import { appendContext, useCtxSources } from "./contextSources";
 import type { PaseoAgent } from "./agentTypes";
@@ -229,6 +230,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const [toolsOpen, setToolsOpen] = useState(false);
   const toolsButton = useRef<HTMLButtonElement>(null);
   const toolsId = useId();
+  const toolsDocked = useContext(MockChatContext) !== null; // new look: under the conversation, not over it
   const closeTools = () => {
     setToolsOpen(false);
     toolsButton.current?.focus();
@@ -766,6 +768,7 @@ ${draft}`);
     <aside
       className={boringChat ? "drawer boring-drawer" : "drawer"}
       style={boringChat ? (boringChatVars(agent) as CSSProperties) : undefined}
+      tabIndex={compactOverlordChat && toolsOpen && toolsDocked ? -1 : undefined /* a click on a message keeps focus in the chat, so Esc still closes Tools */}
       data-owns-escape={compactOverlordChat && toolsOpen ? "" : undefined /* the station strip leaves Esc to the open Tools panel */}
       onKeyDown={compactOverlordChat && toolsOpen ? (e) => {
         if (e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing) return;
@@ -909,7 +912,7 @@ ${draft}`);
         )}
         {compactOverlordChat && toolsOpen && (
           <TimelineErrorBoundary fallbackLabel="tools panel">
-            <BoringContextPanel agent={agent} entries={entries} teamId={teamId} laneId={laneId} overlay={{ id: toolsId, onClose: closeTools }} />
+            <BoringContextPanel agent={agent} entries={entries} teamId={teamId} laneId={laneId} overlay={{ id: toolsId, onClose: closeTools, docked: toolsDocked }} />
           </TimelineErrorBoundary>
         )}
         {vibe !== "boring" && dockOpen && !chatOnly && (

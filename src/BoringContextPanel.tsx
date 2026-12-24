@@ -16,6 +16,7 @@ import { glyphStatusOf } from "./attentionItems";
 import { useNowTick } from "./useNowTick";
 import { isLive } from "./pins";
 import type { OpenRightDockDetail } from "./RightDock";
+import { useToolsDock } from "./chatToolsDock";
 
 /** Normal-mode single right panel (UX_REVIEW 2.8, PLAN refinement 3): replaces AgentDrawer's inner RightDock. */
 export type ContextTab = "Workers" | "Changes" | "Plan" | "Feed" | "Files" | "Terminal";
@@ -56,7 +57,7 @@ export function useContextPanel(): [boolean, () => void] {
 
 const TAB_FOR_DOCK: Partial<Record<string, ContextTab>> = { Changes: "Changes", Files: "Files", Terminal: "Terminal" };
 
-function WorkersTab({ agent, laneId }: { agent?: PaseoAgent; laneId: string }) {
+function WorkersTab({ agent, laneId, docked }: { agent?: PaseoAgent; laneId: string; docked?: boolean }) {
   const laneMembers = useLaneMembers(laneId);
   const now = useNowTick();
   const laneWorkers = useMemo(() => laneMembers.filter((m) => m.kind === "worker" && isLive(m)), [laneMembers]);
@@ -75,7 +76,8 @@ function WorkersTab({ agent, laneId }: { agent?: PaseoAgent; laneId: string }) {
   if (live.length === 0)
     return (
       <div className="boring-ctx-list" data-testid="boring-ctx-workers">
-        <div className="boring-ctx-empty" data-testid="boring-ctx-workers-empty">{openIsLiveWorker ? "No other live workers in this lane." : "No live workers in this lane."}</div>
+        <div className="boring-ctx-empty" data-testid="boring-ctx-workers-empty">{docked ? "No workers running here right now. The Timeline shows who is on each feature."
+          : openIsLiveWorker ? "No other live workers in this lane." : "No live workers in this lane."}</div>
         {idleToggle}
         {idleList}
       </div>
@@ -128,11 +130,12 @@ function PlanTab({ entries }: { entries: Entry[] }) {
   );
 }
 
-export function FeedTab({ teamId, laneId, scrollLabel, excludeMetrics = false }: {
+export function FeedTab({ teamId, laneId, scrollLabel, excludeMetrics = false, docked }: {
   teamId: string;
   laneId: string;
   scrollLabel?: string;
   excludeMetrics?: boolean;
+  docked?: boolean;
 }) {
   const [entries, setEntries] = useState<FeedEntry[]>([]);
   const [error, setError] = useState("");
@@ -155,7 +158,7 @@ export function FeedTab({ teamId, laneId, scrollLabel, excludeMetrics = false }:
     .slice(0, 40);
   if (error) return <div className="boring-ctx-empty" role="alert">{error}</div>;
   if (rows.length === 0) return <div className="boring-ctx-empty" data-testid="boring-ctx-feed-empty">
-    {excludeMetrics ? "No non-metric events for this lane yet." : "No log events for this lane yet."}
+    {docked ? "No updates yet. Progress on this project shows up here." : excludeMetrics ? "No non-metric events for this lane yet." : "No log events for this lane yet."}
   </div>;
   return (
     <div className="boring-ctx-list" data-testid="boring-ctx-feed"
@@ -171,8 +174,9 @@ export function FeedTab({ teamId, laneId, scrollLabel, excludeMetrics = false }:
 }
 
 export type NoAgentAction = { need: string; label: string; disabled?: boolean; run: () => void };
-/** `overlay`: One Chat's Tools panel. The host owns open/close; it never touches the shared panel's saved state or its open events. */
-export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentAction, overlay }: { agent?: PaseoAgent; entries: Entry[]; teamId: string; laneId: string; noAgentAction?: NoAgentAction; overlay?: { id: string; onClose: () => void } }) {
+/** `overlay`: One Chat's Tools panel. The host owns open/close; it never touches the shared panel's saved state or its open events.
+    `docked` (new look): it sits under the conversation instead of over it. */
+export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentAction, overlay }: { agent?: PaseoAgent; entries: Entry[]; teamId: string; laneId: string; noAgentAction?: NoAgentAction; overlay?: { id: string; onClose: () => void; docked?: boolean } }) {
   const [sharedOpen, toggle] = useContextPanel();
   const open = !!overlay || sharedOpen;
   const isOverlay = !!overlay;
@@ -223,6 +227,8 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
     return () => { window.removeEventListener("vs:open-right-dock", onOpen); window.removeEventListener("vs:open-context-tab", onTab); };
   }, [isOverlay]);
 
+  const docked = !!overlay?.docked;
+  const dock = useToolsDock(overlayPanel, docked, tab);
   const laneMembers = useLaneMembers(laneId);
   const badge = useMemo(() => {
     if (open) return null; // badge only renders on the collapsed rail
@@ -248,20 +254,22 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
     );
   return (
     <aside ref={overlayPanel} {...(overlay
-      ? { id: overlay.id, className: "chat-tools-panel", "data-testid": "chat-tools-panel", "aria-label": "Chat tools", tabIndex: -1 }
+      ? { id: overlay.id, className: "chat-tools-panel", "data-docked": docked || undefined, style: dock?.style, "data-testid": "chat-tools-panel", "aria-label": "Chat tools", tabIndex: -1 }
       : { className: "boring-context-panel", "data-testid": "boring-context-panel", "data-open": "true", style: { width: CONTEXT_PANEL_WIDTH } })} data-tab={tab}>
+      {dock?.handle}
       <div className="boring-ctx-tabs" role="tablist">
         {CONTEXT_TABS.map((t) => (
           <button key={t} ref={tab === t ? selectedTab : undefined} type="button" role="tab" aria-selected={tab === t} className={`boring-ctx-tab${tab === t ? " on" : ""}`} data-testid={`boring-context-tab-${t.toLowerCase()}`} onClick={() => setTab(t)}>
             {t}
           </button>
         ))}
+        {dock?.button}
         {overlay
           ? <button type="button" className="boring-ctx-collapse" data-testid="chat-tools-close" aria-label="Close tools" title="Close tools (Esc)" onClick={overlay.onClose}>✕</button>
           : <button type="button" className="boring-ctx-collapse" data-testid="boring-context-toggle" aria-expanded title="Collapse context panel" onClick={toggle}>▶</button>}
       </div>
       <div className="boring-ctx-body" data-testid="boring-context-body">
-        {tab === "Workers" && <WorkersTab agent={agent} laneId={laneId} />}
+        {tab === "Workers" && <WorkersTab agent={agent} laneId={laneId} docked={docked} />}
         {!agent && (tab === "Changes" || tab === "Files" || tab === "Terminal") && (
           <div className="boring-ctx-empty" data-testid="boring-ctx-no-agent">
             <span>{tab} needs {noAgentAction?.need ?? "a running Lead or Brainstorm"}.</span>
@@ -270,7 +278,7 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
         )}
         {agent && tab === "Changes" && <ChangesPanel agent={agent} />}
         {tab === "Plan" && <PlanTab entries={entries} />}
-        {tab === "Feed" && <FeedTab teamId={teamId} laneId={laneId} />}
+        {tab === "Feed" && <FeedTab teamId={teamId} laneId={laneId} docked={docked} />}
         {agent && tab === "Files" && <FilesPanel agent={agent} targetFile={target.file} targetLine={target.line} targetNonce={target.nonce} />}
         {agent && tab === "Terminal" && <TerminalPanel agent={agent} />}
       </div>

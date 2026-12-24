@@ -1155,3 +1155,62 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
   html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-row > .composer-interrupt-btn { flex: 1 0 auto; }
   html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .composer .composer-interrupt-label { display: inline; }
 }
+
+/* New look: Tools sits under the conversation, as tall as its content up to the cap set in chatToolsDock.tsx. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat .drawer-shell:has(> .chat-tools-panel[data-docked]) {
+  flex-direction: column;
+
+  > :not(.chat-tools-panel) { visibility: visible; }
+  > .timeline-col { flex: 1 1 0; min-height: 0; }
+  > .timeline-col > .timeline { min-height: 0; }
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat > .drawer[tabindex="-1"]:focus { outline: none; }
+.chat-tools-panel[data-docked] {
+  position: relative;
+  inset: auto;
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  max-height: var(--chat-tools-cap, min(45dvh, 360px));
+  border-block: 1px solid var(--line);
+
+  &:has(.files-viewer, .terminal-panel) { height: var(--chat-tools-cap, min(45dvh, 360px)); }
+  > .boring-ctx-body.boring-ctx-body.boring-ctx-body { flex: 0 1 auto; }
+  &:has(.files-viewer, .terminal-panel) > .boring-ctx-body.boring-ctx-body.boring-ctx-body { flex: 1 1 0; }
+  /* With no file open the list has the panel to itself. */
+  .files-panel:not(:has(> .files-viewer)) > .files-tree { flex: none; max-height: none; }
+  .files-tree { border-inline-end: 0; }
+  > .boring-ctx-tabs.boring-ctx-tabs.boring-ctx-tabs { gap: 0; padding-inline: 8px 58px; }
+  .boring-ctx-tabs > .boring-ctx-tab.boring-ctx-tab.boring-ctx-tab { padding: 0 6px; font-size: 13px; }
+  .boring-ctx-tabs > .boring-ctx-collapse.boring-ctx-collapse.boring-ctx-collapse { inset: 6px 4px auto auto; display: grid; place-items: center; width: 24px; min-height: 24px; padding: 0; }
+  .boring-ctx-tabs > .boring-ctx-collapse[data-testid="chat-tools-expand"][data-testid] { inset-inline-end: 32px; }
+}
+/* The usual side chat on a laptop: all six tabs and both buttons on one line. */
+@media (min-width: 1091px) and (max-width: 1699px) {
+  html[data-vibe="boring"] .shell-v2-right-stack:not([data-chat-full="true"]) .chat-tools-panel[data-docked] > .boring-ctx-tabs { padding-inline-start: 4px; }
+  html[data-vibe="boring"] .shell-v2-right-stack:not([data-chat-full="true"]) .chat-tools-panel[data-docked] .boring-ctx-tabs > .boring-ctx-tab.boring-ctx-tab { padding: 0 4px; font-size: 12px; }
+}
+.chat-tools-resize {
+  position: absolute;
+  inset: -4px 0 auto;
+  z-index: 3;
+  height: 9px;
+  cursor: ns-resize;
+  touch-action: none;
+
+  &::after { content: ""; position: absolute; inset: 3px calc(50% - 18px) auto; height: 3px; background: var(--muted); }
+  &:is(:hover, :focus-visible, [data-dragging])::after { inset-inline: 0; background: var(--violet); }
+  &:focus-visible { outline: none; }
+}
+@media (pointer: coarse) {
+  .chat-tools-resize { inset-block-start: -10px; height: 20px; }
+  .chat-tools-resize::after { inset-block-start: 9px; }
+}
+/* Full size: the same column as the messages and the composer. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack[data-chat-full="true"] .shell-v2-right-chat .chat-tools-panel[data-docked] {
+  max-width: 820px;
+  align-self: center;
+}
+html[data-vibe="boring"][data-skin="final-mock"] :is(.shell-v2-right-stack[data-compact] .shell-v2-right-chat, .shell-v2-right-chat[data-minimized]) .drawer-shell:has(> .chat-tools-panel[data-docked]) {
+  height: auto;
+}
