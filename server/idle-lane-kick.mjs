@@ -374,7 +374,7 @@ export function createIdleLaneKick({
   stateFile = null, // unit nudge state kept across server restarts; null = memory only
 } = {}) {
   const idleSince = new Map(); // agent id -> ms first seen idle (or its lastProgressAt)
-  const episode = new Map(); // lane key -> { acted } (one action per idle episode)
+  const episode = new Map(); // lane key -> { acted, at } (one card action per idle episode, and when)
   const itemState = new Map(); // `${laneKey}|${item}` -> { at, escalated }: at most 1 kick + 1 escalation per item until the item changes
   const workCache = new Map(); // lane key -> { at, items } (TASKS/inbox/brief reads cached for workTtlMs)
   const unitRuns = new Map(); // lane key -> { since, count, lastAt, all, item, left, escalated, busyAt, reply }: one stretch of stopped work with open units
@@ -425,7 +425,7 @@ export function createIdleLaneKick({
       run.lastAt -= by;
       if (run.busyAt !== null) run.busyAt -= by;
     }
-    for (const st of itemState.values()) st.at -= by;
+    for (const st of [...itemState.values(), ...episode.values()]) st.at -= by;
     workCache.clear();
   }
 
@@ -496,7 +496,8 @@ export function createIdleLaneKick({
       return false;
     }
     const since = Math.max(idleSince.get(target.id), laneWorkAt.get(k) ?? 0);
-    if (t0 - since < idleMs) return true;
+    // A card kick or a reprime is a ping too: the first unit nudge keeps the same distance from it.
+    if (t0 - Math.max(since, episode.get(k)?.at ?? 0) < idleMs) return true;
     let run = unitRuns.get(k);
     if (!run && t0 - startedAt < idleMs) return true; // nothing saved for this lane: a full interval after a start first
     if (moved(run, units)) return true;
@@ -664,8 +665,7 @@ export function createIdleLaneKick({
       }
       if (unitRuns.has(k)) unitRuns.get(k).busyAt = null; // that turn is over: the next one is judged on its own
       if (!resume && t0 - idleSince.get(target.id) < idleMs) continue;
-      const ep = episode.get(k) ?? { acted: false };
-      if (ep.acted && lead && !hub && !unitRuns.has(k)) continue; // cards: never twice per episode; units repeat (nudgeUnits)
+      const ep = episode.get(k) ?? { acted: false, at: 0 }; // cards: one action per episode; units repeat (nudgeUnits)
       // idea-2587: wait until the Squad can spawn before spending a kick or escalation.
       if (quietHoursRefusal({ squad: lane.teamId, nowMs: t0, env, processEnv: env,
         file: baseHome ? join(baseHome, "settings.json") : undefined })) continue;
@@ -712,7 +712,7 @@ export function createIdleLaneKick({
         if (sent === false) continue;
         if (sent) {
           resumeClassic.delete(k);
-          ep.acted = true;
+          Object.assign(ep, { acted: true, at: t0 });
           results.push({ lane: lane.laneId, action: "reprime" });
           continue;
         }
@@ -759,14 +759,14 @@ export function createIdleLaneKick({
         if (st.escalated || t0 - st.at > escalateMs) continue; // 1 kick + 1 escalation per item; no re-kick
         const ov = hubLeadOf(agents, team, lane.teamId, reg);
         if (ov === "one-chat") continue;
-        ep.acted = true;
+        Object.assign(ep, { acted: true, at: t0 });
         st.escalated = true;
         if (ov) await send(ov.id, escalateText(lane.laneId, item, Math.round(escalateMs / 60_000)), { serverPing: true });
         log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-escalate lane=${lane.laneId} item=${item}` });
         results.push({ lane: lane.laneId, action: "escalate", item });
         continue;
       }
-      ep.acted = true;
+      Object.assign(ep, { acted: true, at: t0 });
       itemState.set(`${k}|${item}`, { at: t0, escalated: false });
       const holdHint = card?.status === "parked"
         ? ` Inbox card ${card.id} is untriaged. To hold it, run \`vs inbox triage --park ${card.id}\`.`

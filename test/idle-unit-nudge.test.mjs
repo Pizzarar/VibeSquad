@@ -367,3 +367,21 @@ test("the clock stepping back neither stops the nudges nor turns real work into 
   await w.run(11);
   assert.deepEqual(w.ats(), [10, (from - START) / MIN + 10]);
 });
+
+const bugLane = (over = {}) => setup({ lane: "bug", agents: [ag("L", "lead", "bug"), ag("OV", "lead", "vs", { status: "running" })], ...over });
+
+test("units added after a card kick are nudged on the normal gaps; the card is kicked once", async () => {
+  const card = { text: "idea-7 a card" };
+  let work = [card];
+  const s = bugLane({ deps: { openWork: async () => work } });
+  await s.run(12);
+  assert.deepEqual(s.ats(), [10]);
+  assert.match(s.sent[0].text, /idea-7/);
+  work = [{ text: "pages: goal pages", unit: unit("pages") }, card];
+  await s.run(60); // the units are read at 16, but the lead was just kicked at 10
+  assert.deepEqual(s.sent.map((x) => [x.id, x.at]), [["L", 10], ["L", 20], ["L", 40], ["OV", 50]]);
+  assert.match(s.sent[1].text, /open recorded work: pages/);
+  work = [card];
+  await s.run(60);
+  assert.equal(s.sent.filter((x) => /idea-7/.test(x.text)).length, 1);
+});
