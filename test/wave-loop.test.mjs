@@ -1728,6 +1728,35 @@ test("idea-3389 (a): terminal-retire retry runs on paused, reverted, and missing
     assert.equal(f.unit("u2").status, "pending", "no new work started");
     assert.equal(f.calls.length, 1);
   }
+
+  // Case 4: laneOpen.closedAt && allMerged wave-done exit retires u1 first, frees the slot, returns wave-done, starts no new work.
+  {
+    const f = await fixture(t, { units: 1 });
+    await ready(f);
+    const realRetire = defaultWaveBackend.retireWork;
+    let failOnce = true;
+    f.opts.waveBackend.retireWork = async (id, input, o) => {
+      if (failOnce) { failOnce = false; throw new Error("transient retire failure"); }
+      return realRetire(id, input, o);
+    };
+    const first = await f.tick();
+    assert.equal(first.ok, false);
+    assert.equal(first.code, "RETIRE_FAILED");
+    assert.equal(f.unit("u1").status, "merged");
+    assert.equal(f.unit("u1").retiredAt, undefined);
+    assert.equal(f.state().work[f.unit("u1").workId].state, "active", "Deliver slot is still held");
+    assert.ok(f.wave().laneOpen, "wave laneOpen must be recorded");
+    editWave(f, w => {
+      w.laneOpen = { ...w.laneOpen, closedAt: "2026-12-24T20:00:00.000Z" };
+    });
+    const out = await f.tick();
+    assert.equal(out.ok, true);
+    assert.equal(out.idle, "wave-done");
+    assert.ok(out.events.some(e => e.event === "retired" && e.unit === "u1"));
+    assert.ok(f.unit("u1").retiredAt, "u1 must be retired on wave-done tick");
+    assert.equal(f.state().work[f.unit("u1").workId].state, "done", "Deliver slot must be freed");
+    assert.equal(f.calls.length, 1, "no new unit started");
+  }
 });
 
 test("idea-3389 (b): merge git timeout and git error return distinct codes (MERGE_TIMEOUT / MERGE_GIT_ERROR), never NON_FF", async t => {
@@ -1798,6 +1827,40 @@ test("idea-3389 (b): merge git timeout and git error return distinct codes (MERG
     assert.equal(res?.at, "merge");
     assert.equal(f.ref(f.integration), f.master);
     assert.notEqual(f.unit("u1").reason, "NON_FF");
+  }
+
+  // Case 4: git throws from refSha and worktreeOf in direct mergeUnit map to MERGE_TIMEOUT / MERGE_GIT_ERROR.
+  for (const tc of [
+    { label: "refSha timeout", match: args => args[0] === "for-each-ref", err: Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT", killed: true }), expected: "MERGE_TIMEOUT" },
+    { label: "refSha enoent", match: args => args[0] === "for-each-ref", err: Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT" }), expected: "MERGE_GIT_ERROR" },
+    { label: "worktreeOf timeout", match: args => args[0] === "worktree", err: Object.assign(new Error("SIGTERM"), { killed: true, signal: "SIGTERM" }), expected: "MERGE_TIMEOUT" },
+    { label: "worktreeOf enoent", match: args => args[0] === "worktree", err: Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT" }), expected: "MERGE_GIT_ERROR" },
+  ]) {
+    const f = b3Fixture(t, { units: 1 });
+    await ready(f);
+    const { tip } = makeUnitCommit(f, f.unitDefs[0].branch);
+    const work = await createWork({
+      project: WAVE_PROJECT, lane: "feature-wave", kind: "deliver", state: "active",
+      promiseRef: f.unitDefs[0].promiseRef, nextAction: tc.label,
+      directionRef: "wave:w1/u1", waveRef: "wave:w1/u1", bindEpoch: f.unit("u1").bindEpoch,
+    }, f.opts);
+    editWave(f, w => {
+      w.units[0].status = "running";
+      w.units[0].workId = work.workId;
+      w.units[0].base = f.master;
+    });
+    const wave = f.wave();
+    const uSnap = { ...wave.units[0] };
+    const receipt = { ok: true, workId: work.workId, branch: uSnap.branch, targetBranch: f.integration, base: f.master, tip };
+    const faultGit = (...args) => {
+      if (tc.match(args)) throw tc.err;
+      return f.git(...args);
+    };
+    const res = await mergeUnit(wave, uSnap, receipt, { opts: f.opts, git: faultGit });
+    assert.equal(res?.stop, tc.expected, tc.label);
+    assert.equal(res?.at, "merge", tc.label);
+    assert.equal(f.ref(f.integration), f.master, tc.label);
+    assert.notEqual(f.unit("u1").reason, "NON_FF", tc.label);
   }
 });
 
@@ -1937,6 +2000,32 @@ test("idea-3412: HTTP routes and HTTP-only CLI expose wave add-unit and edit-uni
   // Clear brief via CLI.
   const cleared = await runCli("wave", "edit-unit", WAVE_PROJECT, "u2", "--clear-brief");
   assert.equal(cleared.units.find(u => u.id === "u2")?.brief, undefined);
+
+  // Agent (non-owner) callers are rejected with 403 on both routes before reaching handleScheduler.
+  // Note: the outer gate at server/vibesquad-api.mjs:4612 fires before handleScheduler's
+  // "scheduler requires owner" defense-in-depth check at :2517.
+  const agentHeaders = {
+    "x-vibesquad-token": getLocalToken(),
+    "x-vs-agent-id": "rn-test",
+    "x-vs-agent-token": "verified",
+    "content-type": "application/json",
+  };
+  for (const [route, body] of [
+    [`/__vibesquad/scheduler/waves/${WAVE_PROJECT}/units/add`, { id: "u-agent", goal: "nope", branch: "wave/w1/u-agent" }],
+    [`/__vibesquad/scheduler/waves/${WAVE_PROJECT}/units/u2/edit`, { brief: "docs/plans/nope.md" }],
+  ]) {
+    const res = await guardedFetch(`http://127.0.0.1:${port}${route}`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 403, route);
+    const json = await res.json();
+    assert.equal(json.error, `agent rn-test may not POST ${route} (owner-only route)`, route);
+  }
+  const afterAgent = await runCli("wave", "status", WAVE_PROJECT);
+  assert.equal(afterAgent.units.some(u => u.id === "u-agent"), false);
+  assert.equal(afterAgent.units.find(u => u.id === "u2")?.brief, undefined);
 
   assert.ok(hits.includes(`POST /__vibesquad/scheduler/waves/${WAVE_PROJECT}/units/add`), `missing add hit: ${JSON.stringify(hits)}`);
   assert.ok(hits.includes(`POST /__vibesquad/scheduler/waves/${WAVE_PROJECT}/units/u2/edit`), `missing edit hit: ${JSON.stringify(hits)}`);
