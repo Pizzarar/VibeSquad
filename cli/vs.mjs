@@ -41,7 +41,7 @@ import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, rea
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { waiverAudited } from "../server/review-waiver.mjs";
 import { formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
-import { verifyReview } from "../server/review-risk.mjs";
+import { verifyPairReview, verifyReview } from "../server/review-risk.mjs";
 import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
 import { reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
@@ -2958,19 +2958,21 @@ function planDigest(file) {
 /** Only assistant messages in the reviewer's final turn are evidence. JSON includes the gate
  * decision separately because a typed PASS can still be stale or ineligible. */
 export async function commandVerdict(flags, makeContext = createContext, { out = (s) => process.stdout.write(s), err = (s) => process.stderr.write(s), revParse = gitRevParse } = {}) {
-  const id = String(flags._[0] ?? "").trim();
+  const ids = flags._.map((x) => String(x ?? "").trim()).filter(Boolean);
+  const id = ids[0] ?? "";
   const branch = flags.branch === undefined || flags.branch === true ? "" : String(flags.branch).trim();
   const plan = typeof flags.plan === "string" ? flags.plan.trim() : "";
-  if (!id || flags._.length > 1 || (flags.plan !== undefined ? !plan || flags.branch !== undefined : !branch)) {
-    throw new Error("usage: vs verdict <reviewerAgentId> (--branch <branch> | --plan <file>) [--cwd <dir>] [--json]");
+  if (!ids.length || (flags.plan !== undefined ? ids.length > 1 || !plan || flags.branch !== undefined : !branch)) {
+    throw new Error("usage: vs verdict <reviewerAgentId> [<reviewerAgentId2> ...] (--branch <branch> | --plan <file>) [--cwd <dir>] [--json]");
   }
   if (branch.startsWith("-")) throw new Error(`--branch must name a branch or commit, got "${branch}"`);
   const identity = resolveIdentity(flags);
   const ctx = makeContext({ identity: { agentId: identity.agentId, token: identity.token, team: identity.team.id, lane: identity.lane, role: identity.role } });
-  const { agent, lastMessage, readId } = await ctx.withBackend({ id }, async (b) => {
+  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
+  const fetchOne = async (targetId) => ctx.withBackend({ id: targetId }, async (b) => {
     // idea-1101 L2: a reviewer cut by a quota wall mid-run was resumed as another agent (labels.respawnedAs): its verdict is the
     // successor's. Follow the chain (bounded); the successor passes the same reviewer + hash checks as any other.
-    let cur = id;
+    let cur = targetId;
     let rec = await (b.fetchAgent ?? b.getAgent).call(b, cur);
     for (let hop = 0; hop < 3; hop++) {
       const next = String((rec?.agent ?? rec)?.labels?.respawnedAs ?? "").trim();
@@ -2982,7 +2984,59 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     const tl = await (b.fetchAgentTimeline ?? b.getAgentTimeline).call(b, cur, { direction: "tail", projection: "projected" }); // no limit (as the digest path): a long tool tail must not hide the verdict message
     return { agent: rec?.agent ?? rec, lastMessage: reviewTurnText(tl) ?? "", readId: cur };
   });
-  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
+  if (ids.length >= 2) {
+    const tip = revParse(branch, cwd);
+    const fetched = [];
+    for (const targetId of ids) fetched.push(await fetchOne(targetId));
+    const readIds = fetched.map((f) => f.readId);
+    const finishPair = (code, reason, extra = {}) => {
+      const ok = code === GATE_EXIT.pass;
+      if (flags.json) {
+        out(JSON.stringify({ ok, code, reason, reviewers: readIds, target: tip, ...extra }) + "\n");
+      } else {
+        for (const r of extra.results ?? []) if (r.line) out(`${r.line}\n`);
+        if (ok) out(`vs verdict: ${reason}\n`);
+        else err(`vs verdict: REFUSED: ${reason}\n`);
+      }
+      return code;
+    };
+    if (new Set(readIds).size !== readIds.length) {
+      return finishPair(GATE_EXIT.notReviewer, "pair review requires distinct reviewer agents");
+    }
+    const results = fetched.map(({ agent, lastMessage, readId }) =>
+      evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch }),
+    );
+    const failed = results.find((r) => r.code === GATE_EXIT.fail);
+    if (failed) return finishPair(GATE_EXIT.fail, failed.reason, { results });
+    const rejected = results.find((r) => !r.ok);
+    if (rejected) return finishPair(rejected.code, rejected.reason, { results });
+    const { resolveInRepo } = await import("../server/push-guard.mjs");
+    const entries = [];
+    for (let i = 0; i < fetched.length; i++) {
+      const { sha, base } = results[i].review;
+      const reviewed = resolveInRepo({ cwd })(sha, base);
+      if (!reviewed || reviewed !== tip) {
+        return finishPair(GATE_EXIT.staleHash, "stale review: pair review requires every reviewer to pass the exact tip", { results });
+      }
+      entries.push({ id: readIds[i], agent: { id: readIds[i], ...(fetched[i].agent ?? {}) }, reviewed });
+    }
+    let pair;
+    try {
+      pair = await verifyPairReview(cwd, tip, entries, () =>
+        ctx.withBackend({ id: readIds[0] }, async (b) => {
+          const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
+          return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map((e) => e?.agent ?? e);
+        }),
+      );
+    } catch (error) {
+      return finishPair(GATE_EXIT.notReviewer, error.message, { results });
+    }
+    if (revParse(branch, cwd) !== tip) {
+      return finishPair(GATE_EXIT.staleHash, "stale review: branch moved during verification", { results });
+    }
+    return finishPair(GATE_EXIT.pass, `PASS (pair: ${pair.reviewers.join("+")}) on ${branch} tip ${tip.slice(0, 12)}`, { pair, results });
+  }
+  const { agent, lastMessage, readId } = await fetchOne(id);
   const tip = plan ? "" : revParse(branch, cwd);
   const planSha = plan ? planDigest(path.resolve(cwd, plan)) : undefined;
   // idea-2834: a review of an earlier commit still covers the tip after a fast-forward or a clean upstream merge, by the same

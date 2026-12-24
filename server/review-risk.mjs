@@ -1,7 +1,8 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
 import { defaultGit, isCleanMerge, noopMergePairs, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
-import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
+import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, pairReviewVerdict, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
+import { pairReviewWriters } from "./review-rule.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
 export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPaths = true } = {}) {
@@ -364,6 +365,9 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   // Both stamps are hook-only and protected against metadata edits. Recheck
   // their scope against the CLI target and the server's audited consumption.
   const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);
+  if (stamp?.mode === "pair") {
+    throw new Error("pair review requires a second reviewer from another writer family (usage: vs verdict <id1> <id2> --branch <b>)");
+  }
   if (stamp?.mode === "waived") {
     if (reviewer && stamp.family === reviewer && stamp.branch === review.branch && stamp.tip === reviewed &&
         stamp.model === (agent.model || labels["vs.model"]) && stamp.scope.startsWith("waiver:") &&
@@ -383,4 +387,72 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
       stamp && (stamp.mode === "self" || stamp.mode === "cross") && stamp.family === reviewer &&
       stamp.branch === review.branch && stamp.tip === reviewed && Boolean(model) && stamp.model === model) return;
   throw new Error(`reviewer-ineligible=${reviewer || "unknown"} Tier A requires an independent reviewer`);
+}
+
+/**
+ * Verify a pair cross-review (idea-3583): 2+ distinct reviewer agents, all reviewing the exact
+ * same full `base..tip` (no delta base, no stale tip), on a non-tierA-security range with 2+ known
+ * writer families. Accepted only when the set of reviewer families covers every writer family
+ * present (so each writer family is reviewed by a different present family). Fails closed.
+ */
+export async function verifyPairReview(cwd, tip, entries, loadAgents) {
+  if (!Array.isArray(entries) || entries.length < 2) {
+    throw new Error("pair review requires at least two reviewers from different writer families");
+  }
+  const seenIds = new Set();
+  for (const e of entries) {
+    const id = String(e?.id ?? e?.agent?.id ?? "").trim();
+    if (!id || seenIds.has(id)) throw new Error("pair review requires distinct reviewer agents");
+    seenIds.add(id);
+  }
+  const firstLabels = entries[0].agent?.labels ?? {};
+  const reviewBranch = String(firstLabels["vs.review-branch"] ?? "").trim();
+  const review = await inspectReview(cwd, { ...firstLabels, branch: reviewBranch }, tip);
+  if (review.requiresIndependent) {
+    throw new Error("pair review is disallowed at tierA-security; a single independent reviewer is required");
+  }
+  if (!review.base || !review.tip) {
+    throw new Error("pair review requires a verifiable full branch base");
+  }
+  const agents = await loadAgents();
+  const unitCwd = typeof entries[0].agent?.cwd === "string" ? entries[0].agent.cwd.trim() : "";
+  const evidencedWriters = await promiseWriters(cwd, firstLabels, review, agents, unitCwd);
+  const pairEvidenced = pairReviewWriters(evidencedWriters, { stakes: review.stakes });
+  if (!pairEvidenced) {
+    throw new Error(`pair review ineligible: expected 2+ known writer families, got ${evidencedWriters.join("+") || "none"}`);
+  }
+  const writerSet = new Set(pairEvidenced);
+  const reviewerFamilies = new Set();
+  for (const { agent, reviewed } of entries) {
+    const labels = agent?.labels ?? {};
+    if (reviewed !== tip || labels["vs.review-tip"] !== tip || labels["vs.review-base"] !== review.base ||
+        labels["vs.review-branch"] !== review.branch || REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) {
+      throw new Error("pair review requires full-range review of this exact tip by every reviewer");
+    }
+    if (review.elevated && labels.stakes !== review.stakes) {
+      throw new Error(`Review requires stakes=${review.stakes}`);
+    }
+    const stampedRaw = String(labels["vs.review-writers"] ?? "").split("+").filter(Boolean);
+    const stampedWriters = pairReviewWriters(stampedRaw, { stakes: review.stakes });
+    if (!stampedWriters || stampedWriters.length !== writerSet.size || !stampedWriters.every(w => writerSet.has(w))) {
+      throw new Error("pair review writer stamp does not match the range writers");
+    }
+    const model = agent.model || labels["vs.model"];
+    const reviewer = reviewFamilyOf(agent.provider, model);
+    const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);
+    const stampWriters = pairReviewWriters(stamp?.writers, { stakes: review.stakes });
+    if (!stamp || stamp.mode !== "pair" || !reviewer || stamp.family !== reviewer ||
+        stamp.branch !== review.branch || stamp.tip !== tip || !model || stamp.model !== model ||
+        !stampWriters || stampWriters.length !== writerSet.size || !stampWriters.every(w => writerSet.has(w))) {
+      throw new Error(`reviewer-ineligible=${reviewer || "unknown"} pair review requires a valid mode=pair stamp for this tip`);
+    }
+    const pv = pairReviewVerdict({ family: reviewer, reviewerModel: model, writers: [...writerSet], stakes: review.stakes });
+    if (!pv.ok) throw new Error(`reviewer-ineligible=${reviewer || "unknown"} ${pv.reason}`);
+    reviewerFamilies.add(reviewer);
+  }
+  const missing = [...writerSet].filter(w => !reviewerFamilies.has(w));
+  if (reviewerFamilies.size < 2 || missing.length) {
+    throw new Error(`pair review incomplete: missing reviewer family for ${missing.join("+") || "second family"}`);
+  }
+  return { ok: true, writers: [...writerSet].sort(), reviewers: [...reviewerFamilies].sort(), base: review.base, tip };
 }

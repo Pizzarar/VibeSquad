@@ -1,3 +1,15 @@
+export const CROSS_LABEL: "vs.claude-cross";
+export type CrossStamp = {
+  family: string;
+  reviewer: string;
+  mode: "cross" | "self" | "waived" | "pair";
+  model: string;
+  writers: string[];
+  scope: string;
+  branch: string;
+  tip: string;
+};
+export function parseCrossStamp(raw: unknown): CrossStamp | null;
 export const VERDICT_LINE_RE: RegExp;
 export const VERDICT_PREFIX_SRC: string;
 export const EMPHASIS_CHARS: readonly string[];
@@ -35,6 +47,11 @@ export type AttestedVerdict = {
   line: string;
   branch: string | null;
   writer_family: string | null;
+  mode?: "pair";
+  reviewer_family?: string | null;
+  review_base?: string | null;
+  review_tip?: string | null;
+  review_writers?: string | null;
   findings: Array<{
     severity: "H" | "M";
     category: typeof import("./review-rule.mjs").FINDING_CATEGORIES[number];
@@ -43,7 +60,7 @@ export type AttestedVerdict = {
   }>;
 };
 export function attestedVerdict(args: {
-  worker: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;
+  worker: { id?: string; provider?: string | null; model?: string | null; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;
   workerText: unknown;
 }): AttestedVerdict | null;
 export function entryVerdict(entry: unknown): {
@@ -52,7 +69,14 @@ export function entryVerdict(entry: unknown): {
   line: string;
   reviewer: string;
   v: NonNullable<ReturnType<typeof parseVerdictLine>>;
+  mode?: "pair";
+  reviewerFamily?: string;
+  writers?: string[];
+  reviewBase?: string;
+  reviewTip?: string;
 } | null;
+export function recordedVerdictsForTip(entries: unknown, tip: unknown, opts?: { resolve?: (hash: string, base?: string) => string }): unknown[];
+export function resolveTipVerdict(records: unknown, targetTip?: unknown): { verdict: "PASS" | "FAIL"; line: string; ts: string | null; agent: string | null; reviewer: string; source?: string; mode?: "pair"; reviewers?: string[]; families?: string[]; coveredFrom?: string } | null;
 export const GATE_EXIT: { pass: 0; fail: 1; noVerdict: 2; staleHash: 3; notReviewer: 4; noBranch: 5 };
 export function evaluateVerdictGate(args: {
   agent: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;

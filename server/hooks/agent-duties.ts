@@ -113,6 +113,7 @@ import {
   claudeCrossMetricText,
   claudeCrossSpotCheckText,
   crossLineVerdict,
+  pairReviewVerdict,
   parseClaudeCrossLabel,
   familyResetIso,
   familyCapDetail,
@@ -157,6 +158,7 @@ import {
   splitThinkingSuffix,
   supportsRequestModality,
 } from "../provider-registry.mjs";
+import { pairReviewWriters } from "../review-rule.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
 import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
 import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
@@ -2790,7 +2792,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const key = claudeCrossSpawns.has(id) ? id : `${agent?.title ?? ""}::${cwd}`;
       const raw = String(labels[CLAUDE_CROSS_LABEL] ?? "").trim() || claudeCrossSpawns.get(key)?.text || "";
       const info = parseClaudeCrossLabel(raw);
-      if (!info) return;
+      if (!info || info.mode === "pair") return;
       claudeCrossSpawns.delete(key);
       // B3: only a reviewer of the label's family (claude for an idea-1798 label) queues one.
       if (reviewFamilyOf(agent?.provider ?? (me as any)?.provider, agent?.model ?? labels["vs.model"] ?? labels.model) !== info.family) return;
@@ -3448,6 +3450,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           lines?: Record<string, { writerModels: string[]; records: string[][]; writerModelsKnown: boolean }>;
           unresolved?: boolean;
           crossUnresolved?: boolean;
+          evidencedFamilies?: string[];
           promiseContext?: Record<string, any>;
           loadPromiseContext?: () => Promise<Record<string, any> | null>;
         } | null = null;
@@ -3467,6 +3470,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let waiver: ReturnType<typeof reviewWaivers.active> = null;
         let writerLabelsForWaiver: Record<string, string>[] = [];
         let waived = false;
+        let paired = false;
         // idea-2990: UX Review checks UI/UX and cannot attest a code verdict (isReviewerAgent === false).
         // Skip path-risk Tier A elevation only for unambiguous live role-routed UX Review spawns
         // (spawnRoles present, i.e. not an explicitly stored profile that skips role routing and can
@@ -3561,6 +3565,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             lines: got.lines ?? {},
             unresolved: got.unresolved === true,
             crossUnresolved: (got as any).crossUnresolved === true,
+            evidencedFamilies: Array.isArray((got as any).evidencedFamilies) ? (got as any).evidencedFamilies : [],
             ...(got.promiseContext ? { promiseContext: got.promiseContext } : {}),
             ...(typeof got.loadPromiseContext === "function" ? { loadPromiseContext: got.loadPromiseContext } : {}),
           };
@@ -3663,6 +3668,25 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           return out;
         };
         const crossOk = (family: string, model: string) => (!needsIndependent || Boolean(waiver)) && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
+        // Only evidenced writers (never caller-supplied labels) can establish pair eligibility.
+        const pairAllowedNow = (stakes = stakesRaw) => {
+          if (needsIndependent || !reviewWriter || reviewWriter.unresolved === true) return false;
+          if (REVIEW_RANGE_LABEL_KEYS.some((k) => Boolean(reqLabels[k]))) return false;
+          const evidenced = pairReviewWriters(reviewWriter.evidencedFamilies, { stakes, writersUnresolved: false });
+          if (!evidenced) return false;
+          return reviewWriter.families.length === evidenced.length && reviewWriter.families.every((f) => evidenced.includes(f));
+        };
+        const pairJudge = (family: string, model: string, stakes = stakesRaw) =>
+          pairAllowedNow(stakes)
+            ? pairReviewVerdict({
+                family,
+                reviewerModel: model,
+                writers: reviewWriter!.evidencedFamilies,
+                writersUnresolved: reviewWriter!.unresolved === true,
+                stakes,
+              })
+            : { ok: false, reason: "pair-ineligible", reviewer: "", mode: "" as const, family };
+        const pairOk = (family: string, model: string, stakes = stakesRaw) => pairJudge(family, model, stakes).ok;
         /** idea-2217: why a `family` reviewer model is refused (names the free lines for a pinned writer line); "" otherwise. */
         const crossWhy = (family: string, model: string) =>
           Boolean(family) && reviewWriter?.families.includes(family) && reviewFamilyOf(crossLineProviderOf(family), model) === family
@@ -3683,6 +3707,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               writerFamilies: reviewWriter?.families ?? [],
               crossLines: crossLinesArg(),
               allowSameFamily: Boolean(writerWaiver),
+              allowPair: pairAllowedNow(stakesRaw),
               writersUnresolved: crossUnresolvedNow(),
               stakes: stakesRaw,
               kind: kindRaw,
@@ -3950,8 +3975,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // family is hard-capped with every other family capped or the writer's (failover above never picks the writer's).
         if (!roleRoute && matchedProfile && reviewWriter?.families.length && isReviewRole(matchedProfile.name)) {
           const landed = reviewFamilyOf(matchedProfile.provider, matchedProfile.model);
-          // B3: an old name landing on a writer family stays a pin when that family's cross-line verdict allows its model.
-          const crossLegacy = Boolean(landed) && crossOk(landed, String(matchedProfile.model ?? ""));
+          // B3: an old name landing on a writer family stays a pin when that family's cross-line or pair verdict allows its model.
+          const crossLegacy = Boolean(landed) && (crossOk(landed, String(matchedProfile.model ?? "")) || pairOk(landed, String(matchedProfile.model ?? ""), stakesRaw));
           const onWriter = Boolean(landed) && reviewWriter.families.includes(landed) && !crossLegacy;
           // rn-db2035b45de2 L5: an old non-Claude review name that would wait on a Claude-written scope runs the Review role's
           // claude-cross route (a cross line first, else a self-review on the stakes' rung; tierA never Haiku), so it agrees
@@ -3966,6 +3991,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const roleReview = (): any => roleSpawnProfile(legacyReviewRole, {
             writerFamilies: reviewWriter.families,
             crossLines: crossLinesArg(),
+            allowPair: pairAllowedNow(stakesRaw),
             writersUnresolved: crossUnresolvedNow(),
             stakes: stakesRaw,
             kind: kindRaw,
@@ -3973,11 +3999,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             slots, modality: config.modality ?? reqLabels.modality,
             roles: legacyRoles,
           });
-          // B3: the same for any writer family other than the landed one (the role's cross-line route on that family).
+          // B3: the same for any writer family other than the landed one (the role's cross-line or pair route on that family).
           if ((onWriter || legacyReviewHardCapped) && reviewWriter.families.some((f) => f !== landed)) {
             const hit = roleReview();
             const lineFam = String(hit?.route?.crossLine?.family ?? "");
-            if (hit && !hit.reviewWaits && lineFam && lineFam !== landed && crossOk(lineFam, String(hit.route.model ?? ""))) legacyCross = hit;
+            const pairHit = hit?.route?.pairReview;
+            if (hit && !hit.reviewWaits && pairHit && pairOk(String(pairHit.family), String(hit.route.model ?? ""), stakesRaw)) legacyCross = hit;
+            else if (hit && !hit.reviewWaits && lineFam && lineFam !== landed && crossOk(lineFam, String(hit.route.model ?? ""))) legacyCross = hit;
           }
           // idea-2951: an ordinary Review under an explicitly named old profile that would park takes the
           // unpinned `Review` role route (an independent family, else its cross-line / self-review line).
@@ -3988,9 +4016,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               !needsIndependent && normalizeStakes(stakesRaw) !== "tierA-security") {
             const hit = roleReview();
             const lineFam = String(hit?.route?.crossLine?.family ?? "");
+            const pairHit = hit?.route?.pairReview;
             const hitFam = reviewFamilyOf(hit?.route?.provider, hit?.route?.model);
             if (hit?.profile && !hit.reviewWaits && !hit.refusal && !hit.route?.capped &&
-                (lineFam ? crossOk(lineFam, String(hit.route.model ?? "")) : Boolean(hitFam) && !reviewWriter.families.includes(hitFam))) {
+                (pairHit ? pairOk(String(pairHit.family), String(hit.route.model ?? ""), stakesRaw)
+                  : lineFam ? crossOk(lineFam, String(hit.route.model ?? "")) : Boolean(hitFam) && !reviewWriter.families.includes(hitFam))) {
               legacyCross = hit;
               legacyFallback = true;
             }
@@ -4003,13 +4033,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const label = String(legacyCross.profile.name);
             failoverSpawns.set(`${title}::${cwd}`, { profile: label, at });
             if (reqAgentId) failoverSpawns.set(reqAgentId, { profile: label, at });
-            const lc = legacyCross.route.crossLine;
+            const lc = legacyCross.route.crossLine ?? legacyCross.route.pairReview;
             if (legacyFallback) {
-              const msg = `legacy-review-fallback: ${requestedProfileName || matchedProfile.name} -> ${label} model=${legacyCross.route.model}${lc ? ` cross-line family=${lc.family} mode=${lc.mode}` : ""} (old name would wait)`;
+              const msg = `legacy-review-fallback: ${requestedProfileName || matchedProfile.name} -> ${label} model=${legacyCross.route.model}${lc ? ` ${lc.mode === "pair" ? "pair" : "cross-line"} family=${lc.family} mode=${lc.mode}` : ""} (old name would wait)`;
               log(msg);
               logProfileMetric(reqLabels, cwd, `review-writer: ${msg}`, reqAgentId ? [reqAgentId] : []);
             } else {
-              log(`${MODEL_FAMILIES[lc.family]?.legacyCrossReview ? "legacy-review-claude-cross:" : `legacy-review-cross-line: family=${lc.family}`} ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${lc.mode}`);
+              log(`${lc.mode === "pair" ? `legacy-review-pair: family=${lc.family}` : MODEL_FAMILIES[lc.family]?.legacyCrossReview ? "legacy-review-claude-cross:" : `legacy-review-cross-line: family=${lc.family}`} ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${lc.mode}`);
             }
           } else if (onWriter || legacyReviewHardCapped || legacyReviewReserved) {
             const writerRoute = new Set(reviewWriter.families.flatMap(routeFamiliesOf));
@@ -4991,11 +5021,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true },
             );
           }
-          const verdict = onWriter
-            ? crossJudge(finalFam, finalModel, admission.stakes) : null;
+          const pairVerdict = onWriter && !waiver && pairAllowedNow(admission.stakes) &&
+            admission.possibleFamilies.every((f: string) => reviewWriter!.families.includes(f))
+            ? pairJudge(finalFam, finalModel, admission.stakes)
+            : null;
+          const verdict = pairVerdict?.ok
+            ? pairVerdict
+            : onWriter
+              ? crossJudge(finalFam, finalModel, admission.stakes)
+              : null;
           if (verdict?.ok) {
-            // idea-1798 claude-cross (B3: cross-line, any family): allowed. Metric line now; the spot-check is queued once the
-            // reviewer has an id.
+            // idea-1798 claude-cross (B3: cross-line, any family) / idea-3583 pair cross-review: allowed.
             // rn-3420d9683a8e M5: the spot-check targets the branch the reviewer reads (its worktree), not a branch label.
             const tipBranch = String(reviewWriter.tipBranch || reviewWriter.branch || "");
             const tips = reviewWriter.tips ?? {};
@@ -5005,29 +5041,31 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const out = String(r?.ok ? r.out ?? "" : "").trim();
               if (/^[0-9a-f]{40,64}$/.test(out)) tip = out;
             }
+            if (verdict.mode === "pair" && risk?.tip) tip = risk.tip;
             waived = verdict.mode === "waived";
+            paired = verdict.mode === "pair";
             if (needsIndependent && !(waived && waiver)) throw new Error("Tier A requires an independent reviewer");
             const scopeParts = String(reviewWriter.scope ?? "").split("+").filter(Boolean);
             const scope = scopeParts.length && scopeParts.every((p) => p === "range") ? "range" : reviewWriter.scope || "branch";
             const info = {
               family: finalFam,
               reviewer: verdict.reviewer,
-              // idea-2217: mode=self = a binding same-model review (every review line wrote, or the writer models are unknown).
+              // idea-2217: mode=self = a binding same-model review; idea-3583: mode=pair = full-range pair cross-review.
               mode: verdict.mode,
               model: finalModel,
-              writers: waived ? reviewWriter.families : crossData(finalFam).writerModels,
-              scope: waived && waiver ? `waiver:${waiver.id}` : scope,
+              writers: waived || paired ? reviewWriter.families : crossData(finalFam).writerModels,
+              scope: waived && waiver ? `waiver:${waiver.id}` : paired ? "range" : scope,
               branch: tipBranch,
               tip,
             };
             // A waiver is only audited once all gates pass. Never cache it under a reusable title/cwd.
             if (!waived) logProfileMetric(reqLabels, cwd, claudeCrossMetricText(info), reqAgentId ? [reqAgentId] : []);
             const crossText = claudeCrossLabelText(info);
-            if (waived || (request as any).labels) {
+            if (waived || paired || (request as any).labels) {
               nextReqLabels = { ...(nextReqLabels ?? reqLabels), [CLAUDE_CROSS_LABEL]: crossText };
               changed = true;
             }
-            if (!waived) claudeCrossSpawns.set(reqAgentId || `${title}::${cwd}`, { text: crossText, at: Date.now() });
+            if (!waived && !paired) claudeCrossSpawns.set(reqAgentId || `${title}::${cwd}`, { text: crossText, at: Date.now() });
           } else if (verdict) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
             const promiseContext = await resolvePromiseContext(reviewWriter.families);
@@ -5245,7 +5283,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // verdict range. Never overwrite it or mark it as Usage-only, since
         // toAgent hides the entire stamp. Keep delta labels for Usage.
         // Exclusions inferred from unverified identities are not writer attribution for Usage.
-        const normalEvidence = risk?.stakes === "normal" && risk.tip && reviewWriter && !reviewWriter.unresolved &&
+        const normalEvidence = !paired && risk?.stakes === "normal" && risk.tip && reviewWriter && !reviewWriter.unresolved &&
           !("vs.review-base" in reqLabels || "vs.review-tip" in reqLabels) &&
           isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
         if (normalEvidence && risk && reviewWriter) {
@@ -5253,7 +5291,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (config.labels) next.labels = nextReqLabels;
           changed = true;
         }
-        if (risk?.elevated && risk.tip && reviewWriter) {
+        if (paired && risk?.tip && reviewWriter) {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families) };
+          for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
+          if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
+          if (config.labels) next.labels = nextReqLabels;
+          next.systemPrompt = `${next.systemPrompt ?? ""}\nPair cross-review (mode=pair; writers=${reviewWriter.families.join("+")}): review the FULL ${risk.range.join(" ")} range, including every commit. Report the individual tip in your verdict.`;
+          nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
+          changed = true;
+        }
+        if (!paired && risk?.elevated && risk.tip && reviewWriter) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families) };
           for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
