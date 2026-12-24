@@ -377,7 +377,7 @@ export function createIdleLaneKick({
   const episode = new Map(); // lane key -> { acted, at } (one card action per idle episode, and when)
   const itemState = new Map(); // `${laneKey}|${item}` -> { at, escalated }: at most 1 kick + 1 escalation per item until the item changes
   const workCache = new Map(); // lane key -> { at, items } (TASKS/inbox/brief reads cached for workTtlMs)
-  const unitRuns = new Map(); // lane key -> { since, count, lastAt, all, item, left, escalated, busyAt, reply }: one stretch of stopped work with open units
+  const unitRuns = new Map(); // lane key -> { since, count, lastAt, all, escalated, busyAt, reply, note }: one stretch of stopped work with open units
   const laneWorkAt = new Map(); // lane key -> last tick a worker or live watch was seen: the idle clock for units starts there
   const noLeadTold = new Map(); // lane key -> the unit list (ids) the Overlord was told has no lead
   const noLeadSince = new Map(); // lane key -> first tick without a live lead (a handoff or restart gap is not a lane without a lead)
@@ -531,27 +531,10 @@ export function createIdleLaneKick({
     let run = unitRuns.get(k);
     if (!run && t0 - startedAt < idleMs) return true; // nothing saved for this lane: a full interval after a start first
     if (moved(run, units)) return true;
-    if (run) {
-      const ignored = run.count >= UNIT_NUDGE_IGNORED && t0 - run.lastAt >= idleMs;
-      if (ignored && !run.escalated) {
-        run.escalated = true;
-        if (hub) {
-          run.note = { project: lane.teamId, lane: lane.laneId, since: new Date(run.since).toISOString(), left: run.left };
-          setWorkStopped(k, run.note);
-          log({ teamId: lane.teamId, laneId: lane.laneId, text: `work-stopped lane=${lane.laneId} open=${run.left.length}` });
-          results.push({ lane: lane.laneId, action: "work-stopped" });
-        } else {
-          const ov = hubLeadOf(agents, team, lane.teamId, reg);
-          if (ov !== "one-chat") {
-            if (ov) await send(ov.id, unitEscalateText(lane.laneId, run.item, run.count), { serverPing: true });
-            log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-escalate lane=${lane.laneId} item=${run.item}` });
-            results.push({ lane: lane.laneId, action: "escalate", item: run.item });
-          }
-        }
-      }
-      if (t0 - run.lastAt < UNIT_NUDGE_GAPS_MIN[Math.min(run.count, UNIT_NUDGE_GAPS_MIN.length - 1)] * 60_000) return true;
-    }
-    // Due: decide on a fresh read, so a unit finished since the cached one is never nudged.
+    const due = !run || t0 - run.lastAt >= UNIT_NUDGE_GAPS_MIN[Math.min(run.count, UNIT_NUDGE_GAPS_MIN.length - 1)] * 60_000;
+    const ignored = run && !run.escalated && run.count >= UNIT_NUDGE_IGNORED && t0 - run.lastAt >= idleMs;
+    if (!due && !ignored) return true;
+    // Decide on a fresh read, so units finished since the cached one are never nudged, escalated or called stopped.
     const fresh = await openWork(lane.teamId, lane.laneId, { unitsOnly: hub });
     workCache.set(k, { at: t0, items: fresh });
     units = fresh.filter((i) => i.unit);
@@ -563,25 +546,45 @@ export function createIdleLaneKick({
     const all = keyOfUnits(units);
     units = await freeUnits(lane, units);
     if (!units.length) {
+      if (!due) return true; // held for now: the run and its gaps stay
       endRun(k);
       return false;
     }
+    const blocked = () => paused(k, lane, teams()) || isWorkWakeBlocked({ project: lane.teamId, lane: lane.laneId, role: "kick" }, storage);
+    if (blocked()) return true;
+    const item = units[0].text;
+    const left = units.map((i) => oneLine(i.unit.title || i.unit.goal || i.unit.id).slice(0, GOAL_MAX));
+    if (ignored) {
+      run.escalated = true;
+      if (hub) {
+        run.note = { project: lane.teamId, lane: lane.laneId, since: new Date(run.since).toISOString(), left };
+        setWorkStopped(k, run.note);
+        log({ teamId: lane.teamId, laneId: lane.laneId, text: `work-stopped lane=${lane.laneId} open=${left.length}` });
+        results.push({ lane: lane.laneId, action: "work-stopped" });
+      } else {
+        const ov = hubLeadOf(agents, team, lane.teamId, reg);
+        if (ov !== "one-chat") {
+          if (ov) await send(ov.id, unitEscalateText(lane.laneId, item, run.count), { serverPing: true });
+          log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-escalate lane=${lane.laneId} item=${item}` });
+          results.push({ lane: lane.laneId, action: "escalate", item });
+        }
+      }
+    }
+    if (!due) return true;
     // A nudge into a capped provider only hits its quota wall; the run waits for the cap to lift.
     const family = String(normalizeProviderFamily(target.provider) || target.provider || "").toLowerCase();
     const capped = family ? cappedFamilies() : [];
     if (capKin(family).some((f) => capped.includes(f))) return true;
     const current = await freshAgent(target.id);
     if (current && !canTakeNudge(current)) return true;
-    if (paused(k, lane, teams()) || isWorkWakeBlocked({ project: lane.teamId, lane: lane.laneId, role: "kick" }, storage)) return true;
+    if (blocked()) return true;
     if (!run) unitRuns.set(k, (run = { since, count: 0, escalated: false, busyAt: null, reply: false, all }));
-    run.item = units[0].text;
-    run.left = units.map((i) => oneLine(i.unit.title || i.unit.goal || i.unit.id).slice(0, GOAL_MAX));
     run.lastAt = t0;
     const sent = await send(target.id, unitNudgeText(units.map((i) => i.text), lane.laneId), { serverPing: true });
     if (sent?.delivered === false) return true; // not counted; tried again after the shortest gap
     run.count += 1;
-    log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-kick lane=${lane.laneId} item=${run.item} nudge=${run.count} open=${units.length}` });
-    results.push({ lane: lane.laneId, action: "kick", item: run.item });
+    log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-kick lane=${lane.laneId} item=${item} nudge=${run.count} open=${units.length}` });
+    results.push({ lane: lane.laneId, action: "kick", item });
     return true;
   }
 

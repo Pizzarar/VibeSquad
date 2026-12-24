@@ -433,3 +433,26 @@ test("a removed lane leaves the saved state; an unreadable registry drops nothin
   await s.run(1);
   assert.deepEqual(savedTold(s), {});
 });
+
+test("units closed since the cached read: no Work stopped note and no escalation", async () => {
+  for (const lane of ["vs", "bug"]) {
+    const s = lane === "bug" ? bugLane() : setup();
+    await s.run(38); // nudges at 10 and 30, last cached read at 36
+    s.write([unit("pages", "done"), unit("walk", "done")]);
+    for (let i = 0; i < 10; i++) { await s.run(1); assert.equal(workStoppedOf("vs"), null); }
+    assert.deepEqual(s.ats(), [10, 30]);
+    assert.deepEqual(s.results.filter((r) => r.action !== "kick"), []);
+  }
+});
+
+test("units held by an owner question are not called stopped, and the gaps stay as they were", async () => {
+  const s = setup();
+  await s.run(35);
+  s.logEntry({ type: "needs-you", text: "OK to ship pages and walk?" });
+  await s.run(10); // to 45
+  assert.equal(workStoppedOf("vs"), null);
+  s.logEntry({ type: "you", text: "yes" });
+  await s.run(30);
+  assert.deepEqual(s.ats(), [10, 30, 70]);
+  assert.ok(workStoppedOf("vs"));
+});
