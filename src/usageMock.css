@@ -54,6 +54,11 @@ html[data-skin="final-mock"] .shell-v2-station-subbar-slot .usage-mock-toolbar-l
   gap: 2px;
 }
 
+/* Its longest option would otherwise set the width and squeeze the status note out. */
+html[data-skin="final-mock"] .shell-v2-station-subbar-slot .usage-mock-select[data-testid="usage-mock-squad-select"] {
+  max-width: 130px;
+}
+
 /* The status note is what gives way when the bar is tight, never a button. */
 html[data-skin="final-mock"] .shell-v2-station-subbar-slot .usage-mock-toolbar-note.is-status {
   min-width: 0;
@@ -154,6 +159,16 @@ html[data-skin="final-mock"] .usage-mock-banner-detail {
   color: var(--mock-body);
 }
 
+html[data-skin="final-mock"] .usage-mock-banner-tip {
+  flex-basis: 100%;
+  font-size: 14px;
+  color: var(--mint-t);
+}
+
+html[data-skin="final-mock"] .usage-mock-more-rows {
+  margin: 10px 0 0 -8px;
+}
+
 html[data-skin="final-mock"] .usage-mock-shift-btn {
   flex: 0 0 auto;
 }
@@ -205,6 +220,10 @@ html[data-skin="final-mock"] .usage-mock .usage-mock-sec-total {
 html[data-skin="final-mock"] .usage-mock-sec-head .mock-rule {
   flex: 1 1 24px;
   min-width: 0;
+}
+
+html[data-skin="final-mock"] .usage-mock-sec-note {
+  white-space: nowrap;
 }
 
 html[data-skin="final-mock"] .usage-mock-sec-note,
@@ -413,17 +432,20 @@ html[data-skin="final-mock"] .usage-mock-cost-list {
 
 html[data-skin="final-mock"] .usage-mock-cost-row {
   display: grid;
-  grid-template-columns: 130px minmax(0, 1fr) 56px;
+  grid-template-columns: minmax(130px, 52%) minmax(0, 1fr) 60px;
   gap: 12px;
   align-items: center;
 }
 
 html[data-skin="final-mock"] .usage-mock-cost-label {
-  font-size: 14px;
-  color: var(--mock-body);
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
   overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: break-word;
+  font-size: 14px;
+  line-height: 1.3;
+  color: var(--mock-body);
 }
 
 html[data-skin="final-mock"] .usage-mock-cost-track {

@@ -7,7 +7,7 @@ import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import {
   compareVersionsDesc, displayVersion, findChannelAsk, formatReleaseEtTime, nextReleaseRecord, parsePublishedReleases, parseReleaseRecord,
-  recordVersion, releaseCheckRows, releaseMeta, releasesOut, reportsSince,
+  finishedSince, recordVersion, releaseCheckRows, releaseMeta, releaseRequestDraft, releasesOut, reportsSince,
 } from "../src/stations/releaseLogic.ts";
 
 const pw = resolvePlaywright({ npx: false });
@@ -95,7 +95,7 @@ const CHANNEL_ASK = {
 };
 const OTHER_ASK = { ...CHANNEL_ASK, id: "ny-other-1", ask: "Keep the darker rail?", decides: "rail colour", lean: "yes", alts: ["no"], ts: DEMO_NOW - 60_000 };
 
-function makeFixture({ frozen = true, empty = false, records = empty ? {} : RECORDS, decisions = empty ? [] : [OTHER_ASK, CHANNEL_ASK] } = {}) {
+function makeFixture({ frozen = true, empty = false, records = empty ? {} : RECORDS, decisions = empty ? [] : [OTHER_ASK, CHANNEL_ASK], promises = [] } = {}) {
   const teams = empty
     ? [{ id: "vibesquad", name: "VibeSquad", color: "#9b72e8", lanes: [{ id: "hub", name: "Hub", hub: true }], paths: [], direction: {} }]
     : makeTeams({ frozen });
@@ -162,7 +162,7 @@ function makeFixture({ frozen = true, empty = false, records = empty ? {} : RECO
           telemetry: { buildId: "0.4.0" },
         },
       ];
-  return { teams, agents, logEntries, inbox, records, decisions };
+  return { teams, agents, logEntries, inbox, records, decisions, promises };
 }
 
 function makeSideBySide(leftPath, rightPath, outPath) {
@@ -269,7 +269,7 @@ async function openReleasePage(t, fixture, opts, body) {
         ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
         ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess, allowedTeams: ["vibesquad"] } })],
         ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
-        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({ json: { ok: true, projects: { vibesquad: { waveNumber: 4 } }, work: [], laneNext: {}, promises: [] } })],
+        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({ json: { ok: true, projects: { vibesquad: { waveNumber: 4 } }, work: [], laneNext: {}, promises: fixture.promises } })],
         [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: fixture.inbox } })],
         ["**/__vibesquad/decisions", r => fixture.decisions === "error"
@@ -592,5 +592,70 @@ test("Release actions: Pick the channel opens Decide; Hold releases reuses freez
   await openReleasePage(t, makeFixture({ frozen: false }), { skin: true, theme: "dark", localAccess: "read-only" }, async ({ page, directionPuts }) => {
     assert.equal(await page.getByTestId("release-hold-btn").isDisabled(), true);
     assert.equal(directionPuts.length, 0);
+  });
+});
+
+test("releaseLogic: checks come from the record, finished work is dated, the request only drafts words", () => {
+  const hash = "a".repeat(64);
+  const md = `| Channel | beta |\n\n## Audit\n| Check | Result | Notes |\n| --- | --- | --- |\n| Tests | PASS 812/812 | |\n| Typecheck | _pending_ | |\n| Secrets scan | FAIL 2 | |\n\n## Artifacts (SHA-256)\n| App-setup.exe | ${hash} |\n\n## Signature verification\n`;
+  const next = parseReleaseRecord("0.5.0", "n.md", md + "_pending_\n");
+  assert.deepEqual(next.audit, [{ label: "Tests", result: "PASS 812/812" }, { label: "Typecheck", result: null }, { label: "Secrets scan", result: "FAIL 2" }]);
+  assert.equal(next.signed, false);
+  assert.equal(parseReleaseRecord("0.5.0", "n.md", md + "minisign ok\n").signed, true);
+  assert.equal(parseReleaseRecord("0.5.0", "n.md", "").signed, false);
+  const rows = releaseCheckRows(releaseMeta({ commit: "abc" }), "none", next);
+  assert.deepEqual(rows.map((r) => [r.label, r.state]), [["You pick a channel", "recorded"], ["Release scope frozen", "recorded"], ["Every change checked by a second model", "pending"], ["Tests", "recorded"], ["Typecheck", "pending"], ["Secrets scan", "pending"], ["Installer built and signed", "pending"]]);
+  assert.equal(releaseCheckRows(releaseMeta(null), "open", next)[0].state, "owner");
+
+  const items = [{ key: "a", name: "Old", landedAt: 10 }, { key: "b", name: "New", landedAt: 3000 }, { key: "c", name: "new", landedAt: 2000 }, { key: "d", name: "", landedAt: 4000 }];
+  assert.deepEqual(finishedSince(items, new Date(1000).toISOString()).map((i) => i.key), ["b"]);
+  assert.deepEqual(finishedSince(items, "").map((i) => i.key), ["b", "a"]);
+
+  const draft = releaseRequestDraft("VibeSquad", "beta", releaseMeta(null), rows);
+  assert.match(draft, /^Please hand this to the Release Desk: release VibeSquad on the beta channel\./);
+  assert.match(draft, /not frozen yet/);
+  assert.match(draft, /Still open: every change checked by a second model; typecheck; secrets scan; installer built and signed\./);
+});
+
+test("Release 1440x900 with nothing frozen: finished work, asking for a release only drafts in the chat, Escape closes panels", { skip, timeout: 120_000 }, async (t) => {
+  const promises = Array.from({ length: 8 }, (_, i) => ({ project: "vibesquad", lane: "ui", proposalId: `p-${i}`, title: `Finished feature number ${i + 1}`, landing: "landed", landedAt: iso(DEMO_NOW - i * 60_000), state: "landed" }));
+  promises.push({ ...promises[0], proposalId: "p-behind", title: "Verdict gate rung fix" });
+  promises.push({ ...promises[0], proposalId: "p-old", title: "Shipped last time", landedAt: "2026-12-20T00:00:00Z" });
+  const shot = path.join(SHOTS, "release-open-1440.png");
+  await openReleasePage(t, makeFixture({ frozen: false, decisions: [], promises }), { width: 1440, height: 900, shot }, async ({ page, mutatingRequests }) => {
+    const list = page.getByTestId("release-finished");
+    await list.waitFor();
+    assert.equal(await list.locator("li").count(), 6);
+    await page.getByTestId("release-finished-toggle").click();
+    assert.equal(await list.locator("li").count(), 8);
+    assert.doesNotMatch(await page.getByTestId("release-station").innerText(), /Shipped last time|Verdict gate/);
+    assert.equal(await page.getByTestId("release-finished-behind").innerText(), "Plus 1 behind-the-scenes change.");
+    assert.match(await page.getByTestId("release-open-count").innerText(), /^5 still open$/);
+    await checkContrast(page, "open 1440");
+
+    // Escape closes the open panel first, never the page, and focus returns to its button.
+    await page.getByTestId("release-hold-btn").click();
+    await page.getByTestId("release-freeze-panel").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("release-freeze-panel").waitFor({ state: "detached" });
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "release-hold-btn");
+
+    let sent = 0;
+    page.on("request", (r) => { if (r.method() !== "GET" && /prompt|send|log|release/.test(r.url())) sent++; });
+    await page.getByTestId("release-request-btn").click();
+    await page.getByLabel("Everyone (stable)").check();
+    await page.screenshot({ path: path.join(SHOTS, "release-request-1440.png") });
+    await page.getByTestId("release-request-draft").click();
+    const box = page.locator("#shell-v2-overlord-chat .composer textarea");
+    await page.waitForFunction(() => /Release Desk/.test(document.querySelector("#shell-v2-overlord-chat .composer textarea")?.value ?? ""));
+    assert.match(await box.inputValue(), /release VibeSquad on the stable channel/);
+    assert.equal(sent, 0, "asking for a release must never send by itself");
+    assert.deepEqual(mutatingRequests, []);
+    assert.equal(await page.getByTestId("release-request-panel").count(), 0);
+
+    await page.locator(".sr-mock-out-btn").filter({ hasText: "Report" }).first().click();
+    const report = page.locator(".sr-mock-out-expand");
+    assert.match(await report.innerText(), /Idle terminals: 1 change/);
+    assert.equal(await report.getByRole("link", { name: "Open the release page" }).getAttribute("href"), "https://github.com/x/y/releases/tag/beta");
   });
 });
