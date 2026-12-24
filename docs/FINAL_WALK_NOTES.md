@@ -4,12 +4,12 @@ Method: test data at 1440x900. A script clicked every visible control in the pag
 A result of "nothing happened" was read by hand. Light theme repeats the page's own clicks, not what they open.
 
 ## Walked
-Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light: page only, no clicks), Storybook, Try (playing and marking state), Wireframe (Boxes state).
+Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light: page only, no clicks), Storybook, Try (playing and marking state), Wireframe (Boxes state), Feature page (3 test features: being checked, needs your OK, waiting on another), Decide.
 
 ## Not walked
-- Feature page (only opened from Home and Timeline, its own buttons not clicked)
+- Feature page states: parked, stopped, finished, could not load
 - Try with a new build waiting, and Try comparing two builds
-- Decide (only opened from other pages)
+- Decide in light: most clicks came back GONE (the test data's mock stream), so only the look was checked there
 - Wireframe steps Riff, Make, Implement and Diff
 - Top bar, More menu, left project rail, Settings and the chat column
 
@@ -32,8 +32,21 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 - Blueprint | Details | shows "Adapter", "Kind" and a source file path | src/BlueprintView.tsx | plain words, or drop
 - Storybook | Play from the start, when already there | nothing visible | src/StorybookView.tsx | grey it out at the start
 - Wireframe | Agent brief | "Spec JSON", "Import JSON" | src/stations/WireframeBody.tsx | plain words
-- Decide | the page | shows @lane codes; 4.07 to 1 in light | .boring-decision-code | project or feature name instead
-- Decide | the page | "No recent done/decision" is cut off | src/BoringDecisionDesk.tsx | let it wrap
+
+### Second walk: Feature page and Decide (nothing fixed yet, no code changed)
+Feature page: every button did something in dark and light, and no text was cut, faint or in code words. No fix needed in the three states walked.
+Decide, all in the new look only (`useMockLayout`; keep the old look and the phone as they are):
+- More > who is working | @lane codes; tag "done" (4.07 to 1 in light) | src/BoringDecisionDesk.tsx:4496,4501 | leave both out in the new look
+- More > who is working | "No recent done/decision" is cut off | src/BoringDecisionDesk.tsx:4505, src/boring.css:2274 (six-column grid), 2337 (nowrap) | say "Nothing finished lately", put it on its own row and let it wrap
+- More > who is working | headed "Live Status", "Desk", "no lead", "waiting · 1" | src/BoringDecisionDesk.tsx:4447, 4185-4191, label at 646 | "Who is working now", "Overlord", "nobody on it", "1 question"
+- More > review skips | "Standing waivers", "New waiver", and a form asking for lane, branch and promise reference | src/BoringDecisionDesk.tsx:1773-1890, 1996-2060 | plain words; the form is too technical for this page
+- Proposals | "open · Not authorized · lane ui", "prop-1 r1", "Kind explore", "Curiosity", "Apply · prop-1 r1" | src/ProposalApplyCard.tsx:80-150, terms in src/proposalApplyLogic.ts:316 | plain words under useSkin(); the chat shows the same card, and test/desk-apply-a2-card.test.mjs and the a3/a4 e2e tests pin the old words
+- Proposals, light | the main button is white on teal, 3.00 to 1 | .btn.ok in the proposal card | use the new look's button colours
+- One pick left | button says "Go with the 1 pick" | src/BoringDecisionDesk.tsx:5510 | "Go with this pick"
+- See it > Open | nothing happened in the test, where the picture is a data: address; browsers may block opening those in a tab | src/BoringDecisionDesk.tsx:4940 | check with a real picture address
+- Sweep question > Review sweep | asked the server for a preview, then nothing visible | src/BoringDecisionDesk.tsx:1508 | the test data has no answer for it; check by hand
+
+Not an app bug as far as seen: Feature page > Go to Decide drew the error screen in the Timeline test data. That data answers the single-proposal request with a list, so src/ProposalApplyCard.tsx:176 got no proposal. The real answer was not compared. A guard there (no proposal: show "Could not load this proposal") would stop one bad answer from taking down the whole screen.
 
 Already labelled "Coming soon": Try > Live tuning; Blueprint > Open screen.
 
@@ -48,4 +61,8 @@ Already labelled "Coming soon": Try > Live tuning; Blueprint > Open screen.
 It makes and deletes its own test/zz-walk-*.mjs. Output: out/<name>.txt and .jpg. One page takes 1 to 5 minutes.
 Set WALK_PREP to open the page's tab, for example `async p=>{await p.locator('#station-tab-darkroom').click()}`.
 WALK_KIDS and WALK_MAX limit the clicks; WALK_THEMES=light does one theme.
+Run `npx vite build` first: the walker clicks the built pages in dist, not the source.
+Feature page: `walk.sh feature timeline-mock-gantt gantt-1440 'Unpark clears'` with WALK_SCOPE='[data-testid=feature-detail-frame]' and a WALK_PREP that goes to `agent=feature%3Awork%3Aw-layout`.
+Decide: `walk.sh decide decide-mock 'decide.*dark' 'layout, lean box'` with WALK_SCOPE='[data-testid=boring-decisions-view]' and a WALK_PREP that clicks shell-v2-decide-open.
+Try, not run yet: try-mock test "polling offers a new build", shots try-newbuild-dark (new build waiting) and try-compare-dark (comparing). Each click reloads the page and that loses the state, so WALK_PREP must set it up again (pick the older build; press Compare with last).
 False alarms: "focus only" on an already picked choice or an input; "GONE" when an earlier click changed the test data.
