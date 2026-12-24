@@ -53,3 +53,6 @@ Transient `EPERM` at `openSync` in `tryCreateLock` (`runner/lock.mjs:31`) via `w
 
 ## Release notes
 Published as the GitHub release body (and `latest.json` notes); source of truth: `docs/releases/vibesquad-0.2.8-prep.md` (Release notes) plus the Known issue and Credits sections.
+
+## Date
+- Published: 2026-11-08T17:54:35Z (from the public release page, added 2026-12-24)

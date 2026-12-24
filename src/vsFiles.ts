@@ -1,6 +1,8 @@
 // Files dock reads/lists via the VS server (GET /__vibesquad/fs/list|read), never the Paseo daemon:
 // under the runner the daemon is not running, and a dead daemon must not look like "File not found".
 
+import { OWNER_ONLY_READ, refusalText } from "./ownerOnly.ts";
+
 export type VsEntry = { name: string; path: string; kind: "file" | "directory"; size?: number };
 export type VsRead = { bytes: Uint8Array; mime: string; size: number; modifiedAt: string };
 
@@ -25,8 +27,9 @@ async function call(kind: "list" | "read", cwd: string, path: string, extra = ""
     throw new VsFilesError(`Can't read files: ${e instanceof Error ? e.message : String(e)} (is the VibeSquad server running?)`);
   }
   if (r.ok) return r;
-  const j = await r.json().catch(() => ({}) as { error?: string; size?: number });
+  const j = await r.json().catch(() => ({}) as { error?: string; size?: number; readOnly?: boolean });
   const why = j.error || `HTTP ${r.status}`;
+  if (refusalText(r.status, j) === OWNER_ONLY_READ) throw new VsFilesError(OWNER_ONLY_READ);
   if (r.status === 404 && j.error === "not found") throw new VsFilesError(`File not found: ${path}`, true);
   throw new VsFilesError(r.status === 413 ? why : `Can't read files: ${why}`, false, r.status === 413, typeof j.size === "number" ? j.size : undefined);
 }
@@ -61,7 +64,8 @@ async function post(op: "write" | "create" | "rename" | "delete" | "duplicate", 
   } catch (e) {
     throw new VsFilesError(`Can't change files: ${e instanceof Error ? e.message : String(e)} (is the VibeSquad server running?)`);
   }
-  return { status: r.status, json: await r.json().catch(() => ({})) };
+  const json = await r.json().catch(() => ({}));
+  return { status: r.status, json: json?.readOnly === true ? { ...json, error: refusalText(r.status, json, true) } : json };
 }
 
 /** Overwrites an existing file. Resolves (never throws) on a conflict or a failed write, like the daemon call it replaces. */
@@ -123,7 +127,7 @@ export async function vsListProjectMedia(project: string, signal: AbortSignal, i
   const contentType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
   if (contentType !== "application/json") throw new VsFilesError(message);
   const result = await response.json().catch(() => { throw new VsFilesError(message); });
-  if (!response.ok) throw new VsFilesError(result?.error || message);
+  if (!response.ok) throw new VsFilesError(result?.error ? refusalText(response.status, result) : message);
   return result;
 }
 

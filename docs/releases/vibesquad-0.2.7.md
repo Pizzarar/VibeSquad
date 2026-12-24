@@ -58,3 +58,6 @@ The second command finds the release, sets its notes, uploads the 5 assets and s
 
 ## Release URL
 https://github.com/Pizzarar/VibeSquad/releases/tag/v0.2.7 (tag `v0.2.7` -> `66d01b5`; 5 assets, published installer and APK SHA-256s match the table above; published `latest.json` is version 0.2.7. Rolling beta synced to 0.2.7.)
+
+## Date
+- Published: 2026-11-06T04:23:15Z (from the public release page, added 2026-12-24)

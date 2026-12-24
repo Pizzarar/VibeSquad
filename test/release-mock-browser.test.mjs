@@ -95,6 +95,19 @@ const CHANNEL_ASK = {
 };
 const OTHER_ASK = { ...CHANNEL_ASK, id: "ny-other-1", ask: "Keep the darker rail?", decides: "rail colour", lean: "yes", alts: ["no"], ts: DEMO_NOW - 60_000 };
 
+const TOKEN_TEXT = "read-only: this loopback request has no VibeSquad local token. Open VibeSquad from its launcher, or send the x-vibesquad-token header from ~/.vibesquad/local-token.";
+const refuse = (r) => r.fulfill({ status: 403, json: { error: TOKEN_TEXT, readOnly: true } });
+/** Internal lines that mention a release or a version without one going out (shapes from the live log, 12-24). */
+const NOISE = [
+  "Pushed update 3 be7c08f01 to origin master; vs.verdictOverride used, release lane idle",
+  "PASS 0/1/2 aeb2d44e reviewed release page fixes",
+  "worktree-autosweep kept repo=VibeSquad unit=release/vibesquad-0.4.1-beta.1 merge=1ab098bd published",
+  "@rel stable 0.4.1 adds gates: idea-2439 (5 RUSTSEC in shipped Rust deps) upgraded or proven N/A",
+  "@rel 0.4.0 publish BLOCKED: gh token invalid. Nothing published. Asked Buddy",
+  "PASS: V2 passed on Godot 4.7.2 and 4.8-dev7 against live server; release ok",
+  "@rel drat 0.1.0 published",
+].map((text, i) => ({ ts: `2026-12-23T00:0${i}:00Z`, agent: "desk", lane: "release-desk", type: "done", text }));
+
 function makeFixture({ frozen = true, empty = false, records = empty ? {} : RECORDS, decisions = empty ? [] : [OTHER_ASK, CHANNEL_ASK], promises = [] } = {}) {
   const teams = empty
     ? [{ id: "vibesquad", name: "VibeSquad", color: "#9b72e8", lanes: [{ id: "hub", name: "Hub", hub: true }], paths: [], direction: {} }]
@@ -269,13 +282,13 @@ async function openReleasePage(t, fixture, opts, body) {
         ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
         ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess, allowedTeams: ["vibesquad"] } })],
         ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
-        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({ json: { ok: true, projects: { vibesquad: { waveNumber: 4 } }, work: [], laneNext: {}, promises: fixture.promises } })],
+        [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => localAccess === "read-only" ? refuse(r) : r.fulfill({ json: { ok: true, projects: { vibesquad: { waveNumber: 4 } }, work: [], laneNext: {}, promises: fixture.promises } })],
         [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
         [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: fixture.inbox } })],
         ["**/__vibesquad/decisions", r => fixture.decisions === "error"
           ? r.fulfill({ status: 500, json: { error: "down" } })
           : r.fulfill({ json: { items: fixture.decisions } })],
-        [/\/__vibesquad\/files\?/, r => r.fulfill({ json: { ok: true, cwd: "/workspace/project", files: [], truncated: false } })],
+        [/\/__vibesquad\/files\?/, r => localAccess === "read-only" ? refuse(r) : r.fulfill({ json: { ok: true, cwd: "/workspace/project", files: [], truncated: false } })],
         [/\/__vibesquad\/fs\/list\?/, r => {
           if (fixture.records === "error") return r.fulfill({ status: 500, json: { ok: false, error: "disk" } });
           const names = Object.keys(fixture.records);
@@ -416,6 +429,12 @@ test("releaseLogic: records decide what is out, what is next, and which question
   // Talk about a future publish is not a publish.
   assert.deepEqual(parsePublishedReleases([{ ts: "t", text: "release 0.5.0 will be published after review" }, { ts: "t", text: "release 0.5.0 not published" }]), []);
 
+  assert.deepEqual(parsePublishedReleases(NOISE, ["vibesquad"]), []);
+  assert.deepEqual(parsePublishedReleases([
+    "@rel 0.4.0 PUBLISHED from forge: tag v0.4.0=fa4fa8cf", "VibeSquad 0.4.0 stable published", "release complete: v0.4.0 published (fa4fa8cf)",
+    "Published VibeSquad v0.4.0", "0.4.0 went out",
+  ].map((text) => ({ ts: "t", text })), ["vibesquad"]).map((r) => r.version), Array(5).fill("0.4.0"));
+
   assert.equal(findChannelAsk([OTHER_ASK, CHANNEL_ASK], "VibeSquad").id, "ny-channel-1");
   assert.equal(findChannelAsk([OTHER_ASK], "vibesquad"), null);
   assert.equal(findChannelAsk([{ ...CHANNEL_ASK, squad: "drat" }], "vibesquad"), null);
@@ -519,7 +538,7 @@ test("Release empty state never invents mock names, versions, checks, or counts"
     const text = await page.getByTestId("release-station").innerText();
     assert.doesNotMatch(text, /0\.4\.1 beta 1|0\.4\.0|0\.3\.0|0\.2\.9|Windows|Chat drawer/);
     assert.match(text, /No items frozen for the next release\./);
-    assert.match(text, /No release-related lines in the recent log\./);
+    assert.match(text, /Nothing has gone out yet\./);
     assert.match(text, /No release notes drafted yet\./);
     assert.match(text, /No open preview reports recorded\./);
     assert.match(text, /No version on record/);
@@ -532,9 +551,35 @@ test("Release failed reads say so and claim nothing", { skip, timeout: 120_000 }
   await openReleasePage(t, makeFixture({ records: "error", decisions: "error" }), { skin: true, theme: "dark" }, async ({ page }) => {
     const text = await page.getByTestId("release-station").innerText();
     assert.match(text, /Could not read the release notes:/);
+    // Versions the log names stay, but the page says the list may have gaps.
+    assert.match(text, /0\.4\.1 beta 1/);
+    assert.match(text, /Some versions may be missing here\./);
     assert.match(text, /Couldn't check your open questions\./);
     assert.doesNotMatch(text, /waiting on you|No release notes drafted yet/);
     assert.equal(await page.getByTestId("release-pick-channel").count(), 0);
+  });
+});
+
+test("Release: internal log lines are never shown as versions that went out", { skip, timeout: 120_000 }, async (t) => {
+  await openReleasePage(t, { ...makeFixture({ empty: true }), logEntries: NOISE }, {}, async ({ page }) => {
+    const text = await page.getByTestId("release-station").innerText();
+    assert.doesNotMatch(text, /be7c08f01|verdictOverride|aeb2d44e|autosweep|RUSTSEC|BLOCKED|Godot|drat|0\.4\.|4\.7\.2/i);
+    assert.match(text, /Nothing has gone out yet\./);
+    assert.match(text, /No version on record/);
+  });
+  await openReleasePage(t, { ...makeFixture({ empty: true, records: "error" }), logEntries: NOISE }, {}, async ({ page }) => {
+    const text = await page.getByTestId("release-station").innerText();
+    assert.match(text, /Could not read which versions are out/);
+    assert.doesNotMatch(text, /Nothing has gone out yet|No version on record|be7c08f01/);
+  });
+});
+
+test("Release for a view-only visitor: owner-only parts say so, never token instructions", { skip, timeout: 120_000 }, async (t) => {
+  await openReleasePage(t, { ...makeFixture({ empty: true }), logEntries: NOISE }, { localAccess: "read-only", shot: path.join(SHOTS, "release-view-only.png") }, async ({ page }) => {
+    const text = await page.getByTestId("release-station").innerText();
+    assert.equal(text.match(/Only the owner can see this\./g)?.length, 3, text); // finished work, already out, release notes
+    assert.match(text, /Not shown/);
+    assert.doesNotMatch(text, /token|loopback|403|Could not read|Nothing has gone out yet|No version on record|be7c08f01/i);
   });
 });
 
@@ -602,6 +647,18 @@ test("Release actions: Pick the channel opens Decide; Hold releases reuses freez
     assert.equal(await page.getByTestId("release-request-panel").count(), 0);
     assert.deepEqual(mutatingRequests, []);
   });
+});
+
+test("release records: every VibeSquad version on the public page has a dated record", () => {
+  const dir = new URL("../docs/releases/", import.meta.url);
+  const out = releasesOut(fs.readdirSync(dir).flatMap((name) => {
+    const version = recordVersion(name, ["vibesquad"]);
+    return version ? [parseReleaseRecord(version, name, fs.readFileSync(new URL(name, dir), "utf8"))] : [];
+  }), []);
+  for (const v of ["0.1.0", "0.1.1", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7", "0.2.8", "0.2.9", "0.3.0", "0.4.0", "0.4.1 beta 1"]) {
+    const row = out.find((r) => r.version === v);
+    assert.ok(row?.etLabel && row.pageUrl, `${v}: ${JSON.stringify(row?.ts)}`);
+  }
 });
 
 test("releaseLogic: checks come from the record, finished work is dated, the request only drafts words", () => {
