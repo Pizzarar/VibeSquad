@@ -1,7 +1,9 @@
 import { type OpenSuccessor, type HandoffDraft } from "./handoffDraft";
 import { memo, useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { PaseoAgent } from "./agentTypes";
-import { getPaseoState, subscribePaseo } from "./paseo";
+import { ensureArchivedAgent, getArchivedAgentStatus, getPaseoState, subscribeArchivedFetch, subscribePaseo } from "./paseo";
+import { DEMO } from "./demoFlag";
+import { isRunnerId } from "./runnerBridge";
 import { AgentDrawer } from "./AgentDrawer";
 import { useDraft } from "./drafts";
 import { classifyAgent, isHubLaneId, leadVariant } from "./teams";
@@ -154,6 +156,11 @@ export const DrawerSlot = memo(function DrawerSlot(props: {
     if (shown) setEverShown(true);
   }, [shown]);
   const agent = useAgent(id);
+  const archStatus = useSyncExternalStore(subscribeArchivedFetch, () => getArchivedAgentStatus(id));
+  const needsLookup = everShown && !agent && !DEMO && isRunnerId(id);
+  useEffect(() => {
+    if (needsLookup && archStatus === "idle") void ensureArchivedAgent(id);
+  }, [needsLookup, archStatus, id]);
   const close = useCallback(() => closeTab(id), [id]);
   const successor = useCallback((profileName?: string, draft?: HandoffDraft) => onSuccessor(id, profileName, draft), [onSuccessor, id]);
   if (!everShown) {
@@ -169,7 +176,11 @@ export const DrawerSlot = memo(function DrawerSlot(props: {
       {agent ? (
         <AgentDrawer agent={agent} onClose={close} onSuccessor={successor} active={shown} chatOnly={chatOnly} />
       ) : (
-        <div className="pane-empty">Loading {id.slice(0, 8)}… (or no longer on the daemon)</div>
+        <div className="pane-empty" data-testid={`pane-empty-${id}`}>
+          {archStatus === "missing"
+            ? `Agent ${id.slice(0, 8)} is no longer on the daemon.`
+            : `Loading ${id.slice(0, 8)}… (or no longer on the daemon)`}
+        </div>
       )}
     </div>
   );
