@@ -136,7 +136,9 @@ export type TimelineHistoryUnit = {
   promiseId?: string | null;
   revision?: number | string | null;
 };
-export type TimelineHistory = { generatedAt: number; units: TimelineHistoryUnit[] };
+/** An agent whose events after workAt, up to seenAt, are only label bookkeeping. Anything newer than seenAt is unknown and counts as work. */
+export type TimelineLabelOnly = { agentId: string; workAt: number; seenAt: number };
+export type TimelineHistory = { generatedAt: number; units: TimelineHistoryUnit[]; labelOnly?: TimelineLabelOnly[] };
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
@@ -237,7 +239,7 @@ function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined 
   if (raw === undefined) return undefined;
   if (raw === null) return null;
   if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const r = raw as { generatedAt?: unknown; units?: unknown };
+  const r = raw as { generatedAt?: unknown; units?: unknown; labelOnly?: unknown };
   if (typeof r.generatedAt !== "number" || !Number.isFinite(r.generatedAt) || !Array.isArray(r.units)) return undefined;
   const units: TimelineHistoryUnit[] = [];
   for (const u of r.units as Record<string, unknown>[]) {
@@ -264,7 +266,11 @@ function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined 
       ...(revision !== null ? { revision } : {}),
     });
   }
-  return { generatedAt: r.generatedAt, units };
+  const labelOnly = (Array.isArray(r.labelOnly) ? r.labelOnly as Record<string, unknown>[] : []).flatMap(l => {
+    const agentId = strOrNull(l?.agentId), workAt = finiteOrNull(l?.workAt), seenAt = finiteOrNull(l?.seenAt);
+    return agentId && workAt !== null && seenAt !== null ? [{ agentId, workAt, seenAt }] : [];
+  });
+  return { generatedAt: r.generatedAt, units, ...(labelOnly.length ? { labelOnly } : {}) };
 }
 
 const workOf = (status: SchedulerStatus | null, projectId: string | null) =>

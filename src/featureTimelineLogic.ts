@@ -976,6 +976,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   const ms = (v: unknown): number => (typeof v === "string" ? Date.parse(v) : typeof v === "number" ? v : NaN);
   const historyUnits = Array.isArray(history?.units) ? history.units : [];
   const everyone = [...new Map([...(view?.lanes ?? []).flatMap(l => l.members), ...(view?.members ?? [])].map(m => [m.agent.id, m])).values()];
+  const labelOnly = new Map((Array.isArray(history?.labelOnly) ? history.labelOnly : []).map(l => [l.agentId, l]));
   type Landing = { at: number; sha: string };
   const landingOf = (isMine: (u: (typeof historyUnits)[number]) => boolean, signs: number[]): Landing | null => {
     const recs = historyUnits.filter(u => u && isMine(u));
@@ -1006,7 +1007,10 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     const signsOf = (m: Member): number[] => {
       const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
       if (a.status === "running" || a.status === "initializing") return [Infinity];
-      const at = [a.lastActivityAt, a.updatedAt, a.lastUserMessageAt, a.openToolSince].map(ms).filter(Number.isFinite);
+      // A label written on a parked agent moves these two times without any work. Past seenAt the scan knows nothing, so the time counts.
+      const l = labelOnly.get(a.id);
+      const worked = (t: number) => (l && t <= l.seenAt ? Math.min(t, l.workAt) : t);
+      const at = [...[a.lastActivityAt, a.updatedAt].map(ms).map(worked), ...[a.lastUserMessageAt, a.openToolSince].map(ms)].filter(Number.isFinite);
       return at.length ? at : [Infinity];
     };
     const landings: (Landing | null)[] = [];

@@ -117,6 +117,8 @@ export type TimelineHistoryUnit = {
 export type TimelineHistory = {
   generatedAt: number;
   units: TimelineHistoryUnit[];
+  /** Agents whose events after workAt, up to seenAt, are only label bookkeeping. */
+  labelOnly?: { agentId: string; workAt: number; seenAt: number }[];
 };
 
 export type FeatureAgentBadge = {
