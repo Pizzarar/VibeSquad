@@ -40,7 +40,7 @@ export function KeybindingsEditor() {
   }, [rec, overrides, bindings]);
 
   const anyOverride = Object.keys(overrides).length > 0;
-  useEffect(() => { if (!anyOverride) setAsking(false); }, [anyOverride]); // nothing left to reset: the next edit must not reopen the question
+  useEffect(() => { if (!anyOverride || rec) setAsking(false); }, [anyOverride, rec]); // nothing left to reset or recording started: close the question
   return (
     <div data-testid="keybindings-editor">
       <p className="settings-note">
@@ -96,11 +96,11 @@ export function KeybindingsEditor() {
               ) : (
                 <span className="muted small">unbound</span>
               )}
-              <button className="btn ghost small" data-testid={`keybinding-change-${c.id}`} onClick={() => setRec(recording ? null : { id: c.id, replace: true })}>
+              <button className="btn ghost small" data-testid={`keybinding-change-${c.id}`} onClick={() => { if (!recording) setAsking(false); setRec(recording ? null : { id: c.id, replace: true }); }}>
                 {recording ? "Cancel" : "Change"}
               </button>
               {!recording && combos.length > 0 && combos.length < 4 && (
-                <button className="btn ghost small" data-testid={`keybinding-add-${c.id}`} title="Add another shortcut" onClick={() => setRec({ id: c.id, replace: false })}>
+                <button className="btn ghost small" data-testid={`keybinding-add-${c.id}`} title="Add another shortcut" onClick={() => { setAsking(false); setRec({ id: c.id, replace: false }); }}>
                   +
                 </button>
               )}

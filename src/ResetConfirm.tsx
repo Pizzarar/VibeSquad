@@ -13,10 +13,11 @@ export function resetNames(names: string[]): string {
 const QUESTION = "[data-page-question]";
 // A closed menu owns nothing, even while its attribute is still catching up with the toggle.
 const ESCAPE_OWNERS = "dialog, [role='dialog'], details[open], [data-owns-escape]:not(details)";
+const VISIBLE_MODALS = "dialog[open], [role='dialog'], .modal-back";
+const isShown = (el: Element) => el.checkVisibility?.({ visibilityProperty: true }) !== false;
 
 /** A question is on screen, so Escape is its answer and not a way out of the page behind it. */
-export const pageQuestionOpen = () =>
-  [...document.querySelectorAll(QUESTION)].some(el => el.checkVisibility?.({ visibilityProperty: true }) !== false);
+export const pageQuestionOpen = () => [...document.querySelectorAll(QUESTION)].some(isShown);
 
 /** Asks in the page instead of in a browser box. Focus starts on Cancel and returns to the button that asked.
  *  Escape answers this question only, also when focus has moved elsewhere; an open menu or box holding the focus goes first. */
@@ -45,9 +46,17 @@ export function InPageConfirm({ title, yes, trigger, onConfirm, onClose, testId,
     const onKey = (event: KeyboardEvent) => {
       const el = root.current;
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || !el) return;
-      if (el.checkVisibility?.({ visibilityProperty: true }) === false) return;
-      const owner = event.target instanceof Element ? event.target.closest(ESCAPE_OWNERS) : null;
+      if (!isShown(el)) return;
+      // Yield to any visible modal sitting in front of this question (matching ShellV2StationStrip).
+      if ([...document.querySelectorAll(VISIBLE_MODALS)].some(m => isShown(m) && !m.contains(el))) return;
+      const target = event.target;
+      const owner = target instanceof Element ? target.closest(ESCAPE_OWNERS) : null;
       if (owner && !owner.contains(el)) return;
+      // With several visible questions and focus elsewhere, only the last (front-most) one answers.
+      if (!(target instanceof Node) || !el.contains(target)) {
+        const open = [...document.querySelectorAll(QUESTION)].filter(isShown);
+        if (open.at(-1) !== el) return;
+      }
       event.preventDefault();
       event.stopImmediatePropagation();
       escape.current();
