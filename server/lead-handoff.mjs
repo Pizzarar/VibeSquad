@@ -2389,11 +2389,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
+    const pilotLane = !!pilotLaneScope(lead, rootDir);
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
     // idea-3051: a lead already at the turn-rotation cap skips compaction and rotates directly below.
+    // One Chat N1: one-chat leads have no compaction life cap (150k and 250k both compact indefinitely while healthy; crossing
+    // hysteresis still guards against repeat-every-turn loops, and failed/still-over/300k/dead/capped cases still hand off).
     if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !turnRotationDue && !handoffUnderway() && !isDeadForCompact(lead)) {
-      const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens]);
+      const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], pilotLane ? { lifeCap: Infinity } : undefined);
       if (plan.action === "rearm") {
         compactCrossing.rearm(lead.id, plan.count);
         const patch = { ...plan.labels, ...(await softFlagClear("compact re-arm token-flag clear")) };
@@ -2476,7 +2479,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const isRunning = lead.status === "running";
       const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
       // B7 L1: a pilot lane hands off from chips, so it never waits on (or asks for) the prose packet.
-      const pilotLane = !!pilotLaneScope(lead, rootDir);
       const hasPacket = pilotLane || existsSync(packetPath);
 
       if (!stalePred && !pilotLane && (isRunning || !hasPacket)) {
@@ -2543,7 +2545,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const isRunning = lead.status === "running";
       const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
       // B7 L1: a one-chat pilot lane hands off from chips (no prose packet), but still waits for idle so it never interrupts mid-turn.
-      const pilotLane = !!pilotLaneScope(lead, rootDir);
       const hasPacket = pilotLane || existsSync(packetPath);
 
       if (!stalePred && pilotLane && isRunning) {

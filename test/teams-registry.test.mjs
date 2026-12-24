@@ -305,3 +305,59 @@ test(
     });
   }),
 );
+
+test(
+  "N1: settings save keeps leadTurnHandoff (0 = off) at team and top level",
+  withEnv(async ({ repo, vsHome }) => {
+    const homeFile = join(vsHome, "teams.json");
+    writeJson(homeFile, {
+      leadTurnHandoff: 0,
+      teams: [{ id: "vibesquad", name: "VibeSquad", leadTurnHandoff: 0, lanes: [], paths: [] }],
+    });
+    await withServer(repo, async (base) => {
+      const get = async () => (await fetch(`${base}/api/teams`)).json();
+      let got = await get();
+      assert.equal(got.leadTurnHandoff, 0);
+      assert.equal(got.teams[0].leadTurnHandoff, 0);
+
+      // A settings save that omits leadTurnHandoff at both top and team level must preserve both 0s.
+      const { leadTurnHandoff: _dropTeam, ...teamWithoutKey } = got.teams[0];
+      const put1 = await fetch(`${base}/api/teams`, {
+        method: "PUT",
+        headers: ownerHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ teams: [{ ...teamWithoutKey, vibeMode: true }], revision: got.revision }),
+      });
+      assert.equal(put1.status, 200, await put1.clone().text());
+      const body1 = await put1.json();
+      assert.equal(body1.leadTurnHandoff, 0);
+      assert.equal(body1.teams[0].leadTurnHandoff, 0);
+      assert.equal(readJson(homeFile).leadTurnHandoff, 0);
+      assert.equal(readJson(homeFile).teams[0].leadTurnHandoff, 0);
+
+      // Updating leadTurnHandoff at top and team level (including back to 0) persists cleanly.
+      got = await get();
+      const put2 = await fetch(`${base}/api/teams`, {
+        method: "PUT",
+        headers: ownerHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          leadTurnHandoff: 120,
+          teams: [{ ...got.teams[0], leadTurnHandoff: 0 }],
+          revision: got.revision,
+        }),
+      });
+      assert.equal(put2.status, 200, await put2.clone().text());
+      assert.equal(readJson(homeFile).leadTurnHandoff, 120);
+      assert.equal(readJson(homeFile).teams[0].leadTurnHandoff, 0);
+
+      // Invalid team leadTurnHandoff is rejected with 400.
+      got = await get();
+      const bad = await fetch(`${base}/api/teams`, {
+        method: "PUT",
+        headers: ownerHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ teams: [{ ...got.teams[0], leadTurnHandoff: -1 }], revision: got.revision }),
+      });
+      assert.equal(bad.status, 400);
+      assert.match(await bad.text(), /bad leadTurnHandoff/);
+    });
+  }),
+);

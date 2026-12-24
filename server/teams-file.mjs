@@ -297,6 +297,9 @@ export function validateTeamsBody(teams) {
     if (t.studioEnabled !== undefined && typeof t.studioEnabled !== "boolean") {
       throw new Error(`team ${t.id}: bad studioEnabled`);
     }
+    if (t.leadTurnHandoff !== undefined && t.leadTurnHandoff !== null && (!Number.isInteger(t.leadTurnHandoff) || t.leadTurnHandoff < 0)) {
+      throw new Error(`team ${t.id}: bad leadTurnHandoff`);
+    }
     if (t.quickLanes !== undefined) {
       if (!t.quickLanes || typeof t.quickLanes !== "object" || Array.isArray(t.quickLanes)) {
         throw new Error(`team ${t.id}: bad quickLanes`);
@@ -721,27 +724,46 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders, raw 
       : typeof firstTeam?.leadAutoHandoffTokens === "number"
         ? firstTeam.leadAutoHandoffTokens
         : cur.leadAutoHandoffTokens ?? LEAD_AUTO_HANDOFF_DEFAULT;
+  const isValidTurnHandoff = (v) => Number.isInteger(v) && v >= 0;
   const leadHardCapTokens =
     typeof parsed.leadHardCapTokens === "number"
       ? parsed.leadHardCapTokens
       : typeof firstTeam?.leadHardCapTokens === "number"
         ? firstTeam.leadHardCapTokens
         : cur.leadHardCapTokens ?? LEAD_HARD_CAP_DEFAULT;
+  const { leadTurnHandoff: _curTurnHandoff, ...curWithoutTurnHandoff } = cur;
+  const leadTurnHandoff =
+    parsed.leadTurnHandoff === null
+      ? undefined
+      : isValidTurnHandoff(parsed.leadTurnHandoff)
+        ? parsed.leadTurnHandoff
+        : isValidTurnHandoff(cur.leadTurnHandoff)
+          ? cur.leadTurnHandoff
+          : undefined;
   const next = {
-    ...cur,
+    ...curWithoutTurnHandoff,
     leadHandoffTokens: leadFlagTokens,
     leadFlagTokens,
     leadAutoHandoffTokens,
     leadHardCapTokens,
+    ...(leadTurnHandoff !== undefined ? { leadTurnHandoff } : {}),
     ...(typeof parsed.brainstormWarnTokens === "number" ? { brainstormWarnTokens: parsed.brainstormWarnTokens } : {}),
     ...(typeof parsed.brainstormRestartTokens === "number" ? { brainstormRestartTokens: parsed.brainstormRestartTokens } : {}),
     teams: teams.map(team => {
-      const freeze = team.direction?.releaseFreeze;
-      if (freeze?.release === undefined) return team;
+      const prevTeam = curById.get(team.id);
+      let nextTeam = team;
+      if (team.leadTurnHandoff === null) {
+        const { leadTurnHandoff: _drop, ...rest } = team;
+        nextTeam = rest;
+      } else if (team.leadTurnHandoff === undefined && isValidTurnHandoff(prevTeam?.leadTurnHandoff)) {
+        nextTeam = { ...team, leadTurnHandoff: prevTeam.leadTurnHandoff };
+      }
+      const freeze = nextTeam.direction?.releaseFreeze;
+      if (freeze?.release === undefined) return nextTeam;
       // Normalize only a direction this write supplies: a PATCH that leaves a team's direction object untouched (other
       // Squads, or a controller op on this one) keeps its bytes as they are (One Chat W2-1 review).
-      if (curById.get(team.id)?.direction === team.direction) return team;
-      return { ...team, direction: { ...team.direction, releaseFreeze: { ...freeze, release: freeze.release.trim() } } };
+      if (prevTeam?.direction === nextTeam.direction) return nextTeam;
+      return { ...nextTeam, direction: { ...nextTeam.direction, releaseFreeze: { ...freeze, release: freeze.release.trim() } } };
     }),
     ...(folders !== undefined ? { folders } : {}),
   };
@@ -758,6 +780,7 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders, raw 
       leadFlagTokens: next.leadFlagTokens,
       leadAutoHandoffTokens: next.leadAutoHandoffTokens,
       leadHardCapTokens: next.leadHardCapTokens,
+      ...(next.leadTurnHandoff !== undefined ? { leadTurnHandoff: next.leadTurnHandoff } : {}),
       folders: foldersOf(next),
     },
   };

@@ -101,10 +101,20 @@ function makeRunner(mode = "ok") {
   return runner;
 }
 
-function setup(mode = "ok", { compactor, timeoutMs = budget(2000) } = {}) {
+function setup(mode = "ok", { compactor, timeoutMs = budget(2000), oneChat = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "vs-compact-crossing-")); tmpDirs.push(dir);
   mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
-  writeFileSync(join(dir, "teams.json"), JSON.stringify({ teams: [{ id: "t", name: "T", lanes: [{ id: "l", name: "L" }] }] }));
+  writeFileSync(
+    join(dir, "teams.json"),
+    JSON.stringify({
+      teams: [{
+        id: "t",
+        name: "T",
+        ...(oneChat ? { leadTurnHandoff: 0 } : {}),
+        lanes: [{ id: "l", name: "L", ...(oneChat ? { controller: "one-chat" } : {}) }],
+      }],
+    }),
+  );
   process.env.VIBESQUAD_ROOT = dir;
   process.env.VIBESQUAD_HOME = join(dir, "home");
   const r = makeRunner(mode);
@@ -596,4 +606,100 @@ test("life cap: vs.compact-stage persisted, so a server restart does not log the
   await step(r, "rn-b", BUDDY_CAP + 2, () => restarts.length === 2);
   assert.equal(laneLog().split("\n").filter((x) => x.includes("reason=life-cap")).length, 1);
   w2.stop();
+});
+
+// ---- One Chat Never Ends (N1) ----
+
+function setupOneChat(mode = "ok", extra = {}) {
+  return setup(mode, { ...extra, oneChat: true });
+}
+
+test("N1: one-chat lead goes past 5 compactions (150k and 250k) with the same agent and no life-cap handoff", async () => {
+  const { r, w, laneLog, compactLogs } = setupOneChat("ok");
+  r.agents.set("rn-oc", lead("rn-oc"));
+  const totalCompacts = COMPACT_LIFE_CAP + 2;
+  for (let i = 0; i < totalCompacts; i++) {
+    const target = i % 2 === 0 ? FLAG + 100 : AUTO + 100;
+    await step(r, "rn-oc", target, () => compactLogs() >= i + 1 && !compactPending.has("rn-oc"));
+    await step(r, "rn-oc", 40_000, () => r.agents.get("rn-oc").labels[COMPACT_STAGE_LABEL] === "");
+  }
+  assert.equal(compacts(r).length, totalCompacts);
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_COUNT_LABEL], String(totalCompacts));
+  assert.equal(r.created.length, 0);
+  assert.equal(laneLog().includes("reason=life-cap"), false);
+  w.stop();
+});
+
+test("N1: one-chat lead keeps crossing loop guard when compaction barely shrinks", async () => {
+  const { r, w, compactLogs } = setupOneChat("ok");
+  r.okAfter = IN_BAND; // 140k: under 150k so outcome=ok, but above rearm line (112.5k)
+  r.agents.set("rn-oc", lead("rn-oc"));
+  await step(r, "rn-oc", FLAG + 100, () => compactLogs() >= 1 && !compactPending.has("rn-oc"));
+  await step(r, "rn-oc", IN_BAND, 80); // does not re-arm
+  await step(r, "rn-oc", FLAG + 500, 120); // same stage: loop guard prevents a 2nd 150k compaction
+  assert.equal(compacts(r).length, 1);
+  // Crossing 250k still compacts at the higher stage.
+  r.okAfter = 40_000;
+  await step(r, "rn-oc", AUTO + 100, () => compactLogs() >= 2 && !compactPending.has("rn-oc"));
+  assert.equal(compacts(r).length, 2);
+  assert.equal(r.created.length, 0);
+  w.stop();
+});
+
+test("N1: one-chat lead still hands off when compaction fails or does not shrink at 250k", async () => {
+  for (const mode of ["over", "fail"]) {
+    const { r, w } = setupOneChat(mode);
+    r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP + 1) }));
+    await step(r, "rn-oc", AUTO + 100, () => r.created.length === 1);
+    assert.equal(compacts(r).length, 1, mode);
+    assert.equal(r.created.length, 1, mode);
+    assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250", mode);
+    w.stop();
+  }
+});
+
+test("N1: one-chat lead still hands off on 300k hard cap, dead lead, and capped provider", async () => {
+  // 300k hard cap
+  {
+    const { r, w } = setupOneChat("ok");
+    r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: "7" }));
+    await step(r, "rn-oc", LEAD_HARD_CAP_DEFAULT + 10, () => r.created.length === 1);
+    assert.equal(compacts(r).length, 0);
+    assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
+    w.stop();
+  }
+  // Dead lead (errored)
+  {
+    const { r, w } = setupOneChat("ok");
+    r.agents.set("rn-oc", { ...lead("rn-oc", { [COMPACT_COUNT_LABEL]: "7" }), status: "errored" });
+    await step(r, "rn-oc", AUTO + 10, () => r.created.length === 1);
+    assert.equal(compacts(r).length, 0);
+    assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
+    w.stop();
+  }
+  // Capped provider
+  {
+    resetLeadHandoffState();
+    const { r, w } = setupOneChat("ok");
+    r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: "7" }));
+    const coord = createLeadHandoffCoordinator({
+      rootDir: process.env.VIBESQUAD_ROOT, baseHome: process.env.VIBESQUAD_HOME,
+      leadCapped: () => ({ capped: true, reason: "quota" }),
+      usageProviders: () => [],
+      setLabels: (id, labels) => r.updateAgent(id, { labels }),
+      sendMessage: (id, text) => r.sendAgentPrompt(id, text),
+      createAgent: (p) => r.createAgent(p),
+      listAgents: async () => [...r.agents.values()],
+      getAgent: async (id) => r.agents.get(id) ?? null,
+      deleteHeartbeat: async () => {},
+      compactStep: async () => { throw new Error("should not compact when capped"); },
+    });
+    const res = await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: FLAG + 10 } });
+    assert.equal(res.stage, "capped");
+    assert.equal(res.triggered, true);
+    assert.equal(r.created.length, 1);
+    assert.equal(r.created[0].labels["vs.handoff-trigger"], "capped");
+    w.stop();
+    resetLeadHandoffState();
+  }
 });
