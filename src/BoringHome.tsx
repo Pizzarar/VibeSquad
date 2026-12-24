@@ -674,6 +674,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
   const hiddenProjects = Math.max(0, mainCount + allActive.length - HOME_PROJECTS_VISIBLE);
   const activeViews = showAllProjects ? allActive : allActive.slice(0, Math.max(0, HOME_PROJECTS_VISIBLE - mainCount));
   const [pending, setPending] = useState(false);
+  const saving = useRef(false);
   const [error, setError] = useState("");
   const [folderDialog, setFolderDialog] = useState<{ folder?: FolderDef } | null>(null);
   const folderDialogRef = useRef<HTMLDialogElement>(null);
@@ -739,6 +740,8 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
   });
 
   const update = async (action: () => Promise<void>) => {
+    if (saving.current) return;
+    saving.current = true;
     setPending(true);
     setError("");
     try {
@@ -746,6 +749,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      saving.current = false;
       setPending(false);
     }
   };
@@ -766,7 +770,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     event.preventDefault();
     const name = String(new FormData(event.currentTarget).get("name") ?? "").trim();
     const folder = folderDialog?.folder;
-    if (!folderDialog || !name || pending) return;
+    if (!folderDialog || !name || saving.current) return;
     if (name === folder?.name) {
       folderDialogRef.current?.close();
       return;
@@ -781,7 +785,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     });
   };
   const folderBox = folderDialog && createPortal(
-    <FolderDialog dialogRef={folderDialogRef} pending={pending} error={error} onSubmit={submitFolder}
+    <FolderDialog dialogRef={folderDialogRef} saving={saving} pending={pending} error={error} onSubmit={submitFolder}
       title={folderDialog.folder ? "Rename folder" : "New folder"} submitLabel={folderDialog.folder ? "Rename" : "Create"}
       onClosed={() => { setFolderDialog(null); setError(""); }}>
       <FolderNameField defaultValue={folderDialog.folder?.name} />
