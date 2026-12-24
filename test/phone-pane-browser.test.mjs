@@ -663,7 +663,169 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
           };
         });
         assert.equal(truncCheck.truncated, false, `device name must not truncate at 1100px wide: ${JSON.stringify(truncCheck)}`);
-        await page.setViewportSize({ width: 1440, height: 900 });
+
+        // P4b: At both 1100x800 and 1440x900, the top bar height and phone frame box are identical
+        // across ended, stuck, connecting, reconnecting, live, and viewer; Disconnect is absent/unfocusable when idle.
+        const measureFrameAndBar = async () => {
+          const frame = await pane.getByTestId("phone-screen-frame").boundingBox();
+          const bar = await pane.locator(".pp-bar").boundingBox();
+          assert.ok(frame && bar);
+          return {
+            x: Number(frame.x.toFixed(1)),
+            y: Number(frame.y.toFixed(1)),
+            width: Number(frame.width.toFixed(1)),
+            height: Number(frame.height.toFixed(1)),
+            barHeight: Number(bar.height.toFixed(1)),
+          };
+        };
+
+        for (const vp of [
+          { width: 1100, height: 800 },
+          { width: 1440, height: 900 },
+        ]) {
+          await page.setViewportSize(vp);
+          await page.waitForTimeout(100);
+          const boxes = {};
+
+          // 1. live
+          assert.equal(await pane.getAttribute("data-phase"), "live");
+          boxes.live = await measureFrameAndBar();
+          if (shotDir && vp.width === 1100) {
+            fs.mkdirSync(shotDir, { recursive: true });
+            await page.screenshot({ path: path.join(shotDir, "live-dark-1100x800.png"), animations: "disabled" });
+          }
+
+          // 2. viewer (view_only)
+          await pane.getByTestId("phone-release-btn").click();
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "view_only",
+            null,
+            { timeout: 5_000 },
+          );
+          boxes.viewer = await measureFrameAndBar();
+          await pane.getByTestId("phone-claim-btn").click();
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live",
+            null,
+            { timeout: 5_000 },
+          );
+
+          // 3. ended (also verify Disconnect is absent to users and skipped by Tab)
+          srv.fakeHost.fail.stop = 10;
+          await pane.getByTestId("phone-disconnect-btn").click();
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "ended",
+            null,
+            { timeout: 5_000 },
+          );
+          await new Promise((r) => setTimeout(r, 80));
+          assert.equal(await pane.getByTestId("phone-disconnect-btn").count(), 0, `${vp.width}: Disconnect button must be absent when ended`);
+          assert.equal(await pane.getByRole("button", { name: "Disconnect" }).count(), 0, `${vp.width}: Disconnect role must be absent when ended`);
+          await pane.getByTestId("phone-device-select").focus();
+          await page.keyboard.press("Tab");
+          const tabAfterSelect = await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") ?? null);
+          assert.equal(tabAfterSelect, "phone-refresh-btn", `${vp.width}: Tab from device select when idle must go straight to Refresh`);
+          boxes.ended = await measureFrameAndBar();
+          if (shotDir && vp.width === 1100) {
+            fs.mkdirSync(shotDir, { recursive: true });
+            await page.screenshot({ path: path.join(shotDir, "ended-dark-1100x800.png"), animations: "disabled" });
+          }
+
+          // 4. stuck
+          await pane.getByTestId("phone-connect-btn").click();
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "stuck",
+            null,
+            { timeout: 5_000 },
+          );
+          boxes.stuck = await measureFrameAndBar();
+
+          // 5. connecting (intercept /session while Reset reconnects)
+          srv.fakeHost.fail.stop = 0;
+          let releaseVpSession;
+          let vpSessionDone;
+          const vpSessionWait = new Promise((r) => { releaseVpSession = r; });
+          const vpSessionContinued = new Promise((r) => { vpSessionDone = r; });
+          const vpDelayHandler = async (route) => {
+            await vpSessionWait;
+            await route.continue();
+            vpSessionDone();
+          };
+          await page.route("**/__vibesquad/device/*/session", vpDelayHandler);
+          await pane.getByTestId("phone-reset-btn").click();
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "connecting",
+            null,
+            { timeout: 5_000 },
+          );
+          const connectingGuideText = await pane.getByTestId("phone-guidance").innerText();
+          assert.equal(
+            connectingGuideText.includes("with control"),
+            true,
+            `${vp.width}: connecting guidance must qualify control for viewers, got: ${connectingGuideText}`,
+          );
+          boxes.connecting = await measureFrameAndBar();
+          releaseVpSession();
+          await vpSessionContinued;
+          await page.unroute("**/__vibesquad/device/*/session", vpDelayHandler);
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live",
+            null,
+            { timeout: 10_000 },
+          );
+
+          // 6. reconnecting
+          await pane.getByTestId("phone-disconnect-btn").click();
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "ended",
+            null,
+            { timeout: 5_000 },
+          );
+          let failVpOnce = true;
+          const vpTransientHandler = async (route) => {
+            if (failVpOnce) {
+              failVpOnce = false;
+              await route.fulfill({
+                status: 503,
+                contentType: "application/json",
+                body: JSON.stringify({ code: "TEMP_UNAVAILABLE", error: "transient host error" }),
+              });
+              return;
+            }
+            await route.continue();
+          };
+          await page.route("**/__vibesquad/device/*/session", vpTransientHandler);
+          await pane.getByTestId("phone-connect-btn").click();
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "reconnecting",
+            null,
+            { timeout: 5_000 },
+          );
+          boxes.reconnecting = await measureFrameAndBar();
+          await page.unroute("**/__vibesquad/device/*/session", vpTransientHandler);
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live",
+            null,
+            { timeout: 10_000 },
+          );
+
+          if (process.env.PHONE_PANE_LOG_BOXES === "1") {
+            console.log(`BOXES ${vp.width}x${vp.height}:`, JSON.stringify(boxes));
+          }
+
+          const ref = boxes.live;
+          for (const state of ["ended", "stuck", "connecting", "reconnecting", "live", "viewer"]) {
+            const b = boxes[state];
+            assert.ok(
+              Math.abs(b.x - ref.x) <= 0.5 &&
+                Math.abs(b.y - ref.y) <= 0.5 &&
+                Math.abs(b.width - ref.width) <= 0.5 &&
+                Math.abs(b.height - ref.height) <= 0.5 &&
+                Math.abs(b.barHeight - ref.barHeight) <= 0.5,
+              `${vp.width}x${vp.height}: ${state} box ${JSON.stringify(b)} != live ${JSON.stringify(ref)}`,
+            );
+          }
+        }
 
         // 390px narrow layout check & N1 focus-bar + bottom-edge tap check & screenshot
         await page.evaluate(() => {
@@ -811,9 +973,9 @@ test("U-M1 & U-M3: no Android SDK shows plain tools-missing state with Check aga
             `${theme}: guidance must mention chat install`,
           );
           assert.equal(
-            noSdkGuideText.includes("Already have the Android SDK? Its folder must be set as ANDROID_SDK_ROOT for VibeSquad."),
+            noSdkGuideText.includes("If you already have the Android SDK, set VS_DEVICE_SDK_ROOT to its folder for VibeSquad."),
             true,
-            `${theme}: guidance must mention ANDROID_SDK_ROOT`,
+            `${theme}: guidance must mention VS_DEVICE_SDK_ROOT`,
           );
           assert.equal(noSdkGuideText.includes("PATH"), false, `${theme}: guidance must not mention PATH`);
 

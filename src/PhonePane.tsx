@@ -104,7 +104,7 @@ function guidanceForPhase(phase: PanePhase): { title: string; lead?: string; ste
         title: "What you need",
         steps: [
           "Ask in chat to have the Android tools installed on this computer.",
-          "Already have the Android SDK? Its folder must be set as ANDROID_SDK_ROOT for VibeSquad.",
+          "If you already have the Android SDK, set VS_DEVICE_SDK_ROOT to its folder for VibeSquad.",
         ],
       };
     case "loading":
@@ -115,7 +115,7 @@ function guidanceForPhase(phase: PanePhase): { title: string; lead?: string; ste
     case "connecting":
       return {
         title: "Starting up",
-        lead: "Once video arrives, you can tap, drag, scroll, and type directly on the screen.",
+        lead: "Once video arrives, you can watch the screen, and with control you can tap, drag, scroll, and type on it.",
       };
     case "reconnecting":
       return {
@@ -914,7 +914,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
         )}
 
         <div className="pp-bar-actions">
-          {(isStreaming || phase === "connecting" || phase === "reconnecting") && (
+          {isStreaming || phase === "connecting" || phase === "reconnecting" ? (
             <button
               type="button"
               className="pp-btn"
@@ -923,6 +923,10 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
             >
               Disconnect
             </button>
+          ) : (
+            <span className="pp-btn pp-btn-spacer" aria-hidden="true">
+              Disconnect
+            </span>
           )}
           <button
             ref={leaveFocusRef}
