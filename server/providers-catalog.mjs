@@ -5216,8 +5216,9 @@ export function getUsageAsync(opts = {}) {
   const hit = usageInflight.get(key);
   if (hit) return hit;
   const p = usageQueue.then(async () => {
+    const startedAt = clock(); // before the read: a day that ends while the logs are read is not archived from a partial fold
     const warmed = await warmUsageInputs(opts);
-    const value = await drainSliced(usageSteps({ ...opts, warmed, noSyncGit: true })); // idea-518: steps read the warmed cache only
+    const value = await drainSliced(usageSteps({ ...opts, now: () => startedAt, warmed, noSyncGit: true })); // idea-518: steps read the warmed cache only
     if (ttl > 0) usageResults.set(key, { at: clock(), value });
     return value;
   }).finally(() => usageInflight.delete(key));
