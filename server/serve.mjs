@@ -11,7 +11,9 @@ import { startLoopLagMonitor } from "../runner/loop-lag.mjs";
 import { sharedSchedules, vsHome } from "./schedules.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
-import { isLockStale, processStart, reapStaleLock } from "./file-lock.mjs";
+import { REAP_GUARD_STALE_MS, isLockStale, processStart, reapStaleLock } from "./file-lock.mjs";
+import { migrateWaveState } from "./studio-scheduler.mjs";
+import { reconcileWavesOnBoot } from "./wave-loop.mjs";
 import { pidAlive, readLock, tryCreateLock } from "../runner/lock.mjs";
 import {
   createVibesquadMiddleware,
@@ -343,7 +345,9 @@ function renderMissingDistHtml() {
 // Mounts /__vibesquad/brainstorm-summary, /__vibesquad/vs-log, /__vibesquad/brainstorm-restart, /__vibesquad/push/*, /api/teams, etc.
 // Lazy so a refused server (SERVER_LOCK_HELD) exits before touching the runner (refreshRunnerRoster) or guest seats.
 let api = null;
-const getApi = () => (api ??= createVibesquadMiddleware(rootDir));
+const getApi = () => (api ??= createVibesquadMiddleware(rootDir, {
+  getBootId: () => getServerLockState().bootId,
+}));
 // @and P3 phone pane: /__vibesquad/device/* has its own owner-only gate (server/device-routes.mjs deviceGate) and runs
 // before the api middleware. Its WebSocket is wired only on the loopback server and the meshnet HTTPS server below.
 const deviceRoutes = createDeviceRoutes();
@@ -511,7 +515,7 @@ const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.me
 
 export const SERVER_LOCK_HELD = "SERVER_LOCK_HELD";
 export const SERVER_LOCK_REAP_TIMEOUT = "SERVER_LOCK_REAP_TIMEOUT";
-const SERVER_LOCK_REAP_TIMEOUT_MS = 2000;
+export const SERVER_LOCK_REAP_TIMEOUT_MS = REAP_GUARD_STALE_MS + 1000;
 const SERVER_LOCK_POLL_MS = 10;
 let activeServerLock = null;
 let lockSleepBuf = null;
@@ -600,12 +604,21 @@ export function acquireServerLock({
       return handle;
     }
     const mtime = statMtime(lockFile);
-    if (mtime === null) continue; // vanished between create and stat
+    if (mtime === null) {
+      if (Date.now() >= deadline) throw reapTimeoutError(null);
+      continue; // vanished between create and stat
+    }
     const info = readLock(lockFile);
     if (!isLockStale(info, mtime, staleOptions)) throw heldError(info);
-    if (reapStaleLock(lockFile, info, mtime, staleOptions)) continue;
+    if (reapStaleLock(lockFile, info, mtime, staleOptions)) {
+      if (Date.now() >= deadline) throw reapTimeoutError(info);
+      continue;
+    }
     const afterMtime = statMtime(lockFile);
-    if (afterMtime === null) continue;
+    if (afterMtime === null) {
+      if (Date.now() >= deadline) throw reapTimeoutError(null);
+      continue;
+    }
     const afterInfo = readLock(lockFile);
     if (!isLockStale(afterInfo, afterMtime, staleOptions)) throw heldError(afterInfo);
     if (Date.now() >= deadline) throw reapTimeoutError(afterInfo);
@@ -644,6 +657,23 @@ if (isMain) {
   // is re-raised (same exit status as before).
   installDeviceShutdown(() => deviceRoutes.closeAll());
   startLoopLagMonitor("server");
+  try {
+    const mig = await migrateWaveState({ homeDir: vsHome(), rootDir });
+    if (mig?.conflicts && Object.keys(mig.conflicts).length > 0) {
+      console.error("migrateWaveState detected wave store conflict(s) (needs-owner):", JSON.stringify(mig.conflicts));
+    }
+  } catch (err) {
+    console.error("migrateWaveState failed (wave subsystem failed closed):", err?.message ?? err);
+  }
+  try {
+    const rec = await reconcileWavesOnBoot({ homeDir: vsHome(), rootDir, bootId: serverLock.bootId, backend: sharedRunnerBackend() });
+    if (rec?.errors?.length) {
+      console.error("reconcileWavesOnBoot flagged unsettled wave items:", JSON.stringify(rec.errors));
+    }
+  } catch (err) {
+    console.error("reconcileWavesOnBoot failed (server continues booting):", err?.message ?? err);
+  }
+  getApi();
   server.listen(port, "127.0.0.1", async () => {
     // Only the bound server owns the lifecycle. Attach it before opening the shared runner stream for push notifications.
     if (process.env.VS_RUNNER_HOOKS !== "0") {

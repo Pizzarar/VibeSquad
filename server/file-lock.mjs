@@ -29,7 +29,7 @@ export const isFileLockError = (e) => e?.code === LOCK_TIMEOUT || e?.code === LO
 export const isServerSideFsError = (e) => isFileLockError(e) || (typeof e?.code === "string" && typeof e?.syscall === "string");
 const POLL_MS = 10;
 const UNREADABLE_GRACE_MS = 1000; // an unreadable lock younger than this is mid-write, not stale
-const REAP_GUARD_STALE_MS = 2000;
+export const REAP_GUARD_STALE_MS = 2000;
 const MAX_IMMEDIATE_RETRIES = 4; // after a reap / vanished lock, retry at once this many times before polling again
 
 // Created lazily: SharedArrayBuffer is undefined in a non-crossOriginIsolated browser, and this module must never throw on import.

@@ -13,7 +13,7 @@ import { readSchedulerState } from "../server/studio-scheduler.mjs";
 export const WAVE_PROJECT = "wavepilot";
 const OWNER_ENV = {};
 
-export function waveFixture({ units = 3, wave = "w1", controller = "one-chat" } = {}) {
+export function waveFixture({ units = 3, wave = "w1", controller = "one-chat", bootId = "wave-fixture-boot" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "wave-loop-"));
   const homeDir = join(dir, "home"), repo = join(dir, "repo");
   const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Unit", "-c", "user.email=unit@example.org",
@@ -31,6 +31,7 @@ export function waveFixture({ units = 3, wave = "w1", controller = "one-chat" } 
   const authTip = new Map();
   const opts = {
     homeDir, rootDir: repo, env: OWNER_ENV, appendLog() {},
+    ...(bootId ? { bootId } : {}),
     authorizePromiseFn: (_team, _lane, id) => {
       if (!authTip.has(id)) authTip.set(id, git(repo, "rev-parse", integration));
       const targetSha = authTip.get(id);
@@ -46,11 +47,6 @@ export function waveFixture({ units = 3, wave = "w1", controller = "one-chat" } 
     createWorktree: ({ branch, base }) => {
       const path = join(dir, "wt-" + branch.replace(/\W/g, "-"));
       git(repo, "worktree", "add", "-q", "--no-track", "-b", branch, path, base);
-      return { path };
-    },
-    integrationWorktree: ({ branch }) => {
-      const path = join(dir, "wt-integration");
-      try { git(path, "rev-parse", "HEAD"); } catch { git(repo, "worktree", "add", "-q", path, branch); }
       return { path };
     },
     dispatch: async (workId, input) => {

@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -11,10 +11,11 @@ import { fileURLToPath } from "node:url";
 import {
   SERVER_LOCK_HELD,
   SERVER_LOCK_REAP_TIMEOUT,
+  SERVER_LOCK_REAP_TIMEOUT_MS,
   acquireServerLock,
   serverLockPath,
 } from "../server/serve.mjs";
-import { processStart } from "../server/file-lock.mjs";
+import { REAP_GUARD_STALE_MS, processStart } from "../server/file-lock.mjs";
 
 const serveScript = fileURLToPath(new URL("../server/serve.mjs", import.meta.url));
 
@@ -173,6 +174,16 @@ registerHooks({
     const res = nextLoad(url, context);
     if (typeof res.source !== "string" && !Buffer.isBuffer(res.source)) return res;
     let src = res.source.toString("utf8");
+    if (url.endsWith("/server/serve.mjs")) {
+      src = src.replace(
+        "serverLock = acquireServerLock({ homeDir: vsHome() });",
+        "serverLock = acquireServerLock({ homeDir: vsHome() }); (await import('node:fs')).appendFileSync(" + JSON.stringify(trace) + ", 'acquireServerLock:done\\\\n');",
+      ).replace(
+        'server.listen(port, "127.0.0.1", async () => {',
+        '(await import("node:fs")).appendFileSync(' + JSON.stringify(trace) + ', "server.listen:before\\\\n"); server.listen(port, "127.0.0.1", async () => {',
+      );
+      return { ...res, source: src };
+    }
     if (url.endsWith("/server/backend/runner-lifecycle.mjs")) {
       src = src.replace(
         "export async function startRunnerLifecycle(",
@@ -184,6 +195,13 @@ registerHooks({
       src = src.replace(
         "export function createVibesquadMiddleware(",
         "import { appendFileSync as __spyAppend } from 'node:fs'; export function createVibesquadMiddleware(...__a) { __spyAppend(" + JSON.stringify(trace) + ", 'createVibesquadMiddleware\\\\n'); return __origCreateVibesquadMiddleware(...__a); } function __origCreateVibesquadMiddleware(",
+      );
+      return { ...res, source: src };
+    }
+    if (url.endsWith("/server/studio-scheduler.mjs")) {
+      src = src.replace(
+        "export async function migrateWaveState(",
+        "import { appendFileSync as __spyAppend } from 'node:fs'; export async function migrateWaveState(...__a) { __spyAppend(" + JSON.stringify(trace) + ", 'migrateWaveState\\\\n'); return __origMigrateWaveState(...__a); } async function __origMigrateWaveState(",
       );
       return { ...res, source: src };
     }
@@ -229,6 +247,18 @@ test("second server exits SERVER_LOCK_HELD before startRunnerLifecycle, migratio
     spy.readTrace().includes("startRunnerLifecycle"),
     `sanity check: spy must observe startRunnerLifecycle on first server; saw ${JSON.stringify(spy.readTrace())}`,
   );
+  // L1: verify boot order: server.lock < migrateWaveState < getApi() (createVibesquadMiddleware) < server.listen < startRunnerLifecycle.
+  const trace1 = spy.readTrace();
+  const lockIdx = trace1.indexOf("acquireServerLock:done");
+  const migrateIdx = trace1.indexOf("migrateWaveState");
+  const apiIdx = trace1.indexOf("createVibesquadMiddleware");
+  const listenIdx = trace1.indexOf("server.listen:before");
+  const runnerIdx = trace1.indexOf("startRunnerLifecycle");
+  assert.ok(lockIdx >= 0, `expected acquireServerLock:done in trace; saw ${JSON.stringify(trace1)}`);
+  assert.ok(migrateIdx > lockIdx, `expected migrateWaveState after server.lock; saw ${JSON.stringify(trace1)}`);
+  assert.ok(apiIdx > migrateIdx, `expected getApi()/createVibesquadMiddleware after migrateWaveState; saw ${JSON.stringify(trace1)}`);
+  assert.ok(listenIdx > apiIdx, `expected getApi()/createVibesquadMiddleware before server.listen; saw ${JSON.stringify(trace1)}`);
+  assert.ok(runnerIdx > listenIdx, `expected startRunnerLifecycle after server.listen; saw ${JSON.stringify(trace1)}`);
 
   // 2. Real server 2 on port2 against the same VIBESQUAD_HOME with VS_RUNNER_HOOKS=1 exits immediately with SERVER_LOCK_HELD.
   spy.clearTrace();
@@ -437,4 +467,37 @@ test("server.lock release removes lock only while still owned by the same pid an
   handle.release();
   assert.equal(existsSync(lockFile), true);
   assert.equal(JSON.parse(readFileSync(lockFile, "utf8")).bootId, "owner-2");
+});
+
+test("server.lock acquires when a dead .reap guard is just under REAP_GUARD_STALE_MS", (t) => {
+  assert.ok(
+    SERVER_LOCK_REAP_TIMEOUT_MS > REAP_GUARD_STALE_MS,
+    `SERVER_LOCK_REAP_TIMEOUT_MS (${SERVER_LOCK_REAP_TIMEOUT_MS}) must be strictly greater than REAP_GUARD_STALE_MS (${REAP_GUARD_STALE_MS})`,
+  );
+  const homeDir = makeHome(t);
+  const lockFile = serverLockPath(homeDir);
+  const reapFile = `${lockFile}.reap`;
+  mkdirSync(path.dirname(lockFile), { recursive: true });
+
+  writeFileSync(lockFile, JSON.stringify({
+    pid: 2147483000,
+    bootId: "stale-dead-reaper",
+    startedAt: Date.now() - 10_000,
+    processStart: "boot-1/100",
+  }));
+  writeFileSync(reapFile, JSON.stringify({ pid: 2147483001, startedAt: Date.now() }));
+  // Set .reap mtime to just under REAP_GUARD_STALE_MS ago so acquireServerLock must outlast the guard's remaining age.
+  const almostStale = new Date(Date.now() - (REAP_GUARD_STALE_MS - 150));
+  utimesSync(reapFile, almostStale, almostStale);
+  t.after(() => rmSync(reapFile, { force: true }));
+
+  const acquired = acquireServerLock({
+    homeDir,
+    bootId: "after-dead-reap-guard",
+    alive: () => false,
+    pollMs: 10,
+  });
+  t.after(() => acquired.release());
+  assert.equal(acquired.bootId, "after-dead-reap-guard");
+  assert.equal(JSON.parse(readFileSync(lockFile, "utf8")).bootId, "after-dead-reap-guard");
 });

@@ -1,5 +1,5 @@
 import { studioTierExceeded } from "./credit-guard.mjs";
-import { checkStudioSpawnGate, promiseRefSupplied } from "./studio-allocator.mjs";
+import { checkStudioSpawnGate, checkStudioSpawnGateLocked, promiseRefSupplied } from "./studio-allocator.mjs";
 export { studioHubCaller, promiseRefSupplied, WORK_ID_INFERRED_LABEL, WORK_ID_INFERRED_ENV } from "./studio-allocator.mjs";
 
 function refuseStudioSpawn(code) {
@@ -16,6 +16,13 @@ function requireStudioGrant(opts) {
 
 export function assertStudioSpawn(opts) {
   return requireStudioGrant(opts).workId;
+}
+
+export async function assertStudioSpawnLocked(opts) {
+  if (!opts?.dispatchAttempt && !opts?.workId) return assertStudioSpawn(opts);
+  const gate = await checkStudioSpawnGateLocked(opts.kind === "idea" ? { ...opts, kind: undefined } : opts);
+  if (!gate.allowed) refuseStudioSpawn(gate.code);
+  return gate.workId;
 }
 
 import { availableSpawnModel, availableCheapModel, isCheapModelCapUsage } from "./provider-failover.mjs";
