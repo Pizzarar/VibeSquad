@@ -2,13 +2,29 @@ export const LEAD_FLAG_DEFAULT: number;
 export const LEAD_COMPACT_LIFE_CAP: number;
 export const COMPACT_NOTE_COUNT_LABEL: string;
 export const COMPACT_NOTE_PENDING_LABEL: string;
+export const COMPACT_NOTE_UNKNOWN_WAIT_MS: number;
 export const POST_COMPACT_NOTE_MAX_CHARS: number;
-export function collectPostCompactRecords(opts: { teamId: string; laneId: string; baseHome?: string }): {
+export function collectPostCompactRecords(opts: { teamId: string; laneId: string; baseHome?: string; agentId?: string; agentIds?: string[] }): {
   openTasks: Array<{ id: string; kind: string; state?: string; label: string; nextAction?: string }>;
   recentDecisions: Array<{ id?: string; ts: string; type: string; text: string }>;
   unansweredOwnerMessages: Array<{ id: string | null; sourceMsgId: string | null; text: string; pending?: boolean }>;
   unansweredOwnerMessage: { id: string | null; sourceMsgId: string | null; text: string; pending?: boolean } | null;
 };
+export function collectPostCompactRecordsAsync(opts: {
+  teamId: string;
+  laneId: string;
+  baseHome?: string;
+  agentId?: string;
+  agentIds?: string[];
+  hashCache?: { lookedUp: Set<string>; found: Map<string, string> };
+  isStale?: () => boolean;
+}): Promise<{
+  openTasks: Array<{ id: string; kind: string; state?: string; label: string; nextAction?: string }>;
+  recentDecisions: Array<{ id?: string; ts: string; type: string; text: string }>;
+  unansweredOwnerMessages: Array<{ id: string | null; sourceMsgId: string | null; text: string; pending?: boolean }>;
+  unansweredOwnerMessage: { id: string | null; sourceMsgId: string | null; text: string; pending?: boolean } | null;
+  aborted?: boolean;
+}>;
 export function buildPostCompactNote(opts?: {
   laneId?: string;
   noteId?: string;
