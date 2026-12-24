@@ -420,7 +420,8 @@ export function TeamSettingsModal({
     const saved = snapshotTeams();
     setBase(saved);
     setTeams(JSON.parse(JSON.stringify(saved.teams)));
-    setMsg(r.disk ? "Saved to browser and teams.json" : "Saved to browser only (no dev server to write teams.json)");
+    setMsg(plain ? (r.disk ? "Saved" : "Saved in this browser only. VibeSquad itself could not save it.")
+      : r.disk ? "Saved to browser and teams.json" : "Saved to browser only (no dev server to write teams.json)");
   };
 
   const footer = (
@@ -432,10 +433,10 @@ export function TeamSettingsModal({
               resetTeamsToDisk();
               setBase(snapshotTeams());
               setTeams(getDiskTeams());
-              setMsg("Reset to teams.json");
+              setMsg(plain ? "Back to the last saved settings" : "Reset to teams.json");
             }}
           >
-            Reset to disk
+            {plain ? "Go back to saved settings" : "Reset to disk"}
           </button>
           <button
             className="btn ghost"
@@ -931,7 +932,7 @@ export function TeamSettingsModal({
         // Settings-home jump anchors go on the first team only, so each id stays unique.
         <section key={i} className="ts-team" style={{ borderLeftColor: t.color }} data-setting-id={i === 0 ? "teams" : undefined}>
           <div className="row2">
-            <Field label="ID">
+            <Field label={plain ? "SHORT ID" : "ID"}>
               <input value={t.id} onChange={(e) => patch(i, { id: e.target.value })} />
             </Field>
             <Field label="NAME">
@@ -944,7 +945,7 @@ export function TeamSettingsModal({
               </span>
             </Field>
             <button className="btn ghost small bad-btn" onClick={() => setTeams(teams.filter((_, j) => j !== i))}>
-              Delete team
+              {plain ? "Remove project" : "Delete team"}
             </button>
           </div>
           <label className="muted small" style={{ display: "block", margin: "6px 0" }} data-setting-id={t.id === crunchTargetId ? "crunch-mode" : undefined}>
@@ -964,60 +965,60 @@ export function TeamSettingsModal({
             onChange={studioEnabled => patch(i, { studioEnabled })}
             data-setting-id={t.id === crunchTargetId ? "storybook-studio" : undefined} />
           <div className="row2" data-setting-id={i === 0 ? "token-thresholds" : undefined}>
-            <Field label="Brainstorm warn tokens (amber)">
+            <Field label={plain ? "Buddy: warn when its chat reaches (tokens)" : "Brainstorm warn tokens (amber)"}>
               <input
                 type="number"
-                aria-label="Brainstorm warn tokens (amber)"
+                aria-label={plain ? "Buddy: warn when its chat reaches (tokens)" : "Brainstorm warn tokens (amber)"}
                 value={t.brainstormWarnTokens ?? BRAINSTORM_WARN_DEFAULT}
                 onChange={(e) => patch(i, { brainstormWarnTokens: Number(e.target.value) || BRAINSTORM_WARN_DEFAULT })}
               />
             </Field>
-            <Field label="Brainstorm auto-restart tokens (red)">
+            <Field label={plain ? "Buddy: restart it when its chat reaches (tokens)" : "Brainstorm auto-restart tokens (red)"}>
               <input
                 type="number"
-                aria-label="Brainstorm auto-restart tokens (red)"
+                aria-label={plain ? "Buddy: restart it when its chat reaches (tokens)" : "Brainstorm auto-restart tokens (red)"}
                 value={t.brainstormRestartTokens ?? BRAINSTORM_RESTART_DEFAULT}
                 onChange={(e) => patch(i, { brainstormRestartTokens: Number(e.target.value) || BRAINSTORM_RESTART_DEFAULT })}
               />
             </Field>
           </div>
           <div className="row2">
-            <Field label="Lead flag tokens (amber · compact first; wrap-up only if that fails)">
+            <Field label={plain ? "Lead: shorten its chat when it reaches (tokens)" : "Lead flag tokens (amber · compact first; wrap-up only if that fails)"}>
               <input
                 type="number"
-                aria-label="Lead flag tokens (amber · compact first; wrap-up only if that fails)"
+                aria-label={plain ? "Lead: shorten its chat when it reaches (tokens)" : "Lead flag tokens (amber · compact first; wrap-up only if that fails)"}
                 data-testid="lead-flag-tokens"
                 value={t.leadFlagTokens ?? LEAD_FLAG_DEFAULT}
                 onChange={(e) => patch(i, { leadFlagTokens: Number(e.target.value) || LEAD_FLAG_DEFAULT })}
               />
             </Field>
-            <Field label="Lead auto-handoff tokens (red · VS auto)">
+            <Field label={plain ? "Lead: hand over to a fresh agent when its chat reaches (tokens)" : "Lead auto-handoff tokens (red · VS auto)"}>
               <input
                 type="number"
-                aria-label="Lead auto-handoff tokens (red · VS auto)"
+                aria-label={plain ? "Lead: hand over to a fresh agent when its chat reaches (tokens)" : "Lead auto-handoff tokens (red · VS auto)"}
                 data-testid="lead-auto-handoff-tokens"
                 value={t.leadAutoHandoffTokens ?? LEAD_AUTO_HANDOFF_DEFAULT}
                 onChange={(e) => patch(i, { leadAutoHandoffTokens: Number(e.target.value) || LEAD_AUTO_HANDOFF_DEFAULT })}
               />
             </Field>
-            <Field label="Lead hard ceiling tokens (forced)">
+            <Field label={plain ? "Lead: force the hand-over when its chat reaches (tokens)" : "Lead hard ceiling tokens (forced)"}>
               <input
                 type="number"
-                aria-label="Lead hard ceiling tokens (forced)"
+                aria-label={plain ? "Lead: force the hand-over when its chat reaches (tokens)" : "Lead hard ceiling tokens (forced)"}
                 data-testid="lead-hard-cap-tokens"
                 value={t.leadHardCapTokens ?? LEAD_HARD_CAP_DEFAULT}
                 onChange={(e) => patch(i, { leadHardCapTokens: Number(e.target.value) || LEAD_HARD_CAP_DEFAULT })}
               />
             </Field>
           </div>
-          <div className="field-label">{plain ? "AREAS OF WORK (id · name · other names)" : "TEAMS (id · name · aliases)"}</div>
+          <div className="field-label">{plain ? "AREAS OF WORK (short id, name, other names)" : "TEAMS (id · name · aliases)"}</div>
           {t.lanes.map((l, k) => (
             <div key={k} className="row-lane">
-              <input value={l.id} placeholder="id" onChange={(e) => patchLane(i, k, { id: e.target.value })} />
+              <input value={l.id} placeholder={plain ? "short id" : "id"} onChange={(e) => patchLane(i, k, { id: e.target.value })} />
               <input value={l.name} placeholder="name" onChange={(e) => patchLane(i, k, { name: e.target.value })} />
               <input
                 value={(l.aliases ?? []).join(", ")}
-                placeholder="aliases, comma separated"
+                placeholder={plain ? "other names, with commas between" : "aliases, comma separated"}
                 onChange={(e) => patchLane(i, k, { aliases: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })}
               />
               <button className="btn ghost small" onClick={() => patch(i, { lanes: t.lanes.filter((_, j) => j !== k) })}>
@@ -1028,7 +1029,7 @@ export function TeamSettingsModal({
           <button className="btn ghost small" onClick={() => patch(i, { lanes: [...t.lanes, { id: "", name: "" }] })}>
             {plain ? "Add an area" : "+ lane"}
           </button>
-          <div className="field-label" data-setting-id={i === 0 ? "path-matchers" : undefined}>PATH MATCHERS (folder segment; trailing - = prefix)</div>
+          <div className="field-label" data-setting-id={i === 0 ? "path-matchers" : undefined}>{plain ? "FOLDERS (a folder with this name belongs to this project; end it with - to match every name that starts that way)" : "PATH MATCHERS (folder segment; trailing - = prefix)"}</div>
           {t.paths.map((p, k) => (
             <div key={k} className="row-lane paths">
               <input value={p} onChange={(e) => patch(i, { paths: t.paths.map((x, j) => (j === k ? e.target.value : x)) })} />
@@ -1038,7 +1039,7 @@ export function TeamSettingsModal({
             </div>
           ))}
           <button className="btn ghost small" onClick={() => patch(i, { paths: [...t.paths, ""] })}>
-            + path
+            {plain ? "Add a folder" : "+ path"}
           </button>
         </section>
       ))}
@@ -1049,7 +1050,7 @@ export function TeamSettingsModal({
             ...teams,
             {
               id: `team-${teams.length + 1}`,
-              name: "New Team",
+              name: plain ? "New project" : "New Team",
               color: "#00f0ff",
               brainstormWarnTokens: BRAINSTORM_WARN_DEFAULT,
               brainstormRestartTokens: BRAINSTORM_RESTART_DEFAULT,
@@ -1062,7 +1063,7 @@ export function TeamSettingsModal({
           ])
         }
       >
-        + Add team
+        {plain ? "Add a project" : "+ Add team"}
       </button>
       <details className="cast-panel">
         <summary className="cast-toggle">Cast reference (10 classes)</summary>

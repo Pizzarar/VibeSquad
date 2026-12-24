@@ -236,15 +236,15 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
               <div className="sr-mock-freeze-fields">
                 {p.newestWork === "failed" && <label className="sr-mock-field">
                   <span>Saved work to stop at</span>
-                  <input name="commit" required placeholder="Commit hash" disabled={p.freezeBusy} />
+                  <input name="commit" required placeholder="Its code version id, like 5c0b1a9" disabled={p.freezeBusy} />
                 </label>}
                 <label className="sr-mock-field">
-                  <span>Release version (optional)</span>
-                  <input name="release" autoFocus placeholder="Version label" disabled={p.freezeBusy} />
+                  <span>Only for this version (optional)</span>
+                  <input name="release" autoFocus placeholder="For example 1.4.0" disabled={p.freezeBusy} />
                 </label>
                 <label className="sr-mock-field sr-mock-field-wide">
-                  <span>Items (optional)</span>
-                  <input name="items" placeholder="idea-12, plan:docs/PLAN.md" disabled={p.freezeBusy} />
+                  <span>Ideas that may still go in (optional)</span>
+                  <input name="items" placeholder="Idea numbers, like idea-12, idea-15" disabled={p.freezeBusy} />
                 </label>
               </div>
               <div className="sr-mock-freeze-actions">

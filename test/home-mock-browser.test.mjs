@@ -1,4 +1,5 @@
 import "./setup/hermetic.mjs";
+import { applyFolderOp } from "../server/teams-file.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -1114,6 +1115,68 @@ test("Home final-mock: New folder and Rename folder use the page's own box, keep
       await box.waitFor({ state: "detached" });
       assert.deepEqual(ops.slice(3).map(o => o.name), ["Tools"]);
       assert.equal(prompts, 0, "no browser prompt");
+    }
+  });
+});
+
+test("Home final-mock: a project's New folder and Delete folder use the page's own box and say what happens to the projects", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const theme of ["dark", "light"]) {
+      let reg = { ...SYNTHETIC_TEAMS, folders: [{ name: "Empty" }] };
+      let failMove = true;
+      const ops = [];
+      const { page } = await openPage({
+        routeHandlers: [...makeRoutes(), ["**/api/teams", route => {
+          if (route.request().method() === "GET") return route.fulfill({ json: reg });
+          const op = route.request().postDataJSON();
+          ops.push(op);
+          if (op.op === "setTeamFolder" && failMove) return route.fulfill({ status: 409, json: { error: "Try again" } });
+          reg = { ...reg, ...applyFolderOp(op, reg.teams, reg.folders) };
+          return route.fulfill({ json: reg });
+        }]],
+        url: baseUrl + "/?view=home",
+        contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: theme },
+        initScript: skinInit(theme),
+        defaultTimeout: 10_000,
+      });
+      let browserBoxes = 0;
+      page.on("dialog", d => { browserBoxes++; void d.dismiss(); });
+      const team = SYNTHETIC_TEAMS.teams.at(-1);
+      await page.getByTestId(`home-project-${team.id}`).getByRole("button", { name: `${team.name} actions` }).click();
+      await page.getByRole("menuitem", { name: "New folder…" }).click();
+      const box = page.getByRole("dialog", { name: "New folder" });
+      await box.getByText(`${team.name} moves into it.`).waitFor();
+      await box.getByRole("textbox", { name: "Folder name" }).fill("Games");
+      await box.getByRole("button", { name: "Create", exact: true }).click();
+      await box.getByRole("alert").getByText("Try again").waitFor();
+      failMove = false;
+      await box.getByRole("button", { name: "Create", exact: true }).click();
+      await box.waitFor({ state: "detached" });
+      assert.deepEqual(ops.map(o => o.op), ["createFolder", "setTeamFolder", "setTeamFolder"], "the second try does not make the folder again");
+      assert.equal(reg.teams.find(row => row.id === team.id).folder, "Games");
+
+      const askDelete = async name => {
+        await page.getByRole("button", { name: `${name} folder actions` }).click();
+        await page.getByRole("menuitem", { name: "Delete folder…" }).click();
+        return page.getByRole("dialog", { name: `Delete the folder ${name}?` });
+      };
+      let ask = await askDelete("Empty");
+      assert.equal(await ask.getByTestId("folder-delete-note").textContent(), "This folder is empty. Only the folder is deleted.");
+      await ask.getByRole("button", { name: "Cancel" }).click();
+      await ask.waitFor({ state: "detached" });
+      await page.getByRole("button", { name: "Sleep folder Games" }).click();
+      await page.getByRole("button", { name: "Wake folder Games" }).waitFor();
+      const before = ops.length;
+      ask = await askDelete("Games");
+      assert.equal(await ask.getByTestId("folder-delete-note").textContent(),
+        `Only the folder is deleted. Its project stays and moves out of the folder: ${team.name}. It wakes up, so its agents can start work again.`);
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Cancel");
+      assert.equal(ops.length, before);
+      await ask.getByRole("button", { name: "Delete folder", exact: true }).click();
+      await ask.waitFor({ state: "detached" });
+      assert.deepEqual(ops.slice(before).map(o => [o.op, o.name]), [["deleteFolder", "Games"]]);
+      assert.equal(reg.teams.find(row => row.id === team.id).folder, undefined);
+      assert.equal(browserBoxes, 0, "no browser box");
     }
   });
 });

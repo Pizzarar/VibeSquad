@@ -47,7 +47,7 @@ test("R11 fixes (source): Ctrl+J skips asleep projects, honest Wake label, a11y,
   assert.match(ade, /op: "setTeamFolder", teamId: view\.team\.id, folder: null/);
   assert.match(home, /aria-label=\{`\$\{folder\.asleep \? "Wake" : "Sleep"\} folder \$\{folder\.name\}\x60\}/);
   assert.match(home, /migrateOpenFolder\(folder\.name, name\)/);
-  assert.match(home, /migrateOpenFolder\(folder\.name\)/);
+  assert.match(home, /op: "deleteFolder", name \}\);\s*migrateLastFolder\(name\);\s*migrateOpenFolder\(name\)/);
 });
 
 test("Home shows folder actions only for editable folders and keeps Sleep expandable", () => {
@@ -160,7 +160,6 @@ test("B11d (source): Back to <lastFolder>, Remove/Wake remember folder, Home sle
   assert.match(ade, /setLastFolder\(view\.team\.id, prev \?\? null\)/);
   assert.match(home, /setLastFolder\(team\.id, folder\.name\)/);
   assert.match(home, /migrateLastFolder\(folder\.name, name\)/);
-  assert.match(home, /migrateLastFolder\(folder\.name\)/);
   assert.match(home, /getLastFolder\(team\.id\)/);
-  assert.match(home, /teamCtxItems\(view, \{ folders \}\)/);
+  assert.match(home, /teamCtxItems\(view, \{ folders, onNewFolder: newFolderFor \}\)/);
 });

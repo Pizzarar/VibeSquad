@@ -30,11 +30,9 @@ Wireframe Riff, Make, Implement and Diff were walked in dark and light: the Blue
 
 ## Left: page | click | what happens | where | suggestion
 - Home | New project | script's click timed out in both themes, cause not found | src/BoringHome.tsx:341 | click it by hand first; may be the script
-- Home | New folder, Rename folder | opens a plain browser prompt, not a new-look box | src/BoringHome.tsx:755,766 | small in-page form (file has another owner now)
 - Timeline | point at or pick a row, light | row text measures 4.32 to 1, just under 4.5 | src/featureGantt.css:297 | slightly darker text (idea-3598)
 - Usage | Model routing, light | panel headings and notes measure 2.53 to 1 | .usage-panel-head, .usage-sub, .usage-empty; cause not found | use the readable text colour; check by eye
 - Usage and Wireframe | Send to | greyed out in test data with no reason shown | src/ShellV2StationFrame.tsx:177 | add a reason, or hide it
-- Release | Hold releases | form asks for a "Commit hash" | src/stations/ReleaseView.tsx:227 | fill in the current version by itself (Release has another owner)
 - Release | Freeze release scope with empty boxes | only the browser's own "fill this in" hint | src/stations/ReleaseView.tsx:227 | same
 
 ### Second walk: Feature page and Decide (findings as walked; the Decide and proposal card ones were fixed later on hub-final-walk and hub-decide-skips, except See it > Open with a data: address)
@@ -64,10 +62,10 @@ Known false alarms here: pressing the page or section already open; Retry when t
 Changed and tested (test/station-send-to-browser.test.mjs is new): Send to opens and says why it cannot send; "Crunch mode" in More; the network warning, Before you leave, While you were away and two Settings rows in plain words.
 Also fixed and tested in test/chat-mock-browser.test.mjs (dark and light): Settings > Done has dark text in light; a tool line under the pointer is readable (its words kept a muted colour on violet); Agent traffic shows names, or "Another agent" when the sender is not in the list; plain words in Secure input, Settings > Team and Settings > About.
 Left:
-- Chat | the Secure input menu item's tooltip still says "0600 temp file" | src/Composer.tsx:945, src/BoringComposerBar.tsx:48 | plain words in the new look (test/secret-input.test.mjs pins the Composer one)
-- Settings, Team | "Reset to disk" and the id, path and token fields are still technical | src/TeamSettingsModal.tsx | plain words in the new look
 - Settings, About | Done (hub-unstick-asks): Unstick lists what it found and closes only what is picked | server/unstick.mjs | nothing
-- Project rail | Delete folder uses the browser's own box | src/ShellV2ProjectRail.tsx | in-page confirm
+- Done on hub-walk-leftovers: folder boxes (new, rename, delete) are in the page; plain words for the Secure input tooltip, Settings > Team, the Hold releases form and errors on the proposal card (original text under Details). No browser test yet reads the new Team labels, the tooltip, the release labels or the proposal error.
+- Any project's folder menu | a failed Move to, Back to or Remove from folder still shows a browser alert | src/CommandPalette.tsx (`fail` in teamCtxItems) | show the error in the page
+- Settings search | still lists "Path matchers" and "Token thresholds" | src/prefs.ts:480,483 | plain words in the new look
 - Not walked: the rail on Home, the rail with folders, controls inside the other Settings sections, Apply to Promise in chat (shows on hover, the script could not reach it), Search chats
 
 ## Old cards

@@ -1,5 +1,8 @@
 import { useId, useState, type ReactNode } from "react";
 import { UtilityIcon } from "./utilityIcons";
+import { useSkin } from "./useSkin";
+
+export const PLAIN_SECRET_TITLE = "Share a password or key. It goes into a private file and never shows in the chat.";
 
 /**
  * B16 (Normal mode only): the composer's bottom toolbar row. Left = attach / secure input / park in inbox, middle = the shared
@@ -39,13 +42,14 @@ export type BoringComposerBarProps = {
 export function BoringComposerBar(p: BoringComposerBarProps) {
   const [configOpen, setConfigOpen] = useState(false);
   const configId = useId();
+  const plain = useSkin();
   return (
     <div className="boring-composer-bar" data-testid="boring-composer-bar" role="toolbar" aria-label="Composer controls">
       <div className="boring-composer-actions">
         <button type="button" className="boring-composer-icon" data-testid="boring-composer-attach-btn" title="Attach file or image" aria-label="Attach file or image" onClick={p.onAttach}>
           <UtilityIcon kind="attach" />
         </button>
-        <button type="button" className="boring-composer-icon" data-testid="boring-composer-secret-btn" title="Insert sealed secret (written to 0600 temp file, never shown in chat)" aria-label="Secure Input" onClick={p.onSecret}>
+        <button type="button" className="boring-composer-icon" data-testid="boring-composer-secret-btn" title={plain ? PLAIN_SECRET_TITLE : "Insert sealed secret (written to 0600 temp file, never shown in chat)"} aria-label="Secure Input" onClick={p.onSecret}>
           <UtilityIcon kind="secret" />
         </button>
         {p.onAskSecondModel && (
