@@ -3,7 +3,7 @@ export const LEAD_COMPACT_LIFE_CAP: number;
 export const COMPACT_NOTE_COUNT_LABEL: string;
 export const COMPACT_NOTE_PENDING_LABEL: string;
 export const POST_COMPACT_NOTE_MAX_CHARS: number;
-export function collectPostCompactRecords(opts: { teamId: string; laneId: string; baseHome?: string }): {
+export function collectPostCompactRecords(opts: { teamId: string; laneId: string; baseHome?: string; agentId?: string; agentIds?: string[] }): {
   openTasks: Array<{ id: string; kind: string; state?: string; label: string; nextAction?: string }>;
   recentDecisions: Array<{ id?: string; ts: string; type: string; text: string }>;
   unansweredOwnerMessages: Array<{ id: string | null; sourceMsgId: string | null; text: string; pending?: boolean }>;

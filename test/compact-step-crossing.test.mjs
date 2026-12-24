@@ -34,7 +34,7 @@ import {
   SOFT_FLAG_REASON,
   WRITE_HANDOFF_PROMPT,
 } from "../server/lead-handoff.mjs";
-import { clientCollisionSourceId, openCommitmentLedger } from "../server/commitments.mjs";
+import { clientCollisionSourceId, formatAutoIntakeTitle, openCommitmentLedger } from "../server/commitments.mjs";
 import { withReplyLane } from "../server/owner-replies.mjs";
 
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
@@ -903,6 +903,9 @@ test("M1: failed send leaves pending mark and retries once idle, sent exactly on
   w.stop();
   const baseHome = process.env.VIBESQUAD_HOME;
   const rootDir = process.env.VIBESQUAD_ROOT;
+  const logDir = join(baseHome, "runner", "agents");
+  mkdirSync(logDir, { recursive: true });
+  writeFileSync(join(logDir, "rn-oc.jsonl"), JSON.stringify({ type: "turn_done" }) + "\n");
   let noteAttempts = 0;
   const sentNoteAttempts = [];
   const coord = createLeadHandoffCoordinator({
@@ -1133,7 +1136,8 @@ test("M2 & L1: answered/unanswered/pending owner messages, variant ids, full sou
   });
   assert.ok(capped.length <= 600);
   assert.match(capped, /…and \d+ more unanswered$/m);
-  assert.match(capped, /Unanswered message 0 /);
+  assert.match(capped, /Unanswered message 11 /);
+  assert.equal(capped.includes("Unanswered message 0 "), false, "M1: oldest unanswered message must be dropped first");
   // L1: cut only at line ends (last line is a complete bullet, not a half-cut JSON string).
   const lastLine = capped.split("\n").at(-1);
   assert.match(lastLine, /^- …and \d+ more unanswered$/);
@@ -1195,4 +1199,277 @@ test("L3: five compactions in a row on the same one-chat agent deliver 5 recall 
   assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
   assert.equal(r.created.length, 0);
   w.stop();
+});
+
+test("M1 fix: 1500-char cap drops oldest unanswered owner messages first and keeps the newest ask", () => {
+  const oldest = "OLDEST_ASK_0 " + "alpha ".repeat(90);
+  const middle1 = "MIDDLE_ASK_1 " + "beta ".repeat(90);
+  const middle2 = "MIDDLE_ASK_2 " + "gamma ".repeat(90);
+  const newest = "NEWEST_ASK_3 " + "delta ".repeat(80);
+  const note = buildPostCompactNote({
+    laneId: "vibesquad",
+    unansweredOwnerMessages: [
+      { text: oldest },
+      { text: middle1 },
+      { text: middle2 },
+      { text: newest },
+    ],
+  });
+  assert.ok(note.length <= POST_COMPACT_NOTE_MAX_CHARS);
+  assert.equal(note.includes("NEWEST_ASK_3"), true, "newest unanswered ask must be kept");
+  assert.equal(note.includes(newest.trim()), true, "full newest ask must fit when older asks are dropped");
+  assert.equal(note.includes("OLDEST_ASK_0"), false, "oldest ask must be dropped first");
+  const dropped = [oldest, middle1, middle2].filter((m) => !note.includes(m.slice(0, 12))).length;
+  assert.ok(dropped >= 2, `expected at least 2 dropped older asks, got ${dropped}`);
+  assert.match(note, new RegExp(`^- …and ${dropped} more unanswered$`, "m"));
+});
+
+test("M2 fix: older open ask recovers full owner text from agent log via sourceTextHash", async () => {
+  const { w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+
+  const olderFull = "Older owner ask that is definitely longer than eighty characters so the auto-intake title cuts it off, yet the full request including the final clause KEEP_FULL_TAIL_MARKER must survive compaction recall.";
+  const multiParaFull = "Paragraph one of a multi-paragraph older ask with enough detail to exceed eighty characters.\n\nParagraph two with PARA_TWO_MARKER that must not be stripped by chip stripping.";
+
+  const added1 = await ledger.add({
+    kind: "ask",
+    title: formatAutoIntakeTitle(olderFull),
+    sourceMsgId: "c:older-full-1",
+    sourceText: olderFull,
+    sourceIndex: 0,
+    origin: "owner-intake",
+  });
+  await ledger.add({
+    kind: "ask",
+    title: formatAutoIntakeTitle(multiParaFull),
+    sourceMsgId: "c:older-full-2",
+    sourceText: multiParaFull,
+    sourceIndex: 0,
+    origin: "owner-intake",
+  });
+  assert.equal("sourceText" in added1.commitment, false, "commitment ledger does not duplicate full sourceText");
+  assert.ok(added1.commitment.title.length <= 80);
+
+  // Newer settled reply moves owner-replies receipt past both older asks.
+  const newerText = "Newer settled owner reply";
+  await ledger.add({
+    kind: "ask",
+    title: formatAutoIntakeTitle(newerText),
+    sourceMsgId: "c:newer-after-older",
+    sourceText: newerText,
+    sourceIndex: 0,
+    origin: "owner-intake",
+  });
+  await withReplyLane({ teamId: "t", laneId: "l", baseHome }, async (lane) => {
+    await lane.deliver({
+      agent: lead("rn-oc"),
+      kind: "chat",
+      chips: "# chips",
+      reply: null,
+      text: newerText,
+      clientMsgId: "newer-after-older",
+      send: async () => ({ ok: true }),
+    });
+  });
+
+  // Agent log holds both older owner inputs (prefixed with Context chips).
+  const logDir = join(baseHome, "runner", "agents");
+  mkdirSync(logDir, { recursive: true });
+  const chipsPrefix = "# Context chips (l, from vs records; capped 6000 chars)\n\n## Active work\n- none\n\n";
+  writeFileSync(
+    join(logDir, "rn-oc.jsonl"),
+    [
+      JSON.stringify({ type: "input", owner: true, text: chipsPrefix + olderFull }),
+      JSON.stringify({ type: "input", owner: true, text: chipsPrefix + multiParaFull }),
+      JSON.stringify({ type: "input", owner: false, text: "Unrelated agent prompt" }),
+      JSON.stringify({ type: "input", owner: true, text: newerText }),
+    ].join("\n") + "\n",
+  );
+
+  const recs = collectPostCompactRecords({ teamId: "t", laneId: "l", baseHome, agentId: "rn-oc" });
+  assert.equal(recs.unansweredOwnerMessages.length, 3);
+  assert.equal(recs.unansweredOwnerMessages[0].text, olderFull);
+  assert.equal(recs.unansweredOwnerMessages[1].text, multiParaFull.replace(/\n+/g, " "));
+  assert.equal(recs.unansweredOwnerMessages[2].text, newerText);
+
+  const note = buildPostCompactNote({ laneId: "l", ...recs });
+  assert.ok(note.length <= POST_COMPACT_NOTE_MAX_CHARS);
+  assert.match(note, /KEEP_FULL_TAIL_MARKER/);
+  assert.match(note, /PARA_TWO_MARKER/);
+  assert.equal(note.includes("Active work - none"), false, "chips prefix must not leak into recovered owner message");
+
+  // Metrics must never contain recovered full text.
+  const metric = compactMissMetric({
+    id: "rn-oc",
+    provider: "claude",
+    count: 1,
+    result: {
+      available: true,
+      totalChecked: 3,
+      totalTasks: 0,
+      totalDecisions: 0,
+      totalUnanswered: 3,
+      hasUnanswered: true,
+      missingCount: 3,
+      missingTasks: [],
+      missingDecisions: [],
+      missingUnansweredCount: 3,
+      missingUnansweredList: recs.unansweredOwnerMessages,
+      missingUnanswered: true,
+    },
+  });
+  assert.equal(metric.includes("KEEP_FULL_TAIL_MARKER"), false);
+  assert.equal(metric.includes("PARA_TWO_MARKER"), false);
+});
+
+test("L1 fix: ENOENT agent log after crash is treated as unknown (no double send, pending kept until log reappears)", async () => {
+  // Case 1: ENOENT -> deferred (0 sent, pending kept) -> log reappears without marker -> retried once with same noteId.
+  {
+    const { r, w } = setupOneChat("ok");
+    w.stop();
+    const baseHome = process.env.VIBESQUAD_HOME;
+    const rootDir = process.env.VIBESQUAD_ROOT;
+    const noteId = "c1-deadbeef0001";
+    const coord = createLeadHandoffCoordinator({
+      rootDir,
+      baseHome,
+      usageProviders: () => [],
+      setLabels: (id, labels) => r.updateAgent(id, { labels }),
+      sendMessage: (id, text, opts) => r.sendAgentPrompt(id, text, opts),
+      createAgent: (p) => r.createAgent(p),
+      listAgents: async () => [...r.agents.values()],
+      getAgent: async (id) => r.agents.get(id) ?? null,
+      deleteHeartbeat: async () => {},
+    });
+
+    r.agents.set("rn-oc", lead("rn-oc", {
+      [COMPACT_COUNT_LABEL]: "1",
+      [COMPACT_NOTE_PENDING_LABEL]: `1:${noteId}:42`,
+      [COMPACT_STAGE_LABEL]: String(AUTO),
+    }));
+
+    const missing = await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.notEqual(missing.stage, "compact-note");
+    assert.equal(recallNotes(r).length, 0, "ENOENT must NOT trigger a second send");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], undefined, "must NOT mark note sent on ENOENT");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], `1:${noteId}:42`, "pending mark must remain so note is not lost forever");
+
+    // Log reappears without the note marker -> sends once with the same noteId/clientMsgId.
+    const logDir = join(baseHome, "runner", "agents");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(join(logDir, "rn-oc.jsonl"), JSON.stringify({ type: "turn_done" }) + "\n");
+
+    const retried = await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.equal(retried.stage, "compact-note");
+    assert.equal(recallNotes(r).length, 1);
+    assert.equal(recallNotes(r)[0].opts?.clientMsgId, `cn-${noteId}`);
+    assert.match(recallNotes(r)[0].text, new RegExp(`note=${noteId},`));
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+  }
+
+  // Case 2: ENOENT -> deferred (0 sent, pending kept) -> log reappears WITH marker -> recovers without sending twice.
+  {
+    const { r, w } = setupOneChat("ok");
+    w.stop();
+    const baseHome = process.env.VIBESQUAD_HOME;
+    const rootDir = process.env.VIBESQUAD_ROOT;
+    const noteId = "c1-deadbeef0002";
+    const coord = createLeadHandoffCoordinator({
+      rootDir,
+      baseHome,
+      usageProviders: () => [],
+      setLabels: (id, labels) => r.updateAgent(id, { labels }),
+      sendMessage: (id, text, opts) => r.sendAgentPrompt(id, text, opts),
+      createAgent: (p) => r.createAgent(p),
+      listAgents: async () => [...r.agents.values()],
+      getAgent: async (id) => r.agents.get(id) ?? null,
+      deleteHeartbeat: async () => {},
+    });
+
+    r.agents.set("rn-oc", lead("rn-oc", {
+      [COMPACT_COUNT_LABEL]: "1",
+      [COMPACT_NOTE_PENDING_LABEL]: `1:${noteId}:0`,
+      [COMPACT_STAGE_LABEL]: String(AUTO),
+    }));
+
+    await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.equal(recallNotes(r).length, 0);
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], `1:${noteId}:0`);
+
+    const logDir = join(baseHome, "runner", "agents");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, "rn-oc.jsonl"),
+      JSON.stringify({ type: "input", text: `[Post-compaction recall (l, note=${noteId}, from saved records; system note)]` }) + "\n",
+    );
+
+    await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.equal(recallNotes(r).length, 0, "must NOT double-send once recovered from reappeared log");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+  }
+});
+
+test("L2 fix: invalid lead.id outside runner id charset is refused before joining into agent log path", async () => {
+  const { r, w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const rootDir = process.env.VIBESQUAD_ROOT;
+  const noteId = "c1-badid0000001";
+
+  // Plant a decoy jsonl OUTSIDE runner/agents/ where "../escape" would traverse.
+  const runnerDir = join(baseHome, "runner");
+  mkdirSync(join(runnerDir, "agents"), { recursive: true });
+  const secretAsk = "SECRET_OUTSIDE_AGENTS_ASK_TEXT " + "sensitive ".repeat(12);
+  writeFileSync(
+    join(runnerDir, "escape.jsonl"),
+    [
+      JSON.stringify({ type: "input", text: `[Post-compaction recall (l, note=${noteId}, from saved records; system note)]` }),
+      JSON.stringify({ type: "input", owner: true, text: secretAsk }),
+    ].join("\n") + "\n",
+  );
+
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+  await ledger.add({
+    kind: "ask",
+    title: formatAutoIntakeTitle(secretAsk),
+    sourceMsgId: "c:escape-1",
+    sourceText: secretAsk,
+    sourceIndex: 0,
+    origin: "owner-intake",
+  });
+
+  // collectPostCompactRecords must refuse "../escape" and never read outside runner/agents/.
+  const recs = collectPostCompactRecords({ teamId: "t", laneId: "l", baseHome, agentId: "../escape" });
+  assert.equal(recs.unansweredOwnerMessages[0].text.includes("sensitive sensitive sensitive sensitive sensitive sensitive sensitive sensitive sensitive sensitive sensitive"), false);
+
+  const coord = createLeadHandoffCoordinator({
+    rootDir,
+    baseHome,
+    usageProviders: () => [],
+    setLabels: (id, labels) => r.updateAgent(id, { labels }),
+    sendMessage: (id, text, opts) => r.sendAgentPrompt(id, text, opts),
+    createAgent: (p) => r.createAgent(p),
+    listAgents: async () => [...r.agents.values()],
+    getAgent: async (id) => r.agents.get(id) ?? null,
+    deleteHeartbeat: async () => {},
+  });
+
+  for (const badId of ["../escape", "rn-oc/../../escape", "rn-oc.bak", "a".repeat(65)]) {
+    r.agents.set(badId, {
+      ...lead(badId, {
+        [COMPACT_COUNT_LABEL]: "1",
+        [COMPACT_NOTE_PENDING_LABEL]: `1:${noteId}:0`,
+        [COMPACT_STAGE_LABEL]: String(AUTO),
+      }),
+    });
+    const res = await coord.evaluateLead({ ...r.agents.get(badId), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.notEqual(res.stage, "compact-note");
+    assert.equal(r.agents.get(badId).labels[COMPACT_NOTE_COUNT_LABEL], undefined, `badId=${badId} must not read decoy log or confirm delivery`);
+    assert.equal(r.agents.get(badId).labels[COMPACT_NOTE_PENDING_LABEL], `1:${noteId}:0`, `badId=${badId} must keep pending mark untouched`);
+  }
+  assert.equal(recallNotes(r).length, 0, "invalid lead.id must never send a note");
 });
