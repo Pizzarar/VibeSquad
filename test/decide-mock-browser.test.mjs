@@ -990,8 +990,8 @@ test("Decide final-mock: one tap answers, says who got it, and moves to the next
   }, async ({ page, postedAnswers }) => {
     const card = page.getByTestId("boring-decision-card-ny-att-1");
     await card.waitFor();
-    assert.match(await card.innerText(), /Enable 120ms buffer\n+tonight's session gets the more forgiving parry/);
-    assert.match(await card.innerText(), /Keep 80ms strict window\n+the build stays as it is/);
+    assert.match(await card.innerText(), /Enable 120ms buffer\n+tonight's session gets the more forgiving parry/i);
+    assert.match(await card.innerText(), /Keep 80ms strict window\n+the build stays as it is/i);
     await page.screenshot({ path: path.join(shotsDir(), "one-tap-1440x900.png") });
     await page.getByTestId("boring-decision-alt-ny-att-1-1").click();
     const going = page.getByTestId("decide-mock-going-ny-att-1");

@@ -3624,7 +3624,7 @@ export function BoringDecisionDesk({
   const hiddenStagedLabel = useMemo(() => formatHiddenStagedLabel(hiddenStaged), [hiddenStaged]);
   // L3 idea-1161: only sendable leans are batch-staged; bare letters no option defines are skipped (card button still works by hand).
   const unstagedLeanIds = useMemo(
-    () => ownedFeed.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !i.older && !isUnresolvedBareLean(i) && !staged[i.id] && !locked.has(i.id)).map((i) => i.id),
+    () => ownedFeed.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !isUnresolvedBareLean(i) && !staged[i.id] && !i.older && !locked.has(i.id)).map((i) => i.id),
     [ownedFeed, staged, locked],
   );
   // "Go with all N picks": strictly lean questions that need no separate confirmation (never permissions, actions, or review overrides).
@@ -5988,7 +5988,7 @@ export function BoringDecisionDesk({
               <span>
                 <span id="boring-decision-deferred-title" className="boring-decision-section-title">Deferred · {deferred.length}</span>
                 <span id="boring-decision-deferred-note" className="boring-decision-deferred-note">
-                  Held back: one creative question per project, 3 projects at a time{deferred.some((i) => i.older) ? ", and older questions that are probably settled" : ""}. They move up as you answer.
+                  {`Held back: one creative question per project, 3 projects at a time${deferred.some((i) => i.older) ? ", and older questions that are probably settled" : ""}. They move up as you answer.`}
                 </span>
               </span>
             </summary>

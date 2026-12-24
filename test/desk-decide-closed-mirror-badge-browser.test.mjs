@@ -161,7 +161,6 @@ test("idea-3599: Decide badge drops to 0 when an open logged mirror closes while
     assert.equal(await badgeCountText(headerBadge), "1", "badge starts at 1 while mirror is open");
 
     await page.getByTestId("boring-decision-alt-ny-alpha-mirror-0").click();
-    await page.getByTestId("boring-decision-send-btn").click();
     await page.getByTestId("boring-decision-send-now-btn").click();
 
     await page.waitForFunction(() => !document.querySelector('[data-ask-id="ny-alpha-mirror"]'), { timeout: 10_000 });
