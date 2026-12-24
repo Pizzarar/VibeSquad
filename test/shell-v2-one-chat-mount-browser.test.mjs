@@ -1,8 +1,12 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { toTimeline } from "../server/backend/runner-backend.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const SHOT_DIR = "/home/brimblebean/.vibesquad/scratch/VibeSquad/hub-newlook-chat";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -17,7 +21,7 @@ const events = Array.from({ length: 20 }, (_, n) => [
   { type: "turn_done" },
 ]).flat().map((event, seq) => ({ ...event, seq, ts: Date.parse("2026-12-23T23:00:00Z") + seq * 20_000 }));
 
-const options = viewport => ({
+const options = (viewport, { decisions = [] } = {}) => ({
   url: null,
   contextOptions: { viewport, colorScheme: "dark" },
   defaultTimeout: 10_000,
@@ -36,7 +40,8 @@ const options = viewport => ({
       if (pathname.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true } });
       if (pathname.endsWith("/first-run/status")) return route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
       if (pathname.endsWith("/log")) return route.fulfill({ json: [] });
-      if (pathname.endsWith("/decisions") || pathname.endsWith("/proposals/find")) return route.fulfill({ json: { ok: true, items: [] } });
+      if (pathname.endsWith("/decisions")) return route.fulfill({ json: { ok: true, items: decisions } });
+      if (pathname.endsWith("/proposals/find")) return route.fulfill({ json: { ok: true, items: [] } });
       if (pathname.endsWith("/proposals/stages")) return route.fulfill({ json: { ok: true, stages: {} } });
       if (pathname.includes("/scheduler/")) return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
       if (pathname.endsWith("/leave")) return route.fulfill({ json: { ok: true, projects: [] } });
@@ -46,8 +51,8 @@ const options = viewport => ({
   ],
 });
 
-async function open(openPage, baseUrl, viewport = { width: 1440, height: 900 }, { narrow = false } = {}) {
-  const { page } = await openPage(options(viewport));
+async function open(openPage, baseUrl, viewport = { width: 1440, height: 900 }, { narrow = false, decisions = [] } = {}) {
+  const { page } = await openPage(options(viewport, { decisions }));
   const loads = [];
   page.on("request", request => { if (request.url().includes(`${OVERLORD}/timeline`)) loads.push(request.url()); });
   await page.goto(`${baseUrl}/?team=vibesquad`);
@@ -139,7 +144,7 @@ test("a prompt goes into the box with the cursor after it, and nothing is sent",
   });
 });
 
-for (const width of [1090, 700]) test(`narrow window (${width}px): the page or the chat fills it, and one button switches`, { skip }, async t => {
+for (const width of [1090, 900, 700]) test(`narrow window (${width}px): the page or the chat fills it, and one button switches`, { skip }, async t => {
   await session(t, async ({ openPage, baseUrl }) => {
     const { page, chat, go } = await open(openPage, baseUrl, { width, height: 800 }, { narrow: true });
     const flip = page.getByTestId("shell-v2-chat-switch");
@@ -158,6 +163,10 @@ for (const width of [1090, 700]) test(`narrow window (${width}px): the page or t
     assert.equal(await center.isVisible(), false);
     const size = await chat.boundingBox();
     assert.ok(size.height > 650 && size.width > width - 120, JSON.stringify(size));
+    if (width === 1090 || width === 700) {
+      mkdirSync(SHOT_DIR, { recursive: true });
+      await page.screenshot({ path: join(SHOT_DIR, `narrow-${width}.png`) });
+    }
     await box.fill("narrow draft");
     await list.evaluate(el => { el.scrollTop = 300; });
     await page.waitForTimeout(100);
@@ -227,6 +236,52 @@ test("narrow window: Ask Overlord on the Timeline, with no text to hand over, br
     await page.waitForFunction(() => document.activeElement?.matches("#shell-v2-overlord-chat textarea"), null, { timeout: 5_000 });
     assert.equal(await page.getByTestId("shell-v2-chat-switch").innerText(), "Back to page");
     assert.equal(await box.inputValue(), "");
+  });
+});
+
+test("idea-3629: resizing 1440 -> 900 -> 1440 keeps the saved chat width, and narrow with an open decision never collapses", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const openDecision = {
+      id: "ny-3629",
+      source: "log",
+      ask: "Ship the narrow layout check?",
+      decides: "Whether the narrow layout guard stays active.",
+      lean: "Keep it",
+      alts: ["Wait"],
+      kind: "yesno",
+      structured: true,
+      squad: "vibesquad",
+      squadName: "VibeSquad",
+      lane: "vibesquad",
+      askerId: OVERLORD,
+      ts: Date.now(),
+      asker: { id: OVERLORD, title: "Overlord", live: true },
+    };
+    const { page, chat } = await open(openPage, baseUrl, { width: 1440, height: 900 }, { decisions: [openDecision] });
+    // Confirm the open decision actually loaded and is counted by the UI.
+    await page.getByTestId("shell-v2-decide-open").filter({ hasText: /1/ }).waitFor({ state: "visible", timeout: 5_000 });
+    const width = () => chat.evaluate(el => Math.round(el.getBoundingClientRect().width));
+    const start = await width();
+    const sep = page.getByRole("separator", { name: "Overlord chat width" });
+    const box = await sep.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + 300);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 - 120, box.y + 300, { steps: 4 });
+    await page.mouse.up();
+    const saved = await width();
+    assert.equal(saved, start + 120, "saved dragged width at 1440");
+
+    // Shrink to 900px: chat stays usable and tall (not collapsed), even with an open decision.
+    await page.setViewportSize({ width: 900, height: 800 });
+    await page.waitForTimeout(150);
+    const narrowSize = await chat.boundingBox();
+    assert.ok(narrowSize.height > 650 && narrowSize.width > 900 - 120, `narrow 900px chat collapsed: ${JSON.stringify(narrowSize)}`);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no horizontal overflow at 900px");
+
+    // Grow back to 1440px: saved dragged width returns intact.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(150);
+    assert.equal(await width(), saved, "1440 -> 900 -> 1440 restores saved chat width");
   });
 });
 
