@@ -49,7 +49,10 @@ else if(a[0]==="shell"&&a[1]==="getprop"){
 }
 else if(a[0]==="forward"){
   const flag=${JSON.stringify(join(root, "fwdfail"))}, rm=${JSON.stringify(join(root, "rmfail"))};
-  if(a[1]==="--remove"){ if(fs.existsSync(rm)){process.stderr.write("cannot remove\\n");process.exit(1);}
+  if(a[1]==="--list"){ if(fs.existsSync(${JSON.stringify(join(root, "listfail"))})){process.stderr.write("list failed\\n");process.exit(1);}
+    for(const f of ["tcp","tcp6"]) for(const l of fs.readFileSync(pd+"/"+f,"utf8").split("\\n").slice(1)){ const x=l.trim().split(/\\s+/); if(x[3]!=="0A") continue; const port=parseInt(x[1].split(":").pop(),16); if(String(port)!==String(P)) process.stdout.write(serial+" tcp:"+port+" localabstract:scrcpy\\n"); }
+    return; }
+  if(a[1]==="--remove"){ if(fs.existsSync(rm)){process.stderr.write("cannot remove\\n");process.exit(1);} if(fs.existsSync(${JSON.stringify(join(root, "rmnoop"))})) process.exit(0);
     const hx=":"+Number(a[2].replace("tcp:","")).toString(16).toUpperCase().padStart(4,"0")+" "; for(const f of ["tcp","tcp6"]){ const t=fs.readFileSync(pd+"/"+f,"utf8").split("\\n"); fs.writeFileSync(pd+"/"+f, t.filter((l,i)=>i===0||!l.includes(hx)).join("\\n")); } }
   else if(fs.existsSync(${JSON.stringify(join(root, "fwdlate"))})){ const hx=Number(a[2].replace("tcp:","")).toString(16).toUpperCase().padStart(4,"0"); const line="   0: 0100007F:"+hx+" 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 1\\n";
     const delay=Number(mode("fwdlate","600")); const c=require("child_process").spawn(process.execPath,["-e","setTimeout(()=>require('fs').appendFileSync("+JSON.stringify(pd+"/tcp")+","+JSON.stringify(line)+"),"+delay+")"],{detached:true,stdio:"ignore"}); fs.writeFileSync(${JSON.stringify(join(root, "late.pid"))}, String(c.pid)); c.unref(); setInterval(()=>{},1000); }
@@ -179,9 +182,9 @@ test("H1: raw adb is private; public surface is typed methods only", async () =>
   const names = new Set();
   for (let o = h; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) for (const n of Object.getOwnPropertyNames(o)) names.add(n);
   const pub = [...names].filter((n) => !n.startsWith("_") && n !== "constructor").sort();
-  assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "poisoned", "pushFile", "removeForward", "sdkPaths", "shell", "shutdown", "spawnScrcpyServer", "stopEmulator", "targetKey", "verifyRecovery"].filter((n) => n !== "alias").sort());
+  assert.deepEqual(pub, ["acquireStreamLease", "alias", "bootEmulator", "forward", "install", "kind", "leaseState", "listDevices", "poisoned", "pushFile", "removeForward", "retryLeaseStop", "sdkPaths", "shell", "shutdown", "stopEmulator", "targetKey", "verifyRecovery"].filter((n) => n !== "alias").sort());
   for (const n of ["adb", "_raw", "run", "reverse", "waitForDevice", "connect", "pair", "tcpip"]) assert.equal(h[n], undefined, n);
-  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildAdbProcessCommand", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "isUnderVsRoot", "isVsLayout", "realpathThroughMissing", "resetDeviceHostRegistry", "resolveVsRoot", "vsAvdEnv"]);
+  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildAdbProcessCommand", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "buildStdioForwardArgs", "createDeviceHost", "createHostWithTransport", "isUnderVsRoot", "isVsLayout", "realpathThroughMissing", "resetDeviceHostRegistry", "resolveVsRoot", "vsAvdEnv"]);
   // wait-for-device <cmd> style smuggling has no entry point: shell argv always follows `-s <serial> shell`
   const [d] = await h.listDevices();
   await h.shell(d.id, ["wait-for-device", "-a", "-H10.0.0.5"]);
@@ -215,7 +218,8 @@ test("H2: forward is plain tcp:<port> + localabstract on our server; retries col
   writeFileSync(join(root, "rmfail"), "");
   rmSync(join(root, "rmfail"));
   assert.deepEqual(await h.removeForward(d.id, localPort), { ok: true });
-  assert.deepEqual(last(), ["-s", "R1", "forward", "--remove", `tcp:${localPort}`]);
+  const tail = calls().trim().split("\n").slice(-2).map((l) => JSON.parse(l));
+  assert.deepEqual(tail, [["-s", "R1", "forward", "--remove", `tcp:${localPort}`], ["-s", "R1", "forward", "--list"]], "remove, then reconcile with forward --list (Sol r3 M1)");
   await assert.rejects(h.removeForward(d.id, localPort), { code: "BAD_ARGS" });
   await assert.rejects(h.forward("dev_nope", "localabstract:x"), { code: "UNKNOWN_DEVICE" });
   assert.ok(again.localPort >= 20000);
@@ -395,6 +399,35 @@ test("H1: our server port flipping to wildcard between calls is caught before th
   const before = f.ports().length;
   await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ADB_NONLOOPBACK" });
   assert.equal(f.ports().length, before, "no adb forward call was made against the exposed server");
+});
+
+test("L1: removeForward reconciles with forward --list (gone = released even if --remove failed; still listed = not released)", async () => {
+  const { root } = fakeSdk("fwd-reconcile", { devices: "R1\tdevice\n" });
+  const h = hostFor(root);
+  const [d] = await h.listDevices();
+  const pd = join(root, "procnet", "tcp");
+  const dropListener = (port) => { const hx = ":" + port.toString(16).toUpperCase().padStart(4, "0") + " "; writeFileSync(pd, readFileSync(pd, "utf8").split("\n").filter((l, i) => i === 0 || !l.includes(hx)).join("\n")); };
+  // 1) --remove fails, but the forward is already gone from our server (server restarted / device dropped): released, untracked
+  const a = (await h.forward(d.id, "localabstract:scrcpy_a")).localPort;
+  writeFileSync(join(root, "rmfail"), "1");
+  dropListener(a);
+  assert.deepEqual(await h.removeForward(d.id, a), { ok: true });
+  await assert.rejects(h.removeForward(d.id, a), { code: "BAD_ARGS" }, "no longer tracked");
+  // 2) --remove fails and the forward is still listed: not released, stays tracked
+  const b = (await h.forward(d.id, "localabstract:scrcpy_b")).localPort;
+  await assert.rejects(h.removeForward(d.id, b), { code: "FORWARD_REMOVE_FAILED" });
+  rmSync(join(root, "rmfail"));
+  // 3) --remove exits 0 but adb still lists it: NOT released (the exit code alone is not trusted), stays tracked
+  writeFileSync(join(root, "rmnoop"), "1");
+  await assert.rejects(h.removeForward(d.id, b), { code: "FORWARD_REMOVE_FAILED", message: /still listed/ });
+  rmSync(join(root, "rmnoop"));
+  // 4) --remove fails and the list cannot be read: fail closed (tracked); with the list readable again a retry works
+  writeFileSync(join(root, "rmfail"), "1"); writeFileSync(join(root, "listfail"), "1");
+  await assert.rejects(h.removeForward(d.id, b), { code: "FORWARD_REMOVE_FAILED" });
+  rmSync(join(root, "rmfail"));
+  // 5) --remove exits 0 and the list cannot be read: the remove's own answer stands
+  assert.deepEqual(await h.removeForward(d.id, b), { ok: true });
+  rmSync(join(root, "listfail"));
 });
 
 test("H2: failed forward --remove -> kill-server; kill fails -> host poisoned (and NOT replaced by createDeviceHost until verifyRecovery succeeds)", async () => {
