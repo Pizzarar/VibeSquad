@@ -1,5 +1,6 @@
 import type { DecisionItem } from "./BoringDecisionDesk";
-import { buildFeatureTimelineTiming } from "./featureTimelineTiming.ts";
+import type { FeatureRow } from "./featureTimelineLogic";
+import { buildFeatureTimelineTiming, type FeatureRowTiming } from "./featureTimelineTiming.ts";
 import type { ReturnDigest, ReturnPlayable } from "./returnDigest";
 import type { SchedulerStatus } from "./shellV2Logic";
 import type { WaitingRow } from "./proposalsWaiting";
@@ -265,16 +266,20 @@ export function homeLimitsRows(boxes: readonly HomeLimitBoxInput[], limit = 4): 
 export const HOME_FEATURES_VISIBLE = 6;
 
 export type HomeFeatureState =
+  | "frozen"
   | "blocked"
   | "needs you"
   | "needs your ok"
   | "try it"
   | "checking"
   | "building"
+  | "idle"
   | "ready to start";
 
 export type HomeFeatureRow = {
   key: string;
+  /** The key the Feature page opens by. Missing for results that only exist as a build to try. */
+  featureKey?: string;
   name: string;
   state: HomeFeatureState;
   dotTone: "pink" | "amber" | "mint" | "hollow";
@@ -286,22 +291,26 @@ export type HomeFeatureRow = {
 };
 
 const FEATURE_RANK: Record<HomeFeatureState, number> = {
+  frozen: 0,
   blocked: 0,
   "needs you": 1,
   "needs your ok": 2,
   "try it": 3,
   checking: 4,
   building: 5,
-  "ready to start": 6,
+  idle: 6,
+  "ready to start": 7,
 };
 
 const FEATURE_DOT: Record<HomeFeatureState, HomeFeatureRow["dotTone"]> = {
+  frozen: "pink",
   blocked: "pink",
   "needs you": "amber",
   "needs your ok": "amber",
   "try it": "amber",
   checking: "mint",
   building: "mint",
+  idle: "hollow",
   "ready to start": "hollow",
 };
 
@@ -310,9 +319,24 @@ function normalizeFeatureName(raw: string): string {
 }
 
 /**
+ * One Timeline row's state in Home's words, or null when it is finished. Follows categoryOfFeature in FeatureGantt.tsx,
+ * so a feature is frozen or finished here exactly when it is there.
+ */
+function homeStateOf(row: FeatureRow, t: FeatureRowTiming | undefined): HomeFeatureState | null {
+  if (row.state === "done") return null;
+  if (row.state === "needs-owner") return /ready for you to try/i.test(row.ask?.text ?? row.reason ?? "") ? "try it" : "needs you";
+  const stalled = t?.frozenMs !== null && t?.frozenMs !== undefined;
+  if (stalled && !t?.neverStarted) return "frozen";
+  if (stalled || row.state === "errored" || row.stopped) return "blocked";
+  if (t?.isChecking) return "checking";
+  return row.state === "running" ? "building" : "idle";
+}
+
+/**
  * Derives a project card's feature rows directly from Timeline's pure builder
  * (buildFeatureTimelineTiming -> buildFeatureTimeline) plus unopened playable builds.
  * Never falls back to bare lane names and never issues any network request.
+ * `scheduler` must be the project's own status (with its landing history), or landed work reads as stopped.
  */
 export function buildProjectFeatureRows({
   projectId,
@@ -337,7 +361,9 @@ export function buildProjectFeatureRows({
     pending,
     views: view ? [view] : [],
     now,
+    history: scheduler?.history ?? null,
   });
+  const finishedKeys = new Set([...timing.finishedRows, ...timing.landedTodayRows].map(row => row.key));
   const rows: (HomeFeatureRow & { order: number })[] = [];
   const seenKeys = new Set<string>();
   const seenNames = new Set<string>();
@@ -358,15 +384,9 @@ export function buildProjectFeatureRows({
   };
 
   for (const row of [...timing.timeline.shown, ...timing.timeline.quiet]) {
-    if (row.nameSource === "lane") continue;
-    const isChecking = Boolean(timing.rows[row.key]?.isChecking);
-    let state: HomeFeatureState | null = null;
-    if (row.state === "errored") state = "blocked";
-    else if (row.state === "needs-owner") state = "needs you";
-    else if (row.state === "running") state = isChecking ? "checking" : "building";
-    else if (row.state === "idle") state = isChecking ? "checking" : "ready to start";
-    if (!state) continue;
-    push({ key: row.key, name: row.name, state });
+    if (row.nameSource === "lane" || finishedKeys.has(row.key)) continue;
+    const state = homeStateOf(row, timing.rows[row.key]);
+    if (state) push({ key: row.key, featureKey: row.key, name: row.name, state });
   }
 
   for (const tryRow of activeTryRows) {
@@ -397,6 +417,7 @@ export function buildProjectFeatureRows({
   }
 
   for (const item of [...timing.timeline.approved, ...timing.timeline.coming]) {
+    if (finishedKeys.has(item.key)) continue;
     if (item.source === "promise") {
       const pidMatch = item.key.match(/^work:promise:([^@]+)/i);
       if (pidMatch && landedPromiseIds.has(pidMatch[1].toLowerCase())) continue;
@@ -408,7 +429,7 @@ export function buildProjectFeatureRows({
     else if (rawState === "held") state = "needs you";
     else if (rawState === "review" || rawState === "in-review" || rawState === "evidence-ready") state = "checking";
     else if (rawState === "in-progress" || rawState === "started") state = "building";
-    push({ key: `coming:${item.key}`, name: item.name, state, ...(state === "needs your ok" && { decideId: item.key }) });
+    push({ key: `coming:${item.key}`, featureKey: item.key, name: item.name, state, ...(state === "needs your ok" && { decideId: item.key }) });
   }
 
   rows.sort((a, b) => a.rank - b.rank || a.order - b.order);
