@@ -1211,9 +1211,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
 
   // Today's landings known only from history: one row per feature, so the features behind "finished today" can be seen.
   // Landings of the same unit or the same feature name join (the newest name wins). A feature still on the page, or already in the
-  // finished list, does not get a second row.
+  // finished list, does not get a second row. A feature with a unit that has not landed is not finished: the plain feed keeps it open (partlyLanded).
   const team = input.views.find(v => sameStr(v.team.id, input.projectId))?.team;
-  const taken = new Set([input.projectId, clean(team?.name), ...[...timeline.shown, ...timeline.quiet, ...finishedRows].map(x => x.name)].map(titleKey));
+  const taken = new Set([input.projectId, clean(team?.name), ...[...timeline.shown, ...timeline.quiet, ...finishedRows].map(x => x.name),
+    ...[...timeline.shown, ...timeline.quiet].filter(x => x.key.startsWith("feat:")).map(x => x.key.slice(5))].map(titleKey));
   const landedToday = completions.filter(c => c.source === "history" && c.name && c.endedAt !== null && c.endedAt >= todayStartEtMs && c.endedAt <= now)
     .sort((a, b) => b.endedAt! - a.endedAt!);
   const landedTodayRows: FeatureFinishedRow[] = [];
@@ -1230,10 +1231,11 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     for (const id of [...c.rawUnitIds, ...c.workIds]) group.units.add(id);
     group.recs.push(c);
   }
+  const partlyLanded = new Set(timeline.partlyLanded ?? []);
   const landedUnits = new Set((timeline.landed ?? []).flatMap(l => l.units));
   for (const g of landedFeatures) {
     if ([...g.units].some(id => landedUnits.has(id))) continue;
-    if ([...g.names].some(n => taken.has(n))) continue;
+    if ([...g.names].some(n => taken.has(n) || partlyLanded.has(n))) continue;
     const newest = g.recs.reduce((a, b) => (b.endedAt! > a.endedAt! ? b : a));
     const starts = g.recs.map(c => c.startedAt).filter((v): v is number => v !== null);
     const signs = g.recs.map(c => c.lastSignAt).filter((v): v is number => v !== null);

@@ -11,7 +11,7 @@
 // Name order: work title (only when short), promise, proposal, unit goal / unit id, labels.feature, worktree name (lane prefix and -rN dropped), writer's job, short head of a long work title, helper's job, lane.
 // A lead or Buddy never makes a row when its lane already has one.
 // done window: counts.done = work rows the scheduler still lists as landed for this project (doneWindow says so); it is not "today".
-import type { TimelineHistory } from "./featureTimelineTiming.ts";
+import { startOfTodayEtMs, type TimelineHistory } from "./featureTimelineTiming.ts";
 import { openToolOf, kindOfAttention, errorRoutedToLead } from "./attentionItems.ts";
 import type { PaseoAgent } from "./agentTypes";
 import { foldQuiet, routesToOwner, type WorkState } from "./quietFold.ts";
@@ -78,6 +78,8 @@ export type FeatureTimeline = {
   doneWindow: string;
   /** Rows left out of shown/quiet because everything they name has a recorded landing later than its last activity. */
   landed?: LandedRow[];
+  /** titleKey names of features that landed a part today but are not finished: another of their units has not landed. Never a finished row. */
+  partlyLanded?: string[];
 };
 export type LandedRow = { row: FeatureRow; landedAt: number; shas: string[]; units: string[] };
 export type FeatureTimelineInput = {
@@ -995,7 +997,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   };
   /** The unit's newest landing, or null when there is none or anything happened in the unit after it. With `workIds`, records and agents
    *  of other work in a reused worktree are left out: their merge and their activity say nothing about this work. */
-  const landingOfUnit = (unit: string, workIds?: ReadonlySet<string>): Landing | null => {
+  const landingOfUnit = (unit: string, workIds?: ReadonlySet<string>, sameInstantOk = false): Landing | null => {
     const mine = (id: unknown) => { const k = low(clean(id)); return !workIds?.size || !k || workIds.has(k); };
     const recs = historyUnits.filter(u => unitOf(u) === unit && mine(u.workId));
     const hit = recs.filter(u => Number.isFinite(u.landedAt) && u.landedAt! <= now).sort((a, b) => b.landedAt! - a.landedAt!)[0];
@@ -1004,7 +1006,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       ...recs.flatMap(u => [u.writerStartAt, u.lastEventAt]).filter((t): t is number => typeof t === "number"),
       ...everyone.filter(m => wtOf(m)?.unit === unit && mine(labelsOf(m.agent)["vs.work-id"])).flatMap(signsOf),
     ];
-    return last.every(t => t < hit.landedAt!) ? { at: hit.landedAt!, sha: low(clean(hit.landedSha)) } : null;
+    return last.every(t => t < hit.landedAt! || (sameInstantOk && t === hit.landedAt)) ? { at: hit.landedAt!, sha: low(clean(hit.landedSha)) } : null;
   };
   /** One landing per unit of the work item (named by work id, or by the attempt that ran it), or null when any is missing. */
   const landingsOfWork = (w: SchedulerWork): Landing[] | null => {
@@ -1142,6 +1144,42 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       .push({ key: i.key, name: text, source: i.source as ComingRow["source"], state: i.state ?? "", awaitingOwnerOk: i.awaitingOwnerOk === true, laneId });
   }
 
+  // A feature that landed a part today while another of its units has not: an idle row, unless the page already shows it.
+  const partlyLanded = new Set<string>();
+  if (known && historyUnits.length) {
+    const since = startOfTodayEtMs(now);
+    // Landings the scheduler or a promise records itself are finished rows of their own.
+    const doneWorkIds = new Set(work.filter(w => w.state === "done" || w.retired?.outcome === "merged" || w.publish?.state === "published").map(w => low(w.workId)));
+    const donePromises = projectPromises.filter(p => p.state === "landed");
+    const donePromiseIds = new Set(donePromises.map(p => low(clean(p.proposalId))));
+    const doneShas = new Set([...donePromises.map(p => p.landedSha), ...work.filter(w => doneWorkIds.has(low(w.workId))).map(w => w.publish?.sha)].map(v => low(clean(v))).filter(Boolean));
+    const seeds = historyUnits.filter(u => titleKey(featureName(u.feature)) && typeof u.landedAt === "number" && u.landedAt >= since && u.landedAt <= now
+      && !doneWorkIds.has(low(clean(u.workId))) && !donePromiseIds.has(low(clean(u.promiseId))) && !(clean(u.landedSha) && shaSetHas(doneShas, low(clean(u.landedSha)))))
+      .sort((a, b) => b.landedAt! - a.landedAt!);
+    const activeOpen = activeRows.filter(r => !landedKeys.has(r.key));
+    const shownNames = new Set([projectId, clean(view?.team.name), ...activeOpen.map(r => r.name), ...activeOpen.filter(r => r.key.startsWith("feat:")).map(r => r.key.slice(5)),
+      ...donePromises.map(p => featureName(p.title))].map(titleKey));
+    const rowUnitsShown = new Set(activeOpen.flatMap(r => [
+      r.key.replace(/^(?:unit:|wt:[^/]+\/)/, ""), ...(r.workIds ?? []).map(low), ...r.agentIds.map(id => { const m = rosterById.get(id); return m ? wtOf(m)?.unit ?? "" : ""; }),
+    ]));
+    for (const c of [...comingOut, ...approvedOut]) if (c.source === "laneNext") rowUnitsShown.add(low(c.key.split(":").slice(2).join(":")));
+    for (const seed of seeds) {
+      const key = titleKey(featureName(seed.feature));
+      if (partlyLanded.has(key)) continue;
+      const names = new Set([...seeds.filter(u => unitOf(u) === unitOf(seed)).map(u => titleKey(featureName(u.feature))), key]);
+      const covered = new Set(historyUnits.filter(u => unitOf(u) === unitOf(seed) || names.has(titleKey(featureName(u.feature)))).map(unitOf));
+      const open = [...covered].filter(unit => !landingOfUnit(unit, undefined, true)); // No agent row is being closed here, so a tie is not activity after the landing.
+      if (!open.length) continue;
+      names.forEach(n => partlyLanded.add(n));
+      const rowKey = `feat:${featureOfUnit(seed)}`;
+      if ([...names].some(n => shownNames.has(n)) || landedKeys.has(rowKey) || open.every(unit => rowUnitsShown.has(unit))) continue;
+      quiet.push({
+        key: rowKey, name: featureName(seed.feature), nameSource: "job", state: "idle", next: null, reason: IDLE_PROMISE_REASON, reasonCode: null, ask: null, tool: null,
+        agentIds: [], laneIds: [], dismissAgent: null, errors: [], onlyErrors: false, stopped: false,
+      });
+    }
+  }
+
   // The scheduler has never recorded a row as done, and the client holds no other finished-work record (laneNext lists open units only,
   // promises are awaiting-start or in-progress). Zero landed rows is therefore "unknown", not "nothing shipped".
   // Deduplicate landed work rows and landed promises by recorded work id and merge SHA.
@@ -1187,5 +1225,5 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   const counts = known
     ? { now: shown.filter(r => r.state === "running").length, needsYou: shown.filter(r => r.state === "needs-owner").length, coming: comingOut.length, done }
     : { now: null, needsYou: null, coming: null, done: null };
-  return { known, shown, quiet, coming: known ? comingOut : [], approved: known ? approvedOut : [], counts, doneWindow: DONE_WINDOW, ...(known && landedRows.length ? { landed: landedRows } : {}) };
+  return { known, shown, quiet, coming: known ? comingOut : [], approved: known ? approvedOut : [], counts, doneWindow: DONE_WINDOW, ...(known && landedRows.length ? { landed: landedRows } : {}), ...(partlyLanded.size ? { partlyLanded: [...partlyLanded] } : {}) };
 }

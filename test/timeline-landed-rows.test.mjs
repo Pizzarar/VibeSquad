@@ -122,3 +122,24 @@ test("a work item stays open until every one of its units has landed", () => {
   // The merge of a worktree reused by other work says nothing about this one.
   assert.deepEqual(run([unit({ workId: "w-1", landedAt: null, landedSha: null }), unit({ workId: "w-2" })]), []);
 });
+
+// Dec 24: "Final mock pages" read "Live since" with 20 of its 23 units not landed; no agent was left in the roster.
+test("a feature that landed one unit today stays open while another has not, with no agents left", () => {
+  const at = NOW - HOUR_MS;
+  const u = (name, over = {}) => unit({ unit: name, feature: "Mock pages", landedAt: at, lastEventAt: at - 1000, writerStartAt: at - HOUR_MS, landedSha: `${name}1234567`, ...over });
+  const none = { landedAt: null, landedSha: null };
+  const idle = r => r.t.timeline.quiet.map(x => [x.key, x.name, x.state]);
+  const mixed = build([], [u("aaa"), u("bbb", { feature: "mock  pages", ...none })]);
+  assert.deepEqual([idle(mixed), doneOf(mixed)], [[["feat:mock pages", "Mock pages", "idle"]], []]);
+  assert.deepEqual(mixed.base.quiet.map(x => x.key), ["feat:mock pages"], "the detail page reads the plain feed");
+  assert.equal(mixed.t.rows["feat:mock pages"].frozenMs, null);
+  const late = build([], [u("aaa"), u("bbb", { lastEventAt: at + 1000 })]);
+  assert.deepEqual([idle(late).length, doneOf(late)], [1, []], "a unit was active after it landed");
+  const all = build([], [u("aaa"), u("bbb", { landedAt: at - HOUR_MS, lastEventAt: at - 2 * HOUR_MS })]);
+  assert.deepEqual([idle(all), doneOf(all)], [[], ["unit:aaa"]]);
+  const unnamed = build([], [u("aaa"), u("bbb", { feature: null, ...none })]);
+  assert.deepEqual([idle(unnamed), doneOf(unnamed)], [[], ["unit:aaa"]], "a unit with no feature name holds nothing");
+  // The open unit already has its own row: no second row, and still not finished.
+  const shown = build([crashed({ cwd: wt("bbb") })], [u("aaa"), u("bbb", none)]);
+  assert.deepEqual([rowsOf(shown), doneOf(shown)], [["wt:site/bbb errored"], []]);
+});
