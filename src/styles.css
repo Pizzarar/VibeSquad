@@ -2232,7 +2232,9 @@ html[data-vibe="boring"] dialog.cfa-dialog .btn.ok:disabled { opacity: 1; backgr
 .tl-assistant > * { max-width: 100%; }
 .tl-code-block { max-width: 100%; min-width: 0; }
 .tl-code-block pre { padding-top: 28px; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
-.tl-table { display: block; max-width: 100%; overflow-x: auto; }
+.tl-md { max-width: 100%; min-width: 0; }
+.tl-table { display: block; max-width: 100%; min-width: 0; overflow-x: auto; border-collapse: collapse; overflow-wrap: normal; word-break: normal; }
+.tl-table th, .tl-table td { overflow-wrap: normal; word-break: normal; white-space: normal; padding: 4px 8px; vertical-align: top; text-align: left; }
 .tl-assistant[data-selected="true"], .tl-user[data-selected="true"] { padding-top: 40px; }
 
 /* ---- Unit BF-P3: Topic Brainstorms in the Sidebar & Soft Cap ---------------------- */
