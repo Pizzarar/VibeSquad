@@ -35,7 +35,7 @@ function fakeTransport({ devices = ["R1"], serverPort = 5137 } = {}) {
     devices: [...devices], listeners: new Map(), forwards: new Map(), log: [], children: [], sockets: [],
     childMode: "exits", exitDelayMs: 0, behavior: "ok", removeFails: false, listFails: false,
     forwardHook: null, // async (serial, port, spec) => result | undefined (default handling)
-    fwdAddr: "127.0.0.1",
+    fwdAddr: "127.0.0.1", serverAddr: "127.0.0.1",
     adb: (rest) => fx.log.filter((e) => e.adb).map((e) => e.adb).filter((a) => rest.every((x, i) => x === undefined || a[i] === x)),
     index: (pred) => fx.log.findIndex(pred),
   };
@@ -49,7 +49,7 @@ function fakeTransport({ devices = ["R1"], serverPort = 5137 } = {}) {
       const a = args.slice(2);
       fx.log.push({ adb: a });
       await sleep(0);
-      if (a[0] === "start-server") { fx.listeners.set(serverPort, ["127.0.0.1"]); return ok(); }
+      if (a[0] === "start-server") { fx.listeners.set(serverPort, [fx.serverAddr]); return ok(); }
       if (a[0] === "kill-server") { fx.listeners.clear(); fx.forwards.clear(); return ok(); }
       if (a[0] === "devices") return ok(`List of devices attached\n${fx.devices.map((d) => `${d}\tdevice\n`).join("")}`);
       if (a[0] !== "-s") return ok();
@@ -425,6 +425,68 @@ test("fence: acquire and start refuse while a shutdown is pending; an acquired-b
   await assert.rejects(idle.start(), { code: "HOST_SHUTTING_DOWN" });
   assert.deepEqual(await shut, { stopped: true });
   assert.equal(h.leaseState(id), "none");
+});
+
+// ---- L1 review follow-ups (L2 unit) -------------------------------------------------------------------------------
+test("L1 review M1: a start error whose teardown ends stuck surfaces TEARDOWN_FAILED (cause = the start error), so a start-only caller learns to reset", async () => {
+  const { h, fx, ids: [id] } = await setup();
+  fx.childMode = "stuck"; // the killed launcher never exits
+  fx.forwardHook = async () => ({ code: 1, signal: null, stdout: "", stderr: "error: device offline" });
+  const lease = h.acquireStreamLease(id, LOPTS);
+  const err = await lease.start().then(() => null, (e) => e);
+  assert.equal(err?.code, "TEARDOWN_FAILED", `start must not swallow the failed teardown (got ${err?.code})`);
+  assert.equal(err.cause?.code, "FORWARD_FAILED"); assert.equal(err.startCode, "FORWARD_FAILED");
+  assert.equal(err.leaseState, "stuck"); assert.deepEqual(err.held, ["server"]); assert.equal(err.deviceId, id);
+  assert.equal(h.leaseState(id), "stuck");
+  assert.throws(() => h.acquireStreamLease(id, LOPTS), { code: "LEASE_BUSY" }, "a retried start is refused until reset");
+  fx.children[0].mode = "exits";
+  assert.deepEqual(await h.retryLeaseStop(id), { state: "closed" });
+  // a start error whose teardown IS confirmed keeps its own code
+  fx.childMode = "exits";
+  await assert.rejects(h.acquireStreamLease(id, LOPTS).start(), { code: "FORWARD_FAILED" });
+  assert.equal(h.leaseState(id), "none");
+});
+
+test("L1 review L2: after verifyRecovery stopped the adb server, a stuck lease's reset re-verifies the server (loopback) before any teardown adb", async () => {
+  const { h, fx, ids: [id] } = await setup();
+  fx.removeFails = true;
+  const lease = h.acquireStreamLease(id, LOPTS);
+  await lease.start(); // R2 drop failed: the forward stays pinned
+  fx.listFails = true;
+  await assert.rejects(lease.stop(), { code: "TEARDOWN_FAILED" });
+  assert.equal(h.leaseState(id), "stuck");
+  assert.deepEqual((await h.verifyRecovery()).stuck, [id]);
+  // our server is gone now (kill-server). A wildcard server comes up on restart: the reset must refuse to talk to it.
+  fx.removeFails = false; fx.listFails = false; fx.serverAddr = "0.0.0.0";
+  let mark = fx.log.length;
+  await assert.rejects(h.retryLeaseStop(id), { code: "TEARDOWN_FAILED" });
+  let tail = fx.log.slice(mark);
+  assert.equal(tail[0]?.adb?.[0], "start-server", "the reset restarted the server through #ensureServer first");
+  assert.ok(!tail.some((e) => e.adb?.[2] === "forward"), "no teardown adb ran against an unverified (wildcard) server");
+  assert.equal(h.leaseState(id), "stuck");
+  // a loopback server: verified, then the teardown runs and the lease closes
+  fx.serverAddr = "127.0.0.1";
+  mark = fx.log.length;
+  assert.deepEqual(await h.retryLeaseStop(id), { state: "closed" });
+  tail = fx.log.slice(mark);
+  const ss = tail.findIndex((e) => e.adb?.[0] === "start-server"), fw = tail.findIndex((e) => e.adb?.[2] === "forward");
+  assert.ok(ss >= 0 && fw > ss, "start-server (+ loopback verify) before the forward teardown");
+});
+
+test("L1 review L1: createHostWithTransport stays a test seam: no server/ or src/ module but device-host.mjs names it", async () => {
+  const { readdirSync, statSync } = await import("node:fs");
+  const root = new URL("../", import.meta.url).pathname;
+  const hits = [];
+  const walk = (dir) => {
+    for (const n of readdirSync(dir)) {
+      const p = join(dir, n);
+      if (statSync(p).isDirectory()) { if (n !== "node_modules") walk(p); continue; }
+      if (!/\.(m?js|cjs|ts|tsx)$/.test(n)) continue;
+      if (readFileSync(p, "utf8").includes("createHostWithTransport")) hits.push(p.slice(root.length));
+    }
+  };
+  for (const d of ["server", "src", "scripts"]) if (existsSync(join(root, d))) walk(join(root, d));
+  assert.deepEqual(hits, ["server/device-host.mjs"]);
 });
 
 // ---- transports ------------------------------------------------------------------------------------------------------

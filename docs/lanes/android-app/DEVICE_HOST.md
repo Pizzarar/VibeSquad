@@ -19,7 +19,7 @@ Raw adb is private to the module and only runs fixed argv shapes (`devices`, `ve
 - `install(id, apk) -> {ok:true, stageCleanup:'ok'|'failed'}` (`stopEmulator` of an emulator whose child already died only drops the record and sends no `emu kill`) / `pushFile(id, local, remote)` same shape. Throws `INSTALL_FAILED`/`PUSH_FAILED` (error carries `.stageCleanup`). A failed staged-file cleanup logs a `console.warn`.
 - `forward(id, deviceSpec) -> {localPort}`: runs `adb -P <vs port> forward --no-rebind tcp:<port> localabstract:<name>` on OUR server, then **verifies the listener** (see "VS owns its adb server"). `deviceSpec` must be `localabstract:<name>`; the port is a random 20000–59999 pick, retried only on address-in-use / existing-forward errors (any other adb error is `FORWARD_FAILED` at once; 8 collisions also fail). A listener that is not 127.0.0.1/::1 only: the forward is removed (`forward --remove tcp:<port>`, the same plain name adb stored), a warning is logged, and `ADB_NONLOOPBACK` is thrown; no visible listener is `VERIFY_FAILED`. `removeForward(id, localPort)` only removes forwards this host created and keeps the port tracked if adb fails (retry works).
 - `shutdown()` (P1b): `kill-server` on OUR adb port, confirmed exit 0 + empty port, else poisons and throws `SHUTDOWN_UNCONFIRMED`. Over ssh the server is detached (see P1b section), so VS shutdown must call it.
-- `bootEmulator(avdName, {timeoutMs, pollMs, gpu}) -> {id}`, `stopEmulator(id)` (only emulators this host booted), `sdkPaths() -> {adb, emulator, sdkRoot}` (throws `SDK_NOT_INSTALLED`), `spawnScrcpyServer(id, opts)` (stub, `NOT_IMPLEMENTED` until P3).
+- `bootEmulator(avdName, {timeoutMs, pollMs, gpu}) -> {id}`, `stopEmulator(id)` (only emulators this host booted), `sdkPaths() -> {adb, emulator, sdkRoot}` (throws `SDK_NOT_INSTALLED`), scrcpy spawning is private to `StreamLease` (see "Stream lease"); there is no public `spawnScrcpyServer`.
 - Dropped on purpose: `reverse`, `wait-for-device`, `tcpip`, `connect`/`pair`/`disconnect`, raw `devices` output. P6 adds typed pair/connect later.
 Errors are `DeviceHostError` with a stable `.code`.
 
@@ -155,3 +155,20 @@ M3: the live smoke's teardown (emulator stop, kill-server, listener and process 
 - **Emulator exit needs host-side evidence.** `adb devices` alone proves nothing (a restarted adb server's default scan stops at 5585, console ports go to 5680). `stopEmulator`, a failed-boot cleanup and `verifyRecovery()` now require the serial absent from `adb devices` AND no listener on the emulator's console port on the device host (the same ssh), on two consecutive reads.
 - **No release without exit proof.** A failed boot whose ssh client already exited no longer frees the console port: ownership + poison are kept until the console port is gone; `stopEmulator` of such an id refuses (`EMU_STOP_FAILED`) until then. `BOOT_TIMEOUT` carries `ownedEmulatorId` (also when remapped from an inner timeout).
 - **Poisoned hosts are recovered, not recreated.** The "stale work can never restart the server" wording is withdrawn; see the accepted M1 residual above. Recovery is `verifyRecovery()`.
+
+## Stream lease (idea-2868 L2; plan: `docs/PLAN_PHONE_STREAM_LEASE_1224.md`)
+The lease is the ONE owner of a device's scrcpy server child, its adb forwards and its sockets.
+- `acquireStreamLease(id, opts) -> {deviceId, state, held, start() -> {video, control}, stop()}`: synchronous; pins the device (listDevices never reaps it) in `starting`.
+- `leaseState(id)`: `none | starting | active | stopping | stuck | closed`. A closed lease is deleted, so it reads `none`.
+- `retryLeaseStop(id)`: from `stuck` runs ONE fresh stop pass (concurrent callers share it); while `stopping` joins the in-flight pass. Resolves `{state:"closed"}`.
+- A stop pass retries exactly 3 times with backoff (250 ms, 1 s, 3 s) and reconciles with `forward --list`.
+- Error codes:
+  - `LEASE_BUSY`: that device already has a lease.
+  - `LEASE_STOPPED`: the lease was stopped while `starting`.
+  - `LEASE_NOT_STUCK`: `retryLeaseStop` on a lease that is neither stuck nor stopping (`.state` says which).
+  - `LEASE_OWNED`: `removeForward` on a forward the lease owns; stop the lease instead.
+  - `TEARDOWN_FAILED`: a stop pass could not confirm every child/forward/socket is gone (lease goes `stuck`; `POST /reset` retries). A failed start whose teardown also fails carries the start error as `cause`.
+  - `SHUTDOWN_UNCONFIRMED`: `shutdown()` with a stuck lease, or an unconfirmed adb exit.
+- **Next server start** adopts the loopback-verified adb server on `VS_ADB_SERVER_PORT`. A leftover adb/scrcpy child (orphan) is a documented residual: clear it with `adb -P <port> kill-server` on the device host, then call `verifyRecovery()`.
+- `SHUTDOWN_UNCONFIRMED` is logged and never blocks exit or restart. Shutdown with a stuck lease skips `kill-server` and keeps its forwards.
+- `/reset` after `verifyRecovery()` restarts the adb server through `#ensureServer` with the loopback check.

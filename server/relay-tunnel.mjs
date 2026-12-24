@@ -288,6 +288,7 @@ export const RELAY_DENIED_PREFIXES = [
   "/__vibesquad/pair/redeem", // codes are redeemed inside the encrypted channel only
   "/__vibesquad/enter", // cookie-hop for the direct (non-relay) transport
   "/__vibesquad/local-login", // loopback bootstrap (+ /nonce): defense in depth, relayed callers are never local
+  "/__vibesquad/device/", // @and P3 phone pane: adb-backed device control never crosses the relay (trailing slash: /devices stays allowed)
 ];
 const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
 

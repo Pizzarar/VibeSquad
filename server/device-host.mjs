@@ -893,6 +893,10 @@ class BaseHost {
   async #rawAdb(args, timeoutMs = 15_000) {
     assertAdbArgs(args);
     const { adb } = await this.#t.sdkPaths({ timeoutMs });
+    // L1 review L2: after verifyRecovery() (or a rollback) stopped our server, a plain adb client would auto-start an
+    // UNVERIFIED daemon. Outside a shutdown/recovery (which own the server and must not wait on its queue), restart it
+    // through #ensureServer, whose loopback verify must pass first; a poisoned host refuses here, so the lease stays stuck.
+    if (!this.#running && this.#stopping === 0) await this.#ensureServer(adb, timeoutMs);
     return this.#t.run(adb, ["-P", String(this.#serverPort), ...args], { timeoutMs });
   }
   #pinPort(lease, port) {
@@ -1029,8 +1033,16 @@ class BaseHost {
       return { video, control };
     } catch (e) {
       if (e instanceof DeviceHostError) e.message = this.#redact(e.message);
-      if (lease.state === "starting") await this.#stopLease(lease).catch(() => {});
-      else if (lease.stopP) await lease.stopP.catch(() => {});
+      let stopErr = null;
+      if (lease.state === "starting") await this.#stopLease(lease).catch((x) => { stopErr = x; });
+      else if (lease.stopP) await lease.stopP.catch((x) => { stopErr = x; });
+      // L1 review M1: never swallow a failed teardown. A caller that only retries start() must learn the device is stuck
+      // (and needs /reset), so a stuck stop surfaces as TEARDOWN_FAILED carrying the start error as `cause`.
+      if (lease.state === "stuck" || stopErr?.code === "TEARDOWN_FAILED") {
+        const t = new DeviceHostError("TEARDOWN_FAILED", `stream start failed (${e?.code ?? "error"}) and its teardown for ${lease.deviceId} was not confirmed: ${lease.held.join(", ") || "in-flight adb"} still held; POST /reset retries`);
+        t.deviceId = lease.deviceId; t.held = lease.held; t.leaseState = lease.state; t.startCode = e?.code; t.cause = e;
+        throw t;
+      }
       throw e;
     }
   }

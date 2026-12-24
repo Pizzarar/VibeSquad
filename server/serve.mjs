@@ -25,6 +25,7 @@ import {
   setRelayStatus,
 } from "./vibesquad-api.mjs";
 import { startRelayFromSettings } from "./relay-wiring.mjs";
+import { createDeviceRoutes, installDeviceShutdown } from "./device-routes.mjs";
 import {
   authenticate,
   discardPlainHttpPairCode,
@@ -343,8 +344,13 @@ function renderMissingDistHtml() {
 // Lazy so a refused server (SERVER_LOCK_HELD) exits before touching the runner (refreshRunnerRoster) or guest seats.
 let api = null;
 const getApi = () => (api ??= createVibesquadMiddleware(rootDir));
+// @and P3 phone pane: /__vibesquad/device/* has its own owner-only gate (server/device-routes.mjs deviceGate) and runs
+// before the api middleware. Its WebSocket is wired only on the loopback server and the meshnet HTTPS server below.
+const deviceRoutes = createDeviceRoutes();
 
 function handle(req, res) {
+  const device = deviceRoutes.handleHttp(req, res);
+  if (device) return device;
   // Return the promise so guardHandler sees async rejections and answers 500.
   return getApi()(req, res, () => {
     if (req.method !== "GET" && req.method !== "HEAD") {
@@ -449,6 +455,10 @@ export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().mes
     }
     if (path === "/pair/status" && req.method === "GET") return handlePairStatus(req, res); // E4b waiting page poll (cookie-scoped)
     if (path === "/__vibesquad/enter") return handleEnter(req, res);
+    // @and P3: device routes run their own gate (structural 403s for relay, agent headers and Host BEFORE any credential
+    // lookup, then owner-only auth), so they go before the generic authenticate() and its 401.
+    const device = deviceRoutes.handleHttp(req, res);
+    if (device) return device;
     const dev = authenticate(req);
     if (!dev) return originRefusal(req) ? sendCrossSiteRefused(req, res) : sendUnpaired(req, res); // X1-E4b L4: cookie write off-site
     return handle(req, res);
@@ -460,6 +470,7 @@ export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().mes
   // 4.8). RFC 8446 4.4.2 lets a server omit the trust anchor, and every client pins or installs the CA out of band
   // (GET /ca.crt + fingerprint), so none reads it from the chain (@pto V1.4, PLAN_V1_4_CA_COMPAT).
   const httpsServer = createHttpsServer({ key: tls.key, cert: tls.cert }, guardHandler(handleMeshnetHttps));
+  httpsServer.on("upgrade", deviceRoutes.upgradeListener); // TLS only: meshHttpServer has no upgrade listener, so Node drops plain-HTTP upgrades
   const mux = createTcpServer((socket) => {
     socket.once("readable", () => {
       const chunk = socket.read(1);
@@ -486,6 +497,7 @@ if (wantOpen && (await isListening())) {
 }
 
 export const server = createServer(guardHandler(handle));
+server.on("upgrade", deviceRoutes.upgradeListener);
 server.on("error", async (e) => {
   // Lost a race with another launcher: if it is ours, behave like the already-running case.
   if (e.code === "EADDRINUSE" && (await isListening())) {
@@ -627,6 +639,10 @@ if (isMain) {
   }
   getLocalToken();
   installUncaughtGuard();
+  // @and P3: a restart (SIGTERM from restart-runtime / systemd, Ctrl-C) tears the device streams down first, awaited and
+  // bounded, so a stream in progress or still starting leaves no scrcpy launcher or adb forward behind; then the signal
+  // is re-raised (same exit status as before).
+  installDeviceShutdown(() => deviceRoutes.closeAll());
   startLoopLagMonitor("server");
   server.listen(port, "127.0.0.1", async () => {
     // Only the bound server owns the lifecycle. Attach it before opening the shared runner stream for push notifications.
