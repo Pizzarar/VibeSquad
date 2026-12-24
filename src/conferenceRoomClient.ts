@@ -206,4 +206,4 @@ export const conference = {
 export const ROUND_STATUS_LABELS: Record<Round["status"], string> = {
   running: "Running", done: "Complete", stopped: "Stopped", interrupted: "Interrupted by restart",
 };
-export const MARK_INTERRUPTED_CONFIRM = "VibeSquad restarted during this round, so nobody is answering it. Mark it interrupted so you can ask again?";
+export const MARK_INTERRUPTED_CONFIRM = "VibeSquad restarted during this round, so nobody is answering it. The answers so far are kept and you can ask again.";

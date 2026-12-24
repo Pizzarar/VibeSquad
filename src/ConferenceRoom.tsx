@@ -937,9 +937,14 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     if (unlocked) setImageError(text => text === ROUND_IMAGE_BLOCK ? "" : text);
   }, [unlocked]);
 
-  if (!room) return <p className="conf-empty" role={error ? "alert" : "status"}>{error || "Loading room…"}</p>;
   const { lineup, finalizer, finalizerPinned } = room;
   const locked = running || pitching || stopping || busy;
+  // A question whose subject is gone goes away for good; it must not come back later on its own.
+  const askArchive = asking === "archive" && !locked;
+  const askInterrupt = asking !== null && asking !== "archive" && running && room?.relayActive === false && latest?.roundId === asking.interrupt && !stopping
+    ? asking.interrupt : null;
+  useEffect(() => { if (asking && !askArchive && !askInterrupt) setAsking(null); }, [asking, askArchive, askInterrupt]);
+  if (!room) return <p className="conf-empty" role={error ? "alert" : "status"}>{error || "Loading room…"}</p>;
   const problems = running ? [] : seatProblems(lineup, seats);
   const problemNames = problems.map(p => `${p.label} (${p.reason})`).join(", ");
 
@@ -1234,6 +1239,19 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     prefillOverlordChat(targetId, spot);
     setActionNotice({ text: "Added to the Overlord chat draft. Nothing was sent." });
   }
+
+  const archiveAsk = askArchive && (
+    <InPageConfirm key="archive" title={`Archive “${room.title}”?`} yes="Archive" className="conf-ask" testId="conf-archive-confirm" trigger={askedFrom}
+      onConfirm={() => void edit({ archived: true })} onClose={() => setAsking(null)}>
+      {skinOn && mockNav ? "You can bring it back from New conference." : "It leaves the room list. Nothing is deleted."}
+    </InPageConfirm>
+  );
+  const interruptAsk = askInterrupt && (
+    <InPageConfirm title="Mark this round interrupted?" yes="Mark interrupted" className="conf-ask" testId="conf-interrupt-confirm" trigger={askedFrom}
+      onConfirm={() => void markInterrupted(askInterrupt)} onClose={() => setAsking(null)}>
+      {MARK_INTERRUPTED_CONFIRM}
+    </InPageConfirm>
+  );
 
   if (skinOn && mockNav) {
     const activeSeatIndex = selectedSeat !== null && selectedSeat < lineup.length
