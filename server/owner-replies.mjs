@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { withSavedReply } from "./context-chips.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isLiveAgent, isRemovedLane } from "./identity.mjs";
+import { isClientMsgId } from "../runner/runner.mjs";
 
 const lower = v => String(v ?? "").trim().toLowerCase();
 const home = base => base || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
@@ -47,7 +48,8 @@ const validTarget = t => validId(t?.id)
   && [t.ack, t.seen, t.rejected].every(v => v === undefined || validSeq(v));
 const validReply = reply => validSeq(reply?.seq) && validId(reply.agentId)
   && typeof reply.text === "string" && (reply.holder === undefined || validId(reply.holder))
-  && (reply.clientMsgId === undefined || (typeof reply.clientMsgId === "string" && reply.clientMsgId.length > 0 && reply.clientMsgId.length <= 200));
+  && (reply.clientMsgId === undefined || (typeof reply.clientMsgId === "string" && reply.clientMsgId.length > 0 && reply.clientMsgId.length <= 200))
+  && (reply.ledgerSourceMsgId === undefined || (typeof reply.ledgerSourceMsgId === "string" && reply.ledgerSourceMsgId.length > 0 && reply.ledgerSourceMsgId.length <= 200));
 
 function validState(state) {
   if (!validSeq(state?.seq) || !Array.isArray(state.targets) || !state.targets.every(validTarget)) return false;
@@ -198,9 +200,8 @@ export function withReplyLane(scope, run) {
       const target = { ...prev };
       const from = agent.labels?.["vs.handoff-from"];
       const chat = kind === "chat";
-      const msgId = typeof clientMsgId === "string" && clientMsgId.trim() && clientMsgId.trim().length <= 198
-        ? clientMsgId.trim()
-        : undefined;
+      const rawClientMsgId = typeof clientMsgId === "string" ? clientMsgId.trim() : "";
+      const msgId = isClientMsgId(rawClientMsgId) ? rawClientMsgId : undefined;
       if (kind === "adopt" && prev.adopted === from) return;
       // A failed adoption is carried on the next chat/resume only. Retrying
       // the handoff itself must never send the block again.
@@ -248,6 +249,29 @@ export function withReplyLane(scope, run) {
 }
 
 /**
+ * Record the ledger sourceMsgId actually used for a settled reply (e.g. a collision key `c:#<hash>`)
+ * so restart/handoff reconciliation replays against the exact ledger row.
+ */
+export function recordReplySourceMsgId(scope, seq, sourceMsgId) {
+  if (!Number.isSafeInteger(seq) || typeof sourceMsgId !== "string" || !sourceMsgId.trim() || sourceMsgId.trim().length > 200) {
+    return Promise.resolve(false);
+  }
+  const cleanId = sourceMsgId.trim();
+  const file = fileFor(scope);
+  return withFileLock(file, async lock => {
+    const state = read(file, lock);
+    if (!state?.reply || state.reply.seq !== seq) return false;
+    if (state.reply.ledgerSourceMsgId === cleanId) return true;
+    state.reply = { ...state.reply, ledgerSourceMsgId: cleanId };
+    lock.assertOwned();
+    const tmp = file + "." + randomUUID() + ".tmp";
+    writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+    renameSync(tmp, file);
+    return true;
+  }, lockOptions);
+}
+
+/**
  * Read-only snapshot of a lane's W1 reply receipt store (never quarantines or mutates).
  * Returns null when no store exists or the store is invalid.
  */
@@ -257,7 +281,10 @@ export function readReplyReceipt(scope) {
   try { file = fileFor(scope); } catch { return null; }
   const state = read(file, null);
   if (!state) return null;
-  const sourceIdFor = (r) => (r.clientMsgId ? clientSourceId(r.clientMsgId) : replySourceId(state.gen, r.seq));
+  const sourceIdFor = (r) => (
+    r.ledgerSourceMsgId
+      || (r.clientMsgId ? clientSourceId(r.clientMsgId) : replySourceId(state.gen, r.seq))
+  );
   return {
     gen: state.gen ?? null,
     seq: state.seq,

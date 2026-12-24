@@ -22,12 +22,32 @@ export function usesContextChips(teamId, laneId, teamsConfig) {
   return laneControllerOf(teamId, laneId, teamsConfig) === "one-chat";
 }
 
-const isOwnerIntake = (c) => Boolean(
-  c && typeof c === "object"
-  && (c.origin === "owner-intake" || (!c.origin && String(c.kind ?? "") === "ask")),
-);
+function firstOriginStampedAt(commitments) {
+  let earliest = null;
+  for (const c of commitments) {
+    if (c && typeof c === "object" && c.origin === "owner-intake" && typeof c.createdAt === "string" && c.createdAt) {
+      if (earliest === null || cmp(c.createdAt, earliest) < 0) earliest = c.createdAt;
+    }
+  }
+  return earliest;
+}
 
-function latestOwnerCommitment(commitments) {
+function makeOwnerIntakeCheck(commitments) {
+  const firstStamped = firstOriginStampedAt(commitments);
+  return (c) => Boolean(
+    c && typeof c === "object"
+    && (
+      c.origin === "owner-intake"
+      || (
+        !c.origin
+        && String(c.kind ?? "") === "ask"
+        && (firstStamped === null || (typeof c.createdAt === "string" && c.createdAt.length > 0 && cmp(c.createdAt, firstStamped) < 0))
+      )
+    ),
+  );
+}
+
+function latestOwnerCommitment(commitments, isOwnerIntake) {
   const ownerIntakes = commitments.filter(isOwnerIntake);
   if (!ownerIntakes.length) return null;
   let newest = ownerIntakes[0];
@@ -52,7 +72,8 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
   const logSorted = [...logEntries].sort((a, b) => cmp(String(a?.ts), String(b?.ts)) || cmp(String(a?.type), String(b?.type)) || cmp(String(a?.text), String(b?.text)));
   const logLines = logSorted.slice(-CHIPS_MAX_LOG).map((e) => `- [${clip(e.ts, 30)}] ${clip(e.type, 20)}: ${clip(e.text)}`);
 
-  const newestOwner = latestOwnerCommitment(commitments);
+  const isOwnerIntake = makeOwnerIntakeCheck(commitments);
+  const newestOwner = latestOwnerCommitment(commitments, isOwnerIntake);
   const isNewestAsk = (c) => {
     if (!newestOwner || !isOwnerIntake(c)) return false;
     if (newestOwner.sourceMsgId && c.sourceMsgId) {
