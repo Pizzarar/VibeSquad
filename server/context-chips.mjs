@@ -22,6 +22,21 @@ export function usesContextChips(teamId, laneId, teamsConfig) {
   return laneControllerOf(teamId, laneId, teamsConfig) === "one-chat";
 }
 
+function latestOwnerCommitment(commitments) {
+  const valid = commitments.filter((c) => c && typeof c === "object");
+  if (!valid.length) return null;
+  const roots = valid.filter((c) => !c.parentId);
+  const pool = roots.length ? roots : valid;
+  let newest = pool[0];
+  for (let i = 1; i < pool.length; i++) {
+    const cur = pool[i];
+    if (cmp(String(cur.createdAt ?? ""), String(newest.createdAt ?? "")) >= 0) {
+      newest = cur;
+    }
+  }
+  return newest;
+}
+
 /**
  * Build the chip block. Order is fixed (work by workId, workers by id, commitments by id, log by ts/type/text, newest kept)
  * so the same records always give the same bytes. The whole block never exceeds `maxChars`: whole lines are dropped, oldest log first.
@@ -34,8 +49,20 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
   const logSorted = [...logEntries].sort((a, b) => cmp(String(a?.ts), String(b?.ts)) || cmp(String(a?.type), String(b?.type)) || cmp(String(a?.text), String(b?.text)));
   const logLines = logSorted.slice(-CHIPS_MAX_LOG).map((e) => `- [${clip(e.ts, 30)}] ${clip(e.type, 20)}: ${clip(e.text)}`);
 
+  const newestOwner = latestOwnerCommitment(commitments);
+  const isNewestAsk = (c) => {
+    if (!newestOwner) return false;
+    if (newestOwner.sourceMsgId && c.sourceMsgId) {
+      return c.sourceMsgId === newestOwner.sourceMsgId;
+    }
+    return c.id === newestOwner.id;
+  };
   const openCommitments = [...commitments]
-    .filter((c) => c && !TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")))
+    .filter((c) => {
+      if (!c || TERMINAL_COMMITMENT_STATES.has(String(c.state ?? ""))) return false;
+      if (String(c.kind ?? "") === "ask") return isNewestAsk(c);
+      return true;
+    })
     .sort((a, b) => {
       const aHeld = a?.state === "held" ? 0 : 1;
       const bHeld = b?.state === "held" ? 0 : 1;

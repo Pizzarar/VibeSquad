@@ -651,3 +651,63 @@ test("M1 (rn-05df51640d5b): answered terminal state closes plain-question asks, 
   assert.equal(ledger.get(heldAsk.id)?.state, "answered");
   assert.ok(!rec.open.some((c) => c.id === ask.id || c.id === heldAsk.id));
 });
+
+test("Stu16: answered ask excluded on next message, and older unclassified asks drop out of chips while staying in ledger", async (t) => {
+  const { homeDir, sendInput, runCli } = await startK6Server(t);
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: homeDir });
+
+  // Part A: owner msg 1 -> ask -> answered; owner msg 2 -> chips list msg 2's ask only, not msg 1's.
+  assert.equal((await sendInput("rn-lead-mod", { text: "What branch is deployed?", clientMsgId: "stu16-msg-1" })).status, 200);
+  const [ask1] = listCommitments(scope, { sourceMsgId: "stu16-msg-1" }, { rootDir: homeDir });
+  assert.equal(ask1.kind, "ask");
+  await runCli(["answered", ask1.id, "--note", "master", "--team", "vibesquad", "--lane", "mod"]);
+
+  assert.equal((await sendInput("rn-lead-mod", { text: "Is the preview server up?", clientMsgId: "stu16-msg-2" })).status, 200);
+  const [ask2] = listCommitments(scope, { sourceMsgId: "stu16-msg-2" }, { rootDir: homeDir });
+  assert.equal(ask2.kind, "ask");
+
+  const chipsAfterMsg2 = buildContextChips({
+    laneId: "mod",
+    commitments: listCommitments(scope, {}, { rootDir: homeDir }),
+  });
+  assert.match(chipsAfterMsg2, new RegExp(ask2.id));
+  assert.doesNotMatch(chipsAfterMsg2, new RegExp(ask1.id));
+
+  // Part B: leave msg 2's ask UNCLASSIFIED; owner sends msg 3 -> msg 2's older unclassified ask drops out of chips
+  // while remaining in the ledger, and classified kinds (bug/work/etc.) still list as today.
+  const { commitment: bugItem } = await ledger.add({
+    kind: "bug",
+    title: "Keep showing classified bugs",
+    sourceMsgId: "stu16-bug-0",
+    sourceIndex: 0,
+  });
+
+  assert.equal((await sendInput("rn-lead-mod", { text: "What about the sidebar spacing?", clientMsgId: "stu16-msg-3" })).status, 200);
+  const [ask3] = listCommitments(scope, { sourceMsgId: "stu16-msg-3" }, { rootDir: homeDir });
+  assert.equal(ask3.kind, "ask");
+
+  const chipsAfterMsg3 = buildContextChips({
+    laneId: "mod",
+    commitments: listCommitments(scope, {}, { rootDir: homeDir }),
+  });
+  assert.match(chipsAfterMsg3, new RegExp(ask3.id), "newest owner message ask should be listed");
+  assert.match(chipsAfterMsg3, new RegExp(bugItem.id), "classified commitments still list as today");
+  assert.doesNotMatch(chipsAfterMsg3, new RegExp(ask2.id), "older unclassified ask must drop out of chips");
+  assert.doesNotMatch(chipsAfterMsg3, new RegExp(ask1.id), "answered ask must stay excluded");
+
+  // Older unclassified ask stays in the ledger for audit
+  assert.equal(ledger.get(ask2.id)?.state, "noted");
+  assert.equal(ledger.get(ask2.id)?.kind, "ask");
+
+  // Answering msg 3's ask does NOT resurrect msg 2's older unclassified ask in chips
+  await runCli(["answered", ask3.id, "--team", "vibesquad", "--lane", "mod"]);
+  const chipsAfterMsg3Answered = buildContextChips({
+    laneId: "mod",
+    commitments: listCommitments(scope, {}, { rootDir: homeDir }),
+  });
+  assert.match(chipsAfterMsg3Answered, new RegExp(bugItem.id));
+  assert.doesNotMatch(chipsAfterMsg3Answered, new RegExp(ask3.id));
+  assert.doesNotMatch(chipsAfterMsg3Answered, new RegExp(ask2.id));
+  assert.doesNotMatch(chipsAfterMsg3Answered, new RegExp(ask1.id));
+});

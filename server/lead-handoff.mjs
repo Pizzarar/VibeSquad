@@ -519,7 +519,8 @@ function pilotLaneScope(lead, rootDir = REPO_ROOT) {
 
 function openLaneCommitments(teamId, laneId, baseHome) {
   try {
-    return listCommitments({ teamId, laneId }, { open: true }, { rootDir: getBaseHome(baseHome) });
+    // Pass full ledger so buildContextChips can identify the newest owner message even if answered/superseded.
+    return listCommitments({ teamId, laneId }, {}, { rootDir: getBaseHome(baseHome) });
   } catch {
     return [];
   }
