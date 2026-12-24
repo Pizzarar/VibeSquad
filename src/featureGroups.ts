@@ -106,6 +106,7 @@ export function groupCategory(group: Pick<FeatureGroup, "pieces">): FeatureGroup
   return group.pieces.length > 0 && group.pieces.every(p => p.state === "built" || p.state === "live") ? "builtNotLive" : "planned";
 }
 
+const STOPPED_WORK = ["blocked", "parked", "held"];
 /** Two records of one piece: the more urgent state is the piece's state. */
 const URGENCY: PieceState[] = ["waiting", "frozen", "neverStarted", "checking", "building", "built", "idle", "notStarted", "doneNoCode", "live"];
 const moreUrgent = (a: PieceState, b: PieceState) => (URGENCY.indexOf(b) < URGENCY.indexOf(a) ? b : a);
@@ -275,6 +276,36 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     return [w.publish?.sha, extraW.landedSha, extraW.landing?.sha].map(v => low(clean(v))).filter(Boolean);
   };
   const shaMatch = (a: string, b: string) => !!a && !!b && (a.startsWith(b) || b.startsWith(a));
+  const workRunIds = (w: SchedulerWork): Set<string> => {
+    const out = new Set<string>();
+    const wMeta = w as SchedulerWork & { runId?: unknown; attemptId?: unknown };
+    for (const v of [wMeta.runId, wMeta.attemptId]) if (low(v)) out.add(low(v));
+    for (const att of w.dispatch?.attempts ?? []) {
+      const aMeta = att as { runId?: unknown; attemptId?: unknown; id?: unknown };
+      for (const v of [aMeta.runId, aMeta.attemptId, aMeta.id]) if (low(v)) out.add(low(v));
+    }
+    return out;
+  };
+  const historyRecsOfWork = (w: SchedulerWork, id: string) => {
+    const shas = workShasOf(w);
+    const runs = workRunIds(w);
+    const canonId = canonical(id);
+    return historyUnits.filter(u => {
+      const uWork = low(clean(u.workId));
+      if (uWork) return uWork === id;
+      const uSha = low(clean(u.landedSha));
+      const uUnit = low(clean(u.unit));
+      return uUnit === id
+        || (!!uUnit && canonical(uUnit) === canonId)
+        || [u.runId, u.attemptId].some(v => !!low(v) && runs.has(low(v)))
+        || (shas.length > 0 && !!uSha && shas.some(s => shaMatch(uSha, s)));
+    });
+  };
+  const hasLandingInRecs = (recs: typeof historyUnits) => {
+    const landedAt = Math.max(0, ...recs.map(u => u.landedAt ?? 0));
+    const builtAt = Math.max(0, ...recs.map(u => u.builtAt ?? 0));
+    return landedAt > 0 && landedAt >= builtAt;
+  };
   const recsForUnit = (recs: typeof historyUnits, unitId: string) => {
     if (!unitId) return recs;
     const w = works.get(unitId);
@@ -394,11 +425,23 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     return planned.get(unit) || featureName(m ? labels(m).job : "") || featureName(works.get(unit)?.nextAction) || featureName(unit);
   };
 
+  // With no agent to go by, the work item's own record speaks. A landing only history knows is added below.
+  const recordedState = (w: SchedulerWork | undefined): PieceState => {
+    if (w?.publish?.state === "published" || w?.retired?.outcome === "merged") {
+      return liveAllowedForWork(w.workId) ? "live" : "built";
+    }
+    const st = low(w?.state);
+    if (st === "done") return "built";
+    if (st === "queued") return "notStarted";
+    if (isCheckingWorkState(st)) return "checking";
+    return "idle";
+  };
+
   const addRow = (key: string, name: string, state: PieceState, row?: FeatureRow) => {
     const agentIds = row?.agentIds ?? [], items = row?.actionableItems ?? [];
     const own = key.startsWith("feat:") ? key.slice(5) : "";
     const keyUnit = canonical(low(/^(?:unit:|wt:[^/]+\/|work:|next:[^:]*:)(.+)$/.exec(key)?.[1]));
-    const keyPromise = /^(?:work:)?promise:(.+)$/.exec(key)?.[1];
+    const keyPromise = low(/^(?:work:)?promise:(.+)$/.exec(key)?.[1]);
     const rowPromise = promiseKey(row?.promiseIds?.[0] ?? row?.promiseGroups?.[0] ?? keyPromise) || (promiseOfWork.get(keyUnit) ?? "");
     const draft = (k: string, title: string, st: PieceState, unit: string, ids: string[], mine: ActionableItem[]): Draft => {
       const l = linksOf(ids);
@@ -448,17 +491,6 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       if (st === "error" || badges.get(id)?.frozen || row!.errors.some(e => e.id === id)) return "frozen";
       return st === "running" || st === "initializing" ? "building" : "idle";
     };
-    // With no agent to go by, the work item's own record speaks. A landing only history knows is added below.
-    const recordedState = (w: SchedulerWork | undefined): PieceState => {
-      if (w?.publish?.state === "published" || w?.retired?.outcome === "merged") {
-        return liveAllowedForWork(w.workId) ? "live" : "built";
-      }
-      const st = low(w?.state);
-      if (st === "done") return "built";
-      if (st === "queued") return "notStarted";
-      if (isCheckingWorkState(st)) return "checking";
-      return "idle";
-    };
     const isFinishedWork = (w: SchedulerWork | undefined): boolean =>
       !!w && (w.publish?.state === "published" || w.retired?.outcome === "merged" || low(w.state) === "done");
     const split = [...units].map(([unit, ids]) => {
@@ -466,7 +498,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       const mine = items.filter(a => (a.kind === "ask-agent" ? ids.includes(a.id) : low(a.id) === unit));
       const states = ids.map(stateOfAgent);
       if (mine.some(a => a.kind !== "ask-agent")) states.push("waiting");
-      else if (w && ["blocked", "parked", "held"].includes(low(w.state))) states.push("frozen");
+      else if (w && STOPPED_WORK.includes(low(w.state))) states.push("frozen");
       const st = states.length
         ? (isFinishedWork(w) && states.every(s => s === "idle") ? recordedState(w) : states.reduce(moreUrgent))
         : recordedState(w);
@@ -554,6 +586,8 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   const openSince = timing.todayStartEtMs - OPEN_ROW_MS;
   const seenPromises = new Set(drafts.map(d => d.promise).filter(Boolean)), seenFeatures = new Set(drafts.map(d => d.feature).filter(Boolean));
   for (const [unit, recs] of byUnit) {
+    // Skip alias keys populated only via another unit's workId; that workId's own entry emits the piece (with accurate live state).
+    if (recs.every(u => !!low(u.workId) && canonical(low(u.workId)) !== unit)) continue;
     const l = linkOfUnit(recs);
     if (!(l.promise ? seenPromises.has(l.promise) : seenFeatures.has(l.feature)) || drafts.some(d => d.unit === unit)) continue;
     const landedAt = Math.max(0, ...recs.map(u => u.landedAt ?? 0)), builtAt = Math.max(0, ...recs.map(u => u.builtAt ?? 0));
@@ -561,6 +595,48 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (!landedAt && !builtAt && lastAt < openSince) continue; // Tried and left: nothing was built.
     put({ key: `unit:${unit}`, title: planned.get(unit) || featureName(unit) || unit, state: builtAt > landedAt ? "built" : landedAt ? (landedUnit(unit) ? "live" : "built") : "idle",
       rowKey: null, agentIds: [], actionableItems: [], unit, summary: false, openPromise: !!l.promise && openPromises.has(l.promise), ...l });
+  }
+
+  // An open work item with nobody on it can have no row of its own (e.g. a hidden lane). It joins its feature on the page, so the feature
+  // never reads as all built. It never adds a feature, never crosses a clashing promise/feature, never downgrades a live piece, and matches
+  // history landings by workId/unit/runId/attemptId/landedSha (the same links isLiveWork checks).
+  const landedPromises = new Set(promises.filter(p => p.state === "landed").map(p => promiseKey(p.proposalId)));
+  for (const [id, w] of works) {
+    const st = recordedState(w);
+    if (id.startsWith("promise:") || st === "built" || st === "live") continue;
+    const ownPromise = promiseOfWork.get(id) ?? "";
+    const recs = historyRecsOfWork(w, id);
+    const compatible = (u: (typeof historyUnits)[number]) => !ownPromise || !promiseKey(u.promiseId) || promiseKey(u.promiseId) === ownPromise;
+    const compatRecs = recs.filter(compatible);
+    const compatUnitRecs = (byUnit.get(canonical(id)) ?? []).filter(compatible);
+    const l = linkOfUnit([...compatUnitRecs, ...compatRecs]);
+    const promise = ownPromise || l.promise;
+    if (landedPromises.has(promise) && !openPromises.has(promise)) continue;
+    if (hasLandingInRecs(compatRecs)) continue;
+    const names = new Set([canonical(id), ...compatRecs.map(u => canonical(low(u.unit)))].filter(Boolean));
+    const candidate = { promise, feature: l.feature };
+    const known = drafts.find(d => names.has(d.unit) && !clash(d, { ...d, ...candidate }));
+    if (!known && !(promise ? seenPromises.has(promise) : seenFeatures.has(l.feature))) continue;
+    if (known && known.state !== "built") continue; // Already open, or already live (never downgrade).
+    const baseKey = `work:${id}`;
+    const itemKey = known
+      ? known.key
+      : drafts.some(x => x.key === baseKey && clash(x, { ...x, ...candidate }))
+        ? `${baseKey}#${promise || l.feature || "open"}`
+        : baseKey;
+    put({
+      key: itemKey,
+      title: titleOf(id, []) || id,
+      state: STOPPED_WORK.includes(low(w.state)) ? "frozen" : st,
+      rowKey: null,
+      agentIds: [],
+      actionableItems: [],
+      unit: known?.unit ?? canonical(id),
+      summary: false,
+      openPromise: !!promise && openPromises.has(promise),
+      ...l,
+      promise,
+    });
   }
 
   // Idle writers that carry a unit or feature label. Without a time limit every worker ever parked would come back.
@@ -610,6 +686,8 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const recs = rawRecs.filter(u => {
       const uWork = low(clean(u.workId));
       const uSha = low(clean(u.landedSha));
+      const uProm = promiseKey(u.promiseId);
+      if (d.promise && uProm && uProm !== d.promise) return false;
       if (matchedWork && uWork && uWork !== low(matchedWork.workId)) return false;
       if (!matchedWork && d.unit && uWork && canonical(uWork) !== d.unit) return false;
       if (workShas.length > 0 && uSha && !workShas.some(s => shaMatch(uSha, s))) return false;
