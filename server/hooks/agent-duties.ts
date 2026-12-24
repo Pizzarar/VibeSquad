@@ -1455,16 +1455,16 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
       ? { ok: true }
       : { ok: false, detail: `issuer ${issuer} is not owner or Squad Overlord` };
   }
-  if (!paseo) return { ok: false, detail: `hub lead unverifiable for ${issuer} (runner unavailable)` };
+  if (!paseo) return { ok: false, detail: `hub lead unverifiable (${issuer}: runner unavailable)` };
   let entries: Array<{ agent: AgentSnap }>;
   try {
     ({ entries } = await paseo.agents.list({ includeBackground: true, filter: { includeBackground: true } }));
   } catch (err) {
-    const msg = String((err as Error)?.message ?? err).split("\n")[0].slice(0, 120);
-    return { ok: false, detail: `hub lead unverifiable for ${issuer} (roster error: ${msg || "unavailable"})` };
+    const msg = String((err as Error)?.message ?? err).split("\n")[0].slice(0, 80);
+    return { ok: false, detail: `hub lead unverifiable (${issuer}: ${msg || "roster unavailable"})` };
   }
   if (!isLiveOverlordWinner(entries.map((e: { agent: AgentSnap }) => e.agent), loadTeams(), team, issuer)) {
-    return { ok: false, detail: `hub lead unverifiable for ${issuer} (not the sole live Overlord for team ${team})` };
+    return { ok: false, detail: `hub lead unverifiable (${issuer}: not sole live Overlord)` };
   }
   return { ok: true };
 }
@@ -1503,7 +1503,7 @@ async function independentDecision(
   }
   if (issued > now) return { ok: false, detail: `decision ${ref} is in the future` };
   if (now - issued >= REVIEW_OVERRIDE_MAX_WINDOW_MS) {
-    return { ok: false, detail: `decision ${ref} expired (older than 12h max window)` };
+    return { ok: false, detail: `expired (>12h max window)` };
   }
   const teams = loadTeams();
   const canonicalizeLane = (value: string) => canonicalOverrideLane(value, teams, team);
@@ -1517,20 +1517,20 @@ async function independentDecision(
       try { row = JSON.parse(line); } catch { continue; }
       if (row?.ts !== ref) continue;
       if (row.type !== "decision") {
-        lastDetail = `log entry ${ref} has type=${String(row.type || "unknown")}, expected decision`;
+        lastDetail = `type=${String(row.type || "unknown")}, expected decision`;
         continue;
       }
       if (typeof row.agent !== "string" || !row.agent) {
-        lastDetail = `decision ${ref} has no issuer`;
+        lastDetail = `decision has no issuer`;
         continue;
       }
       if (row.agent === caller) {
-        lastDetail = `decision ${ref} is self-issued by caller ${caller}`;
+        lastDetail = `self-issued by caller ${caller}`;
         continue;
       }
       const parsed = parseReviewOverrideAuth(row.text);
       if (!parsed) {
-        lastDetail = `decision ${ref} is malformed; expected caller=${caller} lane=${canonLane} (or standing lanes=<prefix*> until=<ISO UTC>)`;
+        lastDetail = `malformed; expected caller=${caller} lane=${canonLane}`;
         continue;
       }
       const checkNow = Date.now();
@@ -1538,22 +1538,22 @@ async function independentDecision(
       if (!matched) {
         if ("caller" in parsed) {
           if (parsed.caller !== caller || canonicalizeLane(parsed.lane) !== canonLane) {
-            lastDetail = `decision ${ref} scope mismatch: got caller=${parsed.caller} lane=${parsed.lane}, expected caller=${caller} lane=${canonLane}`;
+            lastDetail = `expected caller=${caller} lane=${canonLane} (got ${parsed.caller}/${parsed.lane})`;
           } else {
-            lastDetail = `decision ${ref} expired (caller-bound records expire after ${Math.round(REVIEW_DECISION_TTL_MS / 60_000)} minutes)`;
+            lastDetail = `expired (${Math.round(REVIEW_DECISION_TTL_MS / 60_000)}m TTL)`;
           }
         } else {
           const untilMs = Date.parse(parsed.until);
           if (!reviewOverrideLaneMatches(parsed.lanes, canonLane)) {
-            lastDetail = `decision ${ref} lane mismatch: window lanes=${parsed.lanes} does not cover lane=${canonLane}`;
+            lastDetail = `window lanes=${parsed.lanes} excludes lane=${canonLane}`;
           } else if (!Number.isFinite(untilMs) || untilMs <= issued || untilMs - issued > REVIEW_OVERRIDE_MAX_WINDOW_MS) {
-            lastDetail = `decision ${ref} window invalid or exceeds 12h cap (until=${parsed.until})`;
+            lastDetail = `window invalid or >12h cap (until=${parsed.until})`;
           } else if (checkNow >= untilMs) {
-            lastDetail = `decision ${ref} expired (window ended at ${parsed.until})`;
+            lastDetail = `expired (window ended ${parsed.until})`;
           } else if (parsed.model && parsed.model !== pinnedModel) {
-            lastDetail = `decision ${ref} model mismatch: window allows model=${parsed.model}, got ${pinnedModel || "none"}`;
+            lastDetail = `model mismatch: allows ${parsed.model}, got ${pinnedModel || "none"}`;
           } else {
-            lastDetail = `decision ${ref} did not match expected caller=${caller} lane=${canonLane}`;
+            lastDetail = `expected caller=${caller} lane=${canonLane}`;
           }
         }
         continue;
@@ -1561,25 +1561,25 @@ async function independentDecision(
       // M1 (idea-2992): require BOTH the write-time verified authority stamp AND the live issuer check.
       const expectedAuthority = row.agent.startsWith("rn-") ? "overlord" : "owner";
       if (row.reviewOverrideAuthority !== expectedAuthority) {
-        return { ok: false, detail: `decision ${ref} lacks verified ${expectedAuthority} authority stamp` };
+        return { ok: false, detail: `missing ${expectedAuthority} authority stamp` };
       }
       const issuerCheck = await reviewDecisionIssuer(paseo, team, row.agent);
       if (!issuerCheck.ok) {
-        return { ok: false, detail: issuerCheck.detail || `hub lead unverifiable for ${row.agent}` };
+        return { ok: false, detail: issuerCheck.detail || `hub lead unverifiable (${row.agent})` };
       }
       const verified = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now(), canonicalizeLane });
       if (!verified) {
-        return { ok: false, detail: `decision ${ref} expired during verification` };
+        return { ok: false, detail: `expired during verification` };
       }
       const model = "model" in parsed ? parsed.model : "";
       return { ok: true, kind: verified, model };
     }
   } catch {
-    return { ok: false, detail: `team ${team} log unreadable while checking decision ${ref}` };
+    return { ok: false, detail: `team ${team} log unreadable` };
   } finally {
     input.destroy();
   }
-  return { ok: false, detail: lastDetail || `decision ${ref} not found in team ${team} log (expected caller=${caller} lane=${canonLane})` };
+  return { ok: false, detail: lastDetail || `not found; expected caller=${caller} lane=${canonLane}` };
 }
 
 /** idea-3041: max completed code Review FAIL rounds on a branch before requiring a split, needs-you, or Overlord/owner override ref. */
@@ -5044,7 +5044,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 ? `resolved launch model is empty; standing window requires model=${requiredModel}`
                 : `resolved launch model ${finalModel} does not match standing window model=${requiredModel}`)
             : "";
-          const finalGrant = mismatch
+          const finalGrant: Record<string, string> = mismatch
             ? { caller: grant.caller, reason: grant.reason, auth: "", ref: "", cause: "invalid-decision", detail }
             : { caller: grant.caller, reason: grant.reason, auth: grant.auth, ref: grant.ref, cause: "" };
           logProfileMetric(

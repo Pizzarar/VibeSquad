@@ -1860,3 +1860,157 @@ test("idea-3172: an owner grant:<id> ref never authorizes a Review provider/mode
   assert.equal(posts.length, 0);
   assert.ok(liveGrant(`grant:${grant.id}`), "not consumed");
 });
+
+test("idea-3614 B4: lane @code/id canonicalization, cross-team fail-closed, removed/ambiguous fail-closed", async t => {
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  const bugLaneId = "bug-chaser";
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [
+      {
+        id: team,
+        lanes: [
+          { id: team },
+          { id: lane },
+          { id: bugLaneId, name: "Bug Chaser", code: "bug" },
+          { id: "removed-lane", code: "oldb", state: "removed" },
+          { id: "dup-a", code: "dup" },
+          { id: "dup-b", code: "dup" },
+        ],
+      },
+      {
+        id: "other-team",
+        lanes: [{ id: "other-team" }, { id: "other-only", code: "oth" }],
+      },
+    ],
+  }));
+
+  const bugCaller = { id: "rn-bug-b4", role: "worker", lane: bugLaneId, team };
+  const bugCodeCaller = { id: "rn-bug-code-b4", role: "worker", lane: "@bug", team };
+  const bugImpl = { ...implementer, id: "rn-bug-impl", labels: { ...implementer.labels, lane: bugLaneId } };
+  const { spawn, posts, setPaseo } = rig(t, bugCaller);
+  const { spawn: spawnCode, posts: postsCode, setPaseo: setPaseoCode } = rig(t, bugCodeCaller);
+  const api = roster(hubAgent, bugImpl);
+  setPaseo(api);
+  setPaseoCode(api);
+
+  // @code in decision matches canonical lane id on caller.
+  assert.deepEqual(parseReviewOverrideAuth("review-override-auth caller=rn-bug-b4 lane=@bug"), {
+    caller: "rn-bug-b4", lane: "@bug", note: "",
+  });
+  assert.equal(parseReviewOverrideAuth("review-override-auth caller=@rn-bug-b4 lane=@bug"), null);
+  assert.equal(formatReviewOverrideAuth({ caller: bugCaller.id, lane: "@bug" }), `review-override-auth caller=${bugCaller.id} lane=@bug`);
+
+  const refAtCode = logDecision(hub.id, `review-override-auth caller=${bugCaller.id} lane=@bug`);
+  await spawn({ provider, model, overrideReason: reason, overrideAuthRef: refAtCode });
+  assert.equal(posts.length, 1);
+
+  // Bare code in decision matches canonical lane id on caller.
+  const refBareCode = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=bug`);
+  await spawn({ provider, model, overrideReason: reason, overrideAuthRef: refBareCode });
+  assert.equal(posts.length, 2);
+
+  // Canonical lane id in decision matches @code on caller.
+  const refCanonForCode = logDecision(hub.id, `review-override-auth caller=${bugCodeCaller.id} lane=${bugLaneId}`);
+  await spawnCode({ provider, model, overrideReason: reason, overrideAuthRef: refCanonForCode });
+  assert.equal(postsCode.length, 1);
+
+  // Standing window prefix glob matches @code caller via its canonical id.
+  const now = Date.now();
+  const refWindow = logDecision("owner", `review-override-auth lanes=bug-* until=${new Date(now + 2 * 60 * 60_000).toISOString()} model=${model}`, new Date(now - 60_000).toISOString());
+  await spawnCode({ provider, model, overrideReason: reason, overrideAuthRef: refWindow });
+  assert.equal(postsCode.length, 2);
+
+  // Cross-team code, removed lane code, and ambiguous code all fail closed.
+  const refCrossTeam = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=other-only`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refCrossTeam }), refused);
+  const refCrossTeamCode = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=@oth`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refCrossTeamCode }), refused);
+  const refRemoved = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=@oldb`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refRemoved }), refused);
+  const refDup = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=@dup`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refDup }), refused);
+
+  // Canonicalization does not waive writer-family or allow non-Overlord issuer.
+  const peer = { id: "rn-bug-lead", labels: { team, lane: bugLaneId, role: "lead" } };
+  setPaseo(roster(hubAgent, peer, bugImpl));
+  const refPeer = logDecision(peer.id, `review-override-auth caller=${bugCaller.id} lane=@bug`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refPeer }), refused);
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refAtCode, labels: { writer: provider } }),
+    { code: "REVIEW_WAITS_WRITER_FAMILY" },
+  );
+  assert.equal(posts.length, 2);
+});
+
+test("idea-3614 B4: reviewOverrideGrant falls back team from caller before unassigned and still fails closed", async () => {
+  const overlord = { kind: "agent", id: "rn-h", role: "lead", overlord: true, team };
+  for (const emptyTeam of ["", undefined, "unassigned"]) {
+    const g = await reviewOverrideGrant({ caller: overlord, team: emptyTeam, reason });
+    assert.equal(g.auth, "overlord");
+    assert.equal(g.cause, "");
+  }
+  const wrongTeam = await reviewOverrideGrant({ caller: overlord, team: "other-team", reason });
+  assert.equal(wrongTeam.cause, "missing-auth");
+  assert.match(wrongTeam.detail, /does not match target team other-team/);
+
+  const noTeam = await reviewOverrideGrant({ caller: { kind: "agent", id: "rn-no-team", role: "lead", overlord: true, team: "" }, team: "unassigned", reason });
+  assert.equal(noTeam.cause, "missing-auth");
+  assert.match(noTeam.detail, /has no Squad team/);
+
+  const unassignedSelf = await reviewOverrideGrant({ caller: { kind: "agent", id: "rn-ua", role: "lead", overlord: true, team: "unassigned" }, team: "unassigned", reason });
+  assert.equal(unassignedSelf.cause, "missing-auth");
+  assert.match(unassignedSelf.detail, /has no Squad team/);
+});
+
+test("idea-3614 B4: specific refusal text (expected caller/lane, hub lead unverifiable, expired) and pin-only hints", async t => {
+  const { VS_TOOLS } = await import("../server/mcp/tools.mjs");
+  const { spawn, setPaseo } = rig(t);
+  setPaseo(roster(hubAgent, implementer));
+
+  // Scope mismatch names expected caller=<id> lane=<id>.
+  const wrongRef = logDecision("owner", `review-override-auth caller=rn-other lane=elsewhere`);
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: wrongRef }),
+    (err) => {
+      assert.equal(err.code, "REVIEW_OVERRIDE_UNAUTHORIZED");
+      assert.match(err.message, /expected caller=rn-w lane=feature/);
+      assert.match(err.message, /provider\/model pin only/);
+      return true;
+    },
+  );
+  assert.match(audit().at(-1).text, /cause=invalid-decision .*detail="expected caller\\u003drn-w lane\\u003dfeature/);
+  assert.match(audit().at(-1).reviewOverride.detail, /expected caller=rn-w lane=feature \(got rn-other\/elsewhere\)/);
+
+  // Expired caller-bound decision names expired.
+  const expiredRef = logDecision("owner", directive, new Date(Date.now() - 20 * 60_000).toISOString());
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: expiredRef }),
+    (err) => {
+      assert.equal(err.code, "REVIEW_OVERRIDE_UNAUTHORIZED");
+      assert.match(err.message, /expired/);
+      return true;
+    },
+  );
+  assert.match(audit().at(-1).text, /cause=invalid-decision .*expired/);
+
+  // Unavailable/conflicting hub roster names hub lead unverifiable.
+  const hubRef = logDecision(hub.id, directive);
+  setPaseo({ agents: { list: async () => { throw new Error("roster down"); } } });
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: hubRef }),
+    (err) => {
+      assert.equal(err.code, "REVIEW_OVERRIDE_UNAUTHORIZED");
+      assert.match(err.message, /hub lead unverifiable/);
+      return true;
+    },
+  );
+  assert.match(audit().at(-1).text, /cause=invalid-decision .*hub lead unverifiable/);
+
+  // MCP tool description and CLI help both clarify provider/model pin only and pair verdict form.
+  assert.match(VS_TOOLS.spawn_worker.description, /provider\/model pin only/);
+  const vsSource = readFileSync(join(process.cwd(), "cli", "vs.mjs"), "utf8");
+  assert.match(vsSource, /overrideAuthRef authorizes a provider\/model pin only/);
+  assert.match(vsSource, /vs verdict <id1> <id2> --branch <b> --cwd <w>/);
+});
