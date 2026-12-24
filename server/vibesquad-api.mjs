@@ -4606,9 +4606,11 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return handleBrainstormSummary(req, res, rootDir);
       case "/__vibesquad/vs-log":
         return handleVsLog(req, res, opts, rootDir);
+      // The page calls /unstick/ask: a server from before the list existed does not know that path, so it cannot close everything unasked.
+      case "/__vibesquad/unstick/ask":
       case "/__vibesquad/unstick": // owner-only: POST is gated above (isOwner for every non-GET)
         if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
-        return readBody(req).then((body) => unstick({ confirmRestart: body?.confirmRestart === true })).then((r) => sendJson(res, 200, r), (e) => sendCaughtError(req, res, e, "unstick")); // idea-249 L2: a bad body stays 400
+        return readBody(req).then((body) => unstick({ close: body?.close, confirmRestart: body?.confirmRestart === true })).then((r) => sendJson(res, 200, r), (e) => sendCaughtError(req, res, e, "unstick")); // idea-249 L2: a bad body stays 400
       case "/__vibesquad/restart-runner": // owner-only (same guard as Unstick): park live turns cleanly, then restart the runner
         if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
         return forceRestartRunner().then((r) => sendJson(res, 200, r), (e) => sendServerError(res, e, "restart-runner")); // idea-249

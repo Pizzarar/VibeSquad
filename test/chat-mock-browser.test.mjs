@@ -423,7 +423,7 @@ for (const theme of ["dark", "light"]) {
       await page.getByRole("checkbox", { name: "Crunch mode", exact: true }).first().waitFor();
       await page.getByTestId("settings-nav-about").click();
       await page.getByRole("button", { name: "Restart agent service", exact: true }).waitFor();
-      assert.match(await page.getByTestId("settings-unstick").innerText(), /including ones that are not part of VibeSquad/);
+      assert.match(await page.getByTestId("settings-unstick").innerText(), /Nothing closes until you choose/);
     });
   });
 }

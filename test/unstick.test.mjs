@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { computeKillSet, forceRestartRunner, listProcesses, unstick } from '../server/unstick.mjs';
+import { computeKillSet, forceRestartRunner, listProcesses, ownScript, unstick } from '../server/unstick.mjs';
 import { restartRunnerNow } from '../server/runner-supervisor.mjs';
 
 const P = (pid, ppid, cmd, name = 'node.exe') => ({ pid, ppid, name, cmd, startedMs: 1 });
@@ -46,12 +46,13 @@ function setup(healthy) {
   return { home, killed, calls, opts };
 }
 
-test('snapshot is written, only the stray is killed, healthy runner is not restarted', async () => {
+test('snapshot is written, a request without a pick closes nothing, healthy runner is not restarted', async () => {
   const { home, killed, calls, opts } = setup(true);
   try {
     const r = await unstick(opts);
-    assert.deepEqual(killed, [500]);
-    assert.equal(r.killed.length, 1);
+    assert.deepEqual(killed, []);
+    assert.deepEqual(r.killed, []);
+    assert.deepEqual(r.found.others.map((p) => p.pid), [500]);
     assert.equal(calls.restart, 0);
     assert.ok(existsSync(r.snapshot));
     const snap = JSON.parse(readFileSync(r.snapshot, 'utf8'));
@@ -60,11 +61,12 @@ test('snapshot is written, only the stray is killed, healthy runner is not resta
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('unhealthy runner triggers a restart', async () => {
-  const { home, calls, opts } = setup(false);
+test('unhealthy runner restarts on the first press, with nothing closed', async () => {
+  const { home, killed, calls, opts } = setup(false);
   try {
     const r = await unstick(opts);
     assert.equal(calls.restart, 1);
+    assert.deepEqual(killed, []);
     assert.equal(r.runner.restarted, true);
     assert.equal(r.runner.healthy, true);
   } finally { rmSync(home, { recursive: true, force: true }); }
@@ -92,7 +94,7 @@ test('hung runner without confirm is spared and reports needsRestart', async () 
   const h = hung(false);
   try {
     const r = await h.run();
-    assert.deepEqual(h.killed, [500]);
+    assert.deepEqual(h.killed, []);
     assert.equal(r.runner.needsRestart, true);
     assert.equal(r.runner.restarted, false);
     assert.equal(h.restarts(), 0);
@@ -105,7 +107,7 @@ test('hung runner with confirm is killed, lock/discovery cleared, restarted', as
   const h = hung(true);
   try {
     const r = await h.run();
-    assert.deepEqual(h.killed, [500, 200]);
+    assert.deepEqual(h.killed, [200], 'the restart yes covers the runner only');
     assert.equal(r.runner.needsRestart, false);
     assert.equal(r.runner.restarted, true);
     assert.equal(r.runner.healthy, true);
@@ -343,5 +345,171 @@ test('unstick({confirmRestart:true}) concurrent with restartRunnerNow: one kill 
     assert.equal(starts.length, 1, `exactly one startOwned, got ${starts.length}`);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---- hub-unstick-asks: list first, close only what the owner picked ----
+const HOME = '/home/u/.vibesquad';
+const ROOT = '/home/u/projects/VibeSquad';
+const OLD_SERVER = `/usr/bin/node ${HOME}/worktrees/VibeSquad/some-unit/server/serve.mjs`;
+
+test('ownScript: only a full path to our own server or runner is ours; anything uncertain is not', () => {
+  const own = (cmd) => ownScript(cmd, { home: HOME, root: ROOT });
+  assert.equal(own(OLD_SERVER), 'server');
+  assert.equal(own(`node ${HOME}/runtime/server/serve.mjs --port 1`), 'server');
+  assert.equal(own(`node ${HOME}/runtime/runner/server.mjs --home x`), 'runner');
+  assert.equal(own(`node ${ROOT}/server/serve.mjs`), 'server');
+  assert.equal(ownScript(String.raw`"C:\Program Files\nodejs\node.exe" "c:\Users\U\.vibesquad\runtime\server\serve.mjs"`, { home: String.raw`C:\Users\u\.vibesquad`, root: ROOT }), 'server');
+  for (const cmd of [
+    'node server/serve.mjs', // relative: could be any project's
+    'node /home/u/projects/other/server/serve.mjs',
+    `node ${HOME}/worktrees/OtherProject/unit/server/serve.mjs`, // another project's worktree in our folder
+    '/usr/bin/node /home/u/projects/VibeSquad-fork/server/serve.mjs',
+    `node ${HOME}/worktrees/VibeSquad/unit/packages/x/server/serve.mjs`,
+    `node ${HOME}/worktrees/VibeSquad/../Other/server/serve.mjs`,
+    `node ${ROOT}/scripts/run-tests.mjs`,
+    `node /home/u/other/tool.js ${ROOT}/server/serve.mjs`, // only mentions ours
+    `node -e x ${ROOT}/server/serve.mjs`,
+    `node --require /home/u/other/hook.js ${ROOT}/server/serve.mjs`,
+    `python ${ROOT}/server/serve.mjs`,
+    'node', '', null,
+  ]) assert.equal(own(cmd), null, String(cmd));
+});
+
+/** A machine with one VibeSquad leftover (510), two other programs (500, 520) and the usual spared set. `edit` changes the second listing. */
+function pickSetup() {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'vs-unstick-'));
+  const at = (pid, cmd, startedMs = 1_000_000) => ({ ...P(pid, 1, cmd), startedMs });
+  const state = {
+    list: [
+      ...procs.filter((p) => p.pid !== 500),
+      at(500, '/usr/bin/node /home/u/game/node_modules/.bin/vite --token=hunter2'),
+      at(510, `/usr/bin/node ${home}/worktrees/VibeSquad/old-unit/server/serve.mjs`),
+      at(520, 'node -e setInterval(()=>{},1e9)'),
+    ],
+  };
+  const closed = [];
+  const opts = {
+    home, selfPid: 100, list: () => state.list, closePid: (pid) => closed.push(pid), killPid: () => assert.fail('a pick never closes a whole tree'),
+    cwdOf: (pid) => (pid === 500 ? '/home/u/game' : null), runnerHealthy: () => true, restartRunner: () => assert.fail('healthy runner'),
+  };
+  const set = (pid, change) => { state.list = state.list.map((p) => (p.pid === pid ? { ...p, ...change } : p)); };
+  return { closed, state, set, run: (extra) => unstick({ ...opts, ...extra }), done: () => rmSync(home, { recursive: true, force: true }) };
+}
+
+test('first press lists ours and others with name, folder and pid, closes nothing, and never sends the command line', async () => {
+  const m = pickSetup();
+  try {
+    const r = await m.run();
+    assert.deepEqual(m.closed, []);
+    assert.deepEqual(r.found.ours.map((p) => [p.pid, p.name]), [[510, 'VibeSquad server']]);
+    assert.match(r.found.ours[0].folder, /worktrees\/VibeSquad\/old-unit$/);
+    assert.deepEqual(r.found.others.map((p) => [p.pid, p.name, p.folder]), [[500, 'vite', '/home/u/game'], [520, 'Node program', null]]);
+    assert.doesNotMatch(JSON.stringify(r), /hunter2/);
+  } finally { m.done(); }
+});
+
+test('an old-style or malformed request closes nothing', async () => {
+  const m = pickSetup();
+  try {
+    for (const extra of [{ confirmRestart: false }, { confirmRestart: true }, { close: null }, { close: true }, { close: 'all' }, { close: {} }, { close: [] }, { close: [500, '510', null, {}] }, { close: [{ pid: 500 }, { pid: 510, startedMs: 1_000_000 }] }]) {
+      const r = await m.run(extra);
+      assert.equal(r.ok, true);
+      assert.deepEqual(r.killed, [], JSON.stringify(extra));
+    }
+    assert.deepEqual(m.closed, []);
+  } finally { m.done(); }
+});
+
+test('only the picked programs close; an unticked one is left and stays on the list', async () => {
+  const m = pickSetup();
+  try {
+    const { found } = await m.run();
+    const r = await m.run({ close: found.ours });
+    assert.deepEqual(m.closed, [510]);
+    assert.deepEqual(r.killed, [{ pid: 510, name: 'VibeSquad server' }]);
+    assert.deepEqual(r.found.ours, []);
+    assert.deepEqual(r.found.others.map((p) => p.pid), [500, 520]);
+    await m.run({ close: [found.others[0], found.others[0]] });
+    assert.deepEqual(m.closed, [510, 500], 'a repeated pick closes once');
+  } finally { m.done(); }
+});
+
+test('a reused pid is left alone: other command, other start time, or a start time that is no longer known', async () => {
+  for (const change of [{ cmd: 'node /home/u/work/app.js' }, { startedMs: 1_060_000 }, { startedMs: null }]) {
+    const m = pickSetup();
+    try {
+      const { found } = await m.run();
+      m.set(500, change);
+      const r = await m.run({ close: [found.others[0]] });
+      assert.deepEqual(m.closed, [], JSON.stringify(change));
+      assert.deepEqual(r.skipped, [{ pid: 500, why: 'changed' }]);
+    } finally { m.done(); }
+  }
+});
+
+test('the same process still closes when its start time reads a second apart, or is unknown both times', async () => {
+  const m = pickSetup();
+  try {
+    m.set(520, { startedMs: null });
+    const { found } = await m.run();
+    m.set(500, { startedMs: 1_001_000 });
+    await m.run({ close: found.others });
+    assert.deepEqual(m.closed, [500, 520]);
+  } finally { m.done(); }
+});
+
+test('a pick that is gone, or that VibeSquad now uses, is left alone; so is a spared pid sent by hand', async () => {
+  const m = pickSetup();
+  try {
+    const { found } = await m.run();
+    m.state.list = m.state.list.filter((p) => p.pid !== 510);
+    m.set(500, { ppid: 200 }); // now under the runner
+    const r = await m.run({ close: [...found.ours, ...found.others.slice(0, 1), { ...found.others[0], pid: 200 }, { ...found.others[0], pid: 100 }] });
+    assert.deepEqual(m.closed, []);
+    assert.deepEqual(r.skipped.map((s) => s.pid), [510, 500, 200, 100]);
+  } finally { m.done(); }
+});
+
+test('the list used to close is made after the slow health check', async () => {
+  const m = pickSetup();
+  try {
+    const { found } = await m.run();
+    await m.run({ close: [found.others[0]], runnerHealthy: async () => { m.set(500, { cmd: 'node reused.js' }); return true; } });
+    assert.deepEqual(m.closed, []);
+  } finally { m.done(); }
+});
+
+test('a program that will not close is reported and stays on the list', async () => {
+  const m = pickSetup();
+  try {
+    const { found } = await m.run();
+    const r = await m.run({ close: found.others, closePid: (pid) => { throw Object.assign(new Error('x'), { code: pid === 500 ? 'EPERM' : 'ESRCH' }); } });
+    assert.deepEqual(r.killed, []);
+    assert.deepEqual(r.skipped, [{ pid: 500, why: 'failed' }, { pid: 520, why: 'changed' }]);
+    assert.deepEqual(r.found.others.map((p) => p.pid), [500]);
+  } finally { m.done(); }
+});
+
+test('both unstick paths are owner-only: POST without the local token is 403', async () => {
+  const { createVibesquadMiddleware } = await import('../server/vibesquad-api.mjs');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'vs-unstick-route-'));
+  const prev = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = path.join(dir, '.vibesquad');
+  const repo = path.join(dir, 'repo');
+  mkdirSync(repo, { recursive: true });
+  const mw = createVibesquadMiddleware(repo);
+  const server = http.createServer((req, res) => mw(req, res, () => { res.statusCode = 404; res.end(); }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    for (const route of ['unstick', 'unstick/ask']) {
+      const r = await fetch(`http://127.0.0.1:${server.address().port}/__vibesquad/${route}`, { method: 'POST' });
+      assert.equal(r.status, 403, route);
+    }
+    assert.equal(existsSync(path.join(dir, '.vibesquad', 'logs')), false, 'refused before anything is listed');
+  } finally {
+    await new Promise((r) => server.close(r));
+    prev === undefined ? delete process.env.VIBESQUAD_HOME : (process.env.VIBESQUAD_HOME = prev);
+    rmSync(dir, { recursive: true, force: true });
   }
 });

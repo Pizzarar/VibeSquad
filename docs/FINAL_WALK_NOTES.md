@@ -66,7 +66,7 @@ Also fixed and tested in test/chat-mock-browser.test.mjs (dark and light): Setti
 Left:
 - Chat | the Secure input menu item's tooltip still says "0600 temp file" | src/Composer.tsx:945, src/BoringComposerBar.tsx:48 | plain words in the new look (test/secret-input.test.mjs pins the Composer one)
 - Settings, Team | "Reset to disk" and the id, path and token fields are still technical | src/TeamSettingsModal.tsx | plain words in the new look
-- Settings, About | Unstick closes every other Node program on the computer, not only VibeSquad's; the text now says so | server/unstick.mjs:87 | decide whether it should ask first
+- Settings, About | Done (hub-unstick-asks): Unstick lists what it found and closes only what is picked | server/unstick.mjs | nothing
 - Project rail | Delete folder uses the browser's own box | src/ShellV2ProjectRail.tsx | in-page confirm
 - Not walked: the rail on Home, the rail with folders, controls inside the other Settings sections, Apply to Promise in chat (shows on hover, the script could not reach it), Search chats
 

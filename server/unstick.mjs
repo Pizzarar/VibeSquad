@@ -1,12 +1,14 @@
-// "Unstick VibeSquad": snapshot every node process, kill the strays, restart the runner if it is unhealthy.
-// The kill set is the explicit complement of a spare set: the serving VS server and its ancestors and descendants, the runner and
+// "Unstick VibeSquad": list the node processes that could be closed, close only the ones the owner picked from that list, and
+// restart the runner if it is unhealthy. A request that names no processes closes none.
+// The kill set (what may be offered at all) is the explicit complement of a spare set: the serving VS server and its ancestors and descendants, the runner and
 // its whole tree (every agent), the runner's child ledger, VS MCP servers, Playwright MCP, Paseo, everything below those, and every
 // ancestor of any of them (taskkill /T on a wrapper parent would take a spared child down with it).
 // When unsure (no/partial process list, unrecognised tree member) a process is spared, never killed.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { readChildren } from "../runner/children.mjs";
 import { pidAlive, readLock } from "../runner/lock.mjs";
 import { readDiscovery, runnerHome } from "./backend/runner-client.mjs";
@@ -88,6 +90,78 @@ export function computeKillSet(procs, { selfPid = process.pid, roots = [] } = {}
   return { kill, spared: [...why].map(([pid, reason]) => ({ pid, why: reason })) };
 }
 
+// ---- What the page shows, and how a picked process is recognised again ----
+
+/** Splits a command line on spaces, keeping "quoted parts" whole (Windows quotes paths; ps does not). */
+const words = (cmd) => [...String(cmd ?? "").matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
+const slashed = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+const baseName = (p) => slashed(p).split("/").pop();
+const isAbsolute = (p) => /^(\/|[a-z]:\/)/i.test(slashed(p));
+// Node flags followed by a separate value, so the value is not mistaken for the script.
+const VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file", "--title", "--input-type"]);
+const INLINE_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-pe"]);
+
+/** The script a node command line runs; null when it runs none (inline code, a bare node). */
+function scriptOf(cmd) {
+  const w = words(cmd);
+  for (let i = 1; i < w.length; i++) {
+    if (INLINE_FLAGS.has(w[i])) return null;
+    if (VALUE_FLAGS.has(w[i])) i++;
+    else if (!w[i].startsWith("-")) return w[i];
+  }
+  return null;
+}
+
+/**
+ * "server" / "runner" when the command line proves this is VibeSquad's own server or runner, else null. Strict on purpose: the
+ * script must come straight after node, as a full path to exactly that file in this install, the live runtime copy or a VibeSquad
+ * worktree. A relative path, a flag first, a ".." or a folder that merely has VibeSquad in its name is not proof.
+ */
+export function ownScript(cmd, { home = join(homedir(), ".vibesquad"), root = resolve(import.meta.dirname, "..") } = {}) {
+  const [node, script] = words(cmd);
+  if (!NODE_IMAGE.test(baseName(node)) || !script || !isAbsolute(script)) return null;
+  const fold = (p) => (/^[a-z]:/i.test(p) ? p.toLowerCase() : p); // Windows paths ignore case
+  const path = fold(slashed(script));
+  if (path.split("/").includes("..")) return null;
+  const file = /\/(server\/serve|runner\/server)\.mjs$/.exec(path);
+  if (!file) return null;
+  const dir = path.slice(0, file.index);
+  const trees = fold(slashed(join(home, "worktrees", "VibeSquad")));
+  const unit = dir.startsWith(`${trees}/`) ? dir.slice(trees.length + 1) : "";
+  const ours = [root, join(home, "runtime")].some((r) => fold(slashed(r)) === dir) || (unit !== "" && !unit.includes("/"));
+  return ours ? (file[1] === "server/serve" ? "server" : "runner") : null;
+}
+
+const sigOf = (cmd) => createHash("sha256").update(String(cmd ?? "")).digest("hex").slice(0, 32);
+// ps gives whole seconds counted back from "now", so the same process can read a second or two apart between listings.
+const START_TOLERANCE_MS = 3000;
+
+/** Is the process now at this pid the one the page listed? Same command and, where the system tells, same start time. */
+function sameProcess(p, want) {
+  if (want.sig !== sigOf(p.cmd)) return false;
+  const a = p.startedMs ?? null;
+  const b = want.startedMs ?? null;
+  if (a === null || b === null) return a === b;
+  return Math.abs(a - b) <= START_TOLERANCE_MS;
+}
+
+/** Working folder of a pid where the system tells (Linux), else null. */
+function cwdOfPid(pid) {
+  try { return readlinkSync(`/proc/${pid}/cwd`); } catch { return null; }
+}
+
+/** One row for the page. Never the raw command line: arguments can hold secrets. */
+function describe(p, own, cwdOf) {
+  const script = scriptOf(p.cmd);
+  const pkg = script && /\/node_modules\/(?:\.bin\/)?((?:@[^/]+\/)?[^/]+)(?!.*\/node_modules\/)/.exec(slashed(script))?.[1];
+  const name = own ? `VibeSquad ${own}` : pkg || (script ? baseName(script) : "Node program");
+  const folder = own ? slashed(words(p.cmd)[1]).replace(/\/(server|runner)\/[^/]+$/, "") : cwdOf(p.pid) || (script && isAbsolute(script) ? slashed(script).replace(/\/[^/]*$/, "") : null);
+  return { pid: p.pid, startedMs: p.startedMs ?? null, sig: sigOf(p.cmd), name: name.slice(0, 80), folder: folder || null };
+}
+
+/** Closes one process only. Not killTree: that takes the whole group or tree, which can hold programs the owner did not pick. */
+const closeOnly = (pid) => process.kill(pid, "SIGKILL");
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitDead(pid, alive, ms) {
   const end = Date.now() + ms;
@@ -99,14 +173,21 @@ async function waitDead(pid, alive, ms) {
 }
 
 /**
- * Runs the whole thing. Everything environmental is injectable: `list`, `killPid`, `runnerHealthy`, `restartRunner`, `alive`, `now`.
- * Returns { ok, killed: [{pid, cmd}], snapshot, runner: { healthy, restarted, ... } }, or { ok: false, error } and nothing killed.
+ * Runs the whole thing. `close` is the owner's pick, rows of an earlier `found` ({ pid, startedMs, sig }). Each is closed only if a
+ * fresh listing still offers it and it is still the same process. Without `close` nothing is closed. `confirmRestart` is the
+ * separate yes to stopping a hung runner. Everything environmental is injectable: `list`, `killPid` (hung runner's tree),
+ * `closePid` (one picked process), `cwdOf`, `runnerHealthy`, `restartRunner`, `alive`, `now`.
+ * Returns { ok, killed: [{pid, name}], skipped: [{pid, why}], found: { ours, others }, snapshot, runner: { healthy, restarted, ... } },
+ * where `found` is what could still be closed, or { ok: false, error } and nothing killed.
  */
 export async function unstick({
   home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"),
   selfPid = process.pid,
   list = () => listProcesses(),
-  killPid = (pid) => killTree(pid, { sync: true }),
+  killPid,
+  closePid = killPid ?? closeOnly,
+  cwdOf = cwdOfPid,
+  close,
   backend,
   runnerHealthy,
   restartRunner,
@@ -120,6 +201,10 @@ export async function unstick({
   const be = backend ?? sharedRunnerBackend();
   const healthy = runnerHealthy ?? (() => be.rc.healthy());
   const restart = restartRunner ?? ((opts) => ownerRestart(be, opts));
+  const killRunner = killPid ?? ((pid) => killTree(pid, { sync: true }));
+  const check = () => Promise.race([Promise.resolve(healthy()).catch(() => false), new Promise((r) => setTimeout(() => r(false), healthTimeoutMs).unref?.())]);
+  // Can take seconds, so it comes before the listing: nothing slow may sit between listing the processes and closing them.
+  const wasHealthy = await check();
   let procs;
   try {
     procs = list();
@@ -132,8 +217,6 @@ export async function unstick({
   const disc = readDiscovery(rHome);
   const runnerPid = disc?.pid;
   const ledger = readChildren(rHome).map((r) => r.pid);
-  const check = () => Promise.race([Promise.resolve(healthy()).catch(() => false), new Promise((r) => setTimeout(() => r(false), healthTimeoutMs).unref?.())]);
-  const wasHealthy = await check();
   const hung = !wasHealthy && Number.isInteger(runnerPid) && alive(runnerPid); // alive pid that does not answer: a start would wait on its lock forever
 
   const roots = [runnerPid, ...ledger].filter(Number.isInteger);
@@ -143,11 +226,33 @@ export async function unstick({
   mkdirSync(dir, { recursive: true });
   const snapshot = join(dir, `unstick-${ts}.json`);
   const nodes = procs.filter((p) => NODE_IMAGE.test(p.name));
-  writeFileSync(snapshot, JSON.stringify({ at: now().toISOString(), selfPid, runnerPid: runnerPid ?? null, runnerHealthy: wasHealthy, runnerHung: hung, confirmRestart, node: nodes, wouldKill: kill.map((p) => p.pid), spared }, null, 2));
+  writeFileSync(snapshot, JSON.stringify({ at: now().toISOString(), selfPid, runnerPid: runnerPid ?? null, runnerHealthy: wasHealthy, runnerHung: hung, confirmRestart, close: Array.isArray(close) ? close.map((c) => c?.pid ?? null) : null, node: nodes, wouldKill: kill.map((p) => p.pid), spared }, null, 2));
 
-  const killed = [];
+  const found = { ours: [], others: [] };
+  const rows = new Map();
   for (const p of kill) {
-    try { killPid(p.pid); killed.push({ pid: p.pid, cmd: String(p.cmd).slice(0, 200) }); } catch { /* already gone */ }
+    const own = ownScript(p.cmd, { home });
+    const row = describe(p, own, cwdOf);
+    rows.set(p.pid, row);
+    found[own ? "ours" : "others"].push(row);
+  }
+  const killed = [];
+  const skipped = [];
+  const picks = new Map((Array.isArray(close) ? close : []).filter((c) => Number.isInteger(c?.pid)).map((c) => [c.pid, c]));
+  for (const [pid, want] of picks) {
+    const p = kill.find((k) => k.pid === pid);
+    if (!p || !sameProcess(p, want)) {
+      skipped.push({ pid, why: "changed" }); // gone, now in use by VibeSquad, or another program has its pid
+      continue;
+    }
+    try {
+      closePid(pid);
+      killed.push({ pid, name: rows.get(pid).name });
+    } catch (e) {
+      skipped.push({ pid, why: e?.code === "ESRCH" ? "changed" : "failed" });
+      if (e?.code !== "ESRCH") continue; // still running: keep it on the list
+    }
+    for (const k of ["ours", "others"]) found[k] = found[k].filter((row) => row.pid !== pid);
   }
   let restarted = false;
   let healthyNow = wasHealthy;
@@ -165,7 +270,7 @@ export async function unstick({
         // Kill the runner tree only if the pid still looks like the runner (pids get reused), then clear what blocks a fresh start.
         const rp = procs.find((p) => p.pid === runnerPid);
         if (rp && RUNNER_CMD.test(rp.cmd ?? "")) {
-          try { killPid(runnerPid); killed.push({ pid: runnerPid, cmd: String(rp.cmd).slice(0, 200) }); } catch { /* gone */ }
+          try { killRunner(runnerPid); killed.push({ pid: runnerPid, name: "VibeSquad runner" }); } catch { /* gone */ }
           dead = await waitDead(runnerPid, alive, deadTimeoutMs);
         } else {
           dead = !alive(runnerPid) ? true : false;
@@ -188,7 +293,7 @@ export async function unstick({
     restarted = dead && healthyNow;
     if (!restarted && !note) note = "runner did not come back healthy";
   }
-  return { ok: true, killed, snapshot, runner: { healthy: healthyNow, wasHealthy, hung, needsRestart, restarted, pid: runnerPid ?? null, ...(note ? { note } : {}) } };
+  return { ok: true, killed, skipped, found, snapshot, runner: { healthy: healthyNow, wasHealthy, hung, needsRestart, restarted, pid: runnerPid ?? null, ...(note ? { note } : {}) } };
 }
 
 /**
