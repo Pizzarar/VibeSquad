@@ -61,7 +61,7 @@ test("station takeover keeps attention (no Promise track column), labels concept
     assert.equal(await decideBtn.isVisible(), true);
     assert.equal(await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).count(), 0);
     assert.equal(await monitor.isVisible(), false);
-    for (const name of ["Playtest", "Phone play", "Dial Room", "Soundboard"]) {
+    for (const name of ["Playtest", "Dial Room", "Soundboard"]) {
       await strip.getByRole("button", { name, exact: true }).click();
       const body = panel.locator(".shell-v2-station-body");
       const card = body.getByTestId("station-concept");

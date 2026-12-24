@@ -1,0 +1,1069 @@
+// Live Android phone screen with touch, pinch, keyboard, and role control (@and P4, idea-2868).
+// Implemented live Android device streaming with touch and keyboard control — Thanks to scrcpy by Genymobile (Romain Vimont).
+// Implemented the browser decode and input bridge protocol for device streaming — Thanks to ws-scrcpy by NetrisTV.
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type WheelEvent as ReactWheelEvent,
+} from "react";
+import {
+  buildStreamWsUrl,
+  buildWsProtocols,
+  checkWebCodecsSupport,
+  classifyHttpFailure,
+  DEFAULT_MAX_TEXT_BYTES,
+  DEVICE_API_PREFIX,
+  formatDeviceLabel,
+  isValidDeviceId,
+  mapClientPointToNormalized,
+  mapKeyboardEventToInput,
+  MAX_DECODE_QUEUE_SIZE,
+  nextReconnectDelayMs,
+  parseDeviceListResponse,
+  parseServerMessage,
+  parseSessionResponse,
+  parseVideoFrame,
+  PointerSlotTracker,
+  sanitizePlainText,
+  shouldAutoReconnect,
+  splitTextChunks,
+  type ClientInputMessage,
+  type DeviceInfo,
+  type PanePhase,
+} from "./phonePaneLogic";
+import "./phone-pane.css";
+
+const HTTP_TIMEOUT_MS = 10_000;
+const PING_INTERVAL_MS = 20_000;
+
+async function deviceFetch(
+  path: string,
+  init: { method?: "GET" | "POST"; signal?: AbortSignal } = {},
+): Promise<{ status: number; ok: boolean; body: Record<string, unknown> | null }> {
+  const ctl = new AbortController();
+  const onOuterAbort = () => ctl.abort();
+  if (init.signal) {
+    if (init.signal.aborted) ctl.abort();
+    else init.signal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  const timer = window.setTimeout(() => ctl.abort(), HTTP_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${DEVICE_API_PREFIX}${path}`, {
+      method: init.method ?? "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: ctl.signal,
+    });
+    let body: Record<string, unknown> | null = null;
+    try {
+      const parsed: unknown = await res.json();
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        body = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Non-JSON error response
+    }
+    return { status: res.status, ok: res.ok, body };
+  } finally {
+    window.clearTimeout(timer);
+    init.signal?.removeEventListener("abort", onOuterAbort);
+  }
+}
+
+function statusPillInfo(phase: PanePhase): { text: string; tone: "live" | "warn" | "err" | "idle" } {
+  switch (phase) {
+    case "live": return { text: "Live · In control", tone: "live" };
+    case "view_only": return { text: "Live · View only", tone: "warn" };
+    case "connecting": return { text: "Connecting…", tone: "idle" };
+    case "reconnecting": return { text: "Reconnecting…", tone: "warn" };
+    case "loading": return { text: "Loading…", tone: "idle" };
+    case "stuck": return { text: "Reset needed", tone: "err" };
+    case "auth_refused": return { text: "Access refused", tone: "err" };
+    case "tools_missing": return { text: "Tools missing", tone: "err" };
+    case "unsupported": return { text: "Unsupported", tone: "err" };
+    case "no_device": return { text: "No device", tone: "idle" };
+    case "ended": return { text: "Disconnected", tone: "idle" };
+    case "ready": return { text: "Ready", tone: "idle" };
+  }
+}
+
+export function PhonePane(_props: { project?: string; screenId?: string; artifactId?: string }) {
+  const codecsSupport = useMemo(
+    () =>
+      checkWebCodecsSupport({
+        isSecureContext: typeof window !== "undefined" ? window.isSecureContext : true,
+        VideoDecoder: typeof VideoDecoder !== "undefined" ? VideoDecoder : undefined,
+        EncodedVideoChunk: typeof EncodedVideoChunk !== "undefined" ? EncodedVideoChunk : undefined,
+      }),
+    [],
+  );
+
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [selectedId, setSelectedId] = useState<string>("");
+  const [isFake, setIsFake] = useState<boolean>(false);
+  const [phase, setPhase] = useState<PanePhase>(() => (codecsSupport.supported ? "loading" : "unsupported"));
+  const [statusMessage, setStatusMessage] = useState<string>(() =>
+    codecsSupport.supported ? "Looking for connected Android devices…" : codecsSupport.reason,
+  );
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
+  const [role, setRole] = useState<"controller" | "viewer" | null>(null);
+  const [controllerState, setControllerState] = useState<{ held: boolean; you: boolean }>({ held: false, you: false });
+  const [streamName, setStreamName] = useState<string | null>(null);
+  const [videoSize, setVideoSize] = useState<{ width: number; height: number } | null>(null);
+  const [frameCount, setFrameCount] = useState<number>(0);
+  const [maxTextBytes, setMaxTextBytes] = useState<number>(DEFAULT_MAX_TEXT_BYTES);
+  const [screenFocused, setScreenFocused] = useState<boolean>(false);
+  const [textDraft, setTextDraft] = useState<string>("");
+  const [resetting, setResetting] = useState<boolean>(false);
+  const [reconnectAttempt, setReconnectAttempt] = useState<number>(0);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const screenRef = useRef<HTMLDivElement | null>(null);
+  const leaveFocusRef = useRef<HTMLButtonElement | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const decoderRef = useRef<VideoDecoder | null>(null);
+  const waitingKeyRef = useRef<boolean>(true);
+  const videoSizeRef = useRef<{ width: number; height: number } | null>(null);
+  const pointersRef = useRef<PointerSlotTracker>(new PointerSlotTracker());
+  const roleRef = useRef<"controller" | "viewer" | null>(null);
+  const unmountedRef = useRef<boolean>(false);
+  const userDisconnectedRef = useRef<boolean>(false);
+  const connectSeqRef = useRef<number>(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const pingTimerRef = useRef<number | null>(null);
+  const pingIdRef = useRef<number>(1);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const endedReasonRef = useRef<string | null>(null);
+
+  const sendJson = useCallback((msg: ClientInputMessage | { t: "ping"; id: number } | { t: "claim" } | { t: "release" }): boolean => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const releaseAllPointers = useCallback(() => {
+    const active = pointersRef.current.releaseAll();
+    for (const pt of active) {
+      sendJson({ t: "touch", a: "up", p: pt.p, x: pt.x, y: pt.y, pressure: 0 });
+    }
+  }, [sendJson]);
+
+  const clearTimers = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (pingTimerRef.current !== null) {
+      window.clearInterval(pingTimerRef.current);
+      pingTimerRef.current = null;
+    }
+  }, []);
+
+  const closeDecoder = useCallback(() => {
+    const dec = decoderRef.current;
+    decoderRef.current = null;
+    waitingKeyRef.current = true;
+    if (dec && dec.state !== "closed") {
+      try {
+        dec.close();
+      } catch {
+        // Already closed
+      }
+    }
+  }, []);
+
+  const closeActiveConnection = useCallback((releaseTouches = true) => {
+    clearTimers();
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+      activeAbortRef.current = null;
+    }
+    if (releaseTouches) releaseAllPointers();
+    const ws = wsRef.current;
+    wsRef.current = null;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        try {
+          ws.close(1000, "client disconnect");
+        } catch {
+          // Ignore close errors
+        }
+      }
+    }
+    closeDecoder();
+  }, [clearTimers, closeDecoder, releaseAllPointers]);
+
+  const configureDecoder = useCallback((codec: string, width: number, height: number) => {
+    closeDecoder();
+    const canvas = canvasRef.current;
+    if (canvas) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    videoSizeRef.current = { width, height };
+    setVideoSize({ width, height });
+    waitingKeyRef.current = true;
+
+    if (typeof VideoDecoder !== "function") return;
+    try {
+      const dec = new VideoDecoder({
+        output: (frame: VideoFrame) => {
+          try {
+            const c = canvasRef.current;
+            if (!c) return;
+            if (c.width !== frame.displayWidth && frame.displayWidth > 0) c.width = frame.displayWidth;
+            if (c.height !== frame.displayHeight && frame.displayHeight > 0) c.height = frame.displayHeight;
+            const ctx = c.getContext("2d");
+            if (ctx) {
+              ctx.drawImage(frame, 0, 0, c.width, c.height);
+            }
+            if (!unmountedRef.current) {
+              setFrameCount((n) => n + 1);
+            }
+          } finally {
+            frame.close();
+          }
+        },
+        error: (err: DOMException) => {
+          if (unmountedRef.current) return;
+          waitingKeyRef.current = true;
+          setErrorNotice(`Video decoder error: ${sanitizePlainText(err?.message || "decode failed", 120)}`);
+        },
+      });
+      dec.configure({ codec, optimizeForLatency: true });
+      decoderRef.current = dec;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not configure video decoder";
+      setErrorNotice(sanitizePlainText(msg, 160));
+    }
+  }, [closeDecoder]);
+
+  const decodeVideoFrame = useCallback((buf: ArrayBuffer) => {
+    const parsed = parseVideoFrame(buf);
+    if (!parsed) return;
+    const dec = decoderRef.current;
+    if (!dec || dec.state !== "configured") return;
+    if (waitingKeyRef.current && !parsed.keyframe) return;
+    if (dec.decodeQueueSize >= MAX_DECODE_QUEUE_SIZE) {
+      if (!parsed.keyframe) {
+        waitingKeyRef.current = true;
+        return;
+      }
+      if (dec.decodeQueueSize >= MAX_DECODE_QUEUE_SIZE * 2) return;
+    }
+    try {
+      const chunk = new EncodedVideoChunk({
+        type: parsed.keyframe ? "key" : "delta",
+        timestamp: parsed.pts,
+        data: parsed.data,
+      });
+      dec.decode(chunk);
+      if (parsed.keyframe) waitingKeyRef.current = false;
+    } catch (err) {
+      waitingKeyRef.current = true;
+      const msg = err instanceof Error ? err.message : "decode error";
+      setErrorNotice(sanitizePlainText(msg, 140));
+    }
+  }, []);
+
+  const connectToDevice = useCallback(async (deviceId: string, attempt = 0) => {
+    if (!codecsSupport.supported || unmountedRef.current || !isValidDeviceId(deviceId)) return;
+    userDisconnectedRef.current = false;
+    endedReasonRef.current = null;
+    const seq = ++connectSeqRef.current;
+    closeActiveConnection(false);
+
+    setPhase(attempt > 0 ? "reconnecting" : "connecting");
+    setReconnectAttempt(attempt);
+    setStatusMessage(attempt > 0 ? `Reconnecting (attempt ${attempt + 1})…` : "Starting phone stream…");
+    setErrorNotice(null);
+    setRole(null);
+    roleRef.current = null;
+    setControllerState({ held: false, you: false });
+    setFrameCount(0);
+
+    const ctl = new AbortController();
+    activeAbortRef.current = ctl;
+
+    const scheduleRetry = (opts: { httpStatus?: number; errorCode?: string; endedReason?: string; wsCloseCode?: number; message?: string }) => {
+      if (unmountedRef.current || seq !== connectSeqRef.current) return;
+      const canRetry = shouldAutoReconnect({
+        stationClosed: unmountedRef.current,
+        userDisconnected: userDisconnectedRef.current,
+        httpStatus: opts.httpStatus,
+        errorCode: opts.errorCode,
+        endedReason: opts.endedReason,
+        wsCloseCode: opts.wsCloseCode,
+        attempt,
+      });
+      if (!canRetry) {
+        if (opts.httpStatus) {
+          const info = classifyHttpFailure(opts.httpStatus, opts.errorCode);
+          setPhase(info.phase);
+          setStatusMessage(opts.message || info.label);
+        } else if (opts.errorCode === "TEARDOWN_FAILED") {
+          setPhase("stuck");
+          setStatusMessage("The previous phone stream did not finish closing. Reset it to reconnect.");
+        } else {
+          setPhase("ended");
+          setStatusMessage(opts.message || "Stream ended.");
+        }
+        return;
+      }
+      const delay = nextReconnectDelayMs(attempt);
+      if (delay === null) {
+        setPhase("ended");
+        setStatusMessage("Could not reconnect to the device. Try connecting again.");
+        return;
+      }
+      setPhase("reconnecting");
+      setStatusMessage(`${opts.message || "Connection lost."} Retrying in ${Math.round(delay / 1000)}s…`);
+      reconnectTimerRef.current = window.setTimeout(() => {
+        if (!unmountedRef.current && seq === connectSeqRef.current && !userDisconnectedRef.current) {
+          void connectToDevice(deviceId, attempt + 1);
+        }
+      }, delay);
+    };
+
+    // Mint a fresh single-use stream token for EVERY connection attempt.
+    let sessionResp: { status: number; ok: boolean; body: Record<string, unknown> | null };
+    try {
+      sessionResp = await deviceFetch(`/${encodeURIComponent(deviceId)}/session`, { method: "POST", signal: ctl.signal });
+    } catch {
+      if (unmountedRef.current || seq !== connectSeqRef.current || userDisconnectedRef.current) return;
+      scheduleRetry({ message: "Could not reach the VibeSquad server." });
+      return;
+    }
+
+    if (unmountedRef.current || seq !== connectSeqRef.current || userDisconnectedRef.current) return;
+
+    if (!sessionResp.ok) {
+      const code = sanitizePlainText(sessionResp.body?.code, 64) || undefined;
+      const serverMsg = sanitizePlainText(sessionResp.body?.error, 200) || undefined;
+      const info = classifyHttpFailure(sessionResp.status, code);
+      if (!info.reconnectable) {
+        setPhase(info.phase);
+        setStatusMessage(info.label);
+        if (serverMsg && info.phase !== "stuck") setErrorNotice(serverMsg);
+        return;
+      }
+      scheduleRetry({ httpStatus: sessionResp.status, errorCode: code, message: info.label });
+      return;
+    }
+
+    const session = parseSessionResponse(sessionResp.body);
+    if (!session) {
+      scheduleRetry({ message: "Server returned an invalid stream session." });
+      return;
+    }
+
+    let wsUrl: string;
+    let protocols: [string, string];
+    try {
+      wsUrl = buildStreamWsUrl(window.location, deviceId);
+      protocols = buildWsProtocols(session.token, session.protocol);
+    } catch (err) {
+      setPhase("ended");
+      setStatusMessage(err instanceof Error ? err.message : "Invalid stream address.");
+      return;
+    }
+
+    // Token is passed strictly via Sec-WebSocket-Protocol and never stored in state, DOM, logs, or URL.
+    const ws = new WebSocket(wsUrl, protocols);
+    ws.binaryType = "arraybuffer";
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      if (unmountedRef.current || seq !== connectSeqRef.current) {
+        ws.close(1000, "stale");
+        return;
+      }
+      setReconnectAttempt(0);
+      setStatusMessage("Connected. Waiting for video…");
+      pingTimerRef.current = window.setInterval(() => {
+        sendJson({ t: "ping", id: pingIdRef.current++ });
+      }, PING_INTERVAL_MS);
+    };
+
+    ws.onmessage = (ev: MessageEvent) => {
+      if (unmountedRef.current || seq !== connectSeqRef.current) return;
+      if (ev.data instanceof ArrayBuffer) {
+        decodeVideoFrame(ev.data);
+        return;
+      }
+      if (typeof ev.data !== "string") return;
+      const msg = parseServerMessage(ev.data);
+      if (!msg) return;
+      switch (msg.t) {
+        case "hello":
+          setMaxTextBytes(msg.maxTextBytes);
+          break;
+        case "config":
+          if (msg.name) setStreamName(msg.name);
+          configureDecoder(msg.codec, msg.width, msg.height);
+          setPhase(roleRef.current === "viewer" ? "view_only" : "live");
+          setStatusMessage(roleRef.current === "viewer" ? "View-only stream active." : "Streaming live.");
+          break;
+        case "role": {
+          const prevRole = roleRef.current;
+          if (prevRole === "controller" && msg.role !== "controller") {
+            releaseAllPointers();
+          }
+          roleRef.current = msg.role;
+          setRole(msg.role);
+          setPhase((cur) => (cur === "live" || cur === "view_only" ? (msg.role === "controller" ? "live" : "view_only") : cur));
+          break;
+        }
+        case "controller":
+          setControllerState({ held: msg.held, you: msg.you });
+          break;
+        case "error":
+          setErrorNotice(`${msg.code}: ${msg.message}`);
+          if (msg.code === "TEARDOWN_FAILED") {
+            endedReasonRef.current = "TEARDOWN_FAILED";
+          }
+          break;
+        case "ended":
+          endedReasonRef.current = msg.reason;
+          setStatusMessage(`Stream ended (${msg.reason}).`);
+          break;
+        case "pong":
+          break;
+      }
+    };
+
+    ws.onerror = () => {
+      // onclose handles cleanup and reconnect
+    };
+
+    ws.onclose = (ev: CloseEvent) => {
+      if (seq !== connectSeqRef.current) return;
+      clearTimers();
+      releaseAllPointers();
+      closeDecoder();
+      wsRef.current = null;
+      if (unmountedRef.current) return;
+      if (userDisconnectedRef.current) {
+        setPhase("ended");
+        setStatusMessage("Disconnected.");
+        return;
+      }
+      const endedReason = endedReasonRef.current ?? undefined;
+      if (endedReason === "TEARDOWN_FAILED") {
+        setPhase("stuck");
+        setStatusMessage("The phone stream did not finish closing. Reset it to reconnect.");
+        return;
+      }
+      if (endedReason === "SCRCPY_NOT_INSTALLED" || endedReason === "ADB_NOT_FOUND") {
+        setPhase("tools_missing");
+        setStatusMessage("Android tools (adb or scrcpy) are not installed on this device host.");
+        return;
+      }
+      scheduleRetry({
+        endedReason,
+        wsCloseCode: ev.code,
+        message: endedReason ? `Stream ended (${endedReason}).` : "Stream disconnected.",
+      });
+    };
+  }, [clearTimers, closeActiveConnection, closeDecoder, codecsSupport.supported, configureDecoder, decodeVideoFrame, releaseAllPointers, sendJson]);
+
+  const loadDevices = useCallback(async (opts: { autoConnect?: boolean; preferId?: string } = {}) => {
+    if (!codecsSupport.supported || unmountedRef.current) return;
+    setPhase("loading");
+    setStatusMessage("Checking for connected Android devices…");
+    setErrorNotice(null);
+
+    let resp: { status: number; ok: boolean; body: Record<string, unknown> | null };
+    try {
+      resp = await deviceFetch("/list");
+    } catch {
+      if (unmountedRef.current) return;
+      setPhase("ended");
+      setStatusMessage("Could not reach the VibeSquad device service.");
+      return;
+    }
+
+    if (unmountedRef.current) return;
+    if (!resp.ok) {
+      const code = sanitizePlainText(resp.body?.code, 64) || undefined;
+      const info = classifyHttpFailure(resp.status, code);
+      setPhase(info.phase);
+      setStatusMessage(info.label);
+      return;
+    }
+
+    const parsed = parseDeviceListResponse(resp.body);
+    if (!parsed) {
+      setPhase("ended");
+      setStatusMessage("Server returned an unexpected device list.");
+      return;
+    }
+
+    setDevices(parsed.devices);
+    setIsFake(parsed.fake);
+    const online = parsed.devices.filter((d) => d.state === "device");
+    if (online.length === 0) {
+      setSelectedId("");
+      setPhase("no_device");
+      setStatusMessage("No Android emulator or phone is online right now.");
+      return;
+    }
+
+    const chosen =
+      (opts.preferId && online.find((d) => d.id === opts.preferId)?.id) ||
+      (selectedId && online.find((d) => d.id === selectedId)?.id) ||
+      online[0].id;
+    setSelectedId(chosen);
+    if (opts.autoConnect) {
+      void connectToDevice(chosen, 0);
+    } else {
+      setPhase("ready");
+      setStatusMessage("Select Connect to start streaming.");
+    }
+  }, [codecsSupport.supported, connectToDevice, selectedId]);
+
+  // Initial load + cleanup on unmount (never reconnect when station is closed)
+  useEffect(() => {
+    unmountedRef.current = false;
+    if (codecsSupport.supported) {
+      void loadDevices({ autoConnect: true });
+    }
+    return () => {
+      unmountedRef.current = true;
+      connectSeqRef.current++;
+      closeActiveConnection(true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Release any held fingers if window loses focus or tab becomes hidden
+  useEffect(() => {
+    const onBlur = () => releaseAllPointers();
+    const onVisibility = () => {
+      if (document.hidden) releaseAllPointers();
+    };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [releaseAllPointers]);
+
+  const handleDisconnect = useCallback(() => {
+    userDisconnectedRef.current = true;
+    connectSeqRef.current++;
+    closeActiveConnection(true);
+    setRole(null);
+    roleRef.current = null;
+    setControllerState({ held: false, you: false });
+    setPhase("ended");
+    setStatusMessage("Disconnected.");
+  }, [closeActiveConnection]);
+
+  const handleReset = useCallback(async () => {
+    if (!isValidDeviceId(selectedId) || resetting) return;
+    setResetting(true);
+    setErrorNotice(null);
+    setStatusMessage("Resetting stuck device stream…");
+    try {
+      const resp = await deviceFetch(`/${encodeURIComponent(selectedId)}/reset`, { method: "POST" });
+      if (unmountedRef.current) return;
+      if (resp.ok || resp.status === 409) {
+        void connectToDevice(selectedId, 0);
+        return;
+      }
+      const code = sanitizePlainText(resp.body?.code, 64) || undefined;
+      const serverMsg = sanitizePlainText(resp.body?.error, 200) || undefined;
+      const info = classifyHttpFailure(resp.status, code);
+      setPhase(info.phase);
+      setStatusMessage(info.label);
+      if (serverMsg) setErrorNotice(serverMsg);
+    } catch {
+      if (!unmountedRef.current) {
+        setErrorNotice("Reset request failed. Check the server connection.");
+      }
+    } finally {
+      if (!unmountedRef.current) setResetting(false);
+    }
+  }, [connectToDevice, resetting, selectedId]);
+
+  const handleSelectDevice = (nextId: string) => {
+    setSelectedId(nextId);
+    setStreamName(null);
+    if (isValidDeviceId(nextId)) {
+      void connectToDevice(nextId, 0);
+    }
+  };
+
+  // ---- Pointer -> touch (single touch, swipe, and 2-finger pinch) -----------------------------------------------
+
+  const canControl = (phase === "live" || phase === "view_only") && role === "controller";
+
+  const mapPointer = (ev: { clientX: number; clientY: number }) => {
+    const canvas = canvasRef.current;
+    const size = videoSizeRef.current;
+    if (!canvas || !size) return null;
+    return mapClientPointToNormalized(ev.clientX, ev.clientY, canvas.getBoundingClientRect(), size.width, size.height);
+  };
+
+  const onPointerDown = (ev: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!canControl) return;
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    const pt = mapPointer(ev);
+    if (!pt || !pt.inside) return;
+    ev.preventDefault();
+    screenRef.current?.focus({ preventScroll: true });
+    try {
+      ev.currentTarget.setPointerCapture(ev.pointerId);
+    } catch {
+      // Synthetic pointer events in tests may not support capture
+    }
+    const slot = pointersRef.current.down(ev.pointerId, pt.x, pt.y);
+    if (!slot) return;
+    const pressure = ev.pressure > 0 && ev.pressure <= 1 ? ev.pressure : 1;
+    sendJson({ t: "touch", a: "down", p: slot.p, x: slot.x, y: slot.y, pressure });
+  };
+
+  const onPointerMove = (ev: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!canControl || !pointersRef.current.has(ev.pointerId)) return;
+    const pt = mapPointer(ev);
+    if (!pt) return;
+    ev.preventDefault();
+    const slot = pointersRef.current.move(ev.pointerId, pt.x, pt.y);
+    if (!slot) return;
+    const pressure = ev.pressure > 0 && ev.pressure <= 1 ? ev.pressure : 1;
+    sendJson({ t: "touch", a: "move", p: slot.p, x: slot.x, y: slot.y, pressure });
+  };
+
+  const onPointerUp = (ev: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!pointersRef.current.has(ev.pointerId)) return;
+    const pt = mapPointer(ev);
+    ev.preventDefault();
+    try {
+      if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
+        ev.currentTarget.releasePointerCapture(ev.pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+    const slot = pointersRef.current.up(ev.pointerId, pt?.x, pt?.y);
+    if (!slot) return;
+    sendJson({ t: "touch", a: "up", p: slot.p, x: slot.x, y: slot.y, pressure: 0 });
+  };
+
+  const onPointerCancel = (ev: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!pointersRef.current.has(ev.pointerId)) return;
+    const pt = mapPointer(ev);
+    const slot = pointersRef.current.up(ev.pointerId, pt?.x, pt?.y);
+    if (!slot) return;
+    // Send cancel then up so scrcpy retires the finger slot cleanly.
+    sendJson({ t: "touch", a: "cancel", p: slot.p, x: slot.x, y: slot.y, pressure: 0 });
+    sendJson({ t: "touch", a: "up", p: slot.p, x: slot.x, y: slot.y, pressure: 0 });
+  };
+
+  const onLostPointerCapture = (ev: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!pointersRef.current.has(ev.pointerId)) return;
+    const slot = pointersRef.current.up(ev.pointerId);
+    if (!slot) return;
+    sendJson({ t: "touch", a: "up", p: slot.p, x: slot.x, y: slot.y, pressure: 0 });
+  };
+
+  const onWheel = (ev: ReactWheelEvent<HTMLCanvasElement>) => {
+    if (!canControl) return;
+    const pt = mapPointer(ev);
+    if (!pt || !pt.inside) return;
+    ev.preventDefault();
+    const dx = Math.max(-1, Math.min(1, -ev.deltaX / 120));
+    const dy = Math.max(-1, Math.min(1, -ev.deltaY / 120));
+    if (dx !== 0 || dy !== 0) {
+      sendJson({ t: "scroll", x: pt.x, y: pt.y, dx, dy });
+    }
+  };
+
+  // ---- Keyboard capture on the screen (Tab never trapped; Escape exits cleanly) ---------------------------------
+
+  const leaveScreenFocus = useCallback(() => {
+    setScreenFocused(false);
+    screenRef.current?.blur();
+    leaveFocusRef.current?.focus();
+  }, []);
+
+  const onScreenKeyDown = (ev: ReactKeyboardEvent<HTMLDivElement>) => {
+    const decision = mapKeyboardEventToInput({
+      key: ev.key,
+      ctrlKey: ev.ctrlKey,
+      altKey: ev.altKey,
+      metaKey: ev.metaKey,
+      shiftKey: ev.shiftKey,
+      isComposing: ev.nativeEvent.isComposing,
+    });
+    if (decision.action === "passthrough") return;
+    if (decision.action === "exit_focus") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      leaveScreenFocus();
+      return;
+    }
+    if (!canControl) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    sendJson(decision.msg);
+  };
+
+  const onSubmitText = (ev: FormEvent) => {
+    ev.preventDefault();
+    if (!canControl) return;
+    const chunks = splitTextChunks(textDraft, maxTextBytes);
+    for (const chunk of chunks) {
+      sendJson({ t: "text", s: chunk });
+    }
+    setTextDraft("");
+  };
+
+  const sendKey = (key: string) => {
+    if (!canControl) return;
+    sendJson({ t: "key", key });
+  };
+
+  const sendRotate = () => {
+    if (!canControl) return;
+    sendJson({ t: "rotate" });
+  };
+
+  const pill = statusPillInfo(phase);
+  const isStreaming = phase === "live" || phase === "view_only";
+  const onlineDevices = devices.filter((d) => d.state === "device");
+  const activeDevice = devices.find((d) => d.id === selectedId) ?? null;
+
+  const controllerLabel = !isStreaming
+    ? "Not connected"
+    : controllerState.you || role === "controller"
+      ? "You have control"
+      : controllerState.held
+        ? "Another viewer has control"
+        : "No one has control";
+
+  return (
+    <div className="pp-root" data-testid="phone-pane" data-phase={phase} data-fake={isFake ? "1" : "0"}>
+      <div className="pp-bar">
+        <label className="pp-sr-only" htmlFor="pp-device-select">Android device</label>
+        <select
+          id="pp-device-select"
+          className="pp-select"
+          data-testid="phone-device-select"
+          value={selectedId}
+          disabled={phase === "unsupported" || phase === "loading" || onlineDevices.length === 0}
+          onChange={(e) => handleSelectDevice(e.target.value)}
+        >
+          {onlineDevices.length === 0 ? (
+            <option value="">No online device</option>
+          ) : (
+            onlineDevices.map((d) => (
+              <option key={d.id} value={d.id}>
+                {formatDeviceLabel(d, d.id === selectedId ? streamName : null)}
+              </option>
+            ))
+          )}
+        </select>
+
+        <span className={`pp-pill pp-pill-${pill.tone}`} data-testid="phone-status-pill">
+          {pill.text}
+        </span>
+
+        {isFake && (
+          <span className="pp-pill pp-pill-fake" data-testid="phone-fake-badge">
+            Test screen
+          </span>
+        )}
+
+        <div className="pp-bar-actions">
+          {isStreaming || phase === "connecting" || phase === "reconnecting" ? (
+            <button
+              ref={leaveFocusRef}
+              type="button"
+              className="pp-btn"
+              data-testid="phone-disconnect-btn"
+              onClick={handleDisconnect}
+            >
+              Disconnect
+            </button>
+          ) : phase === "stuck" ? (
+            <button
+              ref={leaveFocusRef}
+              type="button"
+              className="pp-btn pp-btn-danger"
+              data-testid="phone-reset-btn"
+              disabled={resetting}
+              onClick={() => void handleReset()}
+            >
+              {resetting ? "Resetting…" : "Reset"}
+            </button>
+          ) : (
+            <button
+              ref={leaveFocusRef}
+              type="button"
+              className="pp-btn pp-btn-primary"
+              data-testid="phone-connect-btn"
+              disabled={phase === "unsupported" || phase === "loading" || !isValidDeviceId(selectedId)}
+              onClick={() => void connectToDevice(selectedId, 0)}
+            >
+              Connect
+            </button>
+          )}
+          <button
+            type="button"
+            className="pp-btn"
+            data-testid="phone-refresh-btn"
+            disabled={phase === "unsupported" || phase === "loading"}
+            onClick={() => void loadDevices({ autoConnect: false, preferId: selectedId })}
+          >
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {errorNotice && (
+        <div className="pp-banner pp-banner-err" role="alert" data-testid="phone-error-banner">
+          <span>{errorNotice}</span>
+          <button type="button" className="pp-btn pp-btn-sm" onClick={() => setErrorNotice(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="pp-body">
+        <div className="pp-stage" data-testid="phone-stage">
+          <div
+            ref={screenRef}
+            className={`pp-device-frame${screenFocused ? " is-focused" : ""}${isStreaming ? " is-live" : ""}`}
+            data-testid="phone-screen-frame"
+            data-owns-escape={screenFocused ? "1" : undefined}
+            tabIndex={isStreaming ? 0 : -1}
+            role="application"
+            aria-label={isFake ? "Android test screen" : "Live Android screen"}
+            onFocus={() => setScreenFocused(true)}
+            onBlur={() => setScreenFocused(false)}
+            onKeyDown={onScreenKeyDown}
+            style={
+              videoSize
+                ? { aspectRatio: `${videoSize.width} / ${videoSize.height}` }
+                : undefined
+            }
+          >
+            <canvas
+              ref={canvasRef}
+              className="pp-canvas"
+              data-testid="phone-canvas"
+              width={videoSize?.width ?? 144}
+              height={videoSize?.height ?? 256}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerCancel}
+              onLostPointerCapture={onLostPointerCapture}
+              onWheel={onWheel}
+            />
+
+            {isFake && isStreaming && (
+              <span className="pp-stage-tag" data-testid="phone-stage-fake-label">
+                Test screen
+              </span>
+            )}
+
+            {!isStreaming && (
+              <div className="pp-overlay" data-testid="phone-state-overlay">
+                <p className="pp-overlay-title">{pill.text}</p>
+                <p className="pp-overlay-msg">{statusMessage}</p>
+                {phase === "stuck" && (
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-danger"
+                    disabled={resetting}
+                    onClick={() => void handleReset()}
+                  >
+                    {resetting ? "Resetting…" : "Reset stream"}
+                  </button>
+                )}
+                {(phase === "ended" || phase === "ready") && isValidDeviceId(selectedId) && (
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-primary"
+                    onClick={() => void connectToDevice(selectedId, 0)}
+                  >
+                    Connect
+                  </button>
+                )}
+                {(phase === "no_device" || phase === "tools_missing") && (
+                  <button
+                    type="button"
+                    className="pp-btn"
+                    onClick={() => void loadDevices({ autoConnect: true })}
+                  >
+                    Check again
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {screenFocused && isStreaming && (
+            <div className="pp-focus-bar" data-testid="phone-focus-bar">
+              <span>Typing goes to phone · Esc or Tab to leave</span>
+              <button
+                type="button"
+                className="pp-btn pp-btn-sm"
+                data-testid="phone-leave-screen-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={leaveScreenFocus}
+              >
+                Leave screen
+              </button>
+            </div>
+          )}
+        </div>
+
+        <aside className="pp-panel" aria-label="Phone controls">
+          <section className="pp-card">
+            <header className="pp-card-head">
+              <span>Control</span>
+              <span className="pp-meta" data-testid="phone-controller-label">{controllerLabel}</span>
+            </header>
+            <div className="pp-card-body">
+              <div className="pp-row">
+                {role === "controller" ? (
+                  <button
+                    type="button"
+                    className="pp-btn"
+                    data-testid="phone-release-btn"
+                    onClick={() => {
+                      releaseAllPointers();
+                      sendJson({ t: "release" });
+                    }}
+                  >
+                    Release control
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-primary"
+                    data-testid="phone-claim-btn"
+                    disabled={!isStreaming || (controllerState.held && !controllerState.you)}
+                    onClick={() => sendJson({ t: "claim" })}
+                  >
+                    Claim control
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="pp-btn"
+                  data-testid="phone-rotate-btn"
+                  disabled={!canControl}
+                  onClick={sendRotate}
+                >
+                  Rotate
+                </button>
+              </div>
+              <div className="pp-hw-grid" role="group" aria-label="Device buttons">
+                <button type="button" className="pp-btn" data-testid="phone-key-back" disabled={!canControl} onClick={() => sendKey("back")}>
+                  Back
+                </button>
+                <button type="button" className="pp-btn" data-testid="phone-key-home" disabled={!canControl} onClick={() => sendKey("home")}>
+                  Home
+                </button>
+                <button type="button" className="pp-btn" data-testid="phone-key-recents" disabled={!canControl} onClick={() => sendKey("recents")}>
+                  Recents
+                </button>
+                <button type="button" className="pp-btn" data-testid="phone-key-power" disabled={!canControl} onClick={() => sendKey("power")}>
+                  Power
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section className="pp-card">
+            <header className="pp-card-head">
+              <span>Type text</span>
+              <span className="pp-meta">IME &amp; mobile</span>
+            </header>
+            <div className="pp-card-body">
+              <form className="pp-text-form" onSubmit={onSubmitText}>
+                <label className="pp-sr-only" htmlFor="pp-text-input">Type text to phone</label>
+                <input
+                  id="pp-text-input"
+                  type="text"
+                  className="pp-input"
+                  data-testid="phone-text-input"
+                  placeholder={canControl ? "Type and press Send…" : "Claim control to type"}
+                  disabled={!canControl}
+                  value={textDraft}
+                  onChange={(e) => setTextDraft(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="pp-btn pp-btn-primary"
+                  data-testid="phone-text-send-btn"
+                  disabled={!canControl || textDraft.length === 0}
+                >
+                  Send
+                </button>
+              </form>
+              <p className="pp-hint">
+                Click the screen to type directly. Press Esc or Tab to leave screen focus.
+              </p>
+            </div>
+          </section>
+
+          <section className="pp-card">
+            <header className="pp-card-head">
+              <span>Stream</span>
+              {isFake && <span className="pp-meta">Simulated</span>}
+            </header>
+            <div className="pp-card-body">
+              <div className="pp-facts">
+                <div className="pp-tile">
+                  <i>Device</i>
+                  <b data-testid="phone-device-name">
+                    {streamName || (activeDevice ? formatDeviceLabel(activeDevice) : "None")}
+                  </b>
+                </div>
+                <div className="pp-tile">
+                  <i>Resolution</i>
+                  <b data-testid="phone-resolution">
+                    {videoSize ? `${videoSize.width}×${videoSize.height}` : "—"}
+                  </b>
+                </div>
+                <div className="pp-tile">
+                  <i>Frames</i>
+                  <b data-testid="phone-frame-count">{frameCount}</b>
+                </div>
+                <div className="pp-tile">
+                  <i>State</i>
+                  <b>{reconnectAttempt > 0 ? `Retry #${reconnectAttempt}` : pill.text}</b>
+                </div>
+              </div>
+            </div>
+          </section>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+export default PhonePane;
