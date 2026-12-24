@@ -235,7 +235,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     [handoffChain, autoPageForOwner, agent.id, agent.provider, agent.model, agent.title, agent.createdAt, labels.team, laneLabel, labels.role, handoffFrom, restartedFrom, restartReason],
   );
   const conversationKey = handoffChain ? handoffMountKey(handoffOpts?.currentAgent) : agent.id;
-  const { entries, error, hasMore, loadingMore, loadMore, loaded } = useHandoffTimeline(agent.id, agent.status, active, predecessorId, switchLabel, handoffOpts);
+  const { entries, error, hasMore, loadingMore, loadMore, loaded, fillGap, fillingGap, gapError } = useHandoffTimeline(agent.id, agent.status, active, predecessorId, switchLabel, handoffOpts);
   const hubPin = pinDecisions && labels.role === "lead" ? findPinForAgent(agent.id) : null;
   const stickyDecisions = pinDecisions && (Boolean(compactOverlordChat) ||
     Boolean(hubPin && isHubPin(hubPin) && hubPin.lead?.agent.id === agent.id));
@@ -978,6 +978,9 @@ ${draft}`);
         loadingMore={loadingMore}
         loaded={loaded}
         loadMore={loadMore}
+        onFillGap={fillGap}
+        fillingGap={fillingGap}
+        gapError={gapError}
         onParkText={(txt) => void parkToInbox(txt, false)}
         guestAsks={guestAsks}
       />

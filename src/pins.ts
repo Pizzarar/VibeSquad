@@ -85,6 +85,10 @@ export const isRemovedLane = (lane: LaneDef | null | undefined): boolean => (lan
 export const isLive = (m: Member | null | undefined): m is Member =>
   Boolean(m) && !m!.agent.archivedAt && m!.agent.status !== "closed";
 
+/** Live and actively running agent — shared by the new-look chat header and Tools > Workers count. */
+export const isWorkingAgent = (m: Member | null | undefined): boolean =>
+  isLive(m) && m.agent.status === "running";
+
 const live = (ms: Member[]) => ms.filter(isLive);
 
 /** Inbox source stamped by scripts/audit-perfection.mjs on every finding. */
