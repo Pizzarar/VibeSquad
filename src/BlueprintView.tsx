@@ -368,7 +368,8 @@ function RewireComposer({ draft, actions, targets, note, onNote, onAction, onPic
 export function BlueprintView({ projectId, name, onClose, targets }: {
   projectId: string;
   name: string;
-  onClose: () => void;
+  /** Left out in a station: the station strip closes it, so Esc with nothing open here must be left unclaimed for the strip. */
+  onClose?: () => void;
   targets: RewireTargets;
 }) {
   const skinOn = useSkin();
@@ -477,7 +478,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       event.preventDefault();
       setSelected(undefined);
       setInspector(false);
-    } else if (!skinOn) {
+    } else if (!skinOn && onClose) {
       event.preventDefault();
       onClose();
     }
@@ -786,7 +787,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       data-owns-escape={ownsEscape}>
       {!(skinOn && inMockFrame) && (
         <header className="bp-header">
-          <button type="button" onClick={onClose}>← Back</button>
+          {onClose && <button type="button" onClick={onClose}>← Back</button>}
           <h1><span>Blueprint</span> · {name}</h1>
           <ProjectTabs projectId={projectId} name={name} active="blueprint" storybookPresent={storybookPresent} />
         </header>

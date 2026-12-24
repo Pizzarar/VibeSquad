@@ -13,6 +13,6 @@ export const blueprintStation: StationDescriptor = {
       view?.members.map(({ agent, team }) => ({ ...agent, teamId: team.id })) ?? [],
       { projectId: project },
     );
-    return createElement(BlueprintView, { projectId: project, name: view?.team.name ?? project, onClose: () => {}, targets });
+    return createElement(BlueprintView, { projectId: project, name: view?.team.name ?? project, targets });
   },
 };
