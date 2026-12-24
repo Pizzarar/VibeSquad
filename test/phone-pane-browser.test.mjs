@@ -28,6 +28,87 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
 };
 
+async function measureElementContrast(locator) {
+  return locator.evaluate((el) => {
+    const parseRgb = (s) => {
+      const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+    };
+    const relLum = ([r, g, b]) => {
+      const lin = [r, g, b].map((c) => {
+        const v = c / 255;
+        return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    };
+    const st = getComputedStyle(el);
+    const fg = relLum(parseRgb(st.color));
+    const bg = relLum(parseRgb(st.backgroundColor));
+    return { color: st.color, bg: st.backgroundColor, ratio: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) };
+  });
+}
+
+async function measureEnabledButtonsContrast(pane) {
+  return pane.evaluate((root) => {
+    const parseRgb = (s) => {
+      const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+    };
+    const relLum = ([r, g, b]) => {
+      const lin = [r, g, b].map((c) => {
+        const v = c / 255;
+        return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    };
+    const out = [];
+    for (const btn of root.querySelectorAll("button")) {
+      if (btn.disabled) continue;
+      const rect = btn.getBoundingClientRect();
+      const st = getComputedStyle(btn);
+      if (rect.width <= 0 || rect.height <= 0 || st.visibility === "hidden" || st.display === "none") continue;
+      const fg = relLum(parseRgb(st.color));
+      const bg = relLum(parseRgb(st.backgroundColor));
+      const ratio = (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+      out.push({
+        label: (btn.textContent || "").trim(),
+        testId: btn.getAttribute("data-testid") || null,
+        className: btn.className,
+        color: st.color,
+        bg: st.backgroundColor,
+        ratio: Number(ratio.toFixed(2)),
+      });
+    }
+    return out;
+  });
+}
+
+async function assertEnabledButtonsContrastInTheme(pane, stateLabel, theme) {
+  const buttons = await measureEnabledButtonsContrast(pane);
+  assert.ok(buttons.length > 0, `${stateLabel} (${theme}): expected at least one visible enabled button`);
+  if (process.env.PHONE_PANE_LOG_CONTRAST === "1") {
+    console.log(`CONTRAST ${stateLabel} [${theme}]:`, JSON.stringify(buttons.map((b) => `${b.label}=${b.ratio}:1`)));
+  }
+  for (const b of buttons) {
+    assert.ok(
+      b.ratio >= 4.5,
+      `${stateLabel} (${theme}): button "${b.label}" (${b.className}) contrast ${b.ratio} < 4.5 (fg=${b.color}, bg=${b.bg})`,
+    );
+  }
+  return buttons;
+}
+
+async function assertEnabledButtonsContrastBothThemes(page, pane, stateLabel, { onTheme } = {}) {
+  const results = {};
+  for (const theme of ["dark", "light"]) {
+    await page.evaluate((t) => document.documentElement.setAttribute("data-theme", t), theme);
+    results[theme] = await assertEnabledButtonsContrastInTheme(pane, stateLabel, theme);
+    if (onTheme) await onTheme(theme);
+  }
+  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
+  return results;
+}
+
 function startPhoneServer({ hostFactory, fakeEnv = true } = {}) {
   const prevHome = process.env.VIBESQUAD_HOME;
   const prevFake = process.env.VS_DEVICE_FAKE;
@@ -282,27 +363,10 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         assert.ok(srv.fakeHost.controlLog.slice(logBeforeWheel).some((m) => m.type === "scroll"), "N3: wheel must send scroll");
 
         // m5 rest: disabled Send button text must have >= 4.5:1 contrast in dark AND light themes
-        const measureSendContrast = () => pane.getByTestId("phone-text-send-btn").evaluate((btn) => {
-          const parseRgb = (s) => {
-            const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-            return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
-          };
-          const relLum = ([r, g, b]) => {
-            const lin = [r, g, b].map((c) => {
-              const v = c / 255;
-              return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-            });
-            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
-          };
-          const st = getComputedStyle(btn);
-          const fg = relLum(parseRgb(st.color));
-          const bg = relLum(parseRgb(st.backgroundColor));
-          return { color: st.color, bg: st.backgroundColor, ratio: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) };
-        });
-        const darkSendContrast = await measureSendContrast();
+        const darkSendContrast = await measureElementContrast(pane.getByTestId("phone-text-send-btn"));
         assert.ok(darkSendContrast.ratio >= 4.5, `dark disabled Send contrast ${darkSendContrast.ratio.toFixed(2)} < 4.5`);
         await page.evaluate(() => document.documentElement.setAttribute("data-theme", "light"));
-        const lightSendContrast = await measureSendContrast();
+        const lightSendContrast = await measureElementContrast(pane.getByTestId("phone-text-send-btn"));
         assert.ok(lightSendContrast.ratio >= 4.5, `light disabled Send contrast ${lightSendContrast.ratio.toFixed(2)} < 4.5`);
         await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
 
@@ -353,8 +417,9 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         assert.equal(afterTab.visible, true, `Tab from screen must land on a visible control: ${JSON.stringify(afterTab)}`);
         assert.notEqual(afterTab.testId, "phone-screen-frame", "Tab must move focus off the screen");
 
-        // IME text input
+        // IME text input + contrast check across all visible enabled buttons (including enabled Send) in both themes
         await pane.getByTestId("phone-text-input").fill("hello phone");
+        await assertEnabledButtonsContrastBothThemes(page, pane, "live-controller");
         await pane.getByTestId("phone-text-send-btn").click();
         assert.equal(await pane.getByTestId("phone-text-input").inputValue(), "");
 
@@ -412,19 +477,28 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         assert.equal(await pane.getByTestId("phone-rotate-btn").count(), 0, "N4: Rotate must be hidden for viewer");
         assert.equal(await pane.getByTestId("phone-key-back").count(), 0, "N4: hardware keys must be hidden for viewer");
         assert.equal(await pane.getByTestId("phone-text-input").count(), 0, "N4: Type text must be hidden for viewer");
-        if (shotDir) {
-          await page.screenshot({ path: path.join(shotDir, "viewer-1440x900.png"), animations: "disabled" });
-        }
+        await assertEnabledButtonsContrastBothThemes(page, pane, "viewer", {
+          onTheme: async (theme) => {
+            if (shotDir) {
+              fs.mkdirSync(shotDir, { recursive: true });
+              await page.screenshot({ path: path.join(shotDir, `viewer-${theme}-1440x900.png`), animations: "disabled" });
+            }
+          },
+        });
         await page.waitForTimeout(80);
         const logBeforeViewOnly = srv.fakeHost.controlLog.length;
         const voBox = await canvas.boundingBox();
         assert.ok(voBox);
         await page.mouse.click(voBox.x + voBox.width * 0.5, voBox.y + voBox.height * 0.5);
+        await page.mouse.move(voBox.x + voBox.width * 0.5, voBox.y + voBox.height * 0.5);
+        await page.mouse.wheel(0, 120);
+        await page.waitForTimeout(80);
+        assert.equal(srv.fakeHost.controlLog.length, logBeforeViewOnly, "view-only click and wheel must not send control events");
         await pane.getByTestId("phone-screen-frame").focus();
         await page.keyboard.press("x");
         await page.keyboard.press("Enter");
         await page.waitForTimeout(100);
-        assert.equal(srv.fakeHost.controlLog.length, logBeforeViewOnly, "view-only click and key must not send control events");
+        assert.equal(srv.fakeHost.controlLog.length, logBeforeViewOnly, "view-only click, wheel, and key must not send control events");
         await pane.getByTestId("phone-claim-btn").click();
         await page.waitForFunction(
           () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live",
@@ -450,6 +524,20 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
           "Disconnected.",
           "must not repeat Disconnected / Disconnected.",
         );
+        // Quiet guidance card fills reserved side column without repeating overlay copy or adding buttons
+        const endedGuide = pane.getByTestId("phone-guidance");
+        await endedGuide.waitFor({ state: "visible" });
+        assert.equal(await endedGuide.locator("button").count(), 0, "guidance card must not add buttons");
+        const endedOverlayMsg = (await pane.locator(".pp-overlay-msg").innerText()).trim();
+        assert.equal((await endedGuide.innerText()).includes(endedOverlayMsg), false, "guidance card must not repeat overlay message");
+        await assertEnabledButtonsContrastBothThemes(page, pane, "ended", {
+          onTheme: async (theme) => {
+            if (shotDir && theme === "dark") {
+              fs.mkdirSync(shotDir, { recursive: true });
+              await page.screenshot({ path: path.join(shotDir, "ended-dark-1440x900.png"), animations: "disabled" });
+            }
+          },
+        });
         // N2: Stage column stays reserved so phone frame does not jump sideways between disconnected and live
         const stageBeforeConnect = await pane.getByTestId("phone-stage").boundingBox();
         assert.ok(stageBeforeConnect);
@@ -460,6 +548,7 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
           { timeout: 5_000 },
         );
         assert.equal(await pane.getByRole("button", { name: /Reset/i }).count(), 1, "only one Reset button when stuck");
+        await assertEnabledButtonsContrastBothThemes(page, pane, "stuck");
         // Allow teardown to succeed and click Reset
         srv.fakeHost.fail.stop = 0;
         await pane.getByTestId("phone-reset-btn").click();
@@ -517,8 +606,50 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         const frameAfterConnect = await pane.getByTestId("phone-screen-frame").boundingBox();
         assert.ok(frameAfterConnect);
         assert.ok(
-          Math.abs(frameAfterConnect.x - frameBeforeConnect.x) <= 1,
-          `N2: phone frame jumped sideways on connect: ${frameBeforeConnect.x} -> ${frameAfterConnect.x}`,
+          Math.abs(frameAfterConnect.x - frameBeforeConnect.x) <= 1 &&
+            Math.abs(frameAfterConnect.y - frameBeforeConnect.y) <= 1 &&
+            Math.abs(frameAfterConnect.width - frameBeforeConnect.width) <= 1 &&
+            Math.abs(frameAfterConnect.height - frameBeforeConnect.height) <= 1,
+          `N2: phone frame moved or resized on connect: ${JSON.stringify(frameBeforeConnect)} -> ${JSON.stringify(frameAfterConnect)}`,
+        );
+
+        // Refresh while data-phase is "reconnecting" and the retry timer is pending keeps phase and Disconnect
+        await pane.getByTestId("phone-disconnect-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "ended",
+          null,
+          { timeout: 5_000 },
+        );
+        let failSessionOnce = true;
+        const transientSessionHandler = async (route) => {
+          if (failSessionOnce) {
+            failSessionOnce = false;
+            await route.fulfill({
+              status: 503,
+              contentType: "application/json",
+              body: JSON.stringify({ code: "TEMP_UNAVAILABLE", error: "transient host error" }),
+            });
+            return;
+          }
+          await route.continue();
+        };
+        await page.route("**/__vibesquad/device/*/session", transientSessionHandler);
+        await pane.getByTestId("phone-connect-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "reconnecting",
+          null,
+          { timeout: 5_000 },
+        );
+        assert.equal(await pane.getByTestId("phone-disconnect-btn").isVisible(), true, "Disconnect must be visible while reconnecting");
+        await pane.getByTestId("phone-refresh-btn").click();
+        await page.waitForTimeout(120);
+        assert.equal(await pane.getAttribute("data-phase"), "reconnecting", "Refresh during reconnecting timer must keep phase=reconnecting");
+        assert.equal(await pane.getByTestId("phone-disconnect-btn").isVisible(), true, "Disconnect must stay visible after Refresh during reconnecting");
+        await page.unroute("**/__vibesquad/device/*/session", transientSessionHandler);
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live",
+          null,
+          { timeout: 10_000 },
         );
 
         // U-m5: At 1100px wide, device name must not be truncated
@@ -661,30 +792,60 @@ test("U-M1 & U-M3: no Android SDK shows plain tools-missing state with Check aga
           const checkBtn = pane.locator(".pp-overlay").getByRole("button", { name: "Check again" });
           await checkBtn.waitFor({ state: "visible" });
 
-          // U-M3: verify >= 4.5:1 contrast on .pp-overlay .pp-btn in both dark and light themes
-          const contrast = await checkBtn.evaluate((btn) => {
-            const parseRgb = (s) => {
-              const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-              return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
-            };
-            const relLum = ([r, g, b]) => {
-              const lin = [r, g, b].map((c) => {
-                const v = c / 255;
-                return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-              });
-              return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
-            };
-            const st = getComputedStyle(btn);
-            const fg = relLum(parseRgb(st.color));
-            const bg = relLum(parseRgb(st.backgroundColor));
-            const ratio = (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
-            return { color: st.color, bg: st.backgroundColor, ratio };
-          });
+          // U-M3 + item 1: verify >= 4.5:1 contrast on every visible enabled button in both dark and light themes
+          await assertEnabledButtonsContrastInTheme(pane, "no-sdk", theme);
+          const contrast = await measureElementContrast(checkBtn);
           assert.ok(contrast.ratio >= 4.5, `${theme}: Check again contrast ${contrast.ratio.toFixed(2)} < 4.5 (${JSON.stringify(contrast)})`);
+
+          // Item 2: guidance card appears in the reserved side column without duplicating overlay copy or buttons
+          const noSdkGuide = pane.getByTestId("phone-guidance");
+          await noSdkGuide.waitFor({ state: "visible" });
+          assert.equal(await noSdkGuide.locator("button").count(), 0, `${theme}: guidance card must not contain buttons`);
+          assert.equal((await noSdkGuide.innerText()).includes(expectedCopy), false, `${theme}: guidance must not repeat SDK missing copy`);
 
           if (shotDir) {
             fs.mkdirSync(shotDir, { recursive: true });
             await page.screenshot({ path: path.join(shotDir, `no-sdk-${theme}-1440x900.png`), animations: "disabled" });
+          }
+
+          if (theme === "dark") {
+            await page.evaluate(() => {
+              const el = document.querySelector('[data-testid="phone-pane"]');
+              if (el) {
+                el.style.width = "390px";
+                el.style.height = "680px";
+                el.style.maxWidth = "390px";
+              }
+            });
+            await page.waitForTimeout(150);
+            const narrowCheck = await page.evaluate(() => {
+              const el = document.querySelector('[data-testid="phone-pane"]');
+              const guide = el?.querySelector('[data-testid="phone-guidance"]');
+              const body = el?.querySelector(".pp-body");
+              const er = el.getBoundingClientRect();
+              const gr = guide.getBoundingClientRect();
+              const br = body.getBoundingClientRect();
+              const visibleBottom = Math.min(br.bottom, window.innerHeight);
+              return {
+                width: Math.round(er.width),
+                paneOverflowX: el.scrollWidth > el.clientWidth + 1,
+                guideVisibleWithoutScroll: gr.top >= br.top - 1 && gr.bottom <= visibleBottom + 1,
+                guideBottom: Math.round(gr.bottom),
+                visibleBottom: Math.round(visibleBottom),
+                bodyScrollHeight: body.scrollHeight,
+                bodyClientHeight: body.clientHeight,
+              };
+            });
+            assert.equal(narrowCheck.width, 390);
+            assert.equal(narrowCheck.paneOverflowX, false, `no-sdk 390px must not overflow horizontally: ${JSON.stringify(narrowCheck)}`);
+            assert.equal(
+              narrowCheck.guideVisibleWithoutScroll,
+              true,
+              `no-sdk 390px guidance must be visible without scrolling: ${JSON.stringify(narrowCheck)}`,
+            );
+            if (shotDir) {
+              await pane.screenshot({ path: path.join(shotDir, "no-sdk-dark-390x680.png"), animations: "disabled" });
+            }
           }
           await context.close();
         }

@@ -97,6 +97,70 @@ function statusPillInfo(phase: PanePhase): { text: string; tone: "live" | "warn"
   }
 }
 
+function guidanceForPhase(phase: PanePhase): { title: string; lead?: string; steps?: string[] } {
+  switch (phase) {
+    case "tools_missing":
+      return {
+        title: "What you need",
+        steps: [
+          "Install Android Studio or the Android command-line tools (adb).",
+          "Keep platform-tools on your PATH or set ANDROID_HOME.",
+          "Return here once installed to detect your device.",
+        ],
+      };
+    case "no_device":
+      return {
+        title: "How to show a phone",
+        steps: [
+          "Plug in an Android phone with USB debugging enabled.",
+          "Or start an Android emulator on this computer.",
+          "Tap Allow if the phone asks to trust this computer.",
+        ],
+      };
+    case "ended":
+      return {
+        title: "Next steps",
+        lead: "Pick another device from the menu above, or reconnect to continue where you left off.",
+      };
+    case "ready":
+      return {
+        title: "Before you connect",
+        lead: "Keep the screen awake and approve any USB debugging prompt on the device.",
+      };
+    case "stuck":
+      return {
+        title: "Why a reset helps",
+        lead: "Resetting clears the stalled session on the device so a fresh stream can start.",
+      };
+    case "reconnecting":
+      return {
+        title: "Waiting on the device",
+        lead: "Keep the cable plugged in and the screen unlocked while VibeSquad retries.",
+      };
+    case "connecting":
+      return {
+        title: "Starting up",
+        lead: "Once video arrives, you can tap, drag, scroll, and type directly on the screen.",
+      };
+    case "auth_refused":
+      return {
+        title: "Access check",
+        lead: "Sign in to this VibeSquad host in your browser, then refresh this pane.",
+      };
+    case "unsupported":
+      return {
+        title: "Browser requirement",
+        lead: "Open VibeSquad in a recent Chromium-based browser over localhost or HTTPS.",
+      };
+    case "loading":
+    default:
+      return {
+        title: "Getting ready",
+        lead: "VibeSquad checks for a plugged-in Android phone or running emulator automatically.",
+      };
+  }
+}
+
 export function PhonePane(_props: { project?: string; screenId?: string; artifactId?: string }) {
   const codecsSupport = useMemo(
     () =>
@@ -993,7 +1057,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
           </div>
         </div>
 
-        {isStreaming && (
+        {isStreaming ? (
           <aside className="pp-panel" aria-label="Phone controls">
             <section className="pp-card">
               <header className="pp-card-head">
@@ -1114,6 +1178,27 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
               </div>
             </section>
           </aside>
+        ) : (
+          (() => {
+            const guide = guidanceForPhase(phase);
+            return (
+              <aside className="pp-guide" data-testid="phone-guidance" aria-label="Phone setup guidance">
+                <section className="pp-guide-card">
+                  <header className="pp-guide-head">{guide.title}</header>
+                  <div className="pp-guide-body">
+                    {guide.lead && <p className="pp-guide-text">{guide.lead}</p>}
+                    {guide.steps && (
+                      <ul className="pp-guide-list">
+                        {guide.steps.map((step) => (
+                          <li key={step}>{step}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </section>
+              </aside>
+            );
+          })()
         )}
       </div>
     </div>
