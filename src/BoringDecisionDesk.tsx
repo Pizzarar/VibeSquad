@@ -1389,10 +1389,18 @@ function skipLimits({ expiresAfterMs, maxUses = 1 }: Pick<WaiverPreview, "expire
   return `Works ${maxUses === 1 ? "once" : `${maxUses} times`}, and ends ${time} after you allow it`;
 }
 
+const skipDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });
+/** "Dec 26, 9:19 AM ET (in 2 days)" */
+function skipEnds(expires: number, now = Date.now()) {
+  const minutes = Math.ceil((expires - now) / 60_000);
+  const [n, unit] = minutes >= 1440 ? [Math.floor(minutes / 1440), "day"] : minutes >= 60 ? [Math.floor(minutes / 60), "hour"] : [minutes, "minute"];
+  return `${skipDay.format(expires)}, ${etClock(expires)} (${minutes > 0 ? `in ${n} ${unit}${n === 1 ? "" : "s"}` : "ended"})`;
+}
+
 function skipStatus(grant: WaiverGrant, now = Date.now()) {
   const max = grant.maxUses ?? 1;
   const left = grant.usesLeft ?? (grant.status === "reserved" ? 0 : 1);
-  return `${grant.status === "reserved" ? "Being used now · " : ""}${left} of ${max} ${max === 1 ? "use" : "uses"} left · Ends ${waiverExpiry(grant.expires, now)}`;
+  return `${grant.status === "reserved" ? "Being used now · " : ""}${left} of ${max} ${max === 1 ? "use" : "uses"} left · Ends ${skipEnds(grant.expires, now)}`;
 }
 
 function SkipPreviewDetails({ preview, views }: { views: TeamView[]; preview: WaiverPreview }) {
@@ -2088,7 +2096,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
         <div role="status" tabIndex={-1} ref={resultRef}>
           {plain ? <><strong>Review skip allowed</strong> · {skipPlace(result.target, views)} · {skipCovers(result.target)}</>
             : <><strong>Waiver granted</strong> · {waiverTeam(result.target, views)} · {waiverLane(result.target, views)} · {waiverScope(result.target, views)}</>}
-          <div>{plain ? "Ends" : "Expires"} {waiverExpiry(result.expires)}</div>
+          <div>{plain ? `Ends ${skipEnds(result.expires)}` : `Expires ${waiverExpiry(result.expires)}`}</div>
           {result.auditWarning && <div className="boring-owner-alert">{result.auditWarning}</div>}
         </div>
       )}
@@ -2100,7 +2108,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
         if (next) refresh(n => n + 1);
       }}>
         <summary ref={summaryRef}>{plain ? "Review skips you allowed" : "Standing waivers"} · {loading && !grants.length ? "Loading…" : error && !grants.length ? (plain ? "Could not load" : "Unavailable") : plain && !grants.length ? "None" : `${grants.length} active`}
-          {grants.length > 0 && ` · ${plain ? "Next one ends" : "Next expiry"} ${waiverExpiry(soonest)}`}
+          {grants.length > 0 && ` · ${plain ? `Next one ends ${skipEnds(soonest)}` : `Next expiry ${waiverExpiry(soonest)}`}`}
         </summary>
         <div className="boring-owner-action">
           {plain && <div className="boring-decision-decides">A skip lets work go in without a check by a different AI.</div>}
@@ -3043,6 +3051,8 @@ export function BoringDecisionDesk({
   const isOneDecide = !cardsOnly && !moreOnly && !embedded;
   const mockSkin = useSkin();
   const useMockLayout = isOneDecide && mockSkin;
+  /** Desktop only: a phone (slide to confirm) keeps its own words even when it has the new look on. */
+  const plainWords = useMockLayout && !slideConfirm;
   const inMockFrame = useMockLayout && Boolean(mockFrame);
   const mockTheme = useMockTheme();
   const [mockSort, setMockSort] = useState<"oldest" | "newest">("oldest");
@@ -4291,7 +4301,7 @@ export function BoringDecisionDesk({
   const leadStateLabel = (l: StatusLaneLine) => {
     const s = l.leadState;
     const asks = l.openDecisions > 0 && (s === "idle" || s === "none" || s === "running");
-    if (useMockLayout) {
+    if (plainWords) {
       if (asks) return `${l.openDecisions} ${l.openDecisions === 1 ? "question" : "questions"}`;
       return s === "running" ? "working" : s === "needs-you" ? "needs you" : s === "error" ? "stopped with an error" : s === "idle" ? "not working" : "nobody on it";
     }
@@ -4568,14 +4578,14 @@ export function BoringDecisionDesk({
   const liveStatusSection = (
     <section
       ref={stripRef}
-      className={`boring-decision-strip${useMockLayout ? " is-plain" : ""}${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
+      className={`boring-decision-strip${plainWords ? " is-plain" : ""}${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
       data-testid="boring-decision-strip"
       data-scroll-more={!wide && stripScrollMore ? "true" : undefined}
       onScroll={updateStripScroll}
-      aria-label={useMockLayout ? "Who is working now" : "Squad status"}
+      aria-label={plainWords ? "Who is working now" : "Squad status"}
     >
       <div className="boring-decision-section-head">
-        <h2 className="boring-decision-section-title">{useMockLayout ? "Who is working now" : "Live Status"}</h2>
+        <h2 className="boring-decision-section-title">{plainWords ? "Who is working now" : "Live Status"}</h2>
         <span className="boring-decision-section-meta">{totalStatusLanes} {totalStatusLanes === 1 ? "area" : "areas"}</span>
       </div>
       <div className="boring-decision-strip-groups">
@@ -4603,17 +4613,17 @@ export function BoringDecisionDesk({
                           onClick={() => (lane.openAgentId && onOpenAgent ? onOpenAgent(g.view, lane.openAgentId) : onOpenProject?.(g.squadId))}
                         >
                           <span className={`boring-decision-dot st-${stClass}`} aria-hidden="true" />
-                          <span className="boring-decision-strip-lane-name">{useMockLayout && lane.laneId === "_desk" ? "Overlord" : lane.label}</span>
-                          {!useMockLayout && <span className="boring-decision-code-slot">{lane.code ? <code className="boring-decision-code" title={lane.code}>{lane.code}</code> : null}</span>}
+                          <span className="boring-decision-strip-lane-name">{plainWords && lane.laneId === "_desk" ? "Overlord" : lane.label}</span>
+                          {!plainWords && <span className="boring-decision-code-slot">{lane.code ? <code className="boring-decision-code" title={lane.code}>{lane.code}</code> : null}</span>}
                           <span className={`boring-decision-strip-state st-${stClass}`}>{leadStateLabel(lane)}</span>
                           <span className="boring-decision-strip-event" title={lane.lastEvent || undefined}>
                             {lane.lastEvent ? (
                               <>
-                                {!useMockLayout && lane.lastEventType && <span className="boring-decision-ev-tag">{lane.lastEventType}</span>}
+                                {!plainWords && lane.lastEventType && <span className="boring-decision-ev-tag">{lane.lastEventType}</span>}
                                 <span>{lane.lastEvent}</span>
                               </>
                             ) : (
-                              <span className="boring-decision-muted">{useMockLayout ? "Nothing finished lately" : "No recent done/decision"}</span>
+                              <span className="boring-decision-muted">{plainWords ? "Nothing finished lately" : "No recent done/decision"}</span>
                             )}
                           </span>
                           {lane.age && <span className="boring-decision-age">{lane.age}</span>}
@@ -4626,11 +4636,11 @@ export function BoringDecisionDesk({
                         className="boring-decision-quiet-btn"
                         data-testid={`boring-decision-strip-quiet-${g.squadId}`}
                         aria-expanded={open}
-                        title={useMockLayout ? (open ? "Hide the areas with nothing going on" : `${quiet.map((q) => q.label).join(", ")}: nothing in the last 2 hours`)
+                        title={plainWords ? (open ? "Hide the areas with nothing going on" : `${quiet.map((q) => q.label).join(", ")}: nothing in the last 2 hours`)
                           : open ? "Fold quiet lanes" : `${quiet.map((q) => q.label).join(", ")}: idle, no event in the last 2h`}
                         onClick={() => setQuietOpen((cur) => ({ ...cur, [g.squadId]: !cur[g.squadId] }))}
                       >
-                        {useMockLayout ? (open ? `Hide ${quiet.length} quiet` : `Show ${quiet.length} quiet`) : open ? `− hide ${quiet.length} quiet` : `+${quiet.length} quiet`}
+                        {plainWords ? (open ? `Hide ${quiet.length} quiet` : `Show ${quiet.length} quiet`) : open ? `− hide ${quiet.length} quiet` : `+${quiet.length} quiet`}
                       </button>
                     )}
                   </>
@@ -4848,7 +4858,7 @@ export function BoringDecisionDesk({
             ) : where ? (
               <AnswerJumpRow item={item} where={where} staged={Boolean(sel)} sendingNow={locked.has(item.id)} undoNow={undoable.has(item.id)} rowType={isOffscreen ? "offscreen" : rowType} />
             ) : rowType === "action" && !isOffscreen ? (
-              canAnswer ? <OwnerActionCard plain views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
+              canAnswer ? <OwnerActionCard plain={plainWords} views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
                 setSweepResult(result);
                 setCatchUpResult(null);
                 setLogRev((n) => n + 1);
@@ -5619,7 +5629,7 @@ export function BoringDecisionDesk({
                   disabled={sending || Boolean(pending)}
                   onClick={startGoWithAllLeans}
                 >
-                  {goWithAllLeanIds.length === 1 ? "Go with this pick" : `Go with all ${goWithAllLeanIds.length} picks`}
+                  {goWithAllLeanIds.length === 1 ? (plainWords ? "Go with this pick" : "Go with the 1 pick") : `Go with all ${goWithAllLeanIds.length} picks`}
                 </button>
               )}
 
@@ -5880,7 +5890,7 @@ export function BoringDecisionDesk({
             </aside>
 
             <div className="bdd-mock-focus" data-testid="decide-mock-focus">
-              {sweepResult && <SweepResultCard plain result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
+              {sweepResult && <SweepResultCard plain={plainWords} result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
               {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
 
               {mockReceipt && (
@@ -5991,7 +6001,7 @@ export function BoringDecisionDesk({
                 </section>
               )}
 
-              <details className="bdd-mock-more-fold" data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
+              <details className={`bdd-mock-more-fold${plainWords ? " is-plain" : ""}`} data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
                 <summary>More: {doneSlot && mockFinishedRows.length > 0 ? "Finished work · " : ""}Review skips you allowed · Who is working now</summary>
                 <div className="boring-decision-more-content">
                   {doneSlot && mockFinishedRows.length > 0 && (
@@ -6008,7 +6018,7 @@ export function BoringDecisionDesk({
                       </ul>
                     </section>
                   )}
-                  {canAnswer && !DEMO && <ReviewWaivers plain views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+                  {canAnswer && !DEMO && <ReviewWaivers plain={plainWords} views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
                   {liveStatusSection}
                 </div>
               </details>

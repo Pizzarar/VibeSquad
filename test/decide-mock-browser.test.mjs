@@ -1118,12 +1118,13 @@ test("Decide final-mock: questions that are probably settled are folded, uncount
 
 const DAY = 86_400_000;
 const lowContrast = (rows) => rows.filter((r) => r.ratio < 4.5 || r.dimmed < 1);
-/** Text wider than its own box, or running past the page column. */
+/** Text wider or taller than its own box, or running past the page column. */
 const cutOff = (page, root) => page.evaluate((sel) => {
   const box = document.querySelector(sel);
   const edge = box.getBoundingClientRect().right + 1;
   return [...box.querySelectorAll("*")].filter((el) => el.checkVisibility() && el.textContent.trim()
-    && (el.getBoundingClientRect().right > edge || (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0 && getComputedStyle(el).overflowX !== "visible")))
+    && (el.getBoundingClientRect().right > edge || (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0 && getComputedStyle(el).overflowX !== "visible")
+      || (el.scrollHeight > el.clientHeight + 2 && el.clientHeight > 0 && getComputedStyle(el).overflowY !== "visible")))
     .map((el) => `${el.className}: ${el.textContent.slice(0, 40)}`);
 }, root);
 
@@ -1155,11 +1156,11 @@ for (const theme of ["dark", "light"]) {
       await more.locator(":scope > summary").click();
       const strip = page.getByTestId("boring-decision-strip");
       await strip.waitFor();
-      assert.match(await strip.innerText(), /Who is working now/);
+      assert.match(await strip.innerText(), /Who is working now/i);
       const quiet = strip.getByRole("button", { name: /Show \d+ quiet/ });
       while (await quiet.count()) await quiet.first().click();
       assert.match(await strip.innerText(), /not working|working|nobody on it/);
-      assert.doesNotMatch(await strip.innerText(), /Live Status|No recent done/);
+      assert.doesNotMatch(await strip.innerText(), /Live Status|No recent done/i);
 
       const skips = page.locator(".boring-waiver-panel");
       if (!await skips.locator("details").evaluate((el) => el.open)) await skips.locator("summary").click();
@@ -1168,6 +1169,7 @@ for (const theme of ["dark", "light"]) {
       assert.match(words, /Review skips you allowed · 2 active/);
       assert.match(words, /One piece of work: toolbar-bevel/);
       assert.match(words, /Any work done entirely in this area/);
+      assert.match(words, /Ends [A-Z][a-z]{2} \d+, \d+:\d\d [AP]M ET \(in \d days?\)/);
       assert.match(words, /Being used now · 2 of 3 uses left/);
       assert.doesNotMatch(words, TECHNICAL);
       assert.equal(await skips.getByRole("button", { name: /New/ }).count(), 0, "no form in the new look");
@@ -1178,6 +1180,13 @@ for (const theme of ["dark", "light"]) {
       await more.scrollIntoViewIfNeeded();
       await strip.scrollIntoViewIfNeeded();
       await page.screenshot({ path: path.join(shotsDir(), `decide-more-${theme}.png`) });
+
+      await page.setViewportSize({ width: 1024, height: 800 });
+      await page.waitForTimeout(300);
+      await strip.scrollIntoViewIfNeeded();
+      assert.deepEqual(await cutOff(page, '[data-testid="decide-more-fold"]'), [], "1024px");
+      await page.screenshot({ path: path.join(shotsDir(), `decide-more-${theme}-1024.png`) });
+      await page.setViewportSize({ width: 1920, height: 1040 });
 
       await skips.getByRole("button", { name: /Take back the skip for Alpha App/ }).click();
       assert.deepEqual(ownerCalls, [], "nothing is sent before the confirm");
@@ -1341,5 +1350,16 @@ test("Decide final-mock: See it > Open opens a real web picture in a new tab", {
     await tab.waitForLoadState();
     assert.equal(tab.url(), url);
     assert.equal(await tab.locator("img").evaluate((img) => img.naturalWidth), 160, "the picture itself is showing");
+  });
+});
+
+test("Decide final-mock: a phone with the new look on keeps its own words and the skip form", { skip, timeout: 120_000 }, async (t) => {
+  await openDecideSession(t, { width: 390, height: 800, phone: true, mutate: (fx, now) => { fx.grants = grantsFixture(now); } }, async ({ page }) => {
+    await page.getByTestId("decide-more-fold").locator(":scope > summary").click();
+    const skips = page.locator(".boring-waiver-panel");
+    await skips.getByText(/Standing waivers · 2 active/).waitFor();
+    if (!await skips.locator("details").evaluate((el) => el.open)) await skips.locator("summary").click();
+    assert.equal(await skips.getByRole("button", { name: "New waiver" }).count(), 1);
+    assert.match(await page.getByTestId("boring-decision-strip").innerText(), /Live Status/i);
   });
 });
