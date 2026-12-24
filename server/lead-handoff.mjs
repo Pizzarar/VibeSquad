@@ -820,7 +820,9 @@ function recoverOwnerTextsFromLogs({ agentIds, neededHashes, baseHome }) {
 async function recoverOwnerTextsFromLogsAsync({ agentIds, neededHashes, baseHome, isStale }) {
   const recovered = new Map();
   let aborted = false;
-  if (!neededHashes.size) return { recovered, aborted };
+  let scanFailed = false;
+  let scannedAny = false;
+  if (!neededHashes.size) return { recovered, aborted, scanFailed, scannedAny };
   const remaining = new Set(neededHashes);
   const seenFiles = new Set();
   const CHUNK = 256 * 1024;
@@ -836,6 +838,7 @@ async function recoverOwnerTextsFromLogsAsync({ agentIds, neededHashes, baseHome
     try {
       const opened = await openRegularLogAsync(file);
       fh = opened.fh;
+      scannedAny = true;
       const size = opened.size;
       if (size <= 0) continue;
       const stopAt = Math.max(0, size - OWNER_LOG_SCAN_MAX_BYTES);
@@ -870,13 +873,14 @@ async function recoverOwnerTextsFromLogsAsync({ agentIds, neededHashes, baseHome
       if (!aborted && keepGoing && stopAt === 0 && carry.length) handleLine(carry);
     } catch {
       // Unreadable, missing, symlink, or non-file log falls back to the stored commitment title.
+      scanFailed = true;
     } finally {
       if (fh !== undefined) {
         await fh.close().catch(() => {});
       }
     }
   }
-  return { recovered, aborted };
+  return { recovered, aborted, scanFailed, scannedAny };
 }
 
 function preparePostCompactRecords({ teamId, laneId, baseHome, agentId, agentIds }) {
@@ -1094,10 +1098,13 @@ export async function collectPostCompactRecordsAsync({ teamId, laneId, baseHome,
     });
     aborted = res.aborted;
     if (!aborted) {
-      for (const h of uncachedHashes) hashCache?.lookedUp?.add(h);
+      if (!res.scanFailed && res.scannedAny) {
+        for (const h of uncachedHashes) hashCache?.lookedUp?.add(h);
+      }
       for (const [h, text] of res.recovered) {
         recoveredByHash.set(h, text);
         hashCache?.found?.set(h, text);
+        hashCache?.lookedUp?.add(h);
       }
     }
   }
@@ -1866,6 +1873,11 @@ const sharedHttpEvictedSuccessors = new Set();
 // longer create here). Lead ids are runner ids, unique across lanes and roots.
 const sharedCappedClaims = new Map();
 const sharedCappedSettled = new Map();
+// One Chat H1/L1: shared across coordinators in the same process (token-watch, HTTP route, tests) like compactPending.
+// Keyed by `${getBaseHome(baseHome)}\0${leadId}` so separate test homes never leak shared state into each other.
+const sharedCompactNoteInFlight = new Map(); // key -> { count, promise, resolve }
+const sharedCompactNoteLatestCount = new Map(); // key -> highest vs.compact-count observed in this process
+const sharedCompactNoteHashCache = new Map(); // key -> { count, lookedUp: Set<string>, found: Map<string, string> }
 
 /** True only for a definite "agent does not exist" error; any other fetch failure is transient and must not read as dead. */
 export function isAgentNotFoundError(err) {
@@ -1878,6 +1890,9 @@ export function resetLeadHandoffState() {
   sharedHttpCompletedBySlot.clear();
   sharedCappedClaims.clear();
   sharedCappedSettled.clear();
+  sharedCompactNoteInFlight.clear();
+  sharedCompactNoteLatestCount.clear();
+  sharedCompactNoteHashCache.clear();
 }
 
 export function createLeadHandoffCoordinator(deps = {}) {
@@ -1889,23 +1904,36 @@ export function createLeadHandoffCoordinator(deps = {}) {
   const forced300 = new Set();
   const selfHandedOff = new Set();
   const compactNoteSent = new Map(); // leadId -> last vs.compact-count whose post-compaction recall note was confirmed delivered/recovered
-  const compactNoteInFlight = new Map(); // leadId -> { count, promise, resolve } for active recall note read/send
-  const compactNoteLatestCount = new Map(); // leadId -> highest vs.compact-count observed in this process
-  const compactNoteHashCache = new Map(); // leadId -> { count, lookedUp: Set<string>, found: Map<string, string> }
+  const compactNoteInFlight = sharedCompactNoteInFlight;
+  const compactNoteLatestCount = sharedCompactNoteLatestCount;
+  const compactNoteHashCache = sharedCompactNoteHashCache;
   const nowMs = () => (typeof deps.now === "function" ? deps.now() : Date.now());
   const compactNoteUnknownWaitMs = Number.isFinite(deps.compactNoteUnknownWaitMs) && deps.compactNoteUnknownWaitMs >= 0
     ? deps.compactNoteUnknownWaitMs
     : COMPACT_NOTE_UNKNOWN_WAIT_MS;
+  const compactNoteKey = (leadId) => `${getBaseHome(getBase())}\0${leadId}`;
+  const dropNoteHashCache = (leadId) => {
+    if (leadId) compactNoteHashCache.delete(compactNoteKey(leadId));
+  };
+  const clearCompactNoteState = (leadId) => {
+    if (!leadId) return;
+    const key = compactNoteKey(leadId);
+    compactNoteHashCache.delete(key);
+    compactNoteLatestCount.delete(key);
+    compactNoteSent.delete(leadId);
+  };
   const getNoteHashCache = (leadId, compactCount) => {
-    let entry = compactNoteHashCache.get(leadId);
+    const key = compactNoteKey(leadId);
+    let entry = compactNoteHashCache.get(key);
     if (!entry || entry.count !== compactCount) {
       entry = { count: compactCount, lookedUp: new Set(), found: new Map() };
-      compactNoteHashCache.set(leadId, entry);
+      compactNoteHashCache.set(key, entry);
     }
     return entry;
   };
   const acquireNoteLock = async (leadId, count) => {
-    const existing = compactNoteInFlight.get(leadId);
+    const key = compactNoteKey(leadId);
+    const existing = compactNoteInFlight.get(key);
     let waited = false;
     if (existing) {
       // Same or newer count already in flight: never start a duplicate scan or send.
@@ -1913,30 +1941,34 @@ export function createLeadHandoffCoordinator(deps = {}) {
       // A newer compaction finished while an older note read/send was running: wait for it to abort/settle.
       waited = true;
       await existing.promise;
-      if (compactNoteInFlight.has(leadId)) return { token: null, waited };
+      if (compactNoteInFlight.has(key)) return { token: null, waited };
     }
     let resolve;
     const promise = new Promise((r) => { resolve = r; });
-    const token = { count, promise, resolve };
-    compactNoteInFlight.set(leadId, token);
+    const token = { key, count, promise, resolve };
+    compactNoteInFlight.set(key, token);
     return { token, waited };
   };
   const releaseNoteLock = (leadId, token) => {
-    if (token && compactNoteInFlight.get(leadId) === token) {
-      compactNoteInFlight.delete(leadId);
+    if (!token) return;
+    const key = token.key ?? compactNoteKey(leadId);
+    if (compactNoteInFlight.get(key) === token) {
+      compactNoteInFlight.delete(key);
       token.resolve();
     }
   };
   const refreshNoteLabels = async (leadObj, currentLabels) => {
-    const refreshed = typeof deps.getAgent === "function"
-      ? await deps.getAgent(leadObj.id).catch(() => null)
+    const reader = deps.getWorkerTurn ?? deps.getAgent;
+    const refreshed = typeof reader === "function"
+      ? await reader(leadObj.id).catch(() => null)
       : null;
     if (!refreshed?.labels) return currentLabels;
-    return {
-      ...currentLabels,
-      ...(refreshed.labels[COMPACT_NOTE_COUNT_LABEL] !== undefined ? { [COMPACT_NOTE_COUNT_LABEL]: refreshed.labels[COMPACT_NOTE_COUNT_LABEL] } : {}),
-      ...(refreshed.labels[COMPACT_NOTE_PENDING_LABEL] !== undefined ? { [COMPACT_NOTE_PENDING_LABEL]: refreshed.labels[COMPACT_NOTE_PENDING_LABEL] } : {}),
-    };
+    const next = { ...currentLabels };
+    if (refreshed.labels[COMPACT_NOTE_COUNT_LABEL] !== undefined) next[COMPACT_NOTE_COUNT_LABEL] = refreshed.labels[COMPACT_NOTE_COUNT_LABEL];
+    else delete next[COMPACT_NOTE_COUNT_LABEL];
+    if (refreshed.labels[COMPACT_NOTE_PENDING_LABEL] !== undefined) next[COMPACT_NOTE_PENDING_LABEL] = refreshed.labels[COMPACT_NOTE_PENDING_LABEL];
+    else delete next[COMPACT_NOTE_PENDING_LABEL];
+    return next;
   };
   const isIdleForNote = (a) => {
     const s = String(a?.status ?? "").toLowerCase();
@@ -2182,6 +2214,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (succ && String(succ.labels?.role ?? "") === "lead") {
           // Only the keys this changes (labels merge): a fetched snapshot never rewrites a needs-you set since.
           const retired = await setLabels(succ.id, { role: "former-lead", "vs.handoff-from": "" }).then(() => true, () => false);
+          if (retired) clearCompactNoteState(succ.id);
           // Only after the role write landed, and only while the role is still the one written.
           if (retired) await clearTokenFlag(succ.id, succ, { always: true, ifRole: "former-lead", what: "evicted successor token-flag clear" });
         }
@@ -2217,6 +2250,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // The label map is a snapshot read before this write (often before awaits): only the retire keys are sent (labels merge per
     // key), so nothing set on the old lead meanwhile (an owner ask, a stamp) is reverted.
     await setLabels(rec.oldLeadId, retireKeys(labels), rec.oldTitle);
+    clearCompactNoteState(rec.oldLeadId);
     // idea-2821: a retired lead keeps no token-flag needs-you (it would sit on the Desk forever as an "(old)" card).
     await clearTokenFlag(rec.oldLeadId, labels, { always: true, ifRole: "former-lead", what: "retire token-flag clear" });
     if (!items.length) return;
@@ -2639,6 +2673,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       await sweepEarlierLaneLeads({ teamId, laneId, laneName, successorId: successor.id, excludeIds: new Set([successor.id, oldLead.id]), maxOrd: nextOrd, roster: allAgents });
     } else {
       pendingTakeover.set(successor.id, takeoverRecord);
+      dropNoteHashCache(oldLead.id);
     }
 
     timer.mark("retire");
@@ -2703,6 +2738,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     };
     await deleteHeartbeat(old.id);
     await setLabels(old.id, nextLabels, oldTitle);
+    clearCompactNoteState(old.id);
     await clearTokenFlag(old.id, old, { always: true, ifRole: "former-lead", what: "retire token-flag clear" });
     return { id: old.id, oldTitle: old.title ?? "", newTitle: oldTitle, ord: oldOrd };
   }
@@ -3243,17 +3279,18 @@ export function createLeadHandoffCoordinator(deps = {}) {
      */
     const deliverPostCompactNote = async (compactCount, preloadedRecords, opts = {}) => {
       if (!pilotLane || !Number.isInteger(compactCount) || compactCount <= 0) return { sent: false, reason: "skip" };
+      const noteKey = compactNoteKey(lead.id);
       let prevRaw = String(labels[COMPACT_NOTE_COUNT_LABEL] ?? "").trim();
       let prevCount = Number(prevRaw) || 0;
       if (prevCount >= compactCount || (compactNoteSent.get(lead.id) ?? 0) >= compactCount) {
         return { sent: false, reason: "already-sent" };
       }
-      if ((compactNoteLatestCount.get(lead.id) ?? 0) > compactCount) {
+      if ((compactNoteLatestCount.get(noteKey) ?? 0) > compactCount) {
         return { sent: false, reason: "superseded", count: compactCount };
       }
       const ownsLock = !opts.lockToken;
       if (ownsLock) {
-        const existingLock = compactNoteInFlight.get(lead.id);
+        const existingLock = compactNoteInFlight.get(noteKey);
         if (existingLock && existingLock.count >= compactCount) return { sent: false, reason: "in-flight" };
       }
       // Never deliver mid-turn: check snapshot and, when available, the runner's live status.
@@ -3263,27 +3300,25 @@ export function createLeadHandoffCoordinator(deps = {}) {
         : null;
       if (fresh && (!isIdleForNote(fresh) || isDeadForCompact(fresh))) return { sent: false, reason: "busy" };
 
+      compactNoteLatestCount.set(noteKey, Math.max(compactNoteLatestCount.get(noteKey) ?? 0, compactCount));
       let lockToken = opts.lockToken ?? null;
       if (ownsLock) {
         const lock = await acquireNoteLock(lead.id, compactCount);
         if (!lock.token) return { sent: false, reason: "in-flight" };
         lockToken = lock.token;
-        if (lock.waited) {
-          labels = await refreshNoteLabels(lead, labels);
-          prevRaw = String(labels[COMPACT_NOTE_COUNT_LABEL] ?? "").trim();
-          prevCount = Number(prevRaw) || 0;
-          if (prevCount >= compactCount || (compactNoteSent.get(lead.id) ?? 0) >= compactCount) {
-            releaseNoteLock(lead.id, lockToken);
-            return { sent: false, reason: "already-sent" };
-          }
-          if ((compactNoteLatestCount.get(lead.id) ?? 0) > compactCount) {
-            releaseNoteLock(lead.id, lockToken);
-            return { sent: false, reason: "superseded", count: compactCount };
-          }
-        }
       }
       try {
         if (compactInFlight.has(lead.id)) return { sent: false, reason: "compact-in-flight", count: compactCount };
+        // Always re-read note-count and pending from the runner right before checking/claiming pending.
+        labels = await refreshNoteLabels(lead, labels);
+        prevRaw = String(labels[COMPACT_NOTE_COUNT_LABEL] ?? "").trim();
+        prevCount = Number(prevRaw) || 0;
+        if (prevCount >= compactCount || (compactNoteSent.get(lead.id) ?? 0) >= compactCount) {
+          return { sent: false, reason: "already-sent", count: compactCount };
+        }
+        if ((compactNoteLatestCount.get(noteKey) ?? 0) > compactCount) {
+          return { sent: false, reason: "superseded", count: compactCount };
+        }
         const pendingRaw = String(labels[COMPACT_NOTE_PENDING_LABEL] ?? "").trim();
         let pending = parsePendingNote(pendingRaw);
         const baseHome = getBase();
@@ -3319,7 +3354,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
                 console.warn(`[vibesquad] post-compact note unknown-since ${lead.id}: ${e?.message ?? e}`);
                 return { sent: false, reason: "pending-error", count: compactCount };
               }
-              if (!stamped) return { sent: false, reason: "changed", count: compactCount };
+              if (!stamped) {
+                labels = await refreshNoteLabels(lead, labels);
+                return { sent: false, reason: "changed", count: compactCount };
+              }
               labels = { ...labels, [COMPACT_NOTE_PENDING_LABEL]: stampedRaw };
               pending = { ...pending, unknownSince: now, raw: stampedRaw };
               if (compactNoteUnknownWaitMs > 0) {
@@ -3343,18 +3381,28 @@ export function createLeadHandoffCoordinator(deps = {}) {
               console.warn(`[vibesquad] post-compact note unknown fallback ${lead.id}: ${e?.message ?? e}`);
               return { sent: false, reason: "pending-error", count: compactCount };
             }
-            if (!fallbackClaimed) return { sent: false, reason: "changed", count: compactCount };
+            if (!fallbackClaimed) {
+              labels = await refreshNoteLabels(lead, labels);
+              return { sent: false, reason: "changed", count: compactCount };
+            }
             labels = { ...labels, [COMPACT_NOTE_PENDING_LABEL]: fallbackRaw };
             pending = { ...pending, fallbackAttempted: true, raw: fallbackRaw };
           } else if (check.status === "found") {
             compactNoteSent.set(lead.id, compactCount);
-            compactNoteHashCache.delete(lead.id);
-            await patchLeadLabels(
+            compactNoteHashCache.delete(noteKey);
+            const confirmOk = await patchLeadLabels(
               lead,
               { [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" },
               { pin: { [COMPACT_NOTE_COUNT_LABEL]: [prevRaw], [COMPACT_NOTE_PENDING_LABEL]: [pendingRaw] }, what: "post-compact note confirm (recovered)" },
-            ).catch((e) => console.warn(`[vibesquad] post-compact note confirm ${lead.id}: ${e?.message ?? e}`));
-            labels = { ...labels, [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" };
+            ).catch((e) => {
+              console.warn(`[vibesquad] post-compact note confirm ${lead.id}: ${e?.message ?? e}`);
+              return false;
+            });
+            if (confirmOk) {
+              labels = { ...labels, [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" };
+            } else {
+              labels = await refreshNoteLabels(lead, labels);
+            }
             return { sent: false, reason: "recovered", count: compactCount };
           }
         } else {
@@ -3366,18 +3414,21 @@ export function createLeadHandoffCoordinator(deps = {}) {
             claimed = await patchLeadLabels(
               lead,
               { [COMPACT_NOTE_PENDING_LABEL]: nextPendingRaw },
-              { pin: { [COMPACT_NOTE_PENDING_LABEL]: [pendingRaw] }, what: "post-compact note pending" },
+              { pin: { [COMPACT_NOTE_COUNT_LABEL]: [prevRaw], [COMPACT_NOTE_PENDING_LABEL]: [pendingRaw] }, what: "post-compact note pending" },
             );
           } catch (e) {
             console.warn(`[vibesquad] post-compact note pending ${lead.id}: ${e?.message ?? e}`);
             return { sent: false, reason: "pending-error" };
           }
-          if (!claimed) return { sent: false, reason: "changed" };
+          if (!claimed) {
+            labels = await refreshNoteLabels(lead, labels);
+            return { sent: false, reason: "changed" };
+          }
           labels = { ...labels, [COMPACT_NOTE_PENDING_LABEL]: nextPendingRaw };
           pending = { count: compactCount, noteId, offset, unknownSince: null, fallbackAttempted: false, raw: nextPendingRaw };
         }
 
-        const isStale = () => (compactNoteLatestCount.get(lead.id) ?? 0) > compactCount;
+        const isStale = () => (compactNoteLatestCount.get(noteKey) ?? 0) > compactCount;
         const records = preloadedRecords ?? await collectPostCompactRecordsAsync({
           teamId,
           laneId,
@@ -3389,6 +3440,20 @@ export function createLeadHandoffCoordinator(deps = {}) {
         });
         if (records.aborted || isStale()) return { sent: false, reason: "superseded", count: compactCount };
         if (compactInFlight.has(lead.id)) return { sent: false, reason: "compact-in-flight", count: compactCount };
+        if (typeof opts.onRecords === "function") opts.onRecords(records);
+
+        // Re-read note-count and pending from the runner right before sending.
+        labels = await refreshNoteLabels(lead, labels);
+        const sendCountRaw = String(labels[COMPACT_NOTE_COUNT_LABEL] ?? "").trim();
+        const sendCount = Number(sendCountRaw) || 0;
+        if (sendCount >= compactCount || (compactNoteSent.get(lead.id) ?? 0) >= compactCount) {
+          return { sent: false, reason: "already-sent", count: compactCount };
+        }
+        if (isStale()) return { sent: false, reason: "superseded", count: compactCount };
+        const sendPendingRaw = String(labels[COMPACT_NOTE_PENDING_LABEL] ?? "").trim();
+        if (sendPendingRaw !== pending.raw) return { sent: false, reason: "changed", count: compactCount };
+        if (compactInFlight.has(lead.id)) return { sent: false, reason: "compact-in-flight", count: compactCount };
+        prevRaw = sendCountRaw;
 
         const note = buildPostCompactNote({ laneId, noteId: pending.noteId, ...records });
         const marker = `note=${pending.noteId},`;
@@ -3410,14 +3475,21 @@ export function createLeadHandoffCoordinator(deps = {}) {
         }
 
         compactNoteSent.set(lead.id, compactCount);
-        compactNoteHashCache.delete(lead.id);
+        compactNoteHashCache.delete(noteKey);
         const curPendingRaw = String(labels[COMPACT_NOTE_PENDING_LABEL] ?? "").trim();
-        await patchLeadLabels(
+        const confirmOk = await patchLeadLabels(
           lead,
           { [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" },
           { pin: { [COMPACT_NOTE_COUNT_LABEL]: [prevRaw], [COMPACT_NOTE_PENDING_LABEL]: [curPendingRaw] }, what: "post-compact note confirm" },
-        ).catch((e) => console.warn(`[vibesquad] post-compact note confirm ${lead.id}: ${e?.message ?? e}`));
-        labels = { ...labels, [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" };
+        ).catch((e) => {
+          console.warn(`[vibesquad] post-compact note confirm ${lead.id}: ${e?.message ?? e}`);
+          return false;
+        });
+        if (confirmOk) {
+          labels = { ...labels, [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" };
+        } else {
+          labels = await refreshNoteLabels(lead, labels);
+        }
         return { sent: true, count: compactCount, noteId: pending.noteId };
       } finally {
         if (ownsLock) releaseNoteLock(lead.id, lockToken);
@@ -3483,46 +3555,22 @@ export function createLeadHandoffCoordinator(deps = {}) {
           }
           let postCompactNote;
           if (pilotLane) {
-            compactNoteLatestCount.set(lead.id, Math.max(compactNoteLatestCount.get(lead.id) ?? 0, plan.count));
-            const lock = await acquireNoteLock(lead.id, plan.count);
-            if (!lock.token) {
-              postCompactNote = { sent: false, reason: "in-flight", count: plan.count };
-            } else {
-              try {
-                if (lock.waited) labels = await refreshNoteLabels(lead, labels);
-                const isStale = () => (compactNoteLatestCount.get(lead.id) ?? 0) > plan.count;
-                if (isStale()) {
-                  postCompactNote = { sent: false, reason: "superseded", count: plan.count };
-                } else {
-                  const records = await collectPostCompactRecordsAsync({
-                    teamId,
-                    laneId,
-                    baseHome: getBase(),
-                    agentId: lead.id,
-                    ...(labels["vs.handoff-from"] ? { agentIds: [labels["vs.handoff-from"]] } : {}),
-                    hashCache: getNoteHashCache(lead.id, plan.count),
-                    isStale,
+            const noteKey = compactNoteKey(lead.id);
+            compactNoteLatestCount.set(noteKey, Math.max(compactNoteLatestCount.get(noteKey) ?? 0, plan.count));
+            postCompactNote = await deliverPostCompactNote(plan.count, undefined, {
+              onRecords: (records) => {
+                // One Chat N3: metric-only miss check against the compacted summary (never swaps).
+                const missCheck = checkCompactSummaryMisses({ summary: res.summary ?? null, records });
+                try {
+                  appendLog(teamId, {
+                    lane: laneId,
+                    agent: lead.id,
+                    type: "metric",
+                    text: compactMissMetric({ id: lead.id, provider: lead.provider, count: plan.count, result: missCheck }),
                   });
-                  if (records.aborted || isStale()) {
-                    postCompactNote = { sent: false, reason: "superseded", count: plan.count };
-                  } else {
-                    // One Chat N3: metric-only miss check against the compacted summary (never swaps).
-                    const missCheck = checkCompactSummaryMisses({ summary: res.summary ?? null, records });
-                    try {
-                      appendLog(teamId, {
-                        lane: laneId,
-                        agent: lead.id,
-                        type: "metric",
-                        text: compactMissMetric({ id: lead.id, provider: lead.provider, count: plan.count, result: missCheck }),
-                      });
-                    } catch { /* logging never blocks the ladder */ }
-                    postCompactNote = await deliverPostCompactNote(plan.count, records, { lockToken: lock.token });
-                  }
-                }
-              } finally {
-                releaseNoteLock(lead.id, lock.token);
-              }
-            }
+                } catch { /* logging never blocks the ladder */ }
+              },
+            });
           }
           return {
             stage: "compact",
