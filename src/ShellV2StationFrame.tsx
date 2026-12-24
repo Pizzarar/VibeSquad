@@ -272,7 +272,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
                 setResult({ text: "Added to the Overlord chat draft. Nothing was sent." });
               }}>Ask Overlord</button>
             <button type="button" className="mock-t" aria-expanded={menu} disabled={!canSend} onClick={() => { setMenu(!menu); setPin(false); }}>
-              Send to lane ▾
+              Send to ▾
             </button>
           </div>}
           {!hasSubbar && <div className="shell-v2-station-subbar-meta">
@@ -308,7 +308,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
         </div>}
       </header>)}
       {!ownMockFrame && menu && <div className="shell-v2-station-menu" aria-label="Send to lane">
-        {lanes.length === 0 && <span>No live lanes in this project.</span>}
+        {lanes.length === 0 && <span>No agent chat is open in this project.</span>}
         {inChat && lanes.length > 0 && <span>Adds this to the One Chat draft. Nothing is sent until you press Send in One Chat. For:</span>}
         {lanes.map(({ id, label: lane, agent }) =>
           <button key={id} type="button" disabled={unavailable} onClick={() => {

@@ -499,6 +499,14 @@ html[data-skin="final-mock"] .usage-mock-details .squads-dashboard {
   padding: 0;
 }
 
+/* While another project's numbers load, the old ones go quiet by colour. Fading them made the text unreadable. */
+html[data-skin="final-mock"] .usage-mock-details .squads-dashboard.is-stale :is(.usage-limits, .usage-collapse, .usage-panel) {
+  opacity: 1;
+}
+html[data-skin="final-mock"] .usage-mock-details .squads-dashboard.is-stale .usage-panel :is(td, th, b, strong, .usage-cohort-value, .usage-ready-pill) {
+  color: var(--muted);
+}
+
 /* Plain mode fallback: clean 1px borders and solid fills, no layout shift */
 html[data-skin="final-mock"][data-plain="1"] .usage-mock-banner {
   background: var(--bg);

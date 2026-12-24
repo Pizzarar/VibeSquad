@@ -192,7 +192,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.equal(await subbar.getByRole("toolbar", { name: "Places" }).count(), 1, "Places toolbar sits inside shared subbar");
     assert.equal(await subbar.getByRole("button", { name: "Pin a hit" }).isVisible(), true);
     assert.equal(await subbar.getByRole("button", { name: "Ask Overlord" }).isVisible(), true);
-    assert.equal(await subbar.getByRole("button", { name: /Send to lane/ }).isVisible(), true);
+    assert.equal(await subbar.getByRole("button", { name: /Send to/ }).isVisible(), true);
 
     // Honest summary: no "being painted". "Make the N missing" sends one brief to the live lead (idea-3607).
     const summaryText = await page.getByTestId("dr-mock-summary").textContent();

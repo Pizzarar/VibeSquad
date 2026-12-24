@@ -99,7 +99,8 @@ html[data-skin="final-mock"] .fg-kpi.mock-t {
   cursor: pointer;
 }
 
-html[data-skin="final-mock"] .fg-kpi:hover:not(:disabled) {
+/* Doubled class: beats the violet .mock-t hover, on which the coloured counts cannot be read. */
+html[data-skin="final-mock"] .fg-kpi.fg-kpi:hover:not(:disabled) {
   background: var(--panel-hi, #33255c);
   color: var(--text, #f7f0ff);
 }
@@ -368,6 +369,10 @@ html[data-skin="final-mock"][data-theme="light"] .fg-row[data-dim="true"] .fg-ro
 html[data-skin="final-mock"][data-theme="light"] .fg-row[data-dim="true"] .fg-row-sub,
 html[data-skin="final-mock"][data-theme="light"] .fg-row[data-dim="true"] .fg-bar-label {
   color: #6b5370;
+}
+/* Pointed at or picked, the row behind them is darker, so the text is too. */
+html[data-skin="final-mock"][data-theme="light"] .fg-row[data-dim="true"]:is(:hover, :focus-visible, [aria-pressed="true"]) :is(.fg-row-title, .fg-row-sub, .fg-bar-label) {
+  color: #574268;
 }
 
 /* Bar track */

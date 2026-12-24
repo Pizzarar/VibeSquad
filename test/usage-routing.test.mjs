@@ -246,7 +246,7 @@ test("usa-84 e2e: every Routing section has an empty state that says why", T, as
     await routingTab(page);
     assert.match(await page.locator('[data-testid="usage-routing-grid-empty"]').innerText(), /No agent runs started in the last 7 days/);
     assert.match(await page.locator('[data-testid="usage-routing-failovers-empty"]').innerText(), /first-choice provider/);
-    assert.match(await page.locator('[data-testid="usage-routing-matrix-empty"]').innerText(), /No reviewed merged units/);
+    assert.match(await page.locator('[data-testid="usage-routing-matrix-empty"]').innerText(), /Nothing reviewed and finished/);
     assert.equal(await page.locator('[data-testid="usage-routing-grid-table"], [data-testid="usage-routing-failover-row"], [data-testid="usage-routing-matrix-table"]').count(), 0, "no empty grid");
     assert.deepEqual(errs, []);
   } finally { await closeCtx(context); }
@@ -256,8 +256,8 @@ test("usa-84 e2e: every Routing section has an empty state that says why", T, as
     await openDesktopUsage(old.page);
     await routingTab(old.page);
     assert.match(await old.page.locator('[data-testid="usage-routing-grid-empty"]').innerText(), /did not send routing data/);
-    assert.match(await old.page.locator('[data-testid="usage-routing-failovers-empty"]').innerText(), /did not send a failover log/);
-    assert.match(await old.page.locator('[data-testid="usage-routing-matrix-empty"]').innerText(), /did not send the review matrix/);
+    assert.match(await old.page.locator('[data-testid="usage-routing-failovers-empty"]').innerText(), /did not send the list of switches/);
+    assert.match(await old.page.locator('[data-testid="usage-routing-matrix-empty"]').innerText(), /did not send who reviewed what/);
   } finally { await closeCtx(old.context); }
 });
 

@@ -273,7 +273,7 @@ export function NewSquadModal({
 
   return (
     <Modal
-      title="NEW SQUAD"
+      title="New project"
       onClose={onClose}
       footer={
         <>
@@ -316,7 +316,7 @@ export function NewSquadModal({
       </div>
       {source === "path" && remote ? (
         <p className="muted small" data-testid="new-squad-remote-note">
-          Remote mode: creates a squad entry on the host; folder paths are configured on the PC
+          Remote mode: adds the project on the main PC; set its folder there
         </p>
       ) : source === "path" ? (
         <div className="pin-idea-field">
@@ -405,13 +405,13 @@ export function NewSquadModal({
       )}
       <div className="pin-idea-field">
         <label className="muted small" htmlFor="new-squad-name-input">
-          Squad name
+          Project name
         </label>
         <input
           id="new-squad-name-input"
           data-testid="new-squad-name"
           value={squadName}
-          placeholder="Squad name (auto-filled)"
+          placeholder="Project name (filled in for you)"
           style={{ width: "100%" }}
           onChange={(e) => {
             setSquadName(e.target.value);
@@ -451,7 +451,7 @@ export function NewSquadModal({
           }}
         />
         <div className="new-squad-pitch-row muted small">
-          <span id="new-squad-pitch-hint">Optional. The pitch is used only if the repo has no hub brief.</span>
+          <span id="new-squad-pitch-hint">Optional. The pitch is used only if the project has no written brief yet.</span>
           <span id="new-squad-pitch-count">{pitch.length.toLocaleString("en-US")} / 8,000</span>
         </div>
         {pitchError && <div className="stat-alert small" role="alert">{pitchError}</div>}

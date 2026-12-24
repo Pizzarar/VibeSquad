@@ -735,9 +735,9 @@ export function UsageDashboard({ perfection, project }: {
   const secRouting = (
     <>
       <section className="usage-panel usage-routing-sec" data-testid="usage-routing-grid" aria-labelledby="usage-routing-grid-h">
-        <div className="usage-panel-head" id="usage-routing-grid-h">Role × provider · last 7 days</div>
+        <div className="usage-panel-head" id="usage-routing-grid-h">Who did which job · last 7 days</div>
         {!grid ? (
-          <div className="usage-empty muted small" data-testid="usage-routing-grid-empty">{routing?.roleProvider7d ? "No agent runs started in the last 7 days, so no role has been given to any provider yet." : "This server did not send routing data (older runtime). Restart VibeSquad to get the role × provider grid."}</div>
+          <div className="usage-empty muted small" data-testid="usage-routing-grid-empty">{routing?.roleProvider7d ? "No agent runs started in the last 7 days, so no role has been given to any provider yet." : "This server did not send routing data (older runtime). Restart VibeSquad to see who did which job."}</div>
         ) : (
           <div className="usage-table-wrap usage-routing-wrap">
             <table className="usage-table usage-routing-table" data-testid="usage-routing-grid-table">
@@ -765,11 +765,11 @@ export function UsageDashboard({ perfection, project }: {
       </section>
       <CheapPoolSection cp={data.cheapPool} />
       <section className="usage-panel usage-routing-sec" data-testid="usage-routing-failovers" aria-labelledby="usage-routing-fo-h">
-        <div className="usage-panel-head" id="usage-routing-fo-h">Failover &amp; cap log{foTotal > 0 && <span className="small muted" data-testid="usage-routing-failover-head"> · {failoverHeaderText(foTotal, routing?.failoverTotals, foLog.rows.length)}</span>}</div>
+        <div className="usage-panel-head" id="usage-routing-fo-h">Switches to another provider{foTotal > 0 && <span className="small muted" data-testid="usage-routing-failover-head"> · {failoverHeaderText(foTotal, routing?.failoverTotals, foLog.rows.length)}</span>}</div>
         {foTotal > 0 && routing?.failoverTotals && routing.failoverTotals.byMove.length > 0 && <div className="small muted usage-fo-summary" data-testid="usage-routing-failover-summary">{failoverSummaryText(routing.failoverTotals, provName)}</div>}
         {shadowSummaryText(routing?.shadowMismatch) && <div className="small muted usage-fo-shadow" data-testid="usage-routing-shadow">{shadowSummaryText(routing?.shadowMismatch)}</div>}
         {foTotal === 0 ? (
-          <div className="usage-empty muted small" data-testid="usage-routing-failovers-empty">{routing?.failovers ? "No failovers or cap fallbacks recorded in the last 7 days. Every spawn got its first-choice provider." : "This server did not send a failover log (older runtime). Restart VibeSquad to see it."}</div>
+          <div className="usage-empty muted small" data-testid="usage-routing-failovers-empty">{routing?.failovers ? "No switches in the last 7 days. Every job got its first-choice provider." : "This server did not send the list of switches (older runtime). Restart VibeSquad to see it."}</div>
         ) : (
           <>
             <ol className="usage-fo-list" data-testid="usage-routing-failover-list">
@@ -797,12 +797,12 @@ export function UsageDashboard({ perfection, project }: {
         )}
       </section>
       <section className="usage-panel usage-routing-sec" data-testid="usage-routing-matrix" aria-labelledby="usage-routing-mx-h">
-        <div className="usage-panel-head" id="usage-routing-mx-h">Writer family × reviewer family<span className="small muted" data-testid="usage-routing-matrix-window"> · {mxWindow}</span>{matrix && <span className="small muted"> · {matrix.total} reviewed unit{matrix.total === 1 ? "" : "s"}{matrix.selfPct !== null ? ` · ${pctText(matrix.selfPct)} self-review` : ""}{matrix.unknownReviewer > 0 ? ` · ${matrix.unknownReviewer} reviewer unknown` : ""}</span>}</div>
+        <div className="usage-panel-head" id="usage-routing-mx-h">Who wrote it and who reviewed it<span className="small muted" data-testid="usage-routing-matrix-window"> · {mxWindow}</span>{matrix && <span className="small muted"> · {matrix.total} reviewed unit{matrix.total === 1 ? "" : "s"}{matrix.selfPct !== null ? ` · ${pctText(matrix.selfPct)} self-review` : ""}{matrix.unknownReviewer > 0 ? ` · ${matrix.unknownReviewer} reviewer unknown` : ""}</span>}</div>
         {has7d && (
           <button type="button" className="usage-routing-more" data-testid="usage-routing-matrix-window-toggle" aria-pressed={mxAll} onClick={() => setMxAll((v) => !v)}>{mxAll ? "Show last 7 days" : "Show all time"}</button>
         )}
         {!matrix ? (
-          <div className="usage-empty muted small" data-testid="usage-routing-matrix-empty">{routing?.reviewMatrix ? `No reviewed merged units in the ${mxWindow}, so there is no writer / reviewer pairing to show yet.` : "This server did not send the review matrix (older runtime). Restart VibeSquad to see it."}</div>
+          <div className="usage-empty muted small" data-testid="usage-routing-matrix-empty">{routing?.reviewMatrix ? `Nothing reviewed and finished in the ${mxWindow}, so there is nothing to show yet.` : "This server did not send who reviewed what (older runtime). Restart VibeSquad to see it."}</div>
         ) : (
           <div className="usage-table-wrap usage-routing-wrap">
             <table className="usage-table usage-routing-table" data-testid="usage-routing-matrix-table">

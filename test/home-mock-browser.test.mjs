@@ -989,3 +989,68 @@ test("Home final-mock gets the shell's scheduler feed even when the saved shell 
     await page.getByTestId("home-kpi-promised").getByText("33%").waitFor();
   });
 });
+
+test("Home final-mock: New folder and Rename folder use the page's own box, keep it open on a failed save, and close on success", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const [theme, width] of [["dark", 1920], ["light", 760]]) {
+      let folders = [{ name: "Later" }];
+      let fail = true;
+      const ops = [];
+      const { page } = await openPage({
+        routeHandlers: [...makeRoutes(), ["**/api/teams", route => {
+          if (route.request().method() === "GET") return route.fulfill({ json: { ...SYNTHETIC_TEAMS, folders } });
+          const op = route.request().postDataJSON();
+          ops.push(op);
+          if (fail) return route.fulfill({ status: 409, json: { error: "That name is taken" } });
+          folders = op.op === "createFolder" ? [...folders, { name: op.name }] : folders.map(f => f.name === op.name ? { ...f, name: op.newName } : f);
+          return route.fulfill({ json: { ...SYNTHETIC_TEAMS, folders } });
+        }]],
+        url: baseUrl + "/?view=home",
+        contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: theme },
+        initScript: skinInit(theme),
+        defaultTimeout: 10_000,
+      });
+      let prompts = 0;
+      page.on("dialog", d => { prompts++; void d.dismiss(); });
+      await page.getByRole("button", { name: "New folder", exact: true }).first().click();
+      const box = page.getByRole("dialog", { name: "New folder" });
+      await box.waitFor();
+      await page.setViewportSize({ width, height: 1040 });
+      const rect = await box.evaluate(el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, over: el.scrollWidth - el.clientWidth, w: innerWidth, bg: getComputedStyle(el).backgroundColor }; });
+      assert.ok(rect.left >= 0 && rect.right <= rect.w && rect.over <= 0, JSON.stringify(rect));
+      assert.equal(rect.bg, theme === "dark" ? "rgb(14, 15, 29)" : "rgb(228, 225, 241)");
+      await page.setViewportSize({ width: 1920, height: 1040 });
+      const name = box.getByRole("textbox", { name: "Folder name" });
+      assert.equal(await name.evaluate(el => el === document.activeElement), true);
+      await name.fill("Games");
+      await page.keyboard.press("Enter");
+      await box.getByRole("alert").getByText("That name is taken").waitFor();
+      assert.equal(await name.inputValue(), "Games");
+      fail = false;
+      await box.getByRole("button", { name: "Create", exact: true }).dblclick();
+      await box.waitFor({ state: "detached" });
+      assert.deepEqual(ops.map(o => [o.op, o.name]), [["createFolder", "Games"], ["createFolder", "Games"]], "one failed save, then one save");
+
+      const actions = page.getByRole("button", { name: "Games folder actions" });
+      await actions.click();
+      await page.getByRole("menuitem", { name: "Rename folder…" }).click();
+      const rename = page.getByRole("dialog", { name: "Rename folder" });
+      assert.equal(await rename.getByRole("textbox").inputValue(), "Games");
+      await rename.getByRole("button", { name: "Rename", exact: true }).click();
+      await rename.waitFor({ state: "detached" });
+      assert.equal(ops.length, 2, "an unchanged name saves nothing");
+      await actions.click();
+      await page.getByRole("menuitem", { name: "Rename folder…" }).click();
+      await rename.getByRole("textbox").fill("Arcade");
+      await rename.getByRole("button", { name: "Rename", exact: true }).click();
+      await page.getByRole("button", { name: "Arcade folder actions" }).waitFor();
+      assert.equal(ops.at(-1).newName, "Arcade");
+      await page.getByRole("button", { name: "New folder", exact: true }).first().click();
+      await box.waitFor();
+      await page.keyboard.press("Escape");
+      await box.waitFor({ state: "detached" });
+      assert.equal(ops.length, 3);
+      assert.equal(prompts, 0, "no browser prompt");
+    }
+  });
+});

@@ -230,7 +230,7 @@ async function doSpinUp(view: TeamView, hub: Pin, deps: Parameters<typeof spinUp
 }
 
 /** The hub lane's working dir from the server's laneWorkingDir (brainstorm-summary GET), or null. Needs no agent. */
-export async function fetchHubCwd(hub: Pin, doFetch: typeof fetch = fetch): Promise<string | null> {
+export async function fetchHubCwd(hub: { lane: { id: string }; squad: { id: string } }, doFetch: typeof fetch = fetch): Promise<string | null> {
   const res = await doFetch(`/__vibesquad/brainstorm-summary?lane=${encodeURIComponent(hub.lane.id)}&teamId=${encodeURIComponent(hub.squad.id)}`);
   const body = (await res.json().catch(() => ({}))) as { cwd?: unknown };
   return res.ok && typeof body.cwd === "string" && body.cwd ? body.cwd : null;

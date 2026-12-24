@@ -647,6 +647,28 @@ test("B2 final-mock Gantt: demo 10 rows, B0 tokens, fonts, row order, labels, no
     const subFg = parseRgb(dimStyle.subColor);
     assert.ok(contrastRatio(titleFg, bg) >= 4.5, `dimmed title contrast ${contrastRatio(titleFg, bg).toFixed(2)}`);
     assert.ok(contrastRatio(subFg, bg) >= 4.5, `dimmed sub contrast ${contrastRatio(subFg, bg).toFixed(2)}`);
+    // Light: a dimmed row stays readable while it is pointed at and while it is picked (the row behind it is darker then).
+    const dimRow = gantt.locator('[data-feature="work:w-team-actions"]');
+    const themeBefore = await page.evaluate(() => { const was = document.documentElement.dataset.theme; document.documentElement.dataset.theme = "light"; return was; });
+    const dimRatio = async () => {
+      await page.waitForTimeout(250);
+      const c = await dimRow.evaluate(el => {
+        const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+        for (const css of [getComputedStyle(document.querySelector(".fg-chart-scroll")).backgroundColor, getComputedStyle(el).backgroundColor]) { ctx.fillStyle = css; ctx.fillRect(0, 0, 1, 1); }
+        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+        return { bg: `rgb(${r}, ${g}, ${b})`, fg: [".fg-row-title", ".fg-row-sub"].map(s => getComputedStyle(el.querySelector(s)).color) };
+      });
+      return Math.min(...c.fg.map(fg => contrastRatio(parseRgb(fg), parseRgb(c.bg))));
+    };
+    await dimRow.hover();
+    assert.ok(await dimRatio() >= 4.5, "light dimmed row, pointed at");
+    await dimRow.click();
+    await page.mouse.move(2, 2);
+    await page.evaluate(() => document.activeElement?.blur());
+    assert.equal(await dimRow.getAttribute("aria-pressed"), "true");
+    assert.ok(await dimRatio() >= 4.5, "light dimmed row, picked");
+    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, themeBefore);
+    await layoutRow.click();
     // Clear filter so screenshot matches p02-1920.png cleanly
     await gantt.getByTestId("fg-kpi-moving").click();
 

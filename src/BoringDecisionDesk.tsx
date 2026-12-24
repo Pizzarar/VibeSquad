@@ -4465,7 +4465,7 @@ export function BoringDecisionDesk({
     >
       <div className="boring-decision-section-head">
         <h2 className="boring-decision-section-title">Live Status</h2>
-        <span className="boring-decision-section-meta">{totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</span>
+        <span className="boring-decision-section-meta">{totalStatusLanes} {totalStatusLanes === 1 ? "area" : "areas"}</span>
       </div>
       <div className="boring-decision-strip-groups">
         {stripGroups.map((g) => (
@@ -6196,7 +6196,7 @@ export function BoringDecisionDesk({
       {!useMockLayout && isOneDecide && (
         <details className="boring-decision-more-fold" data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
           <summary className="boring-decision-more-summary">
-            <span>More: Done recently · Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</span>
+            <span>More: Done recently · Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "area" : "areas"}</span>
           </summary>
           <div className="boring-decision-more-content">
             {doneSlot}

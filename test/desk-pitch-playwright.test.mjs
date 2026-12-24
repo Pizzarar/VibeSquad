@@ -61,7 +61,7 @@ test("New Squad attaches and seeds a pitch in Normal mode, dark and light", { sk
       });
       await page.locator(`html[data-vibe="boring"][data-theme="${theme}"]`).waitFor();
       await page.getByRole("button", { name: "New project", exact: true }).click();
-      const modal = page.getByRole("dialog", { name: "NEW SQUAD" });
+      const modal = page.getByRole("dialog", { name: "New project" });
       await modal.getByPlaceholder(/my-app/).fill(projectName);
       await modal.getByTestId("new-squad-start-buddy").uncheck();
       const input = modal.locator('input[type="file"]');

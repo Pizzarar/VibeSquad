@@ -147,7 +147,7 @@ for (const theme of ["dark", "light"]) {
       await studio.waitFor();
 
       await index.getByRole("button", { name: "New project" }).click();
-      const create = page.getByRole("dialog", { name: "NEW SQUAD" });
+      const create = page.getByRole("dialog", { name: "New project" });
       await create.waitFor();
       await page.keyboard.press("Escape");
       await create.waitFor({ state: "hidden" });

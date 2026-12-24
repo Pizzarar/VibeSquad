@@ -25,10 +25,10 @@ type HomeProps = {
 function ChangesCard({ ch, onOpen, onMarkSeen, busy, error, hasReviewSession }: { ch: SbChanges; onOpen?: () => void; onMarkSeen?: () => void; busy?: boolean; error?: string | null; hasReviewSession?: boolean }) {
   const total = changesTotal(ch);
   const mark = onMarkSeen && (
-    <button type="button" className="sb-btn sb-changes-seen" data-testid="sb-changes-seen" disabled={busy} onClick={onMarkSeen}>{busy ? "Saving…" : `Mark seen (up to ${shortSha(ch.to.sha)})`}</button>
+    <button type="button" className="sb-btn sb-changes-seen" data-testid="sb-changes-seen" disabled={busy} onClick={onMarkSeen}>{busy ? "Saving…" : "Mark seen"}</button>
   );
   if (ch.first) {
-    const copy = firstSessionCopy(Boolean(hasReviewSession), ch.to.total, ch.to.sha);
+    const copy = firstSessionCopy(Boolean(hasReviewSession), ch.to.total);
     return (
       <div className="sb-changes sb-changes-first" data-testid="sb-changes">
         <div className="sb-changes-head"><b>{copy.title}</b><span className="sb-changes-sub">{copy.sub}</span></div>
