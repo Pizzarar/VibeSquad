@@ -18,16 +18,21 @@ import {
 } from "../server/compact-crossing.mjs";
 import { budget, until } from "./helpers/load-budget.mjs";
 import {
+  buildPostCompactNote,
+  COMPACT_NOTE_COUNT_LABEL,
   createLeadHandoffCoordinator,
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_COMPACT_LIFE_CAP,
   LEAD_FLAG_DEFAULT,
   LEAD_HARD_CAP_DEFAULT,
+  POST_COMPACT_NOTE_MAX_CHARS,
   resetLeadHandoffState,
   SOFT_FLAG_NUDGE,
   SOFT_FLAG_REASON,
   WRITE_HANDOFF_PROMPT,
 } from "../server/lead-handoff.mjs";
+import { openCommitmentLedger } from "../server/commitments.mjs";
+import { withReplyLane } from "../server/owner-replies.mjs";
 
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 const FLAG = LEAD_FLAG_DEFAULT;
@@ -68,8 +73,8 @@ function makeRunner(mode = "ok") {
       labelIfWrites.push({ id, labels: { ...labels }, ifLabels });
       return { applied: true };
     },
-    async sendAgentPrompt(id, text) {
-      sent.push({ id, text });
+    async sendAgentPrompt(id, text, opts) {
+      sent.push({ id, text, ...(opts ? { opts } : {}) });
       if (!text.startsWith("/compact")) return;
       if (runner.mode === "fail") throw new Error("runner down");
       if (runner.mode === "timeout") return;
@@ -702,4 +707,94 @@ test("N1: one-chat lead still hands off on 300k hard cap, dead lead, and capped 
     w.stop();
     resetLeadHandoffState();
   }
+});
+
+// ---- One Chat Never Ends (N2) ----
+
+const recallNotes = (r) => r.sent.filter((s) => s.text.startsWith("[Post-compaction recall"));
+
+test("N2: LEAD_COMPACT_FOCUS keeps promises, owner decisions, and unanswered owner messages", () => {
+  assert.match(LEAD_COMPACT_FOCUS, /promise/i);
+  assert.match(LEAD_COMPACT_FOCUS, /owner decision/i);
+  assert.match(LEAD_COMPACT_FOCUS, /unanswered owner message/i);
+});
+
+test("N2: one-chat lead gets one system recall note after compaction from saved records (<=1500 chars); classic gets none", async () => {
+  // One-chat lead with saved records in existing stores
+  const { r, w, compactLogs } = setupOneChat("ok");
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+  await ledger.add({ kind: "work", title: "Finish Hub466 compaction ladder", sourceMsgId: "msg-1", sourceIndex: 0 });
+  appendVsLogEntry({ teamId: "t", laneId: "l", agent: "owner", type: "decision", text: "Keep one-chat coordinator alive via compaction", homeDir: baseHome });
+  await withReplyLane({ teamId: "t", laneId: "l", baseHome }, async (lane) => {
+    await lane.deliver({
+      agent: lead("rn-oc"),
+      kind: "chat",
+      chips: "# chips",
+      reply: null,
+      text: "Did the hub chat deploy cleanly?",
+      send: async () => ({ ok: true }),
+    });
+  });
+
+  r.agents.set("rn-oc", lead("rn-oc"));
+  await step(r, "rn-oc", FLAG + 100, () => compactLogs() >= 1 && !compactPending.has("rn-oc"));
+  const notes = recallNotes(r);
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].opts?.serverPing, true);
+  assert.ok(notes[0].text.length <= POST_COMPACT_NOTE_MAX_CHARS, `note length ${notes[0].text.length} > ${POST_COMPACT_NOTE_MAX_CHARS}`);
+  assert.match(notes[0].text, /Finish Hub466 compaction ladder/);
+  assert.match(notes[0].text, /Keep one-chat coordinator alive via compaction/);
+  assert.match(notes[0].text, /Did the hub chat deploy cleanly\?/);
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
+
+  // Re-evaluating the same compaction or restarting the server mid-way must NOT double-send the note.
+  await step(r, "rn-oc", 40_000, () => r.agents.get("rn-oc").labels[COMPACT_STAGE_LABEL] === "");
+  w.stop();
+  const w2 = startTokenWatcher({
+    runner: r,
+    rootDir: process.env.VIBESQUAD_ROOT,
+    baseHome,
+    compactor: createCompactor({ runner: r, settleMs: 20 }),
+    restartBuddy: async () => {},
+  });
+  await step(r, "rn-oc", 50_000, 100);
+  assert.equal(recallNotes(r).length, 1);
+  w2.stop();
+
+  // Classic lane lead gets NO recall note after compaction.
+  const classic = setup("ok");
+  classic.r.agents.set("rn-cl", lead("rn-cl"));
+  await step(classic.r, "rn-cl", FLAG + 100, () => classic.compactLogs() >= 1 && !compactPending.has("rn-cl"));
+  assert.equal(recallNotes(classic.r).length, 0);
+  classic.w.stop();
+});
+
+test("N2: post-compaction recall note never delivers mid-turn, delivers once idle, and stays <= 1500 chars", async () => {
+  // Cap check with large records
+  const bigNote = buildPostCompactNote({
+    laneId: "vibesquad",
+    openTasks: Array.from({ length: 12 }, (_, i) => ({ id: `task-${i}`, label: `Task ${i} `.repeat(20), nextAction: "keep going ".repeat(10) })),
+    recentDecisions: Array.from({ length: 8 }, (_, i) => ({ ts: `2026-12-24T0${i}:00:00Z`, type: "decision", text: `Decision ${i} `.repeat(25) })),
+    unansweredOwnerMessage: { text: "Please check this urgent thing ".repeat(20) },
+  });
+  assert.ok(bigNote.length <= POST_COMPACT_NOTE_MAX_CHARS, `expected <= ${POST_COMPACT_NOTE_MAX_CHARS}, got ${bigNote.length}`);
+
+  // Mid-turn deferral: agent has vs.compact-count=1, no vs.compact-note-count, currently running
+  const { r, w } = setupOneChat("ok");
+  r.agents.set("rn-oc", { ...lead("rn-oc", { [COMPACT_COUNT_LABEL]: "1" }), status: "running" });
+  await step(r, "rn-oc", 45_000, 100);
+  assert.equal(recallNotes(r).length, 0);
+
+  // Once idle, it delivers once (with serverPing: true) and stamps vs.compact-note-count=1.
+  r.agents.get("rn-oc").status = "idle";
+  await step(r, "rn-oc", 46_000, () => recallNotes(r).length === 1);
+  assert.equal(recallNotes(r).length, 1);
+  assert.equal(recallNotes(r)[0].opts?.serverPing, true);
+  assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
+
+  // Another idle tick does not double-send.
+  await step(r, "rn-oc", 47_000, 100);
+  assert.equal(recallNotes(r).length, 1);
+  w.stop();
 });

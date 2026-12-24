@@ -1,5 +1,7 @@
 export const LEAD_FLAG_DEFAULT: number;
 export const LEAD_COMPACT_LIFE_CAP: number;
+export const COMPACT_NOTE_COUNT_LABEL: string;
+export const POST_COMPACT_NOTE_MAX_CHARS: number;
 export const LEAD_AUTO_HANDOFF_DEFAULT: number;
 export const LEAD_HARD_CAP_DEFAULT: number;
 export const LEAD_TURN_HANDOFF_DEFAULT: number;

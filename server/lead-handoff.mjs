@@ -1,6 +1,6 @@
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } from "./studio-scheduler.mjs";
 import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
-import { liveReplyLead, replyLane, withPilotSpawn, withReplyLane } from "./owner-replies.mjs";
+import { liveReplyLead, readReplyReceipt, replyLane, withPilotSpawn, withReplyLane } from "./owner-replies.mjs";
 import { buildContextChips, usesContextChips, withSavedReply } from "./context-chips.mjs";
 import { commitmentLedgerPath, listCommitments, reconcileCommitments } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
@@ -41,7 +41,7 @@ import { listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync } from "./backend/index.mjs";
 import { sharedSchedules } from "./schedules.mjs";
 import { reownWatchesAsync } from "./watch-sets.mjs";
-import { COMPACT_LIFE_CAP, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
@@ -373,7 +373,10 @@ export function handoffLogText({ oldId, successorId, oldOrd, nextOrd, trigger, p
   }`.slice(0, 240);
 }
 
-export const LEAD_COMPACT_FOCUS = "keep the plan, the blocks (status, branch, commit) and the worker ids";
+export const LEAD_COMPACT_FOCUS =
+  "keep the plan, the blocks (status, branch, commit), the worker ids, open promises/tasks, recent owner decisions, and any unanswered owner messages";
+export const COMPACT_NOTE_COUNT_LABEL = "vs.compact-note-count";
+export const POST_COMPACT_NOTE_MAX_CHARS = 1500;
 
 export function leadUsedTokens(lead, overrideTokens) {
   if (typeof overrideTokens === "number" && Number.isFinite(overrideTokens)) return overrideTokens;
@@ -524,6 +527,125 @@ function openLaneCommitments(teamId, laneId, baseHome) {
   } catch {
     return [];
   }
+}
+
+const TERMINAL_COMMITMENT_STATES = new Set(["adopted", "superseded", "answered"]);
+const clipInline = (v, n = 180) => {
+  const s = String(v ?? "").replace(/[\x00-\x1f]/g, " ").replace(/\s+/g, " ").trim();
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
+};
+const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * One Chat N2: gather the saved records (open tasks, recent owner decisions, last unanswered owner message) from
+ * existing stores only (studio-scheduler work, commitments ledger, lane/team log, owner-replies receipt).
+ */
+export function collectPostCompactRecords({ teamId, laneId, baseHome }) {
+  const work = activeWork(teamId, laneId, baseHome);
+  const commitments = openLaneCommitments(teamId, laneId, baseHome);
+  const logEntries = readLaneLogEntries({ teamId, laneId, baseHome, ownLaneHandoffOnly: true });
+  const receipt = readReplyReceipt({ teamId, laneId, baseHome: getBaseHome(baseHome) });
+
+  const openTasks = [
+    ...[...work]
+      .sort((a, b) => cmpStr(String(a?.workId ?? ""), String(b?.workId ?? "")))
+      .map((w) => ({
+        id: String(w.workId ?? ""),
+        kind: "work",
+        label: clipInline(w.promiseRef || w.nextAction || w.workId, 140),
+        nextAction: clipInline(w.nextAction || "", 100),
+      })),
+    ...[...commitments]
+      .filter((c) => c && !TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")) && String(c.kind ?? "") !== "ask")
+      .sort((a, b) => ((a?.state === "held" ? 0 : 1) - (b?.state === "held" ? 0 : 1)) || cmpStr(String(a?.id ?? ""), String(b?.id ?? "")))
+      .map((c) => ({
+        id: String(c.id ?? ""),
+        kind: String(c.kind ?? "task"),
+        state: String(c.state ?? "open"),
+        label: clipInline(c.title || c.id, 140),
+      })),
+  ];
+
+  const recentDecisions = [...logEntries]
+    .filter((e) => {
+      const t = String(e?.type ?? "");
+      return (t === "decision" || t === "you" || t === LEGACY_USER_TYPE) && String(e?.text ?? "").trim().length > 0;
+    })
+    .sort((a, b) => cmpStr(String(a?.ts ?? ""), String(b?.ts ?? "")) || cmpStr(String(a?.text ?? ""), String(b?.text ?? "")))
+    .slice(-5)
+    .map((e) => ({
+      ts: String(e.ts ?? ""),
+      type: String(e.type ?? "decision"),
+      text: clipInline(e.text, 180),
+    }));
+
+  const openAsks = [...commitments]
+    .filter((c) => c && !TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")) && (String(c.kind ?? "") === "ask" || c.origin === "owner-intake"))
+    .sort((a, b) => cmpStr(String(a?.createdAt ?? ""), String(b?.createdAt ?? "")) || cmpStr(String(a?.id ?? ""), String(b?.id ?? "")));
+  const newestOpenAsk = openAsks.at(-1) ?? null;
+
+  let unansweredOwnerMessage = null;
+  if (newestOpenAsk) {
+    const replyMatches = receipt?.reply?.text && newestOpenAsk.sourceMsgId && receipt.reply.sourceMsgId === newestOpenAsk.sourceMsgId;
+    unansweredOwnerMessage = {
+      id: String(newestOpenAsk.id ?? ""),
+      sourceMsgId: newestOpenAsk.sourceMsgId || null,
+      text: clipInline(replyMatches ? receipt.reply.text : (newestOpenAsk.title || receipt?.reply?.text || ""), 360),
+    };
+  } else if (receipt?.reply?.text) {
+    const answeredInLedger = Boolean(
+      receipt.reply.sourceMsgId &&
+      commitments.some((c) => c?.sourceMsgId === receipt.reply.sourceMsgId && TERMINAL_COMMITMENT_STATES.has(String(c.state ?? ""))),
+    );
+    if (!answeredInLedger) {
+      unansweredOwnerMessage = {
+        id: null,
+        sourceMsgId: receipt.reply.sourceMsgId || null,
+        text: clipInline(receipt.reply.text, 360),
+      };
+    }
+  }
+
+  return { openTasks, recentDecisions, unansweredOwnerMessage };
+}
+
+/**
+ * One Chat N2: render a short, capped system recall note (default <= 1,500 chars) from saved records.
+ */
+export function buildPostCompactNote({
+  laneId = "",
+  openTasks = [],
+  recentDecisions = [],
+  unansweredOwnerMessage = null,
+  maxChars = POST_COMPACT_NOTE_MAX_CHARS,
+} = {}) {
+  const head = `[Post-compaction recall (${laneId}, from saved records; system note)]`;
+  const taskLines = openTasks.slice(0, 6).map((t) =>
+    `- ${t.id ? `${clipInline(t.id, 40)}: ` : ""}${clipInline(t.label, 120)}${t.nextAction && t.nextAction !== t.label ? ` (next: ${clipInline(t.nextAction, 80)})` : ""}`,
+  );
+  if (openTasks.length > 6) taskLines.push(`- …and ${openTasks.length - 6} more`);
+  const decLines = recentDecisions.slice(-5).map((d) => `- ${clipInline(d.text, 160)}`);
+  let msgText = unansweredOwnerMessage?.text ? defangPromptFences(clipInline(unansweredOwnerMessage.text, 360)) : "";
+
+  const render = () => [
+    head,
+    "## Open tasks",
+    ...(taskLines.length ? taskLines : ["- none"]),
+    "## Recent owner decisions",
+    ...(decLines.length ? decLines : ["- none"]),
+    "## Last unanswered owner message",
+    ...(msgText ? [`- ${JSON.stringify(msgText)}`] : ["- none"]),
+  ].join("\n");
+
+  let out = render();
+  while (out.length > maxChars && decLines.length) { decLines.shift(); out = render(); }
+  while (out.length > maxChars && taskLines.length) { taskLines.pop(); out = render(); }
+  if (out.length > maxChars && msgText.length > 40) {
+    const excess = out.length - maxChars + 4;
+    msgText = clipInline(msgText, Math.max(40, msgText.length - excess));
+    out = render();
+  }
+  return out.length > maxChars ? out.slice(0, maxChars) : out;
 }
 
 export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome, decisions = [], commitments }) {
@@ -1125,6 +1247,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
   const turnRotated = new Set();
   const forced300 = new Set();
   const selfHandedOff = new Set();
+  const compactNoteSent = new Map(); // leadId -> last vs.compact-count whose post-compaction recall note was claimed/sent
+  const isIdleForNote = (a) => {
+    const s = String(a?.status ?? "").toLowerCase();
+    return (s === "idle" || s === "ready" || s === "") && !a?.queued;
+  };
   const compactCrossing = deps.compactCrossing ?? createCrossingTracker({ lifeCap: LEAD_COMPACT_LIFE_CAP });
   // K2a: ids with a compaction in flight (compact-step run), shared with token-watch's compactor: this coordinator (also the
   // HTTP route's, which has no compactStep) defers its soft stages while one runs.
@@ -2390,6 +2517,63 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
 
     const pilotLane = !!pilotLaneScope(lead, rootDir);
+    const deliverPostCompactNote = async (compactCount) => {
+      if (!pilotLane || !Number.isInteger(compactCount) || compactCount <= 0) return { sent: false, reason: "skip" };
+      const prevRaw = String(labels[COMPACT_NOTE_COUNT_LABEL] ?? "").trim();
+      const prevCount = Number(prevRaw) || 0;
+      if (prevCount >= compactCount || (compactNoteSent.get(lead.id) ?? 0) >= compactCount) {
+        return { sent: false, reason: "already-sent" };
+      }
+      // Never deliver mid-turn: check snapshot and, when available, the runner's live status.
+      if (!isIdleForNote(lead)) return { sent: false, reason: "busy" };
+      const fresh = typeof deps.getWorkerTurn === "function"
+        ? await deps.getWorkerTurn(lead.id).catch(() => null)
+        : null;
+      if (fresh && (!isIdleForNote(fresh) || isDeadForCompact(fresh))) return { sent: false, reason: "busy" };
+
+      const prevMem = compactNoteSent.get(lead.id);
+      compactNoteSent.set(lead.id, compactCount);
+      let claimed = false;
+      try {
+        claimed = await patchLeadLabels(
+          lead,
+          { [COMPACT_NOTE_COUNT_LABEL]: String(compactCount) },
+          { pin: { [COMPACT_NOTE_COUNT_LABEL]: [prevRaw] }, what: "post-compact note stamp" },
+        );
+      } catch (e) {
+        if (prevMem === undefined) compactNoteSent.delete(lead.id);
+        else compactNoteSent.set(lead.id, prevMem);
+        console.warn(`[vibesquad] post-compact note stamp ${lead.id}: ${e?.message ?? e}`);
+        return { sent: false, reason: "stamp-error" };
+      }
+      if (!claimed) {
+        if (prevMem === undefined) compactNoteSent.delete(lead.id);
+        else compactNoteSent.set(lead.id, prevMem);
+        return { sent: false, reason: "changed" };
+      }
+      labels = { ...labels, [COMPACT_NOTE_COUNT_LABEL]: String(compactCount) };
+      const records = collectPostCompactRecords({ teamId, laneId, baseHome: getBase() });
+      const note = buildPostCompactNote({ laneId, ...records });
+      try {
+        await sendMessage(lead.id, note, { serverPing: true });
+      } catch (e) {
+        console.warn(`[vibesquad] post-compact note send ${lead.id}: ${e?.message ?? e}`);
+        return { sent: false, reason: "send-error", count: compactCount };
+      }
+      return { sent: true, count: compactCount };
+    };
+
+    // One Chat N2: flush a deferred post-compaction note (e.g. lead was mid-turn right after compaction, or server
+    // restarted before delivery) once the lead is idle and under the soft flag; never delays compaction or handoff.
+    if (pilotLane && used < flagTokens && rawUsed < hardCapTokens && !handoffUnderway() && !isDeadForCompact(lead)) {
+      const pendingCompactCount = Number(labels[COMPACT_COUNT_LABEL]) || 0;
+      const sentNoteCount = Number(labels[COMPACT_NOTE_COUNT_LABEL]) || 0;
+      if (pendingCompactCount > 0 && pendingCompactCount > sentNoteCount) {
+        const flushed = await deliverPostCompactNote(pendingCompactCount);
+        if (flushed.sent) return { stage: "compact-note", triggered: true, usedTokens: used, compactCount: pendingCompactCount };
+      }
+    }
+
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
     // idea-3051: a lead already at the turn-rotation cap skips compaction and rotates directly below.
@@ -2431,7 +2615,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
             await patchLeadLabels(lead, patch, { what: "compact soft-flag clear" })
               .catch((e) => console.warn(`[vibesquad] compact soft-flag clear ${lead.id}: ${e?.message ?? e}`));
           }
-          return { stage: "compact", triggered: true, usedTokens: res.after, beforeTokens: used };
+          const postCompactNote = pilotLane ? await deliverPostCompactNote(plan.count) : undefined;
+          return {
+            stage: "compact",
+            triggered: true,
+            usedTokens: res.after,
+            beforeTokens: used,
+            ...(postCompactNote ? { postCompactNote } : {}),
+          };
         }
         // The raw meter passed the hard cap while the compaction waited: the forced handoff below runs now, not at the next upsert.
         if (res?.reason === "hard-cap" && Number.isFinite(res.rawUsed)) rawUsed = Math.max(rawUsed, res.rawUsed);
