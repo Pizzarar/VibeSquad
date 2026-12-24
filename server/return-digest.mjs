@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { isOurPreview, listPreviews } from "./branch-preview.mjs";
 import { projectBudget, studioBudgetLabel } from "./desk-budget.mjs";
 import { collectOpenDecisions, readSquadLog } from "./decisions.mjs";
 import { listEvidence } from "./evidence.mjs";
@@ -8,6 +9,7 @@ import { listJudgments } from "./judgments.mjs";
 import { PLAN_PATH_RE, planPathInText } from "./plan-log.mjs";
 import { getJudgingSession, isValidProjectSlug, listVersions } from "./playable-versions.mjs";
 import { probeProject } from "./storybook/api.mjs";
+import { fixedCards } from "./try-builds.mjs";
 import { inQuietWindow, readQuietHoursConfig } from "./quiet-hours.mjs";
 import { loadRegistry, registryFault } from "./registry-resolve.mjs";
 import { projectPause, readSchedulerState } from "./studio-scheduler.mjs";
@@ -46,14 +48,19 @@ async function playableResults(team, since, options, teams, noteCounts) {
     const reviewVersion = session.pinnedVersionId ?? session.lastPlayedVersionId;
     const evidence = listEvidence(project, {}, options);
     const judgments = listJudgments(project, {}, options);
+    // A branch build is playable only while its own server runs. The registry alone cannot tell.
+    const previews = new Map(versions.some(version => version.meta?.preview)
+      ? listPreviews(project, { home: options.homeDir }).filter(isOurPreview).map(preview => [preview.versionId, preview]) : []);
     const results = versions.map(version => {
+      const preview = previews.get(version.versionId);
       const records = evidence.filter(record => record.versionId === version.versionId);
       const verdicts = judgments.filter(judgment => judgment.versionId === version.versionId);
       return {
-        kind: "version", versionId: version.versionId, label: version.label || version.versionId,
+        kind: "version", versionId: version.versionId, label: version.meta?.title || version.label || version.versionId,
         status: version.status, createdAt: version.createdAt,
         ...(noteCounts && { noteCount: noteCounts.get(JSON.stringify([project.toLowerCase(), version.versionId])) ?? 0 }),
-        href: version.status === "ready" ? webUrl(version.meta?.playtestUrl) ??
+        ...(preview && { branch: version.branch, commit: version.commit, fixes: fixedCards(project, version.commit, preview.repoRoot, { home: options.homeDir }) }),
+        href: version.status === "ready" ? webUrl(version.meta?.playtestUrl) ?? webUrl(preview?.url) ??
           records.filter(record => record.kind === "playable" && record.status === "active")
             .map(record => webUrl(record.uri)).find(Boolean) ?? null : null,
         reviewPosition: version.versionId === reviewVersion ? session.reviewPosition : null,

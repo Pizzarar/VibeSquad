@@ -1,9 +1,16 @@
 import { notifyBugsHits } from "./shellV2BugsHits.ts";
 import type { ReturnDigest, ReturnPlayable, ReturnProject } from "./returnDigest";
 
-export type TryBuild = { versionId: string; label: string; href: string };
+export type TryBuild = { versionId: string; label: string; href: string; commit?: string };
 /** A ready build with what the return digest knows about it, for the final-mock Try page. */
-export type TryBuildEntry = TryBuild & { createdAt: string; keptRefs: string[] };
+export type TryBuildEntry = TryBuild & { createdAt: string; keptRefs: string[]; branch: string | null; fixes: string[] };
+/** Where the build says the owner is. Only builds served by VibeSquad say so. */
+export type TryPlace = { place: string; scroll: [number, number] };
+/** Something the owner could try: a line of work, started or not. */
+export type TryOption = {
+  ref: string; title: string; updatedAt: string; landed?: boolean; state: "ready" | "building" | "running" | "failed";
+  error?: string; versionId?: string; behind?: number; nextFixes?: string[];
+};
 export type TryTag = { clickedPoint: { x: number; y: number }; viewport: { w: number; h: number } };
 
 export function selectTryBuild(digest: ReturnDigest, projectId: string): TryBuild | null {
@@ -40,7 +47,7 @@ export function listTryBuilds(digest: ReturnDigest, projectId: string): TryBuild
     if (!build || result.kind !== "version") return [];
     const keptRefs = (result.verdicts ?? []).filter(verdict => verdict.kind === "keep" && verdict.status === "active")
       .flatMap(verdict => verdict.objectRef ? [verdict.objectRef] : []);
-    return [{ ...build, createdAt: result.createdAt, keptRefs }];
+    return [{ ...build, createdAt: result.createdAt, keptRefs, branch: result.branch ?? null, fixes: result.fixes ?? [], ...(result.commit && { commit: result.commit }) }];
   });
 }
 
@@ -67,10 +74,10 @@ export type TryBucket = "keep" | "change" | "next";
 /** Fractions of the stage, 0 to 1. */
 export type TryPoint = { x: number; y: number };
 /** Travels in telemetry.mark. versionId is repeated here because intake drops one it cannot resolve to a commit. */
-export type TryMarkShape = { shape: TryShape; from: TryPoint; to: TryPoint; at: number; session: string; versionId: string };
+export type TryMarkShape = { shape: TryShape; from: TryPoint; to: TryPoint; at: number; session: string; versionId: string } & Partial<TryPlace>;
 export type TryMark = {
   cardId: string; n: number; text: string; bucket: TryBucket | null; status: TryMarkStatus; versionId: string | null;
-  mark: { shape: TryShape; from: TryPoint; to: TryPoint; at: number | null; session: string | null };
+  mark: { shape: TryShape; from: TryPoint; to: TryPoint; at: number | null; session: string | null } & Partial<TryPlace>;
 };
 export type TryMarkStatus = "Kept" | "Saved for next" | "Saved" | "Waiting for Bugs" | "With Bugs" | "Handed off" | "Closed" | "Turned down";
 
@@ -130,7 +137,7 @@ type InboxCard = {
   createdAt?: string; deliveredAt?: string;
   telemetry?: {
     versionId?: string; bucket?: string; clickedPoint?: { x?: number; y?: number }; viewport?: { w?: number; h?: number };
-    mark?: { shape?: string; from?: Partial<TryPoint>; to?: Partial<TryPoint>; at?: number; session?: string; versionId?: string };
+    mark?: { shape?: string; from?: Partial<TryPoint>; to?: Partial<TryPoint>; at?: number; session?: string; versionId?: string; place?: unknown; scroll?: unknown };
   };
 };
 
@@ -146,6 +153,36 @@ export function tryMarkStatus(card: Pick<InboxCard, "status" | "intent" | "deliv
   return "Waiting for Bugs";
 }
 
+/** A place is an address inside the build itself, never another site. */
+export function readTryPlace(value: { place?: unknown; scroll?: unknown }): TryPlace | null {
+  const { place, scroll } = value;
+  if (typeof place !== "string" || !/^\/(?![\/\\])/.test(place) || place.length > 300) return null;
+  const at = Array.isArray(scroll) && scroll.length === 2 && scroll.every(Number.isFinite) ? scroll as [number, number] : [0, 0] as [number, number];
+  return { place, scroll: at };
+}
+
+export const placeHref = (build: TryBuild, spot: TryPlace | null) => spot ? new URL(spot.place, build.href).href : build.href;
+
+const LOOPBACK = /^(?:localhost|127\.0\.0\.1|\[::1\])$/;
+/** A build on a loopback address opens only on the computer that serves it. */
+export const opensHere = (href: string, pageHost: string) => !LOOPBACK.test(new URL(href).hostname) || LOOPBACK.test(pageHost) || pageHost === "tauri.localhost";
+
+/** "fixes mark 1", "fixes marks 1 and 3", or null when nothing of the owner's is fixed. */
+export function fixesText(cardIds: string[], marks: TryMark[]): string | null {
+  const numbers = marks.filter(mark => cardIds.includes(mark.cardId)).map(mark => mark.n);
+  if (!numbers.length) return null;
+  const last = numbers.pop();
+  return numbers.length ? `fixes marks ${numbers.join(", ")} and ${last}` : `fixes mark ${last}`;
+}
+
+export function agoText(iso: string, now = Date.now()): string {
+  const minutes = Math.floor((now - Date.parse(iso)) / 60_000);
+  if (!Number.isFinite(minutes)) return "";
+  if (minutes < 1) return "just now";
+  const [count, unit] = minutes < 60 ? [minutes, "minute"] : minutes < 1440 ? [Math.floor(minutes / 60), "hour"] : [Math.floor(minutes / 1440), "day"];
+  return `${count} ${unit}${count === 1 ? "" : "s"} ago`;
+}
+
 function readPoint(point?: Partial<TryPoint>): TryPoint | null {
   return Number.isFinite(point?.x) && Number.isFinite(point?.y) ? { x: fraction(point!.x!), y: fraction(point!.y!) } : null;
 }
@@ -158,6 +195,7 @@ function readShape(telemetry: NonNullable<InboxCard["telemetry"]>): TryMark["mar
     return {
       shape: mark.shape as TryShape, from, to,
       at: Number.isFinite(mark.at) ? mark.at! : null, session: typeof mark.session === "string" ? mark.session : null,
+      ...readTryPlace(mark),
     };
   }
   // A pin filed by the older Try view carries only the clicked pixel.
@@ -203,7 +241,7 @@ export class TryHitError extends Error {}
 export async function sendTryHit({ projectId, build, text, tag, clientReportId, bucket, mark, still }: {
   projectId: string; build: TryBuild; text: string; tag: TryTag | null; clientReportId: string;
   bucket?: TryBucket; mark?: TryMarkShape; still?: string | null;
-}, request = fetch): Promise<{ cardId: string; delivered: boolean; stillMissing?: true }> {
+}, request = fetch): Promise<{ cardId: string; delivered: boolean; stillMissing?: true; toldBuilder?: true }> {
   const response = await request("/__vibesquad/tester/report", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -213,7 +251,7 @@ export async function sendTryHit({ projectId, build, text, tag, clientReportId, 
       // Only Change asks for work now. Keep and Next are inert notes.
       intent: bucket && bucket !== "change" ? "note" : "apply",
       text: text.trim(),
-      telemetry: { versionId: build.versionId, ...tag, ...(bucket && { bucket }), ...(mark && { mark }) },
+      telemetry: { versionId: build.versionId, ...(build.commit && { buildHash: build.commit }), ...(mark?.place && { scene: mark.place }), ...tag, ...(bucket && { bucket }), ...(mark && { mark }) },
       ...(still && { screenshotBase64: still }),
     }),
   });
@@ -229,6 +267,7 @@ export async function sendTryHit({ projectId, build, text, tag, clientReportId, 
   notifyBugsHits(projectId);
   return {
     cardId: result.cardId, delivered: result.delivered === true,
+    ...(result.toldBuilder === true && { toldBuilder: true as const }),
     ...(still && result.screenshotAttached !== true && { stillMissing: true as const }),
   };
 }
@@ -248,15 +287,34 @@ export async function keepTry(projectId: string, versionId: string, objectRef: s
 }
 
 /** Reopen a closed mark, then tell Bugs. A delivered card is never sent twice, so the thread line is what reaches the agent. */
-export async function reopenTryMark(projectId: string, mark: TryMark, build: TryBuild, request = fetch): Promise<{ told: boolean }> {
+export async function reopenTryMark(projectId: string, mark: TryMark, build: TryBuild, request = fetch, fixed = false): Promise<{ told: boolean }> {
   const post = (path: string, body: object) => request(path, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
   const reopened = await post("/__vibesquad/inbox/triage", { action: "update", cardId: mark.cardId, patch: { status: "accepted" } });
   if (!reopened.ok) throw new Error("Couldn't reopen the mark. Try again.");
+  if (fixed && !(await post("/__vibesquad/try-builds", { project: projectId.toLowerCase(), stillOff: mark.cardId })).ok) {
+    throw new Error("Couldn't take back the fix. Try again.");
+  }
   const told = await post("/__vibesquad/tester/thread", {
     teamId: projectId, cardId: mark.cardId, text: `Still off in ${build.label}: ${mark.text}`,
   }).then(response => response.ok, () => false);
   notifyBugsHits(projectId);
   return { told };
+}
+
+export async function fetchTryOptions(projectId: string, signal: AbortSignal, request = fetch): Promise<TryOption[]> {
+  const response = await request(`/__vibesquad/try-builds?${new URLSearchParams({ project: projectId.toLowerCase() })}`, { signal, cache: "no-store" });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.ok !== true) throw new Error("Could not load what is ready to try.");
+  return Array.isArray(result.options) ? result.options : [];
+}
+
+/** Build a line of work from its newest commit, on its own port. */
+export async function startTryOption(projectId: string, ref: string, request = fetch): Promise<void> {
+  const response = await request("/__vibesquad/try-builds", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project: projectId.toLowerCase(), ref, refresh: true }),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.ok !== true) throw new Error([404, 429].includes(response.status) && result?.error || "It could not be started. Try again.");
 }

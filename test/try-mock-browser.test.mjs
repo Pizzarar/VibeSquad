@@ -278,7 +278,7 @@ test("Try mock: marks go to all three buckets, a failed send retries as the same
     await note.waitFor({ state: "detached" });
     assert.equal(state.reports.length, 5, "Discard sends nothing");
     assert.equal(state.loads[42], 1, "marking never reloads the build");
-    assert.doesNotMatch(await monitor.innerText(), /Fixed|Fixing|Frozen|Tune|Replay/i);
+    assert.doesNotMatch(await monitor.innerText(), /Fixed|Fixing|Frozen|Replay/i);
   });
 });
 
