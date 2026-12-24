@@ -269,7 +269,7 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
     await page.getByTestId("shell-v2-station-panel").waitFor();
     assert.equal(await page.getByRole("button", { name: /Back to hub/i }).count(), 0);
 
-    // Verify More menu contents + Not ready second line & contrast + Reorder tabs label
+    // Verify More menu contents + Coming soon second line & contrast + Reorder tabs label
     await page.getByTestId("shell-v2-mock-more-trigger").click();
     const moreMenu = page.getByTestId("shell-v2-mock-more-menu");
     await moreMenu.waitFor();
@@ -278,19 +278,19 @@ test("Single 50px mock top bar across every Shell v2 page, More menu, Settings m
     for (const unbuilt of ["playtest", "phone", "dials", "sound"]) {
       const row = moreMenu.locator(`#station-tab-${unbuilt}`);
       const badge = await row.locator(".shell-v2-mock-not-ready").innerText();
-      assert.equal(badge.trim(), "Not ready", `${unbuilt} must be marked Not ready`);
+      assert.equal(badge.trim(), "Coming soon", `${unbuilt} must be marked Coming soon`);
       const forLine = await row.locator(".shell-v2-mock-tab-for").innerText();
       assert.ok(forLine.trim().length > 0, `${unbuilt} must show forLine as a second line`);
       const opacity = await row.evaluate(el => getComputedStyle(el).opacity);
       assert.equal(opacity, "1", `${unbuilt} must not use blanket row opacity`);
-      assert.equal(await row.isEnabled(), true, `${unbuilt} must stay clickable`);
+      assert.equal(await row.isEnabled(), false, `${unbuilt} has no page yet, so it must be disabled`);
       const badgeInBounds = await moreMenu.evaluate((menu, id) => {
         const badge = menu.querySelector(`#station-tab-${id} .shell-v2-mock-not-ready`);
         const mr = menu.getBoundingClientRect();
         const br = badge.getBoundingClientRect();
         return br.right <= mr.right + 1 && br.left >= mr.left - 1;
       }, unbuilt);
-      assert.equal(badgeInBounds, true, `${unbuilt} Not ready badge must stay inside More menu bounds`);
+      assert.equal(badgeInBounds, true, `${unbuilt} Coming soon badge must stay inside More menu bounds`);
     }
     assert.equal(await moreMenu.getByTestId("shell-v2-mock-leave").isVisible(), true);
     assert.equal(await moreMenu.getByTestId("shell-v2-mock-return").isVisible(), true);

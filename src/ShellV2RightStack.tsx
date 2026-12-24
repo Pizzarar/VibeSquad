@@ -57,7 +57,9 @@ const overlordPrompts = [
 function addOverlordPrompt(agentId: string, prompt: string) {
   const key = `${agentId}:draft`;
   const draft = getDraft(key);
-  setDraft(key, draft.trim() ? `${draft}\n${prompt}` : prompt);
+  const next = draft.trim() ? `${draft}\n${prompt}` : prompt;
+  setDraft(key, next);
+  return next.length;
 }
 
 
@@ -724,7 +726,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                   composerPrompts={(canDecide || skinOn) && (
                     <div className="shell-v2-right-prompts" role="group" aria-label={isOverlord ? "Overlord prompts" : "Chat prompts"}>
                       {canDecide && overlordPrompts.map(([label, prompt]) => <button type="button" key={label} title={prompt}
-                        onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
+                        onClick={() => { const minLen = addOverlordPrompt(overlord.id, prompt); if (skinOn) focusOneChat(overlord.id, { minLen, atEnd: true }); }}>{label}</button>)}
                       {skinOn && <span className="shell-v2-right-traffic-slot" ref={setTrafficSlot} />}
                     </div>
                   )}

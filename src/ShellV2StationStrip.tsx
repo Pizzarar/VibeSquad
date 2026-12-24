@@ -521,8 +521,8 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         setDropTarget(null);
       }}>
       <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && activeTabIdForUi === item.id}
-        aria-label={mockNotReadyInMore ? `${item.label} (not ready) — ${item.forLine}` : next ? (isMock ? `${item.label} (not ready)` : `${item.label}, Next`) : undefined}
-        title={item.forLine} draggable
+        aria-label={mockNotReadyInMore ? `${item.label} (coming soon) — ${item.forLine}` : next ? (isMock ? `${item.label} (coming soon)` : `${item.label}, Next`) : undefined}
+        title={mockNotReadyInMore ? `Coming soon: ${item.forLine}` : item.forLine} draggable={!mockNotReadyInMore} disabled={mockNotReadyInMore}
         onDragStart={event => {
           event.dataTransfer.effectAllowed = "move";
           event.dataTransfer.setData("application/x-vibesquad-station", item.id);
@@ -544,14 +544,14 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
           <span className="shell-v2-mock-tab-copy">
             <span className="shell-v2-mock-tab-head">
               <span className="shell-v2-mock-tab-label">{item.label}</span>
-              <span className="shell-v2-mock-not-ready">Not ready</span>
+              <span className="shell-v2-mock-not-ready">Coming soon</span>
             </span>
             <span className="shell-v2-mock-tab-for">{item.forLine}</span>
           </span>
         ) : (
           <>
             <span>{item.label}</span>
-            {next && (isMock && inMore ? <span className="shell-v2-mock-not-ready">Not ready</span> : <i aria-hidden="true" />)}
+            {next && (isMock && inMore ? <span className="shell-v2-mock-not-ready">Coming soon</span> : <i aria-hidden="true" />)}
           </>
         )}
       </button>

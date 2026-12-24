@@ -794,7 +794,10 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
     const base = resolvedLaneProject
       ? (laneLabel(resolvedLaneProject, resolvedLaneId) || (resolvedLaneId === laneId ? laneName : null) || resolvedLaneId)
       : ((resolvedLaneId === laneId ? laneName : null) || resolvedLaneId);
-    if (!project && resolvedLaneProject) return `${base} in ${projectLabel?.(resolvedLaneProject) || resolvedLaneProject}`;
+    if (!project && resolvedLaneProject) {
+      const owningProject = projectLabel?.(resolvedLaneProject) || resolvedLaneProject;
+      if (owningProject !== base) return `${base} in ${owningProject}`;
+    }
     return base;
   })();
   const mockProjectName = project?.name || project?.id || targets.all.label;
@@ -940,7 +943,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
             <ShellV2Decide count={decideCount} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />
           </div>
         )}
-        {mockSpend && <span className="shell-v2-mock-spend" data-testid="shell-v2-mock-spend" title={`Spend: ${formatUsd(mockSpend.usd)}`}>{formatUsd(mockSpend.usd)}</span>}
+        {mockSpend && <span className="shell-v2-mock-spend" data-testid="shell-v2-mock-spend" title={`${formatUsd(mockSpend.usd)} recorded so far for ${project ? `${project.name}'s` : "all projects'"} work${mockSpend.capUsd === null ? "" : `, of a ${formatUsd(mockSpend.capUsd)} limit`}`}>{formatUsd(mockSpend.usd)}</span>}
         {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} request={holdRequest} placement="mock"
           displayLabels={mockDisplayLabels} disabledHints={mockDisabledHints}
           closeConfirmRef={closeHoldConfirmRef} onConfirmOpen={() => closeMoreRef.current?.({ restoreFocus: false })} />}
