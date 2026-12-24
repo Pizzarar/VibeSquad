@@ -99,7 +99,8 @@ html[data-skin="final-mock"] .fg-kpi.mock-t {
   cursor: pointer;
 }
 
-html[data-skin="final-mock"] .fg-kpi:hover:not(:disabled) {
+/* Doubled class: beats the violet .mock-t hover, on which the coloured counts cannot be read. */
+html[data-skin="final-mock"] .fg-kpi.fg-kpi:hover:not(:disabled) {
   background: var(--panel-hi, #33255c);
   color: var(--text, #f7f0ff);
 }
