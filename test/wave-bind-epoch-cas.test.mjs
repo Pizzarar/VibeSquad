@@ -835,41 +835,11 @@ test("idempotent boot migration upgrades existing no-epoch rows and archives leg
 });
 
 const VS_TEST_TMP_BASE = path.join(homedir(), ".cache", "vs-test-tmp", "wave-bind-b2");
-const LIVE_WAVE_SOURCE = path.join(homedir(), ".vibesquad", "studio-scheduler", "waves", "vibesquad.json");
+const VENDORED_WAVE_FIXTURE = fileURLToPath(new URL("./fixtures/wave-vibesquad-snapshot.json", import.meta.url));
 const serveScript = fileURLToPath(new URL("../server/serve.mjs", import.meta.url));
 
-function loadLiveWaveSnapshotText() {
-  if (existsSync(LIVE_WAVE_SOURCE)) {
-    return readFileSync(LIVE_WAVE_SOURCE, "utf8");
-  }
-  // Fallback only if live file is absent on another host.
-  return JSON.stringify({
-    wave: "tab-cleanup-1222",
-    project: "VibeSquad",
-    lane: "feature-wave",
-    base: "ddb2856b6ab03963de8cbb01c1089401a514d642",
-    integrationBranch: "integration/tab-cleanup-1222",
-    promiseRef: null,
-    stakes: "normal",
-    stakesReason: null,
-    retryCap: 1,
-    runId: "5ff7bb4a-297d-4a87-b8ba-8781f32dea93",
-    units: [
-      {
-        id: "feature-timeline",
-        goal: "Feature-based Timeline",
-        branch: "wave-feature-timeline",
-        files: ["src/ShellV2Timeline.tsx"],
-        doneCheck: "",
-        ownerOk: { by: "owner", at: "2026-12-22T18:31:10.713Z", quote: "yes", sig: "5".repeat(64) },
-        dependsOnMerge: "desk-unknown-gate",
-        promiseRef: null,
-        status: "needs-owner",
-        workId: "wrk_mxz1pldf_102de1",
-      },
-    ],
-    events: [],
-  }, null, 2);
+function loadVendoredWaveSnapshotText() {
+  return readFileSync(VENDORED_WAVE_FIXTURE, "utf8");
 }
 
 function makeTempWaveHome(t, prefix) {
@@ -953,7 +923,7 @@ function httpJson(port, method, reqPath, { headers = {}, body = null } = {}) {
 }
 
 test("M2/H1: crash at each migration step (before state write, between write and read-back, between read-back and archive) keeps source untouched and recovers cleanly", async (t) => {
-  const liveText = loadLiveWaveSnapshotText();
+  const liveText = loadVendoredWaveSnapshotText();
   const liveParsed = JSON.parse(liveText);
   assert.equal(liveParsed.wave, "tab-cleanup-1222");
 
@@ -1108,6 +1078,7 @@ test("M2/H1: crash at each migration step (before state write, between write and
     let unitTip = null;
     const tickRes = await tick("VibeSquad", {
       ...opts,
+      bootId: "boot-tab-cleanup-e2e",
       maxUnits: 1,
       waveBackend: {
         createWorktree: ({ branch, base }) => {
@@ -1134,7 +1105,7 @@ test("M2/H1: crash at each migration step (before state write, between write and
 });
 
 test("M2/H1: state/file disagreement leaves both untouched, refuses grants, tick, and CLI writes with WAVE_STORE_CONFLICT, and flags needs-owner in status", async (t) => {
-  const liveText = loadLiveWaveSnapshotText();
+  const liveText = loadVendoredWaveSnapshotText();
   const liveParsed = JSON.parse(liveText);
   const { homeDir, wavesDir, statePath } = makeTempWaveHome(t, "mig-conflict");
   const legacyFile = path.join(wavesDir, "vibesquad.json");
@@ -1450,4 +1421,25 @@ test("L2: createWork defaults bindEpoch from unit or 0 whenever waveRef is set v
   assert.equal(wUnknown.waveRef, `wave:${WAVE}/u-missing`);
   assert.equal(wUnknown.bindEpoch, 0);
   assert.equal(wUnknown.superseded, false);
+});
+
+test("L1: wave migration tests use vendored fixture under test/fixtures/ and never read live ~/.vibesquad waves file", () => {
+  assert.equal(existsSync(VENDORED_WAVE_FIXTURE), true, "vendored fixture must exist under test/fixtures/");
+  const parsed = JSON.parse(loadVendoredWaveSnapshotText());
+  assert.equal(parsed.wave, "tab-cleanup-1222");
+  assert.equal(parsed.project, "VibeSquad");
+  assert.ok(Array.isArray(parsed.units) && parsed.units.length >= 1);
+
+  const testSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
+  const liveJoinRe = new RegExp(`path\\.join\\(\\s*homedir\\(\\)\\s*,\\s*["']\\.${"vibesquad"}["']`);
+  assert.equal(
+    liveJoinRe.test(testSource),
+    false,
+    "test/wave-bind-epoch-cas.test.mjs must never read from live home waves directory",
+  );
+  assert.equal(
+    testSource.includes("LIVE_WAVE_" + "SOURCE"),
+    false,
+    "live wave source constant must be removed in favor of VENDORED_WAVE_FIXTURE",
+  );
 });

@@ -344,7 +344,9 @@ function renderMissingDistHtml() {
 // Mounts /__vibesquad/brainstorm-summary, /__vibesquad/vs-log, /__vibesquad/brainstorm-restart, /__vibesquad/push/*, /api/teams, etc.
 // Lazy so a refused server (SERVER_LOCK_HELD) exits before touching the runner (refreshRunnerRoster) or guest seats.
 let api = null;
-const getApi = () => (api ??= createVibesquadMiddleware(rootDir));
+const getApi = () => (api ??= createVibesquadMiddleware(rootDir, {
+  getBootId: () => getServerLockState().bootId,
+}));
 
 function handle(req, res) {
   // Return the promise so guardHandler sees async rejections and answers 500.

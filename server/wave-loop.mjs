@@ -54,7 +54,8 @@ const STOP_TICK = new Set(["CONTROLLER_STALE", "CONTROLLER_CHANGED", "LANE_NOT_O
   "WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_SPAWN_UNSETTLED",
   "WAVE_MIGRATION_FAILED", "WAVE_STORE_CONFLICT", "WAVE_MIGRATION_REQUIRED",
   "INTEGRATION_BRANCH_CHECKED_OUT", "MERGE_GUARD_COLLISION", "MERGE_IN_PROGRESS",
-  "INTEGRATION_FOREIGN", "INTEGRATION_REF_UNREADABLE", "MERGE_AUTHORITY_MOVED", "MERGE_TXN_ABORTED"]);
+  "INTEGRATION_FOREIGN", "INTEGRATION_REF_UNREADABLE", "MERGE_AUTHORITY_MOVED", "MERGE_TXN_ABORTED",
+  "BOOT_ID_REQUIRED", "waiting-ok"]);
 /** Owner-facing hint per tick stop reason (status / CLI rendering). */
 export const STOP_HINTS = Object.freeze({
   LANE_NOT_OPEN: "the wave lane was never opened; run vs scheduler wave start <project>",
@@ -70,6 +71,8 @@ export const STOP_HINTS = Object.freeze({
   INTEGRATION_FOREIGN: "integration branch moved to an unexpected commit outside this wave; inspect before resuming",
   INTEGRATION_REF_UNREADABLE: "integration branch ref could not be read; inspect repository state before resuming",
   MERGE_AUTHORITY_MOVED: "integration ref moved to unit tip while authority moved; inspect and reset or re-ok",
+  BOOT_ID_REQUIRED: "merge requires a valid server.lock bootId; run wave ticks through the locked server",
+  "waiting-ok": "unit owner ok is missing or stale; run vs scheduler wave ok <project> <unit>",
 });
 
 export const WAVE_GUARD_REF_PREFIX = "refs/vibesquad/wave-guard/";
@@ -605,14 +608,23 @@ function deleteGuardRef(git, guardRef) {
   try { git("update-ref", "-d", guardRef); return true; }
   catch { return false; }
 }
+function deleteGuardRefIfOurs(git, guardRef, expectedSha) {
+  if (!expectedSha || fullRefSha(git, guardRef) !== expectedSha) return false;
+  try { git("update-ref", "-d", guardRef, expectedSha); return true; }
+  catch { return false; }
+}
 /**
  * H1: create a unique empty-tree guard commit whose message embeds mergeIntent.id and bootId.
+ * Fails closed (BOOT_ID_REQUIRED) if bootId is missing.
  */
 export function createGuardCommit(cwd, { project, mergeIntentId, bootId }) {
+  if (typeof bootId !== "string" || !bootId.trim()) {
+    waveFail("merge requires server bootId", "BOOT_ID_REQUIRED", 409);
+  }
   const emptyTree = execFileSync("git", ["mktree"], {
     cwd, input: "", encoding: "utf8", timeout: MERGE_GIT_TIMEOUT_MS, stdio: ["pipe", "pipe", "pipe"],
   }).trim();
-  const msg = `wave-guard ${keyOf(project)} ${mergeIntentId} ${bootId ?? "no-boot"}`;
+  const msg = `wave-guard ${keyOf(project)} ${mergeIntentId} ${bootId.trim()}`;
   return execFileSync("git", [
     "-c", "user.name=VibeSquad",
     "-c", "user.email=wave-loop@vibesquad.local",
@@ -979,11 +991,11 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
 
   const projectKey = keyOf(project);
   const guardRef = waveGuardRef(project);
-  const bootId = opts.bootId ?? null;
+  const bootId = typeof opts.bootId === "string" && opts.bootId.trim() ? opts.bootId.trim() : null;
   const mutex = opts.withWaveMutex ?? withWaveMutex;
 
   return mutex(projectKey, async () => {
-    // 1. Pre-check authority, promise binding, ancestry, and worktree checkout (H2).
+    // 1. Pre-check authority, promise binding, owner ok, bootId, ancestry, and worktree checkout (H2).
     const preState = readSchedulerState(opts);
     try {
       requireRun(project, wave, preState);
@@ -996,7 +1008,12 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
       if (e?.code === "CONTROLLER_STALE") return { stop: "CONTROLLER_STALE", at: "merge" };
       throw e;
     }
-    const curUnit = preState.waves?.[projectKey]?.units?.find(x => x.id === u.id);
+    const curWave = preState.waves?.[projectKey];
+    const curUnit = curWave?.units?.find(x => x.id === u.id);
+    if (!curWave || !curUnit || !ownerOkValid(curWave, curUnit, opts)) {
+      return { stop: "waiting-ok", at: "merge" };
+    }
+    if (!bootId) return { stop: "BOOT_ID_REQUIRED", at: "merge" };
     if (curUnit?.mergeIntent) return { stop: "MERGE_IN_PROGRESS", at: "merge" };
     if (refSha(git, target) !== u.base) return toOwner("needs-owner", "STALE_BRANCH");
     if (!isAncestor(git, u.base, tip)) return toOwner("needs-owner", "NON_FF");
@@ -1015,13 +1032,14 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
     git("update-ref", guardRef, guardSha);
     await opts.waveHooks?.afterGuardWritten?.({ guardRef, guardSha, mergeIntentId, bootId });
 
-    // 3. Persist mergeIntent inside mutateWave (re-verifying authority + CAS under the state lock).
+    // 3. Persist mergeIntent inside mutateWave (re-verifying authority + CAS + ownerOk under the state lock).
     let mergeIntent = null;
     try {
       await updateWaveState(project, "wave-merge-open", opts, (w, state) => {
         if (!w) waveFail("no wave for project", "NO_WAVE", 404);
         requireRun(project, w, state);
         const { unit } = assertWaveWorkPromise(state, state.work?.[u.workId], undefined, { stage: "merge", targetBranch: target, homeDir: opts.homeDir });
+        if (!ownerOkValid(w, unit, opts)) waveFail("owner ok is missing or stale", "waiting-ok", 409);
         if (unit.mergeIntent) waveFail("merge already in progress", "MERGE_IN_PROGRESS", 409);
         mergeIntent = {
           id: mergeIntentId,
@@ -1040,8 +1058,8 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
         return w;
       });
     } catch (e) {
-      deleteGuardRef(git, guardRef);
-      if (["WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_EPOCH_MISSING", "WAVE_SPAWN_UNSETTLED", "WAVE_WORK_MISSING", "MERGE_IN_PROGRESS"].includes(e?.code)) {
+      deleteGuardRefIfOurs(git, guardRef, guardSha);
+      if (["WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_EPOCH_MISSING", "WAVE_SPAWN_UNSETTLED", "WAVE_WORK_MISSING", "MERGE_IN_PROGRESS", "waiting-ok"].includes(e?.code)) {
         return { stop: e.code, at: "merge" };
       }
       if (e?.code === "PROMISE_STALE") return toOwner("needs-owner", "PROMISE_STALE");
@@ -1058,7 +1076,7 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
     try {
       await runTxn(repo, txn, MERGE_GIT_TIMEOUT_MS);
     } catch (e) {
-      deleteGuardRef(git, guardRef);
+      deleteGuardRefIfOurs(git, guardRef, guardSha);
       const afterSha = refSha(git, target);
       if (afterSha === u.base) {
         await updateWaveState(project, "wave-merge-abort", opts, w => {
@@ -1069,13 +1087,23 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
         return { stop: "MERGE_TXN_ABORTED", at: "merge" };
       }
       if (afterSha !== tip) {
+        await updateWaveState(project, "wave-merge-stale-abort", opts, w => {
+          const unit = w?.units?.find(x => x.id === u.id);
+          if (unit?.mergeIntent?.id === mergeIntentId) unit.mergeIntent = null;
+          return w;
+        });
         return toOwner("needs-owner", "STALE_BRANCH");
       }
     }
     await opts.waveHooks?.afterUpdateRefTxn?.({ mergeIntent, guardRef, guardSha });
 
     if (refSha(git, target) !== tip) {
-      deleteGuardRef(git, guardRef);
+      deleteGuardRefIfOurs(git, guardRef, guardSha);
+      await updateWaveState(project, "wave-merge-non-ff-abort", opts, w => {
+        const unit = w?.units?.find(x => x.id === u.id);
+        if (unit?.mergeIntent?.id === mergeIntentId) unit.mergeIntent = null;
+        return w;
+      });
       return toOwner("needs-owner", "NON_FF");
     }
 

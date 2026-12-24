@@ -2544,13 +2544,14 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
         identity: { team: args.labels?.team, lane: args.labels?.lane },
       }, args);
     });
+    const resolvedBootId = typeof opts.getBootId === "function" ? opts.getBootId() : opts.bootId;
     const waveOpts = {
       ...storage,
       env: {},
       ...(opts.teamsConfig ? { teamsConfig: opts.teamsConfig } : {}),
       ...(opts.authorizePromiseFn ? { authorizePromiseFn: opts.authorizePromiseFn } : {}),
       ...(opts.waveBackend ? { waveBackend: opts.waveBackend } : {}),
-      ...(opts.bootId !== undefined ? { bootId: opts.bootId } : {}),
+      ...(resolvedBootId ? { bootId: resolvedBootId } : {}),
       appendLog: opts.appendLog ?? appendVsLogEntry,
     };
     if (req.method === "GET") {
@@ -2651,7 +2652,7 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
           stakes: body.stakes,
           stakesReason: body.stakesReason,
           ...(body.runId !== undefined ? { runId: String(body.runId) } : {}),
-          ...(opts.bootId !== undefined ? { bootId: opts.bootId } : {}),
+          ...(resolvedBootId ? { bootId: resolvedBootId } : {}),
         };
         const r = await scheduler.dispatchUnit(workId, input, {
           ...deps,

@@ -1,0 +1,34 @@
+{
+  "wave": "tab-cleanup-1222",
+  "project": "VibeSquad",
+  "lane": "feature-wave",
+  "base": "ddb2856b6ab03963de8cbb01c1089401a514d642",
+  "integrationBranch": "integration/tab-cleanup-1222",
+  "promiseRef": null,
+  "stakes": "normal",
+  "stakesReason": null,
+  "retryCap": 1,
+  "runId": "5ff7bb4a-297d-4a87-b8ba-8781f32dea93",
+  "units": [
+    {
+      "id": "feature-timeline",
+      "goal": "Feature-based Timeline",
+      "branch": "wave-feature-timeline",
+      "files": [
+        "src/ShellV2Timeline.tsx"
+      ],
+      "doneCheck": "",
+      "ownerOk": {
+        "by": "owner",
+        "at": "2026-12-22T18:31:10.713Z",
+        "quote": "yes",
+        "sig": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "dependsOnMerge": "desk-unknown-gate",
+      "promiseRef": null,
+      "status": "needs-owner",
+      "workId": "wrk_mxz1pldf_102de1"
+    }
+  ],
+  "events": []
+}

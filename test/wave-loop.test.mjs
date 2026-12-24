@@ -33,6 +33,7 @@ import { patchTeamsRegistryAsync } from "../server/teams-file.mjs";
 import { commandScheduler, parseArgs } from "../cli/vs.mjs";
 import { AGENT_WRITE_ALLOWLIST, createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { getLocalToken } from "../server/auth.mjs";
+import { acquireServerLock, getServerLockState } from "../server/serve.mjs";
 
 const B3_TMP_BASE = join(homedir(), ".cache", "vs-test-tmp", "wave-bind-b3");
 
@@ -1417,4 +1418,245 @@ test("crash C13: checkout raced between pre-check and update-ref keeps tip, sets
   assert.equal(f.state().work[work.workId].state, "parked");
   assert.equal(existsSync(marker), true, "worktree must NEVER be reset");
   assert.equal(readFileSync(marker, "utf8"), "keep my dirty file\n");
+});
+
+// =====================================================================================================================
+// Block B3 Fix Round 1 (Stu55): H1, M1, M2, L2
+// =====================================================================================================================
+
+test("H1: middleware wires server.lock bootId into wave tick/dispatch/merge and refuses merge without bootId (BOOT_ID_REQUIRED)", async t => {
+  // 1) Static wiring check: server/serve.mjs wires getServerLockState().bootId into createVibesquadMiddleware.
+  const serveSrc = readFileSync(fileURLToPath(new URL("../server/serve.mjs", import.meta.url)), "utf8");
+  assert.match(
+    serveSrc,
+    /createVibesquadMiddleware\(\s*rootDir\s*,\s*\{[\s\S]*?(?:getServerLockState\(\)\.bootId|serverLock\.bootId)[\s\S]*?\}\s*\)/,
+    "server/serve.mjs must wire server.lock bootId into createVibesquadMiddleware",
+  );
+
+  // 2) Direct createGuardCommit without bootId refuses with BOOT_ID_REQUIRED (never writes 'no-boot').
+  const fFail = b3Fixture(t, { units: 1 });
+  assert.throws(
+    () => createGuardCommit(fFail.repo, { project: WAVE_PROJECT, mergeIntentId: "mi-no-boot", bootId: null }),
+    err => err?.code === "BOOT_ID_REQUIRED",
+  );
+
+  // 3) Real HTTP middleware WITHOUT bootId: POST /__vibesquad/scheduler/waves/:p/tick fails closed at merge (BOOT_ID_REQUIRED).
+  {
+    const f = b3Fixture(t, { units: 1, bootId: null });
+    const { port } = await startWaveApiServer(t, f);
+    await ready(f);
+    const res = await fetch(`http://127.0.0.1:${port}/__vibesquad/scheduler/waves/${WAVE_PROJECT}/tick`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vibesquad-token": getLocalToken() },
+      body: JSON.stringify({ maxUnits: 1 }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.ok, false);
+    assert.equal(body.code, "BOOT_ID_REQUIRED");
+    assert.equal(body.events.at(-1)?.at, "merge");
+    assert.equal(f.ref(f.integration), f.master, "integration ref must stay unchanged when bootId is missing");
+    assert.equal(f.unit("u1").lastGuardSha, undefined, "no guard commit should be recorded when bootId is missing");
+  }
+
+  // 4) Real HTTP middleware WITH server.lock getBootId wiring: bootId flows through tick -> dispatch -> merge -> guard commit.
+  {
+    const f = b3Fixture(t, { units: 1, bootId: null });
+    const lock = acquireServerLock({ homeDir: f.homeDir });
+    t.after(() => lock.release());
+    assert.equal(getServerLockState().bootId, lock.bootId);
+
+    let dispatchBootId = null;
+    const origDispatch = f.opts.waveBackend.dispatch;
+    f.opts.waveBackend.dispatch = async (workId, input) => {
+      dispatchBootId = input.bootId;
+      return origDispatch(workId, input);
+    };
+
+    const { port } = await startWaveApiServer(t, f, {
+      getBootId: () => getServerLockState().bootId,
+    });
+    await ready(f);
+    const res = await fetch(`http://127.0.0.1:${port}/__vibesquad/scheduler/waves/${WAVE_PROJECT}/tick`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vibesquad-token": getLocalToken() },
+      body: JSON.stringify({ maxUnits: 1 }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.ok, true, JSON.stringify(body));
+    assert.equal(dispatchBootId, lock.bootId, "dispatch must receive server.lock bootId through middleware");
+    assert.equal(f.unit("u1").status, "merged");
+    const guardSha = f.unit("u1").lastGuardSha;
+    assert.ok(guardSha, "merged unit must record lastGuardSha");
+    const guardMsg = f.git("log", "-1", "--format=%B", guardSha);
+    assert.ok(guardMsg.includes(lock.bootId), `guard commit must embed server.lock bootId (${guardMsg})`);
+    assert.equal(guardMsg.includes("no-boot"), false, `guard commit must never write no-boot (${guardMsg})`);
+  }
+});
+
+test("M1: crash C11 parks with MERGE_AUTHORITY_MOVED when runId stays valid but ownerOk is stale or has bad HMAC", async t => {
+  // Case A: runId stays valid, ownerOkStale === true.
+  {
+    const f = b3Fixture(t, { units: 1 });
+    await ready(f);
+    const { tip: toSha } = makeUnitCommit(f, f.unitDefs[0].branch);
+    const work = await createWork({
+      project: WAVE_PROJECT, lane: "feature-wave", kind: "deliver", state: "active",
+      promiseRef: f.unitDefs[0].promiseRef, nextAction: "C11 stale ok work",
+      directionRef: "wave:w1/u1", waveRef: "wave:w1/u1", bindEpoch: f.unit("u1").bindEpoch,
+    }, f.opts);
+
+    f.git("update-ref", `refs/heads/${f.integration}`, toSha, f.master);
+    editWave(f, w => {
+      w.units[0].status = "running";
+      w.units[0].workId = work.workId;
+      w.units[0].ownerOkStale = true;
+      w.units[0].mergeIntent = {
+        id: "mi-c11-stale-ok", workId: work.workId, epoch: w.units[0].bindEpoch, bootId: "boot-old", runId: w.runId,
+        fromSha: f.master, toSha, guardSha: "d".repeat(40), branch: f.integration, openedAt: "2026-12-24T00:00:00Z",
+      };
+    });
+
+    const rep = await reconcileWavesOnBoot({ ...f.opts, bootId: "boot-new", backend: { listAgents: async () => [] } });
+    assert.equal(rep.ok, false);
+    assert.equal(rep.errors[0].code, "MERGE_AUTHORITY_MOVED");
+    assert.equal(f.unit("u1").mergeIntent, null);
+    assert.equal(f.unit("u1").tip, toSha);
+    assert.equal(f.unit("u1").status, "needs-owner");
+    assert.equal(f.unit("u1").reason, "MERGE_AUTHORITY_MOVED");
+    assert.equal(f.state().work[work.workId].state, "parked");
+  }
+
+  // Case B: runId stays valid, ownerOk has a bad HMAC signature.
+  {
+    const f = b3Fixture(t, { units: 1 });
+    await ready(f);
+    const { tip: toSha } = makeUnitCommit(f, f.unitDefs[0].branch);
+    const work = await createWork({
+      project: WAVE_PROJECT, lane: "feature-wave", kind: "deliver", state: "active",
+      promiseRef: f.unitDefs[0].promiseRef, nextAction: "C11 bad hmac work",
+      directionRef: "wave:w1/u1", waveRef: "wave:w1/u1", bindEpoch: f.unit("u1").bindEpoch,
+    }, f.opts);
+
+    f.git("update-ref", `refs/heads/${f.integration}`, toSha, f.master);
+    editWave(f, w => {
+      w.units[0].status = "running";
+      w.units[0].workId = work.workId;
+      w.units[0].ownerOk = { ...w.units[0].ownerOk, sig: "0".repeat(64) };
+      w.units[0].mergeIntent = {
+        id: "mi-c11-bad-hmac", workId: work.workId, epoch: w.units[0].bindEpoch, bootId: "boot-old", runId: w.runId,
+        fromSha: f.master, toSha, guardSha: "d".repeat(40), branch: f.integration, openedAt: "2026-12-24T00:00:00Z",
+      };
+    });
+
+    const rep = await reconcileWavesOnBoot({ ...f.opts, bootId: "boot-new", backend: { listAgents: async () => [] } });
+    assert.equal(rep.ok, false);
+    assert.equal(rep.errors[0].code, "MERGE_AUTHORITY_MOVED");
+    assert.equal(f.unit("u1").mergeIntent, null);
+    assert.equal(f.unit("u1").tip, toSha);
+    assert.equal(f.unit("u1").status, "needs-owner");
+    assert.equal(f.unit("u1").reason, "MERGE_AUTHORITY_MOVED");
+    assert.equal(f.state().work[work.workId].state, "parked");
+  }
+});
+
+test("M2: mergeUnit clears mergeIntent on foreign ref move when update-ref throws and deletes guard ref only if still ours", async t => {
+  // Case A: foreign ref move while guard ref is still ours -> needs-owner STALE_BRANCH, mergeIntent cleared, our guard deleted.
+  {
+    const f = b3Fixture(t, { units: 1 });
+    await ready(f);
+    let foreignSha = null;
+    const out = await f.tick({
+      waveHooks: {
+        beforeUpdateRefTxn: () => {
+          foreignSha = advanceBranchNoWorktree(f, f.integration, "foreign-move-m2a");
+        },
+      },
+    });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(f.unit("u1").status, "needs-owner");
+    assert.equal(f.unit("u1").reason, "STALE_BRANCH");
+    assert.equal(f.unit("u1").mergeIntent, null, "mergeIntent must be cleared after foreign ref move");
+    assert.equal(f.ref(f.integration), foreignSha);
+    assert.equal(f.git("for-each-ref", "--format=%(objectname)", waveGuardRef(WAVE_PROJECT)), "", "our guard ref must be deleted");
+  }
+
+  // Case B: foreign ref move AND foreign guard ref overwrite -> mergeIntent cleared, foreign guard ref preserved!
+  {
+    const f = b3Fixture(t, { units: 1 });
+    await ready(f);
+    const guardRef = waveGuardRef(WAVE_PROJECT);
+    const foreignGuardSha = createGuardCommit(f.repo, { project: WAVE_PROJECT, mergeIntentId: "mi-foreign-guard", bootId: "boot-foreign" });
+    const out = await f.tick({
+      waveHooks: {
+        beforeUpdateRefTxn: () => {
+          advanceBranchNoWorktree(f, f.integration, "foreign-move-m2b");
+          f.git("update-ref", guardRef, foreignGuardSha);
+        },
+      },
+    });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(f.unit("u1").status, "needs-owner");
+    assert.equal(f.unit("u1").reason, "STALE_BRANCH");
+    assert.equal(f.unit("u1").mergeIntent, null, "mergeIntent must be cleared after foreign ref move");
+    assert.equal(
+      f.git("for-each-ref", "--format=%(objectname)", guardRef),
+      foreignGuardSha,
+      "foreign guard ref must NOT be deleted when it is no longer ours",
+    );
+  }
+});
+
+test("L2: direct mergeUnit call refuses merge when ownerOkValid fails on the fresh unit", async t => {
+  // Case A: ownerOkStale === true on fresh unit in state.json.
+  {
+    const f = b3Fixture(t, { units: 1 });
+    await ready(f);
+    const { tip } = makeUnitCommit(f, f.unitDefs[0].branch);
+    const work = await createWork({
+      project: WAVE_PROJECT, lane: "feature-wave", kind: "deliver", state: "active",
+      promiseRef: f.unitDefs[0].promiseRef, nextAction: "L2 stale ok",
+      directionRef: "wave:w1/u1", waveRef: "wave:w1/u1", bindEpoch: f.unit("u1").bindEpoch,
+    }, f.opts);
+    editWave(f, w => {
+      w.units[0].status = "running";
+      w.units[0].workId = work.workId;
+      w.units[0].base = f.master;
+      w.units[0].ownerOkStale = true;
+    });
+    const wave = f.wave();
+    const uSnap = { ...wave.units[0] };
+    const receipt = { ok: true, workId: work.workId, branch: uSnap.branch, targetBranch: f.integration, base: f.master, tip };
+    const res = await mergeUnit(wave, uSnap, receipt, { opts: f.opts });
+    assert.equal(res?.stop, "waiting-ok");
+    assert.equal(res?.at, "merge");
+    assert.equal(f.ref(f.integration), f.master, "integration ref must NOT move on stale ownerOk");
+    assert.equal(f.unit("u1").mergeIntent ?? null, null);
+  }
+
+  // Case B: tampered/bad HMAC on fresh unit in state.json.
+  {
+    const f = b3Fixture(t, { units: 1 });
+    await ready(f);
+    const { tip } = makeUnitCommit(f, f.unitDefs[0].branch);
+    const work = await createWork({
+      project: WAVE_PROJECT, lane: "feature-wave", kind: "deliver", state: "active",
+      promiseRef: f.unitDefs[0].promiseRef, nextAction: "L2 bad hmac",
+      directionRef: "wave:w1/u1", waveRef: "wave:w1/u1", bindEpoch: f.unit("u1").bindEpoch,
+    }, f.opts);
+    editWave(f, w => {
+      w.units[0].status = "running";
+      w.units[0].workId = work.workId;
+      w.units[0].base = f.master;
+      w.units[0].ownerOk = { ...w.units[0].ownerOk, sig: "0".repeat(64) };
+    });
+    const wave = f.wave();
+    const uSnap = { ...wave.units[0] };
+    const receipt = { ok: true, workId: work.workId, branch: uSnap.branch, targetBranch: f.integration, base: f.master, tip };
+    const res = await mergeUnit(wave, uSnap, receipt, { opts: f.opts });
+    assert.equal(res?.stop, "waiting-ok");
+    assert.equal(res?.at, "merge");
+    assert.equal(f.ref(f.integration), f.master, "integration ref must NOT move on invalid ownerOk HMAC");
+  }
 });
