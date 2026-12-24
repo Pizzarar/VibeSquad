@@ -198,6 +198,13 @@ registerHooks({
       );
       return { ...res, source: src };
     }
+    if (url.endsWith("/server/studio-scheduler.mjs")) {
+      src = src.replace(
+        "export async function migrateWaveState(",
+        "import { appendFileSync as __spyAppend } from 'node:fs'; export async function migrateWaveState(...__a) { __spyAppend(" + JSON.stringify(trace) + ", 'migrateWaveState\\\\n'); return __origMigrateWaveState(...__a); } async function __origMigrateWaveState(",
+      );
+      return { ...res, source: src };
+    }
     return res;
   },
 });
@@ -240,14 +247,16 @@ test("second server exits SERVER_LOCK_HELD before startRunnerLifecycle, migratio
     spy.readTrace().includes("startRunnerLifecycle"),
     `sanity check: spy must observe startRunnerLifecycle on first server; saw ${JSON.stringify(spy.readTrace())}`,
   );
-  // L1: verify eager getApi() (createVibesquadMiddleware) runs AFTER server.lock is held and BEFORE server.listen.
+  // L1: verify boot order: server.lock < migrateWaveState < getApi() (createVibesquadMiddleware) < server.listen < startRunnerLifecycle.
   const trace1 = spy.readTrace();
   const lockIdx = trace1.indexOf("acquireServerLock:done");
+  const migrateIdx = trace1.indexOf("migrateWaveState");
   const apiIdx = trace1.indexOf("createVibesquadMiddleware");
   const listenIdx = trace1.indexOf("server.listen:before");
   const runnerIdx = trace1.indexOf("startRunnerLifecycle");
   assert.ok(lockIdx >= 0, `expected acquireServerLock:done in trace; saw ${JSON.stringify(trace1)}`);
-  assert.ok(apiIdx > lockIdx, `expected getApi()/createVibesquadMiddleware after server.lock; saw ${JSON.stringify(trace1)}`);
+  assert.ok(migrateIdx > lockIdx, `expected migrateWaveState after server.lock; saw ${JSON.stringify(trace1)}`);
+  assert.ok(apiIdx > migrateIdx, `expected getApi()/createVibesquadMiddleware after migrateWaveState; saw ${JSON.stringify(trace1)}`);
   assert.ok(listenIdx > apiIdx, `expected getApi()/createVibesquadMiddleware before server.listen; saw ${JSON.stringify(trace1)}`);
   assert.ok(runnerIdx > listenIdx, `expected startRunnerLifecycle after server.listen; saw ${JSON.stringify(trace1)}`);
 

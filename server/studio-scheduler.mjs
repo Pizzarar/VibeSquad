@@ -10,6 +10,7 @@ import { requiresSeparateAuthority, checkStudioSpawnGate, reconcileSlots, valida
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
 import { readOpenUnitsSync, timelineUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { getTimelineHistory } from "./timeline-history.mjs";
@@ -98,6 +99,7 @@ export function isWaveWork(state, w, opts = {}) {
  */
 export function assertWaveWorkPromise(state, w, unit, opts = {}) {
   if (!w) refuseDispatch("WAVE_WORK_MISSING");
+  if (opts.checkMigration !== false) assertWaveStoreReady(w.project, state, opts);
   if (w.superseded === true) refuseDispatch("WAVE_WORK_SUPERSEDED");
   if (!Number.isSafeInteger(w.bindEpoch) || w.bindEpoch < 0) refuseDispatch("WAVE_EPOCH_MISSING");
   if (w.waveRef != null && !parseWaveRef(w.waveRef)) refuseDispatch("WAVE_EPOCH_MISSING");
@@ -123,7 +125,7 @@ export function assertWaveWorkPromise(state, w, unit, opts = {}) {
 function bumpUnitEpoch(state, unit, ts, reason) {
   const nextEpoch = (Number.isSafeInteger(unit.bindEpoch) && unit.bindEpoch >= 0 ? unit.bindEpoch : 0) + 1;
   unit.bindEpoch = nextEpoch;
-  if (unit.spawnClaim) {
+  if (unit.spawnClaim && !unit.spawnClaim.cancelPending) {
     unit.lastClearedSpawnClaim = { ...unit.spawnClaim, clearedAt: ts, reason: reason ?? "epoch-bump" };
     unit.spawnClaim = null;
   }
@@ -148,113 +150,311 @@ function bumpUnitEpoch(state, unit, ts, reason) {
   return { bindEpoch: nextEpoch, supersededWorkId };
 }
 
+const waveMigrationStateByHome = new Map();
+
+function normalizeLegacyWaveForImport(raw) {
+  const cloned = JSON.parse(JSON.stringify(raw));
+  for (const u of cloned.units) {
+    if (!Number.isSafeInteger(u.bindEpoch) || u.bindEpoch < 0) {
+      u.bindEpoch = 0;
+      if (u.ownerOk) {
+        u.ownerOkStale = true;
+        if (!u.reason && ["pending", "running"].includes(u.status)) u.waiting = "OWNER_OK_STALE";
+      }
+    }
+    if (u.spawnClaim === undefined) u.spawnClaim = null;
+  }
+  return JSON.parse(JSON.stringify(cloned));
+}
+
+function listLegacyWaveFiles(wDir) {
+  try {
+    return readdirSync(wDir)
+      .filter(name => name.endsWith(".json") && !name.includes(".removed-") && !name.includes(".pre-epoch-"))
+      .sort();
+  } catch (e) {
+    if (e?.code === "ENOENT") return [];
+    throw e;
+  }
+}
+
+function inspectWaveMigrationOnDisk(opts = {}, state = null) {
+  const wDir = join(home(opts), "studio-scheduler", "waves");
+  const errors = [];
+  const conflicts = {};
+  const pending = {};
+  let legacyFiles = [];
+  try {
+    legacyFiles = listLegacyWaveFiles(wDir);
+  } catch (e) {
+    return {
+      ok: false,
+      code: "WAVE_MIGRATION_FAILED",
+      error: e?.message ?? String(e),
+      errors: [{ file: wDir, code: "WAVE_MIGRATION_FAILED", error: e?.message ?? String(e) }],
+      conflicts,
+      pending,
+    };
+  }
+  if (!legacyFiles.length) return { ok: true, code: null, error: null, errors, conflicts, pending };
+  let resolvedState = state;
+  if (!resolvedState) {
+    try {
+      resolvedState = readSchedulerState(opts);
+    } catch (e) {
+      return {
+        ok: false,
+        code: "WAVE_MIGRATION_FAILED",
+        error: e?.message ?? String(e),
+        errors: [{ file: stateFile(opts), code: "WAVE_MIGRATION_FAILED", error: e?.message ?? String(e) }],
+        conflicts,
+        pending,
+      };
+    }
+  }
+  for (const name of legacyFiles) {
+    const fullPath = join(wDir, name);
+    let raw;
+    try {
+      raw = readJson(fullPath, null);
+    } catch (e) {
+      errors.push({ file: fullPath, code: "WAVE_MIGRATION_FAILED", error: `Unreadable legacy wave file ${name}: ${e?.message ?? e}` });
+      continue;
+    }
+    if (!raw || typeof raw !== "object" || typeof raw.wave !== "string" || !Array.isArray(raw.units)) {
+      errors.push({ file: fullPath, code: "WAVE_MIGRATION_FAILED", error: `Invalid legacy wave file ${name}` });
+      continue;
+    }
+    const key = (typeof raw.project === "string" ? raw.project : name.slice(0, -".json".length)).toLowerCase();
+    const prepared = normalizeLegacyWaveForImport(raw);
+    if (Object.hasOwn(resolvedState.waves ?? {}, key)) {
+      if (isDeepStrictEqual(resolvedState.waves[key], prepared)) {
+        pending[key] = { project: key, file: fullPath, wave: prepared.wave, imported: true };
+      } else {
+        conflicts[key] = {
+          project: key,
+          code: "WAVE_STORE_CONFLICT",
+          status: "needs-owner",
+          file: fullPath,
+          legacyWave: prepared.wave,
+          stateWave: resolvedState.waves[key]?.wave ?? null,
+          message: `Legacy wave file ${name} disagrees with state.waves.${key}`,
+        };
+      }
+    } else {
+      pending[key] = { project: key, file: fullPath, wave: prepared.wave, imported: false };
+    }
+  }
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      code: "WAVE_MIGRATION_FAILED",
+      error: errors[0].error,
+      errors,
+      conflicts,
+      pending,
+    };
+  }
+  return { ok: true, code: null, error: null, errors, conflicts, pending };
+}
+
+export function getWaveMigrationStatus(opts = {}, state = null) {
+  const h = home(opts);
+  const mem = waveMigrationStateByHome.get(h) ?? null;
+  const disk = inspectWaveMigrationOnDisk(opts, state);
+  const conflicts = { ...(mem?.conflicts ?? {}), ...disk.conflicts };
+  const errors = [...disk.errors];
+  if (mem && !mem.ok && !errors.some(e => e.error === mem.error)) {
+    errors.unshift({ file: mem.file ?? null, code: mem.code ?? "WAVE_MIGRATION_FAILED", error: mem.error });
+  }
+  const ok = (mem ? mem.ok : true) && disk.ok;
+  return {
+    ok,
+    code: ok ? null : (mem?.code ?? disk.code ?? "WAVE_MIGRATION_FAILED"),
+    error: ok ? null : (mem?.error ?? disk.error ?? "Wave state migration failed"),
+    errors,
+    conflicts,
+    pending: disk.pending,
+  };
+}
+
+export function checkWaveStoreReady(project, state = null, opts = {}) {
+  const mig = getWaveMigrationStatus(opts, state);
+  if (!mig.ok) {
+    return { ok: false, code: mig.code ?? "WAVE_MIGRATION_FAILED", message: mig.error ?? "Wave state migration failed" };
+  }
+  const key = typeof project === "string" ? project.toLowerCase() : "";
+  if (key && Object.hasOwn(mig.conflicts, key)) {
+    return { ok: false, code: "WAVE_STORE_CONFLICT", message: mig.conflicts[key].message };
+  }
+  if (key && Object.hasOwn(mig.pending, key)) {
+    return {
+      ok: false,
+      code: "WAVE_MIGRATION_REQUIRED",
+      message: `Legacy wave file for ${project} has not been migrated/archived yet`,
+    };
+  }
+  return { ok: true, code: null, message: null };
+}
+
+export function assertWaveStoreReady(project, state = null, opts = {}) {
+  const check = checkWaveStoreReady(project, state, opts);
+  if (!check.ok) fail(check.message, 409, check.code);
+}
+
 /**
- * Idempotent server-boot migration (H1, M3):
+ * Idempotent server-boot migration (H1, H2, M3):
  * 1. Imports any legacy `<home>/studio-scheduler/waves/<p>.json` into `state.waves[p]` (single writable store),
- *    marks legacy pre-epoch `ownerOk` units as `OWNER_OK_STALE`, and archives the legacy file to
- *    `<p>.pre-epoch-<ts>.json`.
- * 2. Ensures every unit in `state.waves` has a valid `bindEpoch` (>= 0).
- * 3. Backfills `waveRef` (from `directionRef`), `bindEpoch`, and `superseded: false` on existing wave work rows.
+ *    marks legacy pre-epoch `ownerOk` units as `OWNER_OK_STALE`, reads back `state.json` and verifies deep equality
+ *    before archiving the legacy file to `<p>.pre-epoch-<ts>.json`.
+ * 2. If `waves/<p>.json` and `state.waves[p]` disagree, leaves both untouched and records `WAVE_STORE_CONFLICT`
+ *    (`needs-owner`). Never archives a file unless its contents were imported AND read back equal.
+ * 3. On any corrupt file or I/O error, records `WAVE_MIGRATION_FAILED` so the wave subsystem fails closed while
+ *    leaving the source `waves/<p>.json` untouched.
+ * 4. Ensures every unit in `state.waves` has a valid `bindEpoch` (>= 0) and backfills `waveRef` / `bindEpoch` /
+ *    `superseded: false` on existing wave work rows.
  */
 export async function migrateWaveState(opts = {}) {
+  const h = home(opts);
   const file = stateFile(opts);
-  const wDir = join(home(opts), "studio-scheduler", "waves");
+  const wDir = join(h, "studio-scheduler", "waves");
   const ts = new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
   const stamp = ts.replace(/[:.]/g, "-");
-  return withFileLock(file, lock => {
-    const stateExists = statSync(file, { throwIfNoEntry: false }) != null;
-    let legacyFiles = [];
-    try {
-      legacyFiles = readdirSync(wDir).filter(name =>
-        name.endsWith(".json") && !name.includes(".removed-") && !name.includes(".pre-epoch-"));
-    } catch (e) {
-      if (e?.code !== "ENOENT") throw e;
-    }
-    if (!stateExists && !legacyFiles.length) {
-      return { changed: false, importedWaves: [], migratedWork: [], archivedFiles: [] };
-    }
-    const state = readSchedulerState(opts);
-    state.waves ??= {};
-    let changed = false;
-    const importedWaves = [];
-    const migratedWork = [];
-    const toArchive = [];
+  const hooks = opts._migrationHooks ?? {};
+  try {
+    return await withFileLock(file, lock => {
+      const stateExists = statSync(file, { throwIfNoEntry: false }) != null;
+      const legacyFiles = listLegacyWaveFiles(wDir);
+      if (!stateExists && !legacyFiles.length) {
+        waveMigrationStateByHome.set(h, { ok: true, code: null, error: null, conflicts: {}, migratedAt: ts });
+        return { ok: true, changed: false, importedWaves: [], migratedWork: [], archivedFiles: [], conflicts: {} };
+      }
+      const state = readSchedulerState(opts);
+      state.waves ??= {};
+      let changed = false;
+      const importedWaves = [];
+      const migratedWork = [];
+      const toArchive = [];
+      const conflicts = {};
 
-    for (const name of legacyFiles) {
-      const fullPath = join(wDir, name);
-      let raw;
-      try { raw = readJson(fullPath, null); } catch { continue; }
-      if (!raw || typeof raw !== "object" || typeof raw.wave !== "string" || !Array.isArray(raw.units)) continue;
-      const key = (typeof raw.project === "string" ? raw.project : name.slice(0, -".json".length)).toLowerCase();
-      if (!Object.hasOwn(state.waves, key)) {
-        for (const u of raw.units) {
+      for (const name of legacyFiles) {
+        const fullPath = join(wDir, name);
+        let raw;
+        try {
+          raw = readJson(fullPath, null);
+        } catch (e) {
+          fail(`Unreadable legacy wave file ${name}: ${e?.message ?? e}`, 500, "WAVE_MIGRATION_FAILED");
+        }
+        if (!raw || typeof raw !== "object" || typeof raw.wave !== "string" || !Array.isArray(raw.units)) {
+          fail(`Invalid legacy wave file ${name}`, 500, "WAVE_MIGRATION_FAILED");
+        }
+        const key = (typeof raw.project === "string" ? raw.project : name.slice(0, -".json".length)).toLowerCase();
+        const prepared = normalizeLegacyWaveForImport(raw);
+        if (!Object.hasOwn(state.waves, key)) {
+          state.waves[key] = prepared;
+          importedWaves.push(key);
+          changed = true;
+          toArchive.push({ key, expected: prepared, from: fullPath, to: fullPath.replace(/\.json$/, `.pre-epoch-${stamp}.json`) });
+        } else if (isDeepStrictEqual(state.waves[key], prepared)) {
+          // Previously imported (e.g. crash between state write and archive): verify on read-back before archiving.
+          toArchive.push({ key, expected: prepared, from: fullPath, to: fullPath.replace(/\.json$/, `.pre-epoch-${stamp}.json`) });
+        } else {
+          // Disagreement: leave both untouched, refuse grants/tick, flag needs-owner in status.
+          conflicts[key] = {
+            project: key,
+            code: "WAVE_STORE_CONFLICT",
+            status: "needs-owner",
+            file: fullPath,
+            legacyWave: prepared.wave,
+            stateWave: state.waves[key]?.wave ?? null,
+            detectedAt: ts,
+            message: `Legacy wave file ${name} disagrees with state.waves.${key}`,
+          };
+        }
+      }
+
+      for (const [key, wave] of Object.entries(state.waves)) {
+        if (Object.hasOwn(conflicts, key)) continue;
+        if (!wave || !Array.isArray(wave.units)) continue;
+        for (const u of wave.units) {
           if (!Number.isSafeInteger(u.bindEpoch) || u.bindEpoch < 0) {
             u.bindEpoch = 0;
-            if (u.ownerOk) {
-              u.ownerOkStale = true;
-              if (!u.reason && ["pending", "running"].includes(u.status)) u.waiting = "OWNER_OK_STALE";
-            }
+            changed = true;
           }
-          if (u.spawnClaim === undefined) u.spawnClaim = null;
         }
-        state.waves[key] = raw;
-        importedWaves.push(key);
-        changed = true;
       }
-      toArchive.push({ from: fullPath, to: fullPath.replace(/\.json$/, `.pre-epoch-${stamp}.json`) });
-    }
 
-    for (const wave of Object.values(state.waves)) {
-      if (!wave || !Array.isArray(wave.units)) continue;
-      for (const u of wave.units) {
-        if (!Number.isSafeInteger(u.bindEpoch) || u.bindEpoch < 0) {
-          u.bindEpoch = 0;
+      for (const w of Object.values(state.work ?? {})) {
+        if (!w || typeof w !== "object") continue;
+        const projKey = typeof w.project === "string" ? w.project.toLowerCase() : "";
+        if (projKey && Object.hasOwn(conflicts, projKey)) continue;
+        const dirWaveRef = parseWaveRef(w.directionRef) ? w.directionRef : null;
+        if (!dirWaveRef && !isWaveWork(state, w)) continue;
+        let rowChanged = false;
+        if (w.waveRef == null && dirWaveRef) {
+          w.waveRef = dirWaveRef;
+          rowChanged = true;
+        }
+        if (w.superseded === undefined) {
+          w.superseded = false;
+          rowChanged = true;
+        }
+        if (!Number.isSafeInteger(w.bindEpoch) || w.bindEpoch < 0) {
+          const { unit } = resolveWaveUnit(state, w);
+          w.bindEpoch = unit && unit.workId === w.workId && Number.isSafeInteger(unit.bindEpoch) && unit.bindEpoch >= 0
+            ? unit.bindEpoch
+            : 0;
+          rowChanged = true;
+        }
+        if (rowChanged) {
+          migratedWork.push(w.workId);
           changed = true;
         }
       }
-    }
 
-    for (const w of Object.values(state.work ?? {})) {
-      if (!w || typeof w !== "object") continue;
-      const dirWaveRef = parseWaveRef(w.directionRef) ? w.directionRef : null;
-      if (!dirWaveRef && !isWaveWork(state, w)) continue;
-      let rowChanged = false;
-      if (w.waveRef == null && dirWaveRef) {
-        w.waveRef = dirWaveRef;
-        rowChanged = true;
+      if (changed) {
+        if (typeof hooks.beforeStateWrite === "function") hooks.beforeStateWrite({ state, toArchive });
+        lock.assertOwned();
+        writeFileAtomic(file, JSON.stringify(state) + "\n");
       }
-      if (w.superseded === undefined) {
-        w.superseded = false;
-        rowChanged = true;
-      }
-      if (!Number.isSafeInteger(w.bindEpoch) || w.bindEpoch < 0) {
-        const { unit } = resolveWaveUnit(state, w);
-        w.bindEpoch = unit && unit.workId === w.workId && Number.isSafeInteger(unit.bindEpoch) && unit.bindEpoch >= 0
-          ? unit.bindEpoch
-          : 0;
-        rowChanged = true;
-      }
-      if (rowChanged) {
-        migratedWork.push(w.workId);
-        changed = true;
-      }
-    }
 
-    if (changed) {
-      lock.assertOwned();
-      writeFileAtomic(file, JSON.stringify(state) + "\n");
-    }
-    const archivedFiles = [];
-    for (const item of toArchive) {
-      try {
-        renameSync(item.from, item.to);
-        archivedFiles.push(item.to);
-      } catch (e) {
-        if (e?.code !== "ENOENT") throw e;
+      const archivedFiles = [];
+      if (toArchive.length > 0) {
+        if (typeof hooks.afterStateWriteBeforeReadBack === "function") hooks.afterStateWriteBeforeReadBack({ toArchive });
+        const readBack = readSchedulerState(opts);
+        for (const item of toArchive) {
+          const persisted = readBack?.waves && Object.hasOwn(readBack.waves, item.key) ? readBack.waves[item.key] : null;
+          if (!persisted || !isDeepStrictEqual(persisted, item.expected)) {
+            fail(`Read-back verification failed for migrated wave ${item.key}`, 500, "WAVE_MIGRATION_FAILED");
+          }
+        }
+        if (typeof hooks.afterReadBackBeforeArchive === "function") hooks.afterReadBackBeforeArchive({ toArchive, readBack });
+        for (const item of toArchive) {
+          try {
+            renameSync(item.from, item.to);
+            archivedFiles.push(item.to);
+          } catch (e) {
+            if (e?.code !== "ENOENT") throw e;
+          }
+        }
       }
-    }
-    return { changed: changed || archivedFiles.length > 0, importedWaves, migratedWork, archivedFiles };
-  });
+
+      waveMigrationStateByHome.set(h, { ok: true, code: null, error: null, conflicts, migratedAt: ts });
+      return { ok: true, changed: changed || archivedFiles.length > 0, importedWaves, migratedWork, archivedFiles, conflicts };
+    });
+  } catch (err) {
+    const wrapped = err?.code === "WAVE_MIGRATION_FAILED"
+      ? err
+      : Object.assign(new Error(`Wave state migration failed: ${err?.message ?? err}`, { cause: err }), { code: "WAVE_MIGRATION_FAILED", status: 500 });
+    waveMigrationStateByHome.set(h, {
+      ok: false,
+      code: "WAVE_MIGRATION_FAILED",
+      error: wrapped.message,
+      conflicts: {},
+      failedAt: ts,
+    });
+    throw wrapped;
+  }
 }
 
 export function listWork(opts = {}) {
@@ -609,10 +809,64 @@ export function resolveHistoryWorkKinds(history, workRows, project = null) {
 }
 
 export function schedulerStatus(opts = {}) {
-  const { projects, work, events, pending, ownerChecks = [] } = readSchedulerState(opts);
+  const state = readSchedulerState(opts);
+  const { projects, work, events, pending, ownerChecks = [], waves = {} } = state;
   const cfg = readonlyTeams(opts);
   const ids = opts.project ? [opts.project] : [...Object.keys(projects), ...(cfg.teams ?? []).map(t => t.id)];
   const controller = opts.project && opts.lane && laneControllerOf(opts.project, opts.lane, cfg);
+  const waveMigration = getWaveMigrationStatus(opts, state);
+  const wavePendingCancels = [];
+  for (const [key, wave] of Object.entries(waves ?? {})) {
+    if (opts.project && !same(wave?.project ?? key, opts.project)) continue;
+    if (!wave || !Array.isArray(wave.units)) continue;
+    for (const u of wave.units) {
+      if (!u?.spawnClaim?.cancelPending) continue;
+      wavePendingCancels.push({
+        project: wave.project ?? key,
+        wave: wave.wave,
+        unitId: u.id,
+        claimId: u.spawnClaim.id,
+        workId: u.spawnClaim.workId ?? null,
+        lateAgentId: u.spawnClaim.lateAgentId ?? null,
+        status: "cancel-pending",
+        refusalCode: u.spawnClaim.refusalCode ?? null,
+        lastCancelError: u.spawnClaim.lastCancelError ?? null,
+        cancelAttempts: u.spawnClaim.cancelAttempts ?? 0,
+      });
+    }
+  }
+  const extraChecks = [];
+  if (!waveMigration.ok) {
+    extraChecks.push({
+      kind: "wave-migration",
+      code: waveMigration.code ?? "WAVE_MIGRATION_FAILED",
+      status: "needs-owner",
+      project: opts.project ?? null,
+      reason: waveMigration.error ?? "Wave state migration failed",
+    });
+  }
+  for (const [key, conflict] of Object.entries(waveMigration.conflicts ?? {})) {
+    if (opts.project && !same(key, opts.project)) continue;
+    extraChecks.push({
+      kind: "wave-conflict",
+      code: conflict.code ?? "WAVE_STORE_CONFLICT",
+      status: "needs-owner",
+      project: key,
+      reason: conflict.message,
+      file: conflict.file,
+    });
+  }
+  for (const c of wavePendingCancels) {
+    extraChecks.push({
+      kind: "wave-cancel-pending",
+      code: "WAVE_SPAWN_UNSETTLED",
+      status: "cancel-pending",
+      project: c.project,
+      unitId: c.unitId,
+      lateAgentId: c.lateAgentId,
+      reason: c.lastCancelError ?? "Pending cancel of late wave agent",
+    });
+  }
   return {
     ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
@@ -622,8 +876,10 @@ export function schedulerStatus(opts = {}) {
     ...(opts.project && workStoppedOf(opts.project) && { workStopped: workStoppedOf(opts.project) }),
     history: safely(() => resolveHistoryWorkKinds(getTimelineHistory({ ...opts, teamsConfig: cfg }), Object.values(work), opts.project), null),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
-    // Effects that need the owner (e.g. a legacy release with no frozen scope): one card each on status/Desk.
-    ownerChecks: ownerChecks.filter(c => !opts.project || same(c.project, opts.project)),
+    // Effects that need the owner (e.g. a legacy release with no frozen scope, wave migration/conflicts/pending cancels): one card each on status/Desk.
+    ownerChecks: [...ownerChecks.filter(c => !opts.project || same(c.project, opts.project)), ...extraChecks],
+    waveMigration,
+    wavePendingCancels,
   };
 }
 
@@ -999,6 +1255,14 @@ function createWorkInState(state, cfg, ts, input, opts) {
   if (input.waveRef != null && !parseWaveRef(input.waveRef)) fail("invalid waveRef");
   if (input.bindEpoch != null && (!Number.isSafeInteger(input.bindEpoch) || input.bindEpoch < 0)) fail("invalid bindEpoch");
   const waveRef = input.waveRef ?? (parseWaveRef(input.directionRef) ? input.directionRef : null);
+  if (waveRef != null || same(lane, "feature-wave")) {
+    assertWaveStoreReady(p.project, state, opts);
+  }
+  let bindEpoch = input.bindEpoch ?? null;
+  if (waveRef != null && bindEpoch == null) {
+    const { unit } = resolveWaveUnit(state, { project: p.project, waveRef });
+    bindEpoch = Number.isSafeInteger(unit?.bindEpoch) && unit.bindEpoch >= 0 ? unit.bindEpoch : 0;
+  }
   let workId = createWorkId();
   while (Object.hasOwn(state.work, workId)) workId = createWorkId();
   const w = {
@@ -1006,8 +1270,8 @@ function createWorkInState(state, cfg, ts, input, opts) {
     checkpoints: [], writerProvenance: [], state: initial, displacedBy: null, displacedAt: null,
     createdAt: ts, parkedAt: initial === "parked" ? ts : null, resumedAt: null, heldAt: initial === "held" ? ts : null,
     ...(waveRef != null && { waveRef }),
-    ...(input.bindEpoch != null && { bindEpoch: input.bindEpoch }),
-    ...((waveRef != null || input.bindEpoch != null) && { superseded: false }),
+    ...(bindEpoch != null && { bindEpoch }),
+    ...((waveRef != null || bindEpoch != null) && { superseded: false }),
   };
   validateWorkLimits(input);
   if (input.maintenance === true) w.maintenance = true;
@@ -1034,6 +1298,7 @@ export function createWork(input, opts = {}) {
 export function mutateWave(op, project, opts, fn) {
   return mutate(op.startsWith("wave-") ? op : `wave-${op}`, { project }, opts, (state, cfg, ts) => {
     state.waves ??= {};
+    assertWaveStoreReady(project, state, opts);
     return fn(state, cfg, ts);
   });
 }
@@ -1431,7 +1696,7 @@ export function waveChainTo(state, w, targetSha, targetBranch, base) {
 
 function dispatchGrant(w, cfg, opts, profile, stakes, targetBranch, state, runId) {
   checkRunId(state, w.project, runId);
-  if (isWaveWork(state, w, { targetBranch })) assertWaveWorkPromise(state, w, undefined, { targetBranch });
+  if (isWaveWork(state, w, { targetBranch })) assertWaveWorkPromise(state, w, undefined, { targetBranch, homeDir: opts.homeDir });
   const gate = checkStudioSpawnGate({ ...opts, state, team: w.project, lane: w.lane, workId: w.workId,
     role: "worker", profile, tier: profile ? routeTierOf(profile, stakes) : undefined,
     kind: w.kind, promiseRef: w.promiseRef, action: "merge", targetBranch });
@@ -1625,7 +1890,7 @@ export async function dispatchUnit(workId, input, opts) {
       if ((pending || replay) && (last.runId ?? null) !== (input.runId ?? null)) refuseDispatch("CONTROLLER_STALE");
       if (pending || replay) return { d: prev, step: last, claim: null };
       const waveMode = isWaveWork(state, w, { targetBranch });
-      const waveUnit = waveMode ? assertWaveWorkPromise(state, w, undefined, { targetBranch }).unit : null;
+      const waveUnit = waveMode ? assertWaveWorkPromise(state, w, undefined, { targetBranch, homeDir: opts.homeDir }).unit : null;
       if (waveUnit?.spawnClaim) refuseDispatch("WAVE_SPAWN_UNSETTLED");
       if (waveUnit?.mergeIntent) refuseDispatch("MERGE_IN_PROGRESS");
       const reset = w.dispatchReset;
@@ -1723,12 +1988,12 @@ export async function dispatchUnit(workId, input, opts) {
       }
       if (!created?.id) refuseDispatch("SPAWN_UNCONFIRMED");
       // M1 / H3 / M2: re-take withWaveMutex and re-check both epoch (!superseded) and claim.id before binding agentId.
-      // If settle refuses, clear any leftover claim for this attempt, record why, and stop/cancel the created agent.
+      // If settle refuses, keep spawnClaim marked cancel-pending with the late agent id until cancel is confirmed.
       let settleRefusal = null;
       await withMutex(projectKey, () => update((w, state, _cfg, ts) => {
         if (claim) {
           try {
-            const { unit } = assertWaveWorkPromise(state, w, undefined, { targetBranch });
+            const { unit } = assertWaveWorkPromise(state, w, undefined, { targetBranch, homeDir: opts.homeDir });
             if (unit.bindEpoch !== claim.epoch) refuseDispatch("WAVE_EPOCH_STALE");
             if (unit.spawnClaim?.id !== claim.id) refuseDispatch("DISPATCH_STALE");
             current(w).agentId = created.id;
@@ -1736,7 +2001,23 @@ export async function dispatchUnit(workId, input, opts) {
             return;
           } catch (err) {
             const { unit } = resolveWaveUnit(state, w);
-            if (unit?.spawnClaim?.id === claim.id) unit.spawnClaim = null;
+            if (unit && (!unit.spawnClaim || unit.spawnClaim.id === claim.id)) {
+              unit.spawnClaim = {
+                id: claim.id,
+                workId: claim.workId,
+                epoch: claim.epoch,
+                bootId: claim.bootId ?? null,
+                runnerInstance: claim.runnerInstance ?? null,
+                claimedAt: claim.claimedAt,
+                status: "cancel-pending",
+                cancelPending: true,
+                lateAgentId: created.id,
+                refusalCode: err?.code ?? "SETTLE_REFUSED",
+                cancelRequestedAt: ts,
+                cancelAttempts: 0,
+                lastCancelError: null,
+              };
+            }
             const stepRow = w.dispatch?.attempts?.find(a => a.id === step.id);
             if (stepRow) {
               stepRow.settleRefused = {
@@ -1755,12 +2036,23 @@ export async function dispatchUnit(workId, input, opts) {
         current(w).agentId = created.id;
       }));
       if (settleRefusal) {
-        try {
-          if (typeof backend?.cancelAgent === "function") await backend.cancelAgent(created.id);
-          else if (typeof backend?.stopAgent === "function") await backend.stopAgent(created.id);
-        } catch (cancelErr) {
-          console.warn(`scheduler dispatchUnit: failed to cancel refused agent ${created.id}: ${cancelErr?.message ?? cancelErr}`);
+        const outcome = await tryCancelLateAgent(backend, created.id);
+        if (!outcome.cleared) {
+          console.warn(`scheduler dispatchUnit: failed to cancel refused agent ${created.id}: ${outcome.error}`);
         }
+        await withMutex(projectKey, () => update((w, state, _cfg, ts) => {
+          const { unit } = resolveWaveUnit(state, w);
+          if (!unit || unit.spawnClaim?.id !== claim.id || unit.spawnClaim?.lateAgentId !== created.id) return;
+          if (outcome.cleared) {
+            unit.lastClearedSpawnClaim = { ...unit.spawnClaim, clearedAt: ts, reason: outcome.reason ?? "late-agent-cancelled" };
+            unit.spawnClaim = null;
+            emit(state, "dispatch-settle-cancelled", ts, w.project, w);
+          } else {
+            unit.spawnClaim.lastCancelError = outcome.error ?? "cancel-unconfirmed";
+            unit.spawnClaim.lastCancelAttemptAt = ts;
+            unit.spawnClaim.cancelAttempts = (unit.spawnClaim.cancelAttempts ?? 0) + 1;
+          }
+        }));
         throw settleRefusal;
       }
       step.agentId = created.id;
@@ -1810,4 +2102,68 @@ export async function dispatchUnit(workId, input, opts) {
       return receipt;
     }
   }
+}
+
+async function tryCancelLateAgent(backend, agentId) {
+  if (!agentId) return { cleared: true, reason: "no-agent-id" };
+  const cancelFn = typeof backend?.cancelAgent === "function" ? backend.cancelAgent.bind(backend)
+    : typeof backend?.stopAgent === "function" ? backend.stopAgent.bind(backend)
+    : null;
+  let cancelErr = null;
+  if (cancelFn) {
+    try {
+      await cancelFn(agentId);
+      return { cleared: true, reason: "cancelled" };
+    } catch (err) {
+      if (err?.status === 404 || err?.code === "NOT_FOUND" || err?.code === "AGENT_NOT_FOUND") {
+        return { cleared: true, reason: "agent-gone" };
+      }
+      cancelErr = err;
+    }
+  }
+  if (typeof backend?.listAgents === "function") {
+    try {
+      const agents = await backend.listAgents();
+      if (Array.isArray(agents)) {
+        const found = agents.find(a => a?.id === agentId);
+        if (!found || !isLiveAgent(found)) {
+          return { cleared: true, reason: "agent-confirmed-gone" };
+        }
+      }
+    } catch {
+      // Roster unreachable: keep cancel-pending until confirmed cancelled or gone.
+    }
+  }
+  return { cleared: false, error: cancelErr?.message ?? (cancelFn ? "cancel-failed" : "no-cancel-method") };
+}
+
+/**
+ * M1: retries cancellation of a cancel-pending wave spawnClaim outside the lock and clears the claim
+ * only when the cancel succeeds or the late agent is confirmed gone.
+ */
+export async function retryPendingSpawnCancel(project, unitId, opts = {}) {
+  const key = String(project ?? "").toLowerCase();
+  const withMutex = opts.withWaveMutex ?? ((_k, fn) => fn());
+  const stateBefore = readSchedulerState(opts);
+  const wave = Object.hasOwn(stateBefore.waves ?? {}, key) ? stateBefore.waves[key] : null;
+  const unit = wave?.units?.find(u => u.id === unitId) ?? null;
+  const claim = unit?.spawnClaim;
+  if (!claim?.cancelPending) return { attempted: false, cleared: true, lateAgentId: null, reason: "none" };
+  const lateAgentId = claim.lateAgentId;
+  const outcome = await tryCancelLateAgent(opts.backend, lateAgentId);
+  await withMutex(key, () => mutateWave("wave-cancel-retry", project, opts, (state, _cfg, ts) => {
+    const w = Object.hasOwn(state.waves ?? {}, key) ? state.waves[key] : null;
+    const u = w?.units?.find(x => x.id === unitId) ?? null;
+    if (!u || !u.spawnClaim?.cancelPending || u.spawnClaim.id !== claim.id || u.spawnClaim.lateAgentId !== lateAgentId) return;
+    if (outcome.cleared) {
+      u.lastClearedSpawnClaim = { ...u.spawnClaim, clearedAt: ts, reason: outcome.reason ?? "late-agent-cancelled" };
+      u.spawnClaim = null;
+      emit(state, "dispatch-settle-cancelled", ts, w.project ?? project, null);
+    } else {
+      u.spawnClaim.lastCancelError = outcome.error ?? "cancel-unconfirmed";
+      u.spawnClaim.lastCancelAttemptAt = ts;
+      u.spawnClaim.cancelAttempts = (u.spawnClaim.cancelAttempts ?? 0) + 1;
+    }
+  }));
+  return { attempted: true, cleared: outcome.cleared, lateAgentId, reason: outcome.reason ?? null, error: outcome.error ?? null };
 }

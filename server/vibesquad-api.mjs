@@ -2518,6 +2518,21 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
   const ok = data => sendFor(req, res, 200, { ok: true, ...data }, rootDir);
   const storage = { rootDir, homeDir: opts.homeDir };
   try {
+    if (route === "/waves" || route.startsWith("/waves/")) {
+      const mig = scheduler.getWaveMigrationStatus(storage);
+      if (!mig.ok) {
+        return sendJson(res, 503, { ok: false, code: mig.code ?? "WAVE_MIGRATION_FAILED", error: mig.error ?? "Wave state migration failed" });
+      }
+      const m = route.match(/^\/waves\/([^/]+)/);
+      const projectKey = m ? decodeURIComponent(m[1]).toLowerCase() : null;
+      if (projectKey && mig.conflicts?.[projectKey]) {
+        const c = mig.conflicts[projectKey];
+        return sendJson(res, 409, { ok: false, code: c.code ?? "WAVE_STORE_CONFLICT", error: c.message ?? "Wave store conflict" });
+      }
+      if (projectKey && mig.pending?.[projectKey]) {
+        return sendJson(res, 409, { ok: false, code: "WAVE_MIGRATION_REQUIRED", error: `Legacy wave file for ${projectKey} has not been migrated yet` });
+      }
+    }
     if (req.method === "GET") {
       const params = new URL(req.url, "http://x").searchParams;
       const filter = { ...storage, project: params.get("project"), lane: params.get("lane") };

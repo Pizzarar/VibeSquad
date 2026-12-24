@@ -13,8 +13,9 @@ import { FILE_LOCK_STALE_MS, isFileLockError, LOCK_TIMEOUT, withFileLock } from 
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { requiresSeparateAuthority } from "./studio-allocator.mjs";
 import {
-  assertRunId, assertWaveWorkPromise, createWork, dispatchUnit, getWork, listWork, mutateWave, mutateWaveUnitOk,
-  privateTeamsFile, projectPause, readSchedulerState, registryNames, resetWaveUnitEpoch, retireWork, setControllerRun,
+  assertRunId, assertWaveStoreReady, assertWaveWorkPromise, checkWaveStoreReady, createWork, dispatchUnit,
+  getWaveMigrationStatus, getWork, listWork, mutateWave, mutateWaveUnitOk, privateTeamsFile, projectPause,
+  readSchedulerState, registryNames, resetWaveUnitEpoch, retireWork, retryPendingSpawnCancel, setControllerRun,
   storedRunId, teams,
 } from "./studio-scheduler.mjs";
 import { draftWavePromise } from "./proposals.mjs";
@@ -50,12 +51,17 @@ const NEEDS_OWNER = new Set(["STALE_BRANCH", "AUTHORITY_REQUIRED", "OUTSIDE_REPO
 // LANE_NOT_OPEN (idea-3418): the wave never opened its lane (created before idea-3408, or its open failed); only
 // `vs scheduler wave start` opens it, never a tick.
 const STOP_TICK = new Set(["CONTROLLER_STALE", "CONTROLLER_CHANGED", "LANE_NOT_OPEN", "SPEND_CAP",
-  "WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_SPAWN_UNSETTLED"]);
+  "WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_SPAWN_UNSETTLED",
+  "WAVE_MIGRATION_FAILED", "WAVE_STORE_CONFLICT", "WAVE_MIGRATION_REQUIRED"]);
 /** Owner-facing hint per tick stop reason (status / CLI rendering). */
 export const STOP_HINTS = Object.freeze({
   LANE_NOT_OPEN: "the wave lane was never opened; run vs scheduler wave start <project>",
   CONTROLLER_CHANGED: "the wave lane left one-chat (set-lane / revert-all); run vs scheduler wave start <project> to reopen",
   CONTROLLER_STALE: "the bound controller-run id is gone or replaced; run vs scheduler wave start <project>",
+  WAVE_MIGRATION_FAILED: "wave state migration failed at boot; inspect the legacy waves/<project>.json file and restart the server",
+  WAVE_STORE_CONFLICT: "legacy waves/<project>.json disagrees with state.waves; resolve the conflict before resuming",
+  WAVE_MIGRATION_REQUIRED: "legacy waves/<project>.json has not been migrated yet; boot the server to migrate it first",
+  WAVE_SPAWN_UNSETTLED: "a late or unsettled wave agent is still pending cancel; retry tick once the agent is cancelled or gone",
 });
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
@@ -433,6 +439,7 @@ async function withTickLock(project, opts, fn) {
 export async function removeWave(project, opts = {}) {
   assertOwner("removing a wave", opts);
   return withTickLock(project, opts, async () => {
+    assertWaveStoreReady(project, readSchedulerState(opts), opts);
     const wave = readWave(project, opts);
     if (!wave) waveFail("no wave for project", "NO_WAVE", 404);
     const closed = await closeWaveLane(project, "wave-removed", opts);
@@ -535,6 +542,7 @@ export async function startWave(project, opts = {}) {
 }
 
 async function startWaveLocked(project, opts) {
+  assertWaveStoreReady(project, readSchedulerState(opts), opts);
   const wave = readWave(project, opts);
   if (!wave) waveFail("no wave for project", "NO_WAVE", 404);
   assertIntegrationBranch(wave.integrationBranch);
@@ -688,6 +696,17 @@ async function runTick(project, opts) {
 
   for (let ran = 0; ran < max;) {
     // Re-read everything each unit: a revert-all, re-flip, hold or owner ok between units counts in this tick.
+    const storeCheck = checkWaveStoreReady(project, null, opts);
+    if (!storeCheck.ok) {
+      return {
+        ok: false,
+        project,
+        code: storeCheck.code,
+        error: storeCheck.message,
+        ...(STOP_HINTS[storeCheck.code] && { hint: STOP_HINTS[storeCheck.code].replace("<project>", project) }),
+        events,
+      };
+    }
     const wave = readWave(project, opts);
     if (!wave) return { ok: true, project, idle: "no-wave", events };
     assertIntegrationBranch(wave.integrationBranch);
@@ -703,6 +722,22 @@ async function runTick(project, opts) {
     const git = gitIn(repo);
     const intTip = refSha(git, wave.integrationBranch);
     if (!intTip) return stop("INTEGRATION_MISSING");
+
+    // M1: retry any cancel-pending spawnClaim before granting new work; clear only when cancel succeeds or agent is gone.
+    for (const u of wave.units) {
+      if (!u.spawnClaim?.cancelPending) continue;
+      const res = await retryPendingSpawnCancel(project, u.id, {
+        ...opts,
+        backend: opts.backend,
+        withWaveMutex: opts.withWaveMutex ?? withWaveMutex,
+      });
+      if (res.cleared) {
+        u.spawnClaim = null;
+        await log({ event: "late-agent-cancelled", unit: u.id, agentId: res.lateAgentId, reason: res.reason });
+      } else {
+        await log({ event: "late-agent-cancel-failed", unit: u.id, agentId: res.lateAgentId, error: res.error });
+      }
+    }
 
     // r1 M1: a terminal unit whose work record is still live (an earlier retire failed, or a crash before it ran)
     // holds the project's single Deliver slot. Retire it before anything else; a failure stops the tick.
@@ -741,6 +776,7 @@ async function runTick(project, opts) {
       return { ok: true, project, idle: "no-runnable-unit", events };
     }
     if (next.waiting) await saveUnit(next.id, { waiting: null });
+    if (next.spawnClaim?.cancelPending) return stop("WAVE_SPAWN_UNSETTLED", { unit: next.id, at: "dispatch" });
     ran++;
     const out = await runUnit(wave, next, intTip, { repo, git, wb, opts, log, saveUnit, retire });
     if (out?.stop) return stop(out.stop, { unit: next.id, at: out.at });
@@ -872,14 +908,15 @@ async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwn
   // an already clean worktree (MERGE_GIT_TIMEOUT_MS per git call, well under FILE_LOCK_STALE_MS), no network, nothing
   // else under the lock. Ownership is re-checked after the merge (r1 M3): a holder reaped mid-merge has moved the ref
   // without the lock, so that is needs-owner MERGE_LOCK_LOST, never a success.
-  // Lock order: the tick lock (held by the caller) -> the state lock. Nothing under the state lock takes the tick lock or
-  // the wave file lock, and dispatchUnit (which takes the state and per-project locks itself) never runs inside it.
+  // Lock order: the tick lock (held by the caller) -> withWaveMutex(project) -> the state lock. Nothing under the state
+  // lock takes withWaveMutex or the tick lock, and dispatchUnit (which takes withWaveMutex and the state lock itself) never
+  // runs inside it.
   let merged;
   try {
     merged = await (opts.withWaveMutex ?? withWaveMutex)(keyOf(project), () => withFileLock(stateFile(opts), lock => {
       const state = readSchedulerState(opts);
       requireRun(project, wave, state);
-      assertWaveWorkPromise(state, state.work?.[u.workId], undefined, { stage: "merge", targetBranch: target });
+      assertWaveWorkPromise(state, state.work?.[u.workId], undefined, { stage: "merge", targetBranch: target, homeDir: opts.homeDir });
       lock.assertOwned();
       const sha = wb.mergeFastForward({ cwd: realpathSync.native(path), branch: target, base: u.base, tip });
       if (!lock.stillOwned())
@@ -910,8 +947,23 @@ async function mergeUnit(wave, u, receipt, { git, wb, opts, log, saveUnit, toOwn
 
 /** Read-only summary for status readers (CLI, Timeline): units with status/waiting and the integration tip. */
 export function waveStatus(project, opts = {}) {
+  const key = keyOf(project);
+  const mig = getWaveMigrationStatus(opts);
+  const conflict = mig.conflicts?.[key] ?? null;
   const wave = readWave(project, opts);
-  if (!wave) return null;
+  if (!wave) {
+    if (!mig.ok) {
+      return {
+        project,
+        wave: null,
+        needsOwner: true,
+        status: "needs-owner",
+        reason: mig.code ?? "WAVE_MIGRATION_FAILED",
+        migrationError: { code: mig.code ?? "WAVE_MIGRATION_FAILED", error: mig.error },
+      };
+    }
+    return null;
+  }
   // idea-3418: the latest tick stop since the last start, with its owner hint.
   const evs = Array.isArray(wave.events) ? wave.events : [];
   const startAt = evs.findLastIndex(e => e.event === "start");
@@ -919,6 +971,23 @@ export function waveStatus(project, opts = {}) {
   const stopEv = last > startAt ? evs[last] : null;
   const lastStop = stopEv && { code: stopEv.code, ts: stopEv.ts,
     hint: STOP_HINTS[stopEv.code]?.replace("<project>", wave.project) ?? null };
-  return { ...wave, lastStop, units: wave.units.map(u => ({ ...u, ownerOk: u.ownerOk && { by: u.ownerOk.by, at: u.ownerOk.at,
-    quote: u.ownerOk.quote, valid: ownerOkValid(wave, u, opts) } })) };
+  const pendingCancels = wave.units
+    .filter(u => u?.spawnClaim?.cancelPending)
+    .map(u => ({
+      unitId: u.id,
+      claimId: u.spawnClaim.id,
+      lateAgentId: u.spawnClaim.lateAgentId ?? null,
+      status: "cancel-pending",
+      lastCancelError: u.spawnClaim.lastCancelError ?? null,
+      cancelAttempts: u.spawnClaim.cancelAttempts ?? 0,
+    }));
+  return {
+    ...wave,
+    lastStop,
+    ...(!mig.ok && { needsOwner: true, migrationError: { code: mig.code ?? "WAVE_MIGRATION_FAILED", error: mig.error } }),
+    ...(conflict && { needsOwner: true, conflict }),
+    ...(pendingCancels.length > 0 && { pendingCancels }),
+    units: wave.units.map(u => ({ ...u, ownerOk: u.ownerOk && { by: u.ownerOk.by, at: u.ownerOk.at,
+      quote: u.ownerOk.quote, valid: ownerOkValid(wave, u, opts) } })),
+  };
 }

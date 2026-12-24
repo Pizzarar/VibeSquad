@@ -1,8 +1,10 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import http from "node:http";
+import net from "node:net";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -11,12 +13,14 @@ import {
   checkpointWork,
   createWork,
   dispatchUnit,
+  getWaveMigrationStatus,
   migrateWaveState,
   mutateWave,
   mutateWaveUnitOk,
   readSchedulerState,
   rebindWaveUnit,
   resetWaveUnitEpoch,
+  schedulerStatus,
   setControllerRun,
   waveChainTo,
 } from "../server/studio-scheduler.mjs";
@@ -24,12 +28,15 @@ import {
   createWave,
   ownerOkValid,
   readWave,
+  removeWave,
   resetWaveUnit,
   setUnitOwnerOk,
   startWave,
   tick,
   wavePath,
+  waveStatus,
 } from "../server/wave-loop.mjs";
+import { LOCAL_TOKEN_HEADER, localTokenPath, readLocalToken } from "../server/local-token.mjs";
 import { waveFixture, WAVE_PROJECT } from "../scripts/wave-loop-scenario.mjs";
 import {
   checkActiveCapacity,
@@ -317,6 +324,11 @@ test("ok, unok, rebind, and reset bump bindEpoch++ and mark old workId supersede
     nextAction: "Pre-epoch row without bindEpoch",
     waveRef: `wave:${WAVE}/u1`,
   }, opts);
+  // L2: createWork now defaults bindEpoch from the unit (7); simulate a pre-epoch row by deleting bindEpoch in state.
+  assert.equal(missingEpochWork.bindEpoch, 7);
+  await mutateWave("wave-strip-epoch-test", PROJECT, opts, (state) => {
+    delete state.work[missingEpochWork.workId].bindEpoch;
+  });
   await assertAllThreeRefuse(missingEpochWork.workId, "WAVE_EPOCH_MISSING");
 });
 
@@ -778,4 +790,522 @@ test("idempotent boot migration upgrades existing no-epoch rows and archives leg
   assert.deepEqual(second.migratedWork, []);
   assert.deepEqual(second.archivedFiles, []);
   assert.equal(readSchedulerState(opts).waves[PROJECT].units[0].bindEpoch, 0);
+});
+
+const VS_TEST_TMP_BASE = path.join(homedir(), ".cache", "vs-test-tmp", "wave-bind-b2");
+const LIVE_WAVE_SOURCE = path.join(homedir(), ".vibesquad", "studio-scheduler", "waves", "vibesquad.json");
+const serveScript = fileURLToPath(new URL("../server/serve.mjs", import.meta.url));
+
+function loadLiveWaveSnapshotText() {
+  if (existsSync(LIVE_WAVE_SOURCE)) {
+    return readFileSync(LIVE_WAVE_SOURCE, "utf8");
+  }
+  // Fallback only if live file is absent on another host.
+  return JSON.stringify({
+    wave: "tab-cleanup-1222",
+    project: "VibeSquad",
+    lane: "feature-wave",
+    base: "ddb2856b6ab03963de8cbb01c1089401a514d642",
+    integrationBranch: "integration/tab-cleanup-1222",
+    promiseRef: null,
+    stakes: "normal",
+    stakesReason: null,
+    retryCap: 1,
+    runId: "5ff7bb4a-297d-4a87-b8ba-8781f32dea93",
+    units: [
+      {
+        id: "feature-timeline",
+        goal: "Feature-based Timeline",
+        branch: "wave-feature-timeline",
+        files: ["src/ShellV2Timeline.tsx"],
+        doneCheck: "",
+        ownerOk: { by: "owner", at: "2026-12-22T18:31:10.713Z", quote: "yes", sig: "5".repeat(64) },
+        dependsOnMerge: "desk-unknown-gate",
+        promiseRef: null,
+        status: "needs-owner",
+        workId: "wrk_mxz1pldf_102de1",
+      },
+    ],
+    events: [],
+  }, null, 2);
+}
+
+function makeTempWaveHome(t, prefix) {
+  mkdirSync(VS_TEST_TMP_BASE, { recursive: true });
+  const homeDir = mkdtempSync(path.join(VS_TEST_TMP_BASE, `${prefix}-`));
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+  const wavesDir = path.join(homeDir, "studio-scheduler", "waves");
+  mkdirSync(wavesDir, { recursive: true });
+  writeFileSync(localTokenPath(homeDir), "a".repeat(64) + "\n", { mode: 0o600 });
+  return { homeDir, wavesDir, statePath: path.join(homeDir, "studio-scheduler", "state.json") };
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function waitForOutput(child, pattern, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    let out = "";
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Timed out waiting for ${pattern}; output:\n${out}`));
+    }, timeoutMs);
+    const onData = (chunk) => {
+      out += chunk.toString("utf8");
+      if (pattern.test(out)) {
+        cleanup();
+        resolve(out);
+      }
+    };
+    const onExit = (code, signal) => {
+      cleanup();
+      reject(new Error(`Process exited early (code=${code} signal=${signal}) before matching ${pattern}; output:\n${out}`));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.stdout?.off("data", onData);
+      child.stderr?.off("data", onData);
+      child.off("exit", onExit);
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+    child.on("exit", onExit);
+  });
+}
+
+function httpJson(port, method, reqPath, { headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body != null ? JSON.stringify(body) : null;
+    const req = http.request({
+      host: "127.0.0.1",
+      port,
+      method,
+      path: reqPath,
+      headers: {
+        ...(payload != null ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
+        ...headers,
+      },
+    }, (res) => {
+      let raw = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { raw += c; });
+      res.on("end", () => {
+        let json = null;
+        try { json = JSON.parse(raw); } catch {}
+        resolve({ status: res.statusCode, body: raw, json });
+      });
+    });
+    req.on("error", reject);
+    if (payload != null) req.write(payload);
+    req.end();
+  });
+}
+
+test("M2/H1: crash at each migration step (before state write, between write and read-back, between read-back and archive) keeps source untouched and recovers cleanly", async (t) => {
+  const liveText = loadLiveWaveSnapshotText();
+  const liveParsed = JSON.parse(liveText);
+  assert.equal(liveParsed.wave, "tab-cleanup-1222");
+
+  const steps = [
+    { name: "beforeStateWrite", expectStateHasWave: false },
+    { name: "afterStateWriteBeforeReadBack", expectStateHasWave: true },
+    { name: "afterReadBackBeforeArchive", expectStateHasWave: true },
+  ];
+
+  for (const step of steps) {
+    const { homeDir, wavesDir, statePath } = makeTempWaveHome(t, `mig-crash-${step.name}`);
+    const legacyFile = path.join(wavesDir, "vibesquad.json");
+    writeFileSync(legacyFile, liveText);
+    const opts = { homeDir, rootDir: homeDir, teamsConfig: { teams: [{ id: "VibeSquad", paths: [homeDir], lanes: [{ id: LANE }] }] } };
+
+    // Before migration lands: CLI wave writes (createWave) refuse WAVE_MIGRATION_REQUIRED.
+    await assert.rejects(
+      () => createWave({
+        wave: "new-wave",
+        project: "VibeSquad",
+        base: liveParsed.base,
+        units: [{ id: "u1", goal: "g", branch: "b1" }],
+      }, opts),
+      (err) => err?.code === "WAVE_MIGRATION_REQUIRED",
+      `createWave must refuse before migration (${step.name})`,
+    );
+
+    // Trigger simulated crash at this exact step.
+    await assert.rejects(
+      () => migrateWaveState({
+        ...opts,
+        _migrationHooks: {
+          [step.name]: () => { throw new Error(`simulated crash at ${step.name}`); },
+        },
+      }),
+      (err) => err?.code === "WAVE_MIGRATION_FAILED",
+      `migrateWaveState must surface WAVE_MIGRATION_FAILED on ${step.name}`,
+    );
+
+    // Source waves/vibesquad.json MUST stay untouched and NOT archived!
+    assert.equal(existsSync(legacyFile), true, `source waves/vibesquad.json must remain after crash at ${step.name}`);
+    assert.equal(readFileSync(legacyFile, "utf8"), liveText, `source waves/vibesquad.json must be byte-unchanged (${step.name})`);
+    assert.equal(
+      readdirSync(wavesDir).some(n => n.includes(".pre-epoch-")),
+      false,
+      `must not archive before full verification (${step.name})`,
+    );
+
+    // Check state.json reflects whether the atomic write happened before the crash.
+    const afterCrashState = existsSync(statePath) ? readSchedulerState(opts) : null;
+    assert.equal(Boolean(afterCrashState?.waves?.vibesquad), step.expectStateHasWave, `state.waves presence after ${step.name}`);
+
+    // While failed, wave subsystem fails closed: tick refuses WAVE_MIGRATION_FAILED and status shows the error.
+    const migStatus = getWaveMigrationStatus(opts);
+    assert.equal(migStatus.ok, false);
+    assert.equal(migStatus.code, "WAVE_MIGRATION_FAILED");
+    const status = schedulerStatus({ ...opts, project: "VibeSquad" });
+    assert.equal(status.waveMigration.ok, false);
+    assert.equal(status.waveMigration.code, "WAVE_MIGRATION_FAILED");
+    const tickRes = await tick("VibeSquad", opts);
+    assert.equal(tickRes.ok, false);
+    assert.equal(tickRes.code, "WAVE_MIGRATION_FAILED");
+
+    // Recovery: next migrateWaveState completes, verifies read-back equality, and archives legacy file.
+    const recovered = await migrateWaveState(opts);
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.archivedFiles.length, 1);
+    assert.equal(existsSync(legacyFile), false, `legacy file must be archived after recovery (${step.name})`);
+    assert.ok(
+      readdirSync(wavesDir).some(n => n.startsWith("vibesquad.pre-epoch-") && n.endsWith(".json")),
+      `archived .pre-epoch file must exist after recovery (${step.name})`,
+    );
+    const finalState = readSchedulerState(opts);
+    assert.equal(finalState.waves.vibesquad.wave, "tab-cleanup-1222");
+    assert.equal(finalState.waves.vibesquad.units.length, liveParsed.units.length);
+    assert.equal(getWaveMigrationStatus(opts).ok, true);
+  }
+});
+
+test("M2/H1: state/file disagreement leaves both untouched, refuses grants, tick, and CLI writes with WAVE_STORE_CONFLICT, and flags needs-owner in status", async (t) => {
+  const liveText = loadLiveWaveSnapshotText();
+  const liveParsed = JSON.parse(liveText);
+  const { homeDir, wavesDir, statePath } = makeTempWaveHome(t, "mig-conflict");
+  const legacyFile = path.join(wavesDir, "vibesquad.json");
+  writeFileSync(legacyFile, liveText);
+
+  // Seed a disagreeing state.waves.vibesquad alongside the live waves/vibesquad.json file.
+  const conflictingState = {
+    projects: {},
+    work: {
+      wrk_conflict_1: {
+        workId: "wrk_conflict_1",
+        project: "VibeSquad",
+        lane: LANE,
+        kind: "deliver",
+        promiseRef: null,
+        authRevision: 1,
+        dependencies: [],
+        checkpoints: [],
+        writerProvenance: [],
+        state: "active",
+        waveRef: "wave:other-wave/u1",
+        bindEpoch: 0,
+        superseded: false,
+      },
+    },
+    events: [],
+    opLog: {},
+    opOrder: [],
+    pending: {},
+    waves: {
+      vibesquad: {
+        wave: "other-wave",
+        project: "VibeSquad",
+        lane: LANE,
+        base: liveParsed.base,
+        integrationBranch: "integration/other-wave",
+        promiseRef: null,
+        runId: "run-other",
+        units: [{ id: "u1", goal: "Different wave", branch: "other-b1", files: [], doneCheck: "", ownerOk: null, status: "pending", bindEpoch: 0, spawnClaim: null }],
+        events: [],
+      },
+    },
+  };
+  writeFileSync(statePath, JSON.stringify(conflictingState) + "\n");
+  const opts = {
+    homeDir,
+    rootDir: homeDir,
+    env: {},
+    teamsConfig: { teams: [{ id: "VibeSquad", paths: [homeDir], lanes: [{ id: LANE }] }] },
+  };
+
+  // Run migrateWaveState: must leave BOTH untouched and NOT archive the legacy file!
+  const mig = await migrateWaveState(opts);
+  assert.equal(mig.ok, true);
+  assert.equal(mig.archivedFiles.length, 0, "disagreeing legacy file must NEVER be archived");
+  assert.equal(existsSync(legacyFile), true, "legacy waves/vibesquad.json must remain on disk");
+  assert.equal(readFileSync(legacyFile, "utf8"), liveText, "legacy waves/vibesquad.json must remain byte-unchanged");
+  assert.equal(readSchedulerState(opts).waves.vibesquad.wave, "other-wave", "state.waves.vibesquad must remain untouched");
+  assert.equal(mig.conflicts.vibesquad.code, "WAVE_STORE_CONFLICT");
+  assert.equal(mig.conflicts.vibesquad.status, "needs-owner");
+
+  // Status flags needs-owner with WAVE_STORE_CONFLICT.
+  const st = schedulerStatus({ ...opts, project: "VibeSquad" });
+  assert.equal(st.waveMigration.conflicts.vibesquad.code, "WAVE_STORE_CONFLICT");
+  assert.ok(
+    st.ownerChecks.some(c => c.code === "WAVE_STORE_CONFLICT" && c.status === "needs-owner" && c.project === "vibesquad"),
+    `expected needs-owner WAVE_STORE_CONFLICT in ownerChecks; saw ${JSON.stringify(st.ownerChecks)}`,
+  );
+  const ws = waveStatus("VibeSquad", opts);
+  assert.equal(ws.needsOwner, true);
+  assert.equal(ws.conflict.code, "WAVE_STORE_CONFLICT");
+
+  // Grants refuse WAVE_STORE_CONFLICT.
+  const stateNow = readSchedulerState(opts);
+  assert.throws(
+    () => assertWaveWorkPromise(stateNow, stateNow.work.wrk_conflict_1, undefined, { homeDir }),
+    (err) => err?.code === "WAVE_STORE_CONFLICT" && err?.status === 409,
+  );
+
+  // Tick refuses WAVE_STORE_CONFLICT.
+  const tickRes = await tick("VibeSquad", opts);
+  assert.equal(tickRes.ok, false);
+  assert.equal(tickRes.code, "WAVE_STORE_CONFLICT");
+
+  // CLI wave writes refuse WAVE_STORE_CONFLICT.
+  await assert.rejects(
+    () => createWave({ wave: "third-wave", project: "VibeSquad", base: liveParsed.base, units: [{ id: "u1", goal: "g", branch: "b3" }] }, opts),
+    (err) => err?.code === "WAVE_STORE_CONFLICT",
+  );
+  await assert.rejects(
+    () => startWave("VibeSquad", opts),
+    (err) => err?.code === "WAVE_STORE_CONFLICT",
+  );
+  await assert.rejects(
+    () => setUnitOwnerOk("VibeSquad", "u1", { by: "owner", quote: "ok" }, opts),
+    (err) => err?.code === "WAVE_STORE_CONFLICT",
+  );
+  await assert.rejects(
+    () => removeWave("VibeSquad", opts),
+    (err) => err?.code === "WAVE_STORE_CONFLICT",
+  );
+});
+
+test("M2/H2: corrupt waves file keeps real serve.mjs child alive on /api/health while wave routes refuse WAVE_MIGRATION_FAILED", async (t) => {
+  const { homeDir, wavesDir } = makeTempWaveHome(t, "mig-corrupt-serve");
+  const corruptFile = path.join(wavesDir, "vibesquad.json");
+  const corruptText = "{ not-valid-json";
+  writeFileSync(corruptFile, corruptText);
+
+  const port = await getFreePort();
+  const child = spawn(process.execPath, [serveScript], {
+    env: {
+      ...process.env,
+      VIBESQUAD_HOME: homeDir,
+      VIBESQUAD_PORT: String(port),
+      VIBESQUAD_LAN: "0",
+      VIBESQUAD_START_RUNNER: "0",
+      VS_RUNNER_HOOKS: "0",
+      VS_QUOTA_ALERT: "0",
+      VS_USAGE_WEEKLY: "0",
+      VS_CREDIT_GUARD: "0",
+      VS_GO_USAGE: "0",
+      VS_GROK_USAGE: "0",
+      VS_USAGE_WARM: "0",
+      VS_TOKEN_WATCH: "0",
+      VS_TOKEN_FLAG_SWEEP: "0",
+      VS_SEAT_RECOVERY: "0",
+      VS_DISK_ALARM: "0",
+      VS_IDLE_KICK: "0",
+      VS_TEMP_TTL: "0",
+      VS_WORKTREE_AUTOSWEEP: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => {
+    if (child.exitCode === null) child.kill("SIGTERM");
+  });
+
+  // Server MUST boot and never crash-loop on corrupt wave file.
+  await waitForOutput(child, /VibeSquad serving/);
+
+  // /api/health answers (200 when dist/index.html is built, or 503 distReady:false in an unbuilt worktree — either way the server is alive and serving health JSON).
+  const health = await httpJson(port, "GET", "/api/health");
+  assert.ok(
+    health.status === 200 || (health.status === 503 && health.json?.distReady === false),
+    `expected /api/health alive response, got ${health.status}: ${health.body}`,
+  );
+  assert.equal(health.json?.port, port);
+
+  // Wave routes refuse with WAVE_MIGRATION_FAILED.
+  const token = readLocalToken(localTokenPath(homeDir));
+  const authHeaders = { [LOCAL_TOKEN_HEADER]: token };
+  const waveGet = await httpJson(port, "GET", "/__vibesquad/scheduler/waves/vibesquad", { headers: authHeaders });
+  assert.equal(waveGet.status, 503, `expected wave GET 503, got ${waveGet.status}: ${waveGet.body}`);
+  assert.equal(waveGet.json?.code, "WAVE_MIGRATION_FAILED");
+
+  const waveTick = await httpJson(port, "POST", "/__vibesquad/scheduler/waves/vibesquad/tick", { headers: authHeaders, body: {} });
+  assert.equal(waveTick.status, 503, `expected wave tick POST 503, got ${waveTick.status}: ${waveTick.body}`);
+  assert.equal(waveTick.json?.code, "WAVE_MIGRATION_FAILED");
+
+  // Scheduler status surfaces the migration failure visibly.
+  const statusRes = await httpJson(port, "GET", "/__vibesquad/scheduler/status", { headers: authHeaders });
+  assert.equal(statusRes.status, 200, `expected status 200, got ${statusRes.status}: ${statusRes.body}`);
+  assert.equal(statusRes.json?.waveMigration?.ok, false);
+  assert.equal(statusRes.json?.waveMigration?.code, "WAVE_MIGRATION_FAILED");
+  assert.ok(
+    statusRes.json?.ownerChecks?.some(c => c.code === "WAVE_MIGRATION_FAILED"),
+    `expected WAVE_MIGRATION_FAILED in ownerChecks; saw ${JSON.stringify(statusRes.json?.ownerChecks)}`,
+  );
+
+  // Corrupt source file stays in place completely untouched.
+  assert.equal(existsSync(corruptFile), true);
+  assert.equal(readFileSync(corruptFile, "utf8"), corruptText);
+});
+
+test("M1/M2: cancel failure keeps spawnClaim cancel-pending, refuses grants, surfaces in status, and later tick retry clears claim and merges", async (t) => {
+  const f = waveFixture({ units: 1 });
+  t.after(f.cleanup);
+
+  await f.create();
+  await f.ok("u1");
+  await f.start();
+
+  const agents = new Map();
+  let cancelAttempts = 0;
+  let allowCancel = false;
+  let firedMidSpawnOk = false;
+
+  const spawnWorker = async ({ cwd, profile, labels }) => {
+    const id = `rn-cancel-${agents.size + 1}`;
+    const writer = profile === "Implement";
+    if (writer && !firedMidSpawnOk) {
+      firedMidSpawnOk = true;
+      await setUnitOwnerOk(WAVE_PROJECT, "u1", { by: "owner", quote: "mid-spawn re-ok for cancel-fail test" }, f.opts);
+      agents.set(id, { id, status: "running", labels: { ...labels, profile, role: "worker" }, provider: "codex", model: "gpt-5.4" });
+      return { id };
+    }
+    if (writer) {
+      writeFileSync(path.join(cwd, `${labels["vs.work-id"]}.txt`), `${id}\n`);
+      f.git("-C", cwd, "add", "-A");
+      f.git("-C", cwd, "commit", "-qm", id);
+    }
+    agents.set(id, {
+      id,
+      status: "idle",
+      labels: { ...labels, profile, role: "worker" },
+      provider: writer ? "codex" : "claude",
+      model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+    });
+    return { id };
+  };
+
+  const backend = {
+    listAgents: async () => [...agents.values()],
+    waitForFinish: async (id) => ({ status: "idle", agent: agents.get(id) }),
+    cancelAgent: async (id) => {
+      cancelAttempts++;
+      if (!allowCancel) throw new Error("runner transient 503 during cancel");
+      agents.delete(id);
+    },
+    fetchAgentTimeline: async (id) => {
+      const l = agents.get(id).labels;
+      return { entries: [{ item: { type: "assistant_message", text: `PASS 0/0/0 ${l["vs.review-base"]}..${l["vs.review-tip"]}` } }] };
+    },
+  };
+
+  delete f.opts.waveBackend.dispatch;
+
+  // Tick 1: mid-spawn ok supersedes row; cancelAgent throws -> spawnClaim stays cancel-pending with lateAgentId.
+  const tick1 = await f.tick({ backend, spawnWorker });
+  assert.equal(tick1.ok, false);
+  assert.equal(tick1.code, "WAVE_WORK_SUPERSEDED");
+  assert.equal(cancelAttempts, 1);
+
+  const pendingClaim = f.state().waves[WAVE_PROJECT].units[0].spawnClaim;
+  assert.ok(pendingClaim, "spawnClaim must be kept when cancel fails");
+  assert.equal(pendingClaim.status, "cancel-pending");
+  assert.equal(pendingClaim.cancelPending, true);
+  assert.equal(pendingClaim.lateAgentId, "rn-cancel-1");
+  assert.match(pendingClaim.lastCancelError, /transient 503/);
+  assert.equal(pendingClaim.cancelAttempts, 1);
+
+  // Visible in schedulerStatus and waveStatus.
+  const st = schedulerStatus({ ...f.opts, project: WAVE_PROJECT });
+  assert.equal(st.wavePendingCancels.length, 1);
+  assert.equal(st.wavePendingCancels[0].lateAgentId, "rn-cancel-1");
+  assert.equal(st.wavePendingCancels[0].status, "cancel-pending");
+  assert.ok(st.ownerChecks.some(c => c.kind === "wave-cancel-pending" && c.lateAgentId === "rn-cancel-1"));
+  const ws = waveStatus(WAVE_PROJECT, f.opts);
+  assert.equal(ws.pendingCancels.length, 1);
+  assert.equal(ws.pendingCancels[0].lateAgentId, "rn-cancel-1");
+
+  // Tick 2: cancel STILL fails -> retry attempted, claim stays cancel-pending, grant refused WAVE_SPAWN_UNSETTLED.
+  const tick2 = await f.tick({ backend, spawnWorker });
+  assert.equal(tick2.ok, false);
+  assert.equal(tick2.code, "WAVE_SPAWN_UNSETTLED");
+  assert.equal(cancelAttempts, 2);
+  assert.equal(f.state().waves[WAVE_PROJECT].units[0].spawnClaim.cancelPending, true);
+  assert.equal(f.state().waves[WAVE_PROJECT].units[0].spawnClaim.cancelAttempts, 2);
+  assert.equal(agents.size, 1, "no new worker may be spawned while cancel-pending");
+
+  // Tick 3: cancel now succeeds -> retry clears spawnClaim, unit dispatches on bindEpoch 2, and merges cleanly!
+  allowCancel = true;
+  const tick3 = await f.tick({ backend, spawnWorker });
+  assert.equal(tick3.ok, true, JSON.stringify(tick3));
+  assert.equal(cancelAttempts, 3);
+  const u1 = f.unit("u1");
+  assert.equal(u1.status, "merged", u1.reason);
+  assert.equal(u1.spawnClaim, null);
+  assert.equal(u1.bindEpoch, 2);
+  assert.equal(f.ref(f.integration), u1.tip);
+  assert.equal(schedulerStatus({ ...f.opts, project: WAVE_PROJECT }).wavePendingCancels.length, 0);
+});
+
+test("L2: createWork defaults bindEpoch from unit or 0 whenever waveRef is set via directionRef", async (t) => {
+  const { opts } = makeFixture(t);
+  await mutateWave("wave-seed", PROJECT, opts, (state) => {
+    state.waves[PROJECT] = {
+      wave: WAVE,
+      project: PROJECT,
+      lane: LANE,
+      base: "a".repeat(40),
+      integrationBranch: INTEGRATION,
+      promiseRef: PROMISE_REF,
+      runId: "run-l2",
+      units: [
+        { id: "u1", goal: "g1", branch: "b1", files: [], doneCheck: "", ownerOk: null, status: "pending", bindEpoch: 3, spawnClaim: null },
+      ],
+      events: [],
+    };
+  });
+
+  // When unit exists in state.waves, bindEpoch defaults from unit.bindEpoch (3).
+  const wExisting = await createWork({
+    project: PROJECT,
+    lane: LANE,
+    kind: "deliver",
+    directionRef: `wave:${WAVE}/u1`,
+    nextAction: "test unit epoch default",
+  }, opts);
+  assert.equal(wExisting.waveRef, `wave:${WAVE}/u1`);
+  assert.equal(wExisting.bindEpoch, 3);
+  assert.equal(wExisting.superseded, false);
+
+  // When unit does not exist in state.waves, bindEpoch defaults to 0.
+  const wUnknown = await createWork({
+    project: PROJECT,
+    lane: LANE,
+    kind: "deliver",
+    directionRef: `wave:${WAVE}/u-missing`,
+    nextAction: "test fallback 0 default",
+  }, opts);
+  assert.equal(wUnknown.waveRef, `wave:${WAVE}/u-missing`);
+  assert.equal(wUnknown.bindEpoch, 0);
+  assert.equal(wUnknown.superseded, false);
 });

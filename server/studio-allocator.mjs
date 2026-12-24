@@ -572,7 +572,7 @@ export function checkStudioSpawnGate(opts = {}) {
       const d = w.dispatch;
       if (isWaveWork(state, w, { targetBranch: d?.targetBranch })) {
         try {
-          assertWaveWorkPromise(state, w, undefined, { targetBranch: d?.targetBranch, attemptId: opts.dispatchAttempt });
+          assertWaveWorkPromise(state, w, undefined, { targetBranch: d?.targetBranch, attemptId: opts.dispatchAttempt, homeDir: opts.homeDir });
         } catch (err) {
           return refuse(err?.code || "WAVE_EPOCH_STALE");
         }
@@ -596,7 +596,7 @@ export function checkStudioSpawnGate(opts = {}) {
       const targetBranch = opts.targetBranch ?? explicitWork.dispatch?.targetBranch;
       if (isWaveWork(state, explicitWork, { targetBranch })) {
         try {
-          assertWaveWorkPromise(state, explicitWork, undefined, { targetBranch });
+          assertWaveWorkPromise(state, explicitWork, undefined, { targetBranch, homeDir: opts.homeDir });
         } catch (err) {
           return refuse(err?.code || "WAVE_EPOCH_STALE");
         }

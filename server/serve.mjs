@@ -639,9 +639,12 @@ if (isMain) {
   installUncaughtGuard();
   startLoopLagMonitor("server");
   try {
-    await migrateWaveState({ homeDir: vsHome(), rootDir });
+    const mig = await migrateWaveState({ homeDir: vsHome(), rootDir });
+    if (mig?.conflicts && Object.keys(mig.conflicts).length > 0) {
+      console.error("migrateWaveState detected wave store conflict(s) (needs-owner):", JSON.stringify(mig.conflicts));
+    }
   } catch (err) {
-    console.warn("migrateWaveState failed:", err?.message ?? err);
+    console.error("migrateWaveState failed (wave subsystem failed closed):", err?.message ?? err);
   }
   getApi();
   server.listen(port, "127.0.0.1", async () => {
