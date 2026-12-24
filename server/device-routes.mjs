@@ -70,6 +70,7 @@ const ID_RE = /^dev_[A-Za-z0-9_-]{4,64}$/;
 const JOB_ID_RE = /^dep_[A-Za-z0-9_-]{4,64}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
 const MAX_DEPLOY_BODY_BYTES = 4096;
+const DEFAULT_BODY_TIMEOUT_MS = 10_000;
 const TAURI_ORIGINS = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"]);
 const INPUT_TYPES = new Set(["touch", "tap", "swipe", "scroll", "key", "text", "rotate"]);
 
@@ -112,33 +113,62 @@ export function deviceGate(req, a = defaultAuth) {
   return { principal: `dev:${dev.id}` };
 }
 
-function sendJson(res, status, body) {
+function sendJson(res, status, body, { closeSocket = false, req = null } = {}) {
   res.statusCode = status;
   res.setHeader("content-type", "application/json; charset=utf-8");
   res.setHeader("cache-control", "no-store");
-  res.end(JSON.stringify(body));
+  if (closeSocket) res.setHeader("connection", "close");
+  res.end(JSON.stringify(body), () => {
+    if (!closeSocket) return;
+    const sock = req?.socket ?? res.socket;
+    if (!sock || sock.destroyed) return;
+    try { sock.end(); } catch {}
+    const t = setTimeout(() => { try { if (!sock.destroyed) sock.destroy(); } catch {} }, 200);
+    t.unref?.();
+  });
 }
 
-function readJsonBody(req, maxBytes = MAX_DEPLOY_BODY_BYTES) {
+function readJsonBody(req, { maxBytes = MAX_DEPLOY_BODY_BYTES, timeoutMs = DEFAULT_BODY_TIMEOUT_MS } = {}) {
   return new Promise((resolveBody, rejectBody) => {
+    const cl = Number(req.headers?.["content-length"]);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      req.pause?.();
+      return rejectBody(new DeployError("BODY_TOO_LARGE", `request body exceeds ${maxBytes} bytes`, { status: 413 }));
+    }
     const chunks = [];
     let bytes = 0;
     let done = false;
-    const fail = (err) => { if (done) return; done = true; rejectBody(err); };
-    req.on("data", (c) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      req.off?.("data", onData);
+      req.off?.("end", onEnd);
+      req.off?.("error", onError);
+      req.off?.("aborted", onAborted);
+      req.off?.("close", onClose);
+    };
+    const fail = (err) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      req.pause?.();
+      rejectBody(err);
+    };
+    const onData = (c) => {
       if (done) return;
       const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
       bytes += b.length;
       if (bytes > maxBytes) {
-        req.resume?.();
         return fail(new DeployError("BODY_TOO_LARGE", `request body exceeds ${maxBytes} bytes`, { status: 413 }));
       }
       chunks.push(b);
-    });
-    req.on("error", (e) => fail(new DeployError("BAD_BODY", e?.message ?? "failed reading request body", { status: 400 })));
-    req.on("end", () => {
+    };
+    const onError = (e) => fail(new DeployError("BAD_BODY", e?.message ?? "failed reading request body", { status: 400 }));
+    const onAborted = () => fail(new DeployError("BAD_BODY", "request aborted", { status: 400 }));
+    const onClose = () => { if (!done && !req.complete) fail(new DeployError("BAD_BODY", "request closed before body completed", { status: 400 })); };
+    const onEnd = () => {
       if (done) return;
       done = true;
+      cleanup();
       let parsed;
       try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); }
       catch { return rejectBody(new DeployError("BAD_BODY", "request body must be valid JSON", { status: 400 })); }
@@ -146,7 +176,16 @@ function readJsonBody(req, maxBytes = MAX_DEPLOY_BODY_BYTES) {
         return rejectBody(new DeployError("BAD_BODY", "request body must be a JSON object", { status: 400 }));
       }
       resolveBody(parsed);
-    });
+    };
+    const timer = setTimeout(() => {
+      fail(new DeployError("BODY_TIMEOUT", "request body timed out", { status: 408 }));
+    }, timeoutMs);
+    timer.unref?.();
+    req.on("data", onData);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
+    req.on("end", onEnd);
   });
 }
 
@@ -173,7 +212,7 @@ const defaultStreamFactory = (host, id) => new DeviceStream(host, id, host.kind 
 export function createDeviceRoutes({
   getHost = defaultGetHost, auth = defaultAuth, streamFactory = defaultStreamFactory, now = Date.now,
   tokenTtlMs = 30_000, maxPendingTokens = 32, maxViewers = 4, maxStreams = 1, inputRatePerSec = 300, inputBurst = 300,
-  maxQueuedControl = 512, pingMs = 20_000, resetMinGapMs = 1000, deployManager = null, deployOpts = {},
+  maxQueuedControl = 512, pingMs = 20_000, resetMinGapMs = 1000, bodyTimeoutMs = DEFAULT_BODY_TIMEOUT_MS, deployManager = null, deployOpts = {},
 } = {}) {
   const tokens = new Map(); // token -> {deviceId, principal, expiresAt}
   const sessions = new Map(); // deviceId -> Session
@@ -226,17 +265,22 @@ export function createDeviceRoutes({
     }
   }
 
-  function sendDeployError(res, e) {
+  function sendDeployError(res, e, { closeSocket = false, req = null } = {}) {
     const status = e instanceof DeployError ? e.status : 500;
     const body = { error: String(e?.message ?? "deploy error"), code: e?.code ?? "DEPLOY_ERROR" };
     if (e?.missing) body.missing = e.missing;
     if (e?.job) body.job = e.job;
-    return sendJson(res, status, body);
+    return sendJson(res, status, body, { closeSocket, req });
   }
 
   async function startDeviceDeploy(req, res, id) {
     let body;
-    try { body = await readJsonBody(req); } catch (e) { return sendDeployError(res, e); }
+    try {
+      body = await readJsonBody(req, { maxBytes: MAX_DEPLOY_BODY_BYTES, timeoutMs: bodyTimeoutMs });
+    } catch (e) {
+      const closeSocket = e?.status === 413 || e?.status === 408;
+      return sendDeployError(res, e, { closeSocket, req });
+    }
     let h;
     try { h = host(); } catch (e) { return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" }); }
     try {
@@ -265,7 +309,7 @@ export function createDeviceRoutes({
     if (!path.startsWith(DEVICE_PREFIX)) return false;
     return (async () => {
       const g = deviceGate(req, auth);
-      if (!g.principal) { req.resume?.(); return sendJson(res, g.status, { error: g.error }); }
+      if (!g.principal) { req.pause?.(); return sendJson(res, g.status, { error: g.error }, { closeSocket: true, req }); }
       const rest = path.slice(DEVICE_PREFIX.length).split("/");
       if (rest.length === 1 && rest[0] === "list") {
         req.resume?.();

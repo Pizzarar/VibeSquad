@@ -334,13 +334,20 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
     }
   }
   const ms = (v, d) => (Number.isInteger(v) && v > 0 && v <= 600_000 ? v : d);
+  const waitAbortable = (ms, signal) => new Promise((res, rej) => {
+    if (signal?.aborted) return rej(new FakeHostError("ABORTED", "operation aborted"));
+    if (!ms || ms <= 0) return res();
+    const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); res(); }, ms);
+    const onAbort = () => { clearTimeout(t); rej(new FakeHostError("ABORTED", "operation aborted")); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
   const host = {
     kind: "fake", targetKey: "fake", controlLog, installLog, shellLog, servers, forwards, leases, events, fail, deployFail, calls,
     async listDevices() { return devices.map((d) => ({ ...d })); },
-    async install(id, apkPath) {
+    async install(id, apkPath, { signal = null } = {}) {
       known(id);
       if (typeof apkPath !== "string" || !/\.apk$/i.test(apkPath)) throw new FakeHostError("BAD_ARGS", "install needs a .apk path");
-      await wait(delays.install ?? 25);
+      await waitAbortable(delays.install ?? 25, signal);
       installLog.push({ id, apkPath, at: Date.now() });
       if (deployFail.install > 0) {
         deployFail.install--;
@@ -349,10 +356,10 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
       events.emit("installed", { deviceId: id, apkPath });
       return { ok: true, stageCleanup: "ok" };
     },
-    async shell(id, argv) {
+    async shell(id, argv, { signal = null } = {}) {
       known(id);
       if (!Array.isArray(argv) || argv.length === 0) throw new FakeHostError("BAD_ARGS", "shell needs a non-empty argv");
-      await wait(delays.launch ?? 20);
+      await waitAbortable(delays.launch ?? 20, signal);
       shellLog.push({ id, argv: [...argv], at: Date.now() });
       if (argv[0] === "am" && argv[1] === "start" && deployFail.launch > 0) {
         deployFail.launch--;
