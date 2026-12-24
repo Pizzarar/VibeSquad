@@ -1028,6 +1028,46 @@ test("browser: 7 waiting items order oldest first, show '2 more waiting on you',
     ]);
     const moreWait = gantt.getByTestId("fg-more-waiting");
     assert.equal((await moreWait.innerText()).trim(), "2 more waiting on you");
+
+    // Light and dark contrast check (>= 4.5:1) for the calm view's "Waiting on you" label.
+    const measureWaitingContrast = () => page.evaluate(() => {
+      const parse = (s) => {
+        const m = String(s || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+        if (!m) return null;
+        return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+      };
+      const lum = ({ r, g, b }) => {
+        const c = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+        return 0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b);
+      };
+      const bgOf = (el) => {
+        for (let cur = el; cur; cur = cur.parentElement) {
+          const p = parse(getComputedStyle(cur).backgroundColor);
+          if (p && p.a > 0) return { str: getComputedStyle(cur).backgroundColor, rgb: p };
+        }
+        return null;
+      };
+      const el = document.querySelector('.fg-row-state[data-state="waiting"]');
+      if (!el) return null;
+      const fgStr = getComputedStyle(el).color;
+      const fg = parse(fgStr);
+      const bg = bgOf(el);
+      if (!fg || !bg) return null;
+      const l1 = lum(fg), l2 = lum(bg.rgb);
+      return { text: el.textContent?.trim(), fg: fgStr, bg: bg.str, ratio: (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05) };
+    });
+
+    const darkWait = await measureWaitingContrast();
+    assert.ok(darkWait && darkWait.text === "Waiting on you", "dark waiting label must render");
+    assert.ok(darkWait.ratio >= 4.5, `dark "Waiting on you" contrast ${darkWait.ratio.toFixed(2)} < 4.5 (${darkWait.fg} on ${darkWait.bg})`);
+
+    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+    await page.waitForTimeout(100);
+    const lightWait = await measureWaitingContrast();
+    assert.ok(lightWait && lightWait.text === "Waiting on you", "light waiting label must render");
+    assert.ok(lightWait.ratio >= 4.5, `light "Waiting on you" contrast ${lightWait.ratio.toFixed(2)} < 4.5 (${lightWait.fg} on ${lightWait.bg})`);
+
+    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
     await moreWait.click();
     assert.equal(await gantt.getByTestId("fg-row").count(), 7, "clicking opens all 7 waiting items");
     await gantt.getByTestId("fg-filter-clear").click();
