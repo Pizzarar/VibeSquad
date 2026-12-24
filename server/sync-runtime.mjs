@@ -12,6 +12,7 @@ import { detachDependencyLinks, lockUnusedWorktree } from "./team-worktrees.mjs"
 import { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded } from "./runner-closure.mjs";
 
 import { BUILTIN_SKILLS_PATH } from "./vs-skills.mjs";
+import { captureBootBuildStamp, getBootBuildStamp, gitCommonDirOf } from "./stale-runtime.mjs";
 
 export { RUNNER_ENTRY, runnerImportClosure, runnerRestartNeeded };
 
@@ -1002,11 +1003,26 @@ function lastServerStartCommit(vsHome) {
  */
 export function recordServerStart({ repoRoot = rootDir, env = process.env, now = Date.now, git = defaultGit, runtimeDir = runtimeDirFor(env), vsHome = vsHomeFor(env) } = {}) {
   let commit = null;
+  let fromRoot = false;
+  let rootRepo = null;
   // A repo checkout's running commit is its HEAD; a packaged/synced runtime dir's is its own build-stamp.json.
   const rootStamp = readJson(join(repoRoot, "build-stamp.json"));
-  if (typeof rootStamp?.commit === "string") commit = rootStamp.commit;
-  if (!commit) { try { commit = git(repoRoot, "rev-parse", "HEAD"); } catch { /* not a git checkout */ } }
+  if (typeof rootStamp?.commit === "string") {
+    commit = rootStamp.commit;
+    rootRepo = typeof rootStamp?.repo === "string" ? rootStamp.repo : null;
+    fromRoot = true;
+  }
+  if (!commit) {
+    try {
+      commit = git(repoRoot, "rev-parse", "HEAD");
+      rootRepo = gitCommonDirOf(repoRoot);
+      fromRoot = true;
+    } catch { /* not a git checkout */ }
+  }
   if (!commit) { const rt = readJson(join(runtimeDir, "build-stamp.json")); if (typeof rt?.commit === "string") commit = rt.commit; }
+  if (fromRoot && commit && !getBootBuildStamp()) {
+    captureBootBuildStamp(repoRoot, { force: true, fallbackCommit: commit, fallbackRepo: rootRepo });
+  }
   const at = new Date(now()).toISOString();
   const rec = { startedAt: at, commit: commit ?? null, ok: true, dryRun: false, source: "server-start" };
   try {

@@ -122,6 +122,8 @@ export type TimelineHistoryUnit = {
   builtAt?: number | null;
   /** A review or check copy: no builder ran in it and it has no commits of its own. */
   nothingToLand?: boolean;
+  /** Whether `landedSha` is contained in the server's running version: true (live), false (not running yet), or "unknown". */
+  inRunningVersion?: boolean | "unknown";
   /** Optional recorded attempt/revision links when emitted by a history producer. */
   workId?: string | null;
   runId?: string | null;
@@ -136,6 +138,10 @@ export type TimelineHistory = {
   units: TimelineHistoryUnit[];
   /** Agents whose events after workAt, up to seenAt, are only label bookkeeping. */
   labelOnly?: { agentId: string; workAt: number; seenAt: number }[];
+  /** How the server checked landings against its boot running version. */
+  runningVersionState?: "checked" | "unknown" | "not-applicable";
+  /** Per-workId landing containment check for published/merged work items. */
+  workRunning?: Record<string, boolean | "unknown">;
 };
 
 export type FeatureAgentBadge = {

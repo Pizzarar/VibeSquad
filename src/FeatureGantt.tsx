@@ -44,7 +44,7 @@ const READY_TO_TRY = /ready for you to try/i;
 
 const STATE_WORD: Record<PieceState, string> = {
   built: "Built", checking: "Checking", building: "Building", idle: "Idle", notStarted: "Not started",
-  neverStarted: "Never started", frozen: "Frozen", waiting: "Waiting on you", live: "Live",
+  neverStarted: "Never started", frozen: "Frozen", waiting: "Waiting on you", doneNoCode: "Marked done, no code recorded", live: "Live",
 };
 
 /** What the page knows about one timeline row, for the panel and its actions. */

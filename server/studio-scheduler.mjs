@@ -15,6 +15,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
 import { readOpenUnitsSync, timelineUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { getTimelineHistory } from "./timeline-history.mjs";
+import { applyCodeTruthToHistory, getTimelineCodeTruth, resolveRunningScope } from "./timeline-code-truth.mjs";
 import { workStoppedOf } from "./work-stopped.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
@@ -748,18 +749,40 @@ function laneUnitRow(u, withDeps) {
   };
 }
 function listLaneUnits(cfg, opts) {
-  const laneNext = {}, laneFeatureUnits = {};
+  const laneNext = {}, laneFeatureUnits = {}, rawDoneUnits = [], repoByProject = {};
   for (const { team: t, lane: l, base } of resolveScoped(cfg, opts)) {
     try {
+      const pk = String(t.id ?? "").trim().toLowerCase();
+      if (pk && base && !repoByProject[pk]) repoByProject[pk] = base;
       const dir = String(l.id || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
       const all = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, doc => (Array.isArray(doc?.units) ? doc.units : []));
       const { next, rest } = timelineUnitsOf(all, LANE_NEXT_CAP, LANE_FEATURE_CAP);
+      for (const u of [...next, ...rest]) {
+        if (String(u?.status ?? "").trim().toLowerCase() === "done") rawDoneUnits.push(u);
+      }
       const key = `${t.id}/${l.id}`, nextRows = next.map(u => laneUnitRow(u, true)), restRows = rest.map(u => laneUnitRow(u, false));
       if (nextRows.length) laneNext[key] = nextRows;
       if (restRows.length) laneFeatureUnits[key] = restRows;
     } catch { /* bad lane path: omitted */ }
   }
-  return { laneNext, ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}) };
+  return { laneNext, ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}), _rawDoneUnits: rawDoneUnits, _repoByProject: repoByProject };
+}
+function applyCodeTruthToLaneUnits(laneUnitsMap, truth) {
+  if (!laneUnitsMap || !truth?.units) return laneUnitsMap;
+  const out = {};
+  for (const [key, rowsList] of Object.entries(laneUnitsMap)) {
+    out[key] = rowsList.map(u => {
+      if (!u || String(u.status ?? "").toLowerCase() !== "done") return u;
+      const info = truth.units[String(u.id ?? "").trim().toLowerCase()];
+      if (!info) return u;
+      return {
+        ...u,
+        codeState: info.codeState,
+        ...(info.inRunningVersion !== undefined ? { inRunningVersion: info.inRunningVersion } : {}),
+      };
+    });
+  }
+  return out;
 }
 const safely = (fn, empty) => { try { return fn(); } catch { return empty; } };
 const SHA_HEX_RE = /^[0-9a-f]{7,40}$/i;
@@ -893,14 +916,42 @@ export function schedulerStatus(opts = {}) {
       reason: c.lastCancelError ?? "Pending cancel of late wave agent",
     });
   }
+  const scopedWork = Object.values(work).filter(w => !opts.project || same(w.project, opts.project));
+  const laneData = safely(() => listLaneUnits(cfg, opts), { laneNext: {}, _rawDoneUnits: [], _repoByProject: {} });
+  const rawHistory = safely(() => resolveHistoryWorkKinds(getTimelineHistory({ ...opts, teamsConfig: cfg }), Object.values(work), opts.project), null);
+  const truthRepo = opts.repoDir || (opts.project ? laneData._repoByProject?.[String(opts.project).trim().toLowerCase()] : null) || null;
+  const truthScope = opts.project && truthRepo
+    ? safely(() => resolveRunningScope({ repoDir: truthRepo, projectKey: opts.project, runningStamp: opts.runningStamp, runningCommit: opts.runningCommit }), { applies: false, runningCommit: null })
+    : { applies: false, runningCommit: null };
+  const codeTruth = opts.project && truthRepo
+    ? safely(() => getTimelineCodeTruth({
+        repoDir: truthRepo,
+        projectKey: opts.project,
+        runningStamp: opts.runningStamp,
+        runningCommit: opts.runningCommit,
+        units: laneData._rawDoneUnits ?? [],
+        historyUnits: rawHistory?.units ?? [],
+        workItems: scopedWork,
+        cache: opts.codeTruthCache,
+        gitFn: opts.gitFn,
+        nowFn: opts.nowFn,
+        refreshIntervalMs: opts.codeTruthRefreshIntervalMs,
+      }), null)
+    : null;
+  const laneNext = applyCodeTruthToLaneUnits(laneData.laneNext, codeTruth);
+  const laneFeatureUnits = laneData.laneFeatureUnits ? applyCodeTruthToLaneUnits(laneData.laneFeatureUnits, codeTruth) : undefined;
+  const history = opts.project && truthRepo
+    ? safely(() => applyCodeTruthToHistory(rawHistory, codeTruth, { appliesFallback: truthScope.applies }), rawHistory)
+    : rawHistory;
   return {
     ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
-    work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
+    work: scopedWork,
     promises: safely(() => listPromises(cfg, Object.values(work), opts), []),
-    ...safely(() => listLaneUnits(cfg, opts), { laneNext: {} }),
+    laneNext,
+    ...(laneFeatureUnits ? { laneFeatureUnits } : {}),
     ...(opts.project && workStoppedOf(opts.project) && { workStopped: workStoppedOf(opts.project) }),
-    history: safely(() => resolveHistoryWorkKinds(getTimelineHistory({ ...opts, teamsConfig: cfg }), Object.values(work), opts.project), null),
+    history,
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
     // Effects that need the owner (e.g. a legacy release with no frozen scope, wave migration/conflicts/pending cancels): one card each on status/Desk.
     ownerChecks: [...ownerChecks.filter(c => !opts.project || same(c.project, opts.project)), ...extraChecks],

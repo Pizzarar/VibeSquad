@@ -37,6 +37,47 @@ export function readBuildStamp(rootDir) {
   }
 }
 
+let bootStamp = null;
+let bootStampCaptured = false;
+
+/**
+ * Freeze the build stamp this process loaded at start. A later sync may overwrite build-stamp.json
+ * while a restart is pending, so runtime-version checks must read this snapshot instead of disk.
+ */
+export function captureBootBuildStamp(rootDir, { force = false, read = readBuildStamp, fallbackCommit = null, fallbackRepo = null } = {}) {
+  if (bootStampCaptured && !force) return bootStamp;
+  bootStampCaptured = true;
+  const raw = rootDir ? read(rootDir) : null;
+  if (raw && typeof raw.commit === "string" && raw.commit.trim()) {
+    bootStamp = {
+      commit: raw.commit.trim().toLowerCase(),
+      ...(typeof raw.repo === "string" && raw.repo.trim() ? { repo: raw.repo.trim() } : {}),
+      ...(typeof raw.builtAt === "string" ? { builtAt: raw.builtAt } : {}),
+    };
+    return bootStamp;
+  }
+  if (typeof fallbackCommit === "string" && fallbackCommit.trim()) {
+    bootStamp = {
+      commit: fallbackCommit.trim().toLowerCase(),
+      ...(typeof fallbackRepo === "string" && fallbackRepo.trim() ? { repo: fallbackRepo.trim() } : {}),
+    };
+    return bootStamp;
+  }
+  bootStamp = null;
+  return bootStamp;
+}
+
+/** Build stamp captured at process start; null when absent or not yet captured. */
+export function getBootBuildStamp() {
+  return bootStamp;
+}
+
+/** Reset the captured boot stamp (tests). */
+export function resetBootBuildStamp() {
+  bootStamp = null;
+  bootStampCaptured = false;
+}
+
 const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 const SHORT_OR_FULL_SHA_RE = /^[0-9a-f]{7,40}$/i;
 
@@ -96,6 +137,13 @@ function gitDirs(root) {
   let commonDir = gitDir;
   try { commonDir = resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim()); } catch { /* not a linked worktree */ }
   return { gitDir, commonDir };
+}
+
+/** Spawn-free common git dir for a checkout root or git dir; null when unreadable. */
+export function gitCommonDirOf(root) {
+  if (typeof root !== "string" || !root.trim()) return null;
+  const dirs = gitDirs(root);
+  return dirs ? dirs.commonDir : null;
 }
 
 /**

@@ -273,6 +273,7 @@ export function calmSingleStateWord(state: PieceState): string {
     case "neverStarted": return "Never started";
     case "frozen": return "Frozen";
     case "waiting": return "Waiting on you";
+    case "doneNoCode": return "Marked done, no code recorded";
     case "live": return "Live";
   }
 }
@@ -510,16 +511,23 @@ export function confirmedBuiltNotLivePieces(
   for (const [unit, recs] of byUnit) {
     const builtAt = Math.max(0, ...recs.map(u => (typeof u.builtAt === "number" && Number.isFinite(u.builtAt) ? u.builtAt : 0)));
     const landedAt = Math.max(0, ...recs.map(u => (typeof u.landedAt === "number" && Number.isFinite(u.landedAt) ? u.landedAt : 0)));
+    const landingRecs = landedAt > 0 ? recs.filter(u => u.landedAt === landedAt) : [];
+    const pendingRestart = landingRecs.length > 0 && landingRecs.every(u => u.inRunningVersion === false);
+    const inRunning = landingRecs.some(u => u.inRunningVersion === true);
+    const runningUnknown = history?.runningVersionState === "unknown"
+      || (landingRecs.length > 0 && landingRecs.every(u => u.inRunningVersion === "unknown"));
     if (builtAt > 0 && builtAt > landedAt) unlandedUnits.add(unit);
-    else if (landedAt > 0 && landedAt >= builtAt) landedUnits.add(unit);
+    else if (pendingRestart) unlandedUnits.add(unit);
+    else if (landedAt > 0 && landedAt >= builtAt && !runningUnknown && (inRunning || history?.runningVersionState !== "checked")) landedUnits.add(unit);
   }
 
   const unlandedWorkKeys = new Set<string>();
   const unlandedWorkIds = new Set<string>();
   for (const w of status?.work ?? []) {
     if (project && typeof w.project === "string" && w.project.trim().toLowerCase() !== project) continue;
-    if (w.state === "done" && w.publish?.state !== "published" && w.retired?.outcome !== "merged") {
-      const id = canonicalUnit(w.workId);
+    const id = canonicalUnit(w.workId);
+    const pendingRestartWork = history?.workRunning?.[w.workId.trim().toLowerCase()] === false;
+    if (w.state === "done" && (pendingRestartWork || (w.publish?.state !== "published" && w.retired?.outcome !== "merged"))) {
       if (!landedUnits.has(id)) {
         unlandedWorkIds.add(id);
         unlandedWorkKeys.add(`work:${w.workId.trim().toLowerCase()}`);

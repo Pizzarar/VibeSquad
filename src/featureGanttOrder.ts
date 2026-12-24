@@ -15,12 +15,12 @@ export function writeFold(store: () => Store, key: string, open: boolean) {
 const isBuilt = (p: Pick<FeaturePiece, "state">) => p.state === "built" || p.state === "live";
 
 /** Left to right in the bar: built, then moving, then what needs attention, then what has not begun. */
-const BAR_ORDER: PieceState[] = ["live", "built", "checking", "building", "waiting", "frozen", "neverStarted", "idle", "notStarted"];
+const BAR_ORDER: PieceState[] = ["live", "built", "checking", "building", "waiting", "frozen", "neverStarted", "idle", "notStarted", "doneNoCode"];
 export function barPieces<T extends Pick<FeaturePiece, "state">>(pieces: readonly T[]): T[] {
   return [...pieces].sort((a, b) => BAR_ORDER.indexOf(a.state) - BAR_ORDER.indexOf(b.state));
 }
 
-const URGENCY: PieceState[] = ["waiting", "frozen", "neverStarted", "checking", "building", "idle", "built", "notStarted", "live"];
+const URGENCY: PieceState[] = ["waiting", "frozen", "neverStarted", "checking", "building", "idle", "built", "notStarted", "doneNoCode", "live"];
 /** The piece that speaks for its feature: what needs the owner first, then what has stopped, then what is moving. */
 export function leadPiece<T extends Pick<FeaturePiece, "state">>(pieces: readonly T[]): T | null {
   return [...pieces].sort((a, b) => URGENCY.indexOf(a.state) - URGENCY.indexOf(b.state))[0] ?? null;

@@ -441,3 +441,108 @@ test("Home, Feature page and Timeline agree for every coming state (including ev
   assert.equal(group.statusLine, "1 checking");
   assert.equal(groupCategory(group), "moving");
 });
+
+test("true states: live requires running version, pending restart and unknown fall back to built, done with no code is marked plainly", () => {
+  const withHistory = (historyObj, extra = {}) => {
+    const defs = [{ id: "core", name: "Core" }];
+    const feed = {
+      projectId: P, pending: [], now,
+      status: { projects: {}, work: [], ...extra, history: historyObj },
+      history: historyObj,
+      views: [{ team: { id: P, lanes: defs }, lanes: defs.map((lane) => ({ lane, members: [] })) }],
+    };
+    const timing = buildFeatureTimelineTiming(feed);
+    return { timing, out: groupFeatures(timing, feed) };
+  };
+
+  // Checked repo: live only when inRunningVersion === true; pending restart (false) and unknown stay built.
+  const checked = withHistory({
+    generatedAt: now,
+    runningVersionState: "checked",
+    workRunning: { "w-live": true, "w-pend": false, "w-unk": "unknown" },
+    units: [
+      unit("br-live", { landedAt: ago(30), landedSha: "a".repeat(40), inRunningVersion: true }),
+      unit("br-pend", { landedAt: ago(2), landedSha: "b".repeat(40), inRunningVersion: false }),
+      unit("br-unk", { landedAt: ago(2), landedSha: "c".repeat(40), inRunningVersion: "unknown" }),
+    ],
+  }, {
+    laneNext: lane(plan("open", "todo")),
+    laneFeatureUnits: lane(
+      plan("u-live", "done", { branch: "br-live", codeState: "found" }),
+      plan("u-pend", "done", { branch: "br-pend", codeState: "found" }),
+      plan("u-unk", "done", { branch: "br-unk", codeState: "found" }),
+      plan("u-nocode", "done", { codeState: "missing" }),
+      plan("u-found", "done", { codeState: "found" }),
+      plan("u-code-unk", "done", { codeState: "unknown" }),
+    ),
+    work: [
+      work("w-live", "done", { nextAction: "Shipped live", publish: { state: "published", sha: "d".repeat(40) } }),
+      work("w-pend", "done", { nextAction: "Pending restart", publish: { state: "published", sha: "e".repeat(40) } }),
+      work("w-unk", "done", { nextAction: "Unknown running", publish: { state: "published", sha: "f".repeat(40) } }),
+    ],
+  }).out;
+
+  const feat = checked.groups.find((g) => g.title === "New look");
+  assert.deepEqual(stateOf(feat), {
+    "Goal open": "notStarted",
+    "Goal u-live": "live",
+    "Goal u-pend": "built",
+    "Goal u-unk": "built",
+    "Goal u-nocode": "doneNoCode",
+    "Goal u-found": "built",
+    "Goal u-code-unk": "built",
+  });
+  // doneNoCode is NOT counted in builtCount or live.
+  assert.equal(feat.builtCount, 5);
+  assert.equal(feat.live, false);
+  assert.match(feat.statusLine, /1 marked done, no code recorded/);
+
+  // Published work items on checked repo follow workRunning.
+  assert.equal(checked.live.some((g) => g.title === "Shipped live"), true);
+  assert.equal(checked.groups.find((g) => g.title === "Pending restart")?.pieces[0].state, "built");
+  assert.equal(checked.groups.find((g) => g.title === "Unknown running")?.pieces[0].state, "built");
+
+  // Running version unknown: NOTHING is claimed live!
+  const unkAll = withHistory({
+    generatedAt: now,
+    runningVersionState: "unknown",
+    units: [unit("br-live", { feature: "Alpha", landedAt: ago(2), landedSha: "a".repeat(40), inRunningVersion: true })],
+  }, {
+    work: [work("w-live", "done", { nextAction: "Beta", publish: { state: "published", sha: "b".repeat(40) } })],
+  }).out;
+  assert.equal(unkAll.live.length, 0);
+  assert.equal(unkAll.groups.find((g) => g.title === "Alpha")?.pieces[0].state, "built");
+  assert.equal(unkAll.groups.find((g) => g.title === "Beta")?.pieces[0].state, "built");
+
+  // Done unit with no code NEVER adds a feature row.
+  const noRow = withHistory({ generatedAt: now, runningVersionState: "checked", units: [] }, {
+    laneFeatureUnits: lane(plan("u-lonely", "done", { feature: "Ghost Feature", codeState: "missing" })),
+  }).out;
+  assert.equal(noRow.pieceTotal, 0);
+
+  // Feature with only doneNoCode piece (joined via another open piece) is not builtNotLive and not live.
+  const onlyNoCode = withHistory({ generatedAt: now, runningVersionState: "checked", units: [] }, {
+    laneFeatureUnits: lane(plan("u-ghost", "done", { feature: "Ghost", codeState: "missing" })),
+    members: undefined,
+  }).out;
+  assert.equal(onlyNoCode.groups.length, 0);
+
+  // A doneNoCode unit with history code recorded stays built, not doneNoCode.
+  const savedByHistory = withHistory({
+    generatedAt: now,
+    runningVersionState: "checked",
+    units: [unit("u-hist", { builtAt: ago(2) })],
+  }, {
+    laneNext: lane(plan("open", "todo", { feature: "Saved" })),
+    laneFeatureUnits: lane(plan("u-hist", "done", { feature: "Saved", codeState: "missing" })),
+  }).out;
+  assert.equal(stateOf(only(savedByHistory))["Goal u-hist"], "built");
+
+  // Other Squad's repo (not-applicable): keeps legacy meaning (landedAt -> live).
+  const otherSquad = withHistory({
+    generatedAt: now,
+    runningVersionState: "not-applicable",
+    units: [unit("br-other", { feature: "Other Feat", landedAt: ago(2), landedSha: "9".repeat(40) })],
+  }).out;
+  assert.deepEqual(otherSquad.live.map((g) => g.title), ["Other Feat"]);
+});
