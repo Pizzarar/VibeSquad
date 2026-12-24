@@ -1240,6 +1240,18 @@ code {
   font-size: 12px;
 }
 
+.late-send-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-top: 1px solid var(--border-subtle, var(--line));
+  padding: 6px 10px;
+  color: var(--muted, var(--text-2));
+  background: var(--panel);
+  font-size: 12px;
+}
+
 .composer {
   border-top: 1px solid var(--line);
   padding: 8px;

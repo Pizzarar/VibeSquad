@@ -36,7 +36,8 @@ test("rewind is gone (the runner has no rewind route)", () => {
 test("rewind cut clears on any length change and on agent change", () => {
   const s = src("Timeline.tsx");
   assert.match(s, /entries.length !== cutLen.current/);
-  assert.match(s, /setCut\(null\);\s*\}, \[agentId\]\)/);
+  assert.match(s, /const scopeKey = conversationKey \|\| agentId;/);
+  assert.match(s, /setCut\(null\);\s*\}, \[scopeKey\]\)/);
 });
 
 test("send failure has inline Retry", () => {

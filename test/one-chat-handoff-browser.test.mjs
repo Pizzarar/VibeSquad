@@ -528,7 +528,7 @@ test("tail page on a handoff successor never hides a real older plain user messa
   });
 });
 
-test("live handoff resets sendError, busy, and lastSteered without losing draft, and ignores late failed reply from old lead", { skip }, async (t) => {
+test("live handoff resets sendError, busy, and lastSteered without losing draft, and restores late failed sends/queues to successor draft", { skip }, async (t) => {
   const s1 = {
     id: "rn-st-1", title: "★ ST ord1", status: "idle",
     model: "claude-opus-4-6", cwd: "/workspace/VibeSquad", provider: "claude",
@@ -549,18 +549,42 @@ test("live handoff resets sendError, busy, and lastSteered without losing draft,
     model: "gpt-5.4", cwd: "/workspace/VibeSquad", provider: "codex",
     labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "4", "vs.handoff-from": "rn-st-3" },
   };
-  const stAgents = { "rn-st-1": s1, "rn-st-2": s2, "rn-st-3": s3, "rn-st-4": s4 };
+  const s5 = {
+    id: "rn-st-5", title: "★ ST ord5", status: "idle",
+    model: "claude-opus-4-6", cwd: "/workspace/VibeSquad", provider: "claude",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "5", "vs.handoff-from": "rn-st-4" },
+  };
+  const s6 = {
+    id: "rn-st-6", title: "★ ST ord6", status: "idle",
+    model: "gpt-5.4", cwd: "/workspace/VibeSquad", provider: "codex",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "6", "vs.handoff-from": "rn-st-5" },
+  };
+  const s7 = {
+    id: "rn-st-7", title: "★ ST ord7", status: "idle",
+    model: "claude-opus-4-6", cwd: "/workspace/VibeSquad", provider: "claude",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "7", "vs.handoff-from": "rn-st-6" },
+  };
+  const stAgents = { "rn-st-1": s1, "rn-st-2": s2, "rn-st-3": s3, "rn-st-4": s4, "rn-st-5": s5, "rn-st-6": s6, "rn-st-7": s7 };
   const stTimelines = {
     "rn-st-1": mkTimeline("2026-12-24T19:00:00Z", [{ type: "output", text: "State one ready." }, { type: "turn_done" }]),
     "rn-st-2": mkTimeline("2026-12-24T19:05:00Z", [{ type: "input", text: "boot2" }, { type: "output", text: "State two ready." }, { type: "turn_done" }]),
     "rn-st-3": mkTimeline("2026-12-24T19:10:00Z", [{ type: "input", text: "boot3" }, { type: "output", text: "State three ready." }, { type: "turn_done" }]),
     "rn-st-4": mkTimeline("2026-12-24T19:15:00Z", [{ type: "input", text: "boot4" }, { type: "output", text: "State four ready." }, { type: "turn_done" }]),
+    "rn-st-5": mkTimeline("2026-12-24T19:20:00Z", [{ type: "input", text: "boot5" }, { type: "output", text: "State five ready." }, { type: "turn_done" }]),
+    "rn-st-6": mkTimeline("2026-12-24T19:25:00Z", [{ type: "input", text: "boot6" }, { type: "output", text: "State six ready." }, { type: "turn_done" }]),
+    "rn-st-7": mkTimeline("2026-12-24T19:30:00Z", [{ type: "input", text: "boot7" }, { type: "output", text: "State seven ready." }, { type: "turn_done" }]),
   };
 
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     let releaseSt3Send;
     let markSt3Started;
     const st3Started = new Promise((r) => { markSt3Started = r; });
+    let releaseSt4Send;
+    let markSt4Started;
+    const st4Started = new Promise((r) => { markSt4Started = r; });
+    let releaseSt5QueueSend;
+    let markSt5QueueStarted;
+    const st5QueueStarted = new Promise((r) => { markSt5QueueStarted = r; });
     const sent = [];
 
     const { page } = await openPage({
@@ -597,6 +621,16 @@ test("live handoff resets sendError, busy, and lastSteered without losing draft,
               markSt3Started();
               await new Promise((r) => { releaseSt3Send = r; });
               return route.fulfill({ status: 500, json: { error: "late old lead error" } });
+            }
+            if (id === "rn-st-4" && body?.text === "Lost if empty") {
+              markSt4Started();
+              await new Promise((r) => { releaseSt4Send = r; });
+              return route.fulfill({ status: 500, json: { error: "late st4 error" } });
+            }
+            if (id === "rn-st-5" && body?.text === "Queued msg") {
+              markSt5QueueStarted();
+              await new Promise((r) => { releaseSt5QueueSend = r; });
+              return route.fulfill({ status: 500, json: { error: "late st5 queue error" } });
             }
             return route.fulfill({ json: { ok: true } });
           }
@@ -652,8 +686,9 @@ test("live handoff resets sendError, busy, and lastSteered without losing draft,
     await chat.getByText("State three ready.").waitFor();
     assert.equal(await chat.getByTestId("steered-chip").count(), 0, "lastSteered must reset on handoff even when new lead is running");
 
-    // 3. In-flight send on rn-st-3 (busy=true); hand off to rn-st-4 with an unsent draft;
-    //    late failure of rn-st-3 must NOT set sendError, restore old text, or leave rn-st-4 busy.
+    // 3. Non-empty draft case: in-flight send on rn-st-3; owner types draft on rn-st-4 before handoff;
+    //    late failure of rn-st-3 restores old text WITHOUT overwriting rn-st-4's draft, shows one quiet notice,
+    //    never resends automatically, and leaves rn-st-4's busy/lock state untouched.
     await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [{ ...s3, status: "idle" }]);
     await box.fill("In-flight to st3");
     await chat.getByRole("button", { name: "Send", exact: true }).click();
@@ -667,15 +702,78 @@ test("live handoff resets sendError, busy, and lastSteered without losing draft,
 
     // Now fail the old rn-st-3 request late.
     releaseSt3Send();
-    await page.waitForTimeout(200);
-    assert.equal(await chat.getByTestId("send-error").count(), 0, "late error from old lead must not leak to new lead");
-    assert.equal(await box.inputValue(), "Draft on st4", "late restore from old lead must not overwrite new lead draft");
+    await chat.getByTestId("late-send-notice").waitFor();
+    assert.match(await chat.getByTestId("late-send-notice").innerText(), /wasn't delivered/i);
+    assert.equal(await chat.getByTestId("send-error").count(), 0, "late error uses quiet notice, not send-error with Retry");
+    assert.equal(await box.inputValue(), "In-flight to st3\nDraft on st4", "both undelivered text and new draft kept without overwriting");
+    assert.equal(await sendBtn.isDisabled(), false, "late failure must not leave new lead busy");
+    assert.equal(sent.filter((x) => x.id === "rn-st-4").length, 0, "must never auto-send to successor");
 
-    // Sending now goes cleanly to rn-st-4.
+    // Sending now goes cleanly to rn-st-4 and clears the quiet notice.
     const send4 = page.waitForRequest((req) => req.method() === "POST" && /\/runner\/agents\/rn-st-4\/input$/.test(new URL(req.url()).pathname));
     await sendBtn.click();
     await send4;
     assert.equal(sent.at(-1)?.id, "rn-st-4");
-    assert.equal(sent.at(-1)?.text, "Draft on st4");
+    assert.equal(sent.at(-1)?.text, "In-flight to st3\nDraft on st4");
+    assert.equal(await chat.getByTestId("late-send-notice").count(), 0);
+
+    // 4. Empty draft case + image preservation: send text + image on rn-st-4, hand off to rn-st-5 with empty draft;
+    //    late failure restores text and keeps exactly one image on rn-st-5 without auto-sending.
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    await chat.locator('input[type="file"]').setInputFiles({
+      name: "pic.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(pngBase64, "base64"),
+    });
+    await chat.locator(".composer-thumb").waitFor();
+    await box.fill("Lost if empty");
+    await sendBtn.click();
+    await st4Started;
+    assert.equal(await box.inputValue(), "");
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [s5]);
+    await chat.getByText("State five ready.").waitFor();
+    assert.equal(await box.inputValue(), "");
+    releaseSt4Send();
+    await chat.getByTestId("late-send-notice").waitFor();
+    assert.equal(await box.inputValue(), "Lost if empty", "undelivered text restored into empty successor draft");
+    assert.equal(await chat.locator(".composer-thumb").count(), 1, "image preserved on successor without duplicating");
+    assert.equal(await sendBtn.isDisabled(), false, "late failure must not leave rn-st-5 busy");
+    assert.equal(sent.filter((x) => x.id === "rn-st-5").length, 0, "must never auto-send to rn-st-5");
+    await chat.locator(".composer-thumb-remove").click();
+    await box.fill("");
+
+    // 5. Queue send-now late failure across handoff: queued message on running rn-st-5 is flushed,
+    //    hands off to idle rn-st-6, then fails late -> restored to rn-st-6's draft, NOT stranded/pruned or auto-sent.
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [{ ...s5, status: "running" }]);
+    await box.fill("Queued msg");
+    await sendBtn.click();
+    await chat.getByTestId("composer-queued-banner").waitFor();
+    await chat.getByTestId("composer-send-now-btn").click();
+    await st5QueueStarted;
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [s6]);
+    await chat.getByText("State six ready.").waitFor();
+    releaseSt5QueueSend();
+    await chat.getByTestId("late-send-notice").waitFor();
+    await page.waitForTimeout(150);
+    assert.equal(await box.inputValue(), "Queued msg", "failed queued flush restores to successor draft");
+    assert.equal(await chat.getByTestId("composer-queued-banner").count(), 0, "not re-queued onto old or new lead");
+    assert.equal(sent.filter((x) => x.id === "rn-st-6").length, 0, "must never auto-send queued message to idle successor");
+    const qStoreAfter5 = await page.evaluate(() => localStorage.getItem("vs.composer-queue") || "{}");
+    assert.ok(!JSON.parse(qStoreAfter5)["rn-st-5"], "nothing stranded on archived rn-st-5");
+
+    // 6. Unsent queued message sitting on running rn-st-6 when handoff to idle rn-st-7 occurs:
+    //    moves into rn-st-7's draft instead of being stranded/pruned or auto-sent.
+    await box.fill("");
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [{ ...s6, status: "running" }]);
+    await box.fill("Pending before handoff");
+    await sendBtn.click();
+    await chat.getByTestId("composer-queued-banner").waitFor();
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [s7]);
+    await chat.getByText("State seven ready.").waitFor();
+    await page.waitForTimeout(150);
+    assert.equal(await box.inputValue(), "Pending before handoff");
+    assert.equal(await chat.getByTestId("composer-queued-banner").count(), 0);
+    assert.equal(sent.filter((x) => x.id === "rn-st-7").length, 0, "must never auto-send pending queue to idle successor");
+    await chat.getByTestId("late-send-notice").waitFor();
   });
 });

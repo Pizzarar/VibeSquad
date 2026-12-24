@@ -104,7 +104,8 @@ test("queue: requeueQueued puts taken items back in front (Send now failure)", (
   assert.deepEqual(q.getQueued("a4").map((i) => i.text), ["one", "two"]);
   assert.equal(q.removeQueued, undefined, "removeQueued export dropped");
   const drawer = readFileSync(new URL("../src/AgentDrawer.tsx", import.meta.url), "utf8");
-  assert.match(drawer, /catch \(e\) \{\s*requeueQueued\(agent\.id, items\);\s*setSendError\(`Send failed/);
+  assert.match(drawer, /const sendQueuedNow = async \(\) => \{[\s\S]{0,300}const sendTargetId = agent\.id;[\s\S]{0,500}catch \(e\) \{\s*if \(agentGenRef\.current === opGen && mountedRef\.current\) \{\s*requeueQueued\(sendTargetId, items\);\s*setSendError\(`Send failed/);
+  assert.match(drawer, /if \(target\.isSuccessor\) \{\s*restoreTextToKey\(target\.id, combinedText\);/);
 });
 
 test("queue: entries for agents gone from the roster are pruned once the roster has loaded (idea-56)", () => {
