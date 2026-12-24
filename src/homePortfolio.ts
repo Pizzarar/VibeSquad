@@ -1,8 +1,8 @@
 import type { DecisionItem } from "./BoringDecisionDesk";
-import type { FeatureRow } from "./featureTimelineLogic";
+import { featureName, type FeatureRow } from "./featureTimelineLogic.ts";
 import { buildFeatureTimelineTiming, type FeatureRowTiming } from "./featureTimelineTiming.ts";
 import type { ReturnDigest, ReturnPlayable } from "./returnDigest";
-import type { SchedulerStatus } from "./shellV2Logic";
+import type { SchedulerStatus, TimelineHistoryUnit } from "./shellV2Logic";
 import type { WaitingRow } from "./proposalsWaiting";
 import type { TeamView } from "./teams";
 import type { BoxBar, BoxStatus } from "./usageHelpers";
@@ -84,6 +84,27 @@ export function rememberUndatedResults(digest: ReturnDigest, history: TryHistory
   return next;
 }
 
+/** Each project's recorded work units, keyed by project id. */
+export type HomeUnits = ReadonlyMap<string, readonly TimelineHistoryUnit[]>;
+
+/** The feature a branch was built for, else the branch in plain words ("hub-fin-try" -> "Fin try"). */
+function branchWords(branch: string, units: readonly TimelineHistoryUnit[] = []): string {
+  const id = branch.trim().toLowerCase();
+  const feature = units.find(unit => unit.unit.toLowerCase() === id)?.feature?.trim();
+  if (feature) return feature;
+  const parts = id.split(/[-_/]+/).filter(Boolean);
+  const kept = parts.filter((part, i) => !/^r?\d+$/.test(part) && !(i === 0 && parts.length > 2));
+  return featureName(kept.join("-")) || featureName(kept.join(" "));
+}
+
+/** A build's name in plain words. Labels like "preview my-branch@5ef55b7f" name the feature; anything a person wrote is kept. */
+export function homeTryLabel(item: ReturnPlayable, units: readonly TimelineHistoryUnit[] = []): string {
+  if (item.kind !== "version") return item.label;
+  const auto = /^(?:preview\s+)?(\S+?)\s*@\s*[0-9a-f]{7,40}$/i.exec(item.label.trim());
+  if (auto) return branchWords(auto[1], units) || "New build";
+  return /^(?:pv_\w+|[0-9a-f]{7,40})$/i.test(item.label.trim()) ? "New build" : item.label;
+}
+
 export type HomeTryRow = {
   id: string;
   projectId: string;
@@ -99,6 +120,7 @@ export function buildHomePortfolio(
   history: TryHistory,
   nowMs: number,
   runningProjects: ReadonlySet<string> = new Set(),
+  units: HomeUnits = new Map(),
 ) {
   const active: HomeTryRow[] = [];
   const discovery: HomeTryRow[] = [];
@@ -107,14 +129,22 @@ export function buildHomePortfolio(
     const { projectId, name, status } = project;
     const running = Boolean(status.running) || runningProjects.has(projectId);
     if (running || status.held) watch.push({ projectId, name, running, held: status.held });
-    for (const item of project.playable) {
-      if (!item.href) continue;
+    // Several previews of one feature: only the newest is worth trying.
+    const madeAt = (item: ReturnPlayable) => item.kind === "version" ? Date.parse(item.createdAt) || 0 : 0;
+    const newest = new Map<string, ReturnPlayable>();
+    const plain = project.playable.filter(item => item.href).map(item => ({ item, label: homeTryLabel(item, units.get(projectId)) }));
+    for (const { item, label } of plain) {
+      const held = newest.get(label);
+      if (label !== item.label && (!held || madeAt(item) > madeAt(held))) newest.set(label, item);
+    }
+    for (const { item, label } of plain) {
+      if (!item.href || (label !== item.label && newest.get(label) !== item)) continue;
       const id = homeTryId(projectId, item);
       const visit = history[id];
       if (Number.isFinite(visit?.openedAt)) continue;
       const createdAt = item.kind === "version" ? Date.parse(item.createdAt) : NaN;
       const since = [visit?.restoredAt, createdAt, visit?.firstSeenAt].find(Number.isFinite) ?? nowMs;
-      const row = { id, projectId, projectName: name, label: item.label, href: item.href, noteCount: item.noteCount ?? 0 };
+      const row = { id, projectId, projectName: name, label, href: item.href, noteCount: item.noteCount ?? 0 };
       (nowMs - since > DISCOVERY_AGE_MS ? discovery : active).push(row);
     }
   }
@@ -174,35 +204,51 @@ export type HomeAwayRow = {
   key: string;
   projectId: string;
   projectName: string;
-  kind: "pass" | "merge";
-  at: string;
   text: string;
+  what: string;
 };
 
-/** Flattens and sorts real "While you were away" change entries from ReturnDigest (newest first). */
-export function recentAwayEntries(digest: ReturnDigest | null, limit = 5): HomeAwayRow[] {
+/** A merge subject in plain words: no branch, lane tag, idea number or commit id. "" when nothing readable is left. */
+export function plainMergeText(raw: string, units: readonly TimelineHistoryUnit[] = []): string {
+  let text = raw.replace(/\*\*/g, "").replace(/^(?:(?:PASS|\[merge\])[:\s]+)/i, "").split(/\r?\n/)[0].trim();
+  const subject = /^merged?\s+(?:branch\s+)?['"`]?([\w./-]+)['"`]?\s*(?::\s*(.*))?$/i.exec(text.replace(/\s*\(@[^)]*\)\s*$/, ""));
+  if (subject && (subject[2] || /[-_/]/.test(subject[1]))) {
+    const known = units.find(unit => unit.unit.toLowerCase() === subject[1].toLowerCase())?.feature?.trim();
+    text = known || subject[2] || branchWords(subject[1], units);
+  }
+  text = text.replace(/\s*\(@[^)]*\)/g, "").replace(/\b(?:reviewer[= ]+)?(?:rn-[0-9a-f]{6,}|idea-\d+)\b/gi, "")
+    .replace(/`?\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b`?/gi, "")
+    .replace(/\(\s*\)/g, "").replace(/\s+([,.;:])/g, "$1").replace(/\s{2,}/g, " ").trim();
+  if (text.length > 110) text = `${text.slice(0, 109).replace(/\s+\S*$/, "")}…`;
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : "";
+}
+
+/**
+ * "While you were away", newest first: features that went live, by the names the Timeline uses.
+ * A merge that no recorded unit covers is shown by its subject in plain words. Agents' own check reports are not news.
+ */
+export function recentAwayEntries(digest: ReturnDigest | null, limit = 5, units: HomeUnits = new Map()): HomeAwayRow[] {
   if (!digest?.projects?.length) return [];
+  const since = Date.parse(digest.since) || 0;
   const rows: (HomeAwayRow & { ts: number })[] = [];
   for (const project of digest.projects) {
+    const projectUnits = units.get(project.projectId) ?? [];
+    const add = (text: string, ts: number) => {
+      if (text) rows.push({ key: `${project.projectId}:${normalizeFeatureName(text)}`, projectId: project.projectId, projectName: project.name, text, what: "went live", ts });
+    };
+    for (const unit of projectUnits) {
+      if (unit.landedAt && unit.landedAt > since && unit.feature?.trim()) add(unit.feature.trim(), unit.landedAt);
+    }
     for (const change of project.changes ?? []) {
       for (const entry of change.entries ?? []) {
-        if (!entry.text) continue;
-        const parsed = Date.parse(entry.at);
-        const ts = Number.isFinite(parsed) ? parsed : 0;
-        rows.push({
-          key: `${project.projectId}:${entry.kind}:${entry.at}:${entry.text}`,
-          projectId: project.projectId,
-          projectName: project.name,
-          kind: entry.kind,
-          at: entry.at,
-          text: entry.text,
-          ts,
-        });
+        if (entry.kind === "merge" && entry.text) add(plainMergeText(entry.text, projectUnits), Date.parse(entry.at) || 0);
       }
     }
   }
-  rows.sort((a, b) => b.ts - a.ts);
-  return rows.slice(0, limit).map(({ ts: _ts, ...row }) => row);
+  const seen = new Set<string>();
+  return rows.sort((a, b) => b.ts - a.ts)
+    .filter(row => !seen.has(row.key) && seen.add(row.key))
+    .slice(0, limit).map(({ ts: _ts, ...row }) => row);
 }
 
 /** Human-readable elapsed wait duration from a real timestamp, or null when timestamp is missing/invalid. */
@@ -396,6 +442,10 @@ export function buildProjectFeatureRows({
   for (const tryRow of activeTryRows) {
     if (tryRow.projectId.toLowerCase() !== pid) continue;
     const norm = normalizeFeatureName(tryRow.label);
+    const same = rows.find(row => normalizeFeatureName(row.name) === norm);
+    if (same && (same.state === "built, not live yet" || same.state === "idle")) {
+      Object.assign(same, { state: "try it", dotTone: FEATURE_DOT["try it"], rank: FEATURE_RANK["try it"], href: tryRow.href, tryRow });
+    }
     if (!norm || seenNames.has(norm)) continue;
     push({
       key: `try:${tryRow.id}`,

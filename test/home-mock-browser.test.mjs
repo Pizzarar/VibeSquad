@@ -13,6 +13,9 @@ import {
   HOME_FEATURES_VISIBLE,
   homeLimitsRows,
   recentAwayEntries,
+  plainMergeText,
+  buildHomePortfolio,
+  homeTryLabel,
   resolveProjectStatusLine,
 } from "../src/homePortfolio.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
@@ -94,7 +97,28 @@ test("recentAwayEntries flattens and sorts digest changes newest first", () => {
     ],
   };
   const rows = recentAwayEntries(digest, 5);
-  assert.deepEqual(rows.map(r => r.text), ["Newer change merged", "Older check passed"]);
+  assert.deepEqual(rows.map(r => r.text), ["Newer change merged"], "an agent's own check report is not news");
+});
+
+test("Home names builds and merges in plain words, never by branch, commit or reviewer id", () => {
+  const units = [{ unit: "hub-fin-try", feature: "Try page finished", landedAt: Date.parse("2026-12-22T11:00:00Z") },
+    { unit: "hub-old", feature: "Old thing", landedAt: Date.parse("2026-12-01T11:00:00Z") }];
+  assert.equal(plainMergeText("Merge hub-fin-join2: page update 2, steady chat (@vibesquad hub-fin-join2)"), "Page update 2, steady chat");
+  assert.equal(plainMergeText("Merge hub-fin-try: x (@vibesquad)", units), "Try page finished");
+  assert.equal(plainMergeText("Merged fix 6efa61cd7 reviewer rn-7f81ab22 idea-3586"), "Merged fix");
+  assert.equal(plainMergeText(""), "");
+  const v = (label, id = label, createdAt = "2026-12-22T10:00:00Z") => ({ kind: "version", versionId: id, label, status: "ready", createdAt, href: "http://x/", contextRefs: [], evidence: [], verdicts: [] });
+  assert.equal(homeTryLabel(v("hub-fin-try @ 46a6b12f7"), units), "Try page finished");
+  assert.equal(homeTryLabel(v("preview hub-newlook-join3@5ef55b7f")), "Newlook join3");
+  assert.equal(homeTryLabel(v("pv_my0vyx75_35d0dd")), "New build");
+  assert.equal(homeTryLabel(v("120ms parry buffer")), "120ms parry buffer");
+  const digest = { since: "2026-12-22T00:00:00Z", projects: [{ projectId: "alpha", name: "Alpha", status: {}, playable: [v("hub-fin-try @ 46a6b12f7", "a"), v("hub-fin-try @ 56a6b12f7", "b", "2026-12-22T12:00:00Z")],
+    changes: [{ plan: null, entries: [{ kind: "merge", at: "2026-12-22T11:00:05Z", text: "Merge hub-fin-try: x (@v)" }] }] }] };
+  const byProject = new Map([["alpha", units]]);
+  assert.deepEqual(recentAwayEntries(digest, 5, byProject).map(r => `${r.text} ${r.what}`), ["Try page finished went live"], "one row per feature, nothing older than the visit");
+  const { active } = buildHomePortfolio(digest, [], {}, Date.parse("2026-12-22T13:00:00Z"), undefined, byProject);
+  assert.equal(active.length, 1);
+  assert.match(active[0].id, /"b"/, "the newest build of a feature is the one to try");
 });
 
 test("formatWaitingDuration formats valid elapsed waits and returns null for invalid input", () => {
@@ -575,7 +599,7 @@ for (const theme of ["dark", "light"]) {
 
       // Ready to try, While you were away, Limits populated from real feeds
       assert.equal(await home.getByRole("region", { name: "Ready to try" }).getByRole("link", { name: "Try it" }).count(), 2);
-      assert.equal(await home.getByRole("region", { name: "While you were away" }).locator("li").count(), 3);
+      assert.equal(await home.getByRole("region", { name: "While you were away" }).locator("li").count(), 1);
       assert.equal(await page.getByTestId("home-limits-panel").locator(".home-mock-limit-row").count(), 3);
 
       const firstLimit = page.getByTestId("home-limits-panel").locator(".home-mock-limit-row").first();
@@ -841,7 +865,7 @@ test("Home final-mock shows honest fallbacks when feeds are empty", { skip }, as
     assert.equal(await page.getByTestId("home-kpi-promised").locator(".home-mock-kpi-num").innerText(), "—");
     assert.equal(await page.getByTestId("home-mock-spend").count(), 0);
     await home.getByText("Nothing needs you right now").waitFor();
-    await home.getByText("No recent updates recorded.").waitFor();
+    await home.getByText("Nothing went live in the last day.").waitFor();
   });
 });
 

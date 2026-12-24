@@ -121,12 +121,10 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
         onRetry={() => setRequest(value => value + 1)}
         decideRows={decideRows}
         badgeCount={badgeCount}
-        active={active}
-        discovery={discovery}
+        history={history}
         watch={watch}
         showAllTry={showAllTry}
         setShowAllTry={setShowAllTry}
-        moreTry={moreTry}
         record={record}
         restoredFocus={restoredFocus}
         views={views}
@@ -226,12 +224,10 @@ type HomeMockViewProps = {
   onRetry: () => void;
   decideRows: DecideEntry[];
   badgeCount: number | null;
-  active: HomeTryRow[];
-  discovery: HomeTryRow[];
+  history: ReturnType<typeof readTryHistory>;
   watch: ReturnType<typeof buildHomePortfolio>["watch"];
   showAllTry: boolean;
   setShowAllTry: (value: boolean | ((prev: boolean) => boolean)) => void;
-  moreTry: number;
   record: (row: HomeTryRow, action: "openedAt" | "restoredAt") => void;
   restoredFocus: React.MutableRefObject<string | null>;
   views: TeamView[];
@@ -249,8 +245,8 @@ type HomeMockViewProps = {
 };
 
 function HomeMockView({
-  schedulerFeed, digest, error, onRetry, decideRows, badgeCount, active, discovery, watch,
-  showAllTry, setShowAllTry, moreTry, record, restoredFocus,
+  schedulerFeed, digest, error, onRetry, decideRows, badgeCount, history, watch,
+  showAllTry, setShowAllTry, record, restoredFocus,
   views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject,
   onOpenLane, onOpenAttention, onOpenAttentionRow, onOpenMain, decideCountsByProject,
 }: HomeMockViewProps) {
@@ -289,7 +285,10 @@ function HomeMockView({
   const feedUnavailable = !schedulerFeed || (schedulerFeed.error && !scheduler);
   const promised = useMemo(() => computePromisedProgress(scheduler), [scheduler]);
   const totalSpend = useMemo(() => computePortfolioSpend(scheduler), [scheduler]);
-  const awayEntries = useMemo(() => recentAwayEntries(digest, 5), [digest]);
+  const units = useMemo(() => new Map([...statuses.byProject].map(([id, entry]) => [id, entry.status?.history?.units ?? []] as const)), [statuses.byProject]);
+  const awayEntries = useMemo(() => recentAwayEntries(digest, 5, units), [digest, units]);
+  const { active, discovery } = useMemo(() => buildHomePortfolio(digest, [], history, now, undefined, units), [digest, history, now, units]);
+  const moreTry = active.length - HOME_TRY_VISIBLE;
   const limitRows = useMemo(() => {
     const boxes = providerBoxes(usage.data?.providers, now);
     return homeLimitsRows(boxes, 4);
@@ -574,14 +573,13 @@ function HomeMockView({
             {awayEntries.length > 0 ? (
               <ul className="home-mock-list">
                 {awayEntries.map(entry => {
-                  const tone = entry.kind === "merge" ? "mint" : /block/i.test(entry.text) ? "pink" : "cyan";
                   return (
                     <li className="home-mock-away-row" key={entry.key}>
                       <button type="button" className="home-mock-lane-btn" title={`Open ${entry.projectName}`} onClick={() => onOpenProject(entry.projectId)}>
-                        <span className="home-mock-dot" data-tone={tone} aria-hidden="true" />
+                        <span className="home-mock-dot" data-tone="mint" aria-hidden="true" />
                         <span>
                           <strong>{entry.text}</strong>{" "}
-                          <span className="home-mock-away-meta">{entry.projectName}</span>
+                          <span className="home-mock-away-meta">{entry.what}, {entry.projectName}</span>
                         </span>
                       </button>
                     </li>
@@ -590,7 +588,7 @@ function HomeMockView({
               </ul>
             ) : (
               <p className="home-mock-empty">
-                {digest ? "No recent updates recorded." : error ? "Updates unavailable." : "Loading recent updates…"}
+                {digest ? "Nothing went live in the last day." : error ? "Updates unavailable." : "Loading recent updates…"}
               </p>
             )}
           </section>
