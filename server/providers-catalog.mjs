@@ -11,7 +11,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { updateJsonFile } from "./file-lock.mjs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, mkdtempSync, writeFileSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, mkdtempSync, writeFileSync, statSync } from "node:fs";
 import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,6 +41,7 @@ import { readEarnedTrust } from "./earned-trust.mjs";
 import { addInboxCardsAsync, readInboxCards, significantTokenOverlap, triageInboxCardsAsync } from "./inbox.mjs";
 import { BUG_LANE_FALLBACK_IDS } from "./lane-pure.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
+import { MISSING, parsePackedRefs, safeRefName } from "./git-refs-fs.mjs";
 import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { normalizeUsageSubscriptions, readJsonFileWithBom, SUBSCRIPTION_POOL_IDS, vibesquadHome, writeSettingsAtomic } from "./user-settings.mjs";
 import { normalizeWfLabel } from "./wf-label.mjs";
@@ -1577,24 +1578,53 @@ function gitDirsFs(root) {
     if (!m) return null;
     gitDir = resolve(root, m[1].trim());
   } else if (!st.isDirectory()) return null;
-  let commonDir = gitDir;
-  try { commonDir = resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim()); } catch { /* not a linked worktree */ }
-  return { gitDir, commonDir };
+  const common = readInsideFs(gitDir, "commondir")?.trim();
+  if (common === "") return null; // empty or half-written: unknown
+  return { gitDir, commonDir: common ? resolve(gitDir, common) : gitDir };
+}
+
+/** Real path of `rel` under a git folder, undefined when it isn't there. Throws when a link leads out of the folder. */
+function insidePathFs(base, rel) {
+  const p = join(base, rel);
+  let real;
+  try { real = realpathSync(p); } catch (e) {
+    if (MISSING.has(e?.code) && !lstatSync(p, { throwIfNoEntry: false })) return undefined;
+    throw e; // unreadable, or a link to nothing
+  }
+  if (!real.startsWith(realpathSync(base) + sep)) throw new Error(`leaves the git folder: ${rel}`);
+  return real;
+}
+
+/** Text of a file under a git folder, undefined when it isn't there; any other error throws (the caller answers null). */
+function readInsideFs(base, rel) {
+  const p = insidePathFs(base, rel);
+  if (p === undefined) return undefined;
+  try { return readFileSync(p, "utf8"); } catch (e) {
+    if (MISSING.has(e?.code)) return undefined;
+    throw e;
+  }
+}
+
+const packedRefsCache = new Map(); // packed-refs real path -> { stamp, refs }: polled per request, and it can be large
+function packedRefsFs(commonDir) {
+  const p = insidePathFs(commonDir, "packed-refs");
+  if (p === undefined) return new Map();
+  const st = statSync(p, { bigint: true });
+  const stamp = `${st.ino}|${st.size}|${st.mtimeNs}|${st.ctimeNs}`;
+  const hit = packedRefsCache.get(p);
+  if (hit?.stamp === stamp) return hit.refs;
+  const refs = parsePackedRefs(readFileSync(p, "utf8"));
+  if (packedRefsCache.size >= 2 * MAX_SQUAD_REPOS) packedRefsCache.clear();
+  packedRefsCache.set(p, { stamp, refs });
+  return refs;
 }
 
 /** One ref's sha: loose first, then packed-refs. */
 function readRefShaFs(commonDir, ref) {
-  if (ref.split("/").some((p) => p === ".." || p === "." || p === "")) return null;
-  let loose = null;
-  try { loose = readFileSync(join(commonDir, ref), "utf8").trim(); } catch { /* not a loose ref */ }
-  if (loose !== null) return SHA_RE.test(loose) ? loose.toLowerCase() : null; // a symref or junk: let git decide
-  let packed = "";
-  try { packed = readFileSync(join(commonDir, "packed-refs"), "utf8"); } catch { return null; }
-  for (const line of packed.split("\n")) {
-    const [sha, name] = line.trim().split(" ");
-    if (name === ref && SHA_RE.test(sha)) return sha.toLowerCase();
-  }
-  return null;
+  if (!safeRefName(ref)) return null;
+  const loose = readInsideFs(commonDir, ref)?.trim();
+  if (loose !== undefined) return SHA_RE.test(loose) ? loose.toLowerCase() : null; // a symref or junk: let git decide
+  return packedRefsFs(commonDir).get(ref) ?? null;
 }
 
 const pooledRefresh = new Map(); // normalised root -> in-flight refresh (single-flight per repo)

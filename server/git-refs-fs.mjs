@@ -11,13 +11,14 @@
 // both as a loose file and from a readable packed-refs is reported as missing (left out of the Map, like for-each-ref).
 //
 // providers-catalog.mjs readHeadShaFs (part A) is a sync, HEAD-only sibling with the same "null when unsure" rule; it
-// stays sync because its callers (warmPooledMergedUnits, refreshRepoMergedUnits) call it inline. Keep the two in step.
+// stays sync because its callers (warmPooledMergedUnits, refreshRepoMergedUnits) call it inline. It shares safeRefName,
+// MISSING and parsePackedRefs from here. Keep the two in step.
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
-const MISSING = new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
+export const MISSING = new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
 const MAX_HOPS = 5;
 
 /** Thrown inside this module when the files can't answer safely; the exported functions turn it into null. */
@@ -45,7 +46,7 @@ async function present(p) {
 }
 
 /** A ref name safe to join onto a git dir: HEAD or refs/..., no empty/./.. segments, no backslash, colon or .lock suffix. */
-function safeRefName(name) {
+export function safeRefName(name) {
   if (name === "HEAD") return true;
   if (typeof name !== "string" || !name.startsWith("refs/") || /[\\:\0]/.test(name) || name.endsWith(".lock")) return false;
   return name.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
@@ -227,8 +228,12 @@ export async function readHeadFs(dirs) {
 async function packedRefs(commonDir) {
   if (await present(path.join(commonDir, "packed-refs.lock"))) throw new Unsure("packed-refs.lock");
   const text = await readIfPresent(path.join(commonDir, "packed-refs"));
+  return text === undefined ? new Map() : parsePackedRefs(text);
+}
+
+/** packed-refs text -> Map name -> sha; throws on a malformed line. Shared with the sync reader in providers-catalog.mjs. */
+export function parsePackedRefs(text) {
   const map = new Map();
-  if (text === undefined) return map;
   for (const line of text.split(/\r?\n/)) {
     if (!line || line[0] === "#") continue;
     if (line[0] === "^") {
