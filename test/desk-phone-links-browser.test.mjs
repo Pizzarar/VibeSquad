@@ -140,7 +140,8 @@ test("idea-3574 (c): once teams load, a missing worker shows gone message; when 
     await empty1.waitFor({ timeout: 10_000 });
     assert.match(await empty1.innerText(), /That worker isn't running anymore\./);
     assert.match(await empty1.innerText(), /Tap Back to pick another\./, "gone state must point to existing Back button");
-    assert.match(await p1.getByTestId("phone-worker-head").innerText(), /rn-ghost/, "raw id title left alone");
+    assert.match(await p1.getByTestId("phone-worker-head").innerText(), /Worker not found/, "gone worker title replaces raw id");
+    assert.ok(!(await p1.getByTestId("phone-worker-head").innerText()).includes("rn-ghost"), "gone worker title hides raw id");
     await p1.close();
 
     // Failed /api/teams -> must NOT claim worker is gone; shows error + Retry + visible non-green health dot.
@@ -399,7 +400,7 @@ test("M1: failed /api/teams shows Retry (>=44px) on worker link and plain /, rec
   });
 });
 
-test("m3: worker gone opened from Decide points to Back to Decide and keeps raw id title", { skip, timeout: 60_000 }, async (t) => {
+test("m3: worker gone opened from Decide points to Back to Decide and shows Worker not found", { skip, timeout: 60_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     let agents = [...AGENTS];
     const { page } = await openPage({
@@ -423,7 +424,8 @@ test("m3: worker gone opened from Decide points to Back to Decide and keeps raw 
     const empty = page.getByTestId("phone-empty");
     await empty.waitFor({ timeout: 10_000 });
     assert.match(await empty.innerText(), /Tap Back to Decide to pick another\./);
-    assert.match(await page.getByTestId("phone-worker-head").innerText(), /rn-ghost/);
+    assert.match(await page.getByTestId("phone-worker-head").innerText(), /Worker not found/);
+    assert.ok(!(await page.getByTestId("phone-worker-head").innerText()).includes("rn-ghost"));
     await page.close();
   });
 });

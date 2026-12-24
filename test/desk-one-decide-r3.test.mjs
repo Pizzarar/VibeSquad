@@ -361,7 +361,7 @@ test("F5: group header wording matches pill scope when chat/proposal/offscreen a
     await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 10_000 });
     await page.waitForFunction(() => document.querySelector('[data-testid="boring-decision-pill-alpha"] .boring-decision-pill-count')?.textContent === "2", { timeout: 10_000 });
     const alphaLabel = await page.getByTestId("boring-decision-squad-alpha").locator(".boring-decision-squad-count").innerText();
-    assert.equal(alphaLabel, "1 decision here (2 total)");
+    assert.equal(alphaLabel, "1 decision here (2 total: 1 proposal)");
     const betaLabel = await page.getByTestId("boring-decision-squad-beta").locator(".boring-decision-squad-count").innerText();
     assert.equal(betaLabel, "1 decision");
   });

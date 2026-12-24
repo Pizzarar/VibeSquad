@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { useDeviceRole } from "./userName";
+import { getDeviceRole, getLocalReadOnly, useDeviceRole, useLocalReadOnly } from "./userName";
 import { useSkin } from "./useSkin";
 import { openBriefEditor } from "./pinActions";
 import {
@@ -52,6 +52,8 @@ export type ProposalApplyViewProps = {
   phoneApproval?: PhoneApproval | null;
   /** New look on a wide screen: everyday words, no id, revision or lane. Wording and button style only. */
   plain?: boolean;
+  /** True when local read-only cancelled a pending apply before anything was sent. */
+  cancelledByReadOnly?: boolean;
   /** The revision the owner reviewed, when it differs from item.proposal.revision. */
   reviewed?: ApplyProposal;
   onApply?: () => void;
@@ -78,7 +80,7 @@ const fieldLabel = (f: string) => f.startsWith("cap:") ? `Cap ${f.slice(4)}` : F
 
 /** Presentational card: all states render from props so they can be tested with fixtures. */
 export function ProposalApplyView(props: ProposalApplyViewProps) {
-  const { item, owner, phase = "idle", remainingSec = 0, error, failure = "apply", reviewed, phoneApproval, plain = false } = props;
+  const { item, owner, phase = "idle", remainingSec = 0, error, failure = "apply", reviewed, phoneApproval, plain = false, cancelledByReadOnly = false } = props;
   const { proposal, authorizationState: state } = item;
   const laneNote = plain ? "" : laneMismatchNote(props.callerLane, item);
   const stale = isStaleReview(reviewed, proposal);
@@ -150,8 +152,10 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
           ) : <p className="muted" data-testid="proposal-apply-rev-only">{plain ? "It was saved again, but nothing you read here changed." : "Only the revision number changed."}</p>}
         </div>
       )}
-      {controls.reason && <p className="proposal-apply-reason muted" data-testid="proposal-apply-reason">{controls.reason}</p>}
-      {waiting && !toastHost && undoStatus}
+      {cancelledByReadOnly
+        ? <p role="status" className="proposal-apply-reason" data-testid="proposal-apply-reason">Read-only turned on. Nothing was approved.</p>
+        : controls.reason && <p className="proposal-apply-reason muted" data-testid="proposal-apply-reason">{controls.reason}</p>}
+      {owner && waiting && !toastHost && undoStatus}
       {toastHost && createPortal(
         <div className="shell-v2-phone-undo" style={{ "--shell-v2-undo-duration": `${APPLY_DELAY_MS}ms` } as CSSProperties}>
           {undoStatus}{undo}
@@ -189,7 +193,10 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   /** False once the proposal no longer needs the owner (authorized, or the authorize just landed). Mid-Undo stays true. */
   onActionable?: (actionable: boolean) => void;
 }) {
-  const owner = useDeviceRole() === "owner";
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const owner = role === "owner" && !readOnly;
+  const canAuthorizeNow = () => getDeviceRole() === "owner" && !getLocalReadOnly();
   const phoneApproval = useContext(PhoneProposalApprovalContext);
   const plain = useSkin() && !phoneApproval;
   const [item, setItem] = useState<ApplyItem>();
@@ -199,6 +206,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   const [error, setError] = useState("");
   const [failure, setFailure] = useState<ApplyFailure>("apply");
   const [dismissed, setDismissed] = useState(false);
+  const [cancelledByReadOnly, setCancelledByReadOnly] = useState(false);
   const win = useRef<ReturnType<typeof createApplyWindow>>(undefined);
   const latest = useRef(createLatest());
 
@@ -216,11 +224,21 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
 
   useEffect(() => {
     let live = true;
-    setError(""); setItem(undefined); setReviewed(undefined); setPhase("idle"); setDismissed(false);
+    setError(""); setItem(undefined); setReviewed(undefined); setPhase("idle"); setDismissed(false); setCancelledByReadOnly(false);
     load().then((v) => { if (live && v) setReviewed(v.proposal); },
       (e: Error) => { if (live) { setPhase("error"); setError(e.message); } });
     return () => { live = false; latest.current.invalidate(); win.current?.dispose(); };
   }, [load]);
+
+  useEffect(() => {
+    if (!owner && win.current?.active) {
+      win.current.dispose();
+      setPhase("idle");
+      if (readOnly || role === "read-only") setCancelledByReadOnly(true);
+    } else if (owner) {
+      setCancelledByReadOnly(false);
+    }
+  }, [owner, readOnly, role]);
 
   const actionable = !item || (item.authorizationState !== "authorized" && phase !== "done");
   useEffect(() => { onActionable?.(actionable); }, [actionable]);  // eslint-disable-line react-hooks/exhaustive-deps
@@ -231,19 +249,32 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   </section>;
 
   const apply = () => {
-    if (!owner || phase === "sending" || win.current?.active) return;
+    if (!canAuthorizeNow() || phase === "sending" || win.current?.active) return;
     setFailure("apply");
+    setCancelledByReadOnly(false);
     const req = buildAuthorizeRequest(item, reviewed, teamId);
     if (!req.ok) { setPhase("error"); setError(req.error); return; }
     win.current?.dispose();
+    let blocked = false;
+    let blockedByReadOnly = false;
     win.current = createApplyWindow({
       onTick: setRemaining,
       send: async () => {
+        if (!canAuthorizeNow()) {
+          blocked = true;
+          blockedByReadOnly = getLocalReadOnly() || getDeviceRole() === "read-only";
+          return;
+        }
         setPhase("sending");
         // Bound to the revision the owner reviewed; the server rejects it if the file moved on.
         await post(req.path, req.body);
       },
       onDone: async (result) => {
+        if (blocked) {
+          setPhase("idle");
+          if (blockedByReadOnly) setCancelledByReadOnly(true);
+          return;
+        }
         if (result.ok) { setPhase("done"); try { await load(); } catch { /* keep the last view */ } return; }
         setPhase("error"); setError(result.error);
         try { await load(); } catch { /* keep the last view */ }  // surfaces a stale revision as a diff
@@ -253,8 +284,10 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     if (win.current.start()) setPhase("waiting");
   };
   const revoke = async () => {
+    if (!canAuthorizeNow() || phase === "sending") return;
     const req = buildRevokeRequest(item, teamId);
     setFailure("revoke");
+    setCancelledByReadOnly(false);
     setPhase("sending");
     try { await post(req.path, req.body); }
     catch (e) { setPhase("error"); setError((e as Error).message); return; }
@@ -262,10 +295,10 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     try { await load(); } catch { /* revoked; the view refreshes on next load */ }
   };
   return (
-    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} failure={failure} reviewed={reviewed} callerLane={laneId} phoneApproval={phoneApproval} plain={plain}
+    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} failure={failure} reviewed={reviewed} callerLane={laneId} phoneApproval={phoneApproval} plain={plain} cancelledByReadOnly={cancelledByReadOnly}
       onApply={apply}
-      onUndo={() => { if (win.current?.undo()) setPhase("idle"); }}
-      onReview={() => { setReviewed(item.proposal); setPhase("idle"); setError(""); }}
+      onUndo={() => { if (win.current?.undo()) { setPhase("idle"); setCancelledByReadOnly(false); } }}
+      onReview={() => { setReviewed(item.proposal); setPhase("idle"); setError(""); setCancelledByReadOnly(false); }}
       onRevoke={revoke}
       onOpen={() => openBriefEditor({ squadId: teamId, laneId: item.laneId, initialView: "all" })}
       onNotNow={() => { setDismissed(true); onDismiss?.(); }} />
