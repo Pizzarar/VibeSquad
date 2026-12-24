@@ -42,6 +42,7 @@ import {
   type DeviceInfo,
   type PanePhase,
 } from "./phonePaneLogic";
+import { PhoneDeployCard } from "./PhoneDeployCard";
 import "./phone-pane.css";
 
 const HTTP_TIMEOUT_MS = 10_000;
@@ -142,7 +143,7 @@ function guidanceForPhase(phase: PanePhase): { title: string; lead?: string; ste
   }
 }
 
-export function PhonePane(_props: { project?: string; screenId?: string; artifactId?: string }) {
+export function PhonePane(props: { project?: string; screenId?: string; artifactId?: string }) {
   const codecsSupport = useMemo(
     () =>
       checkWebCodecsSupport({
@@ -1138,6 +1139,10 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
                   </p>
                 </div>
               </section>
+            )}
+
+            {isValidDeviceId(selectedId) && (
+              <PhoneDeployCard deviceId={selectedId} project={props.project} />
             )}
 
             <section className="pp-card">

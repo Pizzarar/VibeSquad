@@ -201,7 +201,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(240px, 340px);
   gap: 10px;
-  overflow: auto;
+  overflow: hidden;
 }
 
 .pp-stage {
@@ -392,6 +392,8 @@
   gap: 10px;
   min-width: 0;
   min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .pp-guide {
@@ -612,6 +614,149 @@
   text-overflow: ellipsis;
 }
 
+.pp-deploy-form {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pp-deploy-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 4px;
+  border: 1px solid var(--pp-line);
+  background: var(--pp-inset);
+  min-width: 0;
+}
+
+.pp-deploy-box-ok {
+  border-color: var(--pp-mint);
+  background: var(--pp-mint-bg);
+}
+
+.pp-deploy-box-warn {
+  border-color: var(--pp-amber);
+  background: var(--pp-amber-bg);
+}
+
+.pp-deploy-box-err {
+  border-color: var(--pp-coral);
+  background: var(--pp-coral-bg);
+}
+
+.pp-deploy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pp-deploy-status {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--pp-tx);
+  min-width: 0;
+}
+
+.pp-deploy-box-ok .pp-deploy-status {
+  color: var(--pp-mint);
+}
+
+.pp-deploy-box-warn .pp-deploy-status {
+  color: var(--pp-amber);
+}
+
+.pp-deploy-box-err .pp-deploy-status {
+  color: var(--pp-coral);
+}
+
+.pp-deploy-branch-meta {
+  font-size: 12px;
+  color: var(--pp-tx2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pp-deploy-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.pp-deploy-step {
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  padding: 3px 4px;
+  border-radius: 3px;
+  border: 1px solid var(--pp-line);
+  background: var(--pp-p2);
+  color: var(--pp-tx3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pp-deploy-step.is-done {
+  border-color: var(--pp-mint);
+  background: var(--pp-mint-bg);
+  color: var(--pp-mint);
+}
+
+.pp-deploy-step.is-active {
+  border-color: var(--pp-sky);
+  background: var(--pp-p3);
+  color: var(--pp-tx);
+}
+
+.pp-deploy-msg {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--pp-tx);
+}
+
+.pp-deploy-missing {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--pp-tx);
+}
+
+.pp-deploy-details-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pp-deploy-details {
+  margin: 0;
+  width: 100%;
+  max-height: 160px;
+  overflow: auto;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--pp-line);
+  background: var(--pp-inset);
+  color: var(--pp-tx2);
+  font: 11.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 @container pp (max-width: 680px) {
   .pp-bar {
     flex-wrap: wrap;
@@ -621,6 +766,15 @@
     grid-template-columns: minmax(0, 1fr);
     padding: 8px;
     gap: 8px;
+    overflow: auto;
+  }
+
+  .pp-panel {
+    overflow: visible;
+  }
+
+  .pp-deploy-steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .pp-stage {
@@ -677,6 +831,15 @@
     grid-template-columns: minmax(0, 1fr);
     padding: 8px;
     gap: 8px;
+    overflow: auto;
+  }
+
+  .pp-panel {
+    overflow: visible;
+  }
+
+  .pp-deploy-steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .pp-stage {

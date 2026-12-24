@@ -1,0 +1,249 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildDeployStatusAnnouncement,
+  buildDeploySteps,
+  describeDeployFailure,
+  describeDeployPhase,
+  formatBuildSource,
+  formatElapsedMs,
+  formatShortCommit,
+  isActiveDeployPhase,
+  isTerminalDeployPhase,
+  isValidJobId,
+  isValidProjectSlug,
+  parseBranchSuggestions,
+  parseDeployJob,
+  parseDeployJobResponse,
+  sanitizeErrorDetails,
+  shouldAcceptDeployResponse,
+  shouldPollDeploy,
+} from "../src/phoneDeployLogic.ts";
+
+const SAMPLE_JOB = {
+  jobId: "dep_abcd1234",
+  deviceId: "dev_fakeemulator01",
+  project: "vibesquad",
+  ref: "unit-and-phone-p5b",
+  slug: "unit-and-phone-p5b",
+  sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+  target: "x86_64",
+  phase: "building",
+  reusedApk: false,
+  startedAt: "2026-12-24T20:00:00.000Z",
+  updatedAt: "2026-12-24T20:00:12.000Z",
+  finishedAt: null,
+  code: null,
+  error: null,
+};
+
+test("parseDeployJob validates untrusted server JSON and strips control characters", () => {
+  const parsed = parseDeployJob({
+    ...SAMPLE_JOB,
+    ref: "master\x00\x07",
+    error: "line 1\x1b[31m\x00\nline 2",
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.jobId, "dep_abcd1234");
+  assert.equal(parsed.deviceId, "dev_fakeemulator01");
+  assert.equal(parsed.ref, "master");
+  assert.equal(parsed.sha, "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678");
+  assert.equal(parsed.phase, "building");
+  assert.equal(parsed.reusedApk, false);
+  assert.equal(parsed.error?.includes("\x00"), false);
+  assert.equal(parsed.error?.includes("\n"), true);
+
+  assert.equal(parseDeployJob(null), null);
+  assert.equal(parseDeployJob({ ...SAMPLE_JOB, jobId: "../bad" }), null);
+  assert.equal(parseDeployJob({ ...SAMPLE_JOB, deviceId: "bad" }), null);
+  assert.equal(parseDeployJob({ ...SAMPLE_JOB, phase: "unknown_phase" }), null);
+  assert.equal(parseDeployJob({ ...SAMPLE_JOB, ref: "" }), null);
+
+  assert.deepEqual(parseDeployJobResponse({ job: null }), { job: null });
+  assert.equal(parseDeployJobResponse({ job: SAMPLE_JOB })?.job?.jobId, "dep_abcd1234");
+  assert.equal(parseDeployJobResponse("bad"), null);
+});
+
+test("parseBranchSuggestions parses try-builds options and deduplicates", () => {
+  const suggestions = parseBranchSuggestions({
+    ok: true,
+    options: [
+      { ref: "master", title: "Latest finished work", landed: true },
+      { ref: "unit-and-phone-p5b", title: "Phone branch deploy\x00" },
+      { ref: "master", title: "Duplicate" },
+      { ref: "", title: "Empty ref" },
+      null,
+    ],
+  });
+  assert.deepEqual(suggestions, [
+    { ref: "master", title: "Latest finished work", landed: true },
+    { ref: "unit-and-phone-p5b", title: "Phone branch deploy", landed: false },
+  ]);
+  assert.deepEqual(parseBranchSuggestions(null), []);
+  assert.equal(isValidJobId("dep_abc12345"), true);
+  assert.equal(isValidJobId("job_abc12345"), false);
+  assert.equal(isValidProjectSlug("vibesquad"), true);
+  assert.equal(isValidProjectSlug("../etc"), false);
+});
+
+test("phase classification, labels, steps, commit formatting, and elapsed time use plain words", () => {
+  assert.equal(isActiveDeployPhase("queued"), true);
+  assert.equal(isActiveDeployPhase("building"), true);
+  assert.equal(isActiveDeployPhase("launching"), true);
+  assert.equal(isActiveDeployPhase("done"), false);
+  assert.equal(isTerminalDeployPhase("done"), true);
+  assert.equal(isTerminalDeployPhase("failed"), true);
+  assert.equal(isTerminalDeployPhase("cancelled"), true);
+  assert.equal(isTerminalDeployPhase("installing"), false);
+
+  const forbidden = /\b(slug|sha|toolchain|scratch|queued|preparing|installing|launching)\b/i;
+  for (const phase of ["queued", "preparing", "building", "installing", "launching", "done", "failed", "cancelled"]) {
+    const label = describeDeployPhase(phase);
+    assert.ok(label.length > 0);
+    // Avoid internal terms like slug/sha/toolchain/scratch/queued/preparing/launching
+    assert.equal(/\b(slug|sha|toolchain|scratch|queued|preparing|launching)\b/i.test(label), false, `phase ${phase}: ${label}`);
+  }
+  assert.equal(forbidden.test(formatBuildSource(true)), false);
+  assert.equal(formatBuildSource(true), "Reused saved build");
+  assert.equal(formatBuildSource(false), "New build");
+  assert.equal(formatShortCommit(SAMPLE_JOB.sha), "a1b2c3d");
+  assert.equal(formatShortCommit("not-a-hash"), null);
+
+  assert.equal(formatElapsedMs("2026-12-24T20:00:00.000Z", Date.parse("2026-12-24T20:00:07.500Z")), "7s");
+  assert.equal(formatElapsedMs("2026-12-24T20:00:00.000Z", Date.parse("2026-12-24T20:02:05.000Z")), "2m 05s");
+  assert.equal(
+    formatElapsedMs("2026-12-24T20:00:00.000Z", Date.parse("2026-12-24T20:05:00.000Z"), "2026-12-24T20:00:42.000Z"),
+    "42s",
+  );
+
+  const stepsBuilding = buildDeploySteps("building", false);
+  assert.deepEqual(
+    stepsBuilding.map((s) => s.state),
+    ["done", "active", "pending", "pending"],
+  );
+  const stepsReused = buildDeploySteps("installing", true);
+  assert.equal(stepsReused[1].label, "Saved build");
+  assert.deepEqual(
+    stepsReused.map((s) => s.state),
+    ["done", "done", "active", "pending"],
+  );
+  assert.deepEqual(
+    buildDeploySteps("done", false).map((s) => s.state),
+    ["done", "done", "done", "done"],
+  );
+});
+
+test("describeDeployFailure maps MISSING_TOOLCHAIN, CANCELLED_INSTALL_IN_FLIGHT, INTERRUPTED, and build/install errors", () => {
+  const missing = describeDeployFailure({
+    code: "MISSING_TOOLCHAIN",
+    error: "Cannot build Android preview APK: missing Android SDK; Android NDK",
+    missing: ["Android SDK (set ANDROID_HOME/ANDROID_SDK_ROOT)", "Android NDK\x00"],
+    status: 503,
+  });
+  assert.equal(missing.title, "This computer can't build Android apps yet");
+  assert.deepEqual(missing.missingItems, [
+    "Android SDK (set ANDROID_HOME/ANDROID_SDK_ROOT)",
+    "Android NDK",
+  ]);
+  assert.ok(missing.details?.includes("Cannot build Android preview APK"));
+
+  // Fallback parsing when missing array is omitted
+  const missingFallback = describeDeployFailure({
+    code: "MISSING_TOOLCHAIN",
+    error: "Cannot build Android preview APK: missing JDK (set JAVA_HOME); Rust target x86_64-linux-android",
+    status: 503,
+  });
+  assert.equal(missingFallback.title, "This computer can't build Android apps yet");
+  assert.deepEqual(missingFallback.missingItems, [
+    "JDK (set JAVA_HOME)",
+    "Rust target x86_64-linux-android",
+  ]);
+
+  const inFlight = describeDeployFailure({
+    code: "CANCELLED_INSTALL_IN_FLIGHT",
+    error: "deploy cancelled while install was in progress",
+  });
+  assert.equal(inFlight.tone, "warn");
+  assert.ok(inFlight.title.includes("Cancelled"));
+  assert.ok(inFlight.nextStep.includes("installing"));
+  assert.ok(inFlight.details);
+
+  const interrupted = describeDeployFailure({
+    code: "INTERRUPTED",
+    error: "deploy interrupted by server shutdown",
+  });
+  assert.equal(interrupted.tone, "warn");
+  assert.ok(interrupted.title.includes("restarted"));
+  assert.ok(interrupted.nextStep.includes("Start it again"));
+
+  const buildFail = describeDeployFailure({
+    code: "BUILD_FAILED",
+    error: "error[E0425]: cannot find value",
+  });
+  assert.equal(buildFail.tone, "err");
+  assert.equal(buildFail.title, "The app could not be built");
+  assert.equal(buildFail.details, "error[E0425]: cannot find value");
+
+  const authFail = describeDeployFailure({ status: 403, error: "owner only" });
+  assert.equal(authFail.title, "Access refused");
+});
+
+test("shouldPollDeploy and shouldAcceptDeployResponse gate polling and ignore stale device answers", () => {
+  const activeJob = parseDeployJob(SAMPLE_JOB);
+  const doneJob = parseDeployJob({ ...SAMPLE_JOB, phase: "done" });
+
+  assert.equal(shouldPollDeploy({ job: activeJob, selectedDeviceId: "dev_fakeemulator01", isVisible: true, isMounted: true }), true);
+  assert.equal(shouldPollDeploy({ job: activeJob, selectedDeviceId: "dev_fakeemulator01", isVisible: false, isMounted: true }), false);
+  assert.equal(shouldPollDeploy({ job: activeJob, selectedDeviceId: "dev_fakeemulator01", isVisible: true, isMounted: false }), false);
+  assert.equal(shouldPollDeploy({ job: activeJob, selectedDeviceId: "dev_fakeemulator02", isVisible: true, isMounted: true }), false);
+  assert.equal(shouldPollDeploy({ job: doneJob, selectedDeviceId: "dev_fakeemulator01", isVisible: true, isMounted: true }), false);
+  assert.equal(shouldPollDeploy({ job: null, selectedDeviceId: "dev_fakeemulator01", isVisible: true, isMounted: true }), false);
+
+  assert.equal(
+    shouldAcceptDeployResponse({
+      responseDeviceId: "dev_fakeemulator01",
+      currentDeviceId: "dev_fakeemulator01",
+      requestSeq: 3,
+      currentSeq: 3,
+      job: activeJob,
+    }),
+    true,
+  );
+  // Stale request sequence rejected
+  assert.equal(
+    shouldAcceptDeployResponse({
+      responseDeviceId: "dev_fakeemulator01",
+      currentDeviceId: "dev_fakeemulator01",
+      requestSeq: 2,
+      currentSeq: 3,
+      job: activeJob,
+    }),
+    false,
+  );
+  // Device switched before response arrived
+  assert.equal(
+    shouldAcceptDeployResponse({
+      responseDeviceId: "dev_fakeemulator01",
+      currentDeviceId: "dev_fakeemulator02",
+      requestSeq: 3,
+      currentSeq: 3,
+      job: activeJob,
+    }),
+    false,
+  );
+  // Job belongs to another device
+  assert.equal(
+    shouldAcceptDeployResponse({
+      responseDeviceId: "dev_fakeemulator02",
+      currentDeviceId: "dev_fakeemulator02",
+      requestSeq: 3,
+      currentSeq: 3,
+      job: activeJob,
+    }),
+    false,
+  );
+
+  assert.ok(buildDeployStatusAnnouncement(doneJob, null).includes("Opened unit-and-phone-p5b on the phone"));
+  assert.equal(sanitizeErrorDetails("a\x00b\nc\x07d"), "a b\nc d");
+});
