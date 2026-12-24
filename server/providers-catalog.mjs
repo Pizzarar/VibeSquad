@@ -1674,8 +1674,9 @@ function refreshRepoMergedUnits(r, now, readHead) {
 /** heap-stall-1114 / idea-518: fills the per-repo merged-unit cache with async git so the request path never spawns
  * synchronously (usageSteps runs readPooledMergedUnits with spawn: false). Inside the 15 s TTL a repo is skipped
  * unless its HEAD or pushed tip (read from the .git files, no spawn) moved; a lapsed TTL with an unchanged HEAD just re-stamps it. */
-async function warmPooledMergedUnits(home, now = Date.now, { readHead = readHeadShaFs } = {}) {
+async function warmPooledMergedUnits(home, now = Date.now, { readHead = readHeadShaFs, signal } = {}) {
   for (const r of readSquadRepos(home, now)) {
+    if (signal?.aborted) return;
     const hc = repoHeadCheck.get(normRepoKey(r.root));
     if (hc && now() - hc.at < HEAD_CHECK_TTL_MS) {
       const fsHead = readHead(r.root);
@@ -4991,8 +4992,9 @@ function agentLogSources(dir, liveNames, arch) {
 
 /** Brings usageFiles (agent logs) and logLineFiles (vs logs) up to date without holding the loop; returns the agent files folded (path -> entry).
  * A budget check may run beside a warm-up: each file is folded in one synchronous step, so whichever gets there first reads it
- * and the other only stats it. No log is read twice. */
-async function warmUsageCaches(home, { forBudget = false, retryMove = true } = {}) {
+ * and the other only stats it. No log is read twice.
+ * An aborted `signal` ends the read early and leaves the archive listing not folded, so the next request finishes it. */
+async function warmUsageCaches(home, { forBudget = false, retryMove = true, signal } = {}) {
   const homeDir = home || vibesquadHome();
   const warmed = new Map();
   if (isForbiddenRealHome(homeDir)) return warmed;
@@ -5011,10 +5013,12 @@ async function warmUsageCaches(home, { forBudget = false, retryMove = true } = {
   }
   if (!arch.folded && arch.names.length) archiveFolds += 1;
   for (let i = 0; i < toStat.length; i += USAGE_STAT_BATCH) {
+    if (signal?.aborted) return warmed;
     const files = toStat.slice(i, i + USAGE_STAT_BATCH).map((x) => x.file);
     const stats = await Promise.all(files.map((f) => statAsync(f).catch(() => null)));
     let sliceStart = performance.now();
     for (let k = 0; k < files.length; k++) {
+      if (signal?.aborted) return warmed;
       const s = stats[k];
       if (!s) continue;
       const cur = usageFiles.get(files[k]);
@@ -5043,7 +5047,7 @@ async function warmUsageCaches(home, { forBudget = false, retryMove = true } = {
   const liveLogs = new Set(logFiles);
   const homePrefix = homeDir + sep;
   for (const k of [...logLineFiles.keys()]) if (k.startsWith(homePrefix) && !liveLogs.has(k)) logLineFiles.delete(k); // log removed: forget it (as usageFiles does)
-  for (const file of logFiles) { while (!logLinesStep(file, LOG_WARM_SLICE_BYTES)) await yieldLoop(); await yieldLoop(); } // 6 MB cold = ~200 ms in one go
+  for (const file of logFiles) { while (!signal?.aborted && !logLinesStep(file, LOG_WARM_SLICE_BYTES)) await yieldLoop(); if (signal?.aborted) return warmed; await yieldLoop(); } // 6 MB cold = ~200 ms in one go
   return warmed;
 }
 
@@ -5150,31 +5154,34 @@ const usageResults = new Map(); // request key -> { at, value }
 let usageQueue = Promise.resolve(); // one computation at a time: the sliced steps share the module caches
 
 /** The read phase of a rollup: folds the logs and refreshes git history into the module caches. Only reads; returns the folded files. */
-async function warmUsageInputs({ home, now, git } = {}) {
-  const warmed = await warmUsageCaches(home);
-  if (!git) {
-    await warmPooledMergedUnits(home, now); // an injected git (tests) keeps the sync single-repo path
-    await warmRouteChangedAt(now);
+async function warmUsageInputs({ home, now, git, signal } = {}) {
+  const warmed = await warmUsageCaches(home, { signal });
+  if (!git && !signal?.aborted) {
+    await warmPooledMergedUnits(home, now, { signal }); // an injected git (tests) keeps the sync single-repo path
+    if (!signal?.aborted) await warmRouteChangedAt(now);
   }
   return warmed;
 }
 
 /** Runs only the read phase, in the same queue as getUsageAsync, so the next rollup starts from warm caches. It never adds
- * anything up: no ledger write, no usage review. A request that arrives meanwhile waits for this read instead of repeating it. */
+ * anything up: no ledger write, no usage review. A request that arrives meanwhile waits for this read instead of repeating it.
+ * Aborting opts.signal ends the read at the next pause (it resolves); what was read so far stays cached. */
 export function warmUsageOnce(opts = {}) {
-  const p = usageQueue.then(async () => { await warmUsageInputs(opts); });
+  const p = usageQueue.then(async () => { if (!opts.signal?.aborted) await warmUsageInputs(opts); });
   usageQueue = p.catch(() => {});
   return p;
 }
 
 const USAGE_WARM_DELAY_MS = 5_000; // lets the server answer its first page loads before ~40 s of background reading
-/** Boot: one background warmUsageOnce() after `delayMs`. A failure is logged and the first Usage open reads the logs itself. */
+/** Boot: one background warmUsageOnce() after `delayMs`. A failure is logged and the first Usage open reads the logs itself.
+ * stop() cancels the timer and ends a read in progress. */
 export function startUsageWarm({ delayMs = USAGE_WARM_DELAY_MS, warm = warmUsageOnce, log = (m) => console.warn(m) } = {}) {
+  const ac = new AbortController();
   const timer = setTimeout(async () => {
-    try { await warm(); } catch (err) { log(`usage warm-up failed: ${err?.message ?? err}`); }
+    try { await warm({ signal: ac.signal }); } catch (err) { log(`usage warm-up failed: ${err?.message ?? err}`); }
   }, delayMs);
   timer.unref?.();
-  return { stop: () => clearTimeout(timer) };
+  return { stop: () => { clearTimeout(timer); ac.abort(); } };
 }
 
 /** getUsage() for request paths: warm caches off the loop, then the aggregate in slices. Same result as getUsage(opts). */
