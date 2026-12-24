@@ -5,7 +5,7 @@ import { directionOf, laneControllerOf } from "./teams-file.mjs";
 import { findBugLane, findLaneInRegistry, isHubLane } from "./identity.mjs";
 import { isWriterRole, lookupRole } from "./role-route.mjs";
 import { assertAuthorizedPromise } from "./proposals.mjs";
-import { checkpoint, emit, fail, findWork, mutate, projectInfo, projectPause, readSchedulerState, same, storedRunId, teams } from "./studio-scheduler.mjs";
+import { assertWaveWorkPromise, checkpoint, emit, fail, findWork, isWaveWork, mutate, projectInfo, projectPause, readSchedulerState, same, storedRunId, teams } from "./studio-scheduler.mjs";
 import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
 
 export const AUTONOMY_LIVE = true;
@@ -130,6 +130,9 @@ export function checkActiveCapacity(state, w, opts, cfg) {
     const code = auth.code ?? autonomyRefusal(policy, w, auth);
     if (overBudget(state, config, w.project, w, auth.promise)) refuseSpendCap();
     if (code) throw Object.assign(new Error(code), { code, status: 409 });
+  } else if (w.promiseRef) {
+    const auth = authorization(w, opts, cfg);
+    if (!auth.code && overBudget(state, config, w.project, w, auth.promise)) refuseSpendCap();
   }
 }
 
@@ -505,8 +508,10 @@ export function checkStudioSpawnGate(opts = {}) {
     const team = opts.team || opts.callerTeam;
     const policy = projectPolicy(cfg, team);
     // One pause rule (projectPause). A corrupt state file still lets the registry's own pause reasons refuse.
-    let state = null;
-    try { state = readSchedulerState(opts); } catch { /* refused below as STUDIO_STATE_INVALID */ }
+    let state = opts.state ?? null;
+    if (!state) {
+      try { state = readSchedulerState(opts); } catch { /* refused below as STUDIO_STATE_INVALID */ }
+    }
     if (team && projectPause(record(state?.projects) ? state : { projects: {} }, cfg, team).paused) return refuse("PROJECT_PAUSED");
     // Legacy lanes kick by lane alone. With direction set, bind a TASKS or
     // inbox item to its own work rather than a sibling's eligible slot.
@@ -514,7 +519,8 @@ export function checkStudioSpawnGate(opts = {}) {
     const { workId, kind, promiseRef } = kickItem ?? opts;
     if (!requiresPromise && kind === "idea" && !workId && !promiseRef && !policy.autonomy) return allow;
     if (!state || !record(state.projects) || !record(state.work) || !record(state.pending) ||
-        (state.slots !== undefined && !Array.isArray(state.slots))) return refuse("STUDIO_STATE_INVALID");
+        (state.slots !== undefined && !Array.isArray(state.slots)) ||
+        (state.waves !== undefined && !record(state.waves))) return refuse("STUDIO_STATE_INVALID");
     for (const [id, w] of Object.entries(state.work)) {
       if (w?.workId !== id || !["deliver", "explore"].includes(w.kind) || typeof w.lane !== "string" ||
           !record(state.projects[w.project.toLowerCase()])) return refuse("STUDIO_STATE_INVALID");
@@ -564,6 +570,13 @@ export function checkStudioSpawnGate(opts = {}) {
     if (opts.dispatchAttempt) {
       const w = findWork(state, workId);
       const d = w.dispatch;
+      if (isWaveWork(state, w, { targetBranch: d?.targetBranch })) {
+        try {
+          assertWaveWorkPromise(state, w, undefined, { targetBranch: d?.targetBranch, attemptId: opts.dispatchAttempt });
+        } catch (err) {
+          return refuse(err?.code || "WAVE_EPOCH_STALE");
+        }
+      }
       const step = d?.attempts.at(-1);
       if (!matches(w) || !w.promiseRef || !w.authRevision || d?.revision !== w.authRevision || d.status === "needs-owner" ||
           step?.id !== opts.dispatchAttempt || step.agentId || step.outcome || w.nextAction !== d.nextAction ||
@@ -578,6 +591,16 @@ export function checkStudioSpawnGate(opts = {}) {
       const granted = step.runId ?? null;
       if (granted !== storedRunId(state, team) ||
           (opts.controllerRun !== undefined && (opts.controllerRun || null) !== granted)) return refuse("CONTROLLER_STALE");
+    } else if (workId && Object.hasOwn(state.work, workId)) {
+      const explicitWork = state.work[workId];
+      const targetBranch = opts.targetBranch ?? explicitWork.dispatch?.targetBranch;
+      if (isWaveWork(state, explicitWork, { targetBranch })) {
+        try {
+          assertWaveWorkPromise(state, explicitWork, undefined, { targetBranch });
+        } catch (err) {
+          return refuse(err?.code || "WAVE_EPOCH_STALE");
+        }
+      }
     }
     const candidates = active.filter(matches);
     if (candidates.length > 1 && role !== "kick") return refuse("WORK_ID_REQUIRED");
@@ -627,4 +650,13 @@ export function checkStudioSpawnGate(opts = {}) {
   } catch {
     return refuse("STUDIO_STATE_INVALID");
   }
+}
+
+/**
+ * State-locked spawn gate check (M1): used by before("agent.create") so wave epoch / spawnClaim re-checks
+ * serialize through mutate() (studio-scheduler state file lock) without ever entering withWaveMutex.
+ */
+export function checkStudioSpawnGateLocked(opts = {}) {
+  return mutate("spawn-check", { project: opts.team || opts.callerTeam || null, workId: opts.workId }, opts, state =>
+    checkStudioSpawnGate({ ...opts, state }));
 }

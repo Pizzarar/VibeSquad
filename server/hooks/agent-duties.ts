@@ -78,7 +78,7 @@ import {
   ROUTE_OVERRIDE_ENV,
   ROUTE_OVERRIDE_LABEL,
   ROUTE_STAMP_LABELS,
-  assertStudioSpawn,
+  assertStudioSpawnLocked,
   cappedFamilies,
   reviewRouteAvailability,
   formatMainCheckoutWriterRefusal,
@@ -5068,7 +5068,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // `active` cannot turn the plain dispatch into a slot-gated NO_STUDIO_SLOT refusal.
         const inferredWork = !promiseRefSupplied(studioPromise) &&
           (reqLabels[WORK_ID_INFERRED_LABEL] === "1" || env?.[WORK_ID_INFERRED_ENV] === "1");
-        const studioWork = assertStudioSpawn({
+        const studioWork = await assertStudioSpawnLocked({
           callerRole: studioCaller?.role, callerTeam: studioCaller?.team, callerLane: studioCaller?.lane,
           callerIsHub: studioCaller?.overlord || undefined, callerTeams: currentTeams(),
           profile: writerTarget, targetRole: key,
