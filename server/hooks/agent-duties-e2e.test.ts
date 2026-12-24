@@ -190,6 +190,7 @@ function harness(
     snapStatusOverride?: (id: string) => string | null | undefined;
     sweepArchiveBatchSize?: number;
     sweepArchiveBatchPauseMs?: number;
+    onSetLabels?: (id: string, labels: Record<string, string>) => void;
     onArchive?: (id: string) => void;
     watchSets?: false | Record<string, any>;
   },
@@ -229,6 +230,7 @@ function harness(
     ...(opts.sweepArchiveBatchPauseMs !== undefined ? { sweepArchiveBatchPauseMs: opts.sweepArchiveBatchPauseMs } : {}),
     ...(opts.watchSets !== undefined ? { watchSets: opts.watchSets } : {}),
     setLabels: async (agentId: string, labels: Record<string, string>, name?: string) => {
+      opts.onSetLabels?.(agentId, labels);
       setLabelsCalls.push({ agentId, labels, name });
       const a = agents.get(agentId);
       if (a) {
@@ -3433,6 +3435,150 @@ test(
         .filter((e) => e.type === "metric" && String(e.text).includes("worker-auto-archive-bulk"));
       assert.equal(bulk.length, 1);
       assert.ok(String(bulk[0].text).includes("count=2 workers=0 retired=0 leads=2"));
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "Hub463 M1: sweep keeps leads, Buddies, and workers with an open owner ask (label or log) and fails closed if asks are unreadable",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const d15 = new Date(now - 15 * 86400_000).toISOString();
+    const d10 = new Date(now - 10 * 86400_000).toISOString();
+    const d9 = new Date(now - 9 * 86400_000).toISOString();
+    const d8 = new Date(now - 8 * 86400_000).toISOString();
+    writeFileSync(join(vsHome, "teams.json"), JSON.stringify({
+      teams: [
+        {
+          id: "alpha",
+          name: "Alpha",
+          lanes: [
+            { id: "hub", hub: true },
+            { id: "l-label" },
+            { id: "l-log" },
+            { id: "l-answered" },
+            { id: "l-worker" },
+          ],
+        },
+        {
+          id: "broken",
+          name: "Broken",
+          lanes: [{ id: "hub", hub: true }, { id: "feat" }],
+        },
+      ],
+    }));
+    mkdirSync(join(vsHome, "teams", "alpha"), { recursive: true });
+    writeFileSync(join(vsHome, "teams", "alpha", "log.jsonl"), [
+      JSON.stringify({ ts: d10, agent: "lead-log", lane: "l-log", type: "needs-you", text: "Ship option A or B?" }),
+      JSON.stringify({ ts: d10, agent: "worker-log", lane: "l-worker", type: "needs-you", text: "Need key?" }),
+      JSON.stringify({ ts: d10, agent: "lead-answered", lane: "l-answered", type: "needs-you", text: "Old ask" }),
+      JSON.stringify({ ts: d9, agent: "you", lane: "l-answered", type: "you", text: "Go with A" }),
+    ].join("\n") + "\n");
+    // Unreadable open asks for squad "broken": corrupt decision-owners.json (fail closed).
+    mkdirSync(join(vsHome, "teams", "broken"), { recursive: true });
+    writeFileSync(join(vsHome, "teams", "broken", "decision-owners.json"), "{corrupt");
+
+    const mk = (id: string, team: string, lane: string, role: string, extra: Record<string, any> = {}) => ({
+      id, title: id, cwd: briefRoot, status: "idle", updatedAt: d15,
+      labels: { team, lane, role, ...(extra.labels ?? {}) },
+      ...extra,
+    });
+    const agents = new Map<string, any>([
+      ["hub-lead", mk("hub-lead", "alpha", "hub", "lead")],
+      ["lead-label", mk("lead-label", "alpha", "l-label", "lead", { labels: { team: "alpha", lane: "l-label", role: "lead", "needs-you": "Approve?" } })],
+      ["buddy-label", mk("buddy-label", "alpha", "l-label", "brainstorm", { labels: { team: "alpha", lane: "l-label", role: "brainstorm", "needs-you": "Pick one" } })],
+      ["worker-label", mk("worker-label", "alpha", "l-worker", "worker", { updatedAt: d8, labels: { team: "alpha", lane: "l-worker", role: "worker", "needs-you": "Confirm?" } })],
+      ["lead-log", mk("lead-log", "alpha", "l-log", "lead")],
+      ["worker-log", mk("worker-log", "alpha", "l-worker", "worker", { updatedAt: d8 })],
+      ["lead-answered", mk("lead-answered", "alpha", "l-answered", "lead")],
+      ["broken-lead", mk("broken-lead", "broken", "feat", "lead")],
+      ["broken-worker", mk("broken-worker", "broken", "feat", "worker", { updatedAt: d8 })],
+    ]);
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("hub-lead"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(rep.archive.map((a: any) => a.id), ["lead-answered"], "only the answered-ask lead archives");
+      assert.deepEqual(
+        rep.kept["needs-attention"].map((a: any) => a.id).sort(),
+        ["buddy-label", "lead-label", "lead-log", "worker-label", "worker-log"],
+        "all agents with open label or logged owner asks are kept",
+      );
+      assert.deepEqual(
+        rep.kept["unverified-snapshot"].map((a: any) => a.id).sort(),
+        ["broken-lead", "broken-worker"],
+        "unreadable open asks fail closed",
+      );
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "Hub463 M2 & L2: skip archive if marker write fails, and clear marker if archive fails or sweep aborts",
+  withEnv(async ({ briefRoot }) => {
+    const now = Date.now();
+    const old = new Date(now - 10 * 86400_000).toISOString();
+    const agents = new Map<string, any>([
+      ["lead", { id: "lead", title: "lead", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-mark-fail", { id: "w-mark-fail", title: "w-mark-fail", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+      ["w-arch-fail", { id: "w-arch-fail", title: "w-arch-fail", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+      ["w-abort", { id: "w-abort", title: "w-abort", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+      ["w-after-abort", { id: "w-after-abort", title: "w-after-abort", cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "feat", role: "worker" } }],
+    ]);
+    let stopRef: (() => void) | undefined;
+    const h = harness(agents, {
+      briefRoot,
+      onSetLabels: (id, labels) => {
+        if (id === "w-mark-fail" && labels["vs.auto-archived"] === "1") {
+          throw new Error("runner label write failed");
+        }
+        if (id === "w-abort" && labels["vs.auto-archived"] === "1") {
+          // Simulate shutdown/abort right after marker write, before archiveAgent runs.
+          stopRef?.();
+        }
+      },
+      onArchive: (id) => {
+        if (id === "w-arch-fail") throw new Error("runner archive failed");
+      },
+    });
+    stopRef = h.stop;
+    try {
+      await h.onTurnEnded(agents.get("lead"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(rep.archive, [], "none of the failing/aborted workers archived");
+      assert.deepEqual(h.archivedIds, [], "archiveAgent never succeeded; w-mark-fail and w-abort never called archiveAgent");
+      assert.equal(agents.get("w-mark-fail").labels["vs.auto-archived"], undefined, "M2: failed marker leaves agent unarchived");
+      assert.equal(agents.get("w-arch-fail").labels["vs.auto-archived"], "", "L2: failed archive clears auto-archived marker");
+      assert.equal(agents.get("w-abort").labels["vs.auto-archived"], "", "L2: abort after marker write clears auto-archived marker");
+      assert.equal(agents.get("w-after-abort").labels["vs.auto-archived"], undefined, "aborted sweep stops before next agent");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "Hub463 L3: sweep skips aged idle workers with bgHeld and keeps their lane lead",
+  withEnv(async ({ briefRoot }) => {
+    const now = Date.now();
+    const d15 = new Date(now - 15 * 86400_000).toISOString();
+    const agents = new Map<string, any>([
+      ["hub-lead", { id: "hub-lead", title: "hub-lead", cwd: briefRoot, status: "idle", updatedAt: d15, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-held", { id: "w-held", title: "w-held", cwd: briefRoot, status: "idle", bgHeld: true, updatedAt: d15, labels: { team: "vibesquad", lane: "feat-alpha", role: "worker" } }],
+      ["lead-held-lane", { id: "lead-held-lane", title: "lead-held-lane", cwd: briefRoot, status: "idle", updatedAt: d15, labels: { team: "vibesquad", lane: "feat-alpha", role: "lead" } }],
+      ["w-idle", { id: "w-idle", title: "w-idle", cwd: briefRoot, status: "idle", updatedAt: d15, labels: { team: "vibesquad", lane: "feat-beta", role: "worker" } }],
+    ]);
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("hub-lead"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(rep.archive.map((a: any) => a.id), ["w-idle"], "only non-bgHeld aged worker archives");
+      assert.deepEqual(rep.kept["not-idle"].map((a: any) => a.id).sort(), ["lead-held-lane", "w-held"], "bgHeld worker and its lane lead are kept");
+      assert.equal(agents.get("w-held").archivedAt, undefined);
     } finally {
       h.stop?.();
     }

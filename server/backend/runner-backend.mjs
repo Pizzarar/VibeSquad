@@ -1760,7 +1760,18 @@ export class RunnerBackend {
     try {
       return await post();
     } catch (err) {
-      if (!/not running/.test(String(err?.message ?? err)) || !(await revive())) throw err;
+      if (!/not running/.test(String(err?.message ?? err))) throw err;
+      let revived;
+      try {
+        revived = await revive();
+      } catch (revErr) {
+        if (revErr?.code === "LEAD_ALREADY_LIVE" && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {
+          const delivered = await this.sendAgentPrompt(revErr.winnerId, text, { ...opts, skipRedirect: true });
+          return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo: revErr.winnerId };
+        }
+        throw revErr;
+      }
+      if (!revived) throw err;
       return await post();
     }
   }

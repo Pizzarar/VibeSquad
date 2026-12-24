@@ -244,13 +244,26 @@ test('C: reviving auto-archived leads in one lane reuses resolveLeadWinner and n
       backend.sendAgentPrompt(oldLead.id, 'hi-old'),
       backend.sendAgentPrompt(winLead.id, 'hi-win'),
     ]);
-    assert.equal(results[0].status, 'rejected');
-    assert.match(String(results[0].reason?.message), /LEAD_ALREADY_LIVE|winning lead|already the live lead/);
     assert.equal(results[1].status, 'fulfilled');
+    if (results[0].status === 'rejected') {
+      assert.match(String(results[0].reason?.message), /LEAD_ALREADY_LIVE|winning lead|already the live lead/);
+    } else {
+      assert.equal(results[0].value?.redirectedTo, winLead.id, 'L4: if winner revived first, owner send redirects to live winner');
+    }
     assert.ok((await backend.fetchAgent(oldLead.id)).agent.archivedAt, 'losing lead stays archived');
     assert.equal((await backend.fetchAgent(winLead.id)).agent.archivedAt, null, 'winning lead revived');
-    // Sending to the loser while the winner is live stays refused and keeps only one live lead.
-    await assert.rejects(() => backend.sendAgentPrompt(oldLead.id, 'again'), (e) => e.code === 'LEAD_ALREADY_LIVE');
+    // L4: owner send (no senderId) to an auto-archived old lead while a newer live lead exists delivers once to the live lead.
+    const redirected = await backend.sendAgentPrompt(oldLead.id, 'owner-followup', { owner: true });
+    assert.equal(redirected?.redirectedTo, winLead.id, 'returns redirectedTo live lead');
+    assert.ok((await backend.fetchAgent(oldLead.id)).agent.archivedAt, 'old lead stays archived');
+    const winOutputs = (await backend.getAgentTimeline(winLead.id))
+      .filter((e) => e.item?.type === 'assistant_message' && e.item?.text === 'echo:owner-followup');
+    assert.equal(winOutputs.length, 1, 'owner message delivered exactly once to the live lead');
+    const oldOutputs = (await backend.getAgentTimeline(oldLead.id))
+      .filter((e) => e.item?.type === 'assistant_message' && e.item?.text === 'echo:owner-followup');
+    assert.equal(oldOutputs.length, 0, 'old lead never received the redirected message');
+    // Non-redirecting send (skipRedirect: true) still refuses with LEAD_ALREADY_LIVE.
+    await assert.rejects(() => backend.sendAgentPrompt(oldLead.id, 'again', { skipRedirect: true }), (e) => e.code === 'LEAD_ALREADY_LIVE');
     assert.ok((await backend.fetchAgent(oldLead.id)).agent.archivedAt);
   } finally {
     runner.shutdown();

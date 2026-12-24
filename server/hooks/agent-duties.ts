@@ -1,4 +1,6 @@
 import { formatSkillIndex, listSkills } from "../vs-skills.mjs";
+import { collectOpenDecisions } from "../decisions.mjs";
+import { ownerNeedsYouOf } from "../token-flag-text.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { consumeGrant, isGrantRef } from "../review-override-grants.mjs";
@@ -2562,6 +2564,7 @@ interface AgentSnap {
   lastUserMessageAt?: string;
   lastTurnAt?: string;
   requiresAttention?: boolean;
+  bgHeld?: boolean;
   pendingPermissions?: unknown[];
   archivedAt?: string | null;
   internal?: boolean;
@@ -7694,10 +7697,34 @@ ${detail}` : text, refs: [d.setId] };
         const retiredCutoff = now - RETIRED_AGE_OUT_MS;
         const leadBuddyCutoff = now - LEAD_BUDDY_AGE_OUT_MS;
         const roleOf = (labels: Labels) => String(labels.role ?? "").trim().toLowerCase();
-        const idle = (a: AgentSnap) => ["idle", "closed"].includes(String(a.status ?? "").toLowerCase());
-        const isActive = (a: AgentSnap) => ACTIVE_STATUSES.has(String(a.status ?? "").toLowerCase());
+        const idle = (a: AgentSnap) => ["idle", "closed"].includes(String(a.status ?? "").toLowerCase()) && a.bgHeld !== true;
+        const isActive = (a: AgentSnap) => ACTIVE_STATUSES.has(String(a.status ?? "").toLowerCase()) || a.bgHeld === true;
         const hasPendingPermission = (a: AgentSnap) => Boolean(a.pendingPermissions?.length);
         const blocked = (a: AgentSnap) => a.requiresAttention || a.pendingPermissions?.length;
+        const loadOpenAskAskers = async (team: string, rosterList: AgentSnap[], cache: Map<string, Set<string> | null>): Promise<Set<string> | null> => {
+          const key = team.toLowerCase();
+          if (cache.has(key)) return cache.get(key) ?? null;
+          const teamDef = teams.find((t) => String(t.id ?? "").toLowerCase() === key) ?? { id: team, name: team };
+          try {
+            const items = await collectOpenDecisions({
+              teams,
+              selectedTeams: [teamDef],
+              agents: rosterList,
+              now,
+              homeDir: baseDir(),
+              maxItems: Infinity,
+              strict: true,
+            });
+            const askers = new Set<string>(items.map((it: any) => String(it?.askerId ?? "")).filter(Boolean));
+            cache.set(key, askers);
+            return askers;
+          } catch (err) {
+            log(`worker sweep open-asks read failed for ${team}: ${err}`);
+            cache.set(key, null);
+            return null;
+          }
+        };
+        const openAskCache = new Map<string, Set<string> | null>();
         const laneKeyOf = (team: string, lane: string) => `${team.toLowerCase()}\0${lane.toLowerCase()}`;
         const agentLaneKey = (x: AgentSnap): string | null => {
           const w = teamOf(x.labels, x.cwd);
@@ -7773,6 +7800,21 @@ ${detail}` : text, refs: [d.setId] };
           if (isLeadOrBuddy ? isLaneWatched(a, where, watchScope, watchedLanes) : watchScope.refs.has(a.id)) {
             keep("watched");
             continue;
+          }
+          if (ownerNeedsYouOf(a, now)) {
+            keep("needs-attention");
+            continue;
+          }
+          if (where?.team) {
+            const openAskers = await loadOpenAskAskers(where.team, agents, openAskCache);
+            if (openAskers === null) {
+              keep("unverified-snapshot");
+              continue;
+            }
+            if (openAskers.has(a.id)) {
+              keep("needs-attention");
+              continue;
+            }
           }
           if (isLeadOrBuddy) {
             const lk = where?.team && where?.lane ? laneKeyOf(teamIdOf(where.team, teams), where.lane) : null;
@@ -7934,6 +7976,7 @@ ${detail}` : text, refs: [d.setId] };
             }
             watchScope = refreshed;
             let batchWatchedLanes = watchedLanesOf(agents, watchScope);
+            const batchOpenAskCache = new Map<string, Set<string> | null>();
             batches++;
             const batch = candidates.slice(start, start + batchSize);
             for (const c of batch) {
@@ -7949,6 +7992,10 @@ ${detail}` : text, refs: [d.setId] };
                 report.kept["unverified-snapshot"].push(c.item);
                 continue;
               }
+              if (ownerNeedsYouOf(fresh, now)) {
+                report.kept["needs-attention"].push(c.item);
+                continue;
+              }
               // M2: re-read the roster for the duet check right before archiving (fail closed if unreadable).
               if (isDuetDirector(fresh.labels)) {
                 const painter = await liveDuetPainter(paseo, fresh);
@@ -7957,6 +8004,7 @@ ${detail}` : text, refs: [d.setId] };
                   continue;
                 }
               }
+              let openAskRoster = agents;
               if (c.kind === "lead") {
                 const freshRoster = await workerRoster(paseo).catch(() => null);
                 if (!freshRoster) {
@@ -7964,6 +8012,7 @@ ${detail}` : text, refs: [d.setId] };
                   continue;
                 }
                 const freshList = [...freshRoster.values()];
+                openAskRoster = freshList;
                 batchWatchedLanes = watchedLanesOf(freshList, watchScope);
                 if (isLaneWatched(fresh, c.where, watchScope, batchWatchedLanes)) {
                   report.kept.watched.push(c.item);
@@ -7982,15 +8031,38 @@ ${detail}` : text, refs: [d.setId] };
               } else {
                 if (!idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > c.at) continue;
               }
-              if (lifetime.signal.aborted) break;
-              if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {
-                await deps.setLabels(c.a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${c.a.id}: ${err}`));
+              if (c.where?.team) {
+                const openAskers = await loadOpenAskAskers(c.where.team, openAskRoster, batchOpenAskCache);
+                if (openAskers === null) {
+                  report.kept["unverified-snapshot"].push(c.item);
+                  continue;
+                }
+                if (openAskers.has(c.a.id)) {
+                  report.kept["needs-attention"].push(c.item);
+                  continue;
+                }
               }
               if (lifetime.signal.aborted) break;
+              if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {
+                try {
+                  await deps.setLabels(c.a.id, { [AUTO_ARCHIVED_LABEL]: "1" });
+                } catch (err) {
+                  log(`auto-archive marker failed for ${c.a.id}: ${err}`);
+                  continue;
+                }
+              }
+              const clearMarker = async () => {
+                await deps.setLabels(c.a.id, { [AUTO_ARCHIVED_LABEL]: "" }).catch((err: unknown) => log(`auto-archive marker rollback failed for ${c.a.id}: ${err}`));
+              };
+              if (lifetime.signal.aborted) {
+                await clearMarker();
+                break;
+              }
               try {
                 await deps.archiveAgent(c.a.id);
               } catch (err) {
                 log(`worker sweep archive failed for ${c.a.id}: ${err}`);
+                await clearMarker();
                 continue;
               }
               if (c.aged) {
