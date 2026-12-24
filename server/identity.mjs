@@ -260,11 +260,80 @@ export function resolveLaneQuery(laneQuery, teams = loadTeamsRegistry(), preferT
   return isRemovedLane(res.lane) ? { team: res.team, lane: res.lane, stale: true } : { team: res.team, lane: res.lane };
 }
 
+const registryIndexCache = new WeakMap();
+
+function countTeamLanes(teams) {
+  let n = 0;
+  for (let i = 0; i < teams.length; i++) n += teams[i]?.lanes?.length ?? 0;
+  return n;
+}
+
+function getRegistryIndex(teams) {
+  if (!Array.isArray(teams)) return null;
+  const lanesLen = countTeamLanes(teams);
+  const cached = registryIndexCache.get(teams);
+  if (cached && cached.len === teams.length && cached.lanesLen === lanesLen) return cached;
+  const byIdOrAlias = new Map();
+  const byName = new Map();
+  const teamsByKey = new Map();
+  const add = (map, raw, entry) => {
+    const k = String(raw ?? "").toLowerCase();
+    if (!k) return;
+    let bucket = map.get(k);
+    if (!bucket) map.set(k, (bucket = []));
+    bucket.push(entry);
+  };
+  for (let i = 0; i < teams.length; i++) {
+    const team = teams[i];
+    if (!team) continue;
+    const tid = String(team.id ?? "").toLowerCase();
+    const tname = String(team.name ?? "").toLowerCase();
+    if (tid && !teamsByKey.has(tid)) teamsByKey.set(tid, team);
+    if (tname && !teamsByKey.has(tname)) teamsByKey.set(tname, team);
+    const lanes = team.lanes || [];
+    for (let j = 0; j < lanes.length; j++) {
+      const lane = lanes[j];
+      const entry = { team, lane };
+      add(byIdOrAlias, lane.id, entry);
+      if (Array.isArray(lane.aliases)) {
+        for (let k = 0; k < lane.aliases.length; k++) add(byIdOrAlias, lane.aliases[k], entry);
+      }
+      add(byName, lane.name, entry);
+    }
+  }
+  const idx = { len: teams.length, lanesLen, byIdOrAlias, byName, teamsByKey };
+  registryIndexCache.set(teams, idx);
+  return idx;
+}
+
+function pickFirstLive(hits, isPref) {
+  if (!hits || !hits.length) return null;
+  let firstPref = null;
+  let firstOtherLive = null;
+  for (let i = 0; i < hits.length; i++) {
+    const h = hits[i];
+    const pref = isPref(h.team);
+    const live = !isRemovedLane(h.lane);
+    if (pref) {
+      if (live) return h;
+      if (!firstPref) firstPref = h;
+    } else if (live && !firstOtherLive) {
+      firstOtherLive = h;
+    }
+  }
+  return firstOtherLive ?? firstPref ?? hits[0] ?? null;
+}
+
 function lookupLane(laneQuery, teams, preferTeamId) {
   const q = String(laneQuery ?? "").trim().replace(/^@+/, "").trim().toLowerCase();
   if (!q) return null;
   const pref = String(preferTeamId ?? "").trim().toLowerCase();
   const isPref = (t) => Boolean(pref) && (String(t.id ?? "").toLowerCase() === pref || String(t.name ?? "").toLowerCase() === pref);
+  const idx = getRegistryIndex(teams);
+  if (idx) {
+    const byId = pickFirstLive(idx.byIdOrAlias.get(q), isPref) ?? pickFirstLive(idx.byName.get(q), isPref);
+    return byId ?? resolveLaneCode(q, teams, isPref);
+  }
   const orderedTeams = pref ? [...teams.filter(isPref), ...teams.filter((t) => !isPref(t))] : teams;
   // First match in Squad order, but a live lane beats a removed one.
   const firstLive = (match) => {
@@ -350,6 +419,8 @@ export function formatLaneHandle(laneIdOrQuery, teams = loadTeamsRegistry()) {
 export function findTeamInRegistry(teamQuery, teams = loadTeamsRegistry()) {
   const q = String(teamQuery ?? "").trim().toLowerCase();
   if (!q) return null;
+  const idx = getRegistryIndex(teams);
+  if (idx) return idx.teamsByKey.get(q) ?? null;
   for (const team of teams) {
     if (String(team.id ?? "").toLowerCase() === q || String(team.name ?? "").toLowerCase() === q) {
       return team;

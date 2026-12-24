@@ -3262,17 +3262,19 @@ export class Runner {
   // scan (every log folded from byte 0) never blocks POST /agents, input, SSE or health behind it. Concurrent callers
   // share one in-flight scan. Returns { ids, agents }: ids is re-read after the scan and any agent created mid-scan is
   // folded in, so the two can't diverge.
-  statusAllAsync(sliceMs = 8) {
-    if (this._scan) return this._scan;
-    this._scan = (async () => {
+  statusAllAsync(sliceMs = 8, { includeArchived = true } = {}) {
+    const slot = includeArchived ? '_scan' : '_scanLive';
+    if (this[slot]) return this[slot];
+    this[slot] = (async () => {
       const agents = [];
       const seen = new Set();
       let t0 = Date.now();
       const visit = (id) => {
         seen.add(id);
+        if (!includeArchived && this._foldClean.has(id) && this._rosterWatch && this.folds.get(id)?.archivedAt) return;
         let s = null;
         try { s = this.status(id, { scan: true }); } catch { /* unreadable log: left out, like a failed per-id GET */ }
-        if (s) agents.push(s);
+        if (s && (includeArchived || !s.archivedAt)) agents.push(s);
       };
       for (const id of this.store.ids()) {
         visit(id);
@@ -3281,8 +3283,8 @@ export class Runner {
       const ids = this.store.ids();
       for (const id of ids) if (!seen.has(id)) visit(id); // created during the scan (cheap: new logs are tiny)
       return { ids, agents };
-    })().finally(() => { this._scan = null; });
-    return this._scan;
+    })().finally(() => { this[slot] = null; });
+    return this[slot];
   }
 
   // Roster-scan fold: the cached fold without a stat while the agents-dir watch vouches the log is unchanged, else _fold.
