@@ -1191,6 +1191,8 @@ html[data-skin="final-mock"] .sb-mock-title-edit {
 }
 html[data-skin="final-mock"] .sb-mock-opens { margin: 0 0 12px; }
 html[data-skin="final-mock"] .sb-mock-scene .sb-mark { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+html[data-skin="final-mock"] .sb-mock-scene .sb-mark-btns { margin-left: 0; }
+html[data-skin="final-mock"] .sb-mock-title-edit .sb-mark { margin-top: 0; }
 html[data-skin="final-mock"] .sb-mock-scene .sb-mbtn { border-radius: 0; }
 html[data-skin="final-mock"] .sb-mock-save { max-width: 640px; margin-top: 14px; }
 html[data-skin="final-mock"] .sb-mock-more { margin-top: 6px; color: var(--sb-text); text-align: left; }

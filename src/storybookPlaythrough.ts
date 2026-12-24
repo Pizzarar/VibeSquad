@@ -1,5 +1,5 @@
 // Storybook story map: reading order, the route a player takes to a scene, and what they know by then. Pure, no React.
-import { cleanTodo, type EntityIndex, type SbArc, type SbArcGate, type SbEntity } from "./storybookLogic";
+import { cleanTodo, type EntityIndex, type SbArc, type SbArcGate, type SbEntity } from "./storybookLogic.ts";
 
 export type RouteChoice = { to: string; sets: string | null; needs: string | null };
 export type RouteStep = { path: string[]; flags: string[][] };
