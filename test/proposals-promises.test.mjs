@@ -16,9 +16,11 @@ writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [
   { id: "alpha", name: "Alpha", paths: [], lanes: [{ id: "ui", aliases: ["design"] }] },
 ] }));
 const {
-  assertAuthorizedPromise, authorizeProposalBuild, readLaneProposals, recordProposalChoice,
+  assertAuthorizedPromise, authorizeProposalBuild, draftWavePromise, readLaneProposals, recordProposalChoice,
   revokeProposalBuild, setProposalPromise, upsertProposal,
 } = await import("../server/proposals.mjs");
+const { briefRefOk } = await import("../server/brief-path.mjs");
+const { studioSpendCapReached } = await import("../server/credit-guard.mjs");
 const owner = { kind: "owner", id: "owner" };
 const agent = { kind: "agent", id: "lead", role: "lead" };
 const explore = { kind: "explore", curiosity: "Faster?", experiment: "Profile", spendingLimit: { maxUnits: 1 } };
@@ -212,4 +214,124 @@ test("CLI maps both kinds, numeric caps and strict choice booleans", async () =>
   assert.equal(result.choice.category, "design");
   assert.equal(result.choice.reversible, true);
   assert.equal(result.proposal.revision, next.proposal.revision);
+});
+
+test("idea-3422: draftWavePromise reuses only matching deliver/targetSha/wave-ref proposals and refuses mismatches", () => {
+  const lane = "wave-draft";
+  const shaA = "a".repeat(40), shaB = "b".repeat(40);
+  const waveInput = (id, extra = {}) => ({
+    id, title: "Wave w1", summary: "Run w1", targetSha: shaA, refs: ["wave:w1"],
+    promise: {
+      direction: "Ship w1", accountableLead: "feature-wave-loop",
+      acceptanceScene: "All merged", completionCondition: "Done", spendingLimit: { maxUnits: 2 },
+    },
+    ...extra,
+  });
+  const first = draftWavePromise("alpha", lane, waveInput("wave-ok"), agent, root);
+  assert.equal(first.created, true);
+  const again = draftWavePromise("alpha", lane, waveInput("wave-ok"), agent, root);
+  assert.equal(again.created, false);
+  assert.equal(again.proposal.id, "wave-ok");
+
+  // Wrong targetSha on an existing matching proposal -> refused.
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-ok", { targetSha: shaB }), agent, root),
+    { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 });
+  // Wrong wave ref -> refused.
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-ok", { refs: ["wave:w2"] }), agent, root),
+    { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 });
+  // Reuse requires the exact same ref set, not a subset or superset (Stu30 L3).
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-ok", { refs: ["wave:w1", "idea:extra"] }), agent, root),
+    { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 });
+  const twoRefs = draftWavePromise("alpha", lane, waveInput("wave-two-refs", { refs: ["wave:w1", "idea:1"] }), agent, root);
+  assert.equal(twoRefs.created, true);
+  // Same ref set in different order -> reused.
+  const sameSetReordered = draftWavePromise("alpha", lane, waveInput("wave-two-refs", { refs: ["idea:1", "wave:w1"] }), agent, root);
+  assert.equal(sameSetReordered.created, false);
+  // Proper subset of existing proposal's refs -> refused.
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-two-refs", { refs: ["wave:w1"] }), agent, root),
+    { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 });
+  // Pre-existing explore proposal with same id -> refused.
+  upsertProposal("alpha", lane, { id: "wave-explore", title: "Explore", promise: explore, refs: ["wave:w1"] }, owner, root);
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-explore"), agent, root),
+    { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 });
+  // Pre-existing proposal with no targetSha -> refused.
+  upsertProposal("alpha", lane, { id: "wave-nosha", title: "Deliver", promise: deliver, refs: ["wave:w1"] }, owner, root);
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-nosha"), agent, root),
+    { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 });
+  // Mismatched spendingLimit -> refused.
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-ok", {
+    promise: { ...waveInput("wave-ok").promise, spendingLimit: { maxUnits: 99 } },
+  }), agent, root), { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 });
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-ok", {
+    promise: { ...waveInput("wave-ok").promise, spendingLimit: { maxUnits: 2, maxUsd: 5 } },
+  }), agent, root), { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 });
+  // Mismatched direction / acceptanceScene / completionCondition / accountableLead / deadlineAt -> refused.
+  for (const [k, v] of [
+    ["direction", "Different direction"],
+    ["acceptanceScene", "Different acceptance"],
+    ["completionCondition", "Different completion"],
+    ["accountableLead", "other-lead"],
+    ["deadlineAt", deliver.deadlineAt],
+  ]) {
+    assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-ok", {
+      promise: { ...waveInput("wave-ok").promise, [k]: v },
+    }), agent, root), { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 }, `mismatch on ${k}`);
+  }
+  // deadlineAt-only mismatch on a proposal created with a deadlineAt (different deadline or omitted deadline).
+  const withDeadline = draftWavePromise("alpha", lane, waveInput("wave-deadline", {
+    promise: { ...waveInput("wave-deadline").promise, deadlineAt: deliver.deadlineAt },
+  }), agent, root);
+  assert.equal(withDeadline.created, true);
+  assert.equal(draftWavePromise("alpha", lane, waveInput("wave-deadline", {
+    promise: { ...waveInput("wave-deadline").promise, deadlineAt: deliver.deadlineAt },
+  }), agent, root).created, false);
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-deadline", {
+    promise: { ...waveInput("wave-deadline").promise, deadlineAt: "2029-01-01T00:00:00.000Z" },
+  }), agent, root), { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 }, "mismatch on different deadlineAt");
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-deadline"), agent, root),
+    { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 }, "mismatch on omitted deadlineAt");
+});
+
+test("briefRefOk accepts relative POSIX docs/ briefs and rejects traversal, dotfiles, schemes, and bad extensions", () => {
+  for (const valid of [
+    "docs/PLAN.md",
+    "docs/lanes/studio-scheduler/brief-u1.md",
+    "docs/specs/v1.2_notes.txt",
+    "docs/data/config.json",
+    "  docs/trimmed.md  ",
+  ]) {
+    assert.equal(briefRefOk(valid), true, `expected valid: ${valid}`);
+  }
+  for (const invalid of [
+    null, undefined, 123, "", "   ",
+    "docs/", "docs/noext", "docs/script.mjs", "docs/image.png",
+    "README.md", "server/serve.mjs", "/docs/abs.md", "~/docs/home.md",
+    "docs/../secret.md", "docs/a..b/file.md", "docs/.env", "docs/.hidden/a.md",
+    "https://example.com/docs/a.md", "file://docs/a.md",
+    "docs/has space.md", "docs/line\nbreak.md", "docs/nul\0byte.md",
+    `docs/${"a".repeat(500)}.md`,
+  ]) {
+    assert.equal(briefRefOk(invalid), false, `expected invalid: ${String(invalid)}`);
+  }
+});
+
+test("promiseSpend aggregates spend across sibling work rows sharing promiseRef, project, and lane", () => {
+  const promise = { spendingLimit: { maxUnits: 3, maxUsd: 10 } };
+  const w1 = { workId: "w1", project: "Alpha", lane: "ui", promiseRef: "proposal:wave-1", spend: { units: 1, usd: 4 } };
+  const w2 = { workId: "w2", project: "alpha", lane: "UI", promiseRef: "proposal:wave-1", spend: { units: 1, usd: 4 } };
+  const otherPromise = { workId: "w3", project: "alpha", lane: "ui", promiseRef: "proposal:wave-2", spend: { units: 5, usd: 50 } };
+  const otherLane = { workId: "w4", project: "alpha", lane: "api", promiseRef: "proposal:wave-1", spend: { units: 5, usd: 50 } };
+  const state = {
+    projects: { alpha: { spend: {} } },
+    spend: {},
+    work: { w1, w2, w3: otherPromise, w4: otherLane },
+  };
+  // Combined spend for proposal:wave-1 in alpha/ui is 2 units / $8 (< 3 units and < $10).
+  assert.equal(studioSpendCapReached(state, {}, "alpha", w1, promise), false);
+  // Adding an unsaved sibling w5 pushes combined units to 3 (reaches maxUnits: 3).
+  const w5 = { workId: "w5", project: "alpha", lane: "ui", promiseRef: "proposal:wave-1", spend: { units: 1, usd: 1 } };
+  assert.equal(studioSpendCapReached(state, {}, "alpha", w5, promise), true);
+  // Pushing w2.usd to 6 pushes combined usd to $10 (reaches maxUsd: 10) for w1 as well.
+  w2.spend.usd = 6;
+  assert.equal(studioSpendCapReached(state, {}, "alpha", w1, promise), true);
 });

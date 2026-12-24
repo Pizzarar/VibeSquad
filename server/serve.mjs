@@ -3,13 +3,16 @@ import { createServer, get } from "node:http";
 import { guardHandler, installUncaughtGuard } from "./safe-handler.mjs";
 import { createServer as createHttpsServer } from "node:https";
 import { createServer as createTcpServer } from "node:net";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { openUrlPosix } from "./open-url.mjs";
 import { startLoopLagMonitor } from "../runner/loop-lag.mjs";
 import { sharedSchedules, vsHome } from "./schedules.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
-import { extname, join, normalize, resolve, sep } from "node:path";
+import { dirname, extname, join, normalize, resolve, sep } from "node:path";
+import { isLockStale, processStart, reapStaleLock } from "./file-lock.mjs";
+import { pidAlive, readLock, tryCreateLock } from "../runner/lock.mjs";
 import {
   createVibesquadMiddleware,
   handleAndroidApk,
@@ -337,11 +340,13 @@ function renderMissingDistHtml() {
 }
 
 // Mounts /__vibesquad/brainstorm-summary, /__vibesquad/vs-log, /__vibesquad/brainstorm-restart, /__vibesquad/push/*, /api/teams, etc.
-const api = createVibesquadMiddleware(rootDir);
+// Lazy so a refused server (SERVER_LOCK_HELD) exits before touching the runner (refreshRunnerRoster) or guest seats.
+let api = null;
+const getApi = () => (api ??= createVibesquadMiddleware(rootDir));
 
 function handle(req, res) {
   // Return the promise so guardHandler sees async rejections and answers 500.
-  return api(req, res, () => {
+  return getApi()(req, res, () => {
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.statusCode = 405;
       res.setHeader("cache-control", "no-store, no-cache, must-revalidate");
@@ -492,7 +497,126 @@ server.on("error", async (e) => {
 });
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename);
 
+export const SERVER_LOCK_HELD = "SERVER_LOCK_HELD";
+export const SERVER_LOCK_REAP_TIMEOUT = "SERVER_LOCK_REAP_TIMEOUT";
+const SERVER_LOCK_REAP_TIMEOUT_MS = 2000;
+const SERVER_LOCK_POLL_MS = 10;
+let activeServerLock = null;
+let lockSleepBuf = null;
+
+function sleepSync(ms) {
+  if (typeof SharedArrayBuffer === "undefined") return;
+  lockSleepBuf ??= new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(lockSleepBuf, 0, 0, ms);
+}
+
+export function serverLockPath(homeDir = vsHome()) {
+  return join(homeDir, "studio-scheduler", "server.lock");
+}
+
+export function getServerLockState() {
+  return {
+    held: Boolean(activeServerLock?.stillOwned()),
+    bootId: activeServerLock?.bootId ?? null,
+    file: activeServerLock?.file ?? null,
+  };
+}
+
+function statMtime(file) {
+  try {
+    return statSync(file).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Process-lifetime exclusivity lock (`<vsHome>/studio-scheduler/server.lock`, H-1 / M3).
+ * Reuses server/file-lock.mjs semantics (staleMs: Infinity, checkProcessStart: true):
+ * an unknown processStart is never death; reaps only on !pidAlive or a processStart mismatch.
+ * Keeps polling (bounded by reapTimeoutMs) while a stale lock's .reap guard is briefly held,
+ * and throws SERVER_LOCK_HELD only for a live holder. Does not mkdir before checking an existing live lock.
+ */
+export function acquireServerLock({
+  homeDir = vsHome(),
+  bootId = randomUUID(),
+  alive = pidAlive,
+  getProcessStart = processStart,
+  reapTimeoutMs = SERVER_LOCK_REAP_TIMEOUT_MS,
+  pollMs = SERVER_LOCK_POLL_MS,
+  mkdirFn = mkdirSync,
+} = {}) {
+  const lockFile = serverLockPath(homeDir);
+  const staleOptions = { staleMs: Infinity, alive, checkProcessStart: true, getProcessStart };
+
+  const heldError = (info) =>
+    Object.assign(
+      new Error(`${SERVER_LOCK_HELD}: server lock ${lockFile} is held by live process pid=${info?.pid ?? "unknown"} bootId=${info?.bootId ?? "unknown"}`),
+      { code: SERVER_LOCK_HELD, lockFile, holder: info ?? null },
+    );
+
+  const reapTimeoutError = (info) =>
+    Object.assign(
+      new Error(`${SERVER_LOCK_REAP_TIMEOUT}: timed out after ${reapTimeoutMs}ms reaping stale server lock ${lockFile} (pid=${info?.pid ?? "unknown"})`),
+      { code: SERVER_LOCK_REAP_TIMEOUT, lockFile, holder: info ?? null },
+    );
+
+  // Fast-path check before any mkdir or write: if a live holder already owns the lock, refuse without touching disk.
+  const existingMtime = statMtime(lockFile);
+  if (existingMtime !== null) {
+    const existingInfo = readLock(lockFile);
+    if (!isLockStale(existingInfo, existingMtime, staleOptions)) throw heldError(existingInfo);
+  }
+
+  mkdirFn(dirname(lockFile), { recursive: true });
+  const start = getProcessStart(process.pid);
+  const body = { bootId, ...(start ? { processStart: start } : {}) };
+  const deadline = Date.now() + reapTimeoutMs;
+
+  for (;;) {
+    if (tryCreateLock(lockFile, process.pid, { body })) {
+      const stillOwned = () => {
+        const now = readLock(lockFile);
+        return now?.pid === process.pid && now?.bootId === bootId;
+      };
+      const release = () => {
+        if (stillOwned()) rmSync(lockFile, { force: true });
+        if (activeServerLock === handle) activeServerLock = null;
+      };
+      const handle = { file: lockFile, bootId, pid: process.pid, processStart: start, stillOwned, release };
+      activeServerLock = handle;
+      return handle;
+    }
+    const mtime = statMtime(lockFile);
+    if (mtime === null) continue; // vanished between create and stat
+    const info = readLock(lockFile);
+    if (!isLockStale(info, mtime, staleOptions)) throw heldError(info);
+    if (reapStaleLock(lockFile, info, mtime, staleOptions)) continue;
+    const afterMtime = statMtime(lockFile);
+    if (afterMtime === null) continue;
+    const afterInfo = readLock(lockFile);
+    if (!isLockStale(afterInfo, afterMtime, staleOptions)) throw heldError(afterInfo);
+    if (Date.now() >= deadline) throw reapTimeoutError(afterInfo);
+    sleepSync(pollMs);
+  }
+}
+
 if (isMain) {
+  let serverLock;
+  try {
+    serverLock = acquireServerLock({ homeDir: vsHome() });
+  } catch (err) {
+    console.error(err?.code === SERVER_LOCK_HELD ? err.message : `Failed to acquire server.lock: ${err?.message ?? err}`);
+    process.exit(1);
+  }
+  const releaseServerLock = () => {
+    try {
+      serverLock.release();
+    } catch {}
+  };
+  process.once("exit", releaseServerLock);
+  server.once("close", releaseServerLock);
+  server.once("error", releaseServerLock);
   try {
     installVsShim();
   } catch {}

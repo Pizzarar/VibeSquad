@@ -95,6 +95,23 @@ function insideProjectRoots(full, bases) {
 }
 
 
+const BRIEF_REF_MAX = 500;
+const BRIEF_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const BRIEF_EXT_RE = /\.(?:md|txt|json)$/i;
+
+/**
+ * Shared brief ref validator (wave-loop + studio-scheduler dispatchUnit): relative POSIX repo path under `docs/`
+ * ending in .md/.txt/.json. Rejects ~, dotfiles/.env, traversal, URLs/schemes, spaces/newlines, and other paths.
+ */
+export function briefRefOk(brief) {
+  if (typeof brief !== "string" || /[\r\n\0]/.test(brief)) return false;
+  const b = brief.trim();
+  if (!b || b.length > BRIEF_REF_MAX || !b.startsWith("docs/")) return false;
+  const parts = b.split("/");
+  return parts.length >= 2 && parts.every(p => BRIEF_SEGMENT_RE.test(p) && !p.includes("..")) && BRIEF_EXT_RE.test(b);
+}
+
+
 /**
  * Folder holding `docs/brainstorm/<lane>.md`: the lane's project working dir, because the installed app's
  * rootDir is its own runtime folder. Falls back to rootDir only when no project dir resolves (dev).
