@@ -686,7 +686,9 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         assert.equal(mobileLayout.width, 390);
         assert.equal(mobileLayout.paneOverflow, false, "PhonePane must not overflow horizontally at 390px");
 
-        // N1 at 390: canvas box identical before/after focus, focus bar single-line and non-overlapping, bottom-edge tap hits same point
+        // N1 at 390: live frame keeps full 260px width, canvas box identical before/after focus, focus bar single-line and non-overlapping, bottom-edge tap hits same point
+        const liveFrame390 = await pane.getByTestId("phone-screen-frame").boundingBox();
+        assert.ok(liveFrame390 && liveFrame390.width >= 245, `390 live phone frame should keep ~260px width, got ${JSON.stringify(liveFrame390)}`);
         const box390Before = await canvas.boundingBox();
         assert.ok(box390Before && box390Before.width > 50 && box390Before.height > 50);
         const log390Before = srv.fakeHost.controlLog.length;
@@ -797,11 +799,23 @@ test("U-M1 & U-M3: no Android SDK shows plain tools-missing state with Check aga
           const contrast = await measureElementContrast(checkBtn);
           assert.ok(contrast.ratio >= 4.5, `${theme}: Check again contrast ${contrast.ratio.toFixed(2)} < 4.5 (${JSON.stringify(contrast)})`);
 
-          // Item 2: guidance card appears in the reserved side column without duplicating overlay copy or buttons
+          // Item 2: guidance card appears in the reserved side column with accurate Android SDK setup guidance
           const noSdkGuide = pane.getByTestId("phone-guidance");
           await noSdkGuide.waitFor({ state: "visible" });
           assert.equal(await noSdkGuide.locator("button").count(), 0, `${theme}: guidance card must not contain buttons`);
-          assert.equal((await noSdkGuide.innerText()).includes(expectedCopy), false, `${theme}: guidance must not repeat SDK missing copy`);
+          const noSdkGuideText = await noSdkGuide.innerText();
+          assert.equal(noSdkGuideText.includes(expectedCopy), false, `${theme}: guidance must not repeat SDK missing copy`);
+          assert.equal(
+            noSdkGuideText.includes("Ask in chat to have the Android tools installed on this computer."),
+            true,
+            `${theme}: guidance must mention chat install`,
+          );
+          assert.equal(
+            noSdkGuideText.includes("Already have the Android SDK? Its folder must be set as ANDROID_SDK_ROOT for VibeSquad."),
+            true,
+            `${theme}: guidance must mention ANDROID_SDK_ROOT`,
+          );
+          assert.equal(noSdkGuideText.includes("PATH"), false, `${theme}: guidance must not mention PATH`);
 
           if (shotDir) {
             fs.mkdirSync(shotDir, { recursive: true });

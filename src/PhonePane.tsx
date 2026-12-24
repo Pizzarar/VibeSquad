@@ -97,67 +97,47 @@ function statusPillInfo(phase: PanePhase): { text: string; tone: "live" | "warn"
   }
 }
 
-function guidanceForPhase(phase: PanePhase): { title: string; lead?: string; steps?: string[] } {
+function guidanceForPhase(phase: PanePhase): { title: string; lead?: string; steps?: string[] } | null {
   switch (phase) {
     case "tools_missing":
       return {
         title: "What you need",
         steps: [
-          "Install Android Studio or the Android command-line tools (adb).",
-          "Keep platform-tools on your PATH or set ANDROID_HOME.",
-          "Return here once installed to detect your device.",
+          "Ask in chat to have the Android tools installed on this computer.",
+          "Already have the Android SDK? Its folder must be set as ANDROID_SDK_ROOT for VibeSquad.",
         ],
       };
-    case "no_device":
+    case "loading":
       return {
-        title: "How to show a phone",
-        steps: [
-          "Plug in an Android phone with USB debugging enabled.",
-          "Or start an Android emulator on this computer.",
-          "Tap Allow if the phone asks to trust this computer.",
-        ],
-      };
-    case "ended":
-      return {
-        title: "Next steps",
-        lead: "Pick another device from the menu above, or reconnect to continue where you left off.",
-      };
-    case "ready":
-      return {
-        title: "Before you connect",
-        lead: "Keep the screen awake and approve any USB debugging prompt on the device.",
-      };
-    case "stuck":
-      return {
-        title: "Why a reset helps",
-        lead: "Resetting clears the stalled session on the device so a fresh stream can start.",
-      };
-    case "reconnecting":
-      return {
-        title: "Waiting on the device",
-        lead: "Keep the cable plugged in and the screen unlocked while VibeSquad retries.",
+        title: "Getting ready",
+        lead: "Looking for an Android phone or a running emulator.",
       };
     case "connecting":
       return {
         title: "Starting up",
         lead: "Once video arrives, you can tap, drag, scroll, and type directly on the screen.",
       };
+    case "reconnecting":
+      return {
+        title: "While it retries",
+        lead: "VibeSquad retries automatically a few times. Press Disconnect above to stop retrying.",
+      };
+    case "ended":
+      return {
+        title: "Next steps",
+        lead: "Pick another device from the menu above, or reconnect to continue.",
+      };
+    case "stuck":
+      return {
+        title: "Why a reset helps",
+        lead: "Reset retries closing the previous stream on this device so a new one can start.",
+      };
+    case "no_device":
+    case "ready":
     case "auth_refused":
-      return {
-        title: "Access check",
-        lead: "Sign in to this VibeSquad host in your browser, then refresh this pane.",
-      };
     case "unsupported":
-      return {
-        title: "Browser requirement",
-        lead: "Open VibeSquad in a recent Chromium-based browser over localhost or HTTPS.",
-      };
-    case "loading":
     default:
-      return {
-        title: "Getting ready",
-        lead: "VibeSquad checks for a plugged-in Android phone or running emulator automatically.",
-      };
+      return null;
   }
 }
 
@@ -1181,6 +1161,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
         ) : (
           (() => {
             const guide = guidanceForPhase(phase);
+            if (!guide) return null;
             return (
               <aside className="pp-guide" data-testid="phone-guidance" aria-label="Phone setup guidance">
                 <section className="pp-guide-card">
