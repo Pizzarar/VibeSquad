@@ -1428,3 +1428,6 @@ html[data-vibe="boring"][data-skin="final-mock"] .bdd-mock-more-fold .boring-dec
 html[data-vibe="boring"][data-skin="final-mock"] .bdd-mock-more-fold .boring-decision-strip.is-plain .boring-decision-strip-fade {
   display: none;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .bdd-mock-more-fold .boring-decision-strip.is-plain .boring-decision-strip-squad-btn {
+  position: static;
+}

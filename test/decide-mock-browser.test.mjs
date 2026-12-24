@@ -1185,6 +1185,7 @@ for (const theme of ["dark", "light"]) {
       await page.waitForTimeout(300);
       await strip.scrollIntoViewIfNeeded();
       assert.deepEqual(await cutOff(page, '[data-testid="decide-more-fold"]'), [], "1024px");
+      assert.deepEqual(await strip.locator(".boring-decision-strip-squad-btn").evaluateAll((els) => els.map((el) => getComputedStyle(el).position)), ["static", "static"], "project names stay above their own rows");
       await page.screenshot({ path: path.join(shotsDir(), `decide-more-${theme}-1024.png`) });
       await page.setViewportSize({ width: 1920, height: 1040 });
 
