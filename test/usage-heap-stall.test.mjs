@@ -654,6 +654,45 @@ test('usage warm-up: warmUsageOnce fills the caches, writes nothing, and the nex
   assert.deepEqual(warm, withRoot(repo, () => getUsage({ home: cold, now: NOW })), 'same numbers as a cold rollup');
 });
 
+test('usage warm-up: git history is read beside the logs, not after them', async () => {
+  const base = tmp();
+  const home = path.join(base, 'h');
+  fs.mkdirSync(home);
+  buildHome(home, { seed: 13, agents: 510 });
+  const repo = buildRepo(path.join(base, 'r1', 'proj'), 3);
+  clearUsageCache();
+  _resetGitSpawn();
+  await withRoot(repo, async () => {
+    const warm = warmUsageOnce({ home, now: NOW });
+    while (!gitSpawnStats.dispatches) await loopTurn();
+    assert.equal(usageStats().logFiles, 0, 'git started while the agent logs were still being read');
+    await warm;
+  });
+});
+
+test('usage: time-only log lines fold the same unparsed as parsed; torn or reordered ones too', () => {
+  const home = tmp();
+  const dir = path.join(home, 'runner', 'agents');
+  fs.mkdirSync(dir, { recursive: true });
+  const meta = { lane: 'usage', role: 'worker', labels: {} };
+  const at = (n) => T0 + n * 60_000;
+  const evs = [
+    { type: 'created', provider: 'claude', model: 'opus', meta }, { type: 'status', status: 'running' }, { type: 'input', text: 'go' },
+    { type: 'thought', text: 'é "type":"output"' }, { type: 'permission', phase: 'request' }, { type: 'stderr', line: 'x' }, { type: 'limit' },
+    { type: 'tool', phase: 'call', id: 'a', name: 'Bash', input: { command: 'ls' } }, { type: 'tool', phase: 'update', id: 'a' }, { type: 'tool', phase: 'result', id: 'a' },
+    { type: 'output', text: 'PASS 0/0/0 — ünï\n' }, { type: 'turn_done', costUsd: 1.5, usage: {} }, { type: 'parked', systemPrompt: 'p'.repeat(5000) }, { type: 'archive' },
+  ].map((e, i) => ({ seq: i, ts: at(i), ...e }));
+  const torn = '{"seq":90,"ts":' + at(900) + ',"type":"parked","systemPrompt":"cut';
+  const write = (order) => fs.writeFileSync(path.join(dir, 'rn-1.jsonl'), evs.map((e) => JSON.stringify(order(e))).join('\n') + `\n\n${torn}\nnot json\n`);
+  const roll = () => { clearUsageCache(); fs.rmSync(path.join(home, 'runner', 'usage-ledger.jsonl'), { force: true }); return getUsage({ home, git: () => '', now: NOW }); };
+  write((e) => e);
+  const fast = roll();
+  write(({ type, ...e }) => ({ type, ...e })); // type first: every line takes the parsed path
+  assert.deepEqual(fast, roll());
+  assert.equal(fast.totals.turns, 1);
+  assert.equal(fast.totals.costUsd, 1.5);
+});
+
 test('usage warm-up: an open during the warm-up waits for it instead of reading the logs twice', async () => {
   const home = buildHome(tmp(), { seed: 12, agents: 510 });
   const git = () => '';
@@ -811,7 +850,7 @@ test('usage: a budget check during the warm-up shares its reads and does not wai
   assert.equal(usageStats().readBytes - b1, once, 'no log was read twice');
 });
 
-test('usage warm-up: stop() ends a read in progress, before git; the next request still gives full numbers', async () => {
+test('usage warm-up: stop() ends a read in progress and starts no more git; the next request still gives full numbers', async () => {
   const base = tmp();
   const home = path.join(base, 'h');
   fs.mkdirSync(home);
@@ -826,19 +865,20 @@ test('usage warm-up: stop() ends a read in progress, before git; the next reques
   clearUsageCache();
   _resetGitSpawn();
   await withRoot(repo, async () => {
-    let ended;
+    let ended, spawnsAtStop;
     const done = new Promise((ok) => { ended = ok; });
     const warmer = startUsageWarm({ delayMs: 0, warm: (o) => warmUsageOnce({ home, now: NOW, ...o }).finally(ended) });
     const alive = setInterval(() => {}, 1000);
     try {
       while (usageStats().files < 150) await loopTurn(); // some archived files are in
       warmer.stop();
+      spawnsAtStop = gitSpawnStats.dispatches;
       await done;
     } finally { clearInterval(alive); }
     const { files, logFiles } = usageStats();
     assert.ok(files < 520, `${files} of 520 files read: the read ended early`);
     assert.equal(logFiles, 0, 'the vs logs were not started');
-    assert.equal(gitSpawnStats.dispatches, 0, 'nor git');
+    assert.ok(gitSpawnStats.dispatches <= spawnsAtStop + 2, 'the repo being read may finish (its log and numstat); no other git starts');
     const after = await getUsageAsync({ home, now: NOW, cacheMs: 0 });
     assert.equal(usageStats().files, 520);
     clearUsageCache();

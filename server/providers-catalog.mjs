@@ -1022,6 +1022,18 @@ function logLinesStep(file, maxBytes) {
   return !c || c.size !== -1;
 }
 
+// foldEvent() takes only the time from these lines, and they are over half the bytes of the agent logs (a `parked` line carries
+// the whole system prompt), so they are recognised by their first bytes and not parsed. The runner writes seq, ts, type first;
+// a line in any other shape is parsed as usual.
+const TIME_ONLY_LINE_RE = /^\{"seq":\d+,"ts":(\d{1,15}),"type":"(?:(parked|thought|permission|stderr|limit)"|tool","phase":"(?:update|result)")/;
+const TIME_ONLY_HEAD_BYTES = 96;
+function foldLine(st, buf, from, to) {
+  const m = buf[to - 1] === 125 /* } */ ? TIME_ONLY_LINE_RE.exec(buf.latin1Slice(from, Math.min(to, from + TIME_ONLY_HEAD_BYTES))) : null;
+  if (m) return foldEvent(st, { ts: Number(m[1]), type: m[2] ?? "tool" });
+  const line = buf.utf8Slice(from, to);
+  if (line.trim()) foldEvent(st, JSON.parse(line));
+}
+
 /** Folds the appended bytes into a copy: a rollup paused between steps keeps the entries it already read, so its totals and
  * per-agent numbers stay in agreement when a spawn's budget check (outside usageQueue) folds a new turn meanwhile.
  * structuredClone keeps the identities shared inside one entry (pendingMeter.bucket is a buckets value). */
@@ -1033,9 +1045,10 @@ function refreshFile(file, stat) {
   const buf = readTail(file, st.offset, stat.size);
   const lastNl = buf.lastIndexOf(10);
   if (lastNl >= 0) {
-    for (const line of buf.subarray(0, lastNl).toString("utf8").split("\n")) {
-      if (!line.trim()) continue;
-      try { foldEvent(st, JSON.parse(line)); } catch { /* torn or foreign line */ }
+    for (let from = 0; from <= lastNl;) {
+      const to = buf.indexOf(10, from);
+      try { if (to > from) foldLine(st, buf, from, to); } catch { /* torn or foreign line */ }
+      from = to + 1;
     }
     st.offset += lastNl + 1; // a trailing partial line is re-read next time
   }
@@ -5174,12 +5187,16 @@ let usageQueue = Promise.resolve(); // one computation at a time: the sliced ste
 
 /** The read phase of a rollup: folds the logs and refreshes git history into the module caches. Only reads; returns the folded files. */
 async function warmUsageInputs({ home, now, git, signal } = {}) {
-  const warmed = await warmUsageCaches(home, { signal });
-  if (!git && !signal?.aborted) {
-    await warmPooledMergedUnits(home, now, { signal }); // an injected git (tests) keeps the sync single-repo path
+  // git runs in its own processes, one at a time: beside the log read it adds almost nothing to the wait (17 s after it, 12-24).
+  const gitWarm = async () => {
+    if (git || signal?.aborted) return; // an injected git (tests) keeps the sync single-repo path
+    await warmPooledMergedUnits(home, now, { signal });
     if (!signal?.aborted) await warmRouteChangedAt(now);
-  }
-  return warmed;
+  };
+  // Both settle before the queue moves on, also when one fails: nothing keeps reading behind the next rollup.
+  const [logs, history] = await Promise.allSettled([warmUsageCaches(home, { signal }), gitWarm()]);
+  for (const r of [logs, history]) if (r.status === "rejected") throw r.reason;
+  return logs.value;
 }
 
 /** Runs only the read phase, in the same queue as getUsageAsync, so the next rollup starts from warm caches. It never adds
@@ -5191,7 +5208,7 @@ export function warmUsageOnce(opts = {}) {
   return p;
 }
 
-const USAGE_WARM_DELAY_MS = 5_000; // lets the server answer its first page loads before ~40 s of background reading
+const USAGE_WARM_DELAY_MS = 5_000; // lets the server answer its first page loads before ~20 s of background reading
 /** Boot: one background warmUsageOnce() after `delayMs`. A failure is logged and the first Usage open reads the logs itself.
  * stop() cancels the timer and ends a read in progress. */
 export function startUsageWarm({ delayMs = USAGE_WARM_DELAY_MS, warm = warmUsageOnce, log = (m) => console.warn(m) } = {}) {
