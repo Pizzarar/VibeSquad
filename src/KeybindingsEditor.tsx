@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { KEY_COMMANDS, comboFromEvent, findConflicts, resetBinding, setBinding } from "./keymap";
 import { setKeyOverrides, useKeyBindings } from "./prefs";
+import { ResetConfirm } from "./ResetConfirm";
+import { useSkin } from "./useSkin";
 
 // Settings › Keybindings: rebind any keymap command, see conflicts, reset one or all. Overrides live in
 // prefs "keys.bindings" (so they export/import with the other app settings).
@@ -10,6 +12,9 @@ type Recording = { id: string; replace: boolean } | null;
 export function KeybindingsEditor() {
   const { overrides, bindings } = useKeyBindings();
   const [rec, setRec] = useState<Recording>(null);
+  const inPage = useSkin();
+  const [asking, setAsking] = useState(false);
+  const resetAll = useRef<HTMLButtonElement>(null);
   const conflicts = useMemo(() => findConflicts(bindings), [bindings]);
 
   // Capture phase on window: the recorded key never reaches the keymap dispatcher or the Modal's Esc.
@@ -40,17 +45,24 @@ export function KeybindingsEditor() {
       <p className="settings-note">
         Click <b>Change</b> and press the new keys (Esc cancels). <b>+</b> adds a second shortcut. The <kbd>?</kbd> cheat sheet shows what is bound now.
         <button
+          ref={resetAll}
           className="btn ghost small"
           data-testid="keybindings-reset-all"
+          aria-expanded={inPage ? asking : undefined}
           disabled={!anyOverride}
           style={{ marginLeft: 8 }}
           onClick={() => {
-            if (window.confirm("Reset all keybindings to their defaults?")) setKeyOverrides({});
+            if (inPage) setAsking((v) => !v);
+            else if (window.confirm("Reset all keybindings to their defaults?")) setKeyOverrides({});
           }}
         >
           Reset all
         </button>
       </p>
+      {inPage && asking && anyOverride && (
+        <ResetConfirm title="Reset all keybindings?" names={Object.keys(overrides).map((id) => KEY_COMMANDS.find((c) => c.id === id)?.label ?? id)}
+          trigger={resetAll} onConfirm={() => setKeyOverrides({})} onClose={() => setAsking(false)} />
+      )}
       {KEY_COMMANDS.map((c) => {
         const combos = bindings.get(c.id) ?? [];
         const recording = rec?.id === c.id;

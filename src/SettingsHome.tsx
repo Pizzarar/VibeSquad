@@ -8,6 +8,7 @@ import { useSkin, useSkinChoice } from "./useSkin";
 import { getCurrentSquadId } from "./currentSquad";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
 import { Modal } from "./TeamActions";
+import { ResetConfirm } from "./ResetConfirm";
 import { TeamSettingsModal, type TeamSettingsPart } from "./TeamSettingsModal";
 import { PushNotificationControls, playAlertChime } from "./notifications";
 import { checkForUpdates, updateLabel, type UpdateCheck } from "./DiagnosticsModal";
@@ -157,10 +158,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
         {searching && <SearchResults hits={hits} q={q} onOpen={jumpTo} />}
         {NAV.filter((n) => visited.has(n.id)).map((n) => (
           <div key={n.id} hidden={searching || section !== n.id} data-testid={`settings-section-${n.id}`}>
-            <h2>
-              {n.label}
-              {PREF_SECTIONS.has(n.id) && <ResetSectionButton section={n.id as PrefSection} onDone={setMsg} />}
-            </h2>
+            {PREF_SECTIONS.has(n.id) ? <ResettableHeading section={n.id as PrefSection} onDone={setMsg} /> : <h2>{n.label}</h2>}
             {n.id === "app" && (
               <p className="settings-note" data-testid="settings-agents-keep-running">
                 Agents keep running when you close this window — they live in the VibeSquad runner.
@@ -218,24 +216,38 @@ function SearchResults({ hits, q, onOpen }: { hits: SettingHit[]; q: string; onO
   );
 }
 
-function ResetSectionButton({ section, onDone }: { section: PrefSection; onDone: (m: string) => void }) {
+function ResettableHeading({ section, onDone }: { section: PrefSection; onDone: (m: string) => void }) {
   usePrefsVersion();
-  const dirty = PREF_DEFS.some((d) => d.section === section && !d.readonly && !d.hidden && JSON.stringify(PREF_DEFAULTS[d.key]) !== JSON.stringify(getPref(d.key)));
-  return (
+  const inPage = useSkin();
+  const [asking, setAsking] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const label = navLabel(section as HomeSection);
+  const changed = PREF_DEFS.filter((d) => d.section === section && !d.readonly && !d.hidden && JSON.stringify(PREF_DEFAULTS[d.key]) !== JSON.stringify(getPref(d.key)));
+  const reset = () => {
+    resetSection(section);
+    onDone(`${label} settings reset to defaults`);
+  };
+  return (<>
+    <h2>
+    {label}
     <button
+      ref={trigger}
       className="btn ghost small"
       data-testid={`settings-reset-${section}`}
-      disabled={!dirty}
+      disabled={!changed.length}
+      aria-expanded={inPage ? asking : undefined}
       onClick={() => {
-        const label = navLabel(section as HomeSection);
-        if (!window.confirm(`Reset all ${label} settings to their defaults?`)) return;
-        resetSection(section);
-        onDone(`${label} settings reset to defaults`);
+        if (inPage) return setAsking((v) => !v);
+        if (window.confirm(`Reset all ${label} settings to their defaults?`)) reset();
       }}
     >
       Reset section
     </button>
-  );
+    </h2>
+    {inPage && asking && changed.length > 0 && (
+      <ResetConfirm title={`Reset the ${label} settings?`} names={changed.map((d) => d.label)} trigger={trigger} onConfirm={reset} onClose={() => setAsking(false)} />
+    )}
+  </>);
 }
 
 function PrefRow({ k, sectionTag }: { k: PrefKey; sectionTag?: string }) {
