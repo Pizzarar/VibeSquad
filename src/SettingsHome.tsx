@@ -328,48 +328,116 @@ function SoundTest() {
   );
 }
 
-type UnstickResult = { ok: boolean; killed?: { pid: number; cmd: string }[]; snapshot?: string; runner?: { healthy: boolean; restarted: boolean; needsRestart?: boolean }; error?: string };
+type UnstickProgram = { pid: number; startedMs: number | null; sig: string; name: string; folder: string | null };
+type UnstickResult = {
+  ok: boolean;
+  killed?: { pid: number; name: string }[];
+  skipped?: { pid: number; why: "changed" | "failed" }[];
+  found?: { ours: UnstickProgram[]; others: UnstickProgram[] };
+  runner?: { healthy: boolean; restarted: boolean; needsRestart?: boolean };
+  error?: string;
+  /** The server answered with a page, not a list: it is from before this feature. */
+  old?: boolean;
+};
+
+const programs = (n: number) => `${n} program${n === 1 ? "" : "s"}`;
+
+function UnstickRow({ p }: { p: UnstickProgram }) {
+  return (
+    <span className="unstick-program">
+      <b>{p.name}</b> <span className="muted">process {p.pid}</span>
+      {p.folder && <span className="unstick-folder muted">{p.folder}</span>}
+    </span>
+  );
+}
 
 function UnstickButton() {
   const [busy, setBusy] = useState(false);
   const plain = useSkin();
   const [res, setRes] = useState<UnstickResult | null>(null);
-  const run = async (confirmRestart = false) => {
+  // Never pre-filled, and emptied by every new list, so a tick always belongs to the list on screen.
+  const [ticked, setTicked] = useState<number[]>([]);
+  const [asked, setAsked] = useState(false);
+  const run = async (ask: { close?: UnstickProgram[]; confirmRestart?: boolean } = {}) => {
     setBusy(true);
     try {
-      const r = await fetch("/__vibesquad/unstick", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ confirmRestart }) });
-      setRes((await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }))) as UnstickResult);
+      const close = ask.close?.map(({ pid, startedMs, sig }) => ({ pid, startedMs, sig }));
+      const r = await fetch("/__vibesquad/unstick/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ close, confirmRestart: ask.confirmRestart === true }) });
+      const reply = (await r.json().catch(() => null)) as UnstickResult | null;
+      setRes(r.ok && reply && (reply.found || !reply.ok) ? reply : { ok: false, old: !reply && (r.ok || r.status === 404), error: reply?.error ?? `HTTP ${r.status}` });
     } catch (e) {
       setRes({ ok: false, error: String((e as Error)?.message ?? e) });
     } finally {
+      setTicked([]);
+      setAsked(!!ask.close);
       setBusy(false);
     }
   };
+  const ours = res?.found?.ours ?? [];
+  const others = res?.found?.others ?? [];
+  const closed = res?.killed?.length ?? 0;
+  const changed = res?.skipped?.filter((s) => s.why === "changed").length ?? 0;
+  const failed = res?.skipped?.filter((s) => s.why === "failed").length ?? 0;
+  const service = plain ? "Agent service" : "Runner";
   return (
-    <div data-setting-id="unstick" data-testid="settings-unstick">
-      <p className="muted small">{plain ? "Messages not sending? Closes other Node programs running on this computer, including ones that are not part of VibeSquad. VibeSquad itself and working agents stay open. If the part that runs your agents is down, it starts again." : "Sends stuck? Kills stray node processes (never this server, the runner, MCP servers or live agents), and restarts the runner if it is down."}</p>
+    <div data-setting-id="unstick" data-testid="settings-unstick" className="unstick">
+      <p className="muted small">Messages not sending? This looks for leftover programs and shows you what it finds. Nothing closes until you choose. If the {plain ? "agent service" : "runner"} is down, it starts again.</p>
       <button className="btn ghost small" disabled={busy} onClick={() => void run()}>
-        {busy ? "Unsticking…" : "Unstick VibeSquad"}
+        {busy ? "Working…" : res ? "Check again" : "Unstick VibeSquad"}
       </button>
       {res && (
-        <div className="muted small" data-testid="settings-unstick-result">
+        <div className="small" data-testid="settings-unstick-result" aria-live="polite">
           {res.ok ? (
             <>
-              {plain ? "Closed" : "Killed"} {res.killed?.length ?? 0}
-              {res.runner && <> · {plain ? "agent service" : "runner"} {res.runner.healthy ? (plain ? "working" : "healthy") : plain ? "not working" : "DOWN"}{res.runner.restarted ? " (restarted)" : ""}</>}
+              {(asked || closed > 0) && <p>Closed {programs(closed)}.</p>}
+              {changed > 0 && <p>Left {programs(changed)} alone: already closed, or changed since the list was made.</p>}
+              {failed > 0 && <p>Could not close {programs(failed)}.</p>}
+              {res.runner && !res.runner.needsRestart && <p>{service} {res.runner.healthy ? (res.runner.restarted ? "restarted and working" : "working") : "not working"}.</p>}
               {res.runner?.needsRestart && (
-                <div>
-                  {plain ? "The part that runs your agents is not answering. Restart it? Working agents stop; Spin Up picks them up where they were." : "Runner not responding — restart it? Running agents stop; Spin Up resumes them in place."}{" "}
-                  <button className="btn small" disabled={busy} data-testid="settings-unstick-confirm" onClick={() => void run(true)}>
+                <div className="unstick-group">
+                  <p>{plain ? "The part that runs your agents is not answering. Restart it? Working agents stop; Spin Up picks them up where they were." : "Runner not responding. Restart it? Running agents stop; Spin Up resumes them in place."}</p>
+                  <button className="btn small" disabled={busy} data-testid="settings-unstick-confirm" onClick={() => void run({ confirmRestart: true })}>
                     {plain ? "Restart agent service" : "Restart runner"}
                   </button>
                 </div>
               )}
-              {res.killed?.map((k) => <div key={k.pid}><code>{k.pid}</code> {k.cmd}</div>)}
-              {res.snapshot && <div>Snapshot: <code>{res.snapshot}</code></div>}
+              {!ours.length && !others.length && <p data-testid="settings-unstick-none">{asked ? "Nothing else to close." : "Nothing to close."}</p>}
+              {ours.length > 0 && (
+                <div className="unstick-group" data-testid="settings-unstick-ours">
+                  <p><b>Left over from VibeSquad</b></p>
+                  <ul>{ours.map((p) => <li key={p.pid}><UnstickRow p={p} /></li>)}</ul>
+                  <button className="btn small" disabled={busy} data-testid="settings-unstick-close-ours" onClick={() => void run({ close: ours })}>
+                    Close {ours.length === 1 ? "this leftover" : `these ${ours.length} leftovers`}
+                  </button>
+                </div>
+              )}
+              {others.length > 0 && (
+                <div className="unstick-group" data-testid="settings-unstick-others">
+                  <p><b>Other programs on this computer</b></p>
+                  <p className="muted">{ours.length ? "" : "No VibeSquad leftovers found. "}These may belong to your other projects. Tick only what you want to close.</p>
+                  <ul>
+                    {others.map((p) => (
+                      <li key={p.pid}>
+                        <label>
+                          <input
+                            type="checkbox"
+                            disabled={busy}
+                            checked={ticked.includes(p.pid)}
+                            onChange={(e) => { const on = e.target.checked; setTicked((t) => (on ? [...t, p.pid] : t.filter((x) => x !== p.pid))); }}
+                          />
+                          <UnstickRow p={p} />
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                  <button className="btn ghost small" disabled={busy || !ticked.length} data-testid="settings-unstick-close-ticked" onClick={() => void run({ close: others.filter((p) => ticked.includes(p.pid)) })}>
+                    {ticked.length ? `Close ${ticked.length} ticked` : "Close ticked"}
+                  </button>
+                </div>
+              )}
             </>
           ) : (
-            <>Failed: {res.error}</>
+            <p>{res.old ? "This needs the latest VibeSquad. Restart VibeSquad, then try again. Nothing was closed." : `That did not work: ${res.error}`}</p>
           )}
         </div>
       )}
