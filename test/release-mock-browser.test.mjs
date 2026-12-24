@@ -630,14 +630,20 @@ test("releaseLogic: the installer only counts as signed on a clear pass", () => 
   const record = (text, head = artifacts) => parseReleaseRecord("0.5.0", "n.md", `${head}## Signature verification${text}`);
   const row = (text, head) => { const { state, note } = releaseCheckRows(releaseMeta(null), "none", record(text, head)).find((r) => r.id === "signed"); return [state, note]; };
   for (const text of ["", "\n", "\n\n## Packaged review\nPASS\n", "\n_pending_\n", "\n{{signature}}\n"]) assert.deepEqual(row(text), ["pending", "Release Desk does this"], JSON.stringify(text));
-  for (const text of ["FAILED: invalid signature", "Installer signature does not verify against the pubkey.", "minisign: `{\"ok\":false}`", "Signature not valid", "| setup.exe | FAIL |"]) assert.deepEqual(row(`\n${text}\n`), ["pending", "signature check failed"], text);
+  for (const text of ["FAILED: invalid signature", "Installer signature does not verify against the pubkey.", "minisign: `{\"ok\":false}`", "Signature not valid", "| setup.exe | FAIL |",
+    "minisign: { ok: false, reason: \"malformed key or signature\" }", "minisign: { ok: false, reason: \"unparseable (bad base64)\" }", "Verified: false", "Signature valid: false", "minisign ok: false", "ERROR: verification aborted"]) assert.deepEqual(row(`\n${text}\n`), ["pending", "signature check failed"], text);
   for (const text of [
     "Signature file `App-setup.exe.sig` present and embedded in latest.json (not cryptographically re-verified by this script).\nWindows: updater-signed (minisign) only, no Authenticode (owner waiver)",
     "Signature could not be verified", "Signature to be verified", "minisign ok; second check FAILED", "APK signature verified", "Verified? ask the desk", "see audit",
+    "minisign ok\nERROR: verification aborted", "minisign ok\nAPK signature FAILED", "minisign ok\nTimed out", "Verified: no", "minisign ok = 0", "- [ ] signature verified", "Signature verified against the wrong key",
+    "signature valid after review", "minisign ok (stale)", "Check installer signature is valid", "<!-- minisign ok -->", "signature ok\nexit code 1", "PASS 1/3",
   ]) assert.deepEqual(row(`\n${text}\n`), ["pending", "not known"], text);
   for (const text of [
     "minisign ok", "PASS", "PASS: 0 failures", "Installer signature verified cryptographically against the updater pubkey (minisign Ed25519, `scripts/release-audit.mjs` B7). Not checked: Authenticode (not set up until D5).",
     "`App-setup.exe.sig` (base64 minisign)\nVerified cryptographically against the pubkey in `src-tauri/tauri.conf.json` (audit B7).",
+    "minisign: { ok: true }", "minisign: `{\"ok\":true}`", "Signature valid: true", "| File | Result |\n| --- | --- |\n| VibeSquad_0.5.0_x64-setup.exe | PASS |", "minisign Ed25519 verified against pubkey: App-setup.exe",
+    "PASS: latest.json signature(s) equal .sig; urls https on updater repo; minisign Ed25519 verified against pubkey: App-setup.exe", // the audit's own B7 words
+    `App-setup.exe.sig (base64 minisign, Ed25519; equals the windows-x86_64 signature in latest.json):\n\`\`\`\n${"dW50cnVz".repeat(9)}==\n\`\`\`\nVerified cryptographically against the pubkey in src-tauri/tauri.conf.json (audit B7).`,
   ]) assert.deepEqual(row(`\n${text}\n`), ["recorded", "recorded"], text);
   assert.deepEqual(row("\nminisign ok\n", ""), ["pending", "not known"], "no installer checksum on record");
 });
