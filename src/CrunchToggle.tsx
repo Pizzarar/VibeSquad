@@ -63,12 +63,14 @@ export function CrunchToggle({ teamId, variant, showSquad = false }: { teamId: s
   const team = getTeams().find((t) => t.id === teamId);
   if (!team) return null; // Unassigned/hub pseudo-teams have no registry row to save to
   const state = on ? "on" : "off";
-  const over = crunchOverrideSuffix(crunchOverrideCount(team));
+  const overCount = crunchOverrideCount(team);
+  const over = crunchOverrideSuffix(overCount);
   const overPart = over ? ` ${over}` : "";
   const plain = skinOn && variant === "boring";
   const name = plain ? "Crunch mode" : CRUNCH_LABEL;
   const copy = plain
     ? "Agents go with their best choice until there is a build to try. They still stop for deletes, releases, money and anything sent outside."
+      + (overCount ? ` ${overCount === 1 ? "1 area has its" : `${overCount} areas have their`} own setting.` : "")
     : CRUNCH_COPY;
   const label = `${name} ${state}${plain ? "" : overPart}`;
   const title = failed

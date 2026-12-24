@@ -248,7 +248,7 @@ test("Skin ON: one top bar across Timeline -> Decide -> Timeline, More actions &
     state.failSaves = false;
     await crunchBtn.click();
     await page.locator('[data-testid="crunch-toggle"][aria-pressed="true"]').waitFor({ timeout: 5000 });
-    assert.match(await crunchBtn.innerText(), /Crunch all lanes on/);
+    assert.match(await crunchBtn.innerText(), /Crunch mode on/);
 
     // 5. Mutual exclusion: More <-> Hold popover & confirm dialogs
     // Open Hold popover while More is open -> More closes

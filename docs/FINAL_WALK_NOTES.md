@@ -51,10 +51,10 @@ Already labelled "Coming soon": Try > Live tuning; Blueprint > Open screen.
 ### Third walk: top bar, More menu, project rail, Settings, chat column (branch hub-walk-frame)
 Every top bar, More and rail control did something in dark and light. Walked at 1440x900 with the topbar and chat test data.
 Known false alarms here: pressing the page or section already open; Retry when the test data fails again; Changes in the chat tools draws an error because the test data has no list.
-Changed, browser tests still to write and run: Send to opens and says why it cannot send; "Crunch mode" in More; the network warning, Before you leave, While you were away and two Settings rows in plain words.
+Changed and tested (test/station-send-to-browser.test.mjs is new): Send to opens and says why it cannot send; "Crunch mode" in More; the network warning, Before you leave, While you were away and two Settings rows in plain words.
 Left:
 - Settings, light | Done is 3.00 to 1 | src/boring.css:435 | dark text on it in the new look only
-- Chat | an opened tool line is 1.57 to 1 in dark, 2.72 in light | src/shellV2Chat.css:977, src/boring.css:922 | find which rule fades it, then use the readable text colour
+- Chat | a tool line under the pointer is 1.57 to 1 in dark, 2.72 in light | src/shellV2Chat.css:993 turns the row violet, but the words keep their own colour from src/boring.css:922 | let the words take the row's dark colour
 - Chat | Agent traffic names a sender by id (rn-...) | src/Timeline.tsx:2591 | show the agent's name
 - Chat | Secure input says "0600 local file" and a folder path | src/SecretInputPopover.tsx:117 | plain words in the new look
 - Settings, Team | "Crunch all lanes", "+ lane", "Copy JSON" | not located | plain words in the new look
