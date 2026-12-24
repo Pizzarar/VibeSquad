@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { armedWatchOwners, createIdleLaneKick, laneHasOpenNeedsYou, unitsHeldByQuestion } from "../server/idle-lane-kick.mjs";
 import { laneArtifactDir } from "../server/lane-spec.mjs";
-import { parseSchedulerStatus, workStoppedText } from "../src/shellV2Logic.ts";
+import { parseSchedulerStatus, workStoppedNotes, workStoppedText } from "../src/shellV2Logic.ts";
 import { schedulerStatus } from "../server/studio-scheduler.mjs";
 import { clearWorkStopped, workStoppedOf } from "../server/work-stopped.mjs";
 
@@ -82,6 +82,18 @@ test("Home words the note in one plain line", () => {
   assert.match(workStoppedText(note, START + 48 * 60 * MIN), /^Work stopped at \w{3},? /);
   assert.equal(workStoppedText(undefined, START), null);
   assert.equal("workStopped" in parseSchedulerStatus({ work: [], workStopped: { left: "x" } }), false);
+});
+
+test("Home names the project in each note when more than one shows", () => {
+  const at = (left) => ({ since: new Date(START).toISOString(), left });
+  const a = { id: "a", name: "Alpha", note: at(["Usage page"]) }, b = { id: "b", name: "Beta", note: at(["Walk", "Art"]) }, idle = { id: "c", name: "Gamma" };
+  const texts = (...list) => workStoppedNotes(list, START).map((n) => n.text);
+  assert.match(texts(a, idle)[0], /^Work stopped at [^:]+:46\s[AP]M: Usage page$/);
+  const two = texts(a, idle, b);
+  assert.equal(two.length, 2);
+  assert.match(two[0], /^Work stopped in Alpha at [^:]+:46\s[AP]M: Usage page$/);
+  assert.match(two[1], /^Work stopped in Beta at [^:]+:46\s[AP]M: Walk \(\+1 more\)$/);
+  assert.deepEqual(texts(idle), []);
 });
 
 test("units finished since the cached read are not nudged", async () => {
