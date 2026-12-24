@@ -77,7 +77,7 @@ import {
 } from "./commitments.mjs";
 import { buildReturnDigest } from "./return-digest.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
-import { briefRootFor, primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
+import { briefRootFor, primaryProjectsDir, projectWorkingDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handleFsMutation, handleFsWatch, handleFsRead, handleFsResolve, handleSearch } from "./file-search.mjs";
 import { handleBlueprintApi } from "./blueprint/api.mjs";
@@ -1766,9 +1766,11 @@ async function handleBrainstormSummary(req, res, rootDir) {
       const lane = q.get("lane") || q.get("laneId") || "vibesquad";
       const teamId = q.get("teamId") || q.get("team") || "";
       const s = readBrainstormSummary(lane, rootDir, { teamId });
+      // A named project only ever gets its own folder, even when the lane id belongs to another one.
+      const cwd = teamId ? projectWorkingDir(teamId, s.laneId, rootDir) : laneWorkingDir("", s.laneId, rootDir);
       // cwd: the folder a never-spawned lane (a Squad hub with no agents yet) starts in; null when the registry names none that exists.
       // idea-249 M2: the lane cwd is a host path: the owner's UI only (s.path is repo-relative and stays).
-      return sendFor(req, res, 200, { ok: true, laneId: s.laneId, path: s.path, content: s.content, revision: contentRevision(s.content), cwd: laneWorkingDir(teamId, s.laneId, rootDir) }, rootDir);
+      return sendFor(req, res, 200, { ok: true, laneId: s.laneId, path: s.path, content: s.content, revision: contentRevision(s.content), cwd }, rootDir);
     }
     if (req.method === "POST" || req.method === "PUT") {
       const body = await readCleanBody(req);

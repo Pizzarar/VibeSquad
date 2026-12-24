@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach } from "node:test";
 import { buildBrainstormInitialPrompt, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
-import { resolveProjectPath } from "../server/brief-path.mjs";
+import { laneWorkingDir, projectWorkingDir, resolveProjectPath } from "../server/brief-path.mjs";
 
 const prevTeams = process.env.VIBESQUAD_TEAMS_FILE;
 afterEach(() => {
@@ -103,4 +103,19 @@ test("idea-1392: resolveProjectPath allows a ..x child project and rejects .., .
     ? `${base[0].toUpperCase() === "C" ? "D" : "C"}:\\vs-outside-proj`
     : "/vs-outside-project-root";
   assert.equal(resolveProjectPath(otherDrive, runtime), null, "outside other-drive / rooted path");
+});
+
+test("projectWorkingDir never leaves the named project, even when another project owns the lane id", () => {
+  const { runtime, project } = setup();
+  const own = join(project, "..", "Own"); mkdirSync(own);
+  const teams = [
+    { id: "myproj", name: "MyProj", paths: ["MyProj"], lanes: [{ id: "shared", name: "Shared" }, { id: "nofolder", name: "x" }] },
+    { id: "own", name: "Own", paths: ["Own"], lanes: [] },
+    { id: "nofolder", name: "No folder", paths: [], lanes: [] },
+  ];
+  assert.equal(laneWorkingDir("nofolder", "nofolder", runtime, teams), project, "the wide lookup crosses projects");
+  assert.equal(projectWorkingDir("nofolder", "nofolder", runtime, teams), null);
+  assert.equal(projectWorkingDir("own", "shared", runtime, teams), own);
+  assert.equal(projectWorkingDir("MyProj", "shared", runtime, teams), project);
+  assert.equal(projectWorkingDir("gone", "shared", runtime, teams), null);
 });

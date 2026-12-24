@@ -41,6 +41,12 @@ export function laneWorkingDir(teamId, laneId, rootDir, teams = loadTeams(rootDi
   return null;
 }
 
+/** laneWorkingDir for one named project: a lane id another project also uses can never lead to that project's folder. */
+export function projectWorkingDir(teamId, laneId, rootDir, teams = loadTeams(rootDir)) {
+  const team = teams.find((t) => t.id.toLowerCase() === String(teamId).toLowerCase());
+  return team ? laneWorkingDir(team.id, laneId, rootDir, [team]) : null;
+}
+
 /**
  * idea-343: the folder new projects are cloned into: the parent of this repo's main checkout (e.g. C:\Users\you\projects)
  * when rootDir is a git checkout, else ~/projects (the installed app's rootDir is %LOCALAPPDATA%\VibeSquad\runtime, whose
