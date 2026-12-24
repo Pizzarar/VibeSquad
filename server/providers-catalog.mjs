@@ -5627,7 +5627,9 @@ function* mapSteps(list, fn, every = USAGE_STEP_EVERY) {
 }
 
 /** The /usage rollup as steps: `yield` marks a point where the async path may hand the loop back (no other effect). */
-function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now = Date.now, warmed, noSyncGit = false, forExport = false } = {}) {
+function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now: clock = Date.now, warmed, noSyncGit = false, forExport = false } = {}) {
+  const startedAt = clock(); // one clock reading per rollup: a run that crosses UTC midnight keeps the day it started on
+  const now = () => startedAt;
   const homeDir = home || vibesquadHome();
   const meteredSpend = forExport ? new Map() : null;
   const weekEnd = forExport ? Math.min(now(), until ? Date.parse(until) + 86400_000 - 1 : Infinity) : 0;
