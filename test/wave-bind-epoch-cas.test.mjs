@@ -2202,45 +2202,371 @@ test("H1-matrix(reconcile-C2): reconcileWavesOnBoot C2 refuses to bind old-boot 
   }
 });
 
-test("H1-matrix(tick): tick refuses superseded or stale-epoch running unit before spawning", async (t) => {
-  const f = waveFixture({ units: 1 });
-  t.after(f.cleanup);
-  await f.create();
-  await f.okAll();
-  await f.start();
-  const unit = f.unit("u1");
-  const w = await createWork({
-    project: WAVE_PROJECT,
-    lane: LANE,
-    kind: "deliver",
-    promiseRef: f.unitDefs[0].promiseRef,
-    state: "active",
-    nextAction: "Superseded tick work",
-    directionRef: "wave:w1/u1",
-    waveRef: "wave:w1/u1",
-    bindEpoch: unit.bindEpoch,
-  }, f.opts);
+test("H1-matrix(tick): tick and dispatchUnit refuse missing-ok, stale-ok, stale-epoch, and superseded running unit with 0 spawns", async (t) => {
+  const cases = [
+    {
+      name: "missing-ok",
+      mutate: (state) => {
+        state.waves[WAVE_PROJECT].units[0].ownerOk = null;
+        delete state.waves[WAVE_PROJECT].units[0].ownerOkStale;
+      },
+      tickWaiting: true,
+      dispatchCode: "waiting-ok",
+    },
+    {
+      name: "stale-ok",
+      mutate: (state, _workId, token) => {
+        const w = state.waves[WAVE_PROJECT];
+        const u = w.units[0];
+        const ok = { by: "owner", at: "2026-12-20T00:00:00.000Z", quote: "pre-epoch ok" };
+        u.ownerOk = { ...ok, sig: signWaveOwnerOk(token, w, u, ok) };
+        u.ownerOkStale = true;
+      },
+      tickWaiting: true,
+      dispatchCode: "waiting-ok",
+    },
+    {
+      name: "stale-epoch",
+      mutate: (state, _workId, token) => {
+        const w = state.waves[WAVE_PROJECT];
+        const u = w.units[0];
+        u.bindEpoch = u.bindEpoch + 1;
+        delete u.ownerOkStale;
+        const ok = { by: "owner", at: "2026-12-24T00:00:05.000Z", quote: "ok next epoch" };
+        u.ownerOk = { ...ok, sig: signWaveOwnerOk(token, w, u, ok) };
+      },
+      tickCode: "WAVE_EPOCH_STALE",
+      dispatchCode: "WAVE_EPOCH_STALE",
+    },
+    {
+      name: "superseded",
+      mutate: (state, workId) => {
+        state.work[workId].superseded = true;
+      },
+      tickCode: "WAVE_WORK_SUPERSEDED",
+      dispatchCode: "WAVE_WORK_SUPERSEDED",
+    },
+  ];
 
-  const wtDir = path.join(f.dir, "wt-tick-superseded");
-  git(f.repo, "worktree", "add", "-b", unit.branch, wtDir, f.integration);
+  for (const tc of cases) {
+    const f = waveFixture({ units: 1 });
+    t.after(f.cleanup);
+    await f.create();
+    await f.okAll();
+    await f.start();
+    const unit = f.unit("u1");
+    const runId = f.state().waves[WAVE_PROJECT].runId;
+    const w = await createWork({
+      project: WAVE_PROJECT,
+      lane: LANE,
+      kind: "deliver",
+      promiseRef: f.unitDefs[0].promiseRef,
+      state: "active",
+      nextAction: `${tc.name} tick work`,
+      directionRef: "wave:w1/u1",
+      waveRef: "wave:w1/u1",
+      bindEpoch: unit.bindEpoch,
+    }, f.opts);
 
-  await mutateWave("wave-tick-superseded", WAVE_PROJECT, f.opts, (state) => {
-    state.waves[WAVE_PROJECT].units[0].status = "running";
-    state.waves[WAVE_PROJECT].units[0].workId = w.workId;
-    state.waves[WAVE_PROJECT].units[0].base = f.master;
-    state.waves[WAVE_PROJECT].units[0].worktree = wtDir;
-    state.work[w.workId].superseded = true;
-  });
+    const wtDir = path.join(f.dir, `wt-tick-${tc.name}`);
+    git(f.repo, "worktree", "add", "-b", unit.branch, wtDir, f.integration);
+    const token = readLocalToken(localTokenPath(f.opts.homeDir));
+
+    await mutateWave(`wave-tick-${tc.name}`, WAVE_PROJECT, f.opts, (state) => {
+      const u = state.waves[WAVE_PROJECT].units[0];
+      u.status = "running";
+      u.workId = w.workId;
+      u.base = f.master;
+      u.worktree = wtDir;
+      tc.mutate(state, w.workId, token);
+    });
+
+    if (tc.name === "stale-ok") {
+      // Prove ownerOkStale (not a bad HMAC) is what causes the refusal.
+      const st = readSchedulerState(f.opts);
+      const u = st.waves[WAVE_PROJECT].units[0];
+      const unsignedWave = st.waves[WAVE_PROJECT];
+      assert.equal(ownerOkValid(unsignedWave, u, f.opts), false);
+      assert.equal(ownerOkValid(unsignedWave, { ...u, ownerOkStale: undefined }, f.opts), true);
+    }
+
+    let spawnCount = 0;
+    const spawnWorker = async () => { spawnCount++; return { id: `agent-tick-${tc.name}-nope` }; };
+
+    // 1) Drive through tick with real dispatchUnit.
+    const out = await tick(WAVE_PROJECT, {
+      ...f.opts,
+      waveBackend: { ...f.opts.waveBackend, dispatch: dispatchUnit },
+      spawnWorker,
+      backend: {},
+    });
+    if (tc.tickWaiting) {
+      assert.equal(out.ok, true, `${tc.name}: ${JSON.stringify(out)}`);
+      assert.equal(out.idle, "no-runnable-unit", `${tc.name}: ${JSON.stringify(out)}`);
+      assert.ok(
+        out.events.some(e => e.event === "waiting-ok" && e.unit === "u1"),
+        `${tc.name}: expected waiting-ok event, got ${JSON.stringify(out.events)}`,
+      );
+    } else {
+      assert.equal(out.ok, false, `${tc.name}: ${JSON.stringify(out)}`);
+      assert.equal(out.code, tc.tickCode, `${tc.name}: ${JSON.stringify(out)}`);
+    }
+    assert.equal(spawnCount, 0, `${tc.name}: tick must not spawn`);
+
+    // 2) Drive the same row directly through dispatchUnit.
+    await assert.rejects(
+      () => dispatchUnit(w.workId, { targetBranch: f.integration, cwd: wtDir, runId }, {
+        ...f.opts,
+        spawnWorker,
+        backend: {},
+      }),
+      (err) => err?.code === tc.dispatchCode && err?.status === 409,
+      `${tc.name}: dispatchUnit must refuse with ${tc.dispatchCode} (409)`,
+    );
+    assert.equal(spawnCount, 0, `${tc.name}: dispatchUnit must not spawn`);
+  }
+});
+
+test("L2: vendored tab-cleanup-1222 unmodified import refuses feature-timeline across tick, HTTP dispatch, spawn hook, and reconcile C2 with waiting-ok and 0 spawns", async (t) => {
+  const snapshotText = loadVendoredWaveSnapshotText();
+  const snapshot = JSON.parse(snapshotText);
+  assert.equal(snapshot.wave, "tab-cleanup-1222");
+  assert.equal(snapshot.project, "VibeSquad");
+  assert.equal(snapshot.units[0].id, "feature-timeline");
+  assert.equal(snapshot.units[0].status, "needs-owner");
+
+  const tmpBase = path.join(homedir(), ".cache", "vs-test-tmp", "wave-bind-tests-followup");
+  mkdirSync(tmpBase, { recursive: true });
+  const dir = mkdtempSync(path.join(tmpBase, "tab-cleanup-l2-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const homeDir = path.join(dir, "home");
+  const wavesDir = path.join(homeDir, "studio-scheduler", "waves");
+  const statePath = path.join(homeDir, "studio-scheduler", "state.json");
+  const repoDir = path.join(dir, "repo");
+  const targetBranch = snapshot.integrationBranch;
+  const unit = snapshot.units[0];
+  const workId = unit.workId;
+  const unitCwd = path.join(dir, `wt-${unit.branch}`);
+  mkdirSync(wavesDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+
+  const token = getLocalToken();
+  writeFileSync(localTokenPath(homeDir), token + "\n", { mode: 0o600 });
+
+  git(repoDir, "init", "-b", "main");
+  git(repoDir, "config", "user.email", "test@vibesquad.local");
+  git(repoDir, "config", "user.name", "VibeSquad Test");
+  writeFileSync(path.join(repoDir, "README.md"), "tab-cleanup-1222\n");
+  git(repoDir, "add", "README.md");
+  git(repoDir, "commit", "-m", "init");
+  const repoHead = git(repoDir, "rev-parse", "HEAD");
+  git(repoDir, "branch", targetBranch, repoHead);
+  git(repoDir, "worktree", "add", "-b", unit.branch, unitCwd, targetBranch);
+
+  // Write the UNMODIFIED vendored snapshot bytes into the temp home waves directory.
+  const legacyWaveFile = path.join(wavesDir, "vibesquad.json");
+  writeFileSync(legacyWaveFile, snapshotText);
+
+  // Seed the matching pre-epoch work row (directionRef only: no waveRef, no bindEpoch, no superseded).
+  writeFileSync(statePath, JSON.stringify({
+    projects: {
+      vibesquad: {
+        project: snapshot.project,
+        posture: "maintain",
+        controllerRun: { runId: snapshot.runId, mintedAt: "2026-12-22T18:36:47.786Z", reason: "legacy" },
+      },
+    },
+    work: {
+      [workId]: {
+        workId,
+        project: snapshot.project,
+        lane: snapshot.lane,
+        kind: "deliver",
+        promiseRef: null,
+        authRevision: 1,
+        targetSha: repoHead,
+        nextAction: unit.goal,
+        dependencies: [],
+        checkpoints: [],
+        writerProvenance: [],
+        state: "active",
+        directionRef: `wave:${snapshot.wave}/${unit.id}`,
+      },
+    },
+    events: [],
+    opLog: {},
+    opOrder: [],
+    pending: {},
+  }));
+
+  const teamsConfig = {
+    teams: [
+      {
+        id: snapshot.project,
+        name: snapshot.project,
+        paths: [repoDir],
+        lanes: [{ id: snapshot.lane, controller: "one-chat" }],
+      },
+    ],
+  };
+  const opts = {
+    homeDir,
+    rootDir: repoDir,
+    teamsConfig,
+    authorizePromiseFn: () => ({ authorized: false, revision: 0 }),
+    appendLog: () => {},
+  };
+
+  // Boot migration on the unmodified copy.
+  const mig = await migrateWaveState(opts);
+  assert.equal(mig.ok, true);
+  assert.deepEqual(mig.importedWaves, ["vibesquad"]);
+  assert.deepEqual(mig.migratedWork, [workId]);
+  assert.equal(mig.archivedFiles.length, 1);
+  assert.equal(existsSync(legacyWaveFile), false);
+  assert.ok(readdirSync(wavesDir).some(n => n.startsWith("vibesquad.pre-epoch-") && n.endsWith(".json")));
+
+  const migratedState = readSchedulerState(opts);
+  const migratedWave = migratedState.waves.vibesquad;
+  const migratedUnit = migratedWave.units[0];
+  const migratedWork = migratedState.work[workId];
+  assert.equal(migratedUnit.id, "feature-timeline");
+  assert.equal(migratedUnit.status, "needs-owner");
+  assert.equal(migratedUnit.bindEpoch, 0);
+  assert.equal(migratedUnit.ownerOkStale, true);
+  assert.equal(ownerOkValid(migratedWave, migratedUnit, opts), false);
+  assert.equal(migratedWork.waveRef, "wave:tab-cleanup-1222/feature-timeline");
+  assert.equal(migratedWork.bindEpoch, 0);
+  assert.equal(migratedWork.superseded, false);
 
   let spawnCount = 0;
-  const out = await tick(WAVE_PROJECT, {
-    ...f.opts,
-    waveBackend: { ...f.opts.waveBackend, dispatch: dispatchUnit },
-    spawnWorker: async () => { spawnCount++; return { id: "agent-tick-nope" }; },
+  const spawnWorker = async () => {
+    spawnCount++;
+    return { id: "agent-tab-cleanup-should-not-spawn" };
+  };
+
+  // 1) Tick on strictly unmodified migrated unit (status: needs-owner) stays idle and never spawns.
+  const tickUnmod = await tick(snapshot.project, {
+    ...opts,
+    waveBackend: { dispatch: dispatchUnit },
+    spawnWorker,
     backend: {},
   });
-  assert.equal(out.ok, false);
-  assert.equal(out.code, "WAVE_WORK_SUPERSEDED");
+  assert.equal(tickUnmod.ok, true, JSON.stringify(tickUnmod));
+  assert.equal(tickUnmod.idle, "no-runnable-unit");
+  assert.equal(spawnCount, 0);
+
+  // 2) HTTP dispatch through hermetic server (no port 4180) refuses imported stale row with 409 waiting-ok.
+  const { port, fetch: guardedFetch } = await startDispatchTestServer(t, {
+    repoDir,
+    homeDir,
+    teamsConfig,
+    authorizePromiseFn: opts.authorizePromiseFn,
+    spawnWorker,
+  });
+  const httpRes = await guardedFetch(`http://127.0.0.1:${port}/__vibesquad/scheduler/work/${workId}/dispatch`, {
+    method: "POST",
+    headers: { "content-type": "application/json", [LOCAL_TOKEN_HEADER]: token },
+    body: JSON.stringify({ cwd: unitCwd, targetBranch, runId: snapshot.runId }),
+  });
+  const httpBody = await httpRes.json();
+  assert.equal(httpRes.status, 409, JSON.stringify(httpBody));
+  assert.equal(httpBody.ok, false);
+  assert.equal(httpBody.code, "waiting-ok");
+  assert.equal(spawnCount, 0);
+
+  // 3) Spawn hook refuses both direct workId check and dispatchAttempt check with waiting-ok.
+  await assert.rejects(
+    () => assertStudioSpawnLocked({
+      ...opts,
+      team: snapshot.project,
+      lane: snapshot.lane,
+      role: "worker",
+      profile: "Implement",
+      workId,
+      promiseRef: null,
+      targetBranch,
+    }),
+    (err) => err?.code === "waiting-ok" && err?.status === 409 && err?.spawnRefused === true,
+  );
+  const attemptId = "att-tab-cleanup-c2";
+  await mutateWave("wave-tab-cleanup-seed-claim", snapshot.project, opts, (state) => {
+    const w = state.work[workId];
+    w.dispatch = {
+      cwd: unitCwd,
+      targetBranch,
+      revision: 1,
+      targetSha: repoHead,
+      nextAction: w.nextAction,
+      branch: unit.branch,
+      base: repoHead,
+      attempts: [{ id: attemptId, profile: "Implement", tip: repoHead, ts: "2026-12-22T18:36:50.000Z", runId: snapshot.runId }],
+    };
+    state.waves.vibesquad.units[0].spawnClaim = {
+      id: attemptId,
+      workId,
+      epoch: 0,
+      bootId: "boot-old",
+      claimedAt: "2026-12-22T18:36:50.000Z",
+    };
+  });
+  await assert.rejects(
+    () => assertStudioSpawnLocked({
+      ...opts,
+      team: snapshot.project,
+      lane: snapshot.lane,
+      role: "worker",
+      profile: "Implement",
+      workId,
+      promiseRef: null,
+      dispatchAttempt: attemptId,
+      controllerRun: snapshot.runId,
+    }),
+    (err) => err?.code === "waiting-ok" && err?.status === 409 && err?.spawnRefused === true,
+  );
+  assert.equal(spawnCount, 0);
+
+  // 4) Reconcile C2 refuses to bind old-boot spawnClaim, reports waiting-ok, and cancels late agent.
+  const cancelled = [];
+  const rec = await reconcileWavesOnBoot({
+    ...opts,
+    bootId: "boot-new",
+    backend: {
+      listAgents: async () => [{ id: "rn-tab-cleanup-c2", labels: { "vs.scheduler-attempt": attemptId } }],
+      cancelAgent: async (id) => { cancelled.push(id); },
+    },
+  });
+  assert.equal(rec.ok, false, JSON.stringify(rec));
+  assert.ok(
+    rec.errors.some(e => e.project === snapshot.project && e.unit === "feature-timeline" && e.code === "waiting-ok" && e.status === 409),
+    JSON.stringify(rec.errors),
+  );
+  assert.equal(readSchedulerState(opts).work[workId].dispatch.attempts[0].agentId, undefined);
+  assert.deepEqual(cancelled, ["rn-tab-cleanup-c2"]);
+  assert.equal(spawnCount, 0);
+
+  // 5) Tick when feature-timeline is resumed to running (still carrying migrated ownerOkStale=true) emits waiting-ok and never spawns.
+  await mutateWave("wave-tab-cleanup-resume-stale", snapshot.project, opts, (state) => {
+    const u = state.waves.vibesquad.units[0];
+    u.status = "running";
+    u.base = repoHead;
+    u.worktree = unitCwd;
+    u.spawnClaim = null;
+  });
+  const tickRunning = await tick(snapshot.project, {
+    ...opts,
+    waveBackend: { dispatch: dispatchUnit },
+    spawnWorker,
+    backend: {},
+  });
+  assert.equal(tickRunning.ok, true, JSON.stringify(tickRunning));
+  assert.equal(tickRunning.idle, "no-runnable-unit");
+  assert.ok(
+    tickRunning.events.some(e => e.event === "waiting-ok" && e.unit === "feature-timeline"),
+    JSON.stringify(tickRunning.events),
+  );
+  assert.equal(readSchedulerState(opts).waves.vibesquad.units[0].waiting, "waiting-ok");
   assert.equal(spawnCount, 0);
 });
 
