@@ -1,9 +1,21 @@
+import { posix } from "node:path";
+
 // Ordered from strongest to weakest. An absent floor leaves mechanical work alone.
 export const STAKES_VALUES = ["tierA-security", "tierA-invariant", "normal", "mechanical"];
 export function effectiveStakes(callerStakes, authMinStakes, floorStakes) {
   const caller = String(callerStakes ?? "").trim();
   const requested = STAKES_VALUES.includes(caller) ? caller : "normal";
   return STAKES_VALUES.find(level => [requested, authMinStakes, floorStakes].includes(level)) ?? requested;
+}
+
+// Positive allowlist of directories narrowed out of non-credential filename rules.
+// server/, runner/, cli/, scripts/, src-tauri/, .githooks/, bare and unknown paths keep full rules.
+// `credentials` always runs unchanged on every path.
+const NARROWED_ZONE_PREFIXES = ["docs/", "test/", "src/"];
+
+function isNarrowedZone(path) {
+  const normalized = posix.normalize(path.replaceAll("\\", "/"));
+  return NARROWED_ZONE_PREFIXES.some(prefix => normalized.startsWith(prefix));
 }
 
 export const RISK_RULES = [
@@ -17,6 +29,7 @@ export const RISK_RULES = [
 export function classifyRisk(paths) {
   const matches = [];
   for (const path of new Set(paths)) {
+    const narrowed = isNarrowedZone(path);
     const normalized = path.replaceAll("\\", "/")
       .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
       .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
@@ -24,6 +37,7 @@ export function classifyRisk(paths) {
     const words = normalized.split(/[^a-z0-9]+/);
     const tokens = [...words, ...words.slice(1).map((word, i) => words[i] + "-" + word)];
     for (const [capability, floor, rule] of RISK_RULES) {
+      if (narrowed && capability !== "credentials") continue;
       if (tokens.some(token => rule.test(token)) ||
           (capability === "persistence" && /(?:^|\/)profiles\.json$/.test(normalized))) {
         matches.push({ capability, path, floor });
