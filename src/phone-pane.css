@@ -1010,6 +1010,9 @@
     height: auto;
   }
 
+  .pp-select,
+  .pp-bar-actions .pp-btn,
+  .pp-hw-grid .pp-btn,
   .pp-deploy-form .pp-input,
   .pp-deploy-form .pp-btn,
   .pp-deploy-pick,
@@ -1019,6 +1022,15 @@
     height: auto;
     padding-top: 8px;
     padding-bottom: 8px;
+  }
+
+  [data-testid="phone-deploy-card"] > .pp-card-head {
+    position: sticky;
+    top: -8px;
+    z-index: 2;
+    background: var(--pp-p2);
+    border-radius: 0;
+    box-shadow: inset 1px 1px 0 var(--pp-hi), inset -1px 0 0 var(--pp-lo);
   }
 
   .pp-deploy-pick {
@@ -1119,6 +1131,9 @@
     height: auto;
   }
 
+  .pp-select,
+  .pp-bar-actions .pp-btn,
+  .pp-hw-grid .pp-btn,
   .pp-deploy-form .pp-input,
   .pp-deploy-form .pp-btn,
   .pp-deploy-pick,
@@ -1128,6 +1143,15 @@
     height: auto;
     padding-top: 8px;
     padding-bottom: 8px;
+  }
+
+  [data-testid="phone-deploy-card"] > .pp-card-head {
+    position: sticky;
+    top: -8px;
+    z-index: 2;
+    background: var(--pp-p2);
+    border-radius: 0;
+    box-shadow: inset 1px 1px 0 var(--pp-hi), inset -1px 0 0 var(--pp-lo);
   }
 
   .pp-deploy-pick {

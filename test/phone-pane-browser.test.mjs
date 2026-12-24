@@ -1599,9 +1599,9 @@ test("idea-3664 & idea-3681 UX: 1085x520 stuck layout, picture scroll isolation,
             reusedApk: false,
             startedAt: new Date(Date.now() - 10_000).toISOString(),
             updatedAt: new Date().toISOString(),
-            finishedAt: phase === "done" ? new Date().toISOString() : null,
-            code: null,
-            error: null,
+            finishedAt: phase === "done" || phase === "failed" ? new Date().toISOString() : null,
+            code: phase === "failed" ? "BUILD_FAILED" : null,
+            error: phase === "failed" ? "Gradle exited with code 1." : null,
           });
 
           const { page, context } = await openPage({
@@ -1713,18 +1713,39 @@ test("idea-3664 & idea-3681 UX: 1085x520 stuck layout, picture scroll isolation,
           assert.equal(busyWrap.branchOverflow, "ellipsis", `branch meta line must truncate with ellipsis: ${JSON.stringify(busyWrap)}`);
           assert.equal(busyWrap.branchTitle, LONG_BRANCH);
 
-          // 4. At 601px wide, deploy card buttons AND header status button are >= 44px high.
+          // 4. At 601px wide, deploy card buttons, header controls, device picker, and hardware keys are >= 44px high.
           await page.setViewportSize({ width: 601, height: 844 });
           await page.waitForTimeout(120);
           const heights601 = await page.evaluate(() => {
             const topBtn = document.querySelector('[data-testid="phone-deploy-top-status"]');
+            const select = document.querySelector('[data-testid="phone-device-select"]');
+            const disconnect = document.querySelector('[data-testid="phone-disconnect-btn"]');
+            const refresh = document.querySelector('[data-testid="phone-refresh-btn"]');
+            const hwBtns = Array.from(document.querySelectorAll(".pp-hw-grid button")).map((b) => ({
+              id: b.getAttribute("data-testid"),
+              h: b.getBoundingClientRect().height,
+            }));
             const cardBtns = Array.from(document.querySelectorAll('[data-testid="phone-deploy-card"] button')).map((b) => ({
               id: b.getAttribute("data-testid"),
               h: b.getBoundingClientRect().height,
             }));
-            return { topH: topBtn ? topBtn.getBoundingClientRect().height : 0, cardBtns };
+            return {
+              topH: topBtn ? topBtn.getBoundingClientRect().height : 0,
+              selectH: select ? select.getBoundingClientRect().height : 0,
+              disconnectH: disconnect ? disconnect.getBoundingClientRect().height : 0,
+              refreshH: refresh ? refresh.getBoundingClientRect().height : 0,
+              hwBtns,
+              cardBtns,
+            };
           });
           assert.ok(heights601.topH >= 44, `601px: header status button must be >= 44px tall, got ${heights601.topH}`);
+          assert.ok(heights601.selectH >= 44, `601px: device picker must be >= 44px tall, got ${heights601.selectH}`);
+          assert.ok(heights601.disconnectH >= 44, `601px: Disconnect must be >= 44px tall, got ${heights601.disconnectH}`);
+          assert.ok(heights601.refreshH >= 44, `601px: Refresh must be >= 44px tall, got ${heights601.refreshH}`);
+          assert.equal(heights601.hwBtns.length, 4, `601px: expected 4 hardware keys, got ${heights601.hwBtns.length}`);
+          for (const btn of heights601.hwBtns) {
+            assert.ok(btn.h >= 44, `601px: hardware key ${btn.id} must be >= 44px tall, got ${btn.h}`);
+          }
           for (const btn of heights601.cardBtns) {
             assert.ok(btn.h >= 44, `601px: deploy card button ${btn.id} must be >= 44px tall, got ${btn.h}`);
           }
@@ -1893,6 +1914,63 @@ test("idea-3664 & idea-3681 UX: 1085x520 stuck layout, picture scroll isolation,
           await page.waitForTimeout(250);
           const scrollAfterRealScroll = await page.evaluate(() => document.querySelector(".pp-body")?.scrollTop ?? -1);
           assert.equal(scrollAfterRealScroll, 0, "real panel/body scroll during build must still suppress auto-scroll on done");
+
+          // 6. At 601x844, after done and after failed, card heading must be below .pp-bar bottom edge
+          // and the result box must be inside the visible area below the heading.
+          for (const [endPhase, resultSel] of [
+            ["done", '[data-testid="phone-deploy-done"]'],
+            ["failed", '[data-testid="phone-deploy-error"]'],
+          ]) {
+            await page.setViewportSize({ width: 601, height: 844 });
+            await page.waitForTimeout(80);
+            await page.evaluate(() => {
+              const body = document.querySelector(".pp-body");
+              if (body) body.scrollTop = 0;
+            });
+            await pane.getByTestId("phone-deploy-start-btn").click();
+            await page.waitForFunction(
+              () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+              null,
+              { timeout: 10_000 },
+            );
+            await page.waitForTimeout(200);
+            deployPhase = endPhase;
+            await page.waitForFunction(
+              (expected) => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === expected,
+              endPhase,
+              { timeout: 10_000 },
+            );
+            await page.waitForTimeout(250);
+            const check = await page.evaluate((sel) => {
+              const bar = document.querySelector(".pp-bar");
+              const body = document.querySelector(".pp-body");
+              const head = document.querySelector('[data-testid="phone-deploy-card"] .pp-card-head');
+              const res = document.querySelector(sel);
+              if (!bar || !body || !head || !res) return null;
+              const br = bar.getBoundingClientRect();
+              const sr = body.getBoundingClientRect();
+              const hr = head.getBoundingClientRect();
+              const rr = res.getBoundingClientRect();
+              return {
+                barBottom: br.bottom,
+                bodyTop: sr.top,
+                bodyBottom: sr.bottom,
+                headTop: hr.top,
+                headBottom: hr.bottom,
+                resTop: rr.top,
+                resBottom: rr.bottom,
+              };
+            }, resultSel);
+            assert.ok(check, `601x844 ${endPhase}: expected bar, body, heading, and result`);
+            assert.ok(
+              check.headTop >= check.barBottom - 1 && check.headBottom <= check.bodyBottom + 1,
+              `601x844 ${endPhase}: card heading must sit below .pp-bar bottom edge: ${JSON.stringify(check)}`,
+            );
+            assert.ok(
+              check.resTop >= check.headBottom - 1 && check.resBottom <= check.bodyBottom + 1,
+              `601x844 ${endPhase}: result must sit inside visible area below heading: ${JSON.stringify(check)}`,
+            );
+          }
 
           await context.close();
         }
