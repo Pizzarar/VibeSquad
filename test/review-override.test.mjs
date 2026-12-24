@@ -9,7 +9,7 @@ import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
-import { formatReviewOverrideAuth, parseReviewOverrideAuth, reviewOverrideAuthMatches, reviewOverrideGrant } from "../server/route-override.mjs";
+import { formatReviewOverrideAuth, matchReviewOverrideAuth, parseReviewOverrideAuth, reviewOverrideAuthMatches, reviewOverrideGrant } from "../server/route-override.mjs";
 
 const home = process.env.VIBESQUAD_HOME;
 const team = "vibesquad";
@@ -1932,6 +1932,49 @@ test("idea-3614 B4: lane @code/id canonicalization, cross-team fail-closed, remo
   const refDup = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=@dup`);
   await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refDup }), refused);
 
+  // H1/M1: matching unresolved handles (removed code, removed id, ambiguous code) fail closed
+  // even when the caller's own assigned lane is that same unresolved handle.
+  const unresolvedAt = Date.now();
+  assert.equal(
+    matchReviewOverrideAuth("review-override-auth caller=rn-u lane=@dup", {
+      caller: "rn-u", lane: "@dup", issuedAt: unresolvedAt - 1000, now: unresolvedAt, canonicalizeLane: () => "",
+    }),
+    "",
+  );
+  assert.equal(
+    matchReviewOverrideAuth("review-override-auth caller=rn-u lane=@dup", {
+      caller: "rn-u", lane: "@dup", issuedAt: unresolvedAt - 1000, now: unresolvedAt,
+    }),
+    "",
+  );
+  assert.equal(
+    matchReviewOverrideAuth("review-override-auth caller=rn-u lane=removed-lane", {
+      caller: "rn-u", lane: "removed-lane", issuedAt: unresolvedAt - 1000, now: unresolvedAt, canonicalizeLane: () => "",
+    }),
+    "",
+  );
+  for (const [callerLane, recLane] of [
+    ["@oldb", "@oldb"],
+    ["@oldb", "removed-lane"],
+    ["removed-lane", "removed-lane"],
+    ["@dup", "@dup"],
+  ]) {
+    const uCaller = { id: `rn-u-${callerLane.replace(/[^a-z0-9]/gi, "")}-${recLane.replace(/[^a-z0-9]/gi, "")}`, role: "worker", lane: callerLane, team };
+    const { spawn: spawnUnres, posts: postsUnres, setPaseo: setPaseoUnres } = rig(t, uCaller);
+    setPaseoUnres(roster(hubAgent, { ...implementer, id: "rn-u-impl", labels: { ...implementer.labels, lane: callerLane } }));
+    const uRef = logDecision("owner", `review-override-auth caller=${uCaller.id} lane=${recLane}`);
+    await assert.rejects(
+      () => spawnUnres({ provider, model, overrideReason: reason, overrideAuthRef: uRef }),
+      (err) => {
+        assert.equal(err.code, "REVIEW_OVERRIDE_UNAUTHORIZED");
+        assert.equal(err.status, 403);
+        assert.match(err.message, /not a live unique lane/);
+        return true;
+      },
+    );
+    assert.equal(postsUnres.length, 0);
+  }
+
   // Canonicalization does not waive writer-family or allow non-Overlord issuer.
   const peer = { id: "rn-bug-lead", labels: { team, lane: bugLaneId, role: "lead" } };
   setPaseo(roster(hubAgent, peer, bugImpl));
@@ -1994,6 +2037,20 @@ test("idea-3614 B4: specific refusal text (expected caller/lane, hub lead unveri
     },
   );
   assert.match(audit().at(-1).text, /cause=invalid-decision .*expired/);
+
+  // L1: malformed overrideAuthRef is not echoed in the refusal message or audit row.
+  const badRef = "secret-injected-ref-token";
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: badRef }),
+    (err) => {
+      assert.equal(err.code, "REVIEW_OVERRIDE_UNAUTHORIZED");
+      assert.match(err.message, /invalid overrideAuthRef timestamp \(expected ISO UTC/);
+      assert.doesNotMatch(err.message, /secret-injected-ref-token/);
+      return true;
+    },
+  );
+  assert.doesNotMatch(audit().at(-1).text, /secret-injected-ref-token/);
+  assert.doesNotMatch(audit().at(-1).reviewOverride.detail, /secret-injected-ref-token/);
 
   // Unavailable/conflicting hub roster names hub lead unverifiable.
   const hubRef = logDecision(hub.id, directive);

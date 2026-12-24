@@ -1470,15 +1470,17 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
 }
 
 // Resolve a lane @code, alias, name or id strictly within `team` so cross-team handles never collide.
+// Fail closed ("") when the team is missing/ambiguous, the lane is removed, or lookup misses/is ambiguous.
 function canonicalOverrideLane(rawLane: string, teams: ReturnType<typeof loadTeams>, team: string): string {
   const s = String(rawLane ?? "").trim();
   if (!s) return "";
   const teamLower = String(team ?? "").trim().toLowerCase();
-  const teamRec = teams.find((t) => String(t.id ?? "").trim().toLowerCase() === teamLower);
-  if (!teamRec) return s;
+  const matches = teams.filter((t) => String(t.id ?? "").trim().toLowerCase() === teamLower);
+  if (matches.length !== 1) return "";
+  const teamRec = matches[0];
   const hit = findLaneInRegistry(s, [teamRec], teamRec.id);
   if (hit && !isRemovedLane(hit.lane) && hit.lane?.id) return String(hit.lane.id).trim();
-  return s;
+  return "";
 }
 
 type IndependentDecisionResult =
@@ -1494,7 +1496,7 @@ async function independentDecision(
 ): Promise<IndependentDecisionResult> {
   if (!lane) return { ok: false, detail: "caller lane is missing" };
   if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) {
-    return { ok: false, detail: `invalid overrideAuthRef timestamp "${ref}" (expected ISO UTC YYYY-MM-DDTHH:MM:SS.sssZ)` };
+    return { ok: false, detail: `invalid overrideAuthRef timestamp (expected ISO UTC YYYY-MM-DDTHH:MM:SS.sssZ)` };
   }
   const issued = Date.parse(ref);
   const now = Date.now();
@@ -1508,6 +1510,9 @@ async function independentDecision(
   const teams = loadTeams();
   const canonicalizeLane = (value: string) => canonicalOverrideLane(value, teams, team);
   const canonLane = canonicalizeLane(lane);
+  if (!canonLane) {
+    return { ok: false, detail: `caller lane is not a live unique lane in team ${team}` };
+  }
   const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
   let lastDetail = "";
   try {
@@ -1537,7 +1542,8 @@ async function independentDecision(
       const matched = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: checkNow, canonicalizeLane });
       if (!matched) {
         if ("caller" in parsed) {
-          if (parsed.caller !== caller || canonicalizeLane(parsed.lane) !== canonLane) {
+          const recLane = canonicalizeLane(parsed.lane);
+          if (parsed.caller !== caller || !recLane || recLane !== canonLane) {
             lastDetail = `expected caller=${caller} lane=${canonLane} (got ${parsed.caller}/${parsed.lane})`;
           } else {
             lastDetail = `expired (${Math.round(REVIEW_DECISION_TTL_MS / 60_000)}m TTL)`;

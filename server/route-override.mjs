@@ -253,15 +253,14 @@ export function matchReviewOverrideAuth(text, { caller = "", lane = "", model = 
   const canon = (value) => {
     const raw = String(value ?? "").trim();
     if (!raw) return "";
-    if (typeof canonicalizeLane !== "function") return raw;
-    const resolved = String(canonicalizeLane(raw) ?? "").trim();
-    return resolved || raw;
+    if (typeof canonicalizeLane !== "function") return REVIEW_OVERRIDE_ID.test(raw) ? raw : "";
+    return String(canonicalizeLane(raw) ?? "").trim();
   };
   const targetLane = canon(lane);
   if (!targetLane) return "";
   if ("caller" in rec) {
     const recLane = canon(rec.lane);
-    if (!caller || rec.caller !== caller || recLane !== targetLane) return "";
+    if (!caller || !recLane || rec.caller !== caller || recLane !== targetLane) return "";
     return now - issuedAt < REVIEW_DECISION_TTL_MS ? "caller" : "";
   }
   if (!reviewOverrideLaneMatches(rec.lanes, targetLane)) return "";
