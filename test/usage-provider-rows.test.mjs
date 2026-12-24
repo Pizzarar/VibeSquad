@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { clearUsageCache, getUsage, usageToMarkdown, PROVIDER_IDS, registerCustomProvider, clearCustomProviders, providerOverviewTestHooks } from '../server/providers-catalog.mjs';
+import { clearUsageCache, getUsage, getUsageLimits, handleProvidersApi, usageStats, usageToMarkdown, PROVIDER_IDS, registerCustomProvider, clearCustomProviders, providerOverviewTestHooks } from '../server/providers-catalog.mjs';
 import './helpers/keep-alive.mjs';
 
 const NOW = Date.parse('2026-12-12T12:00:00Z');
@@ -71,6 +71,30 @@ test('a custom provider from customProviders() gets a row', () => {
     assert.equal(r.custom, true);
     assert.equal(r.spendTodayUsd, 1.25);
   } finally { clearCustomProviders(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test('usage-limits: the same limits, credits and status as the full answer, with no agent log read', async () => {
+  clearUsageCache();
+  const home = makeHome();
+  try {
+    seed(home);
+    writeFileSync(join(home, 'runner', 'limits.jsonl'), JSON.stringify({ at: '2026-12-12T11:00:00Z', provider: 'claude', window: 'weekly', usedPct: 40, resetsAt: '2026-12-14T00:00:00Z' }) + '\n');
+    writeFileSync(join(home, 'capped-providers.json'), JSON.stringify({ capped: { 'antigravity-cli': { reason: 'manual cap', updatedAt: '2026-12-12T09:00:00Z' } } }));
+    const before = usageStats().readBytes;
+    const quick = getUsageLimits({ home, now });
+    assert.equal(usageStats().readBytes, before, 'no log bytes read');
+    assert.equal(quick.costsPending, true);
+    assert.equal(row(quick, 'claude').limits[0].usedPct, 40);
+    assert.equal(row(quick, 'antigravity-cli').status, 'capped');
+    const pick = ({ providers, creditThresholdUsd }) => ({ creditThresholdUsd, rows: providers.map(({ id, label, status, statusDetail, limits, credits, subCaps }) => ({ id, label, status, statusDetail, limits, credits, subCaps })) });
+    assert.deepEqual(pick(quick), pick(usage(home)));
+
+    const call = async (method) => { let out; await handleProvidersApi({ method, url: '/__vibesquad/providers/usage-limits' }, {}, { home, sendJson: (_r, code, data) => { out = { code, data }; } }); return out; };
+    assert.equal((await call('GET')).data.providers.length, quick.providers.length);
+    assert.equal((await call('POST')).code, 405);
+    const empty = makeHome();
+    try { assert.ok(getUsageLimits({ home: empty, now }).providers.every((p) => p.limits.length === 0)); } finally { rmSync(empty, { recursive: true, force: true }); }
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test('disabled provider is off; capped provider is capped', () => {
