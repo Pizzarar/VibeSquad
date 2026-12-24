@@ -2,16 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Field } from "./TeamActions";
 import { listAvailableProviders, loadOfferedModels, type OfferedModels, loadRunnerSettings, saveRunnerSettings, loadRunnerUsage, type RunnerProviderSettings, type RunnerUsage } from "./paseoProviders";
 import { sortProviders, providerState, type CatalogProvider } from "./paseoProvidersLogic";
+// @ts-expect-error The shared JS module has no declarations.
+import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 
 /** Runner & Providers: edits the `runner` block of ~/.vibesquad/settings.json (merged server-side, other keys untouched) and shows usage rollups. */
-const PROVIDER_NAMES: Record<string, string> = {
-  claude: "Claude",
-  "antigravity-cli": "Antigravity",
-  codex: "Codex",
-  gemini: "Gemini",
-  opencode: "OpenCode",
-};
-const providerName = (id: string) => PROVIDER_NAMES[id] ?? id;
+const providerName = (id: string) =>
+  Object.hasOwn(PROVIDERS, id)
+    ? (PROVIDERS[id] as { label?: string }).label ?? id
+    : (familyLabel(id) as string);
 const csv = (v?: string[]) => (v ?? []).join(", ");
 const splitCsv = (v: string) => v.split(",").map((x) => x.trim()).filter(Boolean);
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);

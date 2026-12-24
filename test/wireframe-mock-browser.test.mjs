@@ -439,7 +439,10 @@ test("Wireframe final-mock: a mock from pasted HTML or a description is a screen
     await at("new-screen", null);
     assert.equal(await drawn(), "new-screen");
     assert.equal(await page.locator("[data-box]").filter({ visible: true }).count(), 0);
-    await page.evaluate(() => localStorage.removeItem("vibesquad.wireframe.last.v1:vibesquad"));
+    await page.evaluate(() => {
+      localStorage.removeItem("vibesquad.wireframe.last.v1:vibesquad");
+      history.replaceState(null, "", `${location.pathname}?demo=1&riff=1&team=vibesquad`);
+    });
     await page.reload({ waitUntil: "domcontentloaded" });
     await openWireframe(page, baseUrl);
     await paste("Raid board");

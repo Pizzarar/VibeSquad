@@ -800,7 +800,7 @@ for (const [width, height] of [[1440, 900], [1920, 1080]]) {
       await page.waitForFunction(() => !new URLSearchParams(location.search).get("team"));
       assert.equal(await headerProject(page), "VibeSquad");
       await openUsageTab(page);
-      assert.equal(urlTeam(), null);
+      assert.equal(urlTeam(), "vibesquad");
       await assertCapFor(page, "VibeSquad");
       await assertToolbarOneLine(page, "enabled");
       await shot("decide-usage");

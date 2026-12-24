@@ -84,8 +84,9 @@ test("menu labels flip and disable at the ends (source)", () => {
   assert.match(cp, /label: "Move up", disabled: !canMove\(order, view\.team\.id, "up", known\)/);
   assert.match(cp, /label: "Move down", disabled: !canMove\(order, view\.team\.id, "down", known\)/);
   assert.match(cp, /projectOrder\.setMain\(view\.team\.id, !isMain\)/);
-  const idx = cp.indexOf("Make main project"), opts = cp.lastIndexOf("if (opts?.folders)", idx);
-  assert.ok(opts > 0 && cp.indexOf("return items;", idx) > idx, "Normal-only: inside the opts.folders block, so Psycho gets none");
+  const idx = cp.indexOf("Make main project"), opts = cp.lastIndexOf("if (opts)", idx);
+  assert.match(cp, /export function teamCtxItems\(view: TeamView, opts\?: \{ folders: FolderDef\[\];/);
+  assert.ok(opts > 0 && cp.indexOf("return items;", idx) > idx, "Normal-only: inside the opts block (folders required when opts is passed), so Psycho gets none");
   assert.match(src("teams.ts"), /main\?: boolean;/);
   assert.match(src("projectOrderActions.ts"), /saveTeams\(\(cur\) => update\(cur\) as TeamDef\[\]\)[\s\S]*rollback: resetTeamsToDisk/);
 });

@@ -180,7 +180,7 @@ for (const theme of ["dark", "light"]) {
       assert.match(await vibe.innerText(), /Desk\s+(Error|Needs you)/);
       const mainLane = home.getByTestId("home-project-efi").getByRole("button", { name: "Main Game Needs you" });
       await mainLane.waitFor();
-      const attention = vibe.getByRole("button", { name: /need you in VibeSquad/ });
+      const attention = vibe.getByRole("button", { name: /\b\d+ needs? you in VibeSquad$/ });
       await attention.click();
       await page.waitForURL(url => url.searchParams.get("view") === "decisions");
       await desk.locator('[data-testid="boring-decision-feed"] article.boring-decision-card').first().waitFor();

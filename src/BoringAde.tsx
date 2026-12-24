@@ -1102,7 +1102,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     sel.laneId === "_overlord" || sel.laneId === "_riffbot" || sel.laneId === "_desk" ? "Desk" : sel.laneId === "_bugs" ? "Bugs" : selModel.conversations.find((c) => c.laneId === sel.laneId)?.name
       ?? (selView && sel.laneId && selectedLanePin ? laneDisplayName(selView.team, selectedLanePin.lane.id, [selectedLanePin.lane]) : null);
   // R7-1: a deep link waiting on the roster shows a bare breadcrumb + "Opening agent…", never the default project's Overview.
-  const opening = !homeView && boringDeepLinkPending({ rosterLoaded: !!rosterLoaded, activeAgentId });
+  // Non-agent tabs (stations, features, wireframes) do not wait on the roster.
+  const opening = !homeView && !resolveTabKind(activeAgentId) && boringDeepLinkPending({ rosterLoaded: !!rosterLoaded, activeAgentId });
   const crumbs = opening ? [{ key: "project" as const, label: "Opening…" }] : boringBreadcrumb({ project: selView?.team.name ?? "", mode, laneLabel: splitEmptyActive ? (rightCard && panes.activePane === "right" ? rightCardName(rightCard) : "Split · pick an agent") : sel.laneId ? laneLabel : null, agentLabel: sel.agentLabel, tab: overviewTab });
   const [tryRequest, setTryRequest] = useState(false);
   useLayoutEffect(() => {

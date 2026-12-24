@@ -19,7 +19,8 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 const reactUrl = import.meta.resolve("react");
 writeFileSync(join(dir, "utilityIconsLogic.mjs"), transformSync("utilityIconsLogic.ts", read("src", "utilityIconsLogic.ts"), { lang: "ts" }).code);
 writeFileSync(join(dir, "utilityIcons.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("utilityIcons.tsx", read("src", "utilityIcons.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
-const code = transformSync("BoringComposerBar.tsx", read("src", "BoringComposerBar.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/^import type .*$/gm, "").replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`).replace('from "./utilityIcons"', 'from "./utilityIcons.mjs"');
+writeFileSync(join(dir, "useSkin.mjs"), `export const useSkin = () => Boolean(globalThis.__b16Plain);\n`);
+const code = transformSync("BoringComposerBar.tsx", read("src", "BoringComposerBar.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/^import type .*$/gm, "").replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`).replace('from "./utilityIcons"', 'from "./utilityIcons.mjs"').replace('from "./useSkin"', 'from "./useSkin.mjs"');
 writeFileSync(join(dir, "Bar.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + code);
 const { BoringComposerBar } = await import(pathToFileURL(join(dir, "Bar.mjs")).href);
 
