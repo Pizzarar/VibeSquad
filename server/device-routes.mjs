@@ -1,0 +1,496 @@
+// Phone pane routes (@and P3, docs/PLAN_ANDROID_PHONE_PANE_1219.md, threat model docs/lanes/android-app/PHONE_THREAT_MODEL.md).
+// Implemented live Android device streaming with touch and keyboard control — Thanks to scrcpy by Genymobile (Romain Vimont).
+//
+//   GET  /__vibesquad/device/list              -> {devices:[{id, kind, state}], fake}
+//   POST /__vibesquad/device/<id>/session      -> {token, protocol, expiresInMs}: single use, 30 s, bound to <id> and to the caller
+//   WS   /__vibesquad/device/<id>/stream       Sec-WebSocket-Protocol: "vs-device.v1, vs-token.<token>" (never in the URL;
+//                                              any query string is refused). The server selects "vs-device.v1".
+//   POST /__vibesquad/device/<id>/reset        retry a `stuck` stream teardown (host.retryLeaseStop): 200 {state:"closed"},
+//                                              503 TEARDOWN_FAILED (still stuck), 409 LEASE_NOT_STUCK {state}; while the
+//                                              lease is `stopping` it joins that in-flight pass (idea-2868 L2, RP3).
+//
+// Stream ownership (docs/PLAN_PHONE_STREAM_LEASE_1224.md): the DeviceHost's per-device StreamLease owns the scrcpy child and
+// the adb forwards. A teardown that cannot be confirmed leaves THAT lease `stuck`: only that device answers 503
+// TEARDOWN_FAILED on /session and /stream, its session is dropped (so it leaves `maxStreams` and other devices stream), and
+// POST /reset (or shutdown) retries it. There is no global poison and no background retry timer here.
+//
+// Every request passes deviceGate(): no relayed request, no agent headers, a Host this server answers to, an Origin equal to
+// this listener's own origin (or the Tauri shell's), and the OWNER (loopback local token, or an owner-role paired device;
+// bug-tester / owner-playtest devices are refused). Plain HTTP on the LAN never reaches here with an upgrade (serve.mjs only
+// wires the upgrade on the loopback server and the meshnet HTTPS server), and the E5 relay denylists the whole prefix.
+//
+// Wire protocol v1 (for the P4 pane):
+//   server -> client binary: [u8 kind=1 (video)][u8 flags: 0x01 = keyframe][u64 BE pts in µs][Annex-B H.264 access unit]
+//            Keyframes always carry SPS/PPS in front, so any keyframe is a valid decoder entry point.
+//   server -> client JSON:  {t:"hello", v:1, deviceId, viewer, maxTextBytes, inputRate}
+//                           {t:"config", codec:"avc1.PPCCLL", width, height, name}     (configure the decoder; wait for a keyframe)
+//                           {t:"role", role:"controller"|"viewer"}
+//                           {t:"controller", held:boolean, you:boolean}                (broadcast when control changes hands)
+//                           {t:"error", code, message}                                 (the socket stays open)
+//                           {t:"ended", reason}                                        (the stream is over; the server closes)
+//                           {t:"pong", id}
+//   client -> server JSON (text frames, <= 8 KB): {t:"ping", id} | {t:"claim"} | {t:"release"} | input (controller only):
+//     {t:"touch", a:"down"|"move"|"up"|"cancel", p:0-9, x, y, pressure?}  {t:"tap", x, y}  {t:"swipe", x1, y1, x2, y2, ms?}
+//     {t:"scroll", x, y, dx, dy}  {t:"key", key:"home"|"back"|... | code:<0-316>, a?:"press"|"down"|"up", meta?}
+//     {t:"text", s}  {t:"rotate"}            x/y are normalized [0,1] over the current video frame.
+import { randomBytes } from "node:crypto";
+import {
+  authenticate as realAuthenticate,
+  hasAgentHeaders as realHasAgentHeaders,
+  isAllowedHostHeader as realIsAllowedHostHeader,
+  isLocalOwner as realIsLocalOwner,
+  isOwnerDevice as realIsOwnerDevice,
+  originRefusal as realOriginRefusal,
+  ownOrigin as realOwnOrigin,
+} from "./auth.mjs";
+import { isRelayRequest as realIsRelayRequest } from "./relay-tunnel.mjs";
+import { createDeviceHost } from "./device-host.mjs";
+import { createFakeDeviceHost } from "./device-fake.mjs";
+import { DeviceStream, KEY_ACTION, MAX_TEXT_BYTES, MOTION, encodeKey, encodeResetVideo, encodeTouch, inputCost, retargetTouch, translateInput } from "./device-stream.mjs";
+import { acceptUpgrade, handshakeKey, rejectUpgrade } from "./device-ws.mjs";
+
+export const DEVICE_PREFIX = "/__vibesquad/device/";
+export const WS_PROTOCOL = "vs-device.v1";
+export const TOKEN_PROTOCOL_PREFIX = "vs-token.";
+export const VIDEO_KIND = 1;
+export const FLAG_KEYFRAME = 0x01;
+const ID_RE = /^dev_[A-Za-z0-9_-]{4,64}$/;
+const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
+const TAURI_ORIGINS = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"]);
+const INPUT_TYPES = new Set(["touch", "tap", "swipe", "scroll", "key", "text", "rotate"]);
+
+export const defaultAuth = Object.freeze({
+  isRelayRequest: realIsRelayRequest,
+  hasAgentHeaders: realHasAgentHeaders,
+  isAllowedHostHeader: realIsAllowedHostHeader,
+  ownOrigin: realOwnOrigin,
+  isLocalOwner: realIsLocalOwner,
+  authenticate: realAuthenticate,
+  isOwnerDevice: realIsOwnerDevice,
+  originRefusal: realOriginRefusal,
+});
+
+const header = (req, name) => {
+  const v = req.headers?.[name];
+  return v === undefined ? undefined : String(Array.isArray(v) ? v.join(", ") : v).trim();
+};
+
+/**
+ * The single gate for every device route. Returns {principal} for the owner, else {status, error}. Order matters: the
+ * cheap structural refusals come before any credential lookup, and the local owner is checked before the device cookie
+ * (a proven PC owner never touches devices.json, same as auth.mjs ownerProof).
+ */
+/** Any agent header at all, including a token-only x-vs-agent-token (auth.mjs hasAgentHeaders only looks at a nonempty id). */
+const anyAgentHeader = (req) => Object.keys(req.headers ?? {}).some((k) => k.toLowerCase().startsWith("x-vs-agent-"));
+
+export function deviceGate(req, a = defaultAuth) {
+  if (a.isRelayRequest(req)) return { status: 403, error: "device control is not available over the relay" };
+  if (anyAgentHeader(req) || a.hasAgentHeaders(req)) return { status: 403, error: "agents cannot use device control" };
+  if (!a.isAllowedHostHeader(header(req, "host"))) return { status: 403, error: "unknown Host" };
+  const origin = header(req, "origin");
+  if (origin !== undefined && origin.toLowerCase() !== a.ownOrigin(req) && !TAURI_ORIGINS.has(origin)) return { status: 403, error: "cross-site request refused" };
+  const site = header(req, "sec-fetch-site");
+  if (site !== undefined && site !== "same-origin" && site !== "none") return { status: 403, error: "cross-site request refused" };
+  if (a.isLocalOwner(req)) return { principal: "local" };
+  const dev = a.authenticate(req);
+  if (!dev) return a.originRefusal(req) ? { status: 403, error: "cross-site request refused" } : { status: 401, error: "not signed in: pair this device or open VibeSquad on the PC" };
+  if (!a.isOwnerDevice(dev)) return { status: 403, error: "device control is owner only" };
+  return { principal: `dev:${dev.id}` };
+}
+
+function sendJson(res, status, body) {
+  res.statusCode = status;
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  res.setHeader("cache-control", "no-store");
+  res.end(JSON.stringify(body));
+}
+
+/** Binary video frame for the pane: [kind][flags][u64 pts][Annex-B]. */
+export function encodeVideoFrame({ key, pts, data }) {
+  const h = Buffer.alloc(10);
+  h[0] = VIDEO_KIND;
+  h[1] = key ? FLAG_KEYFRAME : 0;
+  h.writeBigUInt64BE(BigInt(Math.max(0, Math.floor(pts ?? 0))), 2);
+  return Buffer.concat([h, data]);
+}
+
+let fakeHost = null;
+/** The VS_DEVICE_FAKE=1 singleton the default routes use (created on first use; tests drive its lease controls). */
+export const fakeDeviceHost = () => (fakeHost ??= createFakeDeviceHost());
+const defaultGetHost = (env = process.env) => (env.VS_DEVICE_FAKE === "1" ? fakeDeviceHost() : createDeviceHost());
+const defaultStreamFactory = (host, id) => new DeviceStream(host, id, host.kind === "fake" ? { skipPush: true } : {});
+
+/**
+ * createDeviceRoutes(opts) -> { handleHttp(req, res), handleUpgrade(req, socket, head), upgradeListener, sessions, closeAll() }.
+ * handleHttp returns false when the path is not ours, else a promise. handleUpgrade returns false when not ours (the caller
+ * then destroys the socket); otherwise it answered (101 or an HTTP error).
+ */
+export function createDeviceRoutes({
+  getHost = defaultGetHost, auth = defaultAuth, streamFactory = defaultStreamFactory, now = Date.now,
+  tokenTtlMs = 30_000, maxPendingTokens = 32, maxViewers = 4, maxStreams = 1, inputRatePerSec = 300, inputBurst = 300,
+  maxQueuedControl = 512, pingMs = 20_000, resetMinGapMs = 1000,
+} = {}) {
+  const tokens = new Map(); // token -> {deviceId, principal, expiresAt}
+  const sessions = new Map(); // deviceId -> Session
+  const sweepTokens = () => { const t = now(); for (const [k, v] of tokens) if (v.expiresAt <= t) tokens.delete(k); };
+  // Every host getHost() actually handed out: closeAll() shuts down only these, so a restart never stops an adb server
+  // (or touches a device host) that the pane never used.
+  const usedHosts = new Set();
+  const host = () => { const h = getHost(); usedHosts.add(h); return h; };
+  const leaseStateOf = (id) => { try { return host().leaseState?.(id) ?? "none"; } catch { return "none"; } };
+  const stuckError = (id) => `device ${id} cleanup is not confirmed (TEARDOWN_FAILED): its adb forward or scrcpy server may remain; POST ${DEVICE_PREFIX}${id}/reset retries`;
+
+  async function listDevices(res) {
+    let h, list;
+    try { h = host(); list = await h.listDevices(); } catch (e) { return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" }); }
+    sendJson(res, 200, { devices: list.map((d) => ({ id: d.id, kind: d.kind, state: d.state })), fake: h.kind === "fake" });
+  }
+
+  async function mintSession(res, id, principal) {
+    // A stuck lease locks only its own device (checked before the list: the host is not asked for anything else).
+    if (leaseStateOf(id) === "stuck") return sendJson(res, 503, { error: stuckError(id), code: "TEARDOWN_FAILED" });
+    let list;
+    try { list = await host().listDevices(); } catch (e) { return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" }); }
+    if (!list.some((d) => d.id === id && d.state === "device")) return sendJson(res, 404, { error: "no such device online" });
+    sweepTokens();
+    if (tokens.size >= maxPendingTokens) return sendJson(res, 429, { error: "too many pending stream sessions" });
+    const token = randomBytes(24).toString("base64url");
+    tokens.set(token, { deviceId: id, principal, expiresAt: now() + tokenTtlMs });
+    sendJson(res, 200, { token, protocol: WS_PROTOCOL, expiresInMs: tokenTtlMs });
+  }
+
+  /**
+   * POST /reset: host.retryLeaseStop(id) is single-flight (from `stuck` it starts ONE fresh stop pass that concurrent
+   * callers share; while `stopping` it joins the in-flight pass), so this route adds no state of its own.
+   */
+  async function resetDevice(res, id) {
+    let h;
+    try { h = host(); } catch (e) { return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" }); }
+    if (typeof h.retryLeaseStop !== "function") return sendJson(res, 409, { error: "no stuck stream teardown for that device", code: "LEASE_NOT_STUCK", state: "none" });
+    try {
+      await h.retryLeaseStop(id);
+      return sendJson(res, 200, { state: "closed" });
+    } catch (e) {
+      if (e?.code === "LEASE_NOT_STUCK") return sendJson(res, 409, { error: "no stuck stream teardown for that device", code: "LEASE_NOT_STUCK", state: e.state ?? "none" });
+      if (e?.code === "TEARDOWN_FAILED") {
+        console.error(`[device-routes] device ${id} reset: teardown still NOT confirmed: ${String(e?.message ?? e)}`);
+        return sendJson(res, 503, { error: stuckError(id), code: "TEARDOWN_FAILED", held: Array.isArray(e.held) ? e.held : undefined });
+      }
+      return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" });
+    }
+  }
+
+  /** false = not a device route. */
+  function handleHttp(req, res) {
+    const raw = String(req.url ?? "");
+    const path = raw.split("?")[0];
+    if (!path.startsWith(DEVICE_PREFIX)) return false;
+    return (async () => {
+      req.resume?.(); // no route reads a body
+      const g = deviceGate(req, auth);
+      if (!g.principal) return sendJson(res, g.status, { error: g.error });
+      const rest = path.slice(DEVICE_PREFIX.length).split("/");
+      if (rest.length === 1 && rest[0] === "list") {
+        if (req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "method not allowed" });
+        return listDevices(res);
+      }
+      if (rest.length === 2 && ID_RE.test(rest[0]) && rest[1] === "session") {
+        if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
+        return mintSession(res, rest[0], g.principal);
+      }
+      if (rest.length === 2 && ID_RE.test(rest[0]) && rest[1] === "reset") {
+        if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
+        return resetDevice(res, rest[0]);
+      }
+      if (rest.length === 2 && ID_RE.test(rest[0]) && rest[1] === "stream") return sendJson(res, 426, { error: "WebSocket upgrade required" });
+      return sendJson(res, 404, { error: "not found" });
+    })();
+  }
+
+  function handleUpgrade(req, socket, head) {
+    const raw = String(req.url ?? "");
+    const q = raw.indexOf("?");
+    const path = q < 0 ? raw : raw.slice(0, q);
+    if (!path.startsWith(DEVICE_PREFIX)) return false;
+    socket.on("error", () => {});
+    const m = /^\/__vibesquad\/device\/([^/]+)\/stream$/.exec(path);
+    if (req.method !== "GET" || !m || !ID_RE.test(m[1])) { rejectUpgrade(socket, 404, "not found"); return true; }
+    const id = m[1];
+    const g = deviceGate(req, auth);
+    if (!g.principal) { rejectUpgrade(socket, g.status, g.error); return true; }
+    const key = handshakeKey(req);
+    if (!key) { rejectUpgrade(socket, 400, "bad WebSocket handshake"); return true; }
+    if (q >= 0) { rejectUpgrade(socket, 400, "no query string: the stream token goes in Sec-WebSocket-Protocol"); return true; }
+    const offered = String(header(req, "sec-websocket-protocol") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+    const tokProtos = offered.filter((p) => p.startsWith(TOKEN_PROTOCOL_PREFIX));
+    if (!offered.includes(WS_PROTOCOL) || tokProtos.length !== 1) { rejectUpgrade(socket, 401, "stream token missing"); return true; }
+    const token = tokProtos[0].slice(TOKEN_PROTOCOL_PREFIX.length);
+    const entry = TOKEN_RE.test(token) ? tokens.get(token) : undefined;
+    if (entry) tokens.delete(token); // single use, also when it does not match below
+    if (!entry || entry.expiresAt <= now() || entry.deviceId !== id || entry.principal !== g.principal) { rejectUpgrade(socket, 401, "stream token invalid or expired"); return true; }
+    let s = sessions.get(id);
+    // A stuck lease locks only this device; it holds no session, so it is not counted against maxStreams below.
+    const lease = s ? null : leaseStateOf(id);
+    if (lease === "stuck") { rejectUpgrade(socket, 503, stuckError(id), { code: "TEARDOWN_FAILED" }); return true; }
+    // An ended session keeps its slot until its device teardown has finished (no overlapping scrcpy servers); a lease
+    // still stopping with no session (a /reset in flight) is the same wait.
+    if (s?.ended || (lease && lease !== "none")) { rejectUpgrade(socket, 409, "the previous stream is still shutting down"); return true; }
+    if (!s && sessions.size >= maxStreams) { rejectUpgrade(socket, 409, "another device is already streaming"); return true; }
+    if (s && s.viewers.size >= maxViewers) { rejectUpgrade(socket, 429, "too many viewers"); return true; }
+    if (socket.destroyed) return true; // the client is already gone: register nothing
+    const conn = acceptUpgrade(socket, key, WS_PROTOCOL, { pingMs });
+    if (!s) { s = new Session(id); sessions.set(id, s); }
+    s.add(conn, g.principal, head);
+    return true;
+  }
+
+  class Session {
+    viewers = new Set(); controller = null; stream = null; queue = []; pumping = null; lastReset = -Infinity; name = null; ended = false; config = null;
+    pointers = new Map(); // pointerId -> last touch {x, y, width, height, pressure} sent down (or cancelled) and not yet up
+    keys = new Map(); // keycode -> metaState of a key-down sent and not yet released
+    done = Promise.resolve();
+    constructor(id) { this.id = id; }
+    /**
+     * Registers a viewer. The close/text listeners go on BEFORE the bytes that came with the upgrade (`head`) are fed, so a
+     * close frame or a protocol error in them unregisters the viewer instead of leaving a dead one holding control or the
+     * stream slot. A connection that is already closed is never registered.
+     */
+    add(conn, principal, head) {
+      if (conn.closed) { if (!this.viewers.size) this.end("NO_VIEWERS"); return; }
+      const v = { conn, principal, tag: randomBytes(6).toString("base64url"), tokens: inputBurst, at: now(), waitingKey: true, lastRateErr: -Infinity };
+      this.viewers.add(v);
+      conn.on("text", (t) => this.onText(v, t));
+      conn.on("close", () => this.remove(v));
+      conn.sendJson({ t: "hello", v: 1, deviceId: this.id, viewer: v.tag, maxTextBytes: MAX_TEXT_BYTES, inputRate: inputRatePerSec });
+      if (!this.controller) this.controller = v;
+      conn.sendJson({ t: "role", role: this.controller === v ? "controller" : "viewer" });
+      this.broadcastController();
+      if (!this.stream) this.start();
+      else if (this.config) { conn.sendJson(this.config); this.requestKeyframe(); } // late joiner: fresh keyframe
+      conn.feed(head);
+    }
+    remove(v) {
+      if (!this.viewers.delete(v)) return;
+      if (this.controller === v) { this.dropInput(v); this.controller = null; this.broadcastController(); }
+      if (!this.viewers.size) this.end("NO_VIEWERS");
+    }
+    /**
+     * Control leaves `v` (release, disconnect): its queued input is dropped (a pending delayed step included), every pointer
+     * it left down is ended with a touch-up at its last position (a cancelled pointer too: scrcpy 3.3.1 retires a finger
+     * slot only on ACTION_UP, so a cancel alone leaves it held on the device), and every key it left down gets a key-up,
+     * so the next controller starts from a clean device. The releases bypass the control backlog check (sendControl force).
+     */
+    dropInput(v) {
+      this.queue = this.queue.filter((e) => e.owner !== v);
+      if (this.pumping?.owner === v) { clearTimeout(this.pumping.timer); this.pumping = null; }
+      // Built for the CURRENT video size (a rotation since the pointer went down would otherwise make scrcpy drop the up).
+      for (const [pointerId, p] of this.pointers) this.stream?.sendControl(encodeTouch({ ...retargetTouch(p, this.stream?.size), action: MOTION.up, pointerId, pressure: 0 }), { force: true });
+      this.pointers.clear();
+      for (const [keycode, metaState] of this.keys) this.stream?.sendControl(encodeKey({ action: KEY_ACTION.up, keycode, metaState }), { force: true });
+      this.keys.clear();
+      this.pump();
+    }
+    start() {
+      let stream;
+      try { stream = this.stream = streamFactory(host(), this.id); } catch (e) { return this.fail(e); }
+      stream.on("meta", ({ name }) => { this.name = name; });
+      stream.on("config", (c) => {
+        this.config = { t: "config", codec: c.codec, width: c.width, height: c.height, name: this.name };
+        for (const v of this.viewers) { v.waitingKey = true; v.conn.sendJson(this.config); }
+      });
+      stream.on("packet", (p) => this.deliver(p));
+      stream.on("closed", ({ reason }) => this.end(reason));
+      stream.start().catch((e) => this.fail(e));
+    }
+    fail(e) {
+      const code = e?.code ?? "START_FAILED";
+      for (const v of this.viewers) v.conn.sendJson({ t: "error", code, message: String(e?.message ?? code).slice(0, 200) });
+      this.end(code);
+    }
+    deliver(p) {
+      let frame = null;
+      for (const v of this.viewers) {
+        if (v.waitingKey && !p.key) continue;
+        frame ??= encodeVideoFrame(p);
+        if (v.conn.sendBinary(frame, { droppable: true })) { if (p.key) v.waitingKey = false; }
+        else if (!v.conn.closed) { v.waitingKey = true; this.requestKeyframe(); } // slow viewer: skip to the next keyframe
+      }
+    }
+    requestKeyframe() {
+      const t = now();
+      if (t - this.lastReset < resetMinGapMs) return;
+      this.lastReset = t;
+      this.stream?.sendControl(encodeResetVideo());
+    }
+    broadcastController() {
+      for (const v of this.viewers) v.conn.sendJson({ t: "controller", held: Boolean(this.controller), you: this.controller === v });
+    }
+    error(v, code, message) { v.conn.sendJson({ t: "error", code, message }); }
+    onText(v, text) {
+      // Token bucket per viewer: every message costs at least 1, input weighs inputCost(); over budget is dropped.
+      const t = now();
+      v.tokens = Math.min(inputBurst, v.tokens + ((t - v.at) * inputRatePerSec) / 1000);
+      v.at = t;
+      let msg, cost = 1;
+      try { msg = JSON.parse(text); } catch { msg = null; }
+      try { cost = inputCost(msg); } catch { cost = 1; } // never throws today; a throw here must not escape the WS handler
+      if (v.tokens < cost) {
+        if (t - v.lastRateErr >= 1000) { v.lastRateErr = t; this.error(v, "RATE_LIMITED", "input rate limit"); }
+        return;
+      }
+      v.tokens -= cost;
+      if (!msg || typeof msg !== "object" || Array.isArray(msg)) return this.error(v, "BAD_INPUT", "message must be a JSON object");
+      if (msg.t === "ping") return v.conn.sendJson({ t: "pong", id: typeof msg.id === "number" && Number.isFinite(msg.id) ? msg.id : null });
+      if (msg.t === "claim") {
+        if (this.controller && this.controller !== v) return this.error(v, "CONTROLLED", "another viewer has control");
+        this.controller = v;
+        v.conn.sendJson({ t: "role", role: "controller" });
+        return this.broadcastController();
+      }
+      if (msg.t === "release") {
+        if (this.controller !== v) return;
+        this.dropInput(v);
+        this.controller = null;
+        v.conn.sendJson({ t: "role", role: "viewer" });
+        return this.broadcastController();
+      }
+      if (!INPUT_TYPES.has(msg.t)) return this.error(v, "BAD_INPUT", "unknown message type");
+      if (this.controller !== v) return this.error(v, "VIEW_ONLY", "claim control first");
+      let out;
+      try { out = translateInput(msg, this.stream?.size); } catch (e) { return this.error(v, e?.code ?? "BAD_INPUT", String(e?.message ?? "bad input").slice(0, 200)); }
+      if (this.queue.length + out.length > maxQueuedControl) return this.error(v, "RATE_LIMITED", "control queue full");
+      for (const e of out) this.queue.push({ ...e, owner: v }); // scoped to this controller: dropped if control leaves it
+      this.pump();
+    }
+    pump() {
+      if (this.pumping || this.ended) return;
+      const next = this.queue[0];
+      if (!next) return;
+      const send = () => {
+        this.pumping = null;
+        if (this.ended) return;
+        if (this.queue[0] !== next) return this.pump(); // dropped while it waited
+        this.queue.shift();
+        if (this.controller !== next.owner) return this.pump(); // defensive: never send input for a former controller
+        // A touch queued before a rotation is re-encoded for the current size, or scrcpy would drop it (and an up dropped
+        // that way leaves the finger slot held on the device while we believe it is up).
+        let buf = next.buf, touch = next.touch;
+        if (touch) {
+          const t = retargetTouch(touch, this.stream?.size);
+          if (t !== touch) { touch = t; buf = encodeTouch(t); }
+        }
+        if (this.stream?.sendControl(buf)) {
+          if (touch) {
+            const { action, pointerId, ...p } = touch;
+            // Only an up retires a pointer; a cancel leaves the scrcpy finger slot held, so it is still ours to release.
+            if (action === MOTION.up) this.pointers.delete(pointerId);
+            else this.pointers.set(pointerId, p);
+          }
+          if (next.key) {
+            if (next.key.action === KEY_ACTION.up) this.keys.delete(next.key.keycode);
+            else this.keys.set(next.key.keycode, next.key.metaState);
+          }
+        }
+        this.pump();
+      };
+      if (next.delayMs > 0) { const timer = setTimeout(send, next.delayMs); timer.unref?.(); this.pumping = { owner: next.owner, timer }; }
+      else send();
+    }
+    /**
+     * Ends the session: viewers get 'ended' and are closed at once, but the session keeps its slot in `sessions` (so no
+     * replacement stream can start) until the lease's stop pass settles. Either way the session is then dropped: confirmed
+     * (lease closed) frees the device; unconfirmed (lease `stuck`, TEARDOWN_FAILED) leaves only that device locked by the
+     * host's lease state (503 on /session and /stream, POST /reset retries) and out of `maxStreams`. No timer, no global
+     * poison. Resolves {ok, error?}; never rejects.
+     */
+    end(reason) {
+      if (this.ended) return this.done;
+      this.ended = true;
+      this.queue = [];
+      if (this.pumping) { clearTimeout(this.pumping.timer); this.pumping = null; }
+      this.pointers.clear(); this.keys.clear();
+      for (const v of [...this.viewers]) { v.conn.sendJson({ t: "ended", reason }); v.conn.close(1000, String(reason).slice(0, 60)); }
+      this.viewers.clear();
+      let stopped;
+      try { stopped = Promise.resolve(this.stream?.stop(reason)); } catch (e) { stopped = Promise.reject(e); }
+      this.done = this.settle(stopped);
+      return this.done;
+    }
+    settle(p) {
+      const drop = () => { if (sessions.get(this.id) === this) sessions.delete(this.id); };
+      return p.then(() => { drop(); return { ok: true }; }, (e) => {
+        const error = e ?? new Error("teardown failed");
+        drop();
+        console.error(`[device-routes] device ${this.id} teardown NOT confirmed (lease stuck; POST /reset retries): ${error?.code ?? ""} ${error?.message ?? error}`);
+        return { ok: false, error };
+      });
+    }
+  }
+
+  // Not a device path: refuse with a plain HTTP 404 (never a bare socket destroy, which clients see as a hang-up and which
+  // hides the refusal), so attaching this listener does not change how the server answers any other upgrade (e.g. /ws).
+  const upgradeListener = (req, socket, head) => { if (!handleUpgrade(req, socket, head)) { socket.on("error", () => {}); rejectUpgrade(socket, 404, "no WebSocket endpoint here"); } };
+  /**
+   * Shutdown: ends every session (awaiting each lease's stop pass), then runs shutdown() on every host getHost() returned
+   * (one final stop pass per lease, then adb kill-server unless a lease stays stuck). A host the routes never used is not
+   * touched. Resolves [{id, ok, error?}] (one per session, plus one per device the host reports stuck via
+   * SHUTDOWN_UNCONFIRMED `.stuck`, plus `host:<key>` for any other host shutdown failure); never rejects. ok:false means
+   * that device may still hold a scrcpy server or forward.
+   */
+  const closeAll = async () => {
+    tokens.clear();
+    const results = await Promise.all([...sessions.values()].map((s) => s.end("SERVER_CLOSING").then((r) => ({ id: s.id, ...r }))));
+    for (const h of [...usedHosts]) {
+      if (typeof h?.shutdown !== "function") continue;
+      try { await h.shutdown(); } catch (e) {
+        const stuck = Array.isArray(e?.stuck) ? e.stuck : null;
+        if (!stuck) { results.push({ id: `host:${h.targetKey ?? h.kind ?? "device"}`, ok: false, error: e }); continue; }
+        for (const id of stuck) {
+          const r = results.find((x) => x.id === id);
+          if (r) { r.ok = false; r.error = e; } else results.push({ id, ok: false, error: e });
+        }
+      }
+    }
+    return results;
+  };
+  return { handleHttp, handleUpgrade, upgradeListener, sessions, closeAll, pendingTokens: () => tokens.size };
+}
+
+export const DEVICE_SHUTDOWN_TIMEOUT_MS = 10_000; // under restart-runtime's 30 s SIGTERM -> SIGKILL stop timeout
+/**
+ * Wires `closeAll` into process shutdown (serve.mjs): on SIGTERM / SIGINT / SIGHUP (SIGBREAK too on win32) every device
+ * session is torn down, awaited but bounded by `timeoutMs`, then the handlers are removed and the same signal is re-raised,
+ * so the process still dies by that signal with its usual exit status. A second signal during cleanup re-raises at once.
+ * Without this a restart during a stream (or during start-up) would leave the scrcpy launcher and the adb forward behind.
+ * Teardowns that are not confirmed (a stuck lease, SHUTDOWN_UNCONFIRMED) are logged per device id and the signal is STILL
+ * re-raised: device cleanup never blocks exit or a restart. Returns uninstall().
+ */
+export function installDeviceShutdown(closeAll, { timeoutMs = DEVICE_SHUTDOWN_TIMEOUT_MS, proc = process, log = console,
+  signals = proc.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"] : ["SIGINT", "SIGTERM", "SIGHUP"] } = {}) {
+  let running = false;
+  const handlers = signals.map((sig) => [sig, () => onSignal(sig)]);
+  const uninstall = () => { for (const [sig, h] of handlers) proc.removeListener(sig, h); };
+  const reraise = (sig) => { uninstall(); proc.kill(proc.pid, sig); };
+  function onSignal(sig) {
+    if (running) return reraise(sig);
+    running = true;
+    let timer;
+    const timeout = new Promise((r) => { timer = setTimeout(() => r("timeout"), timeoutMs); }); // ref'd: it must fire
+    // Logged per device and never awaited past `timeoutMs`: an unconfirmed teardown must not block exit or a restart (the
+    // next start adopts the loopback-verified adb server; see docs/lanes/android-app/DEVICE_HOST.md).
+    const unconfirmed = (id, e) => log.error(`[device-routes] shutdown: SHUTDOWN_UNCONFIRMED device ${id} teardown NOT confirmed (${e?.code ? `${e.code}: ` : ""}${e?.message ?? e}); its adb forward or scrcpy server may remain, exiting anyway`);
+    const work = Promise.resolve().then(closeAll).then((results) => {
+      for (const r of results ?? []) if (!r.ok) unconfirmed(r.id, r.error);
+      return "done";
+    });
+    Promise.race([work, timeout])
+      .then((how) => { if (how === "timeout") log.error(`[device-routes] shutdown: device teardown still running after ${timeoutMs} ms; exiting anyway`); })
+      .catch((e) => {
+        if (Array.isArray(e?.stuck)) for (const id of e.stuck) unconfirmed(id, e);
+        else log.error(`[device-routes] shutdown: device teardown failed: ${e?.message ?? e}`);
+      })
+      .finally(() => { clearTimeout(timer); reraise(sig); });
+  }
+  for (const [sig, h] of handlers) proc.on(sig, h);
+  return uninstall;
+}
