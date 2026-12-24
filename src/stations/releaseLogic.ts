@@ -28,6 +28,10 @@ export interface PublishedReleaseRow {
   rawText: string;
   /** Repo path of the release record this row comes from, when there is one. */
   recordPath?: string;
+  /** What people read for this version, from its record. */
+  notes?: ReleaseNotesBlock[];
+  /** The public release page, when the record names one. */
+  pageUrl?: string | null;
 }
 
 export interface ReleaseNotesBlock {
@@ -45,13 +49,18 @@ export interface ReleaseRecord {
   published: boolean;
   publishedAt: string | null;
   notes: ReleaseNotesBlock[];
+  pageUrl: string | null;
+  /** The record's own Audit table: what was checked and the result as written, null while pending. */
+  audit: { label: string; result: string | null }[];
+  /** The record lists the installer's checksum and a signature result. */
+  signed: boolean;
 }
 
 /** Whether a "pick the channel" question is open on Decide. "unknown" = the questions could not be read. */
 export type ChannelAsk = "open" | "none" | "unknown";
 
 export interface ReleaseCheckRow {
-  id: "channel" | "freeze" | "second-model" | "signed";
+  id: "channel" | "freeze" | "second-model" | "signed" | `audit:${string}`;
   label: string;
   state: "owner" | "recorded" | "pending";
   note: string;
@@ -201,6 +210,19 @@ function recordNotes(md: string): ReleaseNotesBlock[] {
   return blocks;
 }
 
+function recordSection(md: string, title: RegExp): string {
+  const part = md.split(/^## +/m).slice(1).find((p) => title.test(p));
+  return part ? part.slice(part.indexOf("\n") + 1).trim() : "";
+}
+const isPending = (text: string) => !text || /_?pending_?|\{\{/i.test(text);
+
+function recordAudit(md: string): ReleaseRecord["audit"] {
+  return recordSection(md, /^audit\s*$/im).split(/\r?\n/)
+    .map((line) => line.trim().match(/^\|\s*([^|]+?)\s*\|\s*([^|]*?)\s*\|/))
+    .filter((m): m is RegExpMatchArray => m !== null && !/^(?:check|-+|:?-+:?)$/i.test(m[1]))
+    .map((m) => ({ label: plainText(m[1]), result: isPending(m[2]) ? null : plainText(m[2]) }));
+}
+
 /** Reads one release record. A record without a release page or a publish date is a draft, never "out". */
 export function parseReleaseRecord(version: string, path: string, md: string): ReleaseRecord {
   const dated = md.match(/\bpublished:?\s+(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(:\d{2})?Z/i);
@@ -214,6 +236,9 @@ export function parseReleaseRecord(version: string, path: string, md: string): R
     published: Boolean(dated) || Boolean(page && /https:\/\/\S+\/releases\/tag\//i.test(page)),
     publishedAt: dated ? `${dated[1]}T${dated[2]}${dated[3] ?? ":00"}Z` : null,
     notes: recordNotes(md),
+    pageUrl: page?.match(/https:\/\/github\.com\/[^\s)|>]+\/releases\/tag\/[^\s)|>]+/i)?.[0] ?? null,
+    audit: recordAudit(md),
+    signed: /setup\.exe[^\n]*[0-9a-f]{64}/i.test(recordSection(md, /^artifacts/i)) && !isPending(recordSection(md, /^signature verification/i)),
   };
 }
 
@@ -234,6 +259,8 @@ export function releasesOut(records: ReleaseRecord[], logged: PublishedReleaseRo
       etLabel: formatReleaseEtTime(ts),
       rawText: record.notes.map((n) => n.title).filter(Boolean).join("; ") || seen?.rawText || "",
       recordPath: record.path,
+      notes: record.notes,
+      pageUrl: record.pageUrl,
     });
   }
   return [...rows.values()].sort((a, b) => compareVersionsDesc(a.version, b.version));
@@ -262,13 +289,42 @@ export function reportsSince<T extends { createdAt: string }>(hits: T[], ts?: st
   return Number.isFinite(from) ? hits.filter((hit) => Date.parse(hit.createdAt) >= from) : hits;
 }
 
-/** Honest checklist: never marks a check complete or ready without a recorded signal. */
-export function releaseCheckRows(meta: ReleaseMeta, channelAsk: ChannelAsk = "unknown"): ReleaseCheckRow[] {
+/** Honest checklist: a row is only marked done when the scope freeze or the next version's release record says so. */
+export function releaseCheckRows(meta: ReleaseMeta, channelAsk: ChannelAsk = "unknown", next: ReleaseRecord | null = null): ReleaseCheckRow[] {
   const frozen = Boolean(meta.commit);
+  const channel = channelAsk !== "open" && next?.channel ? next.channel : null;
   return [
-    { id: "channel", label: "You pick a channel", state: channelAsk === "open" ? "owner" : "pending", note: channelAsk === "open" ? "your call" : channelAsk === "none" ? "not asked yet" : "not known" },
+    channel
+      ? { id: "channel", label: "You pick a channel", state: "recorded", note: channel }
+      : { id: "channel", label: "You pick a channel", state: channelAsk === "open" ? "owner" : "pending", note: channelAsk === "open" ? "your call" : channelAsk === "none" ? "not asked yet" : "not known" },
     { id: "freeze", label: "Release scope frozen", state: frozen ? "recorded" : "pending", note: frozen ? "recorded" : "not frozen" },
     { id: "second-model", label: "Every change checked by a second model", state: "pending", note: "not recorded" },
-    { id: "signed", label: "Installer built and signed", state: "pending", note: "Release Desk" },
+    ...(next?.audit ?? []).map((a): ReleaseCheckRow => ({ id: `audit:${a.label}`, label: a.label, state: a.result && /^(?:pass(?:ed)?|ok|clean|green)\b/i.test(a.result) ? "recorded" : "pending", note: a.result ?? "not run yet" })),
+    { id: "signed", label: "Installer built and signed", state: next?.signed ? "recorded" : "pending", note: next?.signed ? "recorded" : "Release Desk does this" },
   ];
+}
+
+export interface FinishedItem { key: string; name: string; landedAt: number }
+
+/** Finished features since the last version went out, newest first. Without that date nothing is claimed about "since". */
+export function finishedSince(items: readonly FinishedItem[], ts?: string | null): FinishedItem[] {
+  const from = Date.parse(ts ?? "");
+  const seen = new Set<string>();
+  return [...items]
+    .filter((i) => i.name && Number.isFinite(i.landedAt) && (!Number.isFinite(from) || i.landedAt >= from))
+    .sort((a, b) => b.landedAt - a.landedAt)
+    .filter((i) => { const k = i.name.toLowerCase(); return seen.has(k) ? false : (seen.add(k), true); });
+}
+
+export type RequestChannel = "beta" | "stable";
+
+/** The message drafted for the Overlord. It asks for a handoff; the owner still has to press Send. */
+export function releaseRequestDraft(project: string, channel: RequestChannel, meta: ReleaseMeta, checks: readonly ReleaseCheckRow[]): string {
+  const open = checks.filter((c) => c.state !== "recorded" && c.id !== "channel").map((c) => c.label.toLowerCase());
+  return [
+    `Please hand this to the Release Desk: release ${project} on the ${channel} channel.`,
+    meta.commit ? `Scope: ${meta.release ? `${meta.release}, ` : ""}frozen at ${meta.commit}.` : "Scope: not frozen yet. The Release Desk picks the build and tells me what is in it.",
+    open.length ? `Still open: ${open.join("; ")}.` : "",
+    "Only the Release Desk builds, signs and publishes.",
+  ].filter(Boolean).join("\n");
 }

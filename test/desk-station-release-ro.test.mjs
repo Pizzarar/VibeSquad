@@ -20,7 +20,7 @@ const viewSrc = readFileSync(new URL("../src/stations/ReleaseView.tsx", import.m
 const viewCode = transformSync("ReleaseView.tsx", viewSrc, { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/^import .*\.css";?$/m, "").replace(/^import type .*$/gm, "")
   // The shared station frame only wraps the final-mock view; the read-only view under test never calls it.
   .replace(/^import \{[^}]*\} from "\.\.\/ShellV2StationFrame";?$/m, "const StationSubbar = () => null, useStationFrameTitle = () => {}, useStationMockFrame = () => false;");
-writeFileSync(join(dir, "ReleaseView.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + viewCode);
+writeFileSync(join(dir, "ReleaseView.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + viewCode.replace(/from "react"/g, `from ${JSON.stringify(reactUrl)}`));
 // fetchLog is the only request the station makes; load the real function body from TeamFeed.tsx and run it against a mocked fetch.
 const feedSrc = readFileSync(new URL("../src/TeamFeed.tsx", import.meta.url), "utf8");
 const fetchLogSrc = feedSrc.slice(feedSrc.indexOf("export async function fetchLog"), feedSrc.indexOf("\n}\n", feedSrc.indexOf("export async function fetchLog")) + 3);

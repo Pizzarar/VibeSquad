@@ -22,7 +22,7 @@ const { gitSpawnStats } = await import("../server/git-spawn.mjs");
 const auth = await import("../server/auth.mjs");
 const hostId = await import("../server/host-id.mjs");
 const fileSearch = await import("../server/file-search.mjs");
-const { clearUsageCache, pooledMergedTestHooks: hooks, readHeadShaFs } = catalog;
+const { clearUsageCache, pooledMergedTestHooks: hooks, readHeadShaFs, readPushedTipFs } = catalog;
 
 const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
 const g = (cwd, ...args) => execFileSync("git", args, { cwd, env: gitEnv, stdio: "pipe", encoding: "utf8" }).trim();
@@ -362,6 +362,51 @@ test("518: listFilesAsync == listFiles, async git only, one spawn for concurrent
     fs.writeFileSync(path.join(notRepo, "x.txt"), "unit-zz\n");
     const plain = await fileSearch.runSearch(notRepo, { q: "unit-zz", regex: false, caseSensitive: false }, { rg: null });
     assert.equal(plain.matches.length, 1, "a non-repo dir still searches via git grep --no-index");
+  } finally {
+    calls.restore();
+  }
+});
+
+test("merges pushed from another checkout count while this checkout's own HEAD stays behind", async () => {
+  const repo = mkRepo();
+  const home = tmp();
+  const calls = spyChildProcess();
+  try {
+    await withRoot(repo, async () => {
+      const old = g(repo, "rev-parse", "HEAD");
+      const land = () => { // as after a push elsewhere: origin/main moves, the checkout does not
+        g(repo, "reset", "-q", "--hard", readPushedTipFs(repo) ?? old);
+        addMerge(repo);
+        g(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+        g(repo, "reset", "-q", "--hard", old);
+      };
+      let t = 9_000_000;
+      const now = () => t;
+      clearUsageCache();
+      assert.equal(readPushedTipFs(repo), null, "no remote ref: HEAD alone");
+      land();
+      assert.notEqual(readPushedTipFs(repo), old);
+      await hooks.warm(home, now);
+      const units = hooks.read(home, now, { spawn: false });
+      assert.equal(units.length, 2, "the pushed merge is a unit too, and the shared one is listed once");
+      assert.ok(units.every((u) => u.locAdded === 1), "both keep their line counts");
+
+      land();
+      calls.reset();
+      t += 1_000;
+      await hooks.warm(home, now);
+      assert.equal(hooks.read(home, now, { spawn: false }).length, 3, "a later push is picked up although HEAD never moved");
+      assert.equal(calls.off, 2, "log + numstat only: the pushed tip is read from the .git files");
+      calls.reset();
+      await hooks.warm(home, now);
+      assert.equal(calls.off, 0, "nothing moved: no git");
+      assert.equal(hooks.read(home, () => t + 120_000, { spawn: true }).length, 3, "the sync path agrees");
+
+      g(repo, "pack-refs", "--all");
+      assert.equal(readPushedTipFs(repo), g(repo, "rev-parse", "refs/remotes/origin/main"), "packed refs");
+      g(repo, "checkout", "-q", "-b", "side");
+      assert.equal(readPushedTipFs(repo), null, "another branch is checked out: HEAD alone");
+    });
   } finally {
     calls.restore();
   }

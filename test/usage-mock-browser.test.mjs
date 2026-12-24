@@ -806,3 +806,72 @@ for (const [width, height] of [[1440, 900], [1920, 1080]]) {
     });
   });
 }
+
+test("Usage on a mixed night (1440x900): used-up plans fold, room to use is named, long cost lists open, Escape leaves details", { skip }, async t => {
+  await ensureDist();
+  const now = Date.now();
+  const checkedAt = new Date(now - 5 * 60_000).toISOString();
+  const inH = h => new Date(now + h * 3600_000).toISOString();
+  const usage = makeUsageFixture(now);
+  const provider = (id, label, limits) => ({ ...usage.providers[0], id, label, limits: limits.map(([window, usedPct, h]) => ({ provider: id, window, usedPct, resetsAt: inH(h), checkedAt })) });
+  usage.providers = [
+    provider("alpha", "Alpha", [["weekly", 31, 4.2]]),
+    provider("beta", "Beta", [["weekly", 97, 67]]),
+    provider("gamma", "Gamma", [["5h", 0, 4.6], ["monthly", 97, 500], ["weekly", 100, 93]]),
+    provider("delta", "Delta", [["5h", 2, 3.9], ["weekly", 11, 142]]),
+  ];
+  usage.merged = { units: Array.from({ length: 12 }, (_, i) => ({ squad: "vibesquad", unit: `u-${i}`, subject: `Merge u-${i}: finished feature number ${i + 1} (@usa)`, costUsd: 12 - i, mergedAtMs: now - (i < 3 ? 1 : 20) * 86400_000 })) };
+  const scheduler = makeSchedulerFixture();
+  scheduler.work = scheduler.work.map(({ spend: _spend, ...w }) => w);
+  let schedulerDown = true;
+  let usageDown = true;
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ...makeRoutes(usage, scheduler, []),
+        ["**/__vibesquad/providers/usage*", route => usageDown ? route.fulfill({ status: 500, json: { error: "ledger busy" } }) : route.fulfill({ json: usage })],
+        ["**/__vibesquad/scheduler/status*", route => schedulerDown ? route.fulfill({ status: 503, json: { error: "scheduler is starting" } }) : route.fulfill({ json: { ok: true, ...scheduler } })],
+      ],
+      url: `${baseUrl}/?demo=1&riff=1&team=vibesquad`,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
+      defaultTimeout: 10_000,
+    });
+    const id = name => page.getByTestId(`usage-mock-${name}`);
+    await page.getByTestId("shell-v2-station-strip").locator('[data-station-id="usage"]').click();
+    await id("retry").waitFor();
+    assert.match(await page.locator('[data-view="usage-mock-empty"]').innerText(), /Usage could not be read/);
+    usageDown = false;
+    await id("retry").click();
+    await id("banner-title").waitFor();
+    assert.equal(await id("banner-title").innerText(), "Beta runs out first");
+    assert.match(await id("banner").innerText(), /Used up: Gamma \(back /);
+    assert.match(await id("banner-tip").innerText(), /^Use Alpha now: 69% left, and it resets in 4h \d+m \(/);
+    const gamma = page.locator('[data-testid="usage-mock-limit-row"][data-provider="gamma"]');
+    assert.equal(await gamma.count(), 1);
+    assert.match(await gamma.innerText(), /0% left[\s\S]*Also waiting on this: monthly 3% left, 5-hour 100% left/);
+
+    // Feature costs come from the finished-work records while the project's own records carry none.
+    assert.match(await id("feature-costs-period").innerText(), /^Finished work$/);
+    assert.equal(await id("feature-costs-row").count(), 7);
+    await id("feature-costs-toggle").click();
+    assert.equal(await id("feature-costs-row").count(), 12);
+    await id("feature-costs-toggle").click();
+    assert.match(await id("project-costs").innerText(), /Could not read project costs: scheduler is starting/);
+    schedulerDown = false;
+    await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+    await page.screenshot({ path: join(shotsDir, "usage-tonight-1440x900.png"), animations: "disabled" });
+    assert.deepEqual(await checkTextContrast(page, ".usage-mock-banner *, .usage-mock-limit-sub, .usage-mock-more-rows"), []);
+    await id("period").selectOption("week");
+    assert.equal(await id("feature-costs-row").count(), 3);
+    assert.equal(await id("feature-costs-total").innerText(), "$33.00");
+
+    await id("more").click();
+    await id("details").waitFor();
+    await page.keyboard.press("Escape");
+    await id("banner").waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "usage-mock-more");
+    const over = await page.locator(".usage-mock").evaluate(el => el.scrollWidth - el.clientWidth);
+    assert.ok(over <= 0, `sideways overflow ${over}`);
+  });
+});

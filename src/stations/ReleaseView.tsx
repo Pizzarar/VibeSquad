@@ -2,7 +2,8 @@ import "./release.css";
 import type { FeedEntry } from "../demo";
 import type { BugsHits } from "../shellV2BugsHits";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../ShellV2StationFrame";
-import type { ChannelAsk, PublishedReleaseRow, ReleaseCheckRow, ReleaseMeta, ReleaseRecord } from "./releaseLogic";
+import { useRef, useState, type KeyboardEvent } from "react";
+import type { ChannelAsk, FinishedItem, RequestChannel, PublishedReleaseRow, ReleaseCheckRow, ReleaseMeta, ReleaseRecord } from "./releaseLogic";
 
 export interface ReleaseMockViewProps {
   name: string;
@@ -10,6 +11,17 @@ export interface ReleaseMockViewProps {
   lines: FeedEntry[];
   published: PublishedReleaseRow[];
   checks: ReleaseCheckRow[];
+  /** Features finished since the newest version went out. */
+  finished: FinishedItem[];
+  /** How many more were finished behind the scenes; counted, not listed. */
+  finishedBehind?: number;
+  finishedLoading: boolean;
+  finishedError: string | null;
+  /** The Overlord chat can take a draft. */
+  canChat: boolean;
+  requestOpen: boolean;
+  onToggleRequest: () => void;
+  onRequest: (channel: RequestChannel) => void;
   /** The next version's release record, when one is written. */
   nextRecord: ReleaseRecord | null;
   recordsLoading: boolean;
@@ -72,6 +84,30 @@ export function ReleaseInfoView({ name, meta, lines, loading = false, error = nu
   );
 }
 
+const FINISHED_ROWS = 6;
+
+/** Drafts a request for the Release Desk into the Overlord chat. Nothing is sent, and nothing is released, from here. */
+function RequestPanel({ name, checks, onRequest, onClose }: { name: string; checks: ReleaseCheckRow[]; onRequest: (channel: RequestChannel) => void; onClose: () => void }) {
+  const [channel, setChannel] = useState<RequestChannel>("beta");
+  const open = checks.filter((c) => c.state !== "recorded" && c.id !== "channel");
+  return (
+    <form className="sr-mock-freeze-panel sr-mock-freeze-form mock-well" aria-label="Ask for a release" data-testid="release-request-panel" onSubmit={(e) => { e.preventDefault(); onRequest(channel); }}>
+      <strong className="sr-mock-freeze-heading">Ask for a release of {name}</strong>
+      <fieldset className="sr-mock-channels">
+        <legend className="sr-mock-muted">Who should get it?</legend>
+        <label><input type="radio" name="channel" autoFocus checked={channel === "beta"} onChange={() => setChannel("beta")} /> Beta testers</label>
+        <label><input type="radio" name="channel" checked={channel === "stable"} onChange={() => setChannel("stable")} /> Everyone (stable)</label>
+      </fieldset>
+      {open.length > 0 && <span className="sr-mock-muted">Still open: {open.map((c) => c.label.toLowerCase()).join(", ")}. The Release Desk finishes these first.</span>}
+      <span className="sr-mock-muted">This writes the request in the Overlord chat for you to read and send.</span>
+      <div className="sr-mock-freeze-actions">
+        <button type="submit" className="mock-b1" data-testid="release-request-draft">Write the request</button>
+        <button type="button" className="mock-t" onClick={onClose}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
 /** Stable per version, so the toolbar can open the newest release's report. */
 export const releaseRowKey = (row: PublishedReleaseRow) => `pub-${row.version}`;
 
@@ -87,6 +123,20 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
   const reportsHeading = latest && sinceKnown ? `Reports since ${latest.version}` : "Open reports";
   const hits = p.bugsHits?.hits ?? [];
   const moreHits = p.bugsHits?.more ?? 0;
+  const [allFinished, setAllFinished] = useState(false);
+  const holdRef = useRef<HTMLButtonElement>(null);
+  const requestRef = useRef<HTMLButtonElement>(null);
+  const waiting = p.checks.filter((c) => c.state !== "recorded").length;
+  const finished = allFinished ? p.finished : p.finished.slice(0, FINISHED_ROWS);
+  const closeRequest = () => { p.onToggleRequest(); requestRef.current?.focus(); };
+  const onPanelKey = (e: KeyboardEvent) => {
+    if (e.key !== "Escape" || e.defaultPrevented) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (p.freezeBusy) return;
+    if (p.requestOpen) closeRequest();
+    else { p.onCloseFreeze(); holdRef.current?.focus(); }
+  };
   const channelNote = p.channelAsk === "open" ? "Next one is waiting on you to pick its channel."
     : p.channelAsk === "none" ? "Nothing about a release is waiting on you." : p.questionsLoading ? "Checking your open questions…" : "Couldn't check your open questions.";
 
@@ -94,6 +144,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
     <div className="sr-mock-sub">
       <div className="sr-mock-sub-left">
         <button
+          ref={holdRef}
           type="button"
           className="mock-t sr-mock-sub-btn"
           data-testid="release-hold-btn"
@@ -107,7 +158,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
         <button type="button" className="mock-t sr-mock-sub-btn" disabled={!latest} title={latest ? undefined : "No release on record yet."} onClick={p.onLastReport}>
           Last report
         </button>
-        <button type="button" className="mock-t sr-mock-sub-btn" onClick={p.onAskOverlord}>
+        <button type="button" className="mock-t sr-mock-sub-btn" disabled={!p.canChat} title={p.canChat ? undefined : "The Overlord is not running."} onClick={p.onAskOverlord}>
           Ask Overlord
         </button>
       </div>
@@ -130,6 +181,8 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
 
       {inMockFrame ? <StationSubbar ownActions>{subbar}</StationSubbar> : subbar}
 
+      <div className="sr-mock-panels" data-owns-escape={p.freezeOpen || p.requestOpen ? "" : undefined} onKeyDown={onPanelKey}>
+      {p.requestOpen && <RequestPanel name={p.name} checks={p.checks} onRequest={p.onRequest} onClose={closeRequest} />}
       {p.freezeOpen && (
         <div className="sr-mock-freeze-panel mock-well" role="region" aria-label={isFrozen ? "Unfreeze release scope" : "Freeze release scope"} data-testid="release-freeze-panel">
           {!p.ownerCanEdit ? (
@@ -167,10 +220,11 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
               }}
             >
               <strong className="sr-mock-freeze-heading">Freeze release scope</strong>
+              <span className="sr-mock-muted">The next release stops at this point in the code. Anything added later waits for the one after.</span>
               <div className="sr-mock-freeze-fields">
                 <label className="sr-mock-field">
                   <span>Commit</span>
-                  <input name="commit" required placeholder="Commit hash" disabled={p.freezeBusy} />
+                  <input name="commit" required autoFocus placeholder="Commit hash" disabled={p.freezeBusy} />
                 </label>
                 <label className="sr-mock-field">
                   <span>Release version (optional)</span>
@@ -192,6 +246,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
           {p.freezeError && <div className="sr-mock-error" role="alert">{p.freezeError}</div>}
         </div>
       )}
+      </div>
 
       <div className="sr-mock-body">
         <div className="sr-mock-hero">
@@ -212,6 +267,12 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
             {p.channelAsk === "open" && (
               <button type="button" className="mock-b1 sr-mock-cta" data-testid="release-pick-channel" onClick={p.onPickChannel}>
                 Pick the channel
+              </button>
+            )}
+            {p.channelAsk !== "open" && (
+              <button ref={requestRef} type="button" className="mock-b1 sr-mock-cta" data-testid="release-request-btn" aria-expanded={p.requestOpen}
+                disabled={!p.canChat} title={p.canChat ? undefined : "The Overlord is not running."} onClick={p.onToggleRequest}>
+                Ask for a release
               </button>
             )}
           </div>
@@ -235,7 +296,32 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
                   ))}
                 </ul>
               ) : (
-                <p className="sr-mock-empty">No items frozen for the next release.</p>
+                <>
+                  <p className="sr-mock-empty">No items frozen for the next release.{p.finished.length > 0 ? ` Finished ${latest && sinceKnown ? `since ${latest.version}` : "so far"}, so likely to go in:` : ""}</p>
+                  {p.finishedError ? <p className="sr-mock-error" role="alert">Could not read finished work: {p.finishedError}.</p>
+                    : p.finishedLoading ? <p className="sr-mock-empty">Checking what was finished…</p> : null}
+                  {p.finished.length > 0 && (
+                    <ul className="sr-mock-list" data-testid="release-finished">
+                      {finished.map((item) => (
+                        <li key={item.key} className="sr-mock-item">
+                          <span className="sr-mock-sq sr-mock-sq-recorded" aria-hidden="true" />
+                          <span className="sr-mock-item-text">{item.name}</span>
+                          <span className="sr-mock-item-meta">finished {p.formatEtTime(new Date(item.landedAt).toISOString())}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {(p.finishedBehind ?? 0) > 0 && (
+                    <p className="sr-mock-empty" data-testid="release-finished-behind">
+                      {p.finished.length > 0 ? "Plus" : "Finished:"} {p.finishedBehind!.toLocaleString("en-US")} behind-the-scenes {p.finishedBehind === 1 ? "change" : "changes"}.
+                    </p>
+                  )}
+                  {p.finished.length > FINISHED_ROWS && (
+                    <button type="button" className="mock-t sr-mock-more" data-testid="release-finished-toggle" aria-expanded={allFinished} onClick={() => setAllFinished((v) => !v)}>
+                      {allFinished ? "Show fewer" : `Show ${p.finished.length - FINISHED_ROWS} more`}
+                    </button>
+                  )}
+                </>
               )}
             </section>
 
@@ -243,6 +329,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
               <div className="sr-mock-sec-head">
                 <h2 className="mock-px sr-mock-h">Before it can ship</h2>
                 <span className="mock-rule" aria-hidden="true" />
+                <span className="sr-mock-item-meta" data-testid="release-open-count">{waiting === 0 ? "all recorded" : `${waiting} still open`}</span>
               </div>
               <ul className="sr-mock-list">
                 {p.checks.map((row) => (
@@ -279,7 +366,10 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
                         {open && (
                           <div className="sr-mock-out-expand">
                             <p>{row.etLabel ? `Went out ${row.etLabel}.` : "No date on record."}</p>
-                            {row.rawText && <p>{row.rawText}</p>}
+                            {row.notes?.length ? row.notes.map((block, i) => (
+                              <p key={i}><strong>{block.title ?? "Other changes"}</strong>{block.lines.length ? `: ${block.lines.length} ${block.lines.length === 1 ? "change" : "changes"}` : ""}</p>
+                            )) : row.rawText && <p>{row.rawText}</p>}
+                            {row.pageUrl && <p><a href={row.pageUrl} target="_blank" rel="noreferrer">Open the release page</a></p>}
                             {row.recordPath && <p>Full report: <code>{row.recordPath}</code></p>}
                           </div>
                         )}
@@ -391,7 +481,7 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
         </div>
 
         <div className="sr-mock-footer" data-testid="release-note">
-          Releases are requested and verified by the Release Desk. This station only displays recorded info.
+          This page never builds, signs or publishes. The Release Desk does that, after you ask.
         </div>
       </div>
     </div>

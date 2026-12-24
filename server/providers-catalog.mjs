@@ -1231,19 +1231,20 @@ function parseNumstat(raw) {
  * of a merge = commits reachable from its 2nd parent until the first-parent (mainline) chain from HEAD is hit.
  * reviewRounds = highest N among "review rN" subjects on that side. Lane code = the merge subject's `(@code)` tag,
  * else the first tag found on the merged side. */
-export function readMergedUnits(git = defaultGit) {
+export function readMergedUnits(git = defaultGit, { pushedTip = null } = {}) {
   let head = "";
   try { head = git(["rev-parse", "HEAD"]).trim(); } catch { return []; }
   const cached = mergedCache.get(git);
-  if (cached && cached.head === head) return cached.units;
+  if (cached && cached.head === head && cached.pushedTip === pushedTip) return cached.units;
   let raw = "";
-  try { raw = git(MERGED_LOG_ARGS); } catch { return []; }
+  const revs = mergedRevs(head, pushedTip);
+  try { raw = git([...MERGED_LOG_ARGS, ...revs]); } catch { return []; }
   // Companion LOC pass (usa-10): merge first-parent diffs, keyed by sha. Optional: a git that only answers
   // `rev-parse`/`log` (older fixtures) yields an empty map and units keep locAdded=0.
   let numstatRaw = "";
-  try { numstatRaw = git(NUMSTAT_LOG_ARGS); } catch { /* LOC is best-effort */ }
-  const units = buildMergedUnits(head, raw, numstatRaw);
-  mergedCache.set(git, { head, units });
+  try { numstatRaw = git([...NUMSTAT_LOG_ARGS, ...revs]); } catch { /* LOC is best-effort */ }
+  const units = buildMergedUnits([head, pushedTip], raw, numstatRaw);
+  mergedCache.set(git, { head, pushedTip, units });
   return units;
 }
 
@@ -1308,6 +1309,9 @@ export function readRouteChangedAt(git = defaultGit, { head: knownHead } = {}) {
 
 const MERGED_LOG_ARGS = ["log", `-${MAX_COMMITS}`, "--format=%H%x1f%P%x1f%ct%x1f%s"];
 const NUMSTAT_LOG_ARGS = ["log", `-${MAX_COMMITS}`, "--first-parent", "--numstat", "--format=%H"];
+/** Work lands by push from linked worktrees, so the main checkout's own HEAD can sit days behind (12-17 vs 12-24: a week of
+ * finished work had no cost). Read the pushed tip of the same branch too; no extra argument when both are the same commit. */
+const mergedRevs = (head, pushedTip) => (pushedTip && pushedTip !== head ? [head, pushedTip] : []);
 
 /** usa-54: a merge OF the default branch (`git pull` on main, "Merge origin/master into unit-x"): never a unit itself. */
 const BACK_MERGE_RE = /^Merge (?:(?:remote-tracking )?branch '(?:origin\/)?(?:main|master)'|(?:origin\/)?(?:main|master)(?=[\s:,(]|$))/i;
@@ -1322,9 +1326,9 @@ export function mergeSubjectBranch(subject) {
     ?? null;
 }
 
-/** readMergedUnits() minus the git calls: HEAD sha + the two `git log` outputs -> units. */
-function buildMergedUnits(head, raw, numstatRaw) { return drainSync(mergedUnitsSteps(head, raw, numstatRaw)); }
-function* mergedUnitsSteps(head, raw, numstatRaw) {
+/** readMergedUnits() minus the git calls: mainline tips (HEAD, pushed tip or null) + the two `git log` outputs -> units. */
+function buildMergedUnits(tips, raw, numstatRaw) { return drainSync(mergedUnitsSteps(tips, raw, numstatRaw)); }
+function* mergedUnitsSteps(tips, raw, numstatRaw) {
   const commits = new Map();
   for (const line of raw.split("\n")) {
     const [sha, parents, ct, subject = ""] = line.split("\x1f");
@@ -1333,12 +1337,12 @@ function* mergedUnitsSteps(head, raw, numstatRaw) {
   yield;
   const numstat = parseNumstat(numstatRaw);
   yield;
-  // Mainline = the first-parent chain from HEAD. usa-54: a back-merge's 2nd parent is always default-branch history (the
+  // Mainline = the first-parent chain from each tip. usa-54: a back-merge's 2nd parent is always default-branch history (the
   // master tip it pulled in), wherever the back-merge sits: a `git pull` merge on master, or "Merge origin/master into
   // unit-x" on a branch that was later fast-forwarded. So each back-merge's 2nd-parent first-parent chain is mainline too;
   // otherwise unit merges made on master then (or on another clone) would read as side commits and be dropped.
   const mainline = new Set();
-  const starts = [head];
+  const starts = tips.filter(Boolean);
   for (const c of commits.values()) if (c.parents.length >= 2 && BACK_MERGE_RE.test(c.subject)) starts.push(c.parents[1]);
   while (starts.length) {
     for (let c = commits.get(starts.pop()); c && !mainline.has(c.sha); c = commits.get(c.parents[0])) mainline.add(c.sha);
@@ -1506,8 +1510,9 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true } = 
     if (spawn && (!hc || t - hc.at >= HEAD_CHECK_TTL_MS)) {
       let git = repoGitFns.get(key);
       if (!git) { git = gitIn(r.root); repoGitFns.set(key, git); }
-      const units = readMergedUnits(git);
-      hc = { at: t, units, head: mergedCache.get(git)?.head ?? null };
+      const pushedTip = readPushedTipFs(r.root);
+      const units = readMergedUnits(git, { pushedTip });
+      hc = { at: t, units, head: mergedCache.get(git)?.head ?? null, pushedTip };
       repoHeadCheck.set(key, hc);
     }
     for (const u of hc?.units ?? []) {
@@ -1538,31 +1543,54 @@ const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
  */
 export function readHeadShaFs(root) {
   try {
-    const dotGit = join(root, ".git");
-    const st = statSync(dotGit);
-    let gitDir = dotGit;
-    if (st.isFile()) {
-      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
-      if (!m) return null;
-      gitDir = resolve(root, m[1].trim());
-    } else if (!st.isDirectory()) return null;
-    let commonDir = gitDir;
-    try { commonDir = resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim()); } catch { /* not a linked worktree */ }
-    const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
+    const dirs = gitDirsFs(root);
+    if (!dirs) return null;
+    const head = readFileSync(join(dirs.gitDir, "HEAD"), "utf8").trim();
     if (SHA_RE.test(head)) return head.toLowerCase();
     const ref = /^ref:\s*(refs\/\S+)$/.exec(head)?.[1];
-    if (!ref || ref.split("/").some((p) => p === ".." || p === "." || p === "")) return null;
-    let loose = null;
-    try { loose = readFileSync(join(commonDir, ref), "utf8").trim(); } catch { /* not a loose ref */ }
-    if (loose !== null) return SHA_RE.test(loose) ? loose.toLowerCase() : null; // a symref or junk: let git decide
-    let packed = "";
-    try { packed = readFileSync(join(commonDir, "packed-refs"), "utf8"); } catch { return null; }
-    for (const line of packed.split("\n")) {
-      const [sha, name] = line.trim().split(" ");
-      if (name === ref && SHA_RE.test(sha)) return sha.toLowerCase();
-    }
-    return null;
+    return ref ? readRefShaFs(dirs.commonDir, ref) : null;
   } catch { return null; }
+}
+
+/** Where the checked-out main branch (main/master) was last seen on origin, read like readHeadShaFs. Null on any other
+ * branch, a detached HEAD, no such remote ref, or anything unsure: the caller then uses HEAD alone. */
+export function readPushedTipFs(root) {
+  try {
+    const dirs = gitDirsFs(root);
+    if (!dirs) return null;
+    const branch = /^ref:\s*refs\/heads\/(main|master)$/.exec(readFileSync(join(dirs.gitDir, "HEAD"), "utf8").trim())?.[1];
+    return branch ? readRefShaFs(dirs.commonDir, `refs/remotes/origin/${branch}`) : null;
+  } catch { return null; }
+}
+
+/** The checkout's git dir and the common dir its refs live in; null when `root` is not a checkout. Throws on unreadable files. */
+function gitDirsFs(root) {
+  const dotGit = join(root, ".git");
+  const st = statSync(dotGit);
+  let gitDir = dotGit;
+  if (st.isFile()) {
+    const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
+    if (!m) return null;
+    gitDir = resolve(root, m[1].trim());
+  } else if (!st.isDirectory()) return null;
+  let commonDir = gitDir;
+  try { commonDir = resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim()); } catch { /* not a linked worktree */ }
+  return { gitDir, commonDir };
+}
+
+/** One ref's sha: loose first, then packed-refs. */
+function readRefShaFs(commonDir, ref) {
+  if (ref.split("/").some((p) => p === ".." || p === "." || p === "")) return null;
+  let loose = null;
+  try { loose = readFileSync(join(commonDir, ref), "utf8").trim(); } catch { /* not a loose ref */ }
+  if (loose !== null) return SHA_RE.test(loose) ? loose.toLowerCase() : null; // a symref or junk: let git decide
+  let packed = "";
+  try { packed = readFileSync(join(commonDir, "packed-refs"), "utf8"); } catch { return null; }
+  for (const line of packed.split("\n")) {
+    const [sha, name] = line.trim().split(" ");
+    if (name === ref && SHA_RE.test(sha)) return sha.toLowerCase();
+  }
+  return null;
 }
 
 const pooledRefresh = new Map(); // normalised root -> in-flight refresh (single-flight per repo)
@@ -1578,18 +1606,20 @@ function refreshRepoMergedUnits(r, now, readHead) {
     const gitA = gitAsyncIn(r.root);
     let units = [];
     let head = null;
+    const pushedTip = readPushedTipFs(r.root);
     try {
       head = readHead(r.root) ?? (await gitA(["rev-parse", "HEAD"])).trim();
       const cached = mergedCache.get(git);
-      if (cached && cached.head === head) units = cached.units;
+      if (cached && cached.head === head && cached.pushedTip === pushedTip) units = cached.units;
       else {
-        const raw = await gitA(MERGED_LOG_ARGS);
-        const numstatRaw = await gitA(NUMSTAT_LOG_ARGS).catch(() => "");
-        units = await drainSliced(mergedUnitsSteps(head, raw, numstatRaw));
-        mergedCache.set(git, { head, units });
+        const revs = mergedRevs(head, pushedTip);
+        const raw = await gitA([...MERGED_LOG_ARGS, ...revs]);
+        const numstatRaw = await gitA([...NUMSTAT_LOG_ARGS, ...revs]).catch(() => "");
+        units = await drainSliced(mergedUnitsSteps([head, pushedTip], raw, numstatRaw));
+        mergedCache.set(git, { head, pushedTip, units });
       }
     } catch { /* rev-parse/log failed: cache [] for the TTL, as the sync path does; a known head keeps it from retrying per request */ }
-    repoHeadCheck.set(key, { at: now(), units, head });
+    repoHeadCheck.set(key, { at: now(), units, head, pushedTip });
   })().finally(() => pooledRefresh.delete(key));
   pooledRefresh.set(key, p);
   return p;
@@ -1597,13 +1627,13 @@ function refreshRepoMergedUnits(r, now, readHead) {
 
 /** heap-stall-1114 / idea-518: fills the per-repo merged-unit cache with async git so the request path never spawns
  * synchronously (usageSteps runs readPooledMergedUnits with spawn: false). Inside the 15 s TTL a repo is skipped
- * unless its HEAD (read from the .git files, no spawn) moved; a lapsed TTL with an unchanged HEAD just re-stamps it. */
+ * unless its HEAD or pushed tip (read from the .git files, no spawn) moved; a lapsed TTL with an unchanged HEAD just re-stamps it. */
 async function warmPooledMergedUnits(home, now = Date.now, { readHead = readHeadShaFs } = {}) {
   for (const r of readSquadRepos(home, now)) {
     const hc = repoHeadCheck.get(normRepoKey(r.root));
     if (hc && now() - hc.at < HEAD_CHECK_TTL_MS) {
       const fsHead = readHead(r.root);
-      if (!fsHead || fsHead === hc.head) continue;
+      if ((!fsHead || fsHead === hc.head) && readPushedTipFs(r.root) === hc.pushedTip) continue;
     }
     await refreshRepoMergedUnits(r, now, readHead);
   }
