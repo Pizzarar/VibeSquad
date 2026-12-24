@@ -270,7 +270,8 @@ export async function releaseTip(cwd) {
   if (ref?.startsWith("refs/heads/")) {
     const upstream = (await git(["for-each-ref", "--format=%(upstream)", ref], cwd)).stdout.trim();
     if (upstream.startsWith("refs/remotes/")) ref = (await refExists(cwd, upstream)) ? upstream : null;
-    else if ((await git(["for-each-ref", "--count=1", "refs/remotes"], cwd)).stdout.trim()) ref = null;
+    // A remote counts as known from its config alone (never fetched), or from the branches it left behind.
+    else if ((await git(["remote"], cwd)).stdout.trim() || (await git(["for-each-ref", "--count=1", "refs/remotes"], cwd)).stdout.trim()) ref = null;
   }
   const baseRef = ref?.replace(/^refs\/(?:heads|remotes)\//, "");
   if (!ref || badRefName(baseRef)) return { baseRef: null, commit: null };

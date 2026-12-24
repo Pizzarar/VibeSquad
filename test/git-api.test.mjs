@@ -78,6 +78,13 @@ describe("releaseTip on odd repos", () => {
     assert.deepEqual(tip, { baseRef: null, commit: null });
   });
 
+  test("a remote that was never fetched: the local branch is not offered", async () => {
+    const main = sh(dir, "rev-parse", "refs/heads/main").trim();
+    assert.equal((await releaseTip(dir)).commit.sha, main, "no remote yet");
+    sh(dir, "remote", "add", "origin", "/nowhere");
+    assert.deepEqual(await releaseTip(dir), { baseRef: null, commit: null });
+  });
+
   test("a tag or local branch with the release branch's name never answers for it", async () => {
     const main = sh(dir, "rev-parse", "refs/heads/main").trim();
     const other = commit("other");
