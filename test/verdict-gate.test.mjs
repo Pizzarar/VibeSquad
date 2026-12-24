@@ -1646,17 +1646,28 @@ test("idea-2827: ~50k-char adversarial lines parse in well under 100 ms on every
   assert.deepEqual(slow, []);
 });
 
-test("idea-3584: non-reviewer digestVerdictText and unverifiedDigestText ignore body audit FAIL rows; head/tail FAIL still wins", () => {
-  const workerText = [
+test("idea-3584: non-reviewer digests ignore only typed FAIL H/M/L <sha-or-range> body audit rows; other body FAILs still win", () => {
+  const passWithAuditRow = [
     "PASS: committed fix abc1234",
     "Audit rows:",
     "FAIL 1/0/0 deadbeef (historical)",
-    "FAIL crit=1 major=0 minor=0 (fixture)",
     "All tests green.",
   ].join("\n");
-  const d = digestVerdictText({ workerText, digestText: "PASS: committed fix", reviewer: false });
-  assert.equal(d.text, "PASS: committed fix");
-  assert.equal(d.mismatch, false);
+  const bodyProseFail = "PASS: tried fix\nFAIL: 2 tests red\nDone.";
+  const bodyTiplessThenFail = "PASS: tried fix\nFAIL 1/0/0\nFAIL: 2 tests red\nDone.";
+  const bodyTiplessThenProse = "PASS: tried fix\nFAIL 1/0/0\nother failure prose\nDone.";
+  const bodyAuditThenFail = "PASS: tried fix\nFAIL 1/0/0 deadbeef\nFAIL: 2 tests red\nDone.";
+  const bodyKvFail = "PASS: tried fix\nFAIL crit=1 major=0 minor=0 (fixture)\nDone.";
+
+  // digestVerdictText
+  const dPass = digestVerdictText({ workerText: passWithAuditRow, digestText: "PASS: committed fix", reviewer: false });
+  assert.equal(dPass.text, "PASS: committed fix");
+  assert.equal(dPass.mismatch, false);
+  for (const workerText of [bodyProseFail, bodyTiplessThenFail, bodyTiplessThenProse, bodyAuditThenFail, bodyKvFail]) {
+    const d = digestVerdictText({ workerText, digestText: "PASS: ok", reviewer: false });
+    assert.equal(reportsFailure(d.text), true, workerText);
+    assert.equal(d.mismatch, true, workerText);
+  }
   // Real FAIL at head or tail still overrides a PASS digest.
   const headFail = digestVerdictText({ workerText: "FAIL crit=1 major=0 minor=0\nDetails\nDone.", digestText: "PASS: ok", reviewer: false });
   assert.equal(reportsFailure(headFail.text), true);
@@ -1667,8 +1678,18 @@ test("idea-3584: non-reviewer digestVerdictText and unverifiedDigestText ignore 
   // Reviewers still catch a FAIL in the body (idea-2727 invariant).
   const revFail = digestVerdictText({ workerText: "PASS 0/0/0 abc1234\nFAIL 1/0/0 abc1234\nPASS 0/0/0 abc1234", digestText: "PASS: ok", reviewer: true });
   assert.equal(revFail.verdictLine, "FAIL 1/0/0 abc1234");
-  if (unverifiedDigestText) {
-    assert.equal(unverifiedDigestText("orphaned", workerText, NON_REVIEWERS.worker), "UNVERIFIED (digest orphaned): PASS: committed fix abc1234");
+
+  if (unverifiedDigestText && formatInlineDigest) {
+    // unverifiedDigestText
+    assert.equal(unverifiedDigestText("orphaned", passWithAuditRow, NON_REVIEWERS.worker), "UNVERIFIED (digest orphaned): PASS: committed fix abc1234");
+    for (const workerText of [bodyProseFail, bodyTiplessThenFail, bodyTiplessThenProse, bodyAuditThenFail, bodyKvFail]) {
+      assert.equal(reportsFailure(unverifiedDigestText("orphaned", workerText, NON_REVIEWERS.worker)), true, workerText);
+    }
     assert.equal(unverifiedDigestText("orphaned", "FAIL 1/0/0 deadbeef\nDetails\nDone.", NON_REVIEWERS.worker), "UNVERIFIED (digest orphaned): FAIL 1/0/0 deadbeef");
+    // formatInlineDigest
+    assert.equal(formatInlineDigest(passWithAuditRow, NON_REVIEWERS.worker), "PASS: committed fix abc1234");
+    for (const workerText of [bodyProseFail, bodyTiplessThenFail, bodyTiplessThenProse, bodyAuditThenFail, bodyKvFail]) {
+      assert.equal(reportsFailure(formatInlineDigest(workerText, NON_REVIEWERS.worker)), true, workerText);
+    }
   }
 });

@@ -804,6 +804,27 @@ test('idea-3585: reviewer done digest quotes the final assistant message, never 
   // No final message: fails closed as NO-VERDICT, never PASS.
   assert.equal(formatInlineDigest('Checking the round-1 fixes...', rev, { finalMessage: '' }), 'NO-VERDICT: no final message');
   assert.equal(lastTurnAssistantText({ entries: [{ item: { type: 'assistant_message', text: 'old turn' }, turnEnd: true }, { item: { type: 'user_message', text: 'new turn' } }] }), '');
+  // L1: a blank final assistant message in the turn returns "" (NO-VERDICT) and never falls back to earlier text.
+  const tlBlankFinal = {
+    entries: [
+      { item: { type: 'user_message', text: 'Review 823839cd8..cef871aa2' } },
+      { item: { type: 'assistant_message', text: 'Checking the round-1 fixes...' } },
+      { item: { type: 'tool_call', name: 'run_command' } },
+      { item: { type: 'assistant_message', text: '   \n  ' }, turnEnd: true },
+    ],
+  };
+  assert.equal(lastTurnAssistantText(tlBlankFinal), '');
+  assert.equal(formatInlineDigest(reviewTurnText(tlBlankFinal), rev, { finalMessage: lastTurnAssistantText(tlBlankFinal) }), 'NO-VERDICT: no final message');
+  const tlEmptyFinal = {
+    entries: [
+      { item: { type: 'user_message', text: 'Review 823839cd8..cef871aa2' } },
+      { item: { type: 'assistant_message', text: `${passLine}\nLooks fine.` } },
+      { item: { type: 'tool_call', name: 'read_file' } },
+      { item: { type: 'assistant_message', text: '' }, turnEnd: true },
+    ],
+  };
+  assert.equal(lastTurnAssistantText(tlEmptyFinal), '');
+  assert.match(formatInlineDigest(reviewTurnText(tlEmptyFinal), rev, { finalMessage: lastTurnAssistantText(tlEmptyFinal) }), /^PASS 0\/0\/4 823839cd8\.\.cef871aa2 reviewer=Review · gemini-4-pro$/);
   // Security invariant: an earlier mid-turn FAIL still beats a final PASS.
   const failLine = 'FAIL 1/0/0 823839cd8..cef871aa2';
   const tlFail = {
@@ -837,7 +858,7 @@ test('idea-3585: reviewer done digest quotes the final assistant message, never 
   }
 });
 
-test('idea-3584: body audit rows like FAIL x/y/z do not tag a passing implementer digest as FAIL; head/tail FAIL still fails', () => {
+test('idea-3584: only typed FAIL H/M/L <sha-or-range> body audit rows are ignored; other body FAILs still fail', () => {
   const impl = { profile: 'Implement', labels: { role: 'worker', profile: 'Implement' } };
   const passWithAuditRows = [
     'PASS: committed fix abc1234',
@@ -845,12 +866,12 @@ test('idea-3584: body audit rows like FAIL x/y/z do not tag a passing implemente
     'Audit rows verified:',
     'FAIL 1/0/0 deadbeef (old round before fix)',
     'FAIL 0/2/1 cafebabe (expected negative test)',
-    'FAIL: row 3 had wrong count (resolved)',
+    'FAIL 1/0/0 deadbeef..cafebabe (earlier range)',
     '',
     'All 42 tests green.',
   ].join('\n');
   assert.equal(formatInlineDigest(passWithAuditRows, impl), 'PASS: committed fix abc1234');
-  // Heading before PASS head still skips body FAIL rows.
+  // Heading before PASS head still skips interior typed audit rows.
   assert.equal(formatInlineDigest(`## Report\n${passWithAuditRows}`, impl), 'PASS: committed fix abc1234');
   // No explicit PASS prefix + FAIL 1/0/0 audit row in body does not trigger the test-count heuristic.
   const committedBodyFail = [
@@ -859,6 +880,15 @@ test('idea-3584: body audit rows like FAIL x/y/z do not tag a passing implemente
     'All 42 tests green.',
   ].join('\n');
   assert.equal(formatInlineDigest(committedBodyFail, impl), 'PASS: Committed fix abc1234');
+  // M1: a body `FAIL: 2 tests red` with a prose last line stays FAIL.
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL: 2 tests red\nDone.', impl), 'FAIL: 2 tests red');
+  // M1: a body `FAIL 1/0/0` (no target) followed by other FAIL prose stays FAIL.
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0\nFAIL: 2 tests red\nDone.', impl), 'FAIL: 2 tests red');
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0\nother failure prose\nDone.', impl), 'FAIL 1/0/0');
+  // Typed audit row followed by a FAIL prose line or same-line FAIL prose still fails closed.
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0 deadbeef\nFAIL: 2 tests red\nDone.', impl), 'FAIL: 2 tests red');
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL 1/0/0 deadbeef — FAIL: still red\nDone.', impl), 'FAIL 1/0/0 deadbeef — FAIL: still red');
+  assert.equal(formatInlineDigest('PASS: tried fix\nFAIL crit=1 major=0 minor=0 (fixture)\nDone.', impl), 'FAIL crit=1 major=0 minor=0 (fixture)');
   // Real FAIL at head or tail still yields FAIL.
   assert.equal(formatInlineDigest('FAIL 1/0/0 abc1234\nH1: broken guard\nDone.', impl), 'FAIL 1/0/0 abc1234');
   assert.equal(formatInlineDigest('FAIL: 2 tests red\nDetails\nDone.', impl), 'FAIL: 2 tests red');

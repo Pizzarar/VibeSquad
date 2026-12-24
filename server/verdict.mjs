@@ -153,8 +153,8 @@ export function reviewTurnText(timeline) {
   return parts.join("\n");
 }
 
-/** The final non-empty assistant message in the latest turn (same turn bounds as reviewTurnText).
- * Used for digest snippets and NO-VERDICT reasons so mid-turn narration is never quoted instead of the final message. */
+/** The final assistant message in the latest turn (same turn bounds as reviewTurnText).
+ * Returns "" if it is missing or blank so earlier mid-turn text is never quoted instead (giving NO-VERDICT). */
 export function lastTurnAssistantText(timeline) {
   const entries = Array.isArray(timeline) ? timeline : timeline?.entries ?? [];
   let start = entries.length;
@@ -170,7 +170,7 @@ export function lastTurnAssistantText(timeline) {
   const turn = coalesceReplies(entries.slice(start));
   for (let i = turn.length - 1; i >= 0; i--) {
     const item = turn[i]?.item ?? turn[i];
-    if (item?.type === "assistant_message" && String(item.text ?? "").trim()) return String(item.text).trim();
+    if (item?.type === "assistant_message") return String(item.text ?? "").trim();
   }
   return "";
 }
@@ -300,18 +300,34 @@ function lastLine(text) {
 
 const PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
 
-/** idea-3584: the head and tail substantive lines of a message (skipping blank lines, transport noise, and pure markdown
- * headings when substantive lines exist). Used for non-reviewer digests so audit rows like `FAIL 1/0/0` inside the body
- * do not tag a passing report as FAIL. Reviewers still scan the full turn (idea-2727 / idea-2804). */
-export function verdictEdgeText(text) {
-  const all = String(text ?? "")
-    .split(/\r?\n/)
-    .filter((l) => l.trim() && !TRANSPORT_NOISE_RE.test(l))
-    .map((l) => l.replace(/\s+$/, ""));
-  if (!all.length) return "";
-  const substantive = all.filter((l) => !PURE_HEADING_RE.test(l.trim()));
-  const lines = substantive.length ? substantive : all;
-  return lines.length === 1 ? lines[0] : `${lines[0]}\n${lines[lines.length - 1]}`;
+/** A line whose verdict is a typed `FAIL H/M/L <sha-or-range>` (or C/H/M/L) audit row, with no FAIL prose after it.
+ * Excludes docs:/plan: targets, letter severities, key=value forms, and tipless FAILs. */
+function isTypedFailAuditRow(line) {
+  const s = String(line ?? "");
+  const m = LINE_PARSE_RE.exec(s);
+  if (!m) return false;
+  const v = parseVerdictLine(s);
+  if (!v || v.verdict !== "FAIL" || v.high === null) return false;
+  if (isDocsTarget(v.hash) || v.hash.startsWith("plan:")) return false;
+  return !/\bFAIL(?:ED|URE)?\b/i.test(s.slice(m[0].length));
+}
+
+/** idea-3584: full-body verdict text for non-reviewers, excluding only strictly interior quoted audit rows of the typed
+ * `FAIL H/M/L <sha-or-range>` shape. Every other FAIL attempt anywhere in the body still wins over a PASS head, and
+ * head/tail substantive lines always remain in the scan. Reviewers still scan the full turn (idea-2727 / idea-2804). */
+export function nonReviewerVerdictText(text) {
+  const raw = String(text ?? "");
+  const lines = raw.split(/\r?\n/);
+  const subIndices = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (!l.trim() || TRANSPORT_NOISE_RE.test(l) || PURE_HEADING_RE.test(l.trim())) continue;
+    subIndices.push(i);
+  }
+  if (subIndices.length <= 2) return raw;
+  const first = subIndices[0];
+  const last = subIndices[subIndices.length - 1];
+  return lines.filter((l, i) => !(i > first && i < last && isTypedFailAuditRow(l))).join("\n");
 }
 
 // A malformed PASS can be corrected in the same message. Even an incomplete FAIL
@@ -516,8 +532,9 @@ const LEAD_WORD_RE = /^\s*[*_`]*(PASS|FAIL)\b[*_`]*\s*[:.!]?[*_`]*\s*/;
  */
 export function digestVerdictText({ workerText, digestText, reviewer = false, profile = null }) {
   const digest = String(digestText ?? "").trim();
-  // idea-3584: for non-reviewers, only verdict lines at the head or tail count; reviewers still scan the full turn (idea-2727).
-  const scanText = reviewer ? workerText : verdictEdgeText(workerText);
+  // idea-3584: for non-reviewers, scan the full body minus strictly interior typed `FAIL H/M/L <sha-or-range>` audit rows;
+  // reviewers still scan the full turn (idea-2727 / idea-2804).
+  const scanText = reviewer ? workerText : nonReviewerVerdictText(workerText);
   const line = extractVerdictLine(scanText);
   const lead = LEAD_WORD_RE.exec(digest);
   const digestWord = lead ? lead[1] : (/\b(PASS|FAIL)\b/.exec(digest)?.[1] ?? null);
@@ -544,8 +561,8 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
     }
     return { text: `NO-VERDICT: ${summary || "reviewer's final message has no PASS|FAIL H/M/L <hash> line"}`, verdictLine: null, mismatch: false, noVerdict: true };
   }
-  // rn-50c9aed38f39 M1 / idea-3584: a non-reviewer's (plain worker, UX reviewer) unparsed FAIL attempt at the head or tail is
-  // never digested into a pass; audit rows strictly inside the body do not flip a passing report to FAIL.
+  // rn-50c9aed38f39 M1 / idea-3584: a non-reviewer's (plain worker, UX reviewer) FAIL attempt anywhere in the body (except a
+  // strictly interior typed `FAIL H/M/L <sha-or-range>` audit row) is never digested into a pass.
   const failLine = reportsFailure(digest) ? null : failureVerdictLine(scanText);
   if (failLine) {
     const mismatch = digestWord === "PASS";
