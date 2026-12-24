@@ -853,6 +853,20 @@ export function linkScreenMock(project: string, screenId: string, artifactId: st
   }
 }
 
+/** A screen id no mock, drawing or listed screen uses yet: a mock that came from no screen gets one of its own. */
+export function freshMockScreenId(project: string, taken: Iterable<string> = [], store: Store | null = defaultStore()): string {
+  const used = new Set([...taken, ...Object.keys(loadMockLinks(project, store)), ...Object.keys(loadMockHistoryMap(project, store))]);
+  for (let n = 1; ; n++) {
+    const id = n === 1 ? "new-screen" : `new-screen-${n}`;
+    if (!used.has(id) && !hasSavedBoxes(project, id, store)) return id;
+  }
+}
+
+/** Whether this browser holds boxes the owner drew for the screen. */
+export function hasSavedBoxes(project: string, screenId: string, store: Store | null = defaultStore()): boolean {
+  try { return Boolean(store?.getItem(storageKey(project, screenId))); } catch { return false; }
+}
+
 export function unlinkScreenMock(project: string, screenId: string, store: Store | null = defaultStore()): boolean {
   if (!store || !project || !SCREEN_ID_RE.test(screenId)) return false;
   try {

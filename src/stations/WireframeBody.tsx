@@ -6,6 +6,7 @@ import WireframeStation, { DEFAULT_SCREEN } from "../WireframeStation";
 import { listUiPackScreens } from "../mockApi";
 import type { UiPackScreen } from "../mockArtifactView";
 import {
+  freshMockScreenId,
   linkScreenMock,
   loadLastOpen,
   loadLiveCaptures,
@@ -220,7 +221,28 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const activeArtifactId = activeScreenId ? artifactForScreen(activeScreenId) : unlinkedArtifactId;
 
-  const handleArtifactId = (id: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null }) => {
+  /** New look: Mock, Boxes and Diff always show one screen, so a mock that came from none gets its own. */
+  const openOwnScreen = (artifactId: string, step: LoopStep) => {
+    const screenId = linkedScreenForArtifact(props.project, artifactId)
+      ?? freshMockScreenId(props.project, [...screenOptions.map((s) => s.id), ...Object.keys(linkedOverrides)]);
+    linkScreenMock(props.project, screenId, artifactId);
+    setLinkedOverrides((prev) => ({ ...prev, [screenId]: artifactId }));
+    setUnlinkedArtifactId(undefined);
+    setActiveScreenId(screenId);
+    setVisitedSlots((list) => {
+      const rest = list.filter((s) => !(s.kind === "unlinked" && s.artifactId === artifactId));
+      return rest.some((s) => s.key === `screen:${screenId}`) ? rest : [...rest, screenSlot(screenId)];
+    });
+    setStep(`screen:${screenId}`, step);
+    setHistoryVersion((v) => v + 1);
+  };
+
+  const handleArtifactId = (id: string, meta?: { screenId?: string; screenName?: string; createdBy?: string | null; ownScreen?: boolean }) => {
+    if (inMockFrame && !meta?.screenId && (meta?.ownScreen || !activeScreenId)) {
+      if (activeScreenId) setStep(activeSlotKey, "riff"); // the screen we leave goes back to its own mock
+      openOwnScreen(id, "riff");
+      return;
+    }
     const pickedScreen = meta?.screenId && /^[a-z][a-z0-9-]{0,63}$/.test(meta.screenId) ? meta.screenId : undefined;
     setStep(pickedScreen ? `screen:${pickedScreen}` : activeScreenId ? `screen:${activeScreenId}` : `unlinked:${id}`, "riff");
     if (pickedScreen) {
@@ -506,7 +528,11 @@ export default function WireframeBody(props: { project: string; screenId?: strin
                   step: stepOf(slot.key),
                   screenName: slotScreen ? displayLabel(slotScreen) : undefined,
                   onStep: (step) => setStep(slot.key, step),
-                  onLoaded: (on) => setSlotLoaded(slot.key, on),
+                  onLoaded: (on) => {
+                    setSlotLoaded(slot.key, on);
+                    // Opened by its link, or left over from before mocks had screens.
+                    if (on && isCurrent && slot.kind === "unlinked") openOwnScreen(slot.artifactId, steps[loopKey(slot.key)] ?? "riff");
+                  },
                   onOpenBoxes: () => setView("boxes"),
                   onCompare: () => setView("diff"),
                   request: request?.slot === slot.key ? request : null,
