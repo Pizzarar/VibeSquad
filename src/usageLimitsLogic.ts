@@ -224,14 +224,19 @@ export function finishedFeatureCosts(units: readonly unknown[] | undefined, proj
   let fromMs = Infinity;
   let toMs = 0;
   for (const raw of units) {
-    const u = raw as { squad?: unknown; costUsd?: unknown; mergedAtMs?: unknown; subject?: unknown; unit?: unknown } | null;
+    const u = raw as { squad?: unknown; costUsd?: unknown; mergedAtMs?: unknown; subject?: unknown; unit?: unknown; sha?: unknown } | null;
     if (!u || typeof u.squad !== "string" || u.squad.toLowerCase() !== projectId.toLowerCase()) continue;
     if (typeof u.costUsd !== "number" || !Number.isFinite(u.costUsd) || u.costUsd <= 0) continue;
     if (typeof u.mergedAtMs !== "number" || u.mergedAtMs < sinceMs) continue;
     // One unit merged in several steps is listed once per merge, each time with the unit's whole cost.
-    const once = `${String(u.unit)}|${u.costUsd}`;
-    if (counted.has(once)) continue;
-    counted.add(once);
+    // Merges without a unit name are only the same when the commit is (or, with no commit either, the whole record).
+    const sha = typeof u.sha === "string" && u.sha ? `sha|${u.sha.toLowerCase()}` : null;
+    const named = typeof u.unit === "string" && u.unit ? `unit|${u.unit}|${u.costUsd}` : null;
+    const ids = [sha, named].filter((id): id is string => id !== null);
+    if (!ids.length) ids.push(`record|${String(u.subject)}|${u.mergedAtMs}|${u.costUsd}`);
+    const seen = ids.some((id) => counted.has(id));
+    for (const id of ids) counted.add(id);
+    if (seen) continue;
     const label = mergedFeatureName(u.subject, u.unit);
     const key = label.toLowerCase();
     const prev = by.get(key);

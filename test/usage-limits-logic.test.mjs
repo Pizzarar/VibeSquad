@@ -99,6 +99,17 @@ test("finished feature costs: one project, dated, bad rows skipped, null when no
   assert.equal(mergedFeatureName("odd subject", "rn-123"), "Unnamed work");
 });
 
+test("finished costs: unnamed merges count once per commit, a named unit's repeated cost still counts once", () => {
+  const u = (sha, unit, subject, mergedAtMs = 5) => ({ squad: "p", sha, unit, subject, costUsd: 4, mergedAtMs });
+  const total = (...units) => finishedFeatureCosts(units, "p").totalUsd;
+  assert.equal(total(u("aa", null, "Tray icon"), u("bb", null, "Home page")), 8, "two commits without a unit name");
+  assert.equal(total(u("aa", null, "Tray icon"), u("aa", null, "Tray icon")), 4, "the same commit listed twice");
+  assert.equal(total(u("aa", "tabs", "", 5), u("bb", "tabs", "", 6)), 4, "one unit merged in two steps, each with the whole cost");
+  assert.equal(total(u("aa", "tabs", ""), u("aa", null, "Tabs")), 4, "one commit, named in one listing only");
+  assert.equal(total(u(undefined, null, "Tray icon"), u(undefined, "", "Home page", 6)), 8, "no commit and no name: told apart by subject and time");
+  assert.equal(total(u(undefined, null, "Tray icon"), u(undefined, null, "Tray icon")), 4, "no commit, same record twice");
+});
+
 test("names only the builders know are counted in the total, not listed", () => {
   for (const n of ["X1b CLI + MCP resolve the caller", "Mod p2 router", "W2-3 revert-all drill", "Tier A writer guard", "Unnamed work", "Storybook V3 B4+B5", "CommandPalette asks"]) assert.equal(isBuilderName(n), true, n);
   for (const n of ["One-tap answers with Undo", "Story in order, edit text on the map", "Start VibeSquad from the tray", "Finished feature number 12", "Home agrees with the Timeline and everything opens"]) assert.equal(isBuilderName(n), false, n);
