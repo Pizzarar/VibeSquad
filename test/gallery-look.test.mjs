@@ -72,3 +72,33 @@ test("a view-only window gets a plain sentence", () => {
   assert.equal(look.plainArtError("", "Try again."), "Try again.");
   assert.equal(look.plainArtError("Disk is full", "x"), "Disk is full");
 });
+
+test("one unreadable file does not hide the project's other colours or rules", async (t) => {
+  const real = globalThis.fetch;
+  t.after(() => { globalThis.fetch = real; });
+  /** `files`: path -> text, or null when it cannot be read. */
+  const read = (files, signal = new AbortController().signal) => {
+    globalThis.fetch = async (url, init) => {
+      init?.signal?.throwIfAborted();
+      const query = new URL(url, "http://x").searchParams;
+      if (!query.has("path")) return Response.json({ files: Object.keys(files) });
+      const text = files[query.get("path")];
+      return text === null ? Response.json({ error: "file too large" }, { status: 413 }) : new Response(text);
+    };
+    return look.readProjectLook("/p", signal);
+  };
+  const rules = "## Rules\n- One light\n- No outlines";
+  const next = await read({ "a/v2.gpl": null, "a/v1.gpl": "1 2 3 ink", "docs/ART_SPEC.md": rules });
+  assert.equal(next.colours.from, "a/v1.gpl", "the next colour file is used");
+  assert.equal(next.rules.rules.length, 2);
+  assert.equal(next.unread, undefined);
+  const half = await read({ "a/v1.gpl": null, "docs/ART_SPEC.md": rules });
+  assert.equal(half.colours, undefined);
+  assert.equal(half.rules.rules.length, 2, "rules stay when the colours cannot be read");
+  assert.deepEqual(half.unread, { colours: true }, "and the page can say so instead of 'none yet'");
+  await assert.rejects(read({ "a/v1.gpl": null, "docs/ART_SPEC.md": null }), /too large/, "nothing readable is still a failure");
+  assert.deepEqual(await read({}), { colours: undefined, rules: undefined });
+  const gone = new AbortController();
+  gone.abort();
+  await assert.rejects(read({ "a/v1.gpl": "1 2 3" }, gone.signal));
+});

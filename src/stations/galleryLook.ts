@@ -7,7 +7,9 @@ export type Shelf = { name: string; pieces: Piece[] };
 export type Swatch = { name: string; hex: string };
 export type Rule = { name: string; text: string };
 /** What the project's own files say about its look. Missing means the project has not written it down. */
-export type ProjectLook = { colours?: { from: string; swatches: Swatch[] }; rules?: { from: string; rules: Rule[] } };
+export type ProjectLook = { colours?: { from: string; swatches: Swatch[] }; rules?: { from: string; rules: Rule[] };
+  /** Set when a file that may hold the missing part could not be read. */
+  unread?: { colours?: true; rules?: true } };
 
 const VIEW_ONLY = /^(?:Can't read files: )?read-only:/i;
 export const isViewOnly = (message: string) => VIEW_ONLY.test(message);
@@ -164,13 +166,20 @@ async function listFiles(cwd: string, signal: AbortSignal): Promise<string[]> {
   return result.files;
 }
 
-/** Reads the first file that has something to show. */
-async function firstOf<T>(cwd: string, paths: readonly string[], signal: AbortSignal, parse: (text: string) => T[]): Promise<{ from: string; found: T[] } | undefined> {
+/** Reads the first file that has something to show. A file that cannot be read is passed over, and its error is kept. */
+async function firstOf<T>(cwd: string, paths: readonly string[], signal: AbortSignal, parse: (text: string) => T[]): Promise<{ first?: { from: string; found: T[] }; error?: unknown }> {
+  let error: unknown;
   for (const path of paths.slice(0, 5)) {
-    const { bytes } = await vsReadFile(cwd, path, 512 * 1024, signal);
-    const found = parse(new TextDecoder().decode(bytes));
-    if (found.length) return { from: path, found };
+    try {
+      const { bytes } = await vsReadFile(cwd, path, 512 * 1024, signal);
+      const found = parse(new TextDecoder().decode(bytes));
+      if (found.length) return { first: { from: path, found } };
+    } catch (reason) {
+      if (signal.aborted) throw reason;
+      error ??= reason;
+    }
   }
+  return { error };
 }
 
 export async function readProjectLook(cwd: string, signal: AbortSignal): Promise<ProjectLook> {
@@ -179,8 +188,11 @@ export async function readProjectLook(cwd: string, signal: AbortSignal): Promise
     firstOf(cwd, paletteFiles(files), signal, parsePalette),
     firstOf(cwd, ruleFiles(files), signal, parseArtRules),
   ]);
+  const error = palette.error ?? rules.error;
+  if (error && !palette.first && !rules.first) throw error;
   return {
-    colours: palette && { from: palette.from, swatches: palette.found },
-    rules: rules && { from: rules.from, rules: looksFirst(rules.found) },
+    colours: palette.first && { from: palette.first.from, swatches: palette.first.found },
+    rules: rules.first && { from: rules.first.from, rules: looksFirst(rules.first.found) },
+    ...(error ? { unread: { ...(palette.error ? { colours: true as const } : {}), ...(rules.error ? { rules: true as const } : {}) } } : {}),
   };
 }
