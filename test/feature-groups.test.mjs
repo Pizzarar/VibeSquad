@@ -820,3 +820,122 @@ test("idea-3649: an open work item with no row keeps its feature from reading al
     assert.deepEqual(brief(only(out)).states, ["building", "building"], "L1: mixed-case bare placeholder replaced");
   }
 });
+
+test("hub488: open-work loop skips superseded/old-parked/ended items, keeps current parked, gates failed and unknown", () => {
+  const lanes = [{ id: "core", name: "Core" }, { id: "back", name: "Back", hidden: true }];
+  const promises = [promise("prop-1", "Pay by card", { workIds: ["w1", "w2"] })];
+  const ref = { promiseRef: "proposal:prop-1" };
+  const done = (id = "w1", over = {}) => work(id, "done", { nextAction: "Work w1", checkpoints: [{ ts: iso(ago(2)) }], ...ref, ...over });
+  const hidden = (id, state, over = {}) => work(id, state, { lane: "back", nextAction: `Work ${id}`, ...ref, ...over });
+  const get = (items, over = {}) => build({ lanes, promises: over.promises ?? promises, work: items, ...over }).out;
+
+  // H1a: superseded parked record (bumpUnitEpoch) beside a landed record must NOT hold the feature open.
+  {
+    const hist = [unit("w1", { workId: "w1", promiseId: "prop-1", landedAt: ago(1), landedSha: "a".repeat(40) })];
+    const res = get([done("w1"), hidden("w2", "parked", { superseded: true, parkedAt: iso(ago(1)) })], { history: hist });
+    assert.equal(res.groups.length, 0, "superseded parked leaves no open groups");
+    assert.equal(res.live.length, 1, "feature moves to live");
+    assert.deepEqual(res.live[0].pieces.map((p) => [p.key, p.state]), [["work:w1", "live"]], "superseded parked skipped beside landed item");
+    assert.equal(res.live[0].live, true);
+  }
+
+  // H1b: parked record replaced by a newer record of the same unit (waveRef+bindEpoch, or unit+createdAt) is skipped.
+  {
+    const gWave = only(get([
+      done("w2-new", { nextAction: "Work w2", waveRef: "wave:wv1:u2", bindEpoch: 1, createdAt: iso(ago(2)) }),
+      hidden("w2-old", "parked", { waveRef: "wave:wv1:u2", bindEpoch: 0, createdAt: iso(ago(5)), parkedAt: iso(ago(1)) }),
+    ]));
+    assert.deepEqual(stateOf(gWave), { "Work w2": "built" }, "older waveRef/bindEpoch parked skipped");
+    assert.equal(gWave.statusLine, "All built, not live yet");
+
+    const gUnit = only(get([
+      done("w2-new", { nextAction: "Work w2", unit: "u2", createdAt: iso(ago(2)) }),
+      hidden("w2-old", "parked", { unit: "u2", createdAt: iso(ago(5)), parkedAt: iso(ago(1)) }),
+    ]));
+    assert.deepEqual(stateOf(gUnit), { "Work w2": "built" }, "older unit record replaced by newer done record");
+    assert.equal(gUnit.statusLine, "All built, not live yet");
+
+    // Reverse: a NEWER parked record for the same unit still shows as frozen.
+    const gNewerParked = only(get([
+      done("w2-old", { nextAction: "Work w2 old", unit: "u2", createdAt: iso(ago(5)) }),
+      hidden("w2-new", "parked", { nextAction: "Work w2 new", unit: "u2", createdAt: iso(ago(1)), parkedAt: iso(ago(1)) }),
+    ]));
+    assert.deepEqual(stateOf(gNewerParked), { "Work w2 old": "built", "Work w2 new": "frozen" }, "newer parked record stays visible");
+    assert.notEqual(gNewerParked.statusLine, "All built, not live yet");
+
+    // Explicit supersedes link also skips the replaced item.
+    const gExplicit = only(get([
+      done("w2-new", { nextAction: "Work w2", supersedes: "w2-old" }),
+      hidden("w2-old", "parked", { parkedAt: iso(ago(1)) }),
+    ]));
+    assert.deepEqual(stateOf(gExplicit), { "Work w2": "built" }, "explicitly superseded record skipped");
+    assert.equal(gExplicit.statusLine, "All built, not live yet");
+  }
+
+  // H1c: genuinely parked, current item still shows as frozen.
+  {
+    const g = only(get([done(), hidden("w2", "parked", { parkedAt: iso(ago(2)) })]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built", "Work w2": "frozen" });
+    assert.notEqual(g.statusLine, "All built, not live yet");
+  }
+
+  // H1d: old parked record (> OPEN_ROW_MS) with no agent is skipped.
+  {
+    const g = only(get([done(), hidden("w2", "parked", { parkedAt: iso(ago(24 * 5)) })]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built" });
+    assert.equal(g.statusLine, "All built, not live yet");
+
+    // With a visible live agent on it, the no-agent age cutoff does not drop it.
+    const gWithAgent = only(get(
+      [done(), hidden("w2", "parked", { parkedAt: iso(ago(24 * 5)), dispatch: { attempts: [{ agentId: "live-a", ts: iso(ago(24 * 5)) }] } })],
+      { members: [worker("live-a", { unit: "w2" }, { status: "idle", updatedAt: iso(ago(24 * 5)) })] },
+    ));
+    assert.equal(stateOf(gWithAgent)["Work w2"], "frozen");
+    assert.notEqual(gWithAgent.statusLine, "All built, not live yet");
+  }
+
+  // M1a: ended states (cancelled, canceled, retired) must not hold a feature open.
+  for (const st of ["cancelled", "canceled", "retired"]) {
+    const g = only(get([done(), hidden("w2", st)]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built" }, `ended state ${st} skipped`);
+    assert.equal(g.statusLine, "All built, not live yet", `ended state ${st} allows All built`);
+  }
+
+  // M1b: failed state shows as frozen (matching pieceStateOf for errored rows) and blocks "All built".
+  {
+    const g = only(get([done(), hidden("w2", "failed")]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built", "Work w2": "frozen" });
+    assert.equal(groupCategory(g), "frozen");
+    assert.notEqual(g.statusLine, "All built, not live yet");
+  }
+
+  // M1c: unknown state shows as idle (matching pieceStateOf for unknown rows) and blocks "All built".
+  {
+    const g = only(get([done(), hidden("w2", "mystery-state")]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built", "Work w2": "idle" });
+    assert.notEqual(g.statusLine, "All built, not live yet");
+  }
+
+  // L1: history index resolves workId, unit, runId, attemptId and sha landings accurately.
+  {
+    const bySha = only(get([done(), hidden("w2", "running", { landedSha: "c".repeat(40) })], {
+      history: [unit("br-c", { promiseId: "prop-1", landedAt: ago(1), landedSha: "c".repeat(40) })],
+    }));
+    assert.deepEqual(bySha.pieces.map((p) => p.state).sort(), ["built", "live"]);
+
+    const byRun = only(get([done(), hidden("w2", "running", { dispatch: { attempts: [{ ts: iso(ago(2)), runId: "r-9" }] } })], {
+      history: [unit("br-r", { runId: "r-9", promiseId: "prop-1", landedAt: ago(1), landedSha: "d".repeat(40) })],
+    }));
+    assert.deepEqual(byRun.pieces.map((p) => p.state).sort(), ["built", "live"]);
+
+    const byAttempt = only(get([done(), hidden("w2", "running", { dispatch: { attempts: [{ ts: iso(ago(2)), attemptId: "a-9" }] } })], {
+      history: [unit("br-a", { attemptId: "a-9", promiseId: "prop-1", landedAt: ago(1), landedSha: "e".repeat(40) })],
+    }));
+    assert.deepEqual(byAttempt.pieces.map((p) => p.state).sort(), ["built", "live"]);
+
+    const byShortSha = only(get([done(), hidden("w2", "running", { landedSha: "abcdef1" })], {
+      history: [unit("br-s", { promiseId: "prop-1", landedAt: ago(1), landedSha: "abcdef1234567890" })],
+    }));
+    assert.deepEqual(byShortSha.pieces.map((p) => p.state).sort(), ["built", "live"]);
+  }
+});
