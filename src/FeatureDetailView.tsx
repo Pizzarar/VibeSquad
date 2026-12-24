@@ -309,9 +309,7 @@ export function FeatureDetailView({
         {model.outputs.map((out, i) => (
           <li key={i}>
             <span>{out.text}</span>
-            {(out.timeLabel || out.change) && (
-              <span className="fd-made-when">{[out.timeLabel, out.change && `change ${out.change}`].filter(Boolean).join(", ")}</span>
-            )}
+            {out.timeLabel && <span className="fd-made-when">{out.timeLabel}</span>}
           </li>
         ))}
       </ul>

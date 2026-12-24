@@ -287,7 +287,8 @@ test("plainOwnerReason turns raw scheduler codes into plain owner words", () => 
   );
   assert.equal(plainOwnerReason("PROMISE_STALE · anything"), "The plan changed after your OK and needs a fresh OK");
   assert.equal(plainOwnerReason("RETRY_CAP · failed"), "It failed too many times and was paused");
-  assert.equal(plainOwnerReason("SPAWN_UNCONFIRMED"), "The worker may not have started cleanly");
+  assert.equal(plainOwnerReason("SPAWN_UNCONFIRMED"), "The agent may not have started properly");
+  assert.equal(plainOwnerReason("SPAWN_UNCONFIRMED", null, { oldLook: true }), "The worker may not have started cleanly", "the old look and phones keep their words");
   assert.equal(plainOwnerReason("CUSTOM_CODE · custom plain text"), "Custom plain text");
   assert.equal(plainOwnerReason("TOTALLY_UNKNOWN_CODE"), "Stopped without a plain explanation yet");
   assert.equal(plainOwnerReason("Worker stopped responding"), "Worker stopped responding");
@@ -309,6 +310,7 @@ test("plainOwnerReason turns raw scheduler codes into plain owner words", () => 
   ]) {
     const out = plainOwnerReason(`${code} · raw`);
     assert.ok(out.length > 0 && !out.includes(code), `raw code ${code} leaked in: ${out}`);
+    assert.doesNotMatch(out, /branch|merg|worker/i, `${code} uses a code word: ${out}`);
   }
 });
 

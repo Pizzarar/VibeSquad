@@ -56,7 +56,7 @@ export type FeatureHoldUp = {
 };
 
 /** Something this feature has already turned out. `change` is the short id of the recorded change. */
-export type FeatureOutput = { text: string; timeLabel: string | null; change: string | null };
+export type FeatureOutput = { text: string; timeLabel: string | null };
 
 export type FeatureDetailModel = {
   found: boolean;
@@ -327,8 +327,8 @@ function buildOutputs(input: {
       || merged.has(shortSha(u.landedSha) ?? "");
     if (mine) add(u.landedSha, u.landedAt, "Added to the project");
   }
-  const out: (FeatureOutput & { ts: number })[] = [...merged].map(([change, { ts, text }]) =>
-    ({ text, change, ts: ts ?? 0, timeLabel: ts === null ? null : formatEventTime(ts, today) }));
+  const out: (FeatureOutput & { ts: number })[] = [...merged.values()].map(({ ts, text }) =>
+    ({ text, ts: ts ?? 0, timeLabel: ts === null ? null : formatEventTime(ts, today) }));
   // Written but not merged yet.
   const written = new Map<string, string>();
   for (const w of linkedWork) for (const p of w.writerProvenance ?? []) {
@@ -338,10 +338,10 @@ function buildOutputs(input: {
   if (written.size && !finishedRow) {
     const names = [...new Set([...written.values()].filter(Boolean))];
     const count = `${written.size} ${written.size === 1 ? "change" : "changes"}`;
-    out.push({ ts: 0, timeLabel: null, change: written.size === 1 ? [...written.keys()][0] : null,
+    out.push({ ts: 0, timeLabel: null,
       text: `${names.length ? `${sentenceList(names)} wrote ${count}` : `${count} written`}${merged.size ? "" : ", not in the project yet"}` });
   }
-  return out.sort((a, b) => b.ts - a.ts).map(({ text, timeLabel, change }) => ({ text, timeLabel, change }));
+  return out.sort((a, b) => b.ts - a.ts).map(({ text, timeLabel }) => ({ text, timeLabel }));
 }
 
 function buildHoldUp(input: {

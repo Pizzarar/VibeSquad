@@ -339,9 +339,11 @@ test("sendParkRequests: sends all, skips work that moved on, reports real failur
   const sent = [];
   const by = map => async (_path, init) => { const id = JSON.parse(init.body).workId; sent.push(id); return map[id]; };
   assert.deepEqual(await sendParkRequests(reqs, by({ a: reply(409, "work cannot be held"), b: reply(200) })), { done: 1, skipped: 1 });
-  await assert.rejects(sendParkRequests(reqs, by({ a: reply(403, "forbidden"), b: reply(200) })), /1 of 2 failed: forbidden/);
+  await assert.rejects(sendParkRequests(reqs, by({ a: reply(403, "forbidden"), b: reply(200) })), e => /^1 of its 2 parts did not go through\. This device isn't allowed/.test(e.message) && !/forbidden/.test(e.message));
   assert.deepEqual(sent, ["a", "b", "a", "b"], "a failure does not stop the rest");
-  await assert.rejects(sendParkRequests([{ path: "/__vibesquad/scheduler/unhold", body: { workId: "a", reason: "r" } }], by({ a: reply(409, "The hold changed") })), /The hold changed/);
+  await assert.rejects(sendParkRequests([{ path: "/__vibesquad/scheduler/unhold", body: { workId: "a", reason: "r" } }], by({ a: reply(409, "The hold changed") })), /It changed in the meantime/);
+  await assert.rejects(sendParkRequests([reqs[0]], by({ a: reply(500) })), e => /Try again in a minute/.test(e.message) && !/500|request failed/.test(e.message));
+  await assert.rejects(sendParkRequests([reqs[0]], async () => { throw new TypeError("Failed to fetch"); }), /didn't answer\. Check that it is running/);
 });
 
 test("planFromProposal: keeps the recorded wording, and is null without a promise", () => {
@@ -378,7 +380,7 @@ test("outputs: recorded changes only, one line per change, nothing when none is 
   assert.deepEqual(modelFor("work:w-layout").outputs, []);
   const sha = "abcdef1234567890abcdef1234567890abcdef12";
   const written = modelFor("work:w-layout", f => { f.work[0].writerProvenance = [{ sha, family: "claude" }]; }).outputs;
-  assert.deepEqual(written, [{ text: "Claude wrote 1 change, not in the project yet", timeLabel: null, change: "abcdef1" }]);
+  assert.deepEqual(written, [{ text: "Claude wrote 1 change, not in the project yet", timeLabel: null }]);
   const landed = modelFor("promise:prop-layout", f => {
     f.work = [];
     f.agents.length = 1;
@@ -388,7 +390,7 @@ test("outputs: recorded changes only, one line per change, nothing when none is 
   });
   assert.equal(landed.stageId, "live");
   assert.equal(landed.holdUp, null);
-  assert.deepEqual(landed.outputs, [{ text: "Added to the project", timeLabel: "8:30 PM ET", change: "abcdef1" }]);
+  assert.deepEqual(landed.outputs, [{ text: "Added to the project", timeLabel: "8:30 PM ET" }]);
 });
 
 test("so far: scheduler codes read as plain words, and a long name is not cut", () => {
@@ -867,7 +869,8 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
     await page.waitForFunction(() => document.activeElement?.dataset.testid === "fd-park-yes");
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "feature-park-ask-1920.png") });
     await page.keyboard.press("Enter");
-    await page.waitForFunction(() => /disk full/.test(document.querySelector('[data-testid="fd-park-error"]')?.textContent ?? ""));
+    await page.waitForFunction(() => document.querySelector('[data-testid="fd-park-error"]')?.textContent);
+    assert.equal(await detail.getByTestId("fd-park-error").innerText(), "Couldn't park this. Something went wrong in VibeSquad. Try again in a minute.");
     assert.equal(await parkBtn.innerText(), "Park", "a failed Park still offers Park");
 
     await parkBtn.click();
