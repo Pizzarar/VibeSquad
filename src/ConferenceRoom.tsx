@@ -937,7 +937,6 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     if (unlocked) setImageError(text => text === ROUND_IMAGE_BLOCK ? "" : text);
   }, [unlocked]);
 
-  const { lineup, finalizer, finalizerPinned } = room;
   const locked = running || pitching || stopping || busy;
   // A question whose subject is gone goes away for good; it must not come back later on its own.
   const askArchive = asking === "archive" && !locked;
@@ -945,6 +944,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     ? asking.interrupt : null;
   useEffect(() => { if (asking && !askArchive && !askInterrupt) setAsking(null); }, [asking, askArchive, askInterrupt]);
   if (!room) return <p className="conf-empty" role={error ? "alert" : "status"}>{error || "Loading room…"}</p>;
+  const { lineup, finalizer, finalizerPinned } = room;
   const problems = running ? [] : seatProblems(lineup, seats);
   const problemNames = problems.map(p => `${p.label} (${p.reason})`).join(", ");
 
