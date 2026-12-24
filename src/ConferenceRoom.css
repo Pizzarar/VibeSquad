@@ -1342,5 +1342,10 @@ html[data-skin="final-mock"] .conf-mock-relay > .conf-relay-head {
   html[data-skin="final-mock"] :is(.conf-mock-slate-bar, .conf-mock-composer-row) { flex-wrap: wrap; }
   html[data-skin="final-mock"] .conf-composer[data-mock="true"] textarea { flex: 1 1 100%; }
   html[data-skin="final-mock"] .conf-mock-reply-name { flex-basis: 96px; }
+  html[data-skin="final-mock"] .conf-mock-subbar { flex-wrap: wrap; }
+  html[data-skin="final-mock"] .conf-mock-subbar > * { flex: none; }
+  html[data-skin="final-mock"] .conf-mock-win button.conf-mock-slate-head { flex: 1 1 100%; }
+  html[data-skin="final-mock"] .conf-mock-slate-sub { display: none; }
+  html[data-skin="final-mock"] .conf-mock-token-note { flex-wrap: wrap; }
   html[data-skin="final-mock"] .conf-mock-empty-wrap { padding: 14px; }
 }
