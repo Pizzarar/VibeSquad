@@ -92,6 +92,55 @@ test("retrying recordProposalCorrectionJudgment does not duplicate proposal.corr
   assert.equal(listJudgments("p", { home: h }).length, 1);
 });
 
+test("plain retry with identical ts gives one correction", async () => {
+  const h = home();
+  const ts = "2026-12-22T00:00:00Z";
+  const proposal = { id: "prop-retry-same-ts", revision: 2, targetSha: "deadbeef1" };
+  const first = await recordProposalCorrectionJudgment("p", proposal, "fix it", { home: h, ts });
+  const retry = await recordProposalCorrectionJudgment("p", proposal, "fix it", { home: h, ts });
+  assert.equal(first.added, true);
+  assert.equal(retry.added, false);
+  assert.equal(proposal.corrections.length, 1);
+  assert.deepEqual(proposal.corrections[0], { type: "correction", revision: 3, text: "fix it", ts });
+  assert.equal(listJudgments("p", { home: h }).length, 1);
+});
+
+test("judgment present but proposal missing correction recovers once on retry", async () => {
+  const h = home();
+  const originalTs = "2026-12-22T00:00:00Z";
+  await recordJudgment("p", {
+    kind: "owner-correction",
+    workId: "prop-crash",
+    buildSha: "deadbeef4",
+    reason: "recovered correction",
+    by: "owner",
+    at: originalTs,
+  }, { home: h });
+  const proposal = { id: "prop-crash", revision: 2, targetSha: "deadbeef4" };
+  const recovered = await recordProposalCorrectionJudgment("p", proposal, "recovered correction", { home: h, ts: "2026-12-22T00:05:00Z" });
+  const retry = await recordProposalCorrectionJudgment("p", proposal, "recovered correction", { home: h, ts: "2026-12-22T00:10:00Z" });
+  assert.equal(recovered.added, false);
+  assert.equal(retry.added, false);
+  assert.equal(proposal.corrections.length, 1);
+  assert.deepEqual(proposal.corrections[0], { type: "correction", revision: 3, text: "recovered correction", ts: originalTs });
+  assert.equal(listJudgments("p", { home: h }).length, 1);
+});
+
+test("existing proposal correction is not duplicated when judgment store lacks it", async () => {
+  const h = home();
+  const ts = "2026-12-22T00:00:00Z";
+  const proposal = {
+    id: "prop-evicted",
+    revision: 3,
+    targetSha: "deadbeef5",
+    corrections: [{ type: "correction", revision: 3, text: "already saved", ts }],
+  };
+  const result = await recordProposalCorrectionJudgment("p", proposal, "already saved", { home: h, ts });
+  assert.equal(result.added, true);
+  assert.equal(proposal.corrections.length, 1);
+  assert.equal(listJudgments("p", { home: h }).length, 1);
+});
+
 test("refuses symlinked judgments file and directory", { skip: process.platform === "win32" }, async () => {
   const hFile = home();
   const outside = home();
