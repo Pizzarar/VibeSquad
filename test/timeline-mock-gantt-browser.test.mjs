@@ -270,102 +270,6 @@ function makeEmptyFixture() {
   };
 }
 
-function makeSwarmFixture(useSharedPromiseRef) {
-  const sharedRef = useSharedPromiseRef ? { "vs.promise-ref": "proposal:prop-swarm" } : {};
-  const lab = (lane, role, extra = {}) => ({ team: "vibesquad", lane, role, ...extra });
-  const wt = (u) => `/home/u/.vibesquad/worktrees/vibesquad/${u}`;
-  const teams = [
-    {
-      id: "vibesquad",
-      name: "VibeSquad",
-      lanes: [
-        { id: "hub", name: "Hub", hub: true },
-        { id: "ui", name: "UI" },
-        { id: "data", name: "Data" },
-        { id: "rel", name: "Release" },
-      ],
-    },
-  ];
-  const agents = [
-    { cwd: "/workspace/project", id: "rn-coord", provider: "gemini", title: "Coordinator", status: "idle", updatedAt: iso(DEMO_NOW - MIN), labels: lab("hub", "lead") },
-    // Builder 1 + 2 reviewers sharing the same feature ("Header polish")
-    { cwd: wt("swarm-header"), id: "rn-b1", provider: "claude", title: "Swarm1 · Header polish", status: "running", createdAt: iso(DEMO_NOW - 110 * MIN), updatedAt: iso(DEMO_NOW - MIN), lastActivityAt: iso(DEMO_NOW - MIN), labels: lab("ui", "worker", { profile: "Implement", feature: "Header polish", ...sharedRef }) },
-    { cwd: wt("swarm-header"), id: "rn-r1", provider: "gemini", title: "Rev1 · Header polish", status: "running", createdAt: iso(DEMO_NOW - 45 * MIN), updatedAt: iso(DEMO_NOW - MIN), lastActivityAt: iso(DEMO_NOW - MIN), labels: lab("ui", "worker", { profile: "Review", feature: "Header polish", ...sharedRef }) },
-    { cwd: wt("swarm-header"), id: "rn-r2", provider: "gemini", title: "Ux1 · Header polish", status: "running", createdAt: iso(DEMO_NOW - 30 * MIN), updatedAt: iso(DEMO_NOW - MIN), lastActivityAt: iso(DEMO_NOW - MIN), labels: lab("ui", "worker", { profile: "UX Review", feature: "Header polish", ...sharedRef }) },
-    // 5 more builders with 5 different labels.feature started at different times
-    { cwd: wt("swarm-filter"), id: "rn-b2", provider: "claude", title: "Swarm2 · Filter bar", status: "running", createdAt: iso(DEMO_NOW - 95 * MIN), updatedAt: iso(DEMO_NOW - 2 * MIN), lastActivityAt: iso(DEMO_NOW - 2 * MIN), labels: lab("ui", "worker", { profile: "Implement", feature: "Filter bar", ...sharedRef }) },
-    { cwd: wt("swarm-empty"), id: "rn-b3", provider: "grok", title: "Swarm3 · Empty states", status: "running", createdAt: iso(DEMO_NOW - 78 * MIN), updatedAt: iso(DEMO_NOW - 2 * MIN), lastActivityAt: iso(DEMO_NOW - 2 * MIN), labels: lab("ui", "worker", { profile: "Implement", feature: "Empty states", ...sharedRef }) },
-    { cwd: wt("swarm-cards"), id: "rn-b4", provider: "openai", title: "Swarm4 · Card spacing", status: "running", createdAt: iso(DEMO_NOW - 62 * MIN), updatedAt: iso(DEMO_NOW - 3 * MIN), lastActivityAt: iso(DEMO_NOW - 3 * MIN), labels: lab("data", "worker", { profile: "Implement", feature: "Card spacing", ...sharedRef }) },
-    { cwd: wt("swarm-keys"), id: "rn-b5", provider: "claude", title: "Swarm5 · Keyboard nav", status: "running", createdAt: iso(DEMO_NOW - 48 * MIN), updatedAt: iso(DEMO_NOW - 2 * MIN), lastActivityAt: iso(DEMO_NOW - 2 * MIN), labels: lab("data", "worker", { profile: "Implement", feature: "Keyboard nav", ...sharedRef }) },
-    { cwd: wt("swarm-footer"), id: "rn-b6", provider: "gemini", title: "Swarm6 · Footer actions", status: "running", createdAt: iso(DEMO_NOW - 25 * MIN), updatedAt: iso(DEMO_NOW - MIN), lastActivityAt: iso(DEMO_NOW - MIN), labels: lab("rel", "worker", { profile: "Implement", feature: "Footer actions", ...sharedRef }) },
-  ];
-  const doneEnd = etWallTimeToUtcMs(2026, 12, 22, 19, 10, 0);
-  const doneStart = etWallTimeToUtcMs(2026, 12, 22, 17, 45, 0);
-  const work = [
-    {
-      workId: "w-swarm-done",
-      project: "vibesquad",
-      lane: "ui",
-      state: "done",
-      kind: "ui-quick",
-      nextAction: "Token cleanup",
-      dispatch: { attempts: [{ ts: iso(doneStart) }] },
-      publish: { state: "published", finishedAt: iso(doneEnd) },
-    },
-    {
-      workId: "w-swarm-frozen",
-      project: "vibesquad",
-      lane: "rel",
-      state: "parked",
-      kind: "ui-quick",
-      nextAction: "Release signing pass",
-      parkedAt: iso(DEMO_NOW - 50 * MIN),
-      updatedAt: iso(DEMO_NOW - 50 * MIN),
-      retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: iso(DEMO_NOW - 50 * MIN) },
-    },
-  ];
-  const laneNext = {
-    "vibesquad/ui": [
-      { id: "u-swarm-p1", goal: "Compact mobile layout", status: "todo", dependsOn: ["feat:header polish"] },
-      { id: "u-swarm-p2", goal: "Theme toggle animation", status: "todo", dependsOn: ["feat:header polish"] },
-      { id: "u-swarm-p3", goal: "Export snapshot image", status: "todo", dependsOn: ["feat:header polish"] },
-    ],
-  };
-  const promises = useSharedPromiseRef
-    ? [{ project: "vibesquad", lane: "ui", proposalId: "prop-swarm", title: "Whole swarm build umbrella", state: "awaiting-start", workIds: [] }]
-    : [];
-  // History gives exact writerStartAt for the 6 moving features (matching their staggered starts).
-  const historyUnits = [
-    { unit: "w-swarm-done", feature: "Token cleanup", kind: "ui-quick", writerStartAt: doneStart, lastEventAt: doneEnd, landedAt: doneEnd, landedSha: "swd001" },
-    { unit: "sw-h1", feature: "Header polish", kind: "ui-quick", writerStartAt: DEMO_NOW - 110 * MIN, lastEventAt: DEMO_NOW - MIN, landedAt: null, landedSha: null },
-    { unit: "sw-h2", feature: "Filter bar", kind: "ui-quick", writerStartAt: DEMO_NOW - 95 * MIN, lastEventAt: DEMO_NOW - 2 * MIN, landedAt: null, landedSha: null },
-    { unit: "sw-h3", feature: "Empty states", kind: "ui-quick", writerStartAt: DEMO_NOW - 78 * MIN, lastEventAt: DEMO_NOW - 2 * MIN, landedAt: null, landedSha: null },
-    { unit: "sw-h4", feature: "Card spacing", kind: "ui-quick", writerStartAt: DEMO_NOW - 62 * MIN, lastEventAt: DEMO_NOW - 3 * MIN, landedAt: null, landedSha: null },
-    { unit: "sw-h5", feature: "Keyboard nav", kind: "ui-quick", writerStartAt: DEMO_NOW - 48 * MIN, lastEventAt: DEMO_NOW - 2 * MIN, landedAt: null, landedSha: null },
-    { unit: "sw-h6", feature: "Footer actions", kind: "ui-quick", writerStartAt: DEMO_NOW - 25 * MIN, lastEventAt: DEMO_NOW - MIN, landedAt: null, landedSha: null },
-  ];
-  return { teams, agents, work, laneNext, promises, proposals: [], hits: [], inbox: [], history: { generatedAt: DEMO_NOW, units: historyUnits } };
-}
-
-function parseRgb(str) {
-  const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(str);
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-}
-
-function relLum([r, g, b]) {
-  const f = (c) => {
-    const s = c / 255;
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-  };
-  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-}
-
-function contrastRatio(fg, bg) {
-  const a = relLum(fg);
-  const b = relLum(bg);
-  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
-}
-
 async function openFixturePage(t, fixture, opts, body) {
   const {
     skin = true,
@@ -497,16 +401,17 @@ test("real saved data fits 1440x780 without scrolling, in dark and light", { ski
   const { fixture, nowMs } = makeRealFixture();
   await openFixturePage(t, fixture, { width: 1440, height: 780, nowMs }, async ({ page }) => {
     const gantt = page.getByTestId("feature-gantt");
-    for (const theme of ["dark", "light"]) {
+    for (const [theme, open] of [["dark", true], ["light", true], ["light", false], ["dark", false]]) {
+      const openRow = gantt.locator('.fg-row[aria-expanded="true"]');
+      if (!open && await openRow.count()) await openRow.click();
       await page.evaluate(th => { document.documentElement.dataset.theme = th; }, theme);
       await page.waitForTimeout(300);
       const at = await layout(page);
       assert.ok(at.over <= 0, `${theme}: scrolls by ${at.over}px`);
       assert.deepEqual(at.wide, []);
       assert.equal(at.pageWide, false);
-      if (SHOTS) { fs.mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: path.join(SHOTS, `timeline-real-1440x780-${theme}.png`) }); }
+      if (SHOTS) { fs.mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: path.join(SHOTS, `timeline-real-1440x780-${theme}${open ? "-open" : ""}.png`) }); }
     }
-    console.log("PIECES", await page.$$eval(".fg-row", r => r.map(x => x.innerText.replace(/\n/g, " | "))));
     assert.ok(await gantt.getByTestId("fg-row").count() >= 3);
     assert.doesNotMatch(await gantt.innerText(), /PROMISE_|\brn-|\bwrk_/);
   });
@@ -590,4 +495,222 @@ test("hub234 browser: asking the Overlord from the Timeline says what happened, 
     assert.equal(await note.getAttribute("role"), "alert");
     assert.equal((await note.innerText()).trim(), "No Overlord chat is open");
   });
+});
+
+/** One feature of many pieces in every state, beside features of one piece. */
+function makePiecesFixture() {
+  const lab = extra => ({ team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", ...extra });
+  const worker = (id, unit, feature, status, over = {}) => ({
+    cwd: `/home/u/.vibesquad/worktrees/vibesquad/${unit}`, id, provider: "claude", title: `Ui · ${unit}`, status,
+    createdAt: iso(DEMO_NOW - 60 * MIN), updatedAt: iso(DEMO_NOW - MIN), lastActivityAt: iso(DEMO_NOW - MIN), labels: lab({ unit, feature, job: over.job ?? unit }), ...over.agent,
+  });
+  const look = "New look on every page";
+  const unit = (u, feature, over) => ({ unit: u, feature, kind: "ui-quick", writerStartAt: DEMO_NOW - 3 * HR, lastEventAt: DEMO_NOW - HR, landedAt: null, landedSha: null, ...over });
+  return {
+    teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "ui", name: "UI" }] }],
+    agents: [
+      { cwd: "/workspace/project", id: "rn-overlord", provider: "gemini", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+      worker("rn-a", "look-home", look, "running", { job: "Home page" }),
+      worker("rn-a2", "look-home", look, "running", { job: "Home page" }),
+      worker("rn-b", "look-usage", look, "running", { job: "Usage page" }),
+      worker("rn-c", "look-art", look, "idle", { job: "Weird layer art" }),
+      worker("rn-d", "keep-going", "Work keeps going", "running", { job: "Work keeps going" }),
+    ],
+    work: [], promises: [], proposals: [], hits: [], inbox: [],
+    laneNext: { "vibesquad/ui": Array.from({ length: 14 }, (_, i) => ({ id: `u-plan-${i}`, goal: `Planned thing ${i + 1}`, status: "todo" })) },
+    history: { generatedAt: DEMO_NOW, units: [
+      unit("look-release", look, { builtAt: DEMO_NOW - HR }), unit("look-try", look, { builtAt: DEMO_NOW - HR }),
+      unit("storage", "Storage cleanup", { builtAt: DEMO_NOW - HR }),
+    ] },
+  };
+}
+const count = async loc => Number((await loc.innerText()).match(/\d+/)[0]);
+const KINDS = ["moving", "frozen", "waiting", "builtNotLive", "planned"];
+
+test("header counts add up to the features listed, and each one filters to exactly that many", { skip, timeout: 120_000 }, async t => {
+  await openFixturePage(t, makeDemoFixture(), { width: 1440, height: 780 }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    const total = Number((await gantt.getByTestId("fg-asof").innerText()).match(/in (\d+) feature/)[1]);
+    const seen = {};
+    for (const kind of KINDS) {
+      const kpi = gantt.getByTestId(`fg-kpi-${kind}`);
+      seen[kind] = await count(kpi);
+      await kpi.click();
+      assert.equal(await kpi.getAttribute("aria-pressed"), "true");
+      const more = gantt.getByTestId("fg-more-fold");
+      if (await more.count() && await more.getAttribute("aria-expanded") === "false") await more.click();
+      const rows = gantt.locator(".fg-rows > .fg-row");
+      assert.equal(await rows.count(), seen[kind], kind);
+      assert.equal(await gantt.locator(`.fg-rows > .fg-row[data-cat="${kind}"]`).count(), seen[kind], kind);
+      const clear = gantt.getByTestId("fg-filter-clear");
+      if (!seen[kind]) assert.match(await clear.innerText(), /^No feature is /);
+      await clear.click();
+      assert.equal(await kpi.getAttribute("aria-pressed"), "false");
+    }
+    assert.equal(KINDS.reduce((n, k) => n + seen[k], 0), total);
+    for (const kind of ["moving", "frozen", "waiting", "planned"]) assert.ok(seen[kind] > 0, `the demo has ${kind} work`);
+  });
+});
+
+test("a feature's bar has one segment per piece in its state; several workers on one piece stay one piece", { skip, timeout: 90_000 }, async t => {
+  const shot = SHOTS ? path.join(SHOTS, "timeline-example-1440x780-dark-open.png") : "";
+  await openFixturePage(t, makePiecesFixture(), { width: 1440, height: 780, shot }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    const row = gantt.locator(".fg-row", { hasText: "New look on every page" });
+    assert.equal(await row.getAttribute("aria-expanded"), "true", "the first feature with pieces starts open");
+    assert.deepEqual(await row.locator(".fg-seg").evaluateAll(els => els.map(e => e.dataset.state)), ["built", "built", "building", "building", "idle"]);
+    assert.equal(await row.locator(".fg-scarab").count(), 2);
+    assert.equal((await row.locator(".fg-row-count").innerText()).trim(), "2 of 5 built");
+    assert.equal((await row.locator(".fg-row-sub").innerText()).trim(), "2 building, 1 idle, 2 built");
+    const widths = await row.locator(".fg-seg").evaluateAll(els => els.map(e => Math.round(e.getBoundingClientRect().width)));
+    assert.ok(Math.max(...widths) - Math.min(...widths) <= 1, `equal segments: ${widths}`);
+    assert.equal(await gantt.getByTestId("fg-piece").count(), 5);
+    const lefts = new Set(await gantt.getByTestId("fg-piece").evaluateAll(els => els.map(e => Math.round(e.getBoundingClientRect().left))));
+    assert.equal(lefts.size, 2, "two columns");
+    assert.match(await gantt.getByTestId("fg-selected").innerText(), /3 workers are on this now/);
+    // Built, not live: counted, said in words, and offered for shipping.
+    const built = gantt.locator(".fg-row", { hasText: "Storage cleanup" });
+    if (await built.count()) assert.match(await built.innerText(), /All built, not live yet[\s\S]*1 of 1 built/);
+    assert.match(await gantt.getByTestId("fg-missing").innerText(), /built pieces? (?:isn't|aren't) live[\s\S]*Ask to ship/);
+    assert.ok((await layout(page)).over <= 0, "fits without scrolling");
+  });
+});
+
+test("one feature open at a time, and the button says which piece it opens", { skip, timeout: 90_000 }, async t => {
+  await openFixturePage(t, makePiecesFixture(), { width: 1440, height: 780 }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    const look = gantt.locator(".fg-row", { hasText: "New look on every page" });
+    const other = gantt.locator(".fg-row", { hasText: "Work keeps going" });
+    const button = gantt.getByTestId("fg-open-feature");
+    assert.equal(await gantt.locator('.fg-piece[aria-pressed="true"]').count(), 0, "opening picks no piece");
+    const home = gantt.getByTestId("fg-piece").filter({ hasText: "Home page" });
+    await home.click();
+    assert.equal(await home.getAttribute("aria-pressed"), "true");
+    assert.equal(await gantt.locator('.fg-piece[aria-pressed="true"]').count(), 1, "one press picks one piece");
+    assert.match(await gantt.getByTestId("fg-selected").innerText(), /Home page[\s\S]*2 workers are on this now/);
+    await other.click();
+    assert.equal(await gantt.locator('.fg-row[data-open="true"]').count(), 1);
+    assert.equal(await gantt.getByTestId("fg-pieces").count(), 0);
+    assert.equal(await button.innerText(), "Open feature");
+    await other.click();
+    assert.equal(await gantt.locator('.fg-row[data-open="true"]').count(), 0);
+    assert.match(await gantt.getByTestId("fg-selected").innerText(), /Pick a feature/);
+    // Keyboard: arrows walk the list, Enter opens, Escape closes and keeps the place.
+    await look.focus();
+    await page.keyboard.press("Enter");
+    assert.equal(await look.getAttribute("aria-expanded"), "true");
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset.testid), "fg-piece");
+    await page.keyboard.press("Escape");
+    assert.equal(await look.getAttribute("aria-expanded"), "false");
+    assert.equal(await look.evaluate(el => el === document.activeElement), true);
+  });
+});
+
+test("folds lose nothing, say what they hold and are remembered", { skip, timeout: 90_000 }, async t => {
+  await openFixturePage(t, makePiecesFixture(), { width: 1440, height: 780 }, async ({ page }) => {
+    const gantt = page.getByTestId("feature-gantt");
+    const fold = gantt.getByTestId("fg-more-fold");
+    const total = Number((await gantt.getByTestId("fg-asof").innerText()).match(/in (\d+) feature/)[1]);
+    const rows = gantt.locator(".fg-rows > .fg-row");
+    assert.equal(await rows.count() + await count(fold), total);
+    assert.match(await fold.innerText(), /more features: .*\d+ planned/);
+    await fold.click();
+    assert.equal(await rows.count(), total);
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.more.v1")), "1");
+    await fold.click();
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.more.v1")), "0");
+  });
+  await openFixturePage(t, makeDemoFixture(), { width: 1440, height: 780 }, async ({ page }) => {
+    const live = page.getByTestId("fg-finished-fold");
+    assert.equal(await live.getAttribute("aria-expanded"), "false", "live work starts folded");
+    await live.click();
+    assert.equal(await page.locator("#fg-finished-rows .fg-row").count(), await count(live));
+    await page.reload();
+    await live.waitFor();
+    assert.equal(await live.getAttribute("aria-expanded"), "true", "remembered after a reload");
+  });
+});
+
+test("empty and sparse projects stay quiet and invent nothing", { skip, timeout: 90_000 }, async t => {
+  await openFixturePage(t, makeEmptyFixture(), { width: 1440, height: 780 }, async ({ page }) => {
+    assert.match(await page.getByTestId("fg-empty").innerText(), /Nothing is active/);
+    for (const kind of KINDS) assert.equal(await count(page.getByTestId(`fg-kpi-${kind}`)), 0);
+    assert.equal(await page.getByTestId("fg-row").count(), 0);
+    assert.match(await page.getByTestId("fg-ideas").innerText(), /No ideas waiting/);
+  });
+  await openFixturePage(t, makeSparseFixture(), { width: 1440, height: 780 }, async ({ page }) => {
+    const text = await page.getByTestId("feature-gantt").innerText();
+    assert.match(text, /Dark mode polish/);
+    assert.match(text, /Keyboard shortcut sheet/);
+    assert.equal(await page.getByTestId("fg-more-fold").count(), 0);
+    await page.locator(".fg-row", { hasText: "Dark mode polish" }).first().click();
+    assert.doesNotMatch(await page.getByTestId("fg-selected").innerText(), /Time guess/);
+  });
+});
+
+test("Unpark clears the park without approving; Start and Ask draft in the Overlord chat", { skip, timeout: 90_000 }, async t => {
+  const fixture = makeDemoFixture();
+  fixture.inbox = fixture.inbox.filter(c => !["i1", "i2"].includes(c.id));
+  await openFixturePage(t, fixture, { width: 1440, height: 780 }, async ({ page, triageBodies, inboxCards }) => {
+    const ideas = page.getByTestId("fg-ideas");
+    await ideas.getByRole("button", { name: "Unpark" }).click();
+    await ideas.getByRole("button", { name: "Unpark" }).waitFor({ state: "detached" });
+    assert.deepEqual(triageBodies.map(b => b.patch), [{ status: "parked", parkedAt: null }]);
+    assert.equal(inboxCards().find(c => c.id === "i4").status, "parked");
+    await ideas.getByRole("button", { name: "Start" }).first().click();
+    await page.getByTestId("fg-ask-note").waitFor();
+    assert.match(await page.locator("textarea").evaluateAll(els => els.map(e => e.value).join("\n")), /Start this idea: /);
+    await page.locator('.fg-row[data-cat="frozen"]').first().click();
+    await page.getByTestId("fg-selected").getByRole("button", { name: "Ask what happened" }).click();
+    assert.match(await page.locator("textarea").evaluateAll(els => els.map(e => e.value).join("\n")), /What happened with "/);
+    await page.locator('.fg-row[data-cat="waiting"]').first().click();
+    assert.ok(await page.getByTestId("fg-selected").getByRole("button", { name: /Go to Decide|Try it/ }).count() >= 1);
+  });
+});
+
+/** Text whose contrast against what is really painted behind it is under 4.5 to 1. */
+const faint = page => page.evaluate(() => {
+  const cv = document.createElement("canvas"); cv.width = cv.height = 1;
+  const cx = cv.getContext("2d", { willReadFrequently: true });
+  const rgba = c => { cx.clearRect(0, 0, 1, 1); cx.fillStyle = c; cx.fillRect(0, 0, 1, 1); const d = cx.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; };
+  const over = (a, b) => [0, 1, 2].map(i => a[i] * a[3] + b[i] * (1 - a[3]));
+  const lum = c => { const f = c.map(v => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; }); return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]; };
+  const out = [];
+  for (const el of document.querySelectorAll(".fg-win *")) {
+    if (el.closest(".fg-ramp") || ![...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || !el.getClientRects().length) continue;
+    const chain = []; for (let e = el; e; e = e.parentElement) chain.unshift(e);
+    let bg = [0, 0, 0], alpha = 1;
+    for (const e of chain) { const s = getComputedStyle(e); bg = over(rgba(s.backgroundColor), bg); alpha *= Number(s.opacity); }
+    const c = rgba(getComputedStyle(el).color); c[3] *= alpha;
+    const [a, b] = [lum(over(c, bg)), lum(bg)];
+    const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    if (ratio < 4.5) out.push(`${el.className} "${el.textContent.trim().slice(0, 24)}" ${ratio.toFixed(2)}`);
+  }
+  return [...new Set(out)];
+});
+
+test("every word reads at 4.5 to 1 in dark and light, and every width and a short window keep it reachable", { skip, timeout: 120_000 }, async t => {
+  for (const fixture of [makePiecesFixture(), makeDemoFixture()]) {
+    await openFixturePage(t, fixture, { width: 1440, height: 780 }, async ({ page }) => {
+      for (const theme of ["dark", "light"]) {
+        await page.evaluate(th => { document.documentElement.dataset.theme = th; }, theme);
+        await page.waitForTimeout(200);
+        assert.deepEqual(await faint(page), [], theme);
+      }
+      assert.equal(await page.locator(".fg-row").first().evaluate(el => getComputedStyle(el).transitionDuration), "0s", "no motion when less motion is asked for");
+      for (const [width, height] of [[1024, 768], [320, 700], [1440, 480]]) {
+        await page.setViewportSize({ width, height });
+        await page.waitForTimeout(300);
+        if (!await page.getByTestId("feature-gantt").isVisible()) continue; // Phone widths use the phone shell.
+        const at = await layout(page);
+        assert.deepEqual(at.wide, [], `${width}x${height}`);
+        assert.equal(at.pageWide, false, `${width}x${height}`);
+        assert.ok(await page.getByTestId("fg-row").count() >= 3, `${width}x${height}`);
+        await page.getByTestId("fg-ideas").scrollIntoViewIfNeeded();
+        assert.equal(await page.getByTestId("fg-ideas").isVisible(), true);
+        if (SHOTS && fixture.laneNext["vibesquad/ui"].length > 5) await page.screenshot({ path: path.join(SHOTS, `timeline-example-${width}x${height}.png`) });
+      }
+    });
+  }
 });
