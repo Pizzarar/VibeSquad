@@ -279,11 +279,13 @@ export type FeatureGanttProps = {
   /** What the last Ask Overlord press did; null until one is pressed. */
   askNote?: { text: string; error?: boolean } | null;
   onRetry?: () => void;
+  /** Optional Map | Donut | Timeline switch shown when the project has promises. */
+  promiseSwitch?: ReactNode;
 };
 
 export function FeatureGantt({
   timing, groupsExtra, projectName, projectId, live, loading = false, now, asOfMs, selectedKey, onSelect,
-  onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry,
+  onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry, promiseSwitch,
 }: FeatureGanttProps) {
   const calm = useCalmTimeline();
   const [filter, setFilter] = useState<CalmFilter | null>(null);
@@ -876,6 +878,7 @@ export function FeatureGantt({
           >
             {calm ? "Previous view" : "Calm view"}
           </button>
+          {promiseSwitch}
         </div>
       </div>
 

@@ -9,6 +9,15 @@ import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { FeatureTimelineView } from "./FeatureTimelineView";
 import { FeatureGantt, type PickedPart, type TimelineDecideTarget } from "./FeatureGantt";
+import { PromiseViewSwitch, TimelinePromisePlaceholder, TimelinePromiseView } from "./TimelinePromiseViews";
+import {
+  parseTimelinePromisesResponse,
+  readPromiseViewMode,
+  TIMELINE_PROMISES_PATH,
+  writePromiseViewMode,
+  type TimelinePromise,
+  type TimelinePromiseViewMode,
+} from "./timelinePromiseLogic";
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 import { workWaitsOnOwner } from "./timelineBoardLogic";
 import { buildFeatureTimelineTiming, ideaInProject } from "./featureTimelineTiming";
@@ -382,6 +391,129 @@ function useTimelineScheduler(projectId: string, includeProjectParam: boolean) {
   return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
 }
 
+function useTimelinePromises(projectId: string) {
+  type State =
+    | { kind: "loading"; slow: boolean }
+    | { kind: "absent" }
+    | { kind: "ok"; promises: TimelinePromise[]; refreshError: string | null }
+    | { kind: "error"; message: string };
+  const [entry, setEntry] = useState<{ projectId: string; state: State }>({
+    projectId,
+    state: projectId ? { kind: "loading", slow: false } : { kind: "absent" },
+  });
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!projectId) {
+      setEntry({ projectId, state: { kind: "absent" } });
+      return;
+    }
+    setEntry(prev =>
+      prev.projectId === projectId && prev.state.kind === "ok" && prev.state.promises.length > 0
+        ? prev
+        : { projectId, state: { kind: "loading", slow: false } },
+    );
+    let current = true;
+    let revision = 0;
+    let activeController: AbortController | null = null;
+    let activeTimeout: number | undefined;
+    const abortActive = () => {
+      if (activeTimeout !== undefined) {
+        window.clearTimeout(activeTimeout);
+        activeTimeout = undefined;
+      }
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
+    };
+    const slowTimer = window.setTimeout(() => {
+      if (current) {
+        setEntry(prev =>
+          prev.projectId === projectId && prev.state.kind === "loading"
+            ? { projectId, state: { kind: "loading", slow: true } }
+            : prev,
+        );
+      }
+    }, 180);
+
+    const load = async () => {
+      const at = ++revision;
+      abortActive();
+      const controller = new AbortController();
+      activeController = controller;
+      let timedOut = false;
+      activeTimeout = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, FIRST_LOAD_MS);
+      try {
+        const url = `${TIMELINE_PROMISES_PATH}?team=${encodeURIComponent(projectId)}`;
+        const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+        const bodyText = await response.text();
+        const parsed = parseTimelinePromisesResponse(
+          response.status,
+          response.headers.get("content-type") ?? "",
+          bodyText,
+        );
+        if (!current || at !== revision) return;
+        window.clearTimeout(slowTimer);
+        if (parsed.kind === "ok") {
+          setEntry({ projectId, state: { kind: "ok", promises: parsed.promises, refreshError: null } });
+        } else if (parsed.kind === "absent") {
+          setEntry({ projectId, state: { kind: "absent" } });
+        } else {
+          setEntry(prev =>
+            prev.projectId === projectId && prev.state.kind === "ok" && prev.state.promises.length > 0
+              ? { projectId, state: { ...prev.state, refreshError: parsed.message } }
+              : { projectId, state: { kind: "error", message: parsed.message } },
+          );
+        }
+      } catch {
+        if (!current || at !== revision) return;
+        if (controller.signal.aborted && !timedOut) return;
+        window.clearTimeout(slowTimer);
+        const message = timedOut ? "Could not load promises (timed out)." : "Could not load promises.";
+        setEntry(prev =>
+          prev.projectId === projectId && prev.state.kind === "ok" && prev.state.promises.length > 0
+            ? { projectId, state: { ...prev.state, refreshError: message } }
+            : { projectId, state: { kind: "error", message } },
+        );
+      } finally {
+        if (activeController === controller) {
+          if (activeTimeout !== undefined) {
+            window.clearTimeout(activeTimeout);
+            activeTimeout = undefined;
+          }
+          activeController = null;
+        }
+      }
+    };
+
+    const onReturn = dedupedLoader(load);
+    onReturn();
+    const timer = window.setInterval(load, 30_000);
+    const stopListening = listenTabReturn(onReturn);
+    const onChanged = () => void load();
+    window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
+    return () => {
+      current = false;
+      abortActive();
+      window.clearTimeout(slowTimer);
+      window.clearInterval(timer);
+      stopListening();
+      window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
+    };
+  }, [projectId, attempt]);
+
+  // Never leak a previous project's promises during the render frame of a project switch.
+  const state: State = entry.projectId === projectId
+    ? entry.state
+    : projectId ? { kind: "loading", slow: false } : { kind: "absent" };
+
+  return { state, refresh: () => setAttempt(value => value + 1) };
+}
+
 function useTimelineHits(projectId: string) {
   const [state, setState] = useState<{ hits: TimelineHit[]; more: number; error: boolean }>({ hits: [], more: 0, error: false });
   const [attempt, setAttempt] = useState(0);
@@ -674,9 +806,11 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const inboxCards = useInboxCards();
   const view = useStationProject(project);
   const scheduler = useTimelineScheduler(project, finalMock);
+  const promisesFeed = useTimelinePromises(project);
   const pending = usePendingPromises(project ? [project] : []);
   const openDecisions = useOpenDecisions();
   const previewHits = useTimelineHits(project);
+  const [promiseViewMode, setPromiseViewMode] = useState<TimelinePromiseViewMode>(() => readPromiseViewMode(localStorageOrNull()));
   const [overrides, setOverrides] = useState<TimelineOverrides>(() => readTimelineWaveOverrides(localStorageOrNull(), project));
   const overridesRef = useRef(overrides);
   const [lens, setLens] = useState<TimelineLens>("all");
@@ -867,8 +1001,24 @@ export function ShellV2Timeline({ project }: { project: string }) {
     scheduler: { loadedAt: scheduler.status ? scheduler.loadedAt : null, failed: scheduler.error, loading: scheduler.loading, startedAt: scheduler.startedAt },
     proposals: { loadedAt: pending.loadedAt ?? null, failed: pending.error, startedAt: pending.startedAt },
   };
-  const retryAll = () => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); };
+  const retryAll = () => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); promisesFeed.refresh(); };
+  const choosePromiseView = (mode: TimelinePromiseViewMode) => {
+    setPromiseViewMode(mode);
+    writePromiseViewMode(localStorageOrNull(), mode);
+  };
+  const promiseList = promisesFeed.state.kind === "ok" ? promisesFeed.state.promises : [];
+  const hasPromises = promiseList.length > 0;
+  const promiseError = promisesFeed.state.kind === "error"
+    ? promisesFeed.state.message
+    : promisesFeed.state.kind === "ok"
+      ? promisesFeed.state.refreshError
+      : null;
+  const showPromiseSwitch = hasPromises || promisesFeed.state.kind === "error";
+  const promiseSwitchNode = showPromiseSwitch
+    ? <PromiseViewSwitch mode={promiseViewMode} onChange={choosePromiseView} />
+    : null;
   const viewToggle = <div className="tb-viewtoggle" role="group" aria-label="Timeline view">
+    {promiseSwitchNode}
     <button type="button" aria-pressed={viewMode === "features"} onClick={() => chooseView("features")}>Features</button>
     <button type="button" aria-pressed={viewMode === "board"} onClick={() => chooseView("board")}>Board</button>
     <button type="button" aria-pressed={viewMode === "waves"} onClick={() => chooseView("waves")}>Waves</button>
@@ -972,6 +1122,40 @@ export function ShellV2Timeline({ project }: { project: string }) {
     else openDecideAt();
   };
 
+  // L2: During the initial load, show a quiet placeholder (no Timeline flash and no Map flash) while keeping the view switch reachable (H1).
+  if (promiseViewMode !== "timeline" && promisesFeed.state.kind === "loading") {
+    return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view={finalMock ? "final-mock" : undefined}>
+      <TimelinePromisePlaceholder
+        projectName={view?.team.name ?? ""}
+        slow={promisesFeed.state.slow}
+        mode={promiseViewMode === "donut" ? "donut" : "map"}
+        onModeChange={choosePromiseView}
+      />
+      {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
+    </section>;
+  }
+
+  const showPromiseCanvas =
+    promiseViewMode !== "timeline" &&
+    (hasPromises || promisesFeed.state.kind === "error");
+
+  if (showPromiseCanvas) {
+    return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view={finalMock ? "final-mock" : undefined}>
+      <TimelinePromiseView
+        key={project}
+        promises={promiseList}
+        mode={promiseViewMode === "donut" ? "donut" : "map"}
+        onModeChange={choosePromiseView}
+        projectName={view?.team.name ?? ""}
+        onAskOverlord={() => askOverlordDirect()}
+        loading={false}
+        error={promisesFeed.state.kind === "error" ? promisesFeed.state.message : promiseError}
+        onRetry={promisesFeed.refresh}
+      />
+      {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
+    </section>;
+  }
+
   if (finalMock && timing) {
     return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view="final-mock">
       <FeatureGantt
@@ -990,9 +1174,10 @@ export function ShellV2Timeline({ project }: { project: string }) {
         onOpenTry={() => openAgent("station:try")}
         onOpenAgent={id => openAgent(id)}
         onOpenFeature={key => openAgent(featureTabId(key))}
-        problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
+        problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh.", promiseError].filter((x): x is string => !!x)}
         onRetry={retryAll}
         askNote={askNote}
+        promiseSwitch={promiseSwitchNode}
       />
       {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
     </section>;
@@ -1005,11 +1190,12 @@ export function ShellV2Timeline({ project }: { project: string }) {
       <FeatureTimelineView timeline={features} projectId={project} live={gate.known} comingActions={comingActions} gateNote={gate.note} selectedKey={featurePick} onSelect={setFeaturePick}
         onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} onOpenDecide={() => openDecide()} laneName={laneName}
         asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} loading={scheduler.loading && !scheduler.status}
-        problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
+        problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh.", promiseError].filter((x): x is string => !!x)}
         onRetry={retryAll} />
       {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
     </>}
     {viewMode === "board" && <>
+      {promiseError && <div className="tb-notice" role="alert"><span>{promiseError}</span><button type="button" onClick={retryAll}>Retry</button></div>}
       <TimelineBoardView board={board} projectName={view?.team.name ?? project} now={now} filter={boardFilter} onFilter={setBoardFilter}
         selectedKey={boardPick} onSelect={(item: BoardItem) => setBoardPick(current => current === item.key ? null : item.key)}
         quietOpen={quietOpen} onQuietToggle={() => setQuietOpen(open => { writeQuietOpen(localStorageOrNull(), !open); return !open; })}
@@ -1044,9 +1230,9 @@ export function ShellV2Timeline({ project }: { project: string }) {
       </div>
     </header>
 
-    {(scheduler.error || pending.error || previewHits.error) && <div className="tl-notice" role="alert">
-      {scheduler.error && <span>Promise progress could not refresh.</span>}{pending.error && <span>Proposals could not refresh.</span>}{previewHits.error && <span>Preview hits could not refresh.</span>}
-      <button type="button" onClick={() => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); }}>Retry</button>
+    {(scheduler.error || pending.error || previewHits.error || promiseError) && <div className="tl-notice" role="alert">
+      {scheduler.error && <span>Promise progress could not refresh.</span>}{pending.error && <span>Proposals could not refresh.</span>}{previewHits.error && <span>Preview hits could not refresh.</span>}{promiseError && <span>{promiseError}</span>}
+      <button type="button" onClick={retryAll}>Retry</button>
     </div>}
 
     <div className="tl-work">
