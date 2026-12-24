@@ -45,6 +45,7 @@ function setList(agentId: string, list: QueuedTurnItem[]) {
 }
 
 export const getQueued = (agentId: string): QueuedTurnItem[] => queues[agentId] ?? EMPTY;
+export const queuedAgentIds = (): string[] => Object.keys(queues);
 export const subscribeQueue = (l: () => void) => (listeners.add(l), () => void listeners.delete(l));
 export function useQueued(agentId: string): QueuedTurnItem[] {
   return useSyncExternalStore(subscribeQueue, () => getQueued(agentId));

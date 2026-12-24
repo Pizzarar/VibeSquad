@@ -17,12 +17,12 @@ import { getPaseoState, removeLocalAgent, sendMessage, updateAgent, upsertLocalA
 import { runnerSpawn } from "./runnerBridge";
 import { vsListDirectory } from "./vsFiles";
 import { DEMO } from "./demoFlag";
-import { getDraft, useDraft } from "./drafts";
+import { getDraft, setDraft as setDraftByKey, useDraft } from "./drafts";
 import { isRemote } from "./remoteSession";
 import { createSendLock, guardedSend, restoredDraft } from "./sendGuard";
-import { blobsToPaseoImages, rememberSent, useImageDraft } from "./imageDrafts";
+import { addImages, blobsToPaseoImages, getImages, rememberSent, removeImage, useImageDraft, type DraftImageView } from "./imageDrafts";
 import { enqueueQueued, requeueQueued, restoreText, takeQueued, useQueued } from "./composerQueue";
-import { flushQueued } from "./composerQueueWire";
+import { consumeQueuedMovedToDraft, flushQueued } from "./composerQueueWire";
 import {
   attentionOf,
   brainstormUsedTokens,
@@ -49,7 +49,7 @@ import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
 import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attachments";
 import { dismissOneChatSwap, moveComposer, oneChatSwapFor, retryOneChatSwap, swapBlockedReason, swapRetryAction, unfinishedSwapReason, useOneChatSwap } from "./oneChatSwap";
-import { handoffMountKey, handoffPredecessorIdOf, isLeadAgentRole, leadPredecessorLinkOf, providerSwitchLabels, type HandoffAgentLike } from "./oneChatHandoff";
+import { handoffMountKey, handoffPredecessorIdOf, isLeadAgentRole, isSameLeadLane, leadPredecessorLinkOf, providerSwitchLabels, type HandoffAgentLike } from "./oneChatHandoff";
 import { BoringAgentHeader, readableLeadTitle } from "./BoringAgentHeader";
 import { ChatPromiseStatus } from "./ChatPromiseStatus";
 import { laneDisplayName } from "./boringLocation";
@@ -170,6 +170,26 @@ export const stagedSwitchByAgent = new Map<string, ProviderSwitchTarget>();
 function formatSwitchLabel(agent: Pick<HandoffAgentLike, "provider" | "model">): string {
   const prov = providerSpec(agent.provider ?? "");
   return `${prov.symbol} ${prov.name}${agent.model ? ` (${agent.model})` : ""}`;
+}
+
+function isSameHandoffChat(from: PaseoAgent, to: PaseoAgent): boolean {
+  return isLeadAgentRole((from.labels as Record<string, string> | undefined)?.role) && isSameLeadLane(from, to);
+}
+
+function restoreTextToKey(targetId: string, text: string) {
+  if (!text) return;
+  const key = `${targetId}:draft`;
+  setDraftByKey(key, restoredDraft(text, getDraft(key)));
+}
+
+function moveStillHeldImages(fromId: string, toId: string, sentImages: DraftImageView[]) {
+  if (!sentImages.length || fromId === toId) return;
+  const fromKey = `${fromId}:images`;
+  const sentIds = new Set(sentImages.map((i) => i.id));
+  const toMove = getImages(fromKey).filter((i) => sentIds.has(i.id));
+  if (!toMove.length) return;
+  addImages(`${toId}:images`, toMove.map((i) => new File([i.blob], i.name, { type: i.mimeType })));
+  for (const i of toMove) removeImage(fromKey, i.id);
 }
 
 export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, phoneChat = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, compactTarget, composerPrompts, decisionFocus, decisionsInRail = false, onChatDecisions }: DrawerProps) {
@@ -449,18 +469,56 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const [sendError, setSendError] = useState<string | null>(null);
+  const [lateSendNotice, setLateSendNotice] = useState<string | null>(null);
   const lastBehavior = useRef<ActiveTurnBehavior | null>(null);
   const prevComposerAgentRef = useRef(agent.id);
+  const prevAgentRef = useRef(agent);
+  const agentRef = useRef(agent);
+  agentRef.current = agent;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const agentGenRef = useRef(0);
+  const restoreTargetFor = (sendTarget: PaseoAgent): { id: string; isSuccessor: boolean } => {
+    const cur = agentRef.current;
+    if (mountedRef.current && cur.id !== sendTarget.id && isSameHandoffChat(sendTarget, cur)) {
+      return { id: cur.id, isSuccessor: true };
+    }
+    return { id: sendTarget.id, isSuccessor: false };
+  };
   // On a live server-initiated lead handoff (same mounted drawer, new agent.id):
   // carry over unsent draft & attachments before paint (UI-initiated swaps own moving theirs),
+  // move any queued messages into the new draft so they are never stranded/pruned or auto-sent,
   // and reset transient per-agent UI/send state so stale state or late replies never leak.
   useLayoutEffect(() => {
+    const prevAgent = prevAgentRef.current;
     const prevId = prevComposerAgentRef.current;
-    if (prevId === agent.id) return;
+    if (prevId === agent.id) {
+      prevAgentRef.current = agent;
+      if (consumeQueuedMovedToDraft(agent.id)) {
+        setLateSendNotice("Your queued message wasn't sent before the handoff. It's in your draft.");
+      }
+      return;
+    }
     prevComposerAgentRef.current = agent.id;
+    prevAgentRef.current = agent;
     agentGenRef.current += 1;
-    if (!oneChatSwapFor(agent)) moveComposer(prevId, agent.id);
+    const sameHandoff = isSameHandoffChat(prevAgent, agent);
+    if (sameHandoff && !oneChatSwapFor(agent)) moveComposer(prevId, agent.id);
+    let movedQueued = sameHandoff ? consumeQueuedMovedToDraft(agent.id) : false;
+    if (sameHandoff) {
+      const queued = takeQueued(prevId);
+      if (queued.length) {
+        restoreTextToKey(agent.id, restoreText(queued));
+        const qImages = queued.flatMap((q) => q.images ?? []);
+        if (qImages.length) {
+          addImages(`${agent.id}:images`, qImages.map((im) => new File([im.blob], im.name, { type: im.mimeType })));
+        }
+        movedQueued = true;
+      }
+    }
     sendLock.current = createSendLock();
     lastBehavior.current = null;
     setBusy(false);
@@ -472,6 +530,11 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     setSummarySaving(false);
     setLastSteered(null);
     setSendError(null);
+    if (movedQueued) {
+      setLateSendNotice("Your queued message wasn't sent before the handoff. It's in your draft.");
+    } else if (!sameHandoff) {
+      setLateSendNotice(null);
+    }
   }, [agent.id]);
 
   /** One Chat only (idea-3240): a verb, an armed chip or a one-send recipient takes this send. False = send to the chat's own agent. */
@@ -486,6 +549,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   };
   const sendElsewhere = async (behavior: ActiveTurnBehavior): Promise<boolean> => {
     const opGen = agentGenRef.current;
+    const sendTarget = agent;
     const sendTargetId = agent.id;
     const verb = parseOneChatVerb(draft);
     const { chip, recipient } = getOneChatArmed();
@@ -505,7 +569,10 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     await guardedSend({
       lock: sendLock.current,
       clear: () => {
-        if (agentGenRef.current === opGen) setBusy(true);
+        if (agentGenRef.current === opGen) {
+          setBusy(true);
+          setLateSendNotice(null);
+        }
         clearDraft();
         // Accepted: a verb spends the one-send recipient even if its text is restored on failure.
         setOneChatRecipient(null); // a one-send recipient is spent by any send, a verb included
@@ -513,17 +580,34 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
         setOneChatChip(null);
       },
       restore: () => {
-        if (agentGenRef.current !== opGen) return;
-        setDraft(restoredDraft(typed, draftRef.current));
-        const now = getOneChatArmed();
-        if (verb || now.chip || now.recipient) return; // something newer was armed meanwhile
-        if (chip) setOneChatChip(chip);
-        else setOneChatRecipient(recipient);
+        if (agentGenRef.current === opGen && mountedRef.current) {
+          setDraft(restoredDraft(typed, draftRef.current));
+          const now = getOneChatArmed();
+          if (verb || now.chip || now.recipient) return; // something newer was armed meanwhile
+          if (chip) setOneChatChip(chip);
+          else setOneChatRecipient(recipient);
+          return;
+        }
+        const target = restoreTargetFor(sendTarget);
+        restoreTextToKey(target.id, typed);
+        if (target.isSuccessor) {
+          moveStillHeldImages(sendTargetId, target.id, sentImages);
+          const now = getOneChatArmed();
+          if (!verb && !now.chip && !now.recipient) {
+            if (chip) setOneChatChip(chip);
+            else setOneChatRecipient(recipient);
+          }
+        }
       },
       onError: (e) => {
-        if (agentGenRef.current !== opGen) return;
-        const why = e instanceof Error ? e.message : String(e);
-        setSendError(verb ? why : `Send failed: ${why}`);
+        if (agentGenRef.current === opGen && mountedRef.current) {
+          const why = e instanceof Error ? e.message : String(e);
+          setSendError(verb ? why : `Send failed: ${why}`);
+          return;
+        }
+        if (restoreTargetFor(sendTarget).isSuccessor) {
+          setLateSendNotice("Your previous message wasn't delivered. It's in your draft.");
+        }
       },
       run: async () => {
         if (verb) {
@@ -575,9 +659,11 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     const opGen = agentGenRef.current;
     const sentFiles = atts.items;
     const sentCtx = ctxSrc.items;
+    const sentImages = imgs.images;
     const base = overrideText !== undefined ? overrideText : draft.trim() ? draft : imgs.images.length ? "(image)" : "";
     const formattedBase = formatBtwPrompt(base);
     const typed = draft;
+    const sendTarget = agent;
     const sendTargetId = agent.id;
     const pinnedAnswer = pinnedDecision;
     const pinnedProjectScope = findPinForAgent(sendTargetId)?.squad.id ?? labels.team ?? "";
@@ -630,16 +716,30 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     await guardedSend({
       lock: sendLock.current,
       clear: () => {
-        if (agentGenRef.current === opGen) setBusy(true);
+        if (agentGenRef.current === opGen) {
+          setBusy(true);
+          setLateSendNotice(null);
+        }
         if (!openHandoff) clearDraft();
       },
       restore: () => {
-        if (agentGenRef.current !== opGen) return;
-        if (!openHandoff) setDraft(restoredDraft(typed, draftRef.current));
+        if (openHandoff) return;
+        if (agentGenRef.current === opGen && mountedRef.current) {
+          setDraft(restoredDraft(typed, draftRef.current));
+          return;
+        }
+        const target = restoreTargetFor(sendTarget);
+        restoreTextToKey(target.id, typed);
+        if (target.isSuccessor) moveStillHeldImages(sendTargetId, target.id, sentImages);
       },
       onError: (e) => {
-        if (agentGenRef.current !== opGen) return;
-        setSendError(`Send failed: ${e instanceof Error ? e.message : String(e)}`);
+        if (agentGenRef.current === opGen && mountedRef.current) {
+          setSendError(`Send failed: ${e instanceof Error ? e.message : String(e)}`);
+          return;
+        }
+        if (restoreTargetFor(sendTarget).isSuccessor) {
+          setLateSendNotice("Your previous message wasn't delivered. It's in your draft.");
+        }
       },
       run: async () => {
         // Small text files are inlined; large/binary files were rejected at drop time (no upload route).
@@ -766,6 +866,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const sendQueuedNow = async () => {
     if (swapping) return;
     const opGen = agentGenRef.current;
+    const sendTarget = agent;
     const sendTargetId = agent.id;
     const items = takeQueued(sendTargetId);
     if (!items.length) return;
@@ -774,8 +875,22 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       await flushQueued(sendTargetId, combinedText, items.flatMap((q) => q.images ?? []));
       if (agentGenRef.current === opGen) setLastSteered(combinedText);
     } catch (e) {
-      requeueQueued(sendTargetId, items);
-      if (agentGenRef.current === opGen) setSendError(`Send failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (agentGenRef.current === opGen && mountedRef.current) {
+        requeueQueued(sendTargetId, items);
+        setSendError(`Send failed: ${e instanceof Error ? e.message : String(e)}`);
+        return;
+      }
+      const target = restoreTargetFor(sendTarget);
+      if (target.isSuccessor) {
+        restoreTextToKey(target.id, combinedText);
+        const qImages = items.flatMap((q) => q.images ?? []);
+        if (qImages.length) {
+          addImages(`${target.id}:images`, qImages.map((im) => new File([im.blob], im.name, { type: im.mimeType })));
+        }
+        setLateSendNotice("Your queued message wasn't delivered. It's in your draft.");
+      } else {
+        requeueQueued(sendTargetId, items);
+      }
     }
   };
 
@@ -1041,6 +1156,21 @@ ${draft}`);
           {sendError}
           <button className="btn small" data-testid="send-retry" style={{ marginLeft: 8 }} onClick={() => lastBehavior.current && void sendWithBehavior(lastBehavior.current)}>
             Retry
+          </button>
+        </div>
+      )}
+
+      {lateSendNotice && (
+        <div className="late-send-notice" role="status" data-testid="late-send-notice">
+          <span>{lateSendNotice}</span>
+          <button
+            type="button"
+            className="btn ghost small"
+            data-testid="late-send-notice-dismiss"
+            aria-label="Dismiss notice"
+            onClick={() => setLateSendNotice(null)}
+          >
+            Dismiss
           </button>
         </div>
       )}
