@@ -437,7 +437,7 @@ export function createDeviceDeployManager({
   const ownProcessStart = getProcessStart(process.pid) ?? null;
   const procCheckOpts = { alive: pidAlive, getProcessStart };
   const resolvedDeviceLockStaleMs = deviceLockStaleMs ?? Math.max(buildTimeoutMs + 6 * 60_000, 60_000);
-  const deviceLockStaleOpts = { staleMs: resolvedDeviceLockStaleMs, alive: pidAlive, checkProcessStart: true, getProcessStart };
+  const deviceLockStaleOpts = { staleMs: resolvedDeviceLockStaleMs, alive: pidAlive, checkProcessStart: true, getProcessStart, keepProvenLive: true };
 
   const activeByDevice = new Map(); // deviceId -> live job control (also reserved synchronously before listDevices, and kept while an unabortable install settles)
   const latestByDevice = new Map(); // deviceId -> latest persisted rec
@@ -561,8 +561,9 @@ export function createDeviceDeployManager({
   /**
    * Atomically acquire the cross-process per-device occupancy lock (O_EXCL via tryCreateLock).
    * No check-then-act gap: creates first, only inspects/reaps on contention.
-   * Provably dead owners (dead PID or mismatched processStart) are reaped immediately;
-   * unsure/wedged owners expire after resolvedDeviceLockStaleMs so they never block forever.
+   * Proven live owners (live PID with matching processStart) never expire by age;
+   * provably dead owners (dead PID or mismatched processStart) are reaped immediately;
+   * unsure owners (live PID with missing or unreadable processStart) expire after resolvedDeviceLockStaleMs.
    */
   function acquireDeviceSlotLock(deviceId, jobId) {
     const lockFile = deviceSlotLockFile(deviceId);
@@ -656,7 +657,7 @@ export function createDeviceDeployManager({
   }
 
   const apkCacheLockTarget = () => join(apkCacheDir(projectName, home), ".cache");
-  const withApkCacheLock = (fn) => withFileLock(apkCacheLockTarget(), fn, { checkProcessStart: true, alive: pidAlive });
+  const withApkCacheLock = (fn) => withFileLock(apkCacheLockTarget(), fn, { checkProcessStart: true, keepProvenLive: true, alive: pidAlive, getProcessStart });
 
   /** Acquire and pin a verified cached APK under the cross-process cache lock (closes prune vs pin TOCTOU). */
   async function acquireCachedApk(sha, target) {
@@ -780,7 +781,7 @@ export function createDeviceDeployManager({
     const token = randomBytes(8).toString("hex");
     const body = { token, processStart: ownProcessStart };
     const staleMs = Math.max(buildTimeoutMs + 60_000, 60_000);
-    const staleOpts = { staleMs, alive: pidAlive, checkProcessStart: true, getProcessStart };
+    const staleOpts = { staleMs, alive: pidAlive, checkProcessStart: true, getProcessStart, keepProvenLive: true };
 
     while (true) {
       if (signal?.aborted) return null;

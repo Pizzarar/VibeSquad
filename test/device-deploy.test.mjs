@@ -1323,11 +1323,13 @@ test("L3: scratch cleanup removes managed-scratch registry records on success, c
 
 // ---- P5a2 Tier A review leftover regression tests (M1, L1, L3) ----
 
-// P5a2 M1: cross-process per-device occupancy lock (live second process, unabortable install, crashed second process, unsure owner TTL)
-test("P5a2 M1: cross-process device occupancy blocks a second server for a live owner and unabortable install, reaps a crashed owner, and bounds unsure owners", async () => {
+// P5a2 M1: cross-process per-device occupancy lock (live second process past staleMs, unabortable install past staleMs, crashed/reused owner, unsure owner TTL)
+test("P5a2 M1: cross-process device occupancy never expires a proven live owner by age (install or CANCELLED_INSTALL_IN_FLIGHT), reaps dead/reused owners immediately, and bounds unsure owners", async () => {
   const repo = makeGitRepo("repo-p5a2-m1");
   const { home, scratchRoot } = makeSandbox("sb-p5a2-m1");
   const deployModUrl = pathToFileURL(join(import.meta.dirname, "..", "server", "device-deploy.mjs")).href;
+  const STALE_MS = 100;
+  const HOLD_PAST_STALE_MS = STALE_MS * 5 + 50; // 5.5x deviceLockStaleMs
 
   // Helper to spawn a real second Node process running createDeviceDeployManager against the same home.
   function spawnPeerDeployer(name, { cancelDuringInstall = false } = {}) {
@@ -1385,7 +1387,7 @@ test("P5a2 M1: cross-process device occupancy blocks a second server for a live 
       repoRoot: repo.dir,
       home,
       scratchRoot,
-      deviceLockStaleMs: 150,
+      deviceLockStaleMs: STALE_MS,
       builder: async ({ outDir, target, sha }) => {
         const p = join(outDir, `VibeSquad-preview-${target}.apk`);
         writeFileSync(p, `APK:${sha}`);
@@ -1395,23 +1397,22 @@ test("P5a2 M1: cross-process device occupancy blocks a second server for a live 
   });
 
   const children = [];
+  const lockPath = join(deployStateDir("repo-p5a2-m1", home), `device-${ID}.lock`);
   try {
-    // 1. Live second process holds the device slot (including after unabortable cancel) -> our server answers 409 DEPLOY_BUSY with its running job
-    const peer1 = spawnPeerDeployer("peer-live", { cancelDuringInstall: true });
+    // 1a. Live second process holds the device slot well past 5x deviceLockStaleMs during install -> MUST still answer 409 DEPLOY_BUSY
+    const peer1 = spawnPeerDeployer("peer-live", { cancelDuringInstall: false });
     children.push(peer1.child);
     const ready1 = await waitUntil(() => existsSync(peer1.readyFile) ? JSON.parse(readFileSync(peer1.readyFile, "utf8")) : null);
 
+    await new Promise((r) => setTimeout(r, HOLD_PAST_STALE_MS));
+    // reconcileOnStart on a fresh manager must also keep a proven live owner's lock past staleMs
+    createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot, deviceLockStaleMs: STALE_MS });
+    assert.equal(existsSync(lockPath), true, "reconcileOnStart must not reap a proven live owner lock past staleMs");
+
     const busy1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
-    assert.equal(busy1.status, 409);
+    assert.equal(busy1.status, 409, "proven live owner held past 5x deviceLockStaleMs during install must still get 409");
     assert.equal(busy1.body.code, "DEPLOY_BUSY");
     assert.equal(busy1.body.job?.jobId, ready1.jobId, "second server must return the peer's running job");
-
-    // Wait for peer to cancel during its unabortable install -> slot MUST stay held across processes
-    await waitUntil(() => existsSync(peer1.cancelledFile));
-    const busyCancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
-    assert.equal(busyCancel.status, 409);
-    assert.equal(busyCancel.body.code, "DEPLOY_BUSY");
-    assert.equal(busyCancel.body.job?.code, "CANCELLED_INSTALL_IN_FLIGHT");
 
     // Release peer1's install and wait for it to exit -> our server can now deploy
     writeFileSync(peer1.releaseFile, "go");
@@ -1420,7 +1421,27 @@ test("P5a2 M1: cross-process device occupancy blocks a second server for a live 
     assert.equal(afterPeer1.status, 202);
     assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
 
-    // 2. Crashed second process (SIGKILL while holding slot) -> our already-running server reaps the dead lock and succeeds
+    // 1b. Live second process cancels during unabortable install (CANCELLED_INSTALL_IN_FLIGHT) and holds well past 5x deviceLockStaleMs -> MUST still answer 409
+    const peerCancel = spawnPeerDeployer("peer-live-cancel", { cancelDuringInstall: true });
+    children.push(peerCancel.child);
+    await waitUntil(() => existsSync(peerCancel.cancelledFile));
+    await new Promise((r) => setTimeout(r, HOLD_PAST_STALE_MS));
+
+    createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot, deviceLockStaleMs: STALE_MS });
+    assert.equal(existsSync(lockPath), true, "reconcileOnStart must not reap a proven live owner lock after CANCELLED_INSTALL_IN_FLIGHT");
+
+    const busyCancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(busyCancel.status, 409, "proven live owner held past 5x deviceLockStaleMs after CANCELLED_INSTALL_IN_FLIGHT must still get 409");
+    assert.equal(busyCancel.body.code, "DEPLOY_BUSY");
+    assert.equal(busyCancel.body.job?.code, "CANCELLED_INSTALL_IN_FLIGHT");
+
+    writeFileSync(peerCancel.releaseFile, "go");
+    await waitUntil(() => !pidAlive(peerCancel.child.pid));
+    const afterPeerCancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(afterPeerCancel.status, 202);
+    assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+
+    // 2a. Crashed second process (SIGKILL while holding slot) -> our already-running server reaps the dead lock immediately and succeeds
     const peer2 = spawnPeerDeployer("peer-crash");
     children.push(peer2.child);
     await waitUntil(() => existsSync(peer2.readyFile));
@@ -1428,13 +1449,27 @@ test("P5a2 M1: cross-process device occupancy blocks a second server for a live 
     await waitUntil(() => !pidAlive(peer2.child.pid));
 
     const afterCrash = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
-    assert.equal(afterCrash.status, 202, "dead peer lock must be reaped so a new deploy succeeds");
+    assert.equal(afterCrash.status, 202, "dead peer lock must be reaped immediately so a new deploy succeeds");
     assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
 
-    // 3. Unsure owner (live PID with null processStart) blocks while fresh, then expires after deviceLockStaleMs
+    // 2b. Live PID with mismatched processStart (PID reuse) -> reaped immediately even when startedAt is fresh
+    const reusedPidOwner = spawnSleeper();
+    children.push(reusedPidOwner);
+    writeFileSync(lockPath, JSON.stringify({
+      pid: reusedPidOwner.pid,
+      startedAt: Date.now(),
+      token: "reused-tok",
+      processStart: "old-boot/1",
+      jobId: "dep_reused_01",
+      deviceId: ID,
+    }));
+    const afterReuse = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(afterReuse.status, 202, "mismatched processStart (PID reuse) must be reaped immediately");
+    assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+
+    // 3a. Unsure owner (live PID with null processStart) blocks while fresh, then expires after deviceLockStaleMs
     const unsureOwner = spawnSleeper();
     children.push(unsureOwner);
-    const lockPath = join(deployStateDir("repo-p5a2-m1", home), `device-${ID}.lock`);
     writeFileSync(lockPath, JSON.stringify({
       pid: unsureOwner.pid,
       startedAt: Date.now(),
@@ -1447,13 +1482,49 @@ test("P5a2 M1: cross-process device occupancy blocks a second server for a live 
     assert.equal(busyFresh.status, 409);
     assert.equal(busyFresh.body.code, "DEPLOY_BUSY");
 
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, STALE_MS + 60));
     const afterStale = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
-    assert.equal(afterStale.status, 202, "unsure owner lock must not block forever once staleMs elapses");
+    assert.equal(afterStale.status, 202, "unsure owner lock (missing processStart) must expire once staleMs elapses");
     assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+
+    // 3b. Unsure owner (live PID with recorded processStart, but getProcessStart unreadable/undefined) expires after deviceLockStaleMs
+    const unreadableStartServer = await startServer({
+      deployOpts: {
+        repoRoot: repo.dir,
+        home,
+        scratchRoot,
+        deviceLockStaleMs: STALE_MS,
+        getProcessStart: () => undefined,
+        builder: async ({ outDir, target, sha }) => {
+          const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+          writeFileSync(p, `APK:${sha}`);
+          return p;
+        },
+      },
+    });
+    writeFileSync(lockPath, JSON.stringify({
+      pid: unsureOwner.pid,
+      startedAt: Date.now(),
+      token: "unreadable-tok",
+      processStart: "some-boot/42",
+      jobId: "dep_unreadable_01",
+      deviceId: ID,
+    }));
+    const busyUnreadable = await api(unreadableStartServer.port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(busyUnreadable.status, 409, "unreadable processStart owner must block while fresh");
+
+    await new Promise((r) => setTimeout(r, STALE_MS + 60));
+    const afterUnreadableStale = await api(unreadableStartServer.port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(afterUnreadableStale.status, 202, "unreadable processStart owner must expire once staleMs elapses");
+    assert.equal((await unreadableStartServer.routes.deploy.waitForDeploy(ID)).phase, "done");
   } finally {
     for (const c of children) {
       try { c.kill("SIGKILL"); } catch {}
+    }
+    for (const c of children) {
+      if (c.pid && pidAlive(c.pid)) {
+        try { await waitUntil(() => !pidAlive(c.pid), 2000, 10); } catch {}
+      }
     }
   }
 });
