@@ -164,6 +164,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
   };
 
   const move = (project: RailProject, folder: string | null) => {
+    if (saving.current) return; // a running save owns the box: nothing else may close it
     if ((project.folder ?? null) === folder) {
       dialogRef.current?.close();
       return;
@@ -194,7 +195,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
 
   const submitFolder = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!dialog) return;
+    if (!dialog || saving.current) return;
     const values = new FormData(event.currentTarget);
     if (dialog.kind === "move") {
       move(dialog.project, String(values.get("folder") ?? "") || null);
