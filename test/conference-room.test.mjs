@@ -1263,7 +1263,8 @@ test("client labels interrupted distinctly; Mark interrupted shows only for a ru
   assert.notEqual(ROUND_STATUS_LABELS.interrupted, ROUND_STATUS_LABELS.stopped);
   assert.match(MARK_INTERRUPTED_CONFIRM, /restarted during this round/i);
   const src = readFileSync(new URL("../src/ConferenceRoom.tsx", import.meta.url), "utf8");
-  assert.match(src, /\{running && latest && room\.relayActive === false && <button[\s\S]*?conf-mark-interrupted[\s\S]*?markInterrupted\(latest\.roundId\)[\s\S]*?>Mark interrupted<\/button>\}/);
+  assert.match(src, /\{running && latest && room\.relayActive === false && <button[\s\S]*?conf-mark-interrupted[\s\S]*?setAsking\(\{ interrupt: latest\.roundId \}\)[\s\S]*?>Mark interrupted<\/button>\}/);
+  assert.match(src, /testId="conf-interrupt-confirm"[\s\S]*?onConfirm=\{\(\) => void markInterrupted\(askInterrupt\)\}/);
   assert.match(src, /ROUND_STATUS_LABELS\[round\.status\]/);
   const client = readFileSync(new URL("../src/conferenceRoomClient.ts", import.meta.url), "utf8");
   assert.match(client, /markInterrupted: \(id: string, roundId: string\)[\s\S]*?\{ roundId \}/);
