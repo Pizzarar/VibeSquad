@@ -277,3 +277,29 @@ test("finished work whose landing history records only under its branch is live"
     history: [unit("br-1", { landedAt: ago(1), landedSha: "c".repeat(40) })] });
   assert.deepEqual([...out.groups, ...out.live].flatMap((g) => g.pieces.map((p) => p.state)), ["live"]);
 });
+
+test("each piece carries its own asks, and an ask no piece owns gets a piece of its own", () => {
+  const asks = (id, unit, reason) => ({ ...worker(id, { feature: "Shop" }, { cwd: wt(unit), status: "idle" }), attention: { tone: "permission", reason } });
+  const members = [asks("a", "s1", "Pick a colour"), asks("b", "s2", "Pick a size"), worker("c", { feature: "Shop" }, { cwd: wt("s3") })];
+  const { timing, out } = build({ members });
+  const idsOf = (g) => Object.fromEntries(g.pieces.map((p) => [p.key.split("#")[1] ?? "row", p.actionableItems.map((i) => i.id)]));
+  assert.deepEqual(idsOf(only(out)), { s1: ["a"], s2: ["b"], s3: [] });
+
+  const row = timing.timeline.shown[0];
+  row.agentIds.push("lead");
+  row.actionableItems.push({ kind: "ask-agent", id: "lead", text: "Which page first?" });
+  const defs = [{ id: "core", name: "Core" }];
+  const again = groupFeatures(timing, { projectId: P, views: [{ team: { id: P, lanes: defs }, lanes: [{ lane: defs[0], members }] }] });
+  assert.deepEqual(idsOf(only(again)), { s1: ["a"], s2: ["b"], s3: [], row: ["lead"] });
+  assert.equal(only(again).pieces.find((p) => p.agentIds.includes("lead")).state, "waiting");
+
+  const single = build({ members: members.slice(0, 1) }).out;
+  assert.deepEqual(only(single).pieces.map((p) => p.actionableItems.map((i) => i.id)), [["a"]]);
+});
+
+test("held work items of one promise each keep their own ask", () => {
+  const held = (id, blockReason) => work(id, "held", { heldAt: iso(ago(1)), nextAction: `Work ${id}`, blockReason });
+  const { out } = build({ promises: [promise("prop-1", "Pay by card", { workIds: ["w1", "w2"] })], work: [held("w1", "Ready for you to try"), held("w2", "Pick a colour")] });
+  assert.deepEqual(only(out).pieces.map((p) => [p.state, p.actionableItems.map((i) => [i.id, i.text])]),
+    [["waiting", [["w1", "Ready for you to try"]]], ["waiting", [["w2", "Pick a colour"]]]]);
+});
