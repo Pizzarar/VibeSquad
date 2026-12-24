@@ -1594,6 +1594,21 @@ html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .boring-ove
   font-size: 13px;
   white-space: nowrap;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .boring-overview-back-cockpit {
+  margin-inline-start: auto;
+  padding: 2px 8px;
+  color: var(--mock-ink);
+  font-size: 12px;
+  line-height: 1.2;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .boring-overview-back-cockpit:hover:not(:disabled),
+html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .boring-overview-back-cockpit:focus-visible:not(:disabled) {
+  background: var(--violet);
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .boring-overview-back-cockpit + .mock-win-btns {
+  margin-inline-start: 0;
+}
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-chat-controls {
   display: flex;
   align-items: center;

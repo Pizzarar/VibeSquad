@@ -1863,7 +1863,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       )}
       {overviewTab === "inbox" && view && <IdeaInbox team={view.team} view={view} onOpenLane={onOpenPin} />}
       {overviewTab === "feed" && view && <TeamFeed team={view.team} />}
-      </>)}
+      </>, overviewOpen ? (
+        <button type="button" className="mock-t boring-overview-back-cockpit" data-testid="boring-overview-back-cockpit"
+          onClick={() => { setOverviewTab("overview"); setProjectOverview(false); }}>
+          Back to Cockpit
+        </button>
+      ) : undefined)}
     </div>
   ) : null;
   return (
