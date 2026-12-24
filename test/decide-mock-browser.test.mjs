@@ -1354,6 +1354,19 @@ test("Decide final-mock: See it > Open opens a real web picture in a new tab", {
   });
 });
 
+for (const phone of [false, true]) {
+  test(`Decide final-mock: proposal rows give their limits in ${phone ? "the phone's own" : "plain"} words`, { skip, timeout: 120_000 }, async (t) => {
+    const mutate = (fx) => { fx.proposals.items[0].proposal.promise.spendingLimit = { maxUnits: 11, maxTokens: 2e6, maxMinutes: 30 }; };
+    await openDecideSession(t, { mutate, ...(phone ? { width: 390, height: 800, phone } : {}) }, async ({ page }) => {
+      const row = page.getByTestId("decide-mock-proposals-group").getByTestId("decide-mock-proposals-btn");
+      await row.getByText(/Smaller feature cards/).waitFor();
+      const words = await row.innerText();
+      assert.match(words, phone ? /11 units, 2M tok, 30 min\b/ : /11 pieces of work, 2M tokens, 30 minutes/);
+      if (!phone) assert.doesNotMatch(words, /\bunits\b|\btok\b/);
+    });
+  });
+}
+
 test("Decide final-mock: a phone with the new look on keeps its own words and the skip form", { skip, timeout: 120_000 }, async (t) => {
   await openDecideSession(t, { width: 390, height: 800, phone: true, mutate: (fx, now) => { fx.grants = grantsFixture(now); } }, async ({ page }) => {
     await page.getByTestId("decide-more-fold").locator(":scope > summary").click();

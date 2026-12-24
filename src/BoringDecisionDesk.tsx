@@ -5836,7 +5836,7 @@ export function BoringDecisionDesk({
                     <>
                       {mockProposalInfo.rows.map((r, idx) => {
                         const projName = formatMockProjectLabel(views, r.teamId);
-                        const caps = capsText(r.proposal.promise);
+                        const caps = capsText(r.proposal.promise, plainWords);
                         const rawShort = typeof r.proposal.summary === "string" && r.proposal.summary.trim()
                           ? r.proposal.summary.trim()
                           : r.proposal.promise?.kind === "explore" && typeof r.proposal.promise.curiosity === "string"
