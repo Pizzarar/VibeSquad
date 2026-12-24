@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { fetchLeaveDigest, localQuietHours, type LeaveDigest, type LeaveProject } from "./leaveDigest";
 import { getTeams, saveKeepBuilding, saveTeamDirection, useTeams, type TeamDirection } from "./teams";
+import { useSkin } from "./useSkin";
 import "./boringLeaveSheet.css";
 
 function Options<T extends string>({ name, choices, value, onChange }: {
@@ -27,6 +28,8 @@ function countLabel(count: number, singular: string) {
 
 function LeaveProjectCard({ project }: { project: LeaveProject }) {
   const headingId = useId();
+  const plain = useSkin();
+  const nothing = plain ? "Nobody is working here and no plan is approved." : "No live leads or authorized proposals.";
   useTeams();
   const registered = getTeams().find(team => team.id === project.id);
   const direction = registered ? registered.direction : project.direction;
@@ -39,12 +42,12 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
 
   const proposalCount = project.lanes.reduce((count, lane) => count + lane.proposals.length, 0);
   const workSummary = project.lanes.length ? [
-    countLabel(project.lanes.length, "lane"),
-    proposalCount > 0 && countLabel(proposalCount, "authorized proposal"),
-    countLabel(blocks.length, "remaining block"),
-  ].filter(Boolean).join(" · ") : "No live leads or authorized proposals.";
+    countLabel(project.lanes.length, plain ? "area" : "lane"),
+    proposalCount > 0 && countLabel(proposalCount, plain ? "approved plan" : "authorized proposal"),
+    countLabel(blocks.length, plain ? "open step" : "remaining block"),
+  ].filter(Boolean).join(" · ") : nothing;
   const capSummary = Array.isArray(project.spendCap)
-    ? countLabel(project.spendCap.length, "proposal cap") : project.spendLabel;
+    ? countLabel(project.spendCap.length, plain ? "spending limit" : "proposal cap") : project.spendLabel;
   const spendSummary = [capSummary && "Max spend: " + capSummary, project.recordedSpendLabel].filter(Boolean).join(" · ");
 
   async function save(patch: TeamDirection | boolean) {
@@ -102,8 +105,8 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
       </summary>
       <div className="leave-columns">
         <section>
-          <h4>Authorized work</h4>
-          {!project.lanes.length && <p>No live leads or authorized proposals.</p>}
+          <h4>{plain ? "Approved work" : "Authorized work"}</h4>
+          {!project.lanes.length && <p>{nothing}</p>}
           {project.lanes.map(lane => <div className="leave-lane" key={lane.id}>
             <strong>{lane.name}</strong>
             {!!lane.leads.length && <p>Lead · {lane.leads.map(lead => lead.name).join(", ")}</p>}
@@ -111,10 +114,10 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
             {lane.plans.map(plan => <div key={plan.path}>
               <p title={plan.path}>{plan.title}</p>
               {plan.blocks.length ? <ul>{plan.blocks.map(block => <li key={block.id}>{block.title}</li>)}</ul>
-                : <p>No remaining blocks recorded.</p>}
+                : <p>{plain ? "No steps left." : "No remaining blocks recorded."}</p>}
             </div>)}
             {lane.proposals.map(proposal => <div key={proposal.id} className="leave-proposal">
-              <p><strong>{proposal.title}</strong> · Authorized{proposal.promise && " to " + proposal.promise.kind}</p>
+              <p><strong>{proposal.title}</strong> · {plain ? "Approved" : "Authorized"}{proposal.promise && " to " + proposal.promise.kind}</p>
               {proposal.promise && <p>{[
                 proposal.running && "Running", proposal.held && "Held",
               ].filter(Boolean).join(" · ") || "Not running"}</p>}
@@ -126,8 +129,8 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
         <section>
           <h4>Likely stopping points</h4>
           {blocks.length ? <dl>{blocks.map(block => <div key={block.key}>
-            <dt>{block.title}</dt><dd>{block.nextGate ?? "No gate recorded"}</dd>
-          </div>)}</dl> : <p>No block gates recorded.</p>}
+            <dt>{block.title}</dt><dd>{block.nextGate ?? (plain ? "No stopping point set" : "No gate recorded")}</dd>
+          </div>)}</dl> : <p>{plain ? "No stopping points set." : "No block gates recorded."}</p>}
         </section>
         <section>
           <h4>Max spend</h4>
@@ -145,6 +148,7 @@ export function BoringLeaveSheet({ project, onClose }: { project?: string; onClo
   const dialog = useRef<HTMLDialogElement>(null);
   const [digest, setDigest] = useState<LeaveDigest>();
   const projects = digest?.projects;
+  const plain = useSkin();
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -182,11 +186,11 @@ export function BoringLeaveSheet({ project, onClose }: { project?: string; onClo
     </header>
     <div className="leave-sheet-body">
       {error && <p role="alert">{error}</p>}
-      {!error && !projects && <p role="status">Loading authorized work…</p>}
+      {!error && !projects && <p role="status">{plain ? "Loading projects…" : "Loading authorized work…"}</p>}
       {projects?.length === 0 && <p>No projects found.</p>}
       {digest && !!projects?.length && <div className="leave-window">
         <span>{localQuietHours(digest.quietHours)}</span>
-        <span>{digest.autonomyLive ? "Autonomy live" : "Autonomy not live yet · Quiet hours apply separately"}</span>
+        <span>{digest.autonomyLive ? (plain ? "Agents can work on their own" : "Autonomy live") : plain ? "Agents cannot work on their own yet. Quiet hours still apply." : "Autonomy not live yet · Quiet hours apply separately"}</span>
       </div>}
       {digest?.studioBudget && <p>{digest.studioBudget}</p>}
       {projects?.map(item => <LeaveProjectCard key={item.id} project={item} />)}

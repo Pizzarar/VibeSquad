@@ -4,7 +4,7 @@ import {
   revertState, SHELL_EVENT, writePlain, writeShell,
 } from "./shellV2Logic";
 import { writeSkin } from "./skin";
-import { useSkinChoice } from "./useSkin";
+import { useSkin, useSkinChoice } from "./useSkin";
 import { getCurrentSquadId } from "./currentSquad";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
 import { Modal } from "./TeamActions";
@@ -332,6 +332,7 @@ type UnstickResult = { ok: boolean; killed?: { pid: number; cmd: string }[]; sna
 
 function UnstickButton() {
   const [busy, setBusy] = useState(false);
+  const plain = useSkin();
   const [res, setRes] = useState<UnstickResult | null>(null);
   const run = async (confirmRestart = false) => {
     setBusy(true);
@@ -346,7 +347,7 @@ function UnstickButton() {
   };
   return (
     <div data-setting-id="unstick" data-testid="settings-unstick">
-      <p className="muted small">Sends stuck? Kills stray node processes (never this server, the runner, MCP servers or live agents), and restarts the runner if it is down.</p>
+      <p className="muted small">{plain ? "Messages not sending? Closes other Node programs running on this computer, including ones that are not part of VibeSquad. VibeSquad itself and working agents stay open. If the part that runs your agents is down, it starts again." : "Sends stuck? Kills stray node processes (never this server, the runner, MCP servers or live agents), and restarts the runner if it is down."}</p>
       <button className="btn ghost small" disabled={busy} onClick={() => void run()}>
         {busy ? "Unsticking…" : "Unstick VibeSquad"}
       </button>
@@ -354,13 +355,13 @@ function UnstickButton() {
         <div className="muted small" data-testid="settings-unstick-result">
           {res.ok ? (
             <>
-              Killed {res.killed?.length ?? 0}
-              {res.runner && <> · runner {res.runner.healthy ? "healthy" : "DOWN"}{res.runner.restarted ? " (restarted)" : ""}</>}
+              {plain ? "Closed" : "Killed"} {res.killed?.length ?? 0}
+              {res.runner && <> · {plain ? "agent service" : "runner"} {res.runner.healthy ? (plain ? "working" : "healthy") : plain ? "not working" : "DOWN"}{res.runner.restarted ? " (restarted)" : ""}</>}
               {res.runner?.needsRestart && (
                 <div>
-                  Runner not responding — restart it? Running agents stop; Spin Up resumes them in place.{" "}
+                  {plain ? "The part that runs your agents is not answering. Restart it? Working agents stop; Spin Up picks them up where they were." : "Runner not responding — restart it? Running agents stop; Spin Up resumes them in place."}{" "}
                   <button className="btn small" disabled={busy} data-testid="settings-unstick-confirm" onClick={() => void run(true)}>
-                    Restart runner
+                    {plain ? "Restart agent service" : "Restart runner"}
                   </button>
                 </div>
               )}
@@ -381,6 +382,7 @@ type RestartRunnerResult = { ok: boolean; cancelled?: string[]; restarted?: bool
 function RestartRunnerButton() {
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const plain = useSkin();
   const [res, setRes] = useState<RestartRunnerResult | null>(null);
   const run = async () => {
     setBusy(true);
@@ -396,25 +398,25 @@ function RestartRunnerButton() {
   };
   return (
     <div data-setting-id="restart-runner" data-testid="settings-restart-runner">
-      <p className="muted small">Runner fixes not going live? Restarts the runner so the latest runner code loads.</p>
+      <p className="muted small">{plain ? "The agent service is the part of VibeSquad that runs your agents. Restart it to load its latest version." : "Runner fixes not going live? Restarts the runner so the latest runner code loads."}</p>
       {confirming ? (
         <div data-testid="settings-restart-runner-confirm">
-          <p className="muted small">Restart runner? Nothing is cancelled: it restarts now if no agent is busy, else once they finish.</p>
+          <p className="muted small">{plain ? "Restart the agent service? Nothing is cancelled: it restarts now if no agent is busy, or as soon as they finish." : "Restart runner? Nothing is cancelled: it restarts now if no agent is busy, else once they finish."}</p>
           <button className="btn small" disabled={busy} onClick={() => void run()}>Restart now</button>{" "}
           <button className="btn ghost small" disabled={busy} onClick={() => setConfirming(false)}>Cancel</button>
         </div>
       ) : (
         <button className="btn ghost small" disabled={busy} onClick={() => setConfirming(true)}>
-          {busy ? "Restarting…" : "Restart runner"}
+          {busy ? "Restarting…" : plain ? "Restart agent service" : "Restart runner"}
         </button>
       )}
       {res && (
         <div className="muted small" data-testid="settings-restart-runner-result">
           {res.ok ? (
             res.deferred ? (
-              <>Runner restarts once {res.busy?.length || "the"} busy agent(s) finish</>
+              <>{plain ? "It restarts" : "Runner restarts"} once {res.busy?.length || "the"} busy agent(s) finish</>
             ) : (
-              <>Runner restarted</>
+              <>{plain ? "Agent service restarted" : "Runner restarted"}</>
             )
           ) : (
             <>Failed: {res.error}</>
@@ -446,6 +448,7 @@ function LookToggle() {
 }
 
 function ShellModeToggle() {
+  const plain = useSkin();
   const shell = useSyncExternalStore(
     (notify) => {
       window.addEventListener(SHELL_EVENT, notify);
@@ -461,8 +464,8 @@ function ShellModeToggle() {
   return (
     <div className="settings-row" data-setting-id="shell-mode">
       <div className="settings-row-text">
-        <div className="settings-row-label">Shell frame</div>
-        <div className="muted small">Switch the old look between Shell v2 and Classic. The new look has its own single top bar, so this has no effect there.</div>
+        <div className="settings-row-label">{plain ? "Old look layout" : "Shell frame"}</div>
+        <div className="muted small">{plain ? "Only changes the old look. You will see it after you switch back to the old look." : "Switch the old look between Shell v2 and Classic. The new look has its own single top bar, so this has no effect there."}</div>
       </div>
       <div className="settings-row-control" data-testid="settings-shell-toggle" role="group" aria-label="Shell frame" style={{ display: "flex", gap: 6 }}>
         <button type="button" className={`btn small ${shell === "classic" ? "on" : "ghost"}`} aria-pressed={shell === "classic"} data-testid="settings-shell-back-classic" onClick={() => writeShell("classic")}>
@@ -508,6 +511,7 @@ function PlainModeToggle() {
 }
 
 function RevertOneChatSetting() {
+  const plain = useSkin();
   useTeams();
   const [selectedId, setSelectedId] = useState(() => {
     const cur = getCurrentSquadId();
@@ -542,7 +546,7 @@ function RevertOneChatSetting() {
     <div className="settings-row" data-setting-id="revert-one-chat" data-testid="settings-revert-one-chat">
       <div className="settings-row-text">
         <div className="settings-row-label">Revert One Chat</div>
-        <div className="muted small">Switch every lane of a project back to the classic lane chat controller.</div>
+        <div className="muted small">{plain ? "Send a project back to the older chat, with a separate chat for each area of work." : "Switch every lane of a project back to the classic lane chat controller."}</div>
         {confirming && (
           <div className="small" style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }} role="alertdialog" aria-label={`Revert ${projectName} to the classic controller`} data-testid="settings-revert-one-chat-confirm">
             <span>{revertConfirmText(projectName, count)}</span>

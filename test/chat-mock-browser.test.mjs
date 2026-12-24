@@ -370,3 +370,60 @@ test("mock chat fits a 320px screen", { skip }, async t => {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   });
 });
+
+/** Contrast of an element's text on the first solid background behind it. */
+const textContrast = locator => locator.evaluate(el => {
+  const rgb = value => (value.match(/[\d.]+/g) ?? []).map(Number);
+  const lum = ([r, g, b]) => [r, g, b].map(v => v / 255).map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  let node = el, back;
+  for (; node; node = node.parentElement) {
+    back = rgb(getComputedStyle(node).backgroundColor);
+    if (back.length === 3 || back[3] === 1) break;
+  }
+  const [a, b] = [lum(rgb(getComputedStyle(el).color)), lum(back)].sort((x, y) => y - x);
+  return (a + 0.05) / (b + 0.05);
+});
+
+for (const theme of ["dark", "light"]) {
+  test(`mock chat, ${theme}: a pointed-at tool line stays readable, agent traffic has names, Settings and Secure input use plain words`, { skip }, async t => {
+    await session(t, async ({ openPage, baseUrl }) => {
+      const { page, chat } = await openChat(openPage, baseUrl, { theme });
+      const line = chat.locator(".timeline button.tl-tool[aria-expanded]").last();
+      await line.hover();
+      await page.waitForTimeout(300);
+      const lineRatio = await textContrast(line.locator(".boring-toolgroup-summary"));
+      assert.ok(lineRatio >= 4.5, `tool line under the pointer is ${lineRatio.toFixed(2)} to 1`);
+
+      await chat.getByRole("button", { name: "Agent traffic 2", exact: true }).click();
+      const names = chat.locator(".shell-v2-chat-traffic .shell-v2-chat-meta");
+      await names.first().waitFor();
+      assert.match(await names.first().innerText(), /^Feature Lead/);
+      assert.equal((await names.allInnerTexts()).some(text => text.includes("rn-")), false);
+
+      await chat.getByRole("button", { name: /^More composer controls/ }).click();
+      await page.getByTestId("composer-secret-btn").click();
+      const secret = await page.getByTestId("secret-input-popover").innerText();
+      assert.match(secret, /Saved in a private file/);
+      assert.doesNotMatch(secret, /0600|\.vibesquad/);
+
+      await page.getByTestId("secret-cancel-btn").click();
+      await page.getByTestId("shell-v2-mock-more-trigger").click();
+      await page.getByRole("button", { name: "Settings" }).last().click();
+      const done = page.getByRole("button", { name: "Done", exact: true });
+      await done.waitFor();
+      for (const state of ["rest", "hover"]) {
+        if (state === "hover") { await done.hover(); await page.waitForTimeout(300); }
+        const ratio = await textContrast(done);
+        assert.ok(ratio >= 4.5, `Done, ${state}, is ${ratio.toFixed(2)} to 1`);
+      }
+      await page.getByTestId("settings-nav-team").click();
+      await page.getByRole("button", { name: "Copy settings as text", exact: true }).waitFor();
+      await page.getByRole("button", { name: "Add an area", exact: true }).first().waitFor();
+      await page.getByRole("checkbox", { name: "Crunch mode", exact: true }).first().waitFor();
+      await page.getByTestId("settings-nav-about").click();
+      await page.getByRole("button", { name: "Restart agent service", exact: true }).waitFor();
+      assert.match(await page.getByTestId("settings-unstick").innerText(), /including ones that are not part of VibeSquad/);
+    });
+  });
+}

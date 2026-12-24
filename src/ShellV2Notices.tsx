@@ -14,12 +14,16 @@ export function ExposureChip({ banner }: { banner: ReactNode }) {
   const spoken = isValidElement<AnyProps>(text)
     ? (typeof text.props.children === "string" && text.props.children.trim()) || String(text.props.title ?? "")
     : "";
+  const address = /EXPOSED ON (.+?)(?: —|: )/.exec(spoken)?.[1];
+  const plain = address
+    ? `Other devices on your network can open VibeSquad at ${address}. To change this, open Settings, then Team.`
+    : spoken;
   const next = kids.map(kid => {
     if (!isValidElement<AnyProps>(kid)) return kid;
     if (kid === text && spoken) {
       return (
         <button key="open" type="button" className="shell-v2-exposure-open" data-testid="exposed-network-open"
-          popoverTarget={panelId} title={spoken} aria-label={`LAN exposed. Show the full warning: ${spoken}`}>LAN exposed</button>
+          popoverTarget={panelId} title={plain} aria-label={`LAN exposed. Show the full warning: ${plain}`}>LAN exposed</button>
       );
     }
     if (kid.props["data-testid"] === "dismiss-lan-banner-btn") {
@@ -27,9 +31,9 @@ export function ExposureChip({ banner }: { banner: ReactNode }) {
     }
     return kid;
   });
-  return cloneElement(banner, spoken ? { title: spoken, "aria-label": spoken } : {}, ...next,
+  return cloneElement(banner, spoken ? { title: plain, "aria-label": plain } : {}, ...next,
     <div key="panel" id={panelId} popover="auto" className="shell-v2-notice-panel" data-testid="exposed-network-details" role="region" aria-label="Network warning">
-      <div>{spoken}</div>
+      <div>{plain}</div>
       <button type="button" className="shell-v2-notice-close" popoverTarget={panelId} popoverTargetAction="hide">Close</button>
     </div>);
 }

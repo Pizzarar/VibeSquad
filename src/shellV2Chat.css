@@ -994,6 +994,9 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
   background: var(--violet);
   color: var(--mock-ink);
 }
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat .timeline button.tl-tool[aria-expanded]:is(:hover, :focus-visible) > .boring-toolgroup-summary {
+  color: inherit; /* its own muted colour is 1.57:1 on the violet */
+}
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-traffic-slot {
   margin-inline-start: auto;
 }

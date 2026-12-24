@@ -176,6 +176,11 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   const displayOnly = Boolean(station?.readOnly);
   const canSend = !displayOnly && owner && !readOnly && !DEMO;
   const unavailable = sending || !canSend;
+  // New look: Send to stays pressable and its menu says why nothing can be sent.
+  const cannotSend = displayOnly || canSend ? null
+    : DEMO ? "This is a demo, so nothing can be sent."
+      : readOnly ? "This window is view only, so it cannot send messages."
+        : "Only the owner's device can send messages.";
   const member = tab.role === "overlord" ? overlord : tab.role === "riffbot" ? zones.riffbot.member
     : lanes.find(lane => lane.id === tab.id)?.agent;
   const mascot = mascotRoleFor(tab.role);
@@ -195,7 +200,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
     const chatId = foldTarget("f15");
     if (!chatId) {
       // The menu said nothing would be sent, so a chat that closed since then never turns the click into a send.
-      if (inChat) { setResult({ text: "One Chat just closed. Nothing was sent. Pick the lane again.", error: true }); return; }
+      if (inChat) { setResult({ text: skinOn ? "The chat just closed. Nothing was sent. Pick again." : "One Chat just closed. Nothing was sent. Pick the lane again.", error: true }); return; }
       return send(agentId, laneMessage, `Sent to ${lane}.`);
     }
     const target = getPaseoState().agents.get(agentId);
@@ -271,7 +276,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
                 prefillOverlordChat(id, `${spot}\n`);
                 setResult({ text: "Added to the Overlord chat draft. Nothing was sent." });
               }}>Ask Overlord</button>
-            <button type="button" className="mock-t" aria-expanded={menu} disabled={!canSend} onClick={() => { setMenu(!menu); setPin(false); }}>
+            <button type="button" className="mock-t" aria-expanded={menu} title={cannotSend ?? undefined} onClick={() => { setMenu(!menu); setPin(false); }}>
               Send to ▾
             </button>
           </div>}
@@ -307,7 +312,9 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
           </button>
         </div>}
       </header>)}
-      {!ownMockFrame && menu && <div className="shell-v2-station-menu" aria-label="Send to lane">
+      {!ownMockFrame && menu && <div className="shell-v2-station-menu" aria-label={skinOn ? "Send to" : "Send to lane"}>
+        {skinOn && cannotSend && <span role="status">{cannotSend}</span>}
+        {!(skinOn && cannotSend) && <>
         {lanes.length === 0 && <span>No agent chat is open in this project.</span>}
         {inChat && lanes.length > 0 && <span>Adds this to the One Chat draft. Nothing is sent until you press Send in One Chat. For:</span>}
         {lanes.map(({ id, label: lane, agent }) =>
@@ -315,6 +322,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
             setMenu(false);
             void toLane(agent.id, lane);
           }}>{lane}</button>)}
+        </>}
       </div>}
       {!ownMockFrame && !displayOnly && pin && <div className="shell-v2-station-for">Click what looks wrong, then Ask Overlord.</div>}
       {!ownMockFrame && !mockFrame && Body && forLine && <p className="shell-v2-station-for">{forLine}</p>}

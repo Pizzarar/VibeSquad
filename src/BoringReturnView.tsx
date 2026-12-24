@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { fetchReturnDigest, readReturnLastSeenAt, writeReturnLastSeenAt, type ReturnProject, type ReturnRegistryFault } from "./returnDigest";
+import { useSkin } from "./useSkin";
 import "./boringReturnView.css";
 
 type Props = {
@@ -38,6 +39,7 @@ function MoreToggle({ expanded, hidden, noun, onToggle }: { expanded: boolean; h
 
 function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnProject } & Pick<Props, "onOpenDecide" | "onOpenProject">) {
   const { status, decisions, playable, changes } = project;
+  const plain = useSkin();
   const [showAllPlayable, setShowAllPlayable] = useState(false);
   const [showAllChanges, setShowAllChanges] = useState(false);
   const changeCount = changes.reduce((count, group) => count + group.entries.length, 0);
@@ -112,7 +114,7 @@ function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnP
                   return (
                     <li key={`${entry.at}:${index}`}>
                       <small className={passed ? "return-change-pass" : "return-change-merge"}>
-                        {passed ? "PASS" : "Merged"}
+                        {plain ? (passed ? "Checked" : "Added") : passed ? "PASS" : "Merged"}
                       </small>
                       <span>{entry.text}</span>
                     </li>
@@ -141,6 +143,7 @@ export function BoringReturnView({ owner, titleId = "return-title", projectIds, 
   const projectKey = JSON.stringify(projectIds);
   const [result, setResult] = useState<{ snapshots: Snapshot[]; studioBudget: string | null; registryFault: ReturnRegistryFault | null } | null>(null);
   const snapshots = result?.snapshots;
+  const plain = useSkin();
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -199,7 +202,7 @@ export function BoringReturnView({ owner, titleId = "return-title", projectIds, 
       {result?.studioBudget && <p>{result.studioBudget}</p>}
       {error && (
         <p role="alert">
-          {error} {!snapshots && <button className="return-mark" type="button" onClick={() => setAttempt(value => value + 1)}>Retry</button>}
+          {plain && !snapshots ? "Could not load what changed while you were away." : error} {!snapshots && <button className="return-mark" type="button" onClick={() => setAttempt(value => value + 1)}>Retry</button>}
         </p>
       )}
       {!snapshots && !error && <p role="status">Loading projects…</p>}

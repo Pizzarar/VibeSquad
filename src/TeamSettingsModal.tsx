@@ -14,6 +14,7 @@ import { RunnerSettingsSection } from "./RunnerSettingsSection";
 import { PairDeviceModal } from "./PairDeviceModal";
 import { LadderEditorSection, RoleEditorSection } from "./RoleEditors";
 import { getCurrentSquadId } from "./currentSquad";
+import { useSkin } from "./useSkin";
 import {
   AGENT_TYPE_NAME,
   BRAINSTORM_RESTART_DEFAULT,
@@ -268,6 +269,7 @@ export function TeamSettingsModal({
   parts?: TeamSettingsPart[];
   onJumpToProfiles?: () => void;
 }) {
+  const plain = useSkin();
   const show = (p: TeamSettingsPart) => !parts || parts.includes(p);
   // The registry this editor started from (and its file revision). Saving merges against it, so a lane the
   // CLI added while the modal was open isn't mistaken for one the user deleted.
@@ -437,9 +439,9 @@ export function TeamSettingsModal({
           </button>
           <button
             className="btn ghost"
-            onClick={() => navigator.clipboard?.writeText(JSON.stringify({ teams }, null, 2)).then(() => setMsg("JSON copied"))}
+            onClick={() => navigator.clipboard?.writeText(JSON.stringify({ teams }, null, 2)).then(() => setMsg(plain ? "Settings copied" : "JSON copied"))}
           >
-            Copy JSON
+            {plain ? "Copy settings as text" : "Copy JSON"}
           </button>
           <button className="btn ok" onClick={save}>
             Save
@@ -949,11 +951,13 @@ export function TeamSettingsModal({
             <input
               type="checkbox"
               data-setting-focus={t.id === crunchTargetId ? "" : undefined}
-              aria-label="Crunch all lanes"
+              aria-label={plain ? "Crunch mode" : "Crunch all lanes"}
               checked={t.vibeMode === true}
               onChange={(e) => patch(i, { vibeMode: e.target.checked })}
             />{" "}
-            Crunch all lanes: lanes act on their leans until there's a tryable build; stops only for deletes, releases, money, outward actions. Lanes with their own Crunch setting keep it (see the lane ⋯ menu).
+            {plain
+              ? "Crunch mode: agents go with their best choice until there is a build to try. They still stop for deletes, releases, money and anything sent outside. An area of work with its own Crunch setting keeps it."
+              : "Crunch all lanes: lanes act on their leans until there's a tryable build; stops only for deletes, releases, money, outward actions. Lanes with their own Crunch setting keep it (see the lane ⋯ menu)."}
           </label>
           <StudioSetting projectId={base.teams.find(team => team.id === t.id)?.id ?? ""}
             name={t.name || t.id} enabled={t.studioEnabled === true}
@@ -1006,7 +1010,7 @@ export function TeamSettingsModal({
               />
             </Field>
           </div>
-          <div className="field-label">TEAMS (id · name · aliases)</div>
+          <div className="field-label">{plain ? "AREAS OF WORK (id · name · other names)" : "TEAMS (id · name · aliases)"}</div>
           {t.lanes.map((l, k) => (
             <div key={k} className="row-lane">
               <input value={l.id} placeholder="id" onChange={(e) => patchLane(i, k, { id: e.target.value })} />
@@ -1022,7 +1026,7 @@ export function TeamSettingsModal({
             </div>
           ))}
           <button className="btn ghost small" onClick={() => patch(i, { lanes: [...t.lanes, { id: "", name: "" }] })}>
-            + lane
+            {plain ? "Add an area" : "+ lane"}
           </button>
           <div className="field-label" data-setting-id={i === 0 ? "path-matchers" : undefined}>PATH MATCHERS (folder segment; trailing - = prefix)</div>
           {t.paths.map((p, k) => (

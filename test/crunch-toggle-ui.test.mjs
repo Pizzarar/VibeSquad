@@ -19,8 +19,8 @@ test("CrunchToggle writes only vibeMode on the matching Squad and reads it live 
   assert.match(c, /useTeams\(\);[\s\S]*vibeMode === true/, "subscribes to the registry so the other surfaces re-render");
   assert.match(c, /setCrunchMode\(teamId, !on\)/, "click flips the current state");
   assert.match(c, /CRUNCH_LABEL = "Crunch all lanes"/, "Squad-level label is Crunch all lanes");
-  assert.match(c, /crunchOverrideSuffix\(crunchOverrideCount\(team\)\)/, "topbar shows lane override count");
-  assert.match(c, /`\$\{CRUNCH_LABEL\} \$\{state\}\$\{overPart\}`/, "chips show state + optional override count");
+  assert.match(c, /overCount = crunchOverrideCount\(team\);\s*const over = crunchOverrideSuffix\(overCount\)/, "topbar shows lane override count");
+  assert.match(c, /plain \? "Crunch mode" : CRUNCH_LABEL;[\s\S]*`\$\{name\} \$\{state\}\$\{plain \? "" : overPart\}`/, "chips show state + optional override count; the new look says Crunch mode");
   assert.match(c, /"aria-pressed": on/);
   assert.ok(!/opacity/.test(c), "dim by colour, never opacity");
 });
@@ -32,7 +32,7 @@ test("all three surfaces use the Crunch all lanes label and the shared state", (
   assert.ok(ade.includes("<ProjectTabs projectId={view.team.id}"), "Code|Storybook tabs intact");
   assert.ok(app.includes('<CrunchToggle key={props.squadId} teamId={props.squadId} variant="psycho" />'), "Psycho chip, always rendered");
   assert.ok(!app.includes("vibe-mode-chip") && !/Vibe mode/.test(app), "old one-way chip is gone");
-  assert.match(modal, /aria-label="Crunch all lanes"/);
+  assert.match(modal, /aria-label=\{plain \? "Crunch mode" : "Crunch all lanes"\}/);
   assert.match(modal, /checked=\{t\.vibeMode === true\}/, "same field");
   assert.match(modal, /Crunch all lanes: lanes act on their leans/);
   assert.ok(!/Vibe mode/.test(modal), "no stale 'Vibe mode' label");
@@ -108,6 +108,7 @@ export const resetTeamsToDisk = () => {};`,
     .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
     .replace(/from "react"/, `from ${JSON.stringify(hooksData)}`)
     .replace(/from "\.\/crunchMode"/, `from ${JSON.stringify(cmUrl)}`)
+    .replace(/from "\.\/useSkin"/, `from ${JSON.stringify(`data:text/javascript,${encodeURIComponent("export const useSkin = () => globalThis.__ctUiMock.skin === true;")}`)}`)
     .replace(/from "\.\/teams"/, `from ${JSON.stringify(teamsData)}`);
   const { CrunchToggle } = await import(`data:text/javascript;base64,${Buffer.from(ctCode).toString("base64")}`);
   const textOf = (el) => renderToStaticMarkup(el).replace(/<[^>]+>/g, "");
@@ -119,6 +120,14 @@ export const resetTeamsToDisk = () => {};`,
     assert.ok(!textOf(squadEl).includes("· VibeSquad"));
     assert.match(squadEl.props.title, /· VibeSquad:/);
     assert.equal(squadEl.props["aria-label"], "Crunch all lanes off (1 lane overrides) · VibeSquad");
+
+    // New look: plain name, and the areas with their own setting are named in the tooltip only.
+    globalThis.__ctUiMock.skin = true;
+    const plainEl = CrunchToggle({ teamId: "vs", variant: "boring" });
+    assert.equal(textOf(plainEl), "Crunch mode off");
+    assert.match(plainEl.props.title, /1 area has its own setting\. Click to turn on/);
+    assert.equal(textOf(CrunchToggle({ teamId: "vs", variant: "phone" })).includes("Crunch mode"), false, "the phone keeps its words");
+    globalThis.__ctUiMock.skin = false;
 
     // Desk/Usage page (showSquad true): appends "· <Squad>" and keeps override suffix.
     const deskEl = CrunchToggle({ teamId: "vs", variant: "boring", showSquad: true });

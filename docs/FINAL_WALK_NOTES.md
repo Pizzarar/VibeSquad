@@ -8,7 +8,7 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 
 ## Not walked
 - Decide in light: most clicks came back GONE (the test data's mock stream), so only the look was checked there
-- Top bar, More menu, left project rail, Settings and the chat column
+- The rail with folders in it (the test data has none), and most of the deeper Settings controls
 
 ## Fixed on this branch
 - Try, new build waiting and comparing (branch hub-final-walk-try, dark and light): every button did something. In src/ShellV2TryMonitor.tsx and src/shellV2TryMonitor.css: a mark's label near the right edge was cut and now moves in; comparing now names "This build" as well as "Last build"; Play no longer stops comparing; "N landed since the last build" is now "N changes since the last build"
@@ -57,6 +57,18 @@ Already labelled "Coming soon": Try > Live tuning; Blueprint > Open screen.
 ### Feature page: left
 - A reason written as free text ("Worker stopped responding") is shown as written; only known codes are reworded | plainOwnerReason, src/featureTimelineTiming.ts
 - Switching looks while a blocked item is listed keeps its earlier words until the next status update | src/ShellV2BuildTimelineStrip.tsx blockedWorkNeeds
+
+### Third walk: top bar, More menu, project rail, Settings, chat column (branch hub-walk-frame)
+Every top bar, More and rail control did something in dark and light. Walked at 1440x900 with the topbar and chat test data.
+Known false alarms here: pressing the page or section already open; Retry when the test data fails again; Changes in the chat tools draws an error because the test data has no list.
+Changed and tested (test/station-send-to-browser.test.mjs is new): Send to opens and says why it cannot send; "Crunch mode" in More; the network warning, Before you leave, While you were away and two Settings rows in plain words.
+Also fixed and tested in test/chat-mock-browser.test.mjs (dark and light): Settings > Done has dark text in light; a tool line under the pointer is readable (its words kept a muted colour on violet); Agent traffic shows names, or "Another agent" when the sender is not in the list; plain words in Secure input, Settings > Team and Settings > About.
+Left:
+- Chat | the Secure input menu item's tooltip still says "0600 temp file" | src/Composer.tsx:945, src/BoringComposerBar.tsx:48 | plain words in the new look (test/secret-input.test.mjs pins the Composer one)
+- Settings, Team | "Reset to disk" and the id, path and token fields are still technical | src/TeamSettingsModal.tsx | plain words in the new look
+- Settings, About | Unstick closes every other Node program on the computer, not only VibeSquad's; the text now says so | server/unstick.mjs:87 | decide whether it should ask first
+- Project rail | Delete folder uses the browser's own box | src/ShellV2ProjectRail.tsx | in-page confirm
+- Not walked: the rail on Home, the rail with folders, controls inside the other Settings sections, Apply to Promise in chat (shows on hover, the script could not reach it), Search chats
 
 ## Old cards
 - idea-3607 Darkroom "Make the N missing": the button, the list and the confirm step work. The Painting state was not checked.
