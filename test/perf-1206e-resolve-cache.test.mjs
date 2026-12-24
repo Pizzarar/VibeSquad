@@ -79,7 +79,7 @@ test('step 3: CommandPaletteHost builds no items while closed; WorkersTab reads 
   const src = fs.readFileSync(new URL('../src/CommandPalette.tsx', import.meta.url), 'utf8');
   const memo = src.slice(src.indexOf('const items = useMemo<PaletteItem[]>'));
   assert.match(memo.slice(0, 400), /if \(!paletteOpen\) return \[\];/, 'closed palette short-circuits before building items');
-  assert.match(memo, /\}, \[all, props\.members, props\.views, bindings, paletteOpen, q, storybookProbeRev, bound, cards, decisions, plans\]\);/);
+  assert.match(memo, /\}, \[all, props\.members, props\.views, bindings, paletteOpen, q, storybookProbeRev, bound, cards, decisions, plans, plain\]\);/);
   const ctx = fs.readFileSync(new URL('../src/BoringContextPanel.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(ctx, /usePaseo|[^.]resolve\(/, 'no whole-roster subscription or re-resolve in the context panel');
   assert.match(ctx, /useLaneMembers\(laneId\)/);
