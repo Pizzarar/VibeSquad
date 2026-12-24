@@ -5,7 +5,7 @@
 // (`waiting-merge`); a unit that fails twice is parked, one that needs a decision goes to needs-owner, and the loop moves
 // on. Authority is the project's controller-run id (F2): a missing or replaced id stops the tick (CONTROLLER_STALE).
 import { execFileSync } from "node:child_process";
-import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { writeFileAtomic } from "./brief-write.mjs";
@@ -14,9 +14,9 @@ import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { recordWorkSpend, requiresSeparateAuthority } from "./studio-allocator.mjs";
 import {
   assertRunId, assertWaveStoreReady, assertWaveWorkPromise, checkWaveStoreReady, createWork, dispatchUnit,
-  getWaveMigrationStatus, getWork, listWork, mutateWave, mutateWaveUnitOk, privateTeamsFile, projectPause,
+  getWaveMigrationStatus, getWork, listWork, mutateWave, mutateWaveUnitOk, ownerOkValid, privateTeamsFile, projectPause,
   readSchedulerState, registryNames, resetWaveUnitEpoch, retireWork, retryPendingSpawnCancel, setControllerRun,
-  storedRunId, teams,
+  signWaveOwnerOk, storedRunId, teams, WAVE_OWNER_OK_REFUSAL,
 } from "./studio-scheduler.mjs";
 import { draftWavePromise } from "./proposals.mjs";
 import { laneControllerOf, patchTeamsRegistryAsync, planTeamsPatch, vibesquadHome } from "./teams-file.mjs";
@@ -470,20 +470,9 @@ export async function removeWave(project, opts = {}) {
 // The ok is bound to the unit's terms, bindEpoch, and the wave's base and integration branch with an HMAC under the
 // per-install local token (brief is intentionally left unbound per idea-3412). A hand-edited ownerOk, an ok copied from
 // another unit or wave, or a goal/branch/files/epoch edit after the ok no longer verifies, so the unit waits again.
-const okPayload = (wave, u, ok) => JSON.stringify([wave.project.toLowerCase(), wave.wave, wave.base,
-  wave.integrationBranch, u.id, u.bindEpoch ?? 0, u.goal, u.branch, u.files, u.doneCheck, depsOf(u), ok.by, ok.at, ok.quote]);
+// Shared ownerOkValid lives in studio-scheduler.mjs so tick, grant, hook, and merge all run the exact same check.
 const okKey = opts => readLocalToken(localTokenPath(home(opts)));
-const sign = (key, payload) => createHmac("sha256", key).update(payload).digest("hex");
-
-export function ownerOkValid(wave, u, opts = {}) {
-  if (u?.ownerOkStale) return false;
-  const ok = u.ownerOk;
-  if (!ok || typeof ok !== "object" || typeof ok.sig !== "string" || !/^[0-9a-f]{64}$/.test(ok.sig)) return false;
-  const key = okKey(opts);
-  if (!key) return false;
-  const want = Buffer.from(sign(key, okPayload(wave, u, ok)), "hex");
-  return timingSafeEqual(want, Buffer.from(ok.sig, "hex"));
-}
+export { ownerOkValid };
 
 const AGENT_ENV = ["VS_AGENT_ID", "PASEO_AGENT_ID", "VS_AGENT_TOKEN"];
 /** Owner proof for the ok setter: not an agent shell, and the per-install local token is readable for this home. */
@@ -510,7 +499,7 @@ export async function setUnitOwnerOk(project, unitId, ok, opts = {}) {
   const key = okKey(opts);
   const { wave } = await withWaveMutex(keyOf(project), () => mutateWaveUnitOk(project, unitId, value, {
     ...opts,
-    signOk: (w, u, v) => ({ ...v, sig: sign(key, okPayload(w, u, v)) }),
+    signOk: (w, u, v) => ({ ...v, sig: signWaveOwnerOk(key, w, u, v) }),
     onEvent: (w, u, ts) => pushEvent(w, { ts, unit: u.id, event: value ? "owner-ok" : "owner-ok-cleared", by: value?.by ?? null, bindEpoch: u.bindEpoch }),
   }));
   return wave;
@@ -539,7 +528,7 @@ export async function resetWaveUnit(project, unitId, opts = {}) {
         waveFail(`branch ${newBranch} already exists; reset needs a fresh branch name`, "BRANCH_EXISTS", 409);
     },
     beforeBump: (w, u) => ({ okWasValid: ownerOkValid(w, u, opts) }),
-    resignOk: (w, u, ctx) => (ctx?.okWasValid ? { ...u.ownerOk, sig: sign(key, okPayload(w, u, u.ownerOk)) } : u.ownerOk),
+    resignOk: (w, u, ctx) => (ctx?.okWasValid ? { ...u.ownerOk, sig: signWaveOwnerOk(key, w, u, u.ownerOk) } : u.ownerOk),
     onEvent: (w, u, ts, { oldBranch }) => pushEvent(w, { ts, unit: u.id, event: "reset", from: oldBranch, branch: newBranch, bindEpoch: u.bindEpoch }),
   }));
   return wave;
@@ -832,7 +821,7 @@ async function runTick(project, opts) {
     let next = null;
     for (const u of wave.units) {
       if (!["pending", "running"].includes(u.status)) continue;
-      const waiting = !ownerOkValid(wave, u, opts) ? "waiting-ok"
+      const waiting = !ownerOkValid(wave, u, opts) ? WAVE_OWNER_OK_REFUSAL
         : depsOf(u).some(d => { const sha = refSha(git, d); return !sha || !isAncestor(git, sha, intTip); }) ? "waiting-merge"
           : null;
       if (waiting) {
@@ -999,9 +988,9 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
     const preState = readSchedulerState(opts);
     try {
       requireRun(project, wave, preState);
-      assertWaveWorkPromise(preState, preState.work?.[u.workId], undefined, { stage: "merge", targetBranch: target, homeDir: opts.homeDir });
+      assertWaveWorkPromise(preState, preState.work?.[u.workId], undefined, { stage: "merge", targetBranch: target, homeDir: opts.homeDir, requireOwnerOk: true });
     } catch (e) {
-      if (["WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_EPOCH_MISSING", "WAVE_SPAWN_UNSETTLED", "WAVE_WORK_MISSING"].includes(e?.code)) {
+      if (["WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_EPOCH_MISSING", "WAVE_SPAWN_UNSETTLED", "WAVE_WORK_MISSING", WAVE_OWNER_OK_REFUSAL].includes(e?.code)) {
         return { stop: e.code, at: "merge" };
       }
       if (e?.code === "PROMISE_STALE") return toOwner("needs-owner", "PROMISE_STALE");
@@ -1010,8 +999,8 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
     }
     const curWave = preState.waves?.[projectKey];
     const curUnit = curWave?.units?.find(x => x.id === u.id);
-    if (!curWave || !curUnit || !ownerOkValid(curWave, curUnit, opts)) {
-      return { stop: "waiting-ok", at: "merge" };
+    if (!curWave || !curUnit) {
+      return { stop: WAVE_OWNER_OK_REFUSAL, at: "merge" };
     }
     if (!bootId) return { stop: "BOOT_ID_REQUIRED", at: "merge" };
     if (curUnit?.mergeIntent) return { stop: "MERGE_IN_PROGRESS", at: "merge" };
@@ -1038,8 +1027,7 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
       await updateWaveState(project, "wave-merge-open", opts, (w, state) => {
         if (!w) waveFail("no wave for project", "NO_WAVE", 404);
         requireRun(project, w, state);
-        const { unit } = assertWaveWorkPromise(state, state.work?.[u.workId], undefined, { stage: "merge", targetBranch: target, homeDir: opts.homeDir });
-        if (!ownerOkValid(w, unit, opts)) waveFail("owner ok is missing or stale", "waiting-ok", 409);
+        const { unit } = assertWaveWorkPromise(state, state.work?.[u.workId], undefined, { stage: "merge", targetBranch: target, homeDir: opts.homeDir, requireOwnerOk: true });
         if (unit.mergeIntent) waveFail("merge already in progress", "MERGE_IN_PROGRESS", 409);
         mergeIntent = {
           id: mergeIntentId,
@@ -1256,18 +1244,55 @@ export async function reconcileWavesOnBoot(opts = {}) {
               ? agents.find(a => a?.labels?.["vs.scheduler-attempt"] === claim.id)
               : null;
             if (match?.id) {
-              // C2: roster has matching agent -> bind step.agentId and clear spawnClaim.
+              // C2: roster has matching agent -> bind step.agentId only if ownerOk + epoch + work binding are still valid;
+              // otherwise refuse to bind, mark cancelPending, and cancel the late agent (fail closed).
+              let bindRefusal = null;
               await updateWaveState(project, "wave-reconcile-spawn-bind", opts, (w, st) => {
                 const u = w?.units?.find(x => x.id === unitSnap.id);
                 if (!u || u.spawnClaim?.id !== claim.id) return w;
                 const row = st.work?.[claim.workId];
                 const step = row?.dispatch?.attempts?.find(a => a.id === claim.id);
+                const ts = now(opts);
+                try {
+                  assertWaveWorkPromise(st, row, u, { targetBranch: w.integrationBranch, homeDir: opts.homeDir, requireOwnerOk: true });
+                  if (u.bindEpoch !== claim.epoch) {
+                    const err = new Error("wave unit bindEpoch moved since spawnClaim");
+                    err.code = "WAVE_EPOCH_STALE";
+                    throw err;
+                  }
+                } catch (err) {
+                  bindRefusal = err?.code || "WAVE_EPOCH_STALE";
+                  u.spawnClaim = {
+                    ...claim,
+                    status: "cancel-pending",
+                    cancelPending: true,
+                    lateAgentId: match.id,
+                    refusalCode: bindRefusal,
+                    cancelRequestedAt: ts,
+                    cancelAttempts: 0,
+                    lastCancelError: null,
+                  };
+                  if (step) {
+                    step.settleRefused = { code: bindRefusal, agentId: match.id, at: ts };
+                  }
+                  return w;
+                }
                 if (step && !step.agentId) step.agentId = match.id;
-                u.lastClearedSpawnClaim = { ...claim, clearedAt: now(opts), reason: "boot-reconcile-bound", agentId: match.id };
+                u.lastClearedSpawnClaim = { ...claim, clearedAt: ts, reason: "boot-reconcile-bound", agentId: match.id };
                 u.spawnClaim = null;
                 return w;
               });
-              report.actions.push({ project, unit: unitSnap.id, code: "C2_SPAWN_BOUND", claimId: claim.id, agentId: match.id });
+              if (bindRefusal) {
+                await retryPendingSpawnCancel(project, unitSnap.id, {
+                  ...opts,
+                  backend: opts.backend,
+                  withWaveMutex: (_k, fn) => fn(),
+                });
+                report.ok = false;
+                report.errors.push({ project, unit: unitSnap.id, code: bindRefusal, status: 409, claimId: claim.id, agentId: match.id });
+              } else {
+                report.actions.push({ project, unit: unitSnap.id, code: "C2_SPAWN_BOUND", claimId: claim.id, agentId: match.id });
+              }
             } else if (!rErr && isRunnerProvenDead(claim.runnerInstance, readRunnerInstance(opts), opts)) {
               // C3: empty roster + creator runner proven dead -> pop unsettled step and clear spawnClaim.
               await updateWaveState(project, "wave-reconcile-spawn-pop", opts, (w, st) => {

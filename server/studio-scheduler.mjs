@@ -7,7 +7,8 @@ import { reviewFamilyOf } from "./review-writer.mjs";
 import { routeTierOf } from "./spawn-route.mjs";
 import { STAKES_VALUES } from "./risk-classifier.mjs";
 import { requiresSeparateAuthority, checkStudioSpawnGate, reconcileSlots, validateWorkLimits, checkActiveCapacity } from "./studio-allocator.mjs";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { readdirSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -91,11 +92,35 @@ export function isWaveWork(state, w, opts = {}) {
   return Boolean(wave && Array.isArray(wave.units) && wave.units.some(u => u.workId === w.workId));
 }
 
+const waveDepsOf = u => u?.dependsOnMerge == null ? [] : Array.isArray(u.dependsOnMerge) ? u.dependsOnMerge : [u.dependsOnMerge];
+export const waveOwnerOkPayload = (wave, u, ok) => JSON.stringify([wave.project.toLowerCase(), wave.wave, wave.base,
+  wave.integrationBranch, u.id, u.bindEpoch ?? 0, u.goal, u.branch, u.files, u.doneCheck, waveDepsOf(u), ok.by, ok.at, ok.quote]);
+const waveOwnerOkKey = opts => readLocalToken(localTokenPath(home(opts)));
+export const signWaveOwnerOk = (key, wave, u, ok) => createHmac("sha256", key).update(waveOwnerOkPayload(wave, u, ok)).digest("hex");
+
+export const WAVE_OWNER_OK_REFUSAL = "waiting-ok";
+
+export function ownerOkValid(wave, u, opts = {}) {
+  if (!wave || !u || u.ownerOkStale) return false;
+  const ok = u.ownerOk;
+  if (!ok || typeof ok !== "object" || typeof ok.sig !== "string" || !/^[0-9a-f]{64}$/.test(ok.sig)) return false;
+  const key = waveOwnerOkKey(opts);
+  if (!key) return false;
+  const want = Buffer.from(signWaveOwnerOk(key, wave, u, ok), "hex");
+  return timingSafeEqual(want, Buffer.from(ok.sig, "hex"));
+}
+
+export function assertWaveOwnerOk(wave, u, opts = {}) {
+  if (!ownerOkValid(wave, u, opts)) refuseDispatch(WAVE_OWNER_OK_REFUSAL, "owner ok is missing or stale");
+  return true;
+}
+
 /**
  * Single-store wave promise/epoch CAS check (H4, M1, L2).
  * Called at grant (dispatchGrant/dispatchUnit), hook (before("agent.create") / checkStudioSpawnGate), and merge.
  * Refuses superseded work rows (WAVE_WORK_SUPERSEDED), missing epoch (WAVE_EPOCH_MISSING), stale epoch
- * (WAVE_EPOCH_STALE), mismatched promiseRef (PROMISE_STALE), and (when attemptId is provided) mismatched spawnClaim.
+ * (WAVE_EPOCH_STALE), mismatched promiseRef (PROMISE_STALE), invalid/stale/missing ownerOk (waiting-ok when
+ * requireOwnerOk is set), and (when attemptId is provided) mismatched spawnClaim.
  */
 export function assertWaveWorkPromise(state, w, unit, opts = {}) {
   if (!w) refuseDispatch("WAVE_WORK_MISSING");
@@ -113,6 +138,7 @@ export function assertWaveWorkPromise(state, w, unit, opts = {}) {
   if (u.workId && u.workId !== w.workId) refuseDispatch("WAVE_WORK_SUPERSEDED");
   const expectedPromise = u.promiseRef ?? resolved.wave?.promiseRef ?? null;
   if (expectedPromise && w.promiseRef !== expectedPromise) refuseDispatch("PROMISE_STALE");
+  if (opts.requireOwnerOk) assertWaveOwnerOk(resolved.wave, u, opts);
   if (opts.attemptId != null || opts.checkSpawnClaim) {
     const claim = u.spawnClaim;
     if (!claim || claim.id !== opts.attemptId || claim.workId !== w.workId) refuseDispatch("DISPATCH_STALE");
@@ -1696,7 +1722,7 @@ export function waveChainTo(state, w, targetSha, targetBranch, base) {
 
 function dispatchGrant(w, cfg, opts, profile, stakes, targetBranch, state, runId) {
   checkRunId(state, w.project, runId);
-  if (isWaveWork(state, w, { targetBranch })) assertWaveWorkPromise(state, w, undefined, { targetBranch, homeDir: opts.homeDir });
+  if (isWaveWork(state, w, { targetBranch })) assertWaveWorkPromise(state, w, undefined, { targetBranch, homeDir: opts.homeDir, requireOwnerOk: true });
   const gate = checkStudioSpawnGate({ ...opts, state, team: w.project, lane: w.lane, workId: w.workId,
     role: "worker", profile, tier: profile ? routeTierOf(profile, stakes) : undefined,
     kind: w.kind, promiseRef: w.promiseRef, action: "merge", targetBranch });
@@ -1890,7 +1916,7 @@ export async function dispatchUnit(workId, input, opts) {
       if ((pending || replay) && (last.runId ?? null) !== (input.runId ?? null)) refuseDispatch("CONTROLLER_STALE");
       if (pending || replay) return { d: prev, step: last, claim: null };
       const waveMode = isWaveWork(state, w, { targetBranch });
-      const waveUnit = waveMode ? assertWaveWorkPromise(state, w, undefined, { targetBranch, homeDir: opts.homeDir }).unit : null;
+      const waveUnit = waveMode ? assertWaveWorkPromise(state, w, undefined, { targetBranch, homeDir: opts.homeDir, requireOwnerOk: true }).unit : null;
       if (waveUnit?.spawnClaim) refuseDispatch("WAVE_SPAWN_UNSETTLED");
       if (waveUnit?.mergeIntent) refuseDispatch("MERGE_IN_PROGRESS");
       const reset = w.dispatchReset;
@@ -1993,7 +2019,7 @@ export async function dispatchUnit(workId, input, opts) {
       await withMutex(projectKey, () => update((w, state, _cfg, ts) => {
         if (claim) {
           try {
-            const { unit } = assertWaveWorkPromise(state, w, undefined, { targetBranch, homeDir: opts.homeDir });
+            const { unit } = assertWaveWorkPromise(state, w, undefined, { targetBranch, homeDir: opts.homeDir, requireOwnerOk: true });
             if (unit.bindEpoch !== claim.epoch) refuseDispatch("WAVE_EPOCH_STALE");
             if (unit.spawnClaim?.id !== claim.id) refuseDispatch("DISPATCH_STALE");
             current(w).agentId = created.id;

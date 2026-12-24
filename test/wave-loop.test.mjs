@@ -883,7 +883,7 @@ test("raced checkout between pre-check and update-ref keeps tip, sets INTEGRATIO
   assert.equal(readFileSync(markerFile, "utf8"), "do not reset this worktree!\n");
 });
 
-test("update-ref uses single start/verify/update/delete/prepare/commit transaction; verify/abort/update cannot split", async t => {
+test("update-ref uses single start/update/delete/prepare/commit transaction; update/delete cannot split", async t => {
   const f = b3Fixture(t, { units: 1 });
   await ready(f);
 
@@ -1193,7 +1193,7 @@ test("crash C6: boot reconcile deletes guard, sees ref == fromSha, clears mergeI
   assert.equal(f.unit("u1").status, "running");
 });
 
-test("crash C7: replay of pending update-ref --stdin after boot abort deletes guard fails verify and leaves fromSha", async t => {
+test("crash C7: replay of pending update-ref --stdin after boot abort deletes guard fails expected-old delete and leaves fromSha", async t => {
   const f = b3Fixture(t, { units: 1 });
   await ready(f);
   const { tip: toSha } = makeUnitCommit(f, f.unitDefs[0].branch);

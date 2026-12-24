@@ -2,6 +2,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -23,6 +24,7 @@ import {
   resetWaveUnitEpoch,
   schedulerStatus,
   setControllerRun,
+  signWaveOwnerOk,
   waveChainTo,
 } from "../server/studio-scheduler.mjs";
 import {
@@ -30,6 +32,7 @@ import {
   mergeUnit,
   ownerOkValid,
   readWave,
+  reconcileWavesOnBoot,
   removeWave,
   resetWaveUnit,
   setUnitOwnerOk,
@@ -39,6 +42,9 @@ import {
   waveStatus,
 } from "../server/wave-loop.mjs";
 import { LOCAL_TOKEN_HEADER, localTokenPath, readLocalToken } from "../server/local-token.mjs";
+import { getLocalToken } from "../server/auth.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { commandScheduler, parseArgs } from "../cli/vs.mjs";
 import { waveFixture, WAVE_PROJECT } from "../scripts/wave-loop-scenario.mjs";
 import {
   checkActiveCapacity,
@@ -128,9 +134,14 @@ function makeFixture(t, { maxUsd = null } = {}) {
 }
 
 async function seedWaveAndUnit(opts, baseSha, { bindEpoch = 1, promiseRef = PROMISE_REF } = {}) {
+  const tokenFile = localTokenPath(opts.homeDir);
+  if (!existsSync(tokenFile)) {
+    writeFileSync(tokenFile, "a".repeat(64) + "\n", { mode: 0o600 });
+  }
+  const token = readLocalToken(tokenFile);
   const runId = await setControllerRun(PROJECT, "mint", opts);
   await mutateWave("wave-seed", PROJECT, opts, (state) => {
-    state.waves[PROJECT] = {
+    const wave = {
       wave: WAVE,
       project: PROJECT,
       lane: LANE,
@@ -145,7 +156,7 @@ async function seedWaveAndUnit(opts, baseSha, { bindEpoch = 1, promiseRef = PROM
           branch: "u1-branch",
           files: ["README.md"],
           doneCheck: "",
-          ownerOk: { by: "owner", at: "2026-12-24T00:00:00.000Z", quote: "ok", sig: "0".repeat(64) },
+          ownerOk: null,
           promiseRef,
           status: "running",
           bindEpoch,
@@ -154,6 +165,9 @@ async function seedWaveAndUnit(opts, baseSha, { bindEpoch = 1, promiseRef = PROM
         },
       ],
     };
+    const ok = { by: "owner", at: "2026-12-24T00:00:00.000Z", quote: "ok" };
+    wave.units[0].ownerOk = { ...ok, sig: signWaveOwnerOk(token, wave, wave.units[0], ok) };
+    state.waves[PROJECT] = wave;
   });
   const work = await createWork({
     project: PROJECT,
@@ -455,6 +469,14 @@ test("before(agent.create) hook checks epoch/claim via mutate() without entering
   const rebound = await rebindWaveUnit(PROJECT, "u1", {
     work: { nextAction: "Implement u1 after mid-spawn ok", state: "active" },
   }, opts);
+  await mutateWave("wave-sign-rebound-ok", PROJECT, opts, (state) => {
+    const w = state.waves[PROJECT];
+    const u = w.units[0];
+    const token = readLocalToken(localTokenPath(opts.homeDir));
+    const ok = { by: "owner", at: "2026-12-24T00:00:01.000Z", quote: "ok after rebind" };
+    u.ownerOk = { ...ok, sig: signWaveOwnerOk(token, w, u, ok) };
+    delete u.ownerOkStale;
+  });
   await assert.rejects(
     () => dispatchUnit(rebound.work.workId, {
       targetBranch: INTEGRATION,
@@ -1442,4 +1464,778 @@ test("L1: wave migration tests use vendored fixture under test/fixtures/ and nev
     false,
     "live wave source constant must be removed in favor of VENDORED_WAVE_FIXTURE",
   );
+});
+
+async function startDispatchTestServer(t, { repoDir, homeDir, teamsConfig, authorizePromiseFn, spawnWorker, backend }) {
+  const token = getLocalToken();
+  writeFileSync(localTokenPath(homeDir), token + "\n", { mode: 0o600 });
+  const api = createVibesquadMiddleware(repoDir, {
+    homeDir,
+    teamsConfig,
+    authorizePromiseFn,
+    backend: backend ?? { listAgents: async () => [], hookHost: async () => true },
+    spawnWorker,
+  });
+  const server = http.createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return { port: server.address().port, token };
+}
+
+async function seedMigratedStaleOkFixture(t) {
+  const fx = makeFixture(t);
+  const { homeDir, baseSha, opts } = fx;
+  const statePath = path.join(homeDir, "studio-scheduler", "state.json");
+  const legacyWaveFile = wavePath(PROJECT, opts);
+  mkdirSync(path.dirname(legacyWaveFile), { recursive: true });
+  const token = getLocalToken();
+  writeFileSync(localTokenPath(homeDir), token + "\n", { mode: 0o600 });
+
+  const okAt = "2026-12-20T00:00:00.000Z";
+  const okQuote = "legacy pre-epoch ok";
+  const preEpochWave = {
+    wave: WAVE,
+    project: PROJECT,
+    lane: LANE,
+    base: baseSha,
+    integrationBranch: INTEGRATION,
+    promiseRef: PROMISE_REF,
+    runId: "run-legacy",
+    units: [
+      {
+        id: "u1",
+        goal: "Legacy unit",
+        branch: "u1-branch",
+        files: ["README.md"],
+        doneCheck: "",
+        ownerOk: null,
+        promiseRef: PROMISE_REF,
+        status: "running",
+        workId: "wrk_legacy_a1b2c3",
+      },
+    ],
+    events: [],
+  };
+  const okObj = { by: "owner", at: okAt, quote: okQuote };
+  const realSig = signWaveOwnerOk(token, preEpochWave, { ...preEpochWave.units[0], bindEpoch: 0 }, okObj);
+  preEpochWave.units[0].ownerOk = { ...okObj, sig: realSig };
+  writeFileSync(legacyWaveFile, JSON.stringify(preEpochWave));
+
+  writeFileSync(statePath, JSON.stringify({
+    projects: { [PROJECT]: { project: PROJECT, posture: "maintain", controllerRun: { runId: "run-legacy", mintedAt: okAt } } },
+    work: {
+      wrk_legacy_a1b2c3: {
+        workId: "wrk_legacy_a1b2c3",
+        project: PROJECT,
+        lane: LANE,
+        kind: "deliver",
+        promiseRef: PROMISE_REF,
+        authRevision: 1,
+        targetSha: baseSha,
+        nextAction: "Legacy unit",
+        dependencies: [],
+        checkpoints: [],
+        writerProvenance: [],
+        state: "active",
+        directionRef: `wave:${WAVE}/u1`,
+      },
+    },
+    events: [],
+    opLog: {},
+    opOrder: [],
+    pending: {},
+  }));
+
+  const mig = await migrateWaveState(opts);
+  assert.equal(mig.changed, true);
+  const st = readSchedulerState(opts);
+  assert.equal(st.waves[PROJECT].units[0].ownerOkStale, true);
+  assert.equal(ownerOkValid(st.waves[PROJECT], st.waves[PROJECT].units[0], opts), false);
+  return { ...fx, workId: "wrk_legacy_a1b2c3", runId: "run-legacy" };
+}
+
+test("H1(a): migrated stale-ok and missing-ok wave rows are refused at dispatchUnit and HTTP POST /work/:id/dispatch with waiting-ok", async (t) => {
+  const { repoDir, homeDir, unitCwd, opts, workId, runId } = await seedMigratedStaleOkFixture(t);
+  let spawnCount = 0;
+  const spawnWorker = async () => {
+    spawnCount++;
+    return { id: "agent-should-not-spawn" };
+  };
+
+  // 1) dispatchUnit refuses migrated stale-ok row with waiting-ok (409) and never spawns.
+  await assert.rejects(
+    () => dispatchUnit(workId, { targetBranch: INTEGRATION, cwd: unitCwd, runId }, {
+      ...opts,
+      spawnWorker,
+      backend: {},
+    }),
+    (err) => err?.code === "waiting-ok" && err?.status === 409 && err?.spawnRefused === true,
+  );
+  assert.equal(spawnCount, 0);
+
+  // 2) HTTP POST /__vibesquad/scheduler/work/:id/dispatch through real middleware refuses stale-ok row with 409 waiting-ok.
+  const { port, token } = await startDispatchTestServer(t, {
+    repoDir,
+    homeDir,
+    teamsConfig: opts.teamsConfig,
+    authorizePromiseFn: opts.authorizePromiseFn,
+    spawnWorker,
+  });
+  const resStale = await fetch(`http://127.0.0.1:${port}/__vibesquad/scheduler/work/${workId}/dispatch`, {
+    method: "POST",
+    headers: { "content-type": "application/json", [LOCAL_TOKEN_HEADER]: token },
+    body: JSON.stringify({ cwd: unitCwd, targetBranch: INTEGRATION, runId }),
+  });
+  const bodyStale = await resStale.json();
+  assert.equal(resStale.status, 409, JSON.stringify(bodyStale));
+  assert.equal(bodyStale.ok, false);
+  assert.equal(bodyStale.code, "waiting-ok");
+  assert.equal(spawnCount, 0);
+
+  // 3) Missing ownerOk (ownerOk: null) is also refused at both dispatchUnit and HTTP POST /work/:id/dispatch with waiting-ok.
+  await mutateWave("wave-clear-ok-direct", PROJECT, opts, (state) => {
+    state.waves[PROJECT].units[0].ownerOk = null;
+    delete state.waves[PROJECT].units[0].ownerOkStale;
+  });
+  await assert.rejects(
+    () => dispatchUnit(workId, { targetBranch: INTEGRATION, cwd: unitCwd, runId }, {
+      ...opts,
+      spawnWorker,
+      backend: {},
+    }),
+    (err) => err?.code === "waiting-ok" && err?.status === 409 && err?.spawnRefused === true,
+  );
+  const resMissing = await fetch(`http://127.0.0.1:${port}/__vibesquad/scheduler/work/${workId}/dispatch`, {
+    method: "POST",
+    headers: { "content-type": "application/json", [LOCAL_TOKEN_HEADER]: token },
+    body: JSON.stringify({ cwd: unitCwd, targetBranch: INTEGRATION, runId }),
+  });
+  const bodyMissing = await resMissing.json();
+  assert.equal(resMissing.status, 409, JSON.stringify(bodyMissing));
+  assert.equal(bodyMissing.ok, false);
+  assert.equal(bodyMissing.code, "waiting-ok");
+  assert.equal(spawnCount, 0);
+});
+
+test("H1(b): before(agent.create) hook refuses spawn for stale-ok and missing-ok wave rows with waiting-ok", async (t) => {
+  const { opts, workId, runId } = await seedMigratedStaleOkFixture(t);
+
+  // Seed an open dispatch attempt + matching spawnClaim so we also test the opts.dispatchAttempt hook branch.
+  const attemptId = "att-stale-ok-1";
+  await mutateWave("wave-seed-attempt", PROJECT, opts, (state) => {
+    const w = state.work[workId];
+    w.dispatch = {
+      cwd: "/tmp/unused",
+      targetBranch: INTEGRATION,
+      revision: 1,
+      targetSha: w.targetSha,
+      nextAction: w.nextAction,
+      branch: "u1-branch",
+      base: w.targetSha,
+      attempts: [{ id: attemptId, profile: "Implement", tip: w.targetSha, ts: "2026-12-24T00:00:00.000Z", runId }],
+    };
+    state.waves[PROJECT].units[0].spawnClaim = {
+      id: attemptId,
+      workId,
+      epoch: 0,
+      claimedAt: "2026-12-24T00:00:00.000Z",
+    };
+  });
+
+  // Stale-ok: both dispatchAttempt and explicit workId hook checks refuse with waiting-ok.
+  await assert.rejects(
+    () => assertStudioSpawnLocked({
+      ...opts,
+      team: PROJECT,
+      lane: LANE,
+      role: "worker",
+      profile: "Implement",
+      workId,
+      promiseRef: PROMISE_REF,
+      dispatchAttempt: attemptId,
+      controllerRun: runId,
+    }),
+    (err) => err?.code === "waiting-ok" && err?.status === 409 && err?.spawnRefused === true,
+  );
+  await assert.rejects(
+    () => assertStudioSpawnLocked({
+      ...opts,
+      team: PROJECT,
+      lane: LANE,
+      role: "worker",
+      profile: "Implement",
+      workId,
+      promiseRef: PROMISE_REF,
+      targetBranch: INTEGRATION,
+    }),
+    (err) => err?.code === "waiting-ok" && err?.status === 409 && err?.spawnRefused === true,
+  );
+
+  // Missing-ok (ownerOk: null): both hook branches refuse with waiting-ok.
+  await mutateWave("wave-clear-ok-hook", PROJECT, opts, (state) => {
+    state.waves[PROJECT].units[0].ownerOk = null;
+    delete state.waves[PROJECT].units[0].ownerOkStale;
+  });
+  await assert.rejects(
+    () => assertStudioSpawnLocked({
+      ...opts,
+      team: PROJECT,
+      lane: LANE,
+      role: "worker",
+      profile: "Implement",
+      workId,
+      promiseRef: PROMISE_REF,
+      dispatchAttempt: attemptId,
+      controllerRun: runId,
+    }),
+    (err) => err?.code === "waiting-ok" && err?.status === 409 && err?.spawnRefused === true,
+  );
+  const gate = await checkStudioSpawnGateLocked({
+    ...opts,
+    team: PROJECT,
+    lane: LANE,
+    role: "worker",
+    profile: "Implement",
+    workId,
+    promiseRef: PROMISE_REF,
+    targetBranch: INTEGRATION,
+  });
+  assert.equal(gate.allowed, false);
+  assert.equal(gate.code, "waiting-ok");
+});
+
+test("H1(c): wave unit with a fresh valid ownerOk dispatches via dispatchUnit, HTTP POST /work/:id/dispatch, and passes the spawn hook", async (t) => {
+  const { repoDir, homeDir, unitCwd, opts, runId } = await seedMigratedStaleOkFixture(t);
+
+  // Grant a fresh owner ok (clears ownerOkStale, bumps bindEpoch -> 1, signs new HMAC).
+  await setUnitOwnerOk(PROJECT, "u1", { by: "owner", quote: "fresh ok" }, opts);
+  const freshEpoch = readSchedulerState(opts).waves[PROJECT].units[0].bindEpoch;
+  assert.equal(freshEpoch, 1);
+
+  const freshWork = await createWork({
+    project: PROJECT,
+    lane: LANE,
+    kind: "deliver",
+    promiseRef: PROMISE_REF,
+    state: "active",
+    nextAction: "Legacy unit with fresh ok",
+    directionRef: `wave:${WAVE}/u1`,
+    waveRef: `wave:${WAVE}/u1`,
+    bindEpoch: freshEpoch,
+  }, opts);
+  await mutateWave("wave-link-fresh", PROJECT, opts, (state) => {
+    state.waves[PROJECT].units[0].workId = freshWork.workId;
+  });
+
+  // 1) dispatchUnit grants and passes the spawn hook inside spawnWorker.
+  let hookPassed = false;
+  await assert.rejects(
+    () => dispatchUnit(freshWork.workId, { targetBranch: INTEGRATION, cwd: unitCwd, runId }, {
+      ...opts,
+      spawnWorker: async (args) => {
+        const allowedId = await assertStudioSpawnLocked({
+          ...opts,
+          team: PROJECT,
+          lane: LANE,
+          role: "worker",
+          profile: "Implement",
+          workId: freshWork.workId,
+          promiseRef: PROMISE_REF,
+          dispatchAttempt: args.labels["vs.scheduler-attempt"],
+          controllerRun: runId,
+        });
+        assert.equal(allowedId, freshWork.workId);
+        hookPassed = true;
+        return { id: "agent-fresh-1" };
+      },
+      backend: {
+        waitForFinish: async () => { throw Object.assign(new Error("STOP_AFTER_GRANT"), { code: "STOP_AFTER_GRANT" }); },
+      },
+    }),
+    (err) => err?.code === "STOP_AFTER_GRANT",
+  );
+  assert.equal(hookPassed, true);
+
+  // 2) HTTP POST /__vibesquad/scheduler/work/:id/dispatch succeeds for a fresh valid ok row.
+  await setUnitOwnerOk(PROJECT, "u1", { by: "owner", quote: "fresh ok for http" }, opts);
+  const httpEpoch = readSchedulerState(opts).waves[PROJECT].units[0].bindEpoch;
+  const httpWork = await createWork({
+    project: PROJECT,
+    lane: LANE,
+    kind: "deliver",
+    promiseRef: PROMISE_REF,
+    state: "active",
+    nextAction: "HTTP fresh ok unit",
+    directionRef: `wave:${WAVE}/u1`,
+    waveRef: `wave:${WAVE}/u1`,
+    bindEpoch: httpEpoch,
+  }, opts);
+  await mutateWave("wave-link-http", PROJECT, opts, (state) => {
+    state.waves[PROJECT].units[0].workId = httpWork.workId;
+  });
+
+  let httpSpawned = false;
+  const { port, token } = await startDispatchTestServer(t, {
+    repoDir,
+    homeDir,
+    teamsConfig: opts.teamsConfig,
+    authorizePromiseFn: opts.authorizePromiseFn,
+    spawnWorker: async () => {
+      httpSpawned = true;
+      return { id: "agent-http-fresh-1" };
+    },
+    backend: {
+      hookHost: async () => true,
+      waitForFinish: async () => { throw Object.assign(new Error("STOP_HTTP_GRANT"), { code: "STOP_HTTP_GRANT" }); },
+    },
+  });
+  const res = await fetch(`http://127.0.0.1:${port}/__vibesquad/scheduler/work/${httpWork.workId}/dispatch`, {
+    method: "POST",
+    headers: { "content-type": "application/json", [LOCAL_TOKEN_HEADER]: token },
+    body: JSON.stringify({ cwd: unitCwd, targetBranch: INTEGRATION, runId }),
+  });
+  // spawnWorker ran and settled; waitForFinish threw STOP_HTTP_GRANT (500), proving grant + spawn succeeded.
+  assert.equal(httpSpawned, true, `expected spawnWorker to run (HTTP ${res.status})`);
+});
+
+test("H1(d): non-wave work row dispatches via dispatchUnit, HTTP POST /work/:id/dispatch, and passes the spawn hook without any ownerOk", async (t) => {
+  const { dir, repoDir, homeDir, baseSha, opts } = makeFixture(t);
+  const runId = await setControllerRun(PROJECT, "mint", opts);
+  const nonWaveLane = "build";
+  const nonWaveTarget = "dev";
+  const nonWaveCwd = path.join(dir, "wt-nonwave");
+  git(repoDir, "branch", nonWaveTarget, baseSha);
+  git(repoDir, "worktree", "add", "-b", "feat/non-wave", nonWaveCwd, nonWaveTarget);
+
+  const teamsConfig = {
+    teams: [
+      {
+        id: PROJECT,
+        name: PROJECT,
+        paths: [repoDir],
+        lanes: [
+          { id: LANE, controller: "one-chat" },
+          { id: nonWaveLane, controller: "one-chat" },
+        ],
+      },
+    ],
+  };
+  const nonWaveOpts = { ...opts, teamsConfig };
+
+  const nonWaveWork = await createWork({
+    project: PROJECT,
+    lane: nonWaveLane,
+    kind: "deliver",
+    promiseRef: "proposal:non-wave-1",
+    state: "active",
+    nextAction: "Build non-wave feature",
+  }, nonWaveOpts);
+
+  // 1) dispatchUnit grants and passes the spawn hook without any wave or ownerOk.
+  let hookPassed = false;
+  await assert.rejects(
+    () => dispatchUnit(nonWaveWork.workId, { targetBranch: nonWaveTarget, cwd: nonWaveCwd, runId }, {
+      ...nonWaveOpts,
+      spawnWorker: async (args) => {
+        const allowedId = await assertStudioSpawnLocked({
+          ...nonWaveOpts,
+          team: PROJECT,
+          lane: nonWaveLane,
+          role: "worker",
+          profile: "Implement",
+          workId: nonWaveWork.workId,
+          promiseRef: "proposal:non-wave-1",
+          dispatchAttempt: args.labels["vs.scheduler-attempt"],
+          controllerRun: runId,
+        });
+        assert.equal(allowedId, nonWaveWork.workId);
+        hookPassed = true;
+        return { id: "agent-nonwave-1" };
+      },
+      backend: {
+        waitForFinish: async () => { throw Object.assign(new Error("STOP_NONWAVE"), { code: "STOP_NONWAVE" }); },
+      },
+    }),
+    (err) => err?.code === "STOP_NONWAVE",
+  );
+  assert.equal(hookPassed, true);
+
+  // 2) HTTP POST /__vibesquad/scheduler/work/:id/dispatch also grants and spawns a non-wave work row.
+  const fx2 = makeFixture(t);
+  const runId2 = await setControllerRun(PROJECT, "mint", fx2.opts);
+  const nonWaveCwd2 = path.join(fx2.dir, "wt-nonwave-2");
+  git(fx2.repoDir, "branch", nonWaveTarget, fx2.baseSha);
+  git(fx2.repoDir, "worktree", "add", "-b", "feat/non-wave-2", nonWaveCwd2, nonWaveTarget);
+  const teamsConfig2 = {
+    teams: [
+      {
+        id: PROJECT,
+        name: PROJECT,
+        paths: [fx2.repoDir],
+        lanes: [{ id: nonWaveLane, controller: "one-chat" }],
+      },
+    ],
+  };
+  const nonWaveWork2 = await createWork({
+    project: PROJECT,
+    lane: nonWaveLane,
+    kind: "deliver",
+    promiseRef: "proposal:non-wave-2",
+    state: "active",
+    nextAction: "Build non-wave feature via HTTP",
+  }, { ...fx2.opts, teamsConfig: teamsConfig2 });
+  let httpSpawned = false;
+  const { port, token } = await startDispatchTestServer(t, {
+    repoDir: fx2.repoDir,
+    homeDir: fx2.homeDir,
+    teamsConfig: teamsConfig2,
+    authorizePromiseFn: fx2.opts.authorizePromiseFn,
+    spawnWorker: async () => {
+      httpSpawned = true;
+      return { id: "agent-nonwave-http-1" };
+    },
+    backend: {
+      hookHost: async () => true,
+      waitForFinish: async () => { throw Object.assign(new Error("STOP_NONWAVE_HTTP"), { code: "STOP_NONWAVE_HTTP" }); },
+    },
+  });
+  const res = await fetch(`http://127.0.0.1:${port}/__vibesquad/scheduler/work/${nonWaveWork2.workId}/dispatch`, {
+    method: "POST",
+    headers: { "content-type": "application/json", [LOCAL_TOKEN_HEADER]: token },
+    body: JSON.stringify({ cwd: nonWaveCwd2, targetBranch: nonWaveTarget, runId: runId2 }),
+  });
+  assert.equal(httpSpawned, true, `expected non-wave HTTP dispatch to spawn (HTTP ${res.status})`);
+});
+
+test("H1-matrix(http): HTTP POST /work/:id/dispatch refuses superseded and stale-epoch wave rows with 409", async (t) => {
+  const { repoDir, homeDir, unitCwd, baseSha, opts } = makeFixture(t);
+  const { runId, work } = await seedWaveAndUnit(opts, baseSha, { bindEpoch: 1 });
+  let spawnCount = 0;
+  const { port, token } = await startDispatchTestServer(t, {
+    repoDir,
+    homeDir,
+    teamsConfig: opts.teamsConfig,
+    authorizePromiseFn: opts.authorizePromiseFn,
+    spawnWorker: async () => { spawnCount++; return { id: "agent-nope" }; },
+  });
+
+  // Case A: stale-epoch row (unit bindEpoch bumped past work.bindEpoch, row not marked superseded).
+  await mutateWave("wave-bump-epoch-only", PROJECT, opts, (state) => {
+    const w = state.waves[PROJECT];
+    const u = w.units[0];
+    u.bindEpoch = 2;
+    const ok = { by: "owner", at: "2026-12-24T00:00:02.000Z", quote: "ok e2" };
+    u.ownerOk = { ...ok, sig: signWaveOwnerOk(token, w, u, ok) };
+  });
+  const resEpoch = await fetch(`http://127.0.0.1:${port}/__vibesquad/scheduler/work/${work.workId}/dispatch`, {
+    method: "POST",
+    headers: { "content-type": "application/json", [LOCAL_TOKEN_HEADER]: token },
+    body: JSON.stringify({ cwd: unitCwd, targetBranch: INTEGRATION, runId }),
+  });
+  const bodyEpoch = await resEpoch.json();
+  assert.equal(resEpoch.status, 409, JSON.stringify(bodyEpoch));
+  assert.equal(bodyEpoch.code, "WAVE_EPOCH_STALE");
+
+  // Case B: superseded row (via setUnitOwnerOk).
+  await setUnitOwnerOk(PROJECT, "u1", { by: "owner", quote: "supersede via ok" }, opts);
+  const resSup = await fetch(`http://127.0.0.1:${port}/__vibesquad/scheduler/work/${work.workId}/dispatch`, {
+    method: "POST",
+    headers: { "content-type": "application/json", [LOCAL_TOKEN_HEADER]: token },
+    body: JSON.stringify({ cwd: unitCwd, targetBranch: INTEGRATION, runId }),
+  });
+  const bodySup = await resSup.json();
+  assert.equal(resSup.status, 409, JSON.stringify(bodySup));
+  assert.equal(bodySup.code, "WAVE_WORK_SUPERSEDED");
+  assert.equal(spawnCount, 0);
+});
+
+test("H1-matrix(cli): CLI vs scheduler work dispatch and wave tick refuse missing-ok, stale-ok, and superseded/stale-epoch wave rows over HTTP", async (t) => {
+  const { repoDir, homeDir, unitCwd, opts, workId, runId } = await seedMigratedStaleOkFixture(t);
+  let spawnCount = 0;
+  const { port, token } = await startDispatchTestServer(t, {
+    repoDir,
+    homeDir,
+    teamsConfig: opts.teamsConfig,
+    authorizePromiseFn: opts.authorizePromiseFn,
+    spawnWorker: async () => { spawnCount++; return { id: "agent-cli-nope" }; },
+  });
+  const cliCtx = {
+    env: { VIBESQUAD_HOME: homeDir, VIBESQUAD_PORT: String(port) },
+    rootDir: repoDir,
+  };
+  const runCli = async (...argv) => {
+    const flags = parseArgs(["scheduler", ...argv, "--json"]);
+    flags._.shift();
+    let buf = "";
+    await commandScheduler(flags, cliCtx, s => { buf += s; });
+    return JSON.parse(buf);
+  };
+
+  // (2) stale-ok: CLI work dispatch refuses waiting-ok; CLI wave tick does not spawn and emits waiting-ok.
+  await assert.rejects(
+    () => runCli("work", "dispatch", workId, "--cwd", unitCwd, "--target-branch", INTEGRATION, "--run-id", runId),
+    /waiting-ok|owner ok is missing or stale|409/,
+  );
+  const tickStaleOut = await runCli("wave", "tick", PROJECT);
+  assert.equal(tickStaleOut.ok, true);
+  assert.equal(tickStaleOut.idle, "no-runnable-unit");
+  assert.ok(tickStaleOut.events.some(e => e.event === "waiting-ok" && e.unit === "u1"));
+
+  // (1) missing-ok: CLI work dispatch refuses waiting-ok; CLI wave tick emits waiting-ok.
+  await mutateWave("wave-cli-clear-ok", PROJECT, opts, (state) => {
+    state.waves[PROJECT].units[0].ownerOk = null;
+    delete state.waves[PROJECT].units[0].ownerOkStale;
+  });
+  await assert.rejects(
+    () => runCli("work", "dispatch", workId, "--cwd", unitCwd, "--target-branch", INTEGRATION, "--run-id", runId),
+    /waiting-ok|owner ok is missing or stale|409/,
+  );
+  const tickMissingOut = await runCli("wave", "tick", PROJECT);
+  assert.equal(tickMissingOut.ok, true);
+  assert.equal(tickMissingOut.idle, "no-runnable-unit");
+
+  // (3) superseded row: fresh ok supersedes workId -> CLI work dispatch refuses WAVE_WORK_SUPERSEDED.
+  await setUnitOwnerOk(PROJECT, "u1", { by: "owner", quote: "fresh ok supersedes old work" }, opts);
+  await assert.rejects(
+    () => runCli("work", "dispatch", workId, "--cwd", unitCwd, "--target-branch", INTEGRATION, "--run-id", runId),
+    /WAVE_WORK_SUPERSEDED|409/,
+  );
+  assert.equal(spawnCount, 0);
+});
+
+test("H1-matrix(retry-resume): pending resume, retryCap re-dispatch, and post-spawn settle refuse missing-ok, stale-ok, and superseded/stale-epoch wave rows", async (t) => {
+  const { baseSha, unitCwd, opts } = makeFixture(t);
+  const { runId, work } = await seedWaveAndUnit(opts, baseSha, { bindEpoch: 1 });
+  const token = readLocalToken(localTokenPath(opts.homeDir));
+
+  // Helper to seed an existing dispatch state (either pending attempt or failed attempt ready for retryCap re-dispatch).
+  const seedAttempt = async (outcome) => {
+    await mutateWave("wave-seed-retry-resume", PROJECT, opts, (state) => {
+      const w = state.work[work.workId];
+      const u = state.waves[PROJECT].units[0];
+      u.bindEpoch = 1;
+      u.workId = work.workId;
+      w.bindEpoch = 1;
+      delete w.superseded;
+      w.dispatch = {
+        cwd: unitCwd,
+        targetBranch: INTEGRATION,
+        revision: 1,
+        targetSha: baseSha,
+        retryCap: 2,
+        stakes: "normal",
+        stakesReason: undefined,
+        nextAction: w.nextAction,
+        branch: "u1-branch",
+        base: baseSha,
+        priorRetries: 0,
+        attempts: [{
+          id: "att-prior-1",
+          profile: "Implement",
+          tip: baseSha,
+          ts: "2026-12-24T00:00:00.000Z",
+          runId,
+          agentId: "agent-prior-1",
+          ...(outcome ? { outcome } : {}),
+        }],
+      };
+    });
+  };
+
+  for (const mode of ["pending", "failed"]) {
+    // (1) missing ownerOk
+    await seedAttempt(mode === "pending" ? null : "failed");
+    await mutateWave("wave-rr-missing", PROJECT, opts, (state) => {
+      state.waves[PROJECT].units[0].ownerOk = null;
+      delete state.waves[PROJECT].units[0].ownerOkStale;
+    });
+    await assert.rejects(
+      () => dispatchUnit(work.workId, { targetBranch: INTEGRATION, cwd: unitCwd, retryCap: 2, runId }, {
+        ...opts,
+        spawnWorker: async () => { throw new Error("must not spawn"); },
+        backend: { waitForFinish: async () => { throw new Error("must not wait"); } },
+      }),
+      (err) => err?.code === "waiting-ok" && err?.status === 409,
+      `${mode} must refuse missing ownerOk`,
+    );
+
+    // (2) stale ownerOk (ownerOkStale = true with real sig)
+    await seedAttempt(mode === "pending" ? null : "failed");
+    await mutateWave("wave-rr-stale", PROJECT, opts, (state) => {
+      const w = state.waves[PROJECT];
+      const u = w.units[0];
+      const ok = { by: "owner", at: "2026-12-24T00:00:00.000Z", quote: "ok" };
+      u.ownerOk = { ...ok, sig: signWaveOwnerOk(token, w, u, ok) };
+      u.ownerOkStale = true;
+    });
+    await assert.rejects(
+      () => dispatchUnit(work.workId, { targetBranch: INTEGRATION, cwd: unitCwd, retryCap: 2, runId }, {
+        ...opts,
+        spawnWorker: async () => { throw new Error("must not spawn"); },
+        backend: { waitForFinish: async () => { throw new Error("must not wait"); } },
+      }),
+      (err) => err?.code === "waiting-ok" && err?.status === 409,
+      `${mode} must refuse stale ownerOk`,
+    );
+
+    // (3) stale epoch / superseded
+    await seedAttempt(mode === "pending" ? null : "failed");
+    await mutateWave("wave-rr-superseded", PROJECT, opts, (state) => {
+      const w = state.waves[PROJECT];
+      const u = w.units[0];
+      delete u.ownerOkStale;
+      u.bindEpoch = 2;
+      const ok = { by: "owner", at: "2026-12-24T00:00:00.000Z", quote: "ok e2" };
+      u.ownerOk = { ...ok, sig: signWaveOwnerOk(token, w, u, ok) };
+      state.work[work.workId].superseded = true;
+    });
+    await assert.rejects(
+      () => dispatchUnit(work.workId, { targetBranch: INTEGRATION, cwd: unitCwd, retryCap: 2, runId }, {
+        ...opts,
+        spawnWorker: async () => { throw new Error("must not spawn"); },
+        backend: { waitForFinish: async () => { throw new Error("must not wait"); } },
+      }),
+      (err) => err?.code === "WAVE_WORK_SUPERSEDED" && err?.status === 409,
+      `${mode} must refuse superseded work row`,
+    );
+  }
+
+  // Post-spawn settle: if ownerOk becomes stale during the spawn gap, settle refuses waiting-ok and cancels late agent.
+  const fx2 = makeFixture(t);
+  const { runId: runId2, work: w2 } = await seedWaveAndUnit(fx2.opts, fx2.baseSha, { bindEpoch: 1 });
+  const cancelled = [];
+  await assert.rejects(
+    () => dispatchUnit(w2.workId, { targetBranch: INTEGRATION, cwd: fx2.unitCwd, runId: runId2 }, {
+      ...fx2.opts,
+      spawnWorker: async () => {
+        await mutateWave("wave-stale-mid-spawn", PROJECT, fx2.opts, (state) => {
+          state.waves[PROJECT].units[0].ownerOkStale = true;
+        });
+        return { id: "agent-late-stale-ok" };
+      },
+      backend: {
+        cancelAgent: async (id) => { cancelled.push(id); },
+        waitForFinish: async () => { throw new Error("must not wait after settle refusal"); },
+      },
+    }),
+    (err) => err?.code === "waiting-ok" && err?.status === 409,
+  );
+  assert.deepEqual(cancelled, ["agent-late-stale-ok"]);
+  assert.equal(readSchedulerState(fx2.opts).work[w2.workId].dispatch.attempts[0].agentId, undefined);
+});
+
+test("H1-matrix(reconcile-C2): reconcileWavesOnBoot C2 refuses to bind old-boot spawnClaim and cancels late agent on missing-ok, stale-ok, or superseded/stale-epoch row", async (t) => {
+  const cases = [
+    {
+      name: "missing-ok",
+      mutateUnit: (w, u) => { u.ownerOk = null; delete u.ownerOkStale; },
+      expectedCode: "waiting-ok",
+    },
+    {
+      name: "stale-ok",
+      mutateUnit: (_w, u) => { u.ownerOkStale = true; },
+      expectedCode: "waiting-ok",
+    },
+    {
+      name: "superseded",
+      mutateUnit: (_w, _u, st, workId) => { st.work[workId].superseded = true; },
+      expectedCode: "WAVE_WORK_SUPERSEDED",
+    },
+    {
+      name: "stale-epoch",
+      mutateUnit: (w, u, _st, _workId, token) => {
+        u.bindEpoch = 2;
+        const ok = { by: "owner", at: "2026-12-24T00:00:05.000Z", quote: "ok e2" };
+        u.ownerOk = { ...ok, sig: signWaveOwnerOk(token, w, u, ok) };
+      },
+      expectedCode: "WAVE_EPOCH_STALE",
+    },
+  ];
+
+  for (const tc of cases) {
+    const { baseSha, opts } = makeFixture(t);
+    const { work } = await seedWaveAndUnit(opts, baseSha, { bindEpoch: 1 });
+    const token = readLocalToken(localTokenPath(opts.homeDir));
+
+    await mutateWave(`wave-c2-${tc.name}`, PROJECT, opts, (state) => {
+      const w = state.waves[PROJECT];
+      const u = w.units[0];
+      state.work[work.workId].dispatch = {
+        cwd: "/tmp/unused",
+        targetBranch: INTEGRATION,
+        base: baseSha,
+        branch: "u1-branch",
+        attempts: [{ id: `att-c2-${tc.name}`, profile: "Implement", tip: baseSha, ts: "2026-12-24T00:00:00Z" }],
+      };
+      u.spawnClaim = {
+        id: `att-c2-${tc.name}`,
+        workId: work.workId,
+        epoch: 1,
+        bootId: "boot-old",
+        claimedAt: "2026-12-24T00:00:00Z",
+      };
+      tc.mutateUnit(w, u, state, work.workId, token);
+    });
+
+    const cancelled = [];
+    const rep = await reconcileWavesOnBoot({
+      ...opts,
+      bootId: "boot-new",
+      backend: {
+        listAgents: async () => [{ id: `rn-c2-${tc.name}`, labels: { "vs.scheduler-attempt": `att-c2-${tc.name}` } }],
+        cancelAgent: async (id) => { cancelled.push(id); },
+      },
+    });
+    assert.equal(rep.ok, false, `${tc.name}: reconcile must report error`);
+    assert.ok(rep.errors.some(e => e.code === tc.expectedCode), `${tc.name}: expected ${tc.expectedCode}, got ${JSON.stringify(rep.errors)}`);
+    assert.equal(
+      readSchedulerState(opts).work[work.workId].dispatch.attempts[0].agentId,
+      undefined,
+      `${tc.name}: C2 must NOT bind step.agentId`,
+    );
+    assert.deepEqual(cancelled, [`rn-c2-${tc.name}`], `${tc.name}: C2 must cancel late agent`);
+  }
+});
+
+test("H1-matrix(tick): tick refuses superseded or stale-epoch running unit before spawning", async (t) => {
+  const f = waveFixture({ units: 1 });
+  t.after(f.cleanup);
+  await f.create();
+  await f.okAll();
+  await f.start();
+  const unit = f.unit("u1");
+  const w = await createWork({
+    project: WAVE_PROJECT,
+    lane: LANE,
+    kind: "deliver",
+    promiseRef: f.unitDefs[0].promiseRef,
+    state: "active",
+    nextAction: "Superseded tick work",
+    directionRef: "wave:w1/u1",
+    waveRef: "wave:w1/u1",
+    bindEpoch: unit.bindEpoch,
+  }, f.opts);
+
+  const wtDir = path.join(f.dir, "wt-tick-superseded");
+  git(f.repo, "worktree", "add", "-b", unit.branch, wtDir, f.integration);
+
+  await mutateWave("wave-tick-superseded", WAVE_PROJECT, f.opts, (state) => {
+    state.waves[WAVE_PROJECT].units[0].status = "running";
+    state.waves[WAVE_PROJECT].units[0].workId = w.workId;
+    state.waves[WAVE_PROJECT].units[0].base = f.master;
+    state.waves[WAVE_PROJECT].units[0].worktree = wtDir;
+    state.work[w.workId].superseded = true;
+  });
+
+  let spawnCount = 0;
+  const out = await tick(WAVE_PROJECT, {
+    ...f.opts,
+    waveBackend: { ...f.opts.waveBackend, dispatch: dispatchUnit },
+    spawnWorker: async () => { spawnCount++; return { id: "agent-tick-nope" }; },
+    backend: {},
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "WAVE_WORK_SUPERSEDED");
+  assert.equal(spawnCount, 0);
 });

@@ -2569,8 +2569,9 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
       const match = route.match(/^\/work\/([^/]+)$/);
       if (match) return ok({ work: scheduler.getWork(match[1], storage) });
     } else if (req.method === "POST") {
-      const body = await readCleanBody(req);
-      if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "expected object" });
+      const rawBody = await readBody(req);
+      const body = sanitizeBody(rawBody);
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) return sendJson(res, 400, { error: "expected object" });
       const backend = opts.backend ?? sharedRunnerBackend();
       const deps = { ...storage, manageSlots: true, authorizePromiseFn: opts.authorizePromiseFn, backend, releaseWorkersFn: opts.releaseWorkersFn,
         appendLog: opts.appendLog ?? appendVsLogEntry };
@@ -2635,16 +2636,21 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
           if (d?.attempts?.at(-1)?.id !== body.attempt) {
             return sendJson(res, 409, { ok: false, code: "DISPATCH_STALE", error: "DISPATCH_STALE" });
           }
-          const r = await scheduler.resetDispatch(workId, body.attempt, deps);
+          const r = await scheduler.resetDispatch(workId, body.attempt, {
+            ...deps,
+            manageSlots: false,
+            ...(opts.teamsConfig ? { teamsConfig: opts.teamsConfig } : {}),
+          });
           return sendFor(req, res, 200, r, rootDir);
         }
         if (body.model || body.provider) return sendJson(res, 400, { ok: false, error: "scheduler dispatch does not accept routing overrides" });
-        if (!body.cwd || !body.targetBranch) return sendJson(res, 400, { ok: false, error: "cwd and targetBranch are required" });
+        const cwd = typeof rawBody.cwd === "string" ? rawBody.cwd : "";
+        if (!cwd || !body.targetBranch) return sendJson(res, 400, { ok: false, error: "cwd and targetBranch are required" });
         if (typeof backend?.hookHost === "function" && !(await backend.hookHost())) {
           return sendJson(res, 409, { ok: false, code: "HOOK_HOST_REQUIRED", error: "scheduler dispatch requires runner spawn guards" });
         }
         const input = {
-          cwd: body.cwd,
+          cwd,
           targetBranch: body.targetBranch,
           action: body.action,
           kind: body.kind,
@@ -2654,12 +2660,21 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
           ...(body.runId !== undefined ? { runId: String(body.runId) } : {}),
           ...(resolvedBootId ? { bootId: resolvedBootId } : {}),
         };
-        const r = await scheduler.dispatchUnit(workId, input, {
-          ...deps,
-          withWaveMutex: waveLoop.withWaveMutex,
-          spawnWorker: makeServerSpawnWorker(backend),
-        });
-        return sendFor(req, res, 200, r, rootDir);
+        try {
+          const r = await scheduler.dispatchUnit(workId, input, {
+            ...deps,
+            manageSlots: false,
+            ...(opts.teamsConfig ? { teamsConfig: opts.teamsConfig } : {}),
+            withWaveMutex: waveLoop.withWaveMutex,
+            spawnWorker: makeServerSpawnWorker(backend),
+          });
+          return sendFor(req, res, 200, r, rootDir);
+        } catch (e) {
+          if (e?.status === 409 && e?.spawnRefused && typeof e?.code === "string") {
+            return sendJson(res, 409, { ok: false, code: e.code, error: String(e.message ?? e.code) });
+          }
+          throw e;
+        }
       }
       if (route === "/allocate") return ok(await allocator.allocateSlots(body, deps));
       if (route === "/caps") return ok(await allocator.setStudioCaps(body, deps));
