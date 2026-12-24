@@ -241,7 +241,10 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   const activeArtifactId = activeScreenId ? artifactForScreen(activeScreenId) : unlinkedArtifactId;
 
-  const freshScreen = () => freshMockScreenId(props.project, Object.keys(linkedOverrides).filter((id) => linkedOverrides[id]));
+  // Open screens count as taken too: one may hold a mock still being made. A ref, because a mock that took minutes finishes in the render it began in.
+  const takenIds = useRef<string[]>([]);
+  takenIds.current = [...Object.keys(linkedOverrides).filter((id) => linkedOverrides[id]), ...visitedSlots.flatMap((s) => (s.kind === "screen" ? [s.screenId] : []))];
+  const freshScreen = () => freshMockScreenId(props.project, takenIds.current);
 
   /** New look: Mock, Boxes and Diff always show one screen, so a mock that came from none gets its own. */
   const openOwnScreen = (artifactId: string, step: LoopStep) => {
