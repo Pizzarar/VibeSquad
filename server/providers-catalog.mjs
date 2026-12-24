@@ -964,17 +964,16 @@ function readTail(file, from, to) {
 const LOG_HEAD_BYTES = 64;
 /** Parsed lines of one append-only vs log, cached by (size, mtime) and extended from the last offset; a shrunk or replaced file
  * (first bytes differ) is re-read whole. Unparsable lines and non-objects are dropped, as every reader did before. */
-function logLines(file, maxBytes = Infinity) {
-  if (!logView) return readLogLines(file, maxBytes);
-  let recs = logView.get(file);
-  if (!recs) logView.set(file, recs = readLogLines(file, maxBytes).slice()); // the cache grows its array in place
-  return recs;
+function logLines(file) {
+  if (!logView) return readLogLines(file);
+  return logView.get(file) ?? [];
 }
-let logView = null; // path -> recs as first read by the running rollup step's pass (see withLogView); null outside a step
-/** Drives `it`, giving every logLines() call inside it the same lines per file. The view is set only while a step runs, so a
- * request that runs during a pause reads the live cache. */
-function* withLogView(it) {
-  const view = new Map();
+let logView = null; // path -> recs as they were when the running rollup started (see withLogView); null outside a step
+/** Drives `it`, giving every logLines() call inside it the same lines per file. All `files` are read together before the first
+ * step: a line is written to a team log and to its lane mirror, and counts from both or from neither. A log that appears later
+ * reads as empty. The view is set only while a step runs, so a request that runs during a pause reads the live cache. */
+function* withLogView(files, it) {
+  const view = new Map(files.map((f) => [f, readLogLines(f).slice()])); // the cache grows its arrays in place
   for (;;) {
     const outer = logView;
     let r;
@@ -984,7 +983,7 @@ function* withLogView(it) {
     yield r.value;
   }
 }
-function readLogLines(file, maxBytes) {
+function readLogLines(file, maxBytes = Infinity) {
   try { return logLinesUnsafe(file, maxBytes); } catch { logLineFiles.delete(file); return []; } // an unreadable entry (a directory named x.jsonl, EACCES) is skipped, as before the cache
 }
 function logLinesUnsafe(file, maxBytes) {
@@ -1018,9 +1017,21 @@ function logLinesUnsafe(file, maxBytes) {
 }
 /** True once logLines(file) is caught up (the warm loop calls this, yielding between 1 MB slices). */
 function logLinesStep(file, maxBytes) {
-  logLines(file, maxBytes);
+  readLogLines(file, maxBytes);
   const c = logLineFiles.get(file);
   return !c || c.size !== -1;
+}
+
+// foldEvent() takes only the time from these lines, and they are over half the bytes of the agent logs (a `parked` line carries
+// the whole system prompt), so they are recognised by their first bytes and not parsed. The runner writes seq, ts, type first;
+// a line in any other shape is parsed as usual.
+const TIME_ONLY_LINE_RE = /^\{"seq":\d+,"ts":(\d{1,15}),"type":"(?:(parked|thought|permission|stderr|limit)"|tool","phase":"(?:update|result)")/;
+const TIME_ONLY_HEAD_BYTES = 96;
+function foldLine(st, buf, from, to) {
+  const m = buf[to - 1] === 125 /* } */ ? TIME_ONLY_LINE_RE.exec(buf.latin1Slice(from, Math.min(to, from + TIME_ONLY_HEAD_BYTES))) : null;
+  if (m) return foldEvent(st, { ts: Number(m[1]), type: m[2] ?? "tool" });
+  const line = buf.utf8Slice(from, to);
+  if (line.trim()) foldEvent(st, JSON.parse(line));
 }
 
 /** Folds the appended bytes into a copy: a rollup paused between steps keeps the entries it already read, so its totals and
@@ -1034,9 +1045,10 @@ function refreshFile(file, stat) {
   const buf = readTail(file, st.offset, stat.size);
   const lastNl = buf.lastIndexOf(10);
   if (lastNl >= 0) {
-    for (const line of buf.subarray(0, lastNl).toString("utf8").split("\n")) {
-      if (!line.trim()) continue;
-      try { foldEvent(st, JSON.parse(line)); } catch { /* torn or foreign line */ }
+    for (let from = 0; from <= lastNl;) {
+      const to = buf.indexOf(10, from);
+      try { if (to > from) foldLine(st, buf, from, to); } catch { /* torn or foreign line */ }
+      from = to + 1;
     }
     st.offset += lastNl + 1; // a trailing partial line is re-read next time
   }
@@ -5175,12 +5187,16 @@ let usageQueue = Promise.resolve(); // one computation at a time: the sliced ste
 
 /** The read phase of a rollup: folds the logs and refreshes git history into the module caches. Only reads; returns the folded files. */
 async function warmUsageInputs({ home, now, git, signal } = {}) {
-  const warmed = await warmUsageCaches(home, { signal });
-  if (!git && !signal?.aborted) {
-    await warmPooledMergedUnits(home, now, { signal }); // an injected git (tests) keeps the sync single-repo path
+  // git runs in its own processes, one at a time: beside the log read it adds almost nothing to the wait (17 s after it, 12-24).
+  const gitWarm = async () => {
+    if (git || signal?.aborted) return; // an injected git (tests) keeps the sync single-repo path
+    await warmPooledMergedUnits(home, now, { signal });
     if (!signal?.aborted) await warmRouteChangedAt(now);
-  }
-  return warmed;
+  };
+  // Both settle before the queue moves on, also when one fails: nothing keeps reading behind the next rollup.
+  const [logs, history] = await Promise.allSettled([warmUsageCaches(home, { signal }), gitWarm()]);
+  for (const r of [logs, history]) if (r.status === "rejected") throw r.reason;
+  return logs.value;
 }
 
 /** Runs only the read phase, in the same queue as getUsageAsync, so the next rollup starts from warm caches. It never adds
@@ -5192,7 +5208,7 @@ export function warmUsageOnce(opts = {}) {
   return p;
 }
 
-const USAGE_WARM_DELAY_MS = 5_000; // lets the server answer its first page loads before ~40 s of background reading
+const USAGE_WARM_DELAY_MS = 5_000; // lets the server answer its first page loads before ~20 s of background reading
 /** Boot: one background warmUsageOnce() after `delayMs`. A failure is logged and the first Usage open reads the logs itself.
  * stop() cancels the timer and ends a read in progress. */
 export function startUsageWarm({ delayMs = USAGE_WARM_DELAY_MS, warm = warmUsageOnce, log = (m) => console.warn(m) } = {}) {
@@ -5238,6 +5254,7 @@ export const usageTestHooks = {
   buildPlanScores,
   buildBurstCohorts,
   usageSteps,
+  warmUsageCaches,
   agentV2,
   foldEvent,
 };
@@ -5648,10 +5665,12 @@ function* mapSteps(list, fn, every = USAGE_STEP_EVERY) {
 }
 
 /** The /usage rollup as steps: `yield` marks a point where the async path may hand the loop back (no other effect). */
-function usageSteps(opts) { return withLogView(usageRollupSteps(opts)); }
-function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now: clock = Date.now, warmed, noSyncGit = false, forExport = false } = {}) {
-  const startedAt = clock(); // one clock reading per rollup: a run that crosses UTC midnight keeps the day it started on
-  const now = () => startedAt;
+function* usageSteps(opts = {}) {
+  const startedAt = (opts.now ?? Date.now)(); // one clock reading per rollup, before the logs: a run that crosses UTC midnight keeps the day it started on
+  const homeDir = opts.home || vibesquadHome();
+  return yield* withLogView(isForbiddenRealHome(homeDir) ? [] : vsLogFiles(homeDir), usageRollupSteps({ ...opts, now: () => startedAt }));
+}
+function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now, warmed, noSyncGit = false, forExport = false }) {
   const homeDir = home || vibesquadHome();
   const meteredSpend = forExport ? new Map() : null;
   const weekEnd = forExport ? Math.min(now(), until ? Date.parse(until) + 86400_000 - 1 : Infinity) : 0;
@@ -5682,7 +5701,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
     seen.add(file);
     let st;
     // warmed: getUsageAsync just folded it; archived + folded listing: immutable, reuse the fold without a stat
-    try { st = (warmed?.has(file) && usageFiles.get(file)) || (archived && arch.folded && !usageFiles.get(file)?.pendingMeter && usageFiles.get(file)) || refreshFile(file, statSync(file)); } catch { continue; }
+    try { st = warmed?.get(file) || (archived && arch.folded && !usageFiles.get(file)?.pendingMeter && usageFiles.get(file)) || refreshFile(file, statSync(file)); } catch { continue; }
     const agentSquad = st.team ?? laneTeams.get(st.lane) ?? null;
     allAgentSquads.push({ st, squad: agentSquad, agentId: n.slice(0, -6) });
     if (meteredSpend) {
