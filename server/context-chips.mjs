@@ -9,7 +9,7 @@ export const CHIPS_MAX_WORKERS = 12;
 const LINE_MAX = 240;
 export const CHIPS_MAX_DECISIONS = 12;
 export const CHIPS_MAX_COMMITMENTS = 12;
-const TERMINAL_COMMITMENT_STATES = new Set(["adopted", "superseded"]);
+const TERMINAL_COMMITMENT_STATES = new Set(["adopted", "superseded", "answered"]);
 
 const clip = (v, n = LINE_MAX) => {
   const s = String(v ?? "").replace(/\s+/g, " ").trim();
@@ -55,7 +55,7 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
   }
   const cmtSection = cmtLines.length ? [["## Open commitments", cmtLines]] : [];
 
-  const head = `# Context chips (${laneId}, from vs records; capped ${maxChars} chars)\nIntake: an \`ask\` commitment already exists per owner message—classify it (\`vs commitment set <id> --kind feedback|bug|idea|work\`) or split mixed input (\`vs commitment split <id> "<title>" --kind <k> ...\`) instead of adding a new one; show the split and proceed—no confirm gate before \`noted\`.`;
+  const head = `# Context chips (${laneId}, from vs records; capped ${maxChars} chars)\nIntake: an \`ask\` commitment already exists per owner message—close answered questions (\`vs commitment answered <id>\`), or classify (\`vs commitment set <id> --kind feedback|bug|idea|work\`) / split (\`vs commitment split <id> "<title>" --kind <k> ...\`) actionable asks; no confirm gate before \`noted\`.`;
   // Inherited open needs-you cards live inside the cap: at most CHIPS_MAX_DECISIONS, then one "…and N more" line.
   const decLines = decisions.slice(0, CHIPS_MAX_DECISIONS).map((d) => `- ${clip(d.id, 80)} ${clip(d.ask)}`);
   if (decisions.length > CHIPS_MAX_DECISIONS) decLines.push(`- …and ${decisions.length - CHIPS_MAX_DECISIONS} more`);

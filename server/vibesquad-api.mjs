@@ -64,6 +64,7 @@ import {
   CommitmentError,
   addCommitment,
   adoptCommitment,
+  answerCommitment,
   holdCommitment,
   listCommitments,
   markReady,
@@ -2296,6 +2297,20 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           const result = await supersedeCommitment(scope, body.id, body.supersededBy ?? body.byId, supOpts);
           return sendJson(res, 200, { ok: true, ...result });
         }
+        if (nextState === "answered") {
+          if (body.title !== undefined || body.kind !== undefined) {
+            return sendJson(res, 400, {
+              ok: false,
+              code: "COMMITMENT_INVALID",
+              error: "Cannot combine title or kind edits with state answered",
+            });
+          }
+          const patch = {};
+          if (body.note !== undefined) patch.note = body.note;
+          if (body.expectedRevision !== undefined) patch.expectedRevision = body.expectedRevision;
+          const result = await answerCommitment(scope, body.id, patch, ledgerOpts);
+          return sendJson(res, 200, { ok: true, ...result });
+        }
         const patch = pickCommitmentPatch(body, { includeRevisionFields: true });
         if (nextState !== undefined) patch.state = nextState;
         const result = await setCommitment(scope, body.id, patch, ledgerOpts);
@@ -2354,6 +2369,13 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
           : ledgerOpts;
         const result = await adoptCommitment(scope, body.id, adoptOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "answered") {
+        const patch = {};
+        if (body.note !== undefined) patch.note = body.note;
+        if (body.expectedRevision !== undefined) patch.expectedRevision = body.expectedRevision;
+        const result = await answerCommitment(scope, body.id, patch, ledgerOpts);
         return sendJson(res, 200, { ok: true, ...result });
       }
       if (action === "use_for_me" || action === "useForMe") {

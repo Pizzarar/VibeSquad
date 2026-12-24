@@ -29,6 +29,7 @@ export const ACK_OPTIONAL_FIELDS = Object.freeze([
   "ref",
   "sha",
   "previewRef",
+  "note",
 ]);
 
 function invalid(message) {

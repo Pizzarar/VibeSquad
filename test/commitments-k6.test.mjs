@@ -17,6 +17,9 @@ import {
   openCommitmentLedger,
   reconcileCommitments,
 } from "../server/commitments.mjs";
+import { buildContextChips } from "../server/context-chips.mjs";
+import { projectAckCommitment } from "../server/commitment-ack.mjs";
+import { normalizeCommitment, ONE_CHAT_STATE_LABEL } from "../src/oneChatAck.ts";
 import { readReplyReceipt } from "../server/owner-replies.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { commandCommitment, parseArgs } from "../cli/vs.mjs";
@@ -496,4 +499,155 @@ test("idea-3093 M1/M2/L1: stamp resolved inside lock, set rejects title/kind on 
   ], { json: true, expectCode: 1 });
   assert.equal(cliJsonRefusal.data.ready, false);
   assert.equal(cliJsonRefusal.data.reason, "stamp_mismatch");
+});
+
+test("M1 (rn-05df51640d5b): answered terminal state closes plain-question asks, excludes from chips, refuses wrong kind/state, is idempotent, and survives reconcile", async (t) => {
+  const { homeDir, sendInput, postCommitments, agentHeaders, runCli } = await startK6Server(t, {
+    stampCommit: "aaaaaaa1111111",
+  });
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: homeDir });
+
+  // 1. One-line owner question -> auto-intake creates an `ask` in `noted`
+  const qRes = await sendInput("rn-lead-mod", {
+    text: "Where are the build logs stored?",
+    clientMsgId: "msg-plain-q-1",
+  });
+  assert.equal(qRes.status, 200);
+  const [ask] = listCommitments(scope, { sourceMsgId: "msg-plain-q-1" }, { rootDir: homeDir });
+  assert.equal(ask.kind, "ask");
+  assert.equal(ask.state, "noted");
+
+  // Before answering, it appears in open commitments and context chips (which also carry the answered intake hint)
+  const chipsBefore = buildContextChips({
+    laneId: "mod",
+    commitments: listCommitments(scope, {}, { rootDir: homeDir }),
+  });
+  assert.match(chipsBefore, /vs commitment answered <id>/);
+  assert.match(chipsBefore, /vs commitment set <id> --kind/);
+  assert.match(chipsBefore, /vs commitment split <id>/);
+  assert.match(chipsBefore, new RegExp(ask.id));
+
+  // Worker role cannot call answered (403)
+  const workerResp = await postCommitments(
+    { action: "answered", team: "vibesquad", lane: "mod", id: ask.id },
+    agentHeaders("rn-worker-mod"),
+  );
+  assert.equal(workerResp.status, 403);
+
+  // 2. Coordinator marks the ask answered via CLI with --note
+  const ansRes = await runCli([
+    "answered", ask.id, "--note", "Explained in chat: ~/.vibesquad/logs",
+    "--team", "vibesquad", "--lane", "mod",
+  ]);
+  assert.equal(ansRes.data.ok, true);
+  assert.equal(ansRes.data.alreadyAnswered, false);
+  assert.equal(ansRes.data.commitment.state, "answered");
+  assert.equal(ansRes.data.commitment.note, "Explained in chat: ~/.vibesquad/logs");
+  const answeredUpdatedAt = ansRes.data.commitment.updatedAt;
+
+  // Excluded from open commitments and context chips, still kept in ledger for audit
+  assert.equal(listCommitments(scope, { open: true }, { rootDir: homeDir }).length, 0);
+  assert.equal(listCommitments(scope, { open: false }, { rootDir: homeDir }).length, 1);
+  assert.equal(ledger.get(ask.id)?.state, "answered");
+  const chipsAfter = buildContextChips({
+    laneId: "mod",
+    commitments: listCommitments(scope, {}, { rootDir: homeDir }),
+  });
+  assert.doesNotMatch(chipsAfter, new RegExp(ask.id));
+  assert.doesNotMatch(chipsAfter, /## Open commitments/);
+
+  // Ack projection and UI normalization preserve `answered` instead of dropping or mislabeling as `noted`
+  const projected = projectAckCommitment(ansRes.data.commitment);
+  assert.equal(projected.state, "answered");
+  assert.equal(projected.note, "Explained in chat: ~/.vibesquad/logs");
+  const normalized = normalizeCommitment(projected);
+  assert.equal(normalized?.state, "answered");
+  assert.equal(ONE_CHAT_STATE_LABEL[normalized.state], "Answered");
+
+  // 3. Idempotent repeat: answering an already answered ask is a no-op success
+  const repeatRes = await runCli([
+    "answered", ask.id, "--note", "Second call ignored",
+    "--team", "vibesquad", "--lane", "mod",
+  ]);
+  assert.equal(repeatRes.data.ok, true);
+  assert.equal(repeatRes.data.alreadyAnswered, true);
+  assert.equal(repeatRes.data.commitment.state, "answered");
+  assert.equal(repeatRes.data.commitment.updatedAt, answeredUpdatedAt);
+  assert.equal(repeatRes.data.commitment.note, "Explained in chat: ~/.vibesquad/logs");
+
+  // 4. Held from `noted` ask can also be answered
+  const { commitment: heldAsk } = await ledger.add({
+    kind: "ask",
+    title: "Can we check port config later?",
+    sourceMsgId: "msg-held-q-2",
+    sourceIndex: 0,
+  });
+  await ledger.hold(heldAsk.id, { waitReason: "checking" });
+  const heldAns = await runCli(["answered", heldAsk.id, "--team", "vibesquad", "--lane", "mod"]);
+  assert.equal(heldAns.data.commitment.state, "answered");
+
+  // 5. Refused (409 + clear reason, non-zero CLI error) for kind bug/work and for ready_to_try
+  const { commitment: bugItem } = await ledger.add({
+    kind: "bug",
+    title: "Crash on startup",
+    sourceMsgId: "msg-bug-1",
+    sourceIndex: 0,
+  });
+  const { commitment: workItem } = await ledger.add({
+    kind: "work",
+    title: "Implement export",
+    sourceMsgId: "msg-work-1",
+    sourceIndex: 0,
+  });
+  const { commitment: readyAsk } = await ledger.add({
+    kind: "ask",
+    title: "Promoted ask built and ready",
+    sourceMsgId: "msg-ready-ask-1",
+    sourceIndex: 0,
+  });
+  await ledger.transition(readyAsk.id, "building", { sha: "aaaaaaa1111111" });
+  await ledger.markReady(readyAsk.id, {
+    buildRevision: 1,
+    sha: "aaaaaaa1111111",
+    currentStampCommit: "aaaaaaa1111111",
+  });
+
+  for (const [label, target, expectedPattern] of [
+    ["bug kind", bugItem, /only ask commitments/i],
+    ["work kind", workItem, /only ask commitments/i],
+    ["ready_to_try state", readyAsk, /from state ready_to_try/i],
+  ]) {
+    const httpResp = await postCommitments({
+      action: "answered",
+      team: "vibesquad",
+      lane: "mod",
+      id: target.id,
+    });
+    assert.equal(httpResp.status, 409, `expected 409 for ${label}`);
+    const body = await httpResp.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.code, "COMMITMENT_INVALID_TRANSITION");
+    assert.match(body.error, expectedPattern);
+
+    await assert.rejects(
+      () => runCli(["answered", target.id, "--team", "vibesquad", "--lane", "mod"]),
+      expectedPattern,
+      `CLI should fail non-zero for ${label}`,
+    );
+  }
+
+  // 6. Reconcile after restart keeps answered asks answered, dedupes replays, and excludes them from open
+  const rec = await reconcileCommitments(scope, {
+    rootDir: homeDir,
+    currentStampCommit: "aaaaaaa1111111",
+    replayedItems: [
+      { kind: "ask", title: "Where are the build logs stored?", sourceMsgId: "msg-plain-q-1", sourceIndex: 0 },
+    ],
+  });
+  assert.equal(rec.added.length, 0);
+  assert.ok(rec.dedupedSourceMsgIds.includes("msg-plain-q-1"));
+  assert.equal(ledger.get(ask.id)?.state, "answered");
+  assert.equal(ledger.get(heldAsk.id)?.state, "answered");
+  assert.ok(!rec.open.some((c) => c.id === ask.id || c.id === heldAsk.id));
 });

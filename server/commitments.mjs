@@ -21,17 +21,19 @@ export const COMMITMENT_STATES = Object.freeze([
   "held",
   "adopted",
   "superseded",
+  "answered",
 ]);
-export const TERMINAL_STATES = Object.freeze(["adopted", "superseded"]);
+export const TERMINAL_STATES = Object.freeze(["adopted", "superseded", "answered"]);
 export const RELEASE_TARGET_STATES = Object.freeze(["noted", "claimed", "building", "ready_to_try"]);
 export const ALLOWED_TRANSITIONS = Object.freeze({
-  noted: Object.freeze(["claimed", "building", "held", "superseded"]),
+  noted: Object.freeze(["claimed", "building", "held", "superseded", "answered"]),
   claimed: Object.freeze(["building", "held", "superseded"]),
   building: Object.freeze(["building", "ready_to_try", "held", "superseded"]),
   ready_to_try: Object.freeze(["building", "held", "adopted", "superseded"]),
-  held: Object.freeze(["noted", "claimed", "building", "ready_to_try", "superseded"]),
+  held: Object.freeze(["noted", "claimed", "building", "ready_to_try", "superseded", "answered"]),
   adopted: Object.freeze([]),
   superseded: Object.freeze([]),
+  answered: Object.freeze([]),
 });
 
 export const MAX_TITLE_LENGTH = 120;
@@ -212,6 +214,17 @@ function validateCommitment(record, { allowRecoverableReady = false } = {}) {
     if (record.supersededBy === record.id) fail("Commitment cannot supersede itself");
   } else if (record.supersededBy !== undefined) {
     fail("supersededBy is only valid when state is superseded");
+  }
+
+  if (record.state === "answered") {
+    if (record.kind !== "ask") {
+      fail("answered state is only valid for ask commitments");
+    }
+    if (record.note !== undefined) {
+      normalizeOptionalString(record.note, "note", MAX_META_LENGTH);
+    }
+  } else if (record.note !== undefined) {
+    fail("note is only valid when state is answered");
   }
 
   if (record.state === "ready_to_try" && !allowRecoverableReady) {
@@ -546,6 +559,9 @@ export async function transitionCommitment(scope, id, nextState, patch = {}, opt
   if (nextState === "superseded") {
     fail("Use supersedeCommitment() to transition to superseded", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
   }
+  if (nextState === "answered") {
+    fail("Use answerCommitment() to transition to answered", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
+  }
 
   const res = await mutateLedger(scope, opts, (doc, { now }) => {
     const record = findOrThrow(doc.commitments, id);
@@ -625,6 +641,9 @@ export async function setCommitment(scope, id, patch = {}, opts = {}) {
     }
     if (nextState === "superseded") {
       fail("Use supersedeCommitment() to transition to superseded", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
+    }
+    if (nextState === "answered") {
+      fail("Use answerCommitment() to transition to answered", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
     }
   }
   const hasRevisionFields = patch.title !== undefined || patch.kind !== undefined;
@@ -963,6 +982,61 @@ export async function markReady(scope, id, input, opts = {}) {
 
 export async function adoptCommitment(scope, id, opts = {}) {
   return transitionCommitment(scope, id, "adopted", {}, opts);
+}
+
+/**
+ * Mark a plain-question `ask` commitment as `answered` (terminal, excluded from open lists/chips).
+ * Reachable only from `noted` or pre-ready `held` (held from `noted`), and only for kind `ask`.
+ * Idempotent: answering an already `answered` ask is a no-op success.
+ */
+export async function answerCommitment(scope, id, patch = {}, opts = {}) {
+  checkId(id, "id");
+  if (patch !== undefined && (typeof patch !== "object" || patch === null || Array.isArray(patch))) {
+    fail("Invalid answer patch");
+  }
+  const normalizedNote = patch?.note !== undefined
+    ? normalizeOptionalString(patch.note, "note", MAX_META_LENGTH)
+    : undefined;
+  if (normalizedNote === null) {
+    fail("note must be a non-empty string");
+  }
+  const expectedRevision = patch?.expectedRevision ?? opts?.expectedRevision;
+
+  const res = await mutateLedger(scope, opts, (doc, { now }) => {
+    const record = findOrThrow(doc.commitments, id);
+    if (record.state === "answered") {
+      assertExpectedRevision(record, expectedRevision);
+      return { commitment: structuredClone(record), alreadyAnswered: true, dirty: false };
+    }
+    assertMutable(record);
+    assertExpectedRevision(record, expectedRevision);
+    if (record.kind !== "ask") {
+      fail(
+        `Cannot mark ${record.kind} commitment ${record.id} as answered (only ask commitments can be answered)`,
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+        { id: record.id, kind: record.kind, state: record.state, reason: "kind_not_ask" },
+      );
+    }
+    const canAnswerState =
+      record.state === "noted"
+      || (record.state === "held" && (record.heldFrom === undefined || record.heldFrom === "noted"));
+    if (!canAnswerState) {
+      fail(
+        `Cannot mark commitment ${record.id} as answered from state ${record.state}`
+          + (record.state === "held" && record.heldFrom ? ` (held from ${record.heldFrom})` : ""),
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+        { id: record.id, kind: record.kind, from: record.state, to: "answered", reason: "invalid_state" },
+      );
+    }
+    delete record.heldFrom;
+    record.state = "answered";
+    if (normalizedNote !== undefined) record.note = normalizedNote;
+    record.updatedAt = now;
+    return { commitment: structuredClone(record), alreadyAnswered: false };
+  });
+  return { commitment: res.commitment, alreadyAnswered: Boolean(res.alreadyAnswered) };
 }
 
 /**
@@ -1420,6 +1494,7 @@ export function openCommitmentLedger(scope, defaultOpts = {}) {
     split: (id, children, opts) => splitCommitment(scope, id, children, merged(opts)),
     markReady: (id, input, opts) => markReady(scope, id, input, merged(opts)),
     adopt: (id, opts) => adoptCommitment(scope, id, merged(opts)),
+    answer: (id, patch, opts) => answerCommitment(scope, id, patch, merged(opts)),
     reconcile: (opts) => reconcileCommitments(scope, merged(opts)),
   };
 }

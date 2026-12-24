@@ -404,7 +404,7 @@ export function parseArgs(argv) {
   const commitmentFields = new Set([
     "sourceMsgId", "sourceIndex", "state", "waitReason", "waitNext", "workId", "sha", "previewRef",
     "expectedRevision", "buildRevision", "stampCommit", "currentStampCommit", "by", "supersededBy",
-    "limit", "nextAction",
+    "limit", "nextAction", "note",
   ]);
   const booleans = new Set([
     "part",
@@ -772,6 +772,7 @@ Usage:
   vs commitment hold <id> [--wait-reason <text>|--reason <text>] [--wait-next <text>] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
   vs commitment release <id> [--state <s>] [--wait-reason <text>] [--wait-next <text>] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
   vs commitment supersede <id> <byId> [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
+  vs commitment answered <id> [--note "<text>"] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
   vs version <register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune|preview> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
     position|park [--object <ref>] [--evidence <evd_id>] [--promise <ref>] [--cursor <text>] [--note <text>] [--context <ref1,ref2>]
     park also accepts --extra-versions <pv1,pv2>. Use resume to return to the saved position.
@@ -5061,6 +5062,7 @@ export async function commandCommitment(flags, ctx = createContext(), out = s =>
     c.sha && `sha=${c.sha.slice(0, 7)}`,
     c.supersededBy && `-> ${c.supersededBy}`,
     c.waitReason && `wait=${c.waitReason}`,
+    c.note && `note=${c.note}`,
   ].filter(Boolean).join(" ");
 
   let result;
@@ -5180,8 +5182,19 @@ export async function commandCommitment(flags, ctx = createContext(), out = s =>
       children,
       ...(flags.expectedRevision !== undefined ? { expectedRevision: parsePosInt(flags.expectedRevision, "--expected-revision") } : {}),
     });
+  } else if (sub === "answered") {
+    const id = first;
+    if (!id) throw new Error('usage: vs commitment answered <id> [--note "<text>"]');
+    result = await postToVsServer(ctx, route, {
+      action: "answered",
+      team,
+      lane,
+      id,
+      ...(flags.note !== undefined ? { note: flags.note } : {}),
+      ...(flags.expectedRevision !== undefined ? { expectedRevision: parsePosInt(flags.expectedRevision, "--expected-revision") } : {}),
+    });
   } else {
-    throw new Error(`unknown commitment subcommand "${sub}". Use: vs commitment add | set | split | list | hold | release | supersede`);
+    throw new Error(`unknown commitment subcommand "${sub}". Use: vs commitment add | set | split | answered | list | hold | release | supersede`);
   }
 
   // L1 (idea-3093): non-zero exit + reason text on readiness refusal.

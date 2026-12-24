@@ -10,7 +10,8 @@ export type OneChatCommitmentState =
   | "ready_to_try"
   | "held"
   | "adopted"
-  | "superseded";
+  | "superseded"
+  | "answered";
 
 export type OneChatCommitment = {
   id?: string;
@@ -48,6 +49,7 @@ export const ONE_CHAT_STATE_LABEL: Record<OneChatCommitmentState, string> = {
   held: "Held",
   adopted: "Adopted",
   superseded: "Superseded",
+  answered: "Answered",
 };
 
 const KIND_ALIASES: Record<string, OneChatCommitmentKind> = {
@@ -71,6 +73,7 @@ const STATE_ALIASES: Record<string, OneChatCommitmentState> = {
   held: "held",
   adopted: "adopted",
   superseded: "superseded",
+  answered: "answered",
 };
 
 function cleanStr(v: unknown): string | undefined {
