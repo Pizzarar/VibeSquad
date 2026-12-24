@@ -141,6 +141,7 @@ export default function WireframeBody(props: { project: string; screenId?: strin
 
   useEffect(() => {
     let cancelled = false;
+    setUiPackScreens([]); // never the last project's, also when this one's list does not load
     setUiPackLoading(true);
     setUiPackError(null);
     listUiPackScreens(props.project)

@@ -369,6 +369,16 @@ test("mounted WireframeBody: items 1-5 (unlinked mocks, hidden views, screen A->
     await page.getByTestId("wf-screen-picker").selectOption("blank");
     assert.equal(await body.getAttribute("data-artifact"), null, "the cleared mock stays cleared after a project switch");
 
+    // The captured screens in the picker are this project's, also when its own list does not load.
+    const hasHome = () => page.getByTestId("wf-screen-picker").locator('option[value="home"]').count();
+    await page.locator('[data-testid="wf-screen-picker"] option[value="home"]').waitFor({ state: "attached" });
+    await page.evaluate(() => {
+      const { listUiPackScreens } = globalThis.__wfStub;
+      globalThis.__wfStub.listUiPackScreens = async (p) => { if (p === "no-pictures") throw new Error("offline"); return listUiPackScreens(p); };
+    });
+    await show({ project: "no-pictures", screenId: "blank" });
+    await page.locator('[data-testid="wireframe-unified"][data-project="no-pictures"]').waitFor();
+    assert.equal(await hasHome(), 0, "no screens of the project we came from");
 
     // --- ITEM 5: Picking a captured screen opens/links that screen's tab (not Settings) ---
     await page.evaluate(() => {
