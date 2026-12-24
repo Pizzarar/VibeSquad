@@ -1,5 +1,5 @@
 // Read-only timeline history feed: derives per-unit start, last-event, and merge-landing timestamps
-// from agent JSONL logs and `git log --merges --since=14d`. Never writes, never blocks status polls,
+// from agent JSONL logs and the merges of the last 14 days. Never writes, never blocks status polls,
 // and never exposes prompts, message text, paths, or unrelated labels.
 import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
@@ -19,6 +19,7 @@ const READ_CONCURRENCY = 16;
 const FIRST_LINE_CHUNK = 32 * 1024;
 const FIRST_LINE_MAX = 256 * 1024;
 const TAIL_BYTES = 16 * 1024;
+const TAIL_MAX_BYTES = 256 * 1024;
 const GIT_TIMEOUT_MS = 15 * 1000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 
@@ -31,6 +32,8 @@ const OPEN_FLAGS =
   (fsConstants.O_NOFOLLOW ?? 0) |
   (fsConstants.O_NONBLOCK ?? 0);
 const WORK_KINDS = new Set(["deliver", "explore"]);
+// Labels the server writes on parked agents by itself. A meta event with only these is bookkeeping; any other label may mean work went on.
+const BOOKKEEPING_LABELS = new Set(["vs.parent", "vs.auto-archived", "vs.compact-stage", "vs.compacted-at", "vs.err-relayed"]);
 
 const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const nonEmpty = v => (typeof v === "string" && v.trim() ? v.trim() : null);
@@ -133,13 +136,31 @@ async function readFirstLine(fh, size) {
   return null;
 }
 
-async function readTailLastEventTs(fh, size) {
-  if (size <= 0) return null;
-  const tailLen = Math.min(size, TAIL_BYTES);
+function isBookkeeping(ev) {
+  if (ev.type === "archive") return true; // Putting an agent away is not work; bringing it back (unarchive) counts.
+  const patch = ev.type === "meta" ? ev.patch : null;
+  if (!patch || typeof patch !== "object" || Object.keys(patch).some(k => k !== "labels")) return false;
+  const names = patch.labels && typeof patch.labels === "object" ? Object.keys(patch.labels) : [];
+  return names.length > 0 && names.every(n => BOOKKEEPING_LABELS.has(n));
+}
+
+/** seenAt: the newest event. workAt: the newest one that is not bookkeeping; equal to seenAt whenever the tail cannot prove it. */
+async function readTailTimes(fh, size) {
+  const near = await readTailWindow(fh, size, TAIL_BYTES);
+  if (near.workAt !== null || near.unclear || size <= TAIL_BYTES) return { seenAt: near.seenAt, workAt: near.workAt ?? near.seenAt };
+  const far = await readTailWindow(fh, size, TAIL_MAX_BYTES);
+  return { seenAt: far.seenAt, workAt: far.workAt ?? far.seenAt };
+}
+
+async function readTailWindow(fh, size, maxBytes) {
+  let seenAt = null;
+  let unclear = false;
+  if (size <= 0) return { seenAt, workAt: null, unclear };
+  const tailLen = Math.min(size, maxBytes);
   const offset = size - tailLen;
   const buf = Buffer.allocUnsafe(tailLen);
   const { bytesRead } = await fh.read(buf, 0, tailLen, offset);
-  if (bytesRead <= 0) return null;
+  if (bytesRead <= 0) return { seenAt, workAt: null, unclear };
   const lines = buf.toString("utf8", 0, bytesRead).split("\n");
   const startIdx = offset > 0 ? 1 : 0;
   for (let i = lines.length - 1; i >= startIdx; i--) {
@@ -149,13 +170,19 @@ async function readTailLastEventTs(fh, size) {
       const ev = JSON.parse(raw);
       if (ev && typeof ev === "object") {
         const ts = finiteNum(ev.ts);
-        if (ts !== null) return ts;
+        if (ts !== null) {
+          seenAt ??= ts;
+          if (unclear) return { seenAt, workAt: null, unclear };
+          if (!isBookkeeping(ev)) return { seenAt, workAt: ts, unclear };
+          continue;
+        }
       }
     } catch {
       // Skip malformed or half-written trailing line and keep looking backwards.
     }
+    unclear = true; // This line may have been work, so nothing before it can prove the agent was done.
   }
-  return null;
+  return { seenAt, workAt: null, unclear };
 }
 
 async function readAgentRecord(fullPath, expectedStat, cutoff, onFileRead, openFn = open) {
@@ -186,7 +213,7 @@ async function readAgentRecord(fullPath, expectedStat, cutoff, onFileRead, openF
       const role = (nonEmpty(meta.role) ?? nonEmpty(labels.role) ?? "").toLowerCase();
       const profile = nonEmpty(meta.profile) ?? nonEmpty(labels.profile) ?? "";
       const createdAt = finiteNum(obj.ts);
-      const lastEventAt = first.eof ? createdAt : await readTailLastEventTs(fh, fst.size);
+      const { seenAt, workAt: lastEventAt } = first.eof ? { seenAt: createdAt, workAt: createdAt } : await readTailTimes(fh, fst.size);
 
       const workId = nonEmpty(labels["vs.work-id"]);
       const runId = nonEmpty(labels["vs.controller-run"]);
@@ -217,6 +244,7 @@ async function readAgentRecord(fullPath, expectedStat, cutoff, onFileRead, openF
           isWriter: role === "worker" && isWriterRole(profile),
           createdAt,
           lastEventAt,
+          seenAt,
         },
       };
     } catch {
@@ -229,10 +257,11 @@ async function readAgentRecord(fullPath, expectedStat, cutoff, onFileRead, openF
   });
 }
 
-async function defaultGitLogMerges(repoDir, ref) {
+// An absolute time: git reads "14d" as the 14th of the month, not as 14 days.
+async function defaultGitLogMerges(repoDir, ref, sinceMs) {
   const { stdout } = await execFileAsync(
     "git",
-    ["log", "--merges", "--since=14d", "--format=%H%x00%ct%x00%s", ref],
+    ["log", "--merges", `--since=@${Math.floor(sinceMs / 1000)}`, "--format=%H%x00%ct%x00%s", ref],
     { cwd: repoDir, timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER, windowsHide: true },
   );
   return stdout;
@@ -243,14 +272,14 @@ function isMissingRefError(err) {
   return /(?:unknown revision|ambiguous argument|bad revision)/i.test(msg);
 }
 
-async function loadMergesByUnit(repoDir, gitLogFn, allowEmptyOnMissingRefs = false) {
+async function loadMergesByUnit(repoDir, gitLogFn, sinceMs, allowEmptyOnMissingRefs = false) {
   const run = gitLogFn ?? defaultGitLogMerges;
   let stdout = "";
   let loaded = false;
   let allMissingRef = true;
   for (const ref of ["origin/master", "master"]) {
     try {
-      stdout = await run(repoDir, ref);
+      stdout = await run(repoDir, ref, sinceMs);
       loaded = true;
       break;
     } catch (err) {
@@ -442,12 +471,23 @@ function absorbRecord(agg, r) {
   }
 }
 
+function inScope(r, scope) {
+  return Boolean(r) && scope.projectDirNames.has(r.projectDir.toLowerCase()) && (r.team === null || same(r.team, scope.projectKey));
+}
+
+/** Agents whose work ended before their unit merged and whose later events are only bookkeeping, so the page can tell the two apart. */
+function labelOnlyAgents(records, scope, mergesByUnit) {
+  return records
+    .filter(r => inScope(r, scope) && r.agentId !== null && r.lastEventAt !== null && r.seenAt !== null &&
+      (mergesByUnit.get(r.unit) ?? []).some(m => r.lastEventAt < m.ts && m.ts <= r.seenAt))
+    .map(r => ({ agentId: r.agentId, workAt: r.lastEventAt, seenAt: r.seenAt }))
+    .sort((a, b) => a.agentId.localeCompare(b.agentId));
+}
+
 function aggregateUnits(records, scope, mergesByUnit) {
   const byUnit = new Map();
   for (const r of records) {
-    if (!r) continue;
-    if (!scope.projectDirNames.has(r.projectDir.toLowerCase())) continue;
-    if (r.team !== null && !same(r.team, scope.projectKey)) continue;
+    if (!inScope(r, scope)) continue;
     let list = byUnit.get(r.unit);
     if (!list) { list = []; byUnit.set(r.unit, list); }
     list.push(r);
@@ -664,13 +704,14 @@ async function scanTimelineHistoryInternal(opts = {}) {
   const now = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
   const maxAgeMs = typeof opts.maxAgeMs === "number" ? opts.maxAgeMs : HISTORY_MAX_AGE_MS;
 
-  const mergesPromise = loadMergesByUnit(scope.repoDir, opts.gitLogFn, Boolean(opts.allowEmptyOnMissingRefs));
+  const mergesPromise = loadMergesByUnit(scope.repoDir, opts.gitLogFn, now - maxAgeMs, Boolean(opts.allowEmptyOnMissingRefs));
   const records = await getDirRecords(scope.agentsDir, cache, now, maxAgeMs, opts);
   const mergesResult = await mergesPromise;
   if (mergesResult === null) return null;
   const units = aggregateUnits(records, scope, mergesResult.byUnit);
+  const labelOnly = labelOnlyAgents(records, scope, mergesResult.byUnit);
   const generatedAt = typeof opts.nowFn === "function" ? opts.nowFn() : Date.now();
-  return { snapshot: { generatedAt, units }, mergesLoaded: mergesResult.mergesLoaded };
+  return { snapshot: { generatedAt, units, ...(labelOnly.length ? { labelOnly } : {}) }, mergesLoaded: mergesResult.mergesLoaded };
 }
 
 export async function scanTimelineHistory(opts = {}) {
