@@ -759,10 +759,14 @@ export function BoringShellV2({ project, projectViews, projectFolders, openAtten
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [projOpen]);
-  const stationSelectionState = useState<{ id: string; routeId: string | null } | undefined>(initialStationSelection);
+  const savedStationSelection = useState<{ id: string; routeId: string | null } | undefined>(initialStationSelection);
   const stationHiddenState = useState<boolean | undefined>(undefined);
   const activeRouteId = useSyncExternalStore(subscribePanes, readActivePaneTab, () => null);
   const activeRoute = resolveTabKind(activeRouteId);
+  // The new look has no Build page: a project with no page open shows its Timeline.
+  const savedSelection = savedStationSelection[0]?.routeId === activeRouteId ? savedStationSelection[0] : undefined;
+  const stationSelectionState: typeof savedStationSelection = skinOn && cockpit && project && (savedSelection ? savedSelection.id === "__closed__" : !activeRoute)
+    ? [{ id: "timeline", routeId: activeRouteId }, savedStationSelection[1]] : savedStationSelection;
   const activeStationId = stationSelectionState[0] && stationSelectionState[0].routeId === activeRouteId
     ? stationSelectionState[0].id
     : activeRoute?.stationId ?? activeRoute?.kind;

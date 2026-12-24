@@ -189,7 +189,9 @@ test("idea-3432 skin ON (final-mock): Escape on overflowed/More tab and shrinkin
     await page.locator(".shell-v2-mock-more-menu #station-tab-usage").click();
     await page.getByTestId("shell-v2-station-panel").waitFor();
     await page.keyboard.press("Escape");
-    await page.getByTestId("shell-v2-station-panel").waitFor({ state: "detached" });
+    // The new look has no Build page behind the stations: Escape goes back to the project's Timeline.
+    await page.locator('#station-tab-usage[aria-pressed="false"]').waitFor({ state: "attached" });
+    assert.equal(await page.locator("#station-tab-timeline").getAttribute("aria-pressed"), "true", "Escape returns to the Timeline");
     await page.waitForTimeout(100);
 
     const afterEsc = await activeInfo(page);

@@ -120,6 +120,7 @@ test("asking for a page puts a full-size chat back at the side, also for the pag
       await go(where);
       assert.equal(await toggle.innerText(), "Full size", where);
       await page.locator(".mock-ramp:visible").first().waitFor();
+      if (where === "project") assert.equal(await page.locator("#station-tab-timeline").getAttribute("aria-pressed"), "true", "a project opens on its Timeline");
     }
   });
 });

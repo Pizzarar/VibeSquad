@@ -965,9 +965,11 @@ for (const [how, openTimeline] of [
       await gantt.waitFor({ timeout: 5_000 });
       assert.equal(await page.getByTestId("feature-detail").count(), 0);
       assert.deepEqual([atTimeline - start, atFeature - atTimeline], [1, 1], "one history entry per step");
-      // Back once more leaves the Timeline, and Forward returns to it.
+      // Back once more leaves the Timeline's own entry, and Forward returns to it. The new look has no Build page: the bare
+      // project address shows the Timeline too, so the address says which entry this is.
+      const bareAddress = () => page.waitForFunction(() => new URLSearchParams(location.search).get("agent") === null, null, { timeout: 5_000 });
       await page.goBack();
-      await gantt.waitFor({ state: "detached", timeout: 5_000 });
+      await bareAddress();
       await page.waitForTimeout(200);
       const agentInUrl = () => page.evaluate(() => new URLSearchParams(location.search).get("agent"));
       assert.equal(await agentInUrl(), null, "the entry before the Timeline does not name it");
@@ -977,21 +979,22 @@ for (const [how, openTimeline] of [
       assert.equal(await agentInUrl(), "station:timeline");
       // Out again, then the Timeline tab opens it with one new entry.
       await page.goBack();
-      await gantt.waitFor({ state: "detached", timeout: 5_000 });
+      await bareAddress();
       await page.waitForTimeout(200);
       await page.locator("#station-tab-timeline").click();
       await gantt.waitFor({ timeout: 5_000 });
       await page.waitForTimeout(200);
       assert.equal(await agentInUrl(), "station:timeline");
       assert.equal(await depth(), start + 1, "reopening the Timeline adds one entry");
-      // And a reload after Back stays off the Timeline.
+      // And a reload after Back keeps the bare address.
       await page.goBack();
-      await gantt.waitFor({ state: "detached", timeout: 5_000 });
+      await bareAddress();
       await page.waitForTimeout(200);
       await page.reload();
       await page.locator("#station-tab-timeline").waitFor();
       await page.waitForTimeout(600);
-      assert.equal(await gantt.count(), 0, "a reload does not reopen the Timeline");
+      assert.equal(await agentInUrl(), null, "a reload does not add the Timeline to the address");
+      assert.equal(await gantt.count(), 1, "a project with no page open shows its Timeline");
     });
   });
 }
