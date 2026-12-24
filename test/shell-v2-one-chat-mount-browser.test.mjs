@@ -217,3 +217,15 @@ test("narrow window: a page that hands text to the chat brings the chat to the f
     assert.equal(await page.getByTestId("shell-v2-chat-switch").innerText(), "Back to page");
   });
 });
+
+test("narrow window: Ask Overlord on the Timeline, with no text to hand over, brings the chat to the front", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const { page } = await open(openPage, baseUrl, { width: 1000, height: 800 }, { narrow: true });
+    const box = page.locator("#shell-v2-overlord-chat textarea");
+    assert.equal(await box.isVisible(), false);
+    await page.getByTestId("fg-ask-overlord").click();
+    await page.waitForFunction(() => document.activeElement?.matches("#shell-v2-overlord-chat textarea"), null, { timeout: 5_000 });
+    assert.equal(await page.getByTestId("shell-v2-chat-switch").innerText(), "Back to page");
+    assert.equal(await box.inputValue(), "");
+  });
+});
