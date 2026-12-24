@@ -1,0 +1,99 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { buildLimitEntries, finishedFeatureCosts, mergedFeatureName, resetText, shiftWorkDraft, summarizeLimits } from "../src/usageLimitsLogic.ts";
+import { providerBoxes } from "../src/usageHelpers.ts";
+
+const NOW = Date.parse("2026-12-24T02:50:00Z"); // 9:50 PM ET
+const at = "2026-12-24T02:44:00Z";
+const lim = (provider, window, usedPct, resetsAt, extra = {}) => ({ provider, window, usedPct, resetsAt, checkedAt: at, ...extra });
+const row = (id, label, limits, extra = {}) => ({
+  id, label, status: "ok", statusDetail: "", limits, credits: [], subCaps: [], agents: { live: 0, byRole: {} },
+  spendTodayUsd: 0, spend7dUsd: 0, spendUsd: 0, costPerUnit: null, firstTryPassRate: null, ...extra,
+});
+const claude = row("claude", "Claude", [lim("claude", "weekly", 31, "2026-12-24T07:00:00Z")]);
+const codex = row("codex", "Codex", [lim("codex", "weekly", 97, "2026-12-26T21:56:00Z")]);
+const goLimits = [
+  lim("opencode-go", "5h", 0, "2026-12-24T07:31:00Z", { pool: "opencode-go" }),
+  lim("opencode-go", "monthly", 97, "2027-01-15T02:37:00Z", { pool: "opencode-go" }),
+  lim("opencode-go", "weekly", 100, "2026-12-28T00:00:00Z", { pool: "opencode-go" }),
+];
+const credit = { provider: "deepseek", balance: -0.06, currency: "USD", checkedAt: at, status: "ok", capped: true };
+const opencode = row("opencode", "OpenCode", goLimits, {
+  status: "capped", statusDetail: "cli cap", credits: [credit],
+  subAccounts: [
+    { id: "deepseek", prefix: "deepseek/", label: "DeepSeek API", billing: "api", status: "capped", limits: [], credits: [credit], spendTodayUsd: 0, spend7dUsd: 0 },
+    { id: "opencode-go", prefix: "opencode-go/", label: "OpenCode Go", billing: "plan", status: "capped", limits: goLimits, credits: [], spendTodayUsd: 0, spend7dUsd: 0 },
+  ],
+});
+const entriesFor = (...rows) => buildLimitEntries(providerBoxes(rows, NOW), NOW);
+
+test("a used-up plan is one row: its other windows never read as room", () => {
+  const entries = entriesFor(claude, codex, opencode);
+  const go = entries.filter((e) => e.providerLabel === "OpenCode Go");
+  assert.equal(go.length, 1);
+  assert.equal(go[0].windowLabel, "weekly");
+  assert.equal(go[0].capped, true);
+  assert.match(go[0].blockedNote, /monthly 3% left, 5-hour 100% left/);
+  const balance = entries.find((e) => e.credit);
+  assert.equal(balance.providerLabel, "DeepSeek API");
+  assert.equal(balance.leftText, "used up");
+  assert.match(balance.resetText, /top-up/);
+});
+
+test("when two windows are used up, the one that resets last is what holds the plan", () => {
+  const both = row("p", "Plan", [lim("p", "5h", 100, "2026-12-24T04:00:00Z"), lim("p", "weekly", 100, "2026-12-27T04:00:00Z")]);
+  assert.deepEqual(entriesFor(both).map((e) => e.windowLabel), ["weekly"]);
+});
+
+test("the headline names what runs out first, what is used up, and what to use before it resets", () => {
+  const entries = entriesFor(claude, codex, opencode);
+  const s = summarizeLimits(entries, NOW);
+  assert.equal(s.headline, "Codex runs out first");
+  assert.match(s.detail, /The weekly limit has 3% left\. Resets Sat 4:56 PM ET\. Used up: OpenCode Go \(back Sun 7:00 PM ET\)\./);
+  assert.equal(s.tip, "Use Claude now: 69% left, and it resets in 4h 10m (2:00 AM ET).");
+  assert.match(shiftWorkDraft(s, entries), /Codex weekly: 3% left.*Used up: OpenCode Go, DeepSeek API\. Use Claude now/);
+});
+
+test("pace beats percent: a plan projected to run out before its reset leads", () => {
+  const fast = row("fast", "Fast", [lim("fast", "weekly", 50, "2026-12-28T00:00:00Z", { burnPctPerHour: 5, etaToCap: "2026-12-24T12:50:00Z" })]);
+  const s = summarizeLimits(entriesFor(claude, codex, fast), NOW);
+  assert.equal(s.headline, "Fast runs out first");
+  assert.match(s.detail, /At this pace the weekly limit is gone Thu 7:50 AM ET\./);
+});
+
+test("nothing tight, everything used up, and no reading each say so", () => {
+  const ok = summarizeLimits(entriesFor(claude), NOW);
+  assert.deepEqual([ok.headline, ok.tone], ["Plenty left", "ok"]);
+  const out = summarizeLimits(entriesFor(row("p", "Plan", [lim("p", "weekly", 100, "2026-12-27T04:00:00Z")])), NOW);
+  assert.equal(out.headline, "Plan is used up");
+  const none = summarizeLimits(entriesFor(row("p", "Plan", [])), NOW);
+  assert.deepEqual([none.headline, none.about, none.tip], ["No fresh limit data yet", null, ""]);
+  assert.match(shiftWorkDraft(none, []), /no fresh reading/);
+});
+
+test("reset text: Eastern time, a passed reset is not shown as upcoming", () => {
+  assert.equal(resetText(Date.parse("2026-12-24T07:00:00Z"), NOW), "Resets in 4h 10m (2:00 AM ET)");
+  assert.equal(resetText(Date.parse("2027-01-15T02:37:00Z"), NOW), "Resets Jan 14, 9:37 PM ET");
+  assert.match(resetText(NOW - 1000, NOW), /^Has reset/);
+  assert.equal(resetText(null, NOW), "Reset time not reported");
+});
+
+test("finished feature costs: one project, dated, bad rows skipped, null when nothing was recorded", () => {
+  const day = 86400_000;
+  const units = [
+    { squad: "vibesquad", unit: "a-1", subject: "Merge a-1: align dated savings (@usa idea-1, Tier A PASS)", costUsd: 1.5, mergedAtMs: NOW - day },
+    { squad: "VibeSquad", unit: "a-2", subject: "Merge a-2: align dated savings (@usa idea-1)", costUsd: 0.5, mergedAtMs: NOW - 2 * day },
+    { squad: "vibesquad", unit: "a-2", subject: "", costUsd: 0.5, mergedAtMs: NOW - 2 * day },
+    { squad: "vibesquad", unit: "home-page-tabs", subject: "", costUsd: 3, mergedAtMs: NOW - 20 * day },
+    { squad: "vibesquad", unit: "b", costUsd: null, mergedAtMs: NOW }, { squad: "other", unit: "c", costUsd: 9, mergedAtMs: NOW }, null,
+  ];
+  const all = finishedFeatureCosts(units, "vibesquad");
+  assert.deepEqual(all.rows.map((r) => [r.label, r.usd]), [["Home page tabs", 3], ["Align dated savings", 2]]);
+  assert.equal(finishedFeatureCosts(units, "vibesquad", NOW - 7 * day).totalUsd, 2);
+  assert.equal(finishedFeatureCosts(units, "nobody"), null);
+  assert.equal(finishedFeatureCosts(undefined, "vibesquad"), null);
+  assert.equal(mergedFeatureName("Merge branch 'unit-x': wire the relay (@and)", "unit-x"), "Wire the relay");
+  assert.equal(mergedFeatureName("", "unit-click-audit"), "Click audit");
+  assert.equal(mergedFeatureName("odd subject", "rn-123"), "Unnamed work");
+});

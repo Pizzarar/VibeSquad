@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { buildFeatureTimeline, featureName } from "./featureTimelineLogic";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import {
@@ -14,187 +14,25 @@ import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./Shel
 import { useStationProjects } from "./stations/project";
 import { UNASSIGNED } from "./teams";
 import {
-  boxLimitStale,
   squadLabel,
   usdText,
-  type BoxBar,
   type ProviderBox,
-  type ProviderLimit,
   type UsageData,
   type UsageTab,
 } from "./usageHelpers";
+import {
+  buildLimitEntries, clockEt, finishedFeatureCosts, monthDayEt, shiftWorkDraft, summarizeLimits, whenEt, type CostItem,
+} from "./usageLimitsLogic";
 import "./usageMock.css";
 
 const BAR_SEGMENTS = 25;
 const SCHEDULER_CAPS_PATH = "/__vibesquad/scheduler/caps";
-const MAX_FEATURE_ROWS = 8;
+/** Rows shown before "Show N more"; one extra row is shown rather than hidden behind a button. */
+const COST_ROWS = 7;
+const SCHEDULER_POLL_MS = 60_000;
 
-const WINDOW_DISPLAY: Record<string, string> = {
-  "5h": "5-hour",
-  weekly: "weekly",
-  daily: "daily",
-  monthly: "monthly",
-  session: "session",
-};
 
-const etResetFmt = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York",
-  weekday: "short",
-  hour: "numeric",
-  minute: "2-digit",
-});
-
-const etClockFmt = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York",
-  hour: "numeric",
-  minute: "2-digit",
-});
-
-const etMonthDayFmt = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York",
-  month: "short",
-  day: "numeric",
-});
-
-function formatEtReset(resetsAt: string | null | undefined, now: number, fallback: string): string {
-  const ms = resetsAt ? Date.parse(resetsAt) : NaN;
-  if (!Number.isFinite(ms)) return fallback ? fallback.replace(/^resets /, "Resets ") : "Reset unknown";
-  const diff = ms - now;
-  if (diff > 0 && diff < 6 * 3600_000) {
-    const mins = Math.max(1, Math.round(diff / 60_000));
-    const h = Math.floor(mins / 60);
-    const m = mins % 60;
-    const span = h > 0 ? (m > 0 ? `${h}h ${m}m` : `${h}h`) : `${m}m`;
-    return `Resets in ${span} (${etClockFmt.format(ms)} ET)`;
-  }
-  if (diff > 0 && diff > 7 * 24 * 3600_000) {
-    return `Resets ${etMonthDayFmt.format(ms)}, ${etClockFmt.format(ms)} ET`;
-  }
-  return `Resets ${etResetFmt.format(ms)} ET`;
-}
-
-function formatEtAsOf(now: number): string {
-  return `As of ${etClockFmt.format(now)} ET`;
-}
-
-function limitTone(leftPct: number, capped: boolean): "low" | "warn" | "ok" {
-  if (capped || leftPct <= 20) return "low";
-  if (leftPct <= 45) return "warn";
-  return "ok";
-}
-
-function matchLimit(box: ProviderBox, bar: BoxBar): ProviderLimit | undefined {
-  return box.row.limits.find((l) => `${l.provider}|${l.window}` === bar.key);
-}
-
-type MockLimitEntry = {
-  key: string;
-  providerId: string;
-  providerLabel: string;
-  windowLabel: string;
-  hasFreshData: boolean;
-  leftPct: number;
-  leftText: string;
-  capped: boolean;
-  resetText: string;
-  etaText: string;
-  staleNote: string;
-  tone: "low" | "warn" | "ok" | "none";
-};
-
-function buildMockLimits(boxes: readonly ProviderBox[], now: number): MockLimitEntry[] {
-  const entries: MockLimitEntry[] = [];
-  for (const box of boxes) {
-    if (box.status === "off" || box.status === "not installed") continue;
-    const ownLimits = box.bars.filter((b) => b.kind === "limit");
-    const freshBars = ownLimits.filter((b) => !b.stale);
-    const hasStaleOnly = ownLimits.length > 0 && freshBars.length === 0;
-
-    if (freshBars.length === 0) {
-      // Check billing sub-accounts for fresh limit windows before reporting "No limit data".
-      const subFresh: { subLabel: string; bar: BoxBar; limit?: ProviderLimit }[] = [];
-      for (const sub of box.subs) {
-        for (const bar of sub.bars) {
-          if (bar.kind === "limit" && !bar.stale) {
-            const limit = box.row.subAccounts
-              ?.flatMap((a) => a.limits ?? [])
-              .find((l) => `${l.provider}|${l.window}` === bar.key);
-            subFresh.push({ subLabel: sub.label, bar, limit });
-          }
-        }
-      }
-      if (subFresh.length > 0) {
-        for (const sf of subFresh) {
-          const leftPct = Math.max(0, Math.min(100, sf.bar.leftPct));
-          entries.push({
-            key: `${box.id}|${sf.subLabel}|${sf.bar.key}`,
-            providerId: box.id,
-            providerLabel: sf.subLabel,
-            windowLabel: WINDOW_DISPLAY[sf.bar.window] ?? sf.bar.window,
-            hasFreshData: true,
-            leftPct,
-            leftText: sf.bar.leftText,
-            capped: sf.bar.capped,
-            resetText: formatEtReset(sf.limit?.resetsAt, now, sf.bar.resetText),
-            etaText: sf.bar.etaText,
-            staleNote: "",
-            tone: limitTone(leftPct, sf.bar.capped),
-          });
-        }
-        continue;
-      }
-
-      const staleCheck = box.row.limits.some((l) => boxLimitStale(l, now));
-      entries.push({
-        key: `${box.id}|nodata`,
-        providerId: box.id,
-        providerLabel: box.label,
-        windowLabel: "",
-        hasFreshData: false,
-        leftPct: 0,
-        leftText: "No limit data",
-        capped: false,
-        resetText: "",
-        etaText: "",
-        staleNote: hasStaleOnly || staleCheck ? "Last reading is stale" : (box.why || "Waiting for a fresh reading"),
-        tone: "none",
-      });
-      continue;
-    }
-
-    for (const bar of freshBars) {
-      const limit = matchLimit(box, bar);
-      const leftPct = Math.max(0, Math.min(100, bar.leftPct));
-      entries.push({
-        key: `${box.id}|${bar.key}`,
-        providerId: box.id,
-        providerLabel: box.label,
-        windowLabel: WINDOW_DISPLAY[bar.window] ?? bar.window,
-        hasFreshData: true,
-        leftPct,
-        leftText: bar.leftText,
-        capped: bar.capped,
-        resetText: formatEtReset(limit?.resetsAt, now, bar.resetText),
-        etaText: bar.etaText,
-        staleNote: "",
-        tone: limitTone(leftPct, bar.capped),
-      });
-    }
-  }
-  // Fresh limits first sorted tightest-first (lowest % left); "No limit data" rows follow at bottom.
-  entries.sort((a, b) => {
-    if (a.hasFreshData !== b.hasFreshData) return a.hasFreshData ? -1 : 1;
-    if (a.hasFreshData) return a.leftPct - b.leftPct || a.providerLabel.localeCompare(b.providerLabel);
-    return a.providerLabel.localeCompare(b.providerLabel);
-  });
-  return entries;
-}
-
-type CostBarItem = {
-  key: string;
-  label: string;
-  usd: number;
-};
+type CostBarItem = CostItem;
 
 function workUsd(w: SchedulerWork): number {
   const n = w.spend?.usd;
@@ -264,16 +102,7 @@ function buildFeatureCostRows(
   rawRows.sort((a, b) => b.usd - a.usd || a.label.localeCompare(b.label));
   const totalUsd = rawRows.reduce((s, r) => s + r.usd, 0);
 
-  if (rawRows.length <= MAX_FEATURE_ROWS) {
-    return { rows: rawRows, totalUsd };
-  }
-  const head = rawRows.slice(0, MAX_FEATURE_ROWS - 1);
-  const rest = rawRows.slice(MAX_FEATURE_ROWS - 1);
-  const restSum = rest.reduce((s, r) => s + r.usd, 0);
-  return {
-    rows: [...head, { key: "__more__", label: `${rest.length} more features`, usd: restSum }],
-    totalUsd,
-  };
+  return { rows: rawRows, totalUsd };
 }
 
 function buildProjectCostRows(
@@ -310,25 +139,36 @@ function buildProjectCostRows(
   return { rows, totalUsd: rows.reduce((s, r) => s + r.usd, 0) };
 }
 
-function useSchedulerStatusForUsage(): SchedulerStatus | null {
+type SchedulerFeed = { status: SchedulerStatus | null; error: string | null; retry: () => void };
+
+function useSchedulerStatusForUsage(): SchedulerFeed {
   const [status, setStatus] = useState<SchedulerStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const loadRef = useRef<() => void>(() => {});
   useEffect(() => {
     let alive = true;
     const load = () => {
-      void fetch(SCHEDULER_STATUS_PATH, { cache: "no-store" })
-        .then(async (res) => (res.ok ? parseSchedulerStatus(await res.json()) : null))
-        .then((next) => { if (alive && next) setStatus(next); })
-        .catch(() => { /* leave previous status */ });
+      void (async () => {
+        const res = await fetch(SCHEDULER_STATUS_PATH, { cache: "no-store" });
+        if (!res.ok) throw new Error(await errorText(res));
+        const next = parseSchedulerStatus(await res.json());
+        if (!next) throw new Error("the server sent no spending records");
+        return next;
+      })()
+        .then((next) => { if (alive) { setStatus(next); setError(null); } })
+        .catch((e) => { if (alive) setError(messageOf(e)); }); // earlier figures stay on screen
     };
+    loadRef.current = load;
     load();
-    const onChanged = () => load();
-    window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
+    const timer = window.setInterval(() => { if (document.visibilityState !== "hidden") load(); }, SCHEDULER_POLL_MS);
+    window.addEventListener(SCHEDULER_CHANGED_EVENT, load);
     return () => {
       alive = false;
-      window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
+      window.clearInterval(timer);
+      window.removeEventListener(SCHEDULER_CHANGED_EVENT, load);
     };
   }, []);
-  return status;
+  return { status, error, retry: () => loadRef.current() };
 }
 
 /** Fills by what is used, as in the mock; the big number beside it says what is left. */
@@ -618,7 +458,7 @@ function buildWeekCostRows(data: UsageData): { rows: CostBarItem[]; totalUsd: nu
   return { rows, totalUsd: rows.reduce((s, r) => s + r.usd, 0) };
 }
 
-function CostBarsSection({ title, note, footnote, totalUsd, rows, emptyText, testId }: {
+function CostBarsSection({ title, note, footnote, totalUsd, rows, emptyText, testId, onRetry }: {
   title: string;
   /** The period the figures cover. Always on screen, so a weekly view never passes off an all-time total. */
   note: string;
@@ -627,7 +467,12 @@ function CostBarsSection({ title, note, footnote, totalUsd, rows, emptyText, tes
   rows: CostBarItem[];
   emptyText: string;
   testId: string;
+  /** Set when the figures could not be read; the empty text then says why. */
+  onRetry?: () => void;
 }) {
+  const [all, setAll] = useState(false);
+  const extra = rows.length > COST_ROWS + 1 ? rows.slice(COST_ROWS) : [];
+  const shown = all || !extra.length ? rows : rows.slice(0, COST_ROWS);
   const maxUsd = rows.reduce((m, r) => Math.max(m, r.usd), 0);
   return (
     <section data-testid={testId}>
@@ -640,10 +485,13 @@ function CostBarsSection({ title, note, footnote, totalUsd, rows, emptyText, tes
         </span>
       </div>
       {rows.length === 0 ? (
-        <div className="usage-mock-empty" data-testid={`${testId}-empty`}>{emptyText}</div>
+        <div className="usage-mock-empty" data-testid={`${testId}-empty`}>
+          {emptyText}
+          {onRetry ? <button type="button" className="mock-t usage-mock-tb-btn" onClick={onRetry}>Try again</button> : null}
+        </div>
       ) : (
         <ul className="usage-mock-cost-list">
-          {rows.map((row) => {
+          {shown.map((row) => {
             const pct = maxUsd > 0 ? Math.max(3, (row.usd / maxUsd) * 100) : 0;
             return (
               <li key={row.key} className="usage-mock-cost-row" data-testid={`${testId}-row`}>
@@ -657,6 +505,11 @@ function CostBarsSection({ title, note, footnote, totalUsd, rows, emptyText, tes
           })}
         </ul>
       )}
+      {extra.length > 0 ? (
+        <button type="button" className="mock-t usage-mock-tb-btn usage-mock-more-rows" data-testid={`${testId}-toggle`} aria-expanded={all} onClick={() => setAll((v) => !v)}>
+          {all ? "Show fewer" : `Show ${extra.length} more (${usdText(extra.reduce((n, r) => n + r.usd, 0))})`}
+        </button>
+      ) : null}
       {footnote ? <p className="usage-mock-footnote">{footnote}</p> : null}
     </section>
   );
@@ -667,6 +520,22 @@ function closeAndRefocus(setOpen: (open: boolean) => void, button: RefObject<HTM
   button.current?.focus();
 }
 
+/** Before the first reading arrives, or when it never did. */
+export function UsageMockEmpty({ error, onRetry }: { error: string | null; onRetry: () => void }) {
+  useStationFrameTitle(useStationMockFrame() ? "Usage: what's left" : null);
+  return (
+    <div className="usage-mock" data-testid="squads-dashboard" data-view="usage-mock-empty" aria-busy={!error}>
+      <div className="usage-mock-banner is-none">
+        <div className="usage-mock-banner-copy" role={error ? "alert" : "status"}>
+          <span className="mock-px usage-mock-banner-title">{error ? "Usage could not be read" : "Reading usage…"}</span>
+          <span className="usage-mock-banner-detail">{error ? `${error.replace(/\.+$/, "")}.` : "Adding up every run. This can take a few seconds."}</span>
+        </div>
+        {error ? <button type="button" className="mock-b1" data-testid="usage-mock-retry" onClick={onRetry}>Try again</button> : null}
+      </div>
+    </div>
+  );
+}
+
 export function UsageMockView({
   data,
   boxes,
@@ -674,6 +543,8 @@ export function UsageMockView({
   activeSquad,
   headerProject,
   stale,
+  refreshError,
+  onRefresh,
   onPickSquad,
   detailsOpen,
   onOpenTab,
@@ -687,6 +558,9 @@ export function UsageMockView({
   /** The project the shell header names, "" for none, undefined when the host has no such header. */
   headerProject?: string;
   stale: boolean;
+  /** Why the last refresh failed; the figures on screen are then the last good ones. */
+  refreshError?: string | null;
+  onRefresh?: () => void;
   onPickSquad: (next: string | null) => void;
   detailsOpen: boolean;
   onOpenTab: (tab: UsageTab) => void;
@@ -696,7 +570,7 @@ export function UsageMockView({
   const inMockFrame = useStationMockFrame();
   useStationFrameTitle(inMockFrame ? "Usage: what's left" : null);
   const views = useStationProjects();
-  const status = useSchedulerStatusForUsage();
+  const { status, error: statusError, retry: retryStatus } = useSchedulerStatusForUsage();
 
   // The header's project. Decide and Home drop ?team=, so the URL only speaks for hosts that pass no project (the phone);
   // it is read on every render because a switch rewrites it without remounting this page.
@@ -729,14 +603,9 @@ export function UsageMockView({
     return null;
   }, [currentView]);
 
-  const limits = useMemo(() => buildMockLimits(boxes, now), [boxes, now]);
-  const freshLimits = useMemo(() => limits.filter((l) => l.hasFreshData), [limits]);
-  const noDataCount = limits.length - freshLimits.length;
-
-  const urgentLimit = useMemo(() => {
-    if (freshLimits.length === 0) return null;
-    return [...freshLimits].sort((a, b) => a.leftPct - b.leftPct)[0];
-  }, [freshLimits]);
+  const limits = useMemo(() => buildLimitEntries(boxes, now), [boxes, now]);
+  const summary = useMemo(() => summarizeLimits(limits, now), [limits, now]);
+  const noDataCount = limits.filter((l) => !l.hasFreshData).length;
 
   const featureCosts = useMemo(
     () => buildFeatureCostRows(status, currentProjectId, views, now),
@@ -747,6 +616,12 @@ export function UsageMockView({
   const weekCosts = useMemo(() => buildWeekCostRows(data), [data]);
   const [periodChoice, setPeriodChoice] = useState<UsagePeriod>("all");
   const period: UsagePeriod = weekCosts ? periodChoice : "all";
+  // Finished work has a dated cost in the merge records. It answers "this week", and "all time" where the project's own work
+  // records carry no spending. The two are never added together.
+  const finished = useMemo(
+    () => finishedFeatureCosts(data.merged?.units, currentProjectId, period === "week" ? now - 7 * 24 * 3600_000 : 0),
+    [data, currentProjectId, period, now],
+  );
   const [capOpen, setCapOpen] = useState(false);
   const capButtonRef = useRef<HTMLButtonElement>(null);
   const capHintId = useId();
@@ -759,38 +634,36 @@ export function UsageMockView({
 
   const handleShiftWork = () => {
     if (!overlordId) return;
-    const detail = urgentLimit
-      ? `${urgentLimit.providerLabel} ${urgentLimit.windowLabel} is at ${urgentLimit.leftText}${urgentLimit.resetText ? ` (${urgentLimit.resetText})` : ""}.`
-      : "Provider limits currently have no fresh reading.";
-    const prompt = `Check usage and shift upcoming work away from the tightest limit. ${detail}`;
-    prefillOverlordChat(overlordId, prompt);
+    prefillOverlordChat(overlordId, shiftWorkDraft(summary, limits));
   };
 
-  const bannerHeadline = urgentLimit
-    ? (urgentLimit.capped ? `${urgentLimit.providerLabel} is capped` : `${urgentLimit.providerLabel} runs out first`)
-    : "No fresh limit data yet";
+  const toolbarNote = refreshError
+    ? "Could not refresh, showing the last reading"
+    : noDataCount > 0 ? `${noDataCount} without limit data` : `As of ${clockEt(now)}`;
 
-  const bannerDetail = urgentLimit
-    ? (urgentLimit.capped
-      ? `${urgentLimit.windowLabel} limit reached. ${urgentLimit.resetText}.`
-      : urgentLimit.etaText
-        ? `${urgentLimit.windowLabel} window at ${urgentLimit.leftText} · ${urgentLimit.etaText}. ${urgentLimit.resetText}.`
-        : `${urgentLimit.windowLabel} window has ${urgentLimit.leftText}. ${urgentLimit.resetText}.`)
-    : "No provider has reported a fresh limit reading yet.";
+  const useFinished = finished !== null && (period === "week" || featureCosts.rows.length === 0);
+  const known = (data.squads ?? []).map((id) => ({ id, view: views.find((v) => v.team.id.toLowerCase() === id.toLowerCase()) }));
+  const projectOptions = known.filter((o) => o.view);
+  const otherOptions = known.filter((o) => !o.view);
 
-  const toolbarNote = noDataCount > 0
-    ? `${noDataCount} without limit data`
-    : formatEtAsOf(now);
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const backToSummary = () => { onBackToSummary(); moreRef.current?.focus(); };
+  const onDetailsKey = (e: KeyboardEvent) => {
+    if (e.key !== "Escape" || e.defaultPrevented) return;
+    e.preventDefault();
+    e.stopPropagation();
+    backToSummary();
+  };
 
   const toolbar = (
-    <div className="usage-mock-toolbar" role="toolbar" aria-label="Usage controls">
+    <div className="usage-mock-toolbar" role="toolbar" aria-label="Usage controls" data-owns-escape={detailsOpen ? "" : undefined} onKeyDown={detailsOpen ? onDetailsKey : undefined}>
       <div className="usage-mock-toolbar-left">
         {detailsOpen ? (
           <button
             type="button"
             className="mock-t usage-mock-tb-btn"
             data-testid="usage-mock-back"
-            onClick={onBackToSummary}
+            onClick={backToSummary}
           >
             ← Summary
           </button>
@@ -837,31 +710,36 @@ export function UsageMockView({
         </button>
         {data.squads && data.squads.length > 0 && (
           <label className="usage-mock-squad-label">
-            <span className="usage-sr">Squad filter</span>
+            <span className="usage-sr">Project filter</span>
             <select
               className="usage-mock-select"
               data-testid="usage-mock-squad-select"
-              aria-label="Squad filter"
+              aria-label="Project filter"
               value={activeSquad ?? ""}
               onChange={(e) => onPickSquad(e.target.value || null)}
             >
-              <option value="">All squads</option>
-              {data.squads.map((id) => (
-                <option key={id} value={id}>{squadLabel(id)}</option>
-              ))}
+              <option value="">All projects</option>
+              {projectOptions.map(({ id, view }) => <option key={id} value={id}>{view!.team.name}</option>)}
+              {otherOptions.length > 0 && (
+                <optgroup label="Other names in the usage logs">
+                  {otherOptions.map(({ id }) => <option key={id} value={id}>{squadLabel(id)}</option>)}
+                </optgroup>
+              )}
             </select>
           </label>
         )}
         <button
+          ref={moreRef}
           type="button"
           className="mock-t usage-mock-tb-btn"
           data-testid="usage-mock-more"
           onClick={() => onOpenTab(detailsOpen ? "overview" : "providers")}
         >
-          {detailsOpen ? "Overview details" : "More"}
+          {detailsOpen ? "Overview details" : "All details"}
         </button>
       </div>
-      <span className="usage-mock-toolbar-note is-status" title={toolbarNote} data-testid="usage-mock-toolbar-note">{toolbarNote}</span>
+      <span className="usage-mock-toolbar-note is-status" title={refreshError ? `${toolbarNote}: ${refreshError}` : toolbarNote} data-testid="usage-mock-toolbar-note">{toolbarNote}</span>
+      {refreshError && onRefresh ? <button type="button" className="mock-t usage-mock-tb-btn" data-testid="usage-mock-refresh" onClick={onRefresh}>Try again</button> : null}
     </div>
   );
 
@@ -875,7 +753,7 @@ export function UsageMockView({
       {inMockFrame ? <StationSubbar>{toolbar}</StationSubbar> : toolbar}
 
       {detailsOpen ? (
-        <div className="usage-mock-details" data-testid="usage-mock-details">
+        <div className="usage-mock-details" data-testid="usage-mock-details" data-owns-escape="" onKeyDown={onDetailsKey}>
           {detailsContent}
         </div>
       ) : (
@@ -889,12 +767,13 @@ export function UsageMockView({
             />
           ) : null}
           <div
-            className={`usage-mock-banner${urgentLimit ? ` is-${urgentLimit.tone}` : " is-none"}`}
+            className={`usage-mock-banner is-${summary.tone}`}
             data-testid="usage-mock-banner"
           >
             <div className="usage-mock-banner-copy">
-              <span className="mock-px usage-mock-banner-title" data-testid="usage-mock-banner-title">{bannerHeadline}</span>
-              <span className="usage-mock-banner-detail">{bannerDetail}</span>
+              <span className="mock-px usage-mock-banner-title" data-testid="usage-mock-banner-title">{summary.headline}</span>
+              <span className="usage-mock-banner-detail">{summary.detail}</span>
+              {summary.tip ? <strong className="usage-mock-banner-tip" data-testid="usage-mock-banner-tip">{summary.tip}</strong> : null}
             </div>
             <button
               type="button"
@@ -938,7 +817,9 @@ export function UsageMockView({
                           <span className="usage-mock-limit-nodata" data-testid="usage-mock-nodata">No limit data</span>
                         )}
                       </div>
-                      {entry.hasFreshData ? (
+                      {entry.credit ? (
+                        <div className="usage-mock-limit-sub">{entry.resetText}</div>
+                      ) : entry.hasFreshData ? (
                         <>
                           <SegmentedBar
                             usedPct={100 - entry.leftPct}
@@ -948,11 +829,12 @@ export function UsageMockView({
                           />
                           <div className="usage-mock-limit-sub">
                             {usedText(entry.leftPct)} · {entry.resetText}
-                            {entry.etaText ? ` · ${entry.etaText}` : ""}
+                            {entry.runsOutAtMs !== null ? <strong> · Runs out {whenEt(entry.runsOutAtMs, now)} at this pace</strong> : null}
                           </div>
+                          {entry.blockedNote ? <div className="usage-mock-limit-sub">{entry.blockedNote}</div> : null}
                         </>
                       ) : (
-                        <div className="usage-mock-limit-sub">{entry.staleNote}</div>
+                        <div className="usage-mock-limit-sub">{entry.note}</div>
                       )}
                     </li>
                   ))}
@@ -962,18 +844,24 @@ export function UsageMockView({
 
             <div className="usage-mock-right">
               <CostBarsSection
+                key={`features-${currentProjectId ?? ""}-${period}`}
                 title="Cost per feature"
-                note="All time"
-                totalUsd={featureCosts.totalUsd}
-                rows={featureCosts.rows}
-                emptyText={`No feature spend recorded yet for ${projectDisplayName}.`}
+                footnote={useFinished ? `Work finished ${monthDayEt(finished.fromMs)} to ${monthDayEt(finished.toMs)}. Features still being built are not counted.` : undefined}
+                note={useFinished && period === "week" ? "Last 7 days" : useFinished ? "Finished work" : "All time"}
+                totalUsd={useFinished ? finished.totalUsd : featureCosts.totalUsd}
+                rows={useFinished ? finished.rows : featureCosts.rows}
+                emptyText={statusError && !status ? `Could not read feature costs: ${statusError}.`
+                    : !status ? "Reading feature costs…" : `No feature spend recorded yet for ${projectDisplayName}.`}
+                onRetry={statusError && !status ? retryStatus : undefined}
                 testId="usage-mock-feature-costs"
               />
               {period === "week" && weekCosts ? (
                 <CostBarsSection
                   title="By provider"
                   note={`Last 7 days, ${data.squad ? squadLabel(data.squad) : "all projects"}`}
-                  footnote="From the provider usage logs. Cost per feature is only recorded as an all-time total, so it does not change with the week."
+                  footnote={useFinished
+                    ? "From the provider usage logs. This also counts work that is not finished yet."
+                    : "From the provider usage logs. No finished feature has a dated cost this week, so cost per feature stays an all-time total."}
                   totalUsd={weekCosts.totalUsd}
                   rows={weekCosts.rows}
                   emptyText="No spend in the last 7 days."
@@ -985,7 +873,7 @@ export function UsageMockView({
                   note="All time"
                   totalUsd={projectCosts.totalUsd}
                   rows={projectCosts.rows}
-                  emptyText="No project spend recorded yet."
+                  emptyText={status ? "No project spend recorded yet." : statusError ? `Could not read project costs: ${statusError}.` : "Reading project costs…"}
                   testId="usage-mock-project-costs"
                 />
               )}
