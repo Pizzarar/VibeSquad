@@ -974,6 +974,9 @@ export async function splitCommitment(scope, id, children, opts = {}) {
     if (!COMMITMENT_KINDS.includes(child.kind)) {
       fail(`Invalid commitment kind: ${child.kind}`);
     }
+    if (child.kind === "ask") {
+      fail("kind=ask is reserved for owner intake and cannot be created via split");
+    }
     const title = normalizeText(child.title, "title", MAX_TITLE_LENGTH, { required: true });
     return { ...child, title };
   });
