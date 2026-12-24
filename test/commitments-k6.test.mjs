@@ -755,29 +755,65 @@ test("M1 (rn-b476abc6195f): coordinator-added bug after owner ask A keeps A in c
   assert.match(chipsAfterMsgB, new RegExp(askB.id), "new owner ask B must be listed");
   assert.match(chipsAfterMsgB, new RegExp(bug.id), "coordinator bug must remain listed");
 
-  // Ledger rejects invalid origin values, and legacy records without origin are not owner intakes
+  // Ledger rejects invalid origin values, and legacy kind=ask rows without origin are treated as owner intakes on read (L2)
   await assert.rejects(
     () => ledger.add({ kind: "ask", title: "Invalid origin", sourceMsgId: "bad-orig", sourceIndex: 0, origin: "manual" }),
     /Invalid commitment origin/,
   );
+  const legacyAsk = {
+    id: "cmt_legacy_000001",
+    kind: "ask",
+    title: "Legacy ask without origin",
+    state: "noted",
+    revision: 1,
+    sourceMsgId: "legacy-1",
+    sourceIndex: 0,
+    buildRevision: 0,
+    createdAt: "2026-12-24T12:00:00.000Z",
+    updatedAt: "2026-12-24T12:00:00.000Z",
+  };
   const legacyChips = buildContextChips({
     laneId: "mod",
     commitments: [
+      legacyAsk,
       {
-        id: "cmt_legacy_000001",
-        kind: "ask",
-        title: "Legacy ask without origin",
+        id: "cmt_legacy_000002",
+        kind: "bug",
+        title: "Coordinator bug without origin",
         state: "noted",
         revision: 1,
-        sourceMsgId: "legacy-1",
+        sourceMsgId: "coord-bug-legacy",
         sourceIndex: 0,
         buildRevision: 0,
-        createdAt: "2026-12-24T12:00:00.000Z",
-        updatedAt: "2026-12-24T12:00:00.000Z",
+        createdAt: "2026-12-24T12:05:00.000Z",
+        updatedAt: "2026-12-24T12:05:00.000Z",
       },
     ],
   });
-  assert.doesNotMatch(legacyChips, /cmt_legacy_000001/);
+  assert.match(legacyChips, /cmt_legacy_000001/, "legacy kind=ask with no origin must show in chips");
+  assert.match(legacyChips, /cmt_legacy_000002/, "coordinator bug must also show in chips");
+
+  const legacySupersededChips = buildContextChips({
+    laneId: "mod",
+    commitments: [
+      legacyAsk,
+      {
+        id: "cmt_modern_000003",
+        kind: "ask",
+        title: "Newer stamped owner ask",
+        state: "noted",
+        revision: 1,
+        sourceMsgId: "c:modern-1",
+        sourceIndex: 0,
+        buildRevision: 0,
+        origin: "owner-intake",
+        createdAt: "2026-12-24T12:10:00.000Z",
+        updatedAt: "2026-12-24T12:10:00.000Z",
+      },
+    ],
+  });
+  assert.doesNotMatch(legacySupersededChips, /cmt_legacy_000001/, "older legacy ask must drop when a newer owner ask arrives");
+  assert.match(legacySupersededChips, /cmt_modern_000003/, "newer stamped owner ask must show in chips");
 });
 
 test("L2 (rn-b476abc6195f): namespaced sourceMsgId, true-retry vs reused clientMsgId with distinct text, and K3 reconcile dedupe for namespaced + legacy", async (t) => {
@@ -793,12 +829,12 @@ test("L2 (rn-b476abc6195f): namespaced sourceMsgId, true-retry vs reused clientM
   const first = listCommitments(scope, {}, { rootDir: homeDir })[0];
   assert.equal(first.sourceMsgId, "c:reuse-id");
 
-  // 3. Reused clientMsgId with DIFFERENT text -> must NOT drop; creates new ask keyed on r:<gen>:<seq>
+  // 3. Reused clientMsgId with DIFFERENT text -> must NOT drop; creates new ask keyed on c:<clientMsgId>#<hash12>
   assert.equal((await sendInput("rn-lead-mod", { text: "Second distinct ask with same clientMsgId", clientMsgId: "reuse-id" })).status, 200);
   const afterReuse = listCommitments(scope, {}, { rootDir: homeDir });
   assert.equal(afterReuse.length, 2, "distinct message reusing clientMsgId must create a new ask");
   const second = afterReuse.find((c) => c.id !== first.id);
-  assert.match(second.sourceMsgId, /^r:[a-f0-9-]+:\d+$/);
+  assert.match(second.sourceMsgId, /^c:reuse-id#[0-9a-f]{12}$/);
   assert.equal(second.title, "Second distinct ask with same clientMsgId");
   assert.equal(second.origin, "owner-intake");
 
@@ -824,17 +860,18 @@ test("L2 (rn-b476abc6195f): namespaced sourceMsgId, true-retry vs reused clientM
   });
 
   // 6. K3 reconcile dedupes both namespaced forms (c: and r:) and legacy unprefixed forms in both directions
-  const bareSecond = second.sourceMsgId.slice(2);
+  const bareThird = third.sourceMsgId.slice(2);
   const rec = await reconcileCommitments(scope, {
     rootDir: homeDir,
     currentStampCommit: "aaaaaaa1111111",
     replayedItems: [
       // Exact namespaced replays
       { kind: "ask", title: "Replay c:", sourceMsgId: "c:reuse-id", sourceIndex: 0 },
-      { kind: "ask", title: "Replay r:", sourceMsgId: second.sourceMsgId, sourceIndex: 0 },
+      { kind: "ask", title: "Replay c:#hash", sourceMsgId: second.sourceMsgId, sourceIndex: 0 },
+      { kind: "ask", title: "Replay r:", sourceMsgId: third.sourceMsgId, sourceIndex: 0 },
       // Legacy unprefixed replays matching namespaced ledger rows
       { kind: "ask", title: "Legacy replay for c:", sourceMsgId: "reuse-id", sourceIndex: 0 },
-      { kind: "ask", title: "Legacy replay for r:", sourceMsgId: bareSecond, sourceIndex: 0 },
+      { kind: "ask", title: "Legacy replay for r:", sourceMsgId: bareThird, sourceIndex: 0 },
       // Namespaced replays matching legacy unprefixed ledger rows
       { kind: "ask", title: "c: replay for legacy", sourceMsgId: "c:legacy-client-1", sourceIndex: 0 },
       { kind: "ask", title: "r: replay for legacy", sourceMsgId: "r:11111111-1111-1111-1111-111111111111:7", sourceIndex: 0 },
@@ -847,13 +884,112 @@ test("L2 (rn-b476abc6195f): namespaced sourceMsgId, true-retry vs reused clientM
   for (const id of [
     "c:reuse-id",
     second.sourceMsgId,
+    third.sourceMsgId,
     "reuse-id",
-    bareSecond,
+    bareThird,
     "c:legacy-client-1",
     "r:11111111-1111-1111-1111-111111111111:7",
   ]) {
     assert.ok(rec.dedupedSourceMsgIds.includes(id), `expected ${id} to be deduped`);
   }
+});
+
+test("M1/L1/L3 (rn-acac40c14870): stable collision key on retry, legacy variant match on add, and 409 on fallback hash conflict", async (t) => {
+  const { homeDir, sendInput } = await startK6Server(t);
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: homeDir });
+
+  // M1: A, B (same clientMsgId X), retry B, retry A -> exactly 2 asks
+  assert.equal((await sendInput("rn-lead-mod", { text: "Ask A text", clientMsgId: "dup-x" })).status, 200);
+  assert.equal((await sendInput("rn-lead-mod", { text: "Ask B text", clientMsgId: "dup-x" })).status, 200);
+  assert.equal((await sendInput("rn-lead-mod", { text: "Ask B text", clientMsgId: "dup-x" })).status, 200);
+  assert.equal((await sendInput("rn-lead-mod", { text: "Ask A text", clientMsgId: "dup-x" })).status, 200);
+
+  const afterRetries = listCommitments(scope, {}, { rootDir: homeDir });
+  assert.equal(afterRetries.length, 2, "A, B(same X), retry B, retry A must produce exactly 2 asks");
+  const askA = afterRetries.find((c) => c.sourceMsgId === "c:dup-x");
+  const askB = afterRetries.find((c) => c.sourceMsgId !== "c:dup-x");
+  assert.ok(askA, "Ask A stored under c:dup-x");
+  assert.equal(askA.title, "Ask A text");
+  assert.ok(askB, "Ask B stored under collision id");
+  assert.match(askB.sourceMsgId, /^c:dup-x#[0-9a-f]{12}$/);
+  assert.equal(askB.title, "Ask B text");
+
+  // Long 198-char clientMsgId still produces a valid <=200-char collision id and dedupes retries
+  const longId = "x".repeat(198);
+  assert.equal((await sendInput("rn-lead-mod", { text: "Long A", clientMsgId: longId })).status, 200);
+  assert.equal((await sendInput("rn-lead-mod", { text: "Long B", clientMsgId: longId })).status, 200);
+  assert.equal((await sendInput("rn-lead-mod", { text: "Long B", clientMsgId: longId })).status, 200);
+  const longRows = listCommitments(scope, {}, { rootDir: homeDir }).filter((c) => c.title.startsWith("Long "));
+  assert.equal(longRows.length, 2);
+  const longB = longRows.find((c) => c.title === "Long B");
+  assert.ok(longB.sourceMsgId.length <= 200);
+  assert.match(longB.sourceMsgId, /^c:x+#[0-9a-f]{12}$/);
+
+  // L1: retry after upgrade with c:<legacyId> matches legacy unprefixed row
+  const legacyAdded = await ledger.add({
+    kind: "ask",
+    title: "Legacy pre-upgrade ask",
+    sourceMsgId: "legacy-upgrade-1",
+    sourceIndex: 0,
+  });
+  assert.equal(legacyAdded.created, true);
+
+  const retryAfterUpgrade = await ledger.add({
+    kind: "ask",
+    title: "Legacy pre-upgrade ask",
+    sourceMsgId: "c:legacy-upgrade-1",
+    fallbackSourceMsgId: "c:legacy-upgrade-1#111111111111",
+    sourceText: "Legacy pre-upgrade ask",
+    sourceIndex: 0,
+    origin: "owner-intake",
+  });
+  assert.equal(retryAfterUpgrade.created, false, "c:<id> retry must match legacy unprefixed row");
+  assert.equal(retryAfterUpgrade.commitment.id, legacyAdded.commitment.id);
+
+  // L3: existing fallback/collision id with mismatched sourceTextHash must throw 409, never return wrong row
+  const baseRow = await ledger.add({
+    kind: "ask",
+    title: "Base text",
+    sourceMsgId: "c:l3-base",
+    sourceText: "Base text",
+    sourceIndex: 0,
+  });
+  const collisionRow = await ledger.add({
+    kind: "ask",
+    title: "Collision text 1",
+    sourceMsgId: "c:l3-base",
+    fallbackSourceMsgId: "c:l3-base#aaaaaaaaaaaa",
+    sourceText: "Collision text 1",
+    sourceIndex: 0,
+  });
+  assert.equal(collisionRow.created, true);
+  assert.notEqual(collisionRow.commitment.id, baseRow.commitment.id);
+
+  // Same text against same fallback returns existing collision row
+  const collisionRetry = await ledger.add({
+    kind: "ask",
+    title: "Collision text 1",
+    sourceMsgId: "c:l3-base",
+    fallbackSourceMsgId: "c:l3-base#aaaaaaaaaaaa",
+    sourceText: "Collision text 1",
+    sourceIndex: 0,
+  });
+  assert.equal(collisionRetry.created, false);
+  assert.equal(collisionRetry.commitment.id, collisionRow.commitment.id);
+
+  // Different text colliding on the same fallback id MUST fail with 409
+  await assert.rejects(
+    () => ledger.add({
+      kind: "ask",
+      title: "Collision text 2",
+      sourceMsgId: "c:l3-base",
+      fallbackSourceMsgId: "c:l3-base#aaaaaaaaaaaa",
+      sourceText: "Collision text 2",
+      sourceIndex: 0,
+    }),
+    (err) => err?.statusCode === 409 && /Conflicting text for existing fallbackSourceMsgId/.test(err.message),
+  );
 });
 
 test("L3 (rn-b476abc6195f): split failing on an invalid child leaves parent unchanged and writes nothing", async (t) => {

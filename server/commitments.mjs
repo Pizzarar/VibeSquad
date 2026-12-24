@@ -180,6 +180,17 @@ function hashSourceText(text) {
   return createHash("sha256").update(String(text)).digest("hex");
 }
 
+/**
+ * Stable collision id for a reused clientMsgId carrying distinct text (`c:<id>#<hash12>`),
+ * capped to MAX_REF_LENGTH so retries of the same (clientMsgId, text) always resolve to it.
+ */
+export function clientCollisionSourceId(sourceMsgId, sourceText) {
+  const base = normalizeText(sourceMsgId, "sourceMsgId", MAX_REF_LENGTH, { required: true });
+  const suffix = `#${hashSourceText(sourceText).slice(0, 12)}`;
+  const maxBase = MAX_REF_LENGTH - suffix.length;
+  return `${base.length > maxBase ? base.slice(0, maxBase) : base}${suffix}`;
+}
+
 function sourceMsgIdVariants(id) {
   const s = String(id ?? "").trim();
   if (!s) return [];
@@ -537,9 +548,10 @@ export async function addCommitment(scope, input, opts = {}) {
 
   const res = await mutateLedger(scope, opts, (doc, { now, nowMs }) => {
     let effectiveSourceMsgId = sourceMsgId;
-    const existing = doc.commitments.find(
-      (c) => c.sourceMsgId === sourceMsgId && c.sourceIndex === input.sourceIndex,
-    );
+    const findBySource = (id) =>
+      doc.commitments.find((c) => c.sourceMsgId === id && c.sourceIndex === input.sourceIndex)
+      ?? doc.commitments.find((c) => sourceMsgIdMatches(c.sourceMsgId, id) && c.sourceIndex === input.sourceIndex);
+    const existing = findBySource(sourceMsgId);
     if (existing) {
       const samePayload = sourceTextHash === undefined
         || (existing.sourceTextHash !== undefined
@@ -555,10 +567,15 @@ export async function addCommitment(scope, input, opts = {}) {
           409,
         );
       }
-      const existingFallback = doc.commitments.find(
-        (c) => c.sourceMsgId === fallbackSourceMsgId && c.sourceIndex === input.sourceIndex,
-      );
+      const existingFallback = findBySource(fallbackSourceMsgId);
       if (existingFallback) {
+        if (existingFallback.sourceTextHash !== sourceTextHash) {
+          fail(
+            `Conflicting text for existing fallbackSourceMsgId ${fallbackSourceMsgId}`,
+            COMMITMENT_ERROR_CODES.INVALID,
+            409,
+          );
+        }
         return { commitment: structuredClone(existingFallback), created: false, dirty: false };
       }
       effectiveSourceMsgId = fallbackSourceMsgId;
