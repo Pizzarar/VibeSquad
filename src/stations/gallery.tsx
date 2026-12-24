@@ -249,7 +249,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
   const askRedraw = ({ title, path }: NewArt) => draftForOverlord(`Ask for a redraw of ${title} (${path}).\n${rulesText()}\nWhat is off: `);
 
   if (skinOn) {
-    const unread = own.failed ? <>Could not read this project’s files.{" "}<button type="button" className="mock-t" onClick={own.retry}>Try again</button></>
+    const unread = own.failed || own.look?.unread ? <>Could not read this project’s files.{" "}<button type="button" className="mock-t" onClick={own.retry}>Try again</button></>
       : newArt.failure ? "Not loaded." : "Loading…";
     const mockToolbar = (
       <div className="sg-toolbar sg-mock-toolbar">
@@ -334,7 +334,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                     {colours.length <= 9 && <span className="sg-mock-swatch-label">{name}</span>}
                   </div>
                 ))}
-              </div> : <p className="sg-mock-note">{own.look ? "None yet. This project has no saved colour list." : unread}</p>}
+              </div> : <p className="sg-mock-note">{own.look && !own.look.unread?.colours ? "None yet. This project has no saved colour list." : unread}</p>}
               {own.look?.colours && <p className="sg-mock-note">{colours.length} colours, from {own.look.colours.from.split("/").pop()}{colours.length > SWATCH_LIMIT ? `. The first ${SWATCH_LIMIT} are shown.` : ""}</p>}
             </section>
 
@@ -350,7 +350,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                     <span>{name && <b>{name}: </b>}{text}</span>
                   </li>
                 ))}
-              </ol> : <p className="sg-mock-note">{own.look ? "None yet. This project has no written art rules." : unread}</p>}
+              </ol> : <p className="sg-mock-note">{own.look && !own.look.unread?.rules ? "None yet. This project has no written art rules." : unread}</p>}
               {own.look?.rules && <p className="sg-mock-note">From {own.look.rules.from.split("/").pop()}.{" "}
                 {rules.length > RULE_LIMIT && <button type="button" className="mock-t" onClick={() => setAllRules(!allRules)}>{allRules ? "Show fewer" : `Show all ${rules.length}`}</button>}</p>}
             </section>
