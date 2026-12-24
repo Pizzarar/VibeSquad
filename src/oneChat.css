@@ -278,6 +278,12 @@ html[data-vibe="boring"] .one-chat-kind-work {
   border-color: #2f7250;
 }
 
+html[data-vibe="boring"] .one-chat-kind-ask {
+  background: var(--surface-3);
+  color: var(--text-1);
+  border-color: var(--border-strong);
+}
+
 /* Kind badges (light theme, >= 4.5:1 contrast) */
 html[data-vibe="boring"][data-theme="light"] .one-chat-kind-feedback {
   background: #efeafd;
@@ -301,6 +307,12 @@ html[data-vibe="boring"][data-theme="light"] .one-chat-kind-work {
   background: #e7f6ee;
   color: #165c39;
   border-color: #aedbc2;
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-kind-ask {
+  background: var(--surface-2);
+  color: var(--text-1);
+  border-color: var(--border-strong);
 }
 
 /* State pills (dark defaults, >= 4.5:1 contrast) */
@@ -357,6 +369,12 @@ html[data-vibe="boring"] .one-chat-state-superseded {
   background: var(--surface-2);
 }
 
+html[data-vibe="boring"] .one-chat-state-answered {
+  color: var(--text-2);
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+
 /* State pills (light theme, >= 4.5:1 contrast) */
 html[data-vibe="boring"][data-theme="light"] .one-chat-state-noted {
   background: var(--surface-2);
@@ -394,6 +412,12 @@ html[data-vibe="boring"][data-theme="light"] .one-chat-state-adopted {
 }
 
 html[data-vibe="boring"][data-theme="light"] .one-chat-state-superseded {
+  background: var(--surface-2);
+  color: var(--text-2);
+  border-color: var(--border);
+}
+
+html[data-vibe="boring"][data-theme="light"] .one-chat-state-answered {
   background: var(--surface-2);
   color: var(--text-2);
   border-color: var(--border);

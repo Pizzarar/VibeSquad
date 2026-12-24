@@ -1,7 +1,7 @@
 // One Chat K1: file-locked per-team/lane commitment ledger (docs/PLAN_ONE_CHAT_CONTINUOUS.md).
 // Single source of truth for owner commitments, revision CAS, idempotent intake, holds,
 // supersession, and guarded ready_to_try transitions. Corrupt ledgers fail closed.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -11,7 +11,8 @@ import { readPreview, shasMatch } from "./preview-read.mjs";
 export { shasMatch };
 
 export const COMMITMENT_SCHEMA_VERSION = 1;
-export const COMMITMENT_KINDS = Object.freeze(["feedback", "bug", "idea", "work"]);
+export const COMMITMENT_KINDS = Object.freeze(["feedback", "bug", "idea", "work", "ask"]);
+export const COMMITMENT_ORIGINS = Object.freeze(["owner-intake"]);
 export const BUILD_SOURCES = Object.freeze(["runtime", "preview"]);
 export const COMMITMENT_STATES = Object.freeze([
   "noted",
@@ -21,17 +22,19 @@ export const COMMITMENT_STATES = Object.freeze([
   "held",
   "adopted",
   "superseded",
+  "answered",
 ]);
-export const TERMINAL_STATES = Object.freeze(["adopted", "superseded"]);
+export const TERMINAL_STATES = Object.freeze(["adopted", "superseded", "answered"]);
 export const RELEASE_TARGET_STATES = Object.freeze(["noted", "claimed", "building", "ready_to_try"]);
 export const ALLOWED_TRANSITIONS = Object.freeze({
-  noted: Object.freeze(["claimed", "building", "held", "superseded"]),
+  noted: Object.freeze(["claimed", "building", "held", "superseded", "answered"]),
   claimed: Object.freeze(["building", "held", "superseded"]),
   building: Object.freeze(["building", "ready_to_try", "held", "superseded"]),
   ready_to_try: Object.freeze(["building", "held", "adopted", "superseded"]),
-  held: Object.freeze(["noted", "claimed", "building", "ready_to_try", "superseded"]),
+  held: Object.freeze(["noted", "claimed", "building", "ready_to_try", "superseded", "answered"]),
   adopted: Object.freeze([]),
   superseded: Object.freeze([]),
+  answered: Object.freeze([]),
 });
 
 export const MAX_TITLE_LENGTH = 120;
@@ -40,6 +43,7 @@ const MAX_REF_LENGTH = 200;
 export const COMMITMENT_ID_RE = /^cmt_[0-9a-z]+_[0-9a-f]{6}$/;
 const LANE_PART_RE = /^[a-z0-9_-]+$/;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SOURCE_TEXT_HASH_RE = /^[0-9a-f]{64}$/;
 const ISO_UTC_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/;
 
 export const COMMITMENT_ERROR_CODES = Object.freeze({
@@ -123,6 +127,16 @@ function normalizeText(value, name, max, { required = true } = {}) {
   return trimmed;
 }
 
+/** Format an owner message into an auto-intake commitment title (<= maxLen chars, default 80). */
+export function formatAutoIntakeTitle(text, maxLen = 80) {
+  const limit = Math.min(MAX_TITLE_LENGTH, Math.max(2, Math.floor(maxLen)));
+  const collapsed = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!collapsed) fail("title must be a non-empty string");
+  if (collapsed.length <= limit) return collapsed;
+  const cut = collapsed.slice(0, limit - 1).trimEnd();
+  return `${cut}…`;
+}
+
 function normalizeOptionalString(value, name, max) {
   if (value === undefined) return undefined;
   if (value === null) return null;
@@ -162,6 +176,28 @@ function sourceKey(sourceMsgId, sourceIndex) {
   return `${sourceMsgId}\0${sourceIndex}`;
 }
 
+function hashSourceText(text) {
+  return createHash("sha256").update(String(text)).digest("hex");
+}
+
+function sourceMsgIdVariants(id) {
+  const s = String(id ?? "").trim();
+  if (!s) return [];
+  if (s.startsWith("c:") || s.startsWith("r:")) {
+    const bare = s.slice(2);
+    return bare ? [s, bare] : [s];
+  }
+  return [s, `c:${s}`, `r:${s}`];
+}
+
+function hasSourceMsgIdVariant(set, id) {
+  return sourceMsgIdVariants(id).some((v) => set.has(v));
+}
+
+function sourceMsgIdMatches(a, b) {
+  return sourceMsgIdVariants(b).includes(String(a ?? "").trim());
+}
+
 function validateCommitment(record, { allowRecoverableReady = false } = {}) {
   if (!record || typeof record !== "object" || Array.isArray(record)) {
     fail("Invalid commitment record");
@@ -189,8 +225,20 @@ function validateCommitment(record, { allowRecoverableReady = false } = {}) {
   if (record.ref !== undefined) normalizeOptionalString(record.ref, "ref", MAX_REF_LENGTH);
   if (record.sha !== undefined) normalizeSha(record.sha);
   if (record.previewRef !== undefined) normalizeOptionalString(record.previewRef, "previewRef", MAX_REF_LENGTH);
+  if (record.parentId !== undefined) {
+    checkId(record.parentId, "parentId");
+    if (record.parentId === record.id) fail("Commitment cannot be its own parent");
+  }
   if (record.buildSource !== undefined && !BUILD_SOURCES.includes(record.buildSource)) {
     fail(`Invalid commitment buildSource: ${record.buildSource}`);
+  }
+  if (record.origin !== undefined && !COMMITMENT_ORIGINS.includes(record.origin)) {
+    fail(`Invalid commitment origin: ${record.origin}`);
+  }
+  if (record.sourceTextHash !== undefined) {
+    if (typeof record.sourceTextHash !== "string" || !SOURCE_TEXT_HASH_RE.test(record.sourceTextHash)) {
+      fail("Invalid commitment sourceTextHash");
+    }
   }
 
   if (record.state === "superseded") {
@@ -198,6 +246,17 @@ function validateCommitment(record, { allowRecoverableReady = false } = {}) {
     if (record.supersededBy === record.id) fail("Commitment cannot supersede itself");
   } else if (record.supersededBy !== undefined) {
     fail("supersededBy is only valid when state is superseded");
+  }
+
+  if (record.state === "answered") {
+    if (record.kind !== "ask") {
+      fail("answered state is only valid for ask commitments");
+    }
+    if (record.note !== undefined) {
+      normalizeOptionalString(record.note, "note", MAX_META_LENGTH);
+    }
+  } else if (record.note !== undefined) {
+    fail("note is only valid when state is answered");
   }
 
   if (record.state === "ready_to_try" && !allowRecoverableReady) {
@@ -452,16 +511,57 @@ export async function addCommitment(scope, input, opts = {}) {
   if (!COMMITMENT_KINDS.includes(input.kind)) fail(`Invalid commitment kind: ${input.kind}`);
   const title = normalizeText(input.title, "title", MAX_TITLE_LENGTH, { required: true });
   const sourceMsgId = normalizeText(input.sourceMsgId, "sourceMsgId", MAX_REF_LENGTH, { required: true });
+  const fallbackSourceMsgId = input.fallbackSourceMsgId !== undefined
+    ? normalizeText(input.fallbackSourceMsgId, "fallbackSourceMsgId", MAX_REF_LENGTH, { required: true })
+    : undefined;
   if (!Number.isSafeInteger(input.sourceIndex) || input.sourceIndex < 0) {
     fail("sourceIndex must be a non-negative integer");
   }
+  let origin;
+  if (input.origin !== undefined) {
+    if (!COMMITMENT_ORIGINS.includes(input.origin)) {
+      fail(`Invalid commitment origin: ${input.origin}`);
+    }
+    origin = input.origin;
+  }
+  let sourceTextHash;
+  if (input.sourceTextHash !== undefined) {
+    if (typeof input.sourceTextHash !== "string" || !SOURCE_TEXT_HASH_RE.test(input.sourceTextHash)) {
+      fail("Invalid commitment sourceTextHash");
+    }
+    sourceTextHash = input.sourceTextHash;
+  } else if (input.sourceText !== undefined) {
+    if (typeof input.sourceText !== "string") fail("sourceText must be a string");
+    sourceTextHash = hashSourceText(input.sourceText);
+  }
 
   const res = await mutateLedger(scope, opts, (doc, { now, nowMs }) => {
+    let effectiveSourceMsgId = sourceMsgId;
     const existing = doc.commitments.find(
       (c) => c.sourceMsgId === sourceMsgId && c.sourceIndex === input.sourceIndex,
     );
     if (existing) {
-      return { commitment: structuredClone(existing), created: false, dirty: false };
+      const samePayload = sourceTextHash === undefined
+        || (existing.sourceTextHash !== undefined
+          ? existing.sourceTextHash === sourceTextHash
+          : existing.title === title);
+      if (samePayload) {
+        return { commitment: structuredClone(existing), created: false, dirty: false };
+      }
+      if (!fallbackSourceMsgId || fallbackSourceMsgId === sourceMsgId) {
+        fail(
+          `Conflicting text for existing sourceMsgId ${sourceMsgId}`,
+          COMMITMENT_ERROR_CODES.INVALID,
+          409,
+        );
+      }
+      const existingFallback = doc.commitments.find(
+        (c) => c.sourceMsgId === fallbackSourceMsgId && c.sourceIndex === input.sourceIndex,
+      );
+      if (existingFallback) {
+        return { commitment: structuredClone(existingFallback), created: false, dirty: false };
+      }
+      effectiveSourceMsgId = fallbackSourceMsgId;
     }
     const existingIds = new Set(doc.commitments.map((c) => c.id));
     const record = {
@@ -470,11 +570,13 @@ export async function addCommitment(scope, input, opts = {}) {
       title,
       state: "noted",
       revision: 1,
-      sourceMsgId,
+      sourceMsgId: effectiveSourceMsgId,
       sourceIndex: input.sourceIndex,
       buildRevision: 0,
       createdAt: now,
       updatedAt: now,
+      ...(origin !== undefined ? { origin } : {}),
+      ...(sourceTextHash !== undefined ? { sourceTextHash } : {}),
     };
     applyOptionalMeta(record, input);
     doc.commitments.push(record);
@@ -531,6 +633,9 @@ export async function transitionCommitment(scope, id, nextState, patch = {}, opt
   }
   if (nextState === "superseded") {
     fail("Use supersedeCommitment() to transition to superseded", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
+  }
+  if (nextState === "answered") {
+    fail("Use answerCommitment() to transition to answered", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
   }
 
   const res = await mutateLedger(scope, opts, (doc, { now }) => {
@@ -611,6 +716,9 @@ export async function setCommitment(scope, id, patch = {}, opts = {}) {
     }
     if (nextState === "superseded") {
       fail("Use supersedeCommitment() to transition to superseded", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
+    }
+    if (nextState === "answered") {
+      fail("Use answerCommitment() to transition to answered", COMMITMENT_ERROR_CODES.INVALID_TRANSITION, 409);
     }
   }
   const hasRevisionFields = patch.title !== undefined || patch.kind !== undefined;
@@ -802,6 +910,76 @@ export async function supersedeCommitment(scope, id, byId, opts = {}) {
 }
 
 /**
+ * Atomically split a mutable commitment into one or more child commitments sharing its sourceMsgId
+ * (with derived sourceIndex values and parentId pointing to the parent), and supersede the parent
+ * with the first created child.
+ */
+export async function splitCommitment(scope, id, children, opts = {}) {
+  checkId(id, "id");
+  if (!Array.isArray(children) || children.length === 0) {
+    fail("split requires at least one child commitment");
+  }
+  const normalizedChildren = children.map((child) => {
+    if (!child || typeof child !== "object" || Array.isArray(child)) {
+      fail("Invalid split child commitment");
+    }
+    if (!COMMITMENT_KINDS.includes(child.kind)) {
+      fail(`Invalid commitment kind: ${child.kind}`);
+    }
+    const title = normalizeText(child.title, "title", MAX_TITLE_LENGTH, { required: true });
+    return { ...child, title };
+  });
+
+  const res = await mutateLedger(scope, opts, (doc, { now, nowMs }) => {
+    const parent = findOrThrow(doc.commitments, id);
+    assertMutable(parent);
+    assertExpectedRevision(parent, opts.expectedRevision);
+
+    let maxSourceIndex = parent.sourceIndex;
+    for (const c of doc.commitments) {
+      if (c.sourceMsgId === parent.sourceMsgId && c.sourceIndex > maxSourceIndex) {
+        maxSourceIndex = c.sourceIndex;
+      }
+    }
+    let nextIndex = maxSourceIndex + 1;
+    const existingIds = new Set(doc.commitments.map((c) => c.id));
+    const created = [];
+
+    for (const child of normalizedChildren) {
+      const rec = {
+        id: generateId(existingIds, nowMs),
+        kind: child.kind,
+        title: child.title,
+        state: "noted",
+        revision: 1,
+        sourceMsgId: parent.sourceMsgId,
+        sourceIndex: nextIndex++,
+        parentId: parent.id,
+        buildRevision: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      applyOptionalMeta(rec, child);
+      existingIds.add(rec.id);
+      doc.commitments.push(rec);
+      created.push(rec);
+    }
+
+    delete parent.heldFrom;
+    parent.state = "superseded";
+    parent.supersededBy = created[0].id;
+    parent.revision += 1;
+    parent.updatedAt = now;
+
+    return {
+      parent: structuredClone(parent),
+      commitments: created.map((c) => structuredClone(c)),
+    };
+  });
+  return { parent: res.parent, commitments: res.commitments };
+}
+
+/**
  * Guarded transition to ready_to_try.
  * Only succeeds when state === "building" AND buildRevision === revision AND stamp matches.
  * - Immutable states (adopted/superseded) throw COMMITMENT_IMMUTABLE.
@@ -879,6 +1057,61 @@ export async function markReady(scope, id, input, opts = {}) {
 
 export async function adoptCommitment(scope, id, opts = {}) {
   return transitionCommitment(scope, id, "adopted", {}, opts);
+}
+
+/**
+ * Mark a plain-question `ask` commitment as `answered` (terminal, excluded from open lists/chips).
+ * Reachable only from `noted` or pre-ready `held` (held from `noted`), and only for kind `ask`.
+ * Idempotent: answering an already `answered` ask is a no-op success.
+ */
+export async function answerCommitment(scope, id, patch = {}, opts = {}) {
+  checkId(id, "id");
+  if (patch !== undefined && (typeof patch !== "object" || patch === null || Array.isArray(patch))) {
+    fail("Invalid answer patch");
+  }
+  const normalizedNote = patch?.note !== undefined
+    ? normalizeOptionalString(patch.note, "note", MAX_META_LENGTH)
+    : undefined;
+  if (normalizedNote === null) {
+    fail("note must be a non-empty string");
+  }
+  const expectedRevision = patch?.expectedRevision ?? opts?.expectedRevision;
+
+  const res = await mutateLedger(scope, opts, (doc, { now }) => {
+    const record = findOrThrow(doc.commitments, id);
+    if (record.state === "answered") {
+      assertExpectedRevision(record, expectedRevision);
+      return { commitment: structuredClone(record), alreadyAnswered: true, dirty: false };
+    }
+    assertMutable(record);
+    assertExpectedRevision(record, expectedRevision);
+    if (record.kind !== "ask") {
+      fail(
+        `Cannot mark ${record.kind} commitment ${record.id} as answered (only ask commitments can be answered)`,
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+        { id: record.id, kind: record.kind, state: record.state, reason: "kind_not_ask" },
+      );
+    }
+    const canAnswerState =
+      record.state === "noted"
+      || (record.state === "held" && (record.heldFrom === undefined || record.heldFrom === "noted"));
+    if (!canAnswerState) {
+      fail(
+        `Cannot mark commitment ${record.id} as answered from state ${record.state}`
+          + (record.state === "held" && record.heldFrom ? ` (held from ${record.heldFrom})` : ""),
+        COMMITMENT_ERROR_CODES.INVALID_TRANSITION,
+        409,
+        { id: record.id, kind: record.kind, from: record.state, to: "answered", reason: "invalid_state" },
+      );
+    }
+    delete record.heldFrom;
+    record.state = "answered";
+    if (normalizedNote !== undefined) record.note = normalizedNote;
+    record.updatedAt = now;
+    return { commitment: structuredClone(record), alreadyAnswered: false };
+  });
+  return { commitment: res.commitment, alreadyAnswered: Boolean(res.alreadyAnswered) };
 }
 
 /**
@@ -1127,10 +1360,6 @@ export async function reconcileCommitments(scope, opts = {}) {
   const receipt = opts.receipt !== undefined
     ? opts.receipt
     : readReplyReceipt({ teamId, laneId, baseHome: rootDir });
-  const resolvedStamp = resolveStampCommit(opts);
-  const stampCommit = typeof resolvedStamp === "string" && resolvedStamp.trim()
-    ? resolvedStamp.trim()
-    : null;
 
   const replayedItems = opts.replayedItems ?? [];
   if (!Array.isArray(replayedItems)) fail("replayedItems must be an array");
@@ -1141,6 +1370,14 @@ export async function reconcileCommitments(scope, opts = {}) {
     const sourceMsgId = normalizeText(item.sourceMsgId, "sourceMsgId", MAX_REF_LENGTH, { required: true });
     if (!Number.isSafeInteger(item.sourceIndex) || item.sourceIndex < 0) {
       fail("sourceIndex must be a non-negative integer");
+    }
+    if (item.origin !== undefined && !COMMITMENT_ORIGINS.includes(item.origin)) {
+      fail(`Invalid commitment origin: ${item.origin}`);
+    }
+    if (item.sourceTextHash !== undefined) {
+      if (typeof item.sourceTextHash !== "string" || !SOURCE_TEXT_HASH_RE.test(item.sourceTextHash)) {
+        fail("Invalid commitment sourceTextHash");
+      }
     }
     return { ...item, title, sourceMsgId };
   });
@@ -1157,14 +1394,19 @@ export async function reconcileCommitments(scope, opts = {}) {
   }
 
   const pendingReply = receipt?.pending?.reply;
-  const pendingSourceMsgId =
-    typeof pendingReply?.sourceMsgId === "string" && pendingReply.sourceMsgId.trim()
-      ? pendingReply.sourceMsgId.trim()
-      : (Number.isSafeInteger(pendingReply?.seq)
-          ? (receipt?.gen ? `${receipt.gen}:${pendingReply.seq}` : String(pendingReply.seq))
-          : null);
-  if (pendingSourceMsgId) {
-    acceptedIds.delete(pendingSourceMsgId);
+  const pendingSourceMsgIds = new Set();
+  if (typeof pendingReply?.sourceMsgId === "string" && pendingReply.sourceMsgId.trim()) {
+    pendingSourceMsgIds.add(pendingReply.sourceMsgId.trim());
+  }
+  if (typeof pendingReply?.replySourceMsgId === "string" && pendingReply.replySourceMsgId.trim()) {
+    pendingSourceMsgIds.add(pendingReply.replySourceMsgId.trim());
+  }
+  if (Number.isSafeInteger(pendingReply?.seq)) {
+    pendingSourceMsgIds.add(receipt?.gen ? `r:${receipt.gen}:${pendingReply.seq}` : `r:${pendingReply.seq}`);
+  }
+  const isPendingSourceMsgId = (id) => hasSourceMsgIdVariant(pendingSourceMsgIds, id);
+  for (const id of [...acceptedIds]) {
+    if (isPendingSourceMsgId(id)) acceptedIds.delete(id);
   }
 
   const previewStampResolver = typeof opts.getPreviewStampCommit === "function"
@@ -1179,6 +1421,11 @@ export async function reconcileCommitments(scope, opts = {}) {
       };
 
   const res = await mutateLedger(scope, { ...opts, allowRecoverableReady: true }, (doc, { now, nowMs }) => {
+    // M1 (idea-3093): resolve runtime build stamp inside the locked ledger mutation.
+    const resolvedStamp = resolveStampCommit(opts);
+    const stampCommit = typeof resolvedStamp === "string" && resolvedStamp.trim()
+      ? resolvedStamp.trim()
+      : null;
     let dirty = false;
     const preExistingSourceMsgIds = new Set(doc.commitments.map((c) => c.sourceMsgId));
     const dedupedSourceMsgIds = new Set();
@@ -1186,21 +1433,21 @@ export async function reconcileCommitments(scope, opts = {}) {
     const added = [];
 
     for (const sourceMsgId of acceptedIds) {
-      if (preExistingSourceMsgIds.has(sourceMsgId)) dedupedSourceMsgIds.add(sourceMsgId);
+      if (hasSourceMsgIdVariant(preExistingSourceMsgIds, sourceMsgId)) dedupedSourceMsgIds.add(sourceMsgId);
       else unrecordedSourceMsgIds.add(sourceMsgId);
     }
 
     const existingIds = new Set(doc.commitments.map((c) => c.id));
     for (const item of normalizedReplay) {
-      if (pendingSourceMsgId && item.sourceMsgId === pendingSourceMsgId) {
+      if (isPendingSourceMsgId(item.sourceMsgId)) {
         continue;
       }
-      if (preExistingSourceMsgIds.has(item.sourceMsgId)) {
+      if (hasSourceMsgIdVariant(preExistingSourceMsgIds, item.sourceMsgId)) {
         dedupedSourceMsgIds.add(item.sourceMsgId);
         continue;
       }
       const dupInBatch = doc.commitments.some(
-        (c) => c.sourceMsgId === item.sourceMsgId && c.sourceIndex === item.sourceIndex,
+        (c) => sourceMsgIdMatches(c.sourceMsgId, item.sourceMsgId) && c.sourceIndex === item.sourceIndex,
       );
       if (dupInBatch) {
         dedupedSourceMsgIds.add(item.sourceMsgId);
@@ -1217,6 +1464,8 @@ export async function reconcileCommitments(scope, opts = {}) {
         buildRevision: 0,
         createdAt: now,
         updatedAt: now,
+        ...(item.origin !== undefined ? { origin: item.origin } : {}),
+        ...(item.sourceTextHash !== undefined ? { sourceTextHash: item.sourceTextHash } : {}),
       };
       applyOptionalMeta(record, item);
       existingIds.add(record.id);
@@ -1332,8 +1581,10 @@ export function openCommitmentLedger(scope, defaultOpts = {}) {
     hold: (id, patch, opts) => holdCommitment(scope, id, patch, merged(opts)),
     release: (id, patch, opts) => releaseCommitment(scope, id, patch, merged(opts)),
     supersede: (id, byId, opts) => supersedeCommitment(scope, id, byId, merged(opts)),
+    split: (id, children, opts) => splitCommitment(scope, id, children, merged(opts)),
     markReady: (id, input, opts) => markReady(scope, id, input, merged(opts)),
     adopt: (id, opts) => adoptCommitment(scope, id, merged(opts)),
+    answer: (id, patch, opts) => answerCommitment(scope, id, patch, merged(opts)),
     reconcile: (opts) => reconcileCommitments(scope, merged(opts)),
   };
 }

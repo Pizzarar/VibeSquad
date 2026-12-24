@@ -64,12 +64,14 @@ import {
   CommitmentError,
   addCommitment,
   adoptCommitment,
+  answerCommitment,
   holdCommitment,
   listCommitments,
   markReady,
   releaseCommitment,
   reviseCommitment,
   setCommitment,
+  splitCommitment,
   supersedeCommitment,
   transitionCommitment,
 } from "./commitments.mjs";
@@ -2259,12 +2261,21 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
       if (action === "set") {
         const nextState = body.state ?? body.nextState;
         if (nextState === "ready_to_try") {
-          const readyOpts = body.expectedRevision !== undefined
-            ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
-            : ledgerOpts;
+          // M2 (idea-3093): reject incompatible title/kind edits when transitioning to ready_to_try.
+          if (body.title !== undefined || body.kind !== undefined) {
+            return sendJson(res, 400, {
+              ok: false,
+              code: "COMMITMENT_INVALID",
+              error: "Cannot combine title or kind edits with state ready_to_try",
+            });
+          }
+          const readyOpts = {
+            ...ledgerOpts,
+            getCurrentStampCommit: resolveCurrentStampCommit,
+            ...(body.expectedRevision !== undefined ? { expectedRevision: body.expectedRevision } : {}),
+          };
           const result = await markReady(scope, body.id, {
             buildRevision: body.buildRevision,
-            currentStampCommit: resolveCurrentStampCommit(),
             sha: body.sha,
             previewRef: body.previewRef,
             buildSource: "runtime",
@@ -2272,10 +2283,32 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           return sendJson(res, 200, { ok: true, ...result });
         }
         if (nextState === "superseded") {
+          // M2 (idea-3093): reject incompatible title/kind edits when transitioning to superseded.
+          if (body.title !== undefined || body.kind !== undefined) {
+            return sendJson(res, 400, {
+              ok: false,
+              code: "COMMITMENT_INVALID",
+              error: "Cannot combine title or kind edits with state superseded",
+            });
+          }
           const supOpts = body.expectedRevision !== undefined
             ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
             : ledgerOpts;
           const result = await supersedeCommitment(scope, body.id, body.supersededBy ?? body.byId, supOpts);
+          return sendJson(res, 200, { ok: true, ...result });
+        }
+        if (nextState === "answered") {
+          if (body.title !== undefined || body.kind !== undefined) {
+            return sendJson(res, 400, {
+              ok: false,
+              code: "COMMITMENT_INVALID",
+              error: "Cannot combine title or kind edits with state answered",
+            });
+          }
+          const patch = {};
+          if (body.note !== undefined) patch.note = body.note;
+          if (body.expectedRevision !== undefined) patch.expectedRevision = body.expectedRevision;
+          const result = await answerCommitment(scope, body.id, patch, ledgerOpts);
           return sendJson(res, 200, { ok: true, ...result });
         }
         const patch = pickCommitmentPatch(body, { includeRevisionFields: true });
@@ -2292,7 +2325,7 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
         if (body.state !== undefined) patch.state = body.state;
         const result = await releaseCommitment(scope, body.id, patch, {
           ...ledgerOpts,
-          currentStampCommit: resolveCurrentStampCommit(),
+          getCurrentStampCommit: resolveCurrentStampCommit,
         });
         return sendJson(res, 200, { ok: true, ...result });
       }
@@ -2303,13 +2336,28 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
         const result = await supersedeCommitment(scope, body.id, body.byId ?? body.supersededBy, supOpts);
         return sendJson(res, 200, { ok: true, ...result });
       }
-      if (action === "markReady" || action === "mark-ready" || action === "mark_ready") {
-        const readyOpts = body.expectedRevision !== undefined
+      if (action === "split") {
+        const splitOpts = body.expectedRevision !== undefined
           ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
           : ledgerOpts;
+        const children = Array.isArray(body.children)
+          ? body.children.map((child) => (
+              child && typeof child === "object" && !Array.isArray(child)
+                ? { kind: child.kind, title: child.title, ...pickCommitmentPatch(child) }
+                : child
+            ))
+          : body.children;
+        const result = await splitCommitment(scope, body.id, children, splitOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "markReady" || action === "mark-ready" || action === "mark_ready") {
+        const readyOpts = {
+          ...ledgerOpts,
+          getCurrentStampCommit: resolveCurrentStampCommit,
+          ...(body.expectedRevision !== undefined ? { expectedRevision: body.expectedRevision } : {}),
+        };
         const result = await markReady(scope, body.id, {
           buildRevision: body.buildRevision,
-          currentStampCommit: resolveCurrentStampCommit(),
           sha: body.sha,
           previewRef: body.previewRef,
           buildSource: "runtime",
@@ -2321,6 +2369,13 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
           ? { ...ledgerOpts, expectedRevision: body.expectedRevision }
           : ledgerOpts;
         const result = await adoptCommitment(scope, body.id, adoptOpts);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (action === "answered") {
+        const patch = {};
+        if (body.note !== undefined) patch.note = body.note;
+        if (body.expectedRevision !== undefined) patch.expectedRevision = body.expectedRevision;
+        const result = await answerCommitment(scope, body.id, patch, ledgerOpts);
         return sendJson(res, 200, { ok: true, ...result });
       }
       if (action === "use_for_me" || action === "useForMe") {

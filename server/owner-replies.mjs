@@ -46,7 +46,8 @@ const validTarget = t => validId(t?.id)
   && [t.block, t.chips, t.adopted].every(v => v === undefined || typeof v === "string")
   && [t.ack, t.seen, t.rejected].every(v => v === undefined || validSeq(v));
 const validReply = reply => validSeq(reply?.seq) && validId(reply.agentId)
-  && typeof reply.text === "string" && (reply.holder === undefined || validId(reply.holder));
+  && typeof reply.text === "string" && (reply.holder === undefined || validId(reply.holder))
+  && (reply.clientMsgId === undefined || (typeof reply.clientMsgId === "string" && reply.clientMsgId.length > 0 && reply.clientMsgId.length <= 200));
 
 function validState(state) {
   if (!validSeq(state?.seq) || !Array.isArray(state.targets) || !state.targets.every(validTarget)) return false;
@@ -131,6 +132,9 @@ export function withPilotSpawn(scope, run) {
   return withFileLock(fileFor(scope) + ".spawn", run, lockOptions);
 }
 
+const replySourceId = (gen, seq) => (gen ? `r:${gen}:${seq}` : `r:${seq}`);
+const clientSourceId = (clientMsgId) => `c:${clientMsgId}`;
+
 // seq orders all sends. Each target records its last positive ack, the reply
 // it has seen, and any adoption waiting for an accepted chat or restart.
 // pending holds a proposed change until runner acceptance is known.
@@ -188,12 +192,15 @@ export function withReplyLane(scope, run) {
       if (!restore && (t.seen === r.seq || agent.labels?.["vs.reply-seq"] === sequenceLabel)) return null;
       return { ...r, sequenceLabel };
     }
-    async function deliver({ agent, kind, chips, reply, text, send }) {
+    async function deliver({ agent, kind, chips, reply, text, send, clientMsgId }) {
       const id = agent.id;
       const prev = targetFor(id);
       const target = { ...prev };
       const from = agent.labels?.["vs.handoff-from"];
       const chat = kind === "chat";
+      const msgId = typeof clientMsgId === "string" && clientMsgId.trim() && clientMsgId.trim().length <= 198
+        ? clientMsgId.trim()
+        : undefined;
       if (kind === "adopt" && prev.adopted === from) return;
       // A failed adoption is carried on the next chat/resume only. Retrying
       // the handoff itself must never send the block again.
@@ -212,6 +219,8 @@ export function withReplyLane(scope, run) {
         replaceTarget({ ...target, block });
       }
       const seq = ++state.seq;
+      const replySourceMsgId = replySourceId(state.gen, seq);
+      const sourceMsgId = msgId ? clientSourceId(msgId) : replySourceMsgId;
       if (kind !== "reject") delete target.block;
       target.ack = seq;
       target.chips = hash;
@@ -220,7 +229,7 @@ export function withReplyLane(scope, run) {
       const offset = statSync(inputLog(scope, id), { throwIfNoEntry: false })?.size ?? 0;
       const nonce = randomUUID();
       state.pending = { id, nonce, offset, target,
-        ...(chat ? { reply: { seq, agentId: id, text: text.slice(0, 2000) } } : {}) };
+        ...(chat ? { reply: { seq, agentId: id, text: text.slice(0, 2000), ...(msgId ? { clientMsgId: msgId } : {}) } } : {}) };
       write();
       const ticket = { teamId: scope.teamId, laneId: scope.laneId, seq, nonce };
       const context = withSavedReply(block, reply);
@@ -228,11 +237,11 @@ export function withReplyLane(scope, run) {
       let result;
       try { result = await send(message, { pilotDelivery: ticket }); }
       catch (err) {
-        if (await settle({ ...ticket, id }, false)) return { ok: true, seq };
+        if (await settle({ ...ticket, id }, false)) return { ok: true, seq, sourceMsgId, replySourceMsgId };
         throw err;
       }
       const ok = await settle({ ...ticket, id }, accepted(result));
-      return { ok, seq };
+      return { ok, seq, sourceMsgId, replySourceMsgId };
     }
     return run({ savedFor, transfer, deliver, targetFor, reply: state.reply });
   }, lockOptions);
@@ -248,12 +257,16 @@ export function readReplyReceipt(scope) {
   try { file = fileFor(scope); } catch { return null; }
   const state = read(file, null);
   if (!state) return null;
-  const sequenceLabel = (seq) => (state.gen ? `${state.gen}:${seq}` : String(seq));
+  const sourceIdFor = (r) => (r.clientMsgId ? clientSourceId(r.clientMsgId) : replySourceId(state.gen, r.seq));
   return {
     gen: state.gen ?? null,
     seq: state.seq,
     reply: state.reply
-      ? { ...state.reply, sourceMsgId: sequenceLabel(state.reply.seq) }
+      ? {
+          ...state.reply,
+          sourceMsgId: sourceIdFor(state.reply),
+          replySourceMsgId: replySourceId(state.gen, state.reply.seq),
+        }
       : null,
     pending: state.pending
       ? {
@@ -262,7 +275,11 @@ export function readReplyReceipt(scope) {
           offset: state.pending.offset,
           hasReply: Boolean(state.pending.reply),
           reply: state.pending.reply
-            ? { ...state.pending.reply, sourceMsgId: sequenceLabel(state.pending.reply.seq) }
+            ? {
+                ...state.pending.reply,
+                sourceMsgId: sourceIdFor(state.pending.reply),
+                replySourceMsgId: replySourceId(state.gen, state.pending.reply.seq),
+              }
             : null,
         }
       : null,

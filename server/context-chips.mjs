@@ -9,7 +9,7 @@ export const CHIPS_MAX_WORKERS = 12;
 const LINE_MAX = 240;
 export const CHIPS_MAX_DECISIONS = 12;
 export const CHIPS_MAX_COMMITMENTS = 12;
-const TERMINAL_COMMITMENT_STATES = new Set(["adopted", "superseded"]);
+const TERMINAL_COMMITMENT_STATES = new Set(["adopted", "superseded", "answered"]);
 
 const clip = (v, n = LINE_MAX) => {
   const s = String(v ?? "").replace(/\s+/g, " ").trim();
@@ -20,6 +20,21 @@ const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 /** True only for a lane whose controller is "one-chat" (B2). Anything else, including unknown lanes, is classic. */
 export function usesContextChips(teamId, laneId, teamsConfig) {
   return laneControllerOf(teamId, laneId, teamsConfig) === "one-chat";
+}
+
+function latestOwnerCommitment(commitments) {
+  const ownerIntakes = commitments.filter(
+    (c) => c && typeof c === "object" && c.origin === "owner-intake",
+  );
+  if (!ownerIntakes.length) return null;
+  let newest = ownerIntakes[0];
+  for (let i = 1; i < ownerIntakes.length; i++) {
+    const cur = ownerIntakes[i];
+    const order = cmp(String(cur.createdAt ?? ""), String(newest.createdAt ?? ""))
+      || cmp(String(cur.id ?? ""), String(newest.id ?? ""));
+    if (order > 0) newest = cur;
+  }
+  return newest;
 }
 
 /**
@@ -34,8 +49,20 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
   const logSorted = [...logEntries].sort((a, b) => cmp(String(a?.ts), String(b?.ts)) || cmp(String(a?.type), String(b?.type)) || cmp(String(a?.text), String(b?.text)));
   const logLines = logSorted.slice(-CHIPS_MAX_LOG).map((e) => `- [${clip(e.ts, 30)}] ${clip(e.type, 20)}: ${clip(e.text)}`);
 
+  const newestOwner = latestOwnerCommitment(commitments);
+  const isNewestAsk = (c) => {
+    if (!newestOwner || c.origin !== "owner-intake") return false;
+    if (newestOwner.sourceMsgId && c.sourceMsgId) {
+      return c.sourceMsgId === newestOwner.sourceMsgId;
+    }
+    return c.id === newestOwner.id;
+  };
   const openCommitments = [...commitments]
-    .filter((c) => c && !TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")))
+    .filter((c) => {
+      if (!c || TERMINAL_COMMITMENT_STATES.has(String(c.state ?? ""))) return false;
+      if (String(c.kind ?? "") === "ask") return isNewestAsk(c);
+      return true;
+    })
     .sort((a, b) => {
       const aHeld = a?.state === "held" ? 0 : 1;
       const bHeld = b?.state === "held" ? 0 : 1;
@@ -55,7 +82,7 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
   }
   const cmtSection = cmtLines.length ? [["## Open commitments", cmtLines]] : [];
 
-  const head = `# Context chips (${laneId}, from vs records; capped ${maxChars} chars)\nIntake: split mixed owner input into separate visible commitments (\`vs commitment add|set|list|hold|release|supersede\`); show the split and proceed—no confirm gate before \`noted\`.`;
+  const head = `# Context chips (${laneId}, from vs records; capped ${maxChars} chars)\nIntake: an \`ask\` commitment already exists per owner message—close answered questions (\`vs commitment answered <id>\`), or classify (\`vs commitment set <id> --kind feedback|bug|idea|work\`) / split (\`vs commitment split <id> "<title>" --kind <k> ...\`) actionable asks; no confirm gate before \`noted\`.`;
   // Inherited open needs-you cards live inside the cap: at most CHIPS_MAX_DECISIONS, then one "…and N more" line.
   const decLines = decisions.slice(0, CHIPS_MAX_DECISIONS).map((d) => `- ${clip(d.id, 80)} ${clip(d.ask)}`);
   if (decisions.length > CHIPS_MAX_DECISIONS) decLines.push(`- …and ${decisions.length - CHIPS_MAX_DECISIONS} more`);

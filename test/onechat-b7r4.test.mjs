@@ -18,6 +18,7 @@ process.env.VIBESQUAD_HOME = vsHome;
 const { handleRunnerApi } = await import("../server/runner-api.mjs");
 const lh = await import("../server/lead-handoff.mjs");
 const { buildContextChips } = await import("../server/context-chips.mjs");
+const { answerCommitment, listCommitments } = await import("../server/commitments.mjs");
 
 const pilot = { id: "rn-lead", createdAt: "2026-11-01T00:00:00.000Z", status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } };
 
@@ -49,6 +50,11 @@ test("chips count as delivered only after the runner accepts: a not-delivered in
   await post(b, p.id, "one");
   ok = true;
   await post(b, p.id, "two");
+  // K6 auto-intake creates an open `ask` for "two"; closing it as answered returns chips to their delivered hash.
+  const scope = { teamId: "vibesquad", laneId: "vibesquad" };
+  for (const c of listCommitments(scope, { open: true }, { rootDir: vsHome })) {
+    await answerCommitment(scope, c.id, {}, { rootDir: vsHome });
+  }
   await post(b, p.id, "three");
   assert.match(sent[0], /^# Context chips/);
   assert.match(sent[1], /^# Context chips/, "first send was dropped, so chips go again");

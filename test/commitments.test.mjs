@@ -78,7 +78,7 @@ test("record shape, id format, kinds, title bounds, and per-team/lane isolation"
     created.push(res.commitment);
   }
 
-  assert.equal(ledger.list().length, 4);
+  assert.equal(ledger.list().length, COMMITMENT_KINDS.length);
   assert.deepEqual(ledger.get(created[1].id), created[1]);
 
   // Isolated lane & team ledgers

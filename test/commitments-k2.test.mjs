@@ -513,10 +513,11 @@ test("vs commitment CLI round trips add, list, set, hold, release, supersede and
   );
 });
 
-test("One Chat context chips instruct splitting mixed input into visible commitments without confirm gate", () => {
+test("One Chat context chips instruct classifying or splitting the auto-created ask commitment without confirm gate", () => {
   const chips = buildContextChips({ laneId: "mod" });
-  assert.match(chips, /split mixed owner input/i);
-  assert.match(chips, /vs commitment add\|set\|list\|hold\|release\|supersede/);
+  assert.match(chips, /an `ask` commitment already exists per owner message/i);
+  assert.match(chips, /vs commitment set <id> --kind feedback\|bug\|idea\|work/);
+  assert.match(chips, /vs commitment split <id>/);
   assert.match(chips, /no confirm gate before `noted`/i);
   assert.ok(chips.length <= CHIPS_MAX_CHARS);
 });
