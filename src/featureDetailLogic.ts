@@ -422,7 +422,9 @@ export function featureStageFor({ activeRow, comingRow, finishedRow, timing, lin
       stageTone = "warn";
       subtitle = `${prefix}Ready for you to try.`;
     } else if (isBlockedOrFrozen) {
-      stageIndex = checking ? 3 : hasStarted ? 2 : 1;
+      // An agent that stopped was building, even without a recorded start: the Timeline calls the same row "Building, frozen".
+      const wasBuilding = hasStarted || (!timing?.neverStarted && timing?.frozenMs != null && (timing.agentBadges?.length ?? 0) > 0);
+      stageIndex = checking ? 3 : wasBuilding ? 2 : 1;
       stageTone = "bad";
       const why = timing?.plainReason
         || plainOwnerReason(activeRow.reason, activeRow.reasonCode)

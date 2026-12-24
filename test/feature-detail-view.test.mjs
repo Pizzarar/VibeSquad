@@ -1155,3 +1155,12 @@ test("a built feature says when building finished, and a page never calls the pr
   assert.equal(queued("vibesquad"), null);
   assert.equal(queued("desk"), "Part of Desk.");
 });
+
+test("work whose agent stopped sits on Building, as the Timeline says, not back on Plan", () => {
+  const agent = { id: "e", title: "Ui3 · Stopped", status: "error", lastError: "529", provider: "claude", createdAt: iso(DEMO_NOW - 9 * 60 * MIN), updatedAt: iso(DEMO_NOW - 8 * 60 * MIN), cwd: "/h/.vibesquad/worktrees/vibesquad/ui-quiet-fold", labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement" } };
+  const lane = { id: "ui", name: "UI" };
+  const member = { agent, kind: "worker", agentType: "work", attention: { tone: "error", reason: "529" } };
+  const model = buildFeatureDetailModel({ featureKey: "wt:vibesquad/ui-quiet-fold", projectId: "vibesquad", pending: [], now: DEMO_NOW, live: true, status: { projects: {}, work: [] },
+    view: { team: { id: "vibesquad", name: "VibeSquad", lanes: [lane] }, members: [member], lanes: [{ lane, members: [member] }] } });
+  assert.deepEqual([model.found, model.stageId, model.stageTone, model.subtitle], [true, "building", "bad", "Nobody has picked it up again."]);
+});
