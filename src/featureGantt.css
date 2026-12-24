@@ -370,6 +370,10 @@ html[data-skin="final-mock"][data-theme="light"] .fg-row[data-dim="true"] .fg-ro
 html[data-skin="final-mock"][data-theme="light"] .fg-row[data-dim="true"] .fg-bar-label {
   color: #6b5370;
 }
+/* Pointed at or picked, the row behind them is darker, so the text is too. */
+html[data-skin="final-mock"][data-theme="light"] .fg-row[data-dim="true"]:is(:hover, :focus-visible, [aria-pressed="true"]) :is(.fg-row-title, .fg-row-sub, .fg-bar-label) {
+  color: #574268;
+}
 
 /* Bar track */
 html[data-skin="final-mock"] .fg-row-track {
