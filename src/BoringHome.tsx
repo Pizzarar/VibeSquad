@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
-import type { DecisionItem } from "./BoringDecisionDesk";
+import { AskText, type DecisionItem } from "./BoringDecisionDesk";
 import { NEEDS_YOU_VISIBLE, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import { openDecideAt } from "./decideLink";
 import { computeDecideCounts, formatDecideCount } from "./decideCounts";
@@ -26,7 +26,6 @@ import { isThrowawayLane } from "../server/lane-pure.mjs";
 import { UtilityIcon } from "./utilityIcons";
 import { formatUsd, type SchedulerStatus } from "./shellV2Logic";
 import { useSkin } from "./useSkin";
-import { AskText } from "./AskText";
 import type { SchedulerFeed } from "./BoringShellV2";
 import { useUsage } from "./UsageDashboard";
 import { OPEN_USAGE_EVENT, providerBoxes } from "./usageHelpers";
@@ -284,9 +283,9 @@ function HomeMockView({
 
   const scheduler: SchedulerStatus | null = schedulerFeed?.status ?? null;
   const feedUnavailable = !schedulerFeed || (schedulerFeed.error && !scheduler);
-  const promised = useMemo(() => computePromisedProgress(scheduler), [scheduler]);
   const totalSpend = useMemo(() => computePortfolioSpend(scheduler), [scheduler]);
   const units = useMemo(() => new Map([...statuses.byProject].map(([id, entry]) => [id, entry.status?.history?.units ?? []] as const)), [statuses.byProject]);
+  const promised = useMemo(() => computePromisedProgress(scheduler, units), [scheduler, units]);
   const awayEntries = useMemo(() => recentAwayEntries(digest, 5, units), [digest, units]);
   const { active, discovery } = useMemo(() => buildHomePortfolio(digest, [], history, now, undefined, units), [digest, history, now, units]);
   const moreTry = active.length - HOME_TRY_VISIBLE;

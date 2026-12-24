@@ -155,11 +155,30 @@ export type PromisedProgress = { pct: number | null; done: number; total: number
 
 const DONE_STATES = new Set(["done", "landed", "merged"]);
 
-/** Computes % of authorized promises built from SchedulerStatus. Returns pct=null when no promises are tracked. */
-export function computePromisedProgress(scheduler: SchedulerStatus | null): PromisedProgress {
+/**
+ * Computes % of authorized promises built from SchedulerStatus. Returns pct=null when no promises are tracked.
+ * `units` (each project's recorded work) also counts a promise as built when work that names it, or carries its title, went live.
+ */
+export function computePromisedProgress(scheduler: SchedulerStatus | null, units: HomeUnits = new Map()): PromisedProgress {
   const promises = scheduler?.promises;
   if (!scheduler || !Array.isArray(promises) || promises.length === 0) {
     return { pct: null, done: 0, total: 0 };
+  }
+  const landedIds = new Set<string>();
+  const landedNames = new Set<string>();
+  const openNames = new Set<string>();
+  for (const [projectId, list] of units) {
+    const pid = projectId.toLowerCase();
+    for (const unit of list) {
+      const name = `${pid}/${normalizeFeatureName(unit.feature ?? "")}`;
+      if (unit.landedAt) {
+        landedNames.add(name);
+        if (unit.promiseId) landedIds.add(`${pid}/${unit.promiseId.toLowerCase()}`);
+      } else if (!unit.nothingToLand) {
+        openNames.add(name);
+        if (unit.promiseId) openNames.add(`${pid}/${unit.promiseId.toLowerCase()}`);
+      }
+    }
   }
   const workState = new Map<string, string>();
   for (const w of scheduler.work) workState.set(w.workId, w.state.toLowerCase());
@@ -169,7 +188,11 @@ export function computePromisedProgress(scheduler: SchedulerStatus | null): Prom
     const state = typeof p.state === "string" ? p.state.toLowerCase() : "";
     const linkedDone = Array.isArray(p.workIds) && p.workIds.length > 0
       && p.workIds.every(id => DONE_STATES.has(workState.get(id) ?? ""));
-    if (landing === "landed" || DONE_STATES.has(state) || linkedDone) done += 1;
+    const id = `${p.project.toLowerCase()}/${p.proposalId.toLowerCase()}`;
+    const name = `${p.project.toLowerCase()}/${normalizeFeatureName(p.title ?? "")}`;
+    // Part of it live with more still open is not built.
+    const wentLive = (landedIds.has(id) && !openNames.has(id)) || (Boolean(p.title) && landedNames.has(name) && !openNames.has(name));
+    if (landing === "landed" || DONE_STATES.has(state) || linkedDone || (landing !== "part-landed" && wentLive)) done += 1;
   }
   return { pct: Math.round((done / promises.length) * 100), done, total: promises.length };
 }

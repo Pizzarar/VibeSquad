@@ -50,6 +50,21 @@ test("computePromisedProgress computes percentage from real promises and falls b
   assert.deepEqual(result, { pct: 50, done: 2, total: 4 });
 });
 
+test("computePromisedProgress counts a promise whose recorded work went live, not one with work still open", () => {
+  const status = { projects: {}, work: [], promises: [
+    { project: "alpha", lane: "a", proposalId: "prop-1", title: "One Decide page", state: "awaiting-start" },
+    { project: "alpha", lane: "a", proposalId: "prop-2", title: "Clean chat", state: "awaiting-start" },
+    { project: "alpha", lane: "a", proposalId: "prop-3", title: "Usage page", state: "awaiting-start" },
+    { project: "beta", lane: "a", proposalId: "prop-1", title: "One Decide page", state: "awaiting-start" },
+  ] };
+  const units = new Map([["alpha", [
+    { unit: "u1", feature: "Other name", landedAt: 1, promiseId: "prop-1" },
+    { unit: "u2", feature: "Clean chat", landedAt: 1 },
+    { unit: "u3", feature: "Usage page", landedAt: 1 }, { unit: "u4", feature: "Usage page", landedAt: null },
+  ]]]);
+  assert.deepEqual(computePromisedProgress(status, units), { pct: 50, done: 2, total: 4 });
+});
+
 test("computePortfolioSpend sums recorded work spend and falls back to agentSpend or null", () => {
   assert.equal(computePortfolioSpend(null), null);
   assert.equal(computePortfolioSpend({ projects: {}, work: [{ workId: "w1", project: "a", lane: "a", state: "active" }] }), null);

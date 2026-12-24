@@ -23,7 +23,6 @@ import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from 
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
-import { AskText } from "./AskText";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import { capsText, clip } from "./proposalApplyLogic";
@@ -2752,6 +2751,12 @@ function parseMockAnsweredDecision(entry: FeedEntry): { question: string; answer
 }
 
 const proposalAskId = (r: WaitingRow) => `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}`;
+/** Ask text with `code` marks drawn as code. Everything else is shown as written. */
+export function AskText({ text }: { text: string | null | undefined }) {
+  const parts = (text ?? "").split(/`([^`\n]+)`/);
+  return <>{parts.map((part, i) => i % 2 ? <code key={i} className="ask-code">{part}</code> : part)}</>;
+}
+
 /** An agent that crashed longer ago than this is history: nobody is waiting on it. An unknown time counts as recent. */
 const STOPPED_RECENT_MS = 24 * HOUR_MS;
 export const isRecentStop = (since: number, now: number) => !Number.isFinite(since) || since <= 0 || now - since < STOPPED_RECENT_MS;
