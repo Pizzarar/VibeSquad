@@ -603,3 +603,129 @@ test("relay auth: relayed owner device mints; relayed tester/playtest/revoked de
   assert.equal(live[0].caller, "rn-lead-x");
   assert.equal(grants.consumeGrant({ team: "sq", ref: `grant:${live[0].id}`, caller: "rn-lead-x", lane: "lane-x" }).ok, true);
 });
+
+test("idea-3586: yes during pending postChat mints nothing; yes after postChat resolves mints", async () => {
+  const backend = makeBackend();
+  let resolvePost;
+  let markPostStarted;
+  const postStarted = new Promise((r) => { markPostStarted = r; });
+  const postDone = new Promise((r) => { resolvePost = r; });
+
+  const askPromise = callAsk(
+    backend,
+    overlordCaller,
+    { caller: "rn-lead-x", lane: "lane-x", branch: "b-post-race", wording: "Approve @lane-x?" },
+    {
+      postChat: async () => {
+        markPostStarted();
+        await postDone;
+      },
+    },
+  );
+  await postStarted;
+
+  // While postChat is pending, the ask is not pending/eligible for owner input.
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov"), false);
+  const midMsgAt = Date.now();
+  const midRes = await chatGrant.handleChatGrantOwnerInput({
+    actor: ownerCaller,
+    targetAgentId: "rn-ov",
+    text: "yes",
+    msgId: "msg-during-post-1",
+    msgAt: midMsgAt,
+    postChat: chatGrant.chatGrantPostSink(backend, (e) => backend.appendLog(e)),
+    homeDir: home,
+  });
+  assert.deepEqual(midRes, { handled: false, minted: false });
+  assert.equal(grants._liveGrantsForTest().length, 0);
+
+  // Production path while postChat is still pending also mints nothing and leaves the slot reserved.
+  const midHttp = await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: "msg-during-post-http" });
+  assert.equal(midHttp.status, 200);
+  assert.equal(grants._liveGrantsForTest().length, 0);
+
+  // Concurrent second ask from the same Overlord still hits 409 because the slot is reserved.
+  const dupRes = await callAsk(backend, overlordCaller, { caller: "rn-lead-y", lane: "lane-y", branch: "b-dup", wording: "Dup?" });
+  assert.equal(dupRes.status, 409);
+
+  // Resolve postChat strictly after midMsgAt so registeredAt > midMsgAt.
+  await new Promise((r) => setTimeout(r, 15));
+  resolvePost();
+  const askRes = await askPromise;
+  assert.equal(askRes.status, 200);
+  assert.equal(askRes.body.ok, true);
+  assert.ok(Date.parse(askRes.body.registeredAt) > midMsgAt);
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov"), true);
+
+  // A delayed yes whose msgAt fell during pending postChat still mints nothing.
+  const delayedRes = await chatGrant.handleChatGrantOwnerInput({
+    actor: ownerCaller,
+    targetAgentId: "rn-ov",
+    text: "yes",
+    msgId: "msg-during-post-delayed",
+    msgAt: midMsgAt,
+    postChat: chatGrant.chatGrantPostSink(backend, (e) => backend.appendLog(e)),
+    homeDir: home,
+  });
+  assert.deepEqual(delayedRes, { handled: false, minted: false });
+  assert.equal(grants._liveGrantsForTest().length, 0);
+
+  // A yes arriving after postChat resolves mints the grant.
+  const afterRes = await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: "msg-after-post-1" });
+  assert.equal(afterRes.status, 200);
+  const live = grants._liveGrantsForTest();
+  assert.equal(live.length, 1);
+  assert.equal(live[0].lane, "lane-x");
+  assert.equal(live[0].caller, "rn-lead-x");
+});
+
+test("idea-3586: failed postChat (throw or ok:false) leaves no eligible ask", async () => {
+  const backend = makeBackend();
+
+  // Case 1: postChat throws asynchronously while an owner yes arrives in flight.
+  let rejectPost;
+  let markStarted;
+  const started = new Promise((r) => { markStarted = r; });
+  const failed = new Promise((_r, rej) => { rejectPost = rej; });
+  const askPromise = callAsk(
+    backend,
+    overlordCaller,
+    { caller: "rn-lead-x", lane: "lane-x", branch: "b-fail-throw", wording: "Approve?" },
+    {
+      postChat: async () => {
+        markStarted();
+        await failed;
+      },
+    },
+  );
+  await started;
+  const midAttempt = await chatGrant.handleChatGrantOwnerInput({
+    actor: ownerCaller,
+    targetAgentId: "rn-ov",
+    text: "yes",
+    msgId: "msg-fail-throw-mid",
+    postChat: chatGrant.chatGrantPostSink(backend, (e) => backend.appendLog(e)),
+    homeDir: home,
+  });
+  assert.deepEqual(midAttempt, { handled: false, minted: false });
+  rejectPost(new Error("chat transport down"));
+  const askRes = await askPromise;
+  assert.equal(askRes.status, 502);
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov"), false);
+  const afterThrow = await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: "msg-fail-throw-after" });
+  assert.equal(afterThrow.status, 200);
+  assert.equal(grants._liveGrantsForTest().length, 0);
+
+  // Case 2: postChat resolves with { ok: false }.
+  const askRes2 = await callAsk(
+    backend,
+    overlordCaller,
+    { caller: "rn-lead-x", lane: "lane-x", branch: "b-fail-okfalse", wording: "Approve?" },
+    { postChat: async () => ({ ok: false, error: "rejected" }) },
+  );
+  assert.equal(askRes2.status, 502);
+  assert.equal(chatGrant.hasPendingChatGrantFor("rn-ov"), false);
+  const afterOkFalse = await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: "msg-fail-okfalse-after" });
+  assert.equal(afterOkFalse.status, 200);
+  assert.equal(grants._liveGrantsForTest().length, 0);
+});
