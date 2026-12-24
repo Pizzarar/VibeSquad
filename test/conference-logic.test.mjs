@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { modelName, plainReplyError, plainRoomError, replyPreview, plainSeatReason, unavailableGroups, unavailableLine, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
+import { modelName, plainReplyError, plainRoomError, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, readableMarkdown, roomTranscript, seatProblems, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
 import { resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("slatePoints reads only the Slate's own agree/disagree sections and never guesses", () => {
@@ -76,4 +76,11 @@ test("a closed reply shows plain text and more than a one-word sentence", () => 
   assert.equal(replyPreview("Agreed. One dense town is the right call for this game, and I would drop the crane. More."), "Agreed. One dense town is the right call for this game, and I would drop the crane.");
   assert.equal(replyPreview("```\n```"), "");
   assert.equal(replyPreview(""), "");
+});
+
+test("raw model labels in the outcome read as names, whole labels only", () => {
+  const lineup = [{ label: "gpt-6.3-astra" }, { label: "grok-sub/grok-4.7" }, { label: "Fable 5.2" }];
+  assert.equal(withModelNames("gpt-6.3-astra and grok-sub/grok-4.7. Not gpt-6.3-astra-mini; Fable 5.2 agrees with gpt-6.3-astra.", lineup),
+    "GPT 6.3 Astra and Grok 4.7. Not gpt-6.3-astra-mini; Fable 5.2 agrees with GPT 6.3 Astra.");
+  assert.equal(withModelNames("same", []), "same");
 });

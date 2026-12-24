@@ -588,6 +588,8 @@ test("Conference page: no rooms opens the start form; a failed load can retry; a
     await openConference(page);
     await page.getByTestId("conf-orphaned").waitFor();
     assert.equal(await page.locator(".conf-thinking").count(), 0, "nobody is shown as thinking");
+    assert.equal(await page.getByTestId("conf-stop").count(), 0, "nothing is running, so there is nothing to stop");
+    await page.getByText("Cut off by a restart").waitFor();
     assert.equal(await page.getByRole("button", { name: "Mark interrupted" }).isVisible(), true);
     await page.screenshot({ path: join(shotsDir, "finish-orphaned-1440.png") });
   });

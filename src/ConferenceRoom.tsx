@@ -10,7 +10,7 @@ import { openDecideAt } from "./decideLink";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName } from "./conferenceRoomLogic";
+import { modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./ConferenceRoom.css";
@@ -412,9 +412,11 @@ function OwnerPitchText({ text }: { text: string }) {
   );
 }
 
-function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat, mock }: {
+function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat, mock, orphaned }: {
   roomId: string; round: Round; number: number; current: boolean; thinking?: Seat;
   openSeat?: number; onSeat: (seatIndex: number | undefined) => void; mock?: boolean;
+  /** Still marked running, but the server that ran it is gone. */
+  orphaned?: boolean;
 }) {
   const id = useId();
   const [override, setOverride] = useState<{ current: boolean; open: boolean }>();
@@ -435,7 +437,7 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
           aria-disabled={relaying || undefined} onClick={toggleRound}>
           <span className="mock-px conf-mock-round-title">Round {number}</span>
           <span className="mock-rule" aria-hidden="true" />
-          <span className="conf-round-status conf-mock-round-status" data-status={round.status}>{ROUND_STATUS_LABELS[round.status]}{round.status === "done" && unanswered > 0 ? `, ${unanswered} gave no answer` : ""}</span>
+          <span className="conf-round-status conf-mock-round-status" data-status={orphaned ? "interrupted" : round.status}>{orphaned ? "Cut off by a restart" : ROUND_STATUS_LABELS[round.status]}{round.status === "done" && unanswered > 0 ? `, ${unanswered} gave no answer` : ""}</span>
         </button>
         <div id={id} className="conf-mock-round-body">
           {open && (
@@ -450,7 +452,9 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
               <ReplyCard key={reply.seatIndex} reply={reply} open={openSeat === reply.seatIndex} mock roundNumber={number}
                 onToggle={() => onSeat(openSeat === reply.seatIndex ? undefined : reply.seatIndex)} />
             ) : (
-              <div className="conf-reply-preview conf-mock-reply-row" key={reply.seatIndex}><ReplySummary reply={reply} mock /></div>
+              <div className="conf-reply-preview conf-mock-reply-row" key={reply.seatIndex} data-testid="conf-closed-reply"
+                // A shortcut into an earlier round; the round's own button does the same from the keyboard.
+                onClick={() => { toggleRound(); onSeat(reply.seatIndex); }}><ReplySummary reply={reply} mock /></div>
             ))}
             {thinking && (
               <article className="conf-reply-preview conf-active-seat conf-mock-reply-row" data-relay-card role="status">
@@ -1236,11 +1240,13 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     const availableSeats = seats.filter(s => s.available || s.pending);
     const unavailableSeats = seats.filter(s => !s.available && !s.pending);
     const docsCount = (room.docs ?? []).length;
-    const slateSummary = slateSummaryLines(room.slate);
-    const freeCount = Math.max(0, MAX_LINEUP - lineup.length);
+        const freeCount = Math.max(0, MAX_LINEUP - lineup.length);
     const nextChars = nextRoundDocChars(room);
     const nextTokEstimate = docTokens(nextChars * lineup.length);
-    const points = slatePoints(room.slate);
+    const spokenSeats = [...lineup, ...room.rounds.flatMap(round => round.replies.map(reply => reply.seat))];
+    const slateText = withModelNames(room.slate, spokenSeats);
+    const points = slatePoints(slateText);
+    const slateSummary = slateSummaryLines(slateText);
     const finalizerSeat = latest?.replies.find(r => r.seatIndex === finalizer)?.seat;
     const finalizerName = finalizerSeat ? modelName(finalizerSeat) : "the last model";
     const closeRoomMenu = () => { if (roomMenuRef.current) roomMenuRef.current.open = false; };
@@ -1421,7 +1427,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               {freeCount > 0 && (
                 <p className="conf-mock-free" data-testid="conf-free-seats">
                   <span className="mock-px-kpi conf-mock-free-num">{freeCount}</span>
-                  <span>more can join. Click a model to add it.</span>
+                  <span>{lineup.length ? "more can join." : "can join."} Click a model to add it.</span>
                 </p>
               )}
             </section>
@@ -1445,7 +1451,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               <div id={slateId} className="conf-mock-slate-drawer" hidden={!slateOpen}>
                 {room.slateFlagged && <p className="conf-warning">The last round ended without a new outcome from {finalizerName}. Ask again, or let another model write it.</p>}
                 {slateDraft === null && <div className="conf-mock-slate-read">
-                  {room.slate.trim() ? <GuestMarkdown text={readableMarkdown(room.slate)} /> : <p>One model writes the outcome at the end of each round. You can also write it yourself.</p>}
+                  {room.slate.trim() ? <GuestMarkdown text={readableMarkdown(slateText)} /> : <p>One model writes the outcome at the end of each round. You can also write it yourself.</p>}
                   <button type="button" className="mock-b2" disabled={locked} onClick={() => setSlateDraft(room.slate)}>{room.slate.trim() ? "Edit the outcome" : "Write the outcome"}</button>
                 </div>}
                 <form className="conf-mock-slate-form" hidden={slateDraft === null} onSubmit={e => { e.preventDefault(); if (slateDraft !== null) void edit({ slate: slateDraft }); }}>
@@ -1471,8 +1477,8 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               <div className="conf-relay-head">
                 <h2>Relay Chat</h2>
                 <div className="conf-relay-actions">
-                  {running && <button type="button" data-testid="conf-stop" disabled={stopping} onClick={() => void stop()}>Stop</button>}
-                  {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="This round has no live relay (the server restarted)" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
+                  {running && room.relayActive !== false && <button type="button" data-testid="conf-stop" disabled={stopping} onClick={() => void stop()}>Stop</button>}
+                  {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="VibeSquad restarted during this round" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
                 </div>
               </div>
               {running && room.relayActive === false && <p className="conf-warning" role="status" data-testid="conf-orphaned">VibeSquad restarted during this round, so nobody is answering it. Mark it interrupted to use the room again. The answers so far are kept.</p>}
@@ -1481,7 +1487,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               )}
               {room.rounds.map((round, index) => (
                 <RoundCard key={round.roundId} roomId={id} round={round} number={index + 1} current={round === latest}
-                  thinking={round === latest ? thinking : undefined} mock
+                  thinking={round === latest ? thinking : undefined} mock orphaned={round === latest && running && room.relayActive === false}
                   openSeat={openReply && openReply.latestId === latest?.roundId && openReply.roundId === round.roundId ? openReply.seatIndex : undefined}
                   onSeat={seatIndex => setOpenReply(seatIndex === undefined ? undefined : { latestId: latest?.roundId, roundId: round.roundId, seatIndex })} />
               ))}
@@ -1616,7 +1622,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               <h2>Relay Chat</h2>
               <div className="conf-relay-actions">
                 {running && <button type="button" data-testid="conf-stop" disabled={stopping} onClick={() => void stop()}>Stop</button>}
-                {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="This round has no live relay (the server restarted)" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
+                {running && latest && room.relayActive === false && <button type="button" className="conf-mark-interrupted" disabled={stopping} title="VibeSquad restarted during this round" onClick={() => void markInterrupted(latest.roundId)}>Mark interrupted</button>}
               </div>
             </div>
             {room.rounds.map((round, index) => (

@@ -64,6 +64,14 @@ export function modelName(seat: Pick<Seat, "label">): string {
   return name || label;
 }
 
+/** The models' own text with this room's raw model labels swapped for their names, whole labels only. */
+export function withModelNames(text: string, lineup: readonly Pick<Seat, "label">[]): string {
+  const names = new Map(lineup.map(seat => [seat.label, modelName(seat)]).filter(([label, name]) => label && label !== name) as [string, string][]);
+  if (!names.size) return text;
+  const labels = [...names.keys()].sort((a, b) => b.length - a.length).map(label => label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return text.replace(new RegExp(`(?<![\\w/.-])(?:${labels.join("|")})(?![\\w/-]|\\.\\w)`, "g"), label => names.get(label) ?? label);
+}
+
 /** Models that cannot answer, grouped by plain reason, the most common reason first. */
 export function unavailableGroups(seats: readonly TraySeat[]): { reason: string; names: string[] }[] {
   const groups = new Map<string, string[]>();
