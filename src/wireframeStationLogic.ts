@@ -228,7 +228,7 @@ export function reduce(s: State, a: Action): State {
       const ar = archOf(a.kind); let r: Rect;
       if (a.at) r = { x: Math.min(a.at[0], d.cols - Math.min(ar[2], d.cols)), y: Math.min(a.at[1], d.rows - Math.min(ar[3], d.rows)), w: Math.min(ar[2], d.cols), h: Math.min(ar[3], d.rows) };
       else r = firstFit(d.cols, d.rows, d.boxes, ar[2], ar[3]);
-      d.boxes.push({ id: a.id, title: ar[1], kind: a.kind, ...r, intent: "", steer: [] }); sel = a.id; msg = `Added a ${ar[1].toLowerCase()} box.`; break;
+      d.boxes.push({ id: a.id, title: ar[1], kind: a.kind, ...r, intent: "", steer: [] }); sel = a.id; msg = `Added ${/^[aeiou]/i.test(ar[1]) ? "an" : "a"} ${ar[1].toLowerCase()} box.`; break;
     }
     case "draw": {
       if (!drawOk(a.rect)) return s;

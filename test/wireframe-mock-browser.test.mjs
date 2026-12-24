@@ -257,6 +257,10 @@ test("Wireframe final-mock: Mock, Riff, Make and Implement run end to end withou
     assert.ok(pixel[2] < 70, `the captured screen is dimmed, got ${pixel}`);
     await step("make").click();
     assert.equal(await page.getByTestId("wfl-pick-3").getAttribute("aria-pressed"), "true");
+    // Blueprint in the Boxes toolbar opens the Blueprint tab; the new look has no panes to put it in.
+    await page.getByTestId("wf-view-boxes").click();
+    await page.getByTestId("wf-blueprint").filter({ visible: true }).click();
+    await page.locator('#station-tab-blueprint[aria-pressed="true"]').waitFor();
     assert.deepEqual(pageErrors, []);
   });
 });

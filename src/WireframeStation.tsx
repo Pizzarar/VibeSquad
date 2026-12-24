@@ -189,6 +189,8 @@ function Editor({ project, screenId, screenLabel, artifactId, active = true, dif
   const showBanner = !!diffNote || (diff.on && yours && !diff.dismissed && builtOnly.length > 0);
   const [bpMsg, setBpMsg] = useState<string | null>(null);
   const openBlueprint = () => {
+    // The new look has tabs, not panes: ask the tab strip, which is the only thing there that can show Blueprint.
+    if (document.querySelector('[data-testid="shell-v2-station-strip"]')) { window.dispatchEvent(new CustomEvent("vs:shell-open-station", { detail: { stationId: "blueprint" } })); return; }
     if (!paneHostMounted(typeof document === "undefined" ? null : document)) { setBpMsg(BP_NO_HOST); return; } // standalone ?wireframe: nothing could show it
     void import("./panes").then((m) => { m.openAgent("station:blueprint"); setBpMsg(m.isShown(m.getPanes(), "station:blueprint") ? null : BP_NO_HOST); }, () => setBpMsg("Could not open Blueprint."));
   };
