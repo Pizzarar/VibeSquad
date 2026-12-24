@@ -1,5 +1,6 @@
 // Usage page (new look): what is left per plan, what runs out first, what is worth using before it resets, and what each
 // finished feature cost. Pure display logic over the usage feed; nothing here writes, routes or caps anything.
+import { isBuilderName } from "./builderNames.ts";
 import { featureName } from "./featureTimelineLogic.ts";
 import { boxLimitStale, capEtaBeforeReset, type BoxBar, type ProviderBox, type ProviderLimit } from "./usageHelpers.ts";
 
@@ -92,7 +93,7 @@ export function buildLimitEntries(boxes: readonly ProviderBox[], now: number): L
     const limits = [...box.row.limits, ...(box.row.subAccounts ?? []).flatMap((a) => a.limits ?? [])];
     const sources: Source[] = [
       { label: box.label, bars: box.bars, capReason: "" },
-      ...box.subs.map((s) => ({ label: s.label, bars: s.bars, capReason: s.capReason ?? "" })),
+      ...box.subs.map((s) => ({ label: s.label.replace(/^3rd-party pool \((.+)\)$/, `$1 in ${box.label.replace(/ \(.*\)$/, "")}`), bars: s.bars, capReason: s.capReason ?? "" })),
     ];
     const seen = new Set<string>();
     let shown = 0;
@@ -194,7 +195,16 @@ export function shiftWorkDraft(summary: LimitSummary, entries: readonly LimitEnt
 }
 
 export type CostItem = { key: string; label: string; usd: number };
-export type FinishedCosts = { rows: CostItem[]; totalUsd: number; fromMs: number; toMs: number };
+export type FinishedCosts = {
+  rows: CostItem[];
+  /** Everything finished, the behind-the-scenes work included. */
+  totalUsd: number;
+  /** Finished work whose recorded name only means something to the builders. Counted, never listed by that name. */
+  behindUsd: number;
+  behindCount: number;
+  fromMs: number;
+  toMs: number;
+};
 
 /** "Merge usa-1: align the dates (@usa idea-9)" -> "Align the dates". The unit's own name when the subject says nothing. */
 export function mergedFeatureName(subject: unknown, unit: unknown): string {
@@ -208,6 +218,8 @@ export function mergedFeatureName(subject: unknown, unit: unknown): string {
 export function finishedFeatureCosts(units: readonly unknown[] | undefined, projectId: string | null, sinceMs = 0): FinishedCosts | null {
   if (!projectId || !Array.isArray(units)) return null;
   const by = new Map<string, CostItem>();
+  let behindUsd = 0;
+  let behindCount = 0;
   const counted = new Set<string>();
   let fromMs = Infinity;
   let toMs = 0;
@@ -223,11 +235,12 @@ export function finishedFeatureCosts(units: readonly unknown[] | undefined, proj
     const label = mergedFeatureName(u.subject, u.unit);
     const key = label.toLowerCase();
     const prev = by.get(key);
-    if (prev) prev.usd += u.costUsd; else by.set(key, { key, label, usd: u.costUsd });
+    if (isBuilderName(label)) { behindUsd += u.costUsd; behindCount++; }
+    else if (prev) prev.usd += u.costUsd; else by.set(key, { key, label, usd: u.costUsd });
     fromMs = Math.min(fromMs, u.mergedAtMs);
     toMs = Math.max(toMs, u.mergedAtMs);
   }
-  if (by.size === 0) return null;
+  if (by.size === 0 && behindCount === 0) return null;
   const rows = [...by.values()].sort((a, b) => b.usd - a.usd || a.label.localeCompare(b.label));
-  return { rows, totalUsd: rows.reduce((s, r) => s + r.usd, 0), fromMs, toMs };
+  return { rows, totalUsd: rows.reduce((s, r) => s + r.usd, behindUsd), behindUsd, behindCount, fromMs, toMs };
 }

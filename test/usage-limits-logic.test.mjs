@@ -2,6 +2,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildLimitEntries, finishedFeatureCosts, mergedFeatureName, resetText, shiftWorkDraft, summarizeLimits } from "../src/usageLimitsLogic.ts";
+import { isBuilderName } from "../src/builderNames.ts";
 import { providerBoxes } from "../src/usageHelpers.ts";
 
 const NOW = Date.parse("2026-12-24T02:50:00Z"); // 9:50 PM ET
@@ -96,4 +97,17 @@ test("finished feature costs: one project, dated, bad rows skipped, null when no
   assert.equal(mergedFeatureName("Merge branch 'unit-x': wire the relay (@and)", "unit-x"), "Wire the relay");
   assert.equal(mergedFeatureName("", "unit-click-audit"), "Click audit");
   assert.equal(mergedFeatureName("odd subject", "rn-123"), "Unnamed work");
+});
+
+test("names only the builders know are counted in the total, not listed", () => {
+  for (const n of ["X1b CLI + MCP resolve the caller", "Mod p2 router", "W2-3 revert-all drill", "Tier A writer guard", "Unnamed work", "Storybook V3 B4+B5", "CommandPalette asks"]) assert.equal(isBuilderName(n), true, n);
+  for (const n of ["One-tap answers with Undo", "Story in order, edit text on the map", "Start VibeSquad from the tray", "Finished feature number 12", "Home agrees with the Timeline and everything opens"]) assert.equal(isBuilderName(n), false, n);
+  const unit = (n, text, costUsd) => ({ squad: "p", unit: `u-${n}`, subject: `Merge u-${n}: ${text} (@x)`, costUsd, mergedAtMs: 1000 + n });
+  const c = finishedFeatureCosts([unit(1, "one-tap answers with Undo", 2), unit(2, "verdict gate fix", 5)], "p");
+  assert.deepEqual(c.rows.map((r) => r.label), ["One-tap answers with Undo"]);
+  assert.equal(c.totalUsd, 7);
+  assert.equal(c.behindUsd, 5);
+  assert.equal(c.behindCount, 1);
+  const only = finishedFeatureCosts([unit(2, "verdict gate fix", 5)], "p");
+  assert.deepEqual([only.rows.length, only.totalUsd], [0, 5]);
 });

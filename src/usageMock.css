@@ -54,6 +54,11 @@ html[data-skin="final-mock"] .shell-v2-station-subbar-slot .usage-mock-toolbar-l
   gap: 2px;
 }
 
+/* Its longest option would otherwise set the width and squeeze the status note out. */
+html[data-skin="final-mock"] .shell-v2-station-subbar-slot .usage-mock-select[data-testid="usage-mock-squad-select"] {
+  max-width: 130px;
+}
+
 /* The status note is what gives way when the bar is tight, never a button. */
 html[data-skin="final-mock"] .shell-v2-station-subbar-slot .usage-mock-toolbar-note.is-status {
   min-width: 0;
@@ -427,7 +432,7 @@ html[data-skin="final-mock"] .usage-mock-cost-list {
 
 html[data-skin="final-mock"] .usage-mock-cost-row {
   display: grid;
-  grid-template-columns: minmax(130px, 40%) minmax(0, 1fr) 60px;
+  grid-template-columns: minmax(130px, 52%) minmax(0, 1fr) 60px;
   gap: 12px;
   align-items: center;
 }
@@ -435,9 +440,9 @@ html[data-skin="final-mock"] .usage-mock-cost-row {
 html[data-skin="final-mock"] .usage-mock-cost-label {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 4;
   overflow: hidden;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   font-size: 14px;
   line-height: 1.3;
   color: var(--mock-body);

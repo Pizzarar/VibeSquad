@@ -846,13 +846,14 @@ export function UsageMockView({
               <CostBarsSection
                 key={`features-${currentProjectId ?? ""}-${period}`}
                 title="Cost per feature"
-                footnote={useFinished ? `Work finished ${monthDayEt(finished.fromMs)} to ${monthDayEt(finished.toMs)}. Features still being built are not counted.` : undefined}
+                footnote={useFinished ? `Work finished ${monthDayEt(finished.fromMs)} to ${monthDayEt(finished.toMs)}. ${finished.behindCount ? `The total includes ${usdText(finished.behindUsd)} of behind-the-scenes work (${finished.behindCount.toLocaleString("en-US")} ${finished.behindCount === 1 ? "piece" : "pieces"}), not listed. ` : ""}Features still being built are not counted.` : undefined}
                 note={useFinished && period === "week" ? "Last 7 days" : useFinished ? "Finished work" : "All time"}
                 totalUsd={useFinished ? finished.totalUsd : featureCosts.totalUsd}
                 rows={useFinished ? finished.rows : featureCosts.rows}
-                emptyText={statusError && !status ? `Could not read feature costs: ${statusError}.`
+                emptyText={useFinished ? "Only behind-the-scenes work was finished in this time."
+                    : statusError && !status ? `Could not read feature costs: ${statusError}.`
                     : !status ? "Reading feature costs…" : `No feature spend recorded yet for ${projectDisplayName}.`}
-                onRetry={statusError && !status ? retryStatus : undefined}
+                onRetry={!useFinished && statusError && !status ? retryStatus : undefined}
                 testId="usage-mock-feature-costs"
               />
               {period === "week" && weekCosts ? (
