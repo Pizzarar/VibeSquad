@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "./verdict.mjs";
 import { repoRoot, resolveInRepo } from "./push-guard.mjs";
-import { laneWorkingDir, resolveProjectPath } from "./brief-path.mjs";
+import { briefRefOk, laneWorkingDir, resolveProjectPath } from "./brief-path.mjs";
 import { inspectReview, verifyReview } from "./review-risk.mjs";
 import { reviewFamilyOf } from "./review-writer.mjs";
 import { routeTierOf } from "./spawn-route.mjs";
@@ -1866,7 +1866,7 @@ export async function dispatchUnit(workId, input, opts) {
   const targetBranch = input.targetBranch.replace(/^refs\/heads\//, "");
   if (typeof input.cwd !== "string" || !input.cwd.trim()) fail("missing unit checkout");
   if (input.runId != null && typeof input.runId !== "string") fail("invalid runId");
-  const brief = input.brief == null ? null : typeof input.brief === "string" && input.brief.trim() && input.brief.length <= 500
+  const brief = input.brief == null ? null : briefRefOk(input.brief)
     ? input.brief.trim() : fail("invalid brief");
   if (!Number.isSafeInteger(retryCap) || retryCap < 0 || retryCap > MAX_UNIT_RETRIES) fail("invalid retry cap");
   if (!STAKES_VALUES.includes(stakes) || (stakes.startsWith("tierA-") && !(stakesReason?.trim().length >= 8)))
