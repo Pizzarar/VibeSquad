@@ -8,6 +8,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { clearUsageCache, getUsage, getUsageAsync, poolSpendSnapshot, readBootSizes, readUsageLedger, startUsageWarm, usageStats, usageTestHooks, warmUsageOnce } from '../server/providers-catalog.mjs';
 import { gitSpawnStats, _resetGitSpawn } from '../server/git-spawn.mjs';
 
@@ -696,6 +697,12 @@ test('usage: a turn and a vs-log line landing at any pause never mix into the ru
   const vsBefore = fs.readFileSync(vsLog);
   clearUsageCache();
   const base = getUsage(opts);
+  const lateLine = ['handoff', 'done', 'metric'].map((type) => JSON.stringify({ ts: new Date(T0 + 9_000_000).toISOString(), agent: 'Bug1', lane: 'usage', type, text: type === 'metric' ? 'boot-size role=worker provider=claude lane=usage chars=9000 total=9200 sys=10 plugin=20 artifact=30 brief=40 first=200 estTok=900' : 'PASS 3/3', refs: [] }) + '\n').join('');
+  fs.appendFileSync(vsLog, lateLine);
+  fs.rmSync(ledger, { force: true });
+  clearUsageCache();
+  const withLate = getUsage(opts); // the same agent logs, one more line of each kind in the vs log
+  assert.notDeepEqual(withLate, base);
   const run = async (landAt) => {
     fs.rmSync(ledger, { force: true });
     fs.writeFileSync(agentLog(home, 0), agentBefore);
@@ -710,7 +717,7 @@ test('usage: a turn and a vs-log line landing at any pause never mix into the ru
       if (r.done) return { value: r.value, steps };
       if (++steps === landAt) {
         fs.appendFileSync(agentLog(home, 0), turnLine(T0 + 9_000_000, 500));
-        fs.appendFileSync(vsLog, JSON.stringify({ ts: new Date(T0 + 9_000_000).toISOString(), lane: 'usage', type: 'needs-you', text: 'late' }) + '\n');
+        fs.appendFileSync(vsLog, lateLine);
         await poolSpendSnapshot(home, 'claude', NOW()); // the budget check of a spawn: outside usageQueue
         readBootSizes(home); // another reader of the vs logs
       }
@@ -719,12 +726,12 @@ test('usage: a turn and a vs-log line landing at any pause never mix into the ru
   };
   const { steps } = await run(-1);
   assert.ok(steps > 20);
-  // Each vs log is first read somewhere along the pass, so a line landing before that read may count; it must count everywhere.
-  // Totals and per-agent numbers come from the agent logs, all taken before the second pause.
-  const agentParts = (u) => ({ totals: u.totals, rows: u.rows, byLane: u.byLane, lanes: u.lanes, turnTriggers: u.turnTriggers, longTail: u.longTail, savings: u.savings, providers: u.providers, floor: u.floor });
+  // The agent logs are all taken in the first step or two. The vs log is taken at its first read, so its new lines count in
+  // every section (landed before that read) or in none.
   for (let at = 1; at <= steps; at++) {
     const { value } = await run(at);
-    assert.deepEqual(agentParts(value), agentParts(base), `turn landing at pause ${at} of ${steps}`);
+    assert.equal(value.totals.turns, base.totals.turns, `pause ${at}`);
+    if (!isDeepStrictEqual(value, withLate)) assert.deepEqual(value, base, `lines landing at pause ${at} of ${steps}`);
   }
   assert.equal(getUsage(opts).totals.turns, base.totals.turns + 1, 'the next rollup counts it');
 });
