@@ -1,5 +1,6 @@
-import { useMemo, useState, type Dispatch, type SetStateAction } from "react";
-import { sendInboxCardClient, triageInbox, useInboxCards } from "../IdeaInbox";
+import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
+import { clearFocusedInboxCard, sendInboxCardClient, triageInbox, useFocusedInboxCard, useInboxCards } from "../IdeaInbox";
+import { useDeviceRole } from "../userName";
 import type { InboxCard } from "../types";
 import { useStationProject } from "./project";
 import "./inbox.css";
@@ -120,6 +121,17 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
   const selected = useMemo(() => {
     return visibleItems.find((item) => item.id === selectedId) ?? visibleItems[0] ?? null;
   }, [visibleItems, selectedId]);
+
+  // "Open in Inbox" on an idea shows that idea here.
+  const focusedCard = useFocusedInboxCard();
+  useEffect(() => {
+    if (!focusedCard || !allItems.some((item) => item.id === focusedCard)) return;
+    setQuery("");
+    setFilter("all");
+    setSelectedId(focusedCard);
+    clearFocusedInboxCard();
+  }, [focusedCard, allItems]);
+  const canAct = useDeviceRole() !== "read-only";
 
   const proposalCount = allItems.filter((i) => i.kind === "Proposal").length;
   const ideaCount = allItems.filter((i) => i.kind === "Idea").length;
@@ -306,7 +318,7 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
                 <div className="ib-sm ib-tx2">{selected.body || "No details provided."}</div>
               </div>
 
-              <div className="ib-acts">
+              {canAct && <div className="ib-acts">
                 {selected.kind === "Proposal" && (
                   <button
                     type="button"
@@ -345,7 +357,7 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
                 >
                   {notice?.text ?? ""}
                 </span>
-              </div>
+              </div>}
             </>
           ) : (
             <div className="ib-empty">Inbox is empty.</div>

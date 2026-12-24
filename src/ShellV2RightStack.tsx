@@ -36,7 +36,7 @@ import { useRunnerLink } from "./WorkingSignal";
 import { liveRunning } from "./workingSignalLogic";
 import { getOneChatArmed, oneChatFoldOn, setOneChatChip, useOneChatArmed, type OneChatChip } from "./oneChatPrefill";
 import { useOneChatReceipts } from "./oneChatReceipts";
-import { focusOneChat } from "./prefillOverlordChat";
+import { focusOneChat, ONE_CHAT_SHOW_EVENT } from "./prefillOverlordChat";
 import { MockChatContext, readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
 import "./shellV2RightStack.css";
 import "./shellV2Chat.css";
@@ -439,6 +439,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const skinOn = useSkin();
   const link = useRunnerLink();
   const [chatFull, setChatFull] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [trafficSlot, setTrafficSlot] = useState<HTMLElement | null>(null);
   const mockChat = useMemo(() => skinOn ? { trafficSlot } : null, [skinOn, trafficSlot]);
   // Full size / Back to side: the text wraps differently, so the reader's place is kept by message, not by pixels.
@@ -465,16 +466,20 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   useEffect(() => {
     if (shownPage.current === pageKey) return;
     shownPage.current = pageKey;
+    if (host) setExpanded(false);
     if (chatFull) toggleChatFull();
   }, [pageKey]);
   useEffect(() => {
-    if (!host || !chatFull) return;
-    const back = (event: Event) => { if ((event.target as Element | null)?.closest?.(SHELL_NAV_SELECTOR)) toggleChatFull(); };
+    if (!host || !(chatFull || expanded)) return;
+    const back = (event: Event) => {
+      if (!(event.target as Element | null)?.closest?.(SHELL_NAV_SELECTOR)) return;
+      setExpanded(false);
+      if (chatFull) toggleChatFull();
+    };
     document.addEventListener("click", back);
     return () => document.removeEventListener("click", back);
-  }, [host, chatFull]);
+  }, [host, chatFull, expanded]);
   const [ready, setReady] = useState(false);
-  const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
   const [chatDecisions, setChatDecisions] = useState<{ agentId: string; offers: ChatDecisionState[] }>();
   const { extra: extraNeeds, onOpen: openExtraNeed, openAttention, onOpenLane: openNeedLane, proposal, onRefresh, cockpit, more } = useContext(CockpitNeedsContext);
@@ -503,13 +508,21 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const toggleCountId = useId();
   const stack = useRef<HTMLElement | null>(host ?? null);
   const [wide, setWide] = useState(false);
-  const showPanels = wide || expanded;
+  // New look on a narrow screen: the page or the chat fills the window. Both stay laid out (CSS hides one), so each keeps its place.
+  const showPanels = wide || expanded || skinOn;
   // Collapsed drawer outside a lane: the composer alone stays visible (a lane has its own composer).
   // True while a lane's own chat composer is on screen in the centre, so the drawer does not need to offer a second one.
   const centreComposer = useComposer(".shell-v2-center footer.composer textarea");
   const chatReady = useComposer(ONE_CHAT_COMPOSER);
   const compact = !showPanels && !centreComposer;
   useLayoutEffect(() => { if (host) { if (compact) host.dataset.compact = "true"; else delete host.dataset.compact; } }, [host, compact]);
+  useLayoutEffect(() => { if (host) host.dataset.narrowView = expanded ? "chat" : "page"; }, [host, expanded]);
+  useEffect(() => {
+    if (!host) return;
+    const show = () => setExpanded(true);
+    window.addEventListener(ONE_CHAT_SHOW_EVENT, show);
+    return () => window.removeEventListener(ONE_CHAT_SHOW_EVENT, show);
+  }, [host]);
   // Narrow screens stack the page above a lane's chat: bring its composer into view when the chat arrives (the owner can scroll away afterwards).
   useEffect(() => {
     if (!centreComposer || !window.matchMedia("(max-width: 1090px)").matches) return;
@@ -641,10 +654,14 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   rowIds.current = new Set([...openChatOffers.map(o => o.id), ...shownDecisions.map(d => d.id), ...otherCards.map(card => card.id)]);
 
   useLayoutEffect(() => {
-    const host = stack.current?.parentElement;
-    const cockpit = host?.classList.contains("shell-v2-cockpit-grid") || host?.dataset.railWide === "1091";
+    const parent = stack.current?.parentElement;
+    const cockpit = parent?.classList.contains("shell-v2-cockpit-grid") || parent?.dataset.railWide === "1091";
     const media = window.matchMedia(cockpit ? "(min-width: 1091px)" : "(min-width: 1091px)");
-    const update = () => setWide(media.matches);
+    const update = () => {
+      setWide(media.matches);
+      // The window got narrow while the owner was typing in the chat: keep the chat in front.
+      if (host && !media.matches && host.contains(document.activeElement)) setExpanded(true);
+    };
     update();
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
@@ -712,14 +729,16 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   }, []);
 
   const content = <>
-      <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded} data-chat-label={chatLabel}
+      {skinOn ? <button className="shell-v2-chat-switch mock-b1" type="button" data-testid="shell-v2-chat-switch"
+        onClick={() => setExpanded(value => !value)}>{expanded ? "Back to page" : `Open ${chatLabel}`}</button>
+      : <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded} data-chat-label={chatLabel}
         aria-describedby={canDecide && decisionCount > 0 ? toggleCountId : undefined}
         onClick={() => setExpanded(value => !value)}>
         <span className="shell-v2-right-toggle-chevron" aria-hidden="true" />
         <span className="shell-v2-right-toggle-label">Needs you, Bugs and Overlord</span>
         {canDecide && decisionCount > 0 && <span id={toggleCountId} className="shell-v2-right-toggle-count" title={`${decisionCount} waiting`}>
           {decisionCount}<span className="shell-v2-right-toggle-waiting"> waiting</span></span>}
-      </button>
+      </button>}
       {(showPanels || compact) && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels">
         {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} decisionOpen={false} openBugs={bugs && view && (
           <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
