@@ -141,7 +141,7 @@ export function listPreviews(project, { home } = {}) {
   const dir = stateDir(project, home);
   if (!existsSync(dir)) return [];
   return readdirSync(dir).filter((f) => f.endsWith(".json") && !/\.(serve|pin)\.json$/.test(f)).map((f) => readJson(join(dir, f)))
-    .filter((p) => typeof p?.ref === "string")
+    .filter((p) => typeof p?.ref === "string" && p.ref.trim())
     .map((p) => ({ ...p, running: isOurPreview(p) }));
 }
 

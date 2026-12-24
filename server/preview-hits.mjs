@@ -183,7 +183,11 @@ async function change(project, home, fn) {
   await updateJsonFile(file, (s) => {
     // Refuse rather than start over: the file may still hold saved hits that a person can recover.
     if (!Array.isArray(s?.hits)) throw new HitError("BAD_STORE", "the saved hits file is damaged; nothing was changed");
+    // `fn` sees only real hits, as read() does; the other entries stay where they are and new hits go after them.
+    const stored = s.hits, hits = stored.filter(isPlainObj), known = hits.length;
+    s.hits = hits;
     out = fn(s);
+    s.hits = [...stored, ...hits.slice(known)];
   }, { fallback: emptyStore(project) });
   return out;
 }

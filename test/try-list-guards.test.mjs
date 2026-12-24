@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { listPreviews, previewBadge } from "../server/branch-preview.mjs";
-import { addHit, listHits, reopenCardHits, resolveHit } from "../server/preview-hits.mjs";
+import { addHit, listHits, reopenCardHits, resolveHit, verifyHit } from "../server/preview-hits.mjs";
 import { listTryOptions } from "../server/try-builds.mjs";
 
 const tmp = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "hub302");
@@ -29,7 +29,8 @@ test("one damaged preview file is skipped and kept, and the rest still list", as
   const f = fixture(t);
   const good = { project, ref: "master", pinnedSha: f.sha, pid: null };
   writeFileSync(join(f.previews, "b-good.json"), JSON.stringify(good));
-  const bad = { "a-cut.json": JSON.stringify(good).slice(0, 20), "c-empty.json": "", "d-null.json": "null", "e-list.json": "[]", "f-noref.json": "{}" };
+  git(f.repoRoot, "branch", "already-landed"); // A blank ref would match every branch and bring this one back.
+  const bad = { "a-cut.json": JSON.stringify(good).slice(0, 20), "c-empty.json": "", "d-null.json": "null", "e-list.json": "[]", "f-noref.json": "{}", "g-blank.json": JSON.stringify({ ...good, ref: "" }), "h-space.json": JSON.stringify({ ...good, ref: " " }) };
   for (const [name, text] of Object.entries(bad)) writeFileSync(join(f.previews, name), text);
 
   assert.deepEqual(listPreviews(project, { home: f.home }), [{ ...good, running: false }]);
@@ -55,4 +56,24 @@ test("a hits file of the wrong shape reads as no hits and is never written over"
   writeFileSync(f.hits, JSON.stringify({ hits: [null, saved, { ...saved, id: "hit_2", status: "resolved", resolvedSha: 5 }] }));
   assert.deepEqual(listHits(project, { home: f.home }).map(hit => hit.id), ["hit_1", "hit_2"], "one bad entry does not hide the others");
   assert.equal(previewBadge({ project, ref: "master", repoRoot: f.repoRoot, pinnedSha: f.sha, home: f.home }).resolved, 0);
+});
+
+test("entries that are not hits are skipped by every write and stay in the file", async t => {
+  const f = fixture(t), scope = { project, home: f.home, log: () => {} };
+  const root = join(f.home, "scratch");
+  mkdirSync(root);
+  const hit = { id: "hit_1", project, ref: "master", sha: f.sha, status: "open", text: "kept", repro: ["npm", "test"], meta: { reportId: "idea-1" } };
+  writeFileSync(f.hits, JSON.stringify({ schemaVersion: 1, project, hits: [null, hit, 7, "lost?"] }));
+  const saved = () => JSON.parse(readFileSync(f.hits, "utf8")).hits.map(item => item?.id ?? item);
+
+  const resolved = await resolveHit({ ...scope, id: "hit_1", resolvedSha: f.sha });
+  assert.equal(resolved.status, "resolved");
+  assert.deepEqual(listHits(project, { home: f.home })[0].commitmentSync, resolved.commitmentSync, "the follow-up save lands too");
+  assert.equal(await reopenCardHits(project, "idea-1", { home: f.home }), 1);
+  const verified = await verifyHit({ ...scope, id: "hit_1", repoRoot: f.repoRoot, root, run: async () => ({ code: 0, timedOut: false }) });
+  assert.equal(verified.status, "resolved");
+  assert.equal(listHits(project, { home: f.home })[0].status, "resolved");
+  assert.deepEqual(saved(), [null, "hit_1", 7, "lost?"]);
+  const added = await addHit({ project, ref: "master", sha: f.sha, text: "new", home: f.home });
+  assert.deepEqual(saved(), [null, "hit_1", 7, "lost?", added.id]);
 });
