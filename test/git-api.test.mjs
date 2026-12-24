@@ -1,14 +1,14 @@
 // N1: native git routes (server/git-api.mjs) against a temp repo, their cwd/arg validation, and the owner gate over the remote proxy.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
-import { after, before, describe, test } from "node:test";
+import { after, afterEach, before, beforeEach, describe, test } from "node:test";
 import {
   handleGitApi, isGitPath, parseUnifiedDiff, parseStatus, parseCommits, badRefName, badRepoPath,
-  parseGithubRepoSpec, badFolderName, cloneDestination, scrubSecrets, githubRemoteSlug, GitError, GIT_READ_ACTIONS, GIT_WRITE_ACTIONS,
+  parseGithubRepoSpec, badFolderName, cloneDestination, scrubSecrets, githubRemoteSlug, GitError, GIT_READ_ACTIONS, GIT_WRITE_ACTIONS, releaseTip,
 } from "../server/git-api.mjs";
 
 const G = "/__vibesquad/git";
@@ -50,6 +50,56 @@ describe("parsers", () => {
     for (const p of ["-f", "../x", "a/../b", "/etc/passwd", "C:\\x", "\\\\h\\s", ""]) assert.ok(badRepoPath(p), JSON.stringify(p));
     assert.equal(badRepoPath("src/a.ts"), null);
     assert.ok(isGitPath("/__vibesquad/git/diff") && !isGitPath("/__vibesquad/gitx"));
+  });
+});
+
+describe("releaseTip on odd repos", () => {
+  let dir;
+  const commit = (msg, ...parents) => sh(dir, "commit-tree", sh(dir, "write-tree").trim(), ...parents.flatMap((p) => ["-p", p]), "-m", msg).trim();
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), "vs-git-tip-")));
+    sh(dir, "init", "-q", "-b", "main");
+    sh(dir, "update-ref", "refs/heads/main", commit("first"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const follow = (remote) => {
+    sh(dir, "config", `remote.${remote}.url`, "/nowhere");
+    sh(dir, "config", `remote.${remote}.fetch`, `+refs/heads/*:refs/remotes/${remote}/*`);
+    sh(dir, "config", "branch.main.remote", remote);
+    sh(dir, "config", "branch.main.merge", "refs/heads/main");
+  };
+
+  test("a remote named like a git option writes nothing and gives no answer", async () => {
+    follow("--output=out");
+    sh(dir, "update-ref", "refs/remotes/--output=out/main", "refs/heads/main");
+    mkdirSync(join(dir, "out"));
+    const tip = await releaseTip(dir);
+    assert.equal(existsSync(join(dir, "out", "main")), false, "a read must not write a file");
+    assert.deepEqual(tip, { baseRef: null, commit: null });
+  });
+
+  test("a remote that was never fetched: the local branch is not offered", async () => {
+    const main = sh(dir, "rev-parse", "refs/heads/main").trim();
+    assert.equal((await releaseTip(dir)).commit.sha, main, "no remote yet");
+    sh(dir, "remote", "add", "origin", "/nowhere");
+    assert.deepEqual(await releaseTip(dir), { baseRef: null, commit: null });
+  });
+
+  test("a tag or local branch with the release branch's name never answers for it", async () => {
+    const main = sh(dir, "rev-parse", "refs/heads/main").trim();
+    const other = commit("other");
+    sh(dir, "update-ref", "refs/tags/main", other);
+    let tip = await releaseTip(dir);
+    assert.deepEqual([tip.baseRef, tip.commit.sha], ["main", main]);
+    sh(dir, "update-ref", "refs/tags/origin/main", other);
+    sh(dir, "update-ref", "refs/heads/origin/main", other);
+    tip = await releaseTip(dir);
+    assert.deepEqual([tip.baseRef, tip.commit.sha], ["main", main], "origin/main here is a tag and a local branch, not the remote's");
+    const landed = commit("landed", main);
+    sh(dir, "update-ref", "refs/remotes/origin/main", landed);
+    sh(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    tip = await releaseTip(dir);
+    assert.deepEqual([tip.baseRef, tip.commit.sha], ["origin/main", landed]);
   });
 });
 

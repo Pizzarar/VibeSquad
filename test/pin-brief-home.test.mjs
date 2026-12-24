@@ -155,3 +155,16 @@ test("hub spin-up H2: GET brainstorm-summary returns the Squad's working dir for
   const miss = await (await doFetch("/__vibesquad/brainstorm-summary?lane=ghost&teamId=nope")).json();
   assert.equal(miss.cwd, null);
 });
+
+test("GET brainstorm-summary: another project's alias for the lane id does not lose the named project's folder", async () => {
+  const other = join(base, "Other"); fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(teamsFile, JSON.stringify({ teams: [
+    { id: "other", name: "Other", paths: ["Other"], lanes: [{ id: "elsewhere", name: "Elsewhere", aliases: ["main"] }] },
+    { id: "mg", name: "MyGame", paths: [], lanes: [{ id: "main", name: "Main", paths: ["MyGame"] }] },
+  ] }));
+  try {
+    const cwdOf = async teamId => (await (await doFetch(`/__vibesquad/brainstorm-summary?lane=main&teamId=${teamId}`)).json()).cwd;
+    assert.equal(await cwdOf("mg"), project);
+    assert.equal(await cwdOf("other"), other);
+  } finally { writeTeams(); }
+});

@@ -250,19 +250,32 @@ export async function detectBaseRef(cwd) {
   return null;
 }
 
+/** detectBaseRef for releases, as a full ref name: a tag or an oddly named branch can never stand in for the release branch. */
+async function releaseRef(cwd) {
+  try {
+    const r = (await git(["symbolic-ref", "refs/remotes/origin/HEAD"], cwd)).stdout.trim();
+    if (r.startsWith("refs/remotes/") && (await refExists(cwd, r))) return r;
+  } catch {}
+  for (const c of ["remotes/origin/main", "remotes/origin/master", "heads/main", "heads/master"]) if (await refExists(cwd, `refs/${c}`)) return `refs/${c}`;
+  return null;
+}
+
 /**
  * The newest commit of the branch releases are made from, whatever the folder has checked out. Reads what is on disk, never fetches.
  * A local main/master may be long out of date, so in a repo that knows a remote only a remote-tracking branch counts.
+ * Git only ever gets full ref names: a short one can be a tag, or (from a remote named "--output=x") an option.
  */
 export async function releaseTip(cwd) {
-  let baseRef = await detectBaseRef(cwd);
-  if (baseRef && (await refExists(cwd, `refs/heads/${baseRef}`))) {
-    const upstream = (await git(["for-each-ref", "--format=%(upstream)", `refs/heads/${baseRef}`], cwd)).stdout.trim();
-    if (upstream.startsWith("refs/remotes/")) baseRef = (await refExists(cwd, upstream)) ? upstream.slice("refs/remotes/".length) : null;
-    else if ((await git(["for-each-ref", "--count=1", "refs/remotes"], cwd)).stdout.trim()) baseRef = null;
+  let ref = await releaseRef(cwd);
+  if (ref?.startsWith("refs/heads/")) {
+    const upstream = (await git(["for-each-ref", "--format=%(upstream)", ref], cwd)).stdout.trim();
+    if (upstream.startsWith("refs/remotes/")) ref = (await refExists(cwd, upstream)) ? upstream : null;
+    // A remote counts as known from its config alone (never fetched), or from the branches it left behind.
+    else if ((await git(["remote"], cwd)).stdout.trim() || (await git(["for-each-ref", "--count=1", "refs/remotes"], cwd)).stdout.trim()) ref = null;
   }
-  if (!baseRef) return { baseRef: null, commit: null };
-  const [sha, authorDate] = (await git(["log", "-1", "--no-color", "--format=%H%x1f%aI", baseRef, "--"], cwd)).stdout.trim().split("\x1f");
+  const baseRef = ref?.replace(/^refs\/(?:heads|remotes)\//, "");
+  if (!ref || badRefName(baseRef)) return { baseRef: null, commit: null };
+  const [sha, authorDate] = (await git(["log", "-1", "--no-color", "--format=%H%x1f%aI", ref, "--"], cwd)).stdout.trim().split("\x1f");
   return { baseRef, commit: { sha, authorDate } };
 }
 

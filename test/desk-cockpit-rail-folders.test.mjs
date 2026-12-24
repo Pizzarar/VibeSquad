@@ -16,20 +16,22 @@ test("rail folders move by drag and keyboard, persist, and respect read-only acc
     };
     const edits = [];
     let conflict = false;
+    let gate = null;
     const routeTeams = async route => {
       if (route.request().method() === "GET") return route.fulfill({ json: registry });
       assert.equal(route.request().method(), "PATCH");
       const op = route.request().postDataJSON();
       assert.equal(op.revision, registry.revision);
       edits.push(op);
+      await gate;
       if (conflict) return route.fulfill({ status: 409, json: { error: "teams.json changed" } });
       const update = applyFolderOp(op, registry.teams, foldersOf(registry));
       assert.equal(update.error, undefined);
       registry = { ...registry, ...update, revision: edits.length.toString(16).padStart(40, "0") };
       return route.fulfill({ json: registry });
     };
-    const open = (localAccess, width = 1920) => openPage({
-      url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
+    const open = (localAccess, width = 1920, query = "&team=vibesquad&focus=1") => openPage({
+      url: baseUrl + "/?demo=1&riff=1" + query,
       contextOptions: { viewport: { width, height: 1080 } },
       initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [
@@ -65,11 +67,30 @@ test("rail folders move by drag and keyboard, persist, and respect read-only acc
     await dialog.getByRole("alert").getByText("teams.json changed").waitFor();
     assert.equal(registry.teams.at(-1).folder, "Games");
     conflict = false;
+
+    // While one save runs, a submit that would change nothing (back to the folder it is in) must not close the box.
+    let release;
+    gate = new Promise(resolve => { release = resolve; });
+    conflict = true;
+    const before = edits.length;
+    await dialog.locator("form").evaluate(form => {
+      form.requestSubmit();
+      form.elements.namedItem("folder").value = "Games";
+      form.requestSubmit();
+    });
+    await page.waitForTimeout(100);
+    assert.equal(await dialog.isVisible(), true, "Move box still open while saving");
+    release();
+    gate = null;
+    await dialog.getByRole("alert").getByText("teams.json changed").waitFor();
+    assert.equal(edits.length, before + 1);
+    conflict = false;
+    await dialog.getByRole("combobox").selectOption("Sleep");
     await dialog.getByRole("button", { name: "Move", exact: true }).click({ clickCount: 2 });
     await sleep.filter({ hasText: "Sleep · 1" }).waitFor();
     assert.equal(await sleep.getAttribute("aria-expanded"), "false");
     assert.match(await sleep.getAttribute("title"), /cannot wake automatically or start work/);
-    assert.equal(edits.filter(op => op.folder === "Sleep").length, 2);
+    assert.equal(edits.filter(op => op.folder === "Sleep").length, 3);
     assert.equal(await garden.count(), 0);
     await sleep.click();
     assert.match(await garden.getAttribute("aria-label"), /asleep$/);
@@ -103,6 +124,29 @@ test("rail folders move by drag and keyboard, persist, and respect read-only acc
     await rail.getByRole("button", { name: "Pair folder, 2 projects", exact: true }).waitFor();
     assert.equal(edits.at(-1).op, "groupProjects");
     await rail.getByRole("button", { name: "Manage Pair folder" }).count().then(n => assert.equal(n, 0, "cockpit rail shows no Manage button"));
+
+    // Home's plain rail has the Manage box: submitting the unchanged name while a delete is saving must not close it.
+    const { page: home } = await open("owner", 1920, "");
+    home.on("dialog", box => void box.accept());
+    const manage = home.getByRole("dialog");
+    await home.getByRole("button", { name: "Manage Pair folder", exact: true }).click();
+    gate = new Promise(resolve => { release = resolve; });
+    conflict = true;
+    const beforeDelete = edits.length;
+    await manage.locator("form").evaluate(form => {
+      [...form.querySelectorAll("button")].find(button => button.textContent === "Delete folder").click();
+      form.requestSubmit();
+    });
+    await home.waitForTimeout(100);
+    assert.equal(await manage.isVisible(), true, "Manage box still open while the delete is saving");
+    release();
+    gate = null;
+    await manage.getByRole("alert").getByText("teams.json changed").waitFor();
+    conflict = false;
+    assert.deepEqual(edits.slice(beforeDelete).map(op => op.op), ["deleteFolder"]);
+    await manage.getByRole("button", { name: "Rename", exact: true }).click();
+    await manage.waitFor({ state: "detached" });
+    assert.equal(edits.length, beforeDelete + 1, "an unchanged name still just closes the box");
 
     const { page: small } = await open("owner", 320);
     await small.getByTestId("phone-cockpit").waitFor();
