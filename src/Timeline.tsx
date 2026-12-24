@@ -2190,9 +2190,12 @@ export function Timeline({
     guestAsks?.length ?? 0,
     receipts.at(-1)?.id, // not the count: that stops growing at the cap
   ].join("|");
+  const seenHeight = useRef(0);
   const stickToBottom = () => {
     const el = timelineRef.current;
-    if (el && pinned.current && el.offsetParent) el.scrollTop = el.scrollHeight;
+    if (!el || !el.offsetParent) return;
+    seenHeight.current = el.clientHeight;
+    if (pinned.current) el.scrollTop = el.scrollHeight;
   };
   useLayoutEffect(stickToBottom, [tailSig]);
   // Rows grow without the entry list changing (images, expanding thoughts, markdown): follow while pinned.
@@ -2544,6 +2547,10 @@ export function Timeline({
         }}
         onScroll={(e) => {
           const el = e.currentTarget;
+          // New-look chat: Tools just took some of the height and a late scroll event got here first. The reader did not move.
+          const shrunk = mock && pinned.current && el.clientHeight < seenHeight.current;
+          seenHeight.current = el.clientHeight;
+          if (shrunk) { stickToBottom(); return; }
           const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
           pinned.current = near;
           setIsPinned((p) => (p === near ? p : near));

@@ -71,6 +71,7 @@ async function open(openPage, baseUrl, { viewport, skin = "final-mock", agents =
 
 const session = (t, fn) => withBrowserSession({ signal: t.signal, workTimeoutMs: 150_000, chromium: pw.chromium, exe, serve: serveDist }, fn);
 const settle = page => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(done)))));
+const clear = async (list, panel) => { const l = await list.boundingBox(), p = await panel.boundingBox(); return l.y + l.height <= p.y + 1; };
 const height = async locator => (await locator.boundingBox()).height;
 
 for (const viewport of [{ width: 1440, height: 900 }, { width: 1920, height: 1080 }]) for (const full of [false, true]) {
@@ -100,6 +101,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 1920, height: 108
       await panel.getByText("file-39.ts").waitFor({ state: "attached" });
       await settle(page);
       await page.screenshot({ path: join(shots, `files-${name}.png`) });
+      const atEnd = () => list.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight < 2);
+      assert.ok(await atEnd(), "a taller tab keeps the newest message in view");
       const usual = await height(panel);
       assert.ok(usual > 200 && usual <= c.height * 0.4 + 1, `capped: ${usual} of ${c.height}px`);
       assert.ok(await panel.getByTestId("boring-context-body").evaluate(el => el.scrollHeight > el.clientHeight), "the list scrolls inside");
@@ -107,6 +110,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 1920, height: 108
       await settle(page);
       await page.screenshot({ path: join(shots, `files-taller-${name}.png`) });
       assert.ok(await height(panel) > usual + 50);
+      assert.ok(await atEnd() && await clear(list, panel), "so does Taller");
       assert.ok(await height(list) >= 90, `${await height(list)}px of conversation at the tallest`);
       assert.equal(await box.inputValue(), "half a thought");
     });
@@ -211,22 +215,21 @@ test("Tools: a broken saved height is ignored, empty tabs use plain words", { sk
   });
 });
 
-test("Tools on short and narrow windows keeps the composer and the conversation usable", { skip }, async t => {
+test("Tools in a short window and in the narrowest side chat keeps the composer and the conversation usable", { skip }, async t => {
   await session(t, async ({ openPage, baseUrl }) => {
-    for (const viewport of [{ width: 1440, height: 520 }, { width: 1000, height: 800 }, { width: 700, height: 800 }]) {
+    for (const viewport of [{ width: 1440, height: 520 }, { width: 1440, height: 420 }, { width: 1100, height: 800 }]) {
       const { page, tools, panel, box, list } = await open(openPage, baseUrl, { viewport });
       const at = `${viewport.width}x${viewport.height}`;
-      await page.screenshot({ path: join(shots, `closed-${at}.png`) });
       await tools.click();
       await panel.getByRole("tab", { name: "Files" }).click();
       await panel.getByText("file-39.ts").waitFor({ state: "attached" });
       await settle(page);
       await page.screenshot({ path: join(shots, `files-${at}.png`) });
-      const talking = await list.isVisible();
       const p = await panel.boundingBox(), b = await box.boundingBox();
-      t.diagnostic(`${at}: panel ${p.height}, conversation ${talking ? await height(list) : "hidden"}`);
+      t.diagnostic(`${at}: panel ${p.height}, conversation ${await height(list)}`);
       assert.ok(p.height >= 60 && p.height <= viewport.height * 0.46, `${at}: panel is ${p.height}px`);
-      if (talking) assert.ok(await height(list) >= 60, `${at}: conversation is ${await height(list)}px`);
+      assert.ok(await clear(list, panel), `${at}: the panel covers no messages`);
+      assert.ok(await height(list) >= 60, `${at}: conversation is ${await height(list)}px`);
       assert.ok(p.y + p.height <= b.y, `${at}: the panel stays above the message box`);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), at);
       await page.close();
