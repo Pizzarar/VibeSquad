@@ -8,7 +8,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { clearUsageCache, getUsage, getUsageAsync, readBootSizes, startUsageWarm, usageStats, usageTestHooks, warmUsageOnce } from '../server/providers-catalog.mjs';
+import { clearUsageCache, getUsage, getUsageAsync, poolSpendSnapshot, readBootSizes, readUsageLedger, startUsageWarm, usageStats, usageTestHooks, warmUsageOnce } from '../server/providers-catalog.mjs';
 import { gitSpawnStats, _resetGitSpawn } from '../server/git-spawn.mjs';
 
 const tmpDirs = [];
@@ -679,4 +679,130 @@ test('usage warm-up: a failed warm-up rejects for its caller only; the queue and
   startUsageWarm({ delayMs: 5, warm: async () => { ran += 1; } }).stop();
   await new Promise((ok) => setTimeout(ok, 30));
   assert.equal(ran, 0, 'stop() before the delay cancels it');
+});
+
+// ---------------------------------------------------------------- reads beside a paused rollup (hub-usage-warm-fix)
+
+const loopTurn = () => new Promise((ok) => setImmediate(ok));
+const agentLog = (home, i) => path.join(home, 'runner', 'agents', `rn-${String(i).padStart(4, '0')}.jsonl`);
+const turnLine = (ts, costUsd) => JSON.stringify({ ts, type: 'turn_done', costUsd, usage: { inputTokens: 50, outputTokens: 5 } }) + '\n';
+
+test('usage: a turn and a vs-log line landing at any pause never mix into the running rollup', async () => {
+  const home = buildHome(tmp(), { seed: 21, agents: 510 });
+  const ledger = path.join(home, 'runner', 'usage-ledger.jsonl');
+  const opts = { home, git: () => '', now: NOW };
+  const agentBefore = fs.readFileSync(agentLog(home, 0));
+  const vsLog = path.join(home, 'logs', 'sq-a--usage.jsonl');
+  const vsBefore = fs.readFileSync(vsLog);
+  clearUsageCache();
+  const base = getUsage(opts);
+  const run = async (landAt) => {
+    fs.rmSync(ledger, { force: true });
+    fs.writeFileSync(agentLog(home, 0), agentBefore);
+    fs.writeFileSync(vsLog, vsBefore);
+    clearUsageCache();
+    getUsage(opts); // every log is folded, as after a warm-up
+    fs.rmSync(ledger, { force: true });
+    const it = usageTestHooks.usageSteps(opts);
+    let steps = 0;
+    for (let r; ;) {
+      r = it.next();
+      if (r.done) return { value: r.value, steps };
+      if (++steps === landAt) {
+        fs.appendFileSync(agentLog(home, 0), turnLine(T0 + 9_000_000, 500));
+        fs.appendFileSync(vsLog, JSON.stringify({ ts: new Date(T0 + 9_000_000).toISOString(), lane: 'usage', type: 'needs-you', text: 'late' }) + '\n');
+        await poolSpendSnapshot(home, 'claude', NOW()); // the budget check of a spawn: outside usageQueue
+        readBootSizes(home); // another reader of the vs logs
+      }
+      await loopTurn();
+    }
+  };
+  const { steps } = await run(-1);
+  assert.ok(steps > 20);
+  // Each vs log is first read somewhere along the pass, so a line landing before that read may count; it must count everywhere.
+  // Totals and per-agent numbers come from the agent logs, all taken before the second pause.
+  const agentParts = (u) => ({ totals: u.totals, rows: u.rows, byLane: u.byLane, lanes: u.lanes, turnTriggers: u.turnTriggers, longTail: u.longTail, savings: u.savings, providers: u.providers, floor: u.floor });
+  for (let at = 1; at <= steps; at++) {
+    const { value } = await run(at);
+    assert.deepEqual(agentParts(value), agentParts(base), `turn landing at pause ${at} of ${steps}`);
+  }
+  assert.equal(getUsage(opts).totals.turns, base.totals.turns + 1, 'the next rollup counts it');
+});
+
+test('usage: a budget check during the warm-up shares its reads and does not wait for it', async () => {
+  const home = buildHome(tmp(), { seed: 22, agents: 510 });
+  clearUsageCache();
+  const b0 = usageStats().readBytes;
+  await warmUsageOnce({ home, now: NOW, git: () => '' });
+  const once = usageStats().readBytes - b0;
+  const alone = await poolSpendSnapshot(home, 'claude', T0);
+  clearUsageCache();
+  const b1 = usageStats().readBytes;
+  let warmDone = false;
+  const warm = warmUsageOnce({ home, now: NOW, git: () => '' }).then(() => { warmDone = true; });
+  const spend = await poolSpendSnapshot(home, 'claude', T0);
+  assert.equal(warmDone, false, 'the budget check finished first');
+  await warm;
+  assert.deepEqual(spend, alone);
+  assert.equal(usageStats().readBytes - b1, once, 'no log was read twice');
+});
+
+test('usage warm-up: stop() ends a read in progress, before git; the next request still gives full numbers', async () => {
+  const base = tmp();
+  const home = path.join(base, 'h');
+  fs.mkdirSync(home);
+  buildHome(home, { seed: 23, agents: 520 });
+  const agents = path.join(home, 'runner', 'agents');
+  const archive = path.join(home, 'runner', 'agents-archive');
+  fs.mkdirSync(archive);
+  for (const n of fs.readdirSync(agents).slice(100)) fs.renameSync(path.join(agents, n), path.join(archive, n));
+  const cold = path.join(base, 'cold');
+  fs.cpSync(home, cold, { recursive: true });
+  const repo = buildRepo(path.join(base, 'r1', 'proj'), 3);
+  clearUsageCache();
+  _resetGitSpawn();
+  await withRoot(repo, async () => {
+    let ended;
+    const done = new Promise((ok) => { ended = ok; });
+    const warmer = startUsageWarm({ delayMs: 0, warm: (o) => warmUsageOnce({ home, now: NOW, ...o }).finally(ended) });
+    const alive = setInterval(() => {}, 1000);
+    try {
+      while (usageStats().files < 150) await loopTurn(); // some archived files are in
+      warmer.stop();
+      await done;
+    } finally { clearInterval(alive); }
+    const { files, logFiles } = usageStats();
+    assert.ok(files < 520, `${files} of 520 files read: the read ended early`);
+    assert.equal(logFiles, 0, 'the vs logs were not started');
+    assert.equal(gitSpawnStats.dispatches, 0, 'nor git');
+    const after = await getUsageAsync({ home, now: NOW, cacheMs: 0 });
+    assert.equal(usageStats().files, 520);
+    clearUsageCache();
+    assert.deepEqual(after, getUsage({ home: cold, now: NOW }));
+  });
+});
+
+test('usage: a run that crosses UTC midnight keeps the day it started on', async () => {
+  const base = tmp();
+  const home = path.join(base, 'h');
+  fs.mkdirSync(home);
+  buildHome(home, { seed: 24, agents: 510 });
+  const still = path.join(base, 'still');
+  fs.cpSync(home, still, { recursive: true });
+  const midnight = Date.UTC(2026, 10, 2); // the fixture's agents run into 2026-11-01
+  const git = () => '';
+  clearUsageCache();
+  const want = getUsage({ home: still, git, now: () => midnight - 1 });
+  // Each reading of this clock is later than the one before: only the first is before midnight.
+  const crossing = () => { let n = 0; return () => midnight - 1 + 60_000 * n++; };
+  clearUsageCache();
+  assert.deepEqual(getUsage({ home, git, now: crossing() }), want);
+  const days = (h) => readUsageLedger(h).filter((r) => r.kind === 'day').map((r) => r.day);
+  assert.deepEqual(days(home), [], 'the day that was still open is not archived half-counted');
+  clearUsageCache();
+  assert.deepEqual(await getUsageAsync({ home, git, now: crossing() }), want, 'also when the logs are read across midnight');
+  assert.deepEqual(days(home), []);
+  clearUsageCache();
+  getUsage({ home, git, now: () => midnight });
+  assert.deepEqual(days(home), ['2026-11-01'], 'the first run of the new day archives it');
 });
