@@ -23,6 +23,7 @@ import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from 
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
+import { AskText } from "./AskText";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import { capsText, clip } from "./proposalApplyLogic";
@@ -4637,12 +4638,12 @@ export function BoringDecisionDesk({
             </div>
             <h2 className="bdd-mock-focus-title">
               {cardTypeLabel(item.cardType) && <span className="boring-decision-type-badge" data-testid="decision-type-badge">{cardTypeLabel(item.cardType)} </span>}
-              {item.ask}
+              <AskText text={item.ask} />
             </h2>
             <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
             {item.decides && (
               <p className="bdd-mock-decides">
-                <strong>What it decides:</strong> {item.decides}
+                <strong>What it decides:</strong> <AskText text={item.decides} />
               </p>
             )}
             {item.inferred && <p className="bdd-mock-hint" data-testid={`boring-decision-inferred-${item.id}`}>The choices below were read out of the agent&apos;s message. Show source has its own words.</p>}
@@ -4716,8 +4717,8 @@ export function BoringDecisionDesk({
                     <img className="bdd-mock-mascot" src={mascotSrc} alt="" width={64} height={64} />
                     <div className="bdd-mock-lean-content">
                       <span className="bdd-mock-lean-kicker mock-px">I&apos;d pick this</span>
-                      <span className="bdd-mock-lean-title">{leanText.label}</span>
-                      {leanText.detail && <p className="bdd-mock-lean-rationale">{leanText.detail}</p>}
+                      <span className="bdd-mock-lean-title"><AskText text={leanText.label} /></span>
+                      {leanText.detail && <p className="bdd-mock-lean-rationale"><AskText text={leanText.detail} /></p>}
                       {rationale && <p className="bdd-mock-lean-rationale">{rationale}</p>}
                       <div className="bdd-mock-lean-actions">
                         <button
@@ -4762,8 +4763,8 @@ export function BoringDecisionDesk({
                           disabled={busy(item.id)}
                           onClick={() => answerNow(item, { choice: key })}
                         >
-                          <span className="bdd-mock-alt-name">{label}</span>
-                          {detail && <span className="bdd-mock-q-sub">{detail}</span>}
+                          <span className="bdd-mock-alt-name"><AskText text={label} /></span>
+                          {detail && <span className="bdd-mock-q-sub"><AskText text={detail} /></span>}
                         </button>
                       );
                     })}
@@ -5546,7 +5547,7 @@ export function BoringDecisionDesk({
                       <span className="bdd-mock-q-body">
                         <span className="bdd-mock-q-title">
                           {queueMark(item.id)}
-                          {item.ask}
+                          <AskText text={item.ask} />
                         </span>
                         <span className="bdd-mock-q-sub">{mockPlace(views, item)}</span>
                       </span>
@@ -5569,7 +5570,7 @@ export function BoringDecisionDesk({
                       <span className="bdd-mock-q-body">
                         <span className="bdd-mock-q-title">
                           {queueMark(item.id)}
-                          {item.ask}
+                          <AskText text={item.ask} />
                         </span>
                         <span className="bdd-mock-q-sub">{`${mockPlace(views, item)}, something to do yourself`}</span>
                       </span>
@@ -5591,7 +5592,7 @@ export function BoringDecisionDesk({
                       return (
                         <button key={key} type="button" className={`mock-row bdd-mock-q-row${resolvedMockKey === key ? " is-selected" : ""}`} data-testid={`decide-mock-q-${item.id}`} aria-current={resolvedMockKey === key ? "true" : undefined} onClick={() => setMockFocusKey(key)}>
                           <span className="bdd-mock-q-body">
-                            <span className="bdd-mock-q-title">{queueMark(item.id)}{item.ask}</span>
+                            <span className="bdd-mock-q-title">{queueMark(item.id)}<AskText text={item.ask} /></span>
                             <span className="bdd-mock-q-sub">{mockPlace(views, item)}</span>
                           </span>
                           <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>

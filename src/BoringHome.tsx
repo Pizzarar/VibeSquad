@@ -26,6 +26,7 @@ import { isThrowawayLane } from "../server/lane-pure.mjs";
 import { UtilityIcon } from "./utilityIcons";
 import { formatUsd, type SchedulerStatus } from "./shellV2Logic";
 import { useSkin } from "./useSkin";
+import { AskText } from "./AskText";
 import type { SchedulerFeed } from "./BoringShellV2";
 import { useUsage } from "./UsageDashboard";
 import { OPEN_USAGE_EVENT, providerBoxes } from "./usageHelpers";
@@ -436,8 +437,8 @@ function HomeMockView({
       <section className="home-mock-start" aria-labelledby="home-start-heading" data-testid="home-start-here">
         <div className="home-mock-start-copy">
           <h2 id="home-start-heading" className="home-mock-start-eyebrow">Start here</h2>
-          <p className="home-mock-start-title">{start.title}</p>
-          <p className="home-mock-start-meta">{start.meta}</p>
+          <p className="home-mock-start-title"><AskText text={start.title} /></p>
+          <p className="home-mock-start-meta"><AskText text={start.meta} /></p>
         </div>
         {start.tryRow ? (
           <a className="mock-b1 home-mock-start-cta" href={start.tryRow.href} target="_blank" rel="noopener noreferrer"
