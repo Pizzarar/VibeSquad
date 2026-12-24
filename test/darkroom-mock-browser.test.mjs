@@ -373,3 +373,91 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.deepEqual(errors, []);
   });
 });
+
+for (const localAccess of ["owner", "read-only"]) {
+  test(`Darkroom send controls on a device with ${localAccess} access`, { skip }, async (t) => {
+    const mine = localAccess === "owner";
+    const now = new Date().toISOString();
+    const agent = (id, title, role, profile) => ({
+      id, title, provider: "fixture", model: null, status: "idle",
+      labels: { team: project.id, lane: project.id, role, ...(profile && { profile }) },
+      cwd: "/fixture/VibeSquad", createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
+    });
+    const agents = [agent("rn-lead", "Overlord", "lead"), agent("rn-art", "Painter", "implement", "Art Painter")];
+    let posts = 0;
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        label: `darkroom-send-${localAccess}`,
+        url: null,
+        contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+        initScript: `localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.shell", "v2");
+          localStorage.setItem("vs.skin", "final-mock");
+          localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+        routes: (context) => context.route("**/*", async (route) => {
+          const url = new URL(route.request().url());
+          const path = url.pathname;
+          const json = (body) => route.fulfill({ json: body });
+          if (path.endsWith("/input")) { posts += 1; return json({ ok: true }); }
+          if (path === "/api/teams") return json(TEAMS_REGISTRY);
+          if (path === "/__vibesquad/health" || path === "/api/health") return json({ ok: true, localAccess });
+          if (path === "/__vibesquad/runner/status") return json({ enabled: true });
+          if (path === "/__vibesquad/runner/events") {
+            return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });
+          }
+          if (path === "/__vibesquad/scheduler/status") {
+            return json({ ok: true, projects: { vibesquad: { project: "vibesquad", held: false, waveNumber: 2 } }, work: [], events: [], pending: {} });
+          }
+          if (path === "/__vibesquad/decisions" || path === "/__vibesquad/proposals/find") return json({ ok: true, items: [] });
+          if (path === "/__vibesquad/proposals/stages") return json({ ok: true, stages: {} });
+          if (path === "/__vibesquad/leave") return json({ ok: true, projects: [{ id: "vibesquad", keepBuilding: false }] });
+          if (path === "/__vibesquad/log") return json([]);
+          if (path === "/__vibesquad/first-run/status" || path.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
+          if (path === "/__vibesquad/files") return json({ cwd: "/fixture/VibeSquad", files: [], truncated: false });
+          if (path === "/__vibesquad/darkroom/generated") {
+            return json({ items: generatedPayload, counts: { generated: generatedPayload.length, scratch: 0, repoScratch: 0 }, truncated: false });
+          }
+          if (path === "/__vibesquad/darkroom/asset") {
+            const bytes = pngByPath.get(url.searchParams.get("path"));
+            return bytes ? route.fulfill({ contentType: "image/png", body: bytes }) : route.fulfill({ status: 404 });
+          }
+          if (path === "/__vibesquad/fs/read") {
+            return url.searchParams.get("path") === "art/darkroom-board.json" ? json({ slots: fixtures.slots }) : route.fulfill({ status: 404, json: { error: "not found" } });
+          }
+          if (path.endsWith("/timeline")) return json({ entries: [], hasOlder: false });
+          if (path.startsWith("/__vibesquad/")) return json({ ok: true });
+          return route.continue();
+        }),
+        defaultTimeout: 15_000,
+      });
+      await page.goto(`${baseUrl}/?team=${project.id}`, { waitUntil: "domcontentloaded" });
+      await page.locator("#station-tab-darkroom").click();
+      const root = page.locator(".dr-mock-root");
+      await root.waitFor();
+      await page.getByRole("toolbar", { name: "Places" }).getByRole("button", { name: "Alpha", exact: true }).click();
+      const reason = "Only your own device can send this";
+      const check = async (button) => {
+        await button.waitFor();
+        const name = await button.textContent();
+        assert.equal(await button.isEnabled(), mine, `${name} enabled`);
+        const title = await button.getAttribute("title");
+        if (mine) assert.notEqual(title, reason, name);
+        else assert.equal(title, reason, name);
+      };
+      await check(root.getByRole("button", { name: "Make the 3 missing", exact: true }));
+      await root.locator(".dr-mock-tile-missing", { hasText: "Night Pilot" }).click();
+      await check(root.locator(".dr-mock-aside").getByRole("button", { name: "Generate", exact: true }));
+      await root.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
+      await check(root.getByRole("button", { name: "New take", exact: true }));
+      await root.getByRole("button", { name: "Say what’s off", exact: true }).click();
+      await page.getByTestId("darkroom-stage").waitFor();
+      await check(root.locator(".dr-send"));
+      await check(root.getByRole("button", { name: "✎ Send Fixes" }));
+      await check(root.getByRole("button", { name: "↻ New Take" }));
+      assert.equal(await root.getByLabel("Optional take tweak").isEnabled(), mine);
+      assert.equal(await root.getByLabel("Send to", { exact: true }).isEnabled(), mine);
+      assert.equal(await root.getByText(`${reason}.`, { exact: true }).count(), mine ? 0 : 1);
+      assert.equal(posts, 0);
+    });
+  });
+}

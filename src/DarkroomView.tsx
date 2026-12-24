@@ -23,6 +23,7 @@ import {
 } from "./darkroomBoard";
 import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
 import { useSkin } from "./useSkin";
+import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./darkroom.css";
 
@@ -420,6 +421,14 @@ function CropThumbnail({ image, annotation }: { image?: HTMLImageElement; annota
 type AssetAnnotations = { annotations: Annotation[]; nextNumber: number; selectedId?: string };
 const emptyAnnotations: AssetAnnotations = { annotations: [], nextNumber: 1 };
 type DispatchControls = { sendFixes: () => boolean };
+
+const SEND_BLOCKED = "Only your own device can send this";
+/** The server refuses sends from any other device, so the buttons say so up front. */
+function useCanSend(): boolean {
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  return role === "owner" && !readOnly;
+}
 type BuildExport = () => ReturnType<typeof buildDarkroomExportPayload>;
 
 export async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise = false): Promise<GeneratedAssetIndex> {
@@ -513,6 +522,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   onChange: (assets: BoardAsset[], change: BoardChange) => void;
   mockSkin: boolean;
 }) {
+  const canSend = useCanSend();
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState("");
   const [sort, setSort] = useState<BoardSort>("Needs Review");
@@ -715,7 +725,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   };
 
   const makeMissing = async () => {
-    if (!batchAgent || !cwd || batchBusy.current || DEMO) return;
+    if (!canSend || !batchAgent || !cwd || batchBusy.current || DEMO) return;
     batchBusy.current = true; // A ref, so a double click cannot slip in before the next render.
     setBatchSending(true);
     setNotice("");
@@ -750,7 +760,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   };
 
   const generate = async (slot: MissingSlot) => {
-    if (!artAgent || sending || DEMO) return;
+    if (!canSend || !artAgent || sending || DEMO) return;
     setNotice("");
     setActionError("");
     setSending(slot.id);
@@ -766,7 +776,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   };
 
   const requestNewTake = async (card: SubjectCard, reference: BoardAsset) => {
-    if (!artAgent || sendingNewTake || DEMO) return;
+    if (!canSend || !artAgent || sendingNewTake || DEMO) return;
     setNotice("");
     setActionError("");
     setSendingNewTake(true);
@@ -858,8 +868,8 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         {slot.brief && <p>{slot.brief}</p>}
       </div>
       <div className="dr-toolbar dr-slot-actions">
-        <button type="button" disabled={!artAgent || !!sending || DEMO}
-          title={!artAgent ? "No live Art Agent in this project" : undefined}
+        <button type="button" disabled={!canSend || !artAgent || !!sending || DEMO}
+          title={!canSend ? SEND_BLOCKED : !artAgent ? "No live Art Agent in this project" : undefined}
           onClick={() => void generate(slot)}>{sending === slot.id ? "Sending…" : "Generate"}</button>
         {local.some((item) => item.id === slot.id) && <button type="button" onClick={() => {
           try {
@@ -985,8 +995,8 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
               setMockMode("overview");
             }}>Filter</button>}
           {!loading && !error && !truncated && toMake.length > 0 && <button type="button" className="mock-b1"
-            disabled={!batchAgent || batchSending || DEMO}
-            title={batchAgent ? `Sends one brief to ${batchAgent.title || batchAgent.id}` : "No live Art Agent or lead in this project"}
+            disabled={!canSend || !batchAgent || batchSending || DEMO}
+            title={!canSend ? SEND_BLOCKED : batchAgent ? `Sends one brief to ${batchAgent.title || batchAgent.id}` : "No live Art Agent or lead in this project"}
             onClick={() => void makeMissing()}>{batchSending ? "Sending…" : `Make the ${toMake.length} missing`}</button>}
         </div>
       </div>
@@ -1181,8 +1191,8 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
               </p>
               <div className="dr-mock-aside-actions">
                 <button type="button" className="mock-b1" onClick={openSelectedTake}>Say what’s off</button>
-                <button type="button" className="mock-b2" disabled={!artAgent || sendingNewTake || DEMO}
-                  title={!artAgent ? "No live Art Agent in this project" : undefined}
+                <button type="button" className="mock-b2" disabled={!canSend || !artAgent || sendingNewTake || DEMO}
+                  title={!canSend ? SEND_BLOCKED : !artAgent ? "No live Art Agent in this project" : undefined}
                   onClick={() => setMockTweakOpen(!mockTweakOpen)}>New take</button>
               </div>
               {(activeTakeMutable || activeTakePinnable) && <div className="dr-mock-aside-subactions">
@@ -1193,7 +1203,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                   <button type="button" className="mock-t" aria-pressed={!!activeTake.manifest?.pinned} disabled={pending || DEMO}
                     onClick={() => void mutate("pin", [activeTake])}>{activeTake.manifest?.pinned ? "★ Unpin" : "★ Pin"}</button>}
               </div>}
-              {mockTweakOpen && artAgent && <form className="dr-mock-tweak-form" onSubmit={(e) => {
+              {mockTweakOpen && canSend && artAgent && <form className="dr-mock-tweak-form" onSubmit={(e) => {
                 e.preventDefault();
                 void requestNewTake(selectedCard, activeTake);
               }}>
@@ -1213,8 +1223,8 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                 {[selectedSlot.kind, selectedSlot.unit].filter(Boolean).join(" · ") || "Missing slot"}
               </p>
               <div className="dr-mock-aside-actions">
-                <button type="button" className="mock-b1" disabled={!artAgent || !!sending || DEMO}
-                  title={!artAgent ? "No live Art Agent in this project" : undefined}
+                <button type="button" className="mock-b1" disabled={!canSend || !artAgent || !!sending || DEMO}
+                  title={!canSend ? SEND_BLOCKED : !artAgent ? "No live Art Agent in this project" : undefined}
                   onClick={() => void generate(selectedSlot)}>{sending === selectedSlot.id ? "Sending…" : "Generate"}</button>
                 {local.some((item) => item.id === selectedSlot.id) && <button type="button" className="mock-b2" onClick={() => {
                   try {
@@ -1395,6 +1405,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   stageOverlay?: (asset: MediaAsset, image: Size, transform: StageTransform) => ReactNode;
   inspector?: (asset: MediaAsset | undefined, annotationCount: number, controls: Ref<DispatchControls>, buildExport?: BuildExport) => ReactNode;
 }) {
+  const canSend = useCanSend();
   const storybookPresent = useStorybookPresent(projectId);
   const mockSkin = useSkin();
   const inMockFrame = useStationMockFrame();
@@ -1575,7 +1586,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     }
   };
   const sendNewTake = async () => {
-    if (!asset || !subject || !artAgent || sendingTake || DEMO) return;
+    if (!canSend || !asset || !subject || !artAgent || sendingTake || DEMO) return;
     setSendingTake(true);
     setFeedback(undefined);
     try {
@@ -1681,12 +1692,12 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {!asset.manifest?.pruned && asset.manifest?.source === "generated" &&
               <button type="button" disabled={!!pending || DEMO} aria-pressed={!!asset.manifest.pinned}
                 onClick={() => void mutateStage("pin", [asset])}>★ Pin</button>}
-            <button type="button" disabled={!footer || DEMO} onClick={sendFixes}>✎ Send Fixes</button>
+            <button type="button" disabled={!canSend || !footer || DEMO} title={!canSend ? SEND_BLOCKED : undefined} onClick={sendFixes}>✎ Send Fixes</button>
             <form className="dr-take-reroll" onSubmit={(e) => { e.preventDefault(); void sendNewTake(); }}>
-              <button type="submit" disabled={!artAgent || sendingTake || DEMO}
-                title={!artAgent ? "No live Art Agent in this project" : undefined}>↻ New Take</button>
+              <button type="submit" disabled={!canSend || !artAgent || sendingTake || DEMO}
+                title={!canSend ? SEND_BLOCKED : !artAgent ? "No live Art Agent in this project" : undefined}>↻ New Take</button>
               <input aria-label="Optional take tweak" placeholder="Optional tweak…" value={tweak} maxLength={500}
-                disabled={!artAgent || sendingTake || DEMO} onChange={(e) => setTweak(e.target.value)} />
+                disabled={!canSend || !artAgent || sendingTake || DEMO} onChange={(e) => setTweak(e.target.value)} />
             </form>
             {!!pruneOthers.length && <DeleteButton key={JSON.stringify([selected, ...pruneOthers.map(assetKey)])}
               disabled={!!pending || DEMO} onDelete={() => void mutateStage("prune", pruneOthers)}
@@ -1751,6 +1762,7 @@ function DispatchFooter({ targets, annotationCount, buildExport, onJump, control
   onJump: (id: string) => void;
 }) {
   const { artAgents, otherAgents, defaultTarget, hasArtAgent } = targets;
+  const canSend = useCanSend();
   const [choice, setChoice] = useState<string>();
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState<{ agent: Agent; omitted: number }>();
@@ -1759,7 +1771,7 @@ function DispatchFooter({ targets, annotationCount, buildExport, onJump, control
   const sendingNow = useRef(false);
   const failedSend = useRef<{ agentId: string; text: string; images: ReturnType<typeof assembleDarkroomSendPayload>["images"]; send: () => Promise<void> }>(null);
   const send = async () => {
-    if (!target || sendingNow.current || DEMO) return;
+    if (!canSend || !target || sendingNow.current || DEMO) return;
     sendingNow.current = true;
     setChoice(target.id); // Keep retries on this recipient even if the roster changes.
     setSending(true);
@@ -1798,16 +1810,17 @@ function DispatchFooter({ targets, annotationCount, buildExport, onJump, control
   const options = (agents: Agent[]) => agents.map(a => <option key={a.id} value={a.id}>{targetLabel(a)}</option>);
   return <>
     <label htmlFor="dr-recipient">Send to</label>
-    <select ref={recipient} id="dr-recipient" value={target?.id ?? ""} disabled={sending || !defaultTarget}
+    <select ref={recipient} id="dr-recipient" value={target?.id ?? ""} disabled={!canSend || sending || !defaultTarget}
       onChange={e => { setChoice(e.target.value); setError(""); setSent(undefined); }}>
       {!target && <option value="" disabled>{defaultTarget ? "Choose another agent" : "No live agents"}</option>}
       {hasArtAgent && <optgroup label="Art Agents">{options(artAgents)}</optgroup>}
       {!!otherAgents.length && <optgroup label="Other Squad agents">{options(otherAgents)}</optgroup>}
     </select>
     {DEMO ? <span>Sending is unavailable in demo mode.</span>
+      : !canSend ? <span>{SEND_BLOCKED}.</span>
       : !defaultTarget ? <span>No live agents in this Squad. Spawn an Art Painter to send annotations.</span>
       : !hasArtAgent && <span>No Art Agent is live in this Squad. Choose another agent or spawn an Art Painter.</span>}
-    <button className="dr-send" disabled={!target || sending || DEMO} onClick={send}>
+    <button className="dr-send" disabled={!canSend || !target || sending || DEMO} title={!canSend ? SEND_BLOCKED : undefined} onClick={send}>
       {sending ? "Sending…" : annotationCount === 0 ? "Send image"
         : target && artAgents.includes(target) ? "Send to Art Agent" : `Send with ${annotationCount} ${annotationCount === 1 ? "note" : "notes"}`}
     </button>
