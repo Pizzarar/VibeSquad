@@ -313,6 +313,45 @@ function activeAction(value, module) {
   return path === undefined ? activeHandler(value, module) : Boolean(path.trim());
 }
 
+/** Which top-level declaration mentions which, across files. `null` stands for code outside any declaration. */
+function references(modules) {
+  const refs = new Map();
+  // A screen named after its file, whose declaration could not be read: the whole file stands in for it.
+  const stand = new Map();
+  const undeclared = (module, name) => {
+    if (!module.screens.has(name)) return;
+    if (!stand.has(module)) stand.set(module, { name });
+    return stand.get(module);
+  };
+  for (const module of modules.values()) {
+    const own = new Map(module.declarations.filter(({ topLevel }) => topLevel).map((decl) => [decl.name, decl]));
+    const blocks = [...own.values()].sort((a, b) => a.start - b.start);
+    let at = 0;
+    let importing = false;
+    for (let i = 0; i < module.tokens.length; i++) {
+      const { raw, line } = module.tokens[i];
+      while (blocks[at]?.end < i) at++;
+      const from = blocks[at]?.start <= i ? blocks[at] : null;
+      if (!from && raw === "import" && rawAt(module.tokens, i + 1) !== "(") importing = true;
+      else if (importing && /^["']/.test(raw)) importing = false;
+      if (importing || [".", "?."].includes(rawAt(module.tokens, i - 1))) continue;
+      const binding = module.bindings.get(raw);
+      const target = binding ? binding.target : own.has(raw) ? module : undefined;
+      if (!target) continue;
+      const decl = target === module && !binding ? own.get(raw)
+        : target.declarations.find((item) => binding.imported === "default" ? item.defaultExport : item.topLevel && item.name === binding.imported)
+          ?? undeclared(target, binding.imported === "default" ? stem(target.file) : binding.imported);
+      if (!decl || decl === from || (!from && rawAt(module.tokens, i - 1) === "default")) continue;
+      // `export { Name }` and `export default Name` publish a component; they do not open it.
+      if (!from && ["{", ","].includes(rawAt(module.tokens, i - 1)) && ["}", ",", "as"].includes(rawAt(module.tokens, i + 1)) && !binding) continue;
+      if (!refs.has(from ?? module)) refs.set(from ?? module, new Map());
+      const list = refs.get(from ?? module);
+      if (!list.has(decl)) list.set(decl, { module: target, file: module.file, line });
+    }
+  }
+  return refs;
+}
+
 export function scanReact(files, truncated) {
   const graph = adapterGraph("react", truncated);
   const modules = new Map([...files].map(([file, source]) => [file, sourceModule(file, source)]));
@@ -448,6 +487,33 @@ export function scanReact(files, truncated) {
       const position = module.tokens[index].start;
       const from = controls.find(({ start, end }) => start <= position && position < end)?.node ?? ownerAt(index);
       link(from, target, name.startsWith("set") ? "state" : "nav", file, line, name);
+    }
+  }
+  // A screen is often opened by a plain component or a lookup table. Follow those to the next screen, and never
+  // call a screen a dead end while some other code still mentions it.
+  const refs = references(modules);
+  const screenOf = (module, decl) => module.screens.get(decl.name);
+  for (const [from, list] of refs) {
+    for (const [decl, { module }] of list) {
+      const screen = screenOf(module, decl);
+      if (screen && from !== decl) graph.entry(screen);
+    }
+  }
+  for (const module of modules.values()) {
+    for (const decl of module.declarations) {
+      const screen = decl.topLevel && screenOf(module, decl);
+      if (!screen) continue;
+      const seen = new Set([decl]);
+      const queue = [...refs.get(decl) ?? []].map(([to, at]) => ({ to, at, first: at }));
+      for (let step = queue.shift(); step; step = queue.shift()) {
+        const { to, at, first } = step;
+        if (seen.has(to)) continue;
+        seen.add(to);
+        const next = screenOf(at.module, to);
+        if (next) {
+          if (!graph.linked(screen, next)) graph.edge(screen, next, "nav", first.file, first.line, "Opens");
+        } else for (const [after, where] of refs.get(to) ?? []) queue.push({ to: after, at: where, first });
+      }
     }
   }
   graph.duplicates(routeRecords.filter(({ meta }) => !meta.index), ({ route }) => route?.replace(/\/+$/, "") || (route ? "/" : undefined));

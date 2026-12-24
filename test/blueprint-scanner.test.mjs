@@ -373,3 +373,27 @@ test("React recognizes components exported by identifier and keeps private helpe
   assert.deepEqual(screens.map(({ label }) => label).sort(), ["Activity", "Changes", "Events", "History", "Timeline", "Updates"]);
   assert.equal(graph.summary.duplicates, 0);
 });
+
+test("React follows plain components and lookup tables between screens, and only calls unmentioned screens dead", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", 'import { Shell } from "./Shell";\nexport default function App() { return <Shell />; }');
+  put("src/Shell.tsx", [
+    'import { tabs } from "./tabs";',
+    'import { HelpView } from "./HelpView";',
+    'export function Shell() { const Body = tabs.map; return <><Body /><HelpView /></>; }',
+  ].join("\n"));
+  put("src/tabs.ts", 'import { MapView } from "./MapView";\nexport const tabs = { map: MapView };');
+  put("src/MapView.tsx", "export function MapView() { return <p>Map</p>; }");
+  put("src/HelpView.tsx", "export function HelpView() { return <p>Help</p>; }");
+  put("src/LostView.tsx", "export function LostView() { return <p>Lost</p>; }\nexport { LostView as OldView };");
+  put("src/UnusedView.tsx", "export function UnusedView() { return <p>Unused</p>; }");
+  put("src/unused.ts", 'import { UnusedView } from "./UnusedView";');
+  put("src/LostView.test.tsx", 'import { LostView } from "./LostView";\ntest("x", () => render(<LostView />));');
+  put("test/FakeView.tsx", "export function FakeView() { return <p>Fake</p>; }");
+  const graph = scanBlueprint(root);
+  validateGraph(graph);
+  const label = (id) => graph.nodes.find((node) => node.id === id).label;
+  assert.deepEqual(graph.nodes.map((node) => node.label).sort(), ["App", "HelpView", "LostView", "MapView", "UnusedView"]);
+  assert.deepEqual(graph.edges.map((edge) => `${label(edge.from)}>${label(edge.to)}`).sort(), ["App>HelpView", "App>MapView"]);
+  assert.deepEqual(graph.nodes.filter(({ status }) => status === "dead").map((node) => node.label).sort(), ["LostView", "UnusedView"]);
+});
