@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { useDeviceRole } from "./userName";
+import { getDeviceRole, getLocalReadOnly, useDeviceRole, useLocalReadOnly } from "./userName";
 import { useSkin } from "./useSkin";
 import { openBriefEditor } from "./pinActions";
 import {
@@ -151,7 +151,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
         </div>
       )}
       {controls.reason && <p className="proposal-apply-reason muted" data-testid="proposal-apply-reason">{controls.reason}</p>}
-      {waiting && !toastHost && undoStatus}
+      {owner && waiting && !toastHost && undoStatus}
       {toastHost && createPortal(
         <div className="shell-v2-phone-undo" style={{ "--shell-v2-undo-duration": `${APPLY_DELAY_MS}ms` } as CSSProperties}>
           {undoStatus}{undo}
@@ -189,7 +189,8 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   /** False once the proposal no longer needs the owner (authorized, or the authorize just landed). Mid-Undo stays true. */
   onActionable?: (actionable: boolean) => void;
 }) {
-  const owner = useDeviceRole() === "owner";
+  const owner = useDeviceRole() === "owner" && !useLocalReadOnly();
+  const canAuthorizeNow = () => getDeviceRole() === "owner" && !getLocalReadOnly();
   const phoneApproval = useContext(PhoneProposalApprovalContext);
   const plain = useSkin() && !phoneApproval;
   const [item, setItem] = useState<ApplyItem>();
@@ -222,6 +223,13 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     return () => { live = false; latest.current.invalidate(); win.current?.dispose(); };
   }, [load]);
 
+  useEffect(() => {
+    if (!owner && win.current?.active) {
+      win.current.dispose();
+      setPhase("idle");
+    }
+  }, [owner]);
+
   const actionable = !item || (item.authorizationState !== "authorized" && phase !== "done");
   useEffect(() => { onActionable?.(actionable); }, [actionable]);  // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -231,19 +239,22 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   </section>;
 
   const apply = () => {
-    if (!owner || phase === "sending" || win.current?.active) return;
+    if (!canAuthorizeNow() || phase === "sending" || win.current?.active) return;
     setFailure("apply");
     const req = buildAuthorizeRequest(item, reviewed, teamId);
     if (!req.ok) { setPhase("error"); setError(req.error); return; }
     win.current?.dispose();
+    let blocked = false;
     win.current = createApplyWindow({
       onTick: setRemaining,
       send: async () => {
+        if (!canAuthorizeNow()) { blocked = true; return; }
         setPhase("sending");
         // Bound to the revision the owner reviewed; the server rejects it if the file moved on.
         await post(req.path, req.body);
       },
       onDone: async (result) => {
+        if (blocked) { setPhase("idle"); return; }
         if (result.ok) { setPhase("done"); try { await load(); } catch { /* keep the last view */ } return; }
         setPhase("error"); setError(result.error);
         try { await load(); } catch { /* keep the last view */ }  // surfaces a stale revision as a diff
@@ -253,6 +264,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     if (win.current.start()) setPhase("waiting");
   };
   const revoke = async () => {
+    if (!canAuthorizeNow() || phase === "sending") return;
     const req = buildRevokeRequest(item, teamId);
     setFailure("revoke");
     setPhase("sending");

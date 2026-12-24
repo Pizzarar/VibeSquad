@@ -40,7 +40,7 @@ const imports = {
     };
     const same = (a, b) => a?.length === b.length && a.every((value, i) => Object.is(value, b[i]));
   `),
-  "./userName": moduleUrl("export const useDeviceRole = () => 'owner';"),
+  "./userName": moduleUrl("export const getDeviceRole = () => 'owner'; export const getLocalReadOnly = () => false; export const useDeviceRole = () => 'owner'; export const useLocalReadOnly = () => false;"),
   "./useSkin": moduleUrl("export const useSkin = () => globalThis.u10Skin ?? false;"),
   "./pinActions": moduleUrl("export const openBriefEditor = () => { throw Error('Unexpected navigation'); };"),
   "./proposalApplyLogic": new URL("../src/proposalApplyLogic.ts", import.meta.url).href,

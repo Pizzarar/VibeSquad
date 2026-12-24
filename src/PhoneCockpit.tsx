@@ -200,14 +200,20 @@ function RestartHost({ hostRestart }: { hostRestart?: HostRestartReq }) {
 
 const TEAMS_ERROR_TEXT = "Couldn't load your projects. Check the connection, then Retry.";
 
-function Empty({ what, hint, error, action, busy, busyLabel = "Starting…", onAction }: { what: string; hint?: string; error?: string; action: string; busy?: boolean; busyLabel?: string; onAction?: () => void }) {
+function Empty({ what, hint, error, action, busy, busyLabel = "Starting…", ariaDisabled = false, onAction }: { what: string; hint?: string; error?: string; action: string; busy?: boolean; busyLabel?: string; ariaDisabled?: boolean; onAction?: () => void }) {
   return (
     <div className="phone-empty" data-testid="phone-empty">
       <p>{what}</p>
       {hint && <p className="muted small">{hint}</p>}
       {error && <p className="small" role="alert">{error}</p>}
       {onAction && (
-        <button type="button" className="btn" disabled={busy} onClick={onAction}>
+        <button
+          type="button"
+          className="btn"
+          disabled={ariaDisabled ? undefined : busy}
+          aria-disabled={ariaDisabled && busy ? "true" : undefined}
+          onClick={ariaDisabled && busy ? undefined : onAction}
+        >
           {busy ? busyLabel : action}
         </button>
       )}
@@ -340,11 +346,17 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [popFocusSeq, setPopFocusSeq] = useState(0);
   const [retryingTeams, setRetryingTeams] = useState(false);
   const retryInFlight = useRef(false);
+  const retryFocusPendingRef = useRef(false);
   const handleRetryTeams = () => {
     if (!onRetryTeams || retryInFlight.current) return;
     retryInFlight.current = true;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    retryFocusPendingRef.current = Boolean(active?.matches?.('[data-testid="phone-teams-retry"], .phone-empty .btn'));
     setRetryingTeams(true);
-    Promise.resolve(onRetryTeams()).finally(() => {
+    Promise.resolve(onRetryTeams()).then(
+      (ok) => { if (ok === false) retryFocusPendingRef.current = false; },
+      () => { retryFocusPendingRef.current = false; },
+    ).finally(() => {
       retryInFlight.current = false;
       setRetryingTeams(false);
     });
@@ -534,6 +546,25 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (workerAgentId && shellV2 ? "Chat" : shown === "decide" ? "Needs" : "Chat");
   const tabKey = activeTab.toLowerCase();
+  // Move focus to a labelled target if Retry succeeded and removed the focused Retry button.
+  useEffect(() => {
+    if (!retryFocusPendingRef.current || !teamsLoaded || teamsError || typeof document === "undefined") return;
+    retryFocusPendingRef.current = false;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    const pickVisible = (sel: string) => {
+      const el = document.querySelector<HTMLElement>(sel);
+      if (!el || !el.isConnected || el.closest("[hidden]") || el.hasAttribute("disabled")) return null;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? el : null;
+    };
+    const target = workerAgentId
+      ? pickVisible('[data-testid="phone-back-decide"]')
+      : activeTab === "Needs"
+        ? (pickVisible(".boring-one-decide-title") ?? pickVisible('[role="tab"][aria-selected="true"]') ?? pickVisible('[data-testid="phone-squad-pill"]'))
+        : (pickVisible('[data-testid="phone-squad-pill"]') ?? pickVisible('[role="tab"][aria-selected="true"]'));
+    target?.focus({ preventScroll: true });
+  }, [teamsLoaded, teamsError, workerAgentId, activeTab]);
   const needsTabActive = shellV2 && attention.canDecide && activeTab === "Needs";
   const schedulerFeed = useSchedulerStatus(needsTabActive);
   const phoneBlockedViews = needsTabActive
@@ -645,7 +676,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
 
   let body: ReactNode;
   if (teamsLoadError && (activeTab === "Chat" || (shellV2 && workerAgentId))) {
-    body = <Empty what={TEAMS_ERROR_TEXT} action="Retry" busy={retryingTeams} busyLabel="Retrying…" onAction={onRetryTeams ? handleRetryTeams : undefined} />;
+    body = <Empty what={TEAMS_ERROR_TEXT} action="Retry" busy={retryingTeams} busyLabel="Retrying…" ariaDisabled onAction={onRetryTeams ? handleRetryTeams : undefined} />;
   } else if (shellV2 && workerAgentId) {
     const m = waitingForTeams ? null : workerMatch?.member;
     body = m ? (
@@ -855,8 +886,14 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           <div className="phone-teams-error" role="alert" data-testid="phone-teams-error">
             <span>{TEAMS_ERROR_TEXT}</span>
             {onRetryTeams && (
-              <button type="button" className="btn" disabled={retryingTeams} onClick={handleRetryTeams}>
-                {retryingTeams ? "Retrying…" : "Retry"}
+              <button
+                type="button"
+                className="btn"
+                data-testid="phone-teams-retry"
+                aria-disabled={retryingTeams ? "true" : undefined}
+                onClick={handleRetryTeams}
+              >
+                {retryingTeams ? "Retrying…" : "Retry projects"}
               </button>
             )}
           </div>
@@ -867,7 +904,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               {workerFromDecide ? "← Back to Decide" : "← Back"}
             </button>
             <span className="phone-buddy-name">
-              {waitingForTeams || waitingForRoster ? "" : workerMatch ? cleanTitle(workerMatch.member.agent.title) : workerAgentId}
+              {waitingForTeams || waitingForRoster ? "" : workerMatch ? cleanTitle(workerMatch.member.agent.title) : "Worker not found"}
             </span>
           </div>
         )}

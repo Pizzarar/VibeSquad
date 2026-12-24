@@ -4376,12 +4376,30 @@ export function BoringDecisionDesk({
 
   const renderSquadFeed = (groups: ReturnType<typeof groupFeedBySquad>, testId = "boring-decision-squad") => groups.map((grp) => {
     const squadKey = grp.squad.toLowerCase();
+    const isDeferredList = testId === "boring-decision-deferred-squad";
     const pillCount = isOneDecide
       ? (decideCounts.byProject.get(squadKey) ?? pills.all.find((p) => p.squadId.toLowerCase() === squadKey)?.openCount)
       : undefined;
-    const countLabel = pillCount !== undefined && pillCount > grp.items.length
-      ? `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total)`
-      : `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"}`;
+    let countLabel = `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"}`;
+    if (pillCount !== undefined && pillCount > grp.items.length) {
+      const otherDeferred = isDeferredList ? 0 : deferred.filter((i) => !i.older && i.squad.toLowerCase() === squadKey).length;
+      const otherShown = isDeferredList ? prominent.filter((i) => i.squad.toLowerCase() === squadKey).length : 0;
+      const otherChat = visibleChatAsks.filter((c) => c.projectId.toLowerCase() === squadKey).length;
+      const otherOffscreen = offscreenItems.filter((i) => !i.older && i.squad.toLowerCase() === squadKey).length;
+      const otherProposals = Object.entries(proposalCounts).reduce((n, [k, v]) => n + (k.toLowerCase() === squadKey ? v : 0), 0);
+      const nonOlderHere = grp.items.filter((i) => !i.older).length;
+      const otherSum = otherDeferred + otherShown + otherChat + otherOffscreen + otherProposals;
+      const otherParts = [
+        ...(otherShown > 0 ? [`${otherShown} shown`] : []),
+        ...(otherDeferred > 0 ? [`${otherDeferred} deferred`] : []),
+        ...(otherChat > 0 ? [`${otherChat} in chat`] : []),
+        ...(otherOffscreen > 0 ? [`${otherOffscreen} off-screen`] : []),
+        ...(otherProposals > 0 ? [`${otherProposals} ${otherProposals === 1 ? "proposal" : "proposals"}`] : []),
+      ];
+      countLabel = nonOlderHere === grp.items.length && grp.items.length + otherSum === pillCount && otherParts.length > 0
+        ? `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total: ${otherParts.join(", ")})`
+        : `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total)`;
+    }
     return (
     <div key={grp.squad} className={`boring-decision-squad-group${flashSquadId === grp.squad ? " is-flash" : ""}`} data-testid={`${testId}-${grp.squad}`} data-revealed={flashSquadId === grp.squad || undefined}>
       <div className="boring-decision-squad-label">
@@ -6162,10 +6180,32 @@ export function BoringDecisionDesk({
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
       {!useMockLayout && (moreOnly ? (canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
-        {(!isOneDecide || deferred.length > 0) && <div className="boring-decision-section-head">
-          {!isOneDecide && <h2 className="boring-decision-section-title">Decisions</h2>}
-          <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
-        </div>}
+        {(() => {
+          const activeDeferredCount = deferred.filter((i) => !i.older).length;
+          const olderDeferredCount = deferred.length - activeDeferredCount;
+          const activeOffscreenCount = offscreenItems.filter((i) => !i.older).length;
+          const extraParts = [
+            ...(activeDeferredCount > 0 ? [`${activeDeferredCount} deferred`] : []),
+            ...(visibleChatAsks.length > 0 ? [`${visibleChatAsks.length} in chat`] : []),
+            ...(activeOffscreenCount > 0 ? [`${activeOffscreenCount} off-screen`] : []),
+            ...(waitingProposals > 0 ? [`${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"}`] : []),
+          ];
+          const activeFeedTotal = prominent.length + activeDeferredCount + visibleChatAsks.length + activeOffscreenCount + waitingProposals;
+          const showHead = !isOneDecide || deferred.length > 0 || waitingProposals > 0 || visibleChatAsks.length > 0 || activeOffscreenCount > 0;
+          if (!showHead) return null;
+          const showExtra = isOneDecide && (waitingProposals > 0 || visibleChatAsks.length > 0 || activeOffscreenCount > 0 || olderDeferredCount > 0);
+          const metaContent = showExtra
+            ? decideCounts.total === null
+              ? `Oldest first · ${[`${prominent.length} shown`, ...extraParts].join(" · ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
+              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? "waiting" : "in view"}: ${[`${prominent.length} shown`, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
+            : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred"];
+          return (
+            <div className="boring-decision-section-head">
+              {!isOneDecide && <h2 className="boring-decision-section-title">Decisions</h2>}
+              <span className="boring-decision-section-meta">{metaContent}</span>
+            </div>
+          );
+        })()}
         {canAnswer && !DEMO && !cardsOnly && !isOneDecide && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
         {sweepResult && <SweepResultCard result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
         {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}

@@ -9,7 +9,7 @@ const moduleUrl = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
 const src = readFileSync(new URL("../src/ProposalApplyCard.tsx", import.meta.url), "utf8");
 const { code } = transformSync("c.tsx", src, { lang: "tsx", jsx: { runtime: "automatic" } });
 const { ProposalApplyView } = await import(moduleUrl(code.replace(/from "([^"]+)"/g, (_, s) => `from ${JSON.stringify(({
-  "./userName": moduleUrl("export const useDeviceRole = () => 'owner';"),
+  "./userName": moduleUrl("export const getDeviceRole = () => 'owner'; export const getLocalReadOnly = () => false; export const useDeviceRole = () => 'owner'; export const useLocalReadOnly = () => false;"),
   "./useSkin": moduleUrl("export const useSkin = () => false;"),
   "./pinActions": moduleUrl("export const openBriefEditor = () => {};"),
   "./proposalApplyLogic": new URL("../src/proposalApplyLogic.ts", import.meta.url).href,
