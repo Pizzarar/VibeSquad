@@ -777,3 +777,85 @@ test("live handoff resets sendError, busy, and lastSteered without losing draft,
     await chat.getByTestId("late-send-notice").waitFor();
   });
 });
+
+test("queued-moved notice appears once when the drawer is already open on the successor lead", { skip }, async (t) => {
+  const oldLead = {
+    id: "rn-ao-old", title: "(old) AO1", status: "running",
+    model: "claude-opus-4-6", cwd: "/workspace/VibeSquad", provider: "claude",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "former-lead", ord: "1" },
+  };
+  const liveSucc = {
+    id: "rn-ao-succ", title: "★ AO ord2", status: "idle",
+    model: "gpt-5.4", cwd: "/workspace/VibeSquad", provider: "codex",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "2", "vs.handoff-from": "rn-ao-old" },
+  };
+  const aoAgents = { "rn-ao-old": oldLead, "rn-ao-succ": liveSucc };
+  const aoTimelines = {
+    "rn-ao-old": mkTimeline("2026-12-24T19:00:00Z", [{ type: "output", text: "Old ready." }, { type: "turn_done" }]),
+    "rn-ao-succ": mkTimeline("2026-12-24T19:05:00Z", [{ type: "input", text: "boot" }, { type: "output", text: "Successor already open." }, { type: "turn_done" }]),
+  };
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const sent = [];
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 1400, height: 900 }, colorScheme: "dark" },
+      defaultTimeout: 10_000,
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"], ["vs.skin", "final-mock"]]) localStorage.setItem(k, v);
+        localStorage.setItem("vs.composer-queue", JSON.stringify({ "rn-ao-old": [{ id: "q1", text: "Rescued while open", createdAt: 1 }] }));
+        window.EventSource = class {
+          constructor() {
+            window.__emitRunner = ev => this.onmessage?.({ data: JSON.stringify(ev) });
+            setTimeout(() => {
+              this.onopen?.();
+              window.__emitRunner({ kind: "roster", agents: ${JSON.stringify([oldLead, liveSucc])} });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\//, async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const { pathname } = url;
+          if (/\/runner\/agents\/[^/]+\/input$/.test(pathname) && req.method() === "POST") {
+            sent.push(req.postDataJSON());
+            return route.fulfill({ json: { ok: true } });
+          }
+          const tlMatch = pathname.match(/\/runner\/agents\/([^/]+)\/timeline$/);
+          if (tlMatch) return route.fulfill({ json: { entries: aoTimelines[decodeURIComponent(tlMatch[1])] ?? [], hasOlder: false } });
+          const agMatch = pathname.match(/\/runner\/agents\/([^/]+)$/);
+          if (agMatch) {
+            const ag = aoAgents[decodeURIComponent(agMatch[1])];
+            return ag ? route.fulfill({ json: { agent: ag, project: null } }) : route.fulfill({ status: 404, json: { error: "missing" } });
+          }
+          if (pathname.endsWith("/runner/agents")) return route.fulfill({ json: { enabled: true, agents: [] } });
+          if (pathname.endsWith("/health")) return route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, exposedIps: [] } });
+          if (pathname.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true } });
+          if (pathname.endsWith("/first-run/status")) return route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
+          if (pathname.endsWith("/log")) return route.fulfill({ json: [] });
+          if (pathname.endsWith("/decisions") || pathname.endsWith("/proposals/find")) return route.fulfill({ json: { ok: true, items: [] } });
+          if (pathname.endsWith("/proposals/stages")) return route.fulfill({ json: { ok: true, stages: {} } });
+          if (pathname.includes("/scheduler/")) return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
+          if (pathname.endsWith("/leave")) return route.fulfill({ json: { ok: true, projects: [] } });
+          if (pathname.includes("/conference/")) return route.fulfill({ json: { ok: true, rooms: [] } });
+          return route.fulfill({ json: { ok: true } });
+        }],
+      ],
+    });
+    await page.goto(`${baseUrl}/?team=vibesquad`);
+    const chat = page.locator("#shell-v2-overlord-chat");
+    const box = chat.getByRole("textbox", { name: /Message Overlord/i });
+    await chat.getByText("Successor already open.").waitFor();
+    assert.equal(await chat.getByTestId("late-send-notice").count(), 0, "not rescued while old lead is still running");
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [liveSucc]);
+    await chat.getByTestId("late-send-notice").waitFor();
+    assert.match(await chat.getByTestId("late-send-notice").innerText(), /wasn't sent before the handoff/i);
+    assert.equal(await box.inputValue(), "Rescued while open");
+    assert.equal(sent.length, 0, "never auto-sent to already-open successor");
+    await chat.getByTestId("late-send-notice-dismiss").click();
+    assert.equal(await chat.getByTestId("late-send-notice").count(), 0);
+  });
+});
