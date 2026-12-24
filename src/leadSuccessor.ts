@@ -101,7 +101,8 @@ export async function runLeadSuccessor(opts: {
   const r = await spawnOnce((prompt) => {
     beforeSpawn?.();
     return spawnTeamAgent(successorSpawnRequest({
-      profile, defaults, draft, initialProfileName, title, prompt, cwd: lead.agent.cwd, labels,
+      profile, defaults, draft, initialProfileName, title, prompt, cwd: lead.agent.cwd,
+      labels: { "vs.handoff-from": lead.agent.id, ...labels },
     }));
   }, prompt, draft);
   onSpawned?.(r.id);

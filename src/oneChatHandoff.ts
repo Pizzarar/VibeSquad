@@ -1,0 +1,296 @@
+// Pure helpers for presenting a project's Overlord / lead chat as one continuous conversation
+// across lead handoffs: predecessor chain resolution, handoff boot-prompt hiding, segment joining,
+// and stable mount keys so live handoffs hold scroll position and unsent drafts.
+
+export type HandoffAgentLike = {
+  id: string;
+  provider?: string;
+  model?: string | null;
+  title?: string | null;
+  createdAt?: string;
+  labels?: Record<string, string | undefined>;
+};
+
+export type HandoffEntryLike = {
+  item?: any;
+  sourceAgentId?: string;
+  timestamp?: string;
+  seqStart?: number;
+  turnOwner?: string;
+  turnOwnerQueued?: boolean;
+  turnEnd?: boolean;
+  ownerBoundary?: boolean;
+  oneChatAck?: unknown;
+  commitments?: unknown;
+};
+
+export type HandoffSegment<T extends HandoffEntryLike = HandoffEntryLike> = {
+  agentId: string;
+  entries: T[];
+  isHandoffSuccessor?: boolean;
+  fallbackTimestamp?: string;
+  /** Default "handoff" (quiet pickup line). Use "provider_switch" for non-lead restarts. */
+  divider?: "handoff" | "provider_switch";
+  switchLabel?: string;
+};
+
+export const HANDOFF_PICKUP_LABEL = "Overlord picked up where it left off";
+export const MAX_INITIAL_EMPTY_HOPS = 5;
+export const MAX_CHAIN_LENGTH = 50;
+
+const LEAD_ROLES = new Set(["lead", "former-lead", "old-lead", "retired"]);
+
+function labelsOf(agent: HandoffAgentLike | null | undefined): Record<string, string> {
+  const raw = agent?.labels;
+  if (!raw || typeof raw !== "object") return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+function laneOf(labels: Record<string, string>): string {
+  return (labels.lane || labels.lead || "").trim().toLowerCase();
+}
+
+function teamOf(labels: Record<string, string>): string {
+  return (labels.team || "").trim().toLowerCase();
+}
+
+/** Returns the handoff predecessor agent id if `agent` was created by a lead handoff. */
+export function handoffPredecessorIdOf(agent: HandoffAgentLike | null | undefined): string | undefined {
+  if (!agent) return undefined;
+  const from = (labelsOf(agent)["vs.handoff-from"] ?? "").trim();
+  if (!from || from === "start-brainstorm" || from === agent.id) return undefined;
+  return from;
+}
+
+/** Also supports non-handoff provider switches / brainstorm restarts stamped with vs.restarted-from. */
+export function restartPredecessorIdOf(agent: HandoffAgentLike | null | undefined): string | undefined {
+  if (!agent) return undefined;
+  const from = (labelsOf(agent)["vs.restarted-from"] ?? "").trim();
+  if (!from || from === "start-brainstorm" || from === agent.id) return undefined;
+  return from;
+}
+
+/** True when `candidate` is a lead from the exact same team and lane as `current`. Never crosses projects. */
+export function isSameLeadLane(
+  current: HandoffAgentLike | null | undefined,
+  candidate: HandoffAgentLike | null | undefined,
+): boolean {
+  if (!current || !candidate) return false;
+  const cur = labelsOf(current);
+  const cand = labelsOf(candidate);
+  const curTeam = teamOf(cur);
+  const candTeam = teamOf(cand);
+  if (!curTeam || !candTeam || curTeam !== candTeam) return false;
+  const curLane = laneOf(cur);
+  const candLane = laneOf(cand);
+  if (!curLane || !candLane || curLane !== candLane) return false;
+  const candRole = (cand.role ?? "").trim().toLowerCase();
+  return LEAD_ROLES.has(candRole);
+}
+
+/**
+ * Stable React mount key for a lead chat so a live handoff in the same project & lane
+ * keeps AgentDrawer + Timeline mounted (no blank/flash, scroll holds, draft survives).
+ * Switching projects or lanes always produces a different key.
+ */
+export function handoffMountKey(agent: HandoffAgentLike | null | undefined): string {
+  if (!agent) return "";
+  const l = labelsOf(agent);
+  const role = (l.role ?? "").trim().toLowerCase();
+  const team = teamOf(l);
+  const lane = laneOf(l);
+  if (LEAD_ROLES.has(role) && team && lane) {
+    return `lead-chat:${team}:${lane}`;
+  }
+  return agent.id;
+}
+
+/** True when `item` is explicit non-owner agent/system traffic rather than a plain boot or owner input. */
+function isTrafficItem(item: any): boolean {
+  if (!item || typeof item !== "object" || item.type !== "user_message") return false;
+  return Boolean(
+    (typeof item.senderId === "string" && item.senderId) ||
+    item.serverPing === true ||
+    (typeof item.origin === "string" && item.origin) ||
+    item.resume === true,
+  );
+}
+
+// Narrow text patterns ONLY for legacy transcripts where structured handoff metadata is missing.
+// Never matches an owner message that merely mentions a handoff or packet in prose.
+const SERVER_BOOT_PREFIX_RE =
+  /^You are .+, the successor lead for lane `[^`\n]+` \(handoff trigger=[^\n)]+\)/;
+const SERVER_PACKET_OPEN_RE = /(?:^|\n)--- BEGIN HANDOFF PACKET \([^)\n]+\) ---(?:\n|$)/;
+const SERVER_PACKET_CLOSE_RE = /(?:^|\n)--- END HANDOFF PACKET ---(?:\n|$)/;
+const CLIENT_BOOT_PREFIX_RE =
+  /^You are the successor lead for the .+ lane \(ord\d+\)\. Read the handoff packet at .+ first, then continue the lane\./;
+
+/** Narrow fallback matcher for legacy server (`server/lead-handoff.mjs`) and client (`src/leadSuccessor.ts`) boot prompts. */
+export function isHandoffBootPromptText(text: string): boolean {
+  if (typeof text !== "string" || !text.trim()) return false;
+  const t = text.trimStart();
+  if (SERVER_BOOT_PREFIX_RE.test(t)) return true;
+  if (CLIENT_BOOT_PREFIX_RE.test(t)) return true;
+  if (SERVER_PACKET_OPEN_RE.test(t) && SERVER_PACKET_CLOSE_RE.test(t)) {
+    // Require the standard packet envelope near the start or preceded by the successor header
+    // so quoting packet markers deep inside a normal message never hides it.
+    const idx = t.search(SERVER_PACKET_OPEN_RE);
+    return idx >= 0 && (idx === 0 || /^You are /i.test(t));
+  }
+  return false;
+}
+
+/**
+ * True when `entry` is a lead handoff boot prompt that must never render as a chat message.
+ * Structured metadata wins:
+ * - An explicit owner message (`item.owner === true`) is NEVER hidden.
+ * - Agent traffic (`senderId` / `serverPing` / `origin` / `resume`) is left to backstage folding.
+ * - The first plain prompt of an agent created by a handoff (`vs.handoff-from`) is hidden.
+ * - For legacy transcripts lacking `vs.handoff-from`, only the narrow boot-prompt pattern matches.
+ */
+export function isHandoffBootEntry(
+  entry: HandoffEntryLike | null | undefined,
+  opts: { agentIsHandoffSuccessor?: boolean; isFirstUserMessage?: boolean } = {},
+): boolean {
+  const it = entry?.item;
+  if (!it || typeof it !== "object" || it.type !== "user_message") return false;
+  if (it.owner === true) return false;
+  if (isTrafficItem(it)) return false;
+  if (opts.agentIsHandoffSuccessor && opts.isFirstUserMessage) {
+    return true;
+  }
+  return typeof it.text === "string" && isHandoffBootPromptText(it.text);
+}
+
+/** True when an entry is a real owner message or a visible Overlord reply (not backstage/boot/divider). */
+export function isRealConversationEntry(
+  entry: HandoffEntryLike | null | undefined,
+  opts: { agentIsHandoffSuccessor?: boolean; isFirstUserMessage?: boolean } = {},
+): boolean {
+  const it = entry?.item;
+  if (!it || typeof it !== "object") return false;
+  if (it.type === "handoff_pickup" || it.type === "provider_switch") return false;
+  if (isHandoffBootEntry(entry, opts)) return false;
+  if (it.type === "user_message") {
+    if (it.owner === false) return false;
+    if (isTrafficItem(it)) return false;
+    if (entry?.turnOwner && entry.turnOwner !== "owner") return false;
+    return true;
+  }
+  if (it.type === "assistant_message") {
+    if (entry?.turnOwner && entry.turnOwner !== "owner") return false;
+    return true;
+  }
+  return false;
+}
+
+/** Returns true when a segment has at least one real owner or Overlord message after hiding handoff prompts. */
+export function segmentHasRealConversation(
+  entries: readonly HandoffEntryLike[],
+  agentIsHandoffSuccessor = false,
+): boolean {
+  let seenUser = false;
+  for (const e of entries) {
+    const isUser = e.item?.type === "user_message";
+    const isFirstUserMessage = isUser && !seenUser;
+    if (isUser) seenUser = true;
+    if (isRealConversationEntry(e, { agentIsHandoffSuccessor, isFirstUserMessage })) return true;
+  }
+  return false;
+}
+
+/**
+ * Strip handoff boot prompt entries from a single lead's timeline, tagging remaining entries
+ * with `sourceAgentId` (when supplied) and returning the boot prompt's timestamp for the quiet divider.
+ */
+export function stripHandoffBootEntries<T extends HandoffEntryLike>(
+  entries: readonly T[],
+  opts: { agentId?: string; agentIsHandoffSuccessor?: boolean } = {},
+): { entries: T[]; pickupTimestamp?: string } {
+  const out: T[] = [];
+  let seenUser = false;
+  let pickupTimestamp: string | undefined;
+  for (const entry of entries) {
+    const isUser = entry.item?.type === "user_message";
+    const isFirstUserMessage = isUser && !seenUser;
+    if (isUser) seenUser = true;
+    if (isHandoffBootEntry(entry, { agentIsHandoffSuccessor: opts.agentIsHandoffSuccessor, isFirstUserMessage })) {
+      if (!pickupTimestamp && typeof entry.timestamp === "string" && entry.timestamp) {
+        pickupTimestamp = entry.timestamp;
+      }
+      continue;
+    }
+    out.push(opts.agentId && entry.sourceAgentId !== opts.agentId ? { ...entry, sourceAgentId: opts.agentId } : entry);
+  }
+  return { entries: out, pickupTimestamp };
+}
+
+/** True when a timeline entry is a conversation boundary between agents (`provider_switch` or `handoff_pickup`). */
+export function isConversationBoundary(entry: HandoffEntryLike | null | undefined): boolean {
+  const t = entry?.item?.type;
+  return t === "provider_switch" || t === "handoff_pickup";
+}
+
+/** Build the quiet one-line divider shown when a successor lead picked up a conversation. */
+export function handoffPickupEntry(opts: {
+  agentId: string;
+  timestamp?: string;
+  label?: string;
+}): HandoffEntryLike {
+  return {
+    item: {
+      type: "handoff_pickup",
+      label: opts.label || HANDOFF_PICKUP_LABEL,
+      agentId: opts.agentId,
+    },
+    ...(opts.timestamp ? { timestamp: opts.timestamp } : {}),
+    seqStart: -1,
+    sourceAgentId: opts.agentId,
+  };
+}
+
+/**
+ * Join lead timeline segments (ordered oldest -> newest) into a single continuous transcript.
+ * - Hides handoff boot prompts from each segment.
+ * - Tags every entry with its `sourceAgentId` so keys and backstage runs never collide across leads.
+ * - Quietly skips empty segments (e.g. a predecessor whose transcript is gone) without emitting double dividers.
+ * - Places one quiet `handoff_pickup` divider between adjacent non-empty handoff segments.
+ */
+export function joinHandoffSegments<T extends HandoffEntryLike>(
+  segments: readonly HandoffSegment<T>[],
+): T[] {
+  const out: T[] = [];
+  let hasContentBefore = false;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const { entries: cleaned, pickupTimestamp } = stripHandoffBootEntries(seg.entries, {
+      agentId: seg.agentId,
+      agentIsHandoffSuccessor: seg.isHandoffSuccessor,
+    });
+    const isLatest = i === segments.length - 1;
+    // Skip empty/gone predecessors quietly so we never render orphan or stacked dividers.
+    if (cleaned.length === 0 && !isLatest) continue;
+    if (cleaned.length === 0 && !pickupTimestamp && !hasContentBefore) continue;
+
+    if (hasContentBefore && (cleaned.length > 0 || pickupTimestamp)) {
+      const divider =
+        seg.divider === "provider_switch"
+          ? ({ item: { type: "provider_switch", label: seg.switchLabel || "new provider" }, seqStart: -1, sourceAgentId: seg.agentId } as T)
+          : (handoffPickupEntry({
+              agentId: seg.agentId,
+              timestamp: pickupTimestamp ?? seg.fallbackTimestamp ?? cleaned[0]?.timestamp,
+            }) as T);
+      out.push(divider);
+    }
+
+    out.push(...cleaned);
+    if (cleaned.length > 0) hasContentBefore = true;
+  }
+
+  return out;
+}
