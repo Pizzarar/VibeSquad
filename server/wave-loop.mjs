@@ -1034,6 +1034,13 @@ async function runUnit(wave, u, intTip, { repo, git, wb, opts, log, saveUnit, re
 
 const isGitTimeout = e => Boolean(e && (e.code === "ETIMEDOUT" || e.killed === true || e.signal === "SIGTERM"));
 const classifyMergeGitError = e => (isGitTimeout(e) ? "MERGE_TIMEOUT" : "MERGE_GIT_ERROR");
+const runMergeGit = fn => {
+  try { return { ok: true, value: fn() }; }
+  catch (e) {
+    if (e?.code === "INVALID_BRANCH") throw e;
+    return { ok: false, stop: classifyMergeGitError(e) };
+  }
+};
 
 export async function mergeUnit(wave, u, receipt, ctx = {}) {
   const opts = ctx.opts ?? {};
@@ -1046,10 +1053,14 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
   const retire = ctx.retire ?? (async () => true);
   const { project, integrationBranch: target } = wave;
   assertIntegrationBranch(target);
-  const tip = refSha(git, u.branch);
+  const tipRead = runMergeGit(() => refSha(git, u.branch));
+  if (!tipRead.ok) return { stop: tipRead.stop, at: "merge" };
+  const tip = tipRead.value;
   if (receipt.branch !== u.branch || receipt.targetBranch !== target || receipt.base !== u.base || receipt.tip !== tip ||
       receipt.workId !== u.workId) return toOwner("needs-owner", "RECEIPT_MISMATCH");
-  if (refSha(git, target) !== u.base) return toOwner("needs-owner", "STALE_BRANCH");
+  const baseRead = runMergeGit(() => refSha(git, target));
+  if (!baseRead.ok) return { stop: baseRead.stop, at: "merge" };
+  if (baseRead.value !== u.base) return toOwner("needs-owner", "STALE_BRANCH");
   try {
     if (!isAncestor(git, u.base, tip)) return toOwner("needs-owner", "NON_FF");
   } catch (e) {
@@ -1082,13 +1093,17 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
     }
     if (!bootId) return { stop: "BOOT_ID_REQUIRED", at: "merge" };
     if (curUnit?.mergeIntent) return { stop: "MERGE_IN_PROGRESS", at: "merge" };
-    if (refSha(git, target) !== u.base) return toOwner("needs-owner", "STALE_BRANCH");
+    const preTargetRead = runMergeGit(() => refSha(git, target));
+    if (!preTargetRead.ok) return { stop: preTargetRead.stop, at: "merge" };
+    if (preTargetRead.value !== u.base) return toOwner("needs-owner", "STALE_BRANCH");
     try {
       if (!isAncestor(git, u.base, tip)) return toOwner("needs-owner", "NON_FF");
     } catch (e) {
       return { stop: classifyMergeGitError(e), at: "merge" };
     }
-    if (worktreeOf(git, target)) {
+    const preWtRead = runMergeGit(() => worktreeOf(git, target));
+    if (!preWtRead.ok) return { stop: preWtRead.stop, at: "merge" };
+    if (preWtRead.value) {
       return { stop: "INTEGRATION_BRANCH_CHECKED_OUT", at: "merge" };
     }
 
@@ -1183,7 +1198,9 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
     }
     await opts.waveHooks?.afterUpdateRefTxn?.({ mergeIntent, guardRef, guardSha });
 
-    if (refSha(git, target) !== tip) {
+    const postTargetRead = runMergeGit(() => refSha(git, target));
+    if (!postTargetRead.ok) return { stop: postTargetRead.stop, at: "merge" };
+    if (postTargetRead.value !== tip) {
       deleteGuardRefIfOurs(git, guardRef, guardSha);
       await updateWaveState(project, "wave-merge-non-ff-abort", opts, w => {
         const unit = w?.units?.find(x => x.id === u.id);
@@ -1196,7 +1213,9 @@ export async function mergeUnit(wave, u, receipt, ctx = {}) {
     // 5. H2 Post-check: re-check `git worktree list --porcelain` after the move.
     // If the branch was checked out in between: keep the new tip, clear mergeIntent, set visible needs-owner
     // INTEGRATION_BRANCH_CHECKED_OUT, retire work parked, do NOT report clean success, and NEVER reset that tree.
-    const racedWorktree = worktreeOf(git, target);
+    const postWtRead = runMergeGit(() => worktreeOf(git, target));
+    if (!postWtRead.ok) return { stop: postWtRead.stop, at: "merge" };
+    const racedWorktree = postWtRead.value;
     if (racedWorktree) {
       await updateWaveState(project, "wave-merge-checked-out", opts, w => {
         const unit = w?.units?.find(x => x.id === u.id);
