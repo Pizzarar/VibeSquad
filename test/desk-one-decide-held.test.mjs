@@ -385,7 +385,7 @@ test("M1 desktop: Go to Decide on a held row that disappears before Decide refre
     await page.getByTestId("shell-v2-timeline").waitFor({ timeout: 10_000 });
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor({ timeout: 10_000 });
-    const row = gantt.locator('[data-feature="work:w-vanish"]');
+    const row = gantt.locator(`.fg-row[data-rows*='"work:w-vanish"']`);
     await row.waitFor({ timeout: 10_000 });
     await row.click();
     // Drop the held row server-side before Go to Decide opens Decide.

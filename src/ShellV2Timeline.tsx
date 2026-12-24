@@ -8,7 +8,7 @@ import {
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { FeatureTimelineView } from "./FeatureTimelineView";
-import { FeatureGantt, type TimelineDecideTarget } from "./FeatureGantt";
+import { FeatureGantt, type PickedPart, type TimelineDecideTarget } from "./FeatureGantt";
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 import { workWaitsOnOwner } from "./timelineBoardLogic";
 import { buildFeatureTimelineTiming, ideaInProject } from "./featureTimelineTiming";
@@ -693,6 +693,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
   // Only the selected card's key is kept; the board resolves it against what it shows now.
   const [boardPick, setBoardPick] = useState<string | null>(null);
   const [featurePick, setFeaturePick] = useState<string | null>(null);
+  /** Set when the picked piece is only a part of its row: Hold may act on that part's own work item, never on a sister's. */
+  const [featurePart, setFeaturePart] = useState<PickedPart | null>(null);
   const [quietOpen, setQuietOpen] = useState(() => readQuietOpen(localStorageOrNull()));
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -729,6 +731,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
     unplacedIdeas,
     history: scheduler.status?.history ?? null,
   }) : null, [finalMock, scheduler.status, project, pending.rows, view, now, previewHits.hits, unplacedIdeas]);
+  const groupsExtra = useMemo(() => ({ status: scheduler.status, projectId: project, views: view ? [view] : [], history: scheduler.status?.history ?? null }),
+    [scheduler.status, project, view]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
   // A "no Overlord" note is out of date as soon as one appears or the project changes.
   useEffect(() => setAskNote(note => note?.error ? null : note), [overlord?.id]);
@@ -756,7 +760,10 @@ export function ShellV2Timeline({ project }: { project: string }) {
       : null,
     [ganttActive, viewMode, featurePick, features.shown, features.quiet],
   );
-  const featureWorkId = resolveFeatureWorkId(pickedFeatureRow);
+  const pickedPart = ganttActive && featurePick ? featurePart : null;
+  const featureWorkId = pickedPart
+    ? pickedFeatureRow?.workIds?.find(id => same(id, pickedPart.unit)) ?? null
+    : resolveFeatureWorkId(pickedFeatureRow);
   const boardPickWorkId = !ganttActive && viewMode === "board" && boardPick
     ? board.lanes.flatMap(l => [...l.active, ...l.blocked, ...l.coming]).find(item => item.key === boardPick)?.workId ?? null
     : null;
@@ -769,7 +776,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const hasActivePick = (ganttActive || viewMode === "features") ? featurePick !== null
     : viewMode === "board" ? boardPick !== null
     : selection.kind !== "project";
-  const pickedFeatureName = pickedFeatureRow?.name;
+  const pickedFeatureName = pickedPart?.title ?? pickedFeatureRow?.name;
   const lastPublishedWorkId = useRef<string | null | undefined>(undefined);
   const lastPublishedTitle = useRef<string | undefined>(undefined);
   const lastProjectRef = useRef(project);
@@ -969,6 +976,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view="final-mock">
       <FeatureGantt
         timing={timing}
+        groupsExtra={groupsExtra}
         projectName={view?.team.name ?? ""}
         projectId={project}
         live={gate.known}
@@ -976,7 +984,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         now={now}
         asOfMs={scheduler.status ? scheduler.loadedAt : null}
         selectedKey={featurePick}
-        onSelect={setFeaturePick}
+        onSelect={(key, part) => { setFeaturePick(key); setFeaturePart(part ?? null); }}
         onAskOverlord={askOverlordDirect}
         onOpenDecide={openDecide}
         onOpenTry={() => openAgent("station:try")}

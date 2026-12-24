@@ -116,7 +116,11 @@ export type SchedulerPromise = {
   landing?: string; landedSha?: string; landedAt?: string;
 };
 /** Optional read model: next open units per lane, keyed "<project>/<lane>" (docs/lanes/<lane>/TASKS.json), capped server-side. */
-export type SchedulerLaneNextUnit = { id: string; goal: string; status: string; dependsOn?: string[] };
+export type SchedulerLaneNextUnit = {
+  id: string; goal: string; status: string; dependsOn?: string[];
+  /** The feature this unit is a piece of, and the branch it is built on, as recorded in TASKS.json. */
+  feature?: string; branch?: string;
+};
 /** Optional read model: blocked units per lane, keyed like laneNext, capped at 10; laneBlockedTotal holds the uncapped count per key. */
 export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; needsOwner?: boolean };
 /** Optional read model: read-only timeline unit history from agent logs and git merges (server/timeline-history.mjs). */
@@ -146,6 +150,8 @@ export type TimelineHistory = { generatedAt: number; units: TimelineHistoryUnit[
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
+  /** Finished and blocked units that name a feature, keyed like laneNext. Not work to do: only a feature's pieces read them. */
+  laneFeatureUnits?: Record<string, SchedulerLaneNextUnit[]>;
   laneBlocked?: Record<string, SchedulerLaneBlockedUnit[]>;
   laneBlockedTotal?: Record<string, number>;
   history?: TimelineHistory | null;
@@ -188,6 +194,25 @@ function parsePromises(raw: unknown): SchedulerPromise[] | undefined {
   return out;
 }
 
+/** Read a list of units per lane, dropping entries without an id or goal and wrong-typed optional fields. */
+function parseLaneUnits(raw: unknown): Record<string, SchedulerLaneNextUnit[]> {
+  const out: Record<string, SchedulerLaneNextUnit[]> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [lane, units] of Object.entries(raw)) {
+    const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneNextUnit => !!u && typeof u.id === "string"
+      && typeof u.goal === "string").map(u => {
+        const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter((d): d is string => typeof d === "string" && !!d.trim()).map(d => d.trim()) : [];
+        const feature = str(u.feature)?.trim(), branch = str(u.branch)?.trim();
+        return {
+          id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo",
+          ...(dependsOn.length ? { dependsOn } : {}), ...(feature ? { feature } : {}), ...(branch ? { branch } : {}),
+        };
+      }) : [];
+    if (kept.length) out[lane] = kept;
+  }
+  return out;
+}
+
 /** Tolerant read of a /scheduler/status body; null when it is not one. */
 export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   const b = body as { projects?: unknown; work?: unknown } | null;
@@ -197,21 +222,8 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
     && typeof w.lane === "string" && typeof w.state === "string");
   const promises = parsePromises((body as { promises?: unknown }).promises);
   const stopped = (body as { workStopped?: { since?: unknown; left?: unknown } | null }).workStopped;
-  const rawNext = (body as { laneNext?: unknown }).laneNext;
-  const laneNext: Record<string, SchedulerLaneNextUnit[]> = {};
-  if (rawNext && typeof rawNext === "object" && !Array.isArray(rawNext)) {
-    for (const [lane, units] of Object.entries(rawNext)) {
-      const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneNextUnit => !!u && typeof u.id === "string"
-        && typeof u.goal === "string").map(u => {
-          const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter((d): d is string => typeof d === "string" && !!d.trim()).map(d => d.trim()) : [];
-          return {
-            id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo",
-            ...(dependsOn.length ? { dependsOn } : {}),
-          };
-        }) : [];
-      if (kept.length) laneNext[lane] = kept;
-    }
-  }
+  const laneNext = parseLaneUnits((body as { laneNext?: unknown }).laneNext);
+  const laneFeatureUnits = parseLaneUnits((body as { laneFeatureUnits?: unknown }).laneFeatureUnits);
   const rawBlocked = (body as { laneBlocked?: unknown }).laneBlocked;
   const laneBlocked: Record<string, SchedulerLaneBlockedUnit[]> = {};
   if (rawBlocked && typeof rawBlocked === "object" && !Array.isArray(rawBlocked)) {
@@ -233,6 +245,7 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
     projects, work,
     ...(promises?.length ? { promises } : {}),
     ...(Object.keys(laneNext).length ? { laneNext } : {}),
+    ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}),
     ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
     ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
     ...(history !== undefined ? { history } : {}),

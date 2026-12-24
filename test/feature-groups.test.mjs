@@ -1,0 +1,254 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
+import { groupCategory, groupFeatures } from "../src/featureGroups.ts";
+
+const P = "site";
+const now = Date.parse("2026-12-24T20:00:00Z");
+const ago = (h) => now - h * 3_600_000;
+const iso = (ms) => new Date(ms).toISOString();
+const wt = (unit) => `/home/x/.vibesquad/worktrees/${P}/${unit}`;
+const worker = (id, labels = {}, over = {}) => ({
+  agent: { id, status: "running", title: null, createdAt: iso(ago(5)), updatedAt: iso(now), labels: { profile: "Implement", ...labels }, cwd: "/x", ...over },
+  kind: "worker", agentType: "implement", attention: null,
+});
+const work = (workId, state, over = {}) => ({ workId, project: P, lane: "core", state, ...over });
+const promise = (id, title, over = {}) => ({ project: P, lane: "core", proposalId: id, title, revision: 1, state: "in-progress", workIds: [], ...over });
+const unit = (name, over = {}) => ({ unit: name, feature: null, kind: null, writerStartAt: ago(9), lastEventAt: ago(3), landedAt: null, landedSha: null, ...over });
+
+function build({ members = [], lanes, history = [], ...status } = {}) {
+  const defs = lanes ?? [{ id: "core", name: "Core" }];
+  const feed = {
+    projectId: P, pending: [], now,
+    status: { projects: {}, work: [], ...status, history: { generatedAt: now, units: history } },
+    history: { generatedAt: now, units: history },
+    views: [{ team: { id: P, lanes: defs }, lanes: defs.map((lane, i) => ({ lane, members: i === 0 ? members : [] })) }],
+  };
+  const timing = buildFeatureTimelineTiming(feed);
+  return { timing, out: groupFeatures(timing, feed) };
+}
+const brief = (g) => ({ by: g.groupedBy, title: g.title, states: g.pieces.map((p) => p.state).sort() });
+
+test("empty feed gives no features and zero counts", () => {
+  const timing = buildFeatureTimelineTiming({ status: null, projectId: P, pending: [], views: [], now });
+  for (const extra of [undefined, {}, { status: null, views: [], projectId: P, history: null }]) {
+    assert.deepEqual(groupFeatures(timing, extra), { groups: [], live: [], counts: { moving: 0, frozen: 0, waiting: 0, builtNotLive: 0, planned: 0 }, pieceTotal: 0 });
+  }
+});
+
+test("one feature label on three worktrees is one feature of three pieces", () => {
+  const { timing, out } = build({ members: [
+    worker("a", { feature: "New Timeline" }, { cwd: wt("tl-page") }),
+    worker("b", { feature: " new  timeline " }, { cwd: wt("tl-group") }),
+    worker("c", { feature: "New Timeline" }, { cwd: wt("tl-try"), status: "idle" }),
+  ] });
+  assert.equal(timing.timeline.shown.length, 1);
+  assert.equal(out.groups.length, 1);
+  assert.deepEqual(brief(out.groups[0]), { by: "feature", title: "New Timeline", states: ["building", "building", "idle"] });
+  assert.equal(out.groups[0].statusLine, "2 building, 1 idle");
+  assert.equal(out.pieceTotal, 3);
+  assert.deepEqual(out.counts, { moving: 1, frozen: 0, waiting: 0, builtNotLive: 0, planned: 0 });
+});
+
+test("writer, reviewer and replacement on one unit are one piece", () => {
+  const { out } = build({ members: [
+    worker("w", { feature: "Login" }, { cwd: wt("login") }),
+    worker("w2", { feature: "Login" }, { cwd: wt("login") }),
+    { ...worker("r", { feature: "Login", profile: "Review" }, { cwd: wt("login") }), agentType: "review" },
+  ] });
+  assert.equal(out.pieceTotal, 1);
+  assert.deepEqual([...out.groups[0].pieces[0].agentIds].sort(), ["r", "w", "w2"]);
+});
+
+test("a worker and its work item are one piece; a promise's work items are its pieces", () => {
+  const { out } = build({
+    promises: [promise("prop-1", "Pay by card", { workIds: ["card-form", "card-api"] })],
+    work: [
+      work("card-form", "running", { nextAction: "Build the form", dispatch: { attempts: [{ ts: iso(ago(1)), outcome: "written", agentId: "a" }] } }),
+      work("card-api", "running", { nextAction: "Build the API", dispatch: { attempts: [{ ts: iso(ago(1)), outcome: "written", agentId: "b" }] } }),
+    ],
+    members: [worker("a", { unit: "card-form" }), worker("b", { unit: "card-api" })],
+  });
+  assert.equal(out.groups.length, 1);
+  assert.deepEqual(brief(out.groups[0]), { by: "promise", title: "Pay by card", states: ["building", "building"] });
+  assert.deepEqual(out.groups[0].pieces.map((p) => p.agentIds), [["b"], ["a"]]);
+});
+
+test("promise beats a feature label that disagrees, and the bare promise is not an extra piece", () => {
+  const { out } = build({
+    promises: [promise("prop-1", "Pay by card")],
+    members: [worker("a", { "vs.promise-ref": "proposal:prop-1", feature: "Something else" }, { cwd: wt("card") })],
+  });
+  assert.equal(out.groups.length, 1);
+  assert.deepEqual(brief(out.groups[0]), { by: "promise", title: "Pay by card", states: ["building"] });
+});
+
+test("similar wording never groups, and lane-mates are separate features", () => {
+  const { out } = build({
+    members: [worker("a", { feature: "Timeline" }, { cwd: wt("t1") }), worker("b", { feature: "Timeline page" }, { cwd: wt("t2") })],
+    laneNext: { [`${P}/core`]: [{ id: "revamp-home", goal: "Revamp home", status: "todo" }, { id: "revamp-try", goal: "Revamp try", status: "todo" }] },
+  });
+  assert.equal(out.groups.length, 4);
+  assert.deepEqual(out.groups.map((g) => g.groupedBy), ["feature", "feature", "plan", "plan"]);
+  assert.deepEqual(out.counts, { moving: 2, frozen: 0, waiting: 0, builtNotLive: 0, planned: 2 });
+});
+
+test("history adds the built and live units of a feature on the page; a landed feature goes to live", () => {
+  const { out } = build({
+    members: [worker("a", { feature: "Gallery" }, { cwd: wt("g-now") })],
+    history: [
+      unit("g-now", { feature: "Gallery" }),
+      unit("g-built", { feature: "Gallery", builtAt: ago(3) }),
+      unit("g-live", { feature: "gallery", landedAt: ago(30), landedSha: "a".repeat(40), lastEventAt: ago(31), writerStartAt: ago(40) }),
+      unit("g-check", { feature: "Gallery", nothingToLand: true }),
+      unit("done", { feature: "Dark mode", landedAt: ago(2), landedSha: "b".repeat(40) }),
+    ],
+  });
+  assert.deepEqual(brief(out.groups[0]), { by: "feature", title: "Gallery", states: ["building", "built", "live"] });
+  assert.equal(out.groups[0].builtCount, 2);
+  assert.equal(out.groups.length, 1);
+  assert.deepEqual(out.live.map((g) => [g.title, g.statusLine, g.live]), [["Dark mode", "Live", true]]);
+});
+
+test("a feature with only built units reads as built, not live, one piece per unit", () => {
+  const { out } = build({ history: [unit("a1", { feature: "Usage", builtAt: ago(3) }), unit("a2", { feature: "Usage", builtAt: ago(4) })] });
+  assert.equal(out.groups.length, 1);
+  assert.equal(out.groups[0].statusLine, "All built, not live yet");
+  assert.deepEqual(out.groups[0].pieces.map((p) => p.rowKey), ["feat:usage", "feat:usage"]);
+  assert.equal(out.counts.builtNotLive, 1);
+});
+
+test("idle workers show only with a recorded label, a visible lane and recent activity", () => {
+  const idle = (id, labels, over = {}) => worker(id, labels, { status: "idle", updatedAt: iso(ago(4)), ...over });
+  const { out } = build({ members: [
+    idle("plain", {}), idle("treeonly", {}, { cwd: wt("tree") }), idle("labelled", { feature: "Search" }, { cwd: wt("search") }),
+    idle("ancient", { feature: "Old thing" }, { updatedAt: iso(ago(24 * 10)) }),
+  ] });
+  assert.deepEqual(out.groups.map(brief), [{ by: "feature", title: "Search", states: ["idle"] }]);
+  const hidden = build({ lanes: [{ id: "core", name: "Core", hidden: true }], members: [idle("labelled", { feature: "Search" })] });
+  assert.equal(hidden.out.groups.length, 0);
+});
+
+test("an idle worker on a planned unit joins it rather than doubling it", () => {
+  const { out } = build({
+    laneNext: { [`${P}/core`]: [{ id: "search-box", goal: "Search box", status: "todo" }] },
+    members: [worker("a", { unit: "search-box" }, { status: "idle", updatedAt: iso(ago(1)) })],
+  });
+  assert.equal(out.pieceTotal, 1);
+  assert.deepEqual(brief(out.groups[0]), { by: "plan", title: "Search box", states: ["idle"] });
+});
+
+test("an owner ask on one of several units keeps the feature waiting and is counted once", () => {
+  const asking = worker("b", { feature: "Shop" }, { cwd: wt("s2"), status: "idle" });
+  asking.attention = { tone: "permission", reason: "Pick a colour" };
+  const { timing, out } = build({ members: [worker("a", { feature: "Shop" }, { cwd: wt("s1") }), asking] });
+  assert.equal(timing.timeline.shown[0].state, "needs-owner");
+  assert.deepEqual(brief(out.groups[0]).states, ["building", "waiting"]);
+  assert.equal(groupCategory(out.groups[0]), "waiting");
+  assert.deepEqual(out.counts, { moving: 0, frozen: 0, waiting: 1, builtNotLive: 0, planned: 0 });
+});
+
+test("without the feed the rows still show, one piece each", () => {
+  const { timing } = build({ members: [worker("a", { feature: "Shop" }, { cwd: wt("s1") }), worker("b", { feature: "Shop" }, { cwd: wt("s2") })] });
+  const out = groupFeatures(timing);
+  assert.equal(out.pieceTotal, 1);
+  assert.equal(out.groups[0].groupedBy, "feature");
+});
+
+test("order: moving, frozen or waiting, begun, built, not started; the same whatever order the workers arrive in", () => {
+  const members = [worker("m2", { feature: "Zebra" }, { cwd: wt("z") }), worker("m1", { feature: "Apple" }, { cwd: wt("a") }),
+    worker("i", { feature: "Idle one" }, { cwd: wt("i"), status: "idle" })];
+  const rest = {
+    history: [unit("b", { feature: "Built one", builtAt: ago(3) })],
+    work: [work("held-1", "held", { heldAt: iso(ago(1)), nextAction: "Held one" })],
+    laneNext: { [`${P}/core`]: [{ id: "later", goal: "Later", status: "todo" }, { id: "after", goal: "After", status: "todo" }] },
+  };
+  const titles = (ms) => build({ members: ms, ...rest }).out.groups.map((g) => g.title);
+  assert.deepEqual(titles(members), ["Apple", "Zebra", "Held one", "Idle one", "Built one", "Later", "After"]);
+  assert.deepEqual(titles([...members].reverse()), titles(members));
+});
+
+test("counts add up to the features and use groupCategory", () => {
+  const { out } = build({ members: [worker("a", { feature: "A" }), worker("b", { feature: "B" })], history: [unit("c", { feature: "C", builtAt: ago(2) })] });
+  assert.equal(Object.values(out.counts).reduce((a, b) => a + b, 0), out.groups.length);
+  for (const [k, v] of Object.entries(out.counts)) assert.equal(out.groups.filter((g) => groupCategory(g) === k).length, v);
+});
+
+// --- Features recorded in the lane's plan (TASKS.json) ---
+const plan = (id, status, over = {}) => ({ id, goal: `Goal ${id}`, status, feature: "New look", ...over });
+const lane = (...units) => ({ [`${P}/core`]: units });
+const only = (out) => { assert.equal(out.groups.length, 1, JSON.stringify(out.groups.map(brief))); return out.groups[0]; };
+const stateOf = (g) => Object.fromEntries(g.pieces.map((p) => [p.title, p.state]));
+
+test("plan units with one feature are one row: finished fills it, running with nobody on it is idle, todo is not started", () => {
+  const { out } = build({
+    laneNext: lane(plan("a", "running"), plan("b", "todo", { feature: " new  LOOK " }), plan("other", "todo", { feature: "New look 2" })),
+    laneFeatureUnits: lane(plan("c", "done"), plan("d", "blocked")),
+  });
+  const g = out.groups.find((x) => x.key === "feature:new look");
+  assert.equal(out.groups.length, 2, "a similar title stays its own feature");
+  assert.deepEqual(stateOf(g), { "Goal a": "idle", "Goal b": "notStarted", "Goal c": "built", "Goal d": "frozen" });
+  assert.equal(g.builtCount, 1);
+  assert.equal(out.counts.moving, 0, "a running unit without a worker is not moving");
+});
+
+test("a finished unit is live only when history has its landing, by unit id or branch", () => {
+  const { out } = build({
+    laneNext: lane(plan("a", "todo")),
+    laneFeatureUnits: lane(plan("c", "done", { branch: "br-c" }), plan("d", "done", { branch: "br-d" })),
+    history: [unit("br-c", { landedAt: ago(30), landedSha: "a".repeat(40) }), unit("br-d", { landedAt: ago(30), builtAt: ago(3), landedSha: "b".repeat(40) })],
+  });
+  assert.deepEqual(stateOf(only(out)), { "Goal a": "notStarted", "Goal c": "live", "Goal d": "built" });
+});
+
+test("finished units alone never add a row, and units without a feature behave as before", () => {
+  assert.equal(build({ laneFeatureUnits: lane(plan("c", "done")) }).out.pieceTotal, 0);
+  const { out } = build({ laneNext: lane(plan("x", "running", { feature: undefined }), plan("y", "todo", { feature: undefined })) });
+  assert.deepEqual(out.groups.map(brief), [{ by: "plan", title: "Goal y", states: ["notStarted"] }]);
+});
+
+test("a worker joins a unit by worktree, branch label or unit label, and the plan's feature beats its own label", () => {
+  for (const [labels, over] of [[{}, { cwd: wt("br-a") }], [{ branch: "br-a" }, {}], [{ unit: "br-a" }, {}], [{ unit: "a" }, {}], [{ feature: "Wireframe page" }, { cwd: wt("br-a") }]]) {
+    const { out } = build({ members: [worker("w", labels, over)], laneNext: lane(plan("a", "running", { branch: "br-a" }), plan("b", "running", { branch: "br-b" })) });
+    const g = only(out);
+    assert.deepEqual(stateOf(g), { "Goal a": "building", "Goal b": "idle" }, JSON.stringify(labels));
+    assert.deepEqual(g.pieces.find((p) => p.title === "Goal a").agentIds, ["w"]);
+  }
+});
+
+test("a similar branch, or a branch two units share, joins nothing", () => {
+  const { out } = build({
+    members: [worker("w", {}, { cwd: wt("br-a-2") }), worker("s", {}, { cwd: wt("shared") })],
+    laneNext: lane(plan("a", "running", { branch: "br-a" }), plan("b", "running", { branch: "shared" }), plan("c", "running", { branch: "shared" })),
+  });
+  assert.deepEqual(stateOf(out.groups.find((g) => g.title === "New look")), { "Goal a": "idle", "Goal b": "idle", "Goal c": "idle" });
+  assert.equal(out.groups.length, 3);
+});
+
+test("a check on a planned branch belongs to that unit; a parked worker does not undo a finished one", () => {
+  const check = { ...worker("r", { feature: "Checks", profile: "Review" }, { cwd: wt("br-a") }), agentType: "review" };
+  const parked = worker("p", { feature: "Old name" }, { cwd: wt("br-c"), status: "idle", updatedAt: iso(ago(1)) });
+  const { out } = build({ members: [check, parked], laneNext: lane(plan("a", "running", { branch: "br-a" })),
+    laneFeatureUnits: lane(plan("c", "done", { branch: "br-c" })), history: [unit("br-c", { landedAt: ago(20), landedSha: "c".repeat(40) })] });
+  assert.deepEqual(stateOf(only(out)), { "Goal a": "building", "Goal c": "live" });
+});
+
+test("a plan feature joins a matching worker label and a matching promise title", () => {
+  const label = build({ members: [worker("w", { feature: "new look" }, { cwd: wt("extra") })], laneNext: lane(plan("a", "todo")) });
+  assert.deepEqual(brief(only(label.out)).states, ["building", "notStarted"]);
+  const promised = build({ promises: [promise("prop-1", "New Look")], laneNext: lane(plan("a", "todo"), plan("b", "running")), laneFeatureUnits: lane(plan("c", "done")) });
+  assert.deepEqual(brief(only(promised.out)), { by: "promise", title: "New Look", states: ["built", "idle", "notStarted"] });
+});
+
+test("history that labels a planned unit's branch otherwise does not add a second row", () => {
+  const { out } = build({ laneNext: lane(plan("a", "running", { branch: "br-a" })), history: [unit("br-a", { feature: "Gallery page", builtAt: ago(3) })] });
+  assert.deepEqual(brief(only(out)), { by: "feature", title: "New look", states: ["idle"] });
+});
+
+test("one id in two lanes stays two units, and a hidden lane's units join a feature but never add one", () => {
+  const lanes = [{ id: "core", name: "Core" }, { id: "ui", name: "UI" }, { id: "back", name: "Back", hidden: true }];
+  const two = build({ lanes, laneNext: { [`${P}/core`]: [plan("same", "todo")], [`${P}/ui`]: [plan("same", "todo")], [`${P}/back`]: [plan("h", "todo")] } });
+  assert.equal(only(two.out).pieces.length, 3);
+  assert.equal(build({ lanes, laneNext: { [`${P}/back`]: [plan("h", "todo")] } }).out.groups.length, 0);
+});

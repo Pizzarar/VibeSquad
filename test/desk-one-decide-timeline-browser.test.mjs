@@ -200,7 +200,7 @@ test("Timeline Go to Decide: proposal row opens Decide with that proposal in vie
   await openTimelinePage(t, { items, agents, proposals }, async (page) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor({ timeout: 10_000 });
-    const row = gantt.locator('[data-feature="proposal:alpha:main:prop-alpha-1"]');
+    const row = gantt.locator(`.fg-row[data-rows*='"proposal:alpha:main:prop-alpha-1"']`);
     await row.waitFor({ timeout: 10_000 });
     await row.click();
     const goBtn = gantt.getByTestId("fg-selected").getByRole("button", { name: "Go to Decide" });
@@ -249,7 +249,7 @@ test("Timeline blocked work row renders Ask what happened (not Go to Decide)", {
   await openTimelinePage(t, { agents, work }, async (page) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor({ timeout: 10_000 });
-    const row = gantt.locator('[data-feature="work:w-blocked-only"]');
+    const row = gantt.locator(`.fg-row[data-rows*='"work:w-blocked-only"']`);
     await row.waitFor({ timeout: 10_000 });
     await row.click();
     const sel = gantt.getByTestId("fg-selected");
@@ -276,7 +276,7 @@ test("Timeline Go to Decide: row whose ask is gone opens Decide cleanly with no 
   await openTimelinePage(t, { items, agents, work }, async (page) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor({ timeout: 10_000 });
-    const row = gantt.locator('[data-feature="work:w-held-no-ask"]');
+    const row = gantt.locator(`.fg-row[data-rows*='"work:w-held-no-ask"']`);
     await row.waitFor({ timeout: 10_000 });
     await row.click();
     const goBtn = gantt.getByTestId("fg-selected").getByRole("button", { name: "Go to Decide" });

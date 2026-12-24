@@ -11,6 +11,7 @@ import test from "node:test";
 import { openTaskUnits } from "../server/idle-lane-kick.mjs";
 import * as scheduler from "../server/studio-scheduler.mjs";
 import { readOpenUnitsSync } from "../server/lane-open-units.mjs";
+import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
 
 const u = (id, status, goal = `goal ${id}`) => ({ id, status, goal });
 const tmp = p => mkdtempSync(join(tmpdir(), p));
@@ -51,6 +52,35 @@ test("cap 5 per lane; same-named lanes in different projects stay separate", () 
   assert.deepEqual(Object.keys(laneNext).sort(), ["other/art", "site/art"]);
   assert.equal(laneNext["site/art"].length, 5);
   assert.equal(laneNext["other/art"].length, 5);
+});
+
+test("a unit's feature and branch are sent; feature units pass the cap of 5, finished and blocked ones go in their own list", () => {
+  const f = (id, status, over = {}) => ({ ...u(id, status), feature: " New look ", branch: `br-${id}`, ...over });
+  const opts = setup({ web: { units: [f("done1", "done"), f("gone", "superseded"), u("plainDone", "done"), f("stuck", "blocked"),
+    ...Array.from({ length: 7 }, (_, i) => u(`p${i}`, "todo")), ...Array.from({ length: 11 }, (_, i) => f(`f${i}`, "running")), f("bad", "todo", { feature: 7, branch: null })] } });
+  const st = scheduler.schedulerStatus({ ...opts, project: "site" });
+  const next = st.laneNext["site/web"];
+  assert.deepEqual(next.map(x => x.id), [...Array.from({ length: 5 }, (_, i) => `p${i}`), ...Array.from({ length: 11 }, (_, i) => `f${i}`)]);
+  assert.deepEqual(next.at(-1), { id: "f10", goal: "goal f10", status: "running", feature: "New look", branch: "br-f10" });
+  assert.deepEqual(st.laneFeatureUnits["site/web"].map(x => [x.id, x.status, x.feature]), [["stuck", "blocked", "New look"], ["done1", "done", "New look"]]);
+  const plain = scheduler.schedulerStatus({ ...setup({ web: { units: [u("a", "todo"), u("b", "done")] } }), project: "site" });
+  assert.equal("laneFeatureUnits" in plain, false);
+});
+
+test("feature units stay bounded at 100 a lane: unfinished first, then the newest finished", () => {
+  const many = (n, status, p) => Array.from({ length: n }, (_, i) => ({ ...u(`${p}${i}`, status), feature: "F" }));
+  const get = units => { const st = scheduler.schedulerStatus({ ...setup({ web: { units } }), project: "site" }); return [st.laneNext["site/web"] ?? [], st.laneFeatureUnits?.["site/web"] ?? []]; };
+  const [next, rest] = get([...many(300, "done", "d"), ...many(60, "running", "r")]);
+  assert.deepEqual([next.length, rest.length, rest.at(-1).id], [60, 40, "d299"]);
+  const [full, none] = get([...many(300, "todo", "t"), ...many(5, "done", "d")]);
+  assert.deepEqual([full.length, none.length], [100, 0]);
+});
+
+test("the page reads feature, branch and laneFeatureUnits, dropping wrong types", () => {
+  const read = parseSchedulerStatus({ work: [], laneNext: { "site/web": [{ id: "a", goal: "g", status: "TODO", feature: " New look ", branch: "b" }, { id: "b", goal: "g", feature: 3, branch: {} }] },
+    laneFeatureUnits: { "site/web": [{ id: "c", goal: "g", status: "done", feature: "New look" }, null, { id: 4 }], "site/x": "no" } });
+  assert.deepEqual(read.laneNext["site/web"], [{ id: "a", goal: "g", status: "todo", feature: "New look", branch: "b" }, { id: "b", goal: "g", status: "todo" }]);
+  assert.deepEqual(read.laneFeatureUnits, { "site/web": [{ id: "c", goal: "g", status: "done", feature: "New look" }] });
 });
 
 test("missing, malformed or all-closed TASKS.json: no throw, lane omitted", () => {

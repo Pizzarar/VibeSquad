@@ -31,26 +31,53 @@ export function noteOrigin(featureKey: string): FeatureOrigin | null {
   return origins.get(featureKey) ?? null;
 }
 
+/** The Timeline feature (and the piece picked in it, if any) each Feature page was opened from. One timeline row can sit in several features. */
+const openedFrom = new Map<string, { group: string; piece: string | null }>();
+export function noteOpenedFrom(featureKey: string, group: string, piece: string | null): void {
+  openedFrom.set(featureKey, { group, piece });
+}
+
+/** Whether a Timeline element stands for the timeline row `key`: `data-rows` lists the rows a feature, or a fold of features, holds. */
+export function holdsRow(dataRows: string | undefined, key: string): boolean {
+  try {
+    const rows: unknown = JSON.parse(dataRows ?? "[]");
+    return Array.isArray(rows) && rows.includes(key);
+  } catch { return false; }
+}
+
 let stopPick: (() => void) | null = null;
 
 /** Picks the feature's Timeline row again once the Timeline shows. Gives up after five seconds or as soon as the owner does something. */
 export function pickOnTimeline(featureKey: string): void {
   stopPick?.();
+  const from = openedFrom.get(featureKey);
   const started = Date.now();
   let openedFold = false;
+  let openedPieces = false;
   const tick = () => {
+    if (Date.now() - started > 5_000) return stop();
     const gantt = document.querySelector('[data-testid="feature-gantt"]');
-    const row = [...(gantt?.querySelectorAll<HTMLElement>("[data-feature]") ?? [])].find(el => el.dataset.feature === featureKey);
-    if (row) {
-      stop();
-      if (row.getAttribute("aria-pressed") !== "true") row.click();
-      if (!document.activeElement || document.activeElement === document.body) row.focus();
+    if (!gantt) return;
+    // A closed fold may hold the feature. A press by script opens it for now; only the owner's own press is remembered.
+    const fold = [...gantt.querySelectorAll<HTMLElement>('[data-testid$="-fold"][aria-expanded="false"]')].find(el => holdsRow(el.dataset.rows, featureKey));
+    const rows = [...gantt.querySelectorAll<HTMLElement>("[data-feature]")].filter(el => holdsRow(el.dataset.rows, featureKey));
+    const row = rows.find(el => el.dataset.feature === from?.group) ?? (fold && !openedFold ? undefined : rows[0]);
+    if (!row) {
+      if (fold && !openedFold) { openedFold = true; fold.click(); }
       return;
     }
-    // Finished features sit in a fold that may be closed.
-    const fold = gantt?.querySelector<HTMLElement>('[data-testid="fg-finished-fold"][aria-expanded="false"]');
-    if (fold && !openedFold) { openedFold = true; fold.click(); }
-    if (Date.now() - started > 5_000) stop();
+    // A feature of several pieces opens (aria-expanded); one of a single piece is picked (aria-pressed).
+    if ((row.getAttribute("aria-expanded") ?? row.getAttribute("aria-pressed")) !== "true") { row.click(); return; }
+    let focus: HTMLElement = row;
+    if (from?.piece && row.hasAttribute("aria-expanded")) {
+      const piece = [...gantt.querySelectorAll<HTMLElement>("[data-piece]")].find(el => el.dataset.piece === from.piece);
+      const more = gantt.querySelector<HTMLElement>('.fg-all-pieces[aria-expanded="false"]');
+      if (!piece && more && !openedPieces) { openedPieces = true; more.click(); return; }
+      if (piece && piece.getAttribute("aria-pressed") !== "true") piece.click();
+      if (piece) focus = piece;
+    }
+    stop();
+    if (!document.activeElement || document.activeElement === document.body) focus.focus();
   };
   const timer = window.setInterval(tick, 60);
   const stop = () => {

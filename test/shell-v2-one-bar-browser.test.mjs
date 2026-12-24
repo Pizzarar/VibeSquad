@@ -155,14 +155,14 @@ test("Skin ON: one top bar across Timeline -> Decide -> Timeline, More actions &
     await assertOneBar("Timeline initial");
 
     // Dark theme pill check (keep dark pixels unchanged)
-    const darkPillEl = page.locator(".fg-pill:not([data-tone='frozen'])").first();
+    const darkPillEl = page.locator(".fg-seg-label:visible").first();
     await darkPillEl.waitFor({ timeout: 5000 });
     const darkPill = await darkPillEl.evaluate(el => {
       const cs = getComputedStyle(el);
       return { fg: cs.color, bg: cs.backgroundColor };
     });
-    assert.equal(darkPill.fg, "rgb(7, 4, 15)", "dark theme .fg-pill text must remain --mock-ink");
-    assert.equal(darkPill.bg, "rgb(247, 240, 255)", "dark theme .fg-pill background must remain --text");
+    assert.equal(darkPill.fg, "rgb(7, 4, 15)", "dark theme .fg-seg-label text must remain --mock-ink");
+    assert.equal(darkPill.bg, "rgb(255, 196, 108)", "dark theme .fg-seg-label of a waiting piece must sit on --amber");
 
     // Cockpit More menu exposes Project overview and project controller flip (restored from navigate menu)
     await page.getByTestId("shell-v2-mock-more-trigger").click();
@@ -289,13 +289,13 @@ test("Skin ON: one top bar across Timeline -> Decide -> Timeline, More actions &
     await page.getByTestId("shell-v2-lift-yes").click();
     await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="false"]').waitFor();
 
-    // 6. Light theme .fg-pill contrast >= 4.5:1 + screenshot
+    // 6. Light theme .fg-seg-label contrast >= 4.5:1 + screenshot
     await page.evaluate(() => {
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "light" }));
       document.documentElement.setAttribute("data-theme", "light");
     });
     await page.waitForTimeout(250);
-    const lightPillEl = page.locator(".fg-pill:not([data-tone='frozen'])").first();
+    const lightPillEl = page.locator(".fg-seg-label:visible").first();
     await lightPillEl.waitFor({ timeout: 5000 });
     const lightPill = await lightPillEl.evaluate(el => {
       const cs = getComputedStyle(el);
@@ -306,7 +306,7 @@ test("Skin ON: one top bar across Timeline -> Decide -> Timeline, More actions &
     const bgRgb = parseRgb(lightPill.bg);
     assert.ok(fgRgb && bgRgb, `could not parse pill colors: ${JSON.stringify(lightPill)}`);
     const ratio = contrastRatio(fgRgb, bgRgb);
-    assert.ok(ratio >= 4.5, `light theme .fg-pill (${lightPill.text}) contrast must be >= 4.5:1, got ${ratio.toFixed(2)} (${lightPill.fg} on ${lightPill.bg})`);
+    assert.ok(ratio >= 4.5, `light theme .fg-seg-label (${lightPill.text}) contrast must be >= 4.5:1, got ${ratio.toFixed(2)} (${lightPill.fg} on ${lightPill.bg})`);
     await page.screenshot({ path: join(shotsDir, "timeline-light-1920x1040.png"), animations: "disabled" });
 
     // 7. 1280x720 screenshots (Timeline light, Timeline dark after Decide, Decide, More)
