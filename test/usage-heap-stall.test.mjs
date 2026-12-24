@@ -671,7 +671,9 @@ test('usage warm-up: a failed warm-up rejects for its caller only; the queue and
   const home = tmp();
   await assert.rejects(warmUsageOnce({ home, now: () => { throw new Error('clock broke'); } }), /clock broke/);
   assert.equal((await getUsageAsync({ home, now: NOW, git: () => '' })).files, 0, 'missing runner folder: empty rollup, queue still works');
-  const logged = await new Promise((ok) => { startUsageWarm({ delayMs: 0, warm: async () => { throw new Error('disk gone'); }, log: ok }); });
+  const alive = setInterval(() => {}, 1000); // the warm-up timer is unref'd: it never keeps a process alive by itself
+  let logged;
+  try { logged = await new Promise((ok) => { startUsageWarm({ delayMs: 0, warm: async () => { throw new Error('disk gone'); }, log: ok }); }); } finally { clearInterval(alive); }
   assert.match(logged, /disk gone/);
   let ran = 0;
   startUsageWarm({ delayMs: 5, warm: async () => { ran += 1; } }).stop();
