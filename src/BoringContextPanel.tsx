@@ -10,11 +10,11 @@ import { DEMO } from "./demoFlag";
 import { openAgent } from "./panes";
 import type { Member } from "./teams";
 import { findPinnedTodo, type Entry } from "./Timeline";
-import { Ago, useLaneMembers } from "./ui";
+import { Ago, useLaneMembers, useTeamMembers } from "./ui";
 import { condenseReason } from "./condenseReason";
 import { glyphStatusOf } from "./attentionItems";
 import { useNowTick } from "./useNowTick";
-import { isLive } from "./pins";
+import { isLive, isWorkingAgent } from "./pins";
 import type { OpenRightDockDetail } from "./RightDock";
 import { useToolsDock } from "./chatToolsDock";
 
@@ -57,22 +57,32 @@ export function useContextPanel(): [boolean, () => void] {
 
 const TAB_FOR_DOCK: Partial<Record<string, ContextTab>> = { Changes: "Changes", Files: "Files", Terminal: "Terminal" };
 
-function WorkersTab({ agent, laneId, docked }: { agent?: PaseoAgent; laneId: string; docked?: boolean }) {
+function WorkersTab({ agent, teamId, laneId, docked }: { agent?: PaseoAgent; teamId: string; laneId: string; docked?: boolean }) {
   const laneMembers = useLaneMembers(laneId);
+  const teamMembers = useTeamMembers(teamId);
   const now = useNowTick();
+  const [showIdle, setShowIdle] = useState(false);
   const laneWorkers = useMemo(() => laneMembers.filter((m) => m.kind === "worker" && isLive(m)), [laneMembers]);
   const openIsLiveWorker = laneWorkers.some((m) => m.agent.id === agent?.id && boringWorkerIsLive(m));
   const members = laneWorkers.filter((m) => m.agent.id !== agent?.id); // the open agent is the center header, not a sibling
-  const [showIdle, setShowIdle] = useState(false);
-  const live = members.filter(boringWorkerIsLive);
-  const idleMembers = members.filter((m) => !boringWorkerIsLive(m));
+  const live = useMemo(
+    () => (docked ? teamMembers.filter(isWorkingAgent) : members.filter(boringWorkerIsLive)),
+    [docked, teamMembers, members],
+  );
+  const idleMembers = useMemo(
+    () =>
+      docked
+        ? teamMembers.filter((m) => m.kind === "worker" && isLive(m) && !isWorkingAgent(m) && m.agent.id !== agent?.id)
+        : members.filter((m) => !boringWorkerIsLive(m)),
+    [docked, teamMembers, members, agent?.id],
+  );
   const idle = idleMembers.length;
   const idleToggle = idle > 0 && (
     <button type="button" className="boring-ctx-idle-toggle" data-testid="boring-ctx-idle-toggle" aria-expanded={showIdle} onClick={() => setShowIdle((v) => !v)}>
       {showIdle ? "▾" : "▸"} {idle} idle worker{idle === 1 ? "" : "s"}
     </button>
   );
-  const idleList = showIdle && idleMembers.map((m) => renderWorker(m, agent, true, now));
+  const idleList = showIdle && idleMembers.map((m) => renderWorker(m, agent, true, now, false));
   if (live.length === 0)
     return (
       <div className="boring-ctx-list" data-testid="boring-ctx-workers">
@@ -84,14 +94,14 @@ function WorkersTab({ agent, laneId, docked }: { agent?: PaseoAgent; laneId: str
     );
   return (
     <div className="boring-ctx-list" data-testid="boring-ctx-workers">
-      {live.map((m) => renderWorker(m, agent, false, now))}
+      {live.map((m) => renderWorker(m, agent, false, now, Boolean(docked && m.agent.id === agent?.id)))}
       {idleToggle}
       {idleList}
     </div>
   );
 }
 
-function renderWorker(m: Member, agent: PaseoAgent | undefined, idle: boolean, now: number) {
+function renderWorker(m: Member, agent: PaseoAgent | undefined, idle: boolean, now: number, thisChat = false) {
   {
     {
         const glyph = boringStateGlyph(glyphStatusOf(m.agent, now), m.attention?.tone);
@@ -99,6 +109,7 @@ function renderWorker(m: Member, agent: PaseoAgent | undefined, idle: boolean, n
           <button type="button" key={m.agent.id} className={`boring-ctx-worker${idle ? " idle" : ""}`} data-testid={`boring-ctx-worker-${m.agent.id}`} onClick={() => openAgent(m.agent.id)}>
             <span className={`boring-dot st-${glyph}`} aria-hidden />
             <span className="boring-ctx-worker-name">{m.agent.title ?? m.agent.id.slice(0, 8)}</span>
+            {thisChat && <span className="boring-ctx-worker-tag muted" data-testid="boring-ctx-this-chat">this chat</span>}
             <span className="boring-ctx-worker-age muted"><Ago iso={m.agent.updatedAt} /></span>
             {(m.attention?.reason || m.agent.status === "error") && (
               <span className="boring-ctx-worker-meta" title={m.attention?.reason ?? m.agent.status}>{condenseReason(m.attention?.reason ?? m.agent.status)}</span>
@@ -269,7 +280,7 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
           : <button type="button" className="boring-ctx-collapse" data-testid="boring-context-toggle" aria-expanded title="Collapse context panel" onClick={toggle}>▶</button>}
       </div>
       <div className="boring-ctx-body" data-testid="boring-context-body">
-        {tab === "Workers" && <WorkersTab agent={agent} laneId={laneId} docked={docked} />}
+        {tab === "Workers" && <WorkersTab agent={agent} teamId={teamId} laneId={laneId} docked={docked} />}
         {!agent && (tab === "Changes" || tab === "Files" || tab === "Terminal") && (
           <div className="boring-ctx-empty" data-testid="boring-ctx-no-agent">
             <span>{tab} needs {noAgentAction?.need ?? "a running Lead or Brainstorm"}.</span>

@@ -26,7 +26,10 @@ test("the cap follows the chat, and always leaves the conversation room", () => 
 const base = { status: "running", provider: "codex", model: "gpt-6-sol", cwd: "/workspace/project" };
 const overlord = { ...base, id: "rn-overlord", title: "Overlord", labels: { team: "vibesquad", lane: "hub", role: "lead" }, lastUsage: { contextWindowUsedTokens: 48_000, inputTokens: 48_000 } };
 const workers = (running, idle = 0) => Array.from({ length: running + idle }, (_, i) => ({ ...base, id: `rn-w${i}`, title: `Worker ${i + 1} · made-up job`, status: i < running ? "running" : "idle", labels: { team: "vibesquad", lane: "hub", role: "implement" } }));
-const teams = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }] }];
+const teams = [
+  { id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "bug", name: "Bug" }] },
+  { id: "other", name: "Other", lanes: [{ id: "main", name: "Main", hub: true }] },
+];
 const entries = Array.from({ length: 40 }, (_, i) => ({ item: { type: i % 3 ? "assistant_message" : "user_message", text: `Message ${i}: a made-up line of chat that is long enough to wrap in a side column.` },
   timestamp: new Date(1700000000000 + i * 60_000).toISOString(), seqStart: i + 1 }));
 const files = n => Array.from({ length: n }, (_, i) => ({ name: `file-${String(i).padStart(2, "0")}.ts`, path: `file-${String(i).padStart(2, "0")}.ts`, kind: "file", size: 900, modifiedAt: "2026-12-01T00:00:00Z" }));
@@ -38,7 +41,7 @@ async function open(openPage, baseUrl, { viewport, skin = "final-mock", agents =
     initScript: `
       localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "${skin}"); localStorage.setItem("vs.firstRunDone", "1");
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "dark" }));
-      window.EventSource = class { constructor() { setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} }); }, 0); } close() {} };`,
+      window.EventSource = class { constructor() { setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: JSON.stringify({ kind: "connected" }) }); this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} }); }, 0); } close() {} };`,
     routeHandlers: [
       ["**/api/teams", route => route.fulfill({ json: { teams, folders: [] } })],
       [/\/__vibesquad\//, route => {
@@ -88,7 +91,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 1920, height: 108
       await settle(page);
       await page.screenshot({ path: join(shots, `workers-${name}.png`) });
       const p = await panel.boundingBox(), l = await list.boundingBox(), c = await chat.boundingBox(), b = await tools.boundingBox();
-      assert.ok(p.height < 190, `three rows take ${p.height}px`);
+      assert.ok(p.height < 230, `four rows take ${p.height}px`);
       assert.ok(l.y + l.height <= p.y + 1 && p.y + p.height <= b.y, "conversation, panel, Tools button, top to bottom");
       assert.ok(l.height > c.height * 0.4, `the conversation keeps ${l.height} of ${c.height}px`);
       assert.ok(await list.evaluate(el => el.checkVisibility({ visibilityProperty: true }) && el.scrollHeight - el.scrollTop - el.clientHeight < 2), "the newest message stays in view");
@@ -161,7 +164,7 @@ test("Tools: reading place, draft, resize, memory and Esc", { skip }, async t =>
     // A remembered height is a cap: a short list still takes only what it needs, and a file or shell uses all of it.
     await panel.getByRole("tab", { name: "Workers" }).click();
     await settle(page);
-    assert.ok(await height(panel) < 190);
+    assert.ok(await height(panel) < 230);
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
     assert.ok(await focused(tools), "Esc returns to Tools");
@@ -201,7 +204,7 @@ test("Tools: reading place, draft, resize, memory and Esc", { skip }, async t =>
 
 test("Tools: a broken saved height is ignored, empty tabs use plain words", { skip }, async t => {
   await session(t, async ({ openPage, baseUrl }) => {
-    const { page, tools, panel } = await open(openPage, baseUrl, { viewport: { width: 1440, height: 900 }, agents: [overlord] });
+    const { page, tools, panel } = await open(openPage, baseUrl, { viewport: { width: 1440, height: 900 }, agents: [{ ...overlord, status: "idle" }] });
     await page.evaluate(() => localStorage.setItem("vs.chat-tools.share", "tall"));
     await tools.click();
     assert.match(await panel.getByTestId("boring-ctx-workers-empty").innerText(), /No workers running here right now/);
@@ -212,6 +215,46 @@ test("Tools: a broken saved height is ignored, empty tabs use plain words", { sk
     await panel.getByText("file-39.ts").waitFor({ state: "attached" });
     await settle(page);
     assert.ok(await height(panel) > 200);
+  });
+});
+
+test("idea-3613: header working count and Tools > Workers list the same project set (including on Home)", { skip }, async t => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const roster = [
+      overlord, // running, hub, vibesquad (this chat)
+      { ...base, id: "rn-bug-lead", title: "Bug Lead", status: "running", labels: { team: "vibesquad", lane: "bug", role: "lead" } },
+      { ...base, id: "rn-bug-w1", title: "Bug Worker", status: "running", labels: { team: "vibesquad", lane: "bug", role: "implement" } },
+      { ...base, id: "rn-hub-idle", title: "Idle Worker", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "implement" } },
+      { ...base, id: "rn-bug-closed", title: "Closed Worker", status: "closed", labels: { team: "vibesquad", lane: "bug", role: "implement" } },
+      { ...base, id: "rn-other-run", title: "Other Project Worker", status: "running", labels: { team: "other", lane: "main", role: "implement" } },
+    ];
+    const { page, tools, panel } = await open(openPage, baseUrl, { viewport: { width: 1440, height: 900 }, agents: roster });
+    const headerLabel = page.locator(".shell-v2-right-chat-lanes");
+    await tools.click();
+    await settle(page);
+
+    const checkParity = async (where) => {
+      assert.equal((await headerLabel.innerText()).trim(), "3 agents working", where);
+      const liveRows = panel.locator('.boring-ctx-worker:not(.idle)');
+      assert.equal(await liveRows.count(), 3, `${where}: 3 live running rows in Tools > Workers`);
+      assert.equal(await panel.getByTestId("boring-ctx-worker-rn-overlord").count(), 1, `${where}: overlord listed`);
+      assert.equal(await panel.getByTestId("boring-ctx-this-chat").innerText(), "this chat", `${where}: overlord tagged this chat`);
+      assert.equal(await panel.getByTestId("boring-ctx-worker-rn-bug-lead").count(), 1, `${where}: bug lead listed`);
+      assert.equal(await panel.getByTestId("boring-ctx-worker-rn-bug-w1").count(), 1, `${where}: bug worker listed`);
+      assert.equal(await panel.getByTestId("boring-ctx-worker-rn-other-run").count(), 0, `${where}: other project excluded`);
+      assert.equal(await panel.getByTestId("boring-ctx-worker-rn-bug-closed").count(), 0, `${where}: closed excluded`);
+      assert.match(await panel.getByTestId("boring-ctx-idle-toggle").innerText(), /1 idle worker/, `${where}: idle worker folded`);
+      assert.equal(await panel.getByTestId("boring-ctx-worker-rn-hub-idle").count(), 0, `${where}: idle worker hidden behind fold`);
+    };
+
+    await checkParity("project");
+    // Switch to Home: header must still count the chat's project (3), not sum other projects (4).
+    await page.getByTestId("shell-v2-wordmark").first().click();
+    await page.waitForTimeout(200);
+    await checkParity("home");
+    // Expand idle toggle to confirm idle worker is accessible.
+    await panel.getByTestId("boring-ctx-idle-toggle").click();
+    assert.equal(await panel.getByTestId("boring-ctx-worker-rn-hub-idle").count(), 1, "idle worker visible after expand");
   });
 });
 

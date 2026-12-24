@@ -279,6 +279,12 @@ export function useLaneMembers(laneId: string): Member[] {
   return useSelect(subscribeTree, () => derived().members.filter((m) => (m.laneId ?? "").toLowerCase() === want), sameList);
 }
 
+/** One project's members from the shared derived() result, matching case-insensitively on team.id. */
+export function useTeamMembers(teamId: string): Member[] {
+  const want = teamId.toLowerCase();
+  return useSelect(subscribeTree, () => derived().members.filter((m) => (m.team?.id ?? "").toLowerCase() === want), sameList);
+}
+
 /** useSyncExternalStore with a custom equality, so a selector may build a fresh array each call. */
 export function useSelect<T>(subscribe: (l: () => void) => () => void, read: () => T, eq: (a: T, b: T) => boolean): T {
   const last = useRef<{ v: T } | null>(null);

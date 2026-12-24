@@ -22,7 +22,7 @@ import { SHELL_NAV_SELECTOR, useChatHostSpot } from "./ShellV2ChatDock";
 import { startOneChatSwap } from "./oneChatSwap";
 import { handoffMountKey } from "./oneChatHandoff";
 import { etClock, etDateTime } from "./etTime";
-import { quickBugsPinForSquad } from "./pins";
+import { isWorkingAgent, quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError } from "./shellV2RightStackLogic";
@@ -567,9 +567,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const noteFallback = target.kind !== "project-overlord" && target.note !== null;
   const laneCount = chatView?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
   const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
-  const workingCount = projectId === null
-    ? views.reduce((sum, item) => sum + liveRunning(item.running, link), 0)
-    : liveRunning(chatView?.running ?? 0, link);
+  const workingCount = liveRunning(chatView ? chatView.members.filter(isWorkingAgent).length : 0, link);
   const workingAgentsLabel = link === "up"
     ? `${workingCount} ${workingCount === 1 ? "agent" : "agents"} working`
     : "";
