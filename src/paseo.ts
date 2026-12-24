@@ -3,7 +3,7 @@ import type { ActiveTurnBehavior, PaseoAgent, PaseoWorkspace } from "./agentType
 import { applyLabelsOptimistic } from "./attentionItems";
 import { clearUnreadLocal, dismissLocal, markUnreadLocal, subscribeAttentionLocal } from "./attentionLocal";
 import { runnerSpawnRequest } from "./spawn-env";
-import { isRunnerDefinitelyRejected, isRunnerId, runnerArchive, runnerCancel, runnerListArchived, runnerSend, runnerSpawn, runnerUpdate, runnerStatusLoaded, startRunnerBridge, onRunnerStatusChange, noteLocalUpsert, noteLocalRemove } from "./runnerBridge";
+import { isRunnerDefinitelyRejected, isRunnerId, runnerArchive, runnerCancel, runnerFetchAgent, runnerListArchived, runnerQueryArchived, runnerSend, runnerSpawn, runnerUpdate, runnerStatusLoaded, startRunnerBridge, onRunnerStatusChange, noteLocalUpsert, noteLocalRemove, type ArchivedQueryOpts, type ArchivedQueryResult } from "./runnerBridge";
 export { setOptimisticConfig, clearOptimisticConfig } from "./runnerBridge";
 import { useSyncExternalStore } from "react";
 import { refreshTeams, retiredLeadTitle } from "./teams";
@@ -88,6 +88,7 @@ function set(patch: Partial<State>) {
 
 export function upsertLocalAgent(agent: PaseoAgent, removeOldId?: string) {
   noteLocalUpsert(agent, removeOldId);
+  clearLocallyDeletedArchived(agent.id);
   applyAgent(agent, removeOldId);
 }
 
@@ -114,6 +115,7 @@ export function removeLocalAgent(agentId: string) {
   clearAgentCwd(agentId);
   const archivedAgents = new Map(state.archivedAgents);
   if (existing) {
+    clearLocallyDeletedArchived(agentId);
     archivedAgents.set(agentId, {
       ...existing,
       status: "closed",
@@ -122,6 +124,92 @@ export function removeLocalAgent(agentId: string) {
   }
   state = { ...state, agents, archivedAgents };
   listeners.forEach((l) => l());
+}
+
+// Track hard-deleted archived ids locally so UI lists drop the single entry without reloading the full archived roster.
+const locallyDeletedArchived = new Set<string>();
+let archivedRev = 0;
+const archivedRevSubs = new Set<() => void>();
+const bumpArchivedRev = () => {
+  archivedRev += 1;
+  for (const l of archivedRevSubs) l();
+};
+const clearLocallyDeletedArchived = (id: string) => {
+  if (locallyDeletedArchived.delete(id)) bumpArchivedRev();
+};
+export const isLocallyDeletedArchived = (id: string): boolean => locallyDeletedArchived.has(id);
+export const getArchivedRev = (): number => archivedRev;
+export const subscribeArchivedRev = (l: () => void): (() => void) => {
+  archivedRevSubs.add(l);
+  return () => { archivedRevSubs.delete(l); };
+};
+
+export function removeLocalArchivedAgent(agentId: string): void {
+  if (!agentId) return;
+  locallyDeletedArchived.add(agentId);
+  if (state.archivedAgents.has(agentId)) {
+    const archivedAgents = new Map(state.archivedAgents);
+    archivedAgents.delete(agentId);
+    state = { ...state, archivedAgents };
+    listeners.forEach((l) => l());
+  }
+  bumpArchivedRev();
+}
+
+const archivedInFlight = new Map<string, Promise<PaseoAgent | null>>();
+const archivedMisses = new Set<string>();
+const archivedFetchSubs = new Set<() => void>();
+const notifyArchivedFetch = () => { for (const l of archivedFetchSubs) l(); };
+export const subscribeArchivedFetch = (l: () => void): (() => void) => {
+  archivedFetchSubs.add(l);
+  return () => { archivedFetchSubs.delete(l); };
+};
+
+export function getArchivedAgentStatus(agentId: string): "idle" | "loading" | "missing" | "ready" {
+  if (state.agents.has(agentId) || state.archivedAgents.has(agentId)) return "ready";
+  if (archivedInFlight.has(agentId)) return "loading";
+  if (archivedMisses.has(agentId)) return "missing";
+  return "idle";
+}
+
+/** Fetch a single agent (including archived) on demand and store the full record in state.archivedAgents. */
+export function ensureArchivedAgent(agentId: string): Promise<PaseoAgent | null> {
+  if (!agentId) return Promise.resolve(null);
+  const existing = state.agents.get(agentId) ?? state.archivedAgents.get(agentId);
+  if (existing) return Promise.resolve(existing);
+  if (DEMO || !isRunnerId(agentId) || archivedMisses.has(agentId)) return Promise.resolve(null);
+  const cur = archivedInFlight.get(agentId);
+  if (cur) return cur;
+  const p = runnerFetchAgent(agentId).then(
+    (agent) => {
+      archivedInFlight.delete(agentId);
+      if (agent) {
+        if (state.agents.has(agent.id)) {
+          notifyArchivedFetch();
+          return state.agents.get(agent.id)!;
+        }
+        clearLocallyDeletedArchived(agent.id);
+        const archivedAgents = new Map(state.archivedAgents);
+        archivedAgents.set(agent.id, agent);
+        state = { ...state, archivedAgents };
+        listeners.forEach((l) => l());
+        notifyArchivedFetch();
+        return agent;
+      }
+      archivedMisses.add(agentId);
+      notifyArchivedFetch();
+      return null;
+    },
+    () => {
+      // Transient transport/server error: do not poison archivedMisses so a retry can succeed.
+      archivedInFlight.delete(agentId);
+      notifyArchivedFetch();
+      return null;
+    },
+  );
+  archivedInFlight.set(agentId, p);
+  notifyArchivedFetch();
+  return p;
 }
 
 /**
@@ -136,6 +224,7 @@ function applyRoster(list: PaseoAgent[], archivedIds: string[], snapshot: boolea
   let agents: Map<string, PaseoAgent> | null = null;
   let archivedAgents: Map<string, PaseoAgent> | null = null;
   for (const a of list) {
+    clearLocallyDeletedArchived(a.id);
     if (sameAgent(state.agents.get(a.id), a)) continue;
     pendingAgents.delete(a.id);
     (agents ??= new Map(state.agents)).set(a.id, a);
@@ -531,6 +620,75 @@ export async function loadArchived(): Promise<void> {
     console.error("loadArchived failed", e);
     set({ archivedStatus: "error" });
   }
+}
+
+function queryDemoArchived(opts: ArchivedQueryOpts): ArchivedQueryResult {
+  const sort = opts.sort === "updated" ? "updated" : "archived";
+  const team = (opts.team ?? "").trim().toLowerCase();
+  const teamLanes = opts.teamLanes?.length ? new Set(opts.teamLanes.map((s) => s.trim().toLowerCase()).filter(Boolean)) : null;
+  const lanes = opts.lane?.length ? new Set(opts.lane.map((s) => s.trim().toLowerCase()).filter(Boolean)) : null;
+  const qTerms = (opts.q ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const since = opts.since != null && Number.isFinite(opts.since) ? opts.since : NaN;
+  const until = opts.until != null && Number.isFinite(opts.until) ? opts.until : NaN;
+  const hasSince = Number.isFinite(since);
+  const hasUntil = Number.isFinite(until);
+  const offset = Math.max(0, opts.offset ?? 0);
+  const limit = opts.limit != null && Number.isFinite(opts.limit) ? Math.min(200, Math.max(0, opts.limit)) : 50;
+  const matched: PaseoAgent[] = [];
+  for (const a of demoArchived().values()) {
+    if (!a.archivedAt || isLocallyDeletedArchived(a.id)) continue;
+    const lb = (a.labels ?? {}) as Record<string, string>;
+    if (team || lanes || teamLanes) {
+      const aTeam = String(lb.team ?? "").trim().toLowerCase();
+      const aLane = String(lb.lane || lb.lead || "").trim().toLowerCase();
+      if (lanes) {
+        if ((team && aTeam !== team) || !lanes.has(aLane)) continue;
+      } else if (team) {
+        if (aTeam !== team && !(aTeam === "" && teamLanes?.has(aLane))) continue;
+      } else if (teamLanes && !teamLanes.has(aLane)) continue;
+    }
+    if (hasSince || hasUntil) {
+      const t = a.updatedAt ? Date.parse(a.updatedAt) : NaN;
+      if (!Number.isFinite(t)) {
+        if (!opts.includeUndated) continue;
+      } else {
+        if (hasSince && t < since) continue;
+        if (hasUntil && t >= until) continue;
+      }
+    }
+    if (qTerms.length) {
+      const hay = [a.title, a.id, a.model, a.provider, a.cwd, ...Object.entries(lb).map(([k, v]) => `${k}=${v}`)]
+        .filter(Boolean)
+        .join("\n")
+        .toLowerCase();
+      if (!qTerms.every((t) => hay.includes(t))) continue;
+    }
+    matched.push(a);
+  }
+  const tsOf = (a: PaseoAgent) => {
+    const raw = sort === "updated" ? (a.updatedAt ?? a.archivedAt) : a.archivedAt;
+    const t = raw ? Date.parse(raw) : NaN;
+    return Number.isFinite(t) ? t : 0;
+  };
+  matched.sort((a, b) => (tsOf(b) - tsOf(a)) || b.id.localeCompare(a.id));
+  const slice = matched.slice(offset, offset + limit);
+  const hasMore = offset + slice.length < matched.length;
+  return { agents: slice, total: matched.length, hasMore, nextOffset: hasMore ? offset + slice.length : null };
+}
+
+/** Query a slim, filtered, newest-first page of archived agents on demand (never loads the full archive). */
+export async function queryArchived(opts: ArchivedQueryOpts = {}): Promise<ArchivedQueryResult> {
+  if (DEMO) return queryDemoArchived(opts);
+  const res = await runnerQueryArchived(opts);
+  if (!locallyDeletedArchived.size) return res;
+  return { ...res, agents: res.agents.filter((a) => !locallyDeletedArchived.has(a.id)) };
+}
+
+/** Tiny existence check for emptyWorkspace/first-run (limit=0, no records transferred). */
+export async function hasAnyArchived(): Promise<boolean> {
+  if (DEMO) return demoArchived().size > 0;
+  const res = await queryArchived({ slim: true, limit: 0 });
+  return res.total > 0 || res.agents.length > 0;
 }
 
 /** Workspaces are not registered anywhere any more (a cwd is enough): nothing to archive. */

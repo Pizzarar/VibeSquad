@@ -7,7 +7,9 @@
 import { useSyncExternalStore } from "react";
 import { isRetiredAgent } from "./identity";
 import { closeTab, getPanes, openAgent, openAgentInTab, resolveTabKind, subscribePanes, toggleSplit } from "./panes";
-import { getPaseoState, subscribePaseo } from "./paseo";
+import { DEMO } from "./demoFlag";
+import { ensureArchivedAgent, getPaseoState, subscribePaseo } from "./paseo";
+import { isRunnerId } from "./runnerBridge";
 import { openPin } from "./PinGrid";
 import { focusDrawerOpen, hubOpenAgent } from "./ctxMenuLogic";
 import { isLiveUrlAgent, levelUp, loadSavedFocus, planRestore, reconcilePinFocus, saveFocus, savedFocusForUrl, startsOnGrid } from "./pinFocusLogic";
@@ -387,20 +389,29 @@ export function focusComposerSoon(agentId: string) {
 
 // ── Reload restore: the focused pin comes back; a stale ?agent= never leaves an empty rail ──────
 let restored = typeof location === "undefined";
+let urlAgentLookupDone = false;
 function tryRestore() {
   if (restored) return;
   const ps = getPaseoState();
   // R6-1: wait for the whole first roster snapshot, not "connected with one agent": the stream opens before the
   // snapshot, and a partial map makes a late-sorting ?agent= look stale (closeTab → Overview).
   if (!ps.rosterLoaded) return;
+  if (state.focus || resolveTabKind(initialUrlAgent)) { restored = true; return; } // Station tabs have no agent roster entry.
+  if (state.home && state.squadsHome) { restored = true; return; } // ?view=squads in the URL wins over the saved pin
+  const urlAgent = initialUrlAgent;
+  const liveRow = urlAgent ? ps.agents.get(urlAgent) : undefined;
+  const archivedRow = urlAgent ? ps.archivedAgents.get(urlAgent) : undefined;
+  if (urlAgent && !liveRow && !archivedRow && !DEMO && isRunnerId(urlAgent) && !urlAgentLookupDone) {
+    urlAgentLookupDone = true;
+    void ensureArchivedAgent(urlAgent).then(() => tryRestore());
+    return;
+  }
   restored = true;
-  if (state.focus || resolveTabKind(initialUrlAgent)) return; // Station tabs have no agent roster entry.
-  if (state.home && state.squadsHome) return; // ?view=squads in the URL wins over the saved pin
   const savedFocus = loadSavedFocus(store);
   const saved = savedFocusForUrl(savedFocus, { team: initialUrlTeam, agent: initialUrlAgent, normal: getPref("app.vibe") === "boring" });
-  const urlAgent = initialUrlAgent;
-  const urlAgentRow = urlAgent ? ps.agents.get(urlAgent) : undefined;
-  const urlLive = !!urlAgent && isLiveUrlAgent(urlAgentRow, isRetiredAgent(urlAgentRow));
+  const urlAgentRow = liveRow ?? archivedRow;
+  // An explicit deep-link to an archived agent fetched from the runner must stay open rather than closing as stale.
+  const urlLive = !!urlAgent && (isLiveUrlAgent(liveRow, isRetiredAgent(liveRow)) || !!urlAgentRow?.archivedAt);
   let pin: Pin | undefined;
   if (saved) {
     const view = derived().views.find((v) => v.team.id === saved.squadId);

@@ -67,7 +67,55 @@ export const runnerCancel = (id: string) => post(id, "cancel").then(() => undefi
 export const runnerUnarchive = (id: string) => post(id, "unarchive").then(() => undefined);
 /** Resume a closed agent in place. Resolves the agent as it is after: still "closed" means the runner could not resume it. */
 export const runnerResume = (id: string) => post(id, "resume").then((r) => (r as { agent: PaseoAgent }).agent);
+export type ArchivedQueryOpts = {
+  slim?: boolean;
+  q?: string;
+  team?: string;
+  teamLanes?: string[];
+  lane?: string[];
+  since?: number;
+  until?: number;
+  includeUndated?: boolean;
+  sort?: "archived" | "updated";
+  limit?: number;
+  offset?: number;
+};
+
+export type ArchivedQueryResult = {
+  agents: PaseoAgent[];
+  total: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+};
+
+export function archivedQueryString(opts: ArchivedQueryOpts = {}): string {
+  const p = new URLSearchParams();
+  p.set("archived", "1");
+  if (opts.slim !== false) p.set("slim", "1");
+  if (opts.q?.trim()) p.set("q", opts.q.trim());
+  if (opts.team?.trim()) p.set("team", opts.team.trim());
+  if (opts.teamLanes?.length) p.set("teamLanes", opts.teamLanes.join(","));
+  if (opts.lane?.length) p.set("lane", opts.lane.join(","));
+  if (opts.since != null && Number.isFinite(opts.since)) p.set("since", String(opts.since));
+  if (opts.until != null && Number.isFinite(opts.until)) p.set("until", String(opts.until));
+  if (opts.includeUndated) p.set("includeUndated", "1");
+  if (opts.sort) p.set("sort", opts.sort);
+  if (opts.limit != null && Number.isFinite(opts.limit)) p.set("limit", String(opts.limit));
+  if (opts.offset != null && Number.isFinite(opts.offset)) p.set("offset", String(opts.offset));
+  return p.toString();
+}
+
 export const runnerListArchived = () => call<{ agents?: PaseoAgent[] }>("/agents?archived=1").then((r) => r.agents ?? []);
+export const runnerQueryArchived = (opts: ArchivedQueryOpts = {}): Promise<ArchivedQueryResult> =>
+  call<{ agents?: PaseoAgent[]; total?: number; hasMore?: boolean; nextOffset?: number | null }>(`/agents?${archivedQueryString(opts)}`).then((r) => {
+    const agents = r.agents ?? [];
+    return {
+      agents,
+      total: typeof r.total === "number" ? r.total : agents.length,
+      hasMore: Boolean(r.hasMore),
+      nextOffset: typeof r.nextOffset === "number" ? r.nextOffset : null,
+    };
+  });
 export const runnerFetchAgent = (id: string) => call<{ agent?: PaseoAgent }>(`/agents/${encodeURIComponent(id)}`).then((r) => r.agent ?? null);
 export const runnerArchive = (id: string) => post(id, "archive").then(() => ({ archivedAt: new Date().toISOString() }));
 /** Live model / mode / thinking change; applies from the next turn (busy = a turn is running and keeps its old settings). */

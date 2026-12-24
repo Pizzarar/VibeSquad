@@ -22,6 +22,132 @@ const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
 
 const HEARTBEAT_MS = 15000;
 
+export const SLIM_ARCHIVED_LABEL_KEYS = Object.freeze([
+  "team", "lane", "lead", "role", "topic", "ord", "job", "squad", "orphan",
+  "profile", "digestFor", "vs.parent", "paseo.parent-agent-id", "vs.inbox-card-id",
+  "vs.model", "vs.handoff-from", "vs.auto-archived", "backend",
+]);
+const SLIM_ARCHIVED_LABEL_SET = new Set(SLIM_ARCHIVED_LABEL_KEYS);
+const ARCHIVED_QUERY_KEYS = ["slim", "limit", "offset", "q", "team", "teamLanes", "lane", "since", "until", "includeUndated", "sort"];
+
+export const hasArchivedQueryParams = (searchParams) => ARCHIVED_QUERY_KEYS.some((k) => searchParams.has(k));
+
+export function slimArchivedAgent(a) {
+  const labels = {};
+  const src = a?.labels && typeof a.labels === "object" ? a.labels : null;
+  if (src) {
+    for (const [k, v] of Object.entries(src)) {
+      if (SLIM_ARCHIVED_LABEL_SET.has(k) && v !== undefined && v !== null) labels[k] = v;
+    }
+  }
+  return {
+    id: a.id,
+    provider: a.provider,
+    model: a.model ?? null,
+    cwd: a.cwd,
+    title: a.title,
+    status: a.status,
+    ...(a.createdAt ? { createdAt: a.createdAt } : {}),
+    ...(a.updatedAt ? { updatedAt: a.updatedAt } : {}),
+    archivedAt: a.archivedAt,
+    labels,
+    ...(a.backend ? { backend: a.backend } : {}),
+  };
+}
+
+const parseListParam = (raw) => {
+  if (!raw) return null;
+  const set = new Set(String(raw).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+  return set.size ? set : null;
+};
+
+/**
+ * Filter, sort (newest first), page, and optionally slim archived agents from a roster snapshot.
+ * Called only when query params are present on GET /__vibesquad/runner/agents?archived=1, keeping
+ * the bare ?archived=1 response shape unchanged.
+ */
+export function queryArchivedAgents(all, searchParams) {
+  const slim = searchParams.get("slim") === "1";
+  const sort = searchParams.get("sort") === "updated" ? "updated" : "archived";
+  const team = (searchParams.get("team") ?? "").trim().toLowerCase();
+  const teamLanes = parseListParam(searchParams.get("teamLanes"));
+  const lanes = parseListParam(searchParams.get("lane"));
+  const qTerms = (searchParams.get("q") ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const rawSince = searchParams.get("since");
+  const rawUntil = searchParams.get("until");
+  const since = rawSince != null && rawSince !== "" ? Number(rawSince) : NaN;
+  const until = rawUntil != null && rawUntil !== "" ? Number(rawUntil) : NaN;
+  const hasSince = Number.isFinite(since);
+  const hasUntil = Number.isFinite(until);
+  const includeUndated = searchParams.get("includeUndated") === "1";
+  const offset = Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0);
+  const limit = searchParams.has("limit")
+    ? Math.min(200, Math.max(0, Number.parseInt(searchParams.get("limit") ?? "50", 10) || 0))
+    : 50;
+
+  const matched = [];
+  for (let i = 0; i < all.length; i++) {
+    const a = all[i];
+    if (!a?.archivedAt) continue;
+    if (team || lanes || teamLanes) {
+      const lb = a.labels && typeof a.labels === "object" ? a.labels : {};
+      const aTeam = String(lb.team ?? "").trim().toLowerCase();
+      const aLane = String(lb.lane || lb.lead || "").trim().toLowerCase();
+      if (lanes) {
+        if ((team && aTeam !== team) || !lanes.has(aLane)) continue;
+      } else if (team) {
+        if (aTeam !== team && !(aTeam === "" && teamLanes?.has(aLane))) continue;
+      } else if (teamLanes && !teamLanes.has(aLane)) {
+        continue;
+      }
+    }
+    if (hasSince || hasUntil) {
+      const t = a.updatedAt ? Date.parse(a.updatedAt) : NaN;
+      if (!Number.isFinite(t)) {
+        if (!includeUndated) continue;
+      } else {
+        if (hasSince && t < since) continue;
+        if (hasUntil && t >= until) continue;
+      }
+    }
+    if (qTerms.length) {
+      const lb = a.labels && typeof a.labels === "object" ? a.labels : {};
+      const parts = [a.title, a.id, a.model, a.provider, a.cwd];
+      for (const [k, v] of Object.entries(lb)) parts.push(`${k}=${v}`);
+      const hay = parts.filter(Boolean).join("\n").toLowerCase();
+      let ok = true;
+      for (let j = 0; j < qTerms.length; j++) {
+        if (!hay.includes(qTerms[j])) { ok = false; break; }
+      }
+      if (!ok) continue;
+    }
+    matched.push(a);
+  }
+
+  const total = matched.length;
+  if (limit === 0) {
+    return { enabled: true, ...(slim ? { slim: true } : {}), agents: [], total, hasMore: total > offset, nextOffset: total > offset ? offset : null };
+  }
+
+  const tsOf = (a) => {
+    const raw = sort === "updated" ? (a.updatedAt ?? a.archivedAt) : a.archivedAt;
+    const t = raw ? Date.parse(raw) : NaN;
+    return Number.isFinite(t) ? t : 0;
+  };
+  matched.sort((a, b) => (tsOf(b) - tsOf(a)) || String(b.id ?? "").localeCompare(String(a.id ?? "")));
+  const slice = matched.slice(offset, offset + limit);
+  const agents = slim ? slice.map(slimArchivedAgent) : slice;
+  const hasMore = offset + slice.length < total;
+  return {
+    enabled: true,
+    ...(slim ? { slim: true } : {}),
+    agents,
+    total,
+    hasMore,
+    nextOffset: hasMore ? offset + slice.length : null,
+  };
+}
+
 /**
  * GET /__vibesquad/runner/events: SSE of roster upserts, timeline appends and status transitions (RunnerBackend.subscribeEvents).
  * The backend starts it with the full roster; the listener, heartbeat and runner stream are released when the client goes away.
@@ -97,6 +223,9 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
     if (parts[0] === "agents" && parts.length === 1 && req.method === "GET") {
       if (url.searchParams.get("archived") === "1") {
         const all = await backend.listAgents({ filter: { includeArchived: true } }).catch(() => []);
+        if (hasArchivedQueryParams(url.searchParams)) {
+          return sendJson(res, 200, queryArchivedAgents(all, url.searchParams));
+        }
         return sendJson(res, 200, { enabled: true, agents: all.filter((a) => a.archivedAt) });
       }
       const agents = await backend.listAgents().catch(() => []); // runner not started yet = no agents

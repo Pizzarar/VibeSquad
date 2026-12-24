@@ -10,7 +10,8 @@ import { type ComponentProps, memo, useCallback, useEffect, useMemo, useRef, use
 import type { PaseoAgent } from "./agentTypes";
 import type { ProviderQuotaView } from "./antigravity";
 import { dismissStaleBuild, dismissUpdateBanner, loadUpdaterStatus, setLanExposureState, setLocalAccess, setServerConfigWarnings, setStaleBuild, triggerUpdateInstall, useDeviceRole, useLocalReadOnly, useStaleBuild, useStaleBuildDismissed, useConfigWarnings, useExposedIpsStore, useUpdaterStatus } from "./userName";
-import { archiveAgent, detachAgent, getPaseoState, loadArchived, retireAgent, spawnTeamAgent, updateAgent, upsertLocalAgent, usePaseo } from "./paseo";
+import { archiveAgent, detachAgent, getPaseoState, hasAnyArchived, retireAgent, spawnTeamAgent, updateAgent, upsertLocalAgent, usePaseo } from "./paseo";
+import { dateBucketBounds, mergeArchivedMembers, useArchivedQuery } from "./archivedQuery";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { getProfilesState } from "./profiles";
 import { DEMO } from "./demoFlag";
@@ -796,16 +797,23 @@ function ArchRow({ m }: { m: Member }) {
   );
 }
 
-function ArchivedSection({ members }: { members: Member[] }) {
+function ArchivedSection({ members, total, loading, hasMore, onLoadMore }: { members: Member[]; total?: number; loading?: boolean; hasMore?: boolean; onLoadMore?: () => void }) {
+  const countLabel = hasMore && typeof total === "number" ? `${members.length} of ${total}` : `${members.length}`;
   return (
     <section className="lane archived-lane">
-      <h2>Archived ({members.length})</h2>
-      {members.length === 0 && <div className="muted small">Nothing archived for this team.</div>}
+      <h2>Archived ({countLabel})</h2>
+      {loading && members.length === 0 && <div className="muted small" role="status" data-testid="archived-loading">Loading archived agents…</div>}
+      {!loading && members.length === 0 && <div className="muted small">Nothing archived for this team.</div>}
       {[...members]
         .sort((a, b) => Date.parse(b.agent.archivedAt ?? "") - Date.parse(a.agent.archivedAt ?? ""))
         .map((m) => (
           <ArchRow key={m.agent.id} m={m} />
         ))}
+      {hasMore && onLoadMore && (
+        <button type="button" className="btn ghost small" data-testid="archived-load-more" disabled={loading} onClick={onLoadMore}>
+          {loading ? "Loading…" : `Load more archived (${members.length} of ${total ?? "?"})`}
+        </button>
+      )}
     </section>
   );
 }
@@ -1079,6 +1087,7 @@ const TeamPage = memo(function TeamPage(props: {
   query: string;
   showOld: boolean;
   archivedMembers: Member[] | null;
+  archivedMeta?: { total: number; loading: boolean; hasMore: boolean; onLoadMore: () => void };
   onAddBuddy: () => void;
   onNewAgent: () => void;
   onSettings: () => void;
@@ -1286,7 +1295,7 @@ const TeamPage = memo(function TeamPage(props: {
           </section>
         );
       })}
-      {archivedMembers && <ArchivedSection members={archivedMembers} />}
+      {archivedMembers && <ArchivedSection members={archivedMembers} {...props.archivedMeta} />}
       <LiveFolders worktrees={worktrees} />
     </div>
   );
@@ -1521,7 +1530,7 @@ function DeskPalette(props: Omit<ComponentProps<typeof CommandPaletteHost>, "car
 }
 
 export function App() {
-  const { conn, runnerConn, archivedAgents, archivedStatus, workspaces, providerUsage, agents, rosterLoaded } = usePaseo();
+  const { conn, runnerConn, archivedAgents, workspaces, providerUsage, agents, rosterLoaded } = usePaseo();
   const dot = statusDot({ runnerConn });
   const teamsVersion = useTeams();
   const { members, views } = derived();
@@ -1612,27 +1621,29 @@ export function App() {
   // handoff-flagged here, which made the coordinator think the nudge had gone out.
 
   const emptyWorkspace = hasServerTeamsSnapshot() && (getTeams().length === 0 || isExampleTeams()) && rosterLoaded
-    && agents.size === 0 && archivedStatus === "ready" && archivedAgents.size === 0;
+    && agents.size === 0;
   useEffect(() => {
     if (DEMO || isRemote() || !ownerConfirmed || deviceRole !== "owner" || !emptyWorkspace || localStorage.getItem(FIRST_RUN_DONE_KEY)) return;
     let current = true;
-    void fetchFirstRunStatus().then((status) => {
-      if (!current || !status || localStorage.getItem(FIRST_RUN_DONE_KEY)) return;
-      const roster = getPaseoState();
-      if ((getTeams().length > 0 && !isExampleTeams()) || roster.agents.size || roster.archivedAgents.size) return;
-      setFirstRunStatus(status);
-      setModal((open) => open ?? "first-run");
-    });
+    void hasAnyArchived()
+      .catch(() => false)
+      .then((anyArchived) => {
+        if (!current || anyArchived || localStorage.getItem(FIRST_RUN_DONE_KEY)) return;
+        return fetchFirstRunStatus();
+      })
+      .then((status) => {
+        if (!current || !status || localStorage.getItem(FIRST_RUN_DONE_KEY)) return;
+        const roster = getPaseoState();
+        if ((getTeams().length > 0 && !isExampleTeams()) || roster.agents.size || roster.archivedAgents.size) return;
+        setFirstRunStatus(status);
+        setModal((open) => open ?? "first-run");
+      });
     return () => { current = false; };
   }, [deviceRole, emptyWorkspace, ownerConfirmed]);
 
   useEffect(() => {
     applyUiScaleToDom(uiScale);
   }, [uiScale, chatScale]);
-
-  useEffect(() => {
-    loadArchived(); // palette + date finder search archived agents too
-  }, []);
 
   useEffect(() => {
     localStorage.setItem("vs.team", teamId);
@@ -2105,13 +2116,21 @@ export function App() {
     else if (leftPinLayout.current && !getSquadsHome()) exitSquadsHome(); // back from FULL / focus mode: land on the grid (unless SQUADS asked for Squads Home)
     leftPinLayout.current = !pinLayout;
   }, [pinLayout]);
+  const dateArchivedOpts = useMemo(
+    () => (dateGroup !== "all" && showArchived
+      ? { slim: true, ...dateBucketBounds(dateGroup), q: query.trim() || undefined, sort: "updated" as const, limit: 50 }
+      : null),
+    [dateGroup, showArchived, query],
+  );
+  const dateArchivedQuery = useArchivedQuery(dateArchivedOpts, { debounceMs: 150 });
   const dateGrouped = useMemo(() => {
     if (dateGroup === "all") return null;
-    const pool = showArchived ? [...members, ...archivedMembers] : members;
+    const archivedPool = showArchived ? mergeArchivedMembers(archivedMembers, dateArchivedQuery.members) : [];
+    const pool = showArchived ? [...members, ...archivedPool] : members;
     return pool
       .filter((m) => dateBucket(m.agent.updatedAt) === dateGroup && matchesSearch(m, query))
       .sort((a, b) => Date.parse(b.agent.updatedAt ?? "") - Date.parse(a.agent.updatedAt ?? ""));
-  }, [dateGroup, showArchived, members, archivedMembers, query]);
+  }, [dateGroup, showArchived, members, archivedMembers, dateArchivedQuery.members, query]);
   const paletteActions = useMemo(
     () => ({
       newAgent: openNewAgent,
@@ -2155,9 +2174,30 @@ export function App() {
       ),
     [members],
   );
-  const archivedForTeam = useMemo(
-    () => (showArchived && view ? archivedMembers.filter((m) => m.team.id === view.team.id && matchesSearch(m, query)) : null),
-    [showArchived, view, archivedMembers, query],
+  const teamLaneKeys = useMemo(
+    () => (view ? [...new Set((view.team.lanes ?? []).flatMap((l) => [l.id, ...(l.aliases ?? [])]).map((s) => s.toLowerCase()))] : []),
+    [view],
+  );
+  const teamArchivedOpts = useMemo(
+    () => (showArchived && view
+      ? { slim: true, team: view.team.id, teamLanes: teamLaneKeys, q: query.trim() || undefined, sort: "archived" as const, limit: 50 }
+      : null),
+    [showArchived, view, teamLaneKeys, query],
+  );
+  const teamArchivedQuery = useArchivedQuery(teamArchivedOpts, { debounceMs: 150 });
+  const archivedForTeam = useMemo(() => {
+    if (!showArchived || !view) return null;
+    const local = archivedMembers.filter((m) => m.team.id === view.team.id && matchesSearch(m, query));
+    return mergeArchivedMembers(local, teamArchivedQuery.members);
+  }, [showArchived, view, archivedMembers, teamArchivedQuery.members, query]);
+  const archivedMeta = useMemo(
+    () => ({
+      total: Math.max(teamArchivedQuery.total, archivedForTeam?.length ?? 0),
+      loading: teamArchivedQuery.loading,
+      hasMore: teamArchivedQuery.hasMore,
+      onLoadMore: teamArchivedQuery.loadMore,
+    }),
+    [teamArchivedQuery.total, teamArchivedQuery.loading, teamArchivedQuery.hasMore, teamArchivedQuery.loadMore, archivedForTeam?.length],
   );
 
   const panesNode = (withPanes || pinFocused) ? (
@@ -2517,13 +2557,21 @@ export function App() {
           {screen === "teams" && !(pinLayout && pinsHome && squadsHome) && <HubBar view={view} onOpen={onQuickStart} onConference={() => openConference()} />}
           {dateGrouped ? (
             <div className="team-body date-group-list" data-testid="roster-date-group-list">
-              {dateGrouped.length === 0 && <div className="muted">No agents active {dateGroup === "older" ? "before yesterday" : dateGroup} in any squad.</div>}
+              {showArchived && dateArchivedQuery.loading && (
+                <div className="muted small" role="status" data-testid="date-archived-loading">Loading archived agents…</div>
+              )}
+              {dateGrouped.length === 0 && !dateArchivedQuery.loading && <div className="muted">No agents active {dateGroup === "older" ? "before yesterday" : dateGroup} in any squad.</div>}
               {dateGrouped.map((m) => (
                 <div key={m.agent.id} onContextMenu={(ev) => openContextMenu(ev, agentCtxItems(m.agent, { open: () => onAgent(m.team.id, m.agent.id), split: () => openAgentInTab(m.agent.id, "right"), archive: () => void archiveAgent(m.agent.id) }))}>
                   <div className="muted small">{m.team.name}</div>
                   <AgentRow m={m} onPick={(id) => onAgent(m.team.id, id)} />
                 </div>
               ))}
+              {showArchived && dateArchivedQuery.hasMore && (
+                <button type="button" className="btn ghost small" data-testid="date-archived-load-more" disabled={dateArchivedQuery.loading} onClick={dateArchivedQuery.loadMore}>
+                  {dateArchivedQuery.loading ? "Loading…" : `Load more archived (${dateArchivedQuery.agents.length} of ${dateArchivedQuery.total})`}
+                </button>
+              )}
             </div>
           ) : pinLayout && pinsHome && squadsHome ? (
             <SquadsHome views={sidebarViews} onSelectSquad={onTeam} onOpenPin={onQuickStart} onNewSquad={openNewSquad} onOpenAgent={onAgent} />
@@ -2535,6 +2583,7 @@ export function App() {
               query={query}
               showOld={showOld}
               archivedMembers={archivedForTeam}
+              archivedMeta={archivedMeta}
               onAddBuddy={openAddBuddy}
               onNewAgent={openNewAgent}
               onSettings={openSettings}
