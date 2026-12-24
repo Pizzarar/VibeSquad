@@ -718,7 +718,7 @@ export function UsageMockView({
 
   const toolbarNote = refreshError
     ? "Could not refresh, showing the last reading"
-    : noDataCount > 0 ? `${noDataCount} without limit data` : `As of ${clockEt(now)}`;
+    : noDataCount > 0 ? `${noDataCount} ${noDataCount === 1 ? "lacks" : "lack"} limit data` : `As of ${clockEt(now)}`;
 
   const useFinished = finished !== null && (period === "week" || featureCosts.rows.length === 0);
   const known = (data.squads ?? []).map((id) => ({ id, view: views.find((v) => v.team.id.toLowerCase() === id.toLowerCase()) }));
