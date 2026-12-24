@@ -1141,3 +1141,17 @@ test("Feature page: Go to Decide opens Decide, and Back returns to the feature",
     await page.getByTestId("decide-mock-win").waitFor({ timeout: 5_000 });
   });
 });
+
+test("a built feature says when building finished, and a page never calls the project part of itself", () => {
+  const H = 60 * MIN;
+  const lead = { id: "l", title: "Lead", status: "idle", updatedAt: iso(DEMO_NOW - MIN), cwd: "/x", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } };
+  const lanes = [{ id: "vibesquad", name: "VibeSquad", hub: true }, { id: "desk", name: "Desk lane" }];
+  const view = { team: { id: "vibesquad", name: "VibeSquad", lanes }, members: [], lanes: [{ lane: lanes[0], members: [{ agent: lead, kind: "lead", agentType: "lead" }] }] };
+  const model = (status, featureKey) => buildFeatureDetailModel({ featureKey, projectId: "vibesquad", pending: [], view, now: DEMO_NOW, live: true, status: { projects: {}, work: [], ...status } });
+  const built = model({ history: { generatedAt: DEMO_NOW, units: [{ unit: "u-1", feature: "One Decide page", writerStartAt: DEMO_NOW - 5 * H, lastEventAt: DEMO_NOW - 2 * H, builtAt: DEMO_NOW - 2 * H, landedAt: null, landedSha: null }] } }, "feat:one decide page");
+  assert.equal(built.found, true);
+  assert.deepEqual(built.events.map(e => e.text), ["Finished building", "Work started"]);
+  const queued = (lane) => model({ work: [{ workId: "w-q", project: "vibesquad", lane, state: "active", nextAction: "Queued thing" }] }, "work:w-q").touchesText;
+  assert.equal(queued("vibesquad"), null);
+  assert.equal(queued("desk"), "Part of Desk.");
+});

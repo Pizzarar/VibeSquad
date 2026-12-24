@@ -33,6 +33,7 @@ import {
   type FeatureTimeline,
   type FeatureTimelineInput,
   type LandedRow,
+  NO_REASON,
 } from "./featureTimelineLogic.ts";
 import { PROVIDER_NAME, providerName } from "./roleSpawn.ts";
 import type { SchedulerPromise, SchedulerWork } from "./shellV2Logic.ts";
@@ -81,7 +82,7 @@ export function plainOwnerReason(raw: string | null | undefined, code?: string |
     const tail = clean(m[2]);
     return tail ? tail.charAt(0).toUpperCase() + tail.slice(1) : "Stopped without a plain explanation yet";
   }
-  return text || "No active retry recorded.";
+  return text && text !== NO_REASON ? text : "Nobody has picked it up again.";
 }
 
 export type EstimateBucket = "under an hour" | "tonight" | "this week" | "longer than usual" | null;
@@ -1769,7 +1770,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
         key: `gap:errored:${r.key}`,
         kind: "errored-no-retry",
         title: neverStarted ? `${r.name} not started` : `${r.name} stopped`,
-        description: rt?.plainReason ?? (r.reason ? plainOwnerReason(r.reason, r.reasonCode, { askOpen: false }) : "No active retry recorded."),
+        description: rt?.plainReason ?? (r.reason ? plainOwnerReason(r.reason, r.reasonCode, { askOpen: false }) : "Nobody has picked it up again."),
         actionLabel: "Ask what happened",
         refId: r.key,
       });

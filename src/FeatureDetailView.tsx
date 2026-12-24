@@ -268,7 +268,7 @@ export function FeatureDetailView({
   const onItSection = model.workers.length > 0 ? (
     <section key="on-it" className="fd-section" aria-labelledby="fd-sec-onit" data-testid="fd-on-it">
       <div className="fd-sec-head">
-        <h2 id="fd-sec-onit" className="mock-px">On it now</h2>
+        <h2 id="fd-sec-onit" className="mock-px">{model.workers.every(w => w.frozen) ? "Who was on it" : "On it now"}</h2>
         <span className="mock-rule" aria-hidden="true" />
       </div>
       <ul className="fd-workers">
@@ -396,6 +396,10 @@ export function FeatureDetailView({
       rightSections.push(...rest.slice(mid));
     }
   }
+  // A planned feature often has nothing recorded yet: say so instead of leaving the page blank under its steps.
+  if (leftSections.length + rightSections.length === 0 && !model.holdUp) {
+    leftSections.push(<p key="empty" className="fd-prose" data-testid="fd-empty">Nothing recorded for this one yet. Its plan, who is on it and the cost show up here once work starts.</p>);
+  }
   const hasLeft = leftSections.length > 0;
   const hasRight = rightSections.length > 0;
   const loading = scheduler.loading && !scheduler.status;
@@ -510,7 +514,7 @@ export function FeatureDetailView({
                   </p>
                 )}
               </div>
-              {model.canTryEarly && onOpenTry && !showTry && (
+              {model.canTryEarly && onOpenTry && !showTry && model.stageTone !== "done" && (
                 <button type="button" className="mock-b2 fd-try-btn" data-testid="fd-try-none" disabled>No build to try yet</button>
               )}
               {showTry && (

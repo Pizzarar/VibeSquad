@@ -291,7 +291,8 @@ test("plainOwnerReason turns raw scheduler codes into plain owner words", () => 
   assert.equal(plainOwnerReason("CUSTOM_CODE · custom plain text"), "Custom plain text");
   assert.equal(plainOwnerReason("TOTALLY_UNKNOWN_CODE"), "Stopped without a plain explanation yet");
   assert.equal(plainOwnerReason("Worker stopped responding"), "Worker stopped responding");
-  assert.equal(plainOwnerReason(""), "No active retry recorded.");
+  assert.equal(plainOwnerReason(""), "Nobody has picked it up again.");
+  assert.equal(plainOwnerReason("No reason recorded"), "Nobody has picked it up again.");
   for (const code of [
     "PROMISE_UNAUTHORIZED",
     "PROMISE_STALE",

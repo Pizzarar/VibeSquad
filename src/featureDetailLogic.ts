@@ -170,6 +170,7 @@ function buildEventsForWork(
   timing: FeatureRowTiming | undefined,
   endedAt: number | null,
   now: number,
+  builtAt: number | null = null,
 ): FeatureTimelineEvent[] {
   const todayStart = startOfTodayEtMs(now);
   const raw: { ts: number; text: string }[] = [];
@@ -225,6 +226,7 @@ function buildEventsForWork(
   if (raw.length === 0) {
     if (timing?.startedAt != null) push(timing.startedAt, "Work started");
     if (endedAt != null) push(endedAt, "Finished");
+    else if (builtAt != null) push(builtAt, "Finished building");
   }
 
   raw.sort((a, b) => b.ts - a.ts);
@@ -569,7 +571,7 @@ export function buildFeatureDetailModel(input: {
   const proposalPromises = (status?.promises ?? []).filter(p => same(p.project, projectId) && proposalIdOf(p.proposalId) === proposalId);
 
   const workers = buildWorkerItems(activeRow, timing, agentById);
-  const events = buildEventsForWork(linkedWork, timing, finishedRow?.endedAt ?? null, now);
+  const events = buildEventsForWork(linkedWork, timing, finishedRow?.endedAt ?? null, now, activeRow?.built?.lastAt ?? null);
   const spend = computeSpend(linkedWork);
 
   const laneIds = activeRow
