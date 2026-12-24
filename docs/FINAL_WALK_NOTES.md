@@ -4,15 +4,14 @@ Method: test data at 1440x900. A script clicked every visible control in the pag
 A result of "nothing happened" was read by hand. Light theme repeats the page's own clicks, not what they open.
 
 ## Walked
-Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light: page only, no clicks), Storybook, Try (playing and marking state), Wireframe (Boxes state), Feature page (3 test features: being checked, needs your OK, waiting on another), Decide.
+Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light: page only, no clicks), Storybook, Try (playing and marking state), Wireframe (Boxes state), Feature page (being checked, needs your OK, waiting on another, parked, stopped, finished, could not load), Decide.
 
 ## Not walked
-- Feature page states: parked, stopped, finished, could not load
-- Try with a new build waiting, and Try comparing two builds
 - Decide in light: most clicks came back GONE (the test data's mock stream), so only the look was checked there
 - Top bar, More menu, left project rail, Settings and the chat column
 
 ## Fixed on this branch
+- Try, new build waiting and comparing (branch hub-final-walk-try, dark and light): every button did something. In src/ShellV2TryMonitor.tsx and src/shellV2TryMonitor.css: a mark's label near the right edge was cut and now moves in; comparing now names "This build" as well as "Last build"; Play no longer stops comparing; "N landed since the last build" is now "N changes since the last build"
 - Timeline: pointing at a count (moving, frozen, waiting...) turned it violet with unreadable coloured text (1.3 to 2.4 to 1). src/featureGantt.css:102
 - Conference: with more than four models the rest were off the page and unreachable; the row now scrolls. src/ConferenceRoom.css:709
 - All station pages: "Send to lane" is now "Send to"; "No live lanes" is now "No agent chat is open". src/ShellV2StationFrame.tsx:275,311
@@ -21,6 +20,13 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 
 Branch hub-final-words, 12-24: Darkroom take states, Storybook Play from the start, Blueprint Details, the Wireframe agent brief.
 Wireframe Riff, Make, Implement and Diff were walked in dark and light: the Blueprint button now opens the Blueprint tab, and a missing mock gets a plain message.
+- Feature page, parked, stopped, finished and could not load (dark and light):
+  - "Made so far" no longer shows a commit id. src/FeatureDetailView.tsx madeSection, src/featureDetailLogic.ts
+  - Stopped reasons no longer say "branch", "merging" or "worker"; the Timeline shows the same words and they fit. PLAIN_CODE_REASON in src/featureTimelineTiming.ts. The old look and phones keep the earlier words (OLD_LOOK_CODE_REASON)
+  - A failed Park or Resume says what failed and what to do; the raw reason goes to the browser console. src/featurePageActions.ts parkFailure
+  - Could not load: a second failure now reads "Still couldn't load this feature. Check that VibeSquad is running, then try again." Before, Retry looked dead
+  - Could not load > Ask Overlord wrote "About feature work:w-layout:"; now "About a feature that would not open (its id is w-layout):". The id stays because the Overlord cannot tell which feature it is without it
+- Try compare: test/try-mock-browser.test.mjs now checks that both sides are named and that Play keeps comparing
 
 ## Left: page | click | what happens | where | suggestion
 - Home | New project | script's click timed out in both themes, cause not found | src/BoringHome.tsx:341 | click it by hand first; may be the script
@@ -48,6 +54,10 @@ Not an app bug as far as seen: Feature page > Go to Decide drew the error screen
 
 Already labelled "Coming soon": Try > Live tuning; Blueprint > Open screen.
 
+### Feature page: left
+- A reason written as free text ("Worker stopped responding") is shown as written; only known codes are reworded | plainOwnerReason, src/featureTimelineTiming.ts
+- Switching looks while a blocked item is listed keeps its earlier words until the next status update | src/ShellV2BuildTimelineStrip.tsx blockedWorkNeeds
+
 ## Old cards
 - idea-3607 Darkroom "Make the N missing": the button, the list and the confirm step work. The Painting state was not checked.
 - idea-3598 Timeline light: nothing below 4.45 to 1 at rest; the hover case is fixed; the picked row (4.32) is left.
@@ -61,6 +71,7 @@ Set WALK_PREP to open the page's tab, for example `async p=>{await p.locator('#s
 WALK_KIDS and WALK_MAX limit the clicks; WALK_THEMES=light does one theme.
 Run `npx vite build` first: the walker clicks the built pages in dist, not the source.
 Feature page: `walk.sh feature timeline-mock-gantt gantt-1440 'Unpark clears'` with WALK_SCOPE='[data-testid=feature-detail-frame]' and a WALK_PREP that goes to `agent=feature%3Awork%3Aw-layout`.
+Feature page states: `~/.vibesquad/scratch/VibeSquad/hub-final-walk-try/feature-states.sh [parked|stopped|finished|error]` (no name walks all four).
 Decide: `walk.sh decide decide-mock 'decide.*dark' 'layout, lean box'` with WALK_SCOPE='[data-testid=boring-decisions-view]' and a WALK_PREP that clicks shell-v2-decide-open.
-Try, not run yet: try-mock test "polling offers a new build", shots try-newbuild-dark (new build waiting) and try-compare-dark (comparing). Each click reloads the page and that loses the state, so WALK_PREP must set it up again (pick the older build; press Compare with last).
-False alarms: "focus only" on an already picked choice or an input; "GONE" when an earlier click changed the test data.
+Try: `~/.vibesquad/scratch/VibeSquad/hub-final-walk-try/try-new.sh` walks both states (`new` or `cmp` for one). try-shots.sh there takes the full screen and shown-mark pictures.
+False alarms: CUT lines after Full screen on Try (the picture shows it fits); "Disconnected" (test data stream); "focus only" on an already picked choice or an input; "GONE" when an earlier click changed the test data.

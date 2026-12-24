@@ -113,11 +113,22 @@ export function parkControl(status: SchedulerStatus | null, projectId: string, w
   return { action: "resume", requests: targets.flatMap(t => t.lift.map(say(RESUME_REASON))), reason };
 }
 
+/** What went wrong in plain words, and what to do. `status` is null when no answer came back. */
+function parkFailure(status: number | null): string {
+  if (status === null) return "VibeSquad didn't answer. Check that it is running, then try again.";
+  if (status === 401 || status === 403) return "This device isn't allowed to do that. Use the owner's device.";
+  if (status === 404 || status === 409) return "It changed in the meantime. Check what this page says now, then try again.";
+  return "Something went wrong in VibeSquad. Try again in a minute.";
+}
+
+/** Carries plain words for the page; the raw reason goes to the browser console only. */
+class ParkError extends Error {}
+
 /** Sends every request, then reports what failed. Work that already moved on (no longer holdable, or not held) is skipped. */
 export async function sendParkRequests(requests: readonly HoldRequest[], fetcher: typeof fetch = fetch): Promise<{ done: number; skipped: number }> {
   let done = 0;
   let skipped = 0;
-  const failed: string[] = [];
+  const failed: { status: number | null; raw: string }[] = [];
   for (const { path, body } of requests) {
     try {
       const response = await fetcher(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -127,19 +138,24 @@ export async function sendParkRequests(requests: readonly HoldRequest[], fetcher
         ? detail?.code === "NOT_HELD" || detail?.error === "work is not held"
         : detail?.error === "work cannot be held";
       if (response.status === 409 && gone) skipped += 1;
-      else failed.push(detail?.error || `request failed (${response.status})`);
+      else failed.push({ status: response.status, raw: detail?.error || `request failed (${response.status})` });
     } catch (e) {
-      failed.push(e instanceof Error ? e.message : String(e));
+      failed.push({ status: null, raw: e instanceof Error ? e.message : String(e) });
     }
   }
-  if (failed.length) throw new Error(requests.length > 1 ? `${failed.length} of ${requests.length} failed: ${failed[0]}` : failed[0]);
+  if (failed.length) {
+    console.warn("Park or Resume failed:", failed.map(f => f.raw).join("; "));
+    const some = done > 0 ? `${failed.length} of its ${requests.length} parts did not go through. ` : "";
+    throw new ParkError(some + parkFailure(failed[0].status));
+  }
   return { done, skipped };
 }
 
 async function readStatusNow(projectId: string): Promise<SchedulerStatus> {
-  const response = await fetch(`${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(projectId)}`, { cache: "no-store" });
+  const response = await fetch(`${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(projectId)}`, { cache: "no-store" })
+    .catch(() => { throw new ParkError(parkFailure(null)); });
   const status = response.ok ? parseSchedulerStatus(await response.json().catch(() => null)) : null;
-  if (!status) throw new Error("could not read the current state");
+  if (!status) throw new ParkError(parkFailure(response.ok ? 500 : response.status));
   return status;
 }
 
@@ -162,7 +178,7 @@ export function useParkAction(projectId: string, workIds: readonly string[], sco
         } else if (!fresh) error = "This can't be parked any more.";
       } else await sendParkRequests(control.requests);
     } catch (e) {
-      error = `Couldn't ${control.action} this: ${e instanceof Error ? e.message : String(e)}`;
+      error = `Couldn't ${control.action} this. ${e instanceof ParkError ? e.message : parkFailure(500)}`;
     }
     running.current = false;
     setState({ scope, busy: false, error });

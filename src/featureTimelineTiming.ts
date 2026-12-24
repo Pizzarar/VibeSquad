@@ -49,15 +49,24 @@ export const NO_GUESS_LABEL = "no guess yet";
 const PLAIN_CODE_REASON: Record<string, string> = {
   PROMISE_UNAUTHORIZED: "Waiting for your OK before it can start",
   PROMISE_STALE: "The plan changed after your OK and needs a fresh OK",
-  INTEGRATION_FOREIGN: "The shared branch moved outside this run",
-  STALE_BRANCH: "This branch fell behind and needs updating",
+  INTEGRATION_FOREIGN: "The project changed while this was being added",
+  STALE_BRANCH: "It was built on an older version and needs updating",
   RETRY_CAP: "It failed too many times and was paused",
   ORPHANED: "An older record was left behind and cleared out",
   DIRTY_CHECKOUT: "There are unsaved changes in its folder",
-  NON_FF: "This branch needs to be brought up to date before merging",
-  RECEIPT_MISMATCH: "The build check does not match the latest code",
+  NON_FF: "It needs the latest version before it can be added",
+  RECEIPT_MISMATCH: "The build check was for an older version",
   REVIEW_NOT_INDEPENDENT: "No separate reviewer was available",
   OPEN_FINDINGS: "Review left items that still need fixing",
+  SPAWN_UNCONFIRMED: "The agent may not have started properly",
+};
+
+/** The earlier wording of the codes reworded above, kept for the old look and phones. */
+const OLD_LOOK_CODE_REASON: Record<string, string> = {
+  INTEGRATION_FOREIGN: "The shared branch moved outside this run",
+  STALE_BRANCH: "This branch fell behind and needs updating",
+  NON_FF: "This branch needs to be brought up to date before merging",
+  RECEIPT_MISMATCH: "The build check does not match the latest code",
   SPAWN_UNCONFIRMED: "The worker may not have started cleanly",
 };
 
@@ -68,17 +77,18 @@ const PLAIN_REFUSAL_NO_ASK_REASON: Record<string, string> = {
 
 const RAW_REASON_CODE = /^([A-Z][A-Z0-9_]{2,})(?:\s*·\s*(.*))?$/;
 
-/** Plain owner-facing wording for a scheduler reason string/code (used by FeatureGantt only). */
-export function plainOwnerReason(raw: string | null | undefined, code?: string | null, opts?: { askOpen?: boolean }): string {
+/** Plain owner-facing wording for a scheduler reason string/code (Timeline, Feature page, blocked-work needs). */
+export function plainOwnerReason(raw: string | null | undefined, code?: string | null, opts?: { askOpen?: boolean; oldLook?: boolean }): string {
+  const reasons = opts?.oldLook ? { ...PLAIN_CODE_REASON, ...OLD_LOOK_CODE_REASON } : PLAIN_CODE_REASON;
   const noOpenAsk = opts?.askOpen === false;
   const c = clean(code);
   if (c && noOpenAsk && PLAIN_REFUSAL_NO_ASK_REASON[c]) return PLAIN_REFUSAL_NO_ASK_REASON[c];
-  if (c && PLAIN_CODE_REASON[c]) return PLAIN_CODE_REASON[c];
+  if (c && reasons[c]) return reasons[c];
   const text = clean(raw);
   const m = RAW_REASON_CODE.exec(text);
-  if (m && (PLAIN_CODE_REASON[m[1]] || m[1].includes("_") || m[2] !== undefined)) {
+  if (m && (reasons[m[1]] || m[1].includes("_") || m[2] !== undefined)) {
     if (noOpenAsk && PLAIN_REFUSAL_NO_ASK_REASON[m[1]]) return PLAIN_REFUSAL_NO_ASK_REASON[m[1]];
-    if (PLAIN_CODE_REASON[m[1]]) return PLAIN_CODE_REASON[m[1]];
+    if (reasons[m[1]]) return reasons[m[1]];
     const tail = clean(m[2]);
     return tail ? tail.charAt(0).toUpperCase() + tail.slice(1) : "Stopped without a plain explanation yet";
   }

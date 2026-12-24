@@ -378,7 +378,7 @@ function StageMark({ n, label, mark, size, bucket, ghost, shift }: {
   return <div className="try-mock-mark" data-bucket={bucket ?? undefined} data-ghost={ghost || undefined}
     style={shift && { transform: `translate(${shift[0]}px, ${shift[1]}px)` }}>
     <svg aria-hidden="true" width={size.w} height={size.h}><MarkDrawing {...{ mark, size, ring }} /></svg>
-    <span className="try-mock-mark-label" style={{ left: Math.max(0, Math.min(x - 11, size.w - 60)), top: Math.max(0, Math.min(y - 11, size.h - 24)) }}>
+    <span className="try-mock-mark-label" style={{ "--mark-x": `${Math.max(0, x - 11)}px`, top: Math.max(0, Math.min(y - 11, size.h - 24)) } as CSSProperties}>
       <span className="mock-chip">{n}</span>{label && <span className="try-mock-mark-text">{label}</span>}
     </span>
   </div>;
@@ -836,14 +836,14 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
         {reportHits && <div className="try-mock-tools" role="toolbar" aria-label="Marking tools">
           {TOOLS.map(({ id, label, icon }) => <button key={id} ref={id === "play" ? play : undefined} type="button" aria-pressed={tool === id}
             disabled={sending || (id === "play" && drafting)} title={id === "play" ? lockTitle : undefined}
-            onClick={() => { setTool(id); setCompare(false); }}><ToolIcon>{icon}</ToolIcon>{label}</button>)}
+            onClick={() => { setTool(id); if (id !== "play") setCompare(false); }}><ToolIcon>{icon}</ToolIcon>{label}</button>)}
           {speechCtor() && <button type="button" aria-pressed={listening} disabled={sending} onClick={dictate}>
             <ToolIcon><path d="M8 2h4v8H8zM4 9v3h12V9M10 13v5" /></ToolIcon>{listening ? "Stop" : "Dictate"}
           </button>}
         </div>}
         <div className="try-mock-stage">
           {newBuild && <div className="try-mock-banner" role="status">
-            <b>New build ready: {fixesText(newBuild.fixes.filter(id => !build.fixes.includes(id)), marks ?? []) ?? newBuild.label}</b>
+            <b title={newBuild.label}>New build ready: {fixesText(newBuild.fixes.filter(id => !build.fixes.includes(id)), marks ?? []) ?? newBuild.label}</b>
             {drafting && <span>Finish your mark first</span>}
             <button type="button" className="try-mock-switch" disabled={locked} onClick={() => switchTo(newBuild)}>Switch</button>
             <button type="button" onClick={onLater}>Later</button>
@@ -900,6 +900,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
                   </div>
                 </div>
               </>}
+              {compare && previous && <span className="try-mock-side">This build</span>}
             </div>
             {compare && previous && <div className="try-mock-screen" data-last="" data-phone={phone || undefined}>
               <iframe src={previous.href} title={`Last build: ${previous.label}`} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer" />
@@ -968,7 +969,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
       {!offer && !newBuild && (option?.behind ?? 0) > 0 && <p className="try-mock-quiet">There is newer work than this build. <button type="button" className="mock-t"
         disabled={locked || starting !== null} onClick={() => void onStart(option!)}>Build the newest</button></p>}
       {landed.length > 0 && <details className="try-mock-landed">
-        <summary>{landed.length} landed since the last build ▾</summary>
+        <summary>{landed.length} {landed.length === 1 ? "change" : "changes"} since the last build ▾</summary>
         <ul>{landed.map((text, i) => <li key={i}>{text}</li>)}</ul>
       </details>}
       <div className="try-mock-verdict">

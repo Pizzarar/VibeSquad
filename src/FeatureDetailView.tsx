@@ -173,6 +173,8 @@ export function FeatureDetailView({
     [scheduler.error, scheduler.status, project, model.workIds],
   );
   const park = useParkAction(project, model.workIds, featureKey);
+  // The feature whose failed load was retried: a second failure must read differently, or Retry looks dead.
+  const [retried, setRetried] = useState<string | null>(null);
   const [asked, setAsked] = useState<{ key: string; control: ParkControl } | null>(null);
   // The question goes away by itself when the feature or its state changes under it.
   const asking = asked && asked.key === featureKey && control?.action === asked.control.action ? asked.control : null;
@@ -309,9 +311,7 @@ export function FeatureDetailView({
         {model.outputs.map((out, i) => (
           <li key={i}>
             <span>{out.text}</span>
-            {(out.timeLabel || out.change) && (
-              <span className="fd-made-when">{[out.timeLabel, out.change && `change ${out.change}`].filter(Boolean).join(", ")}</span>
-            )}
+            {out.timeLabel && <span className="fd-made-when">{out.timeLabel}</span>}
           </li>
         ))}
       </ul>
@@ -480,13 +480,15 @@ export function FeatureDetailView({
           </div>
         ) : !model.found && scheduler.error && !scheduler.status ? (
           <div className="fd-empty" data-testid="fd-load-error">
-            <p role="alert">Couldn't load this feature.</p>
+            <p role="alert">{retried === featureKey && !scheduler.loading
+              ? "Still couldn't load this feature. Check that VibeSquad is running, then try again."
+              : "Couldn't load this feature."}</p>
             <button
               type="button"
               className="mock-b2"
               data-testid="fd-retry"
               aria-disabled={scheduler.loading || undefined}
-              onClick={() => { if (!scheduler.loading) scheduler.reload(); }}
+              onClick={() => { if (!scheduler.loading) { setRetried(featureKey); scheduler.reload(); } }}
             >
               {scheduler.loading ? "Loading…" : "Retry"}
             </button>

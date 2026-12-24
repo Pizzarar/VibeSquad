@@ -9,6 +9,7 @@ import { holdReason, workWaitsOnOwner } from "./timelineBoardLogic";
 import { derived, subscribeTree } from "./ui";
 import { openDecideAt } from "./decideLink";
 import { plainOwnerReason } from "./featureTimelineTiming";
+import { readSkin } from "./skin";
 import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignalLogic";
 import { UnknownNote, useRunnerLink } from "./WorkingSignal";
 
@@ -145,7 +146,7 @@ export function blockedWorkNeeds(
     if (item.project.toLowerCase() !== project || !visible(item.lane) || item.state !== "blocked") continue;
     const node = makeNode(item, laneName(item.lane));
     const recorded = text(item.blockReason);
-    const plain = recorded && plainOwnerReason(recorded);
+    const plain = recorded && plainOwnerReason(recorded, undefined, { oldLook: !readSkin() });
     out.push({
       id: `blocked:${item.workId}`,
       projectId: view?.team.id ?? projectId,
