@@ -737,6 +737,16 @@ describe("V2 Home + findings split", () => {
     const s4 = L.nextSbNav(s3, { tab: "items", sel: { items: "scrap_metal" } });
     assert.equal(L.sheetBackLabel(s4), "← World");
 
+    // New-look station: the entry also remembers the story map or the tabs. The full-page state never gains the field.
+    assert.equal("view" in s4, false);
+    const map = { ...L.initialSbNav(), view: "map" };
+    const items = L.nextSbNav(map, { tab: "items", view: "tabs" });
+    assert.equal(L.sheetBackLabel(items), "← Story map");
+    assert.equal(L.isSameSbNav(map, { ...map, view: "tabs" }), false, "map to tabs is a move even on the same tab");
+    assert.deepEqual(L.readSbNav({ sbNav: items }), items);
+    const junk = L.readSbNav({ sbNav: { ...items, view: "nope", fromView: 3 } });
+    assert.equal("view" in junk || "fromView" in junk, false);
+
     // Same-state navigation is detected as no-op
     assert.equal(L.isSameSbNav(s4, L.nextSbNav(s4, { tab: "items", sel: { items: "scrap_metal" } })), true);
     assert.equal(L.isSameSbNav(s4, L.nextSbNav(s4, { tab: "items", sel: { items: "iron_bar" } })), false);

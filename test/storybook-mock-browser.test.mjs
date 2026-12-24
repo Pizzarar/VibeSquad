@@ -586,3 +586,100 @@ test("B10 Storybook skin OFF regression: original Storybook layout untouched", {
     assert.equal(await page.getByTestId("sb-tab-home").getAttribute("aria-selected"), "true");
   });
 });
+
+// The station (new look) keeps its own history: Back walks Storybook views in place and never opens the full-page takeover (?sb=).
+const stationState = page => page.evaluate(() => ({
+  station: !!document.querySelector("[data-testid=shell-v2-station-panel] [data-testid=storybook-view]"),
+  map: !!document.querySelector("[data-testid=sb-mock-map]"),
+  tab: document.querySelector(".sb-tab[aria-selected=true]")?.dataset.testid ?? null,
+  menu: !!document.querySelector("[data-testid=sb-mock-views-menu]"),
+  takeover: new URLSearchParams(location.search).has("sb"),
+}));
+const MAP = { station: true, map: true, tab: null, menu: false, takeover: false };
+const tabState = tab => ({ station: true, map: false, tab: `sb-tab-${tab}`, menu: false, takeover: false });
+/** Waits for the expected state, then checks it still holds once late history / focus work has landed. */
+async function expectState(page, want, label) {
+  for (let i = 0; i < 30 && JSON.stringify(await stationState(page)) !== JSON.stringify(want); i++) await page.waitForTimeout(100);
+  await page.waitForTimeout(200);
+  assert.deepEqual(await stationState(page), want, label);
+}
+async function openMockView(page, name) {
+  await page.getByTestId("sb-mock-views-btn").click();
+  await page.getByTestId(`sb-mock-view-${name}`).click();
+  await expectState(page, tabState(name), `open ${name}`);
+}
+
+test("B10 Storybook station: Back walks the Storybook views, story map included, then leaves", { skip }, async t => {
+  await openStorybookPage(t, {}, async ({ page, pageErrors }) => {
+    await page.getByTestId("sb-mock-map").waitFor();
+    await openMockView(page, "home");
+    await openMockView(page, "items");
+    await page.getByTestId("sb-mock-to-map").click();
+    await expectState(page, MAP, "Story map button");
+    await openMockView(page, "review");
+
+    await page.goBack();
+    await expectState(page, MAP, "Back 1: the story map between Items and Review");
+    await page.goBack();
+    await expectState(page, tabState("items"), "Back 2: Items");
+    await page.goBack();
+    await expectState(page, tabState("home"), "Back 3: Home tab");
+    await page.goBack();
+    await expectState(page, MAP, "Back 4: the first story map");
+    await page.goForward();
+    await expectState(page, tabState("home"), "Forward: Home tab again");
+    await page.goBack();
+    await expectState(page, MAP, "Back again: the first story map");
+
+    await page.goBack();
+    await page.getByTestId("storybook-view").waitFor({ state: "detached" });
+    assert.equal(new URL(page.url()).searchParams.has("sb"), false, "leaving the station does not open the takeover");
+    assert.deepEqual(pageErrors, []);
+  });
+});
+
+test("B10 Storybook station: Esc closes the Views menu, then returns to the story map, then leaves", { skip }, async t => {
+  await openStorybookPage(t, {}, async ({ page, pageErrors }) => {
+    const menu = page.getByTestId("sb-mock-views-menu");
+    await page.getByTestId("sb-mock-map").waitFor();
+    await page.getByTestId("sb-mock-views-btn").click();
+    await menu.waitFor();
+    await page.keyboard.press("Escape");
+    await expectState(page, MAP, "Esc closes only the menu on the story map");
+
+    await openMockView(page, "items");
+    await page.getByTestId("sb-mock-views-btn").click();
+    await menu.waitFor();
+    await page.getByTestId("sb-mock-view-review").focus();
+    await page.keyboard.press("Escape");
+    await expectState(page, tabState("items"), "Esc closes only the menu in the tabs view");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "sb-mock-views-btn", "focus returns to the Views button");
+    await page.keyboard.press("Escape");
+    await expectState(page, MAP, "Esc in the tabs view returns to the story map");
+
+    // Right after picking a view, and after Back, nothing has been clicked inside the page yet: Esc must still go to the map.
+    await openMockView(page, "review");
+    await openMockView(page, "items");
+    await page.goBack();
+    await expectState(page, tabState("review"), "Back to Review");
+    await page.keyboard.press("Escape");
+    await expectState(page, MAP, "Esc after Back returns to the story map");
+
+    await page.keyboard.press("Escape");
+    await page.getByTestId("storybook-view").waitFor({ state: "detached" });
+    assert.deepEqual(pageErrors, []);
+  });
+});
+
+test("B10 Storybook station: a Refresh error replaces an older chat note", { skip }, async t => {
+  await openStorybookPage(t, {}, async ({ page }) => {
+    await page.route("**/api/storybook/*/refresh", r => r.fulfill({ status: 500, json: { error: "The story folder is locked." } }));
+    await page.getByTestId("sb-mock-map").waitFor();
+    await page.getByTestId("sb-mock-riff").click();
+    const note = page.getByTestId("sb-mock-notice");
+    await note.filter({ hasText: "Nothing was sent." }).waitFor();
+    await page.getByTestId("sb-refresh").click();
+    await note.filter({ hasText: "The story folder is locked." }).waitFor();
+    assert.doesNotMatch(await note.textContent() || "", /Nothing was sent/);
+  });
+});
