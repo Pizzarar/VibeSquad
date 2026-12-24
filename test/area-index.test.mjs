@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { areaIndex } from "../server/area-index.mjs";
+import { AREA_MAX, OPEN_UNITS_PER_AREA_MAX, areaIndex } from "../server/area-index.mjs";
 
 const lane = (root, id, { spec, tasks } = {}) => {
   const d = join(root, "docs", "lanes", id);
@@ -48,6 +48,21 @@ test("symlinked TASKS.json and SPEC.md refused", () => {
   symlinkSync(join(outside, "t.json"), join(d, "TASKS.json"));
   symlinkSync(join(outside, "s.md"), join(d, "SPEC.md"));
   assert.deepEqual(areaIndex({ project: "site", baseDir: r, teamsConfig: cfg("evil") }), []);
+});
+
+test("caps areas at AREA_MAX and open units per area at OPEN_UNITS_PER_AREA_MAX", () => {
+  const r = root();
+  const ids = Array.from({ length: AREA_MAX + 5 }, (_, i) => `lane-${String(i).padStart(3, "0")}`);
+  for (const id of ids) lane(r, id, { spec: `# ${id}` });
+  const units = Array.from({ length: OPEN_UNITS_PER_AREA_MAX + 7 }, (_, i) => ({ id: `u${i}`, status: "todo", goal: `g${i}` }));
+  lane(r, ids[0], { spec: `# ${ids[0]}`, tasks: { units } });
+  const out = areaIndex({ project: "site", baseDir: r, teamsConfig: cfg(...ids) });
+  assert.equal(out.length, AREA_MAX);
+  assert.equal(out[0].area, ids[0]);
+  assert.equal(out.at(-1).area, ids[AREA_MAX - 1]);
+  assert.equal(out[0].openUnits.length, OPEN_UNITS_PER_AREA_MAX);
+  assert.equal(out[0].openUnits[0].id, "u0");
+  assert.equal(out[0].openUnits.at(-1).id, `u${OPEN_UNITS_PER_AREA_MAX - 1}`);
 });
 
 test("read-only: originals byte-unchanged and no fs writes at all", () => {

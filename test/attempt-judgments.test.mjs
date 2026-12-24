@@ -1,6 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -77,4 +77,40 @@ test("a judgment store failure leaves the proposal without the correction", asyn
   const proposal = { id: "prop-2", revision: 1, targetSha: "deadbeef2" };
   await assert.rejects(recordProposalCorrectionJudgment("p", proposal, "nope", { home: h }));
   assert.equal(proposal.corrections, undefined);
+});
+
+test("retrying recordProposalCorrectionJudgment does not duplicate proposal.corrections", async () => {
+  const h = home();
+  const proposal = { id: "prop-retry", revision: 2, targetSha: "deadbeef1" };
+  const first = await recordProposalCorrectionJudgment("p", proposal, "same correction", { home: h, ts: "2026-12-22T00:00:00Z" });
+  const retry = await recordProposalCorrectionJudgment("p", proposal, "same correction", { home: h, ts: "2026-12-22T00:01:00Z", by: "other" });
+  assert.equal(first.added, true);
+  assert.equal(retry.added, false);
+  assert.equal(proposal.corrections.length, 1);
+  assert.equal(proposal.corrections[0].text, "same correction");
+  assert.equal(proposal.corrections[0].ts, "2026-12-22T00:00:00Z");
+  assert.equal(listJudgments("p", { home: h }).length, 1);
+});
+
+test("refuses symlinked judgments file and directory", { skip: process.platform === "win32" }, async () => {
+  const hFile = home();
+  const outside = home();
+  const target = join(outside, "target.json");
+  const sentinel = JSON.stringify({ version: 1, judgments: [] });
+  writeFileSync(target, sentinel);
+  mkdirSync(join(hFile, "judgments"), { recursive: true });
+  symlinkSync(target, judgmentsFile("p", hFile));
+  assert.throws(() => listJudgments("p", { home: hFile }), { code: "INVALID_STORE_PATH" });
+  await assert.rejects(recordJudgment("p", j(), { home: hFile }), { code: "INVALID_STORE_PATH" });
+  const proposal = { id: "prop-sym", revision: 1, targetSha: "deadbeef3" };
+  await assert.rejects(recordProposalCorrectionJudgment("p", proposal, "nope", { home: hFile }), { code: "INVALID_STORE_PATH" });
+  assert.equal(proposal.corrections, undefined);
+  assert.equal(readFileSync(target, "utf8"), sentinel);
+
+  const hDir = home();
+  const outsideDir = join(outside, "jdir");
+  mkdirSync(outsideDir, { recursive: true });
+  symlinkSync(outsideDir, join(hDir, "judgments"));
+  assert.throws(() => listJudgments("p", { home: hDir }), { code: "INVALID_STORE_PATH" });
+  await assert.rejects(recordJudgment("p", j(), { home: hDir }), { code: "INVALID_STORE_PATH" });
 });
