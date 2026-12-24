@@ -497,6 +497,10 @@ html[data-vibe="boring"] .shell-v2-right-actions .boring-decision-choice {
 .shell-v2-right-stack[data-compact] .shell-v2-right-chat-to, .shell-v2-right-chat-to[data-explicit] { display: block; }
 .shell-v2-right-chat-none { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0; font-size: var(--t-small); }
 .shell-v2-right-chat-none p { margin: 0; }
+:where(.shell-v2-right-chat-none) { padding: 8px; }
+.shell-v2-right-chat-none textarea { box-sizing: border-box; width: 100%; resize: vertical; padding: 6px; border: 1px solid var(--muted); background: transparent; color: inherit; font: inherit; }
+.shell-v2-right-chat-none [data-testid="shell-v2-start-overlord"] { border: 1px solid currentColor; border-radius: 4px; padding: 4px 12px; font-weight: 700; }
+.shell-v2-right-chat-own { margin: 0; font-size: var(--t-small); }
 .shell-v2-right-chat[data-minimized] .timeline,
 .shell-v2-right-chat[data-minimized] .shell-v2-right-prompts,
 .shell-v2-right-chat[data-minimized] .decision-sticky-stack { display: none; }

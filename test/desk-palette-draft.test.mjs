@@ -23,7 +23,7 @@ const TEAM_GARDEN = { id: "garden", name: "Garden", paths: ["garden"], lanes: [{
 const TEAM_HUB = { id: "vibesquad", name: "VibeSquad", paths: ["vibesquad"], lanes: [{ id: "vibesquad", name: "Hub", hub: true }] };
 const TEAM_ORPHAN = { id: "orphan", name: "Orphan", paths: ["orphan"], lanes: [{ id: "orphan", name: "Orphan desk", hub: true }, { id: "work", name: "Work" }] };
 
-async function runCockpitGuard(t, { teams, agents, initialTeam, bindQuery, bindOption, ask, existingDraft, expectOpenTeam, allowUnassigned = false }, check) {
+async function runCockpitGuard(t, { teams, agents, initialTeam, bindQuery, bindOption, ask, existingDraft, expectOpenTeam, allowUnassigned = false, pickOther }, check) {
   assert.ok(!skip, skip);
   const sends = [];
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
@@ -96,8 +96,12 @@ async function runCockpitGuard(t, { teams, agents, initialTeam, bindQuery, bindO
     assert.deepEqual(sends, [], "cockpit guard never sends");
 
     let openedChat = null;
+    // The palette named this recipient, so its chat is already open in place of the project's start screen.
+    if (pickOther) await page.locator(`.gone-stack [data-target-id="${pickOther.id}"]`).waitFor({ state: "attached" });
     if (expectOpenTeam) {
       await page.goto(`${baseUrl}/?team=${encodeURIComponent(expectOpenTeam)}&focus=1`);
+      // A fresh visit starts at the project's own start screen again; the draft waits in the chat it was meant for.
+      if (pickOther) await page.getByRole("button", { name: pickOther.button }).click();
       const targetEl = page.locator("#shell-v2-overlord-chat [data-target-id]");
       await targetEl.waitFor({ state: "attached" });
       const targetId = await targetEl.getAttribute("data-target-id");
@@ -183,6 +187,7 @@ test("project without an Overlord falls back to hub Overlord draft and names it"
     bindOption: /^agent Orphan Worker/,
     ask: "need a lead",
     expectOpenTeam: "orphan",
+    pickOther: { id: "rn-hub-ovl", button: "Message VibeSquad's Overlord instead" },
   }, ({ feedback, inputValue, drafts, openedChat }) => {
     assert.deepEqual(openedChat, { targetId: "rn-hub-ovl", value: "[agent: Orphan Worker] need a lead" });
     assert.equal(drafts["vs.draft:rn-hub-ovl:draft"], "[agent: Orphan Worker] need a lead");

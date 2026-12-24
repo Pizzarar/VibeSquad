@@ -270,7 +270,7 @@ test("O3: spinUpOverlord uses the registry Lead profile, bumps ord, and refuses 
   await spinUpOverlord(v, { spawn: async (r) => ((req = r), { id: "x" }), profile: overlordProfile(v, profileState, "Lead - Gemini") });
   assert.equal(req.provider, "antigravity-cli");
   assert.equal(req.labels.ord, "4");
-  await assert.rejects(() => spinUpOverlord(view([member("buddy", "brainstorm")]), { spawn: async () => ({ id: "x" }), profile }), /working directory/);
+  await assert.rejects(() => spinUpOverlord(view([member("buddy", "brainstorm")]), { spawn: async () => ({ id: "x" }), profile }), /No project folder found/);
 });
 
 test("O3: a closed Overlord keeps its zone read-only (dormant) with Resume Overlord; a live one wins", () => {
@@ -336,7 +336,7 @@ test("O3-fix: double click spawns once; a live Overlord is returned as is", asyn
 test("O3-fix: cwd comes only from the hub lane; never a feature-lane member", async () => {
   const feature = { ...withCwd(member("f", "worker", { laneId: "feat" }), "C:/feature-wt") };
   const deps = { spawn: async () => ({ id: "x" }), profile };
-  await assert.rejects(() => spinUpOverlord(view([member("buddy", "brainstorm"), feature]), deps), /No working directory known/);
+  await assert.rejects(() => spinUpOverlord(view([member("buddy", "brainstorm"), feature]), deps), /No project folder found for Squad One/);
   let req;
   const hubWorker = withCwd(member("hw", "worker"), "C:/hub-wt");
   await spinUpOverlord(view([member("buddy", "brainstorm"), feature, hubWorker]), { ...deps, spawn: async (r) => ((req = r), { id: "x" }) });
@@ -440,7 +440,7 @@ test("hub spin-up H2: with no hub member cwd the Overlord starts in the Squad/la
   assert.equal(calls, 0);
   // Resolver finds nothing (or throws): still a clear refusal, no spawn.
   for (const resolveCwd of [async () => null, async () => Promise.reject(new Error("offline"))]) {
-    await assert.rejects(() => spinUpOverlord(view([]), { spawn: async () => ({ id: "x" }), profile, resolveCwd }), /No working directory known/);
+    await assert.rejects(() => spinUpOverlord(view([]), { spawn: async () => ({ id: "x" }), profile, resolveCwd }), /No project folder found for Squad One/);
   }
 });
 

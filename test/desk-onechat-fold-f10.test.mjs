@@ -129,7 +129,11 @@ run("the old input stays: flag off, F0 off, Classic, a hub chat, or text left in
   };
   for (const [name, options] of Object.entries(cases)) {
     const ui = await open(session, options);
-    if (options.agents) await ui.box.waitFor();
+    // Without its own Overlord the project opens the hub's chat only on request.
+    if (options.agents) {
+      await ui.page.getByTestId("shell-v2-message-other").click();
+      await ui.box.waitFor();
+    }
     await ui.page.waitForTimeout(300);
     assert.equal(await ui.hint.count(), 0, name);
     assert.match(await ui.old.getAttribute("placeholder"), /^Post as owner/, name);

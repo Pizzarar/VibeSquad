@@ -86,6 +86,8 @@ type Props = {
   onSpinUp: (pin: Pin, profile?: string) => void;
   onSpinUpOverlord: (view: TeamView, profileName?: string) => void;
   overlordBusy?: boolean;
+  /** Why the last Overlord start failed, and for which project. */
+  overlordError?: { squadId: string; message: string } | null;
   onSettings?: () => void;
 };
 
@@ -198,11 +200,12 @@ function RestartHost({ hostRestart }: { hostRestart?: HostRestartReq }) {
 
 const TEAMS_ERROR_TEXT = "Couldn't load your projects. Check the connection, then Retry.";
 
-function Empty({ what, hint, action, busy, busyLabel = "Starting…", onAction }: { what: string; hint?: string; action: string; busy?: boolean; busyLabel?: string; onAction?: () => void }) {
+function Empty({ what, hint, error, action, busy, busyLabel = "Starting…", onAction }: { what: string; hint?: string; error?: string; action: string; busy?: boolean; busyLabel?: string; onAction?: () => void }) {
   return (
     <div className="phone-empty" data-testid="phone-empty">
       <p>{what}</p>
       {hint && <p className="muted small">{hint}</p>}
+      {error && <p className="small" role="alert">{error}</p>}
       {onAction && (
         <button type="button" className="btn" disabled={busy} onClick={onAction}>
           {busy ? busyLabel : action}
@@ -234,7 +237,7 @@ function useHostStatus(open: boolean): HostStatus | null {
 
 const NO_FOLDERS: FolderDef[] = [];
 
-export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, teamsError = false, onRetryTeams, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, navGen = 0, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
+export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, teamsError = false, onRetryTeams, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, navGen = 0, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, overlordError, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
@@ -661,7 +664,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
-      <Empty what="No Overlord is on duty for this Squad." action="Start Overlord" busy={overlordBusy} onAction={view && canStartOverlord ? () => onSpinUpOverlord(view) : undefined} />
+      <Empty what={view ? `${view.team.name || view.team.id} has no Overlord running.` : "No Overlord is running."}
+        error={view && !overlordBusy && overlordError?.squadId === view.team.id ? `Could not start the Overlord: ${overlordError.message}` : undefined}
+        hint={view && !canStartOverlord ? "No AI provider is ready to run one. Check Settings." : undefined}
+        action="Start Overlord" busy={overlordBusy} onAction={view && canStartOverlord ? () => onSpinUpOverlord(view) : undefined} />
     );
   } else if (shown === "riffbot") {
     const m = zones.riffbot.member;

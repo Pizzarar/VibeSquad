@@ -24,15 +24,16 @@ const walk = (node, out = []) => {
 };
 const tree = props => walk(StartOverlordRecovery(props));
 
-test("a failed Overlord start shows what failed, the CLI hint and a Retry that starts again", () => {
+test("a failed Overlord start shows what failed, the project, and a Try again that starts again", () => {
   let starts = 0;
-  const nodes = tree({ error: "no hub working directory", busy: false, onStart: () => { starts++; } });
+  const nodes = tree({ name: "Load Bearing", error: "no project folder", busy: false, onStart: () => { starts++; } });
   const alert = nodes.find(n => n.props?.role === "alert");
   assert.ok(alert, "inline error present");
-  assert.match(JSON.stringify(alert.props.children), /no hub working directory/);
-  assert.match(JSON.stringify(alert.props.children), /vs spawn overlord/);
+  assert.match(JSON.stringify(alert.props.children), /no project folder/);
+  assert.match(JSON.stringify(alert.props.children), /Load Bearing/);
+  assert.doesNotMatch(JSON.stringify(alert.props.children), /terminal|vs spawn/);
   const btn = nodes.find(n => n.type === "button");
-  assert.equal(btn.props.children, "Retry");
+  assert.equal(btn.props.children, "Try again");
   btn.props.onClick();
   btn.props.onClick();
   assert.equal(starts, 2, "Retry re-invokes start each time");
