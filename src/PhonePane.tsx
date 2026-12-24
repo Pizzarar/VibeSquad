@@ -17,13 +17,17 @@ import {
   buildWsProtocols,
   checkWebCodecsSupport,
   classifyHttpFailure,
+  classifyListFailure,
+  decideVideoFrameDecode,
   DEFAULT_MAX_TEXT_BYTES,
+  describeNoOnlineDevice,
   DEVICE_API_PREFIX,
   formatDeviceLabel,
+  formatEndedReason,
+  formatServerError,
   isValidDeviceId,
   mapClientPointToNormalized,
   mapKeyboardEventToInput,
-  MAX_DECODE_QUEUE_SIZE,
   nextReconnectDelayMs,
   parseDeviceListResponse,
   parseServerMessage,
@@ -31,6 +35,7 @@ import {
   parseVideoFrame,
   PointerSlotTracker,
   sanitizePlainText,
+  SDK_MISSING_MESSAGE,
   shouldAutoReconnect,
   splitTextChunks,
   type ClientInputMessage,
@@ -121,6 +126,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
   const [screenFocused, setScreenFocused] = useState<boolean>(false);
   const [textDraft, setTextDraft] = useState<string>("");
   const [resetting, setResetting] = useState<boolean>(false);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
   const [reconnectAttempt, setReconnectAttempt] = useState<number>(0);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -184,16 +190,33 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     }
   }, []);
 
-  const closeActiveConnection = useCallback((releaseTouches = true) => {
+  const hasActiveStream = useCallback((): boolean => {
+    const ws = wsRef.current;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return true;
+    if (reconnectTimerRef.current !== null) return true;
+    return false;
+  }, []);
+
+  const closeActiveConnection = useCallback((sendPointerUps = true) => {
     clearTimers();
     if (activeAbortRef.current) {
       activeAbortRef.current.abort();
       activeAbortRef.current = null;
     }
-    if (releaseTouches) releaseAllPointers();
+    // Always clear tracked pointers on teardown; send "up" only if the old socket is still open.
+    const activePointers = pointersRef.current.releaseAll();
     const ws = wsRef.current;
     wsRef.current = null;
     if (ws) {
+      if (sendPointerUps && ws.readyState === WebSocket.OPEN) {
+        for (const pt of activePointers) {
+          try {
+            ws.send(JSON.stringify({ t: "touch", a: "up", p: pt.p, x: pt.x, y: pt.y, pressure: 0 }));
+          } catch {
+            // Ignore send errors on teardown
+          }
+        }
+      }
       ws.onopen = null;
       ws.onmessage = null;
       ws.onerror = null;
@@ -207,7 +230,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
       }
     }
     closeDecoder();
-  }, [clearTimers, closeDecoder, releaseAllPointers]);
+  }, [clearTimers, closeDecoder]);
 
   const configureDecoder = useCallback((codec: string, width: number, height: number) => {
     closeDecoder();
@@ -221,8 +244,9 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     waitingKeyRef.current = true;
 
     if (typeof VideoDecoder !== "function") return;
+    let dec: VideoDecoder | null = null;
     try {
-      const dec = new VideoDecoder({
+      dec = new VideoDecoder({
         output: (frame: VideoFrame) => {
           try {
             const c = canvasRef.current;
@@ -249,6 +273,13 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
       dec.configure({ codec, optimizeForLatency: true });
       decoderRef.current = dec;
     } catch (err) {
+      if (dec && dec.state !== "closed") {
+        try {
+          dec.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
       const msg = err instanceof Error ? err.message : "Could not configure video decoder";
       setErrorNotice(sanitizePlainText(msg, 160));
     }
@@ -259,22 +290,20 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     if (!parsed) return;
     const dec = decoderRef.current;
     if (!dec || dec.state !== "configured") return;
-    if (waitingKeyRef.current && !parsed.keyframe) return;
-    if (dec.decodeQueueSize >= MAX_DECODE_QUEUE_SIZE) {
-      if (!parsed.keyframe) {
-        waitingKeyRef.current = true;
-        return;
-      }
-      if (dec.decodeQueueSize >= MAX_DECODE_QUEUE_SIZE * 2) return;
-    }
+    const decision = decideVideoFrameDecode({
+      keyframe: parsed.keyframe,
+      waitingForKey: waitingKeyRef.current,
+      decodeQueueSize: dec.decodeQueueSize,
+    });
+    waitingKeyRef.current = decision.nextWaitingKey;
+    if (decision.action !== "decode") return;
     try {
       const chunk = new EncodedVideoChunk({
-        type: parsed.keyframe ? "key" : "delta",
+        type: decision.chunkType,
         timestamp: parsed.pts,
         data: parsed.data,
       });
       dec.decode(chunk);
-      if (parsed.keyframe) waitingKeyRef.current = false;
     } catch (err) {
       waitingKeyRef.current = true;
       const msg = err instanceof Error ? err.message : "decode error";
@@ -287,7 +316,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     userDisconnectedRef.current = false;
     endedReasonRef.current = null;
     const seq = ++connectSeqRef.current;
-    closeActiveConnection(false);
+    closeActiveConnection(true);
 
     setPhase(attempt > 0 ? "reconnecting" : "connecting");
     setReconnectAttempt(attempt);
@@ -434,14 +463,14 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
           setControllerState({ held: msg.held, you: msg.you });
           break;
         case "error":
-          setErrorNotice(`${msg.code}: ${msg.message}`);
+          setErrorNotice(formatServerError(msg.code, msg.message));
           if (msg.code === "TEARDOWN_FAILED") {
             endedReasonRef.current = "TEARDOWN_FAILED";
           }
           break;
         case "ended":
           endedReasonRef.current = msg.reason;
-          setStatusMessage(`Stream ended (${msg.reason}).`);
+          setStatusMessage(formatEndedReason(msg.reason));
           break;
         case "pong":
           break;
@@ -455,13 +484,13 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     ws.onclose = (ev: CloseEvent) => {
       if (seq !== connectSeqRef.current) return;
       clearTimers();
-      releaseAllPointers();
+      pointersRef.current.releaseAll();
       closeDecoder();
       wsRef.current = null;
       if (unmountedRef.current) return;
       if (userDisconnectedRef.current) {
         setPhase("ended");
-        setStatusMessage("Disconnected.");
+        setStatusMessage("Press Connect to start streaming again.");
         return;
       }
       const endedReason = endedReasonRef.current ?? undefined;
@@ -470,21 +499,42 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
         setStatusMessage("The phone stream did not finish closing. Reset it to reconnect.");
         return;
       }
-      if (endedReason === "SCRCPY_NOT_INSTALLED" || endedReason === "ADB_NOT_FOUND") {
+      if (endedReason === "SDK_NOT_INSTALLED" || endedReason === "SCRCPY_NOT_INSTALLED" || endedReason === "ADB_NOT_FOUND") {
         setPhase("tools_missing");
-        setStatusMessage("Android tools (adb or scrcpy) are not installed on this device host.");
+        setStatusMessage(SDK_MISSING_MESSAGE);
         return;
       }
       scheduleRetry({
         endedReason,
         wsCloseCode: ev.code,
-        message: endedReason ? `Stream ended (${endedReason}).` : "Stream disconnected.",
+        message: endedReason ? formatEndedReason(endedReason) : "Stream disconnected.",
       });
     };
   }, [clearTimers, closeActiveConnection, closeDecoder, codecsSupport.supported, configureDecoder, decodeVideoFrame, releaseAllPointers, sendJson]);
 
   const loadDevices = useCallback(async (opts: { autoConnect?: boolean; preferId?: string } = {}) => {
     if (!codecsSupport.supported || unmountedRef.current) return;
+    const streamOpen = hasActiveStream();
+
+    // While a stream is open, Refresh updates the device list only and leaves the stream and phase alone.
+    if (streamOpen) {
+      setRefreshing(true);
+      try {
+        const resp = await deviceFetch("/list");
+        if (unmountedRef.current || !resp.ok) return;
+        const parsed = parseDeviceListResponse(resp.body);
+        if (!parsed) return;
+        setDevices(parsed.devices);
+        setIsFake(parsed.fake);
+      } catch {
+        // Leave active stream and phase untouched on refresh failure.
+      } finally {
+        if (!unmountedRef.current) setRefreshing(false);
+      }
+      return;
+    }
+
+    setRefreshing(true);
     setPhase("loading");
     setStatusMessage("Checking for connected Android devices…");
     setErrorNotice(null);
@@ -493,16 +543,20 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     try {
       resp = await deviceFetch("/list");
     } catch {
-      if (unmountedRef.current) return;
+      if (unmountedRef.current || hasActiveStream()) return;
       setPhase("ended");
-      setStatusMessage("Could not reach the VibeSquad device service.");
+      setStatusMessage("Could not reach the device service. Press Check again.");
+      setRefreshing(false);
       return;
     }
 
     if (unmountedRef.current) return;
+    setRefreshing(false);
+    if (hasActiveStream()) return;
+
     if (!resp.ok) {
       const code = sanitizePlainText(resp.body?.code, 64) || undefined;
-      const info = classifyHttpFailure(resp.status, code);
+      const info = classifyListFailure(resp.status, code);
       setPhase(info.phase);
       setStatusMessage(info.label);
       return;
@@ -511,7 +565,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     const parsed = parseDeviceListResponse(resp.body);
     if (!parsed) {
       setPhase("ended");
-      setStatusMessage("Server returned an unexpected device list.");
+      setStatusMessage("Server returned an unexpected device list. Press Check again.");
       return;
     }
 
@@ -521,7 +575,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     if (online.length === 0) {
       setSelectedId("");
       setPhase("no_device");
-      setStatusMessage("No Android emulator or phone is online right now.");
+      setStatusMessage(describeNoOnlineDevice(parsed.devices));
       return;
     }
 
@@ -534,9 +588,9 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
       void connectToDevice(chosen, 0);
     } else {
       setPhase("ready");
-      setStatusMessage("Select Connect to start streaming.");
+      setStatusMessage("Press Connect to start streaming.");
     }
-  }, [codecsSupport.supported, connectToDevice, selectedId]);
+  }, [codecsSupport.supported, connectToDevice, hasActiveStream, selectedId]);
 
   // Initial load + cleanup on unmount (never reconnect when station is closed)
   useEffect(() => {
@@ -574,7 +628,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
     roleRef.current = null;
     setControllerState({ held: false, you: false });
     setPhase("ended");
-    setStatusMessage("Disconnected.");
+    setStatusMessage("Press Connect to start streaming again.");
   }, [closeActiveConnection]);
 
   const handleReset = useCallback(async () => {
@@ -749,6 +803,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
 
   const pill = statusPillInfo(phase);
   const isStreaming = phase === "live" || phase === "view_only";
+  const isLandscape = videoSize !== null && videoSize.width > videoSize.height;
   const onlineDevices = devices.filter((d) => d.state === "device");
   const activeDevice = devices.find((d) => d.id === selectedId) ?? null;
 
@@ -761,7 +816,13 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
         : "No one has control";
 
   return (
-    <div className="pp-root" data-testid="phone-pane" data-phase={phase} data-fake={isFake ? "1" : "0"}>
+    <div
+      className="pp-root"
+      data-testid="phone-pane"
+      data-phase={phase}
+      data-fake={isFake ? "1" : "0"}
+      data-frame-count={frameCount}
+    >
       <div className="pp-bar">
         <label className="pp-sr-only" htmlFor="pp-device-select">Android device</label>
         <select
@@ -794,9 +855,8 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
         )}
 
         <div className="pp-bar-actions">
-          {isStreaming || phase === "connecting" || phase === "reconnecting" ? (
+          {(isStreaming || phase === "connecting" || phase === "reconnecting") && (
             <button
-              ref={leaveFocusRef}
               type="button"
               className="pp-btn"
               data-testid="phone-disconnect-btn"
@@ -804,34 +864,13 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
             >
               Disconnect
             </button>
-          ) : phase === "stuck" ? (
-            <button
-              ref={leaveFocusRef}
-              type="button"
-              className="pp-btn pp-btn-danger"
-              data-testid="phone-reset-btn"
-              disabled={resetting}
-              onClick={() => void handleReset()}
-            >
-              {resetting ? "Resetting…" : "Reset"}
-            </button>
-          ) : (
-            <button
-              ref={leaveFocusRef}
-              type="button"
-              className="pp-btn pp-btn-primary"
-              data-testid="phone-connect-btn"
-              disabled={phase === "unsupported" || phase === "loading" || !isValidDeviceId(selectedId)}
-              onClick={() => void connectToDevice(selectedId, 0)}
-            >
-              Connect
-            </button>
           )}
           <button
+            ref={leaveFocusRef}
             type="button"
             className="pp-btn"
             data-testid="phone-refresh-btn"
-            disabled={phase === "unsupported" || phase === "loading"}
+            disabled={phase === "unsupported" || phase === "loading" || refreshing}
             onClick={() => void loadDevices({ autoConnect: false, preferId: selectedId })}
           >
             Refresh
@@ -848,11 +887,11 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
         </div>
       )}
 
-      <div className="pp-body">
+      <div className={`pp-body${isStreaming ? "" : " is-solo"}`}>
         <div className="pp-stage" data-testid="phone-stage">
           <div
             ref={screenRef}
-            className={`pp-device-frame${screenFocused ? " is-focused" : ""}${isStreaming ? " is-live" : ""}`}
+            className={`pp-device-frame${screenFocused ? " is-focused" : ""}${isStreaming ? " is-live" : ""}${isLandscape ? " is-landscape" : ""}`}
             data-testid="phone-screen-frame"
             data-owns-escape={screenFocused ? "1" : undefined}
             tabIndex={isStreaming ? 0 : -1}
@@ -881,12 +920,6 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
               onWheel={onWheel}
             />
 
-            {isFake && isStreaming && (
-              <span className="pp-stage-tag" data-testid="phone-stage-fake-label">
-                Test screen
-              </span>
-            )}
-
             {!isStreaming && (
               <div className="pp-overlay" data-testid="phone-state-overlay">
                 <p className="pp-overlay-title">{pill.text}</p>
@@ -895,6 +928,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
                   <button
                     type="button"
                     className="pp-btn pp-btn-danger"
+                    data-testid="phone-reset-btn"
                     disabled={resetting}
                     onClick={() => void handleReset()}
                   >
@@ -905,12 +939,13 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
                   <button
                     type="button"
                     className="pp-btn pp-btn-primary"
+                    data-testid="phone-connect-btn"
                     onClick={() => void connectToDevice(selectedId, 0)}
                   >
                     Connect
                   </button>
                 )}
-                {(phase === "no_device" || phase === "tools_missing") && (
+                {(phase === "no_device" || phase === "tools_missing" || (phase === "ended" && !isValidDeviceId(selectedId))) && (
                   <button
                     type="button"
                     className="pp-btn"
@@ -928,6 +963,7 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
               <span>Typing goes to phone · Esc or Tab to leave</span>
               <button
                 type="button"
+                tabIndex={-1}
                 className="pp-btn pp-btn-sm"
                 data-testid="phone-leave-screen-btn"
                 onMouseDown={(e) => e.preventDefault()}
@@ -939,128 +975,124 @@ export function PhonePane(_props: { project?: string; screenId?: string; artifac
           )}
         </div>
 
-        <aside className="pp-panel" aria-label="Phone controls">
-          <section className="pp-card">
-            <header className="pp-card-head">
-              <span>Control</span>
-              <span className="pp-meta" data-testid="phone-controller-label">{controllerLabel}</span>
-            </header>
-            <div className="pp-card-body">
-              <div className="pp-row">
-                {role === "controller" ? (
+        {isStreaming && (
+          <aside className="pp-panel" aria-label="Phone controls">
+            <section className="pp-card">
+              <header className="pp-card-head">
+                <span>Control</span>
+                <span className="pp-meta" data-testid="phone-controller-label">{controllerLabel}</span>
+              </header>
+              <div className="pp-card-body">
+                <div className="pp-row">
+                  {role === "controller" ? (
+                    <button
+                      type="button"
+                      className="pp-btn"
+                      data-testid="phone-release-btn"
+                      onClick={() => {
+                        releaseAllPointers();
+                        sendJson({ t: "release" });
+                      }}
+                    >
+                      Release control
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="pp-btn pp-btn-primary"
+                      data-testid="phone-claim-btn"
+                      disabled={!isStreaming || (controllerState.held && !controllerState.you)}
+                      onClick={() => sendJson({ t: "claim" })}
+                    >
+                      Claim control
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="pp-btn"
-                    data-testid="phone-release-btn"
-                    onClick={() => {
-                      releaseAllPointers();
-                      sendJson({ t: "release" });
-                    }}
+                    data-testid="phone-rotate-btn"
+                    disabled={!canControl}
+                    onClick={sendRotate}
                   >
-                    Release control
+                    Rotate
                   </button>
-                ) : (
+                </div>
+                <div className="pp-hw-grid" role="group" aria-label="Device buttons">
+                  <button type="button" className="pp-btn" data-testid="phone-key-back" disabled={!canControl} onClick={() => sendKey("back")}>
+                    Back
+                  </button>
+                  <button type="button" className="pp-btn" data-testid="phone-key-home" disabled={!canControl} onClick={() => sendKey("home")}>
+                    Home
+                  </button>
+                  <button type="button" className="pp-btn" data-testid="phone-key-recents" disabled={!canControl} onClick={() => sendKey("recents")}>
+                    Recents
+                  </button>
+                  <button type="button" className="pp-btn" data-testid="phone-key-power" disabled={!canControl} onClick={() => sendKey("power")}>
+                    Power
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section className="pp-card">
+              <header className="pp-card-head">
+                <span>Type text</span>
+              </header>
+              <div className="pp-card-body">
+                <form className="pp-text-form" onSubmit={onSubmitText}>
+                  <label className="pp-sr-only" htmlFor="pp-text-input">Type text to phone</label>
+                  <input
+                    id="pp-text-input"
+                    type="text"
+                    className="pp-input"
+                    data-testid="phone-text-input"
+                    placeholder={canControl ? "Type and press Send…" : "Claim control to type"}
+                    disabled={!canControl}
+                    value={textDraft}
+                    onChange={(e) => setTextDraft(e.target.value)}
+                  />
                   <button
-                    type="button"
+                    type="submit"
                     className="pp-btn pp-btn-primary"
-                    data-testid="phone-claim-btn"
-                    disabled={!isStreaming || (controllerState.held && !controllerState.you)}
-                    onClick={() => sendJson({ t: "claim" })}
+                    data-testid="phone-text-send-btn"
+                    disabled={!canControl || textDraft.length === 0}
                   >
-                    Claim control
+                    Send
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="pp-btn"
-                  data-testid="phone-rotate-btn"
-                  disabled={!canControl}
-                  onClick={sendRotate}
-                >
-                  Rotate
-                </button>
+                </form>
+                <p className="pp-hint">
+                  Click the screen to type directly. Press Esc or Tab to leave screen focus.
+                </p>
               </div>
-              <div className="pp-hw-grid" role="group" aria-label="Device buttons">
-                <button type="button" className="pp-btn" data-testid="phone-key-back" disabled={!canControl} onClick={() => sendKey("back")}>
-                  Back
-                </button>
-                <button type="button" className="pp-btn" data-testid="phone-key-home" disabled={!canControl} onClick={() => sendKey("home")}>
-                  Home
-                </button>
-                <button type="button" className="pp-btn" data-testid="phone-key-recents" disabled={!canControl} onClick={() => sendKey("recents")}>
-                  Recents
-                </button>
-                <button type="button" className="pp-btn" data-testid="phone-key-power" disabled={!canControl} onClick={() => sendKey("power")}>
-                  Power
-                </button>
-              </div>
-            </div>
-          </section>
+            </section>
 
-          <section className="pp-card">
-            <header className="pp-card-head">
-              <span>Type text</span>
-              <span className="pp-meta">IME &amp; mobile</span>
-            </header>
-            <div className="pp-card-body">
-              <form className="pp-text-form" onSubmit={onSubmitText}>
-                <label className="pp-sr-only" htmlFor="pp-text-input">Type text to phone</label>
-                <input
-                  id="pp-text-input"
-                  type="text"
-                  className="pp-input"
-                  data-testid="phone-text-input"
-                  placeholder={canControl ? "Type and press Send…" : "Claim control to type"}
-                  disabled={!canControl}
-                  value={textDraft}
-                  onChange={(e) => setTextDraft(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="pp-btn pp-btn-primary"
-                  data-testid="phone-text-send-btn"
-                  disabled={!canControl || textDraft.length === 0}
-                >
-                  Send
-                </button>
-              </form>
-              <p className="pp-hint">
-                Click the screen to type directly. Press Esc or Tab to leave screen focus.
-              </p>
-            </div>
-          </section>
-
-          <section className="pp-card">
-            <header className="pp-card-head">
-              <span>Stream</span>
-              {isFake && <span className="pp-meta">Simulated</span>}
-            </header>
-            <div className="pp-card-body">
-              <div className="pp-facts">
-                <div className="pp-tile">
-                  <i>Device</i>
-                  <b data-testid="phone-device-name">
-                    {streamName || (activeDevice ? formatDeviceLabel(activeDevice) : "None")}
-                  </b>
-                </div>
-                <div className="pp-tile">
-                  <i>Resolution</i>
-                  <b data-testid="phone-resolution">
-                    {videoSize ? `${videoSize.width}×${videoSize.height}` : "—"}
-                  </b>
-                </div>
-                <div className="pp-tile">
-                  <i>Frames</i>
-                  <b data-testid="phone-frame-count">{frameCount}</b>
-                </div>
-                <div className="pp-tile">
-                  <i>State</i>
-                  <b>{reconnectAttempt > 0 ? `Retry #${reconnectAttempt}` : pill.text}</b>
+            <section className="pp-card">
+              <header className="pp-card-head">
+                <span>Stream</span>
+              </header>
+              <div className="pp-card-body">
+                <div className="pp-facts">
+                  <div className="pp-tile pp-tile-wide">
+                    <i>Device</i>
+                    <b data-testid="phone-device-name">
+                      {streamName || (activeDevice ? formatDeviceLabel(activeDevice) : "None")}
+                    </b>
+                  </div>
+                  <div className="pp-tile">
+                    <i>Resolution</i>
+                    <b data-testid="phone-resolution">
+                      {videoSize ? `${videoSize.width}×${videoSize.height}` : "—"}
+                    </b>
+                  </div>
+                  <div className="pp-tile">
+                    <i>State</i>
+                    <b>{reconnectAttempt > 0 ? `Retry #${reconnectAttempt}` : pill.text}</b>
+                  </div>
                 </div>
               </div>
-            </div>
-          </section>
-        </aside>
+            </section>
+          </aside>
+        )}
       </div>
     </div>
   );

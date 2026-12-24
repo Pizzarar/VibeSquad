@@ -467,12 +467,52 @@ export function splitTextChunks(text: string, maxBytes: number = DEFAULT_MAX_TEX
   return chunks;
 }
 
+// ---- Video frame decode decision (keyframe gating & queue pressure) ---------------------------------------------
+
+export type DecodeDecision =
+  | { action: "decode"; chunkType: "key" | "delta"; nextWaitingKey: boolean }
+  | { action: "drop"; nextWaitingKey: boolean };
+
+/**
+ * Decides whether an incoming H.264 access unit should be submitted to WebCodecs VideoDecoder.
+ * - Drops delta frames until a keyframe arrives.
+ * - Under decode queue pressure, drops deltas and waits for the next keyframe before resuming.
+ */
+export function decideVideoFrameDecode(opts: {
+  keyframe: boolean;
+  waitingForKey: boolean;
+  decodeQueueSize: number;
+  maxQueueSize?: number;
+}): DecodeDecision {
+  const maxQueue = opts.maxQueueSize ?? MAX_DECODE_QUEUE_SIZE;
+  if (opts.waitingForKey && !opts.keyframe) {
+    return { action: "drop", nextWaitingKey: true };
+  }
+  if (opts.decodeQueueSize >= maxQueue) {
+    if (!opts.keyframe) {
+      return { action: "drop", nextWaitingKey: true };
+    }
+    if (opts.decodeQueueSize >= maxQueue * 2) {
+      return { action: "drop", nextWaitingKey: opts.waitingForKey };
+    }
+  }
+  return {
+    action: "decode",
+    chunkType: opts.keyframe ? "key" : "delta",
+    nextWaitingKey: opts.keyframe ? false : opts.waitingForKey,
+  };
+}
+
 // ---- Reconnect backoff & error classification -------------------------------------------------------------------
 
 export const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000] as const;
 export const MAX_RECONNECT_ATTEMPTS = 6;
 
+export const SDK_MISSING_MESSAGE =
+  "The Android SDK isn't installed on this computer yet. VibeSquad needs it to run an emulator or talk to a phone. Install it, then press Check again.";
+
 const TOOLS_MISSING_CODES = new Set([
+  "SDK_NOT_INSTALLED",
   "ADB_NOT_FOUND",
   "SCRCPY_NOT_INSTALLED",
   "NO_ADB",
@@ -481,6 +521,7 @@ const TOOLS_MISSING_CODES = new Set([
 ]);
 
 const PERMANENT_ENDED_REASONS = new Set([
+  "SDK_NOT_INSTALLED",
   "SCRCPY_NOT_INSTALLED",
   "ADB_NOT_FOUND",
   "BAD_STREAM",
@@ -517,7 +558,7 @@ export function classifyHttpFailure(status: number, code?: string): {
     return {
       phase: "tools_missing",
       reconnectable: false,
-      label: "Android tools (adb or scrcpy) are not installed on this device host.",
+      label: SDK_MISSING_MESSAGE,
     };
   }
   if (status === 404) {
@@ -539,6 +580,90 @@ export function classifyHttpFailure(status: number, code?: string): {
     reconnectable: true,
     label: status >= 500 ? "Device host is temporarily unavailable." : `Could not start stream (HTTP ${status}).`,
   };
+}
+
+/**
+ * Classifies a failed GET /list response. Never returns a reconnecting phase because /list has no retry timer.
+ */
+export function classifyListFailure(status: number, code?: string): {
+  phase: PanePhase;
+  reconnectable: false;
+  label: string;
+} {
+  const info = classifyHttpFailure(status, code);
+  if (info.phase === "reconnecting") {
+    return {
+      phase: "ended",
+      reconnectable: false,
+      label: status >= 500
+        ? "Could not reach the device service. Press Check again."
+        : "Could not load the device list. Press Check again.",
+    };
+  }
+  return {
+    phase: info.phase,
+    reconnectable: false,
+    label: info.label,
+  };
+}
+
+/** Plain-language guidance when /list returns no online devices. */
+export function describeNoOnlineDevice(devices: DeviceInfo[]): string {
+  if (devices.some((d) => d.state === "unauthorized")) {
+    return "A phone is connected, but USB debugging isn't authorized yet. Unlock the phone, accept the prompt, then press Check again.";
+  }
+  if (devices.length > 0) {
+    return "A device is listed, but it is offline. Reconnect the cable or restart the emulator, then press Check again.";
+  }
+  return "Start an emulator, or plug in a phone with USB debugging on, then press Check again.";
+}
+
+const RAW_CODE_PREFIX_RE = /^[A-Z][A-Z0-9_]{2,}:\s*/;
+const RAW_CODE_ONLY_RE = /^[A-Z][A-Z0-9_]{2,}$/;
+
+/** Formats a server protocol error for display without exposing raw internal error codes. */
+export function formatServerError(code: string, message: string): string {
+  switch (code) {
+    case "VIEW_ONLY":
+      return "Claim control before sending input.";
+    case "TEARDOWN_FAILED":
+      return "The previous phone stream did not finish closing. Reset it to reconnect.";
+    case "RATE_LIMITED":
+      return "Input was sent too fast. Try again in a moment.";
+    case "BAD_INPUT":
+      return "That input could not be sent to the device.";
+    case "CONTROL_HELD":
+      return "Another viewer currently has control.";
+    default: {
+      const cleaned = sanitizePlainText(message, 200).replace(RAW_CODE_PREFIX_RE, "").trim();
+      if (!cleaned || RAW_CODE_ONLY_RE.test(cleaned)) {
+        return "The phone stream reported an error.";
+      }
+      return cleaned;
+    }
+  }
+}
+
+/** Formats a stream-ended reason as plain English without raw codes. */
+export function formatEndedReason(reason?: string | null): string {
+  switch (reason) {
+    case "SDK_NOT_INSTALLED":
+    case "ADB_NOT_FOUND":
+    case "SCRCPY_NOT_INSTALLED":
+      return SDK_MISSING_MESSAGE;
+    case "TEARDOWN_FAILED":
+      return "The phone stream did not finish closing. Reset it to reconnect.";
+    case "STOPPED":
+      return "The stream was stopped.";
+    case "VIDEO_CLOSED":
+      return "The video feed closed.";
+    case "NO_VIEWERS":
+      return "The stream closed because no viewers remained.";
+    case "BAD_STREAM":
+      return "The video stream ended unexpectedly.";
+    default:
+      return "The phone stream ended.";
+  }
 }
 
 export function shouldAutoReconnect(opts: {

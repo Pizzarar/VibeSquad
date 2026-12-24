@@ -6,12 +6,18 @@ import {
   buildWsProtocols,
   checkWebCodecsSupport,
   classifyHttpFailure,
+  classifyListFailure,
   computeFittedRect,
+  decideVideoFrameDecode,
+  describeNoOnlineDevice,
   FLAG_KEYFRAME,
   formatDeviceLabel,
+  formatEndedReason,
+  formatServerError,
   isValidDeviceId,
   mapClientPointToNormalized,
   mapKeyboardEventToInput,
+  MAX_DECODE_QUEUE_SIZE,
   MAX_RECONNECT_ATTEMPTS,
   nextReconnectDelayMs,
   parseDeviceListResponse,
@@ -19,6 +25,7 @@ import {
   parseSessionResponse,
   parseVideoFrame,
   PointerSlotTracker,
+  SDK_MISSING_MESSAGE,
   shouldAutoReconnect,
   splitTextChunks,
   VIDEO_FRAME_KIND,
@@ -202,7 +209,17 @@ test("reconnect backoff and failure classification stop on auth refusals, stuck 
   assert.equal(classifyHttpFailure(403).phase, "auth_refused");
   assert.equal(classifyHttpFailure(503, "TEARDOWN_FAILED").phase, "stuck");
   assert.equal(classifyHttpFailure(503, "ADB_NOT_FOUND").phase, "tools_missing");
+  assert.equal(classifyHttpFailure(503, "SDK_NOT_INSTALLED").phase, "tools_missing");
+  assert.equal(classifyHttpFailure(503, "SDK_NOT_INSTALLED").label, SDK_MISSING_MESSAGE);
   assert.equal(classifyHttpFailure(404).phase, "no_device");
+
+  // U-M1: failed /list must never return reconnecting
+  assert.equal(classifyListFailure(503, "SDK_NOT_INSTALLED").phase, "tools_missing");
+  assert.equal(classifyListFailure(503, "SDK_NOT_INSTALLED").label, SDK_MISSING_MESSAGE);
+  assert.equal(classifyListFailure(503, "HOST_ERROR").phase, "ended");
+  assert.equal(classifyListFailure(500).phase, "ended");
+  assert.equal(classifyListFailure(409).phase, "ended");
+  assert.equal(classifyListFailure(401).phase, "auth_refused");
 
   assert.equal(shouldAutoReconnect({ stationClosed: true, userDisconnected: false, attempt: 0 }), false);
   assert.equal(shouldAutoReconnect({ stationClosed: false, userDisconnected: true, attempt: 0 }), false);
@@ -220,4 +237,71 @@ test("checkWebCodecsSupport and formatDeviceLabel report plain messages", () => 
   assert.equal(checkWebCodecsSupport({ isSecureContext: true, VideoDecoder: () => {}, EncodedVideoChunk: () => {} }).supported, true);
   assert.equal(formatDeviceLabel({ id: "dev_fakeemulator01", kind: "emulator", state: "device" }, "VS Fake Phone"), "VS Fake Phone (Emulator)");
   assert.equal(formatDeviceLabel({ id: "dev_fakeemulator01", kind: "emulator", state: "device" }), "Emulator · ator01");
+});
+
+test("R-L1: decideVideoFrameDecode gates deltas on keyframes and drops deltas under queue pressure until next keyframe", () => {
+  // 1. Delta before a keyframe is dropped
+  const beforeKey = decideVideoFrameDecode({ keyframe: false, waitingForKey: true, decodeQueueSize: 0 });
+  assert.deepEqual(beforeKey, { action: "drop", nextWaitingKey: true });
+
+  // 2. First keyframe is decoded as "key" and clears waitingForKey
+  const firstKey = decideVideoFrameDecode({ keyframe: true, waitingForKey: beforeKey.nextWaitingKey, decodeQueueSize: 0 });
+  assert.deepEqual(firstKey, { action: "decode", chunkType: "key", nextWaitingKey: false });
+
+  // 3. Delta after a keyframe is submitted as "delta"
+  const afterKey = decideVideoFrameDecode({ keyframe: false, waitingForKey: firstKey.nextWaitingKey, decodeQueueSize: 0 });
+  assert.deepEqual(afterKey, { action: "decode", chunkType: "delta", nextWaitingKey: false });
+
+  // 4. Under queue pressure, delta is dropped and waitingForKey becomes true
+  const pressuredDelta = decideVideoFrameDecode({
+    keyframe: false,
+    waitingForKey: afterKey.nextWaitingKey,
+    decodeQueueSize: MAX_DECODE_QUEUE_SIZE,
+  });
+  assert.deepEqual(pressuredDelta, { action: "drop", nextWaitingKey: true });
+
+  // 5. Subsequent delta even after queue drains stays dropped until a keyframe arrives
+  const deltaWhileRecovering = decideVideoFrameDecode({
+    keyframe: false,
+    waitingForKey: pressuredDelta.nextWaitingKey,
+    decodeQueueSize: 0,
+  });
+  assert.deepEqual(deltaWhileRecovering, { action: "drop", nextWaitingKey: true });
+
+  // 6. Keyframe resumes decoding and allows subsequent deltas again
+  const recoveryKey = decideVideoFrameDecode({
+    keyframe: true,
+    waitingForKey: deltaWhileRecovering.nextWaitingKey,
+    decodeQueueSize: MAX_DECODE_QUEUE_SIZE,
+  });
+  assert.deepEqual(recoveryKey, { action: "decode", chunkType: "key", nextWaitingKey: false });
+  const resumedDelta = decideVideoFrameDecode({
+    keyframe: false,
+    waitingForKey: recoveryKey.nextWaitingKey,
+    decodeQueueSize: 0,
+  });
+  assert.deepEqual(resumedDelta, { action: "decode", chunkType: "delta", nextWaitingKey: false });
+
+  // 7. Extreme queue pressure drops even keyframes without clearing waitingForKey
+  const extremeKey = decideVideoFrameDecode({
+    keyframe: true,
+    waitingForKey: true,
+    decodeQueueSize: MAX_DECODE_QUEUE_SIZE * 2,
+  });
+  assert.deepEqual(extremeKey, { action: "drop", nextWaitingKey: true });
+});
+
+test("U-m1 & U-m5: plain no-device guidance and no raw error/ended codes in visible strings", () => {
+  const emptyMsg = describeNoOnlineDevice([]);
+  assert.equal(emptyMsg, "Start an emulator, or plug in a phone with USB debugging on, then press Check again.");
+  const unauthMsg = describeNoOnlineDevice([{ id: "dev_phone01", kind: "phone", state: "unauthorized" }]);
+  const offlineMsg = describeNoOnlineDevice([{ id: "dev_phone01", kind: "phone", state: "offline" }]);
+  assert.notEqual(unauthMsg, emptyMsg);
+  assert.notEqual(offlineMsg, emptyMsg);
+  assert.notEqual(unauthMsg, offlineMsg);
+
+  assert.equal(formatServerError("VIEW_ONLY", "claim control first").includes("VIEW_ONLY"), false);
+  assert.equal(formatServerError("SOME_CODE", "SOME_CODE: something broke"), "something broke");
+  assert.equal(formatEndedReason("STOPPED").includes("STOPPED"), false);
+  assert.equal(formatEndedReason("SDK_NOT_INSTALLED"), SDK_MISSING_MESSAGE);
 });
