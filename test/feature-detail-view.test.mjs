@@ -907,7 +907,7 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
 });
 
 /** Opens the fixture project in the new look. `scheduler` and `health` answer their routes; `hits` collects this project's scheduler reads. */
-async function openFixture({ openPage, baseUrl }, { search, scheduler, health, pending = [] }) {
+async function openFixture({ openPage, baseUrl }, { search, scheduler, health, pending = [], decisions = [] }) {
   const fixture = makeFixture();
   const hits = { scheduler: 0, pending: 0 };
   const status = { ok: true, projects: { vibesquad: { waveNumber: 4 } }, work: fixture.work, laneNext: fixture.laneNext, promises: fixture.promises, history: fixture.history };
@@ -946,9 +946,9 @@ async function openFixture({ openPage, baseUrl }, { search, scheduler, health, p
       [/\/__vibesquad\/bugs\/hits(?:\?|$)/, r => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
       [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
       [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
-      ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
+      ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: decisions } })],
       [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, r => r.fulfill({ json: { ok: true, items: pending, proposals: [] } })],
-      ["**/__vibesquad/proposals/find?*", r => { hits.pending += 1; return r.fulfill({ json: { ok: true, items: /[?&]pending=1/.test(r.request().url()) ? pending : [] } }); }],
+      ["**/__vibesquad/proposals/find?*", r => { hits.pending += 1; return r.fulfill({ json: /[?&]pending=1/.test(r.request().url()) ? { ok: true, items: pending } : pending.length ? { ok: true, ...pending[0] } : { ok: true, items: [] } }); }],
       [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
     ],
     url: baseUrl + search,
@@ -1111,8 +1111,12 @@ test("Feature page: Go to Decide opens Decide, and Back returns to the feature",
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
     const { page } = await openFixture(session, {
       search: "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:proposal:vibesquad:ui:p-density"),
+      decisions: [{ id: "ny-1", squad: "vibesquad", squadName: "VibeSquad", lane: "ui", ask: "Keep the header compact?", decides: "The header height.", lean: "Yes", alts: ["Yes", "No"], kind: "yesno", ts: DEMO_NOW - 5 * MIN, payload: { workId: "w-layout" } }],
       pending: [{ laneId: "ui", authorizationState: "none", proposal: { id: "p-density", status: "open", title: "Compact rows for small screens", revision: 1, promise: { kind: "deliver", direction: "Compact rows for small screens" } } }],
     });
+    const crashes = [];
+    page.on("pageerror", e => crashes.push(e.stack));
+    t.after(() => { if (crashes.length) console.log("CRASH", crashes[0].slice(0, 600)); });
     await page.getByTestId("fd-title").waitFor();
     assert.match(await page.getByTestId("fd-holdup").innerText(), /It starts once you say yes/);
     await page.waitForTimeout(400);
@@ -1122,5 +1126,15 @@ test("Feature page: Go to Decide opens Decide, and Back returns to the feature",
     assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions");
     await page.goBack();
     await page.getByTestId("fd-title").waitFor({ timeout: 5_000 });
+    await page.waitForTimeout(300);
+    // A question about another feature links to it, and Back there returns to Decide.
+    await page.getByTestId("fd-go-decide").click();
+    await page.getByTestId("decide-mock-q-ny-1").click();
+    await page.getByTestId("decide-mock-feature-link").click();
+    await page.getByTestId("fd-title").waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByTestId("fd-back").innerText(), "◀ Decide");
+    await page.waitForTimeout(300);
+    await page.getByTestId("fd-back").click();
+    await page.getByTestId("decide-mock-win").waitFor({ timeout: 5_000 });
   });
 });
