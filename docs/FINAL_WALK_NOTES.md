@@ -70,7 +70,7 @@ Left:
 
 ### Fourth walk: rail with folders, Home, Settings (Hub370, partial; no code changed yet)
 Walked at 1440x900 on test data with three folders (one asleep). Dark: every rail control and Home's top half. Dark and light: Settings > App, Chat, Notifications, New Agent defaults, Keybindings. Settings > Profiles, Team, Remote Control and About were opened and read, not clicked.
-To fix, new look only:
+Fixed after the walk by Hub372, new look only (Models & Providers in both looks):
 - More > Search chats | opens, but its box is the browser's plain grey input and says "Search all transcripts…" | TranscriptSearch, src/CommandPalette.tsx:754 | wrap the input in .boring-palette-input as the command palette does; say "Search chats"
 - Search chats | "No results found", though it only reads 12 chats and their last 60 entries | searchTranscripts, src/CommandPalette.tsx:711 | say what was searched
 - Settings > Reset section, Keybindings > Reset all | browser confirm box | src/SettingsHome.tsx:231, src/KeybindingsEditor.tsx:48 | ask in the page

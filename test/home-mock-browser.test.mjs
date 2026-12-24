@@ -1199,13 +1199,14 @@ test("Home final-mock: a failed folder move shows its message in the page, scrol
     page.on("dialog", d => { browserBoxes++; void d.dismiss(); });
     const team = SYNTHETIC_TEAMS.teams.at(-1);
     const move = async () => {
+      await page.getByTestId(`home-project-${team.id}`).evaluate(el => el.scrollIntoView({ block: "center" }));
+      await page.waitForTimeout(100); // scrolling closes an open menu
       await page.getByTestId(`home-project-${team.id}`).getByRole("button", { name: `${team.name} actions` }).click();
       await page.getByRole("menuitem", { name: "Move to Games" }).click();
     };
     const alert = page.locator(".home-mock-projects-section > .home-mock-error");
     // The second failure has the same words: it must still come back into view.
     for (let i = 0; i < 2; i++) {
-      await page.getByTestId(`home-project-${team.id}`).evaluate(el => el.scrollIntoView({ block: "start" }));
       await move();
       await alert.getByText(`${team.name} did not move`).waitFor();
       await page.waitForTimeout(100);
@@ -1297,7 +1298,7 @@ test("Search chats final-mock: says how many chats were searched and searches th
     const agents = Array.from({ length: 15 }, (_, i) => ({ id: `rn-s${i}`, title: `Worker ${i}`, status: "idle", provider: "claude", cwd: "/tmp/alpha", createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW - i * 1000).toISOString(), labels: { team: "alpha", lane: "core", role: "worker" } }));
     const read = new Set();
     const { page } = await openPage({
-      routeHandlers: [...makeRoutes(), [/\/agents\/rn-s\d+\/timeline/, route => {
+      routeHandlers: [...makeRoutes(), ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })], [/\/agents\/rn-s\d+\/timeline/, route => {
         const id = route.request().url().match(/rn-s\d+/)[0];
         read.add(id);
         // Only a chat outside the first batch has the word.
