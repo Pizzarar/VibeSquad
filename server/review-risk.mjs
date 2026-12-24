@@ -342,6 +342,11 @@ export function reviewStamp(review, writers) {
  */
 export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined, { reviewed = tip } = {}) {
   const labels = agent.labels ?? {};
+  // idea-3583: a mode=pair reviewer can never stand alone, at any stakes (normal/mechanical return early below).
+  const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);
+  if (stamp?.mode === "pair") {
+    throw new Error("pair review requires a second reviewer from another writer family (usage: vs verdict <id1> <id2> --branch <b>)");
+  }
   const scopeLabels = { ...labels, branch: labels["vs.review-branch"] };
   const review = await inspectReview(cwd, scopeLabels, tip);
   if (!review.elevated) return;
@@ -364,10 +369,6 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   const writers = await promiseWriters(cwd, labels, review, await loadAgents(), unitCwd);
   // Both stamps are hook-only and protected against metadata edits. Recheck
   // their scope against the CLI target and the server's audited consumption.
-  const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);
-  if (stamp?.mode === "pair") {
-    throw new Error("pair review requires a second reviewer from another writer family (usage: vs verdict <id1> <id2> --branch <b>)");
-  }
   if (stamp?.mode === "waived") {
     if (reviewer && stamp.family === reviewer && stamp.branch === review.branch && stamp.tip === reviewed &&
         stamp.model === (agent.model || labels["vs.model"]) && stamp.scope.startsWith("waiver:") &&

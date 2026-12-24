@@ -42,7 +42,7 @@ import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof,
 import { waiverAudited } from "../server/review-waiver.mjs";
 import { formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
 import { verifyPairReview, verifyReview } from "../server/review-risk.mjs";
-import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
+import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTurnText } from "../server/verdict.mjs";
 import { reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
@@ -3073,6 +3073,9 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     }
     return code;
   };
+  if (res.ok && parseCrossStamp(agent?.labels?.[CROSS_LABEL])?.mode === "pair") {
+    return finish(GATE_EXIT.notReviewer, "pair review requires a second reviewer from another writer family (usage: vs verdict <id1> <id2> --branch <b>)");
+  }
   if (res.ok && !plan) {
     const { sha, base } = res.review;
     const reviewed = resolveInRepo({ cwd })(sha, base);

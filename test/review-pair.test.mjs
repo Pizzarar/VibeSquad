@@ -413,6 +413,58 @@ test("verifyReview, verifyPairReview and vs verdict <id1> <id2> enforce full pai
   }
 });
 
+for (const stakes of ["normal", "mechanical"]) {
+  test(`verifyReview and single-id vs verdict refuse mode=pair at ${stakes} stakes`, async () => {
+    const fx = makeMixedFixture({ stakes });
+    try {
+      const cla = pairAgent({ id: `rn-rv-c-${stakes}`, provider: "claude", model: "claude-sonnet-5-5", family: "claude", reviewer: "sonnet", base: fx.base, tip: fx.tip, stakes, cwd: fx.repo });
+      const gem = pairAgent({ id: `rn-rv-g-${stakes}`, provider: "antigravity-cli", model: "gemini-4-neon-high", family: "gemini", reviewer: "neon", base: fx.base, tip: fx.tip, stakes, cwd: fx.repo });
+      const loadAgents = async () => fx.agents;
+
+      await assert.rejects(() => verifyReview(fx.repo, fx.tip, cla, loadAgents), /pair review requires a second reviewer/);
+
+      const runCli = async (ids, msgs) => {
+        const map = new Map([
+          [cla.id, { agent: cla, msg: msgs[cla.id] ?? `PASS 0/0/0 ${fx.tip}` }],
+          [gem.id, { agent: gem, msg: msgs[gem.id] ?? `PASS 0/0/0 ${fx.tip}` }],
+        ]);
+        const stdout = [];
+        const stderr = [];
+        const fakeBackend = {
+          fetchAgent: async (id) => map.get(id)?.agent,
+          fetchAgentTimeline: async (id) => [{ type: "assistant_message", text: map.get(id)?.msg ?? "" }],
+          listAgents: async () => ({ entries: fx.agents.map((agent) => ({ agent })) }),
+        };
+        const fakeCtx = { withBackend: async (_o, fn) => fn(fakeBackend) };
+        process.env.VS_AGENT_ID = "lead-1";
+        process.env.VS_AGENT_TOKEN = "tok";
+        process.env.VS_TEAM = "vibesquad";
+        process.env.VS_LANE = "vibesquad";
+        process.env.VS_ROLE = "lead";
+        const code = await commandVerdict(
+          { _: ids, branch: "unit-pair", cwd: fx.repo, json: true },
+          () => fakeCtx,
+          { out: (s) => stdout.push(s), err: (s) => stderr.push(s), revParse: () => fx.tip },
+        );
+        return { code, json: stdout.length ? JSON.parse(stdout.join("")) : null, err: stderr.join("") };
+      };
+
+      const singlePass = await runCli([cla.id], {});
+      assert.equal(singlePass.code, GATE_EXIT.notReviewer, `single mode=pair PASS must be refused at ${stakes}`);
+      assert.match(singlePass.json?.reason ?? "", /pair review requires a second reviewer/);
+
+      const singleFail = await runCli([cla.id], { [cla.id]: `FAIL 1/0/0 ${fx.tip}` });
+      assert.equal(singleFail.code, GATE_EXIT.fail, `single mode=pair FAIL must stay FAIL at ${stakes}`);
+
+      const pairPass = await runCli([cla.id, gem.id], {});
+      assert.equal(pairPass.code, GATE_EXIT.pass, pairPass.json?.reason);
+      assert.deepEqual(pairPass.json.pair.reviewers, ["claude", "gemini"]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+}
+
 test("attestedVerdict, resolveTipVerdict and push-guard: single mode=pair PASS is no-verdict; full pair passes; any FAIL fails", async () => {
   const fx = makeMixedFixture({ stakes: "normal" });
   try {
