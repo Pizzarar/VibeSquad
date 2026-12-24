@@ -664,8 +664,8 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
         });
         assert.equal(truncCheck.truncated, false, `device name must not truncate at 1100px wide: ${JSON.stringify(truncCheck)}`);
 
-        // P4b: At both 1100x800 and 1440x900, the top bar height and phone frame box are identical
-        // across ended, stuck, connecting, reconnecting, live, and viewer; Disconnect is absent/unfocusable when idle.
+        // P4b & idea-3658: At 1085x800, 1100x800, 1200x800, and 1440x900, the top bar height and phone frame box
+        // are identical across ended, stuck, connecting, reconnecting, live, and viewer; Disconnect is absent/unfocusable when idle.
         const measureFrameAndBar = async () => {
           const frame = await pane.getByTestId("phone-screen-frame").boundingBox();
           const bar = await pane.locator(".pp-bar").boundingBox();
@@ -679,8 +679,36 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
           };
         };
 
+        const assertOverlayFits = async (label) => {
+          const fit = await page.evaluate(() => {
+            const ov = document.querySelector('[data-testid="phone-state-overlay"]');
+            if (!ov) return null;
+            const ovRect = ov.getBoundingClientRect();
+            const btn = ov.querySelector("button");
+            const btnRect = btn ? btn.getBoundingClientRect() : null;
+            return {
+              scrollWidth: ov.scrollWidth,
+              clientWidth: ov.clientWidth,
+              scrollHeight: ov.scrollHeight,
+              clientHeight: ov.clientHeight,
+              btnFits: !btnRect || (
+                btnRect.left >= ovRect.left - 1 &&
+                btnRect.right <= ovRect.right + 1 &&
+                btnRect.top >= ovRect.top - 1 &&
+                btnRect.bottom <= ovRect.bottom + 1
+              ),
+            };
+          });
+          assert.ok(fit, `${label}: expected state overlay`);
+          assert.ok(fit.scrollWidth <= fit.clientWidth + 1, `${label}: overlay horizontal overflow ${JSON.stringify(fit)}`);
+          assert.ok(fit.scrollHeight <= fit.clientHeight + 1, `${label}: overlay vertical overflow ${JSON.stringify(fit)}`);
+          assert.equal(fit.btnFits, true, `${label}: overlay button clipped ${JSON.stringify(fit)}`);
+        };
+
         for (const vp of [
+          { width: 1085, height: 800 },
           { width: 1100, height: 800 },
+          { width: 1200, height: 800 },
           { width: 1440, height: 900 },
         ]) {
           await page.setViewportSize(vp);
@@ -690,9 +718,36 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
           // 1. live
           assert.equal(await pane.getAttribute("data-phase"), "live");
           boxes.live = await measureFrameAndBar();
-          if (shotDir && vp.width === 1100) {
+          if (vp.width === 1085) {
+            const canvasBox1085 = await canvas.boundingBox();
+            assert.ok(canvasBox1085);
+            // idea-3658: height-limited frame follows 144x256 ratio so the live picture fills the frame without side bars
+            const videoAspect = 144 / 256;
+            const canvasAspect = canvasBox1085.width / canvasBox1085.height;
+            const fittedW = videoAspect > canvasAspect ? canvasBox1085.width : canvasBox1085.height * videoAspect;
+            const fittedH = videoAspect > canvasAspect ? canvasBox1085.width / videoAspect : canvasBox1085.height;
+            assert.ok(
+              Math.abs(canvasBox1085.width - fittedW) <= 2 && Math.abs(canvasBox1085.height - fittedH) <= 2,
+              `1085x800: live picture (${fittedW.toFixed(1)}x${fittedH.toFixed(1)}) must fill canvas (${canvasBox1085.width.toFixed(1)}x${canvasBox1085.height.toFixed(1)}) within 2px`,
+            );
+            assert.ok(
+              Math.abs((boxes.live.width - 12) - canvasBox1085.width) <= 1.5 &&
+                Math.abs((boxes.live.height - 12) - canvasBox1085.height) <= 1.5,
+              `1085x800: canvas ${JSON.stringify(canvasBox1085)} must fill frame inner box ${JSON.stringify(boxes.live)}`,
+            );
+            // Verify touch mapping still matches the visible picture at 1085 wide
+            const logBefore1085Tap = srv.fakeHost.controlLog.length;
+            await page.mouse.click(canvasBox1085.x + canvasBox1085.width * 0.25, canvasBox1085.y + canvasBox1085.height * 0.75);
+            await page.waitForTimeout(80);
+            const tap1085 = srv.fakeHost.controlLog.slice(logBefore1085Tap).find((m) => m.type === "touch" && m.action === 0);
+            assert.ok(tap1085, "1085x800: tap on live canvas must reach device");
+            assert.ok(Math.abs(tap1085.x - 36) <= 6, `1085x800 tap x=${tap1085.x} expected ~36`);
+            assert.ok(Math.abs(tap1085.y - 192) <= 6, `1085x800 tap y=${tap1085.y} expected ~192`);
+            await page.keyboard.press("Escape");
+          }
+          if (shotDir && (vp.width === 1085 || vp.width === 1100)) {
             fs.mkdirSync(shotDir, { recursive: true });
-            await page.screenshot({ path: path.join(shotDir, "live-dark-1100x800.png"), animations: "disabled" });
+            await page.screenshot({ path: path.join(shotDir, `live-dark-${vp.width}x${vp.height}.png`), animations: "disabled" });
           }
 
           // 2. viewer (view_only)
@@ -726,9 +781,12 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
           const tabAfterSelect = await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") ?? null);
           assert.equal(tabAfterSelect, "phone-refresh-btn", `${vp.width}: Tab from device select when idle must go straight to Refresh`);
           boxes.ended = await measureFrameAndBar();
-          if (shotDir && vp.width === 1100) {
+          if (vp.width === 1085) {
+            await assertOverlayFits("1085x800 ended");
+          }
+          if (shotDir && (vp.width === 1085 || vp.width === 1100)) {
             fs.mkdirSync(shotDir, { recursive: true });
-            await page.screenshot({ path: path.join(shotDir, "ended-dark-1100x800.png"), animations: "disabled" });
+            await page.screenshot({ path: path.join(shotDir, `ended-dark-${vp.width}x${vp.height}.png`), animations: "disabled" });
           }
 
           // 4. stuck
@@ -739,6 +797,9 @@ test("Phone play station streams fake H.264 video, touch/keyboard/role/reset wor
             { timeout: 5_000 },
           );
           boxes.stuck = await measureFrameAndBar();
+          if (vp.width === 1085) {
+            await assertOverlayFits("1085x800 stuck");
+          }
 
           // 5. connecting (intercept /session while Reset reconnects)
           srv.fakeHost.fail.stop = 0;
