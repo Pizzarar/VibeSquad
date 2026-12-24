@@ -10,7 +10,7 @@ Home, Timeline, Usage, Conference, Release, Gallery, Blueprint, Darkroom (light:
 - Feature page states: parked, stopped, finished, could not load
 - Try with a new build waiting, and Try comparing two builds
 - Decide in light: most clicks came back GONE (the test data's mock stream), so only the look was checked there
-- Top bar, More menu, left project rail, Settings and the chat column
+- The rail with folders in it (the test data has none), and most of the deeper Settings controls
 
 ## Fixed on this branch
 - Timeline: pointing at a count (moving, frozen, waiting...) turned it violet with unreadable coloured text (1.3 to 2.4 to 1). src/featureGantt.css:102
@@ -47,6 +47,11 @@ Decide, all in the new look only (`useMockLayout`; keep the old look and the pho
 Not an app bug as far as seen: Feature page > Go to Decide drew the error screen in the Timeline test data. That data answers the single-proposal request with a list, so src/ProposalApplyCard.tsx:176 got no proposal. The real answer was not compared. A guard there (no proposal: show "Could not load this proposal") would stop one bad answer from taking down the whole screen.
 
 Already labelled "Coming soon": Try > Live tuning; Blueprint > Open screen.
+
+### Third walk: top bar, More menu, project rail, Settings, chat column (branch hub-walk-frame)
+Every top bar, More and rail control did something in dark and light. Walked at 1440x900 with the topbar and chat test data.
+Known false alarms here: pressing the page or section already open; Retry when the test data fails again; Changes in the chat tools draws an error because the test data has no list.
+To fix: Send to with no reason; "Crunch all lanes"; the leave and return boxes; Settings words and Done (3.00 to 1, light); faint tool line in the chat (1.57 dark, 2.72 light).
 
 ## Old cards
 - idea-3607 Darkroom "Make the N missing": the button, the list and the confirm step work. The Painting state was not checked.
