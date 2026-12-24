@@ -4690,3 +4690,35 @@ test("idea-3585: watch completion line skips mid-turn narration before the verdi
     sb.cleanup();
   }
 });
+
+test("H1: watchedRefs and watchedScope return null on corrupt watches.json (even after a valid cache) and recover once repaired", async () => {
+  const sb = sandbox();
+  try {
+    const file = join(sb.home, "watches.json");
+    const { engine } = engineFor(sb);
+    // Initially corrupt -> null.
+    writeFileSync(file, "{broken");
+    assert.equal(engine.watchedRefs(), null);
+    assert.equal(engine.watchedScope(), null);
+    // Repaired -> valid set + scope.
+    writeFileSync(file, JSON.stringify({
+      version: 1,
+      sets: [{ id: "ws-1", owner: "lead-a", team: "vibesquad", lane: "feat", createdAt: new Date(T0).toISOString(), stallMin: 15, items: [{ kind: "agent", ref: "w-1", state: "waiting", since: new Date(T0).toISOString() }], pings: [] }],
+    }));
+    assert.deepEqual([...engine.watchedRefs()], ["w-1"]);
+    const scope = engine.watchedScope();
+    assert.deepEqual([...scope.refs], ["w-1"]);
+    assert.deepEqual([...scope.owners], ["lead-a"]);
+    assert.deepEqual([...scope.lanes], ["vibesquad\0feat"]);
+    // Corrupted AFTER a valid cache -> MUST return null, never the stale cache.
+    writeFileSync(file, "{corrupt-again");
+    assert.equal(engine.watchedRefs(), null);
+    assert.equal(engine.watchedScope(), null);
+    // Deleted -> empty set/scope again (ENOENT is valid empty registry).
+    rmSync(file);
+    assert.deepEqual([...engine.watchedRefs()], []);
+    assert.deepEqual([...engine.watchedScope().lanes], []);
+  } finally {
+    sb.cleanup();
+  }
+});

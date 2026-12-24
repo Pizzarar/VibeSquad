@@ -10,7 +10,7 @@ import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch
 export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
 import { acquireWorktreeRunLock } from "../runner/lock.mjs";
 import { runnerHome } from "./backend/runner-client.mjs";
-import { isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
+import { isAutoArchivedAgent, isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
@@ -1193,7 +1193,7 @@ export function liveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_H
   for (const a of Array.isArray(agents) ? agents : []) {
     if (!a) continue;
     if (a.archivedAt || a.archived) {
-      if (!isAutoArchivedWorker(a) || !withinArchiveHold(a, now, holdMs)) continue;
+      if (!isAutoArchivedAgent(a) || !withinArchiveHold(a, now, holdMs)) continue;
     } else if (a.status === "closed" && a.resumable !== true && a.lost !== true) continue;
     const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
     if (cwd) out.push(cwd);
@@ -1250,7 +1250,7 @@ export function sweepLiveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COM
 export function holdAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
   const out = liveAgentCwds(agents, { now, holdMs });
   for (const a of Array.isArray(agents) ? agents : []) {
-    if (!a || !(a.archivedAt || a.archived) || isAutoArchivedWorker(a) || !withinArchiveHold(a, now, holdMs)) continue;
+    if (!a || !(a.archivedAt || a.archived) || isAutoArchivedAgent(a) || !withinArchiveHold(a, now, holdMs)) continue;
     const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
     if (cwd) out.push(cwd);
   }

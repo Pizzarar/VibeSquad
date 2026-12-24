@@ -166,10 +166,11 @@ import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEviden
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model-guard.mjs";
-import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, openWatchedAgentRefs, verdictBlock } from "../watch-sets.mjs";
+import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, openWatchScope, verdictBlock } from "../watch-sets.mjs";
+import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, reportsFailure, reviewTurnText, reviewVerdict, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
-import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
+import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
   LEGACY_USER_TYPE,
@@ -2574,11 +2575,14 @@ interface AgentSnap {
 
 const WORKER_AGE_OUT_MS = 7 * 24 * 60 * 60_000;
 const RETIRED_AGE_OUT_MS = 24 * 60 * 60_000;
+const LEAD_BUDDY_AGE_OUT_MS = 14 * 24 * 60 * 60_000;
 // 25 agents per burst with a 250 ms pause spreads a ~1500-agent first pass over ~60 bursts (~15 s in pauses, ~30–60 s
 // total with HTTP calls), staying well under the 5-min sweep interval while keeping runner/UI bursts small.
 const SWEEP_ARCHIVE_BATCH_SIZE = 25;
 const SWEEP_ARCHIVE_BATCH_PAUSE_MS = 250;
-const PROTECTED_SWEEP_ROLES = new Set(["lead", "brainstorm", "overlord"]);
+// Overlord is always protected; non-hub/non-release-desk leads & Buddies age out after 14d of inactivity.
+const PROTECTED_SWEEP_ROLES = new Set(["overlord"]);
+const LEAD_BUDDY_SWEEP_ROLES = new Set(["lead", "brainstorm", "buddy"]);
 const ACTIVE_STATUSES = new Set(["running", "queued", "starting", "initializing"]);
 
 // The runner's updatedAt also moves on a label change. Prefer actual turn clocks
@@ -7021,11 +7025,14 @@ ${detail}` : text, refs: [d.setId] };
 
       const target = await snap(paseo, targetId);
       if (!target) return undefined;
+      const rawRole = String(target.labels?.role ?? "").trim().toLowerCase();
       // A worker closed by the done-report path is not a retired holder: the send revives it (RunnerBackend unarchives it).
-      if (target.labels?.[AUTO_ARCHIVED_LABEL] === "1" && String(target.labels?.role ?? "").trim().toLowerCase() === "worker") return undefined;
+      if (target.labels?.[AUTO_ARCHIVED_LABEL] === "1" && rawRole === "worker") return undefined;
       // Only a lead/Buddy has a successor. A worker (archived, closed, or re-pointed) is never redirected to the lane's lead:
       // the send goes to the worker itself (idea-86: it was relayed to a stale lead id and the worker never got the prompt).
-      if (String(target.labels?.role ?? "").trim().toLowerCase() === "worker") return undefined;
+      if (rawRole === "worker") return undefined;
+      const isAutoArchived = Boolean(target.archivedAt && target.labels?.[AUTO_ARCHIVED_LABEL] === "1");
+      const isAutoArchivedLeadOrBuddy = isAutoArchived && LEAD_BUDDY_SWEEP_ROLES.has(rawRole);
       const isRetired = Boolean(target.archivedAt || isRetiredLeadSnap(target) || (target.status === "closed" && target.resumable !== true));
       // A closed-but-resumable holder (a lost lead/Buddy) is live: a send to it must not resume a losing predecessor into a
       // duplicate-lead CONFLICT, so redirect to the live winner when one exists; otherwise the runner resumes it in place.
@@ -7035,13 +7042,58 @@ ${detail}` : text, refs: [d.setId] };
       const { team: rawTeam, lane: rawLane } = deriveTeamForSpawn(target.labels, target.cwd, currentTeams());
       const team = teamIdOf(rawTeam || target.labels?.team || "", currentTeams());
       const lane = rawLane || target.labels?.lane || target.labels?.lead || team;
-      const rawRole = String(target.labels?.role ?? "").trim().toLowerCase();
       const role = rawRole === "brainstorm" || rawRole === "buddy" || rawRole === "former-brainstorm" ? "brainstorm" : "lead";
-      const current = await findLead(paseo, team, rawLane || target.labels?.lane || target.labels?.lead || "", role);
+      const lookupLane = rawLane || target.labels?.lane || target.labels?.lead || "";
+      const current = await findLead(paseo, team, lookupLane, role);
       // The successor talking to its predecessor (handoff questions) is not a misroute.
-      if (current && senderId && current.id === senderId) return undefined;
+      // Guard: a live lead sending to an auto-archived role=lead must not revive a second live lead (C).
+      if (current && senderId && current.id === senderId) {
+        if (isAutoArchivedLeadOrBuddy && rawRole === "lead") {
+          throw new Error(`${extractLeadShortName(target)} is auto-archived and ${current.id} is already the live lead for ${team}/${lane}`);
+        }
+        return undefined;
+      }
       // A lone closed-but-resumable holder is its own winner: resume it in place, no redirect.
       if (current && current.id === target.id) return undefined;
+      // H2/B/C: an auto-archived former-lead/former-brainstorm, lead, or Buddy with NO live winner revives on send instead of failing.
+      // When two auto-archived role=lead agents share a lane (C), reuse resolveLeadWinner so only the winner is revived.
+      if (!current && isAutoArchived) {
+        if (rawRole === "lead") {
+          const all = await workerRoster(paseo, true).catch(() => null);
+          if (all) {
+            const wantLane = lookupLane.toLowerCase();
+            const candidates = [...all.values()]
+              .filter((a) => a && a.archivedAt && a.labels?.[AUTO_ARCHIVED_LABEL] === "1")
+              .filter((a) => String(a.labels?.role ?? "").trim().toLowerCase() === "lead")
+              .filter((a) => !isFormerLeadSnap(a))
+              .filter((a) => {
+                const d = deriveTeamForSpawn(a.labels, a.cwd, currentTeams());
+                const aTeam = teamIdOf(d.team || a.labels.team, currentTeams());
+                const aLane = (d.lane || a.labels.lane || a.labels.lead || "").toLowerCase();
+                return aTeam === team && (!wantLane || aLane === wantLane);
+              })
+              .map((a) => ({ ...a, archivedAt: null, status: "idle", lost: false } as AgentSnap));
+            const autoWinner = resolveLeadWinner(candidates).winner;
+            if (autoWinner && autoWinner.id !== target.id) {
+              const notice = redirectNoticeText(target, autoWinner, lane, role);
+              await (senderId
+                ? paseo.agents.ref(autoWinner.id).send(promptText, { senderId })
+                : paseo.agents.ref(autoWinner.id).send(promptText));
+              if (senderId) {
+                await paseo.agents.ref(senderId).send(notice, { serverPing: true }).catch(() => {});
+              }
+              return {
+                redirected: true,
+                agentId: autoWinner.id,
+                targetAgentId: autoWinner.id,
+                notice,
+                request: { ...(input?.request ?? input), agentId: autoWinner.id },
+              };
+            }
+          }
+        }
+        return undefined;
+      }
 
       const dateStr = new Date().toISOString().slice(0, 10);
       const countKey = `${dateStr}:${team}`;
@@ -7571,6 +7623,24 @@ ${detail}` : text, refs: [d.setId] };
       busy?: boolean;
     }
     let sweeping = false;
+    function isProtectedLeadOrBuddyLane(where: { team: string; lane: string } | null, teams: TeamDef[]): boolean {
+      if (!where || !where.team || !where.lane) return true; // fail closed: unknown team/lane
+      const teamKey = teamIdOf(where.team, teams).toLowerCase();
+      const laneRaw = String(where.lane).trim().toLowerCase();
+      if (laneRaw === RELEASE_LANE) return true;
+      const teamDef = teams.find((t) => String(t.id ?? "").toLowerCase() === teamKey || String(t.id ?? "").toLowerCase() === where.team.toLowerCase());
+      if (!teamDef) return laneRaw === teamKey || laneRaw === where.team.toLowerCase();
+      const lanes = teamDef.lanes ?? [];
+      const laneDef = lanes.find((l) => String(l.id ?? "").toLowerCase() === laneRaw);
+      if (laneDef) {
+        if (String(laneDef.id ?? "").toLowerCase() === RELEASE_LANE) return true;
+        if (Array.isArray(laneDef.aliases) && laneDef.aliases.some((al) => String(al ?? "").trim().toLowerCase() === RELEASE_LANE)) return true;
+        if (isHubCwd(teamDef, laneDef.id)) return true;
+      }
+      const anyHubFlag = lanes.some((l) => l.hub === true);
+      if (!anyHubFlag && laneRaw === String(teamDef.id ?? "").toLowerCase()) return true;
+      return false;
+    }
     async function sweepDoneWorkersReport(opts: { apply?: boolean; now?: number } = {}): Promise<SweepReport> {
       const apply = opts.apply === true;
       const now = opts.now ?? Date.now();
@@ -7586,13 +7656,13 @@ ${detail}` : text, refs: [d.setId] };
       if (sweeping) return { ...report, busy: true };
       sweeping = true;
       try {
-        const loadWatched = (): Set<string> | null => {
-          if (watch) return watch.watchedRefs();
-          if (deps.watchSets === false) return new Set<string>();
-          return openWatchedAgentRefs({ home: baseDir() });
+        const loadWatchScope = (): WatchScope | null => {
+          if (watch) return watch.watchedScope();
+          if (deps.watchSets === false) return { refs: new Set<string>(), owners: new Set<string>(), lanes: new Set<string>() };
+          return openWatchScope({ home: baseDir() });
         };
-        let watched = loadWatched();
-        if (watched === null) {
+        let watchScope = loadWatchScope();
+        if (watchScope === null) {
           log("worker sweep skipped: watch registry unreadable");
           return report;
         }
@@ -7601,6 +7671,7 @@ ${detail}` : text, refs: [d.setId] };
           throw err;
         });
         const agents = [...roster.values()];
+        const teams = currentTeams();
         const grace = deps.doneArchiveGraceMs ?? 30 * 60_000;
         const logIndex = new Map<string, DoneIndex>(); // once per team per sweep
         const kinds = new Map<string, Promise<"digest" | "manager" | "other">>(); // author id -> kind, once per sweep
@@ -7621,19 +7692,55 @@ ${detail}` : text, refs: [d.setId] };
         const branchState = new Map<string, Promise<{ unit: string; merged: boolean }>>(); // once per cwd per sweep
         const cutoff = now - WORKER_AGE_OUT_MS;
         const retiredCutoff = now - RETIRED_AGE_OUT_MS;
+        const leadBuddyCutoff = now - LEAD_BUDDY_AGE_OUT_MS;
         const roleOf = (labels: Labels) => String(labels.role ?? "").trim().toLowerCase();
         const idle = (a: AgentSnap) => ["idle", "closed"].includes(String(a.status ?? "").toLowerCase());
         const isActive = (a: AgentSnap) => ACTIVE_STATUSES.has(String(a.status ?? "").toLowerCase());
         const hasPendingPermission = (a: AgentSnap) => Boolean(a.pendingPermissions?.length);
         const blocked = (a: AgentSnap) => a.requiresAttention || a.pendingPermissions?.length;
-        const stillEligible = (fresh: AgentSnap | null, listed: AgentSnap, kind: "worker" | "retired"): fresh is AgentSnap => {
-          if (!fresh || fresh.archivedAt || fresh.internal || isDigestAgent(fresh.labels) || liveDuetPainterOf(fresh, agents)) return false;
+        const laneKeyOf = (team: string, lane: string) => `${team.toLowerCase()}\0${lane.toLowerCase()}`;
+        const agentLaneKey = (x: AgentSnap): string | null => {
+          const w = teamOf(x.labels, x.cwd);
+          return w?.team && w?.lane ? laneKeyOf(teamIdOf(w.team, teams), w.lane) : null;
+        };
+        const activeLanesOf = (list: AgentSnap[]): Set<string> => {
+          const out = new Set<string>();
+          for (const x of list) {
+            if (x.archivedAt || x.internal || !isActive(x)) continue;
+            const k = agentLaneKey(x);
+            if (k) out.add(k);
+          }
+          return out;
+        };
+        const watchedLanesOf = (list: AgentSnap[], scope: WatchScope): Set<string> => {
+          const out = new Set<string>(scope.lanes);
+          for (const x of list) {
+            if (x.archivedAt || x.internal || !scope.refs.has(x.id)) continue;
+            const k = agentLaneKey(x);
+            if (k) out.add(k);
+          }
+          return out;
+        };
+        const isLaneWatched = (a: AgentSnap, where: { team: string; lane: string } | null, scope: WatchScope, watchedLanes: Set<string>): boolean => {
+          if (scope.refs.has(a.id) || scope.owners.has(a.id)) return true;
+          if (!where?.team || !where?.lane) return false;
+          const k = laneKeyOf(teamIdOf(where.team, teams), where.lane);
+          const rawK = laneKeyOf(where.team, where.lane);
+          return watchedLanes.has(k) || watchedLanes.has(rawK);
+        };
+        const activeLanes = activeLanesOf(agents);
+        const watchedLanes = watchedLanesOf(agents, watchScope);
+        type SweepKind = "worker" | "retired" | "lead";
+        const stillEligible = (fresh: AgentSnap | null, listed: AgentSnap, kind: SweepKind, checkDuetWith: AgentSnap[] | null): fresh is AgentSnap => {
+          if (!fresh || fresh.archivedAt || fresh.internal || isDigestAgent(fresh.labels)) return false;
+          if (checkDuetWith && liveDuetPainterOf(fresh, checkDuetWith)) return false;
           const r = roleOf(fresh.labels);
           if (PROTECTED_SWEEP_ROLES.has(r)) return false;
-          if (kind === "retired" ? !isRetiredRole(r) : !isExplicitWorker(fresh.labels)) return false;
+          if (kind === "retired" ? !isRetiredRole(r) : kind === "lead" ? (!LEAD_BUDDY_SWEEP_ROLES.has(r) || r !== roleOf(listed.labels)) : !isExplicitWorker(fresh.labels)) return false;
+          if (kind === "lead" && isProtectedLeadOrBuddyLane(teamOf(fresh.labels, fresh.cwd), teams)) return false;
           return fresh.cwd === listed.cwd && ["team", "lane", "branch", "unit", AUTO_ARCHIVED_LABEL].every((k) => fresh.labels[k] === listed.labels[k]);
         };
-        type SweepCandidate = { a: AgentSnap; item: SweepItem; where: { team: string; lane: string } | null; kind: "worker" | "retired"; aged: boolean; at: number; unit: string };
+        type SweepCandidate = { a: AgentSnap; item: SweepItem; where: { team: string; lane: string } | null; kind: SweepKind; aged: boolean; at: number; unit: string };
         const candidates: SweepCandidate[] = [];
         let scanned = 0;
         for (const listed of agents) {
@@ -7650,7 +7757,12 @@ ${detail}` : text, refs: [d.setId] };
           }
           const isWorker = !isDigestAgent(a.labels) && isExplicitWorker(a.labels);
           const isRetired = !isDigestAgent(a.labels) && isRetiredRole(role);
-          if (!isWorker && !isRetired) {
+          const isLeadOrBuddy = !isDigestAgent(a.labels) && LEAD_BUDDY_SWEEP_ROLES.has(role);
+          if (!isWorker && !isRetired && !isLeadOrBuddy) {
+            keep("not-worker");
+            continue;
+          }
+          if (isLeadOrBuddy && isProtectedLeadOrBuddyLane(where, teams)) {
             keep("not-worker");
             continue;
           }
@@ -7658,8 +7770,38 @@ ${detail}` : text, refs: [d.setId] };
             keep("duet-partner"); // idea-783: an Art Director stays while its Painter is live (same rule as closeFinishedWorker)
             continue;
           }
-          if (watched.has(a.id)) {
+          if (isLeadOrBuddy ? isLaneWatched(a, where, watchScope, watchedLanes) : watchScope.refs.has(a.id)) {
             keep("watched");
+            continue;
+          }
+          if (isLeadOrBuddy) {
+            const lk = where?.team && where?.lane ? laneKeyOf(teamIdOf(where.team, teams), where.lane) : null;
+            if (lk && activeLanes.has(lk)) {
+              keep("not-idle");
+              continue;
+            }
+            if (Date.parse(a.createdAt ?? "") < leadBuddyCutoff && workerActivityAt(a) >= leadBuddyCutoff &&
+                !a.lastPromptAt && !a.lastProgressAt) {
+              const detail = await snap(paseo, a.id);
+              if (!stillEligible(detail, a, "lead", agents)) {
+                keep("unverified-snapshot");
+                continue;
+              }
+              a = detail;
+            }
+            if (!(workerActivityAt(a) < leadBuddyCutoff)) {
+              keep("recent-turn");
+              continue;
+            }
+            if (!idle(a)) {
+              keep("not-idle");
+              continue;
+            }
+            if (hasPendingPermission(a)) {
+              keep("needs-attention");
+              continue;
+            }
+            candidates.push({ a, item, where, kind: "lead", aged: true, at: NaN, unit: String(a.labels.unit || a.labels.branch || "") });
             continue;
           }
           if (isRetired) {
@@ -7667,7 +7809,7 @@ ${detail}` : text, refs: [d.setId] };
             if (Date.parse(a.createdAt ?? "") < retiredCutoff && workerActivityAt(a) >= retiredCutoff &&
                 !a.lastPromptAt && !a.lastProgressAt) {
               const detail = await snap(paseo, a.id);
-              if (!stillEligible(detail, a, "retired")) {
+              if (!stillEligible(detail, a, "retired", agents)) {
                 keep("unverified-snapshot");
                 continue;
               }
@@ -7696,7 +7838,7 @@ ${detail}` : text, refs: [d.setId] };
           if (Date.parse(a.createdAt ?? "") < cutoff && workerActivityAt(a) >= cutoff &&
               !a.lastPromptAt && !a.lastProgressAt && (!done || at < cutoff)) {
             const detail = await snap(paseo, a.id);
-            if (!stillEligible(detail, a, "worker")) {
+            if (!stillEligible(detail, a, "worker", agents)) {
               keep("unverified-snapshot");
               continue;
             }
@@ -7708,7 +7850,7 @@ ${detail}` : text, refs: [d.setId] };
           if (!aged && a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
           let unit = "";
           if (aged) {
-            if (isActive(a)) {
+            if (!idle(a)) {
               keep("not-idle");
               continue;
             }
@@ -7772,45 +7914,79 @@ ${detail}` : text, refs: [d.setId] };
         } else {
           const batchSize = Math.max(1, deps.sweepArchiveBatchSize ?? SWEEP_ARCHIVE_BATCH_SIZE);
           const batchPauseMs = Math.max(0, deps.sweepArchiveBatchPauseMs ?? SWEEP_ARCHIVE_BATCH_PAUSE_MS);
-          const bulkByTeam = new Map<string, { workers: number; retired: number; ids: string[] }>();
+          const bulkByTeam = new Map<string, { workers: number; retired: number; leads: number; ids: string[] }>();
           let totalBulkWorkers = 0;
           let totalBulkRetired = 0;
+          let totalBulkLeads = 0;
           let batches = 0;
           for (let start = 0; start < candidates.length; start += batchSize) {
+            if (lifetime.signal.aborted) break;
             if (start > 0) {
-              if (lifetime.signal.aborted) break;
               if (batchPauseMs > 0) await new Promise<void>((r) => setTimeout(r, batchPauseMs));
               else await new Promise<void>((r) => setImmediate(r));
-              const refreshed = loadWatched();
-              if (refreshed === null) {
-                log("worker sweep paused: watch registry unreadable");
-                break;
-              }
-              watched = refreshed;
+              if (lifetime.signal.aborted) break;
             }
+            // M1: refresh watch scope before the first batch as well as before every subsequent batch.
+            const refreshed = loadWatchScope();
+            if (refreshed === null) {
+              log("worker sweep paused: watch registry unreadable");
+              break;
+            }
+            watchScope = refreshed;
+            let batchWatchedLanes = watchedLanesOf(agents, watchScope);
             batches++;
             const batch = candidates.slice(start, start + batchSize);
             for (const c of batch) {
-              if (watched.has(c.a.id)) {
+              if (lifetime.signal.aborted) break;
+              if (c.kind === "lead" ? isLaneWatched(c.a, c.where, watchScope, batchWatchedLanes) : watchScope.refs.has(c.a.id)) {
                 report.kept.watched.push(c.item);
                 continue;
               }
               // Re-read right before archiving: a fix round, turn, or permission may have started since the list.
               const fresh = await snap(paseo, c.a.id);
-              if (!stillEligible(fresh, c.a, c.kind)) {
+              if (lifetime.signal.aborted) break;
+              if (!stillEligible(fresh, c.a, c.kind, null)) {
                 report.kept["unverified-snapshot"].push(c.item);
                 continue;
               }
-              if (c.kind === "retired") {
+              // M2: re-read the roster for the duet check right before archiving (fail closed if unreadable).
+              if (isDuetDirector(fresh.labels)) {
+                const painter = await liveDuetPainter(paseo, fresh);
+                if (painter !== null) {
+                  report.kept[painter ? "duet-partner" : "unverified-snapshot"].push(c.item);
+                  continue;
+                }
+              }
+              if (c.kind === "lead") {
+                const freshRoster = await workerRoster(paseo).catch(() => null);
+                if (!freshRoster) {
+                  report.kept["unverified-snapshot"].push(c.item);
+                  continue;
+                }
+                const freshList = [...freshRoster.values()];
+                batchWatchedLanes = watchedLanesOf(freshList, watchScope);
+                if (isLaneWatched(fresh, c.where, watchScope, batchWatchedLanes)) {
+                  report.kept.watched.push(c.item);
+                  continue;
+                }
+                const lk = agentLaneKey(fresh);
+                if (lk && activeLanesOf(freshList).has(lk)) {
+                  report.kept["not-idle"].push(c.item);
+                  continue;
+                }
+                if (!(workerActivityAt(fresh) < leadBuddyCutoff) || !idle(fresh) || hasPendingPermission(fresh)) continue;
+              } else if (c.kind === "retired") {
                 if (!(workerActivityAt(fresh) < retiredCutoff) || !idle(fresh) || hasPendingPermission(fresh)) continue;
               } else if (c.aged) {
-                if (!(workerActivityAt(fresh) < cutoff) || isActive(fresh) || hasPendingPermission(fresh)) continue;
+                if (!(workerActivityAt(fresh) < cutoff) || !idle(fresh) || hasPendingPermission(fresh)) continue;
               } else {
                 if (!idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > c.at) continue;
               }
+              if (lifetime.signal.aborted) break;
               if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {
                 await deps.setLabels(c.a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${c.a.id}: ${err}`));
               }
+              if (lifetime.signal.aborted) break;
               try {
                 await deps.archiveAgent(c.a.id);
               } catch (err) {
@@ -7819,11 +7995,13 @@ ${detail}` : text, refs: [d.setId] };
               }
               if (c.aged) {
                 if (c.kind === "retired") totalBulkRetired++;
+                else if (c.kind === "lead") totalBulkLeads++;
                 else totalBulkWorkers++;
                 if (c.where) {
                   let st = bulkByTeam.get(c.where.team);
-                  if (!st) bulkByTeam.set(c.where.team, (st = { workers: 0, retired: 0, ids: [] }));
+                  if (!st) bulkByTeam.set(c.where.team, (st = { workers: 0, retired: 0, leads: 0, ids: [] }));
                   if (c.kind === "retired") st.retired++;
+                  else if (c.kind === "lead") st.leads++;
                   else st.workers++;
                   if (st.ids.length < 10) st.ids.push(c.a.id);
                 }
@@ -7833,19 +8011,22 @@ ${detail}` : text, refs: [d.setId] };
               report.archive.push(c.item);
               ((report.byLane[c.item.team] ??= {})[c.item.lane] ??= []).push(c.item.id);
             }
+            if (lifetime.signal.aborted) break;
           }
           for (const [team, st] of bulkByTeam) {
-            const total = st.workers + st.retired;
+            const total = st.workers + st.retired + st.leads;
+            const leadPart = st.leads ? ` leads=${st.leads}` : "";
             appendLog(team, {
               agent: "vibesquad-server",
               lane: team,
               type: "metric",
-              text: `worker-auto-archive-bulk count=${total} workers=${st.workers} retired=${st.retired} batches=${batches} sample=${st.ids.join(",")}`,
+              text: `worker-auto-archive-bulk count=${total} workers=${st.workers} retired=${st.retired}${leadPart} batches=${batches} sample=${st.ids.join(",")}`,
               refs: st.ids,
             });
           }
-          if (totalBulkWorkers + totalBulkRetired > 0) {
-            log(`worker-auto-archive-bulk count=${totalBulkWorkers + totalBulkRetired} workers=${totalBulkWorkers} retired=${totalBulkRetired} batches=${batches}`);
+          if (totalBulkWorkers + totalBulkRetired + totalBulkLeads > 0) {
+            const leadPart = totalBulkLeads ? ` leads=${totalBulkLeads}` : "";
+            log(`worker-auto-archive-bulk count=${totalBulkWorkers + totalBulkRetired + totalBulkLeads} workers=${totalBulkWorkers} retired=${totalBulkRetired}${leadPart} batches=${batches}`);
           }
         }
         report.count = report.archive.length;

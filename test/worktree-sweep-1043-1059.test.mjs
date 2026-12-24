@@ -69,18 +69,21 @@ function withTmp(fn) {
 }
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-test("holdAgentCwds: live agents plus agents archived < 24h (auto-archived resumable workers); old archives and closed-for-good do not hold", () => {
+test("holdAgentCwds: live agents plus agents archived < 24h (auto-archived resumable workers, retired roles, leads/buddies); old archives and closed-for-good do not hold", () => {
   const now = Date.parse("2026-11-25T19:00:00Z");
   const agents = [
     { id: "live", cwd: "/w/live", status: "running" },
     { id: "auto", cwd: "/w/meas-w1", status: "idle", archivedAt: "2026-11-25T18:47:41Z", labels: { role: "worker", "vs.auto-archived": "1" } },
+    { id: "auto-fl", cwd: "/w/fl", status: "idle", archivedAt: "2026-11-25T18:47:41Z", labels: { role: "former-lead", "vs.auto-archived": "1" } },
+    { id: "auto-lead", cwd: "/w/lead", status: "idle", archivedAt: "2026-11-25T18:47:41Z", labels: { role: "lead", "vs.auto-archived": "1" } },
+    { id: "auto-old-fl", cwd: "/w/fl-old", status: "idle", archivedAt: new Date(now - ZERO_COMMIT_HOLD_MS - 1).toISOString(), labels: { role: "former-lead", "vs.auto-archived": "1" } },
     { id: "old", cwd: "/w/old", archivedAt: new Date(now - ZERO_COMMIT_HOLD_MS - 1).toISOString() },
     { id: "num", cwd: "/w/num", archivedAt: now - 1000 },
     { id: "odd", cwd: "/w/odd", archived: true }, // archived at an unreadable time: holds (fail closed)
     { id: "gone", cwd: "/w/gone", status: "closed", resumable: false },
   ];
-  assert.deepEqual(liveAgentCwds(agents, { now }), ["/w/live", "/w/meas-w1"]);
-  assert.deepEqual(holdAgentCwds(agents, { now }).sort(), ["/w/live", "/w/meas-w1", "/w/num", "/w/odd"]);
+  assert.deepEqual(liveAgentCwds(agents, { now }).sort(), ["/w/fl", "/w/lead", "/w/live", "/w/meas-w1"]);
+  assert.deepEqual(holdAgentCwds(agents, { now }).sort(), ["/w/fl", "/w/lead", "/w/live", "/w/meas-w1", "/w/num", "/w/odd"]);
   assert.deepEqual(holdAgentCwds(null), []);
 });
 

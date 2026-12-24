@@ -79,11 +79,40 @@ function isNonWorkerNudgeTarget(agent) {
 const vsHome = (home) => path.resolve(home || process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad"));
 export const watchesPath = ({ home } = {}) => path.join(vsHome(home), "watches.json");
 
+const agentRefsOf = (sets) =>
+  new Set(sets.flatMap((s) => (Array.isArray(s?.items) ? s.items : []).filter((i) => i.kind === "agent" && i.ref).map((i) => String(i.ref))));
+
+function watchScopeOf(sets) {
+  const refs = new Set();
+  const owners = new Set();
+  const lanes = new Set();
+  for (const s of sets) {
+    if (s?.owner) owners.add(String(s.owner));
+    const t = String(s?.team ?? "").trim().toLowerCase();
+    const l = String(s?.lane ?? "").trim().toLowerCase();
+    if (t && l) lanes.add(`${t}\0${l}`);
+    for (const i of Array.isArray(s?.items) ? s.items : []) {
+      if (i?.kind === "agent" && i.ref) refs.add(String(i.ref));
+    }
+  }
+  return { refs, owners, lanes };
+}
+
 /** Open (armed) watch sets' agent item refs, read once from watches.json. Returns null if the file is unreadable/corrupt. */
 export function openWatchedAgentRefs({ home } = {}) {
   try {
     const doc = readDoc(watchesPath({ home }));
-    return new Set(doc.sets.filter(isOpen).flatMap((s) => (Array.isArray(s.items) ? s.items : []).filter((i) => i.kind === "agent").map((i) => i.ref)));
+    return agentRefsOf(doc.sets.filter(isOpen));
+  } catch {
+    return null;
+  }
+}
+
+/** Open (armed) watch sets summary for the sweep: watched agent refs, owners, and team+lane pairs. Returns null if unreadable/corrupt. */
+export function openWatchScope({ home } = {}) {
+  try {
+    const doc = readDoc(watchesPath({ home }));
+    return watchScopeOf(doc.sets.filter(isOpen));
   } catch {
     return null;
   }
@@ -1046,6 +1075,7 @@ export function createWatchEngine({
   const mutate = (fn) => mutateDocAsync(file, fn, now(), log);
   let cache = emptyDoc();
   let cacheStamp = "";
+  let cacheReadable = true;
   const agents = new Map(); // id -> { status, statusSince, lost, resumable, archived, attention, lastEventAt, turnStartedAt, labels }
   const reports = new Map(); // agent id -> raw done/blocker entries that name it (newest last, capped)
   const reportKeys = new Set();
@@ -1072,21 +1102,35 @@ export function createWatchEngine({
     try {
       const st = fs.statSync(file);
       stamp = `${st.mtimeMs}:${st.size}:${st.ino}`; // ino: every atomic write (tmp + rename) is a new file, so a rewrite always moves the stamp
-    } catch {
+    } catch (e) {
+      if (e?.code !== "ENOENT") {
+        cacheReadable = false;
+        log(`watch registry unreadable (${file}): ${e?.message ?? e}`);
+        return cache;
+      }
       stamp = "missing";
     }
-    if (stamp === cacheStamp) return cache;
+    if (stamp === cacheStamp && cacheReadable) return cache;
     try {
       cache = readDoc(file);
       cacheStamp = stamp;
+      cacheReadable = true;
     } catch (e) {
+      cacheReadable = false;
       log(`watch registry unreadable (${file}): ${e?.message ?? e}`);
     }
     return cache;
   }
 
   const openSets = () => reload().sets.filter(isOpen);
-  const watchedRefs = () => new Set(openSets().flatMap((s) => s.items.filter((i) => i.kind === "agent").map((i) => i.ref)));
+  const watchedRefs = () => {
+    const doc = reload();
+    return cacheReadable ? agentRefsOf(doc.sets.filter(isOpen)) : null;
+  };
+  const watchedScope = () => {
+    const doc = reload();
+    return cacheReadable ? watchScopeOf(doc.sets.filter(isOpen)) : null;
+  };
 
   function obsFor(id) {
     let o = agents.get(id);
@@ -1198,7 +1242,7 @@ export function createWatchEngine({
   function recordReport(entry) {
     const k = `${entry.ts}|${entry.agent}|${entry.type}|${entry.text}`;
     if (reportKeys.has(k)) return;
-    const watched = watchedRefs();
+    const watched = agentRefsOf(openSets());
     const ids = refsOf(entry).filter((id) => watched.has(id));
     if (!ids.length) return;
     reportKeys.add(k);
@@ -1766,6 +1810,7 @@ export function createWatchEngine({
     onLogEntry,
     holdingSets,
     watchedRefs,
+    watchedScope,
     markAttempted,
     isCancelled,
     markDelivered,
