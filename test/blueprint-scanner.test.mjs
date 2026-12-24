@@ -398,3 +398,105 @@ test("React follows plain components and lookup tables between screens, and only
   assert.deepEqual(graph.edges.map((edge) => `${label(edge.from)}>${label(edge.to)}`).sort(), ["App>HelpView", "App>MapView"]);
   assert.deepEqual(graph.nodes.filter(({ status }) => status === "dead").map((node) => node.label).sort(), ["LostView", "UnusedView"]);
 });
+
+test("React reads past templates in templates, regular expressions and apostrophes", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", [
+    'import { TryView } from "./TryView";',
+    'import { MoreView } from "./MoreView";',
+    'export default function App({ cap, open }) {',
+    '  const quotes = open.replace(/["\'`]/g, "");',
+    '  return <><p>Don\'t stop</p>',
+    '    <b title={`spent${cap == null ? "" : `, of a ${format({ cap })} limit`}`}>{quotes}</b>',
+    '    {open && <TryView />}<MoreView label="two',
+    '      lines" /></>;',
+    '}',
+  ].join("\n"));
+  put("src/TryView.tsx", "export function TryView() { return <p>Try</p>; }");
+  put("src/MoreView.tsx", "export function MoreView() { return <p>More</p>; }");
+  const graph = scanBlueprint(root);
+  const label = (id) => graph.nodes.find((node) => node.id === id).label;
+  assert.deepEqual(graph.edges.map((edge) => `${label(edge.from)}>${label(edge.to)}`).sort(), ["App>MoreView", "App>TryView"]);
+  assert.equal(graph.summary.deadScreens, 0);
+});
+
+test("A screen mentioned where the scan cannot follow is unsure, not a dead end", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", 'const Lazy = lazy(() => import("./LazyView"));\nexport default function App() { return <Lazy />; }');
+  put("src/LazyView.tsx", "export default function LazyView() { return <p>Lazy</p>; }");
+  put("src/LostView.tsx", "export function LostView() { return <p>Lost</p>; }");
+  put("src/broken.ts", "// LostView was here\nconst open = { ready: true };");
+  const graph = scanBlueprint(root);
+  validateGraph(graph);
+  const node = (name) => graph.nodes.find((item) => item.label === name);
+  assert.equal(node("LazyView").status, "ok");
+  assert.equal(node("LazyView").meta?.unsure, true);
+  assert.equal(node("LostView").status, "dead");
+  assert.equal(graph.summary.deadScreens, 1);
+});
+
+test("Test scenes, tooling, samples and demos are left out, and do not make the map partial", (t) => {
+  const { root, put } = fixture(t);
+  put("project.godot", '[application]\nrun/main_scene="res://scenes/title.tscn"\n');
+  put("scenes/title.tscn", '[gd_scene format=3]\n[node name="Title" type="Control"]\n');
+  put("scenes/smoke_playthrough.tscn", '[gd_scene format=3]\n[node name="Smoke" type="Node"]\n');
+  put("scenes/contest.tscn", '[gd_scene format=3]\n[node name="Contest" type="Node"]\n');
+  put("tools/eyeball_tour.tscn", '[gd_scene format=3]\n[node name="Tour" type="Node"]\n');
+  put("tools/headless_tests.gd", "#".repeat(1024 * 1024 + 1));
+  put("game/sample/main.tscn", '[gd_scene format=3]\n[node name="Sample" type="Node"]\n');
+  put("tools/PanelView.tsx", "export function PanelView() { return <p>Panel</p>; }");
+  put("src/demo.tsx", "export function DemoView() { return <p>Demo</p>; }");
+  const graph = scanBlueprint(root);
+  assert.equal(graph.truncated, false);
+  assert.deepEqual(graph.nodes.filter(({ kind }) => kind === "screen").map(({ label }) => label).sort(), ["PanelView", "contest", "title"]);
+});
+
+test("React takes a screen's name from the tab table that opens it, and links it to the page that loads the table", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", 'import { Strip } from "./Strip";\nexport default function App() { return <Strip />; }');
+  put("src/Strip.tsx", 'import "./tabs/all";\nexport function Strip() { return <nav>{getTabs()}</nav>; }');
+  put("src/tabs/all.ts", 'import { usageTab } from "./usage";\nimport { mapTab } from "./map";\n[usageTab, mapTab].forEach(registerTab);');
+  put("src/tabs/usage.ts", 'import { Spend } from "../Spend";\nexport const usageTab = { id: "usage", label: "Usage", Body: ({ project }) => createElement(Spend, { project }) };');
+  put("src/tabs/map.ts", 'import { MapView } from "../MapView";\nexport const mapTab = { id: "map", label: "City map", Body({ project }) { const view = useIt(project); return createElement(MapView, { view }); } };');
+  put("src/Spend.tsx", "export function Spend() { return <p>Spend</p>; }");
+  put("src/MapView.tsx", "export function MapView() { return <p>Map</p>; }");
+  put("src/RootErrorBoundary.tsx", "export class RootErrorBoundary extends Component { render() { return <p />; } }");
+  const graph = scanBlueprint(root);
+  validateGraph(graph);
+  const label = (id) => graph.nodes.find((node) => node.id === id).label;
+  assert.deepEqual(graph.nodes.filter(({ kind }) => kind === "screen").map((node) => [node.label, node.meta?.title]).sort(),
+    [["App", undefined], ["MapView", "City map"], ["Spend", "Usage"]]);
+  assert.deepEqual(graph.edges.map((edge) => `${label(edge.from)}>${label(edge.to)}`).sort(), ["App>MapView", "App>Spend"]);
+});
+
+test("Buttons that open a popover are connected", (t) => {
+  const { root, put } = fixture(t);
+  put("src/HomeView.tsx", 'export function HomeView() { return <p><button type="button" popoverTarget="more">More</button><button type="button">Lost</button></p>; }');
+  assert.deepEqual(scanBlueprint(root).issues.filter(({ kind }) => kind === "unwired-control").map((issue) => issue.label), ["Lost"]);
+});
+
+test("Godot follows a menu table of scene paths, takes its names, and is unsure about scenes only named in code", (t) => {
+  const { root, put } = fixture(t);
+  const scene = (extra = "") => `[gd_scene format=3]\n${extra}`;
+  put("project.godot", '[application]\nrun/main_scene="res://scenes/shell.tscn"\n');
+  put("scenes/shell.tscn", scene('[ext_resource type="Script" path="res://scenes/shell.gd" id="1"]\n[node name="Shell" type="Control"]\nscript = ExtResource("1")\n'));
+  put("scenes/shell.gd", [
+    "const VIEWS = [",
+    '\t{"id": "raids", "label": "Raids", "path": "res://scenes/raids_view.tscn"},',
+    '\t{"label": "One", "a": "res://scenes/pair_a.tscn", "b": "res://scenes/pair_b.tscn"},',
+    "]",
+    'const BONUS = "bonus_room"',
+    "var checks = { $Quiet: 1 }",
+  ].join("\n"));
+  put("scenes/raids_view.tscn", scene('[node name="Raids" type="Control"]\n'));
+  for (const name of ["pair_a", "pair_b", "bonus_room", "lost_room"]) put(`scenes/${name}.tscn`, scene(`[node name="X" type="Control"]\n`));
+  const graph = scanBlueprint(root);
+  validateGraph(graph);
+  const node = (name) => graph.nodes.find((item) => item.kind === "screen" && item.label === name);
+  const into = (name) => graph.edges.filter(({ to }) => to === node(name).id).length;
+  assert.equal(node("raids_view").meta.title, "Raids");
+  assert.equal(node("pair_a").meta?.title, undefined);
+  assert.deepEqual(["raids_view", "pair_a", "pair_b", "bonus_room"].map(into), [1, 1, 1, 0]);
+  assert.equal(node("bonus_room").meta?.unsure, true);
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "dead-screen").map((issue) => issue.label), ["lost_room"]);
+});

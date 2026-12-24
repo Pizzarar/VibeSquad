@@ -7,6 +7,45 @@ export const readableLabel = (label: string) => /\s/.test(label) ? label : label
   .replace(/([A-Z])([A-Z][a-z])/g, "$1 $2")
   .trim().replace(/^[a-z]/, (letter) => letter.toUpperCase()) || label;
 
+/** The name a person sees in the app: its menu or tab name when the scan found one, else the code name in plain words. */
+export function nodeName(node: { label: string; kind: string; meta?: BlueprintNode["meta"] }): string {
+  if (node.meta?.title) return node.meta.title;
+  const name = readableLabel(node.label);
+  return node.kind === "screen" ? name.replace(/ view$/i, "") : name;
+}
+
+/** VibeSquad's own screens that have no entry in its tab table, by the name the app shows for them. */
+const vibeSquadNames: Record<string, string> = {
+  App: "VibeSquad window",
+  BoringHome: "Home",
+  BoringDecisionDesk: "Decide",
+  BoringReturnView: "While you were away",
+  ChangesPanel: "Changes",
+  FeatureDetailView: "Feature page",
+  MermaidView: "Diagram",
+  PhoneUsageView: "Usage on the phone",
+  ProposalApplyView: "Apply a proposal",
+  ProposalsDocView: "Proposals",
+  RemotePairScreen: "Pair this device",
+  RemoteRoot: "Start",
+  Timeline: "Chat",
+};
+/** Pieces of one page that the scan lists on their own. They stay reachable under "Code files". */
+const vibeSquadParts = new Set(["DarkroomView", "FeatureTimelineView", "MockStation", "RelaySessionPill", "ReleaseInfoView",
+  "ReleaseMockView", "ShellV2TryMonitor", "TimelineBoardView", "UsageMockView"]);
+
+/** Gives VibeSquad's own map the names its owner knows. Every other project keeps what the scan found. */
+export function nameScreens<T extends Pick<BlueprintGraph, "nodes">>(graph: T): T {
+  const screen = (name: string) => graph.nodes.some((node) => node.kind === "screen" && node.label === name);
+  if (!screen("BoringHome") || !screen("BoringDecisionDesk")) return graph;
+  return { ...graph, nodes: graph.nodes.map((node) => {
+    if (node.kind !== "screen") return node;
+    if (vibeSquadParts.has(node.label)) return { ...node, kind: "system" as const };
+    const title = node.meta?.title ?? (Object.hasOwn(vibeSquadNames, node.label) ? vibeSquadNames[node.label] : undefined);
+    return title ? { ...node, meta: { ...node.meta, title } } : node;
+  }) };
+}
+
 export type ScreenLink = BlueprintEdge & { via?: string[] };
 
 /** The map with code files left out: one link per pair of screens, following code files that sit between them. */

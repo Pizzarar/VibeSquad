@@ -10,7 +10,7 @@ import {
   buildRewireIntent, needsRewireTarget, plainRewireActions, rewireActions, rewireLocation, transitionRewire,
   type RewireAction, type RewireSource, type RewireState,
 } from "./blueprintRewire";
-import { nameList, readableLabel, screenLinks, type ScreenLink } from "./blueprintScreens";
+import { nameList, nameScreens, nodeName, readableLabel, screenLinks, type ScreenLink } from "./blueprintScreens";
 import { DEMO } from "./demoFlag";
 import { ProjectTabs } from "./ProjectTabs";
 import { useSkin } from "./useSkin";
@@ -81,6 +81,9 @@ function orthogonalEdgePath(
   return `M ${sx} ${sy} H ${midX} V ${ty} H ${tx}`;
 }
 
+const noMapReason = (graph: BlueprintGraph) => graph.adapters?.length === 0
+  ? "No map yet. Blueprint reads React apps and Godot games, and this project has no code of either kind."
+  : "No map yet. Blueprint read this project's code but found no screens in it.";
 const emptyGraph: BlueprintGraph = { nodes: [], edges: [], issues: [], truncated: false };
 const layers = { control: "Controls", screen: "Screens", system: "Systems" };
 const plainHealth: Record<HealthFilter, string> = {
@@ -136,9 +139,9 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
     const badges = node ? nodeBadges(node, issues) : [];
     const statusKind = !node ? (edge ? "edge" : "idle")
       : badges.includes(healthLabels.dead) || badges.includes(healthLabels.duplicate) ? "dead"
-      : badges.includes(healthLabels.unwired) || problemControls.length > 0 ? "warn"
+      : badges.includes(healthLabels.unwired) || problemControls.length > 0 || node.meta?.unsure ? "warn"
       : "ok";
-    const named = (id: string) => readableLabel(index.nodes.get(id)?.label ?? id);
+    const named = (id: string) => index.nodes.has(id) ? nodeName(index.nodes.get(id)!) : id;
     const link = edge && links.find(({ id }) => id === edge.id);
     const linked = (end: "from" | "to") => {
       if (!node) return "";
@@ -154,11 +157,13 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
       : badges.includes(healthLabels.duplicate) ? "Looks like a copy"
       : badges.includes(healthLabels.unwired) ? "Button to check"
       : problemControls.length ? `${problemControls.length} ${problemControls.length === 1 ? "button" : "buttons"} to check`
+      : node.meta?.unsure ? "Couldn't tell"
       : partial || (!openedFrom && !leadsTo) ? "No problem found" : "Working";
     const description = edge
       ? `${named(edge.from)} leads to ${named(edge.to)}${link?.via ? `, through ${nameList(link.via.map(readableLabel))}` : ""}.`
       : node
-        ? badges.includes(healthLabels.dead) ? "Nothing in the app leads to this screen."
+        ? badges.includes(healthLabels.dead) ? "The scan found nothing in the app that leads to this screen."
+          : node.meta?.unsure ? "The code mentions this screen, but the scan couldn't tell what opens it."
           : [openedFrom && `Opened from ${openedFrom}.`, leadsTo && `Leads to ${leadsTo}.`].filter(Boolean).join(" ")
             || (node.kind === "control" ? "The scan found nothing this button does." : "The scan found no link to or from this.")
         : note ?? "Pick a screen or a line on the map.";
@@ -167,7 +172,7 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
       <aside className="bp-inspector bp-mock-inspector" id="bp-inspector" aria-label="Inspector" tabIndex={-1}>
         <div className="bp-mock-inspector-main">
           <header className="bp-mock-inspector-head">
-            <h2>{node ? readableLabel(node.label) : edge ? "Connection" : "Blueprint"}</h2>
+            <h2>{node ? nodeName(node) : edge ? "Connection" : "Blueprint"}</h2>
             {(node || edge) && <button type="button" className="mock-t bp-mock-close" aria-label="Clear selection" title="Clear selection" onClick={close}>×</button>}
           </header>
           <p className="bp-mock-desc">{description}</p>
@@ -535,7 +540,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     return () => observer.disconnect();
   }, []);
 
-  const data = graph ?? emptyGraph;
+  const data = useMemo(() => graph ? skinOn ? nameScreens(graph) : graph : emptyGraph, [graph, skinOn]);
   const index = useMemo(() => indexBlueprint(data), [data]);
   const counts = useMemo(() => summarizeHealth(data.nodes, index.issues), [data, index]);
   const controlCount = useMemo(() => data.nodes.filter((node) => node.kind === "control").length, [data]);
@@ -587,19 +592,22 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     const screens = data.nodes.filter((node) => node.kind === "screen");
     let deadEnds = 0;
     let toCheck = 0;
+    let unsure = 0;
     for (const screen of screens) {
       const badges = nodeBadges(screen, index.issues.get(screen.id) ?? []);
       if (badges.includes(healthLabels.dead)) deadEnds++;
       else if (badges.length > 0) toCheck++;
+      else if (screen.meta?.unsure) unsure++;
     }
     if (!graph) return undefined;
     if (!screens.length) return "No screens found";
     // The scanner does not look for dead ends on a partial map, so neither count would be true.
     if (graph.truncated) return `${screens.length} ${screens.length === 1 ? "screen" : "screens"} found${toCheck ? `, ${toCheck} to check` : ""}. Dead ends not checked: part of the project was skipped.`;
-    const working = screens.length - deadEnds - toCheck;
+    const working = screens.length - deadEnds - toCheck - unsure;
     return [
       `${deadEnds} ${deadEnds === 1 ? "dead end" : "dead ends"}`,
       ...(toCheck ? [`${toCheck} to check`] : []),
+      ...(unsure ? [`${unsure} couldn't tell`] : []),
       `${working} working ${working === 1 ? "screen" : "screens"}`,
     ].join(", ");
   }, [data.nodes, graph, index]);
@@ -695,8 +703,8 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   function startRewire(action: RewireAction, node?: BlueprintNode, edge?: BlueprintEdge) {
     const source = node ?? (edge && {
       ...edge, label: [edge.from, edge.to].map((id) => {
-        const name = index.nodes.get(id)?.label ?? id;
-        return skinOn ? readableLabel(name) : name;
+        const end = index.nodes.get(id);
+        return end ? skinOn ? nodeName(end) : end.label : id;
       }).join(" → "),
     });
     if (!source) return;
@@ -899,7 +907,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
         {sourceFeedback || (skinOn ? "Click the screen or line you want to change." : "Click an unwired control, dead screen, duplicate, or connection.")}
       </p>}
       {rewire.step === "target" && <section className="bp-notice bp-rewire-notice" aria-label="Rewire target picker">
-        <p role="status">{skinOn ? <>Where should <strong>{readableLabel(rewire.source.label)}</strong> lead? Click a screen on the map or pick one here.</>
+        <p role="status">{skinOn ? <>Where should <strong>{nodeName(rewire.source)}</strong> lead? Click a screen on the map or pick one here.</>
           : <><strong>{rewire.source.label}</strong> selected. Click a target screen or system…</>}</p>
         {skinOn && <div className="bp-tools">
           {actionsFor(index.nodes.get(rewire.source.id), mapEdges.find(({ id }) => id === rewire.source.id)).filter((action) => !needsRewireTarget(action)).map((action) => (
@@ -912,7 +920,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
         <ul aria-label="Eligible targets">
           {filterBlueprint(screensOnly && !targetSearch.trim() ? eligibleNodes.filter(({ kind }) => kind === "screen") : eligibleNodes, index.issues, "all", targetSearch).map((node) => <li key={node.id}>
             <button type="button" onClick={() => chooseTarget(node)}>
-              {skinOn ? <>{readableLabel(node.label)}{node.kind === "system" && <span> · code file</span>}</>
+              {skinOn ? <>{nodeName(node)}{node.kind === "system" && <span> · code file</span>}</>
                 : <>{node.label} <span>· {node.kind} · {node.route ?? locationLabel(node)}</span></>}
             </button>
           </li>)}
@@ -933,7 +941,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
             moveCamera(clampViewport({ ...view, x: view.x + delta[0], y: view.y + delta[1] }, stage, layout));
           }}>
           {graph && !layout.placements.size && <p className="bp-empty">
-            {!data.nodes.length ? skinOn ? "No screens found in this project yet." : "No screens, controls, or systems found."
+            {!data.nodes.length ? skinOn ? noMapReason(graph) : "No screens, controls, or systems found."
               : health === "all" && !search && !showControls ? "Show controls to see the nodes in this scan."
               : skinOn ? "Nothing matches. Clear the search or pick Everything in Filters." : "No nodes match these filters."}
           </p>}
@@ -952,7 +960,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                 ? "dead"
                 : badges.includes(healthLabels.unwired) || unwired > 0
                   ? "issue"
-                  : "ok";
+                  : node.meta?.unsure ? "unsure" : "ok";
               return (
                 <button key={node.id} type="button" className="bp-node" aria-pressed={selected?.kind === "node" && selected.id === node.id}
                   data-bp-health={bpHealth}
@@ -982,7 +990,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                       setCenter(node.id);
                     }
                   }}>
-                  <strong title={node.label}>{skinOn ? readableLabel(node.label) : node.label}</strong>
+                  <strong title={node.label}>{skinOn ? nodeName(node) : node.label}</strong>
                   <span className="bp-badges">
                     <span>{node.adapter}</span>
                     {nodeBadges(node, index.issues.get(node.id) ?? []).map((label) => <span className="bp-badge" key={label}>{label}</span>)}
@@ -998,7 +1006,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
               </marker></defs>
               {edges.map(({ edge, from, to, path }) => (
                 <g key={edge.id} className="bp-edge-target" role="button" tabIndex={composing ? -1 : 0}
-                  aria-label={skinOn ? `${readableLabel(index.nodes.get(edge.from)?.label ?? "")} leads to ${readableLabel(index.nodes.get(edge.to)?.label ?? "")}` : `${edge.kind}: ${index.nodes.get(edge.from)?.label} to ${index.nodes.get(edge.to)?.label}`}
+                  aria-label={skinOn ? `${nodeName(index.nodes.get(edge.from)!)} leads to ${nodeName(index.nodes.get(edge.to)!)}` : `${edge.kind}: ${index.nodes.get(edge.from)?.label} to ${index.nodes.get(edge.to)?.label}`}
                   aria-pressed={selected?.kind === "edge" && selected.id === edge.id}
                   aria-disabled={composing || undefined}
                   data-state={edgeState(edge, from, to)}
@@ -1039,7 +1047,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
           onWire={(control) => startRewire("wire", control)}
           links={simple.links}
           partial={graph?.truncated}
-          note={graph ? undefined : busy ? "Reading the project…" : "The map could not be loaded."}
+          note={graph ? data.nodes.length ? undefined : "There is nothing to pick here yet." : busy ? "Reading the project…" : "The map could not be loaded."}
           wireControl={rewire.step === "source" ? (control) => startRewire("wire", control) : undefined}
           close={() => { if (draft) cancelRewire(); else closeInspector(); }}
           actions={<div className="bp-tools bp-inspector-actions">{actionsFor(selectedNode, selectedEdge).map((action) => (

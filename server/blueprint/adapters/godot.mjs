@@ -127,7 +127,22 @@ function scriptData(source) {
     });
   }
   const methods = new Set(Array.from(code.matchAll(/^(?:static[ \t]+)?func[ \t]+(\w+)[ \t]*\(/gm), ([, name]) => name));
-  return { transitions, connections, methods };
+  // A path in a constant or a menu table: the scene is opened later, from a variable.
+  const mentions = [];
+  body.split("\n").forEach((text, index) => {
+    for (const [, path] of text.matchAll(/["']((?:res|uid):\/\/[^"']+)["']/g)) {
+      const titles = [...text.matchAll(/["'](?:label|title|name|display_name)["']\s*:\s*(?:tr\(\s*)?["']([^"']+)["']/g)];
+      // One path and one name on a line belong together; more than that would be a guess.
+      const alone = titles.length === 1 && text.match(/(?:res|uid):\/\//g).length === 1;
+      mentions.push({ path, line: index + 1, title: alone ? titles[0][1].trim() : undefined });
+    }
+  });
+  const words = new Set((body.match(strings) ?? []).flatMap((text) => text.match(/\w+/g) ?? []));
+  const buildsPaths = (body.match(strings) ?? []).some((text) => /\.tscn/.test(text) && !/^.(?:res|uid):\/\/[^%{]*$/.test(text.slice(0, -1)));
+  // Buttons the script reaches some other way than `button.pressed.connect(...)`: from a list, or through their parent.
+  const nodeNames = new Set(body.match(/\w+/g) ?? []);
+  const reaches = (name) => nodeNames.has("get_children") || nodeNames.has("find_children") || nodeNames.has(name);
+  return { transitions, connections, methods, mentions, words, buildsPaths, reaches };
 }
 
 function receiverPath(receiver, attached, nodes) {
@@ -221,6 +236,13 @@ export function scanGodot(files, truncated) {
       const target = scenes.get(resolvePath(file, path));
       graph.edge(node, target?.node, "scene", file, line, label);
     }
+    for (const { path, line, title } of script.mentions) {
+      const target = scenes.get(resolvePath(file, path));
+      if (!target) continue;
+      if (title) target.node.meta = { title, ...target.node.meta };
+      const own = (attachments.get(file) ?? []).some(({ scene }) => scene === target);
+      if (!own && !graph.linked(node, target.node)) graph.edge(node, target.node, "scene", file, line, "Opens");
+    }
     for (const { scene, path } of attachments.get(file) ?? []) {
       for (const connection of connections) {
         const { target, method } = connection;
@@ -235,11 +257,20 @@ export function scanGodot(files, truncated) {
     for (const button of allControls) {
       if (wired.has(button.id)) continue;
       const missing = missingHandlers.get(button.id);
+      const scene = scenes.get(button.file);
+      const reached = [...scene.nodes.values()].some(({ script }) => scripts.get(resolvePath(button.file, scene.resources.get(script)))?.reaches(button.label));
+      if (!missing && reached) continue;
       graph.issue(button, "unwired-control", [], missing && `Missing handler "${missing}"`);
     }
   }
   graph.duplicates([...scenes.values()].map(({ node }) => node), ({ label }) => label.toLowerCase());
   graph.duplicates(autoloads, ({ file, label }) => JSON.stringify([projectRoot(file), label]));
   graph.duplicates(autoloads, ({ file, meta }) => resolvePath(file, meta.autoload));
+  // Something names the scene, or builds scene paths out of pieces: that is "couldn't tell", not a dead end.
+  const all = [...scripts.values()];
+  const buildsPaths = all.some((script) => script.buildsPaths);
+  for (const { node } of scenes.values()) {
+    if (graph.unlinked(node) && (buildsPaths || all.some(({ words }) => words.has(node.label)))) graph.unsure(node);
+  }
   return graph.finish();
 }

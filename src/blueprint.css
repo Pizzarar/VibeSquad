@@ -493,6 +493,11 @@ html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="dead"] {
   border-color: var(--bp-dead-border);
 }
 
+/* The scan could not tell what opens it */
+html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="unsure"] {
+  border-style: dashed;
+}
+
 /* Reachable, but something on it is not connected */
 html[data-skin="final-mock"] .bp-root .bp-node[data-bp-health="issue"] {
   border-color: var(--bp-issue);
