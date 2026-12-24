@@ -2,7 +2,6 @@ import { ChatFileDialogHost } from "./ChatFileActions";
 import { isTrustedWindowMessage } from "./trustedMessage";
 import { type HandoffDraft, type OpenSuccessor } from "./handoffDraft";
 import { focusInboxCard, refreshInboxCards, useInboxCards } from "./IdeaInbox";
-import { applyNewLookTab } from "./newLookTab";
 import { ApplyToPromiseSheet } from "./ApplyToPromiseSheet";
 import { FIRST_RUN_DONE_KEY, FirstRunModal, fetchFirstRunStatus, type FirstRunStatus } from "./FirstRunModal";
 import { clearSession, isAndroidUserAgent, isRemote } from "./remoteSession";
@@ -1785,7 +1784,6 @@ export function App() {
       armPop(); // a second pop retargets: drop the previous input listeners, arm fresh ones
       deskLandingPending.current = false; // D4 r3: a pop is a new landing; the load's Desk hold must not swallow its canonicalization
       popGen.current += 1;
-      applyNewLookTab();
       const u = parseUrlState(location.search);
       setConferenceTarget(u.view === "conference" ? { squad: u.team, roomId: u.room ?? null } : null);
       if (u.view === "conference") return;

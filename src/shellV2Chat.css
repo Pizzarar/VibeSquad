@@ -1160,7 +1160,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat .drawer-shell:has(> .chat-tools-panel[data-docked]) {
   flex-direction: column;
 
-  > :not(.chat-tools-panel) { visibility: visible; }
+  > :not(.chat-tools-panel) { visibility: inherit; } /* not "visible": a narrow window hides the whole chat behind the page */
   > .timeline-col { flex: 1 1 0; min-height: 0; }
   > .timeline-col > .timeline { min-height: 0; }
 }

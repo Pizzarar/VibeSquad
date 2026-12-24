@@ -32,6 +32,9 @@ import "./mockStation.css";
 // ?cast=1 shows the whole cast for art review; it needs no daemon.
 // ?five-leads=1 shows the five project leads at sidebar size (no labels on the top row).
 applyNewLookTab();
+// Back/Forward too. Registered before React mounts: Chrome runs window's popstate listeners in the order they were added (capture does
+// not jump the queue), and the station strip can listen before App does.
+window.addEventListener("popstate", applyNewLookTab);
 const q = new URLSearchParams(location.search);
 const cast = q.has("cast");
 const five = q.has("five-leads");
