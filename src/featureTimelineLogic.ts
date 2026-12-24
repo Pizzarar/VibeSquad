@@ -11,6 +11,7 @@
 // Name order: work title (only when short), promise, proposal, unit goal / unit id, labels.feature, worktree name (lane prefix and -rN dropped), writer's job, short head of a long work title, helper's job, lane.
 // A lead or Buddy never makes a row when its lane already has one.
 // done window: counts.done = work rows the scheduler still lists as landed for this project (doneWindow says so); it is not "today".
+import type { TimelineHistory } from "./featureTimelineTiming.ts";
 import { openToolOf, kindOfAttention, errorRoutedToLead } from "./attentionItems.ts";
 import type { PaseoAgent } from "./agentTypes";
 import { foldQuiet, routesToOwner, type WorkState } from "./quietFold.ts";
@@ -75,13 +76,18 @@ export type FeatureTimeline = {
   counts: { now: number | null; needsYou: number | null; coming: number | null; done: number | null };
   /** Added after the contract (additive): what counts.done covers. */
   doneWindow: string;
+  /** Rows left out of shown/quiet because everything they name has a recorded landing later than its last activity. */
+  landed?: LandedRow[];
 };
+export type LandedRow = { row: FeatureRow; landedAt: number; shas: string[]; units: string[] };
 export type FeatureTimelineInput = {
   status: SchedulerStatus | null;
   projectId: string;
   pending: readonly WaitingRow[];
   views: readonly TeamView[];
   now: number;
+  /** Recorded landings. Defaults to the feed the scheduler status carries. */
+  history?: TimelineHistory | null;
 };
 
 export const DONE_WINDOW = "every landed work row the scheduler still lists for this project";
@@ -313,7 +319,7 @@ export function workerWrites(profile: string, agentType: Member["agentType"]): b
   return agentType !== "review" && agentType !== "audit";
 }
 
-export function buildFeatureTimeline({ status, projectId, pending, views, now }: FeatureTimelineInput): FeatureTimeline {
+export function buildFeatureTimeline({ status, projectId, pending, views, now, history = status?.history ?? null }: FeatureTimelineInput): FeatureTimeline {
   const view = views.find(v => sameStr(v.team.id, projectId));
   const known = status !== null && !!view;
   const board = buildTimelineBoard({ status, projectId, pending, views });
@@ -965,7 +971,65 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
     return true;
   });
 
-  const folded = foldQuiet(activeRows as unknown as (FeatureRow & { id: string; state: WorkState; hasOneTapAction: boolean; _lane: string })[]);
+  // A crashed or idle agent nobody archived must not keep merged work on the page. A row is finished only when every unit and work item it
+  // names has a recorded landing later than the last activity of all agents and runs in it. Anything unrecorded or later keeps the row.
+  const ms = (v: unknown): number => (typeof v === "string" ? Date.parse(v) : typeof v === "number" ? v : NaN);
+  const historyUnits = Array.isArray(history?.units) ? history.units : [];
+  const everyone = [...new Map([...(view?.lanes ?? []).flatMap(l => l.members), ...(view?.members ?? [])].map(m => [m.agent.id, m])).values()];
+  type Landing = { at: number; sha: string };
+  const landingOf = (isMine: (u: (typeof historyUnits)[number]) => boolean, signs: number[]): Landing | null => {
+    const recs = historyUnits.filter(u => u && isMine(u));
+    const hit = recs.filter(u => Number.isFinite(u.landedAt) && u.landedAt! <= now).sort((a, b) => b.landedAt! - a.landedAt!)[0];
+    if (!hit) return null;
+    const last = [...signs, ...recs.flatMap(u => [u.writerStartAt, u.lastEventAt]).filter((t): t is number => typeof t === "number")];
+    return last.every(t => t < hit.landedAt!) ? { at: hit.landedAt!, sha: low(clean(hit.landedSha)) } : null;
+  };
+  const landingOfRow = (r: FeatureRow): LandedRow | null => {
+    if (!historyUnits.length || (r.state !== "errored" && r.state !== "idle")) return null;
+    // A promise says itself when it has landed; one merge does not finish it.
+    if (r.promiseIds?.length || r.promiseGroups?.length || r.key.startsWith("promise:")) return null;
+    const feat = r.key.startsWith("feat:") ? r.key.slice(5) : "";
+    const onRow = new Set(r.agentIds);
+    const named = everyone.filter(m => onRow.has(m.agent.id) || (!!feat && m.kind === "worker" && featureOf(m) === feat));
+    const rowUnits = new Set<string>();
+    const wtKey = /^wt:([^/]+)\/(.+)$/.exec(r.key);
+    if (wtKey && sameStr(wtKey[1], projectId)) rowUnits.add(low(wtKey[2]));
+    if (r.key.startsWith("unit:")) rowUnits.add(low(r.key.slice(5)));
+    const rowWorks = (r.workIds ?? []).map(id => workById.get(id)).filter((w): w is SchedulerWork => !!w);
+    const attemptIds = new Set(rowWorks.flatMap(w => (w.dispatch?.attempts ?? []).map(a => clean(a?.agentId))));
+    for (const m of named) {
+      const wt = wtOf(m);
+      if (wt) rowUnits.add(wt.unit);
+      else if (!attemptIds.has(m.agent.id)) return null; // Work outside a recorded unit: cannot tell.
+    }
+    if (!rowUnits.size && !rowWorks.length) return null;
+    const signsOf = (m: Member): number[] => {
+      const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
+      if (a.status === "running" || a.status === "initializing") return [Infinity];
+      const at = [a.lastActivityAt, a.updatedAt, a.lastUserMessageAt, a.openToolSince].map(ms).filter(Number.isFinite);
+      return at.length ? at : [Infinity];
+    };
+    const landings: (Landing | null)[] = [];
+    for (const unit of rowUnits) {
+      landings.push(landingOf(u => low(clean(u.unit)) === unit, everyone.filter(m => wtOf(m)?.unit === unit).flatMap(signsOf)));
+    }
+    for (const w of rowWorks) {
+      const id = low(w.workId);
+      const signs = [w.updatedAt, w.retired?.ts, w.heldAt, w.parkedAt, w.resumedAt, w.publish?.startedAt, w.publish?.finishedAt,
+        ...(w.checkpoints ?? []).map(c => c?.ts), ...(w.dispatch?.attempts ?? []).map(a => a?.ts)].map(ms).filter(Number.isFinite);
+      landings.push(landingOf(u => low(clean(u.workId)) === id || (!clean(u.workId) && low(clean(u.unit)) === id),
+        [...signs, ...everyone.filter(m => attemptIds.has(m.agent.id)).flatMap(signsOf)]));
+    }
+    if (!landings.every((l): l is Landing => l !== null)) return null;
+    return {
+      row: r, landedAt: Math.max(...landings.map(l => l.at)), shas: landings.map(l => l.sha).filter(Boolean),
+      units: [...rowUnits, ...rowWorks.map(w => low(w.workId))],
+    };
+  };
+  const landedRows = activeRows.map(landingOfRow).filter((l): l is LandedRow => l !== null);
+  const landedKeys = new Set(landedRows.map(l => l.row.key));
+
+  const folded = foldQuiet(activeRows.filter(r => !landedKeys.has(r.key)) as unknown as (FeatureRow & { id: string; state: WorkState; hasOneTapAction: boolean; _lane: string })[]);
   const strip = ({ _lane, id: _id, hasOneTapAction: _h, ...row }: any): FeatureRow => row;
   // Shown: needs-owner, running, errored with a dismiss. foldQuiet also shows "unknown"; this feed never produces it.
   // foldQuiet ranks errored-with-action above running; the owner's order is needs-owner, running, errored (stable inside each).
@@ -1093,5 +1157,5 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now }:
   const counts = known
     ? { now: shown.filter(r => r.state === "running").length, needsYou: shown.filter(r => r.state === "needs-owner").length, coming: comingOut.length, done }
     : { now: null, needsYou: null, coming: null, done: null };
-  return { known, shown, quiet, coming: known ? comingOut : [], approved: known ? approvedOut : [], counts, doneWindow: DONE_WINDOW };
+  return { known, shown, quiet, coming: known ? comingOut : [], approved: known ? approvedOut : [], counts, doneWindow: DONE_WINDOW, ...(known && landedRows.length ? { landed: landedRows } : {}) };
 }

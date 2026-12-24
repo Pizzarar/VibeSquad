@@ -631,7 +631,7 @@ function workRunIds(w: SchedulerWork): string[] {
 /** Build the pure timing, estimate, dependency, finished-today, and gap view for a Timeline. */
 export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): FeatureTimelineTiming {
   const { status, projectId, pending, views, now } = input;
-  const timeline = buildFeatureTimeline({ status, projectId, pending, views, now });
+  const timeline = buildFeatureTimeline({ status, projectId, pending, views, now, history: input.history ?? undefined });
   const todayStartEtMs = startOfTodayEtMs(now);
 
   const projectWork = (status?.work ?? []).filter(w => sameStr(w.project, projectId));
@@ -1166,6 +1166,17 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   }
 
   const finishedRows: FeatureFinishedRow[] = [];
+  for (const { row, landedAt, shas } of timeline.landed ?? []) {
+    const works = (row.workIds ?? []).map(id => workById.get(id)).filter((x): x is SchedulerWork => !!x);
+    finishedRows.push({ key: row.key, name: row.name, endedAt: landedAt, liveWord: "Live since" });
+    rawRows.push({
+      key: row.key, name: row.name, state: "done", stopped: false,
+      kind: works.map(workKind).find((k): k is string => k !== null) ?? null,
+      startedAt: null, endedAt: landedAt, lastSignAt: landedAt, allCurrentWorkersStalled: false,
+      rawDeps: [...new Set(works.flatMap(wk => depList(wk.dependencies)))],
+      work: works[0], works, promises: [], shas: new Set(shas),
+    });
+  }
   for (const c of completions) {
     if (c.source === "history") continue;
     if (rawRows.some(r => r.key === c.key)) continue;
@@ -1217,7 +1228,9 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     for (const id of [...c.rawUnitIds, ...c.workIds]) group.units.add(id);
     group.recs.push(c);
   }
+  const landedUnits = new Set((timeline.landed ?? []).flatMap(l => l.units));
   for (const g of landedFeatures) {
+    if ([...g.units].some(id => landedUnits.has(id))) continue;
     if ([...g.names].some(n => taken.has(n))) continue;
     const newest = g.recs.reduce((a, b) => (b.endedAt! > a.endedAt! ? b : a));
     const starts = g.recs.map(c => c.startedAt).filter((v): v is number => v !== null);
