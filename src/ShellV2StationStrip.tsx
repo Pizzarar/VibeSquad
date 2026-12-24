@@ -199,64 +199,70 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     window.addEventListener(SHOW_DECIDE_EVENT, onShowDecide);
     return () => window.removeEventListener(SHOW_DECIDE_EVENT, onShowDecide);
   }, [setHiddenByDecide]);
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const commitSelection = useCallback((next: { id: string; routeId: string | null } | undefined) => {
+    selectionRef.current = next;
+    setSelection(next);
+  }, [setSelection]);
   // The Timeline leads to Feature pages, so in the new look's cockpit it goes in the URL: Back from a feature then lands on it.
   const timelineInUrl = isMock && cockpit;
   const showStation = useCallback((stationId: string) => {
     const openProject = !project && !NO_PROJECT_STATIONS.has(stationId) ? onNeedsProject : undefined;
     openProject?.();
     if ((timelineInUrl || openProject) && stationId === "timeline") {
-      setSelection(undefined);
+      commitSelection(undefined);
       openAgent("station:timeline");
     } else {
-      setSelection({ id: stationId, routeId });
+      commitSelection({ id: stationId, routeId });
     }
     setHiddenByDecide(false);
     setOverviewStation(true);
-  }, [timelineInUrl, project, onNeedsProject, routeId, setSelection, setHiddenByDecide]);
+  }, [timelineInUrl, project, onNeedsProject, routeId, commitSelection, setHiddenByDecide]);
   useEffect(() => {
     const onOpenStation = (event: Event) => {
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
       if (typeof stationId !== "string" || !stationId) return;
       if (stationId === "__close__") {
-        setSelection(routeId && resolveTabKind(routeId) ? { id: "__closed__", routeId } : undefined);
+        commitSelection(routeId && resolveTabKind(routeId) ? { id: "__closed__", routeId } : undefined);
         return;
       }
       showStation(stationId);
     };
     window.addEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
     return () => window.removeEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
-  }, [routeId, setSelection, showStation]);
+  }, [routeId, commitSelection, showStation]);
   // With no selection over it the active tab is on screen again, so the URL names it again.
   useLayoutEffect(() => {
     if (!selection) setBackedOutTab(null);
   }, [selection]);
-  const selectionRef = useRef(selection);
-  selectionRef.current = selection;
   useEffect(() => {
     const onPop = () => {
       const p = new URLSearchParams(location.search);
       if (p.get("view") === "home") {
         const active = readActiveTab();
-        setSelection(active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined);
+        commitSelection(active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined);
+        setBackedOutTab(null);
         return;
       }
       const urlAgent = p.get("agent");
       if (urlAgent && resolveTabKind(urlAgent)) {
         const cur = selectionRef.current;
-        if (cur?.id === "__closed__" && cur.routeId === urlAgent) setSelection(undefined);
+        if (cur?.id === "__closed__" && cur.routeId === urlAgent) commitSelection(undefined);
+        setBackedOutTab(null);
         setHiddenByDecide(false);
       } else if (timelineInUrl && !urlAgent && !p.get("view")) {
         // Back past the Timeline: its tab is still the active one, so close it here or this step would do nothing.
         const active = readActiveTab();
         if (active && resolveTabKind(active)) {
-          setSelection({ id: "__closed__", routeId: active });
+          commitSelection({ id: "__closed__", routeId: active });
           setBackedOutTab(active);
         }
       }
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [timelineInUrl, setSelection, setHiddenByDecide]);
+  }, [timelineInUrl, commitSelection, setHiddenByDecide]);
   useLayoutEffect(() => {
     if (!directionRequested || !direction.canDecide || cockpit) return;
     setSelection({ id: "direction", routeId });
