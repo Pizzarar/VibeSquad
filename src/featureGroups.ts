@@ -37,7 +37,7 @@ const promiseKey = (v: unknown): string => low(v).replace(/^(?:proposal|promise)
 const uniq = (ids: readonly string[]): string[] => [...new Set(ids)];
 
 const pieceStateOf = (row: FeatureRow, t: FeatureRowTiming | undefined): PieceState => {
-  if (row.state === "done") return "live";
+  if (row.state === "done") return "built";
   if (row.state === "needs-owner") return "waiting";
   if (t?.neverStarted) return "neverStarted";
   if (row.state === "errored" || row.stopped || typeof t?.frozenMs === "number") return "frozen";
@@ -249,7 +249,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   for (const f of [...timing.finishedRows, ...timing.landedTodayRows]) {
     const r = landed.get(f.key);
     // Its agents have stopped; only the links count here, so the row is one piece until history names its units.
-    addRow(f.key, f.name, "live");
+    addRow(f.key, f.name, f.liveWord === "Live since" ? "live" : "built");
     const d = r && drafts.find(x => x.key === f.key);
     if (d) {
       const l = linksOf(r.agentIds);
@@ -265,16 +265,17 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const label = clean(recs.find(u => clean(u.feature))?.feature);
     return { promise: recs.map(u => promiseKey(u.promiseId) || (promiseOfWork.get(low(u.workId)) ?? "")).find(Boolean) ?? "", feature: featureKey(label), featureTitle: featureName(label) };
   };
-  for (const d of drafts) {
-    const l = linkOfUnit(byUnit.get(d.unit) ?? []);
-    d.promise ||= l.promise;
-    if (!d.feature) { d.feature = l.feature; d.featureTitle = l.featureTitle; }
-  }
   /** A finished unit is live only when history has its landing and nothing newer waits to land. */
   const landedUnit = (id: string) => {
     const recs = byUnit.get(id) ?? [], landedAt = Math.max(0, ...recs.map(u => u.landedAt ?? 0));
     return landedAt > 0 && landedAt >= Math.max(0, ...recs.map(u => u.builtAt ?? 0));
   };
+  for (const d of drafts) {
+    if (d.state === "built" && landedUnit(d.unit)) d.state = "live"; // The landing may be recorded only under the unit's branch.
+    const l = linkOfUnit(byUnit.get(d.unit) ?? []);
+    d.promise ||= l.promise;
+    if (!d.feature) { d.feature = l.feature; d.featureTitle = l.featureTitle; }
+  }
   const putPlanned = (p: Planned) => {
     const done: PieceState = landedUnit(p.id) ? "live" : "built";
     const state: PieceState = p.status === "done" ? done : p.status === "blocked" ? "frozen" : p.status === "running" ? "idle" : "notStarted";

@@ -252,3 +252,28 @@ test("one id in two lanes stays two units, and a hidden lane's units join a feat
   assert.equal(only(two.out).pieces.length, 3);
   assert.equal(build({ lanes, laneNext: { [`${P}/back`]: [plan("h", "todo")] } }).out.groups.length, 0);
 });
+
+test("finished work is live only when its landing is recorded: finished only, live only, and both in one feature", () => {
+  const done = (id, over = {}) => work(id, "done", { nextAction: `Work ${id}`, updatedAt: iso(ago(2)), ...over });
+  const shipped = { publish: { state: "published", sha: "a".repeat(40), at: iso(ago(1)) } };
+  const get = (...items) => build({ work: items }).out;
+
+  const finished = get(done("w1"));
+  assert.deepEqual(brief(only(finished)).states, ["built"]);
+  assert.equal(finished.groups[0].statusLine, "All built, not live yet");
+  assert.deepEqual([finished.live.length, finished.counts.builtNotLive], [0, 1]);
+
+  const live = get(done("w2", shipped));
+  assert.deepEqual([live.groups.length, live.live.map((g) => g.statusLine), live.counts.builtNotLive], [0, ["Live"], 0]);
+
+  const both = build({ laneFeatureUnits: lane(plan("w1", "done"), plan("w2", "done")), work: [done("w1"), done("w2", shipped)] }).out;
+  assert.deepEqual(stateOf(only(both)), { "Goal w1": "built", "Goal w2": "live" });
+  assert.deepEqual([both.live.length, both.counts.builtNotLive], [0, 1]);
+});
+
+test("finished work whose landing history records only under its branch is live", () => {
+  const { out } = build({ work: [work("w1", "done", { nextAction: "Work w1", updatedAt: iso(ago(2)) })],
+    laneNext: lane(plan("w1", "running", { feature: undefined, branch: "br-1" })),
+    history: [unit("br-1", { landedAt: ago(1), landedSha: "c".repeat(40) })] });
+  assert.deepEqual([...out.groups, ...out.live].flatMap((g) => g.pieces.map((p) => p.state)), ["live"]);
+});
