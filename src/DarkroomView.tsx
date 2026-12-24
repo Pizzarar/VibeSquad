@@ -6,7 +6,7 @@ import {
   annotationLabel, buildDarkroomExportPayload, containsImagePoint, normalizeDragBox, renderAnnotationThumbnail, screenToNatural,
   type Annotation, type Bbox,
 } from "./darkroomAnnotate";
-import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief, batchTarget, onlyPainters, resolveDarkroomTargets, type DarkroomLook } from "./darkroomDispatch";
+import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief, MAX_TAKES, batchTarget, onlyPainters, resolveDarkroomTargets, type DarkroomLook } from "./darkroomDispatch";
 import { DEMO, prepareMessage, sendMessage } from "./paseo";
 import type { TeamView } from "./teams";
 import { selectAgent, useSelectedId } from "./ui";
@@ -19,6 +19,7 @@ import {
 import {
   addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, cleanupTakeLabel, clearAskedSlots, isBeingPainted, isBoardArt, keptTake, takeAskId, takesToRelease, waitingTakeId, filterAudioTracks, filterSubjects, isPrunable, loadMissingSlots,
   loadAskedSlots, markSlotsAsked, mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, slotsWithoutArt, subjectTitle, switchTake, takeLabels, takeVerdict, unresolvedSlots,
+  pieceName, withoutDoubles,
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
 import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
@@ -31,19 +32,24 @@ const HEX_COLOR_RE = /#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})\b/gi;
 const WIDE_KIND_RE = /^(?:building|buildings|environment|environments|scene|scenes|room|rooms|office|hall|map|maps|bg|background|backgrounds|banner|banners|stage|ui)$/i;
 const kindOrder = (kind: string) => {
   const k = kind.toLowerCase();
-  if (/^(?:people|person|cast|character|characters|npc|npcs|avatar|avatars|hero|heroes|sprite|sprites)$/.test(k)) return 0;
-  if (/^(?:building|buildings|environment|environments|scene|scenes|room|rooms|office|hall|map|maps|bg|background|backgrounds)$/.test(k)) return 1;
-  if (/^(?:thing|things|prop|props|item|items|object|objects|icon|icons)$/.test(k)) return 2;
+  if (/^(?:people|person|cast|character|characters|npc|npcs|avatar|avatars|hero|heroes|sprite|sprites|enemy|enemies|trader|traders|squad|player|portrait|portraits|busts?)$/.test(k)) return 0;
+  if (/^(?:building|buildings|environment|environments|scene|scenes|room|rooms|office|hall|map|maps|bg|background|backgrounds|location|locations|board|camp)$/.test(k)) return 1;
+  if (/^(?:thing|things|prop|props|item|items|object|objects|icon|icons|plant)$/.test(k)) return 2;
   if (k === "ui") return 3;
-  if (k === "image") return 4;
-  return 5;
+  return k === "image" || k === "other" ? 5 : 4;
 };
 const BACKDROP_KIND_RE = /^(?:environment|scene|map|bg|background)s?$/i;
 /** Plain shelf names for the usual kinds; anything else keeps its own name. */
 const shelfTitle = (kind: string) => ["People", "Buildings", "Things"][BACKDROP_KIND_RE.test(kind) ? 3 : kindOrder(kind)]
-  ?? ({ ui: "Screens", image: "Other pictures", video: "Videos" } as Record<string, string>)[kind.toLowerCase()] ?? formatKindTitle(kind);
+  ?? ({ ui: "Screens and buttons", cover: "Raid cover", "contact sheet": "Contact sheets", image: OTHER_SHELF, other: OTHER_SHELF, video: "Videos", fx: "Effects", node: "Map points", nav: "Menu icons", still: "Scenes", glyph: "Symbols", slot: "Empty slots", skill: "Skills", concept: "Early ideas" } as Record<string, string>)[kind.toLowerCase()] ?? formatKindTitle(kind);
+const OTHER_SHELF = "Other pictures";
+/** Fewer untagged pictures than this share the last shelf instead of getting their own. */
+const SMALL_SHELF = 4;
+/** The server's own words for a view-only window are for developers. */
+const plainError = (message: string) => /^read-only:/i.test(message)
+  ? "This window can only look, so it cannot open this project’s pictures. Open VibeSquad on your own computer to see them." : message;
 const formatKindTitle = (kind: string) =>
-  kind.replace(/[_-]+/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  kind.replace(/[_-]+/g, " ").replace(/^[a-z]/, (c) => c.toUpperCase());
 
 function extractPaletteSwatches(assets: readonly BoardAsset[]): string[] {
   const seen = new Set<string>();
@@ -551,6 +557,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   const [mockSelection, setMockSelection] = useState<MockSelection>();
   const [pickedTakeKey, setPickedTakeKey] = useState("");
   const [asked, setAsked] = useState(() => loadAskedSlots(projectId, localStorage));
+  const [takeCount, setTakeCount] = useState(1);
   const [batchSending, setBatchSending] = useState(false);
   const batchBusy = useRef(false);
   const failedBatch = useRef<{ agentId: string; text: string; send: () => Promise<void> }>(null);
@@ -576,14 +583,15 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   const opener = useRef<HTMLButtonElement>(null);
   const addSlot = useRef<HTMLDivElement>(null);
   const slotPlace = useRef<HTMLInputElement>(null);
-  const subjects = useMemo(() => buildSubjects(assets, verdicts), [assets, verdicts]);
+  const subjects = useMemo(() => buildSubjects(mockSkin ? withoutDoubles(assets) : assets, verdicts), [assets, verdicts, mockSkin]);
   const slots = useMemo(() => mergeMissingSlots(planned, local), [planned, local]);
   // In the new look a piece with a take waiting for you is no longer missing.
   const missing = useMemo(() => mockSkin ? slotsWithoutArt(slots, subjects) : unresolvedSlots(slots, subjects), [slots, subjects, mockSkin]);
   const units = useMemo(() => [...new Set([
-    ...assets.flatMap((asset) => asset.manifest?.unit ? [asset.manifest.unit] : []),
+    // A scratch folder is where a picture was tried out, not a place in the project.
+    ...assets.flatMap((asset) => asset.manifest?.unit && !(mockSkin && asset.manifest.source !== "generated") ? [asset.manifest.unit] : []),
     ...slots.flatMap((slot) => slot.unit ? [slot.unit] : []),
-  ])].sort((a, b) => a.localeCompare(b)), [assets, slots]);
+  ])].sort((a, b) => a.localeCompare(b)), [assets, slots, mockSkin]);
   const currentUnit = units.includes(activeUnit) ? activeUnit : "";
   const inMockFrame = useStationMockFrame();
   useStationFrameTitle(mockSkin && inMockFrame && !hidden ? (currentUnit ? `Darkroom: ${currentUnit}` : `Darkroom: ${projectName}`) : null);
@@ -653,6 +661,18 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       const group = ensure(slot.kind || "Other");
       group.items.push({ kind: "slot", slot });
     }
+    // A handful of untagged strays do not earn a shelf of their own.
+    const small = [...byKey.values()].filter((group) => group.items.length < SMALL_SHELF && kindOrder(group.rawKind) > 2
+      && group.items.every((item) => item.kind === "subject" && !item.asset.manifest?.kind && item.asset.kind === "image"));
+    if (byKey.size > 1 && small.length) {
+      const other = ensure("Other");
+      for (const group of small) {
+        if (group === other) continue;
+        other.items.push(...group.items);
+        other.goodCount += group.goodCount;
+        byKey.delete(group.key);
+      }
+    }
     const groups = [...byKey.values()];
     for (const group of groups) {
       group.items.sort((a, b) => {
@@ -701,11 +721,13 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   const resolvedSelection: MockSelection | undefined = useMemo(() => {
     if (mockSelection?.kind === "subject" && scopedSubjects.some((card) => card.id === mockSelection.id)) return mockSelection;
     if (mockSelection?.kind === "slot" && scopedMissing.some((slot) => slot.id === mockSelection.id)) return mockSelection;
-    const firstWithTakes = overviewSubjects.find(({ card }) => card.takes.length > 1)?.card ?? overviewSubjects[0]?.card;
-    if (firstWithTakes) return { kind: "subject", id: firstWithTakes.id };
+    // Open on a person, building or thing with takes to compare, else the first piece on the first shelf.
+    const inOrder = mockGroups.flatMap((group) => group.items.flatMap((item) => item.kind === "subject" ? [{ card: item.card, main: kindOrder(group.rawKind) <= 2 }] : []));
+    const first = (inOrder.find(({ card, main }) => main && card.takes.length > 1) ?? inOrder[0])?.card;
+    if (first) return { kind: "subject", id: first.id };
     if (scopedMissing[0]) return { kind: "slot", id: scopedMissing[0].id };
     return undefined;
-  }, [mockSelection, scopedSubjects, scopedMissing, overviewSubjects]);
+  }, [mockSelection, scopedSubjects, scopedMissing, mockGroups]);
   const selectedCard = resolvedSelection?.kind === "subject"
     ? scopedSubjects.find((card) => card.id === resolvedSelection.id)
     : undefined;
@@ -725,7 +747,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     .map((take, idx) => {
       const verdict = takeVerdict(take, verdicts);
       const keeping = !!kept && assetKey(take) === assetKey(kept);
-      return { take, idx, verdict, keeping, label: keeping ? "Keeping" : selectedTakeLabels[idx] };
+      return { take, idx, verdict, keeping, label: keeping ? "Keeping" : /^(?:Take \d+|r\d+)$/.test(selectedTakeLabels[idx]) || selectedTakes[idx].manifest?.takeLabel ? selectedTakeLabels[idx] : `Take ${idx + 1}` };
     })
     .sort((a, b) => Number(b.keeping) - Number(a.keeping) || a.idx - b.idx),
   [selectedTakes, selectedTakeLabels, verdicts, kept]);
@@ -748,7 +770,8 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   // While something is on its way, look for it: every few seconds, and as soon as the owner comes back to the page.
   const refresh = useRef(onRefresh);
   useEffect(() => { refresh.current = onRefresh; });
-  const watching = waitingCount > 0 && !loading && !error;
+  // Several takes land one by one, so keep looking while "Just arrived" is up.
+  const watching = (waitingCount > 0 || arrived.length > 0) && !loading && !error;
   useEffect(() => {
     if (!watching) return;
     let live = true;
@@ -800,7 +823,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       onChange([take], (await mutateBoardAssets(cwd, "status", [take])).change);
       saved = true;
       for (const other of release) onChange([other], (await mutateBoardAssets(cwd, "status", [other], "NEEDS_REVIEW")).change);
-      setNotice(`Keeping this take of ${card.title}.`);
+      setNotice(`Keeping this take of ${pieceName(card.title)}.`);
       scroll.current?.focus({ preventScroll: true }); // The pressed button is gone; keep the keyboard on this page.
     } catch (error) {
       const why = error instanceof Error ? error.message : "Could not update this asset.";
@@ -859,7 +882,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         setNotice("Nothing left to make. That art is already here or on its way.");
         return;
       }
-      const text = assembleMissingBatchBrief(wanted, look);
+      const text = assembleMissingBatchBrief(wanted, look, takeCount);
       const previous = failedBatch.current;
       const send = previous?.agentId === batchAgent.id && previous.text === text ? previous.send : prepareMessage(batchAgent.id, text);
       failedBatch.current = { agentId: batchAgent.id, text, send };
@@ -867,7 +890,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       failedBatch.current = null;
       rememberAsked(wanted.map((slot) => slot.id));
       setConfirming(undefined);
-      setNotice(`Asked ${batchAgent.title || batchAgent.id} for ${pieces(wanted.length)}.`);
+      setNotice(`Asked ${batchAgent.title || batchAgent.id} for ${pieces(wanted.length)}${takeCount > 1 ? `, ${takeCount} takes each` : ""}.`);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not send the brief.");
     } finally {
@@ -882,7 +905,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     setActionError("");
     setSending(slot.id);
     try {
-      await sendMessage(askAgent.id, assembleMissingSlotBrief(slot, mockSkin ? look : undefined));
+      await sendMessage(askAgent.id, assembleMissingSlotBrief(slot, mockSkin ? look : undefined, mockSkin ? takeCount : 1));
       if (mockSkin) rememberAsked([slot.id]);
       setNotice("Sent to " + (askAgent.title || askAgent.id) + ".");
     } catch (error) {
@@ -898,11 +921,11 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     setActionError("");
     setSendingNewTake(true);
     try {
-      await sendMessage(askAgent.id, assembleNewTakeBrief(card.title, reference, mockTweak));
-      rememberAsked([takeAskId(card)]);
+      await sendMessage(askAgent.id, assembleNewTakeBrief(card.title, reference, mockTweak, takeCount));
+      rememberAsked([takeAskId(card, takeCount)]);
       setMockTweak("");
       setMockTweakOpen(false);
-      setNotice("New take requested from " + (askAgent.title || askAgent.id) + ".");
+      setNotice((takeCount > 1 ? `${takeCount} new takes` : "New take") + " requested from " + (askAgent.title || askAgent.id) + ".");
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not send the brief.");
     } finally {
@@ -993,7 +1016,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       </div>
       <div className="dr-toolbar dr-slot-actions">
         <button type="button" disabled={!canSend || !askAgent || !!sending || DEMO}
-          title={!canSend ? SEND_BLOCKED : !askAgent ? "No live Art Agent in this project" : undefined}
+          title={!canSend ? SEND_BLOCKED : !askAgent ? "Nobody is working in this project to ask" : undefined}
           onClick={() => void generate(slot)}>{sending === slot.id ? "Sending…" : mockSkin && asked[slot.id] ? "Ask again" : "Generate"}</button>
         {local.some((item) => item.id === slot.id) && <button type="button" onClick={() => {
           try {
@@ -1062,7 +1085,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
 
   if (mockSkin) {
     const summaryParts = [
-      `${summaryCounts.good} made`,
+      `${summaryCounts.good + summaryCounts.review} made`,
       ...(summaryCounts.review > 0 ? [`${summaryCounts.review} to review`] : []),
       ...(summaryCounts.painting > 0 ? [`${summaryCounts.painting} being painted`] : []),
       ...(summaryCounts.waiting > 0 ? [`${summaryCounts.waiting} asked for`] : []),
@@ -1079,6 +1102,11 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       take.manifest?.pruned || take.manifest?.source === "repo-scratch" ? null
         : <button type="button" className={className} disabled={!canSend || pending || DEMO} title={!canSend ? SEND_BLOCKED : undefined}
           onClick={() => void keepTake(card, take)}>✓ Keep this take</button>;
+    const takesPicker = <span className="dr-mock-count" role="group" aria-label="How many takes to make">
+      <span>How many takes</span>
+      {Array.from({ length: MAX_TAKES }, (_, i) => i + 1).map((n) => <button key={n} type="button" className="mock-t"
+        aria-pressed={takeCount === n} disabled={batchSending || !!sending || sendingNewTake} onClick={() => setTakeCount(n)}>{n}</button>)}
+    </span>;
     const openSelectedTake = () => {
       if (!selectedCard || !activeTake) return;
       position.current = scroll.current?.scrollTop ?? 0;
@@ -1123,7 +1151,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             onClick={() => setMockMode("together")}>All together</button>
         </div>
         <div className="dr-mock-viewbar-right">
-          <span className="dr-mock-summary" data-testid="dr-mock-summary">{summaryParts.join(", ")}</span>
+          <span className="dr-mock-summary" data-testid="dr-mock-summary">{error && !assets.length ? "" : summaryParts.join(", ")}</span>
           {(mockMode === "overview" || mockMode === "status") && <button type="button" className="mock-t"
             aria-pressed={showMockFilters || mockMode === "status"}
             onClick={() => {
@@ -1132,7 +1160,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             }}>Filter</button>}
           {!loading && !error && !truncated && toMake.length > 0 && <button type="button" className="mock-b1"
             disabled={!canSend || !batchAgent || batchSending || DEMO}
-            title={!canSend ? SEND_BLOCKED : batchAgent ? `Sends one brief to ${batchAgent.title || batchAgent.id}` : "No live Art Agent or lead in this project"}
+            title={!canSend ? SEND_BLOCKED : batchAgent ? `Sends one brief to ${batchAgent.title || batchAgent.id}` : "Nobody is working in this project to ask"}
             aria-expanded={!!confirming} onClick={() => setConfirming(confirming ? undefined : new Set())}>{`Make the ${toMake.length} missing`}</button>}
         </div>
       </div>
@@ -1150,8 +1178,15 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             {slot.title}
           </label>)}
         </div>
+        <div className="dr-mock-confirm-counts">
+          {toMake.length > 1 && <span className="dr-mock-count" role="group" aria-label="Which pieces">
+            <button type="button" className="mock-t" disabled={batchSending || !confirming.size} onClick={() => setConfirming(new Set())}>All {toMake.length}</button>
+            <button type="button" className="mock-t" disabled={batchSending || !chosen.length} onClick={() => setConfirming(new Set(toMake.map((slot) => slot.id)))}>None</button>
+          </span>}
+          {takesPicker}
+        </div>
         <div className="dr-mock-aside-actions">
-          <button type="submit" className="mock-b1" autoFocus disabled={!chosen.length || batchSending || DEMO}>{batchSending ? "Sending…" : `Ask for ${pieces(chosen.length)}`}</button>
+          <button type="submit" className="mock-b1" autoFocus disabled={!chosen.length || batchSending || DEMO}>{batchSending ? "Sending…" : takeCount > 1 ? `Ask for ${chosen.length * takeCount} pictures` : `Ask for ${pieces(chosen.length)}`}</button>
           <button type="button" className="mock-b2" disabled={batchSending} onClick={() => setConfirming(undefined)}>Cancel</button>
         </div>
       </form>}
@@ -1180,18 +1215,18 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
       {(mockMode === "status" || showMockFilters) && <div className="dr-board-controls dr-mock-controls">
         {statusButtons}
         {filterBar}
-        {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
+        {error && <div className="dr-toolbar"><span role="alert">{plainError(error)}</span>{retry && !/^read-only:/i.test(error) && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
         {actionError && <div role="alert">{actionError}</div>}
         {truncated && <div role="status">There are too many pictures to list them all, so some are left out here.</div>}
       </div>}
       {!(mockMode === "status" || showMockFilters) && (error || actionError || truncated) && <div className="dr-mock-alerts">
-        {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
+        {error && <div className="dr-toolbar"><span role="alert">{plainError(error)}</span>{retry && !/^read-only:/i.test(error) && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
         {actionError && <div role="alert">{actionError}</div>}
         {truncated && <div role="status">There are too many pictures to list them all, so some are left out here.</div>}
       </div>}
       <div className="dr-mock-body">
         <div className="dr-board-scroll dr-mock-main" ref={scroll} tabIndex={-1}>
-          {loading && !error && <p className="dr-mock-empty" role="status">Indexing media…</p>}
+          {loading && !error && <p className="dr-mock-empty" role="status">Looking for this project’s pictures…</p>}
           {!loading && !error && mockMode === "overview" && (
             !mockGroups.length
               ? <p className="dr-mock-empty">{search || activeKind ? "No matching art." : <>
@@ -1208,7 +1243,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                   return <section key={group.key}>
                   <div className="dr-mock-group-head">
                     <h3 className="mock-px">{group.title}</h3>
-                    <span className="dr-mock-group-count">{group.goodCount} of {group.items.length}</span>
+                    <span className="dr-mock-group-count">{made.length} of {group.items.length}{group.goodCount < made.length ? `, ${made.length - group.goodCount} to review` : ""}</span>
                     <div className="mock-rule" aria-hidden="true" />
                   </div>
                   <div className="dr-mock-grid" data-wide={group.wide || undefined}>
@@ -1250,7 +1285,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                           <span className="dr-mock-tile-stage">
                             {cwd && <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />}
                           </span>
-                          <b className="dr-mock-tile-label">{card.title}</b>
+                          <b className="dr-mock-tile-label">{pieceName(card.title)}</b>
                           {!entry.isGood && <span className="dr-mock-tile-review">To review</span>}
                         </button>
                         {(canApprove || canPin || canPrune) && <div className="dr-board-triage dr-mock-tile-triage">
@@ -1314,7 +1349,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                     const stateText = entry.isGood ? "Keeping" : verdict === "REJECTED" ? "Turned down" : "To review";
                     const countText = entry.card.takes.length > 1 ? `${entry.card.takes.length} takes` : boardKind(entry.asset);
                     return [<div key={entry.card.id} className="dr-mock-lineup-meta">
-                      <b>{entry.card.title}</b>
+                      <b>{pieceName(entry.card.title)}</b>
                       <span className="dr-mock-lineup-state" data-state={entry.isGood ? "good" : "review"}>{stateText}</span>
                       <span className="dr-mock-lineup-note">{countText}</span>
                     </div>];
@@ -1363,7 +1398,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             !selectedCard ? <p className="dr-mock-empty">Pick something with more than one take to compare it.</p>
               : <div className="dr-mock-compare" role="group" aria-label={"Takes of " + selectedCard.title}>
                 <div className="dr-mock-group-head">
-                  <h3 className="mock-px">{selectedCard.title}</h3>
+                  <h3 className="mock-px">{pieceName(selectedCard.title)}</h3>
                   <span className="dr-mock-group-count">{selectedTakes.length} takes side by side</span>
                   <div className="mock-rule" aria-hidden="true" />
                   <button type="button" className="mock-b2" onClick={() => setMockMode("overview")}>Done</button>
@@ -1390,7 +1425,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         <aside className="dr-mock-aside" aria-label="Take compare and look">
           <section>
             <div className="dr-mock-aside-head">
-              <h3 className="mock-px">{selectedCard?.title ?? selectedSlot?.title ?? "Nothing picked"}</h3>
+              <h3 className="mock-px">{selectedCard ? pieceName(selectedCard.title) : selectedSlot?.title ?? "Nothing picked"}</h3>
               <div className="mock-rule" aria-hidden="true" />
             </div>
             {selectedCard && activeTake && <>
@@ -1417,7 +1452,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
               <div className="dr-mock-aside-actions">
                 <button type="button" className="mock-b1" onClick={openSelectedTake}>Say what’s off</button>
                 <button type="button" className="mock-b2" disabled={!canSend || !askAgent || sendingNewTake || DEMO}
-                  title={!canSend ? SEND_BLOCKED : !askAgent ? "No live Art Agent in this project" : undefined}
+                  title={!canSend ? SEND_BLOCKED : !askAgent ? "Nobody is working in this project to ask" : undefined}
                   onClick={() => setMockTweakOpen(!mockTweakOpen)}>New take</button>
               </div>
               {<div className="dr-mock-aside-subactions">
@@ -1435,6 +1470,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
               }}>
                 <input aria-label="Optional take tweak" placeholder="What should change?" value={mockTweak} maxLength={500}
                   disabled={sendingNewTake || DEMO} onChange={(e) => setMockTweak(e.target.value)} />
+                {takesPicker}
                 <div className="dr-mock-aside-actions">
                   <button type="submit" className="mock-b1" disabled={sendingNewTake || DEMO}>
                     {sendingNewTake ? "Sending…" : "Send request"}
@@ -1449,10 +1485,11 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                 {[selectedSlot.kind, selectedSlot.unit].filter(Boolean).join(" · ") || "Not made yet"}
                 {isBeingPainted(selectedSlot, painters) ? " · Being painted now" : asked[selectedSlot.id] ? ` · Asked for at ${askedAt(selectedSlot.id)}` : ""}
               </p>
+              {canSend && askAgent && takesPicker}
               <div className="dr-mock-aside-actions">
                 <button type="button" className={asked[selectedSlot.id] ? "mock-b2" : "mock-b1"} disabled={!canSend || !askAgent || !!sending || DEMO}
-                  title={!canSend ? SEND_BLOCKED : !askAgent ? "No live Art Agent in this project" : undefined}
-                  onClick={() => void generate(selectedSlot)}>{sending === selectedSlot.id ? "Sending…" : asked[selectedSlot.id] ? "Ask again" : "Generate"}</button>
+                  title={!canSend ? SEND_BLOCKED : !askAgent ? "Nobody is working in this project to ask" : undefined}
+                  onClick={() => void generate(selectedSlot)}>{sending === selectedSlot.id ? "Sending…" : asked[selectedSlot.id] ? "Ask again" : "Make it"}</button>
                 {local.some((item) => item.id === selectedSlot.id) && <button type="button" className="mock-b2" onClick={() => {
                   try {
                     setLocal(removeMissingSlot(projectId, localStorage, selectedSlot.id));
@@ -1487,7 +1524,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
               ? <p className="dr-mock-aside-muted">{look
                 ? "Sent along when you ask for missing art here, so it starts out matching."
                 : "Open one place to send its look along with new art."}</p>
-              : <p className="dr-mock-aside-muted">No style anchor or palette recorded yet.</p>}
+              : <p className="dr-mock-aside-muted">No look saved yet. Once art here records its colours or a piece to match, it shows up and goes along with every request.</p>}
           </section>
         </aside>
       </div>
@@ -1912,7 +1949,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         <header className="dr-stage-header">
           <div className="dr-stage-navigation">
             <button ref={stageHeading} type="button" disabled={pending?.action === "prune"} onClick={returnToBoard}>← Board</button>
-            <h1>{subject.title}</h1>
+            <h1>{mockSkin ? pieceName(subject.title) : subject.title}</h1>
             <div className="dr-take-strip" role="group" aria-label="Takes">
               {takes.map((take, i) => {
                 const key = assetKey(take);
@@ -1938,7 +1975,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             <button type="button" disabled={!canSend || !footer || DEMO} title={!canSend ? SEND_BLOCKED : undefined} onClick={sendFixes}>✎ Send Fixes</button>
             <form className="dr-take-reroll" onSubmit={(e) => { e.preventDefault(); void sendNewTake(); }}>
               <button type="submit" disabled={!canSend || !stageAgent || sendingTake || DEMO}
-                title={!canSend ? SEND_BLOCKED : !stageAgent ? "No live Art Agent in this project" : undefined}>↻ New Take</button>
+                title={!canSend ? SEND_BLOCKED : !stageAgent ? "Nobody is working in this project to ask" : undefined}>↻ New Take</button>
               <input aria-label="Optional take tweak" placeholder="Optional tweak…" value={tweak} maxLength={500}
                 disabled={!canSend || !stageAgent || sendingTake || DEMO} onChange={(e) => setTweak(e.target.value)} />
             </form>

@@ -31,6 +31,8 @@ import { StorybookGuide } from "./StorybookGuide";
 import { setGuideDismissed, shouldAutoOpenGuide, type GuideStep } from "./storybookGuideLogic";
 import { entityTarget, hasSessionError } from "./storybookMarksLogic";
 import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
+import { noStorybookReason, plainBreak, taskWords } from "./storybookPlain";
+import { vsListProjectMedia } from "./vsFiles";
 import { TEAMS, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
 import { storybookProjectFromSearch, storybookUrlWithProject } from "./storybook/studioGraphModel";
@@ -731,6 +733,8 @@ export type StoryMapBreak = {
   id: string;
   title: string;
   desc: string;
+  /** The checker's own message, when the title and desc say it in plain words. "Fix it" sends this too. */
+  raw?: string;
   nodeId: string | null;
   entity: SbEntity | null;
   check: string | null;
@@ -753,7 +757,7 @@ export type StoryMapData = {
   noteCount: number;
 };
 
-const SM_NODE_W = 156;
+const SM_NODE_W = 164; // fits "Mechanic, Customs Depot"
 const SM_NODE_H = 48;
 const SM_COL_STEP = 186;
 const SM_COL_STEP_MAX = 260;
@@ -862,7 +866,8 @@ function findingTitle(f: SbSnapshot["findings"][number], ent: SbEntity | null | 
     const who = [...cast.values()].filter(label => f.msg.includes(label)).sort((a, b) => b.length - a.length)[0];
     if (who) return `${who} breaks character`;
   }
-  return ent ? `${checkLabel(f.check)}: ${cleanTodo(ent.display)}` : checkLabel(f.check);
+  const label = checkLabel(f.check) === "dangling reference" ? "Points to something missing" : checkLabel(f.check).replace(/^[a-z]/, c => c.toUpperCase());
+  return ent ? `${label}: ${cleanTodo(ent.display)}` : label;
 }
 
 /** The design notes (quest audit, voice guide) disagree with the game: the notes need fixing, not the story. */
@@ -874,10 +879,12 @@ function findingBreaks(snap: SbSnapshot, idx: EntityIndex, cast: ReadonlyMap<str
   snap.findings.forEach((f, i) => {
     if (f.severity === "info") { noteCount++; return; }
     const ent = f.entityRef ? idx.get(f.entityRef.kind, f.entityRef.id) : null;
+    const plain = plainBreak(f, ent, idx);
     breaks.push({
       id: `f:${i}`,
-      title: f.check === STALE_NOTES_CHECK ? `Design notes are out of date${ent ? `: ${cleanTodo(ent.display)}` : ""}` : findingTitle(f, ent, cast),
-      desc: f.msg,
+      title: plain?.title ?? findingTitle(f, ent, cast),
+      desc: plain?.desc ?? f.msg,
+      ...(plain && plain.desc !== f.msg ? { raw: f.msg } : {}),
       nodeId: f.entityRef ? nodeOf(entityKey(f.entityRef.kind, f.entityRef.id)) : null,
       entity: ent ?? null,
       check: f.check,
@@ -1346,13 +1353,14 @@ function FinalMockStorybookTask({ task, idx, renderChip }: { task: Record<string
   const loc = task.location ? idx.get("location", String(task.location)) : null;
   const room = task.room ? idx.get("room", String(task.room)) : null;
   const skill = task.skill ? idx.get("skill", String(task.skill)) : null;
-  const verb = [task.type, task.qty ? `×${task.qty}` : ""].filter(Boolean).join(" ").replace(/_/g, " ");
+  const { verb, place } = taskWords(task);
   return (
     <div className="sb-mock-task" data-testid="sb-mock-task">
-      <span className="sb-mock-task-lbl">Task</span>
+      <span className="sb-mock-task-lbl">What to do</span>
       {verb && <span>{verb}</span>}
       {task.item_id && (item ? renderChip(item) : <span>{String(task.item_id).replace(/_/g, " ")}</span>)}
       {task.enemy_id && (enemy ? renderChip(enemy) : <span>{String(task.enemy_id).replace(/_/g, " ")}</span>)}
+      {task.location && verb && <span>{place}</span>}
       {task.location && (loc ? renderChip(loc) : <span>{String(task.location).replace(/_/g, " ")}</span>)}
       {task.room && (room ? renderChip(room) : <span>{String(task.room).replace(/_/g, " ")}</span>)}
       {task.skill && (skill ? renderChip(skill) : <span>{String(task.skill).replace(/_/g, " ")}</span>)}
@@ -1620,7 +1628,7 @@ function FinalMockStorybookMap({
                   width: `${SM_NODE_W}px`,
                   height: `${SM_NODE_H}px`,
                 }}
-                title={node.title}
+                title={[node.title, node.subtitle].filter(Boolean).join("\n")}
                 onClick={() => onSelectNode(node.id)}
               >
                 <span className="sb-mock-node-title">{node.title}</span>
@@ -2318,6 +2326,22 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     return null;
   });
 
+  // Only a project without a Storybook needs its file list, to say why there is none.
+  const [projectFiles, setProjectFiles] = useState<string[] | null>(null);
+  const needFiles = finalMock && state.kind === "none";
+  useEffect(() => {
+    setProjectFiles(null);
+    if (!needFiles) return;
+    const abort = new AbortController();
+    void (async () => {
+      const { cwd } = await vsListProjectMedia(projectId, abort.signal);
+      const res = await fetch(`/__vibesquad/files?cwd=${encodeURIComponent(cwd)}`, { signal: abort.signal });
+      const body = res.ok ? await res.json() : null;
+      if (!abort.signal.aborted && Array.isArray(body?.files) && !body.truncated) setProjectFiles(body.files);
+    })().catch(() => { /* the general reason stays */ });
+    return () => abort.abort();
+  }, [needFiles, projectId]);
+  const noStory = noStorybookReason(projectId, projectFiles);
   const draftToOverlord = useCallback((text: string) => {
     const targetId = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId;
     if (!targetId) {
@@ -2420,7 +2444,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       draftToOverlord(`Riff on Storybook scene: ${sceneLabel}\nProject: ${name}\n`);
     };
     const handleFixBreak = (b: StoryMapBreak) => {
-      draftToOverlord(`Fix Storybook break: ${b.title}\n${b.desc}\nProject: ${name}\n`);
+      draftToOverlord(`Fix Storybook break: ${b.title}\n${b.desc}\n${b.raw ? `Checker message: ${b.raw}\n` : ""}Project: ${name}\n`);
     };
     const showMap = () => {
       if (inStation) pushNav({ view: "map" });
@@ -2508,8 +2532,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         {state.kind === "loading" && <p className="sb-mock-empty">Loading Storybook…</p>}
         {state.kind === "none" && (
           <div className="sb-mock-empty-wrap">
-            <p className="sb-mock-empty" data-testid="sb-none">{NO_STORYBOOK}. Storybook has not been taught to read this game’s story files.</p>
-            <button type="button" className="mock-b2" data-testid="sb-mock-connect" onClick={() => draftToOverlord(`Teach Storybook to read ${name}’s story files (scenes, characters, items and text).\n`)}>Ask Overlord to set it up</button>
+            <p className="sb-mock-empty" data-testid="sb-none">{noStory.why}</p>
+            {noStory.ask && <button type="button" className="mock-b2" data-testid="sb-mock-connect" onClick={() => draftToOverlord(noStory.draft(name || projectId))}>{noStory.ask}</button>}
           </div>
         )}
         {state.kind === "error" && (

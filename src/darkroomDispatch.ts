@@ -88,16 +88,20 @@ const lookLines = (look?: DarkroomLook) => [
 // The page spots new art by its file name, place and kind, so the brief has to ask for them.
 const HAND_IN = " Name each file after its title, and record the same unit and kind in the manifest, so it shows up in the Darkroom.";
 
-export function assembleMissingSlotBrief(slot: SlotBrief, look?: DarkroomLook) {
-  return ["Generate a take for this Darkroom art slot." + HAND_IN, ...slotLines(slot), ...lookLines(look)].filter(Boolean).join("\n");
+/** The most takes one press can ask for, so a slip cannot start a huge job. */
+export const MAX_TAKES = 4;
+const several = (takes: number) => takes > 1 ? ` Make the takes clearly different, and end their file names with _v1 to _v${takes}.` : "";
+
+export function assembleMissingSlotBrief(slot: SlotBrief, look?: DarkroomLook, takes = 1) {
+  return [`Generate ${takes > 1 ? `${takes} takes` : "a take"} for this Darkroom art slot.` + HAND_IN + several(takes), ...slotLines(slot), ...lookLines(look)].filter(Boolean).join("\n");
 }
 
 /** One brief for every missing slot, so the whole batch is a single send. */
-export function assembleMissingBatchBrief(slots: readonly SlotBrief[], look?: DarkroomLook) {
+export function assembleMissingBatchBrief(slots: readonly SlotBrief[], look?: DarkroomLook, takes = 1) {
   if (!slots.length) throw new Error("Nothing is missing.");
-  if (slots.length === 1) return assembleMissingSlotBrief(slots[0], look);
+  if (slots.length === 1) return assembleMissingSlotBrief(slots[0], look, takes);
   return [
-    `Generate one take for each of these ${slots.length} missing Darkroom art slots. Skip any that already have art.` + HAND_IN,
+    `Generate ${takes > 1 ? `${takes} takes` : "one take"} for each of these ${slots.length} missing Darkroom art slots. Skip any that already have art.` + HAND_IN + several(takes),
     ...slots.map((slot, i) => [`Slot ${i + 1} of ${slots.length}`, ...slotLines(slot)].filter(Boolean).join("\n")),
     lookLines(look).filter(Boolean).join("\n"),
   ].filter(Boolean).join("\n\n");
@@ -108,9 +112,10 @@ export function batchTarget({ artAgents, otherAgents }: Pick<ReturnType<typeof r
   return artAgents[0] ?? otherAgents.find(a => a.labels.role === "lead") ?? otherAgents.find(a => a.labels.role === "brainstorm");
 }
 
-export function assembleNewTakeBrief(title: string, asset: MediaAsset, tweak: string) {
+export function assembleNewTakeBrief(title: string, asset: MediaAsset, tweak: string, takes = 1) {
   return [
-    "Generate a new take for this Darkroom subject. Keep the reference take intact." + HAND_IN,
+    `Generate ${takes > 1 ? `${takes} new takes` : "a new take"} for this Darkroom subject. Keep the reference take intact.` + HAND_IN
+      + (takes > 1 ? " Make the new takes clearly different, and end each file name with its own next free number, like _v2." : ""),
     "Subject: " + title,
     "Reference take: " + asset.path,
     "Source: " + (asset.manifest?.source ?? "project"),

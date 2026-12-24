@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ART_DUET, ART_PAINTERS } from "../server/art-duet.mjs";
-import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, batchTarget, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
+import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief, batchTarget, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
 
 const context = { projectId: "studio", selectedAgentId: "buddy" };
 const agent = (id, profile, role = "worker") => ({
@@ -87,4 +87,14 @@ test("a batch goes to the Art Agent, then the lead, then the Buddy, never anothe
   assert.equal(pick([worker, buddy, lead]), "lead");
   assert.equal(pick([worker, buddy]), "buddy");
   assert.equal(pick([worker]), undefined);
+});
+
+test("the number of takes picked reaches every kind of request, and one take reads as one", () => {
+  const slot = { title: "Night Pilot" };
+  assert.match(assembleMissingSlotBrief(slot, undefined, 3), /3 takes for this .*_v1 to _v3/s);
+  assert.match(assembleMissingBatchBrief([slot, { title: "North Gate" }], undefined, 2), /2 takes for each of these 2 .*_v1 to _v2/s);
+  assert.match(assembleNewTakeBrief("Boss", { path: "art/boss.png" }, "", 4), /4 new takes/);
+  assert.match(assembleMissingSlotBrief(slot), /Generate a take /);
+  assert.doesNotMatch(assembleMissingSlotBrief(slot), /_v1/);
+  assert.match(assembleNewTakeBrief("Boss", { path: "art/boss.png" }, ""), /Generate a new take /);
 });

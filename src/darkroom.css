@@ -1135,10 +1135,8 @@ html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-aside-head h3 {
   margin: 0;
   font-size: 16px;
   color: var(--dr-ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 65%;
+  overflow-wrap: anywhere;
+  max-width: 80%;
 }
 html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-takes {
   display: grid;
@@ -1403,3 +1401,9 @@ html[data-skin="final-mock"][data-plain="1"] .dr-root.dr-mock-root button.dr-moc
     border-top: 1px solid var(--dr-line);
   }
 }
+
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-aside-head .mock-rule { min-width: 24px; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-confirm-counts { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 10px 0; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-count { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 13px; color: var(--dr-muted); }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-count > span { margin-right: 4px; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tweak-form .dr-mock-count, html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-slot-brief ~ .dr-mock-count { margin: 8px 0; }

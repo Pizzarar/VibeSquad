@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  addMissingSlot, ASKED_TTL_MS, assetStatus, buildSubjects, cleanupTakeLabel, filterAudioTracks, filterSubjects, loadAskedSlots, loadMissingSlots, markSlotsAsked, mergeMissingSlots, parseMissingSlots,
+  boardKind, pieceName, withoutDoubles, addMissingSlot, ASKED_TTL_MS, assetStatus, buildSubjects, cleanupTakeLabel, filterAudioTracks, filterSubjects, loadAskedSlots, loadMissingSlots, markSlotsAsked, mergeMissingSlots, parseMissingSlots,
   otherPrunableTakes, removeMissingSlot, saveMissingSlots, slotsWithoutArt, subjectTitle, switchTake, takeLabel, takeLabels, unresolvedSlots, clearAskedSlots, isBeingPainted, isBoardArt, keptTake, takeAskId, takesToRelease, waitingTakeId,
 } from "../src/darkroomBoard.ts";
 import { assetKey, formatAudioTime, indexGeneratedMedia, indexMedia, partitionDarkroomAudio } from "../src/darkroomLogic.ts";
@@ -243,4 +243,32 @@ test("evidence pictures are not art the project needs, unless someone judged the
   assert.equal(isBoardArt(project("public/ui/icon.png")), true);
   assert.equal(isBoardArt(generated("docs/home.png")), true);
   assert.equal(isBoardArt(project("docs/home.png"), { "project:docs/home.png": "PASS" }), true);
+});
+
+test("a picture is shelved by what it shows, not by the folder it was made in", () => {
+  assert.equal(boardKind(project("art/items/item.energy_drink.png")), "item");
+  assert.equal(boardKind(project("assets/traders/v2/doc.png")), "traders");
+  assert.equal(boardKind(project("assets/img/lamp.png")), "image");
+  assert.equal(boardKind(generated("boss.png", { kind: "cast" })), "cast");
+  assert.equal(boardKind(project("art/portraits/AI_gemini_2026-11-18_p2_contact_sheet.png")), "contact sheet");
+  assert.equal(boardKind(project("art/HARBOR_PS2/scav_aim.png")), "harbor");
+  assert.equal(boardKind(project("public/ui/station-icons-b/attach.png")), "station icons");
+  assert.equal(boardKind(project("art/raid_sprite/guard_poses.png")), "sprite");
+  assert.equal(boardKind(project("scratch/h1c-v4/face.png")), "image");
+  assert.equal(boardKind(project("public/office/roof-dark.png")), "ui");
+  assert.equal(boardKind(project("public/ui/u3/chip-dark.png")), "ui");
+  assert.equal(boardKind(project("public/ui/busts/lead.png")), "busts");
+  assert.equal(boardKind(project("art/office/desk.png")), "office");
+});
+
+test("piece names drop the shelf word and keep plain names as they are", () => {
+  assert.equal(pieceName("Item.Energy Drink"), "Energy Drink");
+  assert.equal(pieceName("Guide Clerk"), "Guide Clerk");
+  assert.equal(pieceName(""), "");
+});
+
+test("the bigger copy of a picture is not a second piece, unless it is the only one", () => {
+  const paths = (list) => withoutDoubles(list.map(project)).map((asset) => asset.path);
+  assert.deepEqual(paths(["art/lamp.png", "art/lamp@2x.png", "art/sign@2x.png"]), ["art/lamp.png", "art/sign@2x.png"]);
+  assert.deepEqual(paths([]), []);
 });

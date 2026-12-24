@@ -196,7 +196,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
 
     // Honest summary: no "being painted". "Make the N missing" sends one brief to the live lead (idea-3607).
     const summaryText = await page.getByTestId("dr-mock-summary").textContent();
-    assert.equal(summaryText, "8 made, 1 to review, 3 missing");
+    assert.equal(summaryText, "9 made, 1 to review, 3 missing");
     assert.equal(await page.getByRole("button", { name: "Make the 3 missing", exact: true }).isEnabled(), true);
     for (const shelf of ["People", "Buildings", "Things"]) {
       await page.locator(".dr-mock-group-head h3").getByText(shelf, { exact: true }).waitFor();
@@ -232,7 +232,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
 
     // Verify unit Beta shows honest style anchor fallback (no fake swatches/prose).
     await places.getByRole("button", { name: "Beta", exact: true }).click();
-    await page.getByText("No style anchor or palette recorded yet.", { exact: true }).waitFor();
+    await page.getByText(/^No look saved yet\./).waitFor();
     assert.equal(await page.locator(".dr-mock-palette").count(), 0);
     await places.getByRole("button", { name: "Alpha", exact: true }).click();
     await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
@@ -240,7 +240,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     // A missing piece shows its brief. With no painter around, the lead takes the request.
     await page.locator(".dr-mock-tile-missing", { hasText: "Night Pilot" }).click();
     await page.getByText("Pilot wearing reflective deck coat.", { exact: true }).waitFor();
-    assert.equal(await page.locator(".dr-mock-aside").getByRole("button", { name: "Generate", exact: true }).isEnabled(), true);
+    assert.equal(await page.locator(".dr-mock-aside").getByRole("button", { name: "Make it", exact: true }).isEnabled(), true);
 
     // Select Signal Shed again before lineup / theme shots.
     await page.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
@@ -334,7 +334,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     // Verify filtering keeps the unit summary consistent (does not mix filtered made with unfiltered missing).
     await page.getByRole("button", { name: "Filter", exact: true }).click();
     await page.getByRole("searchbox", { name: "Search art" }).fill("Signal");
-    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "8 made, 1 to review, 3 missing");
+    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "9 made, 1 to review, 3 missing");
     await page.getByRole("searchbox", { name: "Search art" }).fill("");
     await page.getByRole("button", { name: "Filter", exact: true }).click();
 
@@ -381,7 +381,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
 
     // The piece that had landed is on the shelf without a reload, and nothing is left to ask for.
     await page.locator(".dr-mock-tile", { hasText: "Night Pilot" }).locator("img").waitFor();
-    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "9 made, 1 to review, 2 asked for, 0 missing");
+    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "10 made, 1 to review, 2 asked for, 0 missing");
     assert.equal(await page.getByRole("button", { name: /^Make the/ }).count(), 0);
     await page.getByTestId("dr-mock-waiting").getByText(/Waiting for 2 pieces/).waitFor();
     await page.screenshot({ path: join(shotsDir, "darkroom-waiting-1440x900.png") });
@@ -390,7 +390,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     agents.push({ ...agents[0], id: "rn-paint", title: "North Gate", status: "running", labels: { team: project.id, lane: project.id, role: "implement", profile: "Art Painter" } });
     await page.locator(".dr-mock-missing-box[data-painting]", { hasText: "Painting" }).waitFor();
     assert.equal(await page.locator(".dr-mock-missing-box[data-painting]").count(), 1);
-    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "9 made, 1 to review, 1 being painted, 1 asked for, 0 missing");
+    assert.equal(await page.getByTestId("dr-mock-summary").textContent(), "10 made, 1 to review, 1 being painted, 1 asked for, 0 missing");
 
     // Asked-for art shows up by itself when it is done, waiting for a look.
     const northGate = { ...generatedPayload[6], path: "art/alpha/north_gate.png", name: "north_gate.png", takeLabel: undefined };
@@ -448,14 +448,14 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     assert.equal(await page.locator(".dr-mock-take-waiting").count(), 0);
     assert.equal(await compare.getByRole("button").count(), 3);
     await places.getByRole("button", { name: "All", exact: true }).click();
-    await page.getByRole("button", { name: "Show all 300", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Show all 301", exact: true }).waitFor();
     assert.ok(await page.locator(".dr-mock-tile").count() < 60);
     await page.locator(".dr-mock-tile-missing", { hasText: "Signal Flag" }).waitFor();
     await page.getByRole("button", { name: "Do they match?", exact: true }).click();
-    await page.getByRole("button", { name: "Other pictures", exact: true }).click();
-    await page.getByText("1 to 8 of 300", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Screens and buttons", exact: true }).click();
+    await page.getByText("1 to 8 of 301", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Next", exact: true }).click();
-    await page.getByText("9 to 16 of 300", { exact: true }).waitFor();
+    await page.getByText("9 to 16 of 301", { exact: true }).waitFor();
     await page.getByRole("button", { name: "What it needs", exact: true }).click();
     await page.setViewportSize({ width: 1920, height: 1040 });
     await page.screenshot({ path: join(shotsDir, "darkroom-full-1920x1040.png") });
@@ -549,7 +549,7 @@ for (const localAccess of ["owner", "read-only"]) {
       await check(root.getByRole("button", { name: "Make the 3 missing", exact: true }));
       assert.equal(await root.getByText("You can look here, but only your own device can ask for art or pick takes.", { exact: true }).count(), mine ? 0 : 1);
       await root.locator(".dr-mock-tile-missing", { hasText: "Night Pilot" }).click();
-      await check(root.locator(".dr-mock-aside").getByRole("button", { name: "Generate", exact: true }));
+      await check(root.locator(".dr-mock-aside").getByRole("button", { name: "Make it", exact: true }));
       await root.locator(".dr-mock-tile", { hasText: "Signal Shed" }).click();
       await check(root.getByRole("button", { name: "New take", exact: true }));
       await root.getByRole("group", { name: "Compare takes" }).getByRole("button", { name: /Take 2/ }).click();

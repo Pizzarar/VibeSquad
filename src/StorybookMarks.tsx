@@ -72,7 +72,7 @@ export function useMarks(projectId: string, idx: EntityIndex): MarksApi {
       setSiblingOks((prev) => nextSiblingOks(prev, marks, b.results));
       const bad = (b.results as { ok: boolean; error?: string }[]).filter((x) => !x.ok);
       if (bad.length) setError(`${bad.length} of ${marks.length} not saved: ${bad[0].error}${bad[0].error?.startsWith("stale") ? " (Refresh to see the current text)" : ""}`);
-      else if (b.baseline && b.baseline.ok === false) setError(`Review session started, but ${b.baseline.reason}`, true);
+      else if (b.baseline && b.baseline.ok === false) setError(`Your review has started, but ${b.baseline.reason}`, true);
       return bad.length === 0;
     } catch (e) { if (cur.current === url) setError(e instanceof Error ? e.message : String(e)); return false; } finally { if (cur.current === url) { setBusy(false); setStarting(false); } }
   }, [url]);
@@ -214,23 +214,24 @@ export function MarkBatch({ entities, label, m }: { entities: SbEntity[]; label?
 /** Session bar: branch, pending count, Save this review, optional post-commit Mark seen, last error. */
 export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi; onMarkSeen?: () => void; seenBusy?: boolean; canMarkSeen?: boolean }) {
   const n = m.state.marks.length;
+  const saved = m.state.pending ? `${m.state.pending} not saved yet` : "all saved";
   return (
     <div className="sb-marksbar" data-testid="sb-marksbar" role="status">
       <span className="sb-marksbar-txt">
         {m.starting ? (
           <span className="sb-marksbar-starting" data-testid="sb-marksbar-starting" aria-busy="true">
-            <span className="sb-marksbar-full">Starting session… creating review branch (never main).</span>
-            <span className="sb-marksbar-short">Starting session…</span>
+            <span className="sb-marksbar-full">Setting up a safe copy for your notes…</span>
+            <span className="sb-marksbar-short">Setting up…</span>
           </span>
         ) : m.state.exists ? (
           <>
-            <span className="sb-marksbar-full">Review session <span className="sb-mono">{m.state.branch}</span> · {n} marked · {m.state.pending ? `${m.state.pending} unsaved row${m.state.pending === 1 ? "" : "s"}` : "all committed"}</span>
-            <span className="sb-marksbar-short">{n} marked · {m.state.pending ? `${m.state.pending} unsaved` : "committed"}</span>
+            <span className="sb-marksbar-full" title={m.state.branch ? `Kept in ${m.state.branch}` : undefined}>{n || m.state.pending ? `${n} line${n === 1 ? "" : "s"} marked, ${saved}` : "No lines marked yet. Press OK, Redo or Edit on a line to mark it."}</span>
+            <span className="sb-marksbar-short">{n || m.state.pending ? `${n} marked, ${saved}` : "No lines marked yet"}</span>
           </>
         ) : (
           <>
-            <span className="sb-marksbar-full">No review session yet: your first OK / Redo / Edit starts one (a separate copy, never the main version of the game).</span>
-            <span className="sb-marksbar-short">No review session yet · mark a line to start</span>
+            <span className="sb-marksbar-full">Press OK, Redo or Edit on a line to start a review. Your marks go in a separate copy, never the main version of the game.</span>
+            <span className="sb-marksbar-short">Mark a line to start a review</span>
           </>
         )}
       </span>
@@ -243,9 +244,9 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi
       )}
       {m.state.autoCommitError && (
         <span className="sb-marksbar-err" role="alert" data-testid="sb-autocommit-error">
-          Auto-commit failed: {m.state.autoCommitError}
+          Your marks could not be saved: {m.state.autoCommitError}
           <button type="button" className="sb-mbtn sb-marksbar-dismiss" data-testid="sb-autocommit-retry" disabled={m.busy}
-            title="Retry: re-read the review session (clears once the auto-commit error is resolved)"
+            title="Check again whether your marks are saved"
             aria-label="Retry review session" onClick={() => void m.retrySession()}>Retry</button>
         </span>
       )}
