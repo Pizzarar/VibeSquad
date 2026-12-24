@@ -201,6 +201,66 @@ describe("loopback API: owner vs read-only", () => {
     assert.equal((await call(port, "/__vibesquad/local-login/nonce", { headers: { "x-vibesquad-token": token } })).status, 405);
   });
 
+  test("idea-3631: 403 refusal messages name no token header, path or env var", async () => {
+    const LEAK_RE = /x-vibesquad-token|x-vs-token|x-vs-device-token|authorization|bearer|local-token|\.vibesquad|VIBESQUAD_|VS_AGENT_|PASEO_AGENT_|readable local token/i;
+    const assertSafeRefusal = (label, status, error) => {
+      assert.equal(status, 403, label);
+      assert.equal(typeof error, "string", label);
+      assert.doesNotMatch(error, LEAK_RE, `${label}: ${error}`);
+      assert.match(error, /vs open/, `${label}: owner guidance`);
+      assert.match(error, /vs CLI.*VibeSquad MCP tools/i, `${label}: agent guidance`);
+      assert.match(error, /must not use the owner's token/i, `${label}: explicit prohibition`);
+    };
+    const mockRes = () => {
+      const out = { statusCode: 200, headers: {}, body: "" };
+      return {
+        out,
+        setHeader(k, v) { out.headers[k] = v; },
+        get statusCode() { return out.statusCode; },
+        set statusCode(v) { out.statusCode = v; },
+        end(chunk = "") { out.body += chunk; },
+      };
+    };
+    const loopbackReq = (method, url, headers = {}) => ({
+      method, url, headers: { host: `127.0.0.1:${port}`, ...headers },
+      socket: { remoteAddress: "127.0.0.1", localAddress: "127.0.0.1", localPort: port },
+    });
+
+    assertSafeRefusal("READ_ONLY_ERROR", 403, auth.READ_ONLY_ERROR);
+    assert.match(auth.READ_ONLY_ERROR, /^read-only:/, "keeps prefix matched by galleryLook.ts");
+    assert.match(auth.READ_ONLY_ERROR, /no VibeSquad local token/, "keeps phrase matched by existing assertions");
+
+    const vsLog = await postLog({});
+    assertSafeRefusal("POST /__vibesquad/vs-log", vsLog.status, json(vsLog).error);
+
+    const nonce = await call(port, "/__vibesquad/local-login/nonce", { method: "POST" });
+    assertSafeRefusal("POST /__vibesquad/local-login/nonce", nonce.status, json(nonce).error);
+
+    const pairRes = mockRes();
+    await auth.handlePairStart(loopbackReq("POST", "/__vibesquad/pair/start"), pairRes);
+    assertSafeRefusal("handlePairStart", pairRes.out.statusCode, JSON.parse(pairRes.out.body).error);
+
+    const devRes = mockRes();
+    auth.handleDevices(loopbackReq("GET", "/__vibesquad/devices"), devRes);
+    assertSafeRefusal("handleDevices", devRes.out.statusCode, JSON.parse(devRes.out.body).error);
+
+    const revRes = mockRes();
+    await auth.handleRevoke(loopbackReq("POST", "/__vibesquad/devices/revoke"), revRes, async () => ({ id: "x" }));
+    assertSafeRefusal("handleRevoke", revRes.out.statusCode, JSON.parse(revRes.out.body).error);
+
+    const report = await call(port, "/__vibesquad/tester/report", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    assertSafeRefusal("POST /__vibesquad/tester/report", report.status, json(report).error);
+
+    const login = await call(port, `/__vibesquad/local-login?t=${auth.mintLocalLoginNonce()}`);
+    const cookie = String(login.headers["set-cookie"]).split(";")[0];
+    const judg = await call(port, "/__vibesquad/judgments", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie, origin: `http://127.0.0.1:${port}`, "sec-fetch-site": "same-origin", "user-agent": "Mozilla/5.0" },
+      body: JSON.stringify({ teamId: "demo" }),
+    });
+    assertSafeRefusal("POST /__vibesquad/judgments (cookie only)", judg.status, json(judg).error);
+  });
+
   test("requestLocalLoginUrl (vs open, a second --open) gets a nonce URL, never the token", async () => {
     const url = await localToken.requestLocalLoginUrl({ port, file: join(home, "local-token") });
     assert.match(url, new RegExp(`^http://localhost:${port}/__vibesquad/local-login\\?t=[0-9a-f]{32}$`));

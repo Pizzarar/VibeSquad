@@ -305,7 +305,7 @@ test("an agent-callable path cannot set ownerOk", async t => {
   await assert.rejects(resetWaveUnit(WAVE_PROJECT, "u1", { ...f.opts, env: { VS_AGENT_ID: "rn-x" } }), { code: "OWNER_ONLY" });
   // No owner proof (no local token for this home) is refused too.
   await assert.rejects(setUnitOwnerOk(WAVE_PROJECT, "u1", { by: "x", quote: "go" }, { ...f.opts, homeDir: join(f.dir, "nohome") }),
-    { code: "OWNER_ONLY" });
+    (err) => err?.code === "OWNER_ONLY" && !/x-vibesquad-token|local-token|\.vibesquad|VIBESQUAD_|readable local token/i.test(String(err?.message ?? "")));
   // The owner CLI verb never runs from an agent shell.
   const flags = parseArgs(["scheduler", "wave", "ok", WAVE_PROJECT, "u1", "--quote", "go"]);
   flags._.shift();

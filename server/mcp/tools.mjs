@@ -284,7 +284,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
       const withMeta = (r) => (r?.entry && typeof r.entry === "object" ? { ...r.entry, ...(r.decisionId ? { decisionId: r.decisionId } : {}), ...(r.close ? { close: r.close } : {}) } : r?.entry);
       if (agentCallerOf(ctx)) return withMeta(await postToVsServer(ctx, "/__vibesquad/vs-log", body));
       // R1 H1: the owner's shell must hold the local token; a scrubbed shell (no id, no token) is nobody and writes nothing.
-      if (!(await hasOwnerProof(ctx))) throw new Error("vs log: no owner proof (no agent id and no readable local token under the VibeSquad home); only the owner's shell or an agent may write the log");
+      if (!(await hasOwnerProof(ctx))) throw new Error("vs log: no owner proof; only the owner's shell (open VibeSquad from its launcher or run `vs open`) or an agent using the vs CLI / VibeSquad MCP tools may write the log. Agents must not use the owner's token.");
       try {
         return withMeta(await postToVsServer(ctx, "/__vibesquad/vs-log", body));
       } catch (e) {

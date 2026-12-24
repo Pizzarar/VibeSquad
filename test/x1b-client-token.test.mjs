@@ -225,6 +225,7 @@ test("vs restart from an agent shell: the gate verifies the token with the runne
   const scrubbed = await vs(["restart"], { extra: { VIBESQUAD_HOME: tmp("vs-x1b-nohome-") } });
   assert.notEqual(scrubbed.status, 0);
   assert.match(scrubbed.stderr, /no owner proof/, "a scrubbed shell with no local token is not the owner");
+  assert.doesNotMatch(scrubbed.stderr, /x-vibesquad-token|local-token|\.vibesquad|VIBESQUAD_|readable local token/i);
 });
 
 test("owner verbs (pair, devices, open, host-key, archive --sweep) never run from an agent shell and make no server call", async () => {
@@ -248,6 +249,7 @@ test("R1 H1: a scrubbed shell (no agent id, no local token) is refused on vs inb
     const r = await vs(args, { extra: { VIBESQUAD_HOME: home } });
     assert.notEqual(r.status, 0, args.join(" "));
     assert.match(r.stderr, /no owner proof/, args.join(" "));
+    assert.doesNotMatch(r.stderr, /x-vibesquad-token|local-token|\.vibesquad|VIBESQUAD_|readable local token/i, args.join(" "));
   }
   assert.equal(status(), "parked", "the card is untouched");
   assert.equal(existsSync(path.join(home, "logs")), false, "no log file was written");
