@@ -125,6 +125,8 @@ test("mock chat: one tool line, teal refs, no answer buttons, screenshots in dar
 
     assert.deepEqual(await chat.locator(".timeline .tl-ref-link").allInnerTexts(), ["msg:-1", "idea-729"]);
 
+    assert.equal(await chat.getByRole("button", { name: "Secure Input" }).getAttribute("title"), "Share a password or key. It goes into a private file and never shows in the chat.");
+
     const card = chat.getByTestId("decision-card-inline");
     assert.deepEqual(await card.getByRole("button").allInnerTexts(), ["Open in Decide ↗"]);
     assert.equal(await chat.getByTestId("proposal-apply-card").count(), 0);

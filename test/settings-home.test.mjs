@@ -133,13 +133,30 @@ test("palette: every visible setting has a 'Settings: <name>' entry", () => {
   const items = P.settingsPaletteItems();
   const labels = items.map((i) => i.label);
   for (const d of P.visiblePrefDefs()) assert.ok(labels.includes(`Settings: ${d.label}`), d.label);
-  for (const x of P.EXTRA_SETTINGS) assert.ok(labels.includes(`Settings: ${x.label}`), x.label);
+  for (const x of P.EXTRA_SETTINGS) assert.ok(labels.includes(`Settings: ${x.plainLabel ?? x.label}`), x.label);
   assert.ok(items.every((i) => i.id.startsWith("setting:") && i.label.startsWith("Settings: ")));
   assert.equal(new Set(items.map((i) => i.id)).size, items.length, "ids unique");
   assert.ok(!labels.some((l) => /Right dock/.test(l)), "hidden layout prefs are not settings");
   const cp = src("CommandPalette.tsx");
   assert.match(cp, /settingsPaletteItems\(\)/);
   assert.match(cp, /id\.startsWith\("setting:"\)/);
+});
+
+test("new look: plain setting names, and the old names still find them; the old look keeps its names", () => {
+  const renamed = P.EXTRA_SETTINGS.filter((x) => x.plainLabel);
+  assert.ok(renamed.length >= 5);
+  fresh({ "vs.skin": "final-mock" });
+  for (const x of renamed) {
+    assert.equal(P.searchSettings(x.label).find((h) => h.id === x.id)?.label, x.plainLabel, `old name finds ${x.id}`);
+    assert.ok(P.searchSettings(x.plainLabel).some((h) => h.id === x.id));
+    const item = P.settingsPaletteItems().find((i) => i.id === `setting:${x.id}`);
+    assert.equal(item.label, `Settings: ${x.plainLabel}`);
+    assert.ok(item.keywords.includes(x.label), "Ctrl+K gets the old name too");
+  }
+  fresh({ "vs.skin": "off" });
+  for (const x of renamed) assert.equal(P.searchSettings(x.label).find((h) => h.id === x.id)?.label, x.label);
+  assert.equal(P.searchSettings("Chat size limits").length, 0);
+  fresh();
 });
 
 test("search finds settings by label across sections, including rehoused ones", () => {

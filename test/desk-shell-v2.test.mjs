@@ -367,3 +367,15 @@ test("an explicit selection never resolves to a different card; the first active
   // Hold never targets the Promise.
   assert.equal(holdTargets(status, { projectId: "studio", laneId: "art", workId: "promise:p1" }).card.place.length, 0);
 });
+
+test("Revert One Chat in the new look says older chat, never classic, lane or controller", () => {
+  const team = { controller: "one-chat", lanes: [{ id: "a", controller: "one-chat" }] };
+  const texts = [revertConfirmText("Studio", 1, true), revertConfirmText("Studio", 2, true), revertState(team, "Studio", true).title, revertState({ lanes: [] }, "Studio", true).title,
+    revertNote({ reverted: ["a"], cleared: [] }, true), revertNote({ reverted: [], cleared: [] }, true)];
+  for (const text of texts) {
+    assert.match(text, /older chat/);
+    assert.doesNotMatch(text, /classic|lane|controller/i);
+  }
+  assert.match(texts[0], /1 area of work gets a separate chat/);
+  assert.match(texts[1], /2 areas of work get a separate chat/);
+});
