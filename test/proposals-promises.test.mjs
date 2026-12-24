@@ -265,17 +265,31 @@ test("idea-3422: draftWavePromise reuses only matching deliver/targetSha/wave-re
   assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-ok", {
     promise: { ...waveInput("wave-ok").promise, spendingLimit: { maxUnits: 2, maxUsd: 5 } },
   }), agent, root), { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 });
-  // Mismatched direction / acceptanceScene / completionCondition / accountableLead -> refused.
+  // Mismatched direction / acceptanceScene / completionCondition / accountableLead / deadlineAt -> refused.
   for (const [k, v] of [
     ["direction", "Different direction"],
     ["acceptanceScene", "Different acceptance"],
     ["completionCondition", "Different completion"],
     ["accountableLead", "other-lead"],
+    ["deadlineAt", deliver.deadlineAt],
   ]) {
     assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-ok", {
       promise: { ...waveInput("wave-ok").promise, [k]: v },
     }), agent, root), { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 }, `mismatch on ${k}`);
   }
+  // deadlineAt-only mismatch on a proposal created with a deadlineAt (different deadline or omitted deadline).
+  const withDeadline = draftWavePromise("alpha", lane, waveInput("wave-deadline", {
+    promise: { ...waveInput("wave-deadline").promise, deadlineAt: deliver.deadlineAt },
+  }), agent, root);
+  assert.equal(withDeadline.created, true);
+  assert.equal(draftWavePromise("alpha", lane, waveInput("wave-deadline", {
+    promise: { ...waveInput("wave-deadline").promise, deadlineAt: deliver.deadlineAt },
+  }), agent, root).created, false);
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-deadline", {
+    promise: { ...waveInput("wave-deadline").promise, deadlineAt: "2029-01-01T00:00:00.000Z" },
+  }), agent, root), { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 }, "mismatch on different deadlineAt");
+  assert.throws(() => draftWavePromise("alpha", lane, waveInput("wave-deadline"), agent, root),
+    { code: "PROPOSAL_WAVE_MISMATCH", statusCode: 409 }, "mismatch on omitted deadlineAt");
 });
 
 test("briefRefOk accepts relative POSIX docs/ briefs and rejects traversal, dotfiles, schemes, and bad extensions", () => {

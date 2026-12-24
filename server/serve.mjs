@@ -340,11 +340,13 @@ function renderMissingDistHtml() {
 }
 
 // Mounts /__vibesquad/brainstorm-summary, /__vibesquad/vs-log, /__vibesquad/brainstorm-restart, /__vibesquad/push/*, /api/teams, etc.
-const api = createVibesquadMiddleware(rootDir);
+// Lazy so a refused server (SERVER_LOCK_HELD) exits before touching the runner (refreshRunnerRoster) or guest seats.
+let api = null;
+const getApi = () => (api ??= createVibesquadMiddleware(rootDir));
 
 function handle(req, res) {
   // Return the promise so guardHandler sees async rejections and answers 500.
-  return api(req, res, () => {
+  return getApi()(req, res, () => {
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.statusCode = 405;
       res.setHeader("cache-control", "no-store, no-cache, must-revalidate");
@@ -496,8 +498,17 @@ server.on("error", async (e) => {
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename);
 
 export const SERVER_LOCK_HELD = "SERVER_LOCK_HELD";
-const SERVER_LOCK_RETRIES = 4;
+export const SERVER_LOCK_REAP_TIMEOUT = "SERVER_LOCK_REAP_TIMEOUT";
+const SERVER_LOCK_REAP_TIMEOUT_MS = 2000;
+const SERVER_LOCK_POLL_MS = 10;
 let activeServerLock = null;
+let lockSleepBuf = null;
+
+function sleepSync(ms) {
+  if (typeof SharedArrayBuffer === "undefined") return;
+  lockSleepBuf ??= new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(lockSleepBuf, 0, 0, ms);
+}
 
 export function serverLockPath(homeDir = vsHome()) {
   return join(homeDir, "studio-scheduler", "server.lock");
@@ -511,21 +522,31 @@ export function getServerLockState() {
   };
 }
 
+function statMtime(file) {
+  try {
+    return statSync(file).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Process-lifetime exclusivity lock (`<vsHome>/studio-scheduler/server.lock`, H-1 / M3).
  * Reuses server/file-lock.mjs semantics (staleMs: Infinity, checkProcessStart: true):
  * an unknown processStart is never death; reaps only on !pidAlive or a processStart mismatch.
+ * Keeps polling (bounded by reapTimeoutMs) while a stale lock's .reap guard is briefly held,
+ * and throws SERVER_LOCK_HELD only for a live holder. Does not mkdir before checking an existing live lock.
  */
 export function acquireServerLock({
   homeDir = vsHome(),
   bootId = randomUUID(),
   alive = pidAlive,
   getProcessStart = processStart,
+  reapTimeoutMs = SERVER_LOCK_REAP_TIMEOUT_MS,
+  pollMs = SERVER_LOCK_POLL_MS,
+  mkdirFn = mkdirSync,
 } = {}) {
   const lockFile = serverLockPath(homeDir);
-  mkdirSync(dirname(lockFile), { recursive: true });
-  const start = getProcessStart(process.pid);
-  const body = { bootId, ...(start ? { processStart: start } : {}) };
   const staleOptions = { staleMs: Infinity, alive, checkProcessStart: true, getProcessStart };
 
   const heldError = (info) =>
@@ -534,7 +555,25 @@ export function acquireServerLock({
       { code: SERVER_LOCK_HELD, lockFile, holder: info ?? null },
     );
 
-  for (let attempt = 0; attempt <= SERVER_LOCK_RETRIES; attempt++) {
+  const reapTimeoutError = (info) =>
+    Object.assign(
+      new Error(`${SERVER_LOCK_REAP_TIMEOUT}: timed out after ${reapTimeoutMs}ms reaping stale server lock ${lockFile} (pid=${info?.pid ?? "unknown"})`),
+      { code: SERVER_LOCK_REAP_TIMEOUT, lockFile, holder: info ?? null },
+    );
+
+  // Fast-path check before any mkdir or write: if a live holder already owns the lock, refuse without touching disk.
+  const existingMtime = statMtime(lockFile);
+  if (existingMtime !== null) {
+    const existingInfo = readLock(lockFile);
+    if (!isLockStale(existingInfo, existingMtime, staleOptions)) throw heldError(existingInfo);
+  }
+
+  mkdirFn(dirname(lockFile), { recursive: true });
+  const start = getProcessStart(process.pid);
+  const body = { bootId, ...(start ? { processStart: start } : {}) };
+  const deadline = Date.now() + reapTimeoutMs;
+
+  for (;;) {
     if (tryCreateLock(lockFile, process.pid, { body })) {
       const stillOwned = () => {
         const now = readLock(lockFile);
@@ -548,62 +587,18 @@ export function acquireServerLock({
       activeServerLock = handle;
       return handle;
     }
-    let mtime = null;
-    try {
-      mtime = statSync(lockFile).mtimeMs;
-    } catch {
-      mtime = null;
-    }
-    if (mtime === null) continue;
+    const mtime = statMtime(lockFile);
+    if (mtime === null) continue; // vanished between create and stat
     const info = readLock(lockFile);
     if (!isLockStale(info, mtime, staleOptions)) throw heldError(info);
     if (reapStaleLock(lockFile, info, mtime, staleOptions)) continue;
-    const after = readLock(lockFile);
-    let afterMtime = null;
-    try {
-      afterMtime = statSync(lockFile).mtimeMs;
-    } catch {
-      afterMtime = null;
-    }
+    const afterMtime = statMtime(lockFile);
     if (afterMtime === null) continue;
-    if (!isLockStale(after, afterMtime, staleOptions)) throw heldError(after);
+    const afterInfo = readLock(lockFile);
+    if (!isLockStale(afterInfo, afterMtime, staleOptions)) throw heldError(afterInfo);
+    if (Date.now() >= deadline) throw reapTimeoutError(afterInfo);
+    sleepSync(pollMs);
   }
-  throw heldError(readLock(lockFile));
-}
-
-/**
- * Acquire server.lock before starting the runner lifecycle, wave migration, boot reconcile, or wave routes (H-1 / M3).
- * If a live holder owns the lock, exits immediately via `onLockHeld` without touching the runner or any state.
- */
-export async function bootServerWithLock({
-  homeDir = vsHome(),
-  bootId,
-  alive,
-  getProcessStart,
-  startRunner = () => {},
-  migrateWaves = () => {},
-  reconcileWaves = () => {},
-  enableWaveRoutes = () => {},
-  onLockHeld = (err) => {
-    console.error(err?.message ?? String(err));
-    process.exit(1);
-  },
-} = {}) {
-  let lock;
-  try {
-    lock = acquireServerLock({ homeDir, bootId, alive, getProcessStart });
-  } catch (err) {
-    if (err?.code === SERVER_LOCK_HELD) {
-      onLockHeld(err);
-      return null;
-    }
-    throw err;
-  }
-  await startRunner(lock);
-  await migrateWaves(lock);
-  await reconcileWaves(lock);
-  await enableWaveRoutes(lock);
-  return lock;
 }
 
 if (isMain) {
