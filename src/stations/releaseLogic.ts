@@ -52,8 +52,8 @@ export interface ReleaseRecord {
   pageUrl: string | null;
   /** The record's own Audit table: what was checked and the result as written, null while pending. */
   audit: { label: string; result: string | null }[];
-  /** The record lists the installer's checksum and a signature result. */
-  signed: boolean;
+  /** What the Signature verification section says. "yes" needs a clear pass and the installer's checksum; null = nothing written yet. */
+  signed: "yes" | "failed" | "unknown" | null;
 }
 
 /** Whether a "pick the channel" question is open on Decide. "unknown" = the questions could not be read. */
@@ -212,9 +212,38 @@ function recordNotes(md: string): ReleaseNotesBlock[] {
 
 function recordSection(md: string, title: RegExp): string {
   const part = md.split(/^## +/m).slice(1).find((p) => title.test(p));
-  return part ? part.slice(part.indexOf("\n") + 1).trim() : "";
+  const nl = part?.indexOf("\n") ?? -1;
+  return part && nl >= 0 ? part.slice(nl + 1).trim() : ""; // a bare heading on the last line has no text
 }
 const isPending = (text: string) => !text || /_?pending_?|\{\{/i.test(text);
+
+const SIG_FAIL_RE = /\b(?:fail(?:ed|s|ure)?|invalid|mismatch(?:ed)?|rejected|corrupt(?:ed)?|bad signature)\b|\bnot valid\b|\b(?:does|did)(?: not|n't) (?:verify|match)\b|"ok":\s*false/i;
+const SIG_UNSURE_RE = /\b(?:not?|never|cannot|without|unverified|unsigned|unknown|skipped|waived|todo|tbd|will|should|must|to be|awaiting|if|once|when|until|needs?|expected)\b|n't\b|\?/i;
+const SIG_PASS_RE = /^(?:pass(?:ed)?|ok|valid|verified)(?:$|\s*[:(-])|^verified (?:cryptographically|against|with)\b|\b(?:signatures?|minisign|minisig|sig)\b.*\b(?:pass(?:ed)?|ok|valid|verified|verifies)\b|"ok":\s*true/i;
+
+/** Reads the signature result one statement at a time. Anything short of an unmixed, plainly stated pass is not a pass. */
+function signatureResult(text: string): ReleaseRecord["signed"] {
+  if (isPending(text)) return null;
+  let pass = false, fail = false, unsure = false;
+  for (const raw of plainText(text.replace(/\r?\n/g, "; ")).split(/;|\.(?=\s|$)/)) {
+    const line = raw.replace(/^[\s|*-]+|[\s|]+$/g, "").replace(/\b(?:no|0|zero|without) (?:failures?|errors?|mismatch(?:es)?)\b/gi, "");
+    // The Android app and Windows' own certificate are other signatures than the installer's.
+    if (!line || (/\b(?:apk|android|authenticode)\b/i.test(line) && !/\b(?:setup\.exe|installer|minisign)\b/i.test(line))) continue;
+    if (SIG_FAIL_RE.test(line)) fail = true;
+    else if (SIG_UNSURE_RE.test(line)) unsure = true;
+    else if (SIG_PASS_RE.test(line)) pass = true;
+  }
+  if (fail) return pass ? "unknown" : "failed";
+  return pass && !unsure ? "yes" : "unknown";
+}
+
+function recordSigned(md: string): ReleaseRecord["signed"] {
+  const result = signatureResult(recordSection(md, /^signature verification/i));
+  const hasInstaller = /setup\.exe[^\n]*[0-9a-f]{64}/i.test(recordSection(md, /^artifacts/i));
+  return result === "yes" && !hasInstaller ? "unknown" : result;
+}
+
+const SIGNED_NOTE = { yes: "recorded", failed: "signature check failed", unknown: "not known" } as const;
 
 function recordAudit(md: string): ReleaseRecord["audit"] {
   return recordSection(md, /^audit\s*$/im).split(/\r?\n/)
@@ -238,7 +267,7 @@ export function parseReleaseRecord(version: string, path: string, md: string): R
     notes: recordNotes(md),
     pageUrl: page?.match(/https:\/\/github\.com\/[^\s)|>]+\/releases\/tag\/[^\s)|>]+/i)?.[0] ?? null,
     audit: recordAudit(md),
-    signed: /setup\.exe[^\n]*[0-9a-f]{64}/i.test(recordSection(md, /^artifacts/i)) && !isPending(recordSection(md, /^signature verification/i)),
+    signed: recordSigned(md),
   };
 }
 
@@ -300,7 +329,7 @@ export function releaseCheckRows(meta: ReleaseMeta, channelAsk: ChannelAsk = "un
     { id: "freeze", label: "Release scope frozen", state: frozen ? "recorded" : "pending", note: frozen ? "recorded" : "not frozen" },
     { id: "second-model", label: "Every change checked by a second model", state: "pending", note: "not recorded" },
     ...(next?.audit ?? []).map((a): ReleaseCheckRow => ({ id: `audit:${a.label}`, label: a.label, state: a.result && /^(?:pass(?:ed)?|ok|clean|green)\b/i.test(a.result) ? "recorded" : "pending", note: a.result ?? "not run yet" })),
-    { id: "signed", label: "Installer built and signed", state: next?.signed ? "recorded" : "pending", note: next?.signed ? "recorded" : "Release Desk does this" },
+    { id: "signed", label: "Installer built and signed", state: next?.signed === "yes" ? "recorded" : "pending", note: next?.signed ? SIGNED_NOTE[next.signed] : "Release Desk does this" },
   ];
 }
 
