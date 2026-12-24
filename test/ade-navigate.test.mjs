@@ -139,7 +139,7 @@ test("wiring: palette dispatches through the keymap; cheat sheet shows effective
   assert.match(cp, /resolveCommand\(combo, bindingsRef\.current/);
   assert.match(cp, /firesWhileTyping\(combo\)/);
   assert.match(cp, /closest\?\.\("\[data-keyscope\]"\)/);
-  assert.match(cp, /shortcutRows\(bindings\)/);
+  assert.match(cp, /shortcutRows\(bindings, plain\)/);
   assert.doesNotMatch(cp, /const SHORTCUTS/);
   assert.match(cp, /<QuickOpen agent=\{navAgent\}/);
   assert.match(cp, /<FindInFiles agent=\{navAgent\}/);

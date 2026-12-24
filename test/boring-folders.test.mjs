@@ -161,5 +161,5 @@ test("B11d (source): Back to <lastFolder>, Remove/Wake remember folder, Home sle
   assert.match(home, /setLastFolder\(team\.id, folder\.name\)/);
   assert.match(home, /migrateLastFolder\(folder\.name, name\)/);
   assert.match(home, /getLastFolder\(team\.id\)/);
-  assert.match(home, /teamCtxItems\(view, \{ folders, onNewFolder: newFolderFor \}\)/);
+  assert.match(home, /teamCtxItems\(view, \{ folders, onNewFolder: newFolderFor, onFolderResult \}\)/);
 });
