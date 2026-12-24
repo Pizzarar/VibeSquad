@@ -1,7 +1,7 @@
 // K2c (docs/PLAN_PER_K2_1124.md): compaction once per threshold CROSSING for leads and Buddies, before each soft handoff
 // stage, with a life cap; the hard cap never waits on it.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -20,8 +20,10 @@ import { budget, until } from "./helpers/load-budget.mjs";
 import {
   buildPostCompactNote,
   collectPostCompactRecords,
+  collectPostCompactRecordsAsync,
   COMPACT_NOTE_COUNT_LABEL,
   COMPACT_NOTE_PENDING_LABEL,
+  COMPACT_NOTE_UNKNOWN_WAIT_MS,
   compactMissMetric,
   createLeadHandoffCoordinator,
   LEAD_AUTO_HANDOFF_DEFAULT,
@@ -34,6 +36,7 @@ import {
   SOFT_FLAG_REASON,
   WRITE_HANDOFF_PROMPT,
 } from "../server/lead-handoff.mjs";
+import { CHIPS_MAX_CHARS } from "../server/context-chips.mjs";
 import { clientCollisionSourceId, formatAutoIntakeTitle, openCommitmentLedger } from "../server/commitments.mjs";
 import { withReplyLane } from "../server/owner-replies.mjs";
 
@@ -1354,7 +1357,7 @@ test("L1 fix: ENOENT agent log after crash is treated as unknown (no double send
     assert.notEqual(missing.stage, "compact-note");
     assert.equal(recallNotes(r).length, 0, "ENOENT must NOT trigger a second send");
     assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], undefined, "must NOT mark note sent on ENOENT");
-    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], `1:${noteId}:42`, "pending mark must remain so note is not lost forever");
+    assert.match(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], new RegExp(`^1:${noteId}:42:\\d+$`), "pending mark must remain with persisted unknownSince so note is not lost forever");
 
     // Log reappears without the note marker -> sends once with the same noteId/clientMsgId.
     const logDir = join(baseHome, "runner", "agents");
@@ -1397,7 +1400,7 @@ test("L1 fix: ENOENT agent log after crash is treated as unknown (no double send
 
     await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
     assert.equal(recallNotes(r).length, 0);
-    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], `1:${noteId}:0`);
+    assert.match(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], new RegExp(`^1:${noteId}:0:\\d+$`));
 
     const logDir = join(baseHome, "runner", "agents");
     mkdirSync(logDir, { recursive: true });
@@ -1472,4 +1475,449 @@ test("L2 fix: invalid lead.id outside runner id charset is refused before joinin
     assert.equal(r.agents.get(badId).labels[COMPACT_NOTE_PENDING_LABEL], `1:${noteId}:0`, `badId=${badId} must keep pending mark untouched`);
   }
   assert.equal(recallNotes(r).length, 0, "invalid lead.id must never send a note");
+});
+
+test("M1 review fix: collectPostCompactRecordsAsync yields between 256 KiB chunks and caches looked-up hashes (found or not)", async () => {
+  const { w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+
+  const foundText = "Found owner ask over eighty chars so it requires recovery from the multi-chunk log FOUND_HASH_MARKER " + "x".repeat(40);
+  const missingText = "Missing owner ask over eighty chars never present initially MISSING_HASH_MARKER " + "y".repeat(40);
+  await ledger.add({ kind: "ask", title: formatAutoIntakeTitle(foundText), sourceMsgId: "c:m1-found", sourceText: foundText, sourceIndex: 0, origin: "owner-intake" });
+  await ledger.add({ kind: "ask", title: formatAutoIntakeTitle(missingText), sourceMsgId: "c:m1-miss", sourceText: missingText, sourceIndex: 0, origin: "owner-intake" });
+
+  // Write a >1 MiB agent log so reading backwards spans multiple 256 KiB chunks and must yield.
+  const logDir = join(baseHome, "runner", "agents");
+  mkdirSync(logDir, { recursive: true });
+  const logFile = join(logDir, "rn-oc.jsonl");
+  const padLine = JSON.stringify({ type: "delta", text: "p".repeat(1024) }) + "\n";
+  writeFileSync(logFile, JSON.stringify({ type: "input", owner: true, text: foundText }) + "\n" + padLine.repeat(1100));
+
+  const hashCache = { lookedUp: new Set(), found: new Map() };
+  let yieldedTurns = 0;
+  let done = false;
+  const probe = (async () => {
+    while (!done) {
+      await new Promise((res) => setImmediate(res));
+      if (!done) yieldedTurns += 1;
+    }
+  })();
+  const first = await collectPostCompactRecordsAsync({ teamId: "t", laneId: "l", baseHome, agentId: "rn-oc", hashCache });
+  done = true;
+  await probe;
+
+  assert.ok(yieldedTurns >= 2, `expected event loop to run between chunks, got ${yieldedTurns} yields`);
+  assert.equal(first.unansweredOwnerMessages[0].text, foundText);
+  assert.equal(first.unansweredOwnerMessages[1].text, formatAutoIntakeTitle(missingText));
+  assert.equal(hashCache.lookedUp.size, 2, "both found and missing hashes must be recorded as looked up");
+  assert.equal(hashCache.found.size, 1);
+
+  // Rewrite log with the previously-missing ask and without the found ask: same compact count's hashCache MUST skip rescanning both.
+  writeFileSync(logFile, JSON.stringify({ type: "input", owner: true, text: missingText }) + "\n");
+  const cached = await collectPostCompactRecordsAsync({ teamId: "t", laneId: "l", baseHome, agentId: "rn-oc", hashCache });
+  assert.equal(cached.unansweredOwnerMessages[0].text, foundText, "found hash must come from cache without rescanning");
+  assert.equal(cached.unansweredOwnerMessages[1].text, formatAutoIntakeTitle(missingText), "missing hash must NOT be rescanned for the same compact count");
+
+  // A brand-new cache (next compact count) picks up the newly-present text.
+  const freshCache = { lookedUp: new Set(), found: new Map() };
+  const second = await collectPostCompactRecordsAsync({ teamId: "t", laneId: "l", baseHome, agentId: "rn-oc", hashCache: freshCache });
+  assert.equal(second.unansweredOwnerMessages[1].text, missingText);
+});
+
+test("M1 review fix: idle retries do not rescan looked-up hashes for the same compact count", async () => {
+  const { r, w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const rootDir = process.env.VIBESQUAD_ROOT;
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+  const missingFull = "Initially absent ask that exceeds eighty chars so title truncates LATE_ARRIVAL_MARKER " + "z".repeat(30);
+  await ledger.add({ kind: "ask", title: formatAutoIntakeTitle(missingFull), sourceMsgId: "c:m1-retry", sourceText: missingFull, sourceIndex: 0, origin: "owner-intake" });
+
+  const logDir = join(baseHome, "runner", "agents");
+  mkdirSync(logDir, { recursive: true });
+  const logFile = join(logDir, "rn-oc.jsonl");
+  writeFileSync(logFile, JSON.stringify({ type: "turn_done" }) + "\n");
+
+  let sendCount = 0;
+  const sentNotes = [];
+  const coord = createLeadHandoffCoordinator({
+    rootDir,
+    baseHome,
+    usageProviders: () => [],
+    setLabels: (id, labels) => r.updateAgent(id, { labels }),
+    sendMessage: async (id, text, opts) => {
+      if (text.startsWith("[Post-compaction recall")) {
+        sendCount += 1;
+        sentNotes.push(text);
+        if (sendCount === 1) throw new Error("transient send failure");
+      }
+      return r.sendAgentPrompt(id, text, opts);
+    },
+    createAgent: (p) => r.createAgent(p),
+    listAgents: async () => [...r.agents.values()],
+    getAgent: async (id) => r.agents.get(id) ?? null,
+    deleteHeartbeat: async () => {},
+  });
+
+  r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: "1", [COMPACT_STAGE_LABEL]: String(AUTO) }));
+  await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+  assert.equal(sendCount, 1);
+  assert.equal(sentNotes[0].includes("LATE_ARRIVAL_MARKER"), false);
+
+  // Append the previously-missing ask to the log before the idle retry for the SAME compact count=1.
+  writeFileSync(logFile, JSON.stringify({ type: "turn_done" }) + "\n" + JSON.stringify({ type: "input", owner: true, text: missingFull }) + "\n");
+  await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+  assert.equal(sendCount, 2);
+  assert.equal(sentNotes[1].includes("LATE_ARRIVAL_MARKER"), false, "same compact count retry must NOT rescan already-checked missing hash");
+});
+
+test("M1 review fix: async read guard prevents duplicate sends and never misses a new compaction", async () => {
+  const { r, w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const rootDir = process.env.VIBESQUAD_ROOT;
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+  const oldAsk = "Long owner ask for concurrent async recovery test CONCURRENT_MARKER " + "q".repeat(40);
+  await ledger.add({ kind: "ask", title: formatAutoIntakeTitle(oldAsk), sourceMsgId: "c:m1-conc", sourceText: oldAsk, sourceIndex: 0, origin: "owner-intake" });
+
+  // Multi-megabyte log guarantees async chunk yields during evaluation.
+  const logDir = join(baseHome, "runner", "agents");
+  mkdirSync(logDir, { recursive: true });
+  const padLine = JSON.stringify({ type: "delta", text: "w".repeat(1024) }) + "\n";
+  writeFileSync(join(logDir, "rn-oc.jsonl"), JSON.stringify({ type: "input", owner: true, text: oldAsk }) + "\n" + padLine.repeat(2200));
+
+  // Subcase A: two concurrent idle evaluations for the same compact count send exactly ONE recall note.
+  {
+    let sendCount = 0;
+    const coord = createLeadHandoffCoordinator({
+      rootDir,
+      baseHome,
+      usageProviders: () => [],
+      setLabels: (id, labels) => r.updateAgent(id, { labels }),
+      sendMessage: async (id, text, opts) => {
+        if (text.startsWith("[Post-compaction recall")) sendCount += 1;
+        return r.sendAgentPrompt(id, text, opts);
+      },
+      createAgent: (p) => r.createAgent(p),
+      listAgents: async () => [...r.agents.values()],
+      getAgent: async (id) => r.agents.get(id) ?? null,
+      deleteHeartbeat: async () => {},
+    });
+
+    r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: "1", [COMPACT_STAGE_LABEL]: String(AUTO) }));
+    const snap = { ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } };
+    const [res1, res2] = await Promise.all([coord.evaluateLead(snap), coord.evaluateLead(snap)]);
+    assert.equal(sendCount, 1, "concurrent evaluations must never send the note twice");
+    assert.equal(res1.stage === "compact-note" || res2.stage === "compact-note", true);
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+  }
+
+  // Subcase B: while eval 1 is suspended in async log read for compact #1, eval 2 triggers compact #2 (not blocked, not missed, note #2 delivered).
+  {
+    r.sent.length = 0;
+    let compactCalls = 0;
+    const tracker = createCrossingTracker({ lifeCap: LEAD_COMPACT_LIFE_CAP });
+    const coord = createLeadHandoffCoordinator({
+      rootDir,
+      baseHome,
+      compactCrossing: tracker,
+      usageProviders: () => [],
+      setLabels: (id, labels) => r.updateAgent(id, { labels }),
+      sendMessage: async (id, text, opts) => r.sendAgentPrompt(id, text, opts),
+      createAgent: (p) => r.createAgent(p),
+      listAgents: async () => [...r.agents.values()],
+      getAgent: async (id) => r.agents.get(id) ?? null,
+      deleteHeartbeat: async () => {},
+      compactStep: async (agent, opts) => {
+        compactCalls += 1;
+        const count = compactCalls;
+        r.updateAgent(agent.id, { labels: { ...opts.labels, [COMPACT_COUNT_LABEL]: String(count) } });
+        return { outcome: "ok", after: count === 1 ? 140_000 : 120_000, summary: "compacted" };
+      },
+    });
+
+    r.agents.set("rn-oc", lead("rn-oc"));
+    const p1 = coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: FLAG + 100 } });
+    // Let eval 1 finish compactStep #1 and enter the yielding async log read, then fire eval 2 crossing AUTO (250k).
+    await new Promise((res) => setImmediate(res));
+    const p2 = coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: AUTO + 100 } });
+    const [e1, e2] = await Promise.all([p1, p2]);
+    assert.equal(compactCalls, 2, "compaction #2 must NOT be blocked or missed during async log read for #1");
+    assert.equal(e1.stage, "compact");
+    assert.equal(e2.stage, "compact");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_COUNT_LABEL], "2");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "2", "note for compaction #2 must be delivered");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+    const notes = recallNotes(r);
+    assert.equal(notes.length, 1, "superseded note #1 must be aborted without sending twice");
+    assert.match(notes[0].text, /note=c2-/);
+  }
+});
+
+test("M2 review fix: missing (ENOENT) agent log sends once with same clientMsgId after bounded wait, surviving restart", async () => {
+  const { r, w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const rootDir = process.env.VIBESQUAD_ROOT;
+  const noteId = "c1-enoentbound01";
+  const bound = 5_000;
+  let fakeNow = 1_735_000_000_000;
+  const makeCoord = (sendImpl) => createLeadHandoffCoordinator({
+    rootDir,
+    baseHome,
+    now: () => fakeNow,
+    compactNoteUnknownWaitMs: bound,
+    usageProviders: () => [],
+    setLabels: (id, labels) => r.updateAgent(id, { labels }),
+    sendMessage: sendImpl,
+    createAgent: (p) => r.createAgent(p),
+    listAgents: async () => [...r.agents.values()],
+    getAgent: async (id) => r.agents.get(id) ?? null,
+    deleteHeartbeat: async () => {},
+  });
+
+  // Case 1: first ENOENT records unknownSince; restart during wait keeps original timestamp; inside bound = 0 sends;
+  // at bound = sends ONCE with same clientMsgId while keeping pending (:f) set until send finishes.
+  {
+    assert.ok(COMPACT_NOTE_UNKNOWN_WAIT_MS > 0 && COMPACT_NOTE_UNKNOWN_WAIT_MS < 10 * 60 * 1000, "default bound must be positive and inside 10-min dedup TTL");
+    let pendingDuringSend = null;
+    const attempts = [];
+    const sendImpl = async (id, text, opts) => {
+      if (text.startsWith("[Post-compaction recall")) {
+        pendingDuringSend = r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL];
+        attempts.push({ text, opts });
+      }
+      return r.sendAgentPrompt(id, text, opts);
+    };
+
+    r.agents.set("rn-oc", lead("rn-oc", {
+      [COMPACT_COUNT_LABEL]: "1",
+      [COMPACT_NOTE_PENDING_LABEL]: `1:${noteId}:42`,
+      [COMPACT_STAGE_LABEL]: String(AUTO),
+    }));
+
+    const coord1 = makeCoord(sendImpl);
+    await coord1.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.equal(attempts.length, 0);
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], `1:${noteId}:42:${fakeNow}`);
+
+    // Simulate process restart halfway through the wait: wait must NOT reset.
+    fakeNow += 3_000;
+    const coord2 = makeCoord(sendImpl);
+    await coord2.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.equal(attempts.length, 0, "must NOT send before bound expires");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], `1:${noteId}:42:${1_735_000_000_000}`, "restart must preserve original unknownSince timestamp");
+
+    // 1 ms before bound: still 0 sends.
+    fakeNow += 1_999;
+    await coord2.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.equal(attempts.length, 0);
+
+    // At bound: concurrent evaluations send ONCE with same clientMsgId, keeping pending stamp until send completes.
+    fakeNow += 1;
+    const snap = { ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } };
+    await Promise.all([coord2.evaluateLead(snap), coord2.evaluateLead(snap)]);
+    assert.equal(attempts.length, 1, "must send at most once when bound expires");
+    assert.equal(attempts[0].opts.clientMsgId, `cn-${noteId}`);
+    assert.match(attempts[0].text, new RegExp(`note=${noteId},`));
+    assert.equal(pendingDuringSend, `1:${noteId}:42:${1_735_000_000_000}:f`, "pending stamp must stay intact until fallback send finishes");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+  }
+
+  // Case 2: if fallback send fails (or process restarts after :f was claimed), never send a second time while ENOENT persists.
+  {
+    r.sent.length = 0;
+    let attempts = 0;
+    const failingSend = async (id, text, opts) => {
+      if (text.startsWith("[Post-compaction recall")) {
+        attempts += 1;
+        throw new Error("still unreachable");
+      }
+      return r.sendAgentPrompt(id, text, opts);
+    };
+    const t0 = 1_735_000_100_000;
+    fakeNow = t0 + bound;
+    r.agents.set("rn-oc", lead("rn-oc", {
+      [COMPACT_COUNT_LABEL]: "1",
+      [COMPACT_NOTE_PENDING_LABEL]: `1:${noteId}:0:${t0}`,
+      [COMPACT_STAGE_LABEL]: String(AUTO),
+    }));
+    const coord3 = makeCoord(failingSend);
+    await coord3.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.equal(attempts, 1);
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], undefined);
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], `1:${noteId}:0:${t0}:f`);
+
+    // Restart well past another bound: still ENOENT -> must NOT send a second blind time.
+    fakeNow += bound * 10;
+    const coord4 = makeCoord(failingSend);
+    await coord4.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.equal(attempts, 1, "must never send a second time while ENOENT persists after :f");
+
+    // Once the log reappears without marker, normal retry succeeds once with same clientMsgId.
+    const logDir = join(baseHome, "runner", "agents");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(join(logDir, "rn-oc.jsonl"), JSON.stringify({ type: "turn_done" }) + "\n");
+    const recoveredAttempts = [];
+    const coord5 = makeCoord(async (id, text, opts) => {
+      if (text.startsWith("[Post-compaction recall")) recoveredAttempts.push({ opts });
+      return r.sendAgentPrompt(id, text, opts);
+    });
+    await coord5.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.equal(recoveredAttempts.length, 1);
+    assert.equal(recoveredAttempts[0].opts.clientMsgId, `cn-${noteId}`);
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
+    assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_PENDING_LABEL], "");
+  }
+});
+
+test("L1 review fix: asks created in the same millisecond preserve insertion order instead of random id order", async () => {
+  const { w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+  const total = 20;
+  for (let i = 0; i < total; i++) {
+    await ledger.add({
+      kind: "ask",
+      title: `Same-ms ask #${String(i).padStart(2, "0")}`,
+      sourceMsgId: `c:same-ms-${i}`,
+      sourceIndex: 0,
+      origin: "owner-intake",
+    });
+  }
+  // Force every ask to share the exact same millisecond timestamp while keeping random commitment ids.
+  const sameTs = "2026-12-24T23:00:00.123Z";
+  const doc = JSON.parse(readFileSync(ledger.path, "utf8"));
+  for (const c of doc.commitments) c.createdAt = sameTs;
+  writeFileSync(ledger.path, JSON.stringify(doc, null, 2));
+
+  const recs = collectPostCompactRecords({ teamId: "t", laneId: "l", baseHome });
+  const got = recs.unansweredOwnerMessages.map((m) => m.text);
+  const expected = Array.from({ length: total }, (_, i) => `Same-ms ask #${String(i).padStart(2, "0")}`);
+  assert.deepEqual(got, expected, "same-ms asks must stay in exact ledger insertion order");
+});
+
+test("L2 review fix: symlinks and non-files are refused for both recovery and delivery checks", async () => {
+  const { r, w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const rootDir = process.env.VIBESQUAD_ROOT;
+  const runnerDir = join(baseHome, "runner");
+  const logDir = join(runnerDir, "agents");
+  mkdirSync(logDir, { recursive: true });
+
+  const secretText = "SECRET_SYMLINK_TARGET_ASK " + "do-not-read ".repeat(12);
+  const noteId = "c1-symlink0000001";
+  const targetFile = join(runnerDir, "secret-target.jsonl");
+  writeFileSync(
+    targetFile,
+    [
+      JSON.stringify({ type: "input", text: `[Post-compaction recall (l, note=${noteId}, from saved records; system note)]` }),
+      JSON.stringify({ type: "input", owner: true, text: secretText }),
+    ].join("\n") + "\n",
+  );
+
+  // Symlink agent log.
+  symlinkSync(targetFile, join(logDir, "rn-sym.jsonl"));
+  // Non-file (directory) agent log.
+  mkdirSync(join(logDir, "rn-dir.jsonl"), { recursive: true });
+
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+  await ledger.add({
+    kind: "ask",
+    title: formatAutoIntakeTitle(secretText),
+    sourceMsgId: "c:sym-1",
+    sourceText: secretText,
+    sourceIndex: 0,
+    origin: "owner-intake",
+  });
+
+  for (const id of ["rn-sym", "rn-dir"]) {
+    const syncRecs = collectPostCompactRecords({ teamId: "t", laneId: "l", baseHome, agentId: id });
+    assert.equal(syncRecs.unansweredOwnerMessages[0].text.includes("do-not-read do-not-read do-not-read do-not-read do-not-read do-not-read do-not-read"), false, `sync recovery must refuse ${id}`);
+    const asyncRecs = await collectPostCompactRecordsAsync({ teamId: "t", laneId: "l", baseHome, agentId: id });
+    assert.equal(asyncRecs.unansweredOwnerMessages[0].text.includes("do-not-read do-not-read do-not-read do-not-read do-not-read do-not-read do-not-read"), false, `async recovery must refuse ${id}`);
+  }
+
+  const coord = createLeadHandoffCoordinator({
+    rootDir,
+    baseHome,
+    compactNoteUnknownWaitMs: 0,
+    usageProviders: () => [],
+    setLabels: (id, labels) => r.updateAgent(id, { labels }),
+    sendMessage: (id, text, opts) => r.sendAgentPrompt(id, text, opts),
+    createAgent: (p) => r.createAgent(p),
+    listAgents: async () => [...r.agents.values()],
+    getAgent: async (id) => r.agents.get(id) ?? null,
+    deleteHeartbeat: async () => {},
+  });
+
+  for (const id of ["rn-sym", "rn-dir"]) {
+    r.agents.set(id, lead(id, {
+      [COMPACT_COUNT_LABEL]: "1",
+      [COMPACT_NOTE_PENDING_LABEL]: `1:${noteId}:0`,
+      [COMPACT_STAGE_LABEL]: String(AUTO),
+    }));
+    const res = await coord.evaluateLead({ ...r.agents.get(id), lastUsage: { contextWindowUsedTokens: 200_000 } });
+    assert.notEqual(res.stage, "compact-note");
+    assert.equal(r.agents.get(id).labels[COMPACT_NOTE_COUNT_LABEL], undefined, `${id} must not confirm delivery from symlink/non-file`);
+    assert.equal(r.agents.get(id).labels[COMPACT_NOTE_PENDING_LABEL], `1:${noteId}:0`, `${id} must be treated as error (not ENOENT unknown) and keep pending untouched`);
+  }
+  assert.equal(recallNotes(r).length, 0, "symlink/non-file must never trigger blind fallback send");
+});
+
+test("L3 review fix: recovers owner text with maximum-size chips prefix across a 256 KiB chunk boundary", async () => {
+  const { w } = setupOneChat("ok");
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+
+  const header = "# Context chips (l, from vs records; capped 6000 chars)\n\n## Active work\n- ";
+  const chipsPrefix = header + "c".repeat(CHIPS_MAX_CHARS - header.length);
+  assert.equal(chipsPrefix.length, CHIPS_MAX_CHARS);
+
+  const ownerFull = "Max-chips owner ask crossing the 256 KiB chunk boundary CROSSING_BOUNDARY_TAIL_MARKER " + "m".repeat(500);
+  await ledger.add({
+    kind: "ask",
+    title: formatAutoIntakeTitle(ownerFull),
+    sourceMsgId: "c:l3-cross",
+    sourceText: ownerFull,
+    sourceIndex: 0,
+    origin: "owner-intake",
+  });
+
+  // Construct JSONL so the owner event itself straddles the exact 256 KiB boundary measured backwards from EOF.
+  const CHUNK = 256 * 1024;
+  const targetLine = JSON.stringify({ type: "input", owner: true, text: `${chipsPrefix}\n\n${ownerFull}` }) + "\n";
+  const targetBufLen = Buffer.byteLength(targetLine, "utf8");
+  const trailingFillerLen = CHUNK - Math.floor(targetBufLen / 2);
+  const trailingEventPrefix = '{"type":"delta","text":"';
+  const trailingEventSuffix = '"}\n';
+  const trailingTextLen = trailingFillerLen - Buffer.byteLength(trailingEventPrefix + trailingEventSuffix, "utf8");
+  assert.ok(trailingTextLen > 0);
+  const trailingLine = trailingEventPrefix + "t".repeat(trailingTextLen) + trailingEventSuffix;
+  const leadingLine = JSON.stringify({ type: "delta", text: "lead" }) + "\n";
+
+  // Verify the target line actually crosses the 256 KiB-from-EOF boundary.
+  const tailBytes = Buffer.byteLength(trailingLine, "utf8");
+  assert.ok(tailBytes < CHUNK && tailBytes + targetBufLen > CHUNK, "owner line must straddle the 256 KiB chunk boundary from EOF");
+
+  const logDir = join(baseHome, "runner", "agents");
+  mkdirSync(logDir, { recursive: true });
+  writeFileSync(join(logDir, "rn-oc.jsonl"), leadingLine + targetLine + trailingLine);
+
+  const syncRecs = collectPostCompactRecords({ teamId: "t", laneId: "l", baseHome, agentId: "rn-oc" });
+  assert.equal(syncRecs.unansweredOwnerMessages.length, 1);
+  assert.equal(syncRecs.unansweredOwnerMessages[0].text, ownerFull);
+  assert.equal(syncRecs.unansweredOwnerMessages[0].text.includes("Context chips"), false);
+
+  const asyncRecs = await collectPostCompactRecordsAsync({ teamId: "t", laneId: "l", baseHome, agentId: "rn-oc" });
+  assert.equal(asyncRecs.unansweredOwnerMessages.length, 1);
+  assert.equal(asyncRecs.unansweredOwnerMessages[0].text, ownerFull);
+  assert.equal(asyncRecs.unansweredOwnerMessages[0].text.includes("Context chips"), false);
 });

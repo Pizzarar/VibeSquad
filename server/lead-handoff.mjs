@@ -8,7 +8,8 @@ import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { readBuildStamp } from "./stale-runtime.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
 import { COORDINATOR_PROFILES, LEAD_PROFILE_AUTO_LABEL, defaultClaudeCoordinatorProfile, LEAD_PROFILE_OWNER_LABEL, currentShippedLeadModel, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { lstat as lstatAsync, open as openAsync } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -377,6 +378,7 @@ export const LEAD_COMPACT_FOCUS =
   "keep the plan, the blocks (status, branch, commit), the worker ids, open promises/tasks, recent owner decisions, and any unanswered owner messages";
 export const COMPACT_NOTE_COUNT_LABEL = "vs.compact-note-count";
 export const COMPACT_NOTE_PENDING_LABEL = "vs.compact-note-pending";
+export const COMPACT_NOTE_UNKNOWN_WAIT_MS = 2 * 60 * 1000; // 2 min bounded wait on ENOENT (inside runner's 10-min clientMsgId dedup TTL)
 export const POST_COMPACT_NOTE_MAX_CHARS = 1500;
 
 export function leadUsedTokens(lead, overrideTokens) {
@@ -584,18 +586,62 @@ function commitmentMatchesReplyIds(c, idSet, replyText) {
 const parsePendingNote = (raw) => {
   const s = String(raw ?? "").trim();
   if (!s) return null;
-  const m = /^(\d+):([A-Za-z0-9_-]{1,60}):(\d+)$/.exec(s);
+  const m = /^(\d+):([A-Za-z0-9_-]{1,60}):(\d+)(?::(\d+)(?::(f))?)?$/.exec(s);
   if (!m) return null;
   const count = Number(m[1]);
   const offset = Number(m[3]);
+  const unknownSince = m[4] !== undefined ? Number(m[4]) : null;
+  const fallbackAttempted = m[5] === "f";
   if (!Number.isSafeInteger(count) || count <= 0 || !Number.isSafeInteger(offset) || offset < 0) return null;
-  return { count, noteId: m[2], offset, raw: s };
+  if (unknownSince !== null && (!Number.isSafeInteger(unknownSince) || unknownSince < 0)) return null;
+  return { count, noteId: m[2], offset, unknownSince, fallbackAttempted, raw: s };
+};
+const formatPendingNote = ({ count, noteId, offset, unknownSince = null, fallbackAttempted = false }) => {
+  const base = `${count}:${noteId}:${offset}`;
+  if (unknownSince === null) return base;
+  return fallbackAttempted ? `${base}:${unknownSince}:f` : `${base}:${unknownSince}`;
 };
 const makeCompactNoteId = (compactCount) => `c${compactCount}-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
 
 const RUNNER_AGENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const OWNER_LOG_SCAN_MAX_BYTES = 16 * 1024 * 1024;
 const OWNER_LOG_CHIPS_BOUND = CHIPS_MAX_CHARS + 64;
+const AGENT_LOG_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+function nonRegularFileError(file) {
+  const err = new Error(`Refusing non-regular agent log: ${file}`);
+  err.code = "EINVAL";
+  return err;
+}
+
+function openRegularLogSync(file) {
+  const lst = lstatSync(file);
+  if (!lst.isFile()) throw nonRegularFileError(file);
+  const fd = openSync(file, AGENT_LOG_OPEN_FLAGS);
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) throw nonRegularFileError(file);
+    return { fd, size: fst.size };
+  } catch (err) {
+    try { closeSync(fd); } catch {}
+    throw err;
+  }
+}
+
+async function openRegularLogAsync(file) {
+  const lst = await lstatAsync(file);
+  if (!lst.isFile()) throw nonRegularFileError(file);
+  const fh = await openAsync(file, AGENT_LOG_OPEN_FLAGS);
+  try {
+    const fst = await fh.stat();
+    if (!fst.isFile()) throw nonRegularFileError(file);
+    return { fh, size: fst.size };
+  } catch (err) {
+    await fh.close().catch(() => {});
+    throw err;
+  }
+}
 
 function agentLogPath(id, baseHome) {
   if (typeof id !== "string" || !RUNNER_AGENT_ID_RE.test(id)) return null;
@@ -606,7 +652,8 @@ function currentAgentLogSize(id, baseHome) {
   try {
     const file = agentLogPath(id, baseHome);
     if (!file) return 0;
-    return statSync(file).size;
+    const lst = lstatSync(file);
+    return lst.isFile() ? lst.size : 0;
   } catch {
     return 0;
   }
@@ -616,17 +663,18 @@ function currentAgentLogSize(id, baseHome) {
  * Scan <home>/runner/agents/<id>.jsonl from `offset` (or 0 if truncated) for an input event carrying `marker`.
  * Returns `{ status: "found" }` if confirmed, `{ status: "missing" }` if readable with no match,
  * `{ status: "unknown", reason: "enoent", error }` when the log file is missing (ENOENT) so the caller neither
- * resends blindly nor drops the pending note, or `{ status: "error", error }` for invalid ids / non-ENOENT failures.
+ * resends blindly nor drops the pending note, or `{ status: "error", error }` for invalid ids / symlinks / non-files / non-ENOENT failures.
  */
 function checkNoteDeliveredInLog({ id, marker, offset = 0, baseHome }) {
   const file = agentLogPath(id, baseHome);
   if (!file) return { status: "error", error: new Error("Invalid agent id for log lookup") };
   let fd;
   try {
-    const size = statSync(file).size;
+    const opened = openRegularLogSync(file);
+    fd = opened.fd;
+    const size = opened.size;
     const start = Number.isFinite(offset) && offset > 0 && offset <= size ? offset : 0;
     if (size - start <= 0) return { status: "missing" };
-    fd = openSync(file, "r");
     const CHUNK = 256 * 1024;
     let pos = start;
     let carry = Buffer.alloc(0);
@@ -693,12 +741,31 @@ function matchOwnerTextByHash(rawText, neededHashes) {
   return null;
 }
 
+function createOwnerLogLineHandler(remaining, recovered) {
+  return (lineBuf) => {
+    if (!lineBuf.length) return true;
+    const line = lineBuf.toString("utf8");
+    if (!line.includes('"input"')) return true;
+    let ev;
+    try { ev = JSON.parse(line); } catch { return true; }
+    if (ev?.type !== "input" || typeof ev.text !== "string") return true;
+    if (ev.owner !== true && !ev.pilotReceipt) return true;
+    const hit = matchOwnerTextByHash(ev.text, remaining);
+    if (hit) {
+      recovered.set(hit.hash, hit.text);
+      remaining.delete(hit.hash);
+    }
+    return remaining.size > 0;
+  };
+}
+
 function recoverOwnerTextsFromLogs({ agentIds, neededHashes, baseHome }) {
   const recovered = new Map();
   if (!neededHashes.size) return recovered;
   const remaining = new Set(neededHashes);
   const seenFiles = new Set();
   const CHUNK = 256 * 1024;
+  const handleLine = createOwnerLogLineHandler(remaining, recovered);
 
   for (const rawId of agentIds) {
     if (!remaining.size) break;
@@ -707,35 +774,26 @@ function recoverOwnerTextsFromLogs({ agentIds, neededHashes, baseHome }) {
     seenFiles.add(file);
     let fd;
     try {
-      const size = statSync(file).size;
+      const opened = openRegularLogSync(file);
+      fd = opened.fd;
+      const size = opened.size;
       if (size <= 0) continue;
       const stopAt = Math.max(0, size - OWNER_LOG_SCAN_MAX_BYTES);
-      fd = openSync(file, "r");
       let pos = size;
       let carry = Buffer.alloc(0);
-      const handleLine = (lineBuf) => {
-        if (!lineBuf.length) return true;
-        const line = lineBuf.toString("utf8");
-        if (!line.includes('"input"')) return true;
-        let ev;
-        try { ev = JSON.parse(line); } catch { return true; }
-        if (ev?.type !== "input" || typeof ev.text !== "string") return true;
-        if (ev.owner !== true && !ev.pilotReceipt) return true;
-        const hit = matchOwnerTextByHash(ev.text, remaining);
-        if (hit) {
-          recovered.set(hit.hash, hit.text);
-          remaining.delete(hit.hash);
-        }
-        return remaining.size > 0;
-      };
       let keepGoing = true;
       while (pos > stopAt && keepGoing) {
         const readStart = Math.max(stopAt, pos - CHUNK);
         const len = pos - readStart;
         const buf = Buffer.allocUnsafe(len);
-        const n = readSync(fd, buf, 0, len, readStart);
-        if (n <= 0) break;
-        const chunk = n === len ? buf : buf.subarray(0, n);
+        let got = 0;
+        while (got < len) {
+          const n = readSync(fd, buf, got, len - got, readStart + got);
+          if (n <= 0) break;
+          got += n;
+        }
+        if (got <= 0) break;
+        const chunk = got === len ? buf : buf.subarray(0, got);
         const combined = carry.length ? Buffer.concat([chunk, carry]) : chunk;
         let end = combined.length;
         while (end > 0) {
@@ -749,7 +807,7 @@ function recoverOwnerTextsFromLogs({ agentIds, neededHashes, baseHome }) {
       }
       if (keepGoing && stopAt === 0 && carry.length) handleLine(carry);
     } catch {
-      // Unreadable or missing log falls back to the stored commitment title.
+      // Unreadable, missing, symlink, or non-file log falls back to the stored commitment title.
     } finally {
       if (fd !== undefined) {
         try { closeSync(fd); } catch {}
@@ -759,11 +817,69 @@ function recoverOwnerTextsFromLogs({ agentIds, neededHashes, baseHome }) {
   return recovered;
 }
 
-/**
- * One Chat N2: gather the saved records (open tasks, recent owner decisions, all unanswered owner messages oldest first)
- * from existing stores only (studio-scheduler work, commitments ledger, lane/team log, owner-replies receipt, agent log).
- */
-export function collectPostCompactRecords({ teamId, laneId, baseHome, agentId, agentIds }) {
+async function recoverOwnerTextsFromLogsAsync({ agentIds, neededHashes, baseHome, isStale }) {
+  const recovered = new Map();
+  let aborted = false;
+  if (!neededHashes.size) return { recovered, aborted };
+  const remaining = new Set(neededHashes);
+  const seenFiles = new Set();
+  const CHUNK = 256 * 1024;
+  const handleLine = createOwnerLogLineHandler(remaining, recovered);
+
+  for (const rawId of agentIds) {
+    if (!remaining.size) break;
+    if (typeof isStale === "function" && isStale()) { aborted = true; break; }
+    const file = agentLogPath(rawId, baseHome);
+    if (!file || seenFiles.has(file)) continue;
+    seenFiles.add(file);
+    let fh;
+    try {
+      const opened = await openRegularLogAsync(file);
+      fh = opened.fh;
+      const size = opened.size;
+      if (size <= 0) continue;
+      const stopAt = Math.max(0, size - OWNER_LOG_SCAN_MAX_BYTES);
+      let pos = size;
+      let carry = Buffer.alloc(0);
+      let keepGoing = true;
+      while (pos > stopAt && keepGoing) {
+        if (typeof isStale === "function" && isStale()) { aborted = true; keepGoing = false; break; }
+        const readStart = Math.max(stopAt, pos - CHUNK);
+        const len = pos - readStart;
+        const buf = Buffer.allocUnsafe(len);
+        let got = 0;
+        while (got < len) {
+          const { bytesRead: n } = await fh.read(buf, got, len - got, readStart + got);
+          if (n <= 0) break;
+          got += n;
+        }
+        if (got <= 0) break;
+        const chunk = got === len ? buf : buf.subarray(0, got);
+        const combined = carry.length ? Buffer.concat([chunk, carry]) : chunk;
+        let end = combined.length;
+        while (end > 0) {
+          const nl = combined.lastIndexOf(0x0a, end - 1);
+          if (nl === -1) break;
+          if (!handleLine(combined.subarray(nl + 1, end))) { keepGoing = false; break; }
+          end = nl;
+        }
+        carry = Buffer.from(combined.subarray(0, end));
+        pos = readStart;
+        if (keepGoing && pos > stopAt) await yieldToEventLoop();
+      }
+      if (!aborted && keepGoing && stopAt === 0 && carry.length) handleLine(carry);
+    } catch {
+      // Unreadable, missing, symlink, or non-file log falls back to the stored commitment title.
+    } finally {
+      if (fh !== undefined) {
+        await fh.close().catch(() => {});
+      }
+    }
+  }
+  return { recovered, aborted };
+}
+
+function preparePostCompactRecords({ teamId, laneId, baseHome, agentId, agentIds }) {
   const work = activeWork(teamId, laneId, baseHome);
   const commitments = openLaneCommitments(teamId, laneId, baseHome);
   const logEntries = readLaneLogEntries({ teamId, laneId, baseHome, ownLaneHandoffOnly: true });
@@ -813,17 +929,14 @@ export function collectPostCompactRecords({ teamId, laneId, baseHome, agentId, a
     if (Number.isSafeInteger(a.seq) && Number.isSafeInteger(b.seq)) return a.seq === b.seq;
     return false;
   };
-  const preferFullSourceText = (c, matchedReply, recoveredText) => {
-    if (typeof c?.sourceText === "string" && c.sourceText.trim()) return collapseInline(c.sourceText);
-    if (typeof matchedReply?.text === "string" && matchedReply.text.trim()) return collapseInline(matchedReply.text);
-    if (typeof recoveredText === "string" && recoveredText.trim()) return collapseInline(recoveredText);
-    return collapseInline(c?.title || "");
-  };
 
   const terminalCommitments = commitments.filter((c) => c && TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")));
-  const openAsks = [...commitments]
-    .filter((c) => c && !TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")) && (String(c.kind ?? "") === "ask" || c.origin === "owner-intake"))
-    .sort((a, b) => cmpStr(String(a?.createdAt ?? ""), String(b?.createdAt ?? "")) || cmpStr(String(a?.id ?? ""), String(b?.id ?? "")));
+  // Preserve ledger insertion order as the tie-breaker when createdAt timestamps fall in the same millisecond.
+  const openAsks = commitments
+    .map((c, idx) => ({ c, idx }))
+    .filter(({ c }) => c && !TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")) && (String(c.kind ?? "") === "ask" || c.origin === "owner-intake"))
+    .sort((a, b) => cmpStr(String(a.c?.createdAt ?? ""), String(b.c?.createdAt ?? "")) || (a.idx - b.idx))
+    .map(({ c }) => c);
 
   // Track which receipt replies are already represented by an open ask (so we upgrade their text without duplicating).
   let settledMatched = false;
@@ -853,7 +966,45 @@ export function collectPostCompactRecords({ teamId, laneId, baseHome, agentId, a
     receipt?.reply?.holder,
     receipt?.pending?.id,
   ].filter(Boolean);
-  const recoveredByHash = recoverOwnerTextsFromLogs({ agentIds: logAgentIds, neededHashes, baseHome });
+
+  return {
+    openTasks,
+    recentDecisions,
+    settledReply,
+    pendingReply,
+    settledIds,
+    pendingIds,
+    sameReplyEntry,
+    terminalCommitments,
+    settledMatched,
+    pendingMatched,
+    matchedOpenAsks,
+    neededHashes,
+    logAgentIds,
+  };
+}
+
+function finalizePostCompactRecords(prepared, recoveredByHash) {
+  const {
+    openTasks,
+    recentDecisions,
+    settledReply,
+    pendingReply,
+    settledIds,
+    pendingIds,
+    sameReplyEntry,
+    terminalCommitments,
+    settledMatched,
+    pendingMatched,
+    matchedOpenAsks,
+  } = prepared;
+
+  const preferFullSourceText = (c, matchedReply, recoveredText) => {
+    if (typeof c?.sourceText === "string" && c.sourceText.trim()) return collapseInline(c.sourceText);
+    if (typeof matchedReply?.text === "string" && matchedReply.text.trim()) return collapseInline(matchedReply.text);
+    if (typeof recoveredText === "string" && recoveredText.trim()) return collapseInline(recoveredText);
+    return collapseInline(c?.title || "");
+  };
 
   const unansweredOwnerMessages = [];
   for (const { c, matchesPending, matchedReply } of matchedOpenAsks) {
@@ -900,6 +1051,59 @@ export function collectPostCompactRecords({ teamId, laneId, baseHome, agentId, a
     unansweredOwnerMessages,
     unansweredOwnerMessage: unansweredOwnerMessages.at(-1) ?? null,
   };
+}
+
+/**
+ * One Chat N2: gather the saved records (open tasks, recent owner decisions, all unanswered owner messages oldest first)
+ * from existing stores only (studio-scheduler work, commitments ledger, lane/team log, owner-replies receipt, agent log).
+ */
+export function collectPostCompactRecords({ teamId, laneId, baseHome, agentId, agentIds }) {
+  const prepared = preparePostCompactRecords({ teamId, laneId, baseHome, agentId, agentIds });
+  const recoveredByHash = recoverOwnerTextsFromLogs({
+    agentIds: prepared.logAgentIds,
+    neededHashes: prepared.neededHashes,
+    baseHome,
+  });
+  return finalizePostCompactRecords(prepared, recoveredByHash);
+}
+
+/**
+ * Async variant of collectPostCompactRecords used by the server coordinator: reads agent logs in yielding
+ * 256 KiB chunks, skips hashes already looked up for this compact count (found or not), and can abort if superseded.
+ */
+export async function collectPostCompactRecordsAsync({ teamId, laneId, baseHome, agentId, agentIds, hashCache, isStale }) {
+  const prepared = preparePostCompactRecords({ teamId, laneId, baseHome, agentId, agentIds });
+  const recoveredByHash = new Map();
+  const uncachedHashes = new Set();
+
+  for (const h of prepared.neededHashes) {
+    if (hashCache?.lookedUp?.has(h)) {
+      if (hashCache.found?.has(h)) recoveredByHash.set(h, hashCache.found.get(h));
+      continue;
+    }
+    uncachedHashes.add(h);
+  }
+
+  let aborted = false;
+  if (uncachedHashes.size > 0) {
+    const res = await recoverOwnerTextsFromLogsAsync({
+      agentIds: prepared.logAgentIds,
+      neededHashes: uncachedHashes,
+      baseHome,
+      isStale,
+    });
+    aborted = res.aborted;
+    if (!aborted) {
+      for (const h of uncachedHashes) hashCache?.lookedUp?.add(h);
+      for (const [h, text] of res.recovered) {
+        recoveredByHash.set(h, text);
+        hashCache?.found?.set(h, text);
+      }
+    }
+  }
+
+  const records = finalizePostCompactRecords(prepared, recoveredByHash);
+  return aborted ? { ...records, aborted: true } : records;
 }
 
 /**
@@ -1685,7 +1889,55 @@ export function createLeadHandoffCoordinator(deps = {}) {
   const forced300 = new Set();
   const selfHandedOff = new Set();
   const compactNoteSent = new Map(); // leadId -> last vs.compact-count whose post-compaction recall note was confirmed delivered/recovered
-  const compactNoteInFlight = new Set(); // leadIds with a recall note delivery currently in flight in this process
+  const compactNoteInFlight = new Map(); // leadId -> { count, promise, resolve } for active recall note read/send
+  const compactNoteLatestCount = new Map(); // leadId -> highest vs.compact-count observed in this process
+  const compactNoteHashCache = new Map(); // leadId -> { count, lookedUp: Set<string>, found: Map<string, string> }
+  const nowMs = () => (typeof deps.now === "function" ? deps.now() : Date.now());
+  const compactNoteUnknownWaitMs = Number.isFinite(deps.compactNoteUnknownWaitMs) && deps.compactNoteUnknownWaitMs >= 0
+    ? deps.compactNoteUnknownWaitMs
+    : COMPACT_NOTE_UNKNOWN_WAIT_MS;
+  const getNoteHashCache = (leadId, compactCount) => {
+    let entry = compactNoteHashCache.get(leadId);
+    if (!entry || entry.count !== compactCount) {
+      entry = { count: compactCount, lookedUp: new Set(), found: new Map() };
+      compactNoteHashCache.set(leadId, entry);
+    }
+    return entry;
+  };
+  const acquireNoteLock = async (leadId, count) => {
+    const existing = compactNoteInFlight.get(leadId);
+    let waited = false;
+    if (existing) {
+      // Same or newer count already in flight: never start a duplicate scan or send.
+      if (existing.count >= count) return { token: null, waited: false };
+      // A newer compaction finished while an older note read/send was running: wait for it to abort/settle.
+      waited = true;
+      await existing.promise;
+      if (compactNoteInFlight.has(leadId)) return { token: null, waited };
+    }
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    const token = { count, promise, resolve };
+    compactNoteInFlight.set(leadId, token);
+    return { token, waited };
+  };
+  const releaseNoteLock = (leadId, token) => {
+    if (token && compactNoteInFlight.get(leadId) === token) {
+      compactNoteInFlight.delete(leadId);
+      token.resolve();
+    }
+  };
+  const refreshNoteLabels = async (leadObj, currentLabels) => {
+    const refreshed = typeof deps.getAgent === "function"
+      ? await deps.getAgent(leadObj.id).catch(() => null)
+      : null;
+    if (!refreshed?.labels) return currentLabels;
+    return {
+      ...currentLabels,
+      ...(refreshed.labels[COMPACT_NOTE_COUNT_LABEL] !== undefined ? { [COMPACT_NOTE_COUNT_LABEL]: refreshed.labels[COMPACT_NOTE_COUNT_LABEL] } : {}),
+      ...(refreshed.labels[COMPACT_NOTE_PENDING_LABEL] !== undefined ? { [COMPACT_NOTE_PENDING_LABEL]: refreshed.labels[COMPACT_NOTE_PENDING_LABEL] } : {}),
+    };
+  };
   const isIdleForNote = (a) => {
     const s = String(a?.status ?? "").toLowerCase();
     return (s === "idle" || s === "ready" || s === "") && !a?.queued;
@@ -2970,7 +3222,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
 
     /**
-     * Delivery guarantee for post-compaction recall notes (One Chat M1):
+     * Delivery guarantee for post-compaction recall notes (One Chat M1/M2):
      * - At-least-once on transient send failures (retried once idle) and at-most-once across crashes/restarts whenever
      *   the runner's agent input log (<home>/runner/agents/<id>.jsonl) is readable: before calling sendMessage we persist
      *   `vs.compact-note-pending = "<count>:<noteId>:<offset>"` (CAS-pinned) and embed `note=<noteId>,` in the note header.
@@ -2980,19 +3232,30 @@ export function createLeadHandoffCoordinator(deps = {}) {
      *   or a `type: "input"` event containing `note=<noteId>,` is confirmed in the agent log from `offset` onward.
      * - A failed/rejected send leaves `vs.compact-note-pending` intact so the next idle evaluation re-checks the log and
      *   retries with the same `noteId` and `clientMsgId`.
-     * - If the agent log file is missing (ENOENT) after a crash/restart, absence of an input event cannot prove
-     *   the earlier send never landed, so it is treated as unknown: we do not resend blindly, and we keep
-     *   `vs.compact-note-pending` intact so once the log is readable again the note is either recovered or retried
-     *   (never sent twice and never lost forever). A non-ENOENT read error likewise defers without resending.
+     * - If the agent log file is missing (ENOENT), absence of an input event cannot immediately prove the earlier send
+     *   never landed. On the first ENOENT we CAS-persist `unknownSinceMs` as the 4th field
+     *   (`<count>:<noteId>:<offset>:<unknownSinceMs>`), so the wait survives process restarts without resetting to 0.
+     *   Inside `compactNoteUnknownWaitMs` (default 2 min, inside the runner's 10-min clientMsgId dedup TTL) we never send.
+     *   Once the bound expires with the log still missing, we CAS-mark `:f` (`<count>:<noteId>:<offset>:<unknownSinceMs>:f`),
+     *   keeping the pending stamp intact, and send ONCE with the same `clientMsgId`. If the process restarts while that
+     *   send is in flight (or the send fails), `:f` prevents a second blind send while ENOENT persists; if the log reappears,
+     *   normal log recovery/retry applies. Symlinks, non-files, and non-ENOENT read errors defer without blind resend.
      */
-    const deliverPostCompactNote = async (compactCount, preloadedRecords) => {
+    const deliverPostCompactNote = async (compactCount, preloadedRecords, opts = {}) => {
       if (!pilotLane || !Number.isInteger(compactCount) || compactCount <= 0) return { sent: false, reason: "skip" };
-      const prevRaw = String(labels[COMPACT_NOTE_COUNT_LABEL] ?? "").trim();
-      const prevCount = Number(prevRaw) || 0;
+      let prevRaw = String(labels[COMPACT_NOTE_COUNT_LABEL] ?? "").trim();
+      let prevCount = Number(prevRaw) || 0;
       if (prevCount >= compactCount || (compactNoteSent.get(lead.id) ?? 0) >= compactCount) {
         return { sent: false, reason: "already-sent" };
       }
-      if (compactNoteInFlight.has(lead.id)) return { sent: false, reason: "in-flight" };
+      if ((compactNoteLatestCount.get(lead.id) ?? 0) > compactCount) {
+        return { sent: false, reason: "superseded", count: compactCount };
+      }
+      const ownsLock = !opts.lockToken;
+      if (ownsLock) {
+        const existingLock = compactNoteInFlight.get(lead.id);
+        if (existingLock && existingLock.count >= compactCount) return { sent: false, reason: "in-flight" };
+      }
       // Never deliver mid-turn: check snapshot and, when available, the runner's live status.
       if (!isIdleForNote(lead)) return { sent: false, reason: "busy" };
       const fresh = typeof deps.getWorkerTurn === "function"
@@ -3000,8 +3263,27 @@ export function createLeadHandoffCoordinator(deps = {}) {
         : null;
       if (fresh && (!isIdleForNote(fresh) || isDeadForCompact(fresh))) return { sent: false, reason: "busy" };
 
-      compactNoteInFlight.add(lead.id);
+      let lockToken = opts.lockToken ?? null;
+      if (ownsLock) {
+        const lock = await acquireNoteLock(lead.id, compactCount);
+        if (!lock.token) return { sent: false, reason: "in-flight" };
+        lockToken = lock.token;
+        if (lock.waited) {
+          labels = await refreshNoteLabels(lead, labels);
+          prevRaw = String(labels[COMPACT_NOTE_COUNT_LABEL] ?? "").trim();
+          prevCount = Number(prevRaw) || 0;
+          if (prevCount >= compactCount || (compactNoteSent.get(lead.id) ?? 0) >= compactCount) {
+            releaseNoteLock(lead.id, lockToken);
+            return { sent: false, reason: "already-sent" };
+          }
+          if ((compactNoteLatestCount.get(lead.id) ?? 0) > compactCount) {
+            releaseNoteLock(lead.id, lockToken);
+            return { sent: false, reason: "superseded", count: compactCount };
+          }
+        }
+      }
       try {
+        if (compactInFlight.has(lead.id)) return { sent: false, reason: "compact-in-flight", count: compactCount };
         const pendingRaw = String(labels[COMPACT_NOTE_PENDING_LABEL] ?? "").trim();
         let pending = parsePendingNote(pendingRaw);
         const baseHome = getBase();
@@ -3014,19 +3296,59 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (pending && pending.count === compactCount) {
           const marker = `note=${pending.noteId},`;
           const check = await checkNoteDelivered({ id: lead.id, marker, offset: pending.offset, baseHome });
-          if (check.status === "error" || check.status === "unknown") {
-            const detail = check.status === "unknown"
-              ? "agent log missing (ENOENT); keeping pending mark"
-              : (check.error?.message ?? check.error);
-            console.warn(`[vibesquad] post-compact note receipt check ${lead.id}: ${detail}`);
-            return {
-              sent: false,
-              reason: check.status === "unknown" ? "receipt-unknown" : "receipt-unreadable",
-              count: compactCount,
-            };
+          if (check.status === "error") {
+            console.warn(`[vibesquad] post-compact note receipt check ${lead.id}: ${check.error?.message ?? check.error}`);
+            return { sent: false, reason: "receipt-unreadable", count: compactCount };
           }
-          if (check.status === "found") {
+          if (check.status === "unknown") {
+            const now = nowMs();
+            if (pending.fallbackAttempted) {
+              console.warn(`[vibesquad] post-compact note receipt check ${lead.id}: agent log still missing (ENOENT) after bounded fallback send; keeping pending mark`);
+              return { sent: false, reason: "receipt-unknown", count: compactCount };
+            }
+            if (pending.unknownSince === null) {
+              const stampedRaw = formatPendingNote({ ...pending, unknownSince: now });
+              let stamped = false;
+              try {
+                stamped = await patchLeadLabels(
+                  lead,
+                  { [COMPACT_NOTE_PENDING_LABEL]: stampedRaw },
+                  { pin: { [COMPACT_NOTE_PENDING_LABEL]: [pendingRaw] }, what: "post-compact note unknown-since" },
+                );
+              } catch (e) {
+                console.warn(`[vibesquad] post-compact note unknown-since ${lead.id}: ${e?.message ?? e}`);
+                return { sent: false, reason: "pending-error", count: compactCount };
+              }
+              if (!stamped) return { sent: false, reason: "changed", count: compactCount };
+              labels = { ...labels, [COMPACT_NOTE_PENDING_LABEL]: stampedRaw };
+              pending = { ...pending, unknownSince: now, raw: stampedRaw };
+              if (compactNoteUnknownWaitMs > 0) {
+                console.warn(`[vibesquad] post-compact note receipt check ${lead.id}: agent log missing (ENOENT); keeping pending mark`);
+                return { sent: false, reason: "receipt-unknown", count: compactCount };
+              }
+            } else if (now - pending.unknownSince < compactNoteUnknownWaitMs) {
+              console.warn(`[vibesquad] post-compact note receipt check ${lead.id}: agent log missing (ENOENT); keeping pending mark`);
+              return { sent: false, reason: "receipt-unknown", count: compactCount };
+            }
+            // Wait bound expired with log still ENOENT: CAS-claim one fallback send, keeping the pending stamp intact.
+            const fallbackRaw = formatPendingNote({ ...pending, fallbackAttempted: true });
+            let fallbackClaimed = false;
+            try {
+              fallbackClaimed = await patchLeadLabels(
+                lead,
+                { [COMPACT_NOTE_PENDING_LABEL]: fallbackRaw },
+                { pin: { [COMPACT_NOTE_PENDING_LABEL]: [pending.raw] }, what: "post-compact note unknown fallback" },
+              );
+            } catch (e) {
+              console.warn(`[vibesquad] post-compact note unknown fallback ${lead.id}: ${e?.message ?? e}`);
+              return { sent: false, reason: "pending-error", count: compactCount };
+            }
+            if (!fallbackClaimed) return { sent: false, reason: "changed", count: compactCount };
+            labels = { ...labels, [COMPACT_NOTE_PENDING_LABEL]: fallbackRaw };
+            pending = { ...pending, fallbackAttempted: true, raw: fallbackRaw };
+          } else if (check.status === "found") {
             compactNoteSent.set(lead.id, compactCount);
+            compactNoteHashCache.delete(lead.id);
             await patchLeadLabels(
               lead,
               { [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" },
@@ -3038,7 +3360,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         } else {
           const noteId = makeCompactNoteId(compactCount);
           const offset = currentAgentLogSize(lead.id, baseHome);
-          const nextPendingRaw = `${compactCount}:${noteId}:${offset}`;
+          const nextPendingRaw = formatPendingNote({ count: compactCount, noteId, offset });
           let claimed = false;
           try {
             claimed = await patchLeadLabels(
@@ -3052,16 +3374,22 @@ export function createLeadHandoffCoordinator(deps = {}) {
           }
           if (!claimed) return { sent: false, reason: "changed" };
           labels = { ...labels, [COMPACT_NOTE_PENDING_LABEL]: nextPendingRaw };
-          pending = { count: compactCount, noteId, offset, raw: nextPendingRaw };
+          pending = { count: compactCount, noteId, offset, unknownSince: null, fallbackAttempted: false, raw: nextPendingRaw };
         }
 
-        const records = preloadedRecords ?? collectPostCompactRecords({
+        const isStale = () => (compactNoteLatestCount.get(lead.id) ?? 0) > compactCount;
+        const records = preloadedRecords ?? await collectPostCompactRecordsAsync({
           teamId,
           laneId,
           baseHome,
           agentId: lead.id,
           ...(labels["vs.handoff-from"] ? { agentIds: [labels["vs.handoff-from"]] } : {}),
+          hashCache: getNoteHashCache(lead.id, compactCount),
+          isStale,
         });
+        if (records.aborted || isStale()) return { sent: false, reason: "superseded", count: compactCount };
+        if (compactInFlight.has(lead.id)) return { sent: false, reason: "compact-in-flight", count: compactCount };
+
         const note = buildPostCompactNote({ laneId, noteId: pending.noteId, ...records });
         const marker = `note=${pending.noteId},`;
         const clientMsgId = `cn-${pending.noteId}`;
@@ -3082,6 +3410,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         }
 
         compactNoteSent.set(lead.id, compactCount);
+        compactNoteHashCache.delete(lead.id);
         const curPendingRaw = String(labels[COMPACT_NOTE_PENDING_LABEL] ?? "").trim();
         await patchLeadLabels(
           lead,
@@ -3091,7 +3420,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         labels = { ...labels, [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" };
         return { sent: true, count: compactCount, noteId: pending.noteId };
       } finally {
-        compactNoteInFlight.delete(lead.id);
+        if (ownsLock) releaseNoteLock(lead.id, lockToken);
       }
     };
 
@@ -3154,24 +3483,46 @@ export function createLeadHandoffCoordinator(deps = {}) {
           }
           let postCompactNote;
           if (pilotLane) {
-            const records = collectPostCompactRecords({
-              teamId,
-              laneId,
-              baseHome: getBase(),
-              agentId: lead.id,
-              ...(labels["vs.handoff-from"] ? { agentIds: [labels["vs.handoff-from"]] } : {}),
-            });
-            // One Chat N3: metric-only miss check against the compacted summary (never swaps).
-            const missCheck = checkCompactSummaryMisses({ summary: res.summary ?? null, records });
-            try {
-              appendLog(teamId, {
-                lane: laneId,
-                agent: lead.id,
-                type: "metric",
-                text: compactMissMetric({ id: lead.id, provider: lead.provider, count: plan.count, result: missCheck }),
-              });
-            } catch { /* logging never blocks the ladder */ }
-            postCompactNote = await deliverPostCompactNote(plan.count, records);
+            compactNoteLatestCount.set(lead.id, Math.max(compactNoteLatestCount.get(lead.id) ?? 0, plan.count));
+            const lock = await acquireNoteLock(lead.id, plan.count);
+            if (!lock.token) {
+              postCompactNote = { sent: false, reason: "in-flight", count: plan.count };
+            } else {
+              try {
+                if (lock.waited) labels = await refreshNoteLabels(lead, labels);
+                const isStale = () => (compactNoteLatestCount.get(lead.id) ?? 0) > plan.count;
+                if (isStale()) {
+                  postCompactNote = { sent: false, reason: "superseded", count: plan.count };
+                } else {
+                  const records = await collectPostCompactRecordsAsync({
+                    teamId,
+                    laneId,
+                    baseHome: getBase(),
+                    agentId: lead.id,
+                    ...(labels["vs.handoff-from"] ? { agentIds: [labels["vs.handoff-from"]] } : {}),
+                    hashCache: getNoteHashCache(lead.id, plan.count),
+                    isStale,
+                  });
+                  if (records.aborted || isStale()) {
+                    postCompactNote = { sent: false, reason: "superseded", count: plan.count };
+                  } else {
+                    // One Chat N3: metric-only miss check against the compacted summary (never swaps).
+                    const missCheck = checkCompactSummaryMisses({ summary: res.summary ?? null, records });
+                    try {
+                      appendLog(teamId, {
+                        lane: laneId,
+                        agent: lead.id,
+                        type: "metric",
+                        text: compactMissMetric({ id: lead.id, provider: lead.provider, count: plan.count, result: missCheck }),
+                      });
+                    } catch { /* logging never blocks the ladder */ }
+                    postCompactNote = await deliverPostCompactNote(plan.count, records, { lockToken: lock.token });
+                  }
+                }
+              } finally {
+                releaseNoteLock(lead.id, lock.token);
+              }
+            }
           }
           return {
             stage: "compact",
