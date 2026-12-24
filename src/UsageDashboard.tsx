@@ -440,7 +440,11 @@ function BurstSplit({ cohorts }: { cohorts: BurstCohorts }) {
   );
 }
 
-export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } = {}) {
+export function UsageDashboard({ perfection, project }: {
+  perfection?: UsagePerfection;
+  /** The project the shell header names; "" when it names none. Leave out where no header passes one (phone): ?team= is used. */
+  project?: string;
+}) {
   const skinOn = useSkin();
   const [mockDetailsOpen, setMockDetailsOpen] = useState<boolean>(() => {
     if (typeof location === "undefined") return false;
@@ -1470,6 +1474,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
         boxes={boxes}
         now={now}
         activeSquad={activeSquad}
+        headerProject={project}
         stale={stale}
         onPickSquad={pickSquad}
         detailsOpen={mockDetailsOpen}

@@ -47,6 +47,20 @@ html[data-skin="final-mock"] .usage-mock-toolbar-left {
   flex-wrap: wrap;
 }
 
+/* In the shared 34px window bar there is only room for one line. */
+html[data-skin="final-mock"] .shell-v2-station-subbar-slot .usage-mock-toolbar-left {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 2px;
+}
+
+/* The status note is what gives way when the bar is tight, never a button. */
+html[data-skin="final-mock"] .shell-v2-station-subbar-slot .usage-mock-toolbar-note.is-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 html[data-skin="final-mock"] .usage-mock-tb-btn {
   padding: 3px 8px;
   font-size: 13px;

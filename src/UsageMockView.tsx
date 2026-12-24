@@ -12,6 +12,7 @@ import {
 import { skyZonesFor } from "./skyZonesLogic";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import { useStationProjects } from "./stations/project";
+import { UNASSIGNED } from "./teams";
 import {
   boxLimitStale,
   squadLabel,
@@ -671,6 +672,7 @@ export function UsageMockView({
   boxes,
   now,
   activeSquad,
+  headerProject,
   stale,
   onPickSquad,
   detailsOpen,
@@ -682,6 +684,8 @@ export function UsageMockView({
   boxes: ProviderBox[];
   now: number;
   activeSquad: string | null;
+  /** The project the shell header names, "" for none, undefined when the host has no such header. */
+  headerProject?: string;
   stale: boolean;
   onPickSquad: (next: string | null) => void;
   detailsOpen: boolean;
@@ -694,18 +698,22 @@ export function UsageMockView({
   const views = useStationProjects();
   const status = useSchedulerStatusForUsage();
 
-  // Read on every render: a project switch rewrites ?team= without remounting this page.
-  const urlTeam = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("team");
-  // A cap only ever goes to a project somebody picked, never to the first-in-list fallback below.
-  const capProjectId = activeSquad || urlTeam || null;
+  // The header's project. Decide and Home drop ?team=, so the URL only speaks for hosts that pass no project (the phone);
+  // it is read on every render because a switch rewrites it without remounting this page.
+  const shownProject = headerProject
+    ?? (typeof location === "undefined" ? null : new URLSearchParams(location.search).get("team"));
+  const pickedProject = shownProject && shownProject !== UNASSIGNED.id ? shownProject : null;
+  // A cap goes to the header's project, else to the page's own filter (which is remembered, so it may be an old choice).
+  // Never to the first-in-list fallback below.
+  const capProjectId = pickedProject || activeSquad || null;
 
   const currentProjectId = useMemo(() => {
     if (activeSquad) return activeSquad;
-    if (urlTeam) return urlTeam;
+    if (pickedProject) return pickedProject;
     if (views[0]?.team.id) return views[0].team.id;
     const firstKey = status ? Object.keys(status.projects)[0] : null;
     return firstKey ?? null;
-  }, [activeSquad, urlTeam, views, status]);
+  }, [activeSquad, pickedProject, views, status]);
 
   const currentView = useMemo(
     () => (currentProjectId ? views.find((v) => v.team.id.toLowerCase() === currentProjectId.toLowerCase()) : views[0]),
@@ -745,6 +753,8 @@ export function UsageMockView({
   // Losing the project closes the panel, so picking another one later does not pop it open again.
   useEffect(() => { if (!capProjectId) setCapOpen(false); }, [capProjectId]);
 
+  const capProjectName = views.find((v) => v.team.id.toLowerCase() === capProjectId?.toLowerCase())?.team.name
+    ?? (capProjectId ? squadLabel(capProjectId) : "");
   const projectDisplayName = currentView?.team.name ?? (currentProjectId ? squadLabel(currentProjectId) : "Current project");
 
   const handleShiftWork = () => {
@@ -769,7 +779,7 @@ export function UsageMockView({
     : "No provider has reported a fresh limit reading yet.";
 
   const toolbarNote = noDataCount > 0
-    ? `${noDataCount} ${noDataCount === 1 ? "provider has" : "providers have"} no limit data`
+    ? `${noDataCount} without limit data`
     : formatEtAsOf(now);
 
   const toolbar = (
@@ -851,7 +861,7 @@ export function UsageMockView({
           {detailsOpen ? "Overview details" : "More"}
         </button>
       </div>
-      <span className="usage-mock-toolbar-note" data-testid="usage-mock-toolbar-note">{toolbarNote}</span>
+      <span className="usage-mock-toolbar-note is-status" title={toolbarNote} data-testid="usage-mock-toolbar-note">{toolbarNote}</span>
     </div>
   );
 
@@ -874,7 +884,7 @@ export function UsageMockView({
             <CapPanel
               key={capProjectId.toLowerCase()}
               projectId={capProjectId}
-              projectName={projectDisplayName}
+              projectName={capProjectName}
               onClose={() => closeAndRefocus(setCapOpen, capButtonRef)}
             />
           ) : null}

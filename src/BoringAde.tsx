@@ -1843,7 +1843,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         )}
         {!opening && mode === "usage" && (
           <div className="boring-dashboard-wrap boring-usage-wrap" data-testid="boring-usage-view">
-            {mockPage("Usage", "usage-mock-frame", <UsageDashboard perfection={{ pin: perfectionPin(views), onOpen: (p) => { setMode("chat"); setSelectedLaneId(p.lane.id); return onOpenPin(p); } }} />)}
+            {mockPage("Usage", "usage-mock-frame", <UsageDashboard project={shellProject?.id ?? ""} perfection={{ pin: perfectionPin(views), onOpen: (p) => { setMode("chat"); setSelectedLaneId(p.lane.id); return onOpenPin(p); } }} />)}
           </div>
         )}
         {!opening && (mode === "project" || ((mode === "return" || mode === "home") && !owner)) && (
