@@ -769,6 +769,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   const absorb = (a: Acc, m: Member & { lane: string }, st: ReturnType<typeof stateOf>) => {
     addAgent(a, m.agent.id);
     if (m.lane) acc(a.key, m.lane);
+    if (a.key.startsWith("unit:")) a.ids.add(a.key.slice(5)); // Its queued copy in the lane's plan is the same thing.
     a.states.push({ state: st.state, dismiss: st.dismiss });
     if (st.ask) {
       addActionable(a, { kind: "ask-agent", id: m.agent.id, text: st.ask });
@@ -984,6 +985,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   const everyone = [...new Map([...(view?.lanes ?? []).flatMap(l => l.members), ...(view?.members ?? [])].map(m => [m.agent.id, m])).values()];
   const labelOnly = new Map((Array.isArray(history?.labelOnly) ? history.labelOnly : []).map(l => [l.agentId, l]));
   type Landing = { at: number; sha: string };
+  const isLandedWork = (x: SchedulerWork) => x.state === "done" || x.retired?.outcome === "merged" || x.publish?.state === "published";
   const unitOf = (u: (typeof historyUnits)[number]) => low(clean(u.unit));
   const featureOfUnit = (u: (typeof historyUnits)[number]) => low(clean(u.feature).replace(/\s+/g, " "));
   const signsOf = (m: Member): number[] => {
@@ -998,6 +1000,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   /** The unit's newest landing, or null when there is none or anything happened in the unit after it. With `workIds`, records and agents
    *  of other work in a reused worktree are left out: their merge and their activity say nothing about this work. */
   const landingOfUnit = (unit: string, workIds?: ReadonlySet<string>, sameInstantOk = false): Landing | null => {
+    if (units.has(unit)) return null; // Still listed as open or blocked in its lane's plan.
     const mine = (id: unknown) => { const k = low(clean(id)); return !workIds?.size || !k || workIds.has(k); };
     const recs = historyUnits.filter(u => unitOf(u) === unit && mine(u.workId));
     const hit = recs.filter(u => Number.isFinite(u.landedAt) && u.landedAt! <= now).sort((a, b) => b.landedAt! - a.landedAt!)[0];
@@ -1030,8 +1033,15 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   };
   const landingOfRow = (r: FeatureRow): LandedRow | null => {
     if (!historyUnits.length || (r.state !== "errored" && r.state !== "idle")) return null;
-    // A promise says itself when it has landed; one merge does not finish it.
-    if (r.promiseIds?.length || r.promiseGroups?.length || r.key.startsWith("promise:")) return null;
+    // A promise says itself when it has landed; one merge does not finish it. Once it has, its own units count like any other.
+    const refs = [...(r.promiseGroups ?? []), ...(r.promiseIds ?? []).filter(id => !r.promiseGroups?.some(g => g.startsWith(`${id}@`)))];
+    if (!refs.length && r.key.startsWith("promise:")) return null;
+    const rowPromises: PromiseEntry[] = [];
+    for (const ref of refs) {
+      const p = /@\d+$/.test(ref) ? promiseByIdRev.get(ref) : promiseById.get(ref.replace(/@\?$/, ""));
+      if (!p || p.state !== "landed") return null;
+      rowPromises.push(p);
+    }
     const feat = r.key.startsWith("feat:") ? r.key.slice(5) : "";
     const onRow = new Set(r.agentIds);
     const named = everyone.filter(m => onRow.has(m.agent.id) || (!!feat && m.kind === "worker" && featureOf(m) === feat));
@@ -1039,22 +1049,35 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     const wtKey = /^wt:([^/]+)\/(.+)$/.exec(r.key);
     if (wtKey && sameStr(wtKey[1], projectId)) rowUnits.add(low(wtKey[2]));
     if (r.key.startsWith("unit:")) rowUnits.add(low(r.key.slice(5)));
-    const rowWorks = (r.workIds ?? []).map(id => workById.get(id)).filter((w): w is SchedulerWork => !!w);
+    const promiseWorkIds = new Set(rowPromises.flatMap(p => p.workIds ?? []).map(id => low(clean(id))));
+    const rowWorks = work.filter(w => r.workIds?.includes(w.workId) || (promiseWorkIds.has(low(w.workId)) && !isLandedWork(w)));
     const attemptIds = new Set(rowWorks.flatMap(w => (w.dispatch?.attempts ?? []).map(a => clean(a?.agentId))));
+    const loose: number[] = [];
     for (const m of named) {
       const wt = wtOf(m);
       if (wt) rowUnits.add(wt.unit);
+      else if (rowPromises.length) loose.push(...signsOf(m));
       else if (!attemptIds.has(m.agent.id)) return null; // Work outside a recorded unit: cannot tell.
     }
     if (feat) for (const u of historyUnits) if (featureOfUnit(u) === feat || (titleKey(feat) && titleKey(clean(u.feature)) === titleKey(feat))) rowUnits.add(unitOf(u));
+    // The merge time comes from history: a promise's own landedAt is stamped late, so a promise history knows nothing about stays open.
+    for (const p of rowPromises) {
+      const id = low(clean(p.proposalId)), rev = parseRev(p.revision), sha = low(clean(p.landedSha));
+      const own = historyUnits.filter(u => (sha && clean(u.landedSha) && shaSetHas(new Set([sha]), low(clean(u.landedSha))))
+        || (low(clean(u.promiseId)) === id && (hasMultipleRevs(id) ? parseRev(u.revision) === rev : parseRev(u.revision) === null || rev === null || parseRev(u.revision) === rev)));
+      if (!own.length) return null;
+      for (const u of own) rowUnits.add(unitOf(u));
+    }
     if (!rowUnits.size && !rowWorks.length) return null;
     const rowWorkIds = new Set(rowWorks.map(w => low(w.workId)));
     const landings: Landing[] = [];
     for (const found of [...[...rowUnits].map(unit => [landingOfUnit(unit, rowWorkIds)]), ...rowWorks.map(landingsOfWork)]) {
       for (const l of found ?? [null]) { if (!l) return null; landings.push(l); }
     }
+    const landedAt = Math.max(...landings.map(l => l.at));
+    if (!loose.every(t => t < landedAt)) return null;
     return {
-      row: r, landedAt: Math.max(...landings.map(l => l.at)), shas: landings.map(l => l.sha).filter(Boolean),
+      row: r, landedAt, shas: landings.map(l => l.sha).filter(Boolean),
       units: [...rowUnits, ...rowWorkIds],
     };
   };
@@ -1149,7 +1172,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   if (known && historyUnits.length) {
     const since = startOfTodayEtMs(now);
     // Landings the scheduler or a promise records itself are finished rows of their own.
-    const doneWorkIds = new Set(work.filter(w => w.state === "done" || w.retired?.outcome === "merged" || w.publish?.state === "published").map(w => low(w.workId)));
+    const doneWorkIds = new Set(work.filter(isLandedWork).map(w => low(w.workId)));
     const donePromises = projectPromises.filter(p => p.state === "landed");
     const donePromiseIds = new Set(donePromises.map(p => low(clean(p.proposalId))));
     const doneShas = new Set([...donePromises.map(p => p.landedSha), ...work.filter(w => doneWorkIds.has(low(w.workId))).map(w => w.publish?.sha)].map(v => low(clean(v))).filter(Boolean));
@@ -1185,7 +1208,6 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   // Deduplicate landed work rows and landed promises by recorded work id and merge SHA.
   const landedIds = new Set<string>();
   const landedShas = new Set<string>();
-  const isLandedWork = (x: SchedulerWork) => x.state === "done" || x.retired?.outcome === "merged" || x.publish?.state === "published";
   let landed = 0;
   for (const l of board.lanes.filter(l => !l.hidden)) {
     for (const f of l.recentlyFinished) {

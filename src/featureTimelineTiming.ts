@@ -32,6 +32,7 @@ import {
   workerWrites,
   type FeatureTimeline,
   type FeatureTimelineInput,
+  type LandedRow,
 } from "./featureTimelineLogic.ts";
 import { PROVIDER_NAME, providerName } from "./roleSpawn.ts";
 import type { SchedulerPromise, SchedulerWork } from "./shellV2Logic.ts";
@@ -1169,30 +1170,55 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   }
 
   const finishedRows: FeatureFinishedRow[] = [];
-  for (const { row, landedAt, shas } of timeline.landed ?? []) {
-    const works = (row.workIds ?? []).map(id => workById.get(id)).filter((x): x is SchedulerWork => !!x);
+  // One landing is one finished row. Rows are matched by landing SHA, or by unit when either side has no SHA; the row that covers more stays.
+  const landedRows = (timeline.landed ?? []).filter((l, i, all) => !all.some((o, j) => j !== i
+    && l.units.every(u => o.units.includes(u)) && (o.units.length > l.units.length || j < i)));
+  const absorbedBy = new Map<LandedRow, CompletionRec[]>();
+  const nameFromLanded = new Map<CompletionRec, LandedRow[]>();
+  for (const c of completions) {
+    if (c.source === "history") continue;
+    const cUnits = [...new Set([...c.unitIds, ...c.rawUnitIds, ...c.workIds])].filter(id => !id.startsWith("promise:"));
+    for (const l of landedRows) {
+      const lShas = new Set(l.shas);
+      const bySha = lShas.size > 0 && c.shas.size > 0;
+      const cCovers = bySha ? l.shas.every(sha => shaSetHas(c.shas, sha)) : l.units.every(u => cUnits.includes(u));
+      const lCovers = c.key === l.row.key || (bySha ? [...c.shas].every(sha => shaSetHas(lShas, sha)) : cUnits.length > 0 && cUnits.every(u => l.units.includes(u)));
+      if (c.key !== l.row.key && cCovers) nameFromLanded.set(c, [...(nameFromLanded.get(c) ?? []), l]);
+      else if (lCovers) absorbedBy.set(l, [...(absorbedBy.get(l) ?? []), c]);
+    }
+  }
+  const coveredLanded = new Set([...nameFromLanded.values()].flat());
+  const coveredCompletions = new Set([...absorbedBy].flatMap(([l, cs]) => (coveredLanded.has(l) ? [] : cs)));
+  for (const l of landedRows) {
+    if (coveredLanded.has(l)) continue;
+    const { row, landedAt, shas } = l;
+    const own = absorbedBy.get(l) ?? [];
+    const works = [...new Set([...(row.workIds ?? []).map(id => workById.get(id)).filter((x): x is SchedulerWork => !!x), ...own.flatMap(c => c.works)])];
     finishedRows.push({ key: row.key, name: row.name, endedAt: landedAt, liveWord: "Live since" });
     rawRows.push({
       key: row.key, name: row.name, state: "done", stopped: false,
       kind: works.map(workKind).find((k): k is string => k !== null) ?? null,
       startedAt: null, endedAt: landedAt, lastSignAt: landedAt, allCurrentWorkersStalled: false,
       rawDeps: [...new Set(works.flatMap(wk => depList(wk.dependencies)))],
-      work: works[0], works, promises: [], shas: new Set(shas),
+      work: works[0], works, promises: [...new Set(own.flatMap(c => c.promises))], shas: new Set([...shas, ...own.flatMap(c => [...c.shas])]),
+      extraAliases: own.map(c => c.key),
     });
   }
   for (const c of completions) {
     if (c.source === "history") continue;
-    if (rawRows.some(r => r.key === c.key)) continue;
+    if (coveredCompletions.has(c) || rawRows.some(r => r.key === c.key)) continue;
+    const joined = nameFromLanded.get(c) ?? [];
+    const name = c.name || joined[0]?.row.name || "";
     const rawDeps = [...new Set([
       ...c.works.flatMap(wk => depList(wk.dependencies)),
       ...c.promises.flatMap(promiseDeps),
     ])];
-    if (c.name) {
-      finishedRows.push({ key: c.key, name: c.name, endedAt: c.endedAt, liveWord: c.liveWord });
+    if (name) {
+      finishedRows.push({ key: c.key, name, endedAt: c.endedAt, liveWord: c.liveWord });
     }
     rawRows.push({
       key: c.key,
-      name: c.name || c.key,
+      name: name || c.key,
       state: "done",
       stopped: false,
       kind: c.kind,
@@ -1206,6 +1232,7 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       promises: c.promises,
       shas: c.shas,
       promiseRevs: c.promiseRevs,
+      extraAliases: joined.map(l => l.row.key),
     });
   }
 

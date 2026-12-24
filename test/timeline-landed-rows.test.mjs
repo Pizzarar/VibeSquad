@@ -143,3 +143,37 @@ test("a feature that landed one unit today stays open while another has not, wit
   const shown = build([crashed({ cwd: wt("bbb") })], [u("aaa"), u("bbb", none)]);
   assert.deepEqual([rowsOf(shown), doneOf(shown)], [["wt:site/bbb errored"], []]);
 });
+
+const laneUnit = (status = "todo") => ({ "site/core": [{ id: "pilot-dryrun", goal: "Pilot dry run", status }] });
+const page = r => [...rowsOf(r), ...r.base.coming.map(x => x.key)];
+test("a unit its lane still lists as open or blocked is not finished, and shows once", () => {
+  for (const status of ["todo", "running"]) {
+    const queued = build([crashed()], [unit()], { laneNext: laneUnit(status) });
+    assert.deepEqual([page(queued), doneOf(queued)], [["unit:pilot-dryrun errored"], []], status);
+  }
+  const blocked = build([crashed()], [unit()], { laneBlocked: laneUnit("blocked") });
+  assert.deepEqual([page(blocked), doneOf(blocked)], [["unit:pilot-dryrun errored"], []]);
+});
+
+const promise = (over = {}) => ({ project: P, lane: "core", proposalId: "p-1", revision: 1, title: "Pilot promise", state: "landed", landedSha: "abc1234", landedAt: iso(LANDED + 24 * HOUR_MS), workIds: [], ...over });
+test("one landing gives one finished row", () => {
+  const work = [{ workId: "w-1", project: P, lane: "core", state: "done", nextAction: "Ship the pilot", publish: { state: "published", sha: "abc1234", finishedAt: iso(LANDED) } }];
+  assert.deepEqual(doneOf(build([crashed()], [unit()], { work })), ["work:w-1"]);
+  assert.deepEqual(doneOf(build([crashed()], [unit()], { promises: [promise()] })), ["promise:p-1"]);
+  const other = [{ ...work[0], publish: { ...work[0].publish, sha: "fff9999" } }];
+  assert.equal(doneOf(build([crashed()], [unit()], { work: other })).length, 2, "different landings stay apart");
+  // The feature covers more than the promise: the feature row stays and nothing is lost.
+  const wide = build([crashed({ labels: FEAT })], [unit({ feature: "Pilot" }), unit({ unit: "pilot-b", feature: "Pilot", landedSha: "def5678" })], { promises: [promise()] });
+  assert.deepEqual(doneOf(wide), ["feat:pilot"]);
+});
+
+test("a crashed reviewer of a landed promise does not keep it open", () => {
+  const labels = { role: "worker", profile: "Review", "vs.promise-ref": "proposal:p-1" };
+  const run = (units, p = {}, agent = {}) => { const r = build([crashed({ labels, ...agent })], units, { promises: [promise(p)] }); return [rowsOf(r), doneOf(r)]; };
+  const open = [["promise:p-1 errored"], []];
+  assert.deepEqual(run([unit()]), [[], ["promise:p-1"]]);
+  assert.deepEqual(run([unit()], {}, { cwd: "/elsewhere" }), [[], ["promise:p-1"]]);
+  assert.deepEqual(run([unit()], { state: "in-progress", landedSha: null }), open);
+  assert.deepEqual(run([unit()], {}, { updatedAt: iso(LANDED + HOUR_MS) }), open, "it crashed after the merge, before the late stamp");
+  assert.deepEqual(run([unit(), unit({ unit: "pilot-b", promiseId: "p-1", landedAt: null, landedSha: null })]), open, "another unit of the promise is open");
+});
