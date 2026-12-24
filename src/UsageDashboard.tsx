@@ -9,6 +9,7 @@ import { CheapPoolSection } from "./CheapPoolSection";
 import type { PinHandler } from "./PinGrid";
 import type { Pin } from "./pins";
 import { refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
+import { refusalText } from "./ownerOnly.ts";
 import { fetchJsonTimeout } from "./fetchTimeout";
 import { isHubLaneId } from "./teams";
 import { agentDisplayName } from "./identity";
@@ -40,7 +41,7 @@ async function postUsageReview(body: { interval?: string; runNow?: boolean }): P
     body: JSON.stringify(body),
   });
   const j = (await res.json().catch(() => ({}))) as UsageReviewPostResponse;
-  if (!res.ok) throw new Error(j.error ?? `usage-review ${res.status}`);
+  if (!res.ok) throw new Error(refusalText(res.status, j, true));
   return j;
 }
 

@@ -102,7 +102,13 @@ export function recentReleaseLines(entries: unknown): FeedEntry[] {
 }
 
 const VERSION_TOKEN_RE = /\bv?(\d+\.\d+\.\d+(?:[-.\s]?(?:beta|alpha|rc)[-.\s]?\d*)?)\b/i;
-const PUBLISHED_HINT_RE = /\b(?:published|shipped|released|live)\b/i;
+const VERSION_SRC = VERSION_TOKEN_RE.source.slice(2, -2);
+const OUT_SRC = "(?:published|shipped|released|went out)";
+/** "0.4.0 stable published": the version is the subject. A version elsewhere in the sentence is only talked about. */
+const VERSION_OUT_RE = new RegExp(`(?:^|([\\w@.-]+)?([^\\w@.-]+))${VERSION_SRC}(?: (?:stable|beta|is|was|has been))* ${OUT_SRC}\\b`, "i");
+/** "Published VibeSquad v0.4.0": the words between are checked against the project's own names. */
+const OUT_VERSION_RE = new RegExp(`\\b(?:published|shipped|released) ((?:[\\w@.-]+ ){0,3}?)${VERSION_SRC}(?![\\w.-])`, "i");
+const RELEASE_WORDS = new Set(["release", "version", "the", "stable", "beta", "@rel"]);
 const NOT_OUT_YET_RE = /\b(?:not|never|isn't|wasn't|(?:to|will|can|must|should) be|before|until|once|when)\b[^.;]*\b(?:published|shipped|released|live)\b/i;
 
 /** "v0.4.1-beta.1" and "0.4.1 beta 1" are the same version; people read the second form. */
@@ -130,13 +136,23 @@ export function compareVersionsDesc(a: string, b: string): number {
   return 0;
 }
 
-/** Extract verbatim rows from real log entries that explicitly mention a published/shipped release. */
-export function parsePublishedReleases(lines: FeedEntry[]): PublishedReleaseRow[] {
+/** The version a log line says went out, or null. The log also names other projects' and tools' versions, and versions still being worked on. */
+function versionOut(text: string, projectNames: readonly string[]): string | null {
+  const own = (word: string) => RELEASE_WORDS.has(word.toLowerCase()) || projectNames.some((n) => n.toLowerCase() === word.toLowerCase());
+  const subject = text.match(VERSION_OUT_RE);
+  // "drat 0.1.0 published" is another project's; a comma, colon or dash before the version starts a new phrase.
+  if (subject && (!subject[1] || subject[2].trim() || own(subject[1]))) return subject[3];
+  const object = text.match(OUT_VERSION_RE);
+  return object && object[1].split(" ").filter(Boolean).every(own) ? object[2] : null;
+}
+
+/** One row per log entry that plainly says a version of this project went out. Everything else is ignored. */
+export function parsePublishedReleases(lines: unknown, projectNames: readonly string[] = []): PublishedReleaseRow[] {
   const out: PublishedReleaseRow[] = [];
-  for (const line of lines) {
-    if (!line?.text || !PUBLISHED_HINT_RE.test(line.text) || NOT_OUT_YET_RE.test(line.text)) continue;
-    const match = line.text.match(VERSION_TOKEN_RE);
-    const version = match ? displayVersion(match[1]) : null;
+  for (const line of (Array.isArray(lines) ? lines : []) as (FeedEntry | null)[]) {
+    if (typeof line?.text !== "string" || NOT_OUT_YET_RE.test(line.text)) continue;
+    const found = versionOut(line.text, projectNames);
+    const version = found ? displayVersion(found) : null;
     if (!version) continue;
     const details: string[] = [];
     if (/\bbeta\b/i.test(line.text) && !/\bbeta\b/i.test(version)) details.push("beta");
@@ -149,7 +165,7 @@ export function parsePublishedReleases(lines: FeedEntry[]): PublishedReleaseRow[
     out.push({
       version,
       detail: details.length ? details.join(", ") : null,
-      ts: line.ts,
+      ts: String(line.ts ?? ""),
       etLabel: formatReleaseEtTime(line.ts),
       rawText: line.text,
     });

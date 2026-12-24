@@ -131,7 +131,7 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
 
   const meta = useMemo(() => releaseMeta(team?.direction?.releaseFreeze), [team?.direction?.releaseFreeze]);
   const lines = useMemo(() => recentReleaseLines(entries), [entries]);
-  const published = useMemo(() => releasesOut(records, parsePublishedReleases(lines), meta.release), [records, lines, meta.release]);
+  const published = useMemo(() => releasesOut(records, parsePublishedReleases(entries, team ? [team.id, team.name] : []), meta.release), [records, entries, team?.id, team?.name, meta.release]);
   const nextRecord = useMemo(() => nextReleaseRecord(records, published, meta.release), [records, published, meta.release]);
   const channelItem = useMemo(() => (team?.id ? findChannelAsk(openDecisions, team.id) : null), [openDecisions, team?.id]);
   // A question already in hand stays usable while a later refresh fails; an empty list only counts when the read worked.
@@ -197,7 +197,6 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
     <ReleaseMockView
       name={team.name}
       meta={meta}
-      lines={lines}
       published={published}
       checks={checks}
       finished={finishedItems}

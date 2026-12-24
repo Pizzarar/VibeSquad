@@ -4,7 +4,7 @@ import { vsListDirectory, vsListProjectMedia, vsReadFile, VsFilesError } from ".
 import { compareVersionsDesc, parseReleaseRecord, recordVersion, type ReleaseRecord } from "./releaseLogic";
 
 const RECORDS_DIR = "docs/releases";
-const MAX_RECORDS = 8;
+const MAX_RECORDS = 40;
 
 /** Newest records first. No project folder or no records folder is an empty list; anything else that fails throws. */
 export async function fetchReleaseRecords(projectId: string, projectName: string, signal: AbortSignal): Promise<ReleaseRecord[]> {

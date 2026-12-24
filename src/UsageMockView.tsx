@@ -1,3 +1,4 @@
+import { OWNER_ONLY_READ, readFailure, refusalText } from "./ownerOnly.ts";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { buildFeatureTimeline, featureName } from "./featureTimelineLogic";
 import { prefillOverlordChat } from "./prefillOverlordChat";
@@ -227,10 +228,7 @@ function otherLimitsText(limit: CapLimit): string {
 const limitKey = (limit: CapLimit) => JSON.stringify(Object.entries(limit).sort(([a], [b]) => a.localeCompare(b)));
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/\.+$/, "");
 
-async function errorText(res: Response): Promise<string> {
-  const body = await res.json().catch(() => null) as { error?: unknown } | null;
-  return typeof body?.error === "string" && body.error ? body.error : `the server answered ${res.status}`;
-}
+const errorText = async (res: Response, write = false): Promise<string> => refusalText(res.status, await res.json().catch(() => null), write);
 
 /** The project's whole limit as saved right now. Throws rather than guess: a wrong read would drop the other limits on save. */
 async function readProjectCap(projectId: string): Promise<CapReading> {
@@ -280,7 +278,7 @@ function CapPanel({ projectId, projectName, onClose }: { projectId: string; proj
       const next = await readProjectCap(projectId);
       if (alive.current) setReading(next);
     } catch (e) {
-      if (alive.current) setError(`Could not read the current cap: ${messageOf(e)}.`);
+      if (alive.current) setError(readFailure("Could not read the current cap", messageOf(e)));
     }
   };
   useEffect(() => {
@@ -340,7 +338,7 @@ function CapPanel({ projectId, projectName, onClose }: { projectId: string; proj
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ project: projectId, spendingLimit: Object.keys(next).length ? next : null, idempotencyKey: key }),
         });
-        if (!res.ok) failure = await errorText(res);
+        if (!res.ok) failure = await errorText(res, true);
       } catch (e) {
         failure = messageOf(e);
       }
@@ -851,9 +849,9 @@ export function UsageMockView({
                 totalUsd={useFinished ? finished.totalUsd : featureCosts.totalUsd}
                 rows={useFinished ? finished.rows : featureCosts.rows}
                 emptyText={useFinished ? "Only behind-the-scenes work was finished in this time."
-                    : statusError && !status ? `Could not read feature costs: ${statusError}.`
+                    : statusError && !status ? readFailure("Could not read feature costs", statusError)
                     : !status ? "Reading feature costs…" : `No feature spend recorded yet for ${projectDisplayName}.`}
-                onRetry={!useFinished && statusError && !status ? retryStatus : undefined}
+                onRetry={!useFinished && statusError && statusError !== OWNER_ONLY_READ && !status ? retryStatus : undefined}
                 testId="usage-mock-feature-costs"
               />
               {period === "week" && weekCosts ? (
@@ -874,7 +872,7 @@ export function UsageMockView({
                   note="All time"
                   totalUsd={projectCosts.totalUsd}
                   rows={projectCosts.rows}
-                  emptyText={status ? "No project spend recorded yet." : statusError ? `Could not read project costs: ${statusError}.` : "Reading project costs…"}
+                  emptyText={status ? "No project spend recorded yet." : statusError ? readFailure("Could not read project costs", statusError) : "Reading project costs…"}
                   testId="usage-mock-project-costs"
                 />
               )}

@@ -134,3 +134,6 @@ KNOWN-UNVERIFIED: desktop app disconnect fix not yet checked live on the desktop
 - Earlier accolades are listed in `CREDITS.md`. No plugin-inspired features in this release.
 
 Windows only. Updater-signed (minisign); no Authenticode yet. Android is not part of this release.
+
+## Date
+- Published: 2026-11-10T21:08:36Z (from the public release page, added 2026-12-24)
