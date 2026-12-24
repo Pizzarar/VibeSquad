@@ -411,3 +411,113 @@ test("merges pushed from another checkout count while this checkout's own HEAD s
     calls.restore();
   }
 });
+
+test("a pushed tip whose commit is missing here falls back to HEAD alone; a failed git log keeps the last good list", async () => {
+  const repo = mkRepo();
+  const home = tmp();
+  await withRoot(repo, async () => {
+    let t = 20_000_000;
+    const now = () => t;
+    const missing = "d".repeat(40);
+    const tipFile = path.join(repo, ".git", "refs", "remotes", "origin", "main");
+    fs.mkdirSync(path.dirname(tipFile), { recursive: true });
+    fs.writeFileSync(tipFile, `${missing}\n`);
+    assert.equal(readPushedTipFs(repo), missing);
+    clearUsageCache();
+    await hooks.warm(home, now);
+    assert.equal(hooks.read(home, now, { spawn: false }).length, 1, "async path: HEAD's own merges still have a cost");
+    const git = (args) => execFileSync("git", args, { cwd: repo, stdio: "pipe", encoding: "utf8" });
+    assert.equal(catalog.readMergedUnits(git, { pushedTip: missing }).length, 1, "sync path");
+
+    // The commit arrives without the ref or HEAD moving: picked up once the short check window lapses.
+    addMerge(repo);
+    const real = g(repo, "rev-parse", "HEAD");
+    fs.writeFileSync(tipFile, `${real}\n`);
+    g(repo, "reset", "-q", "--hard", "HEAD~1");
+    t += 1_000;
+    await hooks.warm(home, now);
+    assert.equal(hooks.read(home, now, { spawn: false }).length, 2);
+
+    // git log fails outright: HEAD names a commit that is not here either.
+    const headFile = path.join(repo, ".git", "refs", "heads", "main");
+    const good = fs.readFileSync(headFile, "utf8");
+    fs.writeFileSync(headFile, `${"e".repeat(40)}\n`);
+    t += 1_000;
+    await hooks.warm(home, now);
+    assert.equal(hooks.read(home, now, { spawn: false }).length, 2, "async path: the good list stays");
+    t += 60_000;
+    assert.equal(hooks.read(home, now, { spawn: true }).length, 2, "sync path: the good list stays");
+    fs.writeFileSync(headFile, good);
+    t += 60_000;
+    await hooks.warm(home, now);
+    assert.equal(hooks.read(home, now, { spawn: false }).length, 2, "recovers");
+  });
+});
+
+test("ref files are read strictly: unsafe names, links out of the git folder, unreadable refs and an empty commondir answer null", { skip: process.platform === "win32" }, () => {
+  const sha = "a".repeat(40);
+  const at = (repo, ...p) => path.join(repo, ".git", ...p);
+  const setHead = (repo, ref) => fs.writeFileSync(at(repo, "HEAD"), `ref: ${ref}\n`);
+  const repo = mkRepo();
+  for (const name of ["refs/heads/a\\b", "refs/heads/c:d", "refs/heads/e.lock", "refs/heads/n\0x"]) {
+    if (!name.includes("\0")) fs.writeFileSync(at(repo, ...name.split("/")), `${sha}\n`);
+    fs.writeFileSync(at(repo, "packed-refs"), `${sha} ${name}\n`);
+    setHead(repo, name);
+    assert.equal(readHeadShaFs(repo), null, JSON.stringify(name));
+  }
+
+  const linked = mkRepo();
+  const outside = path.join(tmp(), "outside");
+  fs.writeFileSync(outside, `${sha}\n`);
+  fs.symlinkSync(outside, at(linked, "refs", "heads", "out"));
+  setHead(linked, "refs/heads/out");
+  assert.equal(readHeadShaFs(linked), null, "a ref linked to a file outside the git folder");
+  fs.symlinkSync(path.dirname(outside), at(linked, "refs", "heads", "dir"));
+  setHead(linked, "refs/heads/dir/outside");
+  assert.equal(readHeadShaFs(linked), null, "a ref folder linked outside");
+  fs.symlinkSync("main", at(linked, "refs", "heads", "in"));
+  setHead(linked, "refs/heads/in");
+  assert.equal(readHeadShaFs(linked), g(linked, "rev-parse", "refs/heads/main"), "a link that stays inside still works");
+
+  const locked = mkRepo();
+  g(locked, "pack-refs", "--all");
+  const stale = readHeadShaFs(locked);
+  addMerge(locked);
+  assert.notEqual(readHeadShaFs(locked), stale);
+  const real = fs.readFileSync;
+  fs.readFileSync = function (p, ...rest) {
+    if (String(p).endsWith(path.join("refs", "heads", "main"))) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return real.call(this, p, ...rest);
+  };
+  syncBuiltinESMExports();
+  try { assert.equal(readHeadShaFs(locked), null, "an unreadable loose ref never answers with the older packed one"); }
+  finally { fs.readFileSync = real; syncBuiltinESMExports(); }
+
+  const wt = path.join(path.dirname(locked), "wt");
+  g(locked, "worktree", "add", "-q", "-b", "side", wt);
+  assert.ok(readHeadShaFs(wt));
+  const wtGit = g(wt, "rev-parse", "--absolute-git-dir");
+  fs.mkdirSync(path.join(wtGit, "refs", "heads"), { recursive: true });
+  fs.writeFileSync(path.join(wtGit, "refs", "heads", "side"), `${sha}\n`);
+  fs.writeFileSync(path.join(wtGit, "commondir"), "\n");
+  assert.equal(readHeadShaFs(wt), null, "empty commondir: unknown, not the worktree's own folder");
+});
+
+test("an unchanged packed-refs file is read once, a changed one is read again", () => {
+  const repo = mkRepo();
+  g(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+  g(repo, "pack-refs", "--all");
+  const real = fs.readFileSync;
+  let reads = 0;
+  fs.readFileSync = function (p, ...rest) { if (String(p).endsWith("packed-refs")) reads += 1; return real.call(this, p, ...rest); };
+  syncBuiltinESMExports();
+  try {
+    for (let i = 0; i < 5; i++) { assert.ok(readHeadShaFs(repo)); assert.ok(readPushedTipFs(repo)); }
+    assert.equal(reads, 1, `packed-refs read ${reads} times`);
+    addMerge(repo);
+    g(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+    g(repo, "pack-refs", "--all");
+    assert.equal(readPushedTipFs(repo), g(repo, "rev-parse", "HEAD"));
+    assert.equal(reads, 2);
+  } finally { fs.readFileSync = real; syncBuiltinESMExports(); }
+});

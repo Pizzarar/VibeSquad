@@ -593,6 +593,15 @@ test("Release actions: Pick the channel opens Decide; Hold releases reuses freez
     assert.equal(await page.getByTestId("release-hold-btn").isDisabled(), true);
     assert.equal(directionPuts.length, 0);
   });
+
+  // View-only: asking for a release is off too, and says why
+  await openReleasePage(t, makeFixture({ frozen: false, decisions: [] }), { skin: true, theme: "dark", localAccess: "read-only" }, async ({ page, mutatingRequests }) => {
+    const ask = page.getByTestId("release-request-btn");
+    assert.equal(await ask.isDisabled(), true);
+    assert.equal(await ask.getAttribute("title"), "Only the owner can ask for a release.");
+    assert.equal(await page.getByTestId("release-request-panel").count(), 0);
+    assert.deepEqual(mutatingRequests, []);
+  });
 });
 
 test("releaseLogic: checks come from the record, finished work is dated, the request only drafts words", () => {
@@ -600,9 +609,8 @@ test("releaseLogic: checks come from the record, finished work is dated, the req
   const md = `| Channel | beta |\n\n## Audit\n| Check | Result | Notes |\n| --- | --- | --- |\n| Tests | PASS 812/812 | |\n| Typecheck | _pending_ | |\n| Secrets scan | FAIL 2 | |\n\n## Artifacts (SHA-256)\n| App-setup.exe | ${hash} |\n\n## Signature verification\n`;
   const next = parseReleaseRecord("0.5.0", "n.md", md + "_pending_\n");
   assert.deepEqual(next.audit, [{ label: "Tests", result: "PASS 812/812" }, { label: "Typecheck", result: null }, { label: "Secrets scan", result: "FAIL 2" }]);
-  assert.equal(next.signed, false);
-  assert.equal(parseReleaseRecord("0.5.0", "n.md", md + "minisign ok\n").signed, true);
-  assert.equal(parseReleaseRecord("0.5.0", "n.md", "").signed, false);
+  assert.equal(next.signed, null);
+  assert.equal(parseReleaseRecord("0.5.0", "n.md", "").signed, null);
   const rows = releaseCheckRows(releaseMeta({ commit: "abc" }), "none", next);
   assert.deepEqual(rows.map((r) => [r.label, r.state]), [["You pick a channel", "recorded"], ["Release scope frozen", "recorded"], ["Every change checked by a second model", "pending"], ["Tests", "recorded"], ["Typecheck", "pending"], ["Secrets scan", "pending"], ["Installer built and signed", "pending"]]);
   assert.equal(releaseCheckRows(releaseMeta(null), "open", next)[0].state, "owner");
@@ -615,6 +623,23 @@ test("releaseLogic: checks come from the record, finished work is dated, the req
   assert.match(draft, /^Please hand this to the Release Desk: release VibeSquad on the beta channel\./);
   assert.match(draft, /not frozen yet/);
   assert.match(draft, /Still open: every change checked by a second model; typecheck; secrets scan; installer built and signed\./);
+});
+
+test("releaseLogic: the installer only counts as signed on a clear pass", () => {
+  const artifacts = `## Artifacts (SHA-256)\n| App-setup.exe | ${"a".repeat(64)} |\n\n`;
+  const record = (text, head = artifacts) => parseReleaseRecord("0.5.0", "n.md", `${head}## Signature verification${text}`);
+  const row = (text, head) => { const { state, note } = releaseCheckRows(releaseMeta(null), "none", record(text, head)).find((r) => r.id === "signed"); return [state, note]; };
+  for (const text of ["", "\n", "\n\n## Packaged review\nPASS\n", "\n_pending_\n", "\n{{signature}}\n"]) assert.deepEqual(row(text), ["pending", "Release Desk does this"], JSON.stringify(text));
+  for (const text of ["FAILED: invalid signature", "Installer signature does not verify against the pubkey.", "minisign: `{\"ok\":false}`", "Signature not valid", "| setup.exe | FAIL |"]) assert.deepEqual(row(`\n${text}\n`), ["pending", "signature check failed"], text);
+  for (const text of [
+    "Signature file `App-setup.exe.sig` present and embedded in latest.json (not cryptographically re-verified by this script).\nWindows: updater-signed (minisign) only, no Authenticode (owner waiver)",
+    "Signature could not be verified", "Signature to be verified", "minisign ok; second check FAILED", "APK signature verified", "Verified? ask the desk", "see audit",
+  ]) assert.deepEqual(row(`\n${text}\n`), ["pending", "not known"], text);
+  for (const text of [
+    "minisign ok", "PASS", "PASS: 0 failures", "Installer signature verified cryptographically against the updater pubkey (minisign Ed25519, `scripts/release-audit.mjs` B7). Not checked: Authenticode (not set up until D5).",
+    "`App-setup.exe.sig` (base64 minisign)\nVerified cryptographically against the pubkey in `src-tauri/tauri.conf.json` (audit B7).",
+  ]) assert.deepEqual(row(`\n${text}\n`), ["recorded", "recorded"], text);
+  assert.deepEqual(row("\nminisign ok\n", ""), ["pending", "not known"], "no installer checksum on record");
 });
 
 test("Release 1440x900 with nothing frozen: finished work, asking for a release only drafts in the chat, Escape closes panels", { skip, timeout: 120_000 }, async (t) => {

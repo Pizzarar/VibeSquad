@@ -271,7 +271,8 @@ export function ReleaseMockView(p: ReleaseMockViewProps) {
             )}
             {p.channelAsk !== "open" && (
               <button ref={requestRef} type="button" className="mock-b1 sr-mock-cta" data-testid="release-request-btn" aria-expanded={p.requestOpen}
-                disabled={!p.canChat} title={p.canChat ? undefined : "The Overlord is not running."} onClick={p.onToggleRequest}>
+                disabled={!p.ownerCanEdit || !p.canChat}
+                title={!p.ownerCanEdit ? "Only the owner can ask for a release." : p.canChat ? undefined : "The Overlord is not running."} onClick={p.onToggleRequest}>
                 Ask for a release
               </button>
             )}
