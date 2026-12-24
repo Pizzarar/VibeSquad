@@ -1690,6 +1690,14 @@ export async function handleProposals(req, res, caller, rootDir, operation, opts
         result = action === "land-promise"
           ? landProposal(teamId, lane, input, actor, rootDir, undefined, opts.landingOpts)
           : unlandProposal(teamId, lane, input, actor, rootDir);
+        const l = result.landing;
+        (opts.appendLog ?? appendVsLogEntry)({
+          teamId, laneId: result.doc.laneId, agent: owner ? "you" : caller.id, type: owner ? "you" : "metric",
+          text: l
+            ? `Proposal ${result.proposal.id} stamped ${l.kind} at ${l.sha.slice(0, 12)} (revision ${l.revision}) in ${result.doc.laneId}`
+            : `Proposal ${result.proposal.id} unland in ${result.doc.laneId}`,
+          refs: [`proposal:${result.proposal.id}`],
+        }, opts.homeDir ? { homeDir: opts.homeDir } : undefined);
         return sendFor(req, res, 200, { ok: true, proposal: withAuthorizationState(result.proposal), landing: result.landing }, rootDir);
       }
       default:
