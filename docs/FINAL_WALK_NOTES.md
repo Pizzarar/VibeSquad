@@ -68,6 +68,20 @@ Left:
 - Settings search | still lists "Path matchers" and "Token thresholds" | src/prefs.ts:480,483 | plain words in the new look
 - Not walked: the rail on Home, the rail with folders, controls inside the other Settings sections, Apply to Promise in chat (shows on hover, the script could not reach it), Search chats
 
+### Fourth walk: rail with folders, Home, Settings (Hub370, partial; no code changed yet)
+Walked at 1440x900 on test data with three folders (one asleep). Dark: every rail control and Home's top half. Dark and light: Settings > App, Chat, Notifications, New Agent defaults, Keybindings. Settings > Profiles, Team, Remote Control and About were opened and read, not clicked.
+To fix, new look only:
+- More > Search chats | opens, but its box is the browser's plain grey input and says "Search all transcripts…" | TranscriptSearch, src/CommandPalette.tsx:754 | wrap the input in .boring-palette-input as the command palette does; say "Search chats"
+- Search chats | "No results found", though it only reads 12 chats and their last 60 entries | searchTranscripts, src/CommandPalette.tsx:711 | say what was searched
+- Settings > Reset section, Keybindings > Reset all | browser confirm box | src/SettingsHome.tsx:231, src/KeybindingsEditor.tsx:48 | ask in the page
+- Settings > Team | "this Squad's Storybook opens Studio instead of the EFI view" | src/TeamSettingsModal.tsx:254 | plain words
+- Settings > Models & Providers | a usage answer without totals takes down the whole screen (seen with bad test data) | src/RunnerSettingsSection.tsx:40 | ignore usage without totals
+- Settings > App > Revert One Chat | the confirm step says "Revert to classic" | src/SettingsHome.tsx:621 | plain words
+- Feature page before the agent list arrives | says "Opening agent…" | src/BoringAde.tsx:1822 | "Opening…"
+False alarms: "Opening agent…" that never ends (test data without an agent list); "2 to try" (it moves to Ready to try); Enable alerts (not explained by the walk: check by hand that it shows a reason when permission is refused).
+Not walked: Home's cards inside an open folder (the walker had folded it), clicks in Settings > Team, Remote Control, Models & Providers, Profiles and About, Apply to Promise, results in Search chats.
+Tools: ~/.vibesquad/scratch/VibeSquad/hub370 (walk.sh, probe.sh, home-append.mjs with folders, an agent list and provider data in fx.json).
+
 ## Old cards
 - idea-3607 Darkroom "Make the N missing": the button, the list and the confirm step work. The Painting state was not checked.
 - idea-3598 Timeline light: nothing below 4.45 to 1 at rest; the hover case is fixed; the picked row (4.32) is left.
