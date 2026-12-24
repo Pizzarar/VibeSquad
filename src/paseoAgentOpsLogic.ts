@@ -55,16 +55,59 @@ export function runningCwds(agents: OpAgent[]): { cwd: string; count: number }[]
   return [...map.values()].sort((x, y) => y.count - x.count);
 }
 
-/** Human label for a running-cwd bulk-stop entry: unique feature name, else unique project/team name, else last path segment. */
-export function stopCwdLabel(cwd: string, cands: StopCandidate[]): string {
-  const key = normCwd(cwd);
-  const matching = key
-    ? cands.filter(({ agent }) => !agent.archivedAt && agent.status === "running" && normCwd(agent.cwd) === key)
-    : [];
-  const features = [...new Set(matching.map((c) => String(c.agent.labels?.feature ?? "").trim()).filter(Boolean))];
-  if (features.length === 1) return features[0];
+const pathParts = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "").split("/").filter(Boolean);
+const trimPath = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "") || p;
+
+function baseStopCwdLabel(cwd: string, matching: StopCandidate[]): string {
+  const features = matching.map((c) => String(c.agent.labels?.feature ?? "").trim());
+  if (features.length > 0 && features.every(Boolean) && new Set(features).size === 1) return features[0];
   const teams = [...new Set(matching.map((c) => String(c.teamName ?? "").trim()).filter(Boolean))];
   if (teams.length === 1) return teams[0];
-  return cwd.replace(/\\/g, "/").replace(/\/+$/, "").split("/").filter(Boolean).pop() || cwd;
+  return pathParts(cwd).pop() || cwd;
+}
+
+/** Human label for a running-cwd bulk-stop entry: common feature name (if every running agent in that cwd carries it), else unique project/team name, else last path segment. Disambiguates colliding labels with the leaf/parent segment or full path. */
+export function stopCwdLabel(cwd: string, cands: StopCandidate[]): string {
+  const key = normCwd(cwd);
+  const byKey = new Map<string, { cwd: string; matching: StopCandidate[] }>();
+  for (const c of cands) {
+    if (c.agent.archivedAt || c.agent.status !== "running" || !c.agent.cwd) continue;
+    const k = normCwd(c.agent.cwd);
+    let entry = byKey.get(k);
+    if (!entry) {
+      entry = { cwd: c.agent.cwd, matching: [] };
+      byKey.set(k, entry);
+    }
+    entry.matching.push(c);
+  }
+  const target = key ? byKey.get(key) : undefined;
+  const targetBase = baseStopCwdLabel(cwd, target?.matching ?? []);
+  if (!key) return targetBase;
+  const targetNormBase = targetBase.toLowerCase();
+  const group: { key: string; cwd: string; base: string }[] = [];
+  for (const [k, entry] of byKey) {
+    const base = baseStopCwdLabel(entry.cwd, entry.matching);
+    if (base.toLowerCase() === targetNormBase) group.push({ key: k, cwd: entry.cwd, base });
+  }
+  if (!target) group.push({ key, cwd, base: targetBase });
+  if (group.length <= 1) return targetBase;
+
+  const isUnique = (labels: string[]) => new Set(labels.map((l) => l.toLowerCase())).size === labels.length;
+  const idx = group.findIndex((g) => g.key === key);
+  const withLeaf = group.map((g) => {
+    const leaf = pathParts(g.cwd).pop() || g.cwd;
+    return leaf.toLowerCase() === g.base.toLowerCase() ? g.base : `${g.base} (${leaf})`;
+  });
+  if (isUnique(withLeaf)) return withLeaf[idx];
+
+  const withParent = group.map((g) => {
+    const parts = pathParts(g.cwd);
+    const leaf = parts[parts.length - 1] || g.cwd;
+    const parentLeaf = parts.slice(-2).join("/") || trimPath(g.cwd);
+    return leaf.toLowerCase() === g.base.toLowerCase() ? parentLeaf : `${g.base} (${parentLeaf})`;
+  });
+  if (isUnique(withParent)) return withParent[idx];
+
+  return trimPath(cwd);
 }
 

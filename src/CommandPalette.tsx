@@ -338,6 +338,10 @@ function ContextMenuHost() {
     const menuItems = () => [...document.querySelectorAll<HTMLButtonElement>('[data-testid="custom-context-menu"] [role="menuitem"]:not(:disabled)')];
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (e.defaultPrevented || e.isComposing) return;
+        // Capture phase + preventDefault/stopPropagation matches FilesPanel menus so Escape closes only the menu, not chat Tools or the drawer underneath.
+        e.preventDefault();
+        e.stopPropagation();
         close();
         restoreFocus(); // menu unmounts after commit, so a focused item is still active here; restore regardless of kbd
       } else if (e.key === "Tab") {
@@ -384,13 +388,13 @@ function ContextMenuHost() {
     const onScroll = (e: Event) => scrollClosesCtxMenu(e.target, s.anchor) && close();
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("blur", close);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       unmarkAnchor();
       window.removeEventListener("click", onWinClick);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("blur", close);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
   }, [s]);
   // The menu's real size in zoomed CSS px, plus a gap to the window edge. The guess below only places the first, never painted, frame.
