@@ -2,6 +2,8 @@
 // Uses two existing routes only: GET /__vibesquad/proposals/find and POST /__vibesquad/scheduler/hold | unhold.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { dedupedLoader, listenTabReturn } from "./tabReturn.ts";
+import { fetchReturnDigest } from "./returnDigest.ts";
+import { selectTryBuild, type TryBuild } from "./shellV2TryMonitorLogic.ts";
 import {
   holdTargets, parseSchedulerStatus, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH,
   type HoldRequest, type SchedulerStatus,
@@ -59,6 +61,28 @@ export function useFeaturePlan(teamId: string, proposalId: string | null, revisi
     return () => { current = false; stop(); };
   }, [scope, teamId, proposalId, revision]);
   return state.scope === scope ? state : NO_PLAN;
+}
+
+export type TryBuildState = { known: boolean; build: TryBuild | null };
+const BUILD_UNKNOWN: TryBuildState = { known: false, build: null };
+
+/** The newest build the Try page can open for this project. Not known until the first good answer. */
+export function useTryBuild(projectId: string, active: boolean): TryBuildState {
+  const [state, setState] = useState<TryBuildState & { projectId: string }>({ projectId: "", ...BUILD_UNKNOWN });
+  useEffect(() => {
+    if (!active || !projectId) return;
+    let current = true;
+    const onReturn = dedupedLoader(async () => {
+      try {
+        const build = selectTryBuild(await fetchReturnDigest({ project: projectId, portfolio: true }), projectId);
+        if (current) setState({ projectId, known: true, build });
+      } catch { /* keep the last answer: the button stays rather than vanishing on a failed read */ }
+    });
+    onReturn();
+    const stop = listenTabReturn(onReturn);
+    return () => { current = false; stop(); };
+  }, [projectId, active]);
+  return state.projectId === projectId ? state : BUILD_UNKNOWN;
 }
 
 const PARK_REASON = "Parked from the Feature page";
