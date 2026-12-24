@@ -63,6 +63,10 @@ type RemountState = {
   view: WireframeView;
   visitedSlots: Slot[];
   steps: Record<string, LoopStep>;
+  linkedOverrides?: Record<string, string | null>;
+  customScreenNames?: Record<string, string>;
+  pendingCaptures?: Record<string, PendingCapture | null>;
+  snapshotScreens?: Record<string, boolean>;
   at: number;
 };
 
@@ -81,13 +85,14 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     });
 
   const routeKey = routeKeyOf(props.project, props.screenId, props.artifactId);
+  const keptOf = (c?: RemountState) => ({ linkedOverrides: c?.linkedOverrides, customScreenNames: c?.customScreenNames, pendingCaptures: c?.pendingCaptures, snapshotScreens: c?.snapshotScreens });
   // Opened without a screen: go back to where the owner left off, also after a reload or a trip to take a picture.
   const fromLast = (): RemountState | undefined => {
     const cached = remountCache.get(routeKey);
     const last = inMockFrame && !props.screenId && !props.artifactId ? loadLastOpen(props.project) : null;
     if (!last || (cached && cached.at >= last.at)) return cached;
     const slot = initialSlot(last);
-    return { activeScreenId: last.screenId, unlinkedArtifactId: last.artifactId, view: last.view, visitedSlots: [slot], steps: { ...cached?.steps, [`${props.project}\0${slot.key}`]: last.step }, at: last.at };
+    return { activeScreenId: last.screenId, unlinkedArtifactId: last.artifactId, view: last.view, visitedSlots: [slot], ...keptOf(cached), steps: { ...cached?.steps, [`${props.project}\0${slot.key}`]: last.step }, at: last.at };
   };
   const restored = useRef<RemountState | undefined>(undefined);
   if (restored.current === undefined) restored.current = fromLast();
@@ -104,16 +109,20 @@ export default function WireframeBody(props: { project: string; screenId?: strin
     restored.current ? restored.current.view : initial.current.defaultView,
   );
   // null value means explicitly unlinked in this session (do not fall back to initial route)
-  const [linkedOverrides, setLinkedOverrides] = useState<Record<string, string | null>>({});
-  const [customScreenNames, setCustomScreenNames] = useState<Record<string, string>>({});
+  const [linkedOverrides, setLinkedOverrides] = useState<Record<string, string | null>>(() => {
+    // A link saved while this page was closed (a new picture) is newer than what we kept.
+    const saved = loadMockLinks(props.project);
+    return Object.fromEntries(Object.entries(restored.current?.linkedOverrides ?? {}).map(([id, kept]) => [id, saved[id] ?? kept]));
+  });
+  const [customScreenNames, setCustomScreenNames] = useState<Record<string, string>>(() => restored.current?.customScreenNames ?? {});
   const [visitedSlots, setVisitedSlots] = useState<Slot[]>(() =>
     restored.current?.visitedSlots.length ? restored.current.visitedSlots : [initialSlot(initial.current)],
   );
   const [uiPackScreens, setUiPackScreens] = useState<UiPackScreen[]>([]);
   const [uiPackLoading, setUiPackLoading] = useState(false);
   const [uiPackError, setUiPackError] = useState<string | null>(null);
-  const [pendingCaptures, setPendingCaptures] = useState<Record<string, PendingCapture | null>>({});
-  const [snapshotScreens, setSnapshotScreens] = useState<Record<string, boolean>>({});
+  const [pendingCaptures, setPendingCaptures] = useState<Record<string, PendingCapture | null>>(() => restored.current?.pendingCaptures ?? {});
+  const [snapshotScreens, setSnapshotScreens] = useState<Record<string, boolean>>(() => restored.current?.snapshotScreens ?? {});
   // Final-mock loop, per project and slot: the step the owner is on, and whether that slot really has a mock on screen (a linked one can be missing).
   const [steps, setSteps] = useState<Record<string, LoopStep>>(() => restored.current?.steps ?? {});
   const [loadedSlots, setLoadedSlots] = useState<Record<string, boolean>>({});
@@ -146,8 +155,8 @@ export default function WireframeBody(props: { project: string; screenId?: strin
   useEffect(() => {
     if (!isRouteSynced) return;
     if (inMockFrame && (activeScreenId || unlinkedArtifactId)) saveLastOpen(props.project, { screenId: activeScreenId, artifactId: unlinkedArtifactId, view, step: steps[loopKey(activeSlotKey)] ?? "riff" });
-    remountCache.set(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots, steps, at: Date.now() });
-  }, [isRouteSynced, routeKey, activeScreenId, unlinkedArtifactId, view, visitedSlots, steps]);
+    remountCache.set(routeKey, { activeScreenId, unlinkedArtifactId, view, visitedSlots, steps, linkedOverrides, customScreenNames, pendingCaptures, snapshotScreens, at: Date.now() });
+  }, [isRouteSynced, routeKey, activeScreenId, unlinkedArtifactId, view, visitedSlots, steps, linkedOverrides, customScreenNames, pendingCaptures, snapshotScreens]);
 
   useEffect(() => {
     const prev = prevProps.current;
