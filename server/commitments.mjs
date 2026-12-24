@@ -191,7 +191,7 @@ export function clientCollisionSourceId(sourceMsgId, sourceText) {
   return `c:#${hash}`;
 }
 
-function sourceMsgIdVariants(id) {
+export function sourceMsgIdVariants(id) {
   const s = String(id ?? "").trim();
   if (!s) return [];
   if (s.startsWith("c:") || s.startsWith("r:")) {
@@ -201,7 +201,7 @@ function sourceMsgIdVariants(id) {
   return [s];
 }
 
-function collisionCandidatesFor(sourceMsgId, { sourceText, title, fallbackSourceMsgId, receiptReply } = {}) {
+export function collisionCandidatesFor(sourceMsgId, { sourceText, title, fallbackSourceMsgId, receiptReply } = {}) {
   const out = [];
   if (fallbackSourceMsgId) out.push(fallbackSourceMsgId);
   if (typeof sourceMsgId === "string" && sourceMsgId.startsWith("c:") && !sourceMsgId.startsWith("c:#")) {

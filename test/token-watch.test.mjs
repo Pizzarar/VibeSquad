@@ -1012,7 +1012,7 @@ test("idea-3051: classic and one-chat leads rotate at >= 80 turns with low token
   assert.equal(c80Dup.result?.triggered, false);
   assert.equal(rClassic.created.length, 1);
 
-  // 2) One-chat pilot lead: 79 turns -> no trigger; 80 turns while running -> defers (never interrupts mid-turn); idle -> rotates.
+  // 2) One-chat pilot lead (One Chat M3 owner decision): turn count NEVER rotates the lead, whether running or idle.
   const pilotRoot = mkTmp();
   writeFileSync(join(pilotRoot, "teams.json"), JSON.stringify({
     teams: [{ id: "t", name: "T", lanes: [{ id: "l", name: "L", controller: "one-chat" }] }],
@@ -1039,21 +1039,16 @@ test("idea-3051: classic and one-chat leads rotate at >= 80 turns with low token
   pilotLead.status = "running";
   pilotLead.turns = LEAD_TURN_HANDOFF_DEFAULT;
   const p80Running = await wPilot.evaluate(pilotLead);
-  assert.equal(p80Running.result?.stage, "turn-rotation");
+  assert.equal(p80Running.result?.stage, "none");
   assert.equal(p80Running.result?.triggered, false);
-  assert.equal(p80Running.result?.waitingForIdle, true);
-  assert.equal(rPilot.created.length, 0, "must not interrupt a running one-chat lead mid-turn");
+  assert.equal(rPilot.created.length, 0);
 
   pilotLead.status = "idle";
   const p80Idle = await wPilot.evaluate(pilotLead);
-  assert.equal(p80Idle.result?.stage, "turn-rotation");
-  assert.equal(p80Idle.result?.triggered, true);
-  assert.equal(rPilot.created.length, 1);
-  assert.equal(rPilot.created[0].labels["vs.handoff-trigger"], "turn-rotation");
-
-  const p80Dup = await wPilot.evaluate(rPilot.agents.get(pilotLead.id));
-  assert.equal(p80Dup.result?.triggered, false);
-  assert.equal(rPilot.created.length, 1);
+  assert.equal(p80Idle.result?.stage, "none");
+  assert.equal(p80Idle.result?.triggered, false);
+  assert.equal(rPilot.created.length, 0, "one-chat lead must never be swapped for length (turn count)");
+  assert.equal(rPilot.agents.get(pilotLead.id).labels[TURN_ROTATION_LABEL], undefined);
 });
 
 test("idea-3051: workers and Buddies at >= 80 turns with low tokens are NOT rotated or restarted", async (t) => {

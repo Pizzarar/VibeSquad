@@ -40,7 +40,7 @@ import { redactHostPathTokens, redactHostPaths } from "./redact-host-paths.mjs";
 import { isRelayRequest } from "./relay-tunnel.mjs";
 import { inspectFirstRunStatus } from "./first-run.mjs";
 import { prepareQuietHoursExemption } from "./quiet-hours.mjs";
-import { withKeepBuildingTeam, foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsRegistry, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
+import { withKeepBuildingTeam, foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsRegistry, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateLeadTurnHandoff, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
 import { TIMELINE_PROMISES_PATH, isValidTeamId, listTimelinePromises } from "./timeline-promises.mjs";
@@ -867,6 +867,7 @@ function handleTeams(req, res, rootDir, opts = {}) {
   readBody(req).then(async (parsed) => {
     try {
       validateTeamsBody(Array.isArray(parsed) ? parsed : parsed?.teams); // the caller's fault: 400 with the reason
+      if (!Array.isArray(parsed)) validateLeadTurnHandoff(parsed?.leadTurnHandoff);
       if (!Array.isArray(parsed) && parsed?.folders !== undefined) validateFoldersBody(parsed.folders); // B11a
     } catch (e) {
       res.statusCode = 400;

@@ -89,7 +89,7 @@ export function createCrossingTracker({ lifeCap = COMPACT_LIFE_CAP, rearmRatio =
   /** The meter must be under BOTH lines to re-arm: rearmRatio x the lowest stage, and (1 - rearmMinDrop) x the stage tried. */
   const rearmLine = (stage, stages) => Math.min(stages[0] * rearmRatio, stage * (1 - rearmMinDrop));
 
-  function decide(agent, used, stages) {
+  function decide(agent, used, stages, opts = {}) {
     const st = state(agent, stages);
     // A disabled tracker (lifeCap 0, an injected test tracker) skips re-arming and life-cap bookkeeping.
     if (lifeCap === 0) return { action: "none", count: st.count };
@@ -101,7 +101,10 @@ export function createCrossingTracker({ lifeCap = COMPACT_LIFE_CAP, rearmRatio =
     let cap = 0;
     for (const s of stages) if (used >= s) cap = Math.max(cap, s);
     if (!cap || st.stage >= cap) return { action: "none", count: st.count };
-    if (st.count >= lifeCap) return { action: "life-cap", cap, count: st.count, labels: { [COMPACT_STAGE_LABEL]: String(cap) } };
+    const effectiveLifeCap = opts?.lifeCap !== undefined ? opts.lifeCap : lifeCap;
+    if (Number.isFinite(effectiveLifeCap) && st.count >= effectiveLifeCap) {
+      return { action: "life-cap", cap, count: st.count, labels: { [COMPACT_STAGE_LABEL]: String(cap) } };
+    }
     const count = st.count + 1;
     return { action: "compact", cap, count, labels: { [COMPACT_STAGE_LABEL]: String(cap), [COMPACT_COUNT_LABEL]: String(count) } };
   }

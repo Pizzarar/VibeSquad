@@ -60,6 +60,34 @@ export function compactSpendFromLog(events) {
   return { tokens, ...unmeasured }; // turn_done not logged yet
 }
 
+/**
+ * One Chat N3: extract the compacted summary text from the agent's runner-log events for the latest `/compact` turn.
+ * Prefers an explicit `compacted.summary` field when present, else joins assistant `output` text emitted during that
+ * `/compact` turn (after any prior turn_done). Returns null when the provider did not emit summary text.
+ */
+export function compactSummaryFromLog(events) {
+  if (!Array.isArray(events) || !events.length) return null;
+  let c = -1;
+  for (let i = events.length - 1; i >= 0; i--) if (events[i]?.type === "compacted") { c = i; break; }
+  if (c < 0) return null;
+  if (typeof events[c].summary === "string" && events[c].summary.trim()) return events[c].summary.trim();
+  let j = -1;
+  for (let i = c - 1; i >= 0; i--) if (events[i]?.type === "input" && COMPACT_LINE_RE.test(String(events[i].text ?? ""))) { j = i; break; }
+  if (j < 0) return null;
+  let chunks = [];
+  for (let i = j + 1; i < events.length; i++) {
+    const e = events[i];
+    if (e?.type === "output" && typeof e.text === "string" && e.text.trim()) {
+      chunks.push(e.text.trim());
+    } else if (e?.type === "turn_done") {
+      if (i < c) { chunks = []; continue; } // mid-turn /compact: the prior turn ended first
+      break;
+    }
+  }
+  const text = chunks.join("\n").trim();
+  return text || null;
+}
+
 function parseJsonlLines(text, dropFirst = false) {
   const lines = text.split("\n");
   if (dropFirst) lines.shift(); // torn first line
@@ -218,13 +246,20 @@ export function createCompactor({
     }
   }
 
-  /** The /compact turn's spend off the log; waits up to settleMs for its turn_done to land (compacted fires just before it). */
+  /** The /compact turn's spend + summary off the log; waits up to settleMs for its turn_done to land (compacted fires just before it). */
   async function spendOf(id) {
     const t0 = Date.now();
     for (;;) {
       let r = null;
-      try { r = compactSpendFromLog(await readEvents(id)); } catch { /* unreadable log: no spend figure */ }
-      if (r?.costUsd !== undefined || Date.now() - t0 >= settleMs) return r;
+      let summary = null;
+      try {
+        const events = await readEvents(id);
+        r = compactSpendFromLog(events);
+        summary = compactSummaryFromLog(events);
+      } catch { /* unreadable log: no spend figure */ }
+      if (r?.costUsd !== undefined || Date.now() - t0 >= settleMs) {
+        return r ? { ...r, ...(summary ? { summary } : {}) } : (summary ? { summary } : null);
+      }
       await new Promise((res) => setTimeout(res, 50));
     }
   }
@@ -331,7 +366,7 @@ export function createCompactor({
     // reached" ended the /compact turn, the adapter synthesized `compacted` unmeasured, the meter stayed at 185,610).
     if (spend?.unmeasured === true && after >= before) return await failNotCounted("unmeasured", { after, costUsd, tokens });
     if (Number.isFinite(cap) && after >= cap) return finish("still-over", { after, costUsd, tokens });
-    return finish("ok", { after, costUsd, tokens });
+    return finish("ok", { after, costUsd, tokens, ...(spend?.summary ? { summary: spend.summary } : {}) });
   }
 
   return { run, tried };

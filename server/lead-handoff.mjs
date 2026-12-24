@@ -1,14 +1,14 @@
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } from "./studio-scheduler.mjs";
 import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
-import { liveReplyLead, replyLane, withPilotSpawn, withReplyLane } from "./owner-replies.mjs";
+import { liveReplyLead, readReplyReceipt, replyLane, withPilotSpawn, withReplyLane } from "./owner-replies.mjs";
 import { buildContextChips, usesContextChips, withSavedReply } from "./context-chips.mjs";
-import { commitmentLedgerPath, listCommitments, reconcileCommitments } from "./commitments.mjs";
+import { clientCollisionSourceId, collisionCandidatesFor, commitmentLedgerPath, listCommitments, reconcileCommitments, sourceMsgIdVariants } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { readBuildStamp } from "./stale-runtime.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
 import { COORDINATOR_PROFILES, LEAD_PROFILE_AUTO_LABEL, defaultClaudeCoordinatorProfile, LEAD_PROFILE_OWNER_LABEL, currentShippedLeadModel, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -41,7 +41,7 @@ import { listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync } from "./backend/index.mjs";
 import { sharedSchedules } from "./schedules.mjs";
 import { reownWatchesAsync } from "./watch-sets.mjs";
-import { COMPACT_LIFE_CAP, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
@@ -373,7 +373,11 @@ export function handoffLogText({ oldId, successorId, oldOrd, nextOrd, trigger, p
   }`.slice(0, 240);
 }
 
-export const LEAD_COMPACT_FOCUS = "keep the plan, the blocks (status, branch, commit) and the worker ids";
+export const LEAD_COMPACT_FOCUS =
+  "keep the plan, the blocks (status, branch, commit), the worker ids, open promises/tasks, recent owner decisions, and any unanswered owner messages";
+export const COMPACT_NOTE_COUNT_LABEL = "vs.compact-note-count";
+export const COMPACT_NOTE_PENDING_LABEL = "vs.compact-note-pending";
+export const POST_COMPACT_NOTE_MAX_CHARS = 1500;
 
 export function leadUsedTokens(lead, overrideTokens) {
   if (typeof overrideTokens === "number" && Number.isFinite(overrideTokens)) return overrideTokens;
@@ -524,6 +528,436 @@ function openLaneCommitments(teamId, laneId, baseHome) {
   } catch {
     return [];
   }
+}
+
+const TERMINAL_COMMITMENT_STATES = new Set(["adopted", "superseded", "answered"]);
+const collapseInline = (v) => String(v ?? "").replace(/[\x00-\x1f]/g, " ").replace(/\s+/g, " ").trim();
+const clipInline = (v, n = 180) => {
+  const s = collapseInline(v);
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
+};
+const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const cutAtLineEnd = (text, maxChars) => {
+  if (text.length <= maxChars) return text;
+  const slice = text.slice(0, maxChars);
+  const nl = slice.lastIndexOf("\n");
+  return nl >= 0 ? slice.slice(0, nl) : "";
+};
+const sha256Hex = (text) => createHash("sha256").update(String(text)).digest("hex");
+
+function replySourceIdSet(reply, gen) {
+  const ids = new Set();
+  const addWithVariants = (raw) => {
+    for (const v of sourceMsgIdVariants(raw)) ids.add(v);
+  };
+  if (!reply || typeof reply !== "object") return ids;
+  if (reply.ledgerSourceMsgId) addWithVariants(reply.ledgerSourceMsgId);
+  if (reply.replySourceMsgId) addWithVariants(reply.replySourceMsgId);
+  if (Number.isSafeInteger(reply.seq)) {
+    addWithVariants(gen ? `r:${gen}:${reply.seq}` : `r:${reply.seq}`);
+  }
+  if (reply.sourceMsgId) addWithVariants(reply.sourceMsgId);
+  if (reply.clientMsgId) addWithVariants(`c:${reply.clientMsgId}`);
+  const text = typeof reply.text === "string" ? reply.text.trim() : "";
+  for (const id of [reply.sourceMsgId, reply.clientMsgId ? `c:${reply.clientMsgId}` : null]) {
+    if (typeof id === "string" && id.startsWith("c:") && !id.startsWith("c:#")) {
+      for (const cid of collisionCandidatesFor(id, { sourceText: text || undefined, receiptReply: reply })) {
+        addWithVariants(cid);
+      }
+      if (text) addWithVariants(clientCollisionSourceId(id, text));
+    }
+  }
+  return ids;
+}
+
+function commitmentMatchesReplyIds(c, idSet, replyText) {
+  if (!c?.sourceMsgId || !idSet.size) return false;
+  if (!sourceMsgIdVariants(c.sourceMsgId).some((v) => idSet.has(v))) return false;
+  if (c.sourceTextHash && typeof replyText === "string" && replyText.length > 0) {
+    const rawHash = sha256Hex(replyText);
+    const trimmedHash = sha256Hex(replyText.trim());
+    if (c.sourceTextHash !== rawHash && c.sourceTextHash !== trimmedHash) return false;
+  }
+  return true;
+}
+
+const parsePendingNote = (raw) => {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const m = /^(\d+):([A-Za-z0-9_-]{1,60}):(\d+)$/.exec(s);
+  if (!m) return null;
+  const count = Number(m[1]);
+  const offset = Number(m[3]);
+  if (!Number.isSafeInteger(count) || count <= 0 || !Number.isSafeInteger(offset) || offset < 0) return null;
+  return { count, noteId: m[2], offset, raw: s };
+};
+const makeCompactNoteId = (compactCount) => `c${compactCount}-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+
+function currentAgentLogSize(id, baseHome) {
+  try {
+    const file = join(getBaseHome(baseHome), "runner", "agents", `${id}.jsonl`);
+    return statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Scan <home>/runner/agents/<id>.jsonl from `offset` (or 0 if truncated) for an input event carrying `marker`.
+ * Returns `{ status: "found" }` if confirmed, `{ status: "missing" }` if readable (or ENOENT) with no match,
+ * or `{ status: "error", error }` for non-ENOENT read failures so the caller does not resend blindly.
+ */
+function checkNoteDeliveredInLog({ id, marker, offset = 0, baseHome }) {
+  const file = join(getBaseHome(baseHome), "runner", "agents", `${id}.jsonl`);
+  let fd;
+  try {
+    const size = statSync(file).size;
+    const start = Number.isFinite(offset) && offset > 0 && offset <= size ? offset : 0;
+    if (size - start <= 0) return { status: "missing" };
+    fd = openSync(file, "r");
+    const CHUNK = 256 * 1024;
+    let pos = start;
+    let carry = Buffer.alloc(0);
+    const hasMarker = (lineBuf) => {
+      if (!lineBuf.length) return false;
+      const line = lineBuf.toString("utf8");
+      if (!line.includes(marker)) return false;
+      try {
+        const ev = JSON.parse(line);
+        return ev?.type === "input" && typeof ev.text === "string" && ev.text.includes(marker);
+      } catch {
+        return false;
+      }
+    };
+    while (pos < size) {
+      const toRead = Math.min(CHUNK, size - pos);
+      const buf = Buffer.allocUnsafe(toRead);
+      const n = readSync(fd, buf, 0, toRead, pos);
+      if (n <= 0) break;
+      pos += n;
+      const combined = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
+      let lineStart = 0;
+      for (;;) {
+        const nl = combined.indexOf(0x0a, lineStart);
+        if (nl === -1) break;
+        if (hasMarker(combined.subarray(lineStart, nl))) return { status: "found" };
+        lineStart = nl + 1;
+      }
+      carry = pos < size ? Buffer.from(combined.subarray(lineStart)) : combined.subarray(lineStart);
+    }
+    if (carry.length && hasMarker(carry)) return { status: "found" };
+    return { status: "missing" };
+  } catch (err) {
+    if (err?.code === "ENOENT") return { status: "missing" };
+    return { status: "error", error: err };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+/**
+ * One Chat N2: gather the saved records (open tasks, recent owner decisions, all unanswered owner messages oldest first)
+ * from existing stores only (studio-scheduler work, commitments ledger, lane/team log, owner-replies receipt).
+ */
+export function collectPostCompactRecords({ teamId, laneId, baseHome }) {
+  const work = activeWork(teamId, laneId, baseHome);
+  const commitments = openLaneCommitments(teamId, laneId, baseHome);
+  const logEntries = readLaneLogEntries({ teamId, laneId, baseHome, ownLaneHandoffOnly: true });
+  const receipt = readReplyReceipt({ teamId, laneId, baseHome: getBaseHome(baseHome) });
+
+  const openTasks = [
+    ...[...work]
+      .sort((a, b) => cmpStr(String(a?.workId ?? ""), String(b?.workId ?? "")))
+      .map((w) => ({
+        id: String(w.workId ?? ""),
+        kind: "work",
+        label: clipInline(w.promiseRef || w.nextAction || w.workId, 140),
+        nextAction: clipInline(w.nextAction || "", 100),
+      })),
+    ...[...commitments]
+      .filter((c) => c && !TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")) && String(c.kind ?? "") !== "ask")
+      .sort((a, b) => ((a?.state === "held" ? 0 : 1) - (b?.state === "held" ? 0 : 1)) || cmpStr(String(a?.id ?? ""), String(b?.id ?? "")))
+      .map((c) => ({
+        id: String(c.id ?? ""),
+        kind: String(c.kind ?? "task"),
+        state: String(c.state ?? "open"),
+        label: clipInline(c.title || c.id, 140),
+      })),
+  ];
+
+  const recentDecisions = [...logEntries]
+    .filter((e) => {
+      const t = String(e?.type ?? "");
+      return (t === "decision" || t === "you" || t === LEGACY_USER_TYPE) && String(e?.text ?? "").trim().length > 0;
+    })
+    .sort((a, b) => cmpStr(String(a?.ts ?? ""), String(b?.ts ?? "")) || cmpStr(String(a?.text ?? ""), String(b?.text ?? "")))
+    .slice(-5)
+    .map((e) => ({
+      ...(e.id ? { id: String(e.id) } : {}),
+      ts: String(e.ts ?? ""),
+      type: String(e.type ?? "decision"),
+      text: clipInline(e.text, 180),
+    }));
+
+  const settledReply = receipt?.reply?.text ? receipt.reply : null;
+  const pendingReply = receipt?.pending?.reply?.text ? receipt.pending.reply : null;
+  const settledIds = replySourceIdSet(settledReply, receipt?.gen);
+  const pendingIds = replySourceIdSet(pendingReply, receipt?.gen);
+  const sameReplyEntry = (a, b) => {
+    if (!a || !b) return false;
+    if (a.replySourceMsgId && b.replySourceMsgId) return a.replySourceMsgId === b.replySourceMsgId;
+    if (Number.isSafeInteger(a.seq) && Number.isSafeInteger(b.seq)) return a.seq === b.seq;
+    return false;
+  };
+  const preferFullSourceText = (c, matchedReply) => {
+    if (typeof c?.sourceText === "string" && c.sourceText.trim()) return collapseInline(c.sourceText);
+    if (typeof matchedReply?.text === "string" && matchedReply.text.trim()) return collapseInline(matchedReply.text);
+    return collapseInline(c?.title || "");
+  };
+
+  const terminalCommitments = commitments.filter((c) => c && TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")));
+  const openAsks = [...commitments]
+    .filter((c) => c && !TERMINAL_COMMITMENT_STATES.has(String(c.state ?? "")) && (String(c.kind ?? "") === "ask" || c.origin === "owner-intake"))
+    .sort((a, b) => cmpStr(String(a?.createdAt ?? ""), String(b?.createdAt ?? "")) || cmpStr(String(a?.id ?? ""), String(b?.id ?? "")));
+
+  // Track which receipt replies are already represented by an open ask (so we upgrade their text to sourceText without duplicating).
+  let settledMatched = false;
+  let pendingMatched = false;
+  const unansweredOwnerMessages = [];
+  for (const c of openAsks) {
+    const matchesPending = pendingReply && commitmentMatchesReplyIds(c, pendingIds, pendingReply.text);
+    const matchesSettled = !matchesPending && settledReply && commitmentMatchesReplyIds(c, settledIds, settledReply.text);
+    if (matchesPending) pendingMatched = true;
+    if (matchesSettled) settledMatched = true;
+    const matchedReply = matchesPending ? pendingReply : matchesSettled ? settledReply : null;
+    const text = preferFullSourceText(c, matchedReply);
+    if (!text) continue;
+    unansweredOwnerMessages.push({
+      id: String(c.id ?? ""),
+      sourceMsgId: c.sourceMsgId || matchedReply?.sourceMsgId || null,
+      text,
+      ...(matchesPending ? { pending: true } : {}),
+    });
+  }
+
+  // Append any settled owner reply not answered in the ledger and not already represented by an open ask.
+  if (settledReply && !settledMatched) {
+    const answeredInLedger = terminalCommitments.some((c) => commitmentMatchesReplyIds(c, settledIds, settledReply.text));
+    const text = collapseInline(settledReply.text);
+    if (!answeredInLedger && text) {
+      unansweredOwnerMessages.push({
+        id: null,
+        sourceMsgId: settledReply.sourceMsgId || null,
+        text,
+      });
+    }
+  }
+
+  // Append any pending owner chat not answered in the ledger and not already represented by an open ask or settled reply.
+  if (pendingReply && !pendingMatched && !sameReplyEntry(settledReply, pendingReply)) {
+    const answeredInLedger = terminalCommitments.some((c) => commitmentMatchesReplyIds(c, pendingIds, pendingReply.text));
+    const text = collapseInline(pendingReply.text);
+    if (!answeredInLedger && text) {
+      unansweredOwnerMessages.push({
+        id: null,
+        sourceMsgId: pendingReply.sourceMsgId || null,
+        text,
+        pending: true,
+      });
+    }
+  }
+
+  return {
+    openTasks,
+    recentDecisions,
+    unansweredOwnerMessages,
+    unansweredOwnerMessage: unansweredOwnerMessages.at(-1) ?? null,
+  };
+}
+
+/**
+ * One Chat N2: render a short, capped system recall note (default <= 1,500 chars) from saved records.
+ * Lists every unanswered owner message oldest first; if the cap drops any, states how many more there are and cuts only at line ends.
+ */
+export function buildPostCompactNote({
+  laneId = "",
+  noteId = "",
+  openTasks = [],
+  recentDecisions = [],
+  unansweredOwnerMessages,
+  unansweredOwnerMessage = null,
+  maxChars = POST_COMPACT_NOTE_MAX_CHARS,
+} = {}) {
+  const head = noteId
+    ? `[Post-compaction recall (${laneId}, note=${noteId}, from saved records; system note)]`
+    : `[Post-compaction recall (${laneId}, from saved records; system note)]`;
+  const taskLines = openTasks.slice(0, 6).map((t) =>
+    `- ${t.id ? `${clipInline(t.id, 40)}: ` : ""}${clipInline(t.label, 120)}${t.nextAction && t.nextAction !== t.label ? ` (next: ${clipInline(t.nextAction, 80)})` : ""}`,
+  );
+  if (openTasks.length > 6) taskLines.push(`- …and ${openTasks.length - 6} more`);
+  const decLines = recentDecisions.slice(-5).map((d) => `- ${clipInline(d.text, 160)}`);
+  const rawMessages = Array.isArray(unansweredOwnerMessages)
+    ? unansweredOwnerMessages
+    : (unansweredOwnerMessage ? [unansweredOwnerMessage] : []);
+  const msgEntries = rawMessages
+    .map((m) => (m?.text ? defangPromptFences(collapseInline(m.text)) : ""))
+    .filter(Boolean);
+  let msgDropped = 0;
+
+  const render = () => [
+    head,
+    "## Open tasks",
+    ...(taskLines.length ? taskLines : ["- none"]),
+    "## Recent owner decisions",
+    ...(decLines.length ? decLines : ["- none"]),
+    "## Unanswered owner messages",
+    ...(msgEntries.length || msgDropped
+      ? [
+          ...msgEntries.map((t) => `- ${JSON.stringify(t)}`),
+          ...(msgDropped > 0 ? [`- …and ${msgDropped} more unanswered`] : []),
+        ]
+      : ["- none"]),
+  ].join("\n");
+
+  let out = render();
+  while (out.length > maxChars && decLines.length) { decLines.shift(); out = render(); }
+  while (out.length > maxChars && taskLines.length) { taskLines.pop(); out = render(); }
+  while (out.length > maxChars && msgEntries.length > 1) {
+    msgEntries.pop();
+    msgDropped += 1;
+    out = render();
+  }
+  while (out.length > maxChars && msgEntries.length === 1 && msgEntries[0].length > 20) {
+    const excess = Math.max(1, out.length - maxChars);
+    const nextLen = Math.max(20, msgEntries[0].length - excess);
+    if (nextLen >= msgEntries[0].length) break;
+    msgEntries[0] = clipInline(msgEntries[0], nextLen);
+    out = render();
+  }
+  if (out.length > maxChars && msgEntries.length === 1) {
+    msgEntries.pop();
+    msgDropped += 1;
+    out = render();
+  }
+  return cutAtLineEnd(out, maxChars);
+}
+
+const MISS_STOP_WORDS = new Set([
+  "this", "that", "with", "from", "have", "been", "will", "were", "they", "them", "when", "what", "where", "which",
+  "there", "their", "about", "into", "your", "just", "some", "more", "also", "only", "then", "than", "keep", "make",
+  "does", "would", "could", "should", "after", "before", "still", "over", "under", "each", "same", "once", "here",
+]);
+
+function distinctiveTokens(text) {
+  const raw = String(text ?? "").toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? [];
+  const out = [];
+  const seen = new Set();
+  for (const w of raw) {
+    const isRef = /^(?:idea|hub|wrk|cmt|msg)[_-]?\d+$/i.test(w) || /\d/.test(w);
+    if (!isRef && (w.length < 4 || MISS_STOP_WORDS.has(w))) continue;
+    if (seen.has(w)) continue;
+    seen.add(w);
+    out.push(w);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function recordInSummary(summaryNorm, text, id = "") {
+  const cleanId = String(id ?? "").trim().toLowerCase();
+  if (cleanId.length >= 4 && summaryNorm.includes(cleanId)) return true;
+  const tokens = distinctiveTokens(text);
+  if (!tokens.length) {
+    const needle = String(text ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+    return Boolean(needle) && summaryNorm.includes(needle);
+  }
+  let hits = 0;
+  for (const tok of tokens) if (summaryNorm.includes(tok)) hits += 1;
+  const needed = tokens.length >= 3 ? Math.max(2, Math.ceil(tokens.length * 0.5)) : 1;
+  return hits >= needed;
+}
+
+/**
+ * One Chat N3: compare saved records (open tasks, recent owner decisions, last unanswered owner message) against the
+ * compacted summary text. When summary text is unavailable for a provider, returns `{ available: false }` instead of guessing.
+ */
+export function checkCompactSummaryMisses({ summary, records } = {}) {
+  const openTasks = Array.isArray(records?.openTasks) ? records.openTasks : [];
+  const recentDecisions = Array.isArray(records?.recentDecisions) ? records.recentDecisions : [];
+  const unansweredList = Array.isArray(records?.unansweredOwnerMessages)
+    ? records.unansweredOwnerMessages.filter((m) => m?.text)
+    : (records?.unansweredOwnerMessage?.text ? [records.unansweredOwnerMessage] : []);
+  const totalChecked = openTasks.length + recentDecisions.length + unansweredList.length;
+
+  if (typeof summary !== "string" || !summary.trim()) {
+    return {
+      available: false,
+      totalChecked,
+      totalTasks: openTasks.length,
+      totalDecisions: recentDecisions.length,
+      totalUnanswered: unansweredList.length,
+      hasUnanswered: unansweredList.length > 0,
+      missingCount: 0,
+      missingTasks: [],
+      missingDecisions: [],
+      missingUnansweredCount: 0,
+      missingUnansweredList: [],
+      missingUnanswered: false,
+    };
+  }
+
+  const summaryNorm = summary.toLowerCase().replace(/\s+/g, " ");
+  const missingTasks = openTasks.filter((t) => !recordInSummary(summaryNorm, `${t.label ?? ""} ${t.nextAction ?? ""}`, t.id));
+  const missingDecisions = recentDecisions.filter((d) => !recordInSummary(summaryNorm, d.text, d.id));
+  const missingUnansweredList = unansweredList.filter((m) => !recordInSummary(summaryNorm, m.text, m.id));
+  const missingUnansweredCount = missingUnansweredList.length;
+  const missingUnanswered = missingUnansweredCount > 0;
+  const missingCount = missingTasks.length + missingDecisions.length + missingUnansweredCount;
+
+  return {
+    available: true,
+    totalChecked,
+    totalTasks: openTasks.length,
+    totalDecisions: recentDecisions.length,
+    totalUnanswered: unansweredList.length,
+    hasUnanswered: unansweredList.length > 0,
+    missingCount,
+    missingTasks,
+    missingDecisions,
+    missingUnansweredCount,
+    missingUnansweredList,
+    missingUnanswered,
+  };
+}
+
+/** One Chat N3: format the single metric line logged after each one-chat compaction (counts and record ids only; never free text). */
+export function compactMissMetric({ id, provider, count, result }) {
+  const prov = String(provider ?? "?").trim() || "?";
+  if (!result?.available) {
+    return `compact-miss-check lead agent=${id} provider=${prov} count=${count} summary=unavailable checked=${result?.totalChecked ?? 0}`;
+  }
+  const totalUnanswered = Number.isInteger(result.totalUnanswered) ? result.totalUnanswered : (result.hasUnanswered ? 1 : 0);
+  const missingUnansweredCount = Number.isInteger(result.missingUnansweredCount) ? result.missingUnansweredCount : (result.missingUnanswered ? 1 : 0);
+  const missingUnansweredList = Array.isArray(result.missingUnansweredList) ? result.missingUnansweredList : [];
+  const lacks = [
+    ...result.missingTasks.filter((t) => t?.id).map((t) => `task:${clipInline(t.id, 32)}`),
+    ...result.missingDecisions.filter((d) => d?.id).map((d) => `decision:${clipInline(d.id, 32)}`),
+    ...missingUnansweredList.filter((m) => m?.id).map((m) => `unanswered:${clipInline(m.id, 32)}`),
+  ];
+  const base = `compact-miss-check lead agent=${id} provider=${prov} count=${count} summary=ok missing=${result.missingCount} tasks=${result.missingTasks.length}/${result.totalTasks} decisions=${result.missingDecisions.length}/${result.totalDecisions} unanswered=${missingUnansweredCount}/${totalUnanswered}`;
+  if (!lacks.length) return base;
+  const maxLen = 240;
+  let out = `${base} lacks=`;
+  let added = 0;
+  for (const item of lacks) {
+    const piece = added ? `,${item}` : item;
+    if (out.length + piece.length > maxLen) break;
+    out += piece;
+    added += 1;
+  }
+  return added ? out : base;
 }
 
 export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome, decisions = [], commitments }) {
@@ -1125,6 +1559,24 @@ export function createLeadHandoffCoordinator(deps = {}) {
   const turnRotated = new Set();
   const forced300 = new Set();
   const selfHandedOff = new Set();
+  const compactNoteSent = new Map(); // leadId -> last vs.compact-count whose post-compaction recall note was confirmed delivered/recovered
+  const compactNoteInFlight = new Set(); // leadIds with a recall note delivery currently in flight in this process
+  const isIdleForNote = (a) => {
+    const s = String(a?.status ?? "").toLowerCase();
+    return (s === "idle" || s === "ready" || s === "") && !a?.queued;
+  };
+  const checkNoteDelivered = async ({ id, marker, offset, baseHome }) => {
+    if (typeof deps.readEvents === "function") {
+      try {
+        const events = await deps.readEvents(id);
+        const found = Array.isArray(events) && events.some((ev) => ev?.type === "input" && typeof ev.text === "string" && ev.text.includes(marker));
+        return { status: found ? "found" : "missing" };
+      } catch (error) {
+        return { status: "error", error };
+      }
+    }
+    return checkNoteDeliveredInLog({ id, marker, offset, baseHome });
+  };
   const compactCrossing = deps.compactCrossing ?? createCrossingTracker({ lifeCap: LEAD_COMPACT_LIFE_CAP });
   // K2a: ids with a compaction in flight (compact-step run), shared with token-watch's compactor: this coordinator (also the
   // HTTP route's, which has no compactStep) defers its soft stages while one runs.
@@ -2254,8 +2706,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
     let rawUsed = leadUsedTokens(lead, options.usedTokens);
     const turns = leadTurns(lead, options.turns);
     const { flagTokens, autoHandoffTokens, hardCapTokens } = thresholds;
+    const pilotLane = !!pilotLaneScope(lead, rootDir);
     const turnHandoff = parseNonNegativeInt(thresholds.turnHandoff) ?? (parseNonNegativeInt(process.env.VS_LEAD_TURN_HANDOFF) ?? LEAD_TURN_HANDOFF_DEFAULT);
-    const turnRotationDue = turnHandoff > 0 && turns >= turnHandoff;
+    // One Chat M3: owner decision — a one-chat lead is never swapped for length (turn count),
+    // whether leadTurnHandoff is unset, 0 or positive.
+    const turnRotationDue = !pilotLane && turnHandoff > 0 && turns >= turnHandoff;
 
     // A compaction in flight (token-watch's evaluation holds it): no nudge / packet / handoff on top of it. The hard cap excepted.
     if (compactInFlight.has(lead.id) && rawUsed < hardCapTokens) {
@@ -2389,11 +2844,136 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
+    /**
+     * Delivery guarantee for post-compaction recall notes (One Chat M1):
+     * - At-least-once on transient send failures (retried once idle) and at-most-once across crashes/restarts whenever
+     *   the runner's agent input log (<home>/runner/agents/<id>.jsonl) is readable: before calling sendMessage we persist
+     *   `vs.compact-note-pending = "<count>:<noteId>:<offset>"` (CAS-pinned) and embed `note=<noteId>,` in the note header.
+     * - Each send passes `clientMsgId = "cn-<noteId>"`, so retries within the runner's 10-minute in-memory receipt TTL
+     *   deduplicate even if an earlier request was delayed in flight.
+     * - `vs.compact-note-count` is stamped (and `vs.compact-note-pending` cleared) ONLY after sendMessage returns accepted
+     *   or a `type: "input"` event containing `note=<noteId>,` is confirmed in the agent log from `offset` onward.
+     * - A failed/rejected send leaves `vs.compact-note-pending` intact so the next idle evaluation re-checks the log and
+     *   retries with the same `noteId` and `clientMsgId`.
+     * - Caveat: if the agent log file is missing (ENOENT) after a crash/restart, absence of an input event cannot prove
+     *   the earlier send never landed, so the retry proceeds (at-least-once). A non-ENOENT read error defers without resending.
+     */
+    const deliverPostCompactNote = async (compactCount, preloadedRecords) => {
+      if (!pilotLane || !Number.isInteger(compactCount) || compactCount <= 0) return { sent: false, reason: "skip" };
+      const prevRaw = String(labels[COMPACT_NOTE_COUNT_LABEL] ?? "").trim();
+      const prevCount = Number(prevRaw) || 0;
+      if (prevCount >= compactCount || (compactNoteSent.get(lead.id) ?? 0) >= compactCount) {
+        return { sent: false, reason: "already-sent" };
+      }
+      if (compactNoteInFlight.has(lead.id)) return { sent: false, reason: "in-flight" };
+      // Never deliver mid-turn: check snapshot and, when available, the runner's live status.
+      if (!isIdleForNote(lead)) return { sent: false, reason: "busy" };
+      const fresh = typeof deps.getWorkerTurn === "function"
+        ? await deps.getWorkerTurn(lead.id).catch(() => null)
+        : null;
+      if (fresh && (!isIdleForNote(fresh) || isDeadForCompact(fresh))) return { sent: false, reason: "busy" };
+
+      compactNoteInFlight.add(lead.id);
+      try {
+        const pendingRaw = String(labels[COMPACT_NOTE_PENDING_LABEL] ?? "").trim();
+        let pending = parsePendingNote(pendingRaw);
+        const baseHome = getBase();
+
+        // Check whether a pending attempt for this exact compaction already landed in the runner log.
+        if (pending && pending.count === compactCount) {
+          const marker = `note=${pending.noteId},`;
+          const check = await checkNoteDelivered({ id: lead.id, marker, offset: pending.offset, baseHome });
+          if (check.status === "error") {
+            console.warn(`[vibesquad] post-compact note receipt check ${lead.id}: ${check.error?.message ?? check.error}`);
+            return { sent: false, reason: "receipt-unreadable", count: compactCount };
+          }
+          if (check.status === "found") {
+            compactNoteSent.set(lead.id, compactCount);
+            await patchLeadLabels(
+              lead,
+              { [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" },
+              { pin: { [COMPACT_NOTE_COUNT_LABEL]: [prevRaw], [COMPACT_NOTE_PENDING_LABEL]: [pendingRaw] }, what: "post-compact note confirm (recovered)" },
+            ).catch((e) => console.warn(`[vibesquad] post-compact note confirm ${lead.id}: ${e?.message ?? e}`));
+            labels = { ...labels, [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" };
+            return { sent: false, reason: "recovered", count: compactCount };
+          }
+        } else {
+          const noteId = makeCompactNoteId(compactCount);
+          const offset = currentAgentLogSize(lead.id, baseHome);
+          const nextPendingRaw = `${compactCount}:${noteId}:${offset}`;
+          let claimed = false;
+          try {
+            claimed = await patchLeadLabels(
+              lead,
+              { [COMPACT_NOTE_PENDING_LABEL]: nextPendingRaw },
+              { pin: { [COMPACT_NOTE_PENDING_LABEL]: [pendingRaw] }, what: "post-compact note pending" },
+            );
+          } catch (e) {
+            console.warn(`[vibesquad] post-compact note pending ${lead.id}: ${e?.message ?? e}`);
+            return { sent: false, reason: "pending-error" };
+          }
+          if (!claimed) return { sent: false, reason: "changed" };
+          labels = { ...labels, [COMPACT_NOTE_PENDING_LABEL]: nextPendingRaw };
+          pending = { count: compactCount, noteId, offset, raw: nextPendingRaw };
+        }
+
+        const records = preloadedRecords ?? collectPostCompactRecords({ teamId, laneId, baseHome });
+        const note = buildPostCompactNote({ laneId, noteId: pending.noteId, ...records });
+        const marker = `note=${pending.noteId},`;
+        const clientMsgId = `cn-${pending.noteId}`;
+        let sendRes;
+        let sendErr = null;
+        try {
+          sendRes = await sendMessage(lead.id, note, { serverPing: true, clientMsgId });
+        } catch (e) {
+          sendErr = e;
+        }
+        const accepted = !sendErr && !sendRes?.redirectedTo && sendRes?.ok !== false && sendRes?.delivered !== false;
+        if (!accepted) {
+          const check = await checkNoteDelivered({ id: lead.id, marker, offset: pending.offset, baseHome });
+          if (check.status !== "found") {
+            if (sendErr) console.warn(`[vibesquad] post-compact note send ${lead.id}: ${sendErr?.message ?? sendErr}`);
+            return { sent: false, reason: "send-error", count: compactCount };
+          }
+        }
+
+        compactNoteSent.set(lead.id, compactCount);
+        const curPendingRaw = String(labels[COMPACT_NOTE_PENDING_LABEL] ?? "").trim();
+        await patchLeadLabels(
+          lead,
+          { [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" },
+          { pin: { [COMPACT_NOTE_COUNT_LABEL]: [prevRaw], [COMPACT_NOTE_PENDING_LABEL]: [curPendingRaw] }, what: "post-compact note confirm" },
+        ).catch((e) => console.warn(`[vibesquad] post-compact note confirm ${lead.id}: ${e?.message ?? e}`));
+        labels = { ...labels, [COMPACT_NOTE_COUNT_LABEL]: String(compactCount), [COMPACT_NOTE_PENDING_LABEL]: "" };
+        return { sent: true, count: compactCount, noteId: pending.noteId };
+      } finally {
+        compactNoteInFlight.delete(lead.id);
+      }
+    };
+
+    // One Chat N2 / H1: flush a deferred post-compaction note whenever vs.compact-count > vs.compact-note-count
+    // (including 150k-249k after a 250k compaction), keeping the idle / not dead / no handoff / under hard cap guards.
+    // If a new compaction is due right now, let it run first so compaction/handoff is never delayed and the fresh note covers it.
+    if (pilotLane && rawUsed < hardCapTokens && !handoffUnderway() && !isDeadForCompact(lead)) {
+      const pendingCompactCount = Number(labels[COMPACT_COUNT_LABEL]) || 0;
+      const sentNoteCount = Number(labels[COMPACT_NOTE_COUNT_LABEL]) || 0;
+      const compactDueNow = typeof deps.compactStep === "function" && !turnRotationDue &&
+        compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity }).action === "compact";
+      if (pendingCompactCount > 0 && pendingCompactCount > sentNoteCount && !compactDueNow) {
+        const flushed = await deliverPostCompactNote(pendingCompactCount);
+        if (flushed.sent && used < autoHandoffTokens) {
+          return { stage: "compact-note", triggered: true, usedTokens: used, compactCount: pendingCompactCount };
+        }
+      }
+    }
+
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
     // idea-3051: a lead already at the turn-rotation cap skips compaction and rotates directly below.
+    // One Chat N1: one-chat leads have no compaction life cap (150k and 250k both compact indefinitely while healthy; crossing
+    // hysteresis still guards against repeat-every-turn loops, and failed/still-over/300k/dead/capped cases still hand off).
     if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !turnRotationDue && !handoffUnderway() && !isDeadForCompact(lead)) {
-      const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens]);
+      const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], pilotLane ? { lifeCap: Infinity } : undefined);
       if (plan.action === "rearm") {
         compactCrossing.rearm(lead.id, plan.count);
         const patch = { ...plan.labels, ...(await softFlagClear("compact re-arm token-flag clear")) };
@@ -2428,7 +3008,28 @@ export function createLeadHandoffCoordinator(deps = {}) {
             await patchLeadLabels(lead, patch, { what: "compact soft-flag clear" })
               .catch((e) => console.warn(`[vibesquad] compact soft-flag clear ${lead.id}: ${e?.message ?? e}`));
           }
-          return { stage: "compact", triggered: true, usedTokens: res.after, beforeTokens: used };
+          let postCompactNote;
+          if (pilotLane) {
+            const records = collectPostCompactRecords({ teamId, laneId, baseHome: getBase() });
+            // One Chat N3: metric-only miss check against the compacted summary (never swaps).
+            const missCheck = checkCompactSummaryMisses({ summary: res.summary ?? null, records });
+            try {
+              appendLog(teamId, {
+                lane: laneId,
+                agent: lead.id,
+                type: "metric",
+                text: compactMissMetric({ id: lead.id, provider: lead.provider, count: plan.count, result: missCheck }),
+              });
+            } catch { /* logging never blocks the ladder */ }
+            postCompactNote = await deliverPostCompactNote(plan.count, records);
+          }
+          return {
+            stage: "compact",
+            triggered: true,
+            usedTokens: res.after,
+            beforeTokens: used,
+            ...(postCompactNote ? { postCompactNote } : {}),
+          };
         }
         // The raw meter passed the hard cap while the compaction waited: the forced handoff below runs now, not at the next upsert.
         if (res?.reason === "hard-cap" && Number.isFinite(res.rawUsed)) rawUsed = Math.max(rawUsed, res.rawUsed);
@@ -2476,7 +3077,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const isRunning = lead.status === "running";
       const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
       // B7 L1: a pilot lane hands off from chips, so it never waits on (or asks for) the prose packet.
-      const pilotLane = !!pilotLaneScope(lead, rootDir);
       const hasPacket = pilotLane || existsSync(packetPath);
 
       if (!stalePred && !pilotLane && (isRunning || !hasPacket)) {
@@ -2529,7 +3129,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     // idea-3051: >= turnHandoff (default 80) completed turns -> clean lead rotation alongside token triggers.
     // Respects in-flight / already-handed-off guards and never interrupts a running turn.
-    if (turnRotationDue) {
+    // One Chat M3: turnRotationDue is always false for one-chat leads (never swapped for length).
+    if (!pilotLane && turnRotationDue) {
       const turnHandoffDone =
         turnRotated.has(lead.id) || labels[TURN_ROTATION_LABEL] === "1" ||
         selfHandedOff.has(lead.id) || autoHandedOff250.has(lead.id) || forced300.has(lead.id) ||
@@ -2543,7 +3144,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const isRunning = lead.status === "running";
       const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
       // B7 L1: a one-chat pilot lane hands off from chips (no prose packet), but still waits for idle so it never interrupts mid-turn.
-      const pilotLane = !!pilotLaneScope(lead, rootDir);
       const hasPacket = pilotLane || existsSync(packetPath);
 
       if (!stalePred && pilotLane && isRunning) {
