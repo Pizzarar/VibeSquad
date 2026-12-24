@@ -2,7 +2,7 @@ import "./setup/hermetic.mjs";
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -171,7 +171,8 @@ test("K6 Scenario 1: mixed owner message auto-creates ask commitment, then split
   assert.equal(ask.kind, "ask");
   assert.equal(ask.state, "noted");
   assert.equal(ask.title, msgText);
-  assert.equal(ask.sourceMsgId, "msg-mixed-1");
+  assert.equal(ask.sourceMsgId, "c:msg-mixed-1");
+  assert.equal(ask.origin, "owner-intake");
   assert.equal(ask.sourceIndex, 0);
 
   // Coordinator splits the auto-created ask into 3 typed commitments via CLI
@@ -190,9 +191,9 @@ test("K6 Scenario 1: mixed owner message auto-creates ask commitment, then split
   assert.deepEqual(
     splitRes.data.commitments.map((c) => [c.kind, c.state, c.parentId, c.sourceMsgId, c.sourceIndex]),
     [
-      ["feedback", "noted", ask.id, "msg-mixed-1", 1],
-      ["bug", "noted", ask.id, "msg-mixed-1", 2],
-      ["idea", "noted", ask.id, "msg-mixed-1", 3],
+      ["feedback", "noted", ask.id, "c:msg-mixed-1", 1],
+      ["bug", "noted", ask.id, "c:msg-mixed-1", 2],
+      ["idea", "noted", ask.id, "c:msg-mixed-1", 3],
     ],
   );
 
@@ -200,7 +201,7 @@ test("K6 Scenario 1: mixed owner message auto-creates ask commitment, then split
   const longText = "Please fix the sidebar scroll jitter when resizing the window rapidly across multiple monitors in desktop mode";
   const res2 = await sendInput("rn-lead-mod", { text: longText, clientMsgId: "msg-long-2" });
   assert.equal(res2.status, 200);
-  const ask2 = listCommitments(scope, { sourceMsgId: "msg-long-2" }, { rootDir: homeDir })[0];
+  const ask2 = listCommitments(scope, { sourceMsgId: "c:msg-long-2" }, { rootDir: homeDir })[0];
   assert.equal(ask2.kind, "ask");
   assert.equal(ask2.title, formatAutoIntakeTitle(longText));
   assert.ok(ask2.title.length <= 80);
@@ -219,7 +220,7 @@ test("K6 Scenario 2: mid-build 'drop Timeline, only fix Reorder' supersedes Time
 
   // Initial owner message -> auto ask -> split into Reorder (bug) and Timeline (idea)
   assert.equal((await sendInput("rn-lead-mod", { text: "Fix Reorder and add Timeline beside Build", clientMsgId: "msg-s2-1" })).status, 200);
-  const [ask1] = listCommitments(scope, { sourceMsgId: "msg-s2-1" }, { rootDir: homeDir });
+  const [ask1] = listCommitments(scope, { sourceMsgId: "c:msg-s2-1" }, { rootDir: homeDir });
   const split = await runCli([
     "split", ask1.id,
     "Fix Reorder", "--kind", "bug",
@@ -234,7 +235,7 @@ test("K6 Scenario 2: mid-build 'drop Timeline, only fix Reorder' supersedes Time
 
   // Mid-build owner steer: "drop Timeline, only fix Reorder"
   assert.equal((await sendInput("rn-lead-mod", { text: "drop Timeline, only fix Reorder", clientMsgId: "msg-s2-2" })).status, 200);
-  const [steerAsk] = listCommitments(scope, { sourceMsgId: "msg-s2-2" }, { rootDir: homeDir });
+  const [steerAsk] = listCommitments(scope, { sourceMsgId: "c:msg-s2-2" }, { rootDir: homeDir });
   assert.equal(steerAsk.kind, "ask");
 
   // Coordinator supersedes Timeline (and steer ask) with Reorder, and revises Reorder scope (revision -> 2)
@@ -278,7 +279,7 @@ test("K6 Scenario 3: restart before ready dedupes ask, avoids double ack, keeps 
   // Retry of the exact same message (same clientMsgId) must NOT create a duplicate ask
   const r1Retry = await sendInput("rn-lead-mod", { text: "Fix Reorder and hold Polish", clientMsgId: "msg-restart-1" });
   assert.equal(r1Retry.status, 200);
-  const afterRetry = listCommitments(scope, { sourceMsgId: "msg-restart-1" }, { rootDir: homeDir });
+  const afterRetry = listCommitments(scope, { sourceMsgId: "c:msg-restart-1" }, { rootDir: homeDir });
   assert.equal(afterRetry.length, 1);
 
   // Split into a building item (not finished yet) and a held item
@@ -294,7 +295,7 @@ test("K6 Scenario 3: restart before ready dedupes ask, avoids double ack, keeps 
 
   // Verify W1 receipt shares sourceMsgId with the ledger
   const receipt = readReplyReceipt({ ...scope, baseHome: homeDir });
-  assert.equal(receipt?.reply?.sourceMsgId, "msg-restart-1");
+  assert.equal(receipt?.reply?.sourceMsgId, "c:msg-restart-1");
 
   // Simulate restart reconciliation with unsent draft + replayed last message
   const draft = { text: "unsent follow-up draft", attachments: [] };
@@ -303,7 +304,7 @@ test("K6 Scenario 3: restart before ready dedupes ask, avoids double ack, keeps 
     currentStampCommit: "aaaaaaa1111111",
     draft,
     replayedItems: [
-      { kind: "ask", title: "Fix Reorder and hold Polish", sourceMsgId: "msg-restart-1", sourceIndex: 0 },
+      { kind: "ask", title: "Fix Reorder and hold Polish", sourceMsgId: "c:msg-restart-1", sourceIndex: 0 },
     ],
   });
 
@@ -311,7 +312,7 @@ test("K6 Scenario 3: restart before ready dedupes ask, avoids double ack, keeps 
   assert.equal(rec.draftUntouched, true);
   assert.deepEqual(rec.draft, draft);
   assert.equal(rec.added.length, 0);
-  assert.ok(rec.dedupedSourceMsgIds.includes("msg-restart-1"));
+  assert.ok(rec.dedupedSourceMsgIds.includes("c:msg-restart-1"));
   assert.equal(rec.unrecordedSourceMsgIds.length, 0);
   assert.equal(rec.held.length, 1);
   assert.equal(rec.held[0].id, polish.id);
@@ -514,7 +515,7 @@ test("M1 (rn-05df51640d5b): answered terminal state closes plain-question asks, 
     clientMsgId: "msg-plain-q-1",
   });
   assert.equal(qRes.status, 200);
-  const [ask] = listCommitments(scope, { sourceMsgId: "msg-plain-q-1" }, { rootDir: homeDir });
+  const [ask] = listCommitments(scope, { sourceMsgId: "c:msg-plain-q-1" }, { rootDir: homeDir });
   assert.equal(ask.kind, "ask");
   assert.equal(ask.state, "noted");
 
@@ -642,11 +643,11 @@ test("M1 (rn-05df51640d5b): answered terminal state closes plain-question asks, 
     rootDir: homeDir,
     currentStampCommit: "aaaaaaa1111111",
     replayedItems: [
-      { kind: "ask", title: "Where are the build logs stored?", sourceMsgId: "msg-plain-q-1", sourceIndex: 0 },
+      { kind: "ask", title: "Where are the build logs stored?", sourceMsgId: "c:msg-plain-q-1", sourceIndex: 0 },
     ],
   });
   assert.equal(rec.added.length, 0);
-  assert.ok(rec.dedupedSourceMsgIds.includes("msg-plain-q-1"));
+  assert.ok(rec.dedupedSourceMsgIds.includes("c:msg-plain-q-1"));
   assert.equal(ledger.get(ask.id)?.state, "answered");
   assert.equal(ledger.get(heldAsk.id)?.state, "answered");
   assert.ok(!rec.open.some((c) => c.id === ask.id || c.id === heldAsk.id));
@@ -659,12 +660,12 @@ test("Stu16: answered ask excluded on next message, and older unclassified asks 
 
   // Part A: owner msg 1 -> ask -> answered; owner msg 2 -> chips list msg 2's ask only, not msg 1's.
   assert.equal((await sendInput("rn-lead-mod", { text: "What branch is deployed?", clientMsgId: "stu16-msg-1" })).status, 200);
-  const [ask1] = listCommitments(scope, { sourceMsgId: "stu16-msg-1" }, { rootDir: homeDir });
+  const [ask1] = listCommitments(scope, { sourceMsgId: "c:stu16-msg-1" }, { rootDir: homeDir });
   assert.equal(ask1.kind, "ask");
   await runCli(["answered", ask1.id, "--note", "master", "--team", "vibesquad", "--lane", "mod"]);
 
   assert.equal((await sendInput("rn-lead-mod", { text: "Is the preview server up?", clientMsgId: "stu16-msg-2" })).status, 200);
-  const [ask2] = listCommitments(scope, { sourceMsgId: "stu16-msg-2" }, { rootDir: homeDir });
+  const [ask2] = listCommitments(scope, { sourceMsgId: "c:stu16-msg-2" }, { rootDir: homeDir });
   assert.equal(ask2.kind, "ask");
 
   const chipsAfterMsg2 = buildContextChips({
@@ -684,7 +685,7 @@ test("Stu16: answered ask excluded on next message, and older unclassified asks 
   });
 
   assert.equal((await sendInput("rn-lead-mod", { text: "What about the sidebar spacing?", clientMsgId: "stu16-msg-3" })).status, 200);
-  const [ask3] = listCommitments(scope, { sourceMsgId: "stu16-msg-3" }, { rootDir: homeDir });
+  const [ask3] = listCommitments(scope, { sourceMsgId: "c:stu16-msg-3" }, { rootDir: homeDir });
   assert.equal(ask3.kind, "ask");
 
   const chipsAfterMsg3 = buildContextChips({
@@ -710,4 +711,196 @@ test("Stu16: answered ask excluded on next message, and older unclassified asks 
   assert.doesNotMatch(chipsAfterMsg3Answered, new RegExp(ask3.id));
   assert.doesNotMatch(chipsAfterMsg3Answered, new RegExp(ask2.id));
   assert.doesNotMatch(chipsAfterMsg3Answered, new RegExp(ask1.id));
+});
+
+test("M1 (rn-b476abc6195f): coordinator-added bug after owner ask A keeps A in chips; next owner message B drops A and lists B", async (t) => {
+  const { homeDir, sendInput, runCli } = await startK6Server(t);
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: homeDir });
+
+  // Owner sends ask A (auto-intake sets origin: "owner-intake")
+  assert.equal((await sendInput("rn-lead-mod", { text: "Check preview port health?", clientMsgId: "m1-ask-a" })).status, 200);
+  const [askA] = listCommitments(scope, { sourceMsgId: "c:m1-ask-a" }, { rootDir: homeDir });
+  assert.equal(askA.origin, "owner-intake");
+
+  // Coordinator adds a bug with a strictly later createdAt (no owner-intake origin)
+  const addBug = await runCli([
+    "add", "--kind", "bug", "--title", "Coordinator-added bug", "--source-msg-id", "coord-bug-1",
+    "--team", "vibesquad", "--lane", "mod",
+  ]);
+  assert.equal(addBug.data.ok, true);
+  const bug = addBug.data.commitment;
+  assert.equal(bug.origin, undefined);
+
+  // Ask A must STILL be listed in context chips alongside the coordinator bug
+  const chipsAfterCoordAdd = buildContextChips({
+    laneId: "mod",
+    commitments: listCommitments(scope, {}, { rootDir: homeDir }),
+  });
+  assert.match(chipsAfterCoordAdd, new RegExp(askA.id), "live unclassified ask A must not vanish after coordinator add");
+  assert.match(chipsAfterCoordAdd, new RegExp(bug.id), "coordinator bug must be listed");
+
+  // Wait 2ms to guarantee strictly later timestamp for next owner message B
+  await new Promise((r) => setTimeout(r, 2));
+  assert.equal((await sendInput("rn-lead-mod", { text: "What about the deploy log?", clientMsgId: "m1-ask-b" })).status, 200);
+  const [askB] = listCommitments(scope, { sourceMsgId: "c:m1-ask-b" }, { rootDir: homeDir });
+  assert.equal(askB.origin, "owner-intake");
+
+  // Now ask A drops out of chips and ask B is listed
+  const chipsAfterMsgB = buildContextChips({
+    laneId: "mod",
+    commitments: listCommitments(scope, {}, { rootDir: homeDir }),
+  });
+  assert.doesNotMatch(chipsAfterMsgB, new RegExp(askA.id), "older ask A must drop when owner sends message B");
+  assert.match(chipsAfterMsgB, new RegExp(askB.id), "new owner ask B must be listed");
+  assert.match(chipsAfterMsgB, new RegExp(bug.id), "coordinator bug must remain listed");
+
+  // Ledger rejects invalid origin values, and legacy records without origin are not owner intakes
+  await assert.rejects(
+    () => ledger.add({ kind: "ask", title: "Invalid origin", sourceMsgId: "bad-orig", sourceIndex: 0, origin: "manual" }),
+    /Invalid commitment origin/,
+  );
+  const legacyChips = buildContextChips({
+    laneId: "mod",
+    commitments: [
+      {
+        id: "cmt_legacy_000001",
+        kind: "ask",
+        title: "Legacy ask without origin",
+        state: "noted",
+        revision: 1,
+        sourceMsgId: "legacy-1",
+        sourceIndex: 0,
+        buildRevision: 0,
+        createdAt: "2026-12-24T12:00:00.000Z",
+        updatedAt: "2026-12-24T12:00:00.000Z",
+      },
+    ],
+  });
+  assert.doesNotMatch(legacyChips, /cmt_legacy_000001/);
+});
+
+test("L2 (rn-b476abc6195f): namespaced sourceMsgId, true-retry vs reused clientMsgId with distinct text, and K3 reconcile dedupe for namespaced + legacy", async (t) => {
+  const { homeDir, sendInput } = await startK6Server(t, { stampCommit: "aaaaaaa1111111" });
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: homeDir });
+
+  // 1. Message with clientMsgId gets c:<clientMsgId>
+  assert.equal((await sendInput("rn-lead-mod", { text: "First distinct ask", clientMsgId: "reuse-id" })).status, 200);
+  // 2. True retry: same clientMsgId AND same text -> returns existing, no duplicate
+  assert.equal((await sendInput("rn-lead-mod", { text: "First distinct ask", clientMsgId: "reuse-id" })).status, 200);
+  assert.equal(listCommitments(scope, {}, { rootDir: homeDir }).length, 1);
+  const first = listCommitments(scope, {}, { rootDir: homeDir })[0];
+  assert.equal(first.sourceMsgId, "c:reuse-id");
+
+  // 3. Reused clientMsgId with DIFFERENT text -> must NOT drop; creates new ask keyed on r:<gen>:<seq>
+  assert.equal((await sendInput("rn-lead-mod", { text: "Second distinct ask with same clientMsgId", clientMsgId: "reuse-id" })).status, 200);
+  const afterReuse = listCommitments(scope, {}, { rootDir: homeDir });
+  assert.equal(afterReuse.length, 2, "distinct message reusing clientMsgId must create a new ask");
+  const second = afterReuse.find((c) => c.id !== first.id);
+  assert.match(second.sourceMsgId, /^r:[a-f0-9-]+:\d+$/);
+  assert.equal(second.title, "Second distinct ask with same clientMsgId");
+  assert.equal(second.origin, "owner-intake");
+
+  // 4. Message without clientMsgId gets r:<gen>:<seq>
+  assert.equal((await sendInput("rn-lead-mod", { text: "No client id ask" })).status, 200);
+  const afterNoClient = listCommitments(scope, {}, { rootDir: homeDir });
+  assert.equal(afterNoClient.length, 3);
+  const third = afterNoClient.find((c) => c.id !== first.id && c.id !== second.id);
+  assert.match(third.sourceMsgId, /^r:[a-f0-9-]+:\d+$/);
+
+  // 5. Legacy unprefixed records in the ledger
+  await ledger.add({
+    kind: "ask",
+    title: "Legacy client record",
+    sourceMsgId: "legacy-client-1",
+    sourceIndex: 0,
+  });
+  await ledger.add({
+    kind: "ask",
+    title: "Legacy reply record",
+    sourceMsgId: "11111111-1111-1111-1111-111111111111:7",
+    sourceIndex: 0,
+  });
+
+  // 6. K3 reconcile dedupes both namespaced forms (c: and r:) and legacy unprefixed forms in both directions
+  const bareSecond = second.sourceMsgId.slice(2);
+  const rec = await reconcileCommitments(scope, {
+    rootDir: homeDir,
+    currentStampCommit: "aaaaaaa1111111",
+    replayedItems: [
+      // Exact namespaced replays
+      { kind: "ask", title: "Replay c:", sourceMsgId: "c:reuse-id", sourceIndex: 0 },
+      { kind: "ask", title: "Replay r:", sourceMsgId: second.sourceMsgId, sourceIndex: 0 },
+      // Legacy unprefixed replays matching namespaced ledger rows
+      { kind: "ask", title: "Legacy replay for c:", sourceMsgId: "reuse-id", sourceIndex: 0 },
+      { kind: "ask", title: "Legacy replay for r:", sourceMsgId: bareSecond, sourceIndex: 0 },
+      // Namespaced replays matching legacy unprefixed ledger rows
+      { kind: "ask", title: "c: replay for legacy", sourceMsgId: "c:legacy-client-1", sourceIndex: 0 },
+      { kind: "ask", title: "r: replay for legacy", sourceMsgId: "r:11111111-1111-1111-1111-111111111111:7", sourceIndex: 0 },
+      // Cross-namespace id (r:reuse-id vs stored c:reuse-id) must NOT falsely collide
+      { kind: "ask", title: "Distinct r: namespace", sourceMsgId: "r:reuse-id", sourceIndex: 0 },
+    ],
+  });
+  assert.equal(rec.added.length, 1);
+  assert.equal(rec.added[0].sourceMsgId, "r:reuse-id");
+  for (const id of [
+    "c:reuse-id",
+    second.sourceMsgId,
+    "reuse-id",
+    bareSecond,
+    "c:legacy-client-1",
+    "r:11111111-1111-1111-1111-111111111111:7",
+  ]) {
+    assert.ok(rec.dedupedSourceMsgIds.includes(id), `expected ${id} to be deduped`);
+  }
+});
+
+test("L3 (rn-b476abc6195f): split failing on an invalid child leaves parent unchanged and writes nothing", async (t) => {
+  const { homeDir } = await startK6Server(t);
+  const scope = { teamId: "vibesquad", laneId: "mod" };
+  const ledger = openCommitmentLedger(scope, { rootDir: homeDir });
+
+  const { commitment: parent } = await ledger.add({
+    kind: "ask",
+    title: "Parent ask before failed split",
+    sourceMsgId: "c:split-fail-1",
+    sourceIndex: 0,
+    origin: "owner-intake",
+  });
+
+  const ledgerFile = commitmentLedgerPath(scope, { rootDir: homeDir });
+  const bytesBefore = readFileSync(ledgerFile, "utf8");
+
+  // 1. Pre-lock validation failure on second child (invalid kind)
+  await assert.rejects(
+    () => ledger.split(parent.id, [
+      { kind: "bug", title: "Valid child 1" },
+      { kind: "not-a-kind", title: "Invalid child 2" },
+    ]),
+    /Invalid commitment kind/,
+  );
+  assert.equal(readFileSync(ledgerFile, "utf8"), bytesBefore, "ledger bytes must be unchanged after invalid-kind split");
+  assert.deepEqual(ledger.get(parent.id), parent);
+  assert.equal(ledger.list().length, 1);
+
+  // 2. Mid-mutation failure on second child (invalid sha after child 1 was pushed in memory)
+  await assert.rejects(
+    () => ledger.split(parent.id, [
+      { kind: "bug", title: "Valid child 1" },
+      { kind: "work", title: "Bad meta child 2", sha: "not-a-valid-sha!" },
+    ]),
+    /Invalid git sha/,
+  );
+  assert.equal(readFileSync(ledgerFile, "utf8"), bytesBefore, "ledger bytes must be unchanged after mid-mutation split failure");
+  assert.deepEqual(ledger.get(parent.id), parent);
+  assert.equal(ledger.list().length, 1);
+});
+
+test("L1 (rn-b476abc6195f): oneChat.css defines ask kind pill and answered state pill for dark and light themes", () => {
+  const css = readFileSync(new URL("../src/oneChat.css", import.meta.url), "utf8");
+  assert.match(css, /html\[data-vibe="boring"\]\s+\.one-chat-kind-ask\s*\{/);
+  assert.match(css, /html\[data-vibe="boring"\]\[data-theme="light"\]\s+\.one-chat-kind-ask\s*\{/);
+  assert.match(css, /html\[data-vibe="boring"\]\s+\.one-chat-state-answered\s*\{/);
+  assert.match(css, /html\[data-vibe="boring"\]\[data-theme="light"\]\s+\.one-chat-state-answered\s*\{/);
 });

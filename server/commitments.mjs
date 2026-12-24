@@ -1,7 +1,7 @@
 // One Chat K1: file-locked per-team/lane commitment ledger (docs/PLAN_ONE_CHAT_CONTINUOUS.md).
 // Single source of truth for owner commitments, revision CAS, idempotent intake, holds,
 // supersession, and guarded ready_to_try transitions. Corrupt ledgers fail closed.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,6 +12,7 @@ export { shasMatch };
 
 export const COMMITMENT_SCHEMA_VERSION = 1;
 export const COMMITMENT_KINDS = Object.freeze(["feedback", "bug", "idea", "work", "ask"]);
+export const COMMITMENT_ORIGINS = Object.freeze(["owner-intake"]);
 export const BUILD_SOURCES = Object.freeze(["runtime", "preview"]);
 export const COMMITMENT_STATES = Object.freeze([
   "noted",
@@ -42,6 +43,7 @@ const MAX_REF_LENGTH = 200;
 export const COMMITMENT_ID_RE = /^cmt_[0-9a-z]+_[0-9a-f]{6}$/;
 const LANE_PART_RE = /^[a-z0-9_-]+$/;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SOURCE_TEXT_HASH_RE = /^[0-9a-f]{64}$/;
 const ISO_UTC_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/;
 
 export const COMMITMENT_ERROR_CODES = Object.freeze({
@@ -174,6 +176,28 @@ function sourceKey(sourceMsgId, sourceIndex) {
   return `${sourceMsgId}\0${sourceIndex}`;
 }
 
+function hashSourceText(text) {
+  return createHash("sha256").update(String(text)).digest("hex");
+}
+
+function sourceMsgIdVariants(id) {
+  const s = String(id ?? "").trim();
+  if (!s) return [];
+  if (s.startsWith("c:") || s.startsWith("r:")) {
+    const bare = s.slice(2);
+    return bare ? [s, bare] : [s];
+  }
+  return [s, `c:${s}`, `r:${s}`];
+}
+
+function hasSourceMsgIdVariant(set, id) {
+  return sourceMsgIdVariants(id).some((v) => set.has(v));
+}
+
+function sourceMsgIdMatches(a, b) {
+  return sourceMsgIdVariants(b).includes(String(a ?? "").trim());
+}
+
 function validateCommitment(record, { allowRecoverableReady = false } = {}) {
   if (!record || typeof record !== "object" || Array.isArray(record)) {
     fail("Invalid commitment record");
@@ -207,6 +231,14 @@ function validateCommitment(record, { allowRecoverableReady = false } = {}) {
   }
   if (record.buildSource !== undefined && !BUILD_SOURCES.includes(record.buildSource)) {
     fail(`Invalid commitment buildSource: ${record.buildSource}`);
+  }
+  if (record.origin !== undefined && !COMMITMENT_ORIGINS.includes(record.origin)) {
+    fail(`Invalid commitment origin: ${record.origin}`);
+  }
+  if (record.sourceTextHash !== undefined) {
+    if (typeof record.sourceTextHash !== "string" || !SOURCE_TEXT_HASH_RE.test(record.sourceTextHash)) {
+      fail("Invalid commitment sourceTextHash");
+    }
   }
 
   if (record.state === "superseded") {
@@ -479,16 +511,57 @@ export async function addCommitment(scope, input, opts = {}) {
   if (!COMMITMENT_KINDS.includes(input.kind)) fail(`Invalid commitment kind: ${input.kind}`);
   const title = normalizeText(input.title, "title", MAX_TITLE_LENGTH, { required: true });
   const sourceMsgId = normalizeText(input.sourceMsgId, "sourceMsgId", MAX_REF_LENGTH, { required: true });
+  const fallbackSourceMsgId = input.fallbackSourceMsgId !== undefined
+    ? normalizeText(input.fallbackSourceMsgId, "fallbackSourceMsgId", MAX_REF_LENGTH, { required: true })
+    : undefined;
   if (!Number.isSafeInteger(input.sourceIndex) || input.sourceIndex < 0) {
     fail("sourceIndex must be a non-negative integer");
   }
+  let origin;
+  if (input.origin !== undefined) {
+    if (!COMMITMENT_ORIGINS.includes(input.origin)) {
+      fail(`Invalid commitment origin: ${input.origin}`);
+    }
+    origin = input.origin;
+  }
+  let sourceTextHash;
+  if (input.sourceTextHash !== undefined) {
+    if (typeof input.sourceTextHash !== "string" || !SOURCE_TEXT_HASH_RE.test(input.sourceTextHash)) {
+      fail("Invalid commitment sourceTextHash");
+    }
+    sourceTextHash = input.sourceTextHash;
+  } else if (input.sourceText !== undefined) {
+    if (typeof input.sourceText !== "string") fail("sourceText must be a string");
+    sourceTextHash = hashSourceText(input.sourceText);
+  }
 
   const res = await mutateLedger(scope, opts, (doc, { now, nowMs }) => {
+    let effectiveSourceMsgId = sourceMsgId;
     const existing = doc.commitments.find(
       (c) => c.sourceMsgId === sourceMsgId && c.sourceIndex === input.sourceIndex,
     );
     if (existing) {
-      return { commitment: structuredClone(existing), created: false, dirty: false };
+      const samePayload = sourceTextHash === undefined
+        || (existing.sourceTextHash !== undefined
+          ? existing.sourceTextHash === sourceTextHash
+          : existing.title === title);
+      if (samePayload) {
+        return { commitment: structuredClone(existing), created: false, dirty: false };
+      }
+      if (!fallbackSourceMsgId || fallbackSourceMsgId === sourceMsgId) {
+        fail(
+          `Conflicting text for existing sourceMsgId ${sourceMsgId}`,
+          COMMITMENT_ERROR_CODES.INVALID,
+          409,
+        );
+      }
+      const existingFallback = doc.commitments.find(
+        (c) => c.sourceMsgId === fallbackSourceMsgId && c.sourceIndex === input.sourceIndex,
+      );
+      if (existingFallback) {
+        return { commitment: structuredClone(existingFallback), created: false, dirty: false };
+      }
+      effectiveSourceMsgId = fallbackSourceMsgId;
     }
     const existingIds = new Set(doc.commitments.map((c) => c.id));
     const record = {
@@ -497,11 +570,13 @@ export async function addCommitment(scope, input, opts = {}) {
       title,
       state: "noted",
       revision: 1,
-      sourceMsgId,
+      sourceMsgId: effectiveSourceMsgId,
       sourceIndex: input.sourceIndex,
       buildRevision: 0,
       createdAt: now,
       updatedAt: now,
+      ...(origin !== undefined ? { origin } : {}),
+      ...(sourceTextHash !== undefined ? { sourceTextHash } : {}),
     };
     applyOptionalMeta(record, input);
     doc.commitments.push(record);
@@ -1296,6 +1371,14 @@ export async function reconcileCommitments(scope, opts = {}) {
     if (!Number.isSafeInteger(item.sourceIndex) || item.sourceIndex < 0) {
       fail("sourceIndex must be a non-negative integer");
     }
+    if (item.origin !== undefined && !COMMITMENT_ORIGINS.includes(item.origin)) {
+      fail(`Invalid commitment origin: ${item.origin}`);
+    }
+    if (item.sourceTextHash !== undefined) {
+      if (typeof item.sourceTextHash !== "string" || !SOURCE_TEXT_HASH_RE.test(item.sourceTextHash)) {
+        fail("Invalid commitment sourceTextHash");
+      }
+    }
     return { ...item, title, sourceMsgId };
   });
 
@@ -1311,14 +1394,19 @@ export async function reconcileCommitments(scope, opts = {}) {
   }
 
   const pendingReply = receipt?.pending?.reply;
-  const pendingSourceMsgId =
-    typeof pendingReply?.sourceMsgId === "string" && pendingReply.sourceMsgId.trim()
-      ? pendingReply.sourceMsgId.trim()
-      : (Number.isSafeInteger(pendingReply?.seq)
-          ? (receipt?.gen ? `${receipt.gen}:${pendingReply.seq}` : String(pendingReply.seq))
-          : null);
-  if (pendingSourceMsgId) {
-    acceptedIds.delete(pendingSourceMsgId);
+  const pendingSourceMsgIds = new Set();
+  if (typeof pendingReply?.sourceMsgId === "string" && pendingReply.sourceMsgId.trim()) {
+    pendingSourceMsgIds.add(pendingReply.sourceMsgId.trim());
+  }
+  if (typeof pendingReply?.replySourceMsgId === "string" && pendingReply.replySourceMsgId.trim()) {
+    pendingSourceMsgIds.add(pendingReply.replySourceMsgId.trim());
+  }
+  if (Number.isSafeInteger(pendingReply?.seq)) {
+    pendingSourceMsgIds.add(receipt?.gen ? `r:${receipt.gen}:${pendingReply.seq}` : `r:${pendingReply.seq}`);
+  }
+  const isPendingSourceMsgId = (id) => hasSourceMsgIdVariant(pendingSourceMsgIds, id);
+  for (const id of [...acceptedIds]) {
+    if (isPendingSourceMsgId(id)) acceptedIds.delete(id);
   }
 
   const previewStampResolver = typeof opts.getPreviewStampCommit === "function"
@@ -1345,21 +1433,21 @@ export async function reconcileCommitments(scope, opts = {}) {
     const added = [];
 
     for (const sourceMsgId of acceptedIds) {
-      if (preExistingSourceMsgIds.has(sourceMsgId)) dedupedSourceMsgIds.add(sourceMsgId);
+      if (hasSourceMsgIdVariant(preExistingSourceMsgIds, sourceMsgId)) dedupedSourceMsgIds.add(sourceMsgId);
       else unrecordedSourceMsgIds.add(sourceMsgId);
     }
 
     const existingIds = new Set(doc.commitments.map((c) => c.id));
     for (const item of normalizedReplay) {
-      if (pendingSourceMsgId && item.sourceMsgId === pendingSourceMsgId) {
+      if (isPendingSourceMsgId(item.sourceMsgId)) {
         continue;
       }
-      if (preExistingSourceMsgIds.has(item.sourceMsgId)) {
+      if (hasSourceMsgIdVariant(preExistingSourceMsgIds, item.sourceMsgId)) {
         dedupedSourceMsgIds.add(item.sourceMsgId);
         continue;
       }
       const dupInBatch = doc.commitments.some(
-        (c) => c.sourceMsgId === item.sourceMsgId && c.sourceIndex === item.sourceIndex,
+        (c) => sourceMsgIdMatches(c.sourceMsgId, item.sourceMsgId) && c.sourceIndex === item.sourceIndex,
       );
       if (dupInBatch) {
         dedupedSourceMsgIds.add(item.sourceMsgId);
@@ -1376,6 +1464,8 @@ export async function reconcileCommitments(scope, opts = {}) {
         buildRevision: 0,
         createdAt: now,
         updatedAt: now,
+        ...(item.origin !== undefined ? { origin: item.origin } : {}),
+        ...(item.sourceTextHash !== undefined ? { sourceTextHash: item.sourceTextHash } : {}),
       };
       applyOptionalMeta(record, item);
       existingIds.add(record.id);

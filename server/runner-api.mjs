@@ -190,16 +190,20 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           const trimmedInput = inputText.trim();
           if (caller?.kind === "owner" && pilot && r?.ok && r.scope && trimmedInput && !trimmedInput.startsWith("/")) {
             try {
+              const fallbackSourceMsgId = r.replySourceMsgId || `r:${r.seq}`;
+              const rawClientMsgId = typeof body?.clientMsgId === "string" ? body.clientMsgId.trim() : "";
               const sourceMsgId = r.sourceMsgId
-                || (typeof body?.clientMsgId === "string" && body.clientMsgId.trim())
-                || `seq:${r.seq}`;
+                || (rawClientMsgId && rawClientMsgId.length <= 198 ? `c:${rawClientMsgId}` : fallbackSourceMsgId);
               await addCommitment(
                 r.scope,
                 {
                   kind: "ask",
                   title: formatAutoIntakeTitle(trimmedInput),
                   sourceMsgId,
+                  ...(fallbackSourceMsgId && fallbackSourceMsgId !== sourceMsgId ? { fallbackSourceMsgId } : {}),
+                  sourceText: trimmedInput,
                   sourceIndex: 0,
+                  origin: "owner-intake",
                 },
                 homeDir ? { rootDir: homeDir } : {},
               );

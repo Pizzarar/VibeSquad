@@ -132,6 +132,9 @@ export function withPilotSpawn(scope, run) {
   return withFileLock(fileFor(scope) + ".spawn", run, lockOptions);
 }
 
+const replySourceId = (gen, seq) => (gen ? `r:${gen}:${seq}` : `r:${seq}`);
+const clientSourceId = (clientMsgId) => `c:${clientMsgId}`;
+
 // seq orders all sends. Each target records its last positive ack, the reply
 // it has seen, and any adoption waiting for an accepted chat or restart.
 // pending holds a proposed change until runner acceptance is known.
@@ -195,7 +198,7 @@ export function withReplyLane(scope, run) {
       const target = { ...prev };
       const from = agent.labels?.["vs.handoff-from"];
       const chat = kind === "chat";
-      const msgId = typeof clientMsgId === "string" && clientMsgId.trim() && clientMsgId.trim().length <= 200
+      const msgId = typeof clientMsgId === "string" && clientMsgId.trim() && clientMsgId.trim().length <= 198
         ? clientMsgId.trim()
         : undefined;
       if (kind === "adopt" && prev.adopted === from) return;
@@ -216,7 +219,8 @@ export function withReplyLane(scope, run) {
         replaceTarget({ ...target, block });
       }
       const seq = ++state.seq;
-      const sourceMsgId = msgId ?? (state.gen ? `${state.gen}:${seq}` : String(seq));
+      const replySourceMsgId = replySourceId(state.gen, seq);
+      const sourceMsgId = msgId ? clientSourceId(msgId) : replySourceMsgId;
       if (kind !== "reject") delete target.block;
       target.ack = seq;
       target.chips = hash;
@@ -233,11 +237,11 @@ export function withReplyLane(scope, run) {
       let result;
       try { result = await send(message, { pilotDelivery: ticket }); }
       catch (err) {
-        if (await settle({ ...ticket, id }, false)) return { ok: true, seq, sourceMsgId };
+        if (await settle({ ...ticket, id }, false)) return { ok: true, seq, sourceMsgId, replySourceMsgId };
         throw err;
       }
       const ok = await settle({ ...ticket, id }, accepted(result));
-      return { ok, seq, sourceMsgId };
+      return { ok, seq, sourceMsgId, replySourceMsgId };
     }
     return run({ savedFor, transfer, deliver, targetFor, reply: state.reply });
   }, lockOptions);
@@ -253,12 +257,16 @@ export function readReplyReceipt(scope) {
   try { file = fileFor(scope); } catch { return null; }
   const state = read(file, null);
   if (!state) return null;
-  const sequenceLabel = (seq) => (state.gen ? `${state.gen}:${seq}` : String(seq));
+  const sourceIdFor = (r) => (r.clientMsgId ? clientSourceId(r.clientMsgId) : replySourceId(state.gen, r.seq));
   return {
     gen: state.gen ?? null,
     seq: state.seq,
     reply: state.reply
-      ? { ...state.reply, sourceMsgId: state.reply.clientMsgId || sequenceLabel(state.reply.seq) }
+      ? {
+          ...state.reply,
+          sourceMsgId: sourceIdFor(state.reply),
+          replySourceMsgId: replySourceId(state.gen, state.reply.seq),
+        }
       : null,
     pending: state.pending
       ? {
@@ -267,7 +275,11 @@ export function readReplyReceipt(scope) {
           offset: state.pending.offset,
           hasReply: Boolean(state.pending.reply),
           reply: state.pending.reply
-            ? { ...state.pending.reply, sourceMsgId: state.pending.reply.clientMsgId || sequenceLabel(state.pending.reply.seq) }
+            ? {
+                ...state.pending.reply,
+                sourceMsgId: sourceIdFor(state.pending.reply),
+                replySourceMsgId: replySourceId(state.gen, state.pending.reply.seq),
+              }
             : null,
         }
       : null,

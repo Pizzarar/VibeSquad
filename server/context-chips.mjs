@@ -23,16 +23,16 @@ export function usesContextChips(teamId, laneId, teamsConfig) {
 }
 
 function latestOwnerCommitment(commitments) {
-  const valid = commitments.filter((c) => c && typeof c === "object");
-  if (!valid.length) return null;
-  const roots = valid.filter((c) => !c.parentId);
-  const pool = roots.length ? roots : valid;
-  let newest = pool[0];
-  for (let i = 1; i < pool.length; i++) {
-    const cur = pool[i];
-    if (cmp(String(cur.createdAt ?? ""), String(newest.createdAt ?? "")) >= 0) {
-      newest = cur;
-    }
+  const ownerIntakes = commitments.filter(
+    (c) => c && typeof c === "object" && c.origin === "owner-intake",
+  );
+  if (!ownerIntakes.length) return null;
+  let newest = ownerIntakes[0];
+  for (let i = 1; i < ownerIntakes.length; i++) {
+    const cur = ownerIntakes[i];
+    const order = cmp(String(cur.createdAt ?? ""), String(newest.createdAt ?? ""))
+      || cmp(String(cur.id ?? ""), String(newest.id ?? ""));
+    if (order > 0) newest = cur;
   }
   return newest;
 }
@@ -51,7 +51,7 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
 
   const newestOwner = latestOwnerCommitment(commitments);
   const isNewestAsk = (c) => {
-    if (!newestOwner) return false;
+    if (!newestOwner || c.origin !== "owner-intake") return false;
     if (newestOwner.sourceMsgId && c.sourceMsgId) {
       return c.sourceMsgId === newestOwner.sourceMsgId;
     }
