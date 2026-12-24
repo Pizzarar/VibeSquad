@@ -1767,7 +1767,8 @@ async function handleBrainstormSummary(req, res, rootDir) {
       const teamId = q.get("teamId") || q.get("team") || "";
       const s = readBrainstormSummary(lane, rootDir, { teamId });
       // A named project only ever gets its own folder, even when the lane id belongs to another one.
-      const cwd = teamId ? projectWorkingDir(teamId, s.laneId, rootDir) : laneWorkingDir("", s.laneId, rootDir);
+      // Pass the lane as asked: s.laneId was looked up across all projects and may be another project's.
+      const cwd = teamId ? projectWorkingDir(teamId, lane, rootDir) : laneWorkingDir("", s.laneId, rootDir);
       // cwd: the folder a never-spawned lane (a Squad hub with no agents yet) starts in; null when the registry names none that exists.
       // idea-249 M2: the lane cwd is a host path: the owner's UI only (s.path is repo-relative and stays).
       return sendFor(req, res, 200, { ok: true, laneId: s.laneId, path: s.path, content: s.content, revision: contentRevision(s.content), cwd }, rootDir);
