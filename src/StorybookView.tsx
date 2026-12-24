@@ -2156,18 +2156,33 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
 
   // Esc = Back (UX R19 M3). Capture phase + preventDefault so App's Esc → Squads Home handler skips it; an open card takes Esc first.
   const cardOpen = card.node != null;
+  // New-look station: Esc closes the Views menu, then goes from the tabs to the story map. While either is left to do, the root and the
+  // toolbar (portaled outside it) carry data-owns-escape, so the station strip's own Esc leaves the key to us; after that it closes the station.
+  const ownsEscape = inStation && (viewsOpen || mockView === "tabs");
+  const viewsBtnRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // The strip goes by where focus is, and a picked menu item, Back, or a disabled Refresh button drops focus to the page.
+    if (ownsEscape && (!document.activeElement || document.activeElement === document.body)) rootRef.current?.focus({ preventScroll: true });
+  }, [ownsEscape, viewsOpen, navView, navReady, busy]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || cardOpen) return;
       const t = e.target instanceof HTMLElement ? e.target : null;
       if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
       if (document.querySelector(".modal-back, [role='dialog']")) return;
+      if (inStation) {
+        if (!ownsEscape || !t?.closest("[data-owns-escape='storybook']")) return; // the station strip closes the station
+        e.preventDefault();
+        if (viewsOpen) { setViewsOpen(false); viewsBtnRef.current?.focus(); }
+        else pushNav({ view: "map" });
+        return;
+      }
       e.preventDefault();
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [cardOpen, onClose]);
+  }, [cardOpen, onClose, inStation, ownsEscape, viewsOpen, pushNav]);
 
   // Finding → quest step: scroll to the step's chip, focus it (which opens its card) and flash it (UX R18 m9).
   useEffect(() => {
@@ -2295,7 +2310,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     };
 
     const subbar = (
-      <div className="sb-mock-subbar">
+      <div className="sb-mock-subbar" data-owns-escape={ownsEscape ? "storybook" : undefined}>
         <div className="sb-mock-subbar-left">
           {!inMockFrame && (
             <button type="button" className="mock-t sb-mock-standalone-only" data-testid="sb-back" onClick={() => onClose()}>← Back</button>
@@ -2310,7 +2325,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             <button type="button" className="mock-t" data-testid="sb-mock-to-map" onClick={showMap}>← Story map</button>
           )}
           <div className="sb-mock-views-wrap">
-            <button type="button" className="mock-t" data-testid="sb-mock-views-btn" aria-expanded={viewsOpen} onClick={() => setViewsOpen(o => !o)}>Views ▾</button>
+            <button ref={viewsBtnRef} type="button" className="mock-t" data-testid="sb-mock-views-btn" aria-expanded={viewsOpen} onClick={() => setViewsOpen(o => !o)}>Views ▾</button>
             {viewsOpen && (
               <div className="sb-mock-views-menu" role="menu" aria-label="Storybook views" data-testid="sb-mock-views-menu">
                 <button type="button" role="menuitem" className="mock-t" aria-current={mockView === "map" ? "true" : undefined} onClick={() => { setViewsOpen(false); showMap(); }}>Story map</button>
@@ -2341,7 +2356,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     );
 
     return (
-      <section ref={rootRef} className={inMockFrame ? "sb-root sb-mock-win" : "sb-root sb-mock-win mock-win"} data-testid="storybook-view" data-skin-view="final-mock" aria-label={`Storybook: ${name}`}>
+      <section ref={rootRef} className={inMockFrame ? "sb-root sb-mock-win" : "sb-root sb-mock-win mock-win"} data-testid="storybook-view" data-skin-view="final-mock" aria-label={`Storybook: ${name}`}
+        data-owns-escape={ownsEscape ? "storybook" : undefined} tabIndex={inStation ? -1 : undefined} style={inStation ? { outline: "none" } : undefined}>
         {!inMockFrame && (
           <header className="mock-ramp sb-mock-ramp">
             <span className="mock-px sb-mock-ramp-title">{name ? `Storybook: ${name}` : "Storybook"}</span>

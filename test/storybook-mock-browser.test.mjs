@@ -637,3 +637,36 @@ test("B10 Storybook station: Back walks the Storybook views, story map included,
     assert.deepEqual(pageErrors, []);
   });
 });
+
+test("B10 Storybook station: Esc closes the Views menu, then returns to the story map, then leaves", { skip }, async t => {
+  await openStorybookPage(t, {}, async ({ page, pageErrors }) => {
+    const menu = page.getByTestId("sb-mock-views-menu");
+    await page.getByTestId("sb-mock-map").waitFor();
+    await page.getByTestId("sb-mock-views-btn").click();
+    await menu.waitFor();
+    await page.keyboard.press("Escape");
+    await expectState(page, MAP, "Esc closes only the menu on the story map");
+
+    await openMockView(page, "items");
+    await page.getByTestId("sb-mock-views-btn").click();
+    await menu.waitFor();
+    await page.getByTestId("sb-mock-view-review").focus();
+    await page.keyboard.press("Escape");
+    await expectState(page, tabState("items"), "Esc closes only the menu in the tabs view");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "sb-mock-views-btn", "focus returns to the Views button");
+    await page.keyboard.press("Escape");
+    await expectState(page, MAP, "Esc in the tabs view returns to the story map");
+
+    // Right after picking a view, and after Back, nothing has been clicked inside the page yet: Esc must still go to the map.
+    await openMockView(page, "review");
+    await openMockView(page, "items");
+    await page.goBack();
+    await expectState(page, tabState("review"), "Back to Review");
+    await page.keyboard.press("Escape");
+    await expectState(page, MAP, "Esc after Back returns to the story map");
+
+    await page.keyboard.press("Escape");
+    await page.getByTestId("storybook-view").waitFor({ state: "detached" });
+    assert.deepEqual(pageErrors, []);
+  });
+});
