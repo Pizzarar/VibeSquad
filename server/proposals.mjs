@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { updateJsonFileSync } from "./file-lock.mjs";
 import { isValidObjectRef } from "./playable-store.mjs";
@@ -622,6 +622,7 @@ export function authorizeProposalBuild(teamId, laneId, input, actor, rootDir, ba
     const { revision, targetSha } = proposal;
     proposal.buildAuthorization = { revision, ...(targetSha && { targetSha }), authorizedAt: now,
       authorizedBy: owner, ...(note ? { note } : {}) };
+    delete proposal.landing;
   });
 }
 
@@ -632,6 +633,7 @@ export function revokeProposalBuild(teamId, laneId, input, actor, rootDir, baseD
     auth.revokedAt = now;
     auth.revokedBy = owner;
     if (note !== undefined) auth.note = note;
+    delete proposal.landing;
   });
 }
 
@@ -671,8 +673,8 @@ export function draftWavePromise(teamId, laneId, input, actor, rootDir, baseDir)
 /**
  * idea-3479: the landing lead (or the Overlord, or the owner) stamps an authorized Promise "landed" or "part-landed" with
  * the merge commit. The SHA must already be on the project's local origin/master (no fetch). Never inferred from merge
- * subjects or done work rows. The stamp binds the authorized revision: a re-authorized revision ignores it. Every stamp and
- * undo is kept in landingLog (who, when, sha, kind).
+ * subjects or done work rows. The stamp binds the authorized revision and is cleared on authorize or revoke so a redo at
+ * the same revision never inherits an old stamp. Every stamp and undo is kept in landingLog (who, when, sha, kind).
  */
 const LANDING_ROLES = Object.freeze(["lead"]);
 const LANDING_LOG_CAP = MAX_ITEMS_PER_PROPOSAL;
@@ -687,7 +689,11 @@ function assertLandingActor(actor) {
 
 /** Resolves sha to a full commit id when it is an ancestor of (or equal to) the local origin/master ref; null otherwise. */
 export function shaOnOriginMaster(repoDir, sha) {
-  const git = (...args) => spawnSync("git", ["-C", repoDir, ...args], { encoding: "utf8", windowsHide: true, timeout: 10000 });
+  let real;
+  try { real = realpathSync(repoDir); } catch { return null; }
+  const ceiling = dirname(real);
+  const env = ceiling !== real ? { ...process.env, GIT_CEILING_DIRECTORIES: ceiling } : process.env;
+  const git = (...args) => spawnSync("git", ["-C", real, ...args], { encoding: "utf8", windowsHide: true, timeout: 10000, env });
   const full = git("rev-parse", "--verify", "--quiet", `${sha}^{commit}`);
   if (full.status !== 0) return null;
   const commit = full.stdout.trim();
@@ -737,7 +743,7 @@ export function unlandProposal(teamId, laneId, input, actor, rootDir, baseDir) {
   }, { preserveRevision: true });
 }
 
-/** The stamp that applies now: only one made on the currently authorized revision. */
+/** The stamp that applies now: only one made on the currently authorized revision (also cleared on authorize/revoke). */
 export function currentLanding(proposal) {
   const landing = proposal?.landing;
   if (!landing || proposalBuildAuthState(proposal) !== "authorized") return null;

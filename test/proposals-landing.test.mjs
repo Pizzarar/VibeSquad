@@ -2,11 +2,13 @@
 import "./setup/hermetic.mjs";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const root = mkdtempSync(join(tmpdir(), "vs-landing-"));
 const repo = mkdtempSync(join(tmpdir(), "vs-landing-repo-"));
@@ -117,6 +119,77 @@ test("re-authorization at a new revision ignores the old stamp", () => {
   assert.equal(proposals.currentLanding(proposals.readLaneProposals("alpha", "ui", repo, repo).proposals.find(x => x.id === "reauth")), null);
 });
 
+test("revoke and re-authorize at the same revision clears the old stamp so the redo returns to Coming", () => {
+  authorized("same-rev");
+  land("same-rev");
+  assert.equal(find("same-rev").state, "landed");
+  assert.equal(slotFor(find("same-rev")), undefined);
+  const revoked = proposals.revokeProposalBuild("alpha", "ui", { proposalId: "same-rev" }, owner, repo, repo).proposal;
+  assert.equal(revoked.landing, undefined);
+  assert.equal(proposals.currentLanding(revoked), null);
+  assert.equal(revoked.landingLog.length, 1);
+  assert.equal(revoked.landingLog[0].action, "land");
+  const reauthed = proposals.authorizeProposalBuild("alpha", "ui", { proposalId: "same-rev", revision: 1 }, owner, repo, repo).proposal;
+  assert.equal(reauthed.revision, 1);
+  assert.equal(reauthed.landing, undefined);
+  assert.equal(proposals.currentLanding(reauthed), null);
+  const p = find("same-rev");
+  assert.equal(p.revision, 1);
+  assert.equal(p.state, "awaiting-start");
+  assert.equal(p.landedSha, undefined);
+  assert.equal(slotFor(p).label, "Authorized");
+  // Also direct re-authorize at the same revision without revoking first.
+  land("same-rev", { part: true });
+  assert.equal(find("same-rev").state, "part-landed");
+  const direct = proposals.authorizeProposalBuild("alpha", "ui", { proposalId: "same-rev", revision: 1 }, owner, repo, repo).proposal;
+  assert.equal(direct.landing, undefined);
+  assert.equal(find("same-rev").state, "awaiting-start");
+  assert.deepEqual(direct.landingLog.map(e => [e.action, e.kind, e.revision]),
+    [["land", "landed", 1], ["land", "part-landed", 1]]);
+});
+
+test("landingLog caps at MAX_ITEMS_PER_PROPOSAL keeping the newest entries", () => {
+  authorized("logcap");
+  const total = proposals.MAX_ITEMS_PER_PROPOSAL + 5;
+  for (let i = 0; i < total; i++) {
+    land("logcap", { part: i % 2 === 1 });
+  }
+  proposals.unlandProposal("alpha", "ui", { proposalId: "logcap" }, owner, repo, repo);
+  const stored = proposals.readLaneProposals("alpha", "ui", repo, repo).proposals.find(p => p.id === "logcap");
+  assert.equal(stored.landingLog.length, proposals.MAX_ITEMS_PER_PROPOSAL);
+  assert.equal(stored.landingLog.at(-1).action, "unland");
+  // Last 2 entries before unland were i=total-2 (53, part-landed) and i=total-1 (54, landed).
+  assert.equal(stored.landingLog.at(-2).kind, (total - 1) % 2 === 1 ? "part-landed" : "landed");
+  assert.equal(stored.landingLog.at(-3).kind, (total - 2) % 2 === 1 ? "part-landed" : "landed");
+  // First retained entry corresponds to i=6 (total=55 + 1 unland = 56, drop oldest 6).
+  assert.equal(stored.landingLog[0].action, "land");
+  assert.equal(stored.landingLog[0].kind, 6 % 2 === 1 ? "part-landed" : "landed");
+});
+
+test("missing origin/master and nested non-git directories do not resolve or walk up", () => {
+  const noOrigin = mkdtempSync(join(tmpdir(), "vs-landing-noorigin-"));
+  const g = (...args) => execFileSync("git", ["-C", noOrigin, ...args], { encoding: "utf8",
+    env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
+  g("init", "-q", "-b", "master");
+  g("commit", "-q", "--allow-empty", "-m", "only local");
+  const localCommit = g("rev-parse", "HEAD");
+  assert.equal(proposals.shaOnOriginMaster(noOrigin, localCommit), null);
+  proposals.upsertProposal("alpha", "ui", { id: "no-origin", title: "no-origin", promise }, owner, noOrigin, noOrigin);
+  proposals.authorizeProposalBuild("alpha", "ui", { proposalId: "no-origin", revision: 1 }, owner, noOrigin, noOrigin);
+  assert.throws(
+    () => proposals.landProposal("alpha", "ui", { proposalId: "no-origin", sha: localCommit }, lead, noOrigin, noOrigin),
+    e => e.code === "PROPOSAL_LANDING_NOT_ON_MASTER" && e.statusCode === 409,
+  );
+  assert.equal(proposals.readLaneProposals("alpha", "ui", noOrigin, noOrigin).proposals.find(p => p.id === "no-origin").landing, undefined);
+
+  // Real repo root works, nested non-git dir inside it must not walk up to parent repo.
+  assert.equal(proposals.shaOnOriginMaster(repo, merged), merged);
+  const nested = join(repo, "nested-no-git");
+  mkdirSync(nested, { recursive: true });
+  assert.equal(proposals.shaOnOriginMaster(nested, merged), null);
+  assert.equal(proposals.shaOnOriginMaster(join(repo, "does-not-exist"), merged), null);
+});
+
 test("only an authorized Promise lands; a worker or Buddy actor is refused", () => {
   proposals.upsertProposal("alpha", "ui", { id: "draft", title: "draft", promise }, owner, repo, repo);
   assert.throws(() => land("draft"), e => e.code === "PROPOSAL_NOT_AUTHORIZED");
@@ -167,6 +240,12 @@ test("HTTP: worker and Buddy refused; lead and Overlord stamp; owner unlands", a
   assert.equal(undo.status, 200, JSON.stringify(undo.json));
   assert.equal(undo.json.landing, null);
   assert.deepEqual(undo.json.proposal.landingLog.map(e => e.action), ["land", "land", "unland"]);
+  const logLines = readFileSync(join(process.env.VIBESQUAD_HOME, "logs", "alpha--ui.jsonl"), "utf8")
+    .trim().split("\n").map(line => JSON.parse(line)).filter(e => e.refs?.includes("proposal:http"));
+  assert.deepEqual(logLines.map(e => [e.agent, e.type]), [["lead", "metric"], ["hub", "metric"], ["you", "you"]]);
+  assert.match(logLines[0].text, /stamped part-landed/);
+  assert.match(logLines[1].text, /stamped landed/);
+  assert.match(logLines[2].text, /unland/);
 });
 
 test("CLI parses vs proposal landed --sha --part and unland", async () => {
@@ -174,4 +253,38 @@ test("CLI parses vs proposal landed --sha --part and unland", async () => {
   const f = parseArgs(["proposal", "landed", "p1", "--sha", merged, "--part", "--lane", "ui"]);
   assert.deepEqual([f._, f.sha, f.part, f.lane], [["proposal", "landed", "p1"], merged, true, "ui"]);
   assert.deepEqual(parseArgs(["proposal", "unland", "p1"])._, ["proposal", "unland", "p1"]);
+});
+
+test("CLI vs proposal landed and unland work end to end against the API", async () => {
+  authorized("cli-e2e");
+  const cli = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
+  const exec = promisify(execFile);
+  const run = (args, caller = {}) => exec(process.execPath, [cli, "proposal", ...args], {
+    cwd: root,
+    env: { ...process.env, VIBESQUAD_PORT: String(server.address().port), ...caller },
+    timeout: 10_000,
+  });
+  const leadEnv = { VS_AGENT_ID: "lead", VS_AGENT_TOKEN: "good" };
+  const workerEnv = { VS_AGENT_ID: "worker", VS_AGENT_TOKEN: "good" };
+
+  await assert.rejects(
+    run(["landed", "cli-e2e", "--sha", merged, "--lane", "ui", "--team", "alpha"], workerEnv),
+    e => e.code === 1 && /403:/.test(e.stderr),
+  );
+  await assert.rejects(
+    run(["landed", "cli-e2e", "--sha", unmerged, "--lane", "ui", "--team", "alpha"], leadEnv),
+    e => e.code === 1 && /409:/.test(e.stderr) && /not on origin\/master/.test(e.stderr),
+  );
+  const partOut = JSON.parse((await run(["landed", "cli-e2e", "--sha", merged, "--part", "--lane", "ui", "--team", "alpha", "--json"], leadEnv)).stdout);
+  assert.equal(partOut.ok, true);
+  assert.equal(partOut.landing.kind, "part-landed");
+  assert.equal(partOut.landing.sha, merged);
+
+  const landed = await run(["landed", "cli-e2e", "--sha", merged, "--lane", "ui", "--team", "alpha"], leadEnv);
+  assert.match(landed.stdout, new RegExp(`Stamped cli-e2e landed at ${merged.slice(0, 12)} \\(revision 1\\)`));
+  assert.equal(find("cli-e2e").state, "landed");
+
+  const cleared = await run(["unland", "cli-e2e", "--lane", "ui", "--team", "alpha"]);
+  assert.match(cleared.stdout, /Cleared the landing stamp on cli-e2e/);
+  assert.equal(find("cli-e2e").state, "awaiting-start");
 });
