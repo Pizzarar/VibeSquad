@@ -2535,14 +2535,16 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
       }
     }
     const makeServerSpawnWorker = (backend) => opts.spawnWorker ?? (async (args) => {
-      const { VS_TOOLS } = await import("./mcp/tools.mjs");
-      return VS_TOOLS.spawn_worker.run({
-        backend,
+      const { VS_TOOLS, createContext } = await import("./mcp/tools.mjs");
+      const env = opts.homeDir ? { ...process.env, VIBESQUAD_HOME: opts.homeDir } : process.env;
+      const ctx = createContext({
+        env,
         rootDir,
-        env: process.env,
         cwd: args.cwd ?? rootDir,
         identity: { team: args.labels?.team, lane: args.labels?.lane },
-      }, args);
+        withBackend: (_, fn) => fn(backend),
+      });
+      return VS_TOOLS.spawn_worker.run(ctx, args);
     });
     const resolvedBootId = typeof opts.getBootId === "function" ? opts.getBootId() : opts.bootId;
     const waveOpts = {
@@ -2636,12 +2638,19 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
           if (d?.attempts?.at(-1)?.id !== body.attempt) {
             return sendJson(res, 409, { ok: false, code: "DISPATCH_STALE", error: "DISPATCH_STALE" });
           }
-          const r = await scheduler.resetDispatch(workId, body.attempt, {
-            ...deps,
-            manageSlots: false,
-            ...(opts.teamsConfig ? { teamsConfig: opts.teamsConfig } : {}),
-          });
-          return sendFor(req, res, 200, r, rootDir);
+          try {
+            const r = await scheduler.resetDispatch(workId, body.attempt, {
+              ...deps,
+              manageSlots: false,
+              ...(opts.teamsConfig ? { teamsConfig: opts.teamsConfig } : {}),
+            });
+            return sendFor(req, res, 200, r, rootDir);
+          } catch (e) {
+            if (e?.status === 409 && e?.spawnRefused && typeof e?.code === "string") {
+              return sendJson(res, 409, { ok: false, code: e.code, error: String(e.message ?? e.code) });
+            }
+            throw e;
+          }
         }
         if (body.model || body.provider) return sendJson(res, 400, { ok: false, error: "scheduler dispatch does not accept routing overrides" });
         const cwd = typeof rawBody.cwd === "string" ? rawBody.cwd : "";

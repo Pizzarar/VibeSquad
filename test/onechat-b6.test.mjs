@@ -2,6 +2,8 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,9 +12,11 @@ import { createWork, dispatchUnit, getWork, holdHere, resetDispatch, schedulerSt
 import { upsertProposal, authorizeProposalBuild, recordProposalChoice } from "../server/proposals.mjs";
 import { commandScheduler, parseArgs } from "../cli/vs.mjs";
 import { withDispatchSlot } from "../cli/slot-pool.mjs";
-import { ensureLocalToken } from "../server/local-token.mjs";
+import { getLocalToken } from "../server/auth.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { createContext } from "../server/mcp/tools.mjs";
 import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
+import { blockAllFetch, makeNo4180Fetch } from "./fixtures/no-4180-fetch.mjs";
 import { upstreamRespawnPlan } from "../server/hooks/agent-duties.ts";
 import { AGY_CLAUDE_TOP_MODEL } from "../server/model-ids.mjs";
 import { GROK_SUB_POOL } from "../server/provider-registry.mjs";
@@ -21,6 +25,24 @@ const project = "studio", lane = "draw";
 const owner = { kind: "owner", id: "owner" };
 const promise = { kind: "deliver", direction: "Draw menu", accountableLead: "lead",
   acceptanceScene: "Open", completionCondition: "Renders", spendingLimit: { maxTokens: 10 } };
+
+async function startTestServer(t, { rootDir, homeDir, backend, spawnWorker, appendLog, releaseWorkersFn }) {
+  const token = getLocalToken();
+  writeFileSync(join(homeDir, "local-token"), token + "\n", { mode: 0o600 });
+  const api = createVibesquadMiddleware(rootDir, {
+    homeDir,
+    backend,
+    ...(spawnWorker ? { spawnWorker } : {}),
+    appendLog: appendLog ?? (() => {}),
+    releaseWorkersFn: releaseWorkersFn ?? (() => {}),
+  });
+  const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const port = server.address().port;
+  return { port, fetch: makeNo4180Fetch(port) };
+}
 
 async function fixture({ mainline = false, riskyPath = false } = {}) {
   const homeDir = mkdtempSync(join(tmpdir(), "unit-"));
@@ -322,19 +344,24 @@ test("concurrent dispatch cannot launch or retire another caller's reservation",
   assert.deepEqual(f.calls.map(a => a.profile), ["Implement", "Review"]);
 });
 
-for (const stopped of ["closed", "error"]) test(`owner reset refuses running, accepts ${stopped} once and retains the grant's retry cap`, async () => {
+for (const stopped of ["closed", "error"]) test(`owner reset refuses running, accepts ${stopped} once and retains the grant's retry cap`, async t => {
   const f = await fixture();
   f.answer = () => "PASS 0/0/0 " + f.git("rev-parse", "HEAD");
   await assert.rejects(f.dispatch(), { code: "STALE_VERDICT" });
   const attempt = f.work().dispatch.attempts.at(-1).id;
-  const env = { VIBESQUAD_HOME: f.opts.homeDir, VIBESQUAD_TEST_LOCK_DIR: join(f.opts.homeDir, "locks") };
-  ensureLocalToken(join(f.opts.homeDir, "local-token"));
+  let status = "running";
+  const { port, fetch: guardedFetch } = await startTestServer(t, {
+    rootDir: f.opts.rootDir,
+    homeDir: f.opts.homeDir,
+    backend: { listAgents: async () => [{ id: "rn-2", status }] },
+    appendLog: f.opts.appendLog,
+    releaseWorkersFn: f.opts.releaseWorkersFn,
+  });
+  const env = { VIBESQUAD_HOME: f.opts.homeDir, VIBESQUAD_PORT: String(port), VIBESQUAD_TEST_LOCK_DIR: join(f.opts.homeDir, "locks") };
   const flags = parseArgs(["scheduler", "work", "reset-dispatch", f.workId, "--attempt", attempt]);
   flags._.shift();
-  let status = "running";
-  const reset = () => commandScheduler(flags, { env, rootDir: f.opts.rootDir, withBackend: (_, fn) =>
-    fn({ listAgents: async () => [{ id: "rn-2", status }] }) });
-  await assert.rejects(commandScheduler(flags, { env: { ...env, VS_AGENT_ID: "rn-test" } }), /owner verb/);
+  const reset = () => commandScheduler(flags, { env, rootDir: f.opts.rootDir, fetch: guardedFetch });
+  await assert.rejects(commandScheduler(flags, { env: { ...env, VS_AGENT_ID: "rn-test" }, fetch: guardedFetch }), /owner verb/);
   await assert.rejects(reset(), { code: "DISPATCH_BUSY" });
   status = stopped;
   assert.equal(await reset(), 0);
@@ -350,17 +377,23 @@ for (const stopped of ["closed", "error"]) test(`owner reset refuses running, ac
   assert.equal(f.work().verificationSha, null);
 });
 
-test("CLI dispatch requires owner, rejects parallel checkout use and runs the live gate on replay", async () => {
+test("CLI dispatch requires owner, rejects parallel checkout use and runs the live gate on replay", async t => {
   const f = await fixture();
-  const env = { VIBESQUAD_HOME: f.opts.homeDir, VIBESQUAD_TEST_LOCK_DIR: join(f.opts.homeDir, "locks") };
-  ensureLocalToken(join(f.opts.homeDir, "local-token"));
+  const { port, fetch: guardedFetch } = await startTestServer(t, {
+    rootDir: f.opts.rootDir,
+    homeDir: f.opts.homeDir,
+    backend: { ...f.opts.backend, hookHost: () => ({}) },
+    spawnWorker: f.opts.spawnWorker,
+    appendLog: f.opts.appendLog,
+    releaseWorkersFn: f.opts.releaseWorkersFn,
+  });
+  const env = { VIBESQUAD_HOME: f.opts.homeDir, VIBESQUAD_PORT: String(port), VIBESQUAD_TEST_LOCK_DIR: join(f.opts.homeDir, "locks") };
   const flags = parseArgs(["scheduler", "work", "dispatch", f.workId, "--cwd", f.cwd, "--target-branch", "feature", "--json"]);
   flags._.shift();
-  await assert.rejects(commandScheduler(flags, { env: { ...env, VS_AGENT_ID: "rn-test" } }), /owner verb/);
+  await assert.rejects(commandScheduler(flags, { env: { ...env, VS_AGENT_ID: "rn-test" }, fetch: guardedFetch }), /owner verb/);
   const receipt = await f.dispatch();
   let out = "";
-  const cli = () => commandScheduler(flags, { env, rootDir: f.opts.rootDir,
-    withBackend: (_, fn) => fn({ ...f.opts.backend, hookHost: () => ({}) }) }, line => { out += line; });
+  const cli = () => commandScheduler(flags, { env, rootDir: f.opts.rootDir, fetch: guardedFetch }, line => { out += line; });
   await withDispatchSlot(f.cwd, () => assert.rejects(cli(), { code: "DISPATCH_BUSY" }), env);
   assert.equal(await cli(), 0);
   assert.deepEqual(JSON.parse(out), receipt);
@@ -380,7 +413,6 @@ for (const mode of ["normal", "tierA", "riskyPath"]) test(`owner CLI binds the $
     process.env[k] = v;
     t.after(() => { if (prior == null) delete process.env[k]; else process.env[k] = prior; });
   }
-  ensureLocalToken();
   const before = new Map();
   const { createPlugin } = await import("../server/hooks/agent-duties.ts?b6-" + mode);
   // A fresh Grok reading keeps quota spill from reranking the independent Claude reviewer.
@@ -412,7 +444,14 @@ for (const mode of ["normal", "tierA", "riskyPath"]) test(`owner CLI binds the $
       return a;
     },
   };
-  const ctx = createContext({ env, rootDir: f.opts.rootDir, withBackend: (_, fn) => fn(backend), writeLog() {} });
+  const { port, fetch: guardedFetch } = await startTestServer(t, {
+    rootDir: f.opts.rootDir,
+    homeDir: f.opts.homeDir,
+    backend,
+    appendLog: f.opts.appendLog,
+    releaseWorkersFn: f.opts.releaseWorkersFn,
+  });
+  const ctx = createContext({ env: { ...env, VIBESQUAD_PORT: String(port) }, rootDir: f.opts.rootDir, fetch: guardedFetch, writeLog() {} });
   const flags = parseArgs(["scheduler", "work", "dispatch", f.workId, "--cwd", f.cwd, "--target-branch", "feature",
     ...(mode === "tierA" ? ["--stakes", "tierA-invariant", "--stakes-reason", "state machine"] : [])]);
   flags._.shift();
@@ -473,4 +512,24 @@ test("a capped route cannot silently substitute a provider on a scheduler attemp
     "vs.scheduler-attempt": "pending", "vs.route-override": "provider=claude model=claude-opus-5-5" };
   const config = { cwd: process.env.VIBESQUAD_HOME, provider: "claude", model: "claude-opus-5-5" };
   await assert.rejects(inspectSpawn(before.get("agent.create"), { config, labels }), { code: "DISPATCH_FAILOVER" });
+});
+
+test("4180 guard rejects port 4180 and missing VIBESQUAD_PORT before any request reaches the live server", async () => {
+  assert.throws(() => makeNo4180Fetch(4180), /must be an ephemeral non-4180 port/);
+  const guarded = makeNo4180Fetch(54321);
+  assert.throws(() => guarded("http://127.0.0.1:4180/__vibesquad/scheduler/status"), /blocked request to live server port 4180/);
+  const flags = parseArgs(["scheduler", "status"]);
+  flags._.shift();
+  await assert.rejects(
+    commandScheduler(flags, { env: { VIBESQUAD_HOME: process.env.VIBESQUAD_HOME }, fetch: guarded }),
+    /TEST_GUARD_BLOCKED_4180/,
+  );
+  await assert.rejects(
+    commandScheduler(flags, { env: { VIBESQUAD_HOME: process.env.VIBESQUAD_HOME, VIBESQUAD_PORT: "4180" }, fetch: guarded }),
+    /TEST_GUARD_BLOCKED_4180/,
+  );
+  await assert.rejects(
+    commandScheduler(flags, { env: { VS_AGENT_ID: "rn-test" }, fetch: blockAllFetch }),
+    /owner verb/,
+  );
 });

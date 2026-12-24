@@ -206,7 +206,11 @@ function postAsCaller(ctx, route, body, timeoutMs) {
 
 async function readVsServerJson(r) {
   const json = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(`${r.status}: ${json?.error ?? `server answered ${r.status}`}`), { status: r.status, body: json });
+  if (!r.ok) throw Object.assign(new Error(`${r.status}: ${json?.error ?? `server answered ${r.status}`}`), {
+    status: r.status,
+    body: json,
+    ...(typeof json?.code === "string" && json.code ? { code: json.code } : {}),
+  });
   return json;
 }
 

@@ -45,6 +45,8 @@ import { LOCAL_TOKEN_HEADER, localTokenPath, readLocalToken } from "../server/lo
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { commandScheduler, parseArgs } from "../cli/vs.mjs";
+import { authorizeProposalBuild, upsertProposal } from "../server/proposals.mjs";
+import { makeNo4180Fetch } from "./fixtures/no-4180-fetch.mjs";
 import { waveFixture, WAVE_PROJECT } from "../scripts/wave-loop-scenario.mjs";
 import {
   checkActiveCapacity,
@@ -1480,7 +1482,8 @@ async function startDispatchTestServer(t, { repoDir, homeDir, teamsConfig, autho
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
-  return { port: server.address().port, token };
+  const port = server.address().port;
+  return { port, token, fetch: makeNo4180Fetch(port) };
 }
 
 async function seedMigratedStaleOkFixture(t) {
@@ -1953,7 +1956,7 @@ test("H1-matrix(http): HTTP POST /work/:id/dispatch refuses superseded and stale
 test("H1-matrix(cli): CLI vs scheduler work dispatch and wave tick refuse missing-ok, stale-ok, and superseded/stale-epoch wave rows over HTTP", async (t) => {
   const { repoDir, homeDir, unitCwd, opts, workId, runId } = await seedMigratedStaleOkFixture(t);
   let spawnCount = 0;
-  const { port, token } = await startDispatchTestServer(t, {
+  const { port, fetch: guardedFetch } = await startDispatchTestServer(t, {
     repoDir,
     homeDir,
     teamsConfig: opts.teamsConfig,
@@ -1963,6 +1966,7 @@ test("H1-matrix(cli): CLI vs scheduler work dispatch and wave tick refuse missin
   const cliCtx = {
     env: { VIBESQUAD_HOME: homeDir, VIBESQUAD_PORT: String(port) },
     rootDir: repoDir,
+    fetch: guardedFetch,
   };
   const runCli = async (...argv) => {
     const flags = parseArgs(["scheduler", ...argv, "--json"]);
@@ -2238,4 +2242,250 @@ test("H1-matrix(tick): tick refuses superseded or stale-epoch running unit befor
   assert.equal(out.ok, false);
   assert.equal(out.code, "WAVE_WORK_SUPERSEDED");
   assert.equal(spawnCount, 0);
+});
+
+test("real-wiring(no opts.spawnWorker): HTTP work dispatch, wave tick, retry/resume spawn through createContext+VS_TOOLS.spawn_worker; missing/stale/superseded/stale-epoch refuse with 0 spawns", async (t) => {
+  // Build an outermost-only fake runner backend (only createAgent/listAgents/waitForFinish/fetchAgentTimeline/hookHost).
+  // No opts.spawnWorker and no waveBackend.dispatch are injected: requests traverse createVibesquadMiddleware ->
+  // makeServerSpawnWorker -> createContext -> VS_TOOLS.spawn_worker.run -> backend.createAgent.
+  function makeRealWiringEnv(t, { failFirstReview = false, interruptRetryWait = false } = {}) {
+    const fx = makeFixture(t);
+    const { dir, homeDir, repoDir, unitCwd, baseSha, opts } = fx;
+    const token = getLocalToken();
+    writeFileSync(localTokenPath(homeDir), token + "\n", { mode: 0o600 });
+    writeFileSync(path.join(homeDir, "teams.json"), JSON.stringify(opts.teamsConfig));
+    writeFileSync(path.join(repoDir, ".git/info/exclude"), "/docs/lanes/\n");
+    const owner = { kind: "owner", id: "owner" };
+    const proposalId = PROMISE_REF.replace(/^proposal:/, "");
+    upsertProposal(PROJECT, LANE, {
+      id: proposalId,
+      title: "Wave w1 unit u1",
+      promise: {
+        kind: "deliver",
+        direction: "Build wave w1",
+        accountableLead: "lead",
+        acceptanceScene: "Passes",
+        completionCondition: "Merged",
+        spendingLimit: { maxTokens: 10 },
+      },
+    }, owner, repoDir);
+    authorizeProposalBuild(PROJECT, LANE, {
+      proposalId,
+      revision: 1,
+      targetSha: baseSha,
+    }, owner, repoDir);
+
+    const spawns = [];
+    const agents = new Map();
+    let reviewCount = 0;
+    let interrupted = false;
+
+    const backend = {
+      hookHost: async () => ({}),
+      listAgents: async () => [...agents.values()].map(a => ({ status: "idle", ...a })),
+      createAgent: async ({ config, labels }) => {
+        spawns.push({ profile: labels?.profile, cwd: config?.cwd, labels: { ...labels } });
+        const id = `fake-rn-${spawns.length}`;
+        const writer = labels?.profile === "Implement";
+        if (writer) {
+          git(config.cwd, "commit", "-qm", `unit-commit-${spawns.length}`, "--allow-empty");
+        }
+        const agent = {
+          id,
+          status: "idle",
+          labels: { ...labels, role: "worker" },
+          provider: writer ? "codex" : "claude",
+          model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+          cwd: config?.cwd,
+        };
+        agents.set(id, agent);
+        return agent;
+      },
+      waitForFinish: async (id) => {
+        const agent = agents.get(id);
+        if (interruptRetryWait && !interrupted && agent.labels.profile === "Implement" && spawns.length >= 3) {
+          interrupted = true;
+          throw new Error("connection lost during retry wait");
+        }
+        return { status: "idle", agent };
+      },
+      fetchAgentTimeline: async (id) => {
+        const agent = agents.get(id);
+        const range = `${agent.labels["vs.review-base"]}..${agent.labels["vs.review-tip"]}`;
+        let text = `PASS 0/0/0 ${range}`;
+        if (agent.labels.profile === "Review") {
+          reviewCount++;
+          if (failFirstReview && reviewCount === 1) text = `FAIL 1/0/0 ${range}\nNeeds fix`;
+        }
+        return { entries: [{ item: { type: "assistant_message", text } }] };
+      },
+    };
+
+    const waveBackend = {
+      createWorktree: ({ branch, base }) => {
+        const wt = path.join(dir, `wt-tick-${branch.replace(/[^a-zA-Z0-9_-]/g, "_")}`);
+        git(repoDir, "worktree", "add", "-b", branch, wt, base);
+        return { path: wt };
+      },
+      removeWorktree: () => {},
+    };
+
+    const api = createVibesquadMiddleware(repoDir, {
+      homeDir,
+      bootId: "boot-real-wiring",
+      teamsConfig: opts.teamsConfig,
+      authorizePromiseFn: opts.authorizePromiseFn,
+      backend,
+      waveBackend,
+      appendLog: () => {},
+      releaseWorkersFn: () => {},
+      // Deliberately NO spawnWorker override: exercises real makeServerSpawnWorker -> createContext -> VS_TOOLS.spawn_worker.run.
+    });
+    const server = http.createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+    return (async () => {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      t.after(() => server.close());
+      const port = server.address().port;
+      const guardedFetch = makeNo4180Fetch(port);
+      const post = (route, body = {}) => guardedFetch(`http://127.0.0.1:${port}/__vibesquad/scheduler${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", [LOCAL_TOKEN_HEADER]: token },
+        body: JSON.stringify(body),
+      });
+      return { fx, port, token, spawns, agents, post, guardedFetch };
+    })();
+  }
+
+  // 1) Real HTTP `work dispatch` spawns Implement + Review via createContext + VS_TOOLS.spawn_worker.run.
+  {
+    const { fx, spawns, post } = await makeRealWiringEnv(t);
+    const { runId, work } = await seedWaveAndUnit(fx.opts, fx.baseSha, { bindEpoch: 1 });
+    const res = await post(`/work/${work.workId}/dispatch`, {
+      cwd: fx.unitCwd,
+      targetBranch: INTEGRATION,
+      runId,
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(body));
+    assert.deepEqual(spawns.map(s => s.profile), ["Implement", "Review"]);
+    assert.equal(body.reviewer, "fake-rn-2");
+  }
+
+  // 2) Real HTTP `wave tick` (no waveBackend.dispatch, no opts.spawnWorker) spawns Implement + Review and merges.
+  {
+    const { fx, spawns, post } = await makeRealWiringEnv(t);
+    const createRes = await post(`/waves/${PROJECT}/create`, {
+      wave: WAVE,
+      project: PROJECT,
+      base: fx.baseSha,
+      integrationBranch: INTEGRATION,
+      units: [{
+        id: "u1",
+        lane: LANE,
+        branch: "wave/w1/u1-real-tick",
+        promiseRef: PROMISE_REF,
+        goal: "Real-wiring tick unit",
+      }],
+    });
+    assert.equal(createRes.status, 200, await createRes.clone().text());
+    const okRes = await post(`/waves/${PROJECT}/units/u1/ok`, { by: "owner", quote: "go real tick" });
+    assert.equal(okRes.status, 200, await okRes.clone().text());
+    const startRes = await post(`/waves/${PROJECT}/start`, {});
+    assert.equal(startRes.status, 200, await startRes.clone().text());
+
+    const tickRes = await post(`/waves/${PROJECT}/tick`, {});
+    const tickBody = await tickRes.json();
+    assert.equal(tickRes.status, 200, JSON.stringify(tickBody));
+    assert.equal(tickBody.ok, true, JSON.stringify(tickBody));
+    assert.deepEqual(spawns.map(s => s.profile), ["Implement", "Review"]);
+    assert.equal(readWave(PROJECT, fx.opts).units[0].status, "merged");
+  }
+
+  // 3) Real HTTP retry + resume: first Review FAILs -> retry Implement wait is interrupted -> second HTTP dispatch resumes & spawns final Review.
+  {
+    const { fx, spawns, post } = await makeRealWiringEnv(t, { failFirstReview: true, interruptRetryWait: true });
+    const { runId, work } = await seedWaveAndUnit(fx.opts, fx.baseSha, { bindEpoch: 1 });
+    const first = await post(`/work/${work.workId}/dispatch`, {
+      cwd: fx.unitCwd,
+      targetBranch: INTEGRATION,
+      retryCap: 1,
+      runId,
+    });
+    assert.equal(first.status, 500, "interrupted retry wait surfaces as error leaving pending retry attempt");
+    assert.deepEqual(spawns.map(s => s.profile), ["Implement", "Review", "Implement"]);
+
+    const resumed = await post(`/work/${work.workId}/dispatch`, {
+      cwd: fx.unitCwd,
+      targetBranch: INTEGRATION,
+      retryCap: 1,
+      runId,
+    });
+    const body = await resumed.json();
+    assert.equal(resumed.status, 200, JSON.stringify(body));
+    assert.deepEqual(spawns.map(s => s.profile), ["Implement", "Review", "Implement", "Review"]);
+    assert.equal(body.reviewer, "fake-rn-4");
+  }
+
+  // 4) Refusals through the same real HTTP server path: missing ok, stale ok (ownerOkStale + bad HMAC), superseded, stale-epoch -> 0 spawns.
+  const refusalCases = [
+    {
+      name: "missing-ok",
+      mutate: (state) => { state.waves[PROJECT].units[0].ownerOk = null; },
+      checkTickWaiting: true,
+    },
+    {
+      name: "stale-ok-flag",
+      mutate: (state) => { state.waves[PROJECT].units[0].ownerOkStale = true; },
+      checkTickWaiting: true,
+    },
+    {
+      name: "stale-ok-bad-hmac",
+      mutate: (state) => { state.waves[PROJECT].units[0].ownerOk = { ...state.waves[PROJECT].units[0].ownerOk, sig: "0".repeat(64) }; },
+      checkTickWaiting: true,
+    },
+    {
+      name: "superseded",
+      mutate: (state, workId) => { state.work[workId].superseded = true; },
+      expectedCode: "WAVE_WORK_SUPERSEDED",
+    },
+    {
+      name: "stale-epoch",
+      mutate: (state, _workId, token) => {
+        const w = state.waves[PROJECT];
+        const u = w.units[0];
+        u.bindEpoch = 2;
+        const ok = { by: "owner", at: "2026-12-24T00:00:05.000Z", quote: "ok epoch 2" };
+        u.ownerOk = { ...ok, sig: signWaveOwnerOk(token, w, u, ok) };
+      },
+      expectedCode: "WAVE_EPOCH_STALE",
+    },
+  ];
+
+  for (const rc of refusalCases) {
+    const { fx, token, spawns, post } = await makeRealWiringEnv(t);
+    const { runId, work } = await seedWaveAndUnit(fx.opts, fx.baseSha, { bindEpoch: 1 });
+    await mutateWave(`wave-real-refuse-${rc.name}`, PROJECT, fx.opts, (state) => {
+      rc.mutate(state, work.workId, token);
+    });
+
+    const dispRes = await post(`/work/${work.workId}/dispatch`, {
+      cwd: fx.unitCwd,
+      targetBranch: INTEGRATION,
+      runId,
+    });
+    const dispBody = await dispRes.json();
+    assert.equal(dispRes.status, 409, `${rc.name}: expected 409, got ${dispRes.status} ${JSON.stringify(dispBody)}`);
+    if (rc.expectedCode) {
+      assert.equal(dispBody.code, rc.expectedCode, `${rc.name}: expected code ${rc.expectedCode}, got ${JSON.stringify(dispBody)}`);
+    }
+    if (rc.checkTickWaiting) {
+      const tickRes = await post(`/waves/${PROJECT}/tick`, {});
+      const tickBody = await tickRes.json();
+      assert.equal(tickRes.status, 200, `${rc.name}: tick status ${JSON.stringify(tickBody)}`);
+      assert.equal(tickBody.idle, "no-runnable-unit", `${rc.name}: tick must stay idle`);
+      assert.ok(tickBody.events.some(e => e.event === "waiting-ok" && e.unit === "u1"), `${rc.name}: expected waiting-ok`);
+    }
+    assert.equal(spawns.length, 0, `${rc.name}: backend.createAgent must not be called`);
+  }
 });

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware, isGatedRead, agentWriteAllowed } from "../server/vibesquad-api.mjs";
 import { commandScheduler, parseArgs, KNOWN_VERBS } from "../cli/vs.mjs";
+import { blockAllFetch, makeNo4180Fetch } from "./fixtures/no-4180-fetch.mjs";
 
 test("owner-only scheduler HTTP and CLI round trips over loopback", async t => {
   const root = mkdtempSync(join(tmpdir(), "scheduler-api-"));
@@ -21,6 +22,7 @@ test("owner-only scheduler HTTP and CLI round trips over loopback", async t => {
   await once(server, "listening");
   t.after(() => server.close());
   const port = server.address().port;
+  const guardedFetch = makeNo4180Fetch(port);
   const path = "/__vibesquad/scheduler";
   const base = "http://127.0.0.1:" + port + path;
   const owner = { "x-vibesquad-token": getLocalToken(), "content-type": "application/json" };
@@ -48,13 +50,13 @@ test("owner-only scheduler HTTP and CLI round trips over loopback", async t => {
   assert.equal(conflict.status, 409);
   assert.equal((await conflict.json()).code, "IDEMPOTENCY_CONFLICT");
   assert.ok(KNOWN_VERBS.includes("scheduler"));
-  await assert.rejects(commandScheduler({ _: ["status"] }, { env: { VS_AGENT_ID: "rn-test" } }), /owner verb/);
+  await assert.rejects(commandScheduler({ _: ["status"] }, { env: { VS_AGENT_ID: "rn-test" }, fetch: blockAllFetch }), /owner verb/);
   const cli = async (...args) => {
     const flags = parseArgs(["scheduler", ...args, "--json"]);
     flags._.shift();
     let text = "";
     const env = { VIBESQUAD_HOME: process.env.VIBESQUAD_HOME, VIBESQUAD_PORT: port };
-    assert.equal(await commandScheduler(flags, { env }, s => { text += s; }), 0);
+    assert.equal(await commandScheduler(flags, { env, fetch: guardedFetch }, s => { text += s; }), 0);
     return JSON.parse(text);
   };
   assert.equal((await cli("status")).projects.site.posture, "maintain");
@@ -69,7 +71,7 @@ test("owner-only scheduler HTTP and CLI round trips over loopback", async t => {
   assert.equal((await cli("work", "show", workId)).work.nextAction, "build");
   for (const args of [["slots"], ["allocate"], ["caps"], ["work", "block", workId], ["work", "unblock", workId],
     ["work", "evidence-ready", workId]]) {
-    await assert.rejects(commandScheduler({ _: args }, { env: { VS_AGENT_ID: "rn-test" } }), /owner verb/);
+    await assert.rejects(commandScheduler({ _: args }, { env: { VS_AGENT_ID: "rn-test" }, fetch: blockAllFetch }), /owner verb/);
   }
   assert.equal((await cli("caps", "--spend-cap-usd", "5", "--idempotency-key", "budget")).config.spendCapUsd, 5);
   assert.equal((await cli("allocate")).slots[0].workId, workId);

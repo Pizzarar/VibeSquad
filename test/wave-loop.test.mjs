@@ -31,6 +31,7 @@ import { createWork, dispatchUnit, readSchedulerState, setControllerRun } from "
 import { FILE_LOCK_STALE_MS, withFileLock } from "../server/file-lock.mjs";
 import { patchTeamsRegistryAsync } from "../server/teams-file.mjs";
 import { commandScheduler, parseArgs } from "../cli/vs.mjs";
+import { blockAllFetch, makeNo4180Fetch } from "./fixtures/no-4180-fetch.mjs";
 import { AGENT_WRITE_ALLOWLIST, createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { acquireServerLock, getServerLockState } from "../server/serve.mjs";
@@ -62,7 +63,8 @@ async function startWaveApiServer(t, f, extraOpts = {}) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
-  return { port: server.address().port, server };
+  const port = server.address().port;
+  return { port, server, fetch: makeNo4180Fetch(port) };
 }
 
 const fixture = async (t, init = {}) => {
@@ -305,7 +307,7 @@ test("an agent-callable path cannot set ownerOk", async t => {
   // The owner CLI verb never runs from an agent shell.
   const flags = parseArgs(["scheduler", "wave", "ok", WAVE_PROJECT, "u1", "--quote", "go"]);
   flags._.shift();
-  await assert.rejects(commandScheduler(flags, { env: { VIBESQUAD_HOME: f.homeDir, VS_AGENT_ID: "rn-x" } }), /owner verb/);
+  await assert.rejects(commandScheduler(flags, { env: { VIBESQUAD_HOME: f.homeDir, VS_AGENT_ID: "rn-x" }, fetch: blockAllFetch }), /owner verb/);
   // No worker route reaches the scheduler (the wave setter has no HTTP route at all).
   assert.ok(!AGENT_WRITE_ALLOWLIST.some(p => String(p).includes("scheduler")));
   // A hand-written ok in the file (no owner signature) does not count.
@@ -325,11 +327,11 @@ test("an agent-callable path cannot set ownerOk", async t => {
   editWave(f, w => { w.units[0].goal = "Something else"; });
   assert.equal(ownerOkValid(f.wave(), f.unit("u1"), f.opts), false);
   // The owner CLI path sets a valid ok over HTTP (M2).
-  const { port } = await startWaveApiServer(t, f);
+  const { port, fetch: guardedFetch } = await startWaveApiServer(t, f);
   const owner = parseArgs(["scheduler", "wave", "ok", WAVE_PROJECT, "u1", "--quote", "go for it", "--json"]);
   owner._.shift();
   let printed = "";
-  await commandScheduler(owner, { env: { VIBESQUAD_HOME: f.homeDir, VIBESQUAD_PORT: String(port) }, rootDir: f.repo }, s => { printed += s; });
+  await commandScheduler(owner, { env: { VIBESQUAD_HOME: f.homeDir, VIBESQUAD_PORT: String(port) }, rootDir: f.repo, fetch: guardedFetch }, s => { printed += s; });
   assert.equal(JSON.parse(printed).units[0].ownerOk.quote, "go for it");
   assert.equal(ownerOkValid(f.wave(), f.unit("u1"), f.opts), true);
 });
@@ -357,7 +359,7 @@ test("owner reset needs a new branch: the old branch stays, the unit runs fresh 
   // u1 commits on its branch and then fails twice: reusing that branch would be STALE_BRANCH on every later tick.
   // u2 has no ok, so the integration tip stays where u1's promise was authorized.
   const f = await fixture(t, { units: 2 });
-  const { port } = await startWaveApiServer(t, f);
+  const { port, fetch: guardedFetch } = await startWaveApiServer(t, f);
   await f.create();
   await f.ok("u1");
   await f.start();
@@ -381,10 +383,10 @@ test("owner reset needs a new branch: the old branch stays, the unit runs fresh 
   // The owner CLI verb requires --branch and routes over HTTP (M2).
   const bare = parseArgs(["scheduler", "wave", "reset", WAVE_PROJECT, "u1"]);
   bare._.shift();
-  await assert.rejects(commandScheduler(bare, { env: { VIBESQUAD_HOME: f.homeDir, VIBESQUAD_PORT: String(port) }, rootDir: f.repo }), /--branch <new>/);
+  await assert.rejects(commandScheduler(bare, { env: { VIBESQUAD_HOME: f.homeDir, VIBESQUAD_PORT: String(port) }, rootDir: f.repo, fetch: guardedFetch }), /--branch <new>/);
   const cli = parseArgs(["scheduler", "wave", "reset", WAVE_PROJECT, "u1", "--branch", "wave/w1/u1-r2", "--json"]);
   cli._.shift();
-  await commandScheduler(cli, { env: { VIBESQUAD_HOME: f.homeDir, VIBESQUAD_PORT: String(port) }, rootDir: f.repo }, () => {});
+  await commandScheduler(cli, { env: { VIBESQUAD_HOME: f.homeDir, VIBESQUAD_PORT: String(port) }, rootDir: f.repo, fetch: guardedFetch }, () => {});
   const u1 = f.unit("u1");
   assert.equal(u1.status, "pending");
   assert.equal(u1.branch, "wave/w1/u1-r2");
@@ -980,12 +982,13 @@ test("CLI wave and work dispatch verbs hit /__vibesquad/scheduler/* and cli/vs.m
   await once(server, "listening");
   t.after(() => server.close());
   const port = String(server.address().port);
+  const guardedFetch = makeNo4180Fetch(port);
 
   const runCli = async (...args) => {
     const flags = parseArgs(["scheduler", ...args, "--json"]);
     flags._.shift();
     let out = "";
-    await commandScheduler(flags, { env: { VIBESQUAD_HOME: f.homeDir, VIBESQUAD_PORT: port }, rootDir: f.repo }, s => { out += s; });
+    await commandScheduler(flags, { env: { VIBESQUAD_HOME: f.homeDir, VIBESQUAD_PORT: port }, rootDir: f.repo, fetch: guardedFetch }, s => { out += s; });
     return JSON.parse(out);
   };
 
