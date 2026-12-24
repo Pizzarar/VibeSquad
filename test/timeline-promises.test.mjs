@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -370,11 +370,11 @@ test("CLI vs promise subcommands round-trip and vs --help lists vs promise", asy
     return stdout;
   };
 
-  // import (create), then replace
+  // import (create), then merge (default)
   const impOut = await runCli("import", importPath, "--team", "vibesquad");
   assert.match(impOut, /imported demo/);
   const impOut2 = await runCli("import", importPath, "--team", "vibesquad");
-  assert.match(impOut2, /replaced demo/);
+  assert.match(impOut2, /merged demo .*0 pieces kept/);
 
   // piece --done / --open
   await runCli("piece", "demo/beta/b2", "--done", "--team", "vibesquad");
@@ -394,6 +394,25 @@ test("CLI vs promise subcommands round-trip and vs --help lists vs promise", asy
   assert.equal(JSON.parse(add1).piece.id, "add-keyboard-shortcut");
   const add2 = await runCli("piece-add", "demo/beta", "Add keyboard shortcut", "--team", "vibesquad", "--json");
   assert.equal(JSON.parse(add2).piece.id, "add-keyboard-shortcut-2");
+
+  // Re-importing the seed keeps done flags and added pieces
+  await runCli("piece", "demo/beta/b2", "--done", "--team", "vibesquad");
+  const reimportOut = await runCli("import", importPath, "--team", "vibesquad");
+  assert.match(reimportOut, /merged demo .*2 pieces kept/);
+  list = JSON.parse(await runCli("list", "--team", "vibesquad", "--json"));
+  const betaMerged = list.promises[0].parts.find((p) => p.id === "beta");
+  assert.equal(betaMerged.pieces.find((pc) => pc.id === "b2").done, true);
+  assert.ok(betaMerged.pieces.some((pc) => pc.id === "add-keyboard-shortcut"));
+  assert.ok(betaMerged.pieces.some((pc) => pc.id === "add-keyboard-shortcut-2"));
+
+  // --replace drops done flags and added pieces
+  const replaceOut = await runCli("import", importPath, "--replace", "--team", "vibesquad");
+  assert.match(replaceOut, /replaced demo .*0 pieces kept/);
+  list = JSON.parse(await runCli("list", "--team", "vibesquad", "--json"));
+  const betaReplaced = list.promises[0].parts.find((p) => p.id === "beta");
+  assert.equal(betaReplaced.pieces.find((pc) => pc.id === "b2").done, false);
+  assert.equal(betaReplaced.pieces.some((pc) => pc.id === "add-keyboard-shortcut"), false);
+  assert.equal(betaReplaced.pieces.length, 2);
 
   // Unknown ref errors
   assert.throws(() => setTimelinePromisePiece("vibesquad", "demo", "beta", "nope", true, { homeDir: home }), /not found/);
@@ -463,4 +482,246 @@ test("docs/promises/vibesquad-ui.json validates and matches the required structu
     assert.equal("ready" in part, false);
     assert.equal("working" in part, false);
   }
+});
+
+test("M1: image validation rejects unsafe prefixes/traversal and stored bad image triggers corrupt-store 500", async (t) => {
+  const badImages = [
+    "",
+    "   ",
+    "https://example.com/a.webp",
+    "http://example.com/a.webp",
+    "javascript:alert(1)",
+    "data:image/png;base64,aaaa",
+    "/ui/other/a.webp",
+    "/other/promise/a.webp",
+    "/ui/promise/../secret.webp",
+    "/ui/promise/..",
+    "/ui/promise/foo..bar.webp",
+    "/ui/promise/sub/a.webp",
+    "/ui/promise/a.webp?x=1",
+    "/ui/promise/a.webp#hash",
+    "/ui/promise/a b.webp",
+    "../promise/a.webp",
+    42,
+    {},
+  ];
+  for (const img of badImages) {
+    assert.throws(
+      () => validatePromiseRecord(makePromise({
+        parts: [{ id: "p1", title: "P1", groupId: "g1", image: img, pieces: [] }],
+      })),
+      /image/,
+      `expected rejection for image=${JSON.stringify(img)}`,
+    );
+  }
+  const ok = validatePromiseRecord(makePromise({
+    parts: [
+      { id: "p1", title: "P1", groupId: "g1", image: "/ui/promise/top-bar_1.2.webp", pieces: [] },
+      { id: "p2", title: "P2", groupId: "g1", image: null, pieces: [] },
+    ],
+  }));
+  assert.equal(ok.parts[0].image, "/ui/promise/top-bar_1.2.webp");
+  assert.equal(ok.parts[1].image, null);
+
+  // Already-stored bad image follows TIMELINE_PROMISES_CORRUPT (500) and is never overwritten.
+  const home = makeHome(t);
+  const file = timelinePromisesFile("vibesquad", { homeDir: home });
+  mkdirSync(path.dirname(file), { recursive: true });
+  const poisoned = JSON.stringify({
+    promises: [{
+      ...makePromise({
+        parts: [{ id: "alpha", title: "Alpha", groupId: "g1", image: "javascript:alert(1)", pieces: [] }],
+      }),
+      updatedAt: "2026-12-24T10:00:00.000Z",
+    }],
+  });
+  writeFileSync(file, poisoned, "utf8");
+
+  const base = await startServer(t, home, []);
+  const owner = { "x-vibesquad-token": getLocalToken() };
+  const res = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, { headers: owner });
+  assert.equal(res.status, 500);
+  assert.equal((await res.json()).code, "TIMELINE_PROMISES_CORRUPT");
+  assert.equal(readFileSync(file, "utf8"), poisoned, "corrupt stored image must never be overwritten");
+  assert.throws(
+    () => importTimelinePromise("vibesquad", makePromise(), { homeDir: home }),
+    (e) => e.code === "TIMELINE_PROMISES_CORRUPT",
+  );
+  assert.equal(readFileSync(file, "utf8"), poisoned);
+});
+
+test("M2: merge preserves done flags, stored groups/parts/pieces, applies import metadata, no duplicates; --replace drops them", (t) => {
+  const home = makeHome(t);
+  const stored = makePromise({
+    title: "Old title",
+    detail: "Old detail",
+    order: 9,
+    groups: [
+      { id: "g1", title: "Old G1" },
+      { id: "g-stored", title: "Stored-only group" },
+    ],
+    parts: [
+      {
+        id: "alpha",
+        title: "Old Alpha",
+        groupId: "g1",
+        image: "/ui/promise/old-alpha.webp",
+        pieces: [
+          { id: "a1", text: "Old a1", done: true },
+          { id: "a2", text: "Old a2", done: false },
+          { id: "a-extra", text: "Added later", done: true },
+        ],
+      },
+      {
+        id: "stored-part",
+        title: "Stored-only part",
+        groupId: "g-stored",
+        image: "/ui/promise/stored-part.webp",
+        pieces: [
+          { id: "s1", text: "Stored piece 1", done: false },
+          { id: "s2", text: "Stored piece 2", done: true },
+        ],
+      },
+    ],
+  });
+  const first = importTimelinePromise("vibesquad", stored, { homeDir: home, now: () => "2026-12-24T10:00:00.000Z" });
+  assert.equal(first.merged, false);
+  assert.equal(first.replaced, false);
+  assert.equal(first.keptPieces, 0);
+
+  const updated = makePromise({
+    title: "New title",
+    detail: "New detail",
+    order: 1,
+    groups: [
+      { id: "g1", title: "New G1" },
+      { id: "g2", title: "New G2" },
+    ],
+    parts: [
+      {
+        id: "alpha",
+        title: "New Alpha",
+        groupId: "g2",
+        image: "/ui/promise/new-alpha.webp",
+        pieces: [
+          { id: "a1", text: "New a1", done: false }, // stored true must win
+          { id: "a2", text: "New a2", done: true },  // imported true must win
+          { id: "a3", text: "New a3", done: false },
+        ],
+      },
+    ],
+  });
+
+  const mergedRes = importTimelinePromise("vibesquad", updated, { homeDir: home, now: () => "2026-12-24T11:00:00.000Z" });
+  assert.equal(mergedRes.merged, true);
+  assert.equal(mergedRes.replaced, false);
+  assert.equal(mergedRes.keptPieces, 3); // a-extra + s1 + s2
+
+  const p = mergedRes.promise;
+  assert.equal(p.title, "New title");
+  assert.equal(p.detail, "New detail");
+  assert.equal(p.order, 1);
+  assert.equal(p.updatedAt, "2026-12-24T11:00:00.000Z");
+  assert.deepEqual(p.groups, [
+    { id: "g1", title: "New G1" },
+    { id: "g2", title: "New G2" },
+    { id: "g-stored", title: "Stored-only group" },
+  ]);
+  assert.deepEqual(p.parts.map((pt) => pt.id), ["alpha", "stored-part"]);
+
+  const alpha = p.parts.find((pt) => pt.id === "alpha");
+  assert.equal(alpha.title, "New Alpha");
+  assert.equal(alpha.groupId, "g2");
+  assert.equal(alpha.image, "/ui/promise/new-alpha.webp");
+  assert.deepEqual(alpha.pieces, [
+    { id: "a1", text: "New a1", done: true },
+    { id: "a2", text: "New a2", done: true },
+    { id: "a3", text: "New a3", done: false },
+    { id: "a-extra", text: "Added later", done: true },
+  ]);
+  assert.equal(new Set(alpha.pieces.map((pc) => pc.id)).size, alpha.pieces.length, "no duplicate pieces");
+
+  const storedPart = p.parts.find((pt) => pt.id === "stored-part");
+  assert.deepEqual(storedPart.pieces, [
+    { id: "s1", text: "Stored piece 1", done: false },
+    { id: "s2", text: "Stored piece 2", done: true },
+  ]);
+
+  // Replace drops everything not in the import and resets done flags.
+  const replacedRes = importTimelinePromise("vibesquad", updated, {
+    homeDir: home,
+    replace: true,
+    now: () => "2026-12-24T12:00:00.000Z",
+  });
+  assert.equal(replacedRes.replaced, true);
+  assert.equal(replacedRes.merged, false);
+  assert.equal(replacedRes.keptPieces, 0);
+  assert.deepEqual(replacedRes.promise.groups.map((g) => g.id), ["g1", "g2"]);
+  assert.deepEqual(replacedRes.promise.parts.map((pt) => pt.id), ["alpha"]);
+  assert.deepEqual(replacedRes.promise.parts[0].pieces, [
+    { id: "a1", text: "New a1", done: false },
+    { id: "a2", text: "New a2", done: true },
+    { id: "a3", text: "New a3", done: false },
+  ]);
+});
+
+test("L1: listTimelinePromises iterates the agent roster once per request across multiple promises and parts", (t) => {
+  const home = makeHome(t);
+  importTimelinePromise("vibesquad", makePromise({ id: "p1", order: 1 }), { homeDir: home });
+  importTimelinePromise("vibesquad", makePromise({ id: "p2", order: 2 }), { homeDir: home });
+  const rawAgents = [
+    { id: "rn-1", title: "Work alpha", status: "running", labels: { team: "vibesquad", part: "p1/alpha" } },
+    { id: "rn-2", title: "Work beta", status: "running", labels: { team: "vibesquad", part: "p2/beta" } },
+  ];
+  let iteratorCalls = 0;
+  let elementReads = 0;
+  const spyAgents = new Proxy(rawAgents, {
+    get(target, prop, receiver) {
+      if (prop === Symbol.iterator) {
+        iteratorCalls++;
+        return () => {
+          let i = 0;
+          return {
+            next() {
+              if (i >= target.length) return { done: true, value: undefined };
+              elementReads++;
+              return { done: false, value: target[i++] };
+            },
+          };
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  const list = listTimelinePromises("vibesquad", { homeDir: home, agents: spyAgents });
+  assert.equal(list.length, 2);
+  assert.equal(iteratorCalls, 1, "roster must be iterated exactly once per request");
+  assert.equal(elementReads, rawAgents.length, "each agent must be visited exactly once per request");
+  assert.deepEqual(list[0].parts.find((p) => p.id === "alpha").working, [{ agentId: "rn-1", title: "Work alpha" }]);
+  assert.deepEqual(list[1].parts.find((p) => p.id === "beta").working, [{ agentId: "rn-2", title: "Work beta" }]);
+});
+
+test("L2: symlink store file is rejected before read or write", (t) => {
+  const home = makeHome(t);
+  const storeDir = path.join(home, "timeline-promises");
+  mkdirSync(storeDir, { recursive: true });
+  const target = path.join(home, "target.json");
+  writeFileSync(target, JSON.stringify({ promises: [] }), "utf8");
+  const link = path.join(storeDir, "vibesquad.json");
+  try {
+    symlinkSync(target, link);
+  } catch (e) {
+    if (e?.code === "EPERM" || e?.code === "EACCES") t.skip("symlinks unavailable");
+    throw e;
+  }
+  assert.throws(
+    () => listTimelinePromises("vibesquad", { homeDir: home }),
+    (e) => e.code === "INVALID_STORE_PATH",
+  );
+  assert.throws(
+    () => importTimelinePromise("vibesquad", makePromise(), { homeDir: home }),
+    (e) => e.code === "INVALID_STORE_PATH",
+  );
+  assert.equal(readFileSync(target, "utf8"), JSON.stringify({ promises: [] }));
 });

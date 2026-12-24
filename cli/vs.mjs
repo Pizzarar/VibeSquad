@@ -462,6 +462,7 @@ export function parseArgs(argv) {
     "catchUp",
     "open",
     "closed",
+    "replace",
   ]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -798,7 +799,7 @@ Usage:
     --feature: the feature this unit is a piece of. Units with the same title share one Timeline row. --feature "" clears it.
     vs task @<lane> list|add|set ... is short for --lane <lane>.
   vs promise list [--team <team>] [--json]
-  vs promise import <file.json> [--team <team>] [--json]
+  vs promise import <file.json> [--replace] [--team <team>] [--json]
   vs promise piece <promiseId>/<partId>/<pieceId> --done|--open [--team <team>] [--json]
   vs promise piece-add <promiseId>/<partId> "<text>" [--team <team>] [--json]
     Lead/Overlord/owner only. Stores Timeline promises separately from proposal promises (vs proposal promise).
@@ -3444,7 +3445,7 @@ function commandTask(flags) {
 
 const PROMISE_USAGE = [
   "usage: vs promise list [--team <team>] [--json]",
-  "       vs promise import <file.json> [--team <team>] [--json]",
+  "       vs promise import <file.json> [--replace] [--team <team>] [--json]",
   "       vs promise piece <promiseId>/<partId>/<pieceId> --done|--open [--team <team>] [--json]",
   '       vs promise piece-add <promiseId>/<partId> "<text>" [--team <team>] [--json]',
 ].join("\n");
@@ -3546,7 +3547,7 @@ export async function commandPromise(flags, { env = process.env, teams = TEAM_DE
 
   if (sub === "import") {
     const fileArg = String(flags._[1] ?? "").trim();
-    if (!fileArg || flags._.length > 2) throw new Error(`usage: vs promise import <file.json> [--team <team>] [--json]`);
+    if (!fileArg || flags._.length > 2) throw new Error(`usage: vs promise import <file.json> [--replace] [--team <team>] [--json]`);
     const fullPath = path.resolve(fileArg);
     let parsed;
     try {
@@ -3554,12 +3555,14 @@ export async function commandPromise(flags, { env = process.env, teams = TEAM_DE
     } catch (e) {
       throw new Error(`failed to read promise JSON "${fileArg}": ${e?.message ?? e}`);
     }
-    const res = importTimelinePromise(teamId, parsed, storeOpts);
+    const res = importTimelinePromise(teamId, parsed, { ...storeOpts, replace: Boolean(flags.replace) });
     if (flags.json) {
       out(JSON.stringify(res, null, 2) + "\n");
       return 0;
     }
-    out(`${res.replaced ? "replaced" : "imported"} ${res.promise.id} (${res.promise.parts.length} parts) in ${res.file}\n`);
+    const verb = res.merged ? "merged" : res.replaced ? "replaced" : "imported";
+    const kept = res.merged || res.replaced ? `, ${res.keptPieces} pieces kept` : "";
+    out(`${verb} ${res.promise.id} (${res.promise.parts.length} parts${kept}) in ${res.file}\n`);
     return 0;
   }
 

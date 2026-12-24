@@ -12,7 +12,8 @@
 import { lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { updateJsonFileSync } from "./file-lock.mjs";
+import { writeFileAtomic } from "./brief-write.mjs";
+import { withFileLockSync } from "./file-lock.mjs";
 import { isLiveAgent } from "./identity.mjs";
 import { RUNNING } from "./restart-request.mjs";
 
@@ -21,6 +22,7 @@ export const TIMELINE_PROMISES_DIR = "timeline-promises";
 
 const TEAM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const SAFE_IMAGE_RE = /^\/ui\/promise\/[A-Za-z0-9._-]+$/;
 
 function fail(code, message, status = 400) {
   return Object.assign(new Error(message), { code, status });
@@ -43,6 +45,14 @@ export function timelinePromisesHome({ homeDir, env = process.env } = {}) {
   return path.resolve(homeDir || env.VIBESQUAD_HOME || path.join(homedir(), ".vibesquad"));
 }
 
+function assertNoSymlink(base, file) {
+  for (const entry of [base, file]) {
+    if (lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw fail("INVALID_STORE_PATH", `unexpected symlink in ${TIMELINE_PROMISES_DIR}`, 500);
+    }
+  }
+}
+
 export function timelinePromisesFile(teamId, opts = {}) {
   if (!isValidTeamId(teamId)) {
     throw fail("INVALID_TEAM_ID", `invalid team id "${String(teamId ?? "")}"`, 400);
@@ -53,11 +63,7 @@ export function timelinePromisesFile(teamId, opts = {}) {
   if (path.dirname(file) !== base) {
     throw fail("INVALID_TEAM_ID", `team id "${teamId}" escapes ${TIMELINE_PROMISES_DIR}`, 400);
   }
-  for (const entry of [base, file]) {
-    if (lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      throw fail("INVALID_STORE_PATH", `unexpected symlink in ${TIMELINE_PROMISES_DIR}`, 500);
-    }
-  }
+  assertNoSymlink(base, file);
   return file;
 }
 
@@ -70,10 +76,14 @@ function requireNonEmptyString(value, field, code = "INVALID_PROMISE", status = 
 
 function normalizeImage(value, field, code, status) {
   if (value === undefined || value === null) return null;
-  if (typeof value !== "string" || !value.trim()) {
-    throw fail(code, `${field} must be a non-empty string or null`, status);
+  if (typeof value !== "string") {
+    throw fail(code, `${field} must match ${SAFE_IMAGE_RE} without ".." or be null`, status);
   }
-  return value.trim();
+  const trimmed = value.trim();
+  if (!SAFE_IMAGE_RE.test(trimmed) || trimmed.includes("..")) {
+    throw fail(code, `${field} must match ${SAFE_IMAGE_RE} without ".." or be null`, status);
+  }
+  return trimmed;
 }
 
 /**
@@ -182,30 +192,45 @@ export function readTimelinePromisesStore(teamId, opts = {}) {
 }
 
 /**
- * Live running agents in `teamId` whose `labels.part` strictly equals `"<promiseId>/<partId>"`.
- * Never guesses from titles. No match returns [].
+ * Index live running agents in `teamId` by their exact `labels.part` (`"<promiseId>/<partId>"`).
+ * Scans the roster once per call; never guesses from titles.
  */
-export function computePartWorking(agents, teamId, promiseId, partId) {
-  if (!Array.isArray(agents) || !agents.length) return [];
+export function buildWorkingAgentsByPart(agents, teamId) {
+  const byPart = new Map();
+  if (!Array.isArray(agents) || !agents.length) return byPart;
   const wantTeam = String(teamId ?? "").trim().toLowerCase();
-  const wantPart = `${promiseId}/${partId}`;
-  const out = [];
   for (const a of agents) {
     if (!a || !isLiveAgent(a)) continue;
     const status = String(a.status ?? "").trim().toLowerCase();
     if (!RUNNING.has(status)) continue;
     const labels = a.labels ?? {};
     if (String(labels.team ?? "").trim().toLowerCase() !== wantTeam) continue;
-    if (typeof labels.part !== "string" || labels.part.trim() !== wantPart) continue;
-    out.push({
+    if (typeof labels.part !== "string") continue;
+    const partKey = labels.part.trim();
+    if (!partKey) continue;
+    const entry = {
       agentId: String(a.id),
       title: String(a.title || a.name || a.id),
-    });
+    };
+    let list = byPart.get(partKey);
+    if (!list) {
+      list = [];
+      byPart.set(partKey, list);
+    }
+    list.push(entry);
   }
-  return out;
+  return byPart;
 }
 
-export function projectTimelinePromise(stored, teamId, agents = []) {
+/**
+ * Live running agents in `teamId` whose `labels.part` strictly equals `"<promiseId>/<partId>"`.
+ * Never guesses from titles. No match returns [].
+ */
+export function computePartWorking(agents, teamId, promiseId, partId) {
+  return buildWorkingAgentsByPart(agents, teamId).get(`${promiseId}/${partId}`) ?? [];
+}
+
+export function projectTimelinePromise(stored, teamId, agents = [], workingByPart = buildWorkingAgentsByPart(agents, teamId)) {
   return {
     id: stored.id,
     title: stored.title,
@@ -214,6 +239,7 @@ export function projectTimelinePromise(stored, teamId, agents = []) {
     groups: stored.groups.map((g) => ({ id: g.id, title: g.title })),
     parts: stored.parts.map((p) => {
       const pieces = p.pieces.map((pc) => ({ id: pc.id, text: pc.text, done: pc.done }));
+      const working = workingByPart.get(`${stored.id}/${p.id}`);
       return {
         id: p.id,
         title: p.title,
@@ -221,7 +247,7 @@ export function projectTimelinePromise(stored, teamId, agents = []) {
         image: p.image,
         pieces,
         ready: pieces.length > 0 && pieces.every((pc) => pc.done === true),
-        working: computePartWorking(agents, teamId, stored.id, p.id),
+        working: working ? working.map((w) => ({ ...w })) : [],
       };
     }),
     updatedAt: stored.updatedAt,
@@ -230,24 +256,37 @@ export function projectTimelinePromise(stored, teamId, agents = []) {
 
 export function listTimelinePromises(teamId, { agents = [], ...opts } = {}) {
   const { promises } = readTimelinePromisesStore(teamId, opts);
+  const workingByPart = buildWorkingAgentsByPart(agents, teamId);
   const sorted = promises
     .map((p, idx) => ({ p, idx }))
     .sort((a, b) => (a.p.order - b.p.order) || (a.idx - b.idx))
-    .map(({ p }) => projectTimelinePromise(p, teamId, agents));
+    .map(({ p }) => projectTimelinePromise(p, teamId, agents, workingByPart));
   return sorted;
 }
 
 function mutateStore(teamId, opts, fn) {
   const file = timelinePromisesFile(teamId, opts);
-  mkdirSync(path.dirname(file), { recursive: true });
+  const base = path.dirname(file);
+  mkdirSync(base, { recursive: true });
   let result;
   try {
-    updateJsonFileSync(file, (data) => {
+    withFileLockSync(file, (lock) => {
+      assertNoSymlink(base, file);
+      let raw = null;
+      try {
+        raw = readFileSync(file, "utf8");
+      } catch (e) {
+        if (e?.code !== "ENOENT") throw e;
+      }
+      // Fallback only for a missing file; corrupt JSON throws and is never overwritten.
+      const data = raw === null ? { promises: [] } : JSON.parse(raw.replace(/^\uFEFF/, ""));
       const doc = validateStoreDoc(data, file);
       const next = fn(doc);
       result = next.result;
-      return { promises: next.promises };
-    }, { fallback: { promises: [] } });
+      assertNoSymlink(base, file);
+      lock.assertOwned();
+      writeFileAtomic(file, JSON.stringify({ promises: next.promises }, null, 2) + "\n");
+    });
   } catch (e) {
     if (e instanceof SyntaxError) {
       throw fail("TIMELINE_PROMISES_CORRUPT", `corrupt timeline promises store (${file}): ${e.message}`, 500);
@@ -257,15 +296,88 @@ function mutateStore(teamId, opts, fn) {
   return { file, ...result };
 }
 
-export function importTimelinePromise(teamId, rawPromise, { now = () => new Date().toISOString(), ...opts } = {}) {
+function mergePromiseRecords(existing, incoming) {
+  const groups = incoming.groups.map((g) => ({ id: g.id, title: g.title }));
+  const seenGroupIds = new Set(groups.map((g) => g.id));
+  for (const g of existing.groups) {
+    if (!seenGroupIds.has(g.id)) {
+      groups.push({ id: g.id, title: g.title });
+      seenGroupIds.add(g.id);
+    }
+  }
+
+  const existingPartsById = new Map(existing.parts.map((p) => [p.id, p]));
+  const seenPartIds = new Set();
+  const parts = [];
+  let keptPieces = 0;
+
+  for (const p of incoming.parts) {
+    seenPartIds.add(p.id);
+    const prevPart = existingPartsById.get(p.id);
+    const prevPiecesById = prevPart ? new Map(prevPart.pieces.map((pc) => [pc.id, pc])) : new Map();
+    const seenPieceIds = new Set();
+    const pieces = [];
+    for (const pc of p.pieces) {
+      const prevPiece = prevPiecesById.get(pc.id);
+      pieces.push({ id: pc.id, text: pc.text, done: Boolean(prevPiece?.done || pc.done) });
+      seenPieceIds.add(pc.id);
+    }
+    if (prevPart) {
+      for (const pc of prevPart.pieces) {
+        if (!seenPieceIds.has(pc.id)) {
+          pieces.push({ id: pc.id, text: pc.text, done: pc.done });
+          seenPieceIds.add(pc.id);
+          keptPieces++;
+        }
+      }
+    }
+    parts.push({ id: p.id, title: p.title, groupId: p.groupId, image: p.image, pieces });
+  }
+
+  for (const ep of existing.parts) {
+    if (!seenPartIds.has(ep.id)) {
+      const pieces = [];
+      const seenPieceIds = new Set();
+      for (const pc of ep.pieces) {
+        if (!seenPieceIds.has(pc.id)) {
+          pieces.push({ id: pc.id, text: pc.text, done: pc.done });
+          seenPieceIds.add(pc.id);
+          keptPieces++;
+        }
+      }
+      parts.push({ id: ep.id, title: ep.title, groupId: ep.groupId, image: ep.image, pieces });
+      seenPartIds.add(ep.id);
+    }
+  }
+
+  const promise = {
+    id: incoming.id,
+    title: incoming.title,
+    detail: incoming.detail,
+    order: incoming.order,
+    groups,
+    parts,
+    updatedAt: incoming.updatedAt,
+  };
+  return { promise, keptPieces };
+}
+
+export function importTimelinePromise(teamId, rawPromise, { now = () => new Date().toISOString(), replace = false, ...opts } = {}) {
   const record = validatePromiseRecord(rawPromise, { updatedAt: now() });
   return mutateStore(teamId, opts, (doc) => {
     const promises = doc.promises.slice();
     const idx = promises.findIndex((p) => p.id === record.id);
-    const replaced = idx >= 0;
-    if (replaced) promises[idx] = record;
-    else promises.push(record);
-    return { promises, result: { promise: record, replaced } };
+    if (idx < 0) {
+      promises.push(record);
+      return { promises, result: { promise: record, replaced: false, merged: false, keptPieces: 0 } };
+    }
+    if (replace) {
+      promises[idx] = record;
+      return { promises, result: { promise: record, replaced: true, merged: false, keptPieces: 0 } };
+    }
+    const { promise, keptPieces } = mergePromiseRecords(promises[idx], record);
+    promises[idx] = promise;
+    return { promises, result: { promise, replaced: false, merged: true, keptPieces } };
   });
 }
 
