@@ -106,6 +106,19 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel:not([
   padding: 6px 8px;
   overflow-wrap: anywhere;
 }
+.shell-v2-missing-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 8px 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-size: var(--t-small);
+}
 .shell-v2-station-concept {
   max-inline-size: 38rem;
   margin: 12px;
