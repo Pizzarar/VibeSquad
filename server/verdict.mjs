@@ -803,18 +803,8 @@ export function recordedVerdictsForTip(entries, tip, { resolve } = {}) {
 const isFullHexSha = (s) => /^[0-9a-f]{40,64}$/.test(String(s ?? "").toLowerCase());
 const tsOf = (v) => Date.parse(v?.ts ?? "") || 0;
 
-/**
- * Combine all recorded verdicts (attested log entries + runner records) for one tip, fail-closed:
- * - A non-pair verdict behaves as before (latest decides; FAIL beats PASS on a ts tie).
- * - A single `mode=pair` PASS alone is insufficient (`null`, treated as `no-verdict`).
- * - A `mode=pair` group completes only when every writer family in its validated `writers` set (2+ known
- *   families) has a latest `PASS` from a reviewer of that family at the exact same `reviewBase` and `reviewTip`
- *   (matching `coveredFrom || targetTip`), with no newer/tied un-cleared `FAIL` from that family or globally.
- * - Any `FAIL` (pair, malformed pair, or non-pair) fails closed unless cleared by a newer valid pass.
- */
-export function resolveTipVerdict(records, targetTip = "") {
+function collectPairState(records, targetTip = "") {
   const list = (records ?? []).filter(Boolean);
-  if (!list.length) return null;
   const target = String(targetTip ?? "").trim().toLowerCase();
   const ordered = list
     .map((v, i) => ({ v, i, at: tsOf(v) }))
@@ -860,6 +850,21 @@ export function resolveTipVerdict(records, targetTip = "") {
     }
     group.byFamily.set(fam, { v, at });
   }
+  return { list, latestSinglePass, latestSinglePassAt, latestSinglePassIdx, latestFail, latestFailAt, latestFailIdx, failByFamily, groups };
+}
+
+/**
+ * Combine all recorded verdicts (attested log entries + runner records) for one tip, fail-closed:
+ * - A non-pair verdict behaves as before (latest decides; FAIL beats PASS on a ts tie).
+ * - A single `mode=pair` PASS alone is insufficient (`null`, treated as `no-verdict`).
+ * - A `mode=pair` group completes only when every writer family in its validated `writers` set (2+ known
+ *   families) has a latest `PASS` from a reviewer of that family at the exact same `reviewBase` and `reviewTip`
+ *   (matching `coveredFrom || targetTip`), with no newer/tied un-cleared `FAIL` from that family or globally.
+ * - Any `FAIL` (pair, malformed pair, or non-pair) fails closed unless cleared by a newer valid pass.
+ */
+export function resolveTipVerdict(records, targetTip = "") {
+  const { list, latestSinglePass, latestSinglePassAt, latestSinglePassIdx, latestFail, latestFailAt, latestFailIdx, failByFamily, groups } = collectPairState(records, targetTip);
+  if (!list.length) return null;
 
   let bestPass = latestSinglePass;
   let bestPassAt = latestSinglePassAt;
@@ -908,6 +913,32 @@ export function resolveTipVerdict(records, targetTip = "") {
     return latestFailIdx > bestPassIdx ? latestFail : bestPass;
   }
   return latestFail;
+}
+
+/**
+ * When `resolveTipVerdict(records, targetTip)` returns `null` because only part of a `mode=pair` group passed,
+ * describe the incomplete coverage (`{ writers, covered, missing, base, tip }`); otherwise `null`.
+ */
+export function incompletePairCoverage(records, targetTip = "") {
+  if (resolveTipVerdict(records, targetTip)) return null;
+  const { failByFamily, groups } = collectPairState(records, targetTip);
+  const globalFailAt = failByFamily.get("*") ?? -Infinity;
+  let best = null;
+  for (const group of groups.values()) {
+    const covered = [];
+    const missing = [];
+    for (const w of group.writers) {
+      const hit = group.byFamily.get(w);
+      const famFailAt = failByFamily.get(w) ?? -Infinity;
+      if (hit && hit.at > famFailAt && hit.at > globalFailAt) covered.push(w);
+      else missing.push(w);
+    }
+    if (!covered.length || !missing.length) continue;
+    if (!best || covered.length > best.covered.length) {
+      best = { writers: [...group.writers], covered, missing, base: group.base, tip: group.tip };
+    }
+  }
+  return best;
 }
 
 /**
@@ -981,7 +1012,7 @@ export function newestVerdict(...verdicts) {
  * recorded verdict or null; overrides: sha prefixes (merge or tip). Non-unit merges are skipped. Pure.
  * Returns { ok, passed: [], overridden: [], refused: [{ sha, subject, tip, reason: "fail"|"no-verdict", line }] }.
  */
-export function evaluateMergeVerdicts({ merges = [], recorded = () => null, overrides = [] } = {}) {
+export function evaluateMergeVerdicts({ merges = [], recorded = () => null, overrides = [], incompletePair = recorded?.incompletePair } = {}) {
   const passed = [];
   const overridden = [];
   const refused = [];
@@ -997,7 +1028,10 @@ export function evaluateMergeVerdicts({ merges = [], recorded = () => null, over
     }
     const r = tip ? recorded(tip) : null;
     if (r?.verdict === "PASS") passed.push({ ...entry, line: r.line, ...(r.source ? { source: r.source, reviewer: r.reviewer } : {}), ...(r.coveredFrom ? { coveredFrom: r.coveredFrom } : {}) });
-    else refused.push({ ...entry, reason: r ? "fail" : "no-verdict", line: r?.line ?? "" });
+    else {
+      const pair = !r && tip && typeof incompletePair === "function" ? incompletePair(tip) : null;
+      refused.push({ ...entry, reason: r ? "fail" : "no-verdict", line: r?.line ?? "", ...(pair ? { pair } : {}) });
+    }
   }
   return { ok: refused.length === 0, passed, overridden, refused };
 }
@@ -1022,10 +1056,17 @@ export function formatVerdictRefusal(result, { action = "push", squads } = {}) {
     lines.push(
       r.reason === "fail"
         ? `           tip ${short(r.tip)}: latest recorded verdict is ${r.line.slice(0, 100)}`
-        : `           tip ${short(r.tip)}: no recorded verdict (no reviewer digest \`PASS|FAIL H/M/L <hash>\` line names this tip)`,
+        : r.pair
+          ? `           tip ${short(r.tip)}: incomplete pair review coverage (covered: ${r.pair.covered.join("+") || "none"}; missing: ${r.pair.missing.join("+")}; required: ${r.pair.writers.join("+")})`
+          : `           tip ${short(r.tip)}: no recorded verdict (no reviewer digest \`PASS|FAIL H/M/L <hash>\` line names this tip)`,
     );
   }
-  lines.push("Get a review PASS on the exact tip (vs verdict <reviewer> --branch <unit> exits 0), then retry.");
+  const hasIncompletePair = result.refused.some((r) => r.pair);
+  lines.push(
+    hasIncompletePair
+      ? "Get a review PASS on the exact tip (vs verdict <reviewer> --branch <unit>, or for pair review vs verdict <id1> <id2> --branch <unit> --cwd <worktree> exits 0), then retry."
+      : "Get a review PASS on the exact tip (vs verdict <reviewer> --branch <unit> exits 0), then retry.",
+  );
   if (result.refused.some((r) => r.reason !== "fail")) {
     lines.push(
       "Missing verdict: pre-restart PASS digests (written before the server restarted onto the verdict-writer build) never get the `verdict` field retroactively.",

@@ -19,7 +19,7 @@ import { leadContextNote } from "../lead-thresholds.mjs";
 
 import fs from "node:fs";
 import { createInterface } from "node:readline";
-import { matchReviewOverrideAuth, OVERRIDE_AUTH_REF, OVERRIDE_REASON, parseReviewOverrideAuth, REVIEW_OVERRIDE_MAX_WINDOW_MS, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
+import { matchReviewOverrideAuth, OVERRIDE_AUTH_REF, OVERRIDE_REASON, parseReviewOverrideAuth, REVIEW_DECISION_TTL_MS, REVIEW_OVERRIDE_MAX_WINDOW_MS, reviewOverrideGrant, reviewOverrideLaneMatches, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -42,6 +42,7 @@ import {
   formatDisplayTitle,
   isRetiredRole,
   laneCodeFor,
+  laneCodesForTeam,
   laneLeadMismatch,
   matchPathInRegistry,
   normalizeRoleLabel,
@@ -720,7 +721,7 @@ interface TeamDef {
   name?: string;
   vibeMode?: boolean;
   studioEnabled?: boolean;
-  lanes?: { id: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
+  lanes?: { id: string; name?: string; code?: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
   paths?: string[];
 }
 
@@ -1449,12 +1450,56 @@ function doneLoggedSince(team: string, ref: string, sinceMs: number, slackMs = 1
 
 // vs-log attributes agents by runner id and the owner's shell by user name.
 // Never treat a runner id as an owner name, or infer authority from the log lane.
-async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string): Promise<boolean> {
-  if (!issuer.startsWith("rn-")) return issuer === "owner" || issuer === loadUserSettings().userName;
-  if (!paseo) return false;
-  const { entries } = await paseo.agents.list({ includeBackground: true, filter: { includeBackground: true } });
-  return isLiveOverlordWinner(entries.map((e: { agent: AgentSnap }) => e.agent), loadTeams(), team, issuer);
+async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string): Promise<{ ok: boolean; detail?: string }> {
+  if (!issuer.startsWith("rn-")) {
+    return issuer === "owner" || issuer === loadUserSettings().userName
+      ? { ok: true }
+      : { ok: false, detail: `issuer ${issuer} is not owner or Squad Overlord` };
+  }
+  if (!paseo) return { ok: false, detail: `hub lead unverifiable (${issuer}: runner unavailable)` };
+  let entries: Array<{ agent: AgentSnap }>;
+  try {
+    ({ entries } = await paseo.agents.list({ includeBackground: true, filter: { includeBackground: true } }));
+  } catch (err) {
+    const msg = String((err as Error)?.message ?? err).split("\n")[0].slice(0, 80);
+    return { ok: false, detail: `hub lead unverifiable (${issuer}: ${msg || "roster unavailable"})` };
+  }
+  if (!isLiveOverlordWinner(entries.map((e: { agent: AgentSnap }) => e.agent), loadTeams(), team, issuer)) {
+    return { ok: false, detail: `hub lead unverifiable (${issuer}: not sole live Overlord)` };
+  }
+  return { ok: true };
 }
+
+// Resolve a lane @code, alias, name or id strictly within `team` so cross-team handles never collide.
+// Exact live lane id (case-insensitive) wins before alias, name or code; fail closed ("") when the team
+// is missing/ambiguous, more than one live lane shares that id case-insensitively, the lane is removed,
+// or the fallback lookup hits zero or multiple live lanes.
+function canonicalOverrideLane(rawLane: string, teams: ReturnType<typeof loadTeams>, team: string): string {
+  const q = String(rawLane ?? "").trim().replace(/^@+/, "").trim().toLowerCase();
+  if (!q) return "";
+  const teamLower = String(team ?? "").trim().toLowerCase();
+  const matches = teams.filter((t) => String(t.id ?? "").trim().toLowerCase() === teamLower);
+  if (matches.length !== 1) return "";
+  const teamRec = matches[0];
+  const liveLanes = (teamRec.lanes || []).filter((l) => !isRemovedLane(l));
+  const idHits = liveLanes.filter((l) => String(l?.id ?? "").trim().toLowerCase() === q);
+  if (idHits.length === 1) return String(idHits[0]?.id ?? "").trim();
+  if (idHits.length > 1) return "";
+  const codes = laneCodesForTeam(teamRec);
+  const hits = liveLanes.filter((l) => {
+    if (Array.isArray(l?.aliases) && l.aliases.some((a) => String(a ?? "").trim().toLowerCase() === q)) return true;
+    if (String(l?.name ?? "").trim().toLowerCase() === q) return true;
+    const storedCode = String(l?.code ?? "").trim().toLowerCase();
+    const computedCode = l?.id != null ? String(codes[l.id] ?? "").trim().toLowerCase() : "";
+    return storedCode === q || computedCode === q;
+  });
+  if (hits.length !== 1) return "";
+  return String(hits[0]?.id ?? "").trim();
+}
+
+type IndependentDecisionResult =
+  | { ok: true; kind: "caller" | "window"; model: string }
+  | { ok: false; detail: string };
 
 // Match the exact ISO timestamp and a typed review-override-auth record (idea-2947 / idea-2992,
 // route-override.mjs matchReviewOverrideAuth): either a 15-min caller+lane record or a standing
@@ -1462,36 +1507,99 @@ async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string):
 // example, a refs array, a malformed head or a record outside scope/window grants nothing.
 async function independentDecision(
   paseo: Paseo, team: string, lane: string, ref: string, caller: string, pinnedModel = "",
-): Promise<{ kind: "caller" | "window"; model: string } | null> {
-  if (!lane || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return null;
+): Promise<IndependentDecisionResult> {
+  if (!lane) return { ok: false, detail: "caller lane is missing" };
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) {
+    return { ok: false, detail: `invalid overrideAuthRef timestamp (expected ISO UTC YYYY-MM-DDTHH:MM:SS.sssZ)` };
+  }
   const issued = Date.parse(ref);
   const now = Date.now();
-  if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref || issued > now ||
-      now - issued >= REVIEW_OVERRIDE_MAX_WINDOW_MS) return null;
+  if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref) {
+    return { ok: false, detail: `invalid overrideAuthRef timestamp (expected ISO UTC YYYY-MM-DDTHH:MM:SS.sssZ)` };
+  }
+  if (issued > now) return { ok: false, detail: `decision ${ref} is in the future` };
+  if (now - issued >= REVIEW_OVERRIDE_MAX_WINDOW_MS) {
+    return { ok: false, detail: `expired (>12h max window)` };
+  }
+  const teams = loadTeams();
+  const canonicalizeLane = (value: string) => canonicalOverrideLane(value, teams, team);
+  const canonLane = canonicalizeLane(lane);
+  if (!canonLane) {
+    return { ok: false, detail: `caller lane is not a live unique lane in team ${team}` };
+  }
   const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
+  let lastDetail = "";
   try {
     for await (const line of createInterface({ input, crlfDelay: Infinity })) {
       if (!line.includes(ref)) continue;
       let row;
       try { row = JSON.parse(line); } catch { continue; }
-      if (row?.ts === ref && row.type === "decision" && typeof row.agent === "string" &&
-          row.agent && row.agent !== caller) {
-        const matched = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
-        if (!matched) continue;
-        // M1 (idea-2992): require BOTH the write-time verified authority stamp AND the live issuer check.
-        const expectedAuthority = row.agent.startsWith("rn-") ? "overlord" : "owner";
-        if (row.reviewOverrideAuthority !== expectedAuthority) return null;
-        if (!await reviewDecisionIssuer(paseo, team, row.agent)) return null;
-        const verified = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now() });
-        if (!verified) return null;
-        const parsed = parseReviewOverrideAuth(row.text);
-        const model = parsed && "model" in parsed ? parsed.model : "";
-        return { kind: verified, model };
+      if (row?.ts !== ref) continue;
+      if (row.type !== "decision") {
+        lastDetail = `type=${String(row.type || "unknown")}, expected decision`;
+        continue;
       }
+      if (typeof row.agent !== "string" || !row.agent) {
+        lastDetail = `decision has no issuer`;
+        continue;
+      }
+      if (row.agent === caller) {
+        lastDetail = `self-issued by caller ${caller}`;
+        continue;
+      }
+      const parsed = parseReviewOverrideAuth(row.text);
+      if (!parsed) {
+        lastDetail = `malformed; expected caller=${caller} lane=${canonLane}`;
+        continue;
+      }
+      const checkNow = Date.now();
+      const matched = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: checkNow, canonicalizeLane });
+      if (!matched) {
+        if ("caller" in parsed) {
+          const recLane = canonicalizeLane(parsed.lane);
+          if (parsed.caller !== caller || !recLane || recLane !== canonLane) {
+            lastDetail = `expected caller=${caller} lane=${canonLane} (got ${parsed.caller}/${parsed.lane})`;
+          } else {
+            lastDetail = `expired (${Math.round(REVIEW_DECISION_TTL_MS / 60_000)}m TTL)`;
+          }
+        } else {
+          const untilMs = Date.parse(parsed.until);
+          if (!reviewOverrideLaneMatches(parsed.lanes, canonLane)) {
+            lastDetail = `window lanes=${parsed.lanes} excludes lane=${canonLane}`;
+          } else if (!Number.isFinite(untilMs) || untilMs <= issued || untilMs - issued > REVIEW_OVERRIDE_MAX_WINDOW_MS) {
+            lastDetail = `window invalid or >12h cap (until=${parsed.until})`;
+          } else if (checkNow >= untilMs) {
+            lastDetail = `expired (window ended ${parsed.until})`;
+          } else if (parsed.model && parsed.model !== pinnedModel) {
+            lastDetail = `model mismatch: allows ${parsed.model}, got ${pinnedModel || "none"}`;
+          } else {
+            lastDetail = `expected caller=${caller} lane=${canonLane}`;
+          }
+        }
+        continue;
+      }
+      // M1 (idea-2992): require BOTH the write-time verified authority stamp AND the live issuer check.
+      const expectedAuthority = row.agent.startsWith("rn-") ? "overlord" : "owner";
+      if (row.reviewOverrideAuthority !== expectedAuthority) {
+        return { ok: false, detail: `missing ${expectedAuthority} authority stamp` };
+      }
+      const issuerCheck = await reviewDecisionIssuer(paseo, team, row.agent);
+      if (!issuerCheck.ok) {
+        return { ok: false, detail: issuerCheck.detail || `hub lead unverifiable (${row.agent})` };
+      }
+      const verified = matchReviewOverrideAuth(row.text, { caller, lane, model: pinnedModel, issuedAt: issued, now: Date.now(), canonicalizeLane });
+      if (!verified) {
+        return { ok: false, detail: `expired during verification` };
+      }
+      const model = "model" in parsed ? parsed.model : "";
+      return { ok: true, kind: verified, model };
     }
-  } catch { /* unreadable log or unavailable roster grants nothing */ }
-  finally { input.destroy(); }
-  return null;
+  } catch {
+    return { ok: false, detail: `team ${team} log unreadable` };
+  } finally {
+    input.destroy();
+  }
+  return { ok: false, detail: lastDetail || `not found; expected caller=${caller} lane=${canonLane}` };
 }
 
 /** idea-3041: max completed code Review FAIL rounds on a branch before requiring a split, needs-you, or Overlord/owner override ref. */
@@ -2881,9 +2989,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const model = splitProviderModel(actual.provider, actual.model).model;
         // A label-only arrival has no verified caller or authorization grant.
         if (labels[ROUTE_OVERRIDE_LABEL] || labels[PROVIDER_PIN_LABEL] || labels["profile-override"]) {
-          const grant = { caller: "unknown", cause: "missing-auth", provider: actual.provider || "", model };
+          const grant = { caller: "unknown", cause: "missing-auth", detail: "label-only Review pin has no verified caller", provider: actual.provider || "", model };
           logProfileMetric(labels, agent.cwd, reviewOverrideMetric(grant, actual.provider, model), [agent.id], grant);
-          log(reviewOverrideRefusal(grant.cause).message);
+          log(reviewOverrideRefusal(grant.cause, grant.detail).message);
           await (deps.refuseAgent ?? deps.archiveAgent)(agent.id).catch((e) => log(`refuse failed for ${agent.id}: ${e}`));
           return "refused";
         }
@@ -3332,7 +3440,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           configuredCallerModel || rawCallerModel || (!automatic && config.model);
         let pendingWindowModelCheck: {
           requiredModel: string;
-          grant: { caller: string; reason: string; auth: string; ref: string; cause: string; grantModel?: string };
+          grant: { caller: string; reason: string; auth: string; ref: string; cause: string; detail?: string; grantModel?: string };
           auditLabels: Labels;
           assignedTeam: string;
           assignedLane: string;
@@ -3354,7 +3462,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // runner-assigned team/lane.
           const assignedTeam = isAgentCaller
             ? (caller.team ? teamIdOf(caller.team, currentTeams()) : UNASSIGNED_TEAM_ID)
-            : (requestedScope?.team || UNASSIGNED_TEAM_ID);
+            : (requestedScope?.team || (caller?.team ? teamIdOf(caller.team, currentTeams()) : "") || UNASSIGNED_TEAM_ID);
           const assignedLane = isAgentCaller
             ? (caller.overlord ? (overrideLane || caller.lane || "") : (caller.lane || ""))
             : (requestedScope?.lane || "");
@@ -3388,7 +3496,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               reviewOverrideMetric(grant, target.provider, target.model, assignedLane),
               [grant.caller], { ...grant, ...target },
             );
-            if (grant.cause) throw reviewOverrideRefusal(grant.cause);
+            if (grant.cause) throw reviewOverrideRefusal(grant.cause, grant.detail);
           }
           if (isAgentCaller) reviewOverrideScope = { team: assignedTeam, lane: assignedLane };
         }
@@ -4595,9 +4703,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 }
               } else {
                 const auth = ref ? await independentDecision(paseoApi, roundTeam, roundLane, ref, callerId, roundModel) : null;
-                if (!auth) {
+                if (!auth?.ok) {
+                  const why = auth && !auth.ok ? ` (${auth.detail})` : "";
                   throw Object.assign(
-                    new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}. Split into smaller reviewed slices, or log \`vs log needs-you "<ask>" --review-override-ask\` (the owner's "Grant review override" button gives you a single-use grant:<id> ref), or pass an Overlord/owner override ref.`),
+                    new Error(`Review round cap (${failCount} FAIL rounds) reached for branch ${roundBranch}${why}. Split into smaller reviewed slices, or log \`vs log needs-you "<ask>" --review-override-ask\` (the owner's "Grant review override" button gives you a single-use grant:<id> ref), or pass an Overlord/owner override ref.`),
                     { code: "REVIEW_ROUND_CAP", status: 409, spawnRefused: true },
                   );
                 }
@@ -4950,15 +5059,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (pendingWindowModelCheck) {
           const { requiredModel, grant, auditLabels, assignedTeam, assignedLane } = pendingWindowModelCheck;
           const mismatch = !finalModel || finalModel !== requiredModel;
-          const finalGrant = mismatch
-            ? { caller: grant.caller, reason: grant.reason, auth: "", ref: "", cause: "invalid-decision" }
+          const detail = mismatch
+            ? (!finalModel
+                ? `resolved launch model is empty; standing window requires model=${requiredModel}`
+                : `resolved launch model ${finalModel} does not match standing window model=${requiredModel}`)
+            : "";
+          const finalGrant: Record<string, string> = mismatch
+            ? { caller: grant.caller, reason: grant.reason, auth: "", ref: "", cause: "invalid-decision", detail }
             : { caller: grant.caller, reason: grant.reason, auth: grant.auth, ref: grant.ref, cause: "" };
           logProfileMetric(
             { ...auditLabels, team: assignedTeam }, cwd,
             reviewOverrideMetric(finalGrant, admission.provider, finalModel, assignedLane),
             [finalGrant.caller], { ...finalGrant, provider: admission.provider, model: finalModel },
           );
-          if (mismatch) throw reviewOverrideRefusal("invalid-decision");
+          if (mismatch) throw reviewOverrideRefusal("invalid-decision", detail);
         }
         // M2 (idea-2992): pass the hook's checked team/lane scope to the runner so spawnMetaForAgent
         // refuses the spawn if the caller moved lanes/teams before dispatch.

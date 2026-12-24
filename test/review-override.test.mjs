@@ -9,7 +9,8 @@ import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
-import { formatReviewOverrideAuth, parseReviewOverrideAuth, reviewOverrideAuthMatches, reviewOverrideGrant } from "../server/route-override.mjs";
+import { UNASSIGNED_TEAM_ID } from "../server/identity.mjs";
+import { formatReviewOverrideAuth, matchReviewOverrideAuth, parseReviewOverrideAuth, reviewOverrideAuthMatches, reviewOverrideGrant } from "../server/route-override.mjs";
 
 const home = process.env.VIBESQUAD_HOME;
 const team = "vibesquad";
@@ -1859,4 +1860,322 @@ test("idea-3172: an owner grant:<id> ref never authorizes a Review provider/mode
   await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: `grant:${grant.id}` }), refused);
   assert.equal(posts.length, 0);
   assert.ok(liveGrant(`grant:${grant.id}`), "not consumed");
+});
+
+test("idea-3614 B4: lane @code/id canonicalization, cross-team fail-closed, removed/ambiguous fail-closed", async t => {
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+  const bugLaneId = "bug-chaser";
+  writeFileSync(teamsPath, JSON.stringify({
+    teams: [
+      {
+        id: team,
+        lanes: [
+          { id: team },
+          { id: lane },
+          { id: bugLaneId, name: "Bug Chaser", code: "bug" },
+          { id: "removed-lane", code: "oldb", state: "removed" },
+          { id: "dup-a", code: "dup" },
+          { id: "dup-b", code: "dup" },
+        ],
+      },
+      {
+        id: "other-team",
+        lanes: [{ id: "other-team" }, { id: "other-only", code: "oth" }],
+      },
+    ],
+  }));
+
+  const bugCaller = { id: "rn-bug-b4", role: "worker", lane: bugLaneId, team };
+  const bugCodeCaller = { id: "rn-bug-code-b4", role: "worker", lane: "@bug", team };
+  const bugImpl = { ...implementer, id: "rn-bug-impl", labels: { ...implementer.labels, lane: bugLaneId } };
+  const { spawn, posts, setPaseo } = rig(t, bugCaller);
+  const { spawn: spawnCode, posts: postsCode, setPaseo: setPaseoCode } = rig(t, bugCodeCaller);
+  const api = roster(hubAgent, bugImpl);
+  setPaseo(api);
+  setPaseoCode(api);
+
+  // @code in decision matches canonical lane id on caller.
+  assert.deepEqual(parseReviewOverrideAuth("review-override-auth caller=rn-bug-b4 lane=@bug"), {
+    caller: "rn-bug-b4", lane: "@bug", note: "",
+  });
+  assert.equal(parseReviewOverrideAuth("review-override-auth caller=@rn-bug-b4 lane=@bug"), null);
+  assert.equal(formatReviewOverrideAuth({ caller: bugCaller.id, lane: "@bug" }), `review-override-auth caller=${bugCaller.id} lane=@bug`);
+
+  const refAtCode = logDecision(hub.id, `review-override-auth caller=${bugCaller.id} lane=@bug`);
+  await spawn({ provider, model, overrideReason: reason, overrideAuthRef: refAtCode });
+  assert.equal(posts.length, 1);
+
+  // Bare code in decision matches canonical lane id on caller.
+  const refBareCode = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=bug`);
+  await spawn({ provider, model, overrideReason: reason, overrideAuthRef: refBareCode });
+  assert.equal(posts.length, 2);
+
+  // Canonical lane id in decision matches @code on caller.
+  const refCanonForCode = logDecision(hub.id, `review-override-auth caller=${bugCodeCaller.id} lane=${bugLaneId}`);
+  await spawnCode({ provider, model, overrideReason: reason, overrideAuthRef: refCanonForCode });
+  assert.equal(postsCode.length, 1);
+
+  // Standing window prefix glob matches @code caller via its canonical id.
+  const now = Date.now();
+  const refWindow = logDecision("owner", `review-override-auth lanes=bug-* until=${new Date(now + 2 * 60 * 60_000).toISOString()} model=${model}`, new Date(now - 60_000).toISOString());
+  await spawnCode({ provider, model, overrideReason: reason, overrideAuthRef: refWindow });
+  assert.equal(postsCode.length, 2);
+
+  // Cross-team code, removed lane code, and ambiguous code all fail closed.
+  const refCrossTeam = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=other-only`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refCrossTeam }), refused);
+  const refCrossTeamCode = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=@oth`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refCrossTeamCode }), refused);
+  const refRemoved = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=@oldb`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refRemoved }), refused);
+  const refDup = logDecision("owner", `review-override-auth caller=${bugCaller.id} lane=@dup`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refDup }), refused);
+
+  // H1/M1: matching unresolved handles (removed code, removed id, ambiguous code) fail closed
+  // even when the caller's own assigned lane is that same unresolved handle.
+  const unresolvedAt = Date.now();
+  assert.equal(
+    matchReviewOverrideAuth("review-override-auth caller=rn-u lane=@dup", {
+      caller: "rn-u", lane: "@dup", issuedAt: unresolvedAt - 1000, now: unresolvedAt, canonicalizeLane: () => "",
+    }),
+    "",
+  );
+  assert.equal(
+    matchReviewOverrideAuth("review-override-auth caller=rn-u lane=@dup", {
+      caller: "rn-u", lane: "@dup", issuedAt: unresolvedAt - 1000, now: unresolvedAt,
+    }),
+    "",
+  );
+  assert.equal(
+    matchReviewOverrideAuth("review-override-auth caller=rn-u lane=removed-lane", {
+      caller: "rn-u", lane: "removed-lane", issuedAt: unresolvedAt - 1000, now: unresolvedAt, canonicalizeLane: () => "",
+    }),
+    "",
+  );
+  for (const [callerLane, recLane] of [
+    ["@oldb", "@oldb"],
+    ["@oldb", "removed-lane"],
+    ["removed-lane", "removed-lane"],
+    ["@dup", "@dup"],
+  ]) {
+    const uCaller = { id: `rn-u-${callerLane.replace(/[^a-z0-9]/gi, "")}-${recLane.replace(/[^a-z0-9]/gi, "")}`, role: "worker", lane: callerLane, team };
+    const { spawn: spawnUnres, posts: postsUnres, setPaseo: setPaseoUnres } = rig(t, uCaller);
+    setPaseoUnres(roster(hubAgent, { ...implementer, id: "rn-u-impl", labels: { ...implementer.labels, lane: callerLane } }));
+    const uRef = logDecision("owner", `review-override-auth caller=${uCaller.id} lane=${recLane}`);
+    await assert.rejects(
+      () => spawnUnres({ provider, model, overrideReason: reason, overrideAuthRef: uRef }),
+      (err) => {
+        assert.equal(err.code, "REVIEW_OVERRIDE_UNAUTHORIZED");
+        assert.equal(err.status, 403);
+        assert.match(err.message, /not a live unique lane/);
+        return true;
+      },
+    );
+    assert.equal(postsUnres.length, 0);
+  }
+
+  // Canonicalization does not waive writer-family or allow non-Overlord issuer.
+  const peer = { id: "rn-bug-lead", labels: { team, lane: bugLaneId, role: "lead" } };
+  setPaseo(roster(hubAgent, peer, bugImpl));
+  const refPeer = logDecision(peer.id, `review-override-auth caller=${bugCaller.id} lane=@bug`);
+  await assert.rejects(() => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refPeer }), refused);
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: refAtCode, labels: { writer: provider } }),
+    { code: "REVIEW_WAITS_WRITER_FAMILY" },
+  );
+  assert.equal(posts.length, 2);
+});
+
+test("idea-3614 B4: reviewOverrideGrant falls back team from caller before unassigned and still fails closed", async () => {
+  const overlord = { kind: "agent", id: "rn-h", role: "lead", overlord: true, team };
+  for (const emptyTeam of ["", undefined, "unassigned", UNASSIGNED_TEAM_ID]) {
+    const g = await reviewOverrideGrant({ caller: overlord, team: emptyTeam, reason });
+    assert.equal(g.auth, "overlord");
+    assert.equal(g.cause, "");
+  }
+  const wrongTeam = await reviewOverrideGrant({ caller: overlord, team: "other-team", reason });
+  assert.equal(wrongTeam.cause, "missing-auth");
+  assert.match(wrongTeam.detail, /does not match target team other-team/);
+
+  for (const emptyTeam of ["unassigned", UNASSIGNED_TEAM_ID]) {
+    const noTeam = await reviewOverrideGrant({ caller: { kind: "agent", id: "rn-no-team", role: "lead", overlord: true, team: "" }, team: emptyTeam, reason });
+    assert.equal(noTeam.cause, "missing-auth");
+    assert.match(noTeam.detail, /has no Squad team/);
+
+    const unassignedSelf = await reviewOverrideGrant({ caller: { kind: "agent", id: "rn-ua", role: "lead", overlord: true, team: emptyTeam }, team: emptyTeam, reason });
+    assert.equal(unassignedSelf.cause, "missing-auth");
+    assert.match(unassignedSelf.detail, /has no Squad team/);
+
+    const invalidNoTeam = await reviewOverrideGrant({ caller: { kind: "agent", id: "rn-ua-ref", role: "worker", team: emptyTeam }, team: emptyTeam, reason, ref: "2026-12-24T00:00:00.000Z" });
+    assert.equal(invalidNoTeam.cause, "invalid-decision");
+    assert.match(invalidNoTeam.detail, /has no Squad team/);
+  }
+});
+
+test("idea-3614 B4 H1: canonicalOverrideLane refuses id/alias, name, and code collisions in both directions", async t => {
+  const teamsPath = join(home, "teams.json");
+  const originalTeams = readFileSync(teamsPath);
+  t.after(() => writeFileSync(teamsPath, originalTeams));
+
+  // Registry shape from test/studio-scheduler-promises.test.mjs:168 plus name and code collisions.
+  const collisionLanes = [
+    { id: team },
+    { id: "design", aliases: ["art"] },
+    { id: "art" },
+    { id: "studio-a", name: "Studio" },
+    { id: "studio-b", name: "Studio" },
+    { id: "named-owner", name: "beta" },
+    { id: "beta" },
+    { id: "code-owner", code: "gam" },
+    { id: "gam" },
+    { id: "dup-code-a", code: "dcod" },
+    { id: "dup-code-b", code: "dcod" },
+    { id: "removed-alias", aliases: ["clean"], state: "removed" },
+    { id: "clean" },
+  ];
+  const runCollisionCase = async (lanes, callerLane, recLane, shouldAllow, label) => {
+    writeFileSync(teamsPath, JSON.stringify({ teams: [{ id: team, lanes }] }));
+    const cId = `rn-col-${Math.random().toString(36).slice(2, 8)}`;
+    const cCaller = { id: cId, role: "worker", lane: callerLane, team };
+    const { spawn: spawnC, posts: postsC, setPaseo: setPaseoC } = rig(t, cCaller);
+    setPaseoC(roster(hubAgent, { ...implementer, id: `${cId}-impl`, labels: { ...implementer.labels, lane: callerLane } }));
+    const cRef = logDecision(hub.id, `review-override-auth caller=${cId} lane=${recLane}`);
+    if (shouldAllow) {
+      await spawnC({ provider, model, overrideReason: reason, overrideAuthRef: cRef });
+      assert.equal(postsC.length, 1, label);
+    } else {
+      await assert.rejects(
+        () => spawnC({ provider, model, overrideReason: reason, overrideAuthRef: cRef }),
+        refused,
+        label,
+      );
+      assert.equal(postsC.length, 0, label);
+    }
+  };
+
+  // Both directions of {id:"design", aliases:["art"]} then {id:"art"} (and reversed order).
+  for (const lanes of [
+    collisionLanes,
+    [{ id: team }, { id: "art" }, { id: "design", aliases: ["art"] }],
+  ]) {
+    await runCollisionCase(lanes, "art", "design", false, "caller=art decision=design refused");
+    await runCollisionCase(lanes, "design", "art", false, "caller=design decision=art refused");
+    await runCollisionCase(lanes, "art", "art", true, "caller=art decision=art allowed (exact lane id wins over alias)");
+    await runCollisionCase(lanes, "design", "design", true, "caller=design decision=design allowed (unambiguous)");
+  }
+
+  // Case-insensitive alias vs id collision.
+  const caseLanes = [{ id: team }, { id: "design", aliases: ["Art"] }, { id: "art" }];
+  await runCollisionCase(caseLanes, "art", "design", false, "case-insensitive caller=art decision=design refused");
+  await runCollisionCase(caseLanes, "design", "Art", false, "case-insensitive caller=design decision=Art refused");
+
+  // Name collisions: two lanes sharing a name, and a lane name equaling another lane's id.
+  await runCollisionCase(collisionLanes, "studio-a", "Studio", false, "duplicate name decision refused");
+  await runCollisionCase(collisionLanes, "Studio", "studio-a", false, "duplicate name caller refused");
+  await runCollisionCase(collisionLanes, "beta", "named-owner", false, "caller=beta decision=named-owner refused");
+  await runCollisionCase(collisionLanes, "named-owner", "beta", false, "caller=named-owner decision=beta refused");
+
+  // Explicit stored code collisions: code=id and duplicate stored codes.
+  await runCollisionCase(collisionLanes, "gam", "code-owner", false, "caller=gam decision=code-owner refused");
+  await runCollisionCase(collisionLanes, "code-owner", "@gam", false, "caller=code-owner decision=@gam refused");
+  await runCollisionCase(collisionLanes, "dup-code-a", "@dcod", false, "duplicate stored code decision refused");
+  await runCollisionCase(collisionLanes, "@dcod", "dup-code-a", false, "duplicate stored code caller refused");
+
+  // Generated code collision: `delta` gets generated code "Del", colliding with lane id `del`.
+  const genCodeLanes = [{ id: team }, { id: "delta" }, { id: "del" }];
+  await runCollisionCase(genCodeLanes, "del", "delta", false, "generated code vs id: caller=del decision=delta refused");
+  await runCollisionCase(genCodeLanes, "delta", "@del", false, "generated code vs id: caller=delta decision=@del refused");
+  await runCollisionCase(genCodeLanes, "delta", "delta", true, "generated code collision does not block unambiguous delta");
+
+  // Removed lane holding an alias does not collide with a live lane of the same id.
+  await runCollisionCase(collisionLanes, "clean", "clean", true, "removed alias does not block live id");
+
+  // Live desk vs desk-redesign layout: exact id `desk` wins over desk-redesign's stored code `Desk`.
+  const deskLanes = [
+    { id: team },
+    { id: "desk", name: "Desk", code: "Des" },
+    { id: "desk-redesign", name: "Desk Redesign", code: "Desk" },
+  ];
+  await runCollisionCase(deskLanes, "desk", "desk", true, "desk caller + desk decision allowed");
+  await runCollisionCase(deskLanes, "desk-redesign", "desk", false, "desk-redesign caller + desk decision refused");
+  await runCollisionCase(deskLanes, "desk", "desk-redesign", false, "desk caller + desk-redesign decision refused");
+  await runCollisionCase(deskLanes, "desk", "Desk", true, "desk caller + Desk decision allowed (case-insensitive id match -> desk)");
+  await runCollisionCase(deskLanes, "Desk", "desk", true, "Desk caller + desk decision allowed (case-insensitive id match -> desk)");
+  await runCollisionCase(deskLanes, "desk-redesign", "Desk", false, "desk-redesign caller + Desk decision refused (Desk -> desk)");
+  await runCollisionCase(deskLanes, "Desk", "desk-redesign", false, "Desk caller + desk-redesign decision refused (Desk -> desk)");
+  await runCollisionCase(deskLanes, "desk-redesign", "desk-redesign", true, "desk-redesign caller + desk-redesign decision allowed");
+
+  // Duplicate live ids differing only in case fail closed.
+  const dupIdCaseLanes = [{ id: team }, { id: "DupCase" }, { id: "dupcase" }];
+  await runCollisionCase(dupIdCaseLanes, "dupcase", "dupcase", false, "case-colliding duplicate ids refused (lowercase)");
+  await runCollisionCase(dupIdCaseLanes, "DupCase", "dupcase", false, "case-colliding duplicate ids refused (mixed vs lower)");
+  await runCollisionCase(dupIdCaseLanes, "DupCase", "DupCase", false, "case-colliding duplicate ids refused (mixed)");
+});
+
+test("idea-3614 B4: specific refusal text (expected caller/lane, hub lead unverifiable, expired) and pin-only hints", async t => {
+  const { VS_TOOLS } = await import("../server/mcp/tools.mjs");
+  const { spawn, setPaseo } = rig(t);
+  setPaseo(roster(hubAgent, implementer));
+
+  // Scope mismatch names expected caller=<id> lane=<id>.
+  const wrongRef = logDecision("owner", `review-override-auth caller=rn-other lane=elsewhere`);
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: wrongRef }),
+    (err) => {
+      assert.equal(err.code, "REVIEW_OVERRIDE_UNAUTHORIZED");
+      assert.match(err.message, /expected caller=rn-w lane=feature/);
+      assert.match(err.message, /provider\/model pin only/);
+      return true;
+    },
+  );
+  assert.match(audit().at(-1).text, /cause=invalid-decision .*detail="expected caller\\u003drn-w lane\\u003dfeature/);
+  assert.match(audit().at(-1).reviewOverride.detail, /expected caller=rn-w lane=feature \(got rn-other\/elsewhere\)/);
+
+  // Expired caller-bound decision names expired.
+  const expiredRef = logDecision("owner", directive, new Date(Date.now() - 20 * 60_000).toISOString());
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: expiredRef }),
+    (err) => {
+      assert.equal(err.code, "REVIEW_OVERRIDE_UNAUTHORIZED");
+      assert.match(err.message, /expired/);
+      return true;
+    },
+  );
+  assert.match(audit().at(-1).text, /cause=invalid-decision .*expired/);
+
+  // L1: malformed overrideAuthRef (non-ISO and ISO-shaped invalid date) is not echoed in the refusal message or audit row.
+  for (const badRef of ["secret-injected-ref-token", "2026-02-30T12:00:00.000Z"]) {
+    await assert.rejects(
+      () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: badRef }),
+      (err) => {
+        assert.equal(err.code, "REVIEW_OVERRIDE_UNAUTHORIZED");
+        assert.match(err.message, /invalid overrideAuthRef timestamp \(expected ISO UTC/);
+        assert.ok(!err.message.includes(badRef), `refusal must not echo ${badRef}`);
+        return true;
+      },
+    );
+    assert.ok(!audit().at(-1).text.includes(badRef), `audit text must not echo ${badRef}`);
+    assert.ok(!audit().at(-1).reviewOverride.detail.includes(badRef), `audit detail must not echo ${badRef}`);
+  }
+
+  // Unavailable/conflicting hub roster names hub lead unverifiable.
+  const hubRef = logDecision(hub.id, directive);
+  setPaseo({ agents: { list: async () => { throw new Error("roster down"); } } });
+  await assert.rejects(
+    () => spawn({ provider, model, overrideReason: reason, overrideAuthRef: hubRef }),
+    (err) => {
+      assert.equal(err.code, "REVIEW_OVERRIDE_UNAUTHORIZED");
+      assert.match(err.message, /hub lead unverifiable/);
+      return true;
+    },
+  );
+  assert.match(audit().at(-1).text, /cause=invalid-decision .*hub lead unverifiable/);
+
+  // MCP tool description and CLI help both clarify provider/model pin only and pair verdict form.
+  assert.match(VS_TOOLS.spawn_worker.description, /provider\/model pin only/);
+  const vsSource = readFileSync(join(process.cwd(), "cli", "vs.mjs"), "utf8");
+  assert.match(vsSource, /overrideAuthRef authorizes a provider\/model pin only/);
+  assert.match(vsSource, /vs verdict <id1> <id2> --branch <b> --cwd <w>/);
 });
