@@ -1038,12 +1038,14 @@ test("Home final-mock: New folder and Rename folder use the page's own box, keep
     for (const [theme, width] of [["dark", 1920], ["light", 760]]) {
       let folders = [{ name: "Later" }];
       let fail = true;
+      let gate = null;
       const ops = [];
       const { page } = await openPage({
-        routeHandlers: [...makeRoutes(), ["**/api/teams", route => {
+        routeHandlers: [...makeRoutes(), ["**/api/teams", async route => {
           if (route.request().method() === "GET") return route.fulfill({ json: { ...SYNTHETIC_TEAMS, folders } });
           const op = route.request().postDataJSON();
           ops.push(op);
+          await gate;
           if (fail) return route.fulfill({ status: 409, json: { error: "That name is taken" } });
           folders = op.op === "createFolder" ? [...folders, { name: op.name }] : folders.map(f => f.name === op.name ? { ...f, name: op.newName } : f);
           return route.fulfill({ json: { ...SYNTHETIC_TEAMS, folders } });
@@ -1093,6 +1095,24 @@ test("Home final-mock: New folder and Rename folder use the page's own box, keep
       await page.keyboard.press("Escape");
       await box.waitFor({ state: "detached" });
       assert.equal(ops.length, 3);
+
+      // Two submits in one frame save once, and Escape (pressed twice, which browsers force through) keeps the box while saving.
+      let open;
+      gate = new Promise(r => { open = r; });
+      await page.getByRole("button", { name: "New folder", exact: true }).first().click();
+      await name.fill("Tools");
+      await box.locator("form").evaluate(form => {
+        form.requestSubmit(); form.requestSubmit();
+        form.closest("dialog").dispatchEvent(new Event("cancel", { cancelable: true }));
+      });
+      await page.keyboard.press("Escape");
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(100);
+      assert.equal(await box.isVisible(), true, "still open while saving");
+      open();
+      gate = null;
+      await box.waitFor({ state: "detached" });
+      assert.deepEqual(ops.slice(3).map(o => o.name), ["Tools"]);
       assert.equal(prompts, 0, "no browser prompt");
     }
   });

@@ -20,10 +20,10 @@ async function parse<T>(res: Response): Promise<T> {
   return json as T;
 }
 
-function get<T>(action: string, params: Record<string, string | number | undefined>): Promise<T> {
+function get<T>(action: string, params: Record<string, string | number | undefined>, signal?: AbortSignal): Promise<T> {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") q.set(k, String(v));
-  return fetch(`${G}/${action}?${q}`).then((r) => parse<T>(r), (e) => { throw new Error(`Can't reach the VibeSquad server: ${e instanceof Error ? e.message : String(e)}`); });
+  return fetch(`${G}/${action}?${q}`, signal ? { signal } : undefined).then((r) => parse<T>(r), (e) => { throw new Error(`Can't reach the VibeSquad server: ${e instanceof Error ? e.message : String(e)}`); });
 }
 
 function post<T = { ok: true }>(action: string, cwd: string, body: Record<string, unknown> = {}): Promise<T> {
@@ -34,6 +34,8 @@ export type DiffMode = "uncommitted" | "staged" | "base";
 export const vsGitStatus = (cwd: string) => get<VsStatus>("status", { cwd });
 export const vsGitDiff = (cwd: string, mode: DiffMode = "uncommitted") => get<VsDiff>("diff", { cwd, mode });
 export const vsGitCommits = (cwd: string) => get<{ baseRef: string | null; commits: unknown[] }>("commits", { cwd });
+/** The newest commit of the branch releases are made from (not of whatever is checked out); commit is null when that branch is unclear. */
+export const vsGitReleaseTip = (cwd: string, signal?: AbortSignal) => get<{ baseRef: string | null; commit: { sha: string; authorDate: string } | null }>("release-tip", { cwd }, signal);
 /** One commit's diff by hash (7-64 hex); with `path`, `file` is that file's diff. N3 commit links use this. */
 export const vsGitCommitDiff = (cwd: string, hash: string, path?: string) => get<{ commit: VsCommitMeta; files: VsDiffFile[]; file?: VsDiffFile | null; diffTooLarge?: boolean }>("commit-diff", { cwd, hash, path });
 export const vsGitBranches = (cwd: string) => get<VsBranches>("branches", { cwd });

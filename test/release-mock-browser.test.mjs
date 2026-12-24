@@ -225,12 +225,16 @@ async function openReleasePage(t, fixture, opts, body) {
     width = 1920,
     height = 1040,
     shot = "",
-    commits = "error",
+    // The release branch's newest commit; "error" fails the read, "slow" never answers, a function is asked each time.
+    tip = "error",
+    summary = null,
+    holdPut = null,
   } = opts;
 
   let teamsState = structuredClone(fixture.teams);
   const directionPuts = [];
   const mutatingRequests = [];
+  const gitReads = [];
 
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
@@ -265,10 +269,17 @@ async function openReleasePage(t, fixture, opts, body) {
           if (fs.existsSync(fpath)) return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
           return r.continue();
         }],
-        [/\/__vibesquad\/brainstorm-summary\?/, r => r.fulfill({ json: { cwd: "/workspace/project" } })],
-        [/\/__vibesquad\/git\/commits\?/, r => commits === "error"
-          ? r.fulfill({ status: 500, json: { error: "down" } })
-          : r.fulfill({ json: { baseRef: null, commits } })],
+        [/\/__vibesquad\/brainstorm-summary\?/, r => r.fulfill({ json: { cwd: summary ? summary(new URL(r.request().url()).searchParams) : "/workspace/project" } })],
+        [/\/__vibesquad\/git\//, async r => {
+          const url = new URL(r.request().url());
+          const action = url.pathname.split("/").pop();
+          gitReads.push(action);
+          if (action !== "release-tip") return r.fulfill({ status: 500, json: { error: "down" } });
+          const answer = typeof tip === "function" ? await tip(url.searchParams.get("cwd")) : tip;
+          if (answer === "slow") return;
+          if (answer === "error") return r.fulfill({ status: 500, json: { error: "down" } });
+          return r.fulfill({ json: { baseRef: answer ? "origin/master" : null, commit: answer } }).catch(() => {});
+        }],
         ["**/api/teams", r => r.fulfill({ json: { teams: teamsState, folders: [], revision: "rev-1" } })],
         [/\/__vibesquad\/teams\/[^/]+\/direction(?:\?|$)/, async r => {
           const method = r.request().method();
@@ -277,6 +288,7 @@ async function openReleasePage(t, fixture, opts, body) {
           directionPuts.push({ method, ifMatch: hdrs["if-match"], body: JSON.parse(bodyText) });
           mutatingRequests.push({ method, url: r.request().url() });
           if (method === "PUT") {
+            await holdPut?.();
             const parsed = JSON.parse(bodyText);
             teamsState = teamsState.map((tm) => tm.id === "vibesquad" ? { ...tm, direction: parsed } : tm);
             return r.fulfill({ status: 200, json: { ok: true, direction: parsed } });
@@ -320,7 +332,7 @@ async function openReleasePage(t, fixture, opts, body) {
       fs.mkdirSync(path.dirname(shot), { recursive: true });
       await page.screenshot({ path: shot });
     }
-    await body({ page, directionPuts, mutatingRequests });
+    await body({ page, directionPuts, mutatingRequests, gitReads });
   });
 }
 
@@ -621,8 +633,8 @@ test("Release actions: Pick the channel opens Decide; Hold releases reuses freez
     assert.equal(directionPuts[0].body.releaseFreeze.release, "1.0.0 rc 1");
     assert.deepEqual(directionPuts[0].body.releaseFreeze.items, ["Alpha item", "Beta item"]);
 
-    // Now frozen -> Unfreeze releases -> confirm -> PUT without releaseFreeze
-    assert.match(await page.getByTestId("release-hold-btn").innerText(), /Unfreeze releases/);
+    // Now held -> Stop holding -> confirm -> PUT without releaseFreeze
+    assert.match(await page.getByTestId("release-hold-btn").innerText(), /Stop holding/);
     await page.getByTestId("release-hold-btn").click();
     await page.getByTestId("release-unfreeze-confirm").click();
     await panel.waitFor({ state: "detached" });
@@ -640,8 +652,8 @@ test("Release actions: Pick the channel opens Decide; Hold releases reuses freez
 
   // The newest commit is filled in, with no commit field to type in.
   const sha = "a1b2c3d4".repeat(5);
-  const commits = [{ sha, authorDate: "2026-12-24T15:30:00Z" }, { sha: "f".repeat(40), authorDate: "2026-12-23T15:30:00Z" }];
-  await openReleasePage(t, makeFixture({ frozen: false }), { commits }, async ({ page, directionPuts }) => {
+  const tip = { sha, authorDate: "2026-12-24T15:30:00Z" };
+  await openReleasePage(t, makeFixture({ frozen: false }), { tip }, async ({ page, directionPuts, gitReads }) => {
     await page.getByTestId("release-hold-btn").click();
     const panel = page.getByTestId("release-freeze-panel");
     await panel.getByText(/^Up to the newest saved work, .*Dec 24.*10:30.*AM ET$/).waitFor();
@@ -651,11 +663,12 @@ test("Release actions: Pick the channel opens Decide; Hold releases reuses freez
     await panel.waitFor({ state: "detached" });
     assert.equal(directionPuts.length, 1);
     assert.equal(directionPuts[0].body.releaseFreeze.commit, sha);
+    assert.deepEqual(gitReads, ["release-tip"], "one small read, not the folder's own history");
     assert.doesNotMatch(await page.getByTestId("release-station").innerText(), /a1b2c3d4/);
   });
 
-  // A project with no commits yet asks by hand too.
-  await openReleasePage(t, makeFixture({ frozen: false }), { commits: [] }, async ({ page }) => {
+  // A project whose release branch is unclear asks by hand too.
+  await openReleasePage(t, makeFixture({ frozen: false }), { tip: null }, async ({ page }) => {
     await page.getByTestId("release-hold-btn").click();
     await page.locator('input[name="commit"]').waitFor();
   });
@@ -772,5 +785,99 @@ test("Release 1440x900 with nothing frozen: finished work, asking for a release 
     const report = page.locator(".sr-mock-out-expand");
     assert.match(await report.innerText(), /Idle terminals: 1 change/);
     assert.equal(await report.getByRole("link", { name: "Open the release page" }).getAttribute("href"), "https://github.com/x/y/releases/tag/beta");
+  });
+});
+
+const tipOf = (c) => ({ sha: c.repeat(40), authorDate: "2026-12-24T15:30:00Z" });
+
+test("Hold releases: reopening reads again and a stale answer can never be saved", { skip, timeout: 120_000 }, async (t) => {
+  const waiting = [];
+  const tip = () => new Promise((answer) => waiting.push(answer));
+  const asked = async (n) => { for (let i = 0; waiting.length < n && i < 100; i++) await new Promise((r) => setTimeout(r, 50)); assert.equal(waiting.length, n); };
+  await openReleasePage(t, makeFixture({ frozen: false }), { tip }, async ({ page, directionPuts }) => {
+    const hold = page.getByTestId("release-hold-btn");
+    const submit = page.getByTestId("release-freeze-submit");
+    await hold.click();
+    await asked(1);
+    waiting[0](tipOf("a"));
+    await page.getByText(/^Up to the newest saved work/).waitFor();
+    await hold.click();
+    // New work lands; in the very frame the box reopens it must already be reading again.
+    const first = await page.evaluate(() => new Promise((done) => {
+      const seen = new MutationObserver(() => {
+        const button = document.querySelector('[data-testid="release-freeze-submit"]');
+        if (button) { seen.disconnect(); done({ disabled: button.disabled, note: document.querySelector('[data-testid="release-newest-work"]').textContent }); }
+      });
+      seen.observe(document.body, { childList: true, subtree: true });
+      document.querySelector('[data-testid="release-hold-btn"]').click();
+    }));
+    assert.deepEqual(first, { disabled: true, note: "Finding the newest saved work…" });
+    await asked(2);
+    // Close and open once more: the second opening's late answer is dropped.
+    await hold.click();
+    await hold.click();
+    await asked(3);
+    waiting[1](tipOf("b"));
+    await page.waitForTimeout(200);
+    assert.equal(await submit.isDisabled(), true);
+    waiting[2](tipOf("c"));
+    await page.getByText(/^Up to the newest saved work/).waitFor();
+    await submit.click();
+    await page.getByTestId("release-freeze-panel").waitFor({ state: "detached" });
+    assert.deepEqual(directionPuts.map((p) => p.body.releaseFreeze.commit), ["c".repeat(40)]);
+  });
+});
+
+test("Hold releases: a read that never answers turns into asking by hand after 10 seconds", { skip, timeout: 120_000 }, async (t) => {
+  await openReleasePage(t, makeFixture({ frozen: false }), { tip: "slow" }, async ({ page, directionPuts }) => {
+    const started = Date.now();
+    await page.getByTestId("release-hold-btn").click();
+    assert.equal(await page.getByTestId("release-freeze-submit").isDisabled(), true);
+    await page.locator('input[name="commit"]').waitFor({ timeout: 15_000 });
+    assert.ok(Date.now() - started >= 9_000);
+    await page.getByTestId("release-freeze-submit").click();
+    await page.waitForTimeout(200);
+    assert.equal(directionPuts.length, 0, "an empty box saves nothing");
+  });
+});
+
+test("Hold releases: a double submit saves once, and Escape does not close the box while it saves", { skip, timeout: 120_000 }, async (t) => {
+  let release;
+  const held = new Promise((r) => { release = r; });
+  await openReleasePage(t, makeFixture({ frozen: false }), { tip: tipOf("a"), holdPut: () => held }, async ({ page, directionPuts }) => {
+    await page.getByTestId("release-hold-btn").click();
+    await page.getByText(/^Up to the newest saved work/).waitFor();
+    const panel = page.getByTestId("release-freeze-panel");
+    await panel.locator("form").evaluate((form) => {
+      form.requestSubmit(); form.requestSubmit();
+      form.querySelector("input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    await panel.getByRole("button", { name: "Saving…" }).waitFor();
+    release();
+    await panel.waitFor({ state: "detached" });
+    assert.equal(directionPuts.length, 1);
+  });
+});
+
+test("Hold releases: switching project closes the box, and the next project reads its own folder", { skip, timeout: 120_000 }, async (t) => {
+  const fixture = makeFixture({ frozen: false });
+  fixture.teams = [...fixture.teams, { id: "other", name: "Other", paths: ["other"], lanes: [] }];
+  const folders = [];
+  await openReleasePage(t, fixture, {
+    summary: (q) => `/workspace/${q.get("teamId")}`,
+    tip: (cwd) => { folders.push(cwd); return cwd.endsWith("/other") ? "slow" : tipOf("a"); },
+  }, async ({ page, directionPuts }) => {
+    const hold = page.getByTestId("release-hold-btn");
+    await hold.click();
+    await page.getByText(/^Up to the newest saved work/).waitFor();
+    await page.locator('[data-rail-project]').filter({ hasText: /Other|^O/ }).first().click();
+    await page.getByTestId("release-freeze-panel").waitFor({ state: "detached" });
+    if (!(await hold.count())) await page.locator('[data-station="release"], [data-station-id="release"]').first().click();
+    await hold.click();
+    assert.equal(await page.getByTestId("release-newest-work").innerText(), "Finding the newest saved work…");
+    assert.equal(await page.getByTestId("release-freeze-submit").isDisabled(), true);
+    await page.waitForTimeout(200);
+    assert.deepEqual(folders, ["/workspace/vibesquad", "/workspace/other"]);
+    assert.equal(directionPuts.length, 0);
   });
 });

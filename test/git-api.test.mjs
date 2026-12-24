@@ -104,6 +104,38 @@ describe("routes on a temp repo", () => {
     assert.equal((await call("GET", "diff", { cwd: repo, mode: "bogus" })).status, 400);
   });
 
+  test("release-tip: the release branch's newest commit, whatever the folder has checked out", async () => {
+    const tip = async () => (await call("GET", "release-tip", { cwd: repo })).body;
+    const rev = (ref) => sh(repo, "rev-parse", ref).trim();
+    const first = rev("main");
+    assert.equal((await tip()).commit.sha, first, "no remote: the local branch");
+    // origin/master is ahead; the folder sits on a stale local branch, then on a feature branch.
+    const newer = sh(repo, "commit-tree", `${first}^{tree}`, "-p", first, "-m", "landed").trim();
+    sh(repo, "update-ref", "refs/remotes/origin/master", newer);
+    const r = await tip();
+    assert.deepEqual([r.baseRef, r.commit.sha], ["origin/master", newer]);
+    assert.ok(r.commit.authorDate);
+    const side = sh(repo, "commit-tree", `${first}^{tree}`, "-p", first, "-m", "side").trim();
+    sh(repo, "update-ref", "refs/heads/feature", side);
+    sh(repo, "symbolic-ref", "HEAD", "refs/heads/feature");
+    assert.equal((await tip()).commit.sha, newer);
+    // A remote is known but none of its branches is the base: a possibly stale local main is not offered.
+    sh(repo, "update-ref", "-d", "refs/remotes/origin/master");
+    sh(repo, "update-ref", "refs/remotes/origin/topic", side);
+    assert.deepEqual(await tip(), { baseRef: null, commit: null });
+    // ... unless the local branch says which remote branch it follows.
+    sh(repo, "remote", "add", "up", outside);
+    sh(repo, "update-ref", "refs/remotes/up/main", newer);
+    sh(repo, "config", "branch.main.remote", "up");
+    sh(repo, "config", "branch.main.merge", "refs/heads/main");
+    const followed = await tip();
+    assert.deepEqual([followed.baseRef, followed.commit.sha], ["up/main", newer]);
+    sh(repo, "symbolic-ref", "HEAD", "refs/heads/main");
+    sh(repo, "remote", "remove", "up");
+    sh(repo, "update-ref", "-d", "refs/remotes/origin/topic");
+    sh(repo, "branch", "-D", "feature");
+  });
+
   test("commit, commits list, and a single commit's diff by hash", async () => {
     assert.equal((await call("POST", "commit", { cwd: repo, message: "" })).status, 400);
     assert.equal((await call("POST", "commit", { cwd: repo, message: "second: TWO + b" })).body.ok, true);

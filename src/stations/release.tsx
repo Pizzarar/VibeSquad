@@ -11,7 +11,7 @@ import { getDeviceRole, useLocalReadOnly } from "../userName";
 import { useSkin } from "../useSkin";
 import { useStationProject, useStationProjects } from "./project";
 import { fetchHubCwd, skyZonesFor } from "../skyZonesLogic";
-import { vsGitCommits, type VsCommitMeta } from "../vsGit";
+import { vsGitReleaseTip } from "../vsGit";
 import { useFinishedFeatures } from "./releaseFinished";
 import { ReleaseInfoView, ReleaseMockView, releaseRowKey, type NewestWork } from "./ReleaseView";
 import {
@@ -25,28 +25,34 @@ import type { StationDescriptor } from "./types";
 
 const NEWEST_WORK_TIMEOUT_MS = 10_000;
 
-/** The project's newest commit, read each time the hold box opens. "failed" makes the box ask for it by hand. */
-function useNewestWork(team: TeamDef | undefined, open: boolean): NewestWork {
-  const [newest, setNewest] = useState<NewestWork>("reading");
-  const lane = team && (team.lanes.find((l) => isHubLane(team, l)) ?? { id: team.id, name: team.name });
-  const teamId = team?.id;
-  const laneId = lane?.id;
+/**
+ * The newest commit of the project's release branch, read once per opening of the hold box (`opening` is a new object each time).
+ * A result only counts for the opening and folder it was read for. "failed" makes the box ask for the commit by hand.
+ */
+function useNewestWork(team: TeamDef | undefined, opening: object | null): NewestWork {
+  const [read, setRead] = useState<{ opening: object; laneKey: string; value: NewestWork } | null>(null);
+  const lane = team && (team.lanes.find((l) => isHubLane(team, l)) ?? { id: team.id });
+  const laneKey = team && lane ? JSON.stringify([team.id, lane.id]) : "";
   useEffect(() => {
-    if (!open || !team || !lane) return;
-    let done = false;
-    const finish = (next: NewestWork) => { if (!done) { done = true; setNewest(next); } };
-    setNewest("reading");
+    setRead(null);
+    if (!opening || !team || !lane) return;
+    const ctrl = new AbortController();
+    const finish = (value: NewestWork) => {
+      if (ctrl.signal.aborted) return;
+      setRead({ opening, laneKey, value });
+      ctrl.abort();
+    };
     const timer = setTimeout(() => finish("failed"), NEWEST_WORK_TIMEOUT_MS);
-    fetchHubCwd({ squad: team, lane })
+    fetchHubCwd({ squad: team, lane }, (url) => fetch(url, { signal: ctrl.signal }))
       .then(async (cwd) => {
-        const head = cwd ? (await vsGitCommits(cwd)).commits?.[0] as VsCommitMeta | undefined : undefined;
-        finish(head?.sha ? { commit: head.sha, date: formatReleaseEtTime(head.authorDate) } : "failed");
+        const tip = cwd ? (await vsGitReleaseTip(cwd, ctrl.signal)).commit : null;
+        finish(tip?.sha ? { commit: tip.sha, date: formatReleaseEtTime(tip.authorDate) } : "failed");
       })
       .catch(() => finish("failed"))
       .finally(() => clearTimeout(timer));
-    return () => { done = true; clearTimeout(timer); };
-  }, [open, teamId, laneId]);
-  return newest;
+    return () => { ctrl.abort(); clearTimeout(timer); };
+  }, [opening, laneKey]);
+  return read && read.opening === opening && read.laneKey === laneKey ? read.value : "reading";
 }
 
 function subscribeTheme(notify: () => void) {
@@ -62,6 +68,11 @@ function readTheme(): "dark" | "light" {
 
 /** Read-only display of release info. Under final-mock skin, "Hold releases" reuses the existing direction freeze action (PUT direction). */
 export function ReleaseStationBody({ project }: { project: string; screenId?: string; artifactId?: string }) {
+  // Keyed by project: open boxes, errors and half-read answers never carry over to another project.
+  return <ReleaseStation key={project.toLowerCase()} project={project} />;
+}
+
+function ReleaseStation({ project }: { project: string }) {
   const view = useStationProject(project);
   const team = view?.team;
   const views = useStationProjects();
@@ -81,8 +92,10 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
 
   const finished = useFinishedFeatures(finalMock && !DEMO, team?.id, views);
   const [requestOpen, setRequestOpen] = useState(false);
-  const [freezeOpen, setFreezeOpen] = useState(false);
-  const newestWork = useNewestWork(team, freezeOpen && ownerCanEdit && !team?.direction?.releaseFreeze?.commit);
+  const [freezeOpening, setFreezeOpening] = useState<object | null>(null);
+  const freezeOpen = freezeOpening !== null;
+  const newestWork = useNewestWork(team, ownerCanEdit && !team?.direction?.releaseFreeze?.commit ? freezeOpening : null);
+  const freezeSaving = useRef(false);
   const [freezeBusy, setFreezeBusy] = useState(false);
   const [freezeError, setFreezeError] = useState<string | null>(null);
   const [expandedReportKey, setExpandedReportKey] = useState<string | null>(null);
@@ -187,19 +200,21 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
   const [, freezeAction] = directionPaletteActions(team.id, team.direction, ownerCanEdit, (next) => saveTeamDirection(team.id, next));
 
   async function runFreeze(payload?: { commit: string; release?: string; items?: string[] }) {
-    if (!ownerCanEdit || freezeBusy) return;
+    if (!ownerCanEdit || freezeSaving.current) return;
     if (payload && !payload.commit.trim()) {
       setFreezeError("Say which saved work to stop at.");
       return;
     }
+    freezeSaving.current = true;
     setFreezeBusy(true);
     setFreezeError(null);
     try {
       await freezeAction.run(payload ? { ...payload, at: new Date().toISOString() } : undefined);
-      setFreezeOpen(false);
+      setFreezeOpening(null);
     } catch (err) {
       setFreezeError(err instanceof Error ? err.message : "Could not save release scope.");
     } finally {
+      freezeSaving.current = false;
       setFreezeBusy(false);
     }
   }
@@ -233,7 +248,7 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
       finishedError={finished.error}
       canChat={Boolean(chatTarget())}
       requestOpen={requestOpen && ownerCanEdit}
-      onToggleRequest={() => { setFreezeOpen(false); setRequestOpen((o) => !o); }}
+      onToggleRequest={() => { if (freezeSaving.current) return; setFreezeOpening(null); setRequestOpen((o) => !o); }}
       onRequest={handleRequest}
       nextRecord={nextRecord}
       recordsLoading={recordsLoading}
@@ -254,8 +269,8 @@ export function ReleaseStationBody({ project }: { project: string; screenId?: st
       freezeError={freezeError}
       expandedReportKey={expandedReportKey}
       onToggleReport={setExpandedReportKey}
-      onToggleFreeze={() => { setFreezeError(null); setRequestOpen(false); setFreezeOpen((o) => !o); }}
-      onCloseFreeze={() => { setFreezeError(null); setFreezeOpen(false); }}
+      onToggleFreeze={() => { if (freezeSaving.current) return; setFreezeError(null); setRequestOpen(false); setFreezeOpening((o) => (o ? null : {})); }}
+      onCloseFreeze={() => { if (freezeSaving.current) return; setFreezeError(null); setFreezeOpening(null); }}
       onFreezeSubmit={(payload) => void runFreeze(payload)}
       onUnfreezeConfirm={() => void runFreeze()}
       onPickChannel={() => channelItem && openDecideAt(channelItem.id)}

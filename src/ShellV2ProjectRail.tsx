@@ -335,7 +335,7 @@ export function ShellV2ProjectRail({ projects, decideCount, folders, activeId, o
         {canEdit && dragging && <div className="shell-v2-rail-drop" {...dropTarget(project => move(project, null))}>Top level</div>}
       </div>
       {canEdit && !dialog && error && <div role="alert" className="shell-v2-rail-error">{error}</div>}
-      {canEdit && dialog && <FolderDialog dialogRef={dialogRef} pending={pending} error={error} onSubmit={submitFolder}
+      {canEdit && dialog && <FolderDialog dialogRef={dialogRef} saving={saving} pending={pending} error={error} onSubmit={submitFolder}
         title={dialog.kind === "move" ? "Move to folder…" : dialog.kind === "manage" ? "Manage folder" : "New folder"}
         submitLabel={dialog.kind === "move" ? "Move" : dialog.kind === "manage" ? "Rename" : "Create"}
         onClosed={() => { setDialog(null); setError(""); }}
