@@ -41,3 +41,70 @@ test("sorted unique capability audit and no partial word matches", () => {
   assert.equal(reviewRisk([], { stakes: "tierA-invariant", stakesReason: "atomic swaps" }).metric,
     'risk-discretionary-escalation stakes=tierA-invariant stakesReason="atomic swaps"');
 });
+
+test("idea-3614: src/, docs/, and test/ do not elevate on non-credential filenames", () => {
+  const nonElevating = [
+    "src/UsagePanel.tsx",
+    "src/stores/appStore.ts",
+    "src/components/LockBadge.tsx",
+    "src/QuotaBar.tsx",
+    "src/ReleaseNotes.tsx",
+    "src/review-risk.ts",
+    "src/profiles.json",
+    "./src/UsagePanel.tsx",
+    "src\\components\\LockBadge.tsx",
+    "docs/releases/v0.3.md",
+    "docs/usage-and-quota.md",
+    "docs/state-store.md",
+    "docs/review-risk.md",
+    "docs/profiles.json",
+    "test/usage.test.mjs",
+    "test/risk-classifier.test.mjs",
+    "test/release.test.mjs",
+    "test/state-store.test.mjs",
+    "test/fixtures/profiles.json",
+  ];
+  assert.deepEqual(classifyRisk(nonElevating), { floorStakes: null, capabilities: [], matches: [] });
+  assert.equal(reviewRisk(nonElevating, { stakes: "normal" }).stakes, "normal");
+});
+
+test("idea-3614: credentials stay tierA-security on every path and backend/traversal paths stay full-rule", () => {
+  const credPaths = [
+    "src/pairing.ts",
+    "src/tokenHelper.ts",
+    "src/stores/authStore.ts",
+    "src/UsageTokenPanel.tsx",
+    "src/SecretInputPopover.tsx",
+    "src/remoteRelayTransport.ts",
+    "src/crypto.ts",
+    "server/auth.mjs",
+    "docs/auth-notes.md",
+    "test/runner-auth.test.mjs",
+  ];
+  const cred = classifyRisk(credPaths);
+  assert.equal(cred.floorStakes, "tierA-security");
+  assert.deepEqual(cred.capabilities, ["credentials"]);
+  assert.deepEqual(cred.matches, credPaths.map(path => ({ capability: "credentials", path, floor: "tierA-security" })));
+
+  // Non-narrowed zones, bare paths, wrong case, and traversal attempts keep all rules.
+  const preserved = [
+    ["server/usage.mjs", "spending-controls", "tierA-invariant"],
+    ["runner/state.mjs", "persistence", "tierA-invariant"],
+    ["cli/publish.mjs", "external-release", "tierA-security"],
+    ["scripts/release.mjs", "external-release", "tierA-security"],
+    ["src-tauri/storage.rs", "persistence", "tierA-invariant"],
+    [".githooks/lock", "persistence", "tierA-invariant"],
+    ["src/../server/verdict.mjs", "provider-routing", "tierA-security"],
+    ["src\\..\\server\\usage.mjs", "spending-controls", "tierA-invariant"],
+    ["docs/..//scripts/release.mjs", "external-release", "tierA-security"],
+    ["test/foo/../../profiles.json", "persistence", "tierA-invariant"],
+    ["/src/UsagePanel.tsx", "spending-controls", "tierA-invariant"],
+    ["SRC/UsagePanel.tsx", "spending-controls", "tierA-invariant"],
+    ["server/src/state.mjs", "persistence", "tierA-invariant"],
+  ];
+  for (const [path, capability, floor] of preserved) {
+    const r = classifyRisk([path]);
+    assert.equal(r.floorStakes, floor, path);
+    assert.deepEqual(r.capabilities, [capability], path);
+  }
+});
