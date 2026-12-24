@@ -21,7 +21,7 @@ import {
   type FeatureTimelineTiming,
   type TimelineGap,
 } from "./featureTimelineTiming";
-import { BUILT_REASON, finishedSubLabel, type ActionableItem, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
+import { BUILT_REASON, finishedSubLabel, ownerText, type ActionableItem, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 // @ts-expect-error The shared JS module has no declarations.
 import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
@@ -191,9 +191,9 @@ function mascotSrcFor(role: FeatureAgentBadge["role"]): string {
 }
 
 function ideaTitle(card: InboxCard): string {
-  const t = (card.title ?? "").trim();
+  const t = ownerText(card.title);
   if (t) return t;
-  const firstLine = (card.text ?? "").trim().split(/\r?\n/)[0] ?? "";
+  const firstLine = ownerText((card.text ?? "").trim().split(/\r?\n/)[0]);
   return firstLine.length > 56 ? `${firstLine.slice(0, 55).trimEnd()}…` : firstLine || "Untitled idea";
 }
 
@@ -981,7 +981,7 @@ export function FeatureGantt({
           )}
 
           {bar.edgePct !== null && (showWorkingPill || showFrozenPill || badges.length > 0) && (
-            <span className="fg-edge-cluster" style={{ left: `${bar.edgePct}%` }} aria-hidden="true">
+            <span className="fg-edge-cluster" style={{ width: `${bar.edgePct}%` }} aria-hidden="true">
               {showFrozenPill && (
                 <span className="fg-pill" data-tone="frozen">
                   Frozen {formatDurationShort(row.frozenMs!)}

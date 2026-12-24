@@ -33,6 +33,8 @@ test("ET formatting helpers format wall-clock times, hours, durations, and relat
   assert.equal(formatDurationShort(94 * 60_000), "1h 34m");
   assert.equal(formatDurationShort(52 * 60_000), "52 min");
   assert.equal(formatDurationShort(30_000), "< 1 min");
+  assert.equal(formatDurationShort(47.5 * 3_600_000), "47h 30m");
+  assert.equal(formatDurationShort(65 * 3_600_000), "2 days");
   assert.equal(formatAgoShort(now - 60_000, now), "1 min ago");
   assert.equal(formatAgoShort(now - 2 * 3600_000, now), "2h ago");
   assert.equal(formatAgoShort(now - 10_000, now), "just now");
@@ -289,7 +291,8 @@ test("plainOwnerReason turns raw scheduler codes into plain owner words", () => 
   assert.equal(plainOwnerReason("CUSTOM_CODE · custom plain text"), "Custom plain text");
   assert.equal(plainOwnerReason("TOTALLY_UNKNOWN_CODE"), "Stopped without a plain explanation yet");
   assert.equal(plainOwnerReason("Worker stopped responding"), "Worker stopped responding");
-  assert.equal(plainOwnerReason(""), "No active retry recorded.");
+  assert.equal(plainOwnerReason(""), "Nobody has picked it up again.");
+  assert.equal(plainOwnerReason("No reason recorded"), "Nobody has picked it up again.");
   for (const code of [
     "PROMISE_UNAUTHORIZED",
     "PROMISE_STALE",

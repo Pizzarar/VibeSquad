@@ -212,11 +212,21 @@ function unshowable(text: string): boolean {
   return !text || /^[A-Za-z]+\d+$/.test(text) || /^(?:rn|work|wrk|wk|run|agent|promise|proposal|unit|idea)[-_:]/i.test(text)
     || (!/\s/.test(text) && (/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(text) || /\b[0-9a-f]{10,}\b/i.test(text))) || (!/\s/.test(text) && /[\\/]/.test(text));
 }
+const RECORD_ID = String.raw`(?:(?:prop|idea|work|rn|pv)[-_][0-9a-z]*\d[0-9a-z]*(?:\s+rev\s?\d+)?|(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{8,40})`;
+const ID_IN_PARENS = new RegExp(String.raw`\s*\([^()]*\b${RECORD_ID}\b[^()]*\)`, "gi");
+const BARE_ID = new RegExp(String.raw`\s*\b${RECORD_ID}\b`, "gi");
+/** Text for the owner: record ids ("prop-09954ade rev3", "idea-1302", a commit) and a trailing source path dropped. The text itself when nothing else is left. */
+export function ownerText(raw: unknown): string {
+  const text = clean(raw);
+  const out = text.replace(/:\s+(?:src|server|test|docs|cli)\/\S+$/i, "").replace(ID_IN_PARENS, "").replace(BARE_ID, "").replace(/\s+/g, " ").trim();
+  return /[a-z]{3}/i.test(out) ? out : text;
+}
 /** "close-shared-draft" -> "Close shared draft"; free text passes through. Returns "" when the text is not fit to show. */
 export function featureName(raw: unknown): string {
   let text = clean(raw);
   if (text.includes("·")) text = text.slice(text.indexOf("·") + 1).trim();
   if (unshowable(text)) return "";
+  if (/\s/.test(text)) text = ownerText(text);
   if (/^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(text)) text = text.replace(/[-_]+/g, " ");
   text = text.replace(/\s+/g, " ");
   if (text.length > NAME_MAX) text = `${text.slice(0, NAME_MAX - 1).trimEnd()}…`;
@@ -240,7 +250,7 @@ function headOf(text: string): string {
 const readableId = (id: string) => id.split(/[-_ ]+/).filter(w => /^[A-Za-z]{3,}$/.test(w)).length >= 2;
 /** Clip at a word boundary near NEXT_MAX; null when empty, a bare slug or id, or only the name again. */
 function nextLine(raw: string | null, name: string): string | null {
-  let t = clean(raw).replace(/\s+/g, " ");
+  let t = ownerText(raw).replace(/\s+/g, " ");
   if (!t) return null;
   if (!/\s/.test(t) && (unshowable(t) || /^[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*$/.test(t))) return null;
   const n = norm(t), nm = norm(name);
@@ -611,6 +621,19 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   for (const a of accs.values()) for (const id of a.agentIds) workKeyOfAgent.set(id, a.key);
 
   // 2. Agents. Workers first; a lead or Buddy only joins an existing lane row, or makes one when it is itself live news.
+  const ms = (v: unknown): number => (typeof v === "string" ? Date.parse(v) : typeof v === "number" ? v : NaN);
+  const labelOnly = new Map((Array.isArray(history?.labelOnly) ? history.labelOnly : []).map(l => [l.agentId, l]));
+  const signsOf = (m: Member): number[] => {
+    const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
+    if (a.status === "running" || a.status === "initializing") return [Infinity];
+    // A label written on a parked agent moves these two times without any work. Past seenAt the scan knows nothing, so the time counts.
+    const l = labelOnly.get(a.id);
+    const worked = (t: number) => (l && t <= l.seenAt ? Math.min(t, l.workAt) : t);
+    const at = [...[a.lastActivityAt, a.updatedAt].map(ms).map(worked), ...[a.lastUserMessageAt, a.openToolSince].map(ms)].filter(Number.isFinite);
+    return at.length ? at : [Infinity];
+  };
+  /** An agent that crashed more than OPEN_ROW_MS ago and never moved again. On its own it is leftover, not a frozen feature: Decide still lists it. */
+  const longDead = (m: Member) => now - Math.max(...signsOf(m)) > OPEN_ROW_MS;
   const stateOf = (m: Member & { lane: string }): { state: WorkState; dismiss?: AgentError; ask?: string } => {
     const kind = kindOfAttention(m);
     const needs = countsAsNeedsYou(m, roster);
@@ -806,7 +829,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   const runningPromiseIds = new Set<string>();
   const promiseKeyOfAgent = (p: PromiseEntry) => promiseKeyOf(p.proposalId, p.revision);
   for (const m of workers) {
-    const st = stateOf(m);
+    let st = stateOf(m);
+    if (st.state === "errored" && !workKeyOfAgent.get(m.agent.id) && longDead(m)) st = { state: "idle" };
     if (st.state === "idle") {
       // An idle worker is not news, unless it carries vs.promise-ref for a non-landed promise (and no work item names it).
       if (!workKeyOfAgent.get(m.agent.id)) {
@@ -985,23 +1009,12 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   // A crashed or idle agent nobody archived must not keep merged work on the page. A row is finished only when every unit and work item it
   // covers has a recorded landing later than the last activity of all agents and runs in it. That includes units whose agents were archived:
   // history is their only trace. Anything unrecorded or later keeps the row.
-  const ms = (v: unknown): number => (typeof v === "string" ? Date.parse(v) : typeof v === "number" ? v : NaN);
   const historyUnits = (Array.isArray(history?.units) ? history.units : []).filter(Boolean);
   const everyone = [...new Map([...(view?.lanes ?? []).flatMap(l => l.members), ...(view?.members ?? [])].map(m => [m.agent.id, m])).values()];
-  const labelOnly = new Map((Array.isArray(history?.labelOnly) ? history.labelOnly : []).map(l => [l.agentId, l]));
   type Landing = { at: number; sha: string };
   const isLandedWork = (x: SchedulerWork) => x.state === "done" || x.retired?.outcome === "merged" || x.publish?.state === "published";
   const unitOf = (u: (typeof historyUnits)[number]) => low(clean(u.unit));
   const featureOfUnit = (u: (typeof historyUnits)[number]) => low(clean(u.feature).replace(/\s+/g, " "));
-  const signsOf = (m: Member): number[] => {
-    const a = m.agent as PaseoAgent & { lastActivityAt?: string | null };
-    if (a.status === "running" || a.status === "initializing") return [Infinity];
-    // A label written on a parked agent moves these two times without any work. Past seenAt the scan knows nothing, so the time counts.
-    const l = labelOnly.get(a.id);
-    const worked = (t: number) => (l && t <= l.seenAt ? Math.min(t, l.workAt) : t);
-    const at = [...[a.lastActivityAt, a.updatedAt].map(ms).map(worked), ...[a.lastUserMessageAt, a.openToolSince].map(ms)].filter(Number.isFinite);
-    return at.length ? at : [Infinity];
-  };
   /** The unit's newest landing, or null when there is none or anything happened in the unit after it. With `workIds`, records and agents
    *  of other work in a reused worktree are left out: their merge and their activity say nothing about this work. */
   const landingOfUnit = (unit: string, workIds?: ReadonlySet<string>, sameInstantOk = false): Landing | null => {

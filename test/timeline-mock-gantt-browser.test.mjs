@@ -934,7 +934,7 @@ for (const useSharedPromiseRef of [false, true]) {
       // Plain words only under What looks missing (matches stopped/never-started row with 0 waiting on you)
       const missingText = await gantt.getByTestId("fg-missing").innerText();
       assert.match(missingText, /Release signing pass not started/i);
-      assert.match(missingText, /No approved Promise covered this start/i);
+      assert.match(missingText, /Its plan was not approved yet/i);
       assert.doesNotMatch(missingText, /Waiting for your OK/i);
       assert.doesNotMatch(missingText, /PROMISE_UNAUTHORIZED/);
 
@@ -1160,10 +1160,10 @@ test("hub120 browser: items 1-5 (late promise stamp, refused start, unlinked lea
     assert.doesNotMatch(refusedText, /Building, frozen/i);
     assert.doesNotMatch(refusedText, /Frozen \d/i);
     assert.match(refusedText, /Not started/);
-    assert.match(refusedText, /No approved Promise covered this start/i);
+    assert.match(refusedText, /Its plan was not approved yet/i);
     const missingText = await gantt.getByTestId("fg-missing").innerText();
     assert.match(missingText, /Feature-based Timeline not started/i);
-    assert.match(missingText, /No approved Promise covered this start/i);
+    assert.match(missingText, /Its plan was not approved yet/i);
     assert.doesNotMatch(missingText, /Waiting for your OK/i);
 
     // Item 3: unlinked lead mascot and Claude provider do not appear on Timeline shows features

@@ -1,7 +1,7 @@
 // Pure data model for the Feature detail page (docs/PLAN_FINAL_MOCK_1222.md, Block B3, mock 03-feature).
 // Strictly reuses featureTimelineLogic + featureTimelineTiming + SchedulerStatus — no new server fields.
 // Sections without real data (e.g. diagram, cost split) are omitted. The full plan text is loaded by featurePageActions.ts.
-import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic.ts";
+import { buildFeatureTimeline, ownerText, type ComingRow, type FeatureRow } from "./featureTimelineLogic.ts";
 import {
   buildFeatureTimelineTiming,
   formatEtDateTimeShort,
@@ -112,7 +112,7 @@ function formatEventTime(ts: number, todayStartMs: number): string {
 function plainCheckpoint(summary: string, actor: string | undefined): string {
   const wave = /^wave unit ([a-z-]+)(?:\s+([A-Z][A-Z0-9_]+))?$/.exec(summary);
   if (wave) return plainOutcome(wave[1], wave[2]);
-  if (actor !== "scheduler") return summary;
+  if (actor !== "scheduler") return ownerText(summary);
   if (/^(hold|hold (card|lane|all) \(Shell v2\))$/i.test(summary)) return "Put on hold";
   if (/^park$/i.test(summary)) return "Parked";
   return summary;
@@ -170,6 +170,7 @@ function buildEventsForWork(
   timing: FeatureRowTiming | undefined,
   endedAt: number | null,
   now: number,
+  builtAt: number | null = null,
 ): FeatureTimelineEvent[] {
   const todayStart = startOfTodayEtMs(now);
   const raw: { ts: number; text: string }[] = [];
@@ -225,6 +226,7 @@ function buildEventsForWork(
   if (raw.length === 0) {
     if (timing?.startedAt != null) push(timing.startedAt, "Work started");
     if (endedAt != null) push(endedAt, "Finished");
+    else if (builtAt != null) push(builtAt, "Finished building");
   }
 
   raw.sort((a, b) => b.ts - a.ts);
@@ -420,7 +422,9 @@ export function featureStageFor({ activeRow, comingRow, finishedRow, timing, lin
       stageTone = "warn";
       subtitle = `${prefix}Ready for you to try.`;
     } else if (isBlockedOrFrozen) {
-      stageIndex = checking ? 3 : hasStarted ? 2 : 1;
+      // An agent that stopped was building, even without a recorded start: the Timeline calls the same row "Building, frozen".
+      const wasBuilding = hasStarted || (!timing?.neverStarted && timing?.frozenMs != null && (timing.agentBadges?.length ?? 0) > 0);
+      stageIndex = checking ? 3 : wasBuilding ? 2 : 1;
       stageTone = "bad";
       const why = timing?.plainReason
         || plainOwnerReason(activeRow.reason, activeRow.reasonCode)
@@ -558,7 +562,7 @@ export function buildFeatureDetailModel(input: {
 
   const normCmp = (s: string) => s.trim().toLowerCase().replace(/[.!?]+$/, "").replace(/\s+/g, " ");
   const candidates = [
-    ...linkedWork.map(w => w.nextAction?.trim() ?? ""),
+    ...linkedWork.map(w => ownerText(w.nextAction)),
     activeRow?.next?.trim() ?? "",
   ].filter(Boolean);
   const planCandidate = candidates.find(c => normCmp(c) !== normCmp(title)) ?? "";
@@ -569,7 +573,7 @@ export function buildFeatureDetailModel(input: {
   const proposalPromises = (status?.promises ?? []).filter(p => same(p.project, projectId) && proposalIdOf(p.proposalId) === proposalId);
 
   const workers = buildWorkerItems(activeRow, timing, agentById);
-  const events = buildEventsForWork(linkedWork, timing, finishedRow?.endedAt ?? null, now);
+  const events = buildEventsForWork(linkedWork, timing, finishedRow?.endedAt ?? null, now, activeRow?.built?.lastAt ?? null);
   const spend = computeSpend(linkedWork);
 
   const laneIds = activeRow
@@ -577,7 +581,9 @@ export function buildFeatureDetailModel(input: {
     : comingRow?.laneId
       ? [comingRow.laneId]
       : [...new Set(linkedWork.map(w => w.lane).filter(Boolean))];
-  const lanes = [...new Set(laneIds.map(laneName).filter(Boolean))];
+  // "Part of VibeSquad" on VibeSquad's own page says nothing, and "lane" is our word, not the owner's.
+  const projectName = view?.team.name ?? projectId;
+  const lanes = [...new Set(laneIds.map(id => laneName(id).replace(/\s+lane$/i, "")).filter(n => n && !same(n, projectName)))];
   // A finished feature holds nothing up any more.
   const unfinished = (k: string) => rowByKey.has(k) || comingByKey.has(k);
   const waitsForRefs = (timing?.dependsOn ?? []).filter(unfinished).map(linkTo).filter(x => x.name);

@@ -1,14 +1,16 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildFeatureTimeline, comingStateLabel, featureName, managedWorktree, profileRoleKey, workerWrites, DONE_WINDOW, NO_REASON } from "../src/featureTimelineLogic.ts";
+import { buildFeatureTimeline, comingStateLabel, featureName, managedWorktree, ownerText, profileRoleKey, workerWrites, DONE_WINDOW, NO_REASON } from "../src/featureTimelineLogic.ts";
 import { ROLE_TABLE } from "../server/role-route.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "../server/profiles.mjs";
 import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 
 const P = "site";
 const NOW = 2_000_000_000_000;
-const agent = (id, over = {}) => ({ id, status: "running", title: null, createdAt: "2026-12-21T10:00:00Z", updatedAt: "2026-12-22T10:00:00Z", labels: {}, cwd: "/x", ...over });
+const agent = (id, over = {}) => ({ id, status: "running", title: null, createdAt: "2026-12-21T10:00:00Z", updatedAt: "2026-12-22T10:00:00Z", labels: {}, cwd: "/x",
+  // A crash is recent unless the test says otherwise: one older than three days leaves the page.
+  ...(over.status === "error" && { updatedAt: new Date(NOW - 60_000).toISOString() }), ...over });
 const member = (a, over = {}) => ({ agent: a, kind: "worker", agentType: "implement", attention: null, ...over });
 const L = (id, over = {}) => ({ id, name: id, ...over });
 const view = (lanes, teamLanes) => ({ team: { id: P, lanes: teamLanes ?? lanes.map(l => l.lane) }, lanes: lanes.map(l => ({ lane: l.lane, members: l.members ?? [] })) });
@@ -551,4 +553,26 @@ test("H2: running 'Same title' in lane A never hides a stopped PROMISE_UNAUTHORI
   assert.ok(stopped, "stopped PROMISE_UNAUTHORIZED in lane B must remain visible in quiet");
   assert.equal(stopped.stopped, true);
   assert.equal(stopped.reasonCode, "PROMISE_UNAUTHORIZED");
+});
+
+test("a crashed agent on its own leaves the page three days after it last moved; recorded work keeps its row", () => {
+  const DAY = 86_400_000;
+  const crashed = (id, days) => member(agent(id, { cwd: WT(`${id}-unit`), status: "error", lastError: "529", updatedAt: new Date(NOW - days * DAY).toISOString() }), { attention: attn("error", "529") });
+  const shownIds = (s, members) => { const t = run(s, [view([{ lane: L("a"), members }])]); return [...t.shown, ...t.quiet].flatMap(r => r.agentIds); };
+  assert.deepEqual(shownIds(status(), [crashed("old", 28), crashed("fresh", 2.9)]), ["fresh"]);
+  // No recorded time says nothing about its age: it stays.
+  const undated = member(agent("undated", { cwd: WT("undated-unit"), status: "error", lastError: "529", updatedAt: null }), { attention: attn("error", "529") });
+  assert.deepEqual(shownIds(status(), [undated]), ["undated"]);
+  const worked = status({ work: [w("w-old", "a", "active", { nextAction: "Recorded thing", dispatch: { attempts: [{ agentId: "old" }] } })] });
+  assert.deepEqual(shownIds(worked, [crashed("old", 28)]), ["old"]);
+});
+
+test("names and ideas never show record ids or source paths", () => {
+  assert.equal(featureName("Feature-based Timeline (features instead of lanes): src/FeatureTimelineView.tsx"), "Feature-based Timeline (features instead of lanes)");
+  assert.equal(ownerText("Conference 7a0e2532 (12-21, owner-authorized prop-09954ade rev3) tab"), "Conference tab");
+  assert.equal(ownerText("One Chat conference ac340802 (12-21) leftovers"), "One Chat conference (12-21) leftovers");
+  assert.equal(ownerText("Fix the retry (idea-1302)"), "Fix the retry");
+  // Plain words and numbers stay, and text that is only ids is left alone rather than blanked.
+  assert.equal(ownerText("Revamp 20261224 plan (conference 12-21)"), "Revamp 20261224 plan (conference 12-21)");
+  assert.equal(ownerText("prop-09954ade"), "prop-09954ade");
 });
