@@ -24,7 +24,7 @@ export function deleteGuard(a: OpAgent): { warning: string | null } {
 }
 
 export type StopScope = { teamId: string; laneId?: string } | { cwd: string };
-export type StopCandidate = { agent: OpAgent; teamId?: string | null };
+export type StopCandidate = { agent: OpAgent; teamId?: string | null; teamName?: string | null };
 
 const normCwd = (p: string | null | undefined) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 
@@ -53,5 +53,18 @@ export function runningCwds(agents: OpAgent[]): { cwd: string; count: number }[]
     else map.set(k, { cwd: a.cwd, count: 1 });
   }
   return [...map.values()].sort((x, y) => y.count - x.count);
+}
+
+/** Human label for a running-cwd bulk-stop entry: unique feature name, else unique project/team name, else last path segment. */
+export function stopCwdLabel(cwd: string, cands: StopCandidate[]): string {
+  const key = normCwd(cwd);
+  const matching = key
+    ? cands.filter(({ agent }) => !agent.archivedAt && agent.status === "running" && normCwd(agent.cwd) === key)
+    : [];
+  const features = [...new Set(matching.map((c) => String(c.agent.labels?.feature ?? "").trim()).filter(Boolean))];
+  if (features.length === 1) return features[0];
+  const teams = [...new Set(matching.map((c) => String(c.teamName ?? "").trim()).filter(Boolean))];
+  if (teams.length === 1) return teams[0];
+  return cwd.replace(/\\/g, "/").replace(/\/+$/, "").split("/").filter(Boolean).pop() || cwd;
 }
 

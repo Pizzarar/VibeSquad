@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bulkStopTargets, deleteGuard, runningCwds } from "../src/paseoAgentOpsLogic.ts";
+import { bulkStopTargets, deleteGuard, runningCwds, stopCwdLabel } from "../src/paseoAgentOpsLogic.ts";
 import { runWait, summarizeWait } from "../cli/vs.mjs";
 
 const ag = (id, extra = {}) => ({ id, title: id, status: "idle", cwd: "C:\\w\\a", labels: {}, ...extra });
@@ -48,6 +48,28 @@ test("bulkStopTargets: cwd scope ignores slash style, case and trailing slash", 
 test("runningCwds counts running agents per cwd", () => {
   const out = runningCwds([ag("a", { status: "running" }), ag("b", { status: "running", cwd: "c:/w/a" }), ag("c", { status: "running", cwd: "/x" }), ag("d")]);
   assert.deepEqual(out.map((o) => o.count), [2, 1]);
+});
+
+test("stopCwdLabel prefers unique feature name, then team name, then last path segment", () => {
+  const wt = "/home/x/.vibesquad/worktrees/vibesquad/search-cache";
+  assert.equal(stopCwdLabel(wt, [
+    { agent: ag("w", { status: "running", cwd: wt, labels: { feature: "Search cache" } }), teamName: "VibeSquad" },
+    { agent: ag("r", { status: "running", cwd: wt, labels: {} }), teamName: "VibeSquad" },
+  ]), "Search cache");
+  assert.equal(stopCwdLabel("/home/x/projects/my-repo", [
+    { agent: ag("a", { status: "running", cwd: "/home/x/projects/my-repo" }), teamName: "My Project" },
+  ]), "My Project");
+  assert.equal(stopCwdLabel("/home/x/.vibesquad/worktrees/vibesquad/bug-3610/", [
+    { agent: ag("a", { status: "running", cwd: "/home/x/.vibesquad/worktrees/vibesquad/bug-3610", labels: { feature: "Alpha" } }), teamName: "VibeSquad" },
+    { agent: ag("b", { status: "running", cwd: "/home/x/.vibesquad/worktrees/vibesquad/bug-3610", labels: { feature: "Beta" } }), teamName: "VibeSquad" },
+  ]), "VibeSquad");
+  assert.equal(stopCwdLabel("C:\\work\\worktrees\\proj\\unit-a\\", [
+    { agent: ag("a", { status: "running", cwd: "C:/work/worktrees/proj/unit-a" }), teamName: undefined },
+  ]), "unit-a");
+  assert.equal(stopCwdLabel(wt, [
+    { agent: ag("a", { status: "running", cwd: wt }), teamName: "Alpha" },
+    { agent: ag("b", { status: "running", cwd: wt }), teamName: "Beta" },
+  ]), "search-cache");
 });
 
 test("vs wait: exit codes and client call", async () => {

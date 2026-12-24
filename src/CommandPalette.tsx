@@ -33,7 +33,7 @@ import { FIXED_SHORTCUTS, KEY_COMMANDS, bindingLabel, comboFromEvent, firesWhile
 import { openInFiles, QuickOpen, type NavAgent } from "./QuickOpen";
 import { FindInFiles } from "./FindInFiles";
 import { prefillOverlordChat } from "./prefillOverlordChat";
-import { bulkStopTargets, deleteGuard, getOpRequest, hardDeleteAgent, reloadAgent, requestAgentOp, runningCwds, stopAgents, subscribeOpRequest } from "./paseoAgentOps";
+import { bulkStopTargets, deleteGuard, getOpRequest, hardDeleteAgent, reloadAgent, requestAgentOp, runningCwds, stopAgents, stopCwdLabel, subscribeOpRequest } from "./paseoAgentOps";
 
 // ---- pure helpers (mirrored in test/ade-batch-g.test.mjs) ---------------------------------
 
@@ -1055,10 +1055,15 @@ export function CommandPaletteHost(props: {
           })),
         }, q)
       : [];
+    const stopCandidates = props.members.map((m) => ({
+      agent: m.agent,
+      teamId: m.team.id,
+      teamName: m.team.id === UNASSIGNED.id ? undefined : m.team.name,
+    }));
     const stops = runningCwds(props.members.map((m) => m.agent)).map<PaletteItem>((c) => ({
       id: `action:stopcwd:${c.cwd}`,
       kind: "action",
-      label: `Stop Running Agents in ${c.cwd} (${c.count})`,
+      label: `Stop Running Agents in ${stopCwdLabel(c.cwd, stopCandidates)} (${c.count})`,
       hint: "bulk stop workspace",
     }));
     const hasQuery = Boolean(q.trim());

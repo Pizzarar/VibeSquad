@@ -158,7 +158,7 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
       assert.deepEqual(await tabOrder(strip), splitCockpitOrder(arrowOrder).primary, "arrow order survives reload");
 
       await page.getByRole("button", { name: "Reorder", exact: true }).click();
-      await page.getByRole("button", { name: "Reset station order", exact: true }).click();
+      await page.getByRole("button", { name: "Reset tab order", exact: true }).click();
       assert.deepEqual(await tabOrder(strip), DEFAULT_ORDER);
       assert.equal(await storedOrder(page), null);
       await page.getByRole("button", { name: "Done", exact: true }).click();
@@ -173,7 +173,7 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
       assert.deepEqual(await tabOrder(strip), splitCockpitOrder(dragOrder).primary, "drag order survives reload");
 
       await page.getByRole("button", { name: "Reorder", exact: true }).click();
-      await page.getByRole("button", { name: "Reset station order", exact: true }).click();
+      await page.getByRole("button", { name: "Reset tab order", exact: true }).click();
       await page.getByRole("button", { name: "Done", exact: true }).click();
       assert.deepEqual(await tabOrder(strip), DEFAULT_ORDER);
       await context.close();
@@ -233,7 +233,7 @@ test("compact station disclosure supports reorder controls, Reset, keyboard focu
     assert.equal(await details.evaluate(node => node.open), true);
     assert.equal(await strip.locator(":scope > .shell-v2-station-tab > button[aria-pressed=true]").getAttribute("id"), selectedBefore,
       "moving a compact tab does not switch stations");
-    await details.getByRole("button", { name: "Reset station order", exact: true }).click();
+    await details.getByRole("button", { name: "Reset tab order", exact: true }).click();
     assert.deepEqual(await tabOrder(strip), DEFAULT_ORDER);
     await details.getByRole("button", { name: "Done", exact: true }).click();
 

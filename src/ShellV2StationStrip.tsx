@@ -182,7 +182,13 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const setSelection = selectionState ? selectionState[1] : internalSelection[1];
   const hiddenByDecide = hiddenByDecideState ? (hiddenByDecideState[0] ?? decisionView) : internalHidden[0];
   const setHiddenByDecide = hiddenByDecideState ? hiddenByDecideState[1] : internalHidden[1];
-  if (selection && selection.routeId !== routeId) setSelection(undefined);
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const commitSelection = useCallback((next: { id: string; routeId: string | null } | undefined) => {
+    selectionRef.current = next;
+    setSelection(next);
+  }, [setSelection]);
+  if (selection && selection.routeId !== routeId) commitSelection(undefined);
   const wasDecision = useRef(decisionView);
   useLayoutEffect(() => {
     const prev = wasDecision.current;
@@ -191,9 +197,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       setHiddenByDecide(true);
     } else if (!decisionView && prev) {
       setHiddenByDecide(false);
-      if (!cockpit && hiddenByDecide && (resolveTabKind(routeId) || selection)) setSelection({ id: "__closed__", routeId });
+      if (!cockpit && hiddenByDecide && (resolveTabKind(routeId) || selection)) commitSelection({ id: "__closed__", routeId });
     }
-  }, [decisionView, routeId, selection, hiddenByDecide, cockpit, setHiddenByDecide, setSelection]);
+  }, [decisionView, routeId, selection, hiddenByDecide, cockpit, setHiddenByDecide, commitSelection]);
   useLayoutEffect(() => {
     const onShowDecide = () => setHiddenByDecide(true);
     window.addEventListener(SHOW_DECIDE_EVENT, onShowDecide);
@@ -205,64 +211,64 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     const openProject = !project && !NO_PROJECT_STATIONS.has(stationId) ? onNeedsProject : undefined;
     openProject?.();
     if ((timelineInUrl || openProject) && stationId === "timeline") {
-      setSelection(undefined);
+      commitSelection(undefined);
       openAgent("station:timeline");
     } else {
-      setSelection({ id: stationId, routeId });
+      commitSelection({ id: stationId, routeId });
     }
     setHiddenByDecide(false);
     setOverviewStation(true);
-  }, [timelineInUrl, project, onNeedsProject, routeId, setSelection, setHiddenByDecide]);
+  }, [timelineInUrl, project, onNeedsProject, routeId, commitSelection, setHiddenByDecide]);
   useEffect(() => {
     const onOpenStation = (event: Event) => {
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
       if (typeof stationId !== "string" || !stationId) return;
       if (stationId === "__close__") {
-        setSelection(routeId && resolveTabKind(routeId) ? { id: "__closed__", routeId } : undefined);
+        commitSelection(routeId && resolveTabKind(routeId) ? { id: "__closed__", routeId } : undefined);
         return;
       }
       showStation(stationId);
     };
     window.addEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
     return () => window.removeEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
-  }, [routeId, setSelection, showStation]);
+  }, [routeId, commitSelection, showStation]);
   // With no selection over it the active tab is on screen again, so the URL names it again.
   useLayoutEffect(() => {
     if (!selection) setBackedOutTab(null);
   }, [selection]);
-  const selectionRef = useRef(selection);
-  selectionRef.current = selection;
   useEffect(() => {
     const onPop = () => {
       const p = new URLSearchParams(location.search);
       if (p.get("view") === "home") {
         const active = readActiveTab();
-        setSelection(active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined);
+        commitSelection(active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined);
+        setBackedOutTab(null);
         return;
       }
       const urlAgent = p.get("agent");
       if (urlAgent && resolveTabKind(urlAgent)) {
         const cur = selectionRef.current;
-        if (cur?.id === "__closed__" && cur.routeId === urlAgent) setSelection(undefined);
+        if (cur?.id === "__closed__" && cur.routeId === urlAgent) commitSelection(undefined);
+        setBackedOutTab(null);
         setHiddenByDecide(false);
       } else if (timelineInUrl && !urlAgent && !p.get("view")) {
         // Back past the Timeline: its tab is still the active one, so close it here or this step would do nothing.
         const active = readActiveTab();
         if (active && resolveTabKind(active)) {
-          setSelection({ id: "__closed__", routeId: active });
+          commitSelection({ id: "__closed__", routeId: active });
           setBackedOutTab(active);
         }
       }
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [timelineInUrl, setSelection, setHiddenByDecide]);
+  }, [timelineInUrl, commitSelection, setHiddenByDecide]);
   useLayoutEffect(() => {
     if (!directionRequested || !direction.canDecide || cockpit) return;
-    setSelection({ id: "direction", routeId });
+    commitSelection({ id: "direction", routeId });
     setHiddenByDecide(false);
     onDirectionOpened();
-  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit]);
+  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit, commitSelection]);
   const [host, setHost] = useState<Element | null>(null);
   const chosen = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
   // The new look has no Build page: a project with no page open shows its Timeline. The selection itself stays closed, so Back and Forward still work.
@@ -480,7 +486,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         }
       } else {
         const targetId = tryOpensPanel ? tab.id : "try";
-        setSelection(tryOpensPanel ? undefined : { id: "try", routeId });
+        commitSelection(tryOpensPanel ? undefined : { id: "try", routeId });
         if (details) {
           if (readCompact()) {
             details.querySelector("summary")?.focus();
@@ -498,7 +504,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit, tryOpensPanel, activeTabIdForUi, tab.id]);
+  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit, tryOpensPanel, activeTabIdForUi, tab.id, commitSelection]);
 
   const commitOrder = (next: string[]) => {
     setOrder(next);
@@ -659,7 +665,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
                 onClick={() => setReordering(value => !value)}>
                 <span>{reordering ? "Done reordering" : "Reorder tabs"}</span>
               </button>
-              {reordering && <button type="button" className="shell-v2-mock-more-action" aria-label="Reset station order" onClick={resetOrder}>Reset station order</button>}
+              {reordering && <button type="button" className="shell-v2-mock-more-action" aria-label="Reset tab order" onClick={resetOrder}>Reset tab order</button>}
             </div>
             <span className="shell-v2-sr-only" role="status">{orderNotice}</span>
           </div>
@@ -692,7 +698,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations right"
         disabled={!edges.right} onClick={() => scrollStations(1)}>›</button>
       <div className="shell-v2-station-order-actions" role="group" aria-label="Station order">
-        {reordering && <button type="button" aria-label="Reset station order" onClick={resetOrder}>Reset</button>}
+        {reordering && <button type="button" aria-label="Reset tab order" onClick={resetOrder}>Reset</button>}
         <button type="button" className="shell-v2-station-reorder" aria-pressed={reordering}
           aria-label={reordering ? "Done" : "Reorder"} title={reordering ? "Done" : "Reorder"}
           onClick={() => setReordering(value => !value)}>
