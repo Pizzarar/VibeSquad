@@ -263,3 +263,46 @@ export function markSlotsAsked(project: string, storage: SlotStorage, ids: reado
   storage.setItem(askedKey(project), JSON.stringify(asked));
   return asked;
 }
+
+export function clearAskedSlots(project: string, storage: SlotStorage, ids: readonly string[], now = Date.now()) {
+  const gone = new Set(ids);
+  const asked = Object.fromEntries(Object.entries(loadAskedSlots(project, storage, now)).filter(([id]) => !gone.has(id)));
+  storage.setItem(askedKey(project), JSON.stringify(asked));
+  return asked;
+}
+
+/** Remembers a "New take" request until the subject has more takes than it had when asked. */
+const takeAskPrefix = (card: SubjectCard) => "take:" + card.id + ":";
+export const takeAskId = (card: SubjectCard) => takeAskPrefix(card) + card.takes.length;
+export function waitingTakeId(card: SubjectCard, asked: Readonly<Record<string, number>>): string | undefined {
+  const prefix = takeAskPrefix(card);
+  return Object.keys(asked).find((id) => id.startsWith(prefix) && Number(id.slice(prefix.length)) >= card.takes.length);
+}
+
+type PainterState = { status: string; title?: string | null; queued?: unknown; labels: Readonly<Record<string, string | undefined>> };
+/** "Painting" is only said while a painter is running a job that names this piece. */
+export function isBeingPainted(slot: Pick<MissingSlot, "title">, painters: readonly PainterState[]): boolean {
+  const words = (value?: string | null) => " " + (value ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
+  const title = words(slot.title);
+  return title.trim() !== "" && painters.some((agent) => agent.status === "running" && !agent.queued
+    && [agent.title, agent.labels.job].some((value) => words(value).includes(title)));
+}
+
+const explicitGood = (asset: BoardAsset, verdicts: Readonly<Record<string, string>>) =>
+  /^(?:PASS|APPROVED)$/i.test((verdicts[assetKey(asset)] ?? asset.manifest?.verdict ?? "").trim());
+
+/** The one take a subject keeps: the owner's pick, then the take already in use, then any other good one. */
+export function keptTake(card: SubjectCard, verdicts: Readonly<Record<string, string>> = {}): BoardAsset | undefined {
+  const good = (card.buckets.Good ?? []).filter((asset) => !asset.manifest?.pruned);
+  return good.find((asset) => explicitGood(asset, verdicts)) ?? good.find((asset) => asset.manifest?.promotedTo) ?? good[0];
+}
+
+/** Takes that must give up their mark when another one is picked, so a subject never keeps two. */
+export function takesToRelease(card: SubjectCard, picked: BoardAsset, verdicts: Readonly<Record<string, string>> = {}): BoardAsset[] {
+  return card.takes.filter((take) => assetKey(take) !== assetKey(picked) && !take.manifest?.pruned
+    && take.manifest?.source !== "repo-scratch" && explicitGood(take, verdicts));
+}
+
+/** Test evidence and document pictures are media, but not art the project needs. */
+export const isBoardArt = (asset: BoardAsset, verdicts: Readonly<Record<string, string>> = {}) =>
+  !!asset.manifest || !!verdicts[assetKey(asset)] || !/^(?:docs(?!\/art\/)|artifacts|test|tests)\//i.test(asset.path);

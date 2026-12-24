@@ -5,6 +5,7 @@ import type { buildDarkroomExportPayload } from "./darkroomAnnotate";
 
 type Target = Pick<PaseoAgent, "id" | "labels" | "title" | "archivedAt"> & {
   status: string;
+  queued?: unknown;
   // Prefer the app's resolved Squad (which also handles worktrees and unlabeled agents).
   teamId?: string;
 };
@@ -28,7 +29,7 @@ export function resolveDarkroomTargets(agents: readonly Target[], { projectId, s
   const artAgents = [...painters, ...directors];
   const defaultTarget = artAgents[0] ?? otherAgents.find(a => a.id === selectedAgentId)
     ?? otherAgents.find(a => a.labels.role === "lead" || a.labels.role === "brainstorm") ?? otherAgents[0];
-  return { defaultTarget, artAgents, otherAgents, hasArtAgent: artAgents.length > 0 };
+  return { defaultTarget, artAgents, painters, otherAgents, hasArtAgent: artAgents.length > 0 };
 }
 
 type ExportPayload = ReturnType<typeof buildDarkroomExportPayload>;
@@ -81,8 +82,11 @@ const lookLines = (look?: DarkroomLook) => [
   look?.palette?.length && "Palette: " + look.palette.join(" "),
 ];
 
+// The page spots new art by its file name, place and kind, so the brief has to ask for them.
+const HAND_IN = " Name each file after its title, and record the same unit and kind in the manifest, so it shows up in the Darkroom.";
+
 export function assembleMissingSlotBrief(slot: SlotBrief, look?: DarkroomLook) {
-  return ["Generate a take for this Darkroom art slot.", ...slotLines(slot), ...lookLines(look)].filter(Boolean).join("\n");
+  return ["Generate a take for this Darkroom art slot." + HAND_IN, ...slotLines(slot), ...lookLines(look)].filter(Boolean).join("\n");
 }
 
 /** One brief for every missing slot, so the whole batch is a single send. */
@@ -90,7 +94,7 @@ export function assembleMissingBatchBrief(slots: readonly SlotBrief[], look?: Da
   if (!slots.length) throw new Error("Nothing is missing.");
   if (slots.length === 1) return assembleMissingSlotBrief(slots[0], look);
   return [
-    `Generate one take for each of these ${slots.length} missing Darkroom art slots. Skip any that already have art.`,
+    `Generate one take for each of these ${slots.length} missing Darkroom art slots. Skip any that already have art.` + HAND_IN,
     ...slots.map((slot, i) => [`Slot ${i + 1} of ${slots.length}`, ...slotLines(slot)].filter(Boolean).join("\n")),
     lookLines(look).filter(Boolean).join("\n"),
   ].filter(Boolean).join("\n\n");
@@ -103,7 +107,7 @@ export function batchTarget({ artAgents, otherAgents }: Pick<ReturnType<typeof r
 
 export function assembleNewTakeBrief(title: string, asset: MediaAsset, tweak: string) {
   return [
-    "Generate a new take for this Darkroom subject. Keep the reference take intact.",
+    "Generate a new take for this Darkroom subject. Keep the reference take intact." + HAND_IN,
     "Subject: " + title,
     "Reference take: " + asset.path,
     "Source: " + (asset.manifest?.source ?? "project"),
