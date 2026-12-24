@@ -1452,6 +1452,7 @@ test("Try a branch polling edge cases: 404 reconcile, 401/403 stop, network loss
 test("H1/M1/M2/L1/L2/L4 repair regressions: two-server busy state + screenshots, disconnect keeps card mounted, refs endpoint, unreadable 202, first GET errors, 404 active resume", { skip, timeout: 150_000 }, async (t) => {
   const shotDir = process.env.PHONE_DEPLOY_SHOTS_DIR || null;
   const deployModUrl = pathToFileURL(path.join(REPO_ROOT, "server", "device-deploy.mjs")).href;
+  const hostModUrl = pathToFileURL(path.join(REPO_ROOT, "server", "device-host.mjs")).href;
   const devId = "dev_fakeemulator01";
   const tmpBase = process.env.VS_TEST_TMPDIR || path.join(os.homedir(), ".cache", "vs-test-tmp", "unit-and-phone-p5b");
   fs.mkdirSync(tmpBase, { recursive: true });
@@ -1484,6 +1485,7 @@ test("H1/M1/M2/L1/L2/L4 repair regressions: two-server busy state + screenshots,
       import { existsSync, writeFileSync } from "node:fs";
       import { join } from "node:path";
       import { createDeviceDeployManager } from ${JSON.stringify(deployModUrl)};
+      import { computeDeviceKey, loadOrCreateDeviceKeySalt } from ${JSON.stringify(hostModUrl)};
       const mgr = createDeviceDeployManager({
         repoRoot: ${JSON.stringify(tmpRepo)},
         home: ${JSON.stringify(srv.tmpHome)},
@@ -1498,7 +1500,8 @@ test("H1/M1/M2/L1/L2/L4 repair regressions: two-server busy state + screenshots,
       const enteredP = new Promise((r) => { entered = r; });
       const host = {
         kind: "fake",
-        targetKey: "fake-peer-browser",
+        targetKey: "fake",
+        deviceKey(id) { return computeDeviceKey(loadOrCreateDeviceKeySalt(${JSON.stringify(srv.tmpHome)}), "fake", id); },
         async listDevices() { return [{ id: ${JSON.stringify(devId)}, serial: ${JSON.stringify(devId)}, state: "device", kind: "emulator" }]; },
         async install() {
           entered();
@@ -1947,6 +1950,113 @@ test("H1/M1/M2/L1/L2/L4 repair regressions: two-server busy state + screenshots,
           { timeout: 6_000 },
         );
         assert.ok(retryCalls >= 2, "Initial GET 503 must retry and recover");
+
+        // idea-3681: Stale card Cancel sends its jobId, receives 409 JOB_MISMATCH, keeps newer build running, and updates card
+        await page.unroute("**/__vibesquad/device/*/deploy");
+        const staleJob = {
+          jobId: "dep_stale3681",
+          deviceId: devId,
+          ref: "stale-branch",
+          sha: "1111111111111111111111111111111111111111",
+          phase: "building",
+          reusedApk: false,
+          startedAt: new Date(Date.now() - 5000).toISOString(),
+          updatedAt: new Date(Date.now() - 5000).toISOString(),
+          finishedAt: null,
+          code: null,
+          error: null,
+        };
+        const newerJob = {
+          jobId: "dep_newer3681",
+          deviceId: devId,
+          ref: "newer-branch",
+          sha: "2222222222222222222222222222222222222222",
+          phase: "building",
+          reusedApk: false,
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          finishedAt: null,
+          code: null,
+          error: null,
+        };
+        let cancelBodySeen = null;
+        await page.route("**/__vibesquad/device/*/deploy", (r) =>
+          r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job: staleJob }) }),
+        );
+        await page.route("**/__vibesquad/device/*/deploy/dep_stale3681", (r) =>
+          r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job: staleJob }) }),
+        );
+        await page.route("**/__vibesquad/device/*/deploy/dep_newer3681", (r) =>
+          r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job: newerJob }) }),
+        );
+        await page.route("**/__vibesquad/device/*/deploy/cancel", (r) => {
+          cancelBodySeen = JSON.parse(r.request().postData() || "{}");
+          return r.fulfill({
+            status: 409,
+            contentType: "application/json",
+            body: JSON.stringify({
+              code: "JOB_MISMATCH",
+              error: "a newer build is now running for this device and was not cancelled",
+              job: newerJob,
+            }),
+          });
+        });
+
+        await page.goto(`${baseUrl}/?team=vibesquad&focus=1`, { waitUntil: "domcontentloaded" });
+        const pane3 = await openPhoneStation(page);
+        await pane3.getByTestId("phone-deploy-progress").waitFor({ timeout: 5_000 });
+        assert.equal(await pane3.getByTestId("phone-deploy-job-branch").innerText(), "stale-branch");
+        await pane3.getByTestId("phone-deploy-cancel-btn").click();
+        await pane3.getByTestId("phone-deploy-cancel-error").waitFor({ timeout: 5_000 });
+        assert.deepEqual(cancelBodySeen, { jobId: "dep_stale3681" }, "Cancel must send the shown jobId");
+        assert.equal(await pane3.getByTestId("phone-deploy-job-branch").innerText(), "newer-branch", "Card must adopt newer job");
+        assert.equal(await pane3.getByTestId("phone-deploy-card").getAttribute("data-deploy-state"), "building", "Newer build must stay running");
+        const mismatchText = await pane3.getByTestId("phone-deploy-cancel-error").innerText();
+        assert.match(mismatchText, /newer build is now running and was not cancelled/i);
+
+        // idea-3686: Peer lock with job:null releases -> card adopts peer's finished result (never returns silently)
+        await page.unroute("**/__vibesquad/device/*/deploy");
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_stale3681");
+        await page.unroute("**/__vibesquad/device/*/deploy/dep_newer3681");
+        await page.unroute("**/__vibesquad/device/*/deploy/cancel");
+        let peerPollCount = 0;
+        const peerFinishedJob = {
+          jobId: "dep_peerfin01",
+          deviceId: devId,
+          ref: "peer-finished-branch",
+          sha: "3333333333333333333333333333333333333333",
+          phase: "done",
+          reusedApk: false,
+          startedAt: new Date(Date.now() - 2000).toISOString(),
+          updatedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          code: null,
+          error: null,
+        };
+        await page.route("**/__vibesquad/device/*/deploy", (r) => {
+          peerPollCount++;
+          if (peerPollCount <= 1) {
+            return r.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({ job: null, busy: true, otherServer: true }),
+            });
+          }
+          return r.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ job: peerFinishedJob }),
+          });
+        });
+        await page.goto(`${baseUrl}/?team=vibesquad&focus=1`, { waitUntil: "domcontentloaded" });
+        const pane4 = await openPhoneStation(page);
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+          null,
+          { timeout: 6_000 },
+        );
+        assert.equal(await pane4.getByTestId("phone-deploy-result-branch").innerText(), "peer-finished-branch");
+        assert.ok(peerPollCount >= 2, "Must poll until peer lock clears and adopt finished job");
       },
     );
   } finally {

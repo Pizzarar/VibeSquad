@@ -182,9 +182,9 @@ test("H1: raw adb is private; public surface is typed methods only", async () =>
   const names = new Set();
   for (let o = h; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) for (const n of Object.getOwnPropertyNames(o)) names.add(n);
   const pub = [...names].filter((n) => !n.startsWith("_") && n !== "constructor").sort();
-  assert.deepEqual(pub, ["acquireStreamLease", "alias", "bootEmulator", "forward", "install", "kind", "leaseState", "listDevices", "poisoned", "pushFile", "removeForward", "retryLeaseStop", "sdkPaths", "shell", "shutdown", "stopEmulator", "targetKey", "verifyRecovery"].filter((n) => n !== "alias").sort());
+  assert.deepEqual(pub, ["acquireStreamLease", "alias", "bootEmulator", "deviceKey", "forward", "install", "kind", "leaseState", "listDevices", "poisoned", "pushFile", "removeForward", "retryLeaseStop", "sdkPaths", "shell", "shutdown", "stopEmulator", "targetKey", "verifyRecovery"].filter((n) => n !== "alias").sort());
   for (const n of ["adb", "_raw", "run", "reverse", "waitForDevice", "connect", "pair", "tcpip"]) assert.equal(h[n], undefined, n);
-  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildAdbProcessCommand", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "buildStdioForwardArgs", "createDeviceHost", "createHostWithTransport", "isUnderVsRoot", "isVsLayout", "realpathThroughMissing", "resetDeviceHostRegistry", "resolveVsRoot", "vsAvdEnv"]);
+  assert.deepEqual(Object.keys(mod).sort(), ["DEVICE_KEY_RE", "DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildAdbProcessCommand", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "buildStdioForwardArgs", "computeDeviceKey", "createDeviceHost", "createHostWithTransport", "deviceKeySaltFile", "isUnderVsRoot", "isVsLayout", "loadOrCreateDeviceKeySalt", "realpathThroughMissing", "resetDeviceHostRegistry", "resolveVsRoot", "vsAvdEnv"]);
   // wait-for-device <cmd> style smuggling has no entry point: shell argv always follows `-s <serial> shell`
   const [d] = await h.listDevices();
   await h.shell(d.id, ["wait-for-device", "-a", "-H10.0.0.5"]);

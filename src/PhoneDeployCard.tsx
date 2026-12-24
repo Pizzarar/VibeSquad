@@ -20,6 +20,7 @@ import {
   parseDeployJobResponse,
   parseDeployStatusResponse,
   shouldAcceptDeployResponse,
+  shouldAdoptPeerFinishedJob,
   shouldPollDeploy,
   type BranchSuggestion,
   type DeployErrorView,
@@ -184,6 +185,9 @@ export function PhoneDeployCard(props: {
   const mountedRef = useRef<boolean>(true);
   const deviceIdRef = useRef<string>(deviceId);
   deviceIdRef.current = deviceId;
+  const jobRef = useRef<DeployJob | null>(null);
+  jobRef.current = job;
+  const prePeerJobRef = useRef<DeployJob | null>(null);
   const requestSeqRef = useRef<number>(0);
   const submittingRef = useRef<boolean>(false);
   const cancellingRef = useRef<boolean>(false);
@@ -326,6 +330,9 @@ export function PhoneDeployCard(props: {
       initRetryCountRef.current = 0;
       setPollConnectionLost(false);
       if (parsed.otherServer && parsed.busy) {
+        if (jobRef.current && !isActiveDeployPhase(jobRef.current.phase)) {
+          prePeerJobRef.current = jobRef.current;
+        }
         setOtherServerBusy(true);
         setJob(parsed.job && parsed.job.deviceId === targetDeviceId ? parsed.job : null);
         setRequestError(null);
@@ -333,6 +340,7 @@ export function PhoneDeployCard(props: {
         setNowMs(Date.now());
         return;
       }
+      prePeerJobRef.current = null;
       setOtherServerBusy(false);
       setOtherServerBusyNotice(null);
       setJob(parsed.job);
@@ -363,6 +371,7 @@ export function PhoneDeployCard(props: {
     prevActiveJobIdRef.current = null;
     lastScrolledOutcomeKeyRef.current = null;
     userScrolledSinceStartRef.current = false;
+    prePeerJobRef.current = null;
     setSubmitting(false);
     setCancelling(false);
     setJob(null);
@@ -453,6 +462,9 @@ export function PhoneDeployCard(props: {
 
         // H1: While another server still holds the lock, stay busy and never show an older job.
         if (status?.otherServer && status.busy) {
+          if (jobRef.current && !isActiveDeployPhase(jobRef.current.phase)) {
+            prePeerJobRef.current = jobRef.current;
+          }
           setOtherServerBusy(true);
           setJob(latestJob);
           setRequestError(null);
@@ -595,12 +607,22 @@ export function PhoneDeployCard(props: {
               setOtherServerBusy(false);
               setOtherServerBusyNotice(null);
               setBusyConflictRef(null);
-              if (status.job && status.job.deviceId === targetDeviceId && isActiveDeployPhase(status.job.phase)) {
+              if (
+                status.job &&
+                status.job.deviceId === targetDeviceId &&
+                shouldAdoptPeerFinishedJob({
+                  candidate: status.job,
+                  current: jobRef.current,
+                  prePeerJob: prePeerJobRef.current,
+                })
+              ) {
                 setJob(status.job);
                 setRequestError(null);
+                setCancelError(null);
                 setNowMs(Date.now());
               }
-              return; // Peer lock released and no job adopted here.
+              prePeerJobRef.current = null;
+              return; // Peer lock released.
             }
           } else {
             const parsed = parseDeployJobResponse(resp.body);
@@ -624,6 +646,7 @@ export function PhoneDeployCard(props: {
                 setCancelError(null);
               }
               if (!peerStillBusy && !isActiveDeployPhase(parsed.job.phase)) {
+                prePeerJobRef.current = null;
                 setBusyConflictRef(null);
                 return; // Terminal phase reached and lock released: stop polling.
               }
@@ -879,9 +902,15 @@ export function PhoneDeployCard(props: {
           setOtherServerBusy(true);
           setOtherServerBusyNotice(sanitizePlainText(resp.body?.error, 200) || null);
           if (busyJob && busyJob.deviceId === targetDeviceId) {
+            if (jobRef.current && !isActiveDeployPhase(jobRef.current.phase)) {
+              prePeerJobRef.current = jobRef.current;
+            }
             setJob(busyJob);
             setBusyConflictRef(busyJob.ref !== ref ? ref : null);
           } else {
+            if (jobRef.current && !isActiveDeployPhase(jobRef.current.phase)) {
+              prePeerJobRef.current = jobRef.current;
+            }
             setJob(null);
             setBusyConflictRef(ref);
           }
@@ -964,6 +993,7 @@ export function PhoneDeployCard(props: {
     try {
       const resp = await fetchJson(`${DEVICE_API_PREFIX}/${encodeURIComponent(targetDeviceId)}/deploy/cancel`, {
         method: "POST",
+        body: { jobId: requestedJobId },
         signal: ctl.signal,
       });
       if (!mountedRef.current || ctl.signal.aborted) return;
@@ -1011,6 +1041,30 @@ export function PhoneDeployCard(props: {
             error: errText,
             status: resp.status,
             otherServer: true,
+          }),
+        );
+        setPollRestartTick((t) => t + 1);
+        return;
+      }
+
+      // 409 JOB_MISMATCH: a newer build is now running and was not cancelled. Adopt it and explain plainly.
+      if (resp.status === 409 && code === "JOB_MISMATCH") {
+        setOtherServerBusy(false);
+        setOtherServerBusyNotice(null);
+        setBusyConflictRef(null);
+        setPollConnectionLost(false);
+        setRequestError(null);
+        if (returnedJob && returnedJob.deviceId === targetDeviceId) {
+          setJob(returnedJob);
+          setNowMs(Date.now());
+        } else {
+          void fetchLatestForDevice(targetDeviceId, seq, { preserveErrorOnEmpty: true });
+        }
+        setCancelError(
+          describeCancelFailure({
+            code: "JOB_MISMATCH",
+            error: errText,
+            status: resp.status,
           }),
         );
         setPollRestartTick((t) => t + 1);

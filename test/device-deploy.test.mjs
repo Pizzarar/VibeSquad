@@ -24,7 +24,14 @@ import {
   runBuildProcess,
   sanitizeErrorTail,
 } from "../server/device-deploy.mjs";
+import {
+  computeDeviceKey,
+  createHostWithTransport,
+  deviceKeySaltFile,
+  loadOrCreateDeviceKeySalt,
+} from "../server/device-host.mjs";
 import { createFakeDeviceHost } from "../server/device-fake.mjs";
+import { statSync } from "node:fs";
 import { processStart } from "../server/file-lock.mjs";
 import { createLocalScratch, readScratchRecords } from "../server/managed-scratch.mjs";
 import { DEVICE_SHUTDOWN_TIMEOUT_MS, createDeviceRoutes, deviceGate } from "../server/device-routes.mjs";
@@ -172,7 +179,7 @@ test("deploy routes enforce deviceGate: no auth, bad origin, agent headers, bad 
   for (const [method, path, body] of [
     ["POST", `/__vibesquad/device/${ID}/deploy`, { ref: "main" }],
     ["GET", `/__vibesquad/device/${ID}/deploy`, null],
-    ["POST", `/__vibesquad/device/${ID}/deploy/cancel`, null],
+    ["POST", `/__vibesquad/device/${ID}/deploy/cancel`, { jobId: "dep_authcheck01" }],
     ["GET", `/__vibesquad/device/deploy/refs`, null],
   ]) {
     // No auth -> 401
@@ -196,7 +203,7 @@ test("deploy routes enforce deviceGate: no auth, bad origin, agent headers, bad 
     const h = { "x-vs-device-token": dev.token };
     assert.equal((await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: h, body: { ref: "main" } })).status, 403, `${dev.role} POST deploy`);
     assert.equal((await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: h })).status, 403, `${dev.role} GET deploy`);
-    assert.equal((await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: h })).status, 403, `${dev.role} POST cancel`);
+    assert.equal((await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: h, body: { jobId: "dep_authcheck01" } })).status, 403, `${dev.role} POST cancel`);
     assert.equal((await api(port, "GET", `/__vibesquad/device/deploy/refs`, { headers: h })).status, 403, `${dev.role} GET refs`);
   }
 
@@ -409,7 +416,7 @@ test("cancel kills the entire build process group (child + grandchild) and clean
   assert.equal(pidAlive(pids.child), true, "child should be alive before cancel");
   assert.equal(pidAlive(pids.grand), true, "grandchild should be alive before cancel");
 
-  const cancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL });
+  const cancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL, body: { jobId: start.body.job.jobId } });
   assert.equal(cancel.status, 200);
   assert.equal(cancel.body.job.phase, "cancelled");
 
@@ -419,7 +426,7 @@ test("cancel kills the entire build process group (child + grandchild) and clean
   assert.equal(existsSync(scratchUsed), false, "scratch must be cleaned up on cancel");
 
   // Cancelling when nothing is active -> 409 NO_ACTIVE_DEPLOY
-  const again = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL });
+  const again = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL, body: { jobId: start.body.job.jobId } });
   assert.equal(again.status, 409);
   assert.equal(again.body.code, "NO_ACTIVE_DEPLOY");
 });
@@ -481,6 +488,7 @@ test("restart recovery marks in-flight jobs failed/INTERRUPTED and cleans leftov
   writeFileSync(statePath, JSON.stringify({
     jobId: "dep_crashed01",
     deviceId: ID,
+    deviceKey: computeDeviceKey(loadOrCreateDeviceKeySalt(home), "fake", ID),
     project: "repo-restart",
     ref: "main",
     slug: "preview-main-test",
@@ -502,6 +510,7 @@ test("restart recovery marks in-flight jobs failed/INTERRUPTED and cleans leftov
   }));
 
   const mgr = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot });
+  mgr.rememberDeviceKey(ID, createFakeDeviceHost({ home, devices: [{ id: ID, serial: ID, state: "device", kind: "emulator" }] }));
   const recovered = mgr.getDeploy(ID);
   assert.equal(recovered.jobId, "dep_crashed01");
   assert.equal(recovered.phase, "failed");
@@ -759,6 +768,7 @@ test("H2: reconcileOnStart protects live owner, recovers dead owner, and checks 
     writeFileSync(deadFile, JSON.stringify({
       jobId: "dep_h2dead01",
       deviceId: ID2,
+      deviceKey: computeDeviceKey(loadOrCreateDeviceKeySalt(home), "fake", ID2),
       project: "repo-h2",
       ref: "main",
       slug: "preview-main-dead",
@@ -788,6 +798,7 @@ test("H2: reconcileOnStart protects live owner, recovers dead owner, and checks 
     writeFileSync(reusedFile, JSON.stringify({
       jobId: "dep_h2reused1",
       deviceId: "dev_fakeemulator03",
+      deviceKey: computeDeviceKey(loadOrCreateDeviceKeySalt(home), "fake", "dev_fakeemulator03"),
       project: "repo-h2",
       ref: "main",
       slug: "preview-main-reused",
@@ -838,6 +849,15 @@ test("H2: reconcileOnStart protects live owner, recovers dead owner, and checks 
 
     // Run second manager's reconcileOnStart
     const mgr2 = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot });
+    const h2Fake = createFakeDeviceHost({
+      home,
+      devices: [
+        { id: ID2, serial: ID2, state: "device", kind: "emulator" },
+        { id: "dev_fakeemulator03", serial: "dev_fakeemulator03", state: "device", kind: "emulator" },
+      ],
+    });
+    mgr2.rememberDeviceKey(ID2, h2Fake);
+    mgr2.rememberDeviceKey("dev_fakeemulator03", h2Fake);
 
     // Live owner survived untouched
     assert.equal(pidAlive(liveBuild.pid), true, "live owner's build must NOT be killed");
@@ -973,6 +993,7 @@ test("M2: same ref on two devices uses separate job files, crash recovery cleans
     writeFileSync(join(dir, `${jid}.json`), JSON.stringify({
       jobId: jid,
       deviceId: dev,
+      deviceKey: computeDeviceKey(loadOrCreateDeviceKeySalt(home), "fake", dev),
       project: "repo-m2",
       ref: "main",
       slug: "preview-main-same",
@@ -994,6 +1015,15 @@ test("M2: same ref on two devices uses separate job files, crash recovery cleans
     }));
   }
   const mgr2 = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot, maxRetainedJobs: 3 });
+  const m2Fake = createFakeDeviceHost({
+    home,
+    devices: [
+      { id: ID, serial: ID, state: "device", kind: "emulator" },
+      { id: ID2, serial: ID2, state: "device", kind: "emulator" },
+    ],
+  });
+  mgr2.rememberDeviceKey(ID, m2Fake);
+  mgr2.rememberDeviceKey(ID2, m2Fake);
   assert.equal(existsSync(scA.path), false, "first device scratch must be cleaned");
   assert.equal(existsSync(scB.path), false, "second device scratch must be cleaned");
   assert.equal(mgr2.getDeployById(ID, "dep_crash_a").code, "INTERRUPTED");
@@ -1017,6 +1047,7 @@ test("M3: cancel during install never launches and unabortable install blocks ov
   const hangingHost = {
     kind: "fake",
     targetKey: "fake-hang",
+    deviceKey(id) { return computeDeviceKey(loadOrCreateDeviceKeySalt(home), "fake-hang", id); },
     async listDevices() { return [{ id: ID, serial: ID, state: "device", kind: "emulator" }]; },
     async install(_id, _apkPath) {
       // Intentionally ignores AbortSignal to simulate an install that cannot be stopped safely
@@ -1050,7 +1081,7 @@ test("M3: cancel during install never launches and unabortable install blocks ov
   await enteredP;
 
   const t0 = Date.now();
-  const cancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL });
+  const cancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL, body: { jobId: start.body.job.jobId } });
   assert.ok(Date.now() - t0 < 1500, "cancel during hanging install must return promptly");
   assert.equal(cancel.status, 200);
   assert.equal(cancel.body.job.phase, "cancelled");
@@ -1085,6 +1116,7 @@ test("M3: closeAll during a hanging install returns inside DEVICE_SHUTDOWN_TIMEO
   const hangingHost = {
     kind: "fake",
     targetKey: "fake-close-hang",
+    deviceKey(id) { return computeDeviceKey(loadOrCreateDeviceKeySalt(home), "fake-close-hang", id); },
     async listDevices() { return [{ id: ID, serial: ID, state: "device", kind: "emulator" }]; },
     async install() {
       installEntered();
@@ -1297,9 +1329,9 @@ test("L3: scratch cleanup removes managed-scratch registry records on success, c
       },
     },
   });
-  await api(cancelPort, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "cancel-branch" } });
+  const cancelStart = await api(cancelPort, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "cancel-branch" } });
   await startedP;
-  const cRes = await api(cancelPort, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL });
+  const cRes = await api(cancelPort, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL, body: { jobId: cancelStart.body.job.jobId } });
   assert.equal(cRes.status, 200);
   assert.equal(cRes.body.job.phase, "cancelled");
   assert.equal(readScratchRecords(scratchRoot).length, 0, "registry record must be removed after deploy cancel");
@@ -1357,6 +1389,7 @@ test("P5a2 M1: cross-process device occupancy never expires a proven live owner 
       import { existsSync, writeFileSync } from "node:fs";
       import { join } from "node:path";
       import { createDeviceDeployManager } from ${JSON.stringify(deployModUrl)};
+      import { computeDeviceKey, loadOrCreateDeviceKeySalt } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "server", "device-host.mjs")).href)};
       const mgr = createDeviceDeployManager({
         repoRoot: ${JSON.stringify(repo.dir)},
         home: ${JSON.stringify(home)},
@@ -1372,7 +1405,8 @@ test("P5a2 M1: cross-process device occupancy never expires a proven live owner 
       const enteredP = new Promise((r) => { installEntered = r; });
       const host = {
         kind: "fake",
-        targetKey: "fake-peer",
+        targetKey: "fake",
+        deviceKey(id) { return computeDeviceKey(loadOrCreateDeviceKeySalt(${JSON.stringify(home)}), "fake", id); },
         async listDevices() { return [{ id: ${JSON.stringify(ID)}, serial: ${JSON.stringify(ID)}, state: "device", kind: "emulator" }]; },
         async install() {
           installEntered();
@@ -1387,7 +1421,7 @@ test("P5a2 M1: cross-process device occupancy never expires a proven live owner 
       await enteredP;
       writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ pid: process.pid, jobId: job.jobId }));
       if (${JSON.stringify(cancelDuringInstall)}) {
-        const c = await mgr.cancelDeploy(${JSON.stringify(ID)});
+        const c = await mgr.cancelDeploy(${JSON.stringify(ID)}, job.jobId);
         writeFileSync(${JSON.stringify(cancelledFile)}, JSON.stringify(c));
       }
       await mgr.waitForDeploy(${JSON.stringify(ID)});
@@ -1411,7 +1445,8 @@ test("P5a2 M1: cross-process device occupancy never expires a proven live owner 
   });
 
   const children = [];
-  const lockPath = join(deployStateDir("repo-p5a2-m1", home), `device-${ID}.lock`);
+  const devKey = computeDeviceKey(loadOrCreateDeviceKeySalt(home), "fake", ID);
+  const lockPath = join(deployStateDir("repo-p5a2-m1", home), `device-${devKey}.lock`);
   try {
     // 1a. Live second process holds the device slot well past 5x deviceLockStaleMs during install -> MUST still answer 409 DEPLOY_BUSY
     const peer1 = spawnPeerDeployer("peer-live", { cancelDuringInstall: false });
@@ -1580,7 +1615,21 @@ test("P5a2 L1: pruneApkCache and acquireCachedApk are serialized so a concurrent
 
   let raced = false;
   let mgr2StartPromise = null;
-  const mgr2 = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot, maxCachedApks: 1, builder: makeBuilder() });
+  let resolveMgr2AtLock;
+  const mgr2AtLockP = new Promise((r) => { resolveMgr2AtLock = r; });
+  let mgr2SawLockHeld = false;
+  const cacheLockFile = `${join(apkCacheDir("repo-p5a2-l1", home), ".cache")}.lock`;
+  const mgr2 = createDeviceDeployManager({
+    repoRoot: repo.dir,
+    home,
+    scratchRoot,
+    maxCachedApks: 1,
+    builder: makeBuilder(),
+    onAcquireCacheLock: () => {
+      mgr2SawLockHeld = existsSync(cacheLockFile);
+      resolveMgr2AtLock();
+    },
+  });
   const mgr1 = createDeviceDeployManager({
     repoRoot: repo.dir,
     home,
@@ -1592,7 +1641,7 @@ test("P5a2 L1: pruneApkCache and acquireCachedApk are serialized so a concurrent
       raced = true;
       // Launch mgr2 deploying "main" right after pruneApkCache has snapshotted the folder and before it unlinks main's APK.
       mgr2StartPromise = mgr2.startDeploy({ host: host2, deviceId: ID2, ref: "main" });
-      await new Promise((r) => setTimeout(r, 80));
+      await mgr2AtLockP;
     },
   });
 
@@ -1605,6 +1654,7 @@ test("P5a2 L1: pruneApkCache and acquireCachedApk are serialized so a concurrent
   const d1 = await mgr1.waitForDeploy(ID);
   assert.equal(d1.phase, "done");
   assert.equal(raced, true, "onBeforePruneUnlink must have fired");
+  assert.equal(mgr2SawLockHeld, true, "mgr1 must still hold .cache.lock when mgr2 reaches acquireCachedApk");
 
   await mgr2StartPromise;
   const d2 = await mgr2.waitForDeploy(ID2);
@@ -1628,6 +1678,7 @@ test("P5a2 L3: cache miss after queue wait re-checks toolchain and fails with MI
   const localHost = {
     kind: "local",
     targetKey: "local-l3-test",
+    deviceKey(id) { return computeDeviceKey(loadOrCreateDeviceKeySalt(home), "local-l3-test", id); },
     async listDevices() { return [{ id: ID, serial: ID, state: "device", kind: "emulator" }]; },
     async install() { return { ok: true, stageCleanup: "ok" }; },
     async shell() { return { code: 0, stdout: "", stderr: "" }; },
@@ -1708,6 +1759,7 @@ test("P5b H1: two-server lock contention reports peer job truthfully on GET/GET 
     import { existsSync, writeFileSync } from "node:fs";
     import { join } from "node:path";
     import { createDeviceDeployManager } from ${JSON.stringify(deployModUrl)};
+    import { computeDeviceKey, loadOrCreateDeviceKeySalt } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "server", "device-host.mjs")).href)};
     const mgr = createDeviceDeployManager({
       repoRoot: ${JSON.stringify(repo.dir)},
       home: ${JSON.stringify(home)},
@@ -1722,7 +1774,8 @@ test("P5b H1: two-server lock contention reports peer job truthfully on GET/GET 
     const enteredP = new Promise((r) => { entered = r; });
     const host = {
       kind: "fake",
-      targetKey: "fake-peer-h1",
+      targetKey: "fake",
+      deviceKey(id) { return computeDeviceKey(loadOrCreateDeviceKeySalt(${JSON.stringify(home)}), "fake", id); },
       async listDevices() { return [{ id: ${JSON.stringify(ID)}, serial: ${JSON.stringify(ID)}, state: "device", kind: "emulator" }]; },
       async install() {
         entered();
@@ -1739,7 +1792,8 @@ test("P5b H1: two-server lock contention reports peer job truthfully on GET/GET 
     await mgr.waitForDeploy(${JSON.stringify(ID)});
   `);
   const peer = spawn(process.execPath, [scriptPath], { stdio: "ignore" });
-  const lockPath = join(deployStateDir("repo-p5b-h1", home), `device-${ID}.lock`);
+  const devKey = computeDeviceKey(loadOrCreateDeviceKeySalt(home), "fake", ID);
+  const lockPath = join(deployStateDir("repo-p5b-h1", home), `device-${devKey}.lock`);
   try {
     const ready = await waitUntil(() => existsSync(readyFile) ? JSON.parse(readFileSync(readyFile, "utf8")) : null);
 
@@ -1770,7 +1824,7 @@ test("P5b H1: two-server lock contention reports peer job truthfully on GET/GET 
     assert.equal(getById.body.job?.busy, true);
 
     // 4. POST /deploy/cancel -> MUST refuse with 409 DEPLOY_BUSY otherServer: true (NOT NO_ACTIVE_DEPLOY) and leave peer alive
-    const cancelResp = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL });
+    const cancelResp = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL, body: { jobId: ready.jobId } });
     assert.equal(cancelResp.status, 409);
     assert.equal(cancelResp.body.code, "DEPLOY_BUSY");
     assert.equal(cancelResp.body.otherServer, true);
@@ -1783,6 +1837,15 @@ test("P5b H1: two-server lock contention reports peer job truthfully on GET/GET 
     assert.equal(afterById.status, 200);
     assert.equal(afterById.body.job?.phase, "done");
     assert.equal(afterById.body.job?.ref, "peer-branch");
+    assert.equal(afterById.body.job?.otherServer, undefined, "finished job must not carry otherServer");
+
+    // 5b. GET /deploy after peer releases lock returns the peer's finished record (not old-done-branch)
+    const afterStatus = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(afterStatus.status, 200);
+    assert.equal(afterStatus.body.job?.jobId, ready.jobId);
+    assert.equal(afterStatus.body.job?.phase, "done");
+    assert.equal(afterStatus.body.job?.ref, "peer-branch");
+    assert.equal(afterStatus.body.otherServer, undefined);
 
     // 6. Peer lock with NO readable job record yet -> GET /deploy reports busy:true, otherServer:true, job:null (never older done job)
     const sleeper = spawnSleeper();
@@ -1793,7 +1856,7 @@ test("P5b H1: two-server lock contention reports peer job truthfully on GET/GET 
         token: "no-rec-tok",
         processStart: processStart(sleeper.pid),
         jobId: "dep_missing_rec_01",
-        deviceId: ID,
+        deviceKey: devKey,
       }));
       const noRecStatus = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
       assert.equal(noRecStatus.status, 200);
@@ -1828,4 +1891,377 @@ test("P5b M2: GET /__vibesquad/device/deploy/refs lists refs from the exact repo
   const refs = r.body.options.map((o) => o.ref);
   assert.ok(refs.includes("main"), `expected main in ${JSON.stringify(refs)}`);
   assert.ok(refs.includes("phone-preview-branch"), `expected phone-preview-branch in ${JSON.stringify(refs)}`);
+});
+
+// ---- idea-3681 / idea-3676 / idea-3686 regression tests ----
+
+test("idea-3681: cancel requires valid jobId (400 BAD_JOB_ID), refuses mismatch (409 JOB_MISMATCH) without cancelling live job", async () => {
+  const repo = makeGitRepo("repo-3681-cancel");
+  const { home, scratchRoot } = makeSandbox("sb-3681-cancel");
+  let buildStarted;
+  const startedP = new Promise((r) => { buildStarted = r; });
+  let releaseBuild;
+  const gateP = new Promise((r) => { releaseBuild = r; });
+
+  const { routes, port } = await startServer({
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha, signal }) => {
+        buildStarted();
+        await new Promise((res, rej) => {
+          const onAbort = () => rej(new DeployError("CANCELLED", "cancelled"));
+          signal.addEventListener("abort", onAbort, { once: true });
+          gateP.then(() => { signal.removeEventListener("abort", onAbort); res(); });
+        });
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+    routesOpts: { bodyTimeoutMs: 150 },
+  });
+
+  const start = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  assert.equal(start.status, 202);
+  const liveJobId = start.body.job.jobId;
+  await startedP;
+
+  // Missing jobId -> 400 BAD_JOB_ID
+  const noBody = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL });
+  assert.equal(noBody.status, 400);
+  assert.equal(noBody.body.code, "BAD_JOB_ID");
+
+  // Invalid jobId -> 400 BAD_JOB_ID
+  const badId = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, { headers: LOCAL, body: { jobId: "not-a-job-id" } });
+  assert.equal(badId.status, 400);
+  assert.equal(badId.body.code, "BAD_JOB_ID");
+
+  // Oversized body on cancel -> 413 BODY_TOO_LARGE
+  const bigCancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+    headers: LOCAL,
+    body: JSON.stringify({ jobId: liveJobId, pad: "x".repeat(5000) }),
+  });
+  assert.equal(bigCancel.status, 413);
+  assert.equal(bigCancel.body.code, "BODY_TOO_LARGE");
+
+  // Unfinished body on cancel -> 408 BODY_TIMEOUT
+  const slowCancel = await new Promise((resolve) => {
+    const req = httpRequest({
+      host: "127.0.0.1",
+      port,
+      method: "POST",
+      path: `/__vibesquad/device/${ID}/deploy/cancel`,
+      headers: { host: `localhost:${port}`, ...LOCAL, "content-type": "application/json", "content-length": "100" },
+      setHost: false,
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (d) => chunks.push(d));
+      res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString()) }));
+    });
+    req.on("error", () => {});
+    req.write('{"jobId":"dep_');
+  });
+  assert.equal(slowCancel.status, 408);
+  assert.equal(slowCancel.body.code, "BODY_TIMEOUT");
+
+  // Mismatched jobId -> 409 JOB_MISMATCH with live job, live job untouched
+  const mismatch = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+    headers: LOCAL,
+    body: { jobId: "dep_staleold01" },
+  });
+  assert.equal(mismatch.status, 409);
+  assert.equal(mismatch.body.code, "JOB_MISMATCH");
+  assert.equal(mismatch.body.job?.jobId, liveJobId);
+  assert.equal(mismatch.body.job?.phase, "building");
+
+  // Matching jobId still completes cleanly if we release the build
+  releaseBuild();
+  const finished = await routes.deploy.waitForDeploy(ID);
+  assert.equal(finished.phase, "done");
+  assert.equal(finished.jobId, liveJobId);
+});
+
+test("idea-3686: two DeviceHost instances (different random dev_ ids, same serial, same home) collide via salted deviceKey lock; salt race converges with 0600", async () => {
+  const repo = makeGitRepo("repo-3686-keys");
+  const { home, scratchRoot } = makeSandbox("sb-3686-keys");
+  const hostModUrl = pathToFileURL(join(import.meta.dirname, "..", "server", "device-host.mjs")).href;
+
+  // Concurrent child processes racing to create the salt must all end up with the exact same salt and mode 0600.
+  const raceHome = join(work, "salt-race-home");
+  mkdirSync(raceHome, { recursive: true });
+  const results = await Promise.all(
+    Array.from({ length: 6 }, () => new Promise((resolve, reject) => {
+      const code = `import { loadOrCreateDeviceKeySalt } from ${JSON.stringify(hostModUrl)}; process.stdout.write(loadOrCreateDeviceKeySalt(${JSON.stringify(raceHome)}));`;
+      const c = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "inherit"] });
+      let out = "";
+      c.stdout.on("data", (d) => { out += d; });
+      c.on("exit", (rc) => (rc === 0 ? resolve(out.trim()) : reject(new Error(`exit ${rc}`))));
+      c.on("error", reject);
+    })),
+  );
+  assert.equal(new Set(results).size, 1, "all racing processes must converge on one salt");
+  assert.match(results[0], /^[0-9a-f]{64}$/);
+  if (process.platform !== "win32") {
+    const mode = statSync(deviceKeySaltFile(raceHome)).mode & 0o777;
+    assert.equal(mode, 0o600, `salt file must be 0600, got ${mode.toString(8)}`);
+  }
+
+  // Two DeviceHost instances with the same transport (same raw serial "RF8M1234ABC") mint distinct random dev_ ids,
+  // yet compute the same deviceKey for the same targetKey and distinct keys for different targetKeys.
+  const makeFakeTransport = (serial = "RF8M1234ABC") => ({
+    remote: false,
+    listeners: async () => ["127.0.0.1:5137"],
+    run: async (_file, args) => {
+      if (args[2] === "devices") return { code: 0, stdout: `List of devices attached\n${serial}\tdevice\n`, stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    spawn: () => { throw new Error("not used"); },
+    connect: () => { throw new Error("not used"); },
+    portFree: async () => true,
+    stage: async (localPath, fn) => ({ value: await fn(localPath), cleanup: "ok" }),
+    sdkPaths: async () => ({ adb: "fake-adb", emulator: null, sdkRoot: "/fake" }),
+  });
+
+  const hostA = createHostWithTransport(makeFakeTransport("RF8M1234ABC"), { targetKey: "local", home });
+  const hostB = createHostWithTransport(makeFakeTransport("RF8M1234ABC"), { targetKey: "local", home });
+  const hostOtherTarget = createHostWithTransport(makeFakeTransport("RF8M1234ABC"), { targetKey: "ssh:mediapp", home });
+
+  const devA = (await hostA.listDevices())[0];
+  const devB = (await hostB.listDevices())[0];
+  const devOther = (await hostOtherTarget.listDevices())[0];
+  assert.notEqual(devA.id, devB.id, "two DeviceHost instances mint different random dev_ ids");
+  assert.equal(hostA.deviceKey(devA.id), hostB.deviceKey(devB.id), "same serial + same targetKey -> same deviceKey");
+  assert.notEqual(hostA.deviceKey(devA.id), hostOtherTarget.deviceKey(devOther.id), "same serial + different targetKey -> different deviceKey");
+  const realKey = hostA.deviceKey(devA.id);
+
+  // Two real processes with DIFFERENT random dev_ ids for the SAME serial share the lock!
+  const deployModUrl = pathToFileURL(join(import.meta.dirname, "..", "server", "device-deploy.mjs")).href;
+  const peerDir = join(work, "peer-3686-diff-id");
+  mkdirSync(peerDir, { recursive: true });
+  const readyFile = join(peerDir, "ready.json");
+  const releaseFile = join(peerDir, "release");
+  const peerScript = join(peerDir, "peer.mjs");
+  writeFileSync(peerScript, `
+    import { existsSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { createDeviceDeployManager } from ${JSON.stringify(deployModUrl)};
+    import { createHostWithTransport } from ${JSON.stringify(hostModUrl)};
+    const mgr = createDeviceDeployManager({
+      repoRoot: ${JSON.stringify(repo.dir)},
+      home: ${JSON.stringify(home)},
+      scratchRoot: ${JSON.stringify(scratchRoot)},
+      builder: async ({ outDir, target, sha }) => {
+        const p = join(outDir, \`VibeSquad-preview-\${target}.apk\`);
+        writeFileSync(p, \`APK:\${sha}\`);
+        return p;
+      },
+    });
+    let entered;
+    const enteredP = new Promise((r) => { entered = r; });
+    const h = createHostWithTransport({
+      remote: false,
+      listeners: async () => ["127.0.0.1:5137"],
+      run: async (_file, args) => {
+        if (args[2] === "devices") return { code: 0, stdout: "List of devices attached\\nRF8M1234ABC\\tdevice\\n", stderr: "" };
+        if (args[4] === "install") {
+          entered();
+          while (!existsSync(${JSON.stringify(releaseFile)})) await new Promise((r) => setTimeout(r, 20));
+          return { code: 0, stdout: "Success\\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      spawn: () => { throw new Error("not used"); },
+      connect: () => { throw new Error("not used"); },
+      portFree: async () => true,
+      stage: async (localPath, fn) => ({ value: await fn(localPath), cleanup: "ok" }),
+      sdkPaths: async () => ({ adb: "fake-adb", emulator: null, sdkRoot: "/fake" }),
+    }, { targetKey: "local", home: ${JSON.stringify(home)} });
+    const d = (await h.listDevices())[0];
+    const job = await mgr.startDeploy({ host: h, deviceId: d.id, ref: "main" });
+    await enteredP;
+    writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ devId: d.id, jobId: job.jobId }));
+    await mgr.waitForDeploy(d.id);
+  `);
+  const peer = spawn(process.execPath, [peerScript], { stdio: "ignore" });
+  try {
+    const ready = await waitUntil(() => existsSync(readyFile) ? JSON.parse(readFileSync(readyFile, "utf8")) : null);
+    assert.notEqual(ready.devId, devA.id, "peer process minted a different random dev_ id");
+
+    const { port } = await startServer({
+      host: hostA,
+      deployOpts: { repoRoot: repo.dir, home, scratchRoot },
+    });
+    const busy = await api(port, "POST", `/__vibesquad/device/${devA.id}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(busy.status, 409);
+    assert.equal(busy.body.code, "DEPLOY_BUSY");
+    assert.equal(busy.body.otherServer, true);
+    assert.equal(busy.body.job?.deviceId, devA.id, "publicView must return caller's deviceId, not peer's foreign id");
+    assert.equal(busy.body.job?.otherServer, true);
+    assert.equal(JSON.stringify(busy.body).includes("RF8M1234ABC"), false, "raw serial must never appear in HTTP response");
+    assert.equal(JSON.stringify(busy.body).includes(realKey), false, "deviceKey must never appear in HTTP response");
+    assert.equal(sanitizeErrorTail(`boom ${realKey}`).includes(realKey), false, "sanitizeErrorTail must redact deviceKey");
+
+    // Host without deviceKey -> refused with 503 DEVICE_KEY_UNAVAILABLE (no fallback to random dev_ id)
+    const mgrNoKey = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot });
+    await assert.rejects(
+      () => mgrNoKey.startDeploy({
+        host: { kind: "fake", targetKey: "nokey", async listDevices() { return [{ id: ID, serial: ID, state: "device", kind: "emulator" }]; } },
+        deviceId: ID,
+        ref: "main",
+      }),
+      (e) => e instanceof DeployError && e.status === 503 && e.code === "DEVICE_KEY_UNAVAILABLE",
+    );
+
+    // readBusyJobFromLock ignores missing or mismatched deviceKey (old records / old locks)
+    const oldLock = { pid: process.pid, jobId: ready.jobId };
+    assert.equal(mgrNoKey.readBusyJobFromLock(oldLock, realKey), null, "lock without deviceKey must not match");
+    assert.equal(mgrNoKey.readBusyJobFromLock({ ...oldLock, deviceKey: `dk_${"0".repeat(64)}` }, realKey), null, "mismatched deviceKey must not match");
+
+    writeFileSync(releaseFile, "go");
+    await waitUntil(() => !pidAlive(peer.pid));
+  } finally {
+    try { peer.kill("SIGKILL"); } catch {}
+  }
+});
+
+test("idea-3686: GET status does not boot device host; active peer disk record carries otherServer, finished/own do not", async () => {
+  const repo = makeGitRepo("repo-3686-status");
+  const { home, scratchRoot } = makeSandbox("sb-3686-status");
+  let getHostCalls = 0;
+  const fakeHost = createFakeDeviceHost({ home, devices: [{ id: ID, serial: "SER-STATUS-1", state: "device", kind: "emulator" }] });
+  const { routes, port } = await startServer({
+    deployOpts: { repoRoot: repo.dir, home, scratchRoot },
+    routesOpts: {
+      getHost: () => {
+        getHostCalls++;
+        return fakeHost;
+      },
+    },
+  });
+
+  // GET /deploy before any host access must NOT invoke getHost()
+  const coldGet = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+  assert.equal(coldGet.status, 200);
+  assert.equal(coldGet.body.job, null);
+  assert.equal(getHostCalls, 0, "GET /deploy must not start or boot the device host");
+
+  // Populate deviceKey via rememberDeviceKey (same as GET /list)
+  routes.deploy.rememberDeviceKey(ID, fakeHost);
+  const devKey = fakeHost.deviceKey(ID);
+  const dir = deployStateDir("repo-3686-status", home);
+  mkdirSync(dir, { recursive: true });
+
+  // Active job owned by another live PID (use parent pid) written straight to disk (no lock file)
+  const peerActiveId = "dep_peeractive1";
+  writeFileSync(join(dir, `${peerActiveId}.json`), JSON.stringify({
+    jobId: peerActiveId,
+    deviceId: "dev_foreignid99",
+    deviceKey: devKey,
+    project: "repo-3686-status",
+    ref: "peer-active",
+    slug: "peer-active",
+    sha: repo.sha,
+    target: "x86_64",
+    phase: "building",
+    reusedApk: false,
+    startedAt: "2026-12-24T20:00:00.000Z",
+    updatedAt: "2026-12-24T20:00:05.000Z",
+    finishedAt: null,
+    code: null,
+    error: null,
+    serverPid: process.ppid,
+    serverProcessStart: processStart(process.ppid),
+    buildPid: null,
+    buildProcessStart: null,
+    scratch: null,
+  }));
+
+  const activeResp = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${peerActiveId}`, { headers: LOCAL });
+  assert.equal(activeResp.status, 200);
+  assert.equal(activeResp.body.job?.deviceId, ID, "foreign deviceId must be mapped to caller's id");
+  assert.equal(activeResp.body.job?.otherServer, true, "active job owned by another live server must carry otherServer");
+
+  // Finished job owned by another server must NOT carry otherServer
+  const peerDoneId = "dep_peerdone01";
+  writeFileSync(join(dir, `${peerDoneId}.json`), JSON.stringify({
+    jobId: peerDoneId,
+    deviceId: "dev_foreignid99",
+    deviceKey: devKey,
+    project: "repo-3686-status",
+    ref: "peer-done",
+    slug: "peer-done",
+    sha: repo.sha,
+    target: "x86_64",
+    phase: "done",
+    reusedApk: false,
+    startedAt: "2026-12-24T20:01:00.000Z",
+    updatedAt: "2026-12-24T20:01:10.000Z",
+    finishedAt: "2026-12-24T20:01:10.000Z",
+    code: null,
+    error: null,
+    serverPid: process.ppid,
+    serverProcessStart: processStart(process.ppid),
+    buildPid: null,
+    buildProcessStart: null,
+    scratch: null,
+  }));
+  const doneResp = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${peerDoneId}`, { headers: LOCAL });
+  assert.equal(doneResp.status, 200);
+  assert.equal(doneResp.body.job?.otherServer, undefined, "finished job must not carry otherServer");
+
+  // Own active job must NOT carry otherServer
+  const ownActiveId = "dep_ownactive1";
+  writeFileSync(join(dir, `${ownActiveId}.json`), JSON.stringify({
+    jobId: ownActiveId,
+    deviceId: ID,
+    deviceKey: devKey,
+    project: "repo-3686-status",
+    ref: "own-active",
+    slug: "own-active",
+    sha: repo.sha,
+    target: "x86_64",
+    phase: "building",
+    reusedApk: false,
+    startedAt: "2026-12-24T20:02:00.000Z",
+    updatedAt: "2026-12-24T20:02:05.000Z",
+    finishedAt: null,
+    code: null,
+    error: null,
+    serverPid: process.pid,
+    serverProcessStart: processStart(process.pid),
+    buildPid: null,
+    buildProcessStart: null,
+    scratch: null,
+  }));
+  const ownResp = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${ownActiveId}`, { headers: LOCAL });
+  assert.equal(ownResp.status, 200);
+  assert.equal(ownResp.body.job?.otherServer, undefined, "our own job must not carry otherServer");
+});
+
+test("idea-3686: listRefs filters out refs checkRef would reject before applying limit", async () => {
+  const repo = makeGitRepo("repo-3686-refs");
+  const { home, scratchRoot } = makeSandbox("sb-3686-refs");
+  repo.g("branch", "good-one");
+  repo.g("branch", "good-two");
+  repo.g("checkout", "-b", "_invalid_leading_underscore");
+  writeFileSync(join(repo.dir, "bad.txt"), "bad\n");
+  repo.g("add", ".");
+  repo.g("commit", "-m", "bad ref commit");
+  repo.g("checkout", "-b", "valid+plus");
+  writeFileSync(join(repo.dir, "bad2.txt"), "bad2\n");
+  repo.g("add", ".");
+  repo.g("commit", "-m", "bad2 ref commit");
+  repo.g("checkout", "main");
+
+  const mgr = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot });
+  const res = await mgr.listRefs({ limit: 3 });
+  const refs = res.options.map((o) => o.ref);
+  assert.equal(refs.length, 3, `invalid refs must be filtered before limit, got ${JSON.stringify(refs)}`);
+  assert.equal(refs.includes("_invalid_leading_underscore"), false);
+  assert.equal(refs.includes("valid+plus"), false);
+  assert.ok(refs.includes("main"));
+  assert.ok(refs.includes("good-one"));
+  assert.ok(refs.includes("good-two"));
 });

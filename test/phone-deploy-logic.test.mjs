@@ -15,6 +15,7 @@ import {
   formatShortCommit,
   isActiveDeployPhase,
   isTerminalDeployPhase,
+  isDeployJobOlderThan,
   isValidJobId,
   isValidProjectSlug,
   nextDeployPollDelayMs,
@@ -25,6 +26,7 @@ import {
   parseDeployStatusResponse,
   sanitizeErrorDetails,
   shouldAcceptDeployResponse,
+  shouldAdoptPeerFinishedJob,
   shouldPollDeploy,
 } from "../src/phoneDeployLogic.ts";
 
@@ -379,6 +381,35 @@ test("H1/M2/L1: parseDeployStatusResponse, parseBranchSuggestionsResponse, other
   const cNoActive = describeCancelFailure({ status: 409, code: "NO_ACTIVE_DEPLOY" });
   assert.equal(cNoActive.title, "Build was not cancelled here");
   assert.equal(cNoActive.tone, "warn");
+  const cMismatch = describeCancelFailure({ status: 409, code: "JOB_MISMATCH", error: "newer build" });
+  assert.equal(cMismatch.title, "A newer build is now running");
+  assert.match(cMismatch.nextStep, /newer build is now running and was not cancelled/i);
+  assert.equal(cMismatch.tone, "warn");
+  const cBadJobId = describeCancelFailure({ status: 400, code: "BAD_JOB_ID" });
+  assert.equal(cBadJobId.tone, "warn");
+
+  const olderDone = parseDeployJob({
+    ...SAMPLE_JOB,
+    jobId: "dep_older01",
+    phase: "done",
+    startedAt: "2026-12-24T10:00:00.000Z",
+    updatedAt: "2026-12-24T10:00:10.000Z",
+    finishedAt: "2026-12-24T10:00:10.000Z",
+  });
+  const newerDone = parseDeployJob({
+    ...SAMPLE_JOB,
+    jobId: "dep_newer01",
+    phase: "done",
+    startedAt: "2026-12-24T10:01:00.000Z",
+    updatedAt: "2026-12-24T10:01:10.000Z",
+    finishedAt: "2026-12-24T10:01:10.000Z",
+  });
+  assert.ok(olderDone && newerDone);
+  assert.equal(isDeployJobOlderThan(olderDone, newerDone), true);
+  assert.equal(isDeployJobOlderThan(newerDone, olderDone), false);
+  assert.equal(shouldAdoptPeerFinishedJob({ candidate: newerDone, current: null, prePeerJob: olderDone }), true);
+  assert.equal(shouldAdoptPeerFinishedJob({ candidate: olderDone, current: newerDone }), false);
+  assert.equal(shouldAdoptPeerFinishedJob({ candidate: olderDone, current: null, prePeerJob: olderDone }), false);
 
   const badResp = describeDeployFailure({ code: "BAD_RESPONSE", error: "bad json" });
   assert.equal(badResp.title, "Could not read the server's reply");

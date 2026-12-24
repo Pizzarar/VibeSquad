@@ -11,8 +11,8 @@
 import { spawn } from "node:child_process";
 import net from "node:net";
 import { Duplex } from "node:stream";
-import { randomBytes, randomInt } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createHmac, randomBytes, randomInt } from "node:crypto";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { endianness, homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
 import { killTree } from "./proc-tree.mjs"; // process-group (POSIX) / taskkill /T (win32) tree kill, reused
@@ -26,6 +26,74 @@ const ALIAS_RE = /^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/;
 
 export class DeviceHostError extends Error {
   constructor(code, message) { super(message); this.name = "DeviceHostError"; this.code = code; }
+}
+
+export const DEVICE_KEY_RE = /^dk_[0-9a-f]{64}$/;
+const DEVICE_KEY_SALT_RE = /^[0-9a-f]{64}$/i;
+
+export function deviceKeySaltFile(home) {
+  const base = resolvePath(home ?? process.env.VIBESQUAD_HOME ?? join(homedir(), ".vibesquad"));
+  return join(base, "device-deploys", "device-key.salt");
+}
+
+/**
+ * Loads or atomically creates the shared 32-byte random salt (mode 0600) used to derive stable cross-process device keys.
+ * Uses temp file + linkSync (O_EXCL semantics, never exposes a partial file) so concurrent startups converge on one salt.
+ */
+export function loadOrCreateDeviceKeySalt(home) {
+  const file = deviceKeySaltFile(home);
+  const readValid = () => {
+    try {
+      const raw = readFileSync(file, "utf8").trim();
+      if (DEVICE_KEY_SALT_RE.test(raw)) return raw.toLowerCase();
+    } catch { /* absent or unreadable */ }
+    return null;
+  };
+  const existing = readValid();
+  if (existing) return existing;
+
+  const dir = dirname(file);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const salt = randomBytes(32).toString("hex");
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(tmp, `${salt}\n`, { flag: "wx", mode: 0o600 });
+  try {
+    try { chmodSync(tmp, 0o600); } catch {}
+    try {
+      linkSync(tmp, file);
+      return salt;
+    } catch (e) {
+      if (e?.code !== "EEXIST") {
+        // Fallback for filesystems where hard links are unavailable.
+        try {
+          writeFileSync(file, `${salt}\n`, { flag: "wx", mode: 0o600 });
+          try { chmodSync(file, 0o600); } catch {}
+          return salt;
+        } catch (e2) {
+          if (e2?.code !== "EEXIST") throw e2;
+        }
+      }
+    }
+  } finally {
+    try { rmSync(tmp, { force: true }); } catch {}
+  }
+  const raced = readValid();
+  if (raced) return raced;
+  throw new DeviceHostError("DEVICE_KEY_SALT_ERROR", "could not load or create device key salt");
+}
+
+/** Computes a stable, opaque device key from the shared salt, adb host identity, and raw device serial. */
+export function computeDeviceKey(saltHex, targetKey, serial) {
+  if (typeof saltHex !== "string" || !DEVICE_KEY_SALT_RE.test(saltHex)) {
+    throw new DeviceHostError("DEVICE_KEY_SALT_ERROR", "invalid device key salt");
+  }
+  if (typeof targetKey !== "string" || !targetKey || typeof serial !== "string" || !serial) {
+    throw new DeviceHostError("DEVICE_KEY_ERROR", "cannot compute device key without host identity and serial");
+  }
+  const digest = createHmac("sha256", Buffer.from(saltHex, "hex"))
+    .update(`${targetKey}\0${serial}`)
+    .digest("hex");
+  return `dk_${digest}`;
 }
 
 
@@ -330,16 +398,17 @@ const hostRegistry = new Map();
 export function resetDeviceHostRegistry() { hostRegistry.clear(); targetStates.clear(); }
 
 class BaseHost {
-  #t; #state;
+  #t; #state; #home;
   #byId = new Map();     // id -> serial (never leaves this object)
   #bySerial = new Map(); // serial -> id
   #children = new Map(); // id -> emulator child we started
   #forwards = new Map(); // id -> Set of local ports we created
   /** `t` is the private transport: { run(file,args,opts), spawn(file,args), connect(port), kill?(child), stage(localPath, fn), sdkPaths({timeoutMs}), portFree(p) }. */
-  constructor(targetKey, t, serverPort = DEFAULT_ADB_SERVER_PORT, { forwardTimeoutMs = DEFAULT_ADB_TIMEOUT_MS, emuExitBudgetMs = EMU_EXIT_BUDGET_MS, scrcpyStopTimeoutMs = SCRCPY_STOP_TIMEOUT_MS, leaseRetryMs = LEASE_RETRY_MS } = {}) {
+  constructor(targetKey, t, serverPort = DEFAULT_ADB_SERVER_PORT, { forwardTimeoutMs = DEFAULT_ADB_TIMEOUT_MS, emuExitBudgetMs = EMU_EXIT_BUDGET_MS, scrcpyStopTimeoutMs = SCRCPY_STOP_TIMEOUT_MS, leaseRetryMs = LEASE_RETRY_MS, home = undefined } = {}) {
     this.targetKey = targetKey; this.#t = t; this.#state = stateFor(targetKey); this.#serverPort = serverPort; this.#fwdTimeout = forwardTimeoutMs ?? DEFAULT_ADB_TIMEOUT_MS; this.#emuExitBudget = emuExitBudgetMs ?? EMU_EXIT_BUDGET_MS;
     this.#scrcpyStopTimeoutMs = scrcpyStopTimeoutMs ?? SCRCPY_STOP_TIMEOUT_MS;
     this.#leaseRetryMs = Array.isArray(leaseRetryMs) && leaseRetryMs.length === 3 && leaseRetryMs.every((n) => Number.isInteger(n) && n >= 0) ? [...leaseRetryMs] : [...LEASE_RETRY_MS]; // always exactly 3 bounded retries
+    this.#home = home;
   }
   #fwdTimeout; #emuExitBudget; #scrcpyStopTimeoutMs; #leaseRetryMs;
   #leases = new Map(); // id -> StreamLease: the ONE owner of a device's scrcpy child, its forwards and its sockets
@@ -359,7 +428,16 @@ class BaseHost {
     if (!s) throw new DeviceHostError("UNKNOWN_DEVICE", "unknown device id");
     return s;
   }
-  /** Raw serials never leave the host in text: known serials -> opaque ids, plus generic emulator-NNNN and IP:port patterns. */
+  /**
+   * Computes a stable cross-process lock key inside DeviceHost so raw serials never leave it.
+   * Synchronous and never starts or boots adb.
+   */
+  deviceKey(id, { home } = {}) {
+    const serial = this.#serialOf(id);
+    const salt = loadOrCreateDeviceKeySalt(home ?? this.#home);
+    return computeDeviceKey(salt, this.targetKey, serial);
+  }
+  /** Raw serials and derived device keys never leave the host in text: known serials -> opaque ids, plus generic patterns. */
   #redact(text) {
     let t = String(text ?? "");
     // Whole tokens only: a serial like "1234" must not corrupt a port or number that merely contains it.
@@ -367,7 +445,10 @@ class BaseHost {
     for (const [serial, id] of [...this.#bySerial].sort((a, b) => b[0].length - a[0].length)) {
       t = t.replace(new RegExp(`(?<!${tok})${serial.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!${tok})`, "g"), id);
     }
-    return t.replace(/emulator-\d+/g, "emulator-<redacted>").replace(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}\b/g, "<addr>");
+    return t
+      .replace(/\bdk_[0-9a-f]{64}\b/gi, "<device-key>")
+      .replace(/emulator-\d+/g, "emulator-<redacted>")
+      .replace(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}\b/g, "<addr>");
   }
   /** The ONE place adb runs. Private; unredacted. `serial` is added here, never by callers. */
   async #adb(args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, sdkTimeoutMs, signal = null } = {}) {
@@ -1125,8 +1206,8 @@ class ChildDuplex extends Duplex {
  * registry. Transport shape: { remote, run, listeners, spawn, connect, kill?, portFree, stage, sdkPaths, startServer?, adbProcesses? }.
  * Every adb argv still goes through assertAdbArgs; the transport only replaces how processes run.
  */
-export function createHostWithTransport(transport, { targetKey = "test", serverPort = DEFAULT_ADB_SERVER_PORT, ...opts } = {}) {
-  return new BaseHost(targetKey, transport, serverPort, opts);
+export function createHostWithTransport(transport, { targetKey = "test", serverPort = DEFAULT_ADB_SERVER_PORT, home = undefined, ...opts } = {}) {
+  return new BaseHost(targetKey, transport, serverPort, { ...opts, home });
 }
 
 function localTransport(config, serverPort) {
@@ -1253,7 +1334,7 @@ function sshTransport(alias, config, stageRoot, serverPort) {
 
 export class LocalDeviceHost extends BaseHost {
   kind = "local";
-  constructor(config = {}) { const port = resolveServerPort(config); super("local", localTransport(config, port), port, { forwardTimeoutMs: config.forwardTimeoutMs, emuExitBudgetMs: config.emuExitBudgetMs, scrcpyStopTimeoutMs: config.scrcpyStopTimeoutMs, leaseRetryMs: config.leaseRetryMs }); }
+  constructor(config = {}) { const port = resolveServerPort(config); super("local", localTransport(config, port), port, { forwardTimeoutMs: config.forwardTimeoutMs, emuExitBudgetMs: config.emuExitBudgetMs, scrcpyStopTimeoutMs: config.scrcpyStopTimeoutMs, leaseRetryMs: config.leaseRetryMs, home: config.home ?? config.env?.VIBESQUAD_HOME ?? undefined }); }
 }
 
 export class SshDeviceHost extends BaseHost {
@@ -1266,7 +1347,7 @@ export class SshDeviceHost extends BaseHost {
       if (!STAGE_RE.test(stage) || stage.split("\\").includes("..")) throw new DeviceHostError("BAD_STAGE", "VS_DEVICE_REMOTE_STAGE must be an absolute Windows path like C:\\VsStage (letters, digits, . _ - only, no spaces)");
     }
     const port = resolveServerPort(config);
-    super(`ssh:${alias}`, sshTransport(alias, config, stage, port), port, { forwardTimeoutMs: config.forwardTimeoutMs, emuExitBudgetMs: config.emuExitBudgetMs, scrcpyStopTimeoutMs: config.scrcpyStopTimeoutMs, leaseRetryMs: config.leaseRetryMs });
+    super(`ssh:${alias}`, sshTransport(alias, config, stage, port), port, { forwardTimeoutMs: config.forwardTimeoutMs, emuExitBudgetMs: config.emuExitBudgetMs, scrcpyStopTimeoutMs: config.scrcpyStopTimeoutMs, leaseRetryMs: config.leaseRetryMs, home: config.home ?? config.env?.VIBESQUAD_HOME ?? undefined });
     this.alias = alias;
   }
 }
