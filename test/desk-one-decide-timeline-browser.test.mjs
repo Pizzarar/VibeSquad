@@ -2,6 +2,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { CALM_TIMELINE_KEY, CALM_TIMELINE_OFF } from "../src/timelineCalmSwitch.ts";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -103,16 +104,18 @@ async function openTimelinePage(t, {
   work = [],
   proposals = [],
   finalMock = true,
+  calm = true,
   width = 1440,
   height = 900,
   getItems,
 }, body) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const skinInit = finalMock ? `localStorage.setItem("vs.skin","final-mock");` : `localStorage.setItem("vs.skin", "off");`;
+    const calmInit = calm ? "" : `localStorage.setItem(${JSON.stringify(CALM_TIMELINE_KEY)}, ${JSON.stringify(CALM_TIMELINE_OFF)});`;
     const { page } = await openPage({
       url: `${baseUrl}/?riff=1&calm=1&team=alpha`,
       contextOptions: { viewport: { width, height } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");${skinInit}localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");${skinInit}${calmInit}localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
@@ -246,7 +249,7 @@ test("Timeline blocked work row renders Ask what happened (not Go to Decide)", {
       updatedAt: iso(NOW - 20 * 60_000),
     },
   ];
-  await openTimelinePage(t, { agents, work }, async (page) => {
+  await openTimelinePage(t, { agents, work, calm: false }, async (page) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor({ timeout: 10_000 });
     const row = gantt.locator(`.fg-row[data-rows*='"work:w-blocked-only"']`);
@@ -255,6 +258,85 @@ test("Timeline blocked work row renders Ask what happened (not Go to Decide)", {
     const sel = gantt.getByTestId("fg-selected");
     assert.equal(await sel.getByRole("button", { name: "Go to Decide" }).count(), 0);
     assert.equal(await sel.getByRole("button", { name: "Ask what happened" }).count(), 1);
+  });
+});
+
+test("Timeline (calm view): blocked work row under other jobs and frozen count render Ask what happened (not Go to Decide)", { skip, timeout: 120_000 }, async (t) => {
+  const agents = [
+    lead("alpha"),
+    {
+      id: "rn-fz-named",
+      title: "Frozen nav worker",
+      status: "error",
+      lastError: "Timed out",
+      provider: "codex",
+      cwd: "/workspace/alpha",
+      updatedAt: iso(NOW - 30 * 60_000),
+      labels: { team: "alpha", lane: "main", role: "worker", profile: "Implement", feature: "Frozen nav" },
+    },
+  ];
+  const work = [
+    {
+      workId: "w-blocked-only",
+      project: "alpha",
+      lane: "main",
+      state: "blocked",
+      wave: 1,
+      nextAction: "Wait on upstream API",
+      blockReason: "Upstream down",
+      updatedAt: iso(NOW - 20 * 60_000),
+    },
+    {
+      workId: "w-frozen-nav",
+      project: "alpha",
+      lane: "main",
+      state: "blocked",
+      wave: 1,
+      nextAction: "Frozen nav",
+      blockReason: "Timed out",
+      dispatch: { attempts: [{ agentId: "rn-fz-named" }] },
+      updatedAt: iso(NOW - 30 * 60_000),
+    },
+  ];
+  await openTimelinePage(t, { agents, work, width: 1280, height: 800 }, async (page) => {
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor({ timeout: 10_000 });
+    assert.equal(await gantt.getAttribute("data-calm"), "true");
+
+    // Unnamed blocked job behind "1 other job".
+    await gantt.getByTestId("fg-kpi-unmatched").click();
+    const row = gantt.locator(`.fg-row[data-rows*='"work:w-blocked-only"']`);
+    await row.waitFor({ timeout: 10_000 });
+    await row.click();
+    const sel = gantt.getByTestId("fg-selected");
+    assert.equal(await sel.getByRole("button", { name: "Go to Decide" }).count(), 0);
+    assert.equal(await sel.getByRole("button", { name: "Ask what happened" }).count(), 1);
+
+    // Named blocked feature behind "1 frozen", plus wrapped action left-text alignment check.
+    await gantt.getByTestId("fg-filter-clear").click();
+    await gantt.getByTestId("fg-kpi-frozen").click();
+    const fzRow = gantt.locator(".fg-row", { hasText: "Frozen nav" });
+    await fzRow.waitFor({ timeout: 10_000 });
+    await fzRow.click();
+    assert.equal(await sel.getByRole("button", { name: "Go to Decide" }).count(), 0);
+    assert.equal(await sel.getByRole("button", { name: "Ask what happened" }).count(), 1);
+
+    await page.setViewportSize({ width: 1100, height: 800 });
+    await page.waitForTimeout(100);
+    const align = await page.evaluate(() => {
+      const s = document.querySelector('[data-testid="fg-selected"]');
+      const h2 = s?.querySelector("h2");
+      const btns = [...(s?.querySelectorAll(".fg-sel-actions button") ?? [])].map((b) => {
+        const r = b.getBoundingClientRect();
+        const cs = getComputedStyle(b);
+        return { text: b.textContent?.trim(), top: Math.round(r.top), textLeft: Math.round(r.left + parseFloat(cs.paddingLeft)) };
+      });
+      return { h2Left: h2 ? Math.round(h2.getBoundingClientRect().left) : null, btns };
+    });
+    assert.equal(align.btns.length, 2);
+    assert.notEqual(align.btns[0].top, align.btns[1].top, "expected Ask what happened and Open feature to wrap onto two lines at 1100px");
+    assert.ok(Math.abs(align.btns[0].textLeft - align.h2Left) <= 1, `expected line 1 text aligned with h2: ${JSON.stringify(align)}`);
+    assert.ok(Math.abs(align.btns[1].textLeft - align.btns[0].textLeft) <= 1, `expected wrapped Open feature text aligned with Ask what happened: ${JSON.stringify(align)}`);
   });
 });
 

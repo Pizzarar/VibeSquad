@@ -2,6 +2,8 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { CALM_TIMELINE_KEY, CALM_TIMELINE_OFF } from "../src/timelineCalmSwitch.ts";
+const CALM_OFF_INIT = `localStorage.setItem(${JSON.stringify(CALM_TIMELINE_KEY)},${JSON.stringify(CALM_TIMELINE_OFF)});`;
 
 // H1 (hub113): ShellV2Timeline must resolve the Hold card target from the view the owner is actually looking at.
 // With Waves saved (vs.timeline.view.v2="waves") and final-mock skin on, selecting `tile-sizing` in the Gantt must
@@ -31,10 +33,10 @@ async function waitForHold(holds, count, timeoutMs = 5000) {
   while (holds.length < count && Date.now() - start < timeoutMs) await new Promise(r => setTimeout(r, 25));
 }
 
-async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, agents = AGENTS }, body) {
+async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, laneFeatureUnits = {}, agents = AGENTS }, body) {
   const holds = [];
   const unholds = [];
-  const state = { status: { projects: { vibesquad: { waveNumber: 1, held: false } }, work: structuredClone(work), laneNext, promises } };
+  const state = { status: { projects: { vibesquad: { waveNumber: 1, held: false } }, work: structuredClone(work), laneNext, laneFeatureUnits, promises } };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       defaultTimeout: 8000,
@@ -91,7 +93,7 @@ async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, 
 }
 
 test("H1: with Waves saved and final-mock skin on, selecting tile-sizing in Gantt holds w-tile", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.skin","final-mock");' }, async (page, holds) => {
+  await visit(t, { init: `localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.skin","final-mock");${CALM_OFF_INIT}` }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
     const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
@@ -177,7 +179,7 @@ test("H1 (skin off): Waves pick does not override a later Board pick", { skip, t
 });
 
 test("hub114 (final-mock): picking a row with no scheduled card clears Hold target and shows Timeline chart hint", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");', promises: PROMISES, agents: [...AGENTS, PROMISE_IDLE_AGENT] }, async (page, holds) => {
+  await visit(t, { init: `localStorage.setItem("vs.skin","final-mock");${CALM_OFF_INIT}`, promises: PROMISES, agents: [...AGENTS, PROMISE_IDLE_AGENT] }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
     const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
@@ -211,7 +213,7 @@ test("hub114 (final-mock): picking a row with no scheduled card clears Hold targ
 });
 
 test("hub114 (final-mock): deselecting a picked card clears Hold target", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds) => {
+  await visit(t, { init: `localStorage.setItem("vs.skin","final-mock");${CALM_OFF_INIT}` }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
     const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
@@ -238,7 +240,7 @@ test("hub114 (final-mock): deselecting a picked card clears Hold target", { skip
 });
 
 test("hub114 (final-mock): background refresh keeps selected card target when still present", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds) => {
+  await visit(t, { init: `localStorage.setItem("vs.skin","final-mock");${CALM_OFF_INIT}` }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
     await gantt.locator('.fg-row[data-feature="single:work:w-tile"]').click();
@@ -267,7 +269,7 @@ test("hub114 (final-mock): background refresh keeps selected card target when st
 });
 
 test("hub132 (final-mock): lift single held feature, hold & lift lane, Escape returns focus to Hold", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds, _state, unholds) => {
+  await visit(t, { init: `localStorage.setItem("vs.skin","final-mock");${CALM_OFF_INIT}` }, async (page, holds, _state, unholds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
     const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
@@ -402,7 +404,7 @@ test("hub134 (final-mock): Timeline -> pick -> Decide (feature hold disabled) ->
   const decisions = [
     { id: "dec-1", squad: "vibesquad", lane: "desk", ask: "Ship tile sizing?", kind: "yesno", decides: "Unblocks preview", lean: "Yes", alts: ["Yes", "No"], ts: Date.now() - 60_000 },
   ];
-  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");' }, async (page, holds) => {
+  await visit(t, { init: `localStorage.setItem("vs.skin","final-mock");${CALM_OFF_INIT}` }, async (page, holds) => {
     await page.route("**/__vibesquad/decisions", r => r.fulfill({ json: { items: decisions } }));
 
     const gantt = page.getByTestId("feature-gantt");
@@ -468,5 +470,235 @@ test("hub134 (final-mock): Timeline -> pick -> Decide (feature hold disabled) ->
     await waitForHold(holds, 2);
     assert.equal(holds.length, 2);
     assert.equal(holds[1].workId, "w-quiet");
+  });
+});
+
+test("calm view (other jobs): H1, unpick, refresh, Escape focus, lift/lane, and Decide roundtrip (two trips)", { skip, timeout: 90_000 }, async t => {
+  const decisions = [
+    { id: "dec-1", squad: "vibesquad", lane: "desk", ask: "Ship tile sizing?", kind: "yesno", decides: "Unblocks preview", lean: "Yes", alts: ["Yes", "No"], ts: Date.now() - 60_000 },
+  ];
+  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.skin","final-mock");' }, async (page, holds, _state, unholds) => {
+    await page.route("**/__vibesquad/decisions", r => r.fulfill({ json: { items: decisions } }));
+
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor();
+    assert.equal(await gantt.getAttribute("data-calm"), "true");
+
+    const unmatchedBtn = gantt.getByTestId("fg-kpi-unmatched");
+    const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
+    const quietRow = gantt.locator('.fg-row[data-feature="single:work:w-quiet"]');
+    const holdTrigger = page.getByTestId("shell-v2-hold-all");
+    const holdMenu = page.getByTestId("shell-v2-hold-menu");
+    const holdCard = holdMenu.getByTestId("shell-v2-hold-card");
+    const decideBtn = page.getByTestId("shell-v2-decide-open");
+    const timelineTab = page.locator("#station-tab-timeline");
+
+    // Unnamed jobs sit behind "N other jobs".
+    await unmatchedBtn.click();
+    await tileRow.waitFor();
+    await tileRow.click();
+
+    // Pick -> Hold targets w-tile; Escape on confirm returns focus to choice, second Escape returns focus to Hold trigger.
+    await holdTrigger.click();
+    await page.waitForFunction(() => /Tile sizing/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    assert.equal(await holdCard.isDisabled(), false);
+    assert.equal(await holdCard.getAttribute("aria-label"), "Hold this feature: Tile sizing");
+    await holdCard.click();
+    await page.getByTestId("shell-v2-hold-confirm").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("shell-v2-hold-confirm").waitFor({ state: "detached" });
+    assert.equal(await holdCard.evaluate(el => el === document.activeElement), true, "Escape on confirm returns focus to choice");
+    await page.keyboard.press("Escape");
+    await holdMenu.waitFor({ state: "detached" });
+    assert.equal(await holdTrigger.evaluate(el => el === document.activeElement), true, "Escape on Hold popover must focus Hold trigger");
+
+    // Background refresh keeps selected unmatched target.
+    await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+    await new Promise(r => setTimeout(r, 200));
+    await holdTrigger.click();
+    await holdMenu.waitFor();
+    assert.equal(await holdCard.isDisabled(), false);
+    assert.equal(await holdCard.getAttribute("aria-label"), "Hold this feature: Tile sizing");
+    await page.keyboard.press("Escape");
+    await holdMenu.waitFor({ state: "detached" });
+
+    // Deselect clears target and shows hint.
+    await tileRow.click();
+    await holdTrigger.click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="shell-v2-hold-menu"] [data-testid="shell-v2-hold-card"]');
+      return btn instanceof HTMLButtonElement && btn.disabled;
+    }, null, { timeout: 5000 });
+    assert.match(await holdMenu.getByTestId("shell-v2-hold-card-hint").innerText(), /Timeline chart/);
+    await holdTrigger.click();
+
+    // Trip 1: Decide disables feature hold -> Timeline tab -> reopen other jobs -> pick w-tile -> Hold sends w-tile.
+    await decideBtn.click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    await holdTrigger.click();
+    await holdMenu.waitFor();
+    assert.equal(await holdCard.isDisabled(), true);
+    assert.match(await holdMenu.getByTestId("shell-v2-hold-card-hint").innerText(), /Timeline chart/);
+    await holdTrigger.click();
+
+    await timelineTab.click();
+    await gantt.waitFor({ state: "visible" });
+    await unmatchedBtn.click();
+    await tileRow.waitFor();
+    await tileRow.click();
+    await holdTrigger.click();
+    await holdMenu.waitFor();
+    assert.equal(await holdCard.getAttribute("aria-label"), "Hold this feature: Tile sizing");
+    await holdCard.click();
+    await page.getByTestId("shell-v2-hold-yes").click();
+    await waitForHold(holds, 1);
+    assert.equal(holds[0].workId, "w-tile");
+
+    // Trip 2: Decide -> Timeline -> pick w-quiet -> Hold sends w-quiet (w-tile is now held so it moved out of other jobs).
+    await decideBtn.click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    await holdTrigger.click();
+    await holdMenu.waitFor();
+    assert.equal(await holdCard.isDisabled(), true);
+    await holdTrigger.click();
+
+    await timelineTab.click();
+    await gantt.waitFor({ state: "visible" });
+    await unmatchedBtn.click();
+    await quietRow.waitFor();
+    await quietRow.click();
+    await holdTrigger.click();
+    await holdMenu.waitFor();
+    assert.equal(await holdCard.getAttribute("aria-label"), "Hold this feature: Quiet fold rule");
+    await holdCard.click();
+    await page.getByTestId("shell-v2-hold-yes").click();
+    await waitForHold(holds, 2);
+    assert.equal(holds[1].workId, "w-quiet");
+
+    // Hold lane (desk: w-quiet + w-tile are both already held, so lift lane).
+    await holdTrigger.click();
+    const holdLane = holdMenu.getByTestId("shell-v2-hold-lane");
+    await page.locator('[data-testid="shell-v2-hold-lane"][data-held="true"]').waitFor();
+    assert.match(await holdLane.innerText(), /Resume everything in Desk Redesign/);
+    await holdLane.click();
+    await page.getByTestId("shell-v2-lift-confirm").waitFor();
+    await page.getByTestId("shell-v2-lift-yes").click();
+    await waitForHold(unholds, 2);
+    assert.deepEqual(unholds.map(h => h.workId).sort(), ["w-quiet", "w-tile"]);
+  });
+});
+
+test("calm view (named feature & top count): pick piece, unpick, no-card clears, hide finished clears, refresh keeps, Decide roundtrip", { skip, timeout: 90_000 }, async t => {
+  const decisions = [
+    { id: "dec-1", squad: "vibesquad", lane: "desk", ask: "Ship tile sizing?", kind: "yesno", decides: "Unblocks preview", lean: "Yes", alts: ["Yes", "No"], ts: Date.now() - 60_000 },
+  ];
+  const agents = AGENTS.map(a => a.id === "rn-run1" || a.id === "rn-run2"
+    ? { ...a, labels: { ...a.labels, feature: "Quiet layout", profile: "Implement" } }
+    : a).concat(PROMISE_IDLE_AGENT);
+  const work = [
+    ...WORK,
+    { workId: "w-done", project: "vibesquad", lane: "desk", state: "done", nextAction: "Done piece", updatedAt: new Date(Date.now() - 60 * 60_000).toISOString() },
+  ];
+  const laneFeatureUnits = {
+    "vibesquad/desk": [{ id: "w-done", feature: "Quiet layout", goal: "Done piece", status: "done" }],
+  };
+  await visit(t, { init: 'localStorage.setItem("vs.skin","final-mock");', agents, work, promises: PROMISES, laneNext: {}, laneFeatureUnits }, async (page, holds, _state, unholds) => {
+    await page.route("**/__vibesquad/decisions", r => r.fulfill({ json: { items: decisions } }));
+
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor();
+    assert.equal(await gantt.getAttribute("data-calm"), "true");
+
+    const row = gantt.locator(".fg-row", { hasText: "Quiet layout" });
+    await page.waitForFunction(() => [...document.querySelectorAll(".fg-row")].some(r => /Quiet layout/.test(r.textContent ?? "") && r.querySelectorAll(".fg-seg").length === 3));
+    if (await row.getAttribute("aria-expanded") !== "true") await row.click();
+    await gantt.locator('.fg-row[aria-expanded="true"]', { hasText: "Quiet layout" }).waitFor();
+
+    const holdTrigger = page.getByTestId("shell-v2-hold-all");
+    const holdMenu = page.getByTestId("shell-v2-hold-menu");
+    const holdCard = holdMenu.getByTestId("shell-v2-hold-card");
+    const tilePiece = gantt.getByTestId("fg-piece").filter({ hasText: /tile.sizing/i });
+
+    // Only 2 unfinished pieces shown initially.
+    assert.equal(await gantt.getByTestId("fg-piece").count(), 2);
+
+    // Pick unfinished piece -> Hold targets w-tile.
+    await tilePiece.click();
+    await holdTrigger.click();
+    await page.waitForFunction(() => /tile.sizing/i.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""), null, { timeout: 5000 });
+    assert.equal(await holdCard.isDisabled(), false);
+    await holdTrigger.click();
+
+    // Background refresh keeps selected piece.
+    await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+    await new Promise(r => setTimeout(r, 200));
+    await holdTrigger.click();
+    assert.equal(await holdCard.isDisabled(), false);
+    assert.match(await holdCard.getAttribute("aria-label") ?? "", /tile.sizing/i);
+    await holdTrigger.click();
+
+    // Picking a row with no scheduled card (via "planned" top count) clears target and shows hint.
+    await gantt.getByTestId("fg-kpi-planned").click();
+    const idleRow = gantt.locator('.fg-row[data-feature="promise:prop-idle"]');
+    await idleRow.waitFor();
+    await idleRow.click();
+    await holdTrigger.click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="shell-v2-hold-menu"] [data-testid="shell-v2-hold-card"]');
+      return btn instanceof HTMLButtonElement && btn.disabled;
+    }, null, { timeout: 5000 });
+    assert.match(await holdMenu.getByTestId("shell-v2-hold-card-hint").innerText(), /Timeline chart/);
+    await holdTrigger.click();
+    await gantt.getByTestId("fg-filter-clear").click();
+
+    // Show finished, pick the finished piece, then click Hide 1 finished -> clears selection and collapses finished.
+    if (await row.getAttribute("aria-expanded") !== "true") await row.click();
+    await gantt.getByTestId("fg-toggle-finished-pieces").click();
+    const donePiece = gantt.getByTestId("fg-piece").filter({ hasText: "Done piece" });
+    await donePiece.waitFor();
+    await donePiece.click();
+    assert.equal(await gantt.getByTestId("fg-selected").locator("h2").innerText(), "Done piece");
+    await gantt.getByTestId("fg-toggle-finished-pieces").click();
+    assert.equal(await gantt.getByTestId("fg-piece").count(), 2, "Hide 1 finished must collapse finished piece even when it was picked");
+    assert.equal(await gantt.getByTestId("fg-selected").locator("h2").innerText(), "Quiet layout");
+
+    // Unpick piece clears target and shows hint.
+    await tilePiece.click();
+    await tilePiece.click();
+    await holdTrigger.click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="shell-v2-hold-menu"] [data-testid="shell-v2-hold-card"]');
+      return btn instanceof HTMLButtonElement && btn.disabled;
+    }, null, { timeout: 5000 });
+    assert.match(await holdMenu.getByTestId("shell-v2-hold-card-hint").innerText(), /Timeline chart/);
+    await holdTrigger.click();
+
+    // Timeline -> Decide -> Timeline -> pick unfinished piece -> Hold sends w-tile -> lift w-tile.
+    await page.getByTestId("shell-v2-decide-open").click();
+    await page.getByTestId("boring-decisions-view").waitFor();
+    await holdTrigger.click();
+    await holdMenu.waitFor();
+    assert.equal(await holdCard.isDisabled(), true);
+    await holdTrigger.click();
+
+    await page.locator("#station-tab-timeline").click();
+    await gantt.waitFor({ state: "visible" });
+    if (await row.getAttribute("aria-expanded") !== "true") await row.click();
+    await tilePiece.click();
+    await holdTrigger.click();
+    await holdMenu.waitFor();
+    assert.match(await holdCard.getAttribute("aria-label") ?? "", /tile.sizing/i);
+    await holdCard.click();
+    await page.getByTestId("shell-v2-hold-yes").click();
+    await waitForHold(holds, 1);
+    assert.equal(holds[0].workId, "w-tile");
+
+    // Lift it back.
+    await holdTrigger.click();
+    await page.locator('[data-testid="shell-v2-hold-card"][data-held="true"]').waitFor();
+    await holdCard.click();
+    await page.getByTestId("shell-v2-lift-yes").click();
+    await waitForHold(unholds, 1);
+    assert.equal(unholds[0].workId, "w-tile");
   });
 });

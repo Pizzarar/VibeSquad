@@ -7,6 +7,7 @@ import test from "node:test";
 import { triageInboxCardsAsync } from "../server/inbox.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import { etWallTimeToUtcMs } from "../src/featureTimelineTiming.ts";
+import { CALM_TIMELINE_KEY, CALM_TIMELINE_OFF } from "../src/timelineCalmSwitch.ts";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -300,6 +301,7 @@ async function openFixturePage(t, fixture, opts, body) {
         localStorage.setItem("vs.shell","v2");
         localStorage.setItem("vs.firstRunDone","1");
         localStorage.setItem("vs.theme","dark");
+        localStorage.setItem(${JSON.stringify(CALM_TIMELINE_KEY)}, ${JSON.stringify(CALM_TIMELINE_OFF)});
         ${skin ? 'localStorage.setItem("vs.skin","final-mock");' : 'localStorage.setItem("vs.skin", "off");'}
         ${clockPatch}
         window.EventSource = class {

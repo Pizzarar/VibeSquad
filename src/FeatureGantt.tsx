@@ -16,6 +16,10 @@ import {
 } from "./featureTimelineTiming";
 import { ownerText, type ActionableItem, type FeatureRow } from "./featureTimelineLogic";
 import { groupCategory, groupFeatures, uniqItems, type FeatureGroup, type FeatureGroupCategory, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
+import {
+  buildCalmMissing, buildCalmTimeline, CALM_MAX_ROWS, calmBottomPanels, calmCategory, calmOpenFeatureLabel, calmSingleStateWord, calmSplitPieces, calmStatusLine, confirmedBuiltNotLivePieces, selectCalmRows, type CalmFilter, type CalmGroup,
+} from "./featureTimelineCalm";
+import { useCalmTimeline, writeCalmTimeline } from "./timelineCalmSwitch";
 // @ts-expect-error The shared JS module has no declarations.
 import { PROVIDERS, familyLabel } from "../server/provider-registry.mjs";
 import { isInboxLoadedOnce, refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
@@ -232,10 +236,12 @@ export function FeatureGantt({
   timing, groupsExtra, projectName, projectId, live, loading = false, now, asOfMs, selectedKey, onSelect,
   onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry,
 }: FeatureGanttProps) {
-  const [filter, setFilter] = useState<FeatureGroupCategory | null>(null);
+  const calm = useCalmTimeline();
+  const [filter, setFilter] = useState<CalmFilter | null>(null);
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [pieceKey, setPieceKey] = useState<string | null>(null);
   const [allPieces, setAllPieces] = useState(false);
+  const [showFinishedPieces, setShowFinishedPieces] = useState(false);
   const [ideaNote, setIdeaNote] = useState<string | null>(null);
   const [busyIdeaId, setBusyIdeaId] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(() => readFold(storage, MORE_FOLD_KEY));
@@ -245,6 +251,9 @@ export function FeatureGantt({
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLElement>(null);
+  const selActionsRef = useRef<HTMLDivElement>(null);
+  const openBtnRef = useRef<HTMLButtonElement>(null);
+  const [openNameFits, setOpenNameFits] = useState(true);
 
   const inboxCards = useInboxCards();
   // refreshInboxCards never rejects: still not loaded once it settles means the request failed.
@@ -261,10 +270,23 @@ export function FeatureGantt({
   }, [inboxCards, projectId]);
 
   const known = live && timing.timeline.known;
-  const { groups, live: liveGroups, counts } = useMemo(() => groupFeatures(timing, groupsExtra), [timing, groupsExtra]);
+  const grouped = useMemo(() => groupFeatures(timing, groupsExtra), [timing, groupsExtra]);
+  const { groups, live: liveGroups, counts } = grouped;
   const infoByKey = useMemo(() => rowInfo(timing), [timing]);
   const rowOf = (key: string | null) => (key ? infoByKey.get(key) : undefined);
-  const allGroups = useMemo(() => [...groups, ...liveGroups], [groups, liveGroups]);
+  const calmModel = useMemo(
+    () => buildCalmTimeline(grouped, key => {
+      const r = rowOf(key);
+      return r ? { askText: r.ask?.text, reason: r.reason } : undefined;
+    }),
+    [grouped, infoByKey],
+  );
+  const activeCounts = calm ? calmModel.counts : counts;
+  const allGroups = useMemo(
+    () => (calm ? [...calmModel.features, ...calmModel.unmatched, ...calmModel.live] : [...groups, ...liveGroups]),
+    [calm, calmModel, groups, liveGroups],
+  );
+  const displayTitleOf = (g: FeatureGroup): string => ("displayTitle" in g ? (g as CalmGroup).displayTitle : g.title);
   // One row can hold several pieces, even of different features.
   const piecesByRow = useMemo(() => {
     const out = new Map<string, { group: FeatureGroup; piece: FeaturePiece }[]>();
@@ -278,49 +300,64 @@ export function FeatureGantt({
   const picked = (pieceKey ? onRow.find(x => x.piece.key === pieceKey) : onRow.length === 1 ? onRow[0] : undefined) ?? null;
   const pickedPiece = picked?.piece ?? null;
   const selected: FeatureGroup | null = picked?.group ?? allGroups.find(g => g.key === openKey) ?? null;
-  const selectedLive = !!selected && liveGroups.includes(selected);
-  useEffect(() => { setAllPieces(false); }, [selected?.key]);
+  const selectedLive = !!selected && (calm ? calmModel.live.some(g => g.key === selected.key) : liveGroups.includes(selected));
+  useEffect(() => { setAllPieces(false); setShowFinishedPieces(false); }, [selected?.key]);
+  useEffect(() => {
+    if (!calm && (filter === "unmatched" || filter === "live")) setFilter(null);
+  }, [calm, filter]);
 
   // The first feature with pieces starts open, once per project. After that only the owner opens or closes.
   const startedFor = useRef<string | null>(null);
   useLayoutEffect(() => {
-    if (!known || !groups.length || startedFor.current === (projectId ?? "")) return;
+    if (!known || startedFor.current === (projectId ?? "")) return;
+    const pool = calm ? calmModel.features.filter(g => g.calmCategory === "waiting" || g.calmCategory === "moving") : groups;
+    if (!pool.length) return;
     startedFor.current = projectId ?? "";
-    if (!selectedKey) setOpenKey(groups.find(g => g.pieces.length > 1)?.key ?? null);
-  }, [known, groups, projectId, selectedKey]);
+    if (!selectedKey) setOpenKey(pool.find(g => g.pieces.length > 1)?.key ?? null);
+  }, [known, calm, calmModel.features, groups, projectId, selectedKey]);
 
   // Only the owner's own press on a fold is remembered. Picking a live feature, or coming back to one, opens it for now.
-  useLayoutEffect(() => { if (selectedLive) setLiveOpen(true); }, [selected?.key, selectedLive]);
+  useLayoutEffect(() => { if (selectedLive && !calm) setLiveOpen(true); }, [selected?.key, selectedLive, calm]);
   const toggleLive = (e: MouseEvent) => { if (e.isTrusted) writeFold(storage, FINISHED_FOLD_KEY, !liveOpen); setLiveOpen(!liveOpen); };
   const toggleMore = (e: MouseEvent) => { if (e.isTrusted) writeFold(storage, MORE_FOLD_KEY, !moreOpen); setMoreOpen(!moreOpen); };
 
-  const listed = filter ? groups.filter(g => groupCategory(g) === filter) : groups;
-  const { shown, folded } = splitGroups(listed, fit, selected?.key ?? null);
-  const visible = moreOpen ? listed : shown;
+  const classicFilter = filter && filter !== "unmatched" && filter !== "live" ? filter : null;
+  const listed = calm
+    ? selectCalmRows(calmModel, filter, fit, selected?.key ?? null)
+    : classicFilter ? groups.filter(g => groupCategory(g) === classicFilter) : groups;
+  const { shown, folded } = calm ? { shown: listed, folded: [] as FeatureGroup[] } : splitGroups(listed, fit, selected?.key ?? null);
+  const visible = calm ? listed : (moreOpen ? listed : shown);
 
-  // Fit the rows to the window: the panels below stay on screen and the rest folds into one line.
-  const listedCount = listed.length;
-  const hasLiveLine = liveGroups.length > 0;
+  // Fit the rows to the window: the panels below stay on screen and the rest folds into one line (or caps at 5 in calm mode).
+  const listedCount = calm
+    ? (filter === null ? calmModel.features.filter(g => g.calmCategory === "waiting" || g.calmCategory === "moving").length : listed.length)
+    : listed.length;
+  const hasLiveLine = !calm && liveGroups.length > 0;
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
     const list = listRef.current;
     const bottom = bottomRef.current;
-    if (!scroll || !list || !bottom) return;
+    if (!scroll || !list) return;
     const measure = () => {
       const detail = list.querySelector<HTMLElement>(":scope > .fg-pieces")?.offsetHeight ?? 0;
       const extraLines = (hasLiveLine ? 1 : 0) + (filter ? 1 : 0);
-      setFit(rowsThatFit({
-        total: listedCount,
-        room: scroll.clientHeight - bottom.offsetHeight - detail - extraLines * LINE_HEIGHT - list.offsetTop - parseFloat(getComputedStyle(list).paddingTop),
-        rowHeight: list.querySelector<HTMLElement>(".fg-row")?.offsetHeight || ROW_HEIGHT, lineHeight: LINE_HEIGHT, min: MIN_ROWS,
-      }));
+      const room = scroll.clientHeight - (bottom?.offsetHeight ?? 0) - detail - extraLines * LINE_HEIGHT - list.offsetTop - parseFloat(getComputedStyle(list).paddingTop);
+      const rowHeight = list.querySelector<HTMLElement>(".fg-row")?.offsetHeight || ROW_HEIGHT;
+      if (calm && filter === null) {
+        const fitting = Math.floor(room / rowHeight);
+        setFit(Math.min(CALM_MAX_ROWS, Math.max(1, fitting || CALM_MAX_ROWS)));
+      } else {
+        setFit(rowsThatFit({
+          total: listedCount, room, rowHeight, lineHeight: LINE_HEIGHT, min: MIN_ROWS,
+        }));
+      }
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
-    for (const el of [scroll, list, bottom]) ro.observe(el);
+    for (const el of [scroll, list, ...(bottom ? [bottom] : [])]) ro.observe(el);
     return () => ro.disconnect();
-  }, [listedCount, hasLiveLine, filter, selected?.key, allPieces]);
+  }, [calm, listedCount, hasLiveLine, filter, selected?.key, allPieces, showFinishedPieces]);
 
   // Bring a feature picked elsewhere into view; a refresh does not move the list.
   useLayoutEffect(() => {
@@ -420,10 +457,11 @@ export function FeatureGantt({
   };
 
   const renderPrimaryAction = (piece: FeaturePiece, row: RowInfo): ReactNode => {
+    const btnClass = calm ? "mock-t" : "mock-b1";
     if (piece.state === "waiting") {
       if (row.isIdle) return null;
       if (readyToTry(piece, row) && onOpenTry) {
-        return <button type="button" className="mock-b1" onClick={onOpenTry}>Try it</button>;
+        return <button type="button" className={btnClass} onClick={onOpenTry}>Try it</button>;
       }
       if (onOpenDecide) {
         const items = itemsFor(piece, row);
@@ -434,7 +472,7 @@ export function FeatureGantt({
                 <button
                   key={`${item.kind}:${item.id}`}
                   type="button"
-                  className="mock-b1"
+                  className={btnClass}
                   data-actionable-kind={item.kind}
                   data-actionable-id={item.id}
                   title={item.text}
@@ -448,17 +486,17 @@ export function FeatureGantt({
         }
         if (items.length === 1) {
           return (
-            <button type="button" className="mock-b1" onClick={() => onOpenDecide(targetForActionable(row, items[0]))}>
+            <button type="button" className={btnClass} onClick={() => onOpenDecide(targetForActionable(row, items[0]))}>
               Go to Decide
             </button>
           );
         }
         // The row's own ask may be a sister's: open the page without pointing at one.
-        if (!ownRow(piece)) return <button type="button" className="mock-b1" onClick={() => onOpenDecide()}>Go to Decide</button>;
+        if (!ownRow(piece)) return <button type="button" className={btnClass} onClick={() => onOpenDecide()}>Go to Decide</button>;
         return (
           <button
             type="button"
-            className="mock-b1"
+            className={btnClass}
             onClick={() => onOpenDecide({
               askId: row.ask?.id ?? null,
               workId: row.actionableWorkId,
@@ -473,10 +511,10 @@ export function FeatureGantt({
     }
     if (piece.state === "frozen" || piece.state === "neverStarted") {
       const why = ownRow(piece)?.reason ?? "";
-      return <button type="button" className="mock-b1" onClick={() => onAskOverlord(`What happened with "${piece.title}"? ${why}`.trim())}>Ask what happened</button>;
+      return <button type="button" className={btnClass} onClick={() => onAskOverlord(`What happened with "${piece.title}"? ${why}`.trim())}>Ask what happened</button>;
     }
     if (row.category === "planned" && row.awaitingOwnerOk && onOpenDecide && panelRows.includes(row)) {
-      return <button type="button" className="mock-b1" onClick={() => onOpenDecide({ kind: "proposal", askId: row.key, key: row.key })}>Go to Decide</button>;
+      return <button type="button" className={btnClass} onClick={() => onOpenDecide({ kind: "proposal", askId: row.key, key: row.key })}>Go to Decide</button>;
     }
     return null;
   };
@@ -523,10 +561,11 @@ export function FeatureGantt({
     return selected.pieces.length > 1 && speaker && !pickedPiece ? `${speaker.title}: ${note}` : note;
   })();
 
-  const pieceTotal = groups.reduce((n, g) => n + g.pieces.length, 0);
+  const pieceTotal = calm ? calmModel.pieceTotal : groups.reduce((n, g) => n + g.pieces.length, 0);
+  const featureCount = calm ? calmModel.namedCount : groups.length;
   const totalText = !known
     ? (loading ? "Checking status…" : "Status unknown")
-    : `${plural(pieceTotal, "piece")} of work in ${plural(groups.length, "feature")}`;
+    : `${plural(pieceTotal, "piece")} of work in ${plural(featureCount, "feature")}`;
 
   const kpiDefs: Array<{ id: FeatureGroupCategory; label: string; title: string }> = [
     { id: "moving", label: "moving", title: "Show only features being built now" },
@@ -537,6 +576,10 @@ export function FeatureGantt({
   ];
 
   const missing = useMemo<MissingItem[]>(() => {
+    if (calm) {
+      const built = confirmedBuiltNotLivePieces(calmModel.features, timing, groupsExtra);
+      return buildCalmMissing({ gaps: timing.gaps, model: calmModel, known, builtPieces: built });
+    }
     const gapItem = (gap: TimelineGap): MissingItem => {
       const verb = gap.actionLabel === "Plan it" ? "Plan this:" : gap.actionLabel === "Ask what happened" ? "What happened here?" : "Suggest the next feature:";
       return {
@@ -557,14 +600,32 @@ export function FeatureGantt({
       });
     }
     return items.slice(0, 3);
-  }, [timing.gaps, groups, known]);
+  }, [calm, timing, calmModel, groups, groupsExtra, known]);
+
+  const filterLabel = (f: CalmFilter): string => {
+    if (f === "unmatched") return "other jobs";
+    if (f === "live") return "live";
+    return kpiDefs.find(d => d.id === f)?.label ?? f;
+  };
 
   const renderGroup = (group: FeatureGroup): ReactNode => {
     const isSelected = selected?.key === group.key;
     const several = group.pieces.length > 1;
+    const calmSingle = calm && !several;
+    const cat = calm ? calmCategory(group) : groupCategory(group);
+    const frozenCount = calm && "frozenCount" in group ? (group as CalmGroup).frozenCount : 0;
+    const showFrozenBadge = calm && cat === "moving" && frozenCount > 0;
+    const statusLine = calm ? calmStatusLine(group, showFrozenBadge) : group.statusLine;
+    const title = calm ? displayTitleOf(group) : group.title;
     const piecesId = piecesDomId(group.key);
-    const listedPieces = allPieces ? barPieces(group.pieces) : shownPieces(group.pieces, MAX_PIECES, pickedPiece?.key);
-    const hiddenPieces = group.pieces.length - listedPieces.length;
+    const finishedPicked = !!pickedPiece && (pickedPiece.state === "built" || pickedPiece.state === "live") && group.pieces.some(p => p.key === pickedPiece.key);
+    const showFinished = showFinishedPieces || finishedPicked;
+    const calmPieces = calm ? calmSplitPieces(group.pieces, showFinished) : null;
+    const listedPieces = calmPieces
+      ? (showFinished || allPieces || calmPieces.shown.length <= MAX_PIECES ? calmPieces.shown : shownPieces(calmPieces.shown, MAX_PIECES, pickedPiece?.key))
+      : (allPieces ? barPieces(group.pieces) : shownPieces(group.pieces, MAX_PIECES, pickedPiece?.key));
+    const hiddenPieces = calmPieces ? calmPieces.shown.length - listedPieces.length : group.pieces.length - listedPieces.length;
+    const soloPiece = group.pieces[0];
     return [
       <button
         key={group.key}
@@ -573,7 +634,8 @@ export function FeatureGantt({
         data-testid="fg-row"
         data-feature={group.key}
         data-rows={rowKeys([group])}
-        data-cat={group.live ? "live" : groupCategory(group)}
+        data-cat={group.live ? "live" : cat}
+        data-single={calmSingle || undefined}
         data-open={isSelected || undefined}
         aria-pressed={several ? undefined : isSelected}
         aria-expanded={several ? isSelected : undefined}
@@ -581,17 +643,28 @@ export function FeatureGantt({
         onClick={() => pressGroup(group)}
       >
         <span className="fg-row-label">
-          <span className="fg-row-title" title={group.title}>
-            <span className="fg-row-name">{group.title}</span>
+          <span className="fg-row-title" title={title}>
+            <span className="fg-row-name">{title}</span>
+            {showFrozenBadge && (
+              <span className="fg-frozen-badge" data-testid="fg-frozen-badge">{frozenCount} frozen</span>
+            )}
             {several && <span className="fg-caret" aria-hidden="true">{isSelected ? "▾" : "▸"}</span>}
           </span>
-          <span className="fg-row-sub" title={group.statusLine}>{group.statusLine}</span>
+          {!calmSingle && <span className="fg-row-sub" title={statusLine}>{statusLine}</span>}
         </span>
-        <ProgressBar pieces={group.pieces} rowOf={rowOf} />
-        <span className="fg-row-count">{group.live ? "Live" : `${group.builtCount} of ${group.pieces.length} built`}</span>
+        {calmSingle ? (
+          <span className="fg-row-state" data-testid="fg-row-state" data-state={soloPiece.state}>
+            {calmSingleStateWord(soloPiece.state)}
+          </span>
+        ) : (
+          <>
+            <ProgressBar pieces={group.pieces} rowOf={rowOf} />
+            <span className="fg-row-count">{group.live ? "Live" : `${group.builtCount} of ${group.pieces.length} built`}</span>
+          </>
+        )}
       </button>,
       several && isSelected && (
-        <div key={`${group.key}:pieces`} className="fg-pieces" id={piecesId} role="group" aria-label={`Pieces of ${group.title}`} data-testid="fg-pieces">
+        <div key={`${group.key}:pieces`} className="fg-pieces" id={piecesId} role="group" aria-label={`Pieces of ${title}`} data-testid="fg-pieces" data-piece-count={calm ? listedPieces.length : undefined}>
           {listedPieces.map(p => (
             <button key={p.key} type="button" className="fg-piece" data-testid="fg-piece" data-piece={p.key} data-state={p.state}
               aria-pressed={p.key === pickedPiece?.key} disabled={!p.rowKey} onClick={() => pressPiece(group, p)}>
@@ -600,7 +673,33 @@ export function FeatureGantt({
               <span className="fg-piece-state">{STATE_WORD[p.state]}</span>
             </button>
           ))}
-          {group.pieces.length > MAX_PIECES && (
+          {calm && calmPieces ? (
+            <>
+              {!showFinished && calmPieces.shown.length > MAX_PIECES && (
+                <button type="button" className="mock-t fg-all-pieces" aria-expanded={allPieces} onClick={() => setAllPieces(v => !v)}>
+                  {allPieces ? "Show fewer pieces" : `Show ${plural(hiddenPieces, "more piece")}`}
+                </button>
+              )}
+              {calmPieces.finishedCount > 0 && (
+                <button
+                  type="button"
+                  className="mock-t fg-all-pieces"
+                  data-testid="fg-toggle-finished-pieces"
+                  aria-expanded={showFinished}
+                  onClick={() => {
+                    if (showFinished) {
+                      if (finishedPicked) pick(null);
+                      setShowFinishedPieces(false);
+                    } else {
+                      setShowFinishedPieces(true);
+                    }
+                  }}
+                >
+                  {showFinished ? `Hide ${calmPieces.finishedCount} finished` : `Show ${calmPieces.finishedCount} finished`}
+                </button>
+              )}
+            </>
+          ) : group.pieces.length > MAX_PIECES && (
             <button type="button" className="mock-t fg-all-pieces" aria-expanded={allPieces} onClick={() => setAllPieces(v => !v)}>
               {allPieces ? "Show fewer pieces" : `Show ${plural(hiddenPieces, "more piece")}`}
             </button>
@@ -615,10 +714,57 @@ export function FeatureGantt({
   const opened = speaker?.rowKey || onlyPicked ? speaker : barPieces(selected?.pieces ?? []).find(p => p.rowKey) ?? null;
   const featureKey = opened?.rowKey ?? null;
   const openedRow = rowOf(featureKey);
-  const opensWhole = !!selected && !onlyPicked && (selected.pieces.every(p => p.rowKey === featureKey) || openedRow?.name === selected.title);
+  const selectedTitle = selected ? displayTitleOf(selected) : "";
+  const opensWhole = !!selected && !onlyPicked && (selected.pieces.every(p => p.rowKey === featureKey) || openedRow?.name === selectedTitle);
   const opensName = openedRow?.name ?? opened?.title ?? "";
+  const fullOpenLabel = opensName ? `Open “${opensName}”` : "Open feature";
+  useLayoutEffect(() => {
+    if (!calm || !onOpenFeature || !featureKey || opensWhole || !opensName) {
+      setOpenNameFits(true);
+      return;
+    }
+    const actions = selActionsRef.current;
+    const btn = openBtnRef.current;
+    if (!actions || !btn) return;
+    const measure = () => {
+      const maxRoom = actions.clientWidth;
+      if (maxRoom <= 0) return;
+      const probe = document.createElement("span");
+      const cs = getComputedStyle(btn);
+      probe.style.cssText = "position:fixed;left:-9999px;top:0;visibility:hidden;white-space:nowrap;pointer-events:none;box-sizing:border-box;";
+      probe.style.font = cs.font;
+      probe.style.letterSpacing = cs.letterSpacing;
+      probe.style.paddingLeft = cs.paddingLeft;
+      probe.style.paddingRight = cs.paddingRight;
+      probe.style.borderLeftWidth = cs.borderLeftWidth;
+      probe.style.borderRightWidth = cs.borderRightWidth;
+      probe.style.borderStyle = cs.borderStyle;
+      probe.textContent = fullOpenLabel;
+      document.body.appendChild(probe);
+      const need = probe.getBoundingClientRect().width;
+      probe.remove();
+      setOpenNameFits(need <= maxRoom + 0.5);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(actions);
+    return () => ro.disconnect();
+  }, [calm, onOpenFeature, featureKey, opensWhole, opensName, fullOpenLabel]);
+  const openButtonLabel = calm
+    ? calmOpenFeatureLabel({ hasOnOpen: !!onOpenFeature, hasFeatureKey: !!featureKey, opensWhole, opensName, nameFits: openNameFits })
+    : (!onOpenFeature ? "Open feature (Coming soon)" : !featureKey ? "Nothing to open yet" : opensWhole ? "Open feature" : `Open “${opensName}”`);
+  const bottom = calm
+    ? calmBottomPanels({
+      hasSelected: !!selected,
+      missingCount: missing.length,
+      inboxLoaded,
+      ideasFailed,
+      openIdeasCount: openIdeas.length,
+    })
+    : { showSelected: true, showMissing: true, showIdeas: true, showFooter: true };
   return (
-    <section className="fg-win mock-win" data-testid="feature-gantt" aria-label="Timeline">
+    <section className="fg-win mock-win" data-testid="feature-gantt" data-calm={calm || undefined} aria-label="Timeline">
       <header className="mock-ramp fg-ramp">
         <span className="mock-px fg-ramp-title">{projectName ? `Timeline: ${projectName}` : "Timeline"}</span>
         <span className="mock-win-btns" aria-hidden="true">
@@ -630,7 +776,22 @@ export function FeatureGantt({
 
       <div className="fg-subbar">
         <button type="button" className="mock-t" onClick={() => onAskOverlord()} data-testid="fg-ask-overlord">Ask Overlord</button>
-        <span className="fg-asof" data-testid="fg-asof" title={known && asOfMs !== null ? `As of ${formatEtTime(asOfMs)} ET` : undefined}>{totalText}</span>
+        <div className="fg-subbar-right">
+          <span className="fg-asof" data-testid="fg-asof" title={known && asOfMs !== null ? `As of ${formatEtTime(asOfMs)} ET` : undefined}>{totalText}</span>
+          <button
+            type="button"
+            className="mock-t fg-calm-toggle"
+            data-testid="fg-calm-toggle"
+            aria-pressed={calm}
+            title={calm ? "Switch back to the previous Timeline view" : "Switch to the calm Timeline view"}
+            onClick={() => {
+              if (calm && (filter === "unmatched" || filter === "live")) setFilter(null);
+              writeCalmTimeline(!calm);
+            }}
+          >
+            {calm ? "Previous view" : "Calm view"}
+          </button>
+        </div>
       </div>
 
       {problems && problems.length > 0 && (
@@ -646,47 +807,76 @@ export function FeatureGantt({
         {kpiDefs.map(def => (
           <button key={def.id} type="button" className="mock-t fg-kpi" data-cat={def.id} data-testid={`fg-kpi-${def.id}`}
             aria-pressed={filter === def.id} title={def.title} onClick={() => setFilter(filter === def.id ? null : def.id)}>
-            <span className="mock-px-kpi fg-kpi-num">{known ? String(counts[def.id]) : "—"}</span>
+            <span className="mock-px-kpi fg-kpi-num">{known ? String(activeCounts[def.id]) : "—"}</span>
             <span className="fg-kpi-label">{def.label}</span>
           </button>
         ))}
+        {calm && (calmModel.unmatched.length > 0 || calmModel.live.length > 0) && (
+          <span className="fg-kpi-extras">
+            {calmModel.unmatched.length > 0 && (
+              <button type="button" className="mock-t fg-kpi-quiet" data-cat="unmatched" data-testid="fg-kpi-unmatched"
+                aria-pressed={filter === "unmatched"} title="Show other jobs with no named feature"
+                onClick={() => setFilter(filter === "unmatched" ? null : "unmatched")}>
+                {plural(calmModel.unmatched.length, "other job")}
+              </button>
+            )}
+            {calmModel.live.length > 0 && (
+              <button type="button" className="mock-t fg-kpi-quiet" data-cat="live" data-testid="fg-kpi-live"
+                aria-pressed={filter === "live"} title="Show live features"
+                onClick={() => setFilter(filter === "live" ? null : "live")}>
+                Live {calmModel.live.length}
+              </button>
+            )}
+          </span>
+        )}
       </div>
 
       <div className="fg-scroll" data-testid="fg-scroll" ref={scrollRef}>
-        <div className="fg-rows" role="group" aria-label="Features" ref={listRef} data-owns-escape={selected ? "" : undefined} onKeyDown={onListKeyDown}>
-          {!groups.length && !liveGroups.length && (
+        <div className="fg-rows" role="group" aria-label={calm && filter === "unmatched" ? "Other jobs" : "Features"} ref={listRef} data-owns-escape={selected ? "" : undefined} onKeyDown={onListKeyDown}>
+          {!allGroups.length && (
             <p className="fg-empty-chart" data-testid="fg-empty">
               {!known
                 ? (loading ? "Loading timeline…" : "Status unknown: no timeline rows confirmed yet.")
                 : "Nothing is active, blocked, planned or finished yet."}
             </p>
           )}
+          {calm && !filter && allGroups.length > 0 && visible.length === 0 && (
+            <p className="fg-empty-chart" data-testid="fg-calm-quiet">
+              Nothing waiting on you or moving right now. Choose a count above to browse.
+            </p>
+          )}
           {filter && (
             <button type="button" className="fg-line" data-testid="fg-filter-clear" onClick={() => setFilter(null)}>
-              {listed.length ? `Showing ${listed.length} of ${plural(groups.length, "feature")}` : `No feature is ${kpiDefs.find(d => d.id === filter)!.label}`} · Show all
+              {listed.length
+                ? (calm
+                  ? (filter === "unmatched" ? `Showing ${plural(listed.length, "other job")}` : `Showing ${listed.length} ${filterLabel(filter)}`)
+                  : `Showing ${listed.length} of ${plural(groups.length, "feature")}`)
+                : (filter === "unmatched" ? "No other jobs" : `No feature is ${filterLabel(filter)}`)} · {calm ? "Back to main view" : "Show all"}
             </button>
           )}
           {visible.map(renderGroup)}
-          {folded.length > 0 && (
+          {!calm && folded.length > 0 && (
             <button type="button" className="fg-line" data-testid="fg-more-fold" data-rows={rowKeys(folded)} aria-expanded={moreOpen} onClick={toggleMore}>
               <span aria-hidden="true">{moreOpen ? "▾" : "▸"}</span> {moreOpen ? "Show only the most urgent" : foldedLabel(folded)}
             </button>
           )}
-          {liveGroups.length > 0 && (
+          {!calm && liveGroups.length > 0 && (
             <button type="button" className="fg-line" data-testid="fg-finished-fold" data-rows={rowKeys(liveGroups)} aria-expanded={liveOpen}
               aria-controls={liveOpen ? "fg-finished-rows" : undefined} onClick={toggleLive}>
               <span aria-hidden="true">{liveOpen ? "▾" : "▸"}</span> Live {liveGroups.length}
             </button>
           )}
-          {liveOpen && liveGroups.length > 0 && (
+          {!calm && liveOpen && liveGroups.length > 0 && (
             <div id="fg-finished-rows" role="group" aria-label="Live features">{liveGroups.map(renderGroup)}</div>
           )}
         </div>
 
+        {bottom.showFooter && (
         <footer className="fg-bottom" ref={bottomRef}>
+          {bottom.showSelected && (
           <section className="fg-col-left" aria-label="Selected feature" data-testid="fg-selected">
             <div className="fg-sec-head">
-              <h2 className="mock-px" title={selected ? (onlyPicked ?? selected).title : undefined}>{selected ? (onlyPicked ?? selected).title : "Selected feature"}</h2>
+              <h2 className="mock-px" title={selected ? (onlyPicked ? onlyPicked.title : selectedTitle) : undefined}>{selected ? (onlyPicked ? onlyPicked.title : selectedTitle) : "Selected feature"}</h2>
               <span className="mock-rule" aria-hidden="true" />
             </div>
             {!selected ? <p className="fg-quiet-line">Pick a feature to see its details.</p> : (
@@ -698,22 +888,24 @@ export function FeatureGantt({
                   {holdsUp && <><dt>Holds up</dt><dd title={holdsUp}>{holdsUp}</dd></>}
                   {lastSign > 0 && !workersOn && <><dt>Last activity</dt><dd>{formatAgoShort(lastSign, now)}</dd></>}
                 </dl>
-                <div className="fg-sel-actions">
+                <div className="fg-sel-actions" ref={selActionsRef}>
                   {speaker && speakerRow && renderPrimaryAction(speaker, speakerRow)}
-                  <button type="button" className="mock-t" data-testid="fg-open-feature" disabled={!featureKey || !onOpenFeature}
+                  <button ref={openBtnRef} type="button" className="mock-t" data-testid="fg-open-feature" disabled={!featureKey || !onOpenFeature}
                     title={!featureKey ? "Its work has only been planned so far" : opensWhole ? undefined : `Opens ${opensName}`}
                     onClick={() => {
                       if (!featureKey || !selected) return;
                       noteOpenedFrom(featureKey, selected.key, pickedPiece?.key ?? null);
                       onOpenFeature?.(featureKey);
                     }}>
-                    {!onOpenFeature ? "Open feature (Coming soon)" : !featureKey ? "Nothing to open yet" : opensWhole ? "Open feature" : `Open “${opensName}”`}
+                    {openButtonLabel}
                   </button>
                 </div>
               </>
             )}
           </section>
+          )}
 
+          {bottom.showMissing && (
           <section className="fg-col-mid" aria-label="What looks missing" data-testid="fg-missing">
             <div className="fg-sec-head">
               <h2 className="mock-px">What looks missing</h2>
@@ -733,7 +925,9 @@ export function FeatureGantt({
               </ul>
             )}
           </section>
+          )}
 
+          {bottom.showIdeas && (
           <section className="fg-col-right" aria-label="Ideas, not placed yet" data-testid="fg-ideas">
             <div className="fg-sec-head">
               <h2 className="mock-px">Ideas, not placed yet</h2>
@@ -750,24 +944,28 @@ export function FeatureGantt({
             ) : (
               <>
                 <div className="fg-idea-head">
-                  <p className="fg-idea-count">{openIdeas.length} waiting{openIdeas.length > 2 ? ". First two:" : "."}</p>
+                  <p className="fg-idea-count">{openIdeas.length} waiting{!calm && openIdeas.length > 2 ? ". First two:" : "."}</p>
                   <button type="button" className="mock-t fg-view-all" onClick={() => openAgent("station:inbox")}>View all in Inbox</button>
                 </div>
-                <ul className="fg-idea-list">
-                  {openIdeas.slice(0, 2).map(card => (
-                    <li key={card.id} className="fg-idea-item">
-                      <span className="fg-idea-title" title={card.text}>{ideaTitle(card)}</span>
-                      {card.parkedAt
-                        ? <button type="button" className="mock-t" disabled={busyIdeaId === card.id} onClick={() => void unparkIdea(card)}>Unpark</button>
-                        : <button type="button" className="mock-t" onClick={() => startIdea(card)}>Start</button>}
-                    </li>
-                  ))}
-                </ul>
-                {ideaNote && <p className="fg-action-note" role="alert">{ideaNote}</p>}
+                {!calm && (
+                  <ul className="fg-idea-list">
+                    {openIdeas.slice(0, 2).map(card => (
+                      <li key={card.id} className="fg-idea-item">
+                        <span className="fg-idea-title" title={card.text}>{ideaTitle(card)}</span>
+                        {card.parkedAt
+                          ? <button type="button" className="mock-t" disabled={busyIdeaId === card.id} onClick={() => void unparkIdea(card)}>Unpark</button>
+                          : <button type="button" className="mock-t" onClick={() => startIdea(card)}>Start</button>}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {!calm && ideaNote && <p className="fg-action-note" role="alert">{ideaNote}</p>}
               </>
             )}
           </section>
+          )}
         </footer>
+        )}
       </div>
     </section>
   );
