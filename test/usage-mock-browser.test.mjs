@@ -398,6 +398,15 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       await page.getByTestId("usage-mock-cap-confirm").waitFor();
       const lightCapFails = await checkTextContrast(page, ".usage-mock-cap *");
       assert.deepEqual(lightCapFails, [], `Light cap contrast failures: ${JSON.stringify(lightCapFails)}`);
+
+      // Model routing stays readable in light, also while another project's numbers are still loading (never faded out)
+      await page.getByTestId("usage-mock-routing").click();
+      await page.getByTestId("usage-tab-routing").waitFor();
+      await page.locator(".usage-mock-details .squads-dashboard").evaluate(el => el.classList.add("is-stale"));
+      const faded = await page.locator(".usage-mock-details .usage-panel").evaluateAll(els => els.map(e => getComputedStyle(e).opacity));
+      assert.ok(faded.length > 0 && faded.every(o => o === "1"), `Model routing panels are not faded: ${faded}`);
+      const lightRoutingFails = await checkTextContrast(page, ".usage-mock-details .usage-panel *");
+      assert.deepEqual(lightRoutingFails, [], `Light Model routing contrast failures: ${JSON.stringify(lightRoutingFails)}`);
     }
 
     // --- 3. Skin OFF regression ---
