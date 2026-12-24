@@ -171,7 +171,7 @@ test("Build page has a 140px flow, focused left rail and spacious chat in dark a
     assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /^Decide\s*1$/, "blocked work stays outside the Decide total");
     assert.match(await blockedRow.innerText(), /Approve the release gate/);
     assert.match(await blockedRow.innerText(), /Release only after the owner chooses a channel/);
-    assert.equal(await blockedRow.getByRole("button", { name: "Open lane" }).count(), 1);
+    assert.equal(await blockedRow.getByRole("button", { name: "Open Approve the release gate" }).count(), 1);
     assert.equal(await blockedRow.getAttribute("data-targeted"), "true");
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-need-id")), "blocked:owner-gate");
   });

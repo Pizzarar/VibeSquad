@@ -2796,7 +2796,45 @@ function mockPlace(views: TeamView[], item: Pick<DecisionItem, "squad" | "squadN
   const laneId = item.lane.replace(/^@/, "").toLowerCase();
   const lane = team?.lanes?.find((l) => String(l.id ?? "").toLowerCase() === laneId);
   const area = !laneId || lane?.hub || laneId === "hub" || laneId === item.squad.toLowerCase() ? "" : lane?.name?.trim() || laneId.replace(/[-_]+/g, " ");
-  return [formatMockProjectLabel(views, item.squad, item.squadName), area].filter(Boolean).join(", ");
+  const project = formatMockProjectLabel(views, item.squad, item.squadName);
+  return [project, area.toLowerCase() === project.toLowerCase() ? "" : area].filter(Boolean).join(", ");
+}
+
+const FILE_PATH = /(?<![\w@./-])`?(?!(?:node|next|three|vue)\.js\b)(?:(?:~|\.{1,2})?\/)?(?:[\w.@-]+\/)*[\w@-][\w.@-]*\.(?:[cm]?[jt]sx?|css|html?|md|json|ya?ml|gd|tscn|tres|py|rs|toml|sh|ps1|png|svg|txt)\b(?:[:#][\w.-]+)*`?/gi;
+const FOLDER_PATH = /`?(?<![\w/])(?:(?:~|\.{1,2})?\/[\w.@-]+(?:\/[\w.@-]+)*|(?:src|test|docs|server|scripts|cli|runner|public|art|godot)(?:\/[\w.@-]+)+|(?:[\w.@-]+\/){2,}[\w.@-]*)\/?`?/gi;
+const RECORD_ID = /`?\b(?:(?:proposal|promise|wave|work|decision|message):[\w./-]+|wrk_\w+|(?:rn|prop|ny|idea)-[0-9a-f]*\d[0-9a-f]*|(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})\b`?/gi;
+
+/** A work record's text without file paths and record ids: its first sentence, or "" when nothing readable is left. */
+function plainWorkText(raw: string | null | undefined): string {
+  let text = (raw ?? "").replace(/\*\*/g, "").trim().split(/\r?\n/)[0]
+    .replace(FILE_PATH, "").replace(FOLDER_PATH, "").replace(RECORD_ID, "")
+    .replace(/\(\s*[,;:\s]*\)/g, "").replace(/\s+([,.;:)])/g, "$1").replace(/[,;:](?:\s*[,;:])+/g, ",").replace(/[,;:]+\s*\./g, ".")
+    .replace(/\s{2,}/g, " ").trim();
+  text = (/^.{12,}?[.!?](?=\s+[A-Z])/.exec(text)?.[0] ?? text).replace(/^[\s,.;:\u2014\u2013-]+|[\s,.;:\u2014\u2013-]+$/g, "").replace(/(?:\s+(?:in|at|see|per|from|to|of|on|for|with|and))+$/i, "");
+  if (text.length > 110) text = `${text.slice(0, 109).replace(/\s+\S*$/, "")}\u2026`;
+  return /[a-z]{2}/i.test(text) ? text.charAt(0).toUpperCase() + text.slice(1) : "";
+}
+
+/** "docs/PLAN_FEATURE_WAVES_1222.md" -> "Feature waves": the only name some work has is its file. */
+function fileWords(raw: string): string {
+  const name = raw.match(FILE_PATH)?.[0].replace(/[`]|[:#].*$/g, "").split("/").pop()?.replace(/\.\w+$/, "") ?? "";
+  const words = name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_.-]+/g, " ").replace(/\b(?:plan|spec|\d+)\b/gi, "").replace(/\s+/g, " ").trim().toLowerCase();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : "";
+}
+
+/** A blocked row in plain words: what is stuck, why when a reason was recorded, and what the owner could do. */
+export function plainBlockedWork(need: Pick<BuildNeed, "id" | "title" | "blockReason" | "reason">): { title: string; why: string } {
+  const named = need.title !== need.id.replace(/^blocked:/, "");
+  const text = named ? plainWorkText(need.title) : "";
+  // "Fix src/BoringHome.tsx" would shrink to "Fix", so a very short title keeps its file's name as words.
+  const title = (text.includes(" ") ? text : [text, named ? fileWords(need.title) : ""].filter(Boolean).join(": ")) || "Work with no name";
+  // `reason` is a plan reference: some are sentences worth showing, the rest are ids or the stock "owner action required".
+  const plan = /owner action required/i.test(need.reason) || need.reason === need.title ? "" : plainWorkText(need.reason);
+  const reason = plainWorkText(need.blockReason) || (plan.split(" ").length > 2 ? plan : "");
+  return {
+    title,
+    why: `${reason ? `Stuck: ${reason.replace(/[.!?]$/, "")}.` : "Stuck, and no reason was recorded."} Open it to ask what it needs.`,
+  };
 }
 
 export function BoringDecisionDesk({
@@ -5253,12 +5291,14 @@ export function BoringDecisionDesk({
         </span>
       </div>
       <p className={useMockLayout ? "bdd-mock-q-note" : "boring-decision-section-meta"} data-testid="decide-blocked-work-note">
-        Nothing to answer here — waiting on work or a lane to unblock.
+        Nothing to answer here. This work cannot go on yet.
       </p>
       {blockedWork.length > 0 ? (
         <>
           <div className={useMockLayout ? "bdd-mock-sublist" : "boring-decision-offscreen-list"}>
-            {(blockedAllOpen ? blockedWork : blockedWork.slice(0, BLOCKED_WORK_VISIBLE)).map((need) => (
+            {(blockedAllOpen ? blockedWork : blockedWork.slice(0, BLOCKED_WORK_VISIBLE)).map((need) => {
+              const words = plainBlockedWork(need);
+              return (
               <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
                 className={useMockLayout
                   ? `mock-row bdd-mock-q-row bdd-mock-work-row${targetedAskId === need.id ? " is-flash" : ""}`
@@ -5267,17 +5307,17 @@ export function BoringDecisionDesk({
                 data-testid={`decide-blocked-${need.id}`} data-row-type="blocked">
                 <div className="boring-decision-offscreen-main">
                   <div className={useMockLayout ? "bdd-mock-work-meta" : "boring-decision-card-meta"}>
-                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-offscreen-squad"}>{need.projectName || "Blocked"}</span>
-                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-lane-pill"}>{need.laneName}</span>
+                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-offscreen-squad"}>{mockPlace(views, { squad: need.projectId ?? "", squadName: need.projectName, lane: need.laneId }) || "Project unknown"}</span>
                   </div>
-                  <div className={useMockLayout ? "boring-decision-ask bdd-mock-q-title" : "boring-decision-ask"}>{need.title}</div>
-                  {need.reason && <div className={useMockLayout ? "boring-decision-decides bdd-mock-q-sub" : "boring-decision-decides"}>{need.reason}</div>}
+                  <div className={useMockLayout ? "boring-decision-ask bdd-mock-q-title" : "boring-decision-ask"}>{words.title}</div>
+                  <div className={useMockLayout ? "boring-decision-decides bdd-mock-q-sub" : "boring-decision-decides"}>{words.why}</div>
                 </div>
                 <div className={useMockLayout ? "boring-decision-offscreen-actions bdd-mock-work-actions" : "boring-decision-offscreen-actions"}>
-                  <button type="button" className={useMockLayout ? "bdd-mock-q-perm-btn" : "boring-decision-choice"} onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
+                  <button type="button" className={useMockLayout ? "bdd-mock-q-perm-btn" : "boring-decision-choice"} onClick={() => onOpenLane?.(need.laneId, need.projectId)} aria-label={`Open ${words.title}`}>Open</button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
           {blockedWork.length > BLOCKED_WORK_VISIBLE && (
             <button
@@ -5802,7 +5842,7 @@ export function BoringDecisionDesk({
                       </ul>
                     </div>
                   ) : (
-                    <p className="bdd-mock-answered-empty" data-testid="decide-mock-answered-empty">No questions answered yet.</p>
+                    <p className="bdd-mock-answered-empty" data-testid="decide-mock-answered-empty">No recent answers.</p>
                   )}
                 </section>
               )}

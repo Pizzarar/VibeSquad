@@ -67,6 +67,7 @@ async function loadStrip() {
     "./shellV2CockpitNeeds": url("export const railRowId = id => id, revealRailNeedsYou = () => {};"),
     "./shellV2ProjectRailLogic": url("export const jumpToAsk = () => {};"),
     "./decideLink": url("export const openDecideAt = () => {};"),
+    "./featureTimelineTiming": url("export const plainOwnerReason = (r) => r ?? '';"),
     "./timelineBoardLogic": url("export const holdReason = () => ''; export const workWaitsOnOwner = (w) => w.state === 'held';"),
     "./teams": url("export const countsAsNeedsYou = m => !!m.attention, isHiddenLane = () => false;"),
     "./ui": url("export const derived = () => ({ views: [] }), subscribeTree = () => () => {};"),

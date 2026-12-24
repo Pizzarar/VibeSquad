@@ -106,7 +106,7 @@ writeFileSync(join(dir, "closedMirrors.mjs"), transformSync("closedMirrors.ts", 
 writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
-  isRecentStop, plainStopReason,
+  isRecentStop, plainStopReason, plainBlockedWork,
   decisionEmptyState: f, unknownCopy, hiddenCopy,
   BoringDecisionDesk,
   DecisionDeskWorkspace,
@@ -2268,4 +2268,21 @@ test("a stopped agent shows a plain reason, and one that crashed over a day ago 
   assert.equal(isRecentStop(now - 3_600_000, now), true);
   assert.equal(isRecentStop(now - 2 * 86_400_000, now), false);
   assert.equal(isRecentStop(0, now), true, "an unknown time is not hidden");
+});
+
+test("blocked work reads in plain words: no file path, record id or internal reason, and every row keeps a name", () => {
+  const row = (title, blockReason, reason = "Promise blocked — owner action required") => plainBlockedWork({ id: "blocked:wrk_1a2b", title, blockReason, reason });
+  assert.deepEqual(row("docs/PLAN_FEATURE_WAVES_1222.md"), { title: "Feature waves", why: "Stuck, and no reason was recorded. Open it to ask what it needs." });
+  assert.equal(row("Feature-based Timeline per Desk mock: src/ShellV2Timeline.tsx, src/shellV2Logic.ts, src/shellV2Timeline.css. Waits for the owner ok.").title, "Feature-based Timeline per Desk mock");
+  assert.equal(row("Panel export").title, "Panel export");
+  assert.equal(row("Upgrade Node.js and/or the runner").title, "Upgrade Node.js and/or the runner");
+  assert.equal(row("Finish `src/export/` for proposal:p-stuck").title, "Finish");
+  assert.equal(row("Fix src/BoringHome.tsx").title, "Fix: Boring home");
+  assert.equal(row("wrk_1a2b").title, "Work with no name", "the record id is not a name");
+  assert.equal(row("proposal:prop-09954ade").title, "Work with no name");
+  assert.equal(row("").title, "Work with no name");
+  assert.equal(row("Panel export", "The shared branch moved outside this run").why, "Stuck: The shared branch moved outside this run. Open it to ask what it needs.");
+  assert.equal(row("Panel export", undefined, "Release only after the owner chooses a channel").why, "Stuck: Release only after the owner chooses a channel. Open it to ask what it needs.");
+  assert.equal(row("Panel export", undefined, "proposal:p-stuck").why, "Stuck, and no reason was recorded. Open it to ask what it needs.");
+  assert.equal(row("Panel export", "docs/PLAN.md").why, "Stuck, and no reason was recorded. Open it to ask what it needs.");
 });
