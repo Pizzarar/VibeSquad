@@ -1935,6 +1935,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         } : undefined}
         overview={overviewOpen}
         overviewRequest={overviewRequest}
+        navGen={navGen}
         onCockpit={overviewOpen ? () => {
           setOverviewTab("overview"); setProjectOverview(false);
         } : undefined}

@@ -6,8 +6,8 @@ import type { NeedsYouRow } from "./BoringInbox";
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // transport header beside the workspace (the Promise track column was removed 12-22; its list is Timeline's Coming).
 // Flipping it reads and writes one localStorage key.
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
-import { initialStationSelection, openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type RefObject } from "react";
+import { applyStationStripPop, initialStationSelection, openShellStation, ShellV2StationStrip, type MockBarChrome } from "./ShellV2StationStrip";
 import { MockWindowFrame } from "./ShellV2StationFrame";
 import { ExposureChip, NoticesChip } from "./ShellV2Notices";
 import { activeTabId, getPanes, openAgent, resolveTabKind, subscribePanes } from "./panes";
@@ -680,7 +680,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview, overviewRequest }: {
+export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, setSelected, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview, overviewRequest, navGen = 0 }: {
   project: { id: string; name: string } | null;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
@@ -731,6 +731,8 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
   overview?: boolean;
   /** Incremented on every explicit Project overview action so it re-shows overview even when overview is already true. */
   overviewRequest?: number;
+  /** App's popstate generation: applies station-strip Back/Forward transitions in lockstep with BoringAde, avoiding listener-order and unmount races. */
+  navGen?: number;
   cockpit?: {
     mainRef: Ref<HTMLElement>;
     banners: ReactNode;
@@ -769,6 +771,24 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
   }, [projOpen]);
   const stationSelectionState = useState<{ id: string; routeId: string | null } | undefined>(initialStationSelection);
   const stationHiddenState = useState<boolean | undefined>(undefined);
+  const stationSelectionRef = useRef(stationSelectionState[0]);
+  stationSelectionRef.current = stationSelectionState[0];
+  const commitStationSelection = useCallback((next: { id: string; routeId: string | null } | undefined) => {
+    stationSelectionRef.current = next;
+    stationSelectionState[1](next);
+  }, [stationSelectionState[1]]);
+  // Run in layout phase off App's navGen so switching between cockpit and non-cockpit views never skips or races popstate handling.
+  const navGen0 = useRef(navGen);
+  useLayoutEffect(() => {
+    if (!navGen || navGen === navGen0.current) return;
+    navGen0.current = navGen;
+    applyStationStripPop({
+      isMock: skinOn,
+      selectionRef: stationSelectionRef,
+      commitSelection: commitStationSelection,
+      setHiddenByDecide: stationHiddenState[1],
+    });
+  }, [navGen, skinOn, commitStationSelection, stationHiddenState[1]]);
   const activeRouteId = useSyncExternalStore(subscribePanes, readActivePaneTab, () => null);
   const activeRoute = resolveTabKind(activeRouteId);
   const activeStationId = stationSelectionState[0] && stationSelectionState[0].routeId === activeRouteId
