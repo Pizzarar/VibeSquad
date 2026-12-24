@@ -5,6 +5,7 @@ export function plainExcerptText(text: string): string {
     for (const rawLine of body.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line) continue;
+      if (/^(?:vs:riff|riff)\b/i.test(line)) continue;
       const m = /^([a-z:]+)\s*:\s*(.*)$/i.exec(line);
       if (!m) { out.push(line); continue; }
       const key = m[1].toLowerCase();
