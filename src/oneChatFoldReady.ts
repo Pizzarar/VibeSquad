@@ -10,7 +10,8 @@ export function foldTarget(id: string, inView = false): string | null {
   if (!panel || !box?.offsetParent) return null;
   if (inView) {
     const { top, bottom } = box.getBoundingClientRect();
-    if (top < 0 || bottom > window.innerHeight) return null;
+    // Narrow screens hide the chat behind the page without taking it out of the layout.
+    if (top < 0 || bottom > window.innerHeight || box.checkVisibility?.({ visibilityProperty: true }) === false) return null;
   }
   return panel.querySelector<HTMLElement>("[data-target-id]")?.dataset.targetId ?? null;
 }
