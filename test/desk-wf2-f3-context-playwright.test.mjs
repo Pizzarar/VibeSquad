@@ -10,7 +10,7 @@ const original = "Dispatching Art Painter and Art Director.";
 const absent = "Which retention window should we use?";
 const versionId = "pv_9f2c4e1ab7d04c89a3259f2c4e1ab7d0";
 
-test("Answer in context jumps in demo and keeps Undo and delivers queued replies when leaving the chat", { skip }, async (t) => {
+test("One Decide Open chat opens the agent without ContextAnswerForm, and answers stay on Decide with Undo and retry", { skip }, async (t) => {
   const answers = [];
   let failAnswer = false;
   const asker = { id: agentId, title: "UI Bois Lead", live: true };
@@ -19,6 +19,7 @@ test("Answer in context jumps in demo and keeps Undo and delivers queued replies
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-demo",
+      initScript: 'localStorage.setItem("vs.skin", "off");',
       url: baseUrl + "?demo",
       defaultTimeout: 8_000,
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -41,65 +42,43 @@ test("Answer in context jumps in demo and keeps Undo and delivers queued replies
     });
     try {
       const desk = () => page.getByTestId("boring-decisions-nav").click();
-      const openQuestion = (id) => page.getByTestId(`boring-decision-card-${id}`).getByRole("button", { name: "Answer in context" }).click();
-      const form = page.getByRole("form", { name: "Answer in context" });
-      const input = form.getByRole("textbox");
+      const openChat = (id) => page.getByTestId(`boring-decision-open-chat-${id}`).click();
       await desk();
-      await openQuestion("ny-demo-original");
-      await page.locator(".timeline .tl-flash", { hasText: original }).waitFor();
-      await input.waitFor();
-      assert.equal(await input.evaluate(node => document.activeElement === node), true);
-      assert.equal(await form.evaluate(node => !!node.closest(".boring-convo-col")), true);
+      assert.equal(await page.getByRole("button", { name: "Answer in context" }).count(), 0, "no Answer in context button on Decide");
+      await openChat("ny-demo-original");
       const header = page.getByTestId("boring-agent-header");
+      await header.waitFor();
       assert.equal(await header.getAttribute("data-agent-id"), agentId);
+      assert.equal(await page.locator('form[aria-label="Answer in context"]').count(), 0, "Open chat does not mount ContextAnswerForm");
       const chip = header.getByTestId("context-chip");
       await chip.getByText("Nightly preview", { exact: false }).waitFor();
       assert.match(await chip.innerText(), /VibeSquad › UI Bois/i);
       assert.match(await chip.getAttribute("title"), new RegExp(versionId));
 
-      const composer = header.locator("..").locator(".composer textarea");
-      const font = locator => locator.evaluate(node => getComputedStyle(node).font);
-      assert.equal(await font(input), await font(composer));
-      assert.equal(await input.getAttribute("rows"), "2");
-      assert.equal((await input.boundingBox()).height, (await composer.boundingBox()).height);
+      await desk();
+      const input = page.getByTestId("boring-decision-input-ny-demo-original");
       await input.fill("Keep 14 days.");
-      await input.press("Control+Enter");
-      await form.getByRole("status").filter({ hasText: /Sending in [1-5]s/ }).waitFor();
-      await form.getByRole("button", { name: "Undo" }).click();
+      await page.getByTestId("boring-decision-send-btn").click();
+      await page.getByTestId("boring-decision-undo-msg").waitFor();
+      await page.getByTestId("boring-decision-undo-btn").click();
       assert.deepEqual(answers, []);
       assert.equal(await input.inputValue(), "Keep 14 days.");
-      await input.press("Enter");
-      await form.getByRole("button", { name: "Send now" }).click();
-      await form.waitFor({ state: "hidden" });
+      await page.getByTestId("boring-decision-send-btn").click();
+      await page.getByTestId("boring-decision-send-now-btn").click();
+      await page.getByTestId("boring-decision-card-ny-demo-original").waitFor({ state: "detached" });
       assert.deepEqual(answers, [{ id: "ny-demo-original", choice: "reply", text: "Keep 14 days." }]);
 
-      await desk();
-      assert.equal(await page.getByTestId("boring-decision-card-ny-demo-original").count(), 0);
-      await openQuestion("ny-demo-missing");
-      await page.getByText("Original message unavailable in this chat.").waitFor();
-      await input.press("Escape");
-      await form.waitFor({ state: "hidden" });
-      assert.equal(answers.length, 1);
-
-      const sendWhileLeaving = async (reply, status) => {
-        await input.fill(reply);
-        await input.press("Enter");
-        await form.getByRole("button", { name: "Undo" }).waitFor();
-        const response = page.waitForResponse(res => res.url().endsWith("/decisions/answer") && res.status() === status);
-        await desk();
-        await response;
-        await form.waitFor({ state: "hidden" });
-      };
       failAnswer = true;
-      await desk();
-      await openQuestion("ny-demo-missing");
-      await sendWhileLeaving("Keep 30 days.", 409);
-      await page.getByRole("status").filter({ hasText: "Could not send answer: Asker session is gone" }).waitFor();
+      const missingInput = page.getByTestId("boring-decision-input-ny-demo-missing");
+      await missingInput.fill("Keep 30 days.");
+      await page.getByTestId("boring-decision-send-btn").click();
+      await page.getByTestId("boring-decision-send-now-btn").click();
+      await page.getByTestId("boring-decision-banner").filter({ hasText: /Asker session is gone/ }).waitFor();
 
       failAnswer = false;
-      await openQuestion("ny-demo-missing");
-      await sendWhileLeaving("Keep 30 days.", 200);
-      await page.getByTestId("boring-decision-card-ny-demo-missing").waitFor({ state: "hidden" });
+      await page.getByTestId("boring-decision-send-btn").click();
+      await page.getByTestId("boring-decision-send-now-btn").click();
+      await page.getByTestId("boring-decision-card-ny-demo-missing").waitFor({ state: "detached" });
       assert.deepEqual(answers.slice(1), Array(2).fill({ id: "ny-demo-missing", choice: "reply", text: "Keep 30 days." }));
     } finally {
       await context.close();
@@ -126,6 +105,7 @@ test("a chat question has one action and its pin clears after a composer reply",
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-chat",
+      initScript: 'localStorage.setItem("vs.skin", "off");',
       url: baseUrl + `?agent=${id}`,
       defaultTimeout: 8_000,
       contextOptions: { viewport: { width: 3200, height: 1800 }, colorScheme: "light" },
@@ -150,25 +130,24 @@ test("a chat question has one action and its pin clears after a composer reply",
     });
     try {
       const header = page.getByTestId("boring-agent-header");
-      const questionAction = page.getByRole("button", { name: "Answer in context" });
-      await questionAction.waitFor();
+      const pin = page.getByTestId("decision-card-pin");
+      await pin.waitFor();
       const pane = header.locator("..");
       const chip = header.getByTestId("context-chip");
       await chip.getByText("Nightly preview", { exact: false }).waitFor();
       assert.match(await chip.innerText(), /Hold · push · build · Studio › Retention/);
       assert.equal(await chip.evaluate(node => node.scrollWidth > node.clientWidth), false);
       assert.equal(await pane.getByTestId("context-chip").count(), 1);
-      const pin = page.getByTestId("decision-card-pin");
       const summary = pin.getByTestId("decision-summary");
       assert.equal(await summary.innerText(), absent);
       assert.equal(await summary.getAttribute("title"), absent);
       assert.equal(await summary.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
-      assert.equal(await pin.getByRole("button", { name: "Dismiss" }).count(), 1);
-      assert.equal(await questionAction.count(), 1);
+      assert.equal(await pin.getByRole("button", { name: "Answer in context" }).count(), 0);
+      assert.equal(await pin.getByRole("button", { name: "Dismiss" }).count(), 0);
+      const askId = await pin.getAttribute("data-ask-id");
+      const jumpBtn = pin.getByTestId(`decision-jump-${askId}`);
+      assert.equal(await jumpBtn.count(), 1);
 
-      await questionAction.click();
-      await page.locator(".timeline .tl-flash", { hasText: absent }).waitFor();
-      await page.getByRole("form", { name: "Answer in context" }).getByRole("button", { name: "Cancel" }).click();
       const composer = pane.locator(".composer textarea");
       await composer.fill("Keep 14 days.");
       failInput = true;
@@ -185,7 +164,7 @@ test("a chat question has one action and its pin clears after a composer reply",
       await header.getByRole("button", { name: "More actions" }).click();
       await page.getByTestId("drawer-reload-agent-btn").click();
       await page.getByTestId("decision-card-pin").waitFor({ state: "hidden" });
-      assert.equal(await questionAction.count(), 0);
+      assert.equal(await jumpBtn.count(), 0);
 
       await page.setViewportSize({ width: 1600, height: 1080 });
       await page.getByTestId("boring-split-toggle").click();
@@ -222,6 +201,7 @@ test("a queued reply while the agent is running keeps its pinned question open",
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const { context, page } = await openPage({
       label: "context-answer-queued",
+      initScript: 'localStorage.setItem("vs.skin", "off");',
       url: baseUrl + `?agent=${id}`,
       defaultTimeout: 8_000,
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "light" },
@@ -256,7 +236,9 @@ test("a queued reply while the agent is running keeps its pinned question open",
       await header.getByRole("button", { name: "More actions" }).click();
       await page.getByTestId("drawer-reload-agent-btn").click();
       await pin.waitFor({ state: "visible" });
-      assert.equal(await page.getByRole("button", { name: "Answer in context" }).count(), 1);
+      assert.equal(await page.getByRole("button", { name: "Answer in context" }).count(), 0);
+      const askId = await pin.getAttribute("data-ask-id");
+      assert.equal(await pin.getByTestId(`decision-jump-${askId}`).count(), 1);
     } finally {
       await context.close();
     }

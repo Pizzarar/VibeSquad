@@ -33,7 +33,7 @@ test("station Send to lane: retarget and draft, never a direct send; flag off or
         defaultTimeout: 10_000,
         contextOptions: { viewport, colorScheme: scheme },
         initScript: `
-          localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
+          localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
           localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "${scheme}" }));
           for (const [k, v] of Object.entries(${JSON.stringify(flags)})) localStorage.setItem("vs.onechat.fold." + k, v);
           window.EventSource = class { constructor() { window.emitRunner = e => this.onmessage({ data: JSON.stringify(e) });

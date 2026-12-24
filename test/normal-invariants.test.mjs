@@ -2,8 +2,11 @@
 // against `?demo=1` at 3200x1800. Reuses the overlap guard's harness (scripts/ui-overlap/env.mjs: Playwright/Edge resolution,
 // dist build, static server, API mocks) and the app's own data-testids. Skips cleanly when no browser is available.
 //
-// A failing invariant is a real finding: its assertion stays as written and the test is marked
-// `{ skip: 'known failure idea-pending: ...' }` until the owning lane fixes it (then drop the skip).
+// Updated for One Decide (idea-3140):
+// - Decide total, top tab, tab title, Home project badges and Decide project pills all equal awake answerable asks + waiting proposals.
+// - "Waiting in chat" and "Stopped with an error" live in their own sections on Decide with their own counts, outside the Decide total.
+// - Project view Desk/lane badges count attention items (Waiting in chat + Stopped with an error) for that project.
+// - Ctrl+J opens One Decide.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -28,6 +31,21 @@ for (const line of fs.readFileSync(path.join(E.REPO_ROOT, "src", "demo.tsx"), "u
   const team = /\bteam: "(\w+)"/.exec(line)?.[1] ?? (/\bvs\(/.test(line) ? "vibesquad" : null);
   if (team) DEMO_TEAM[title] = PROJECT_NAME[team] ?? team;
 }
+
+const makeAsk = (id, squad, lane, ask, ts = Date.now() - 60_000) => ({
+  id,
+  squad,
+  squadName: PROJECT_NAME[squad] ?? squad,
+  lane,
+  ask,
+  decides: `Changes ${squad} behavior.`,
+  kind: "choice",
+  lean: "Option A",
+  alts: ["Option B"],
+  ts,
+  at: new Date(ts).toISOString(),
+  asker: { id: `mock-asker-${squad}`, title: `${squad} lead`, live: true },
+});
 
 const STEP_MS = E.DEFAULT_STEP_TIMEOUT_MS;
 const LAUNCH_MS = E.DEFAULT_LAUNCH_TIMEOUT_MS;
@@ -89,7 +107,7 @@ before(async (t) => {
     ctx = await step("browser.newContext", () => browser.newContext({ viewport: { width: 3200, height: 1800 } }));
     ctx.setDefaultTimeout?.(STEP_MS);
     ctx.setDefaultNavigationTimeout?.(STEP_MS);
-    await step("ctx.addInitScript", () => ctx.addInitScript(`try { localStorage.clear(); sessionStorage.clear(); localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" })); localStorage.setItem("vs.vibePicked", "1"); } catch {}`));
+    await step("ctx.addInitScript", () => ctx.addInitScript(`try { localStorage.clear(); sessionStorage.clear(); localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" })); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); } catch {}`));
     await step("installRoutes", () => E.installRoutes(ctx));
     await step("ctx.route(api/teams)", () => ctx.route("**/api/teams", (r) => (r.request().method() === "GET" ? r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(REGISTRY) }) : r.fallback())));
     fs.mkdirSync(OUT, { recursive: true });
@@ -110,6 +128,13 @@ const load = async (query = "") => {
   await page.locator(tid("boring-station-bar")).waitFor();
   const destination = query.includes("&agent=") ? "boring-agent-header" : "boring-home-view";
   await page.locator(tid(destination)).waitFor();
+};
+const mockDecisions = async (items) => {
+  await page.route("**/__vibesquad/decisions", (r) =>
+    r.request().method() === "GET"
+      ? r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, items }) })
+      : r.fallback(),
+  );
 };
 const shot = async (name) => {
   const f = path.join(OUT, `${name}.png`);
@@ -137,8 +162,11 @@ const guard = (name, fn) => async (t) => {
 
 // ── probes ──────────────────────────────────────────────────────────────────
 const station = () => page.getByTestId("boring-station-bar");
-const queue = () => page.getByTestId("boring-needs-you");
-const needsOpen = () => queue().getByTestId("boring-needs-you-item").locator('[data-testid^="boring-needs-open-"]');
+const desk = () => page.getByTestId("boring-decision-desk");
+const waitingSection = () => page.getByTestId("decide-waiting-in-chat");
+const waitingRows = () => waitingSection().locator('[data-row-type="waiting-in-chat"]');
+const stoppedFold = () => page.getByTestId("decide-stopped-agents");
+const stoppedRows = () => stoppedFold().locator(".boring-decision-stopped-item");
 const homeCard = (id) => page.getByTestId(`home-project-${id}`);
 const openHome = async () => {
   await station().getByRole("button", { name: "Home", exact: true }).click();
@@ -146,7 +174,8 @@ const openHome = async () => {
 };
 const openDecide = async () => {
   await station().getByTestId("boring-decisions-nav").click();
-  await queue().waitFor();
+  await desk().waitFor();
+  await page.getByTestId("one-decide-count").waitFor();
 };
 const openProject = async (id) => {
   await homeCard(id).getByRole("button", { name: PROJECT_NAME[id], exact: true }).click();
@@ -161,19 +190,60 @@ const readCount = async (locator) => {
   assert.ok(count, `missing badge count in "${label}"`);
   return Number(count[0]);
 };
-const queueCount = () => readCount(queue().getByTestId("boring-needs-you-count"));
+const titleCount = () => page.evaluate(() => Number(/^\((\d+)\+?\)/.exec(document.title)?.[1] ?? 0));
+const decideTotal = () => readCount(page.getByTestId("one-decide-count"));
 const stationCount = () => readCount(station().getByTestId("boring-decisions-nav-count"));
+const waitingCount = async () => (await waitingSection().count()) ? readCount(page.getByTestId("decide-waiting-in-chat-count")) : 0;
+const stoppedCount = async () => {
+  if (!(await stoppedFold().count())) return 0;
+  return readCount(stoppedFold().locator(".boring-decision-stopped-summary"));
+};
+const expandWaiting = async () => {
+  const more = page.getByTestId("decide-waiting-in-chat-more");
+  if ((await more.count()) && (await more.getAttribute("aria-expanded")) !== "true") {
+    await more.click();
+  }
+};
+const expandStopped = async () => {
+  if (!(await stoppedFold().count())) return;
+  const open = await stoppedFold().evaluate((el) => el.open);
+  if (!open) await stoppedFold().locator("summary").click();
+};
 const projectBadge = async (id) => {
   await homeCard(id).waitFor();
   const badge = homeCard(id).locator(".home-project-status .home-attention");
   return await badge.count() ? readCount(badge) : 0;
 };
-
-const pickQueueTarget = async (index) => {
-  const row = queue().getByTestId("boring-needs-you-item").nth(index);
+const pillCount = async (id) => {
+  const pill = page.getByTestId(`boring-decision-pill-${id}`);
+  return (await pill.count()) ? readCount(pill.locator(".boring-decision-pill-count")) : 0;
+};
+const decideAttentionByProject = async () => {
+  await openDecide();
+  await expandWaiting();
+  await expandStopped();
+  const counts = Object.fromEntries(REGISTRY.teams.map(({ id }) => [PROJECT_NAME[id], 0]));
+  const waitingProjects = await waitingRows().locator(".boring-decision-offscreen-squad").allTextContents();
+  for (const name of waitingProjects) {
+    const key = name.trim();
+    if (key in counts) counts[key] += 1;
+  }
+  if (await stoppedFold().count()) {
+    const stoppedWhos = await stoppedRows().locator(".boring-decision-stopped-who").allTextContents();
+    for (const who of stoppedWhos) {
+      const proj = who.split("›")[0].trim();
+      if (proj in counts) counts[proj] += 1;
+    }
+  }
+  return counts;
+};
+const pickWaitingTarget = async (index) => {
+  await expandWaiting();
+  const row = waitingRows().nth(index);
+  const testid = await row.getAttribute("data-testid");
   return {
-    project: await row.locator(".boring-needs-proj").innerText(),
-    agent: (await needsOpen().nth(index).getAttribute("data-testid")).replace("boring-needs-open-", ""),
+    project: (await row.locator(".boring-decision-offscreen-squad").innerText()).trim(),
+    agent: testid.replace("decide-waiting-in-chat-", ""),
   };
 };
 
@@ -187,19 +257,16 @@ const STATES = [
     await page.getByTestId("boring-project-lead-main-game").click();
     return { project: PROJECT_NAME.efi, agent: "demo-lead-efi" };
   } },
-  { id: "ctrl-j", current: "boring-crumb-agent", go: async () => {
+  { id: "ctrl-j", current: "boring-decisions-nav", go: async () => {
     await load();
-    await openDecide();
-    const target = await pickQueueTarget(0);
-    await openHome();
     await page.keyboard.press("Control+J");
-    return target;
+    await desk().waitFor();
   } },
-  { id: "needs-you-click", current: "boring-crumb-agent", go: async () => {
+  { id: "waiting-in-chat-click", current: "boring-crumb-agent", go: async () => {
     await load();
     await openDecide();
-    const target = await pickQueueTarget(2);
-    await needsOpen().nth(2).click();
+    const target = await pickWaitingTarget(0);
+    await waitingRows().nth(0).getByRole("button", { name: "Open chat" }).click();
     return target;
   } },
   { id: "deep-link-agent", current: "boring-crumb-agent", go: async () => {
@@ -208,16 +275,43 @@ const STATES = [
   } },
 ];
 
-test("1. Decide and tab title counts equal all Needs-you rows", { timeout: TEST_MS }, guard("inv1", async () => {
+test("1. Decide total, top tab, tab title, Home badges and project pills agree; Waiting in chat and Stopped have separate counts", { timeout: TEST_MS }, guard("inv1", async () => {
   await load();
   await openDecide();
-  const count = await queueCount();
-  assert.ok(count > 0, "demo should have Needs-you items");
-  assert.equal(await queue().getByTestId("boring-needs-you-more").count(), 0, "Decide shows the full queue");
-  assert.equal(await queue().getByTestId("boring-needs-you-item").count(), count);
-  assert.equal(await stationCount(), count);
-  const titleN = await page.evaluate(() => Number(/^\((\d+)\+?\)/.exec(document.title)?.[1] ?? 0));
-  assert.equal(titleN, count, `title "${await page.title()}" vs Needs you ${count}`);
+  const total = await decideTotal();
+  assert.equal(total, 0, "default demo has 0 logged asks / proposals");
+  assert.equal(await stationCount(), total);
+  assert.equal(await titleCount(), total, `title "${await page.title()}" vs Decide ${total}`);
+  // Waiting in chat & Stopped with an error live in their own sections outside the Decide total.
+  await waitingSection().waitFor();
+  const wCount = await waitingCount();
+  assert.ok(wCount > 0, "demo should have Waiting in chat rows");
+  await expandWaiting();
+  assert.equal(await waitingRows().count(), wCount);
+  await stoppedFold().waitFor();
+  const sCount = await stoppedCount();
+  assert.ok(sCount > 0, "demo should have Stopped with an error rows");
+  await expandStopped();
+  assert.equal(await stoppedRows().count(), sCount);
+
+  // Now check non-zero agreement across Decide total, top tab, tab title, Home badges and project pills.
+  await mockDecisions([
+    makeAsk("ask-vs-1", "vibesquad", "ui-bois", "Ship UI pass?"),
+    makeAsk("ask-efi-1", "efi", "main-game", "Approve save format?"),
+  ]);
+  await load();
+  const homeBadges = Object.fromEntries(await Promise.all(REGISTRY.teams.map(async ({ id }) => [id, await projectBadge(id)])));
+  assert.deepEqual(homeBadges, { vibesquad: 1, efi: 1 });
+  assert.equal(await stationCount(), 2);
+  assert.equal(await titleCount(), 2, `title "${await page.title()}" vs Decide 2`);
+  await openDecide();
+  assert.equal(await decideTotal(), 2);
+  assert.equal(await stationCount(), 2);
+  assert.equal(await titleCount(), 2, `title "${await page.title()}" vs Decide 2`);
+  assert.equal(await pillCount("vibesquad"), homeBadges.vibesquad);
+  assert.equal(await pillCount("efi"), homeBadges.efi);
+  assert.equal(await waitingCount(), wCount, "asks do not duplicate Waiting in chat rows");
+  assert.equal(await stoppedCount(), sCount, "asks do not affect Stopped count");
 }));
 
 // Playwright's clock must be installed before the page creates its timers: load with it, then jump past the stall threshold.
@@ -226,78 +320,112 @@ const loadClocked = async () => {
   await load();
 };
 
-test("1b. Tab title count == Needs-you count, also after the clock passes the stall threshold", { timeout: TEST_MS }, guard("inv1b", async () => {
+test("1b. Decide total, top tab and title stay equal across the stall threshold while Waiting in chat rises at the tick", { timeout: TEST_MS }, guard("inv1b", async () => {
   await loadClocked();
   await openDecide();
-  const read = () => page.evaluate(() => ({
-    count: Number(document.querySelector('[data-testid="boring-needs-you-count"]')?.textContent?.trim() ?? 0),
-    station: Number(/\d+/.exec(document.querySelector('[data-testid="boring-decisions-nav-count"]')?.textContent ?? "")?.[0]),
-    title: Number(/^\((\d+)\+?\)/.exec(document.title)?.[1] ?? 0),
-  }));
+  const read = async () => {
+    await expandWaiting();
+    return {
+      decide: await decideTotal(),
+      station: await stationCount(),
+      title: await titleCount(),
+      waiting: await waitingCount(),
+      waitingRows: await waitingRows().count(),
+    };
+  };
   const t0 = await read();
-  assert.ok(t0.count > 0);
-  assert.equal(t0.station, t0.count);
-  assert.equal(t0.title, t0.count, `t0: ${JSON.stringify(t0)}`);
+  assert.equal(t0.station, t0.decide);
+  assert.equal(t0.title, t0.decide, `t0: ${JSON.stringify(t0)}`);
+  assert.ok(t0.waiting > 0);
+  assert.equal(t0.waitingRows, t0.waiting);
   await page.clock.fastForward(66 * 60_000);
   await sleep(600);
   const t1 = await read();
-  assert.ok(t1.count > t0.count, `stalled agents join the count after 66m: ${JSON.stringify([t0, t1])}`);
-  assert.equal(t1.station, t1.count);
-  assert.equal(t1.title, t1.count, `+66m: ${JSON.stringify(t1)}`);
+  assert.equal(t1.decide, t0.decide, `stalls never change Decide total: ${JSON.stringify([t0, t1])}`);
+  assert.equal(t1.station, t1.decide);
+  assert.equal(t1.title, t1.decide, `+66m: ${JSON.stringify(t1)}`);
+  assert.ok(t1.waiting > t0.waiting, `stalled agents join Waiting in chat after 66m: ${JSON.stringify([t0, t1])}`);
+  assert.equal(t1.waitingRows, t1.waiting);
 }));
 
-test("1c. Title count == Needs-you count at off-tick offsets across the stall line (one shared now tick)", { timeout: TEST_MS }, guard("inv1c", async () => {
+test("1c. Counts stay synced at off-tick offsets across the stall line (one shared now tick)", { timeout: TEST_MS }, guard("inv1c", async () => {
   await loadClocked();
   await openDecide();
-  const read = () => page.evaluate(() => ({
-    count: Number(document.querySelector('[data-testid="boring-needs-you-count"]')?.textContent?.trim() ?? 0),
-    station: Number(/\d+/.exec(document.querySelector('[data-testid="boring-decisions-nav-count"]')?.textContent ?? "")?.[0]),
-    title: Number(/^\((\d+)\+?\)/.exec(document.title)?.[1] ?? 0),
-  }));
+  const read = async () => {
+    await expandWaiting();
+    return {
+      decide: await decideTotal(),
+      station: await stationCount(),
+      title: await titleCount(),
+      waiting: await waitingCount(),
+      waitingRows: await waitingRows().count(),
+    };
+  };
   for (const ms of [9 * 60_000 + 45_000, 30_000, 10_000 + 15_000]) {
     await page.clock.fastForward(ms);
     await sleep(400);
     const t = await read();
-    assert.ok(t.count > 0);
-    assert.equal(t.station, t.count);
-    assert.equal(t.title, t.count, `after +${ms}ms: ${JSON.stringify(t)}`);
+    assert.equal(t.station, t.decide, `after +${ms}ms: ${JSON.stringify(t)}`);
+    assert.equal(t.title, t.decide, `after +${ms}ms: ${JSON.stringify(t)}`);
+    assert.ok(t.waiting > 0);
+    assert.equal(t.waitingRows, t.waiting, `after +${ms}ms: ${JSON.stringify(t)}`);
   }
 }));
 
-test("2. Home project badges sum to the Decide Needs-you count", { timeout: TEST_MS }, guard("inv2", async () => {
+test("2. Home project badges sum to the Decide total (and match project pills)", { timeout: TEST_MS }, guard("inv2", async () => {
+  await mockDecisions([
+    makeAsk("ask-vs-1", "vibesquad", "ui-bois", "Ship UI pass?"),
+    makeAsk("ask-vs-2", "vibesquad", "art-direction", "Approve palette?"),
+    makeAsk("ask-efi-1", "efi", "main-game", "Approve save format?"),
+  ]);
   await load();
   const badges = await Promise.all(REGISTRY.teams.map(async ({ id }) => ({ id, count: await projectBadge(id) })));
   await openDecide();
-  const count = await queueCount();
-  assert.ok(count > 0);
-  assert.equal(badges.reduce((sum, badge) => sum + badge.count, 0), count, JSON.stringify(badges));
+  const total = await decideTotal();
+  assert.equal(total, 3);
+  assert.equal(badges.reduce((sum, badge) => sum + badge.count, 0), total, JSON.stringify(badges));
+  for (const { id, count } of badges) {
+    assert.equal(await pillCount(id), count, `${id}: Home badge vs Decide pill`);
+  }
+  assert.equal(await stationCount(), total);
+  assert.equal(await titleCount(), total);
 }));
 
 const checkProjectBadgeBreakdown = async () => {
+  const decideAttention = await decideAttentionByProject();
+  await openHome();
   const mismatches = [];
   for (const { id } of REGISTRY.teams) {
-    const total = await projectBadge(id);
+    const expectedAttention = decideAttention[PROJECT_NAME[id]] ?? 0;
+    const homeDecideBadge = await projectBadge(id);
+    assert.equal(homeDecideBadge, 0, `${id}: Home badge counts asks+proposals only (0 in default demo)`);
     await openProject(id);
     assert.equal(await projectCrumb(), PROJECT_NAME[id]);
     const badges = await page.getByTestId("boring-project-view")
       .locator(".boring-project-desk .boring-badge:visible, .boring-project-lane-strip .boring-badge:visible").allTextContents();
     const breakdown = badges.reduce((sum, badge) => sum + Number(/\d+/.exec(badge)?.[0]), 0);
-    if (breakdown !== total) mismatches.push(`${id}: Home ${total} vs project ${breakdown} (${badges.join(", ")})`);
+    if (breakdown !== expectedAttention) mismatches.push(`${id}: Decide attention ${expectedAttention} vs project ${breakdown} (${badges.join(", ")})`);
     await openHome();
   }
   assert.deepEqual(mismatches, []);
+  return decideAttention;
 };
 
-test("2b. Trinity, Desk workers and lane badges sum to each Home project badge", { timeout: TEST_MS }, guard("inv2b", async () => {
+test("2b. Trinity, Desk workers and lane badges sum to each project's Waiting in chat + Stopped rows on Decide", { timeout: TEST_MS }, guard("inv2b", async () => {
   await load();
-  await checkProjectBadgeBreakdown();
+  const counts = await checkProjectBadgeBreakdown();
+  assert.equal(counts[PROJECT_NAME.vibesquad], 4, "vibesquad: 3 waiting in chat + 1 stopped error");
+  assert.equal(counts[PROJECT_NAME.efi], 1, "efi: 1 waiting in chat");
 }));
 
 test("2c. Project badge breakdown still holds after the stall threshold (R8-6)", { timeout: TEST_MS }, guard("inv2c", async () => {
   await loadClocked();
+  const before = await checkProjectBadgeBreakdown();
   await page.clock.fastForward(66 * 60_000);
   await sleep(600);
-  await checkProjectBadgeBreakdown();
+  const after = await checkProjectBadgeBreakdown();
+  assert.ok(after[PROJECT_NAME.vibesquad] > before[PROJECT_NAME.vibesquad],
+    `vibesquad stalled agents join both project badges and Decide Waiting in chat: ${JSON.stringify([before, after])}`);
 }));
 
 test("3. Exactly one visible station or breadcrumb is current in every state", { timeout: TEST_MS }, guard("inv3", async () => {
@@ -349,7 +477,8 @@ test("5. Every project has an always-visible Trinity above its separate lane str
 test("6. No agent title appears more than twice in the visible viewport", { timeout: TEST_MS }, guard("inv6", async () => {
   await load();
   await openDecide();
-  const queuedTitles = await queue().locator(".boring-needs-who").allTextContents();
+  await expandWaiting();
+  const queuedTitles = await waitingRows().locator(".boring-decision-ask").allTextContents();
   assert.ok(queuedTitles.length > 0);
   const bad = [];
   for (const s of STATES) {
@@ -358,7 +487,7 @@ test("6. No agent title appears more than twice in the visible viewport", { time
     const counts = await page.evaluate((queuedTitles) => {
       const vw = innerWidth, vh = innerHeight;
       const inView = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw && getComputedStyle(e).visibility !== "hidden"; };
-      const titles = new Set([...queuedTitles, ...[...document.querySelectorAll('.boring-needs-who, [data-testid^="boring-project-worker-"] .boring-row-label, [data-testid^="boring-worker-"]:not([data-testid^="boring-worker-why"]) .boring-row-label, [data-testid="boring-agent-name"], [data-testid^="boring-top-worker-"]')].map((e) => e.textContent)].map((t) => t.trim()).filter((t) => t.length > 3));
+      const titles = new Set([...queuedTitles, ...[...document.querySelectorAll('.boring-decision-ask, [data-testid^="boring-project-worker-"] .boring-row-label, [data-testid^="boring-worker-"]:not([data-testid^="boring-worker-why"]) .boring-row-label, [data-testid="boring-agent-name"], [data-testid^="boring-top-worker-"]')].map((e) => e.textContent)].map((t) => t.trim()).filter((t) => t.length > 3));
       const out = {};
       for (const e of document.querySelectorAll("body *")) {
         if (e.children.length || !inView(e)) continue;
@@ -386,10 +515,11 @@ test("7. The sidebar is absent and its footer takes up no space in every state",
   }
 }));
 
-test("8. A Needs-you reason shows at least 40 characters before truncating", { timeout: TEST_MS }, guard("inv8", async () => {
+test("8. A Waiting in chat reason shows at least 40 characters before truncating", { timeout: TEST_MS }, guard("inv8", async () => {
   await load();
   await openDecide();
-  const rows = await queue().locator(".boring-needs-reason").evaluateAll(elements => elements.map((e) => {
+  await expandWaiting();
+  const rows = await waitingRows().locator(".boring-decision-decides").evaluateAll(elements => elements.map((e) => {
     const text = e.textContent;
     const truncated = e.scrollWidth > e.clientWidth || e.scrollHeight > e.clientHeight;
     if (!truncated) return { text, truncated, visibleChars: text.length };
@@ -412,19 +542,29 @@ test("8. A Needs-you reason shows at least 40 characters before truncating", { t
   assert.deepEqual(bad, [], `truncated below 40 chars: ${JSON.stringify(bad)}`);
 }));
 
-test("9. Needs-you counts stay stable when opening and closing each agent, including after 66m", { timeout: TEST_MS }, guard("inv9", async () => {
+test("9. Decide and Waiting in chat counts stay stable when opening and closing each agent, including after 66m", { timeout: TEST_MS }, guard("inv9", async () => {
   await loadClocked();
   await openDecide();
-  const snap = async () => ({ count: await queueCount(), badge: await stationCount() });
-  const agents = () => needsOpen().evaluateAll(elements => elements.map(element => element.dataset.testid.replace("boring-needs-open-", "")));
+  const snap = async () => ({
+    decide: await decideTotal(),
+    badge: await stationCount(),
+    title: await titleCount(),
+    waiting: await waitingCount(),
+  });
+  const agents = async () => {
+    await expandWaiting();
+    return waitingRows().evaluateAll(elements => elements.map(element => element.dataset.testid.replace("decide-waiting-in-chat-", "")));
+  };
   const pass = async (label) => {
     const before = await snap();
     const expectedAgents = await agents();
-    assert.ok(expectedAgents.length > 0, `${label}: demo should list Needs-you rows`);
-    assert.equal(before.count, expectedAgents.length, label);
-    assert.equal(before.badge, before.count, label);
+    assert.ok(expectedAgents.length > 0, `${label}: demo should list Waiting in chat rows`);
+    assert.equal(before.waiting, expectedAgents.length, label);
+    assert.equal(before.badge, before.decide, label);
+    assert.equal(before.title, before.decide, label);
     for (const agent of expectedAgents) {
-      await queue().getByTestId(`boring-needs-open-${agent}`).click();
+      await expandWaiting();
+      await page.getByTestId(`decide-waiting-in-chat-${agent}`).getByRole("button", { name: "Open chat" }).click();
       assert.equal(await openAgent(), agent, label);
       assert.equal(await stationCount(), before.badge, `${label}: while ${agent} is open`);
       await openDecide();
@@ -432,8 +572,9 @@ test("9. Needs-you counts stay stable when opening and closing each agent, inclu
       assert.deepEqual(await snap(), before, `${label}: after closing ${agent}`);
     }
   };
-  // R4-1: count the quiet agent without a tool, and exclude the quiet agent with a tool in flight.
-  const titles = await queue().locator(".boring-needs-who").allTextContents();
+  // R4-1: list the quiet agent without a tool in Waiting in chat, and exclude the quiet agent with a tool in flight.
+  await expandWaiting();
+  const titles = await waitingRows().locator(".boring-decision-ask").allTextContents();
   assert.ok(titles.some(title => title.startsWith("Mechanical - rename sweep")), JSON.stringify(titles));
   assert.ok(!titles.some(title => title.startsWith("Art Director")), JSON.stringify(titles));
   await pass("t0");
@@ -442,11 +583,14 @@ test("9. Needs-you counts stay stable when opening and closing each agent, inclu
   await pass("+66m");
 }));
 
-test("10. (R6-2) Ctrl+J opens Needs-you row 0, the same list the count renders", { timeout: TEST_MS }, guard("inv10", async () => {
+test("10. (R6-2) Ctrl+J opens One Decide, and Waiting in chat row 0 opens its worker chat", { timeout: TEST_MS }, guard("inv10", async () => {
   await load();
   await openDecide();
-  const { agent } = await pickQueueTarget(0);
+  const { agent } = await pickWaitingTarget(0);
   await openHome();
   await page.keyboard.press("Control+J");
-  assert.equal(await openAgent(), agent, "Ctrl+J target must be Needs-you row 0");
+  await desk().waitFor();
+  assert.equal(await station().getByTestId("boring-decisions-nav").getAttribute("aria-current"), "page");
+  await waitingRows().nth(0).getByRole("button", { name: "Open chat" }).click();
+  assert.equal(await openAgent(), agent, "Waiting in chat row 0 opens its worker chat");
 }));

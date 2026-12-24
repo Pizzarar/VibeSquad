@@ -6,7 +6,7 @@ import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, with
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
-const initScript = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
+const initScript = 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
 
 function routes(localAccess) {
   return [

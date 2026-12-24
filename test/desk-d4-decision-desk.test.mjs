@@ -29,6 +29,7 @@ writeFileSync(
   `export * from ${JSON.stringify(reactUrl)};
 export const useRef = (init) => { const h = globalThis.__hs; const k = h.i++; if (!h.slots[k]) h.slots[k] = { current: init }; return h.slots[k]; };
 export const useMemo = (fn) => fn();
+export const useCallback = (fn) => fn;
 export const useSyncExternalStore = (_sub, get) => get();
 export const useEffect = (fn, deps) => { const h = globalThis.__hs; const k = h.i++; const prev = h.slots[k]; const same = prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, j) => Object.is(d, prev.deps[j])); if (same) return; if (prev && typeof prev.cleanup === "function") prev.cleanup(); const cleanup = fn(); h.slots[k] = { deps, cleanup }; }; export const useLayoutEffect = useEffect;
 export const useState = (init) => { const h = globalThis.__hs; const k = h.i++; if (!(k in h.slots)) h.slots[k] = typeof init === "function" ? init() : init; return [h.slots[k], (v) => { h.slots[k] = typeof v === "function" ? v(h.slots[k]) : v; }]; };`,
@@ -49,12 +50,14 @@ const { urlSyncScreen, urlSyncDecision, deskLandingAtLoad, deskLandingGate } = a
 writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2AttentionCounts.ts", readFileSync(join(ROOT, "src", "shellV2AttentionCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("ContextChip.mjs", "export const ContextChip = () => null;");
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
-stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null;");
+stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null; export const encodeChatTransfer = (text) => text;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
 writeFileSync(join(dir, "etTime.mjs"), transformSync("etTime.ts", readFileSync(join(ROOT, "src", "etTime.ts"), "utf8"), { lang: "ts" }).code);
-stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const isCountedAttention = item => item.kind !== "finished"; export const attentionItems = () => []; export const countedItems = items => items.filter(isCountedAttention); export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status; export const withoutChatDecisionMirrors = items => items;`);
+stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const isCountedAttention = item => item.kind !== "finished"; export const attentionItems = () => []; export const countedItems = items => items.filter(isCountedAttention); export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status; export const matchesChatDecision = (item, offer) => item.id === offer.id || item.decisionId === offer.id || Boolean(item.sourceIds?.includes(offer.id)) || Boolean(offer.sourceRef && item.sourceRef === offer.sourceRef); export const withoutChatDecisionMirrors = items => items;`);
 stub("DeskControllerFlip.mjs", "export const DeskControllerFlip = () => null;");
+stub("skin.mjs", `export const writeSkin = () => {};`);
+stub("useSkin.mjs", `export const useSkin = () => globalThis.__mockSkin === true; export const useSkinAttribute = () => {};`); // the old look, which these tests cover
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
 stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
@@ -80,13 +83,26 @@ writeFileSync(join(dir, "shellV2CockpitNeeds.mjs"), transformSync("shellV2Cockpi
 writeFileSync(join(dir, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(join(ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code.replace("./contextChipLogic.ts", "./contextChipLogic.mjs"));
 writeFileSync(join(dir, "CardPayloadLine.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("CardPayloadLine.tsx", readFileSync(join(ROOT, "src", "CardPayloadLine.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 writeFileSync(join(dir, "inboxCardType.mjs"), transformSync("inboxCardType.ts", readFileSync(join(ROOT, "src", "inboxCardType.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(join(dir, "proposalApplyLogic.mjs"), transformSync("proposalApplyLogic.ts", readFileSync(join(ROOT, "src", "proposalApplyLogic.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(join(dir, "proposalsWaiting.mjs"), transformSync("proposalsWaiting.ts", readFileSync(join(ROOT, "src", "proposalsWaiting.ts"), "utf8"), { lang: "ts" }).code);
+stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const SHOW_DECIDE_EVENT = "vs:show-decide"; export const openDecideAt = () => {}; export const consumePendingDecideOpen = () => false; export const requestDecideHeadingFocus = () => {}; export const clearDecideTarget = () => {}; export const consumeDecideHeadingFocus = () => false; export const forgetRememberedChatAsk = () => {}; export const useRememberedChatAsks = () => new Map(); export const getDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 }); export const useDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 });`);
+writeFileSync(join(dir, "decideCounts.mjs"), transformSync("decideCounts.ts", readFileSync(join(ROOT, "src", "decideCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)\.ts"/g, (_m, n) => `from "./${n}.mjs"`).replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
+stub("BoringInbox.mjs", `export const BoringInbox = () => null; export const InboxChatDecisions = () => null; export const chatAskMembersForView = () => []; export const needsYouReason = () => ""; export const needsYouRows = () => []; export const openNeedsYouRow = () => {}; export const RECENT_DONE_VISIBLE = 8; export const recentDone = () => []; export const isDecisionAnswerLog = () => false; export const formatDecisionAnswerText = (s) => String(s ?? "");`);
+stub("DecisionCard.mjs", ``);
+stub("pinActions.mjs", `export const createQuickBugsPin = async () => null; export const dismissDecision = () => {}; export const dismissedVersion = () => 0; export const isDecisionDismissed = () => false; export const setAmbiguousChatAskBases = () => {}; export const subscribeDismissed = () => () => {};`);
+stub("paseo.mjs", `export const clearNeedsYou = async () => {}; export const forgetAskSend = () => {}; export const getAskSendIds = () => []; export const getAskSendState = () => null; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => {}; export const sendAskMessage = async () => {}; export const retryAskSend = async () => {}; export const useAskSendState = () => null; export const usePaseo = () => ({ agents: new Map(), rosterLoaded: true });`);
+stub("token-flag-text.mjs", `export const ownerNeedsYouOf = () => false;`);
+stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false; export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
 const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
 const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc + "\nexport { NewWaiver, ReviewWaivers, grantStatus, waiverScope };", { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
+  .replace(/import\("\.\/\w+\.css"\)/g, "Promise.resolve()")
+  .replace(/from "\.\.\/server\/token-flag-text\.mjs"/, `from "./token-flag-text.mjs"`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 // Shared answer state (R9) lives in its own module; the desk imports it.
 writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
+writeFileSync(join(dir, "closedMirrors.mjs"), transformSync("closedMirrors.ts", readFileSync(join(ROOT, "src", "closedMirrors.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
@@ -155,7 +171,7 @@ stub("projectOrderActions.mjs", `export const projectOrder = { drop: async () =>
 stub("ctxMenuLogic.mjs", `export const captureFocusReturn = () => null; export const restoreFocusReturn = () => false;`);
 stub("projectOrder.mjs", `export const mainView = () => null;`);
 stub("crunchMode.mjs", `export const effectiveCrunch = () => false; export const laneCrunchDiffers = () => false;`);
-stub("panes.mjs", `export const resolveTabKind = () => null; export const openAgent = ${rec("openAgent")}; export const openAgentInTab = ${rec("openAgentInTab")}; export const toggleSplit = () => {}; export const collapseSplit = () => {}; export const getPanes = () => ({ activePane: "left", leftActiveId: null, rightActiveId: null, split: false }); export const setActivePane = () => {}; export const clearRightPane = () => {}; export const closeTab = () => {}; export const usePanes = () => ({ activePane: "left", leftActiveId: null, rightActiveId: null, split: false });`);
+stub("panes.mjs", `export const featureTabId = (k) => "feature:" + k; export const resolveTabKind = () => null; export const openAgent = ${rec("openAgent")}; export const openAgentInTab = ${rec("openAgentInTab")}; export const toggleSplit = () => {}; export const collapseSplit = () => {}; export const getPanes = () => ({ activePane: "left", leftActiveId: null, rightActiveId: null, split: false }); export const setActivePane = () => {}; export const clearRightPane = () => {}; export const closeTab = () => {}; export const usePanes = () => ({ activePane: "left", leftActiveId: null, rightActiveId: null, split: false });`);
 stub("paseo.mjs", `export const sendMessage = () => {}; export const usePaseo = () => ({ agents: globalThis.__agents, rosterLoaded: globalThis.__rosterLoaded });`);
 stub("pinActions.mjs", `export const createQuickBugsPin = async () => ({ lane: { id: "bug" } });`);
 stub("pinFocus.mjs", `export const openPinMember = () => {}; export const spinUpPin = async () => null; export const setBoringShownAgent = () => {}; export const setBoringScreenKeys = () => {}; export const setBoringScreenView = ${rec("setBoringScreenView")}; export const setBoringLandedGen = () => {};`);
@@ -172,7 +188,9 @@ writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.strin
   + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/from "react"/, 'from "./react-hooks.mjs"').replace('from "./shellV2Logic"', 'from "./shellV2Logic.mjs"').replace('from "./utilityIcons"', 'from "./utilityIcons.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
-stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
+stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export function CardResumeControl() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
+stub("ShellV2StationStrip.mjs", `export const openShellStation = () => {}; export const useBackedOutTab = () => null;`);
+stub("ShellV2StationFrame.mjs", `export const MockWindowFrame = ({ children }) => children; export const StationSubbar = ({ children }) => children;`);
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 stub("shellV2Logic.mjs", `
 export const cockpitTrack = () => ({ slots: [] });
@@ -184,6 +202,7 @@ export const parseExploringLaneKey = () => null;
 export const resolveSelectedWork = () => null;
 export const spendSummary = () => null; export const hasRecordedSpend = () => false; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
+stub("ShellV2BuildTimelineStrip.mjs", `export const blockedWorkNeeds = () => []; export const heldWorkNeeds = () => [];`); // BoringAde reads blocked/held work for Decide
 stub("WorkingSignal.mjs", `export const reportStationSchedulerFresh = () => {};`); // BoringAde reports scheduler freshness to the shared liveness gate
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
 stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
@@ -498,10 +517,13 @@ test("D4 r3: no dead .boring-decision-dot.st-waiting rule (waiting lanes render 
 
 test("D4 P2 (UX R38 m2 + m4, idea-1070): wide rail grows past 580px; stacked layout puts feed before scroll-capped strip", () => {
   const dd = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
-  const jsx = dd.slice(dd.indexOf('data-testid="boring-decision-desk"'));
+  const deskJsx = dd.slice(dd.indexOf('data-testid="boring-decision-desk"'));
+  const nonMockStart = deskJsx.indexOf('{!useMockLayout && !isOneDecide && attention}');
+  assert.ok(nonMockStart > 0, "skin-off decision desk branch exists");
+  const jsx = deskJsx.slice(nonMockStart);
   const feedIdx = jsx.indexOf('data-testid="boring-decision-feed"');
   const offscreenIdx = jsx.indexOf('data-testid="boring-decision-offscreen"');
-  const stripIdx = jsx.indexOf('data-testid="boring-decision-strip"');
+  const stripIdx = jsx.indexOf('{liveStatusSection}');
   assert.ok(feedIdx > 0 && offscreenIdx > 0 && stripIdx > 0 && feedIdx < offscreenIdx && offscreenIdx < stripIdx, "P2b m1: DOM/tab order is feed -> off-screen -> strip");
   assert.equal(DECISION_LEANS_OPT_IN, true, "leans stay opt-in");
 
@@ -1316,7 +1338,7 @@ test("H1: a pick with no text is dropped, and a notice says so; an untouched aut
   await M.refreshDecisions();
   assert.equal(M.getDecisionDrafts().drafts.p1, undefined);
   assert.equal(M.getDecisionDrafts().drafts.p2, undefined);
-  assert.deepEqual(goneNotices().map((n) => n.text), ['No longer open, your pick was dropped: Pick one? · option 2 "Blue"']);
+  assert.deepEqual(goneNotices().map((n) => n.text), ['No longer open, your pick was dropped: Pick one? · "Blue"']);
 });
 
 test("H1: answered elsewhere says already answered (send result), and the owner's own delivered answer raises no notice", async (t) => {
@@ -1396,11 +1418,10 @@ test("owning surface changes mid-send: exactly one POST; the other surface's row
   const colTree = column.render();
   assert.equal(M.getAnswerOwners().get("o1")?.kind, "column");
   assert.ok(byId(colTree, "boring-decision-card-o1") || walk(colTree, (n) => n.props?.["data-testid"]?.endsWith?.("-o1")).length, "the column shows the ask");
-  const colSend = byId(colTree, "boring-decision-send-btn");
-  // Pressing the column's Send (whatever its state) must not send the ask a second time.
-  if (colSend) colSend.props.onClick();
-  const colSendNow = byId(column.render(), "boring-decision-send-now-btn");
-  if (colSendNow) colSendNow.props.onClick();
+  assert.equal(byId(colTree, "boring-decision-send-btn"), null, "the column offers no Send while its only ask is locked by the queue");
+  assert.equal(byId(colTree, "boring-decision-send-now-btn"), null, "the column offers no Send now for the queue's undo window");
+  assert.equal(byId(colTree, "boring-decision-input-o1")?.props.disabled, true, "the column disables the locked ask's input");
+  assert.equal(M.lockDecisionAsks(["o1"]), false, "a second surface cannot claim a lock on the ask");
   const qTree = queue.render();
   const jump = walk(qTree, (n) => n.type?.name === "AnswerJumpRow" && n.props.item.id === "o1")[0];
   assert.ok(jump, "the queue shows a jump row to the column's card");
@@ -1409,6 +1430,48 @@ test("owning surface changes mid-send: exactly one POST; the other surface's row
   await new Promise((r) => setTimeout(r, 60));
   column.render(); queue.render();
   assert.equal(st.posts.length, 1, "one POST for one answer");
+});
+
+test("review item 7: a second surface with a live Send button cannot send an ask locked by the queue", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("lk1", "Locked ask?"), ask("lk2", "Free ask?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, lk1: { choice: "reply", text: "from queue" } }));
+  const views = [squad("alpha", "Alpha")];
+  const scope = M.useDecisionScope(views, [], null);
+  const queue = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
+  t.after(() => queue.unmount());
+  const qSend = byId(queue.render(), "boring-decision-send-btn");
+  assert.ok(qSend, "queue Send button exists");
+  qSend.props.onClick();
+  assert.equal(M.getDecisionDrafts().locked.has("lk1"), true);
+
+  // Now stage a second unlocked ask and mount the column (rank 0) so its Send button is live and clickable.
+  M.updateDecisionDrafts((cur) => ({ ...cur, lk2: { choice: "reply", text: "from column" } }));
+  const column = mount({ views, now: Date.now(), scope, undoMs: 10_000, cardsOnly: true });
+  t.after(() => column.unmount());
+  column.render();
+  const colTree = column.render();
+  assert.equal(M.getAnswerOwners().get("lk1")?.kind, "column");
+  const colSend = byId(colTree, "boring-decision-send-btn");
+  assert.ok(colSend, "column Send button must actually render");
+  assert.equal(colSend.props.children, "Send 1 answer", "column Send only counts the unlocked ask");
+  colSend.props.onClick();
+  const colSendNow = byId(column.render(), "boring-decision-send-now-btn");
+  assert.ok(colSendNow, "column Send now button must actually render");
+  colSendNow.props.onClick();
+  await settle(() => st.posts.length >= 1, 20);
+  // Queue's send goes out too.
+  byId(queue.render(), "boring-decision-send-now-btn").props.onClick();
+  await settle(() => st.posts.length >= 2 && M.getDecisionDrafts().locked.size === 0, 40);
+  const sentForLk1 = st.posts.flatMap((p) => p.answers).filter((a) => a.id === "lk1");
+  const sentForLk2 = st.posts.flatMap((p) => p.answers).filter((a) => a.id === "lk2");
+  assert.equal(sentForLk1.length, 1, "locked ask lk1 must be sent exactly once");
+  assert.equal(sentForLk1[0].text, "from queue");
+  assert.equal(sentForLk2.length, 1, "free ask lk2 sent by column");
+  assert.equal(sentForLk2[0].text, "from column");
 });
 
 test("Undo then Send again: exactly one POST", async (t) => {
@@ -1429,6 +1492,254 @@ test("Undo then Send again: exactly one POST", async (t) => {
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(st.posts.length, 1);
   assert.equal(byId(d.render(), "boring-decision-send-btn")?.props.children, "Send", "m4: no 'Send 0 answers'");
+});
+
+test("review item 1: stale poll started before dispatchAnswerBatch cannot put an answered ask back; fresh read follows (and failure reads unknown)", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const a1 = ask("sp1", "Answered ask?");
+  const a2 = ask("sp2", "Still open ask?");
+  let getCount = 0;
+  let releaseStale;
+  const staleGate = new Promise((r) => { releaseStale = r; });
+  let freshFail = false;
+  let serverItems = [a1, a2];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "/__vibesquad/decisions") {
+      getCount++;
+      const n = getCount;
+      if (n === 2) {
+        // Stale poll: ignores abort signal and resolves late with the old snapshot.
+        await staleGate;
+        return { ok: true, status: 200, json: async () => ({ items: [a1, a2] }) };
+      }
+      if (freshFail) return { ok: false, status: 500, json: async () => ({ error: "Feed down" }) };
+      return { ok: true, status: 200, json: async () => ({ items: serverItems }) };
+    }
+    if (url === "/__vibesquad/decisions/answer") {
+      const body = JSON.parse(options.body);
+      const ids = new Set(body.answers.map((a) => a.id));
+      serverItems = serverItems.filter((i) => !ids.has(i.id));
+      return { ok: true, status: 200, json: async () => ({ ok: true, results: body.answers.map((a) => ({ id: a.id, choice: a.choice, status: "delivered" })) }) };
+    }
+    return { ok: true, json: async () => [] };
+  });
+  await M.refreshDecisions(); // GET #1: loads [a1, a2]
+  assert.deepEqual(M.useOpenDecisions().map((i) => i.id), ["sp1", "sp2"]);
+
+  const stalePoll = M.refreshDecisions(); // GET #2: hangs in flight
+  await settle(() => getCount === 2, 10);
+  // Any caller of dispatchAnswerBatch sends a1.
+  await M.dispatchAnswerBatch([{ id: "sp1", choice: "reply", text: "done" }]);
+  assert.deepEqual(M.useOpenDecisions().map((i) => i.id), ["sp2"], "sp1 removed immediately on send");
+  // Wait for the fresh read that must follow the send.
+  await settle(() => getCount >= 3, 20);
+  assert.ok(getCount >= 3, `expected a fresh GET after dispatchAnswerBatch, got ${getCount}`);
+  // Now the stale poll resolves late with [a1, a2].
+  releaseStale();
+  await stalePoll;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(M.useOpenDecisions().map((i) => i.id), ["sp2"], "stale poll must not put sp1 back, and sp2 stays open");
+  assert.equal(M.useDecisionRefreshError(), false);
+
+  // If the fresh read after a send fails, existing "unknown" behaviour stays.
+  freshFail = true;
+  await M.dispatchAnswerBatch([{ id: "sp2", choice: "reply", text: "done2" }]);
+  await settle(() => M.useDecisionRefreshError() === true, 20);
+  assert.equal(M.useDecisionRefreshError(), true, "failed fresh read after send leaves status unknown");
+});
+
+test("review item 2: rejected 'unknown or closed decision id' gone from refreshed list raises one readable notice right away, keeps draft, never says kept open below", async (t) => {
+  for (const unmountMidSend of [false, true]) {
+    M.resetDecisionStoreForTest();
+    const item = ask("cl1", "Pick a color?", { kind: "yesno", alts: ["Red", "Blue"] });
+    const st = { open: [item], lockedDuringPost: false, doubleLockRefused: false };
+    const release = holdPost(st);
+    st.reply = (body) => {
+      st.lockedDuringPost = M.getDecisionDrafts().locked.has("cl1");
+      st.doubleLockRefused = !M.lockDecisionAsks(["cl1"]);
+      st.open = []; // closed elsewhere
+      return { ok: false, results: body.answers.map((a) => ({ id: a.id, choice: a.choice, status: "rejected", error: "unknown or closed decision id" })) };
+    };
+    stubFeed(t, st);
+    await M.refreshDecisions();
+    M.updateDecisionDrafts((cur) => ({ ...cur, cl1: { choice: "alt:1" } }));
+    const views = [squad("alpha", "Alpha")];
+    const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: unmountMidSend ? 10_000 : 10_000 });
+    t.after(() => d.unmount());
+    byId(d.render(), "boring-decision-send-btn").props.onClick();
+    if (unmountMidSend) d.unmount();
+    else byId(d.render(), "boring-decision-send-now-btn").props.onClick();
+    await settle(() => st.posts.length > 0, 20);
+    assert.equal(M.getDecisionDrafts().locked.has("cl1"), true, "ask stays locked during POST");
+    assert.equal(M.lockDecisionAsks(["cl1"]), false, "cannot claim lock twice during POST");
+    release();
+    await settle(() => M.getDecisionDrafts().locked.size === 0, 40);
+    assert.equal(st.lockedDuringPost, true, "lock held until POST finished");
+    assert.equal(st.doubleLockRefused, true, "nobody else can lock during POST");
+    // Straight away (before any subsequent poll):
+    const notices = M.getAnswerNotices();
+    assert.equal(notices.length, 1, `expected exactly one notice (unmount=${unmountMidSend}), got ${JSON.stringify(notices)}`);
+    assert.equal(notices[0].id, "gone:cl1");
+    assert.match(notices[0].text, /No longer open, your draft is saved/);
+    assert.match(notices[0].text, /Pick a color\?/);
+    assert.match(notices[0].text, /· "Blue"$/);
+    assert.doesNotMatch(notices[0].text, /option 2/);
+    assert.doesNotMatch(notices[0].text, /\balt:1\b/);
+    assert.doesNotMatch(notices[0].text, /\bcl1\b/);
+    assert.deepEqual(M.getDecisionDrafts().drafts.cl1, { choice: "alt:1" }, "draft is kept");
+    if (!unmountMidSend) {
+      const bannerJson = JSON.stringify(byId(d.render(), "boring-decision-banner"));
+      assert.doesNotMatch(bannerJson, /kept open below/i, "banner must not say kept open below for a gone card");
+      assert.match(bannerJson, /no longer open/i);
+    }
+    // Subsequent poll must not replace it with a raw-id / raw-choice notice or add a second one.
+    await M.refreshDecisions();
+    assert.equal(M.getAnswerNotices().length, 1);
+    assert.equal(M.getAnswerNotices()[0].text, notices[0].text);
+    d.unmount();
+  }
+  M.resetDecisionStoreForTest();
+});
+
+test("review item 3: delivering or dismissing an ask clears its Not sent / not confirmed warning, keeping other asks and multi-ask Send stopped notices", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("wA", "A?"), ask("wB", "B?"), ask("wC", "C?"), ask("wD", "D?")] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  // Seed warnings directly (and via a real stopped batch for ["wA", "wD"] by mocking setBanner throw on unmount).
+  M.pushAnswerNotice("wA", 'Not sent (500), kept as a draft: A? · reply "a"');
+  M.pushAnswerNotice("wB", 'Not confirmed (no reply from the server, it may have gone out), kept as a draft: B? · reply "b"');
+  M.pushAnswerNotice("wC", 'Not sent (500), kept as a draft: C? · reply "c"');
+  M.pushAnswerNotice("sent:prev", 'Sent 1 answer: Prev? · reply "ok"', "ok");
+  M.pushAnswerNotice("stopped:wA", "Send stopped (boom). Answers not confirmed are kept as drafts.", "warn", ["wA", "wD"]);
+
+  // An `already` result must not clear a warning.
+  st.reply = () => ({ ok: true, results: [{ id: "wA", choice: "reply", status: "rejected", already: true, error: "already answered" }] });
+  await M.dispatchAnswerBatch([{ id: "wA", choice: "reply", text: "a" }]);
+  assert.ok(M.getAnswerNotices().some((n) => n.id === "wA"), "already does not clear a Not sent warning");
+
+  // Delivering wA clears wA's own warning, keeps wB, wC, ok notice, and the Send stopped notice (wD still unresolved).
+  st.reply = () => ({ ok: true, results: [{ id: "wA", choice: "reply", status: "delivered" }] });
+  await M.dispatchAnswerBatch([{ id: "wA", choice: "reply", text: "a" }]);
+  assert.deepEqual(
+    M.getAnswerNotices().map((n) => n.id).sort(),
+    ["sent:prev", "stopped:wA", "wB", "wC"],
+  );
+
+  // Dismissing wB clears wB's not confirmed warning.
+  st.reply = () => ({ ok: true, results: [{ id: "wB", choice: "dismiss", status: "dismissed" }] });
+  await M.dispatchAnswerBatch([{ id: "wB", choice: "dismiss" }]);
+  assert.deepEqual(
+    M.getAnswerNotices().map((n) => n.id).sort(),
+    ["sent:prev", "stopped:wA", "wC"],
+  );
+
+  // Delivering wD finishes the stopped:wA notice's asks, so it clears too; wC and ok notice stay.
+  st.reply = () => ({ ok: true, results: [{ id: "wD", choice: "reply", status: "delivered" }] });
+  await M.dispatchAnswerBatch([{ id: "wD", choice: "reply", text: "d" }]);
+  assert.deepEqual(
+    M.getAnswerNotices().map((n) => n.id).sort(),
+    ["sent:prev", "wC"],
+  );
+});
+
+test("review item 4: Note to all persists in memory across Decide unmount/remount, kept on undo/failure, cleared on delivery (without clobbering a newer note)", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = { open: [ask("nt1", "Note ask?")], fail: false };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, nt1: { choice: "reply", text: "yes" } }));
+  const views = [squad("alpha", "Alpha")];
+  const scope = M.useDecisionScope(views, [], null);
+
+  // Leave Decide and come back without sending.
+  const d1 = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
+  byId(d1.render(), "boring-decision-note-input").props.onChange({ target: { value: "keep me" } });
+  d1.unmount();
+  const d2 = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
+  t.after(() => d2.unmount());
+  assert.equal(byId(d2.render(), "boring-decision-note-input").props.value, "keep me", "note survives leave/return");
+
+  // Undo keeps the note.
+  byId(d2.render(), "boring-decision-send-btn").props.onClick();
+  byId(d2.render(), "boring-decision-undo-btn").props.onClick();
+  assert.equal(byId(d2.render(), "boring-decision-note-input").props.value, "keep me", "undo keeps note");
+
+  // Failed send keeps the note.
+  st.fail = true;
+  byId(d2.render(), "boring-decision-send-btn").props.onClick();
+  byId(d2.render(), "boring-decision-send-now-btn").props.onClick();
+  await settle(() => M.getDecisionDrafts().locked.size === 0 && st.posts.length === 1);
+  assert.equal(byId(d2.render(), "boring-decision-note-input").props.value, "keep me", "failed send keeps note");
+
+  // Delivered send clears the note (even when unmounted during undo window).
+  st.fail = false;
+  byId(d2.render(), "boring-decision-send-btn").props.onClick();
+  d2.unmount();
+  await settle(() => M.getDecisionDrafts().locked.size === 0 && st.posts.length === 2);
+  assert.equal(st.posts[1].note, "keep me");
+  const d3 = mount({ views, now: Date.now(), scope, undoMs: 10_000 });
+  t.after(() => d3.unmount());
+  assert.equal(byId(d3.render(), "boring-decision-note-input")?.props.value ?? "", "", "delivered send clears note");
+  assert.equal(M.getDecisionNote(), "");
+
+  // Typing a newer note while a send is in flight must not be wiped when the older send delivers.
+  st.open = [ask("nt2", "Second note ask?")];
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({ ...cur, nt2: { choice: "reply", text: "ok" } }));
+  const d4 = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  t.after(() => d4.unmount());
+  byId(d4.render(), "boring-decision-note-input").props.onChange({ target: { value: "first" } });
+  const release = holdPost(st);
+  byId(d4.render(), "boring-decision-send-btn").props.onClick();
+  byId(d4.render(), "boring-decision-send-now-btn").props.onClick();
+  await settle(() => st.posts.length === 3, 10);
+  M.setDecisionNote("second");
+  release();
+  await settle(() => M.getDecisionDrafts().locked.size === 0);
+  assert.equal(M.getDecisionNote(), "second", "older delivered send must not wipe a newer note");
+});
+
+test("review item 6: closing a gone notice drops its draft only if the ask is still gone", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const item1 = ask("gd1", "Gone forever?");
+  const item2 = ask("gd2", "Comes back?");
+  const st = { open: [item1, item2] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({
+    ...cur,
+    gd1: { choice: "reply", text: "drop me on close" },
+    gd2: { choice: "reply", text: "keep me if reopened" },
+  }));
+  st.open = [];
+  await M.refreshDecisions();
+  const n1 = M.getAnswerNotices().find((n) => n.id === "gone:gd1");
+  const n2 = M.getAnswerNotices().find((n) => n.id === "gone:gd2");
+  assert.ok(n1 && n2);
+  assert.deepEqual(M.getDecisionDrafts().drafts.gd1, { choice: "reply", text: "drop me on close" });
+
+  // Closing gd1's gone notice while gd1 is still gone drops the draft.
+  M.dismissAnswerNotice(n1.key);
+  assert.equal(M.getDecisionDrafts().drafts.gd1, undefined, "closing gone notice drops draft when ask is still gone");
+
+  // If gd2 comes back, closing (or stale close of) its gone notice must keep the draft.
+  st.open = [item2];
+  await M.refreshDecisions();
+  M.dismissAnswerNotice(n2.key);
+  assert.deepEqual(M.getDecisionDrafts().drafts.gd2, { choice: "reply", text: "keep me if reopened" }, "reopened ask keeps its draft");
+
+  // Closing a gone notice created by markDraftGone (rejected unknown/closed) also drops its draft while still gone.
+  M.updateDecisionDrafts((cur) => ({ ...cur, gd3: { choice: "alt:1" } }));
+  M.markDraftGone("gd3", "Closed elsewhere?", 'option 2 "Blue"');
+  const n3 = M.getAnswerNotices().find((n) => n.id === "gone:gd3");
+  assert.ok(n3);
+  M.dismissAnswerNotice(n3.key);
+  assert.equal(M.getDecisionDrafts().drafts.gd3, undefined, "closing markDraftGone notice drops draft when still gone");
 });
 
 test("L1: a throw after the locks are claimed still releases them and ends sending", async (t) => {
@@ -1594,6 +1905,35 @@ for (const mounted of [true, false]) {
     else assert.deepEqual(M.getAnswerNotices().map((n) => [n.tone, n.text]), [["warn", M.NOT_SENT_ELSEWHERE_TEXT]], "the dock says why");
   });
 }
+
+test("Go with all picks: a refused lock says so and stages nothing; a free one stages, locks and sends", async (t) => {
+  M.resetDecisionStoreForTest();
+  globalThis.__mockSkin = true;
+  t.after(() => { delete globalThis.__mockSkin; M.unlockDecisionAsks(["g1"]); M.resetDecisionStoreForTest(); });
+  const pick = { kind: "yesno", lean: "Yes, ship it" };
+  const st = { open: [ask("g1", "Ship one?", pick), ask("g2", "Ship two?", pick)] };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  const views = [squad("alpha", "Alpha")];
+  const d = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  t.after(() => d.unmount());
+  d.render();
+  M.updateDecisionDrafts(() => ({}));
+  const goAll = byId(d.render(), "decide-mock-go-all-picks").props.onClick;
+  assert.equal(M.lockDecisionAsks(["g1"]), true, "another surface takes one ask before the click lands");
+  goAll();
+  assert.equal(textOf(byId(d.render(), "boring-decision-banner")), M.NOT_SENT_ELSEWHERE_TEXT);
+  assert.deepEqual(M.getDecisionDrafts().drafts, {}, "no pick is left staged");
+  assert.deepEqual([...M.getDecisionDrafts().locked], ["g1"]);
+
+  M.unlockDecisionAsks(["g1"]);
+  byId(d.render(), "decide-mock-go-all-picks").props.onClick();
+  assert.deepEqual(Object.keys(M.getDecisionDrafts().drafts).sort(), ["g1", "g2"], "the picks are drafts, so Undo or a failure keeps them");
+  assert.deepEqual([...M.getDecisionDrafts().locked].sort(), ["g1", "g2"]);
+  byId(d.render(), "boring-decision-send-now-btn").props.onClick();
+  await settle(() => M.getDecisionDrafts().locked.size === 0);
+  assert.deepEqual(st.posts.map((p) => p.answers.map((a) => a.id).sort()), [["g1", "g2"]]);
+});
 
 test("a notice counts as new until a list has shown it, however late that first render is", (t) => {
   M.resetDecisionStoreForTest();
@@ -1799,4 +2139,121 @@ test("m4: an empty batch reads Send; hidden or note labels keep their counts", (
   assert.equal(M.formatSendButtonLabel(0), "Send");
   assert.equal(M.formatSendButtonLabel(1), "Send 1 answer");
   assert.equal(M.formatSendButtonLabel(0, "", " · +1 hidden (VibeSquad)"), "Send 0 answers · +1 hidden (VibeSquad)");
+});
+
+test("m2: gone notices with a saved draft show Discard draft in both list and dock; others keep Close", async (t) => {
+  M.resetDecisionStoreForTest();
+  t.after(() => M.resetDecisionStoreForTest());
+  const st = {
+    open: [
+      ask("sd1", "Keep typed?", { alts: ["Red", "Blue"] }),
+      ask("sd2", "Drop plain?", { alts: ["Red", "Blue"] }),
+    ],
+  };
+  stubFeed(t, st);
+  await M.refreshDecisions();
+  M.updateDecisionDrafts((cur) => ({
+    ...cur,
+    sd1: { choice: "reply", text: "keep me" },
+    sd2: { choice: "alt:1" },
+  }));
+  st.open = [];
+  await M.refreshDecisions();
+  // Also add a markDraftGone notice and a text-spoofed gone notice with no savedDraft flag.
+  M.updateDecisionDrafts((cur) => ({ ...cur, sd3: { choice: "alt:1" } }));
+  M.markDraftGone("sd3", "Rejected closed?", '"Blue"');
+  M.pushAnswerNotice("gone:spoof", M.goneDraftText("Spoof?", '"Blue"', true));
+  M.pushAnswerNotice("sent:ok", "Sent 1 answer: Ok? · reply \"yes\"", "ok");
+
+  const byNoticeId = (id) => M.getAnswerNotices().find((n) => n.id === id);
+  assert.equal(byNoticeId("gone:sd1")?.savedDraft, true, "pruneDecisionDrafts marks typed draft");
+  assert.equal(byNoticeId("gone:sd2")?.savedDraft, undefined, "pruneDecisionDrafts leaves dropped pick unmarked");
+  assert.equal(byNoticeId("gone:sd3")?.savedDraft, true, "markDraftGone marks saved draft");
+  assert.equal(byNoticeId("gone:spoof")?.savedDraft, undefined, "manual push without flag stays unmarked");
+  assert.equal(byNoticeId("sent:ok")?.savedDraft, undefined, "sent notice stays unmarked");
+
+  const checkButtons = (tree, where) => {
+    for (const [id, want] of [
+      ["gone:sd1", "Discard draft"],
+      ["gone:sd2", "Close"],
+      ["gone:sd3", "Discard draft"],
+      ["gone:spoof", "Close"],
+      ["sent:ok", "Close"],
+    ]) {
+      const li = byId(tree, `answer-notice-${id}`);
+      assert.ok(li, `${where}: renders ${id}`);
+      const btn = walk(li, (n) => n.type === "button")[0];
+      assert.ok(btn, `${where}: button on ${id}`);
+      assert.equal(textOf(btn), want, `${where}: visible label for ${id}`);
+      assert.ok(String(btn.props["aria-label"] ?? "").startsWith(`${want}: `), `${where}: aria-label for ${id} got ${btn.props["aria-label"]}`);
+    }
+  };
+
+  // In-page AnswerNoticeList (via mounted BoringDecisionDesk; expand child function components in shallow tree)
+  const expand = (node) => {
+    if (!node || typeof node !== "object") return node;
+    if (Array.isArray(node)) return node.map(expand);
+    if (typeof node.type === "function") return expand(node.type(node.props ?? {}));
+    if (node.props?.children) return { ...node, props: { ...node.props, children: expand(node.props.children) } };
+    return node;
+  };
+  const views = [squad("alpha", "Alpha")];
+  const desk = mount({ views, now: Date.now(), scope: M.useDecisionScope(views, [], null), undoMs: 10_000 });
+  const deskTree = desk.render();
+  const listEl = walk(deskTree, (n) => n.type === M.AnswerNoticeList)[0];
+  assert.ok(listEl, "BoringDecisionDesk renders AnswerNoticeList");
+  hs.slots = []; hs.i = 0;
+  checkButtons(expand(listEl), "AnswerNoticeList");
+  desk.unmount();
+
+  // AnswerNoticeDock (no surface mounted)
+  hs.slots = []; hs.i = 0;
+  const dockTree = expand(M.AnswerNoticeDock());
+  checkButtons(dockTree, "AnswerNoticeDock");
+});
+
+test("m1: revealFreshNotice reveals from passive bar status but never steals focus from a text field", (t) => {
+  const prevDoc = globalThis.document;
+  t.after(() => { globalThis.document = prevDoc; });
+  const makeTarget = () => {
+    const calls = { scroll: 0, focus: 0 };
+    return {
+      calls,
+      scrollIntoView() { calls.scroll++; },
+      focus() { calls.focus++; },
+    };
+  };
+  const body = { nodeName: "BODY", getAttribute: () => null };
+  const barStatus = { nodeName: "DIV", getAttribute: (k) => (k === "data-testid" ? "boring-decision-bar-status" : null) };
+  const textInput = { nodeName: "INPUT", getAttribute: (k) => (k === "data-testid" ? "boring-decision-input-other" : null) };
+
+  globalThis.document = { body, activeElement: barStatus };
+  const fromBar = makeTarget();
+  assert.equal(M.revealFreshNotice(fromBar), true, "reveals when focus sits on passive bar status");
+  assert.equal(fromBar.calls.scroll, 1);
+  assert.equal(fromBar.calls.focus, 1);
+
+  globalThis.document = { body, activeElement: textInput };
+  const fromInput = makeTarget();
+  assert.equal(M.revealFreshNotice(fromInput), false, "does not steal focus from a text field");
+  assert.equal(fromInput.calls.scroll, 0);
+  assert.equal(fromInput.calls.focus, 0);
+});
+
+test("m3: formatGoneChoiceSummary omits option number, keeps note and fallbacks, leaves Sent summaries unchanged", () => {
+  const item = { ask: "Pick a color?", lean: "Blue", alts: ["Red", "Blue"] };
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "alt:1" }), '"Blue"');
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "alt:1", text: "match header" }), '"Blue" + reply "match header"');
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "lean" }), '"Blue"');
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "lean", text: "ship it" }), '"Blue" + reply "ship it"');
+  assert.equal(M.formatGoneChoiceSummary({ ask: "Go?", lean: "Ship" }, { choice: "lean" }), '"Ship"');
+  assert.equal(M.formatGoneChoiceSummary({ ask: "Blank?", alts: ["Red", "   "] }, { choice: "alt:1" }), "option 2");
+  assert.equal(M.formatGoneChoiceSummary({ ask: "Missing?", alts: ["Red"] }, { choice: "alt:1" }), "option 2");
+  assert.equal(M.formatGoneChoiceSummary({ ask: "No lean?" }, { choice: "lean" }), "lean");
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "reply", text: "Overview" }), 'reply "Overview"');
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "not" }), "none of these");
+  assert.equal(M.formatGoneChoiceSummary(item, { choice: "dismiss" }), "dismissed");
+  // Sent summary wording stays untouched.
+  assert.equal(M.formatSentChoiceSummary(item, { choice: "alt:1" }, Infinity), 'option 2 "Blue"');
+  assert.equal(M.formatSentChoiceSummary(item, { choice: "lean" }, Infinity), 'lean, option 2 "Blue"');
 });

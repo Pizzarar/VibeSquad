@@ -469,5 +469,209 @@ html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-badge { top: -5
 html[data-vibe="boring"] [data-variant="cockpit"] .shell-v2-rail-folder-tile { border-radius: 50%; }
 html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-plus summary,
 html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-gear { width: 40px; height: 40px; border-radius: 50%; }
+/* Anchor the cockpit skin-off Decide link badge to the link itself so it never escapes to <main>'s top-right edge. */
+html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] > a[data-testid="shell-v2-rail-decide"] {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] > a[data-testid="shell-v2-rail-decide"] > .shell-v2-rail-badge {
+  position: static;
+}
 /* The open + menu must paint above the station frame to its right. */
 html[data-vibe="boring"] .shell-v2-rail-slot:has(.shell-v2-rail-plus[open]) { position: relative; z-index: 30; }
+html[data-vibe="boring"] .shell-v2-home-rail:has(.shell-v2-rail-plus[open]) { z-index: 30; }
+
+/* Final Mock Skin (Block B1): 66px project rail with 44x44 stepped-pixel tiles, floating .mock-chip badges,
+   flat "+" button, and bottom "Settings" text button. Strictly scoped under html[data-skin="final-mock"]. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] {
+  width: 66px;
+  gap: 10px;
+  padding: 4px 0 8px;
+  background: transparent;
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-scroll {
+  overflow: visible;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-scroll[data-more-below]::after {
+  background: linear-gradient(transparent, var(--bg));
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-projects {
+  gap: 14px;
+  padding-block: 8px 0;
+  overflow: visible auto;
+  scrollbar-width: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-project {
+  width: 44px;
+  overflow: visible;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-projects button[data-rail-project] {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  overflow: visible;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-projects button[data-rail-project]:hover {
+  background: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-icon-wrap {
+  width: 44px;
+  height: 44px;
+  overflow: visible;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-icon {
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  overflow: visible;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-initial {
+  box-sizing: border-box;
+  width: 44px;
+  height: 44px;
+  border-radius: 0;
+  box-shadow: none;
+  font-family: "DotGothic16", monospace;
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1.25;
+  letter-spacing: 0.1em;
+  text-shadow: 0.6px 0 currentColor;
+  clip-path: polygon(
+    4px 0, 40px 0, 40px 2px, 42px 2px, 42px 4px, 44px 4px,
+    44px 40px, 42px 40px, 42px 42px, 40px 42px, 40px 44px, 4px 44px,
+    4px 42px, 2px 42px, 2px 40px, 0 40px, 0 4px, 2px 4px, 2px 2px, 4px 2px
+  );
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-projects button[aria-current="true"] {
+  box-shadow: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-projects button[aria-current="true"] .shell-v2-rail-initial {
+  box-shadow: inset 0 0 0 2px var(--mock-ink), inset 0 0 0 4px var(--text);
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-theme="light"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-projects button[aria-current="true"] .shell-v2-rail-initial {
+  box-shadow: inset 0 0 0 2px var(--on-pastel), inset 0 0 0 4px var(--marble);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-projects button[data-rail-project]:hover .shell-v2-rail-initial {
+  filter: brightness(1.08);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-dot,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-working {
+  display: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-badge {
+  top: -8px;
+  inset-inline-end: -10px;
+  min-width: 18px;
+  height: 22px;
+  padding: 0 7px 2px 5px;
+  border: 0;
+  border-radius: 0;
+  border-style: solid;
+  border-width: 0;
+  border-image: var(--mock-chip-img) 6 8 fill / 6px 8px repeat;
+  image-rendering: pixelated;
+  background: none;
+  color: var(--mock-ink-btn);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 20px;
+  z-index: 2;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-folder {
+  width: 44px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-folder-toggle {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-folder-tile {
+  width: 44px;
+  height: 44px;
+  border-radius: 0;
+  background: var(--panel-hi);
+  color: var(--text);
+  clip-path: polygon(
+    4px 0, 40px 0, 40px 2px, 42px 2px, 42px 4px, 44px 4px,
+    44px 40px, 42px 40px, 42px 42px, 40px 42px, 40px 44px, 4px 44px,
+    4px 42px, 2px 42px, 2px 40px, 0 40px, 0 4px, 2px 4px, 2px 2px, 4px 2px
+  );
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-plus summary {
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--mock-body);
+  font-family: "DotGothic16", monospace;
+  font-size: 16px;
+  font-weight: 400;
+  text-shadow: 0.6px 0 currentColor;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-plus summary:hover,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-plus[open] summary {
+  background: var(--violet);
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-plus-menu {
+  border: 2px solid var(--line);
+  border-radius: 0;
+  background: var(--panel);
+  color: var(--text);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-plus-menu button {
+  border-radius: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-plus-menu button:hover {
+  background: var(--panel-hi);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-gear {
+  width: auto;
+  min-width: 56px;
+  height: auto;
+  min-height: 28px;
+  margin-top: auto;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--mock-body);
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-gear:hover,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-gear:focus-visible {
+  background: var(--violet);
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-rail-decide-jump {
+  display: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-initial,
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-folder-tile {
+  clip-path: none;
+  border: 1px solid var(--line);
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-project-rail[data-variant="cockpit"] .shell-v2-rail-badge {
+  border-image: none;
+  border: 1px solid var(--mock-chip-bg);
+  background: var(--mock-chip-bg);
+  color: var(--mock-ink-btn);
+}

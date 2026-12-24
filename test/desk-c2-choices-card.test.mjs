@@ -28,16 +28,24 @@ export const useState = (init) => [typeof init === "function" ? init() : init, (
 );
 
 stub("ContextChip.mjs", "export const ContextChip = () => null;");
+stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const SHOW_DECIDE_EVENT = "vs:show-decide"; export const openDecideAt = () => {}; export const consumePendingDecideOpen = () => false; export const requestDecideHeadingFocus = () => {}; export const clearDecideTarget = () => {}; export const consumeDecideHeadingFocus = () => false; export const forgetRememberedChatAsk = () => {}; export const useRememberedChatAsks = () => new Map(); export const useDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 });`);
+stub("decideCounts.mjs", `export const computeDecideCounts = ({ decisions, decisionsKnown }) => ({ total: decisionsKnown ? decisions.length : null, byProject: new Map(), asleepCount: 0, asleepOldestTs: null, awakeDecisions: decisions, asleepDecisions: [], unloggedChatOffersByProject: new Map() });`);
+stub("BoringInbox.mjs", `export const InboxChatDecisions = () => null; export const chatAskMembersForView = () => []; export const openNeedsYouRow = () => {}; export const needsYouReason = () => ""; export const RECENT_DONE_VISIBLE = 8; export const recentDone = () => []; export const isDecisionAnswerLog = () => false; export const formatDecisionAnswerText = (s) => String(s ?? "");`);
+stub("DecisionCard.mjs", `export const DecisionCard = () => null;`);
+stub("pinActions.mjs", `export const dismissDecision = () => {}; export const dismissedVersion = () => 0; export const isDecisionDismissed = () => false; export const setAmbiguousChatAskBases = () => {}; export const subscribeDismissed = () => () => {};`);
+stub("paseo.mjs", `export const clearNeedsYou = () => {}; export const forgetAskSend = () => {}; export const getAskSendIds = () => []; export const getAskSendState = () => null; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => ({}); export const sendAskMessage = async () => {}; export const retryAskSend = async () => {}; export const useAskSendState = () => null;`);
+stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false;`);
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
 stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null;");
 stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
-stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null;");
+stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null; export const encodeChatTransfer = () => '';");
 stub("demoFlag.mjs", "export const DEMO = false;");
+stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
 stub("demo.mjs", "export const demoLog = () => [];");
-stub("attentionItems.mjs", `export const formatAge = () => "1m"; export const isCountedAttention = () => true; export const withoutChatDecisionMirrors = (rows) => rows;`);
+stub("attentionItems.mjs", `export const formatAge = () => "1m"; export const isCountedAttention = () => true; export const matchesChatDecision = () => false; export const withoutChatDecisionMirrors = (rows) => rows;`);
 stub("shellV2RightStackLogic.mjs", "export const rightStackDecisions = () => [];");
-stub("etTime.mjs", "export const etDateTime = () => '';");
+stub("etTime.mjs", "export const etDateTime = () => ''; export const etClock = () => '';");
 writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = () => false; export const isTeamAsleep = (t, cfg) => Boolean((cfg.folders || []).find((f) => f.name === t.folder)?.asleep); export const refreshTeams = async () => true;`);
 writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts", readFileSync(join(ROOT, "src", "boringLocation.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
 stub("pins.mjs", `export const isHubPin = () => false; export const pinsForSquad = () => ({ pinned: [], done: [] }); export const isLive = () => false; export const liveBuddyId = () => null; export const quickBugsChipState = () => ({ pin: null, leadRunning: false, needsYou: 0 });`);
@@ -50,13 +58,17 @@ writeFileSync(join(dir, "shellV2CockpitNeeds.mjs"), transformSync("shellV2Cockpi
 writeFileSync(join(dir, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(join(ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code.replace("./contextChipLogic.ts", "./contextChipLogic.mjs"));
 writeFileSync(join(dir, "CardPayloadLine.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("CardPayloadLine.tsx", readFileSync(join(ROOT, "src", "CardPayloadLine.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 writeFileSync(join(dir, "inboxCardType.mjs"), transformSync("inboxCardType.ts", readFileSync(join(ROOT, "src", "inboxCardType.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(join(dir, "proposalApplyLogic.mjs"), transformSync("proposalApplyLogic.ts", readFileSync(join(ROOT, "src", "proposalApplyLogic.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(join(dir, "proposalsWaiting.mjs"), transformSync("proposalsWaiting.ts", readFileSync(join(ROOT, "src", "proposalsWaiting.ts"), "utf8"), { lang: "ts" }).code);
 const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
 const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
+  .replace(/from "\.\.\/server\/token-flag-text\.mjs"/, `from ${JSON.stringify(pathToFileURL(join(ROOT, "server", "token-flag-text.mjs")).href)}`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 // Shared answer state (R9) lives in its own module; the desk imports it.
 writeFileSync(join(dir, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(join(ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
+writeFileSync(join(dir, "closedMirrors.mjs"), transformSync("closedMirrors.ts", readFileSync(join(ROOT, "src", "closedMirrors.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
@@ -199,7 +211,7 @@ test("C2 contracts: plain-text rendering only, aria-expanded disclosure, leans o
   const c2Start = css.indexOf("/* @desk C2 (PLAN_DESK_DD_CHOICES)");
   const f1Start = css.indexOf("/* @desk F1 (PLAN_DESK_DD_FILTER)");
   assert.ok(c2Start > 0 && f1Start > c2Start, "C2 CSS block sits before F1 block");
-  const c2Css = css.slice(c2Start, f1Start);
+  const c2Css = css.slice(c2Start, f1Start).split("/* One Decide page */")[0] + css.slice(css.indexOf("/* @desk G3", c2Start), f1Start);
   assert.doesNotMatch(c2Css, /@(media|container)\b/, "no @media or @container in C2 CSS");
   for (const line of c2Css.split("\n").filter((l) => /\{/.test(l))) {
     assert.match(line, /^html\[data-vibe="boring"\] \.boring-decision-/, `scoped to .boring-decision-*: ${line}`);
@@ -418,7 +430,7 @@ test("S2 idea-1164: nextNeedLookId cycles through unresolved bare-letter lean ca
 
   assert.match(ddSrc, /<button[\s\S]*?data-testid="boring-decision-need-look"[\s\S]*?onClick=\{jumpToNeedLook\}/);
   assert.match(ddSrc, /tabIndex=\{-1\}/);
-  assert.match(ddSrc, /flashCardId === item\.id \? " is-flash" : ""/);
+  assert.match(ddSrc, /flashCardId === item\.id(?: \|\| targetedAskId === item\.id)? \? " is-flash" : ""/);
 });
 
 test("S2 CSS contracts (idea-1081, idea-1164, idea-1165): rail 8-char code padding, flash style, inline Sent rows", () => {
@@ -429,7 +441,7 @@ test("S2 CSS contracts (idea-1081, idea-1164, idea-1165): rail 8-char code paddi
   const s2Css = css.slice(s2Start, f1Start);
   assert.match(s2Css, /\.boring-decision-desk\.is-wide \.boring-decision-code\s*\{\s*padding-inline:\s*4px;/);
   assert.match(s2Css, /\.boring-decision-banner-item\s*\{\s*display:\s*block;/);
-  assert.match(s2Css, /\.boring-decision-card\.is-flash\s*\{/);
+  assert.match(s2Css, /\.boring-decision-card\.is-flash[,{]/);
   assert.match(css.slice(f1Start), /\.boring-decision-pill-staged-dot\s*\{/);
 });
 

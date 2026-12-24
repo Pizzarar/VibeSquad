@@ -1,0 +1,294 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const SHOTS_DIR = process.env.B8_SHOTS || "";
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+async function checkContrast(root) {
+  const failures = await root.evaluate((el) => {
+    const lum = (str) => {
+      const srgb = str.match(/^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/);
+      let vals;
+      if (srgb) vals = [Number(srgb[1]), Number(srgb[2]), Number(srgb[3])];
+      else {
+        const m = str.match(/[\d.]+/g);
+        if (!m || m.length < 3) return 0;
+        vals = m.slice(0, 3).map((v) => Number(v) / 255);
+      }
+      return vals
+        .map((s) => (s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4))
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    };
+    const issues = [];
+    const selectors = [
+      ".sg-mock-toolbar button",
+      ".sg-mock-toolbar-right",
+      ".sg-mock-cast-name",
+      ".sg-mock-cast-note",
+      ".sg-mock-default-btn",
+      ".sg-mock-heading .mock-px",
+      ".sg-mock-tiny-meta",
+      ".sg-mock-swatch-label",
+      ".sg-mock-rule-item",
+      ".sg-mock-rule-num",
+      ".sg-mock-tiny-name",
+      ".sg-mock-new-copy > *",
+      ".sg-mock-new-actions button",
+    ].join(", ");
+    for (const target of el.querySelectorAll(selectors)) {
+      const style = getComputedStyle(target);
+      if (style.display === "none" || style.visibility === "hidden") continue;
+      let surface = target;
+      let bg = style.backgroundColor;
+      while (surface && (bg === "rgba(0, 0, 0, 0)" || bg === "transparent")) {
+        surface = surface.parentElement;
+        bg = surface ? getComputedStyle(surface).backgroundColor : "rgb(33, 22, 61)";
+      }
+      const l1 = lum(style.color);
+      const l2 = lum(bg);
+      const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      if (ratio < 4.5) {
+        issues.push(`${target.textContent?.trim() || target.className}: ${ratio.toFixed(2)} (${style.color} on ${bg})`);
+      }
+    }
+    return issues;
+  });
+  assert.deepEqual(failures, []);
+}
+
+test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read preview with no fake lint verdicts", { skip }, async (t) => {
+  if (SHOTS_DIR) mkdirSync(SHOTS_DIR, { recursive: true });
+  const pageErrors = [];
+  let artItems = [];
+  let failStatus = true;
+  const statusPosts = [];
+  const inputPosts = [];
+  const art = (name, modifiedAt, verdict = "NEEDS_REVIEW") => ({ source: "generated", path: `art/yard/${name}.png`, name: `${name}.png`, ext: "png", size: 900, modifiedAt, unit: "The yard", kind: "sprite", verdict });
+  const now = new Date().toISOString();
+  const agents = [{
+    id: "rn-overlord", title: "Overlord", provider: "gemini", model: null, status: "idle",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", profile: "Lead" },
+    cwd: "/workspace/project", createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
+  }];
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      label: "gallery-mock",
+      contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.vibeMigratedNormal", "1");
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.theme", "dark");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+      routes: (context) => context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+        if (url.pathname === "/__vibesquad/runner/events") {
+          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });
+        }
+        if (url.pathname === "/api/teams") return route.fulfill({ json: TEAMS_REGISTRY });
+        if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+        if (url.pathname === "/__vibesquad/scheduler/status") {
+          return route.fulfill({ json: { ok: true, projects: { vibesquad: { project: "vibesquad", held: false, waveNumber: 4 } }, work: [], events: [], pending: {} } });
+        }
+        if (url.pathname === "/__vibesquad/first-run/status") return route.fulfill({ status: 404 });
+        if (url.pathname === "/__vibesquad/log") return route.fulfill({ json: [] });
+        if (url.pathname === "/__vibesquad/decisions") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/find") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/stages") return route.fulfill({ json: { ok: true, stages: {} } });
+        if (url.pathname === "/__vibesquad/leave") return route.fulfill({ json: { ok: true, projects: [{ id: "vibesquad", keepBuilding: false }] } });
+        if (url.pathname === "/__vibesquad/files") return route.fulfill({ json: { cwd: "/workspace/VibeSquad", files: [], truncated: false } });
+        if (url.pathname === "/__vibesquad/darkroom/generated") {
+          return route.fulfill({ json: { items: artItems, counts: { generated: artItems.length, scratch: 0, repoScratch: 0 }, truncated: false } });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/asset") {
+          return route.fulfill({ contentType: "image/png", body: readFileSync(new URL("../public/ui/bug-roach-dark@2x.png", import.meta.url)) });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/status") {
+          statusPosts.push(route.request().postDataJSON());
+          return failStatus ? route.fulfill({ status: 500, json: { error: "Disk is full" } }) : route.fulfill({ json: { ok: true } });
+        }
+        if (url.pathname.endsWith("/input")) inputPosts.push(url.pathname);
+        if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+        return route.continue();
+      }),
+      url: null,
+      defaultTimeout: 10_000,
+    });
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+
+    await page.goto(`${baseUrl}/?team=vibesquad`);
+    const strip = page.getByTestId("shell-v2-station-strip");
+    await strip.waitFor();
+    await strip.getByRole("button", { name: "Gallery", exact: true }).click();
+    const body = page.getByTestId("station-gallery-body");
+    await body.locator(".sg-mock-cast-item").first().waitFor();
+
+    // 8 cast roles rendered with integer-scaled 128x128 pixelated sprites
+    const castCount = await body.locator(".sg-mock-cast-item").count();
+    assert.equal(castCount, 8);
+    const spriteCheck = await body.locator(".sg-mock-sprite").first().evaluate((img) => ({
+      width: img.getBoundingClientRect().width,
+      height: img.getBoundingClientRect().height,
+      rendering: getComputedStyle(img).imageRendering,
+    }));
+    assert.equal(spriteCheck.width, 128);
+    assert.equal(spriteCheck.height, 128);
+    assert.equal(spriteCheck.rendering, "pixelated");
+
+    // 16px tiny-read preview section exists and renders 32px + 16px images for every role
+    const tiny = body.getByTestId("gallery-tiny-read-preview");
+    await tiny.waitFor();
+    assert.equal(await tiny.locator(".sg-mock-tiny-item").count(), 8);
+    const imgSizes = await tiny.locator(".sg-mock-tiny-item").first().locator("img").evaluateAll((imgs) =>
+      imgs.map((img) => ({ w: img.getBoundingClientRect().width, h: img.getBoundingClientRect().height, r: getComputedStyle(img).imageRendering })),
+    );
+    assert.deepEqual(imgSizes, [
+      { w: 32, h: 32, r: "pixelated" },
+      { w: 16, h: 16, r: "pixelated" },
+    ]);
+
+    // Honest fallbacks: NO fake lint verdicts, NO new-art box without real art waiting, NO internal art notes
+    const panel = page.getByTestId("shell-v2-station-panel");
+    const text = await panel.innerText();
+    assert.doesNotMatch(text, /Reads fine|Hard to tell|Mixed up|New art that breaks a rule|Roach walk|Ask for a redraw|New art to check|Allow it|Keep it/);
+    assert.doesNotMatch(text, /canon brain-jar TV|CRT head|Hypnospace roach|H0 bust|fx layer hidden|S2 mechanical bust/);
+    assert.match(text, /Approved art only/);
+
+    // Plain role lines and current role names + DotGothic16 pixel font on cast names
+    const castEntries = await body.locator(".sg-mock-cast-item").evaluateAll((items) =>
+      items.map((item) => {
+        const nameEl = item.querySelector(".sg-mock-cast-name");
+        const noteEl = item.querySelector(".sg-mock-cast-note");
+        return {
+          name: nameEl?.textContent?.trim(),
+          note: noteEl?.textContent?.trim(),
+          font: nameEl ? getComputedStyle(nameEl).fontFamily : "",
+          weight: nameEl ? getComputedStyle(nameEl).fontWeight : "",
+        };
+      }),
+    );
+    assert.deepEqual(
+      castEntries.map(({ name, note }) => [name, note]),
+      [
+        ["Overlord", "Runs the squad"],
+        ["RiffBot", "Riffs on ideas"],
+        ["Bugs", "Catches what’s broken"],
+        ["Buddy", "Helps plan the lane"],
+        ["Lead", "Runs a feature lane"],
+        ["Worker", "Does one job and leaves"],
+        ["Claude guest", "Sits in Conference"],
+        ["Other guest", "Sits in Conference"],
+      ],
+    );
+    for (const entry of castEntries) {
+      assert.match(entry.font, /DotGothic16/);
+      assert.equal(entry.weight, "400");
+    }
+
+    // Verify local role default toggle still works
+    const firstDefaultBtn = body.locator(".sg-mock-cast-item").first().locator(".sg-mock-default-btn");
+    assert.equal(await firstDefaultBtn.getAttribute("aria-pressed"), "false");
+    await body.locator(".sg-mock-cast-item").first().hover(); // The control shows on hover or keyboard focus.
+    await firstDefaultBtn.click();
+    assert.equal(await firstDefaultBtn.getAttribute("aria-pressed"), "true");
+    assert.equal(await firstDefaultBtn.textContent(), "Default (local)");
+    await firstDefaultBtn.click();
+    assert.equal(await firstDefaultBtn.getAttribute("aria-pressed"), "false");
+
+    const others = body.locator(".sg-mock-cast-item").nth(1).locator(".sg-mock-default-btn");
+    await others.focus();
+    assert.equal(await others.evaluate((el) => getComputedStyle(el).clipPath), "none", "keyboard focus shows the control");
+    await others.blur();
+
+    // Toolbar asks fill the chat draft and never send. Each keeps what was already typed.
+    const draft = page.locator("#shell-v2-overlord-chat .composer textarea");
+    await panel.getByRole("button", { name: "Add to the cast", exact: true }).click();
+    await panel.getByText("Added to the Overlord chat draft. Nothing was sent.", { exact: true }).waitFor();
+    assert.match(await draft.inputValue(), /Add a new mascot to the cast[\s\S]*Already in the cast: Overlord, RiffBot[\s\S]*A face has to read at 16 pixels/);
+    await panel.getByRole("button", { name: "Check new art against this", exact: true }).click();
+    await page.waitForFunction(() => /Add a new mascot[\s\S]*Check new art against the Gallery[\s\S]*Art to check: $/.test(document.querySelector("#shell-v2-overlord-chat .composer textarea").value));
+    await draft.fill("");
+
+    // Real art waiting for a look shows up on the next visit, newest first; approved art does not.
+    artItems = [art("dock_lamp", "2026-12-20T08:00:00Z"), art("roach_walk", "2026-12-21T08:00:00Z"), art("old_crate", "2026-12-22T08:00:00Z", "PASS")];
+    await strip.getByRole("button", { name: "Darkroom", exact: true }).click();
+    await strip.getByRole("button", { name: "Gallery", exact: true }).click();
+    const fresh = body.getByTestId("gallery-new-art");
+    await fresh.locator("img").waitFor();
+    assert.match(await fresh.innerText(), /Roach Walk\s+Made for The yard\. Not looked at yet\.\s+1 more waiting in Darkroom\./);
+    assert.doesNotMatch(await panel.innerText(), /Reads fine|Hard to tell|Mixed up|breaks a rule/);
+    await panel.getByRole("button", { name: "Check new art against this", exact: true }).click();
+    await page.waitForFunction(() => /- Roach Walk \(art\/yard\/roach_walk\.png\)\n- Dock Lamp/.test(document.querySelector("#shell-v2-overlord-chat .composer textarea").value));
+    await draft.fill("");
+    await fresh.getByRole("button", { name: "Ask for a redraw", exact: true }).click();
+    await page.waitForFunction(() => /Ask for a redraw of Roach Walk[\s\S]*What is off: $/.test(document.querySelector("#shell-v2-overlord-chat .composer textarea").value));
+    await draft.fill("");
+    await draft.blur();
+
+    // Dark theme contrast + screenshot (explicitly ensure dark theme)
+    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+    await panel.getByRole("button", { name: "Dark", exact: true }).click();
+    await page.waitForTimeout(100);
+    await checkContrast(panel);
+    if (SHOTS_DIR) {
+      await page.screenshot({ path: join(SHOTS_DIR, "gallery-dark-1920x1040.png"), fullPage: false });
+    }
+
+    // Light theme toggle + contrast + screenshot
+    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+    await panel.getByRole("button", { name: "Light", exact: true }).click();
+    const firstLightSrc = await body.locator(".sg-mock-cast-item").first().locator("img").getAttribute("src");
+    assert.match(firstLightSrc ?? "", /-light\.png$/);
+    await page.waitForTimeout(100);
+    await checkContrast(panel);
+    if (SHOTS_DIR) {
+      await page.screenshot({ path: join(SHOTS_DIR, "gallery-light-1920x1040.png"), fullPage: false });
+    }
+
+    // Plain mode fallback screenshot
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = "dark";
+      document.documentElement.dataset.plain = "1";
+    });
+    await panel.getByRole("button", { name: "Dark", exact: true }).click();
+    await checkContrast(panel);
+    if (SHOTS_DIR) {
+      await page.screenshot({ path: join(SHOTS_DIR, "gallery-plain-1920x1040.png"), fullPage: false });
+    }
+
+    // "Keep it": a failed save says so and keeps the piece; a double click saves once and moves on.
+    const keep = fresh.getByRole("button", { name: "Keep it", exact: true });
+    await keep.click();
+    await fresh.getByRole("alert").getByText("Disk is full", { exact: true }).waitFor();
+    assert.match(await fresh.innerText(), /Roach Walk/);
+    failStatus = false;
+    await keep.evaluate((button) => { button.click(); button.click(); });
+    await fresh.getByText("Dock Lamp", { exact: true }).waitFor();
+    assert.equal(statusPosts.length, 2);
+    assert.deepEqual([statusPosts[1].path, statusPosts[1].source, statusPosts[1].verdict], ["art/yard/roach_walk.png", "generated", "PASS"]);
+    await keep.click();
+    await fresh.waitFor({ state: "detached" });
+    assert.deepEqual(inputPosts, [], "Gallery never sends to an agent by itself");
+
+    // Skin OFF restores original Gallery layout cleanly
+    await page.evaluate(() => {
+      delete document.documentElement.dataset.plain;
+      delete document.documentElement.dataset.skin;
+      localStorage.setItem("vs.skin", "off");
+      window.dispatchEvent(new Event("vs:skin-changed"));
+    });
+    await body.getByRole("heading", { name: "Concept: coming later" }).waitFor();
+    assert.equal(await body.locator(".sg-mock-cast-item").count(), 0);
+    assert.equal(await body.getByTestId("gallery-tiny-read-preview").count(), 0);
+
+    assert.deepEqual(pageErrors, []);
+  });
+});

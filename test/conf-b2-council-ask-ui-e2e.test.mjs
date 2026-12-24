@@ -77,7 +77,7 @@ const VIEWPORTS = [
 /** Open a page with council routes mocked. `post` decides the reply of POST /council/ask. */
 async function open(vp, extra, theme, post, agentId = "demo-hub-riff", seatList = async () => SEATS) {
   const context = await browser.newContext({ viewport: vp, colorScheme: theme, ...extra });
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
   const page = await context.newPage();
   const calls = { seats: 0, asks: 0, posts: [] };
   const stored = [];

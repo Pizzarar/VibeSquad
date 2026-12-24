@@ -23,7 +23,7 @@ async function open(t, openPage, baseUrl, url, viewport) {
   const { page } = await openPage({
     contextOptions: { viewport },
     initScript: `
-      localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
+      localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
       window.EventSource = class { constructor() { window.emitRunner = e => this.onmessage({ data: JSON.stringify(e) });
         setTimeout(() => { this.onopen(); window.emitRunner({ kind: "roster", agents: [${JSON.stringify(agent)}] }); }, 0); } close() {} };
     `,
@@ -106,36 +106,25 @@ test("L1 cockpit columns: 25% chat default, draggable dividers, saved per device
       assert.equal(await val(page, "Overlord chat width"), 900, "the saved width comes back when there is room");
     });
     for (const [name, url] of [["station", stationUrl], ["build", "/?team=vibesquad&focus=1"]]) {
-      await t.test(`1440x900 ${name}: transcript gets half the rail, each decision renders once`, async () => {
+      await t.test(`1440x900 ${name}: transcript gets half the rail, no Needs-you list in rail, chat jumps to Decide`, async () => {
         const page = await open(t, openPage, baseUrl, url, { width: 1440, height: 900 });
         const rail = page.getByTestId("shell-v2-right-stack");
-        await rail.getByRole("region", { name: "Needs you" }).waitFor();
-        await rail.locator(".timeline .tl-assistant").first().waitFor();
+        const tl = rail.locator(".timeline");
+        await tl.locator(".tl-assistant").first().waitFor();
         await page.waitForTimeout(300);
         const { rail: railH, transcript } = await page.evaluate(() => ({
           rail: document.querySelector(".shell-v2-right-stack").getBoundingClientRect().height,
           transcript: document.querySelector(".shell-v2-right-stack .timeline").getBoundingClientRect().height }));
-        assert.ok(transcript >= railH / 2, `${name}: transcript ${transcript}px of ${railH}px rail; list ${await rail.getByRole("list", { name: "Open decisions" }).evaluate(u => u.parentElement.getBoundingClientRect().height)}`);
+        assert.ok(transcript >= railH / 2, `${name}: transcript ${transcript}px of ${railH}px rail`);
         assert.equal(await page.getByTestId("decision-sticky-stack").count(), 0);
-        // The Needs you list has visible rows (at least two folded rows, about 80px), not just a header.
-        const list = await rail.getByRole("list", { name: "Open decisions" }).evaluate(ul => { const body = ul.parentElement.getBoundingClientRect();
-          return { body: body.height, rows: [...ul.children].filter(li => { const r = li.getBoundingClientRect(), b = ul.parentElement.getBoundingClientRect();
-            return r.height > 0 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; }).length }; });
-        assert.ok(list.body >= 80, `${name}: Needs you list is ${list.body}px tall`);
-        assert.ok(list.rows >= 2, `${name}: ${list.rows} Needs you rows fully visible`);
         if (name === "build") {
           const strip = page.getByTestId("shell-v2-build-timeline");
           await strip.waitFor();
           assert.equal(await strip.getByText("Needs you", { exact: true }).count(), 0, "no generic Needs you label on the tiles");
           assert.equal(await strip.getByText(items[0].ask, { exact: true }).count() + await strip.getByText(items[1].ask, { exact: true }).count(), 2, "each gated Decision Desk tile shows its own ask");
           assert.equal(await strip.getByText(chatAsk).count(), 0, "chat decisions have no strip tile");
+          assert.equal(await page.getByTestId("shell-v2-build-needs").locator("li").count(), 0);
         }
-        for (const ask of [chatAsk, items[0].ask, items[1].ask]) {
-          const n = await page.getByText(ask, { exact: true }).evaluateAll(els => els.filter(e => e.getClientRects().length).length);
-          const tile = name === "build" && ask !== chatAsk ? 1 : 0; // the Build strip tile names its decision; the rail row is the other
-          assert.equal(n, 1 + tile, `${name}: "${ask}" shown ${n} times`);
-        }
-        if (name === "build") assert.equal(await page.getByTestId("shell-v2-build-needs").locator("li").count(), 0);
         // Follow output is in view and clickable without scrolling the rail; it never covers the last message.
         await page.evaluate(() => { document.querySelector(".shell-v2-right-stack .timeline").scrollTop = 0; });
         const follow = rail.getByTestId("tl-jump-bottom");
@@ -147,27 +136,20 @@ test("L1 cockpit columns: 25% chat default, draggable dividers, saved per device
         assert.deepEqual(hit, { inRail: true, reachable: true, railScroll: 0, coversTimeline: false }, `${name}: Follow output ${JSON.stringify(hit)}`);
         await follow.click();
         await follow.waitFor({ state: "detached" });
-        // An opened row shows every answer button once its list is scrolled; none is cut off.
-        const openRow = rail.getByRole("list", { name: "Open decisions" }).getByRole("button", { name: items[0].ask });
-        await openRow.click();
-        for (const label of ["Ship it", "Hold"]) {
-          const b = rail.getByRole("group", { name: items[0].ask }).getByRole("button", { name: label, exact: true });
-          await b.evaluate(el => el.scrollIntoView({ block: "nearest" }));
-          const fit = await b.evaluate(el => { const r = el.getBoundingClientRect(), body = el.closest(".shell-v2-right-disclosure-body").getBoundingClientRect();
-            return r.top >= body.top - 1 && r.bottom <= body.bottom + 1 && r.height >= 24; });
-          assert.ok(fit, `${name}: "${label}" is fully inside the Needs you list once scrolled to`);
-        }
-        // Every option of every decision can be reached by scrolling the Needs you list.
-        const hold = rail.getByRole("button", { name: "Hold" }).first();
-        await hold.scrollIntoViewIfNeeded();
-        assert.ok(await hold.isVisible());
-        await rail.getByRole("list", { name: "Open decisions" }).getByRole("button", { name: chatAsk }).click();
-        const more = rail.getByTestId("decision-more");
-        await more.scrollIntoViewIfNeeded();
-        await more.click();
-        const alt = rail.getByRole("button", { name: "Re-slice s0 into smaller reviewable pieces" });
-        await alt.scrollIntoViewIfNeeded();
-        assert.ok(await alt.isVisible(), "the chat decision keeps its alternatives");
+        // One Decide: no rail Needs-you list or inline answer buttons; chat ask jumps to Decide where its options live.
+        assert.equal(await rail.getByRole("region", { name: "Needs you" }).count(), 0, `${name}: no Needs-you region in right rail`);
+        assert.equal(await rail.getByRole("list", { name: "Open decisions" }).count(), 0, `${name}: no Needs-you list in right rail`);
+        assert.equal(await rail.getByTestId("decision-more").count(), 0, `${name}: no decision-more outside Decide`);
+        assert.equal(await rail.getByTestId("decision-do").count(), 0, `${name}: no decision-do outside Decide`);
+        await tl.evaluate(el => { el.scrollTop = 0; });
+        const chatCard = rail.getByTestId("decision-card-inline").filter({ hasText: chatAsk });
+        await chatCard.waitFor();
+        const chatAskId = await chatCard.getAttribute("data-ask-id");
+        await chatCard.getByTestId(`decision-jump-${chatAskId}`).click();
+        await page.getByTestId("boring-decision-desk").waitFor();
+        await page.locator(`[data-ask-id="${chatAskId}"][data-targeted="true"]`).waitFor();
+        const alt = page.getByRole("button", { name: /Re-slice s0 into smaller reviewable pieces/ });
+        assert.ok(await alt.isVisible(), "Decide shows the chat decision's alternatives");
       });
     }
   });

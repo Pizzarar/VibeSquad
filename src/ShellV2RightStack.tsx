@@ -1,4 +1,4 @@
-import { type MouseEvent, type ReactNode, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type MouseEvent, type ReactNode, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { needsYouReason, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
 import { AgentDrawer } from "./AgentDrawer";
@@ -27,9 +27,13 @@ import { resolveRightChatTarget } from "./skyZonesLogic";
 import type { TeamView } from "./teams";
 import { derived, subscribeTree } from "./ui";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
+import { useSkin } from "./useSkin";
+import { useRunnerLink } from "./WorkingSignal";
+import { liveRunning } from "./workingSignalLogic";
 import { getOneChatArmed, oneChatFoldOn, setOneChatChip, useOneChatArmed, type OneChatChip } from "./oneChatPrefill";
 import { useOneChatReceipts } from "./oneChatReceipts";
 import { focusOneChat } from "./prefillOverlordChat";
+import { MockChatContext, readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
 import "./shellV2RightStack.css";
 import "./shellV2Chat.css";
 
@@ -400,6 +404,27 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
 }) {
   const items = useOpenDecisions();
   const refreshError = useDecisionRefreshError();
+  const skinOn = useSkin();
+  const link = useRunnerLink();
+  const [chatFull, setChatFull] = useState(false);
+  const [trafficSlot, setTrafficSlot] = useState<HTMLElement | null>(null);
+  const mockChat = useMemo(() => skinOn ? { trafficSlot } : null, [skinOn, trafficSlot]);
+  // Full size / Back to side: the text wraps differently, so the reader's place is kept by message, not by pixels.
+  const chatSpot = useRef<ChatScrollSpot>(null);
+  const settledAt = useRef<number | null>(null);
+  const chatList = () => stack.current?.querySelector<HTMLElement>(".shell-v2-right-chat .timeline");
+  function toggleChatFull() {
+    const list = chatList();
+    // Not scrolled since the last switch: keep the place from before it (a full-size chat may be too short to scroll at all).
+    if (!list || settledAt.current !== list.scrollTop) chatSpot.current = readChatSpot(list);
+    if (!chatFull) setChatClosed(false);
+    setChatFull(!chatFull);
+  }
+  useLayoutEffect(() => {
+    const list = chatList();
+    restoreChatSpot(list, chatSpot.current);
+    settledAt.current = list?.scrollTop ?? null;
+  }, [chatFull]);
   const [ready, setReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [chatClosed, setChatClosed] = useState(false);
@@ -454,6 +479,12 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const noteFallback = target.kind !== "project-overlord" && target.note !== null;
   const laneCount = chatView?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
   const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
+  const workingCount = projectId === null
+    ? views.reduce((sum, item) => sum + liveRunning(item.running, link), 0)
+    : liveRunning(chatView?.running ?? 0, link);
+  const workingAgentsLabel = link === "up"
+    ? `${workingCount} ${workingCount === 1 ? "agent" : "agents"} working`
+    : "";
   const chatLabel = !overlord ? "Chat" : target.kind === "project-overlord" ? "Overlord chat" : `${target.label.split(" · ")[0]} chat`;
   const bugs = quickBugsPinForSquad(view);
   const role = useDeviceRole();
@@ -480,7 +511,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   // One number: the Decide badge's (every surface shows the published portfolio total). The rail lists this project's rows
   // and says how many more wait in other lanes and projects; the two always add up to the badge.
   const published = usePublishedAttention();
-  const decisionCount = canDecide && published ? Math.max(listed, published.total) : listed;
+  const decisionCount = canDecide && published ? Math.max(listed, published.total ?? 0) : listed;
   const moreElsewhere = decisionCount - listed;
   const extraTip = otherCards.length ? ` (including ${otherCards.length} attention, blocked or proposal row${otherCards.length === 1 ? "" : "s"})` : "";
   const showNeeds = needsOpen ?? (decisionCount > 0 || !!sweepResult || !!catchUpResult);
@@ -608,7 +639,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   }, []);
 
   return (
-    <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
+    <aside ref={stack} className="shell-v2-right-stack" data-compact={compact || undefined} data-chat-full={skinOn && chatFull ? "true" : undefined} aria-label="Cockpit right stack" data-testid="shell-v2-right-stack">
       <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded} data-chat-label={chatLabel}
         aria-describedby={canDecide && decisionCount > 0 ? toggleCountId : undefined}
         onClick={() => setExpanded(value => !value)}>
@@ -617,67 +648,50 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
         {canDecide && decisionCount > 0 && <span id={toggleCountId} className="shell-v2-right-toggle-count" title={`${decisionCount} waiting`}>
           {decisionCount}<span className="shell-v2-right-toggle-waiting"> waiting</span></span>}
       </button>
-      {(showPanels || compact) && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels" data-decision-open={decisionOpen || undefined} data-more-open={(cockpit && !!more && showNeeds && moreOpen) || undefined}>
-        {showPanels && canDecide && !collapsed && <section aria-label="Needs you" data-expanded={needsExpanded || undefined}>
-          <header>
-            <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showNeeds}
-              aria-controls={needsId} onClick={() => setNeedsOpen(!showNeeds)}>
-              <span className="shell-v2-right-chevron" aria-hidden="true" />Needs you{decisionCount > 0 && <span className="shell-v2-right-count" title={"The portfolio Decide total: " + listed + " listed here" + extraTip + (moreElsewhere > 0 ? ", plus " + moreElsewhere + " more in other lanes and projects (see the Decision Desk link below)" : "") + "." + (hubFallback ? " This project has no Overlord, so open asks in the hub chat shown here are not counted." : "")}>{decisionCount}</span>}
-            </button></h2>
-            {decisionCount > 0 && <button type="button" className="shell-v2-right-expand" aria-pressed={needsExpanded}
-              onClick={() => setNeedsExpanded(value => !value)}>{needsExpanded ? "Collapse" : "Expand"}</button>}
-            {cockpit && more && showNeeds && <button type="button" className="shell-v2-right-expand" data-testid="needs-you-more-toggle" aria-expanded={moreOpen}
-              aria-controls={`${needsId}-more`} onClick={() => setMoreOpen(value => !value)}>More</button>}
-          </header>
-          {refreshError && <p role="alert">Could not refresh decisions. <button type="button" onClick={() => void refreshDecisions()}>Retry</button></p>}
-          <div id={needsId} ref={listBody} className="shell-v2-right-disclosure-body" hidden={!showNeeds}>
-            {sweepResult && <SweepResultCard result={sweepResult} headingRef={resultHeading} onClose={() => setSweepResult(null)} />}
-            {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={resultHeading} onClose={() => setCatchUpResult(null)} />}
-            {decisionCount > 0 ? <>
-              {listed > 0 && <ul aria-label="Open decisions">
-                {overlord && openChatOffers.map(offer => <RailChatDecision key={offer.id} offer={offer} defaultOpen={listed === 1} reveal={reveal}>
-                  <ChatDecisionContext.Provider value={{ hasHeader: true }}>
-                    <DecisionCard agentId={overlord.id} offer={offer} variant="pin" />
-                  </ChatDecisionContext.Provider>
-                </RailChatDecision>)}
-                {shownDecisions.map(item => <DecisionRow key={item.id} item={item} defaultOpen={listed === 1} reveal={reveal} chatReady={chatReady} onDecide={onDecide} results={ownerResults} />)}
-                {otherCards.map(card => <NeedCard key={card.id} card={card} reveal={reveal}
-                  onOpen={openExtraNeed} onAttention={openAttention} onLane={openNeedLane && projectId ? laneId => openNeedLane(projectId, laneId) : undefined}
-                  onApprove={proposal && card.kind === "proposal" ? () => setApproving(true) : undefined} />)}
-              </ul>}
-              {moreElsewhere > 0 && <p className="shell-v2-right-elsewhere" data-testid="needs-you-elsewhere">
-                <a href="?view=decisions" onClick={decideClick(onDecide)}>{moreElsewhere} more in other lanes/projects → Decision Desk</a></p>}
-              {moreDecisions > 0 && <p><button type="button" className="shell-v2-right-show-more" onClick={() => revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id)}>{moreDecisions} more</button></p>}
-            </> : !refreshError && <p role="status">{ready ? "No open decisions." : "Loading decisions…"}</p>}
-          </div>
-          {showNeeds && below > 0 && <button type="button" className="shell-v2-right-more-below" data-testid="needs-you-more-below"
-            onClick={() => {
-              if (moreDecisions > 0) return revealAll(decisions[RIGHT_STACK_DECISION_LIMIT]?.id);
-              listBody.current?.scrollBy({ top: Math.max(40, listBody.current.clientHeight - 24), behavior: "smooth" });
-            }}>
-            +{below} more <span aria-hidden="true">↓</span></button>}
-          {cockpit && more && showNeeds && moreOpen && <div id={`${needsId}-more`} className="shell-v2-right-more-body" data-testid="needs-you-more">{more}</div>}
-        </section>}
-        {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} decisionOpen={decisionOpen} openBugs={bugs && view && (
+      {(showPanels || compact) && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels">
+        {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} decisionOpen={false} openBugs={bugs && view && (
           <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>
         )} />}
-        <section id="shell-v2-overlord-chat" className="shell-v2-right-chat-panel" aria-label={overlord ? chatLabel : "Chat"}>
-          <header>
-            <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />{isOverlord || !overlord ? "Overlord" : "Chat"}</h2>
-            {target.kind === "hub-overlord" && hubFallback && <span className="shell-v2-right-chat-lanes" data-wrap title="This project has no running Overlord, so you are talking to the hub Overlord. Messages here go to the hub, not to this project.">hub chat · this project has no Overlord</span>}
-            {overlord && !isOverlord && <span className="shell-v2-right-chat-lanes" data-wrap title="The hub Overlord isn't running, so this chat goes to the lead named in the To line.">{target.label}</span>}
-            {isOverlord && !hubFallback && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
-            {overlord && <button type="button" aria-expanded={!chatClosed} onClick={() => setChatClosed(value => !value)}>
-              {chatClosed ? "Expand chat" : "Minimize chat"}
-            </button>}
-          </header>
+        <section id="shell-v2-overlord-chat" className={skinOn ? "shell-v2-right-chat-panel mock-win" : "shell-v2-right-chat-panel"} aria-label={overlord ? chatLabel : "Chat"}>
+          {skinOn ? (
+            <header className="mock-vbar shell-v2-mock-vbar" data-testid="shell-v2-chat-vbar">
+              <h2 className="mock-px">{isOverlord || !overlord ? "Overlord" : "Chat"}</h2>
+              {target.kind === "hub-overlord" && hubFallback && <span className="shell-v2-right-chat-lanes" data-wrap title="This project has no running Overlord, so you are talking to the hub Overlord. Messages here go to the hub, not to this project.">hub chat · no Overlord</span>}
+              {overlord && !isOverlord && <span className="shell-v2-right-chat-lanes" data-wrap title="The hub Overlord isn't running, so this chat goes to the lead named in the To line.">{target.label}</span>}
+              {isOverlord && !hubFallback && workingAgentsLabel && <span className="shell-v2-right-chat-lanes" title={`${workingAgentsLabel} · ${directingLanes}`}>{workingAgentsLabel}</span>}
+              <button
+                type="button"
+                className="mock-t shell-v2-chat-full-btn"
+                data-testid="shell-v2-chat-full-toggle"
+                aria-pressed={chatFull}
+                onClick={toggleChatFull}
+              >
+                {chatFull ? "Back to side" : "Full size"}
+              </button>
+              <span className="mock-win-btns" aria-hidden="true">
+                <span className="mock-win-btn-min" />
+                <span className="mock-win-btn-max" />
+                <span className="mock-win-btn-close" />
+              </span>
+            </header>
+          ) : (
+            <header>
+              <h2><img src={bustUrl("overlord")} alt="" width={20} height={20} />{isOverlord || !overlord ? "Overlord" : "Chat"}</h2>
+              {target.kind === "hub-overlord" && hubFallback && <span className="shell-v2-right-chat-lanes" data-wrap title="This project has no running Overlord, so you are talking to the hub Overlord. Messages here go to the hub, not to this project.">hub chat · this project has no Overlord</span>}
+              {overlord && !isOverlord && <span className="shell-v2-right-chat-lanes" data-wrap title="The hub Overlord isn't running, so this chat goes to the lead named in the To line.">{target.label}</span>}
+              {isOverlord && !hubFallback && <span className="shell-v2-right-chat-lanes" title={directingLanes}>{directingLanes}</span>}
+              {overlord && <button type="button" aria-expanded={!chatClosed} onClick={() => setChatClosed(value => !value)}>
+                {chatClosed ? "Expand chat" : "Minimize chat"}
+              </button>}
+            </header>
+          )}
           {overlord
             ? <>
               <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>
               {(compact || chatClosed) && <LatestReceipt chatId={overlord.id} />}
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
-                <AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
-                  chatOnly pinDecisions compactOverlordChat decisionsInRail={!hubFallback} compactTarget={isOverlord ? undefined : target.label}
+                <MockChatContext.Provider value={mockChat}><AgentDrawer key={overlord.id} agent={overlord} onClose={() => setChatClosed(true)}
+                  chatOnly pinDecisions compactOverlordChat decisionsInRail={skinOn || !hubFallback} compactTarget={isOverlord ? undefined : target.label}
                   onSuccessor={onSuccessor ? (profileName, draft) => {
                     // A picked provider switches in place; without one, the Classic dialog asks which.
                     const lead = chatView?.members.find(m => m.agent.id === overlord.id);
@@ -685,13 +699,14 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
                     else onSuccessor(overlord.id, profileName, draft);
                   } : undefined}
                   onChatDecisions={noteChatDecisions}
-                  composerPrompts={canDecide && (
+                  composerPrompts={(canDecide || skinOn) && (
                     <div className="shell-v2-right-prompts" role="group" aria-label={isOverlord ? "Overlord prompts" : "Chat prompts"}>
-                      {overlordPrompts.map(([label, prompt]) => <button type="button" key={label} title={prompt}
+                      {canDecide && overlordPrompts.map(([label, prompt]) => <button type="button" key={label} title={prompt}
                         onClick={() => addOverlordPrompt(overlord.id, prompt)}>{label}</button>)}
+                      {skinOn && <span className="shell-v2-right-traffic-slot" ref={setTrafficSlot} />}
                     </div>
                   )}
-                />
+                /></MockChatContext.Provider>
               </div></>
             : <div role="status" className="shell-v2-right-chat-none" data-testid="shell-v2-right-chat-none">
               <p>To: <strong>nobody</strong> — hub Overlord isn't running and no lead is live, so there is no one to message.</p>

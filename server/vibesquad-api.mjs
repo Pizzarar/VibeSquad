@@ -2107,7 +2107,10 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   const status = st >= 400 && st < 500 ? st : e instanceof SyntaxError ? 400 : ours && fallback < 500 ? fallback : 0;
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
   const body = { ok: false, error: String(e?.message ?? e) };
-  if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE", "TEAM_ASLEEP"].includes(e?.code)) body.code = e.code;
+  if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE", "TEAM_ASLEEP", "HOLD_CHANGED", "NOT_HELD"].includes(e?.code)) {
+    body.code = e.code;
+    if (e.hold) body.hold = e.hold; // the hold as it is now, so a refused Resume can show it
+  }
   if (!res.headersSent) sendFor(req, res, status, body, rootDir);
   return true;
 }

@@ -40,22 +40,29 @@ export function applyControls(
 
 const CAP_LABELS: Record<string, (n: number) => string> = {
   maxUnits: (n) => `${n} ${n === 1 ? "unit" : "units"}`,
-  maxUsd: (n) => `up to $${n.toLocaleString("en-US")}`,
+  maxUsd: (n) => `up to $${n.toLocaleString("en-US", { maximumFractionDigits: 20 })}`,
   maxTokens: (n) => `${compact(n)} tok`,
   maxMinutes: (n) => `${n} min`,
 };
 function compact(n: number) {
-  return n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${+(n / 1e3).toFixed(1)}k` : String(n);
+  if (n >= 1e6 && n % 1e5 === 0) return `${+(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3 && n % 100 === 0) return `${+(n / 1e3).toFixed(1)}k`;
+  return n.toLocaleString("en-US", { maximumFractionDigits: 20 });
 }
+
+const isShownInCapsText = (limit: Record<string, number> | undefined, key: string): boolean => {
+  if (!(key in CAP_LABELS) || !limit || typeof limit !== "object") return false;
+  const value = limit[key];
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+};
 
 /** Display-only caps from the existing promise.spendingLimit; unknown keys are ignored. */
 export function capsText(promise: ApplyProposal["promise"]): string[] {
   const limit = promise?.spendingLimit;
   if (!limit || typeof limit !== "object") return [];
-  return Object.keys(CAP_LABELS).flatMap((key) => {
-    const value = limit[key];
-    return typeof value === "number" && Number.isFinite(value) && value > 0 ? [CAP_LABELS[key](value)] : [];
-  });
+  return Object.keys(CAP_LABELS).flatMap((key) =>
+    isShownInCapsText(limit, key) ? [CAP_LABELS[key](limit[key])] : [],
+  );
 }
 
 export const DISPLAY_CAP = 240;
@@ -310,7 +317,9 @@ export function promiseTerms(p: ApplyProposal): { label: string; value: string }
   const f = fieldsOf(p, capKeys(p.promise));
   const rows = [["Target SHA", f.target], ["Kind", f.kind], ["Direction", f.direction], ["Curiosity", f.curiosity], ["Accountable lead", f.accountableLead],
     ["Acceptance scene", f.acceptanceScene], ["Completion condition", f.completionCondition], ["Experiment", f.experiment], ["Deadline", f.deadline]];
-  for (const k of capKeys(p.promise)) rows.push([`Cap ${k}`, f[`cap:${k}`]]);
+  for (const k of capKeys(p.promise)) {
+    if (!isShownInCapsText(p.promise?.spendingLimit, k)) rows.push([`Cap ${k}`, f[`cap:${k}`]]);
+  }
   // Each correction is its own row with its revision, whole: a valid correction is never cut or dropped.
   const out = rows.filter(([, value]) => value !== "").map(([label, value]) => ({ label, value: clip(value, DIRECTION_CAP) }));
   for (const c of p.corrections ?? []) out.push({ label: `Correction r${c.revision}`, value: text(c.text) });

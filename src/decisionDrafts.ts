@@ -100,6 +100,7 @@ export function draftTypedText(d: StagedChoice | undefined): string {
 }
 /** Asks whose typed draft outlived the ask (kept, with a notice). Cleared when the ask comes back. */
 const orphaned = new Set<string>();
+let lastOpenIds: ReadonlySet<string> = new Set();
 const goneNoticeId = (id: string) => `gone:${id}`;
 /** "No longer open" notice for a draft whose ask left the feed (the feed does not say it was answered, so this never does). */
 export function goneDraftText(ask: string, answer: string, typed: boolean): string {
@@ -108,12 +109,24 @@ export function goneDraftText(ask: string, answer: string, typed: boolean): stri
     : `No longer open, your pick was dropped: ${ask} · ${answer}`;
 }
 /**
+ * Mark a draft whose send was rejected as "unknown or closed decision id" and is absent from the refreshed feed.
+ * Keeps the draft in memory as an orphan and emits a single readable "no longer open" notice right away.
+ */
+export function markDraftGone(id: string, ask: string, answer: string): void {
+  if (!(id in draftState.drafts)) return;
+  orphaned.add(id);
+  const stale = notices.find((n) => n.id === id);
+  if (stale) dismissAnswerNotice(stale.key);
+  pushAnswerNotice(goneNoticeId(id), goneDraftText(ask, answer, true), "warn", undefined, { savedDraft: true });
+}
+/**
  * After a good load: drafts for asks that left the feed. Never silent (H1): a draft holding typed text stays in the store
  * (so it is back if the ask returns) and a notice shows the text with a Close; a pick with no text is dropped, and a
  * notice says so. A lean the app staged by itself (never touched by the owner) is dropped without a notice. An ask in a send is left alone (its send clears it). `describe` gives the ask and the answer wording.
  * An answer this app delivered clears its draft first (dispatchAnswerBatch), so it never reaches here.
  */
 export function pruneDecisionDrafts(openIds: ReadonlySet<string>, describe?: (id: string, d: StagedChoice) => { ask: string; answer: string }): void {
+  lastOpenIds = openIds;
   for (const id of [...orphaned]) {
     if (!openIds.has(id)) continue;
     orphaned.delete(id);
@@ -129,7 +142,7 @@ export function pruneDecisionDrafts(openIds: ReadonlySet<string>, describe?: (id
     const what = describe?.(id, d) ?? { ask: id, answer: typed || d.choice };
     if (typed) orphaned.add(id);
     else drop.push(id);
-    pushAnswerNotice(goneNoticeId(id), goneDraftText(what.ask, what.answer, Boolean(typed)));
+    pushAnswerNotice(goneNoticeId(id), goneDraftText(what.ask, what.answer, Boolean(typed)), "warn", undefined, typed ? { savedDraft: true } : undefined);
   }
   if (drop.length) clearDecisionDrafts(drop);
 }
@@ -204,18 +217,64 @@ export function notSentText(ask: string, answer: string, reason?: string): strin
   return `Not sent, ${reason && reason !== "already answered" ? `already answered (${reason})` : "already answered"}: ${ask} · ${answer}`;
 }
 /** `ok`: a confirmation ("Sent 1 answer: …"); `warn`: something the owner must see (not sent, no longer open). */
-export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn" };
+export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" | "warn"; askIds?: readonly string[]; savedDraft?: boolean };
 let notices: readonly AnswerNotice[] = [];
 let noticeSeq = 0;
 const noticeSubs = new Set<() => void>();
 const setNotices = (next: readonly AnswerNotice[]) => { notices = next; noticeSubs.forEach((f) => f()); };
 /** Keep a notice about an ask's answer on screen after its row is gone, until the owner closes it. One per id. */
-export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn"): void {
-  setNotices([...notices.filter((n) => n.id !== id), { key: ++noticeSeq, id, text, tone }]);
+export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn", askIds?: readonly string[], opts?: { savedDraft?: boolean }): void {
+  const entry: AnswerNotice = {
+    key: ++noticeSeq,
+    id,
+    text,
+    tone,
+    ...(askIds && askIds.length > 0 ? { askIds: [...new Set(askIds)] } : {}),
+    ...(opts?.savedDraft ? { savedDraft: true } : {}),
+  };
+  setNotices([...notices.filter((n) => n.id !== id), entry]);
+}
+/** Remove warning notices for asks that have since been delivered or dismissed; multi-ask notices stay until all are resolved. */
+export function clearAnswerNoticesForAsks(ids: Iterable<string>): void {
+  const resolved = new Set(ids);
+  if (resolved.size === 0 || notices.length === 0) return;
+  let changed = false;
+  const next: AnswerNotice[] = [];
+  for (const n of notices) {
+    if (n.tone !== "warn") { next.push(n); continue; }
+    const goneId = n.id.startsWith("gone:") ? n.id.slice(5) : null;
+    if (resolved.has(n.id) || (goneId !== null && resolved.has(goneId))) {
+      shownNotices.delete(n.key);
+      changed = true;
+      continue;
+    }
+    if (n.askIds && n.askIds.length > 0) {
+      const remaining = n.askIds.filter((id) => !resolved.has(id));
+      if (remaining.length === 0) {
+        shownNotices.delete(n.key);
+        changed = true;
+        continue;
+      }
+      if (remaining.length !== n.askIds.length) {
+        next.push({ ...n, askIds: remaining });
+        changed = true;
+        continue;
+      }
+    }
+    next.push(n);
+  }
+  if (changed) setNotices(next);
 }
 export function dismissAnswerNotice(key: number): void {
+  const target = notices.find((n) => n.key === key);
   shownNotices.delete(key);
   setNotices(notices.filter((n) => n.key !== key));
+  if (target && target.id.startsWith("gone:")) {
+    const askId = target.id.slice(5);
+    if (orphaned.has(askId) && !lastOpenIds.has(askId) && !draftState.locked.has(askId)) {
+      clearDecisionDrafts([askId]);
+    }
+  }
 }
 /** Notices some list has already put on screen: a list mounting later (a dock taking over) does not treat them as new. */
 const shownNotices = new Set<number>();
@@ -230,6 +289,74 @@ export function useAnswerNotices(): readonly AnswerNotice[] {
   return useSyncExternalStore((f) => { noticeSubs.add(f); return () => void noticeSubs.delete(f); }, getAnswerNotices, getAnswerNotices);
 }
 
+// ---- Batch "Note to all" (in memory only, shared across Decide mounts) ------------------------------------------------
+let noteDraft = "";
+const noteSubs = new Set<() => void>();
+export const getDecisionNote = (): string => noteDraft;
+export function setDecisionNote(next: string): void {
+  if (next === noteDraft) return;
+  noteDraft = next;
+  for (const f of noteSubs) f();
+}
+export function useDecisionNote(): string {
+  return useSyncExternalStore((f) => { noteSubs.add(f); return () => void noteSubs.delete(f); }, getDecisionNote, getDecisionNote);
+}
+
+// ---- Chat ask reply drafts (canonical ask id, shared across mounts; never pruned by logged-decision refresh) ----------
+let chatDrafts: Record<string, string> = {};
+const chatDraftSubs = new Set<() => void>();
+const emitChatDrafts = () => chatDraftSubs.forEach((f) => f());
+const subscribeChatDrafts = (f: () => void) => { chatDraftSubs.add(f); return () => void chatDraftSubs.delete(f); };
+
+export const getChatAskDraft = (id: string): string => chatDrafts[id] ?? "";
+export function useChatAskDraft(id: string): string {
+  return useSyncExternalStore(subscribeChatDrafts, () => chatDrafts[id] ?? "", () => "");
+}
+export function setChatAskDraft(id: string, text: string): void {
+  if (!id) return;
+  const prev = chatDrafts[id] ?? "";
+  if (prev === text) return;
+  const next = { ...chatDrafts };
+  if (text) next[id] = text;
+  else delete next[id];
+  chatDrafts = next;
+  emitChatDrafts();
+}
+export function clearChatAskDraft(id: string): void {
+  if (!(id in chatDrafts)) return;
+  const next = { ...chatDrafts };
+  delete next[id];
+  chatDrafts = next;
+  emitChatDrafts();
+}
+/**
+ * Migrate any saved draft stored under a legacy unscoped `decision:*:...` id to its canonical scoped id ONLY when
+ * exactly one open ask shares that legacy id. Ambiguous (2+ projects) or closed legacy drafts stay untouched so a saved
+ * draft never vanishes or moves to another ask.
+ */
+export function migrateLegacyChatAskDrafts(openAsks: readonly { id: string; legacyId?: string }[]): void {
+  const byLegacy = new Map<string, Set<string>>();
+  for (const ask of openAsks) {
+    if (!ask.legacyId || ask.legacyId === ask.id) continue;
+    const set = byLegacy.get(ask.legacyId) ?? new Set<string>();
+    set.add(ask.id);
+    byLegacy.set(ask.legacyId, set);
+  }
+  let next: Record<string, string> | null = null;
+  for (const [legacyId, matches] of byLegacy) {
+    if (!(legacyId in chatDrafts) || matches.size !== 1) continue;
+    const [canonicalId] = matches;
+    if (canonicalId in chatDrafts) continue;
+    next ??= { ...chatDrafts };
+    next[canonicalId] = next[legacyId];
+    delete next[legacyId];
+  }
+  if (next) {
+    chatDrafts = next;
+    emitChatDrafts();
+  }
+}
+
 export function resetDecisionDraftsForTest(): void {
   draftState = { drafts: {}, locked: new Set(), undoable: new Set() };
   lockHolders.clear();
@@ -239,5 +366,8 @@ export function resetDecisionDraftsForTest(): void {
   notices = [];
   shownNotices.clear();
   orphaned.clear();
+  lastOpenIds = new Set();
   autoDrafts.clear();
+  noteDraft = "";
+  chatDrafts = {};
 }

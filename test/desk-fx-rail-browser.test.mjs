@@ -24,9 +24,9 @@ async function visit(t, { items, width = 1440, height = 900, path = COCKPIT, pro
       ],
       url: baseUrl + path,
       contextOptions: { viewport: { width, height } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
-    await page.getByTestId("shell-v2-needs-chip").first().waitFor();
+    await page.getByTestId("shell-v2-decide-open").waitFor();
     await body(page);
   });
 }
@@ -37,55 +37,116 @@ const inViewport = (page, locator) => locator.evaluate(el => {
   return { visible: r.height > 4 && r.top >= 0 && r.bottom <= innerHeight + 1, covered: !(top === el || el.contains(top) || top?.contains(el)), r: { top: r.top, bottom: r.bottom, h: r.height } };
 });
 
-test("Other projects' asks are one line that points to the Decision Desk; the rail count is the Decide total", { skip }, async t => {
+test("All projects' asks are visible on Decide; the Decide button shows the total across awake projects", { skip }, async t => {
   await visit(t, { items: [ask("a1"), ask("o1", "studio"), ask("o2", "studio")] }, async page => {
     const rail = page.getByTestId("shell-v2-right-stack");
-    const needs = rail.getByRole("region", { name: "Needs you" });
-    await needs.locator('[data-need-id="a1"]').waitFor();
-    assert.equal(await needs.locator('[data-need-id="o1"]').count(), 0, "this project only is listed; no scope switch");
-    assert.equal(await needs.getByRole("button", { name: "All projects" }).count(), 0, "no All projects control");
-    assert.equal(await needs.getByText(/This project only|hidden by filter/).count(), 0);
-    assert.equal((await needs.locator(".shell-v2-right-count").innerText()).trim(), "3", "the Decide total");
-    const elsewhere = needs.getByTestId("needs-you-elsewhere");
-    assert.match(await elsewhere.innerText(), /^2 more in other lanes\/projects → Decision Desk$/);
-    assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "no Decide button");
+    assert.equal(await rail.getByRole("region", { name: "Needs you" }).count(), 0, "One Decide: no Needs you region in rail");
+    assert.equal(await page.getByTestId("shell-v2-needs-chip").count(), 0, "One Decide: no needs chip");
     assert.equal(await page.locator("#station-tab-direction").count(), 0, "no Direction tab");
+    const decideBtn = page.getByTestId("shell-v2-decide-open");
+    await decideBtn.locator(".shell-v2-decide-count").getByText("3", { exact: true }).waitFor();
     await shot(page, "all-projects-1440x900-dark");
-    await elsewhere.getByRole("link").click();
-    await page.getByTestId("boring-decision-desk").waitFor();
-    assert.equal(await page.getByTestId("shell-v2-right-stack").count(), 1, "the rail stays beside the Decision Desk");
+    await decideBtn.click();
+    const view = page.getByTestId("boring-decisions-view");
+    await view.waitFor();
+    await view.getByTestId("one-decide-count").getByText("3 asks need you", { exact: true }).waitFor();
+    for (const id of ["a1", "o1", "o2"]) {
+      await view.getByTestId(`boring-decision-card-${id}`).waitFor();
+    }
+    assert.equal(await page.getByTestId("shell-v2-right-stack").count(), 1, "the rail stays beside Decide");
   });
 });
 
-test("0 asks: the chip opens the rail and Done recently is on screen", { skip }, async t => {
+test("0 asks: Decide opens cleanly and More shows Done recently", { skip }, async t => {
   await visit(t, { items: [] }, async page => {
-    await page.getByTestId("shell-v2-needs-chip").first().click();
-    const done = page.getByTestId("shell-v2-right-stack").getByText("Done recently").first();
+    await page.getByTestId("shell-v2-decide-open").click();
+    const view = page.getByTestId("boring-decisions-view");
+    await view.waitFor();
+    await view.getByTestId("one-decide-count").getByText("0 asks need you", { exact: true }).waitFor();
+    const more = view.locator("details").filter({ has: page.locator("summary", { hasText: /^More: Done recently/ }) });
+    await more.locator("summary").click();
+    const done = more.getByRole("region", { name: "Done recently" });
     await done.waitFor();
     await page.waitForTimeout(400);
     await shot(page, "zero-asks-after-chip-1440x900-dark");
     const seen = await inViewport(page, done);
     assert.ok(seen.visible && !seen.covered, `Done recently is in view and uncovered ${JSON.stringify(seen)}`);
-    const label = page.getByTestId("shell-v2-right-stack").getByText(/^Decisions/).first();
-    if (await label.count()) assert.ok(await label.evaluate(el => el.getBoundingClientRect().height < 40), "Decisions label does not break mid-word");
   });
 });
 
-test("5 asks with More open: filter pills fully visible, cards still listed", { skip }, async t => {
+test("More fold scrolls only on open, not on first render, refresh, or close", { skip }, async t => {
+  let decisionHits = 0;
+  await visit(t, {
+    items: [],
+    routes: [["**/__vibesquad/decisions", route => { decisionHits += 1; return route.fulfill({ json: { items: [] } }); }]],
+  }, async page => {
+    await page.getByTestId("shell-v2-decide-open").click();
+    const view = page.getByTestId("boring-decisions-view");
+    await view.waitFor();
+    await view.getByTestId("one-decide-count").getByText("0 asks need you", { exact: true }).waitFor();
+    const getScroll = () => view.evaluate(el => {
+      let cur = el;
+      while (cur && cur !== document.documentElement) {
+        if (cur.scrollHeight > cur.clientHeight + 2 && /(auto|scroll)/.test(getComputedStyle(cur).overflowY)) {
+          return cur.scrollTop;
+        }
+        cur = cur.parentElement;
+      }
+      return document.scrollingElement?.scrollTop ?? 0;
+    });
+    const setScroll = (val) => view.evaluate((el, top) => {
+      let cur = el;
+      while (cur && cur !== document.documentElement) {
+        if (cur.scrollHeight > cur.clientHeight + 2 && /(auto|scroll)/.test(getComputedStyle(cur).overflowY)) {
+          cur.scrollTop = top;
+          return;
+        }
+        cur = cur.parentElement;
+      }
+      if (document.scrollingElement) document.scrollingElement.scrollTop = top;
+    }, val);
+
+    assert.equal(await getScroll(), 0, "first render does not scroll");
+    const more = view.locator("details").filter({ has: page.locator("summary", { hasText: /^More: Done recently/ }) });
+    await more.locator("summary").click();
+    const done = more.getByRole("region", { name: "Done recently" });
+    await done.waitFor();
+    await page.waitForTimeout(200);
+    const seen = await inViewport(page, done);
+    assert.ok(seen.visible && !seen.covered, `Done recently is in view after opening More: ${JSON.stringify(seen)}`);
+    const afterOpenScroll = await getScroll();
+
+    const hitsBefore = decisionHits;
+    await page.evaluate(() => document.querySelector('[data-testid="boring-decision-refresh"]')?.click());
+    await page.waitForTimeout(300);
+    assert.ok(decisionHits > hitsBefore, "refresh actually fetched decisions");
+    assert.equal(await getScroll(), afterOpenScroll, "data refresh while More is open does not scroll");
+
+    await setScroll(0);
+    assert.equal(await getScroll(), 0);
+    await more.locator("summary").evaluate(el => el.click());
+    await page.waitForTimeout(150);
+    assert.equal(await more.evaluate(el => el.open), false, "More closed");
+    assert.equal(await getScroll(), 0, "closing More does not scroll");
+  });
+});
+
+test("5 asks on Decide: filter pills fully visible, cards still listed", { skip }, async t => {
   await visit(t, { items: [1, 2, 3, 4, 5].map(n => ask(`a${n}`)) }, async page => {
-    const rail = page.getByTestId("shell-v2-right-stack");
-    await rail.getByTestId("needs-you-more-toggle").click();
-    const more = rail.getByTestId("needs-you-more");
-    await more.waitFor();
-    await page.waitForTimeout(400);
-    const pills = more.locator('[data-testid^="boring-decision-pill-"]');
+    await page.getByTestId("shell-v2-decide-open").click();
+    const view = page.getByTestId("boring-decisions-view");
+    await view.waitFor();
+    await view.getByTestId("one-decide-count").getByText("5 asks need you", { exact: true }).waitFor();
+    const pills = view.locator('[data-testid^="boring-decision-pill-"]');
+    await pills.first().waitFor();
     assert.ok(await pills.count() >= 1, "filter pills render");
     for (const pill of await pills.all()) {
       const seen = await inViewport(page, pill);
       assert.ok(seen.visible && !seen.covered, `pill fully visible ${JSON.stringify(seen)}`);
     }
-    const first = await more.evaluate(el => ({ top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom, vh: innerHeight }));
-    assert.ok(first.bottom <= first.vh, `More ends inside the viewport ${JSON.stringify(first)}`);
+    for (const n of [1, 2, 3, 4, 5]) {
+      assert.equal(await view.getByTestId(`boring-decision-card-a${n}`).count(), 1, `card a${n} is listed`);
+    }
     await shot(page, "five-asks-more-open-1440x900-dark");
   });
 });
@@ -93,11 +154,11 @@ test("5 asks with More open: filter pills fully visible, cards still listed", { 
 test("proposals error copy never says HTTP 200", { skip }, async t => {
   // A 200 whose body is not the expected shape: the cause is the body, never the status.
   await visit(t, { items: [], proposals: route => route.fulfill({ status: 200, json: { ok: true } }) }, async page => {
-    await page.getByTestId("shell-v2-needs-chip").first().click();
-    const rail = page.getByTestId("shell-v2-right-stack");
-    await rail.getByTestId("needs-you-more").waitFor();
+    await page.getByTestId("shell-v2-decide-open").click();
+    const view = page.getByTestId("boring-decisions-view");
+    await view.waitFor();
     await page.waitForTimeout(800);
-    const text = await rail.innerText();
+    const text = await view.innerText();
     assert.equal(/HTTP 200/.test(text), false, "no HTTP 200 failure copy");
     if (/Could not read proposals/.test(text)) assert.match(text, /no proposal list/);
   });
@@ -114,7 +175,7 @@ async function paletteNeverSends(t, { hideStack, noChat = false }) {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1024, height: 800 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
         window.EventSource = class { constructor() { setTimeout(() => { this.onopen(); this.onmessage({ data: JSON.stringify({ kind: "roster", agents: [${JSON.stringify(agent)}, ${JSON.stringify(beta)}] }) }); }, 0); } close() {} };`,
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: { teams, folders: [] } })],

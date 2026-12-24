@@ -58,7 +58,7 @@ async function openChat(t, fn, { viewport = { width: 1280, height: 800 }, readSt
       url: null,
       contextOptions: { viewport, colorScheme: "dark", acceptDownloads: true },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.firstRunDone", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": "dark"}));
         class FixtureEventSource {

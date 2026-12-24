@@ -122,7 +122,7 @@ for (const theme of ["dark", "light"]) {
         const options = {
           defaultTimeout: 8_000,
           contextOptions: { viewport: { width, height }, colorScheme: theme },
-          initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}))`,
+          initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}))`,
           routeHandlers: [
             [/\/(api\/teams|__vibesquad\/teams)(\/|$)/, route => route.fulfill({ json: { teams, folders: [] } })],
             [/\/api\/storybook\/vibesquad\?probe=1$/, route => route.fulfill({ status: 200 })],
@@ -225,9 +225,13 @@ for (const theme of ["dark", "light"]) {
           assert.equal(await returnOverlay.getAttribute("data-testid"), "boring-return-overlay");
           assert.equal(await returnOverlay.getAttribute("aria-modal"), "true");
           await returnOverlay.getByRole("button", { name: "Decide · 1" }).click();
-          await assertClosed(returnOverlay, returnFocus);
+          // One Decide intentionally moves focus to the Decide heading on navigation instead of back to the trigger.
+          await returnOverlay.waitFor({ state: "hidden" });
           const desk = page.getByTestId("boring-decisions-view");
           await desk.waitFor();
+          const decideHeading = desk.getByRole("heading", { name: "Decide", exact: true });
+          await decideHeading.waitFor();
+          await page.waitForFunction(() => document.activeElement?.matches("h1.boring-one-decide-title"));
           returnFocus = await openDialog(away);
           await returnOverlay.getByRole("button", { name: "Garden", exact: true }).click();
           await assertClosed(returnOverlay, returnFocus);

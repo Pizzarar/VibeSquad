@@ -1,17 +1,57 @@
-import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { bustUrl } from "./boringBusts";
-import { activeTabId, getPanes, resolveTabKind, subscribePanes } from "./panes";
+import { activeTabId, getPanes, openAgent, resolveTabKind, subscribePanes } from "./panes";
+import { useBoringDecisionView } from "./BoringDecisionDesk";
+import { SHOW_DECIDE_EVENT } from "./decideLink";
+import { useSkin } from "./useSkin";
 import type { NeedsYouRow } from "./BoringInbox";
-import { ShellV2DirectionQueue, type useDirectionQueue } from "./ShellV2DirectionQueue";
+import type { useDirectionQueue } from "./ShellV2DirectionQueue";
 import { ShellV2StationFrame } from "./ShellV2StationFrame";
+import { ShellV2TryPanel } from "./ShellV2TryMonitor";
 import { stationTabs, type StationTab } from "./stations/catalog";
 import { getStations } from "./stations";
+import type { StationDescriptor } from "./stations/types";
 import { clearStationOrder, cockpitDefaultOrder, moveToIndex, moveWithin, splitCockpitOrder, readStationOrder, reconcileStationOrder, reset, writeStationOrder } from "./shellV2StationOrder";
 import "./stations/builtins";
 import "./shellV2Stations.css";
 
+export const SHELL_OPEN_STATION_EVENT = "vs:shell-open-station";
+export function openShellStation(stationId: string) {
+  window.dispatchEvent(new CustomEvent(SHELL_OPEN_STATION_EVENT, { detail: { stationId } }));
+}
+
+export function initialStationSelection(): { id: string; routeId: string | null } | undefined {
+  if (typeof location === "undefined") return undefined;
+  if (new URLSearchParams(location.search).get("view") !== "home") return undefined;
+  const active = readActiveTab();
+  return active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined;
+}
+
+const tryStationDescriptor: StationDescriptor = {
+  id: "try",
+  n: 0,
+  label: "Try",
+  forLine: "Run the preview and tell Bugs what looks wrong.",
+  Body: ({ project }) => <ShellV2TryPanel projectId={project || null} />,
+};
+
 const readActiveTab = () => activeTabId(getPanes());
+// The tab that Back stepped out of. It stays the active tab (closing it would bring the next one forward, such as a Feature page),
+// so BoringAde reads this to leave it out of the URL: otherwise the entry Back landed on names it and a reload reopens it.
+let backedOutTab: string | null = null;
+const backedOutSubs = new Set<() => void>();
+function setBackedOutTab(id: string | null) {
+  if (id === backedOutTab) return;
+  backedOutTab = id;
+  for (const notify of backedOutSubs) notify();
+}
+const subscribeBackedOut = (notify: () => void) => {
+  backedOutSubs.add(notify);
+  return () => void backedOutSubs.delete(notify);
+};
+export const useBackedOutTab = () => useSyncExternalStore(subscribeBackedOut, () => backedOutTab, () => null);
+const isLostFocus = (el: Element | null) => !el || el === document.body || el === document.documentElement || !el.isConnected;
 const compactQuery = "(max-width: 1399px)";
 const readCompact = () => window.matchMedia(compactQuery).matches;
 const subscribeCompact = (onChange: () => void) => {
@@ -21,18 +61,36 @@ const subscribeCompact = (onChange: () => void) => {
 };
 const readCompactOnServer = () => false;
 const catalogOrder = stationTabs.map(item => item.id);
+const MOCK_MORE_ORDER = ["release", "inbox", "squad", "playtest", "phone", "dials", "sound"] as const;
 const stationIconKeys = new Set(["home", "decide", "try", "conference", "search", "projects", "timeline"]);
 const stationIconAliases: Record<string, string> = { direction: "decide" };
 
-function StationArt({ item }: { item: StationTab }) {
+export type MockBarChrome = {
+  wordmark: ReactNode;
+  projectSwitcher: ReactNode;
+  rightCluster: ReactNode;
+  moreActions: ReactNode;
+  closeMoreRef?: MutableRefObject<((opts?: { restoreFocus?: boolean }) => void) | null>;
+  onMoreOpen?: () => void;
+};
+
+function mockDefaultOrder(stationIds: readonly string[]): string[] {
+  const base = cockpitDefaultOrder(stationIds);
+  const live = new Set(base);
+  const primary = splitCockpitOrder(base).primary;
+  const more = [...MOCK_MORE_ORDER.filter(id => live.has(id)), ...base.filter(id => !primary.includes(id) && !(MOCK_MORE_ORDER as readonly string[]).includes(id))];
+  return [...primary, ...more];
+}
+
+function StationArt({ item, size = 20 }: { item: StationTab; size?: number }) {
   const key = stationIconAliases[item.id] ?? item.id;
-  if (!stationIconKeys.has(key)) return <img className="shell-v2-station-fallback" src={bustUrl(item.role)} alt="" width={20} height={20} draggable={false} />;
+  if (!stationIconKeys.has(key)) return <img className="shell-v2-station-fallback" src={bustUrl(item.role)} alt="" width={size} height={size} draggable={false} />;
   const base = `/ui/station-icons/${key}`;
   return <span className="shell-v2-station-art" aria-hidden="true">
     {(["dark", "light"] as const).map(theme => {
       const src = `${base}-${theme}-20.png`;
       return <img key={theme} className={`shell-v2-station-icon-${theme}`} src={src}
-        srcSet={`${src} 1x, ${base}-${theme}-20@2x.png 2x`} alt="" width={20} height={20} draggable={false} />;
+        srcSet={`${src} 1x, ${base}-${theme}-20@2x.png 2x`} alt="" width={size} height={size} draggable={false} />;
     })}
   </span>;
 }
@@ -43,7 +101,7 @@ function stationAccent(id: string): CSSProperties {
   return { "--station-accent": `hsl(${Math.abs(hash) % 360} 82% 58%)` } as CSSProperties;
 }
 
-export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, overview }: {
+export function ShellV2StationStrip({ project, owner, direction, directionRequested, onDirectionOpened, openAttention, renderCockpit, selectionState, hiddenByDecideState, overview, mockBar }: {
   project: { id: string; name: string } | null;
   owner: boolean;
   direction: ReturnType<typeof useDirectionQueue>;
@@ -51,28 +109,210 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   onDirectionOpened: () => void;
   openAttention: (row: NeedsYouRow) => void;
   renderCockpit?: (controls: ReactNode, station: ReactNode, stationId: string) => ReactNode;
+  selectionState?: [{ id: string; routeId: string | null } | undefined, (next: { id: string; routeId: string | null } | undefined) => void];
+  hiddenByDecideState?: [boolean | undefined, (next: boolean) => void];
   /** Navigate → Project overview is on screen: the station panel stays mounted but hidden until a station button is pressed. */
   overview?: boolean;
+  /** Final mock skin: renders a single 50px top bar spanning left chrome, station tabs + More, and right cluster. */
+  mockBar?: MockBarChrome;
 }) {
   const strip = useRef<HTMLElement>(null);
   const disclosure = useRef<HTMLDetailsElement>(null);
+  const mockHeaderRef = useRef<HTMLElement>(null);
+  const mockSlotRef = useRef<HTMLDivElement>(null);
+  const mockMeasureRef = useRef<HTMLDivElement>(null);
+  const mockWideMeasureRef = useRef<HTMLDivElement>(null);
+  const pendingFocusTabRef = useRef<string | null>(null);
+  const focusedDisclosureTargetRef = useRef<{ kind: "summary" | "more" } | { kind: "tab"; id: string } | null>(null);
+  const focusedStripTabRef = useRef<string | null>(null);
   const narrow = useSyncExternalStore(subscribeCompact, readCompact, readCompactOnServer);
+  const skinOn = useSkin();
+  const isMock = !!mockBar;
   const cockpit = !!renderCockpit;
-  const collapsed = cockpit && narrow;
-  const defaultStationOrder = cockpit ? cockpitDefaultOrder(catalogOrder) : catalogOrder;
+  const tryOpensPanel = !cockpit || skinOn;
+  const collapsed = cockpit && narrow && !isMock;
+  const defaultStationOrder = isMock ? mockDefaultOrder(catalogOrder) : cockpit ? cockpitDefaultOrder(catalogOrder) : catalogOrder;
   const [order, setOrder] = useState<string[]>(() => readStationOrder(defaultStationOrder));
   const [reordering, setReordering] = useState(false);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState("");
-  // Cockpit: the right rail's Needs you is the only place to see or answer asks, so there is no Direction tab or panel.
-  const orderedIds = reconcileStationOrder(order, defaultStationOrder).filter(id => !(cockpit && id === "direction"));
+  // Cockpit and final-mock skin: decisions live only in Decide, so there is no Direction tab or panel.
+  const orderedIds = reconcileStationOrder(order, defaultStationOrder).filter(id => !((cockpit || isMock) && id === "direction"));
   const orderedTabs = orderedIds.map(id => stationTabs.find(item => item.id === id)!).filter(Boolean);
-  const groups = cockpit ? splitCockpitOrder(orderedIds) : { primary: orderedIds, more: [] as string[] };
+  const groups = (cockpit || isMock) ? splitCockpitOrder(orderedIds) : { primary: orderedIds, more: [] as string[] };
   const tabsOf = (ids: string[]) => ids.map(id => orderedTabs.find(item => item.id === id)!).filter(Boolean);
   const primaryTabs = tabsOf(groups.primary);
   const moreTabs = tabsOf(groups.more);
   const moreRef = useRef<HTMLDetailsElement>(null);
+  const [fitCount, setFitCount] = useState<number>(primaryTabs.length);
+  const [wideTabs, setWideTabs] = useState(false);
+
+  if (mockBar?.closeMoreRef) {
+    mockBar.closeMoreRef.current = (opts) => {
+      const more = moreRef.current;
+      if (more?.open) {
+        more.open = false;
+        if (opts?.restoreFocus !== false) more.querySelector("summary")?.focus();
+      }
+    };
+  }
+
+  // Close the mock More menu on outside click.
+  useEffect(() => {
+    if (!isMock) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const more = moreRef.current;
+      if (more?.open && !more.contains(event.target as Node)) more.open = false;
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [isMock]);
+
+  const routeId = useSyncExternalStore(subscribePanes, readActiveTab, () => null);
+  const route = resolveTabKind(routeId);
+  const decisionView = useBoringDecisionView();
+  const internalHidden = useState(decisionView);
+  const internalSelection = useState<{ id: string; routeId: string | null } | undefined>(initialStationSelection);
+  const selection = selectionState ? selectionState[0] : internalSelection[0];
+  const setSelection = selectionState ? selectionState[1] : internalSelection[1];
+  const hiddenByDecide = hiddenByDecideState ? (hiddenByDecideState[0] ?? decisionView) : internalHidden[0];
+  const setHiddenByDecide = hiddenByDecideState ? hiddenByDecideState[1] : internalHidden[1];
+  if (selection && selection.routeId !== routeId) setSelection(undefined);
+  const wasDecision = useRef(decisionView);
+  useLayoutEffect(() => {
+    const prev = wasDecision.current;
+    wasDecision.current = decisionView;
+    if (decisionView && !prev) {
+      setHiddenByDecide(true);
+    } else if (!decisionView && prev) {
+      setHiddenByDecide(false);
+      if (!cockpit && hiddenByDecide && (resolveTabKind(routeId) || selection)) setSelection({ id: "__closed__", routeId });
+    }
+  }, [decisionView, routeId, selection, hiddenByDecide, cockpit, setHiddenByDecide, setSelection]);
+  useLayoutEffect(() => {
+    const onShowDecide = () => setHiddenByDecide(true);
+    window.addEventListener(SHOW_DECIDE_EVENT, onShowDecide);
+    return () => window.removeEventListener(SHOW_DECIDE_EVENT, onShowDecide);
+  }, [setHiddenByDecide]);
+  // The Timeline leads to Feature pages, so in the new look's cockpit it goes in the URL: Back from a feature then lands on it.
+  const timelineInUrl = isMock && cockpit;
+  const showStation = useCallback((stationId: string) => {
+    if (timelineInUrl && stationId === "timeline") {
+      setSelection(undefined);
+      openAgent("station:timeline");
+    } else {
+      setSelection({ id: stationId, routeId });
+    }
+    setHiddenByDecide(false);
+    setOverviewStation(true);
+  }, [timelineInUrl, routeId, setSelection, setHiddenByDecide]);
+  useEffect(() => {
+    const onOpenStation = (event: Event) => {
+      const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
+      if (typeof stationId !== "string" || !stationId) return;
+      if (stationId === "__close__") {
+        setSelection(routeId && resolveTabKind(routeId) ? { id: "__closed__", routeId } : undefined);
+        return;
+      }
+      showStation(stationId);
+    };
+    window.addEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
+    return () => window.removeEventListener(SHELL_OPEN_STATION_EVENT, onOpenStation);
+  }, [routeId, setSelection, showStation]);
+  // With no selection over it the active tab is on screen again, so the URL names it again.
+  useLayoutEffect(() => {
+    if (!selection) setBackedOutTab(null);
+  }, [selection]);
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  useEffect(() => {
+    const onPop = () => {
+      const p = new URLSearchParams(location.search);
+      if (p.get("view") === "home") {
+        const active = readActiveTab();
+        setSelection(active && resolveTabKind(active) ? { id: "__closed__", routeId: active } : undefined);
+        return;
+      }
+      const urlAgent = p.get("agent");
+      if (urlAgent && resolveTabKind(urlAgent)) {
+        const cur = selectionRef.current;
+        if (cur?.id === "__closed__" && cur.routeId === urlAgent) setSelection(undefined);
+        setHiddenByDecide(false);
+      } else if (timelineInUrl && !urlAgent && !p.get("view")) {
+        // Back past the Timeline: its tab is still the active one, so close it here or this step would do nothing.
+        const active = readActiveTab();
+        if (active && resolveTabKind(active)) {
+          setSelection({ id: "__closed__", routeId: active });
+          setBackedOutTab(active);
+        }
+      }
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [timelineInUrl, setSelection, setHiddenByDecide]);
+  useLayoutEffect(() => {
+    if (!directionRequested || !direction.canDecide || cockpit) return;
+    setSelection({ id: "direction", routeId });
+    setHiddenByDecide(false);
+    onDirectionOpened();
+  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit]);
+  const [host, setHost] = useState<Element | null>(null);
+  const selected = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
+  const matchedTab = selected ? orderedTabs.find(item => item.id === selected) : undefined;
+  const tab = matchedTab ?? stationTabs[0];
+  // Final mock: a Feature page is opened from the Timeline, so that tab stays lit. Home and Decide are not the cockpit, so it never lights there.
+  const featureTabId = isMock && cockpit && route?.kind === "feature" && !selection ? "timeline" : undefined;
+  const activeTabIdForUi = matchedTab?.id ?? featureTabId ?? (tryOpensPanel ? undefined : "try");
+  const stations = getStations();
+  const station = tab.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(item => item.id === tab.id);
+  const open = tryOpensPanel ? !!matchedTab : tab.id !== "try";
+  const [overviewStation, setOverviewStation] = useState(false);
+  if (!overview && overviewStation) setOverviewStation(false);
+  const hiddenByOverview = !!overview && !overviewStation;
+  const panelHidden = open && (hiddenByDecide || hiddenByOverview) && !cockpit;
+
+  // Final mock, wide spacing: with room for it, More reads the name of the open station that lives in it.
+  const moreStationLabel = isMock && !panelHidden ? moreTabs.find(item => item.id === activeTabIdForUi)?.label : undefined;
+
+  // Measure how many primary tabs fit in the single 50px bar without clipping; the rest move into More.
+  // Everything is read from the hidden measuring rows, which never change with the result, so the spacing cannot flip back and forth.
+  useLayoutEffect(() => {
+    if (!isMock) return;
+    const calc = () => {
+      const slot = mockSlotRef.current;
+      const measure = mockMeasureRef.current;
+      const wideMeasure = mockWideMeasureRef.current;
+      if (!slot || !measure || !wideMeasure) return;
+      const slotWidth = slot.getBoundingClientRect().width;
+      const children = [...measure.children].map(el => el.getBoundingClientRect().width);
+      const moreWidth = children.pop() || 68;
+      const wide = wideMeasure.getBoundingClientRect().width <= slotWidth - 4;
+      setWideTabs(wide);
+      const available = Math.max(0, slotWidth - moreWidth - 4);
+      let used = 0;
+      let count = 0;
+      for (let i = 0; i < children.length; i += 1) {
+        const next = used + children[i] + (i > 0 ? 2 : 0);
+        if (next > available) break;
+        used = next;
+        count += 1;
+      }
+      setFitCount(wide ? children.length : count);
+    };
+    calc();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(calc) : null;
+    if (ro) {
+      if (mockHeaderRef.current) ro.observe(mockHeaderRef.current);
+      if (mockSlotRef.current) ro.observe(mockSlotRef.current);
+    }
+    window.addEventListener("resize", calc);
+    void document.fonts?.ready?.then(calc);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", calc);
+    };
+  }, [isMock, primaryTabs.length, groups.primary.join(","), reordering, activeTabIdForUi, panelHidden, moreStationLabel]);
 
   const [edges, setEdges] = useState({ left: false, right: false });
   const updateEdges = useCallback(() => {
@@ -102,28 +342,86 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     if (node) node.scrollBy({ left: direction * node.clientWidth });
   };
 
-  const routeId = useSyncExternalStore(subscribePanes, readActiveTab, () => null);
-  const route = resolveTabKind(routeId);
-  const [selection, setSelection] = useState<{ id: string; routeId: string | null }>();
-  if (selection && selection.routeId !== routeId) setSelection(undefined);
-  useLayoutEffect(() => {
-    if (!directionRequested || !direction.canDecide || cockpit) return;
-    setSelection({ id: "direction", routeId });
-    onDirectionOpened();
-  }, [directionRequested, direction.canDecide, routeId, onDirectionOpened, cockpit]);
-  const [host, setHost] = useState<Element | null>(null);
-  const selected = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
-  const tab = orderedTabs.find(item => item.id === selected) ?? stationTabs[0];
-  const stations = getStations();
-  const station = stations.find(item => item.id === tab.id);
-  const open = tab.id !== "try";
-  const [overviewStation, setOverviewStation] = useState(false);
-  if (!overview && overviewStation) setOverviewStation(false);
-  const panelHidden = open && !!overview && !overviewStation && !cockpit;
-
   const focusTab = useCallback((id: string) => {
-    strip.current?.querySelector<HTMLButtonElement>(`#station-tab-${id}`)?.focus();
+    const tabBtn = strip.current?.querySelector<HTMLButtonElement>(`#station-tab-${id}`);
+    if (tabBtn && tabBtn.getClientRects().length > 0) {
+      tabBtn.focus();
+      return true;
+    }
+    const moreSummary = moreRef.current?.querySelector<HTMLElement>("summary");
+    if (moreSummary && moreSummary.getClientRects().length > 0) {
+      moreSummary.focus();
+      return true;
+    }
+    const firstVisibleTab = [...(strip.current?.querySelectorAll<HTMLButtonElement>("button[id^='station-tab-']") ?? [])]
+      .find(node => node.getClientRects().length > 0);
+    if (firstVisibleTab) {
+      firstVisibleTab.focus();
+      return true;
+    }
+    return false;
   }, []);
+
+  // Track focus on the narrow Stations disclosure or strip tabs so layout switches never drop focus to body
+  // while never stealing focus the user put somewhere else.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const details = disclosure.current;
+      const directSummary = details?.querySelector(":scope > summary") ?? null;
+      if (details?.contains(target)) {
+        if (target === directSummary) focusedDisclosureTargetRef.current = { kind: "summary" };
+        else if (target.matches("button[id^='station-tab-']")) focusedDisclosureTargetRef.current = { kind: "tab", id: target.id.slice("station-tab-".length) };
+        else if (target.matches("summary.shell-v2-station-more-summary")) focusedDisclosureTargetRef.current = { kind: "more" };
+        else focusedDisclosureTargetRef.current = null;
+      } else {
+        focusedDisclosureTargetRef.current = null;
+      }
+      if (pendingFocusTabRef.current && target !== directSummary) {
+        pendingFocusTabRef.current = null;
+      }
+      if (strip.current?.contains(target) && target.matches("button[id^='station-tab-']")) {
+        focusedStripTabRef.current = target.id.slice("station-tab-".length);
+      } else {
+        focusedStripTabRef.current = null;
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      const details = disclosure.current;
+      if (target instanceof Element && details?.contains(target)) return;
+      focusedDisclosureTargetRef.current = null;
+      pendingFocusTabRef.current = null;
+      if (!(target instanceof Element && strip.current?.contains(target))) {
+        focusedStripTabRef.current = null;
+      }
+    };
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, []);
+
+  const wasCollapsedRef = useRef(collapsed);
+  useLayoutEffect(() => {
+    const wasCollapsed = wasCollapsedRef.current;
+    wasCollapsedRef.current = collapsed;
+    if (wasCollapsed && !collapsed) {
+      const pending = pendingFocusTabRef.current;
+      const prevTarget = focusedDisclosureTargetRef.current;
+      pendingFocusTabRef.current = null;
+      focusedDisclosureTargetRef.current = null;
+      if (isLostFocus(document.activeElement)) {
+        if (pending) focusTab(pending);
+        else if (prevTarget?.kind === "summary") focusTab(activeTabIdForUi ?? tab.id);
+        else if (prevTarget?.kind === "tab") focusTab(prevTarget.id);
+        else if (prevTarget?.kind === "more") moreRef.current?.querySelector<HTMLElement>("summary")?.focus();
+      }
+    }
+  }, [collapsed, activeTabIdForUi, tab.id, focusTab]);
 
   useLayoutEffect(() => {
     if (!open || cockpit) return;
@@ -162,16 +460,35 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       event.stopImmediatePropagation();
       if (details?.open) {
         details.open = false;
-        details.querySelector("summary")?.focus();
+        const targetId = activeTabIdForUi ?? tab.id;
+        if (readCompact()) {
+          details.querySelector("summary")?.focus();
+          focusedDisclosureTargetRef.current = { kind: "summary" };
+          pendingFocusTabRef.current = targetId;
+        } else {
+          pendingFocusTabRef.current = targetId;
+        }
       } else {
-        setSelection({ id: "try", routeId });
-        if (details) details.querySelector("summary")?.focus();
-        else focusTab("try");
+        const targetId = tryOpensPanel ? tab.id : "try";
+        setSelection(tryOpensPanel ? undefined : { id: "try", routeId });
+        if (details) {
+          if (readCompact()) {
+            details.querySelector("summary")?.focus();
+            focusedDisclosureTargetRef.current = { kind: "summary" };
+            pendingFocusTabRef.current = targetId;
+          } else {
+            pendingFocusTabRef.current = targetId;
+          }
+        } else {
+          pendingFocusTabRef.current = null;
+          focusedDisclosureTargetRef.current = null;
+          focusTab(targetId);
+        }
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit]);
+  }, [open, panelHidden, routeId, focusTab, collapsed, cockpit, tryOpensPanel, activeTabIdForUi, tab.id]);
 
   const commitOrder = (next: string[]) => {
     setOrder(next);
@@ -182,9 +499,13 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     setOrderNotice(clearStationOrder() ? "" : "Station order reset for this session only; browser storage is unavailable.");
   };
 
-  const renderTab = (item: StationTab, index: number, group: StationTab[], ids: string[]) => {
-    const next = item.id !== "try" && item.id !== "direction" && !stations.some(entry => entry.id === item.id);
+  const renderTab = (item: StationTab, index: number, group: StationTab[], ids: string[], inMore = false) => {
+    const descriptor = item.id === "try" && tryOpensPanel ? tryStationDescriptor : stations.find(entry => entry.id === item.id);
+    const notReady = item.id !== "try" && item.id !== "direction" && !descriptor?.Body;
+    const next = isMock ? notReady : item.id !== "try" && item.id !== "direction" && !descriptor;
+    const mockNotReadyInMore = isMock && inMore && notReady;
     return <div key={item.id} className="shell-v2-station-tab" style={stationAccent(item.id)} data-station-id={item.id}
+      data-not-ready={mockNotReadyInMore ? "true" : undefined}
       data-drop-target={dropTarget === item.id ? "true" : undefined}
       onDragOver={event => {
         if (!draggedId || draggedId === item.id) return;
@@ -199,8 +520,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         setDraggedId(null);
         setDropTarget(null);
       }}>
-      <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && tab.id === item.id}
-        aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine} draggable
+      <button type="button" id={`station-tab-${item.id}`} aria-pressed={!panelHidden && activeTabIdForUi === item.id}
+        aria-label={mockNotReadyInMore ? `${item.label} (not ready) — ${item.forLine}` : next ? (isMock ? `${item.label} (not ready)` : `${item.label}, Next`) : undefined}
+        title={item.forLine} draggable
         onDragStart={event => {
           event.dataTransfer.effectAllowed = "move";
           event.dataTransfer.setData("application/x-vibesquad-station", item.id);
@@ -209,8 +531,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
         }}
         onDragEnd={() => { setDraggedId(null); setDropTarget(null); }}
         onClick={() => {
-          setSelection({ id: item.id, routeId });
-          setOverviewStation(true);
+          showStation(item.id);
           const details = disclosure.current;
           if (moreRef.current) moreRef.current.open = false;
           if (details) {
@@ -218,10 +539,21 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
             details.querySelector("summary")?.focus();
           }
         }}>
-        <StationArt item={item} />
-        {item.label}
-        {item.id === "direction" && direction.count > 0 && <span className="shell-v2-decide-count" aria-label={`${direction.count} open in this project’s Direction queue`} title="Part of Decide that belongs to this project">{direction.count}</span>}
-        {next && <i aria-hidden="true" />}
+        <StationArt item={item} size={isMock ? 16 : 20} />
+        {mockNotReadyInMore ? (
+          <span className="shell-v2-mock-tab-copy">
+            <span className="shell-v2-mock-tab-head">
+              <span className="shell-v2-mock-tab-label">{item.label}</span>
+              <span className="shell-v2-mock-not-ready">Not ready</span>
+            </span>
+            <span className="shell-v2-mock-tab-for">{item.forLine}</span>
+          </span>
+        ) : (
+          <>
+            <span>{item.label}</span>
+            {next && (isMock && inMore ? <span className="shell-v2-mock-not-ready">Not ready</span> : <i aria-hidden="true" />)}
+          </>
+        )}
       </button>
       {reordering && <span className="shell-v2-station-move">
         <button type="button" aria-label={`Move ${item.label} left`} disabled={index === 0}
@@ -231,7 +563,27 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       </span>}
     </div>;
   };
-  const moreActive = !panelHidden && moreTabs.some(item => item.id === tab.id);
+  const visiblePrimary = isMock ? primaryTabs.slice(0, fitCount) : primaryTabs;
+  const overflowPrimary = isMock ? primaryTabs.slice(fitCount) : [];
+  const visiblePrimaryKey = visiblePrimary.map(item => item.id).join(",");
+  const prevVisiblePrimaryIdsRef = useRef<string[]>([]);
+  useLayoutEffect(() => {
+    if (!isMock) {
+      prevVisiblePrimaryIdsRef.current = [];
+      return;
+    }
+    const prevIds = prevVisiblePrimaryIdsRef.current;
+    const nextIds = visiblePrimaryKey ? visiblePrimaryKey.split(",") : [];
+    prevVisiblePrimaryIdsRef.current = nextIds;
+    const focusedId = focusedStripTabRef.current;
+    if (focusedId && prevIds.includes(focusedId) && !nextIds.includes(focusedId)) {
+      focusedStripTabRef.current = null;
+      if (isLostFocus(document.activeElement)) {
+        focusTab(focusedId);
+      }
+    }
+  }, [isMock, visiblePrimaryKey, focusTab]);
+  const moreActive = !panelHidden && !!activeTabIdForUi && (moreTabs.some(item => item.id === activeTabIdForUi) || overflowPrimary.some(item => item.id === activeTabIdForUi));
   // Arrow keys walk every visible station button plus the More summary, in DOM order.
   const walkStrip = (event: ReactKeyboardEvent<HTMLElement>) => {
     const root = event.currentTarget.closest<HTMLElement>(".shell-v2-station-scroll");
@@ -249,7 +601,73 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     stops[next].focus();
   };
 
-  const controls = <div className="shell-v2-station-scroll" data-more={cockpit ? "true" : undefined} onKeyDown={walkStrip}>
+  const measureTabs = isMock && primaryTabs.map(item => (
+    <span key={item.id} className="shell-v2-mock-measure-tab" data-active={(!panelHidden && activeTabIdForUi === item.id) || undefined}>
+      <StationArt item={item} size={16} />
+      <span>{item.label}</span>
+      {reordering && <span className="shell-v2-mock-measure-move" />}
+    </span>
+  ));
+  const controls = isMock ? (
+    <header ref={mockHeaderRef} className="shell-v2-frame shell-v2-mock-topbar" data-testid="shell-v2-frame" aria-label="Shell v2">
+      <div className="shell-v2-mock-left">
+        {mockBar.wordmark}
+        {mockBar.projectSwitcher}
+      </div>
+      <div ref={mockSlotRef} className="shell-v2-mock-tabs-slot" data-wide={wideTabs || undefined} onKeyDown={walkStrip}>
+        <nav ref={strip} className="shell-v2-station-strip shell-v2-mock-strip" aria-label="Cockpit stations" data-testid="shell-v2-station-strip">
+          {visiblePrimary.map((item, index) => renderTab(item, index, primaryTabs, groups.primary))}
+        </nav>
+        <details ref={moreRef} className="shell-v2-station-more shell-v2-mock-more" data-active={moreActive || undefined}
+          onToggle={event => {
+            if (event.currentTarget.open) mockBar.onMoreOpen?.();
+          }}
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !event.currentTarget.open) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.currentTarget.open = false;
+            event.currentTarget.querySelector("summary")?.focus();
+          }}>
+          <summary className="shell-v2-station-more-summary shell-v2-mock-more-summary" aria-label={wideTabs && moreStationLabel ? `${moreStationLabel}, more stations` : "More stations"} data-testid="shell-v2-mock-more-trigger"
+            onClick={event => {
+              const details = event.currentTarget.closest("details");
+              if (details && !details.open) mockBar.onMoreOpen?.();
+            }}>{wideTabs && moreStationLabel ? moreStationLabel : "More"} ▾</summary>
+          <div className="shell-v2-station-more-menu shell-v2-mock-more-menu" role="group" aria-label="More stations" data-testid="shell-v2-mock-more-menu">
+            {overflowPrimary.length > 0 && <div className="shell-v2-mock-more-group" data-testid="shell-v2-mock-overflow-tabs">
+              {overflowPrimary.map((item, index) => renderTab(item, fitCount + index, primaryTabs, groups.primary, true))}
+            </div>}
+            <div className="shell-v2-mock-more-group" data-testid="shell-v2-mock-secondary-tabs">
+              {moreTabs.map((item, index) => renderTab(item, index, moreTabs, groups.more, true))}
+            </div>
+            <div className="shell-v2-mock-more-divider" role="separator" />
+            <div className="shell-v2-mock-more-actions">
+              {mockBar.moreActions}
+              <button type="button" className="shell-v2-mock-more-action shell-v2-station-reorder" aria-pressed={reordering}
+                data-testid="shell-v2-mock-reorder-btn"
+                onClick={() => setReordering(value => !value)}>
+                <span>{reordering ? "Done reordering" : "Reorder tabs"}</span>
+              </button>
+              {reordering && <button type="button" className="shell-v2-mock-more-action" aria-label="Reset station order" onClick={resetOrder}>Reset station order</button>}
+            </div>
+            <span className="shell-v2-sr-only" role="status">{orderNotice}</span>
+          </div>
+        </details>
+        <div ref={mockMeasureRef} className="shell-v2-mock-measure" aria-hidden="true">
+          {measureTabs}
+          <span className="shell-v2-mock-measure-more">More ▾</span>
+        </div>
+        <div ref={mockWideMeasureRef} className="shell-v2-mock-measure" data-wide="true" aria-hidden="true">
+          {measureTabs}
+          <span className="shell-v2-mock-measure-more">{moreStationLabel ?? "More"} ▾</span>
+        </div>
+      </div>
+      <div className="shell-v2-mock-right">
+        {mockBar.rightCluster}
+      </div>
+    </header>
+  ) : <div className="shell-v2-station-scroll" data-more={cockpit ? "true" : undefined} onKeyDown={walkStrip}>
       <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations left"
         disabled={!edges.left} onClick={() => scrollStations(-1)}>‹</button>
       <nav ref={strip} onScroll={updateEdges} className="shell-v2-station-strip" aria-label="Cockpit stations" data-testid="shell-v2-station-strip">
@@ -277,19 +695,16 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const stripContent = collapsed ? <details ref={disclosure} className="shell-v2-cockpit-stations" onToggle={updateEdges}>
     <summary>Stations</summary>{controls}
   </details> : controls;
-  const panel = tab.id === "direction" ? (
-    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" aria-labelledby="station-tab-direction">
-      <header className="shell-v2-station-header"><strong>Direction queue</strong><span className="shell-v2-station-badge">{project?.name}</span></header>
-      <div className="shell-v2-station-body shell-v2-direction-body">
-        <ShellV2DirectionQueue key={project?.id} queue={direction} onOpen={openAttention} />
-      </div>
+  const panel = open ? (tab.id === "try" && tryOpensPanel && !project?.id ? (
+    <section key={`try-no-project:${routeId}`} className="shell-v2-station-panel" data-testid="shell-v2-station-panel" hidden={panelHidden || undefined} aria-labelledby="station-tab-try">
+      <ShellV2TryPanel projectId={null} />
     </section>
-  ) : open ? <ShellV2StationFrame
+  ) : <ShellV2StationFrame
     key={JSON.stringify([project?.id, tab.id, routeId])} tab={tab} station={station}
     project={project?.id ?? ""} projectName={project?.name ?? "All projects"} owner={owner} hideTitle={cockpit}
     hidden={panelHidden}
     screenId={tab.id === route?.kind ? route?.screenId : undefined}
-    artifactId={tab.id === route?.kind ? route?.artifactId : undefined} /> : null;
+    artifactId={tab.id === route?.kind ? route?.artifactId : undefined} />) : null;
 
   return renderCockpit ? renderCockpit(stripContent, panel, tab.id) : <>
     {stripContent}

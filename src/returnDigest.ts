@@ -14,7 +14,7 @@ export type ReturnPlayable = { noteCount?: number } & (
       rejectHistory: ReturnVerdict[];
     });
 
-type ReturnVerdict = { judgmentId: string; kind: string; status: string; note: string | null };
+type ReturnVerdict = { judgmentId: string; objectRef?: string; kind: string; status: string; note: string | null };
 
 export type ReturnProject = {
   projectId: string;

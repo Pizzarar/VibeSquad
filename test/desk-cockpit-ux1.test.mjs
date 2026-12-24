@@ -7,7 +7,7 @@ const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 const teams = ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })];
-const live = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
+const live = 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
 
 async function queueSummaryCount(panel) {
   const summary = panel.getByText(/^\d+ chat-only items?$/);
@@ -46,7 +46,7 @@ test("the setup checklist tolerates missing and malformed Git results", { skip }
       url: baseUrl + "/",
       initScript: () => {
         localStorage.setItem("vs.vibeMigratedNormal", "1");
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "fun" }));
       },
       routeHandlers: [teams, ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git } })]],
@@ -83,11 +83,10 @@ test("Done recently ignores malformed log payloads and renders valid entries", {
         ["**/__vibesquad/log?*", route => route.fulfill({ json: new URL(route.request().url()).searchParams.get("team") === "vibesquad" ? [entry] : { ok: false } })],
       ],
     });
-    const done = page.getByTestId("boring-recent-done-toggle");
-    // Done recently lives under More on the Decision Desk page. With 0 asks the column may be folded away, so the list is read from the DOM.
-    await page.getByTestId("workspace-needs-more").getByRole("button", { name: "More" }).evaluate(button => button.click());
-    await done.waitFor({ state: "attached" });
-    await done.evaluate(button => button.click());
+    // Done recently lives directly inside the One Decide More fold (no second closed fold).
+    const moreFold = page.getByTestId("decide-more-fold");
+    await moreFold.locator(":scope > summary").click();
+    await page.getByTestId("boring-recent-done-head").waitFor({ state: "attached" });
     await page.getByText(entry.text, { exact: true }).waitFor({ state: "attached" });
     assert.equal(await page.getByTestId("root-error").count(), 0);
   });
@@ -156,8 +155,16 @@ test("phone Needs you matches desktop and Try retries into an empty state", { sk
     ]) {
       await panel.locator(`[data-row-type="${kind}"]`).getByText(ask, { exact: true }).waitFor();
     }
-    // Badge = rows + the Direction-queue summary count (one count source, ecdcbbb5).
-    assert.equal(await panel.locator("[data-row-type]").count() + await queueSummaryCount(panel), Number(count));
+    // One Decide: phone Needs you opens the same One Decide page with the full awake portfolio total and rows.
+    const askRows = panel.locator('[data-row-type]:not([data-row-type="waiting-in-chat"]):not([data-row-type="blocked"])');
+    const vsPill = page.getByTestId("boring-decision-pill-vibesquad");
+    await vsPill.waitFor();
+    assert.equal(await askRows.count(), Number(count), "All shows every row matching the Decide count");
+    // Toggling the Vibesquad pill off hides its 5 rows; clicking All restores all rows.
+    await vsPill.click();
+    assert.equal(await askRows.count(), Number(count) - 5, "toggling vibesquad pill off hides its 5 demo rows");
+    await page.getByTestId("boring-decision-preset-all").click();
+    assert.equal(await askRows.count(), Number(count), "All restores every row matching the Decide count");
     await phone.getByRole("tab", { name: "Try", exact: true }).click();
     await phone.getByText("Playable results are unavailable.", { exact: false }).waitFor();
     digestFails = false;
@@ -170,14 +177,15 @@ test("phone Needs you matches desktop and Try retries into an empty state", { sk
     await page.goto(baseUrl + "/?demo=1&riff=1&focus=1&squad=vibesquad");
     await loaded;
     await decide.click();
-    // Demo agents still need attention, so the empty decision list gives way to the Direction-queue summary (BoringDecisionDesk queueSummary, ecdcbbb5/435646b4).
-    await panel.getByText(/^\d+ chat-only items?$/).waitFor();
-    assert.equal(await panel.locator("[data-row-type]").count(), 0);
-    assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), String(await queueSummaryCount(panel)));
+    // One Decide: with no open logged decisions or chat asks, demo stopped/errored agents are not counted.
+    await page.getByTestId("one-decide-count").waitFor();
+    assert.equal(await askRows.count(), 0);
+    assert.match(await page.getByTestId("one-decide-count").innerText(), /^0 asks need you$/);
+    assert.equal(await decide.locator(".shell-v2-decide-count").count(), 0);
   });
 });
 
-test("phone Needs you badge counts action decisions, other decisions, and pending proposals", { skip }, async t => {
+test("phone Needs you badge counts open asks and project pill counts asks plus waiting proposals", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const project = "vibesquad";
     const decisions = [
@@ -211,8 +219,11 @@ test("phone Needs you badge counts action decisions, other decisions, and pendin
     await panel.locator('[data-row-type="yesno"]').getByText(decisions[1].ask, { exact: true }).waitFor();
     const proposals = panel.getByTestId("boring-proposals-waiting-row");
     await proposals.getByText(pending.proposal.title, { exact: true }).waitFor();
-    const rendered = await panel.locator("[data-row-type]").or(proposals).count();
+    // One Decide R2: badge and project pill share one unified count (2 decisions + 1 waiting proposal = 3); Waiting in chat/Blocked work stay outside.
+    const askRows = panel.locator('[data-row-type]:not([data-row-type="waiting-in-chat"]):not([data-row-type="blocked"])');
+    const rendered = await askRows.or(proposals).count();
     assert.equal(rendered, 3);
-    assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), String(rendered + await queueSummaryCount(panel)));
+    assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), "3");
+    assert.equal(await panel.getByTestId("boring-decision-pill-vibesquad").locator(".boring-decision-pill-count").innerText(), "3");
   });
 });

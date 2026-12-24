@@ -8,12 +8,19 @@ import {
 import { buildTimelineBoard, type BoardItem } from "./timelineBoardLogic";
 import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { FeatureTimelineView } from "./FeatureTimelineView";
+import { FeatureGantt, type TimelineDecideTarget } from "./FeatureGantt";
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
+import { workWaitsOnOwner } from "./timelineBoardLogic";
+import { buildFeatureTimelineTiming, ideaInProject } from "./featureTimelineTiming";
+import { useInboxCards } from "./IdeaInbox";
+import { openDecideAt } from "./decideLink";
+import { useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
+import { attentionItems, isCountedAttention } from "./attentionItems";
 import { dedupedLoader, listenTabReturn } from "./tabReturn";
 import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, writeQuietOpen, writeViewMode, type BoardFilter, type TimelineViewMode } from "./timelineBoardLayout";
 import { bustUrl } from "./boringBusts";
 import { prefillOverlordChat } from "./prefillOverlordChat";
-import { openAgent } from "./panes";
+import { featureTabId, openAgent } from "./panes";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import { stampFor } from "./shellV2Stamp";
@@ -22,6 +29,7 @@ import {
   cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH,
   type CockpitSlot, type ProposedSlot, type SchedulerStatus, type SchedulerWork,
 } from "./shellV2Logic";
+import { useSkin } from "./useSkin";
 import { skyZonesFor } from "./skyZonesLogic";
 import { useStationProject } from "./stations/project";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
@@ -341,7 +349,7 @@ export function timelineLensMatch(lens: TimelineLens, card: TimelineCard): boole
   return !card.blocked && ["queued", "planned"].includes(card.status);
 }
 
-function useTimelineScheduler(projectId: string) {
+function useTimelineScheduler(projectId: string, includeProjectParam: boolean) {
   const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean }>({ status: null, error: false, loadedAt: null, loading: true });
   const [attempt, setAttempt] = useState(0);
   // When this load cycle began: a first load that never answers is judged from this age, so it reaches Retry instead of loading forever.
@@ -353,7 +361,8 @@ function useTimelineScheduler(projectId: string) {
     const load = async () => {
       const at = ++revision;
       try {
-        const response = await fetch(SCHEDULER_STATUS_PATH, { cache: "no-store" });
+        const url = includeProjectParam && projectId ? `${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(projectId)}` : SCHEDULER_STATUS_PATH;
+        const response = await fetch(url, { cache: "no-store" });
         const status = response.ok ? parseSchedulerStatus(await response.json()) : null;
         if (!status) throw new Error("Could not load scheduler status");
         if (current && at === revision) setState({ status, error: false, loadedAt: Date.now(), loading: false });
@@ -369,7 +378,7 @@ function useTimelineScheduler(projectId: string) {
     const onChanged = () => void load();
     window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     return () => { current = false; window.clearInterval(timer); stopListening(); window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged); };
-  }, [projectId, attempt]);
+  }, [projectId, includeProjectParam, attempt]);
   return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
 }
 
@@ -576,10 +585,97 @@ const columnTemplates: Record<TimelineColumn, string> = {
   later: "172px 138px minmax(0,1.1fr) minmax(0,.9fr) minmax(0,1.6fr)",
 };
 
+
+/** Resolve the exact work ID that Hold / Lift targets for a selected feature row.
+ *  When a row needs the owner, targets only the unambiguous held work item (never an active sibling or one of multiple items). */
+export function resolveFeatureWorkId(row: FeatureRow | null | undefined): string | null {
+  if (!row) return null;
+  if (row.state === "needs-owner") {
+    const items = row.actionableItems ?? [];
+    if (items.length > 1) return null;
+    if (items.length === 1) return items[0].kind === "held-work" ? items[0].id : null;
+    if (row.actionableWorkId !== undefined) return row.actionableWorkId;
+    return row.key.startsWith("work:") ? row.key.slice(5) : null;
+  }
+  const wids = row.workIds ?? (row.key.startsWith("work:") ? [row.key.slice(5)] : []);
+  if (wids.length > 1) return null;
+  return wids[0] ?? (row.key.startsWith("work:") ? row.key.slice(5) : null);
+}
+
+/** Resolve a Timeline row's Decide target to the exact data-ask-id used by One Decide (or undefined to open Decide at its heading). */
+export function resolveTimelineDecideTarget(
+  target: TimelineDecideTarget | undefined,
+  ctx: {
+    project: string;
+    openDecisions: readonly Pick<DecisionItem, "id" | "squad" | "asker" | "askerId">[];
+    pending: readonly { teamId: string; laneId: string; proposal: { id: string } }[];
+    work: readonly Pick<SchedulerWork, "workId" | "project" | "state">[];
+    view: TeamView | undefined;
+    now: number;
+  },
+): string | undefined {
+  if (!target || target.ambiguous) return undefined;
+  const key = (target.key ?? "").trim();
+  const exact = (target.askId ?? "").trim();
+  const matchProposal = (id: string) =>
+    id.startsWith("proposal:") && ctx.pending.some(r => `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}` === id)
+      ? id : undefined;
+  const matchWork = (workId: string) => {
+    const wid = workId.trim();
+    if (!wid) return undefined;
+    const matchedWork = ctx.work.find(w => w.workId === wid && same(w.project, ctx.project));
+    if (matchedWork?.state === "blocked") return `blocked:${wid}`;
+    if (matchedWork && workWaitsOnOwner(matchedWork)) return `held:${wid}`;
+    return undefined;
+  };
+  const matchAttention = (agentId: string) => {
+    const aid = agentId.trim();
+    if (!aid || !ctx.view) return undefined;
+    const attn = attentionItems(ctx.view.members, ctx.now).find(item => isCountedAttention(item) && item.kind !== "error" && item.id === aid);
+    return attn ? `attention:${attn.id}` : undefined;
+  };
+
+  if (target.kind === "proposal") return matchProposal(exact || key);
+  if (target.kind === "held-work" || target.kind === "blocked-work") {
+    const wid = (target.workId ?? (exact.startsWith("held:") ? exact.slice(5) : exact.startsWith("blocked:") ? exact.slice(8) : "")).trim();
+    return matchWork(wid);
+  }
+  if (target.kind === "attention") {
+    return matchAttention(exact.startsWith("attention:") ? exact.slice(10) : exact);
+  }
+  if (target.kind === "decision") {
+    return ctx.openDecisions.find(d => same(d.squad, ctx.project) && d.id === exact)?.id;
+  }
+
+  if (exact) {
+    // Opaque exact decision ID match first (before inspecting any prefix).
+    const byId = ctx.openDecisions.find(d => same(d.squad, ctx.project) && d.id === exact);
+    if (byId) return byId.id;
+    if (exact.startsWith("proposal:")) return matchProposal(exact);
+    if (exact.startsWith("held:")) return matchWork(exact.slice(5));
+    if (exact.startsWith("blocked:")) return matchWork(exact.slice(8));
+    if (exact.startsWith("attention:")) return matchAttention(exact.slice(10));
+    // Exact asker ID match (never searches other agents on the row). Ambiguous multi-ask for one asker opens heading.
+    const byAsker = ctx.openDecisions.filter(d => same(d.squad, ctx.project) && (d.asker?.id === exact || d.askerId === exact));
+    if (byAsker.length === 1) return byAsker[0].id;
+    if (byAsker.length > 1) return undefined;
+    // Exact attention item match. If closed, return undefined (open Decide heading).
+    return matchAttention(exact);
+  }
+
+  if (key.startsWith("proposal:")) return matchProposal(key);
+  if (target.workId) return matchWork(target.workId);
+  if (key.startsWith("work:")) return matchWork(key.slice(5));
+  return undefined;
+}
+
 export function ShellV2Timeline({ project }: { project: string }) {
+  const finalMock = useSkin();
+  const inboxCards = useInboxCards();
   const view = useStationProject(project);
-  const scheduler = useTimelineScheduler(project);
+  const scheduler = useTimelineScheduler(project, finalMock);
   const pending = usePendingPromises(project ? [project] : []);
+  const openDecisions = useOpenDecisions();
   const previewHits = useTimelineHits(project);
   const [overrides, setOverrides] = useState<TimelineOverrides>(() => readTimelineWaveOverrides(localStorageOrNull(), project));
   const overridesRef = useRef(overrides);
@@ -622,7 +718,20 @@ export function ShellV2Timeline({ project }: { project: string }) {
     [scheduler.status, project, pending.rows, view]);
   const features = useMemo(() => buildFeatureTimeline({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], now }),
     [scheduler.status, project, pending.rows, view, now]);
+  const unplacedIdeas = useMemo(() => inboxCards.filter(c => c.status === "parked" && !c.parkedAt && ideaInProject(c, project)).length, [inboxCards, project]);
+  const timing = useMemo(() => finalMock ? buildFeatureTimelineTiming({
+    status: scheduler.status,
+    projectId: project,
+    pending: pending.rows,
+    views: view ? [view] : [],
+    now,
+    hits: previewHits.hits,
+    unplacedIdeas,
+    history: scheduler.status?.history ?? null,
+  }) : null, [finalMock, scheduler.status, project, pending.rows, view, now, previewHits.hits, unplacedIdeas]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
+  // A "no Overlord" note is out of date as soon as one appears or the project changes.
+  useEffect(() => setAskNote(note => note?.error ? null : note), [overlord?.id]);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
   const canEdit = role === "owner" && !readOnly;
@@ -639,10 +748,55 @@ export function ShellV2Timeline({ project }: { project: string }) {
 
   const selectedCard = selection.kind === "card" ? model.cards.find(card => card.id === selection.id) : undefined;
   // The picked scheduled card becomes the shell's selected card (Hold card / Lift target), the route the removed track column was.
-  const featureWorkId = viewMode === "features" && featurePick?.startsWith("work:") ? featurePick.slice(5) : null;
-  const selectedWorkId = selectedCard && selectedCard.slot.state !== "proposed" ? selectedCard.slot.work.workId
-    : featureWorkId && scheduler.status?.work.some(w => w.workId === featureWorkId) ? featureWorkId : null;
-  useEffect(() => { if (selectedWorkId) publishShellCard(selectedWorkId); }, [selectedWorkId]);
+  // Resolve strictly from the view currently on screen (final-mock Gantt overrides any saved viewMode).
+  const ganttActive = finalMock && !!timing;
+  const pickedFeatureRow = useMemo(
+    () => (ganttActive || viewMode === "features") && featurePick
+      ? [...features.shown, ...features.quiet].find(r => r.key === featurePick) ?? null
+      : null,
+    [ganttActive, viewMode, featurePick, features.shown, features.quiet],
+  );
+  const featureWorkId = resolveFeatureWorkId(pickedFeatureRow);
+  const boardPickWorkId = !ganttActive && viewMode === "board" && boardPick
+    ? board.lanes.flatMap(l => [...l.active, ...l.blocked, ...l.coming]).find(item => item.key === boardPick)?.workId ?? null
+    : null;
+  const wavesWorkId = !ganttActive && viewMode === "waves" && selectedCard && selectedCard.slot.state !== "proposed"
+    ? selectedCard.slot.work.workId
+    : null;
+  const candidateWorkId = featureWorkId ?? boardPickWorkId ?? wavesWorkId;
+  const selectedWorkId = candidateWorkId && scheduler.status?.work.some(w => w.workId === candidateWorkId && (!project || same(w.project, project)))
+    ? candidateWorkId : null;
+  const hasActivePick = (ganttActive || viewMode === "features") ? featurePick !== null
+    : viewMode === "board" ? boardPick !== null
+    : selection.kind !== "project";
+  const pickedFeatureName = pickedFeatureRow?.name;
+  const lastPublishedWorkId = useRef<string | null | undefined>(undefined);
+  const lastPublishedTitle = useRef<string | undefined>(undefined);
+  const lastProjectRef = useRef(project);
+  useEffect(() => {
+    if (lastProjectRef.current !== project) {
+      lastProjectRef.current = project;
+      lastPublishedWorkId.current = undefined;
+      lastPublishedTitle.current = undefined;
+      setFeaturePick(null);
+      setBoardPick(null);
+      setSelection({ kind: "project" });
+      return;
+    }
+    if (selectedWorkId) {
+      if (lastPublishedWorkId.current !== selectedWorkId || lastPublishedTitle.current !== pickedFeatureName) {
+        lastPublishedWorkId.current = selectedWorkId;
+        lastPublishedTitle.current = pickedFeatureName;
+        publishShellCard(selectedWorkId, pickedFeatureName);
+      }
+      return;
+    }
+    if (lastPublishedWorkId.current !== null && (lastPublishedWorkId.current !== undefined || hasActivePick)) {
+      lastPublishedWorkId.current = null;
+      lastPublishedTitle.current = undefined;
+      publishShellCard("");
+    }
+  }, [project, selectedWorkId, pickedFeatureName, hasActivePick]);
   const selectedSpace = selection.kind === "space" ? model.spaces.find(space => same(space.id, selection.id))
     : selectedCard ? model.spaces.find(space => same(space.id, selectedCard.spaceId)) : undefined;
   const effectiveSelection: TimelineSelection = selection.kind === "card" && !selectedCard || selection.kind === "space" && !selectedSpace
@@ -785,12 +939,65 @@ export function ShellV2Timeline({ project }: { project: string }) {
       ? `${selectedSpace.name}: ${gate.known ? "" : "last known, "}${spaceCards.filter(card => card.wave === "shipped").length} of ${spaceCards.length} shipped, ${spaceCards.filter(card => ["building", "review"].includes(card.status)).length} in flight, ${spaceCards.filter(card => card.blocked).length} blocked.${selectedSpace.needsYou.length ? ` Needs you: ${selectedSpace.needsYou.join("; ")}.` : ""}`
       : "";
 
+  const askOverlordDirect = (text?: string) => {
+    if (!overlord) {
+      setAskNote({ text: "No Overlord chat is open", error: true });
+      return;
+    }
+    if (text && text.trim()) {
+      prefillOverlordChat(overlord.id, text);
+      setAskNote({ text: "Added to the Overlord chat draft. Nothing was sent." });
+    } else {
+      setAskNote(null);
+      const el = document.querySelector<HTMLElement>("#shell-v2-overlord-chat textarea, #shell-v2-overlord-chat input, #shell-v2-overlord-chat [contenteditable='true'], #shell-v2-overlord-chat");
+      if (el) el.focus();
+      else prefillOverlordChat(overlord.id, "");
+    }
+  };
+  const openDecide = (target?: TimelineDecideTarget) => {
+    const id = resolveTimelineDecideTarget(target, {
+      project,
+      openDecisions,
+      pending: pending.rows,
+      work: scheduler.status?.work ?? [],
+      view,
+      now,
+    });
+    if (id) openDecideAt(id);
+    else openDecideAt();
+  };
+
+  if (finalMock && timing) {
+    return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view="final-mock">
+      <FeatureGantt
+        timing={timing}
+        projectName={view?.team.name ?? ""}
+        projectId={project}
+        live={gate.known}
+        loading={scheduler.loading && !scheduler.status}
+        now={now}
+        asOfMs={scheduler.status ? scheduler.loadedAt : null}
+        selectedKey={featurePick}
+        onSelect={setFeaturePick}
+        onAskOverlord={askOverlordDirect}
+        onOpenDecide={openDecide}
+        onOpenTry={() => openAgent("station:try")}
+        onOpenAgent={id => openAgent(id)}
+        onOpenFeature={key => openAgent(featureTabId(key))}
+        problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
+        onRetry={retryAll}
+        askNote={askNote}
+      />
+      {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
+    </section>;
+  }
+
   return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
     {viewMode === "features" && <>
       <FeatureTimelineView timeline={features} projectId={project} live={gate.known} comingActions={comingActions} gateNote={gate.note} selectedKey={featurePick} onSelect={setFeaturePick}
-        onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} laneName={laneName}
+        onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} onOpenDecide={() => openDecide()} laneName={laneName}
         asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} loading={scheduler.loading && !scheduler.status}
         problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh."].filter((x): x is string => !!x)}
         onRetry={retryAll} />

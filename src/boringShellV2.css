@@ -18,6 +18,7 @@ html[data-vibe="boring"] .shell-v2-header {
   min-height: 48px;
   padding: 4px 12px;
   position: relative;
+  z-index: 4;
 }
 html[data-vibe="boring"] .shell-v2-title { display: grid; flex: 1 1 0; min-width: 8ch; line-height: 1.25; }
 html[data-vibe="boring"] .shell-v2-title > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -81,6 +82,16 @@ html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-
 /* One-tap Hold. */
 html[data-vibe="boring"] .shell-v2-hold { display: flex; flex: none; align-items: center; gap: 4px; position: relative; }
 html[data-vibe="boring"] .shell-v2-hold-title { color: var(--text-2); font-size: var(--t-small); font-weight: 600; }
+html[data-vibe="boring"] .shell-v2-held-badge {
+  color: var(--st-attn);
+  background: var(--st-attn-bg);
+  border: 1px solid var(--st-attn);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: var(--t-small);
+  font-weight: 700;
+  white-space: nowrap;
+}
 html[data-vibe="boring"] :is(.shell-v2-frame, .shell-v2-cockpit-menu) .shell-v2-hold-button { min-width: 5.5ch; }
 /* Hold card names the card it will hold (idea-3140: the selection now comes from the Timeline, so the name shows before pressing). */
 html[data-vibe="boring"] .shell-v2-hold-name { display: inline-block; max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; font-weight: 600; }
@@ -107,6 +118,37 @@ html[data-vibe="boring"] .shell-v2-hold-error {
 }
 html[data-vibe="boring"] .shell-v2-lift { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 html[data-vibe="boring"] .shell-v2-hold-error { color: var(--st-err); }
+html[data-vibe="boring"] .boring-decision-offscreen-actions .shell-v2-hold { flex-direction: column; align-items: flex-end; flex: 0 1 auto; min-width: 0; max-width: 100%; }
+html[data-vibe="boring"] .boring-decision-offscreen-actions .shell-v2-lift,
+html[data-vibe="boring"] .boring-decision-offscreen-actions .shell-v2-hold-error {
+  position: static;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  box-shadow: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"] .boring-decision-offscreen-actions .shell-v2-lift > span { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"]:has(.shell-v2-lift, .shell-v2-hold-error) {
+    flex-wrap: wrap;
+    align-items: stretch;
+  }
+  html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"]:has(.shell-v2-lift, .shell-v2-hold-error) .boring-decision-offscreen-main {
+    flex: 1 1 100%;
+  }
+  html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"]:has(.shell-v2-lift, .shell-v2-hold-error) .boring-decision-offscreen-actions {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+  html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"]:has(.shell-v2-lift, .shell-v2-hold-error) .shell-v2-hold,
+  html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"]:has(.shell-v2-lift, .shell-v2-hold-error) .shell-v2-lift,
+  html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"]:has(.shell-v2-lift, .shell-v2-hold-error) .shell-v2-hold-error {
+    width: 100%;
+  }
+}
 
 /* Plain shell: the workspace takes the full width under the frame. The Promise track column was removed 12-22
    (ny-bc1d0fce477c16b12c24); its list is Timeline's Coming. */

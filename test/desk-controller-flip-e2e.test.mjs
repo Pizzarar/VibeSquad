@@ -20,7 +20,7 @@ async function desk(t, run) {
         url: baseUrl + "/?demo=1&riff=1&team=vibesquad" + (lane ? "&agent=demo-lead-ui-bois" : width === 320 ? "&focus=needs-you" : ""),
         defaultTimeout: 10_000,
         contextOptions: { viewport: { width, height: width === 1920 ? 1080 : 800 }, isMobile: width === 320, hasTouch: width === 320 },
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)})`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)})`,
         routeHandlers: [
           ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: readOnly ? "read-only" : "owner" } })],
           ["**/api/teams", async route => {

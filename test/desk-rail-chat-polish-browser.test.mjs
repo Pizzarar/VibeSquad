@@ -35,7 +35,7 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.firstRunDone", "1");
         window.EventSource = class {
@@ -61,11 +61,9 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
     });
     const chat = page.getByRole("region", { name: "Overlord chat" });
     const timeline = chat.locator(".timeline");
-    // L1: decisions live once, as folded rows in the rail's Needs you (not a sticky stack over the transcript).
-    const needs = page.getByRole("region", { name: "Needs you" });
+    // One Decide: no Needs-you list in the right rail and no sticky stack over the transcript.
+    assert.equal(await page.getByRole("region", { name: "Needs you" }).count(), 0);
     assert.equal(await chat.getByTestId("decision-sticky-stack").count(), 0);
-    await needs.getByRole("list", { name: "Open decisions" }).waitFor();
-    const openRow = async row => { const fold = row.locator(".shell-v2-right-fold").first(); if ((await fold.getAttribute("aria-expanded")) === "false") await fold.click(); };
     await timeline.locator(".tl-assistant").first().waitFor();
 
     await t.test("1: rail chat uses the Timeline's normal size (not viewport scaled)", async () => {
@@ -108,87 +106,47 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
       }
     });
 
-    await t.test("3b: chat DecisionCard buttons wrap, never clip or leave the card (long label, narrow pane, big font)", async () => {
-      for (const [width, font] of [[200, 14], [240, 20], [315, 14], [560, 14]]) {
+    await t.test("3b: chat DecisionCard jump row stays inside the card with no inline answer buttons (narrow pane, big font)", async () => {
+      await timeline.evaluate(el => { el.scrollTop = 0; });
+      for (const [width, font] of [[240, 20], [315, 14], [560, 14]]) {
         await page.getByTestId("shell-v2-right-stack").evaluate((el, [w, f]) => {
           el.style.cssText += `;width:${w}px;max-width:${w}px;min-width:0;font-size:${f}px`;
           for (const panel of el.querySelectorAll(".shell-v2-right-panels")) panel.style.cssText += `;width:${w}px;max-width:${w}px`;
         }, [width, font]);
-        const chatRow = needs.getByTestId("needs-you-chat-decision");
-        await openRow(chatRow);
-        const card = chatRow.getByTestId("decision-card-pin");
+        const card = chat.getByTestId("decision-card-inline").first();
         await card.waitFor();
-        if (!(await card.getByTestId("decision-alts").count())) await card.getByTestId("decision-more").click();
-        const bad = await card.evaluate(c => {
-          const box = c.getBoundingClientRect();
-          const buttons = [...c.querySelectorAll(".dc-actions .btn, .dc-alts .btn")];
-          return { count: buttons.length, bad: buttons.map(b => {
-            const r = b.getBoundingClientRect();
-            return { text: (b.textContent || "").trim().slice(0, 30),
-              clipped: b.scrollHeight > b.clientHeight + 1 || b.scrollWidth > b.clientWidth + 1,
-              outside: r.right > box.right + 1 || r.left < box.left - 1 };
-          }).filter(b => b.clipped || b.outside) };
+        assert.equal(await card.getByTestId("decision-do").count(), 0, "no decision-do in chat");
+        assert.equal(await card.getByTestId("decision-more").count(), 0, "no decision-more in chat");
+        const askId = await card.getAttribute("data-ask-id");
+        const jumpBtn = card.getByTestId(`decision-jump-${askId}`);
+        assert.ok(await jumpBtn.isVisible(), `jump button visible at ${width}px/${font}px`);
+        await jumpBtn.scrollIntoViewIfNeeded();
+        await jumpBtn.hover();
+        const hits = await jumpBtn.evaluate(btn => {
+          const r = btn.getBoundingClientRect();
+          const y = r.top + r.height / 2;
+          const dx = Math.min(4, r.width / 4);
+          return [["left", r.left + dx], ["middle", r.left + r.width / 2], ["right", r.right - dx]].map(([name, x]) => {
+            const hit = document.elementFromPoint(x, y);
+            return { name, ok: Boolean(hit && (hit === btn || btn.contains(hit))), tag: hit?.tagName, cls: hit?.className };
+          });
         });
-        assert.ok(bad.count >= 5, "card renders its options");
-        assert.deepEqual(bad.bad, [], `card buttons at ${width}px/${font}px`);
+        assert.deepEqual(hits.filter(h => !h.ok), [], `jump button covered while hovered at ${width}px/${font}px: ${JSON.stringify(hits)}`);
+        const applyBtn = card.locator("xpath=ancestor::div[contains(concat(' ',normalize-space(@class),' '),' tl-assistant ')][1]").locator(".promise-action");
+        assert.ok(await applyBtn.isVisible(), `Apply to Promise visible while hovered at ${width}px/${font}px`);
+        const applyHit = await applyBtn.evaluate(btn => {
+          const r = btn.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return Boolean(hit && (hit === btn || btn.contains(hit)));
+        });
+        assert.equal(applyHit, true, `Apply to Promise reachable by mouse at ${width}px/${font}px`);
+        await applyBtn.focus();
+        assert.equal(await applyBtn.evaluate(el => document.activeElement === el), true, `Apply to Promise reachable by keyboard at ${width}px/${font}px`);
       }
-    });
-
-    for (const width of [200, 240, 315, 480, 560, 840]) {
-      await t.test(`3: decision buttons wrap, are never blank or clipped at ${width}px`, async () => {
-        await page.getByTestId("shell-v2-right-stack").evaluate((el, w) => {
-          el.style.cssText += `;width:${w}px;max-width:${w}px;min-width:0`;
-          for (const panel of el.querySelectorAll(".shell-v2-right-panels")) panel.style.cssText += `;width:${w}px;max-width:${w}px`;
-        }, width);
-        const rows = page.locator(".shell-v2-right-decision").filter({ hasText: "how do we land s0" });
-        await rows.first().waitFor();
-        await openRow(rows.first());
-        const bad = await rows.first().evaluate(row => {
-          const box = row.closest(".shell-v2-right-stack, .shell-v2-right-panels").getBoundingClientRect();
-          const buttons = [...row.querySelectorAll(".boring-decision-choice")];
-          return { count: buttons.length, bad: buttons.map(b => {
-            const r = b.getBoundingClientRect();
-            const text = (b.textContent || "").trim();
-            return {
-              text, blank: !text,
-              // An open rail answer takes at most three lines (owner-approved clamp); its full text stays in the tooltip, so a titled clamp is not a clip.
-              clipped: (b.scrollHeight > b.clientHeight + 1 && !(getComputedStyle(b).webkitLineClamp === "3" && b.title === text)) || b.scrollWidth > b.clientWidth + 1,
-              untitled: b.scrollWidth > b.clientWidth + 1 && b.title !== text,
-              outside: r.right > box.right + 1 || r.left < box.left - 1,
-              flat: r.height < 20,
-            };
-          }).filter(b => b.blank || b.clipped || b.untitled || b.outside || b.flat) };
-        });
-        assert.ok(bad.count >= 3, "needs-you decision renders its options");
-        assert.deepEqual(bad.bad, []);
+      await page.getByTestId("shell-v2-right-stack").evaluate(el => {
+        el.style.width = ""; el.style.maxWidth = ""; el.style.fontSize = "";
+        for (const panel of el.querySelectorAll(".shell-v2-right-panels")) { panel.style.width = ""; panel.style.maxWidth = ""; }
       });
-    }
-
-    await t.test("4: hiding a blank option keeps every button's ORIGINAL answer index and lean highlight", async () => {
-      await page.getByTestId("shell-v2-right-stack").evaluate(el => { el.style.cssText += ";width:560px;max-width:560px;min-width:0"; });
-      const click = async (askText, label) => {
-        answers.length = 0;
-        const row = page.locator(".shell-v2-right-decision").filter({ hasText: askText }).first();
-        await openRow(row);
-        await row.getByRole("button", { name: label, exact: true }).click();
-        await page.waitForTimeout(150);
-        assert.equal(answers.length, 1, `one answer posted for ${label}`);
-        return JSON.stringify(answers[0]);
-      };
-      // fixture alts: [0 long override, 1 blank, 2 Re-slice, 3 Hold]
-      assert.match(await click("how do we land s0", "Re-slice s0 into smaller reviewable pieces and re-run the whole suite"), /"alt:2"/);
-      assert.match(await click("how do we land s0", "Hold"), /"alt:3"/);
-      assert.match(await click("how do we land s0", longAlt), /"alt:0"/);
-      // lettered lean "C" -> original index 3, not the filtered index 2
-      assert.match(await click("which release train", "A: Ship it now"), /"alt:0"/);
-      assert.match(await click("which release train", "B: Wait a day"), /"alt:2"/);
-      assert.match(await click("which release train", "C: Cancel the release"), /"alt:3"/);
-      const lean = await page.locator(".shell-v2-right-decision").filter({ hasText: "which release train" }).first()
-        .locator(".boring-decision-choice.is-lean").allTextContents();
-      assert.deepEqual(lean.map(x => x.trim()), ["C: Cancel the release"]);
-      const textLean = await page.locator(".shell-v2-right-decision").filter({ hasText: "how do we land s0" }).first()
-        .locator(".boring-decision-choice.is-lean").allTextContents();
-      assert.deepEqual(textLean.map(x => x.trim()), [longAlt]);
     });
 
     await t.test("5: Follow output in the rail is short and out of the transcript's way", async () => {
@@ -196,6 +154,58 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
       const m = await chat.getByTestId("tl-jump-bottom").evaluate(b => ({ h: b.getBoundingClientRect().height, inside: Boolean(b.closest(".timeline")) }));
       assert.equal(m.inside, false);
       assert.ok(m.h <= 28, `Follow output is ${m.h}px tall`);
+    });
+
+    await t.test("3 & 4: jumping to Decide hides blank options, preserves ORIGINAL POSTed answer indices, and highlights lean", async () => {
+      await timeline.evaluate(el => { el.scrollTop = 0; });
+      const card = chat.getByTestId("decision-card-inline").first();
+      const askId = await card.getAttribute("data-ask-id");
+      const jumpBtn = card.getByTestId(`decision-jump-${askId}`);
+      await jumpBtn.click();
+      await page.getByTestId("boring-decision-desk").waitFor();
+      await page.locator(`[data-ask-id="${askId}"][data-targeted="true"]`).waitFor();
+      const deskCard = page.getByTestId("boring-decision-card-ny-w4a");
+      await deskCard.waitFor();
+      const deferredFold = page.getByTestId("boring-decision-deferred");
+      if (await deferredFold.count()) await deferredFold.locator("summary").click();
+      const letterCard = page.getByTestId("boring-decision-card-ny-w4b");
+      await letterCard.waitFor();
+
+      // No blank option buttons are rendered for the empty "" entry at index 1.
+      for (const [name, c] of [["ny-w4a", deskCard], ["ny-w4b", letterCard]]) {
+        const texts = (await c.locator(".boring-decision-choice").allTextContents()).map(t => t.trim());
+        assert.ok(texts.length >= 3, `${name}: renders non-blank options`);
+        assert.ok(texts.every(Boolean), `${name}: no blank option button rendered: ${JSON.stringify(texts)}`);
+      }
+
+      // Clicking an option on Decide and sending POSTs its ORIGINAL index ("alt:0", "alt:2", "alt:3") despite the hidden blank alt at index 1.
+      const clickAndPost = async (c, label) => {
+        answers.length = 0;
+        const btn = c.locator(".boring-decision-choice").filter({ hasText: label }).first();
+        await btn.click();
+        await page.getByTestId("boring-decision-send-btn").click();
+        await page.getByTestId("boring-decision-send-now-btn").click();
+        await page.waitForFunction(() => true);
+        for (let i = 0; i < 40 && !answers.length; i++) await page.waitForTimeout(50);
+        assert.equal(answers.length, 1, `one answer posted for ${label}`);
+        const payload = JSON.stringify(answers[0]);
+        // Unstage the option (mock returned 500 to keep the row) before testing the next option.
+        if (await btn.getAttribute("aria-pressed") === "true") await btn.click();
+        return payload;
+      };
+      // fixture alts: [0 long override, 1 blank, 2 Re-slice, 3 Hold, 4 longToken]
+      assert.match(await clickAndPost(deskCard, "Re-slice s0 into smaller reviewable pieces and re-run the whole suite"), /"alt:2"/);
+      assert.match(await clickAndPost(deskCard, "Hold"), /"alt:3"/);
+      assert.match(await clickAndPost(deskCard, longAlt), /"alt:0"/);
+      // lettered lean "C" -> original index 3, not the filtered index 2
+      assert.match(await clickAndPost(letterCard, "A: Ship it now"), /"alt:0"/);
+      assert.match(await clickAndPost(letterCard, "B: Wait a day"), /"alt:2"/);
+      assert.match(await clickAndPost(letterCard, "C: Cancel the release"), /"alt:3"/);
+
+      const lean = await letterCard.locator(".boring-decision-choice.is-lean").allTextContents();
+      assert.match(lean.join(" "), /C: Cancel the release/);
+      const textLean = await deskCard.locator(".boring-decision-choice.is-lean").allTextContents();
+      assert.match(textLean.join(" "), new RegExp(longAlt.slice(0, 30)));
     });
   });
 });

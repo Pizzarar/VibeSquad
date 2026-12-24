@@ -22,7 +22,10 @@ import { getAgentCwd, parseSentAttachments, repoPathFor } from "./attachments";
 import { openCommit } from "./changesNav";
 import { parseCommitToken } from "./commitLinks";
 import { parseContextRef } from "./contextRefs";
+import { createPortal } from "react-dom";
 import { RefLink } from "./RefPopover";
+import { MockChatContext, splitBareRefs, toolRunSummary, unfoldMixedWork } from "./mockChat";
+import { openDecideAt } from "./decideLink";
 import { openRightDockTab } from "./RightDock";
 import { perfEndPainted, perfSendEvent } from "./perf";
 import { TIMELINE_FILTERS, adjacentPrompt, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, type SearchLocation, type TimelineFilter, type TimelinePrompt } from "./timelineFilter";
@@ -52,7 +55,7 @@ import { LooksDoneCard } from "./PinDone";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./ChatProposalApplyCard";
 import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
-import { decisionCardId, parseDecision } from "./decisionLogic";
+import { chatAskDismissKey, decisionCardId, parseDecision, scopedChatAskId } from "./decisionLogic";
 import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
 import { etClock, etDateTime } from "./etTime";
 import { extractEntryOneChatAck, formatRevisionLabel, isCommitmentReadyToTry, ONE_CHAT_KIND_LABEL, ONE_CHAT_STATE_LABEL, parseOneChatAckFence, resolveSupersededBy, type OneChatAck, type OneChatCommitment } from "./oneChatAck";
@@ -380,6 +383,15 @@ function openFileTarget(t: { path: string; line: number | null; isDir: boolean }
   openRightDockTab("Files", { filePath: t.isDir ? `${t.path}/` : t.path, line: t.line ?? undefined });
 }
 
+/** Prose between tokens. In the final-mock Overlord chat a bare `msg:-N` / `idea-N` mention is a link too; elsewhere it stays text. */
+function ProseText({ text, agentId, entries, citing, hasMore }: { text: string; agentId?: string; entries?: Entry[]; citing?: Entry; hasMore?: boolean }) {
+  const mock = useContext(MockChatContext);
+  if (!mock || !citing) return <span>{text}</span>;
+  return <>{splitBareRefs(text).map((part, i) => part.ref
+    ? <RefLink key={i} token={part.text} agentId={agentId} entries={entries} citing={citing} hasMore={hasMore} />
+    : <span key={i}>{part.text}</span>)}</>;
+}
+
 function renderInline(text: string, agentId?: string, entries?: Entry[], citing?: Entry, hasMore?: boolean): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   // Process: bold, inline code, links, file:line, images, plain text
@@ -413,7 +425,7 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
   let m: RegExpExecArray | null;
   while ((m = combined.exec(text)) !== null) {
     if (m.index > last) {
-      nodes.push(<span key={keyIdx++}>{text.slice(last, m.index)}</span>);
+      nodes.push(<ProseText key={keyIdx++} text={text.slice(last, m.index)} agentId={agentId} entries={entries} citing={citing} hasMore={hasMore} />);
     }
     // determine which group matched
     if (m[1] !== undefined) {
@@ -523,7 +535,7 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
     last = m.index + m[0].length;
   }
   if (last < text.length) {
-    nodes.push(<span key={keyIdx++}>{text.slice(last)}</span>);
+    nodes.push(<ProseText key={keyIdx++} text={text.slice(last)} agentId={agentId} entries={entries} citing={citing} hasMore={hasMore} />);
   }
   return nodes;
 }
@@ -562,7 +574,7 @@ const ProposalTimelineContext = createContext<{
   setChip: (message: string, id?: string) => void;
 } | null>(null);
 
-function proposalSlots(tokens: Token[], agentId: string, entry?: Entry) {
+function proposalSlots(tokens: Token[], agentId: string, entry?: Entry, projectScope?: string) {
   const slots: [string, ProposalSlot][] = [];
   tokens.forEach((tok, index) => {
     if (tok.type !== "code_block") return;
@@ -573,7 +585,8 @@ function proposalSlots(tokens: Token[], agentId: string, entry?: Entry) {
     } else if (lang === "vs:decision") {
       const decision = parseDecision(tok.code);
       const id = decision && decision.kind !== "answer" ? decisionApplyProposal(decision) : null;
-      if (decision && id && !isDecisionDismissed(decisionCardId(agentId, decision, messageSourceRef(agentId, entry)))) {
+      const sourceRef = messageSourceRef(agentId, entry);
+      if (decision && id && !isDecisionDismissed(scopedChatAskId(decisionCardId(agentId, decision, sourceRef), projectScope), [], { sourceRef })) {
         slots.push([id, { entry, index, fence: false }]);
       }
     }
@@ -590,7 +603,14 @@ function indexProposalSlots(slots: [string, ProposalSlot][]) {
   return owners;
 }
 
+/** Final-mock Overlord chat: a proposal is approved on Decide, so the transcript only links there. */
+function ProposalDecideLink({ teamId, laneId, id }: { teamId: string; laneId?: string; id: string }) {
+  return <button type="button" className="btn ghost small tl-proposal-chip" data-testid="tl-proposal-decide"
+    onClick={() => openDecideAt(laneId ? `proposal:${teamId.toLowerCase()}:${laneId}:${id}` : undefined)}>Open {id} in Decide ↗</button>;
+}
+
 function ProposalFence({ teamId, proposal }: { teamId: string; proposal: PromiseRef }) {
+  const mock = useContext(MockChatContext);
   const host = useRef<HTMLDivElement>(null);
   const [dismissed, setDismissed] = useState(false);
   useEffect(() => {
@@ -600,12 +620,14 @@ function ProposalFence({ teamId, proposal }: { teamId: string; proposal: Promise
     node?.addEventListener("vs:reopen-apply", reopen);
     return () => node?.removeEventListener("vs:reopen-apply", reopen);
   }, [dismissed]);
+  if (mock) return <ProposalDecideLink teamId={teamId} laneId={proposal.laneId} id={proposal.proposalId} />;
   return <div ref={host} className="tl-promise-block" data-testid="tl-promise-block" data-proposal-id={proposal.proposalId} data-reopen-apply={dismissed || undefined}>
     {!dismissed && <ChatProposalApplyCard teamId={teamId} laneId={proposal.laneId} proposalId={proposal.proposalId} onDismiss={() => setDismissed(true)} />}
   </div>;
 }
 
 function ProposalChips({ teamId, message, ids, slots }: { teamId: string; message?: string; ids: string[]; slots: ReadonlyMap<string, ProposalSlot> }) {
+  const mock = useContext(MockChatContext);
   const timeline = useContext(ProposalTimelineContext);
   const [localOpen, setLocalOpen] = useState<string>();
   const open = timeline && message ? ids.find(id => timeline.openChips.get(id) === message && !slots.has(id)) : localOpen;
@@ -616,6 +638,7 @@ function ProposalChips({ teamId, message, ids, slots }: { teamId: string; messag
     if (timeline && message) timeline.setChip(message, id);
     else setLocalOpen(id);
   };
+  if (mock) return <div className="tl-proposal-chips"><div className="tl-proposal-chip-row">{ids.map(id => <ProposalDecideLink key={id} teamId={teamId} id={id} />)}</div></div>;
   return (
     <div className="tl-proposal-chips" data-testid="tl-proposal-chips">
       <div className="tl-proposal-chip-row">
@@ -640,6 +663,7 @@ function ProposalChips({ teamId, message, ids, slots }: { teamId: string; messag
 export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, entries, citing, hasMore }: { text: string; agentId?: string; doc?: boolean; messageLegacyId?: string; entries?: Entry[]; citing?: Entry; hasMore?: boolean }) {
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const launch = useContext(ConferenceLaunchContext);
+  const mock = useContext(MockChatContext);
   const liveLooksDoneId = useLooksDoneId(agentId ?? null);
   const newestOffer = useSendTo(agentId ?? null); // only for its pre-D1 ids
   useSyncExternalStore(subscribeBareNames, bareNamesVersion); // re-render when a bare filename resolves
@@ -648,7 +672,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
   const timeline = useContext(ProposalTimelineContext);
   const teamId = !doc && agentId ? findPinForAgent(agentId)?.squad.id : undefined;
   const { decisionStates } = useContext(ChatDecisionContext);
-  const localSlots = teamId && agentId ? proposalSlots(tokens, agentId, citing) : [];
+  const localSlots = teamId && agentId ? proposalSlots(tokens, agentId, citing, teamId) : [];
   const slots = timeline && citing ? timeline.slots : indexProposalSlots(localSlots);
   const ownsSlot = (id: string, index: number) => {
     const slot = slots.get(id);
@@ -752,7 +776,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
             const legacyAnswered = d.kind === "answer" && after >= 0 &&
               entries?.some((entry, index) => index > after && entry.item?.type === "user_message" &&
                 (entry.sourceAgentId ?? agentId) === (citing?.sourceAgentId ?? agentId));
-            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id, sourceRef }} variant="inline" answered={decisionStates?.get(id) ?? legacyAnswered} applyCard={ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
+            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id, sourceRef }} variant="inline" answered={decisionStates?.get(chatAskDismissKey(id, sourceRef)) ?? legacyAnswered} applyCard={!mock && ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
           }
         }
         if (lang.startsWith("vs:send-to") || /^\s*vs:send-to\s+[A-Za-z0-9_-]+/m.test(tok.code)) {
@@ -1054,7 +1078,10 @@ function agentTrafficSender({ item }: Entry): string | undefined {
 }
 
 function ChatBubbleMeta({ speaker, timestamp }: { speaker: string; timestamp?: string }) {
+  const mock = useContext(MockChatContext);
   const clock = etClock(timestamp);
+  // The zone stays in the tooltip, as in the mock.
+  if (mock) return <div className="shell-v2-chat-meta">{speaker}{clock && <> <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock.replace(/ ET$/, "")}</time></>}</div>;
   return <div className="shell-v2-chat-meta">{speaker}{clock && <> · <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock}</time></>}</div>;
 }
 
@@ -1487,8 +1514,17 @@ export function useTimeline(agentId: string, status: string, active = true, pred
     };
   }, [agentId]);
 
+  const statusRefetchedFor = useRef<{ agentId: string; status: string } | null>(null);
   useEffect(() => {
     if (DEMO) return;
+    // The [agentId] effect already performs the initial fetch; only refetch when status actually transitions.
+    const prev = statusRefetchedFor.current;
+    if (!prev || prev.agentId !== agentId) {
+      statusRefetchedFor.current = { agentId, status };
+      return;
+    }
+    if (prev.status === status) return;
+    statusRefetchedFor.current = { agentId, status };
     if (!activeRef.current) {
       stale.current = true;
       return;
@@ -1559,6 +1595,261 @@ export function useTimeline(agentId: string, status: string, active = true, pred
   return { entries: combinedEntries, error, hasMore, loadingMore, loadMore, loaded };
 }
 
+// ─── Shared ref-counted timeline feed for background chat-ask observers ──────
+// Both `useCockpitAttention` (always mounted) and `BoringDecisionDesk` (mounted when Decide opens) watch live
+// agent chats for unlogged `vs:decision` asks. Sharing one entry per agentId keeps opening Decide at 0 extra
+// subscriptions and 0 extra HTTP fetches, with bounded concurrency on cold start and zero polling.
+type SharedChatAskSnapshot = { entries: Entry[]; loaded: boolean; error: string | null };
+type SharedChatAskEntry = {
+  agentId: string;
+  predecessorId?: string;
+  status: string;
+  refCount: number;
+  baseEntries: Entry[];
+  predEntries: Entry[];
+  snapshot: SharedChatAskSnapshot;
+  lastSeq: number | null;
+  subs: Set<() => void>;
+  timer: ReturnType<typeof setTimeout> | null;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  runnerRefresh: ReturnType<typeof createRefreshScheduler> | null;
+  unsub: (() => void) | null;
+  disposed: boolean;
+  hasFetched: boolean;
+};
+
+const EMPTY_SHARED_SNAPSHOT: SharedChatAskSnapshot = { entries: [], loaded: false, error: null };
+const sharedChatAsks = new Map<string, SharedChatAskEntry>();
+const MAX_CONCURRENT_SHARED_FETCHES = 6;
+// Keep unreferenced entries alive briefly across React branch switches (e.g. ShellV2 cockpit <-> Decide)
+// so remounting observers reuses the existing subscription & cached snapshot with 0 extra fetches.
+const SHARED_IDLE_TTL_MS = 10_000;
+let sharedInFlight = 0;
+const sharedFetchQueue: Array<() => Promise<void>> = [];
+
+function enqueueSharedFetch(task: () => Promise<void>): void {
+  sharedFetchQueue.push(task);
+  drainSharedFetchQueue();
+}
+
+function drainSharedFetchQueue(): void {
+  while (sharedInFlight < MAX_CONCURRENT_SHARED_FETCHES && sharedFetchQueue.length > 0) {
+    const next = sharedFetchQueue.shift()!;
+    sharedInFlight++;
+    void next().finally(() => {
+      sharedInFlight--;
+      drainSharedFetchQueue();
+    });
+  }
+}
+
+function rebuildSharedSnapshot(entry: SharedChatAskEntry): void {
+  const entries = entry.predEntries.length
+    ? [...entry.predEntries, { item: { type: "provider_switch", label: "new provider" }, seqStart: -1 } as Entry, ...entry.baseEntries]
+    : entry.baseEntries;
+  entry.snapshot = { entries, loaded: entry.snapshot.loaded, error: entry.snapshot.error };
+  for (const cb of entry.subs) cb();
+}
+
+function loadSharedChatAsk(entry: SharedChatAskEntry): Promise<void> {
+  if (entry.disposed) return Promise.resolve();
+  if (DEMO) {
+    entry.baseEntries = demoTimeline(entry.agentId) as Entry[];
+    entry.snapshot = { entries: entry.baseEntries, loaded: true, error: null };
+    entry.hasFetched = true;
+    rebuildSharedSnapshot(entry);
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    enqueueSharedFetch(async () => {
+      if (entry.disposed) { resolve(); return; }
+      try {
+        const t = await agentRef(entry.agentId).timeline.refetch({ direction: "tail", limit: 60, projection: "projected" });
+        if (entry.disposed) { resolve(); return; }
+        if (t.error) {
+          entry.snapshot = { ...entry.snapshot, error: String(t.error), loaded: true };
+          for (const cb of entry.subs) cb();
+        } else {
+          const newEntries = coalesceReplies(t.entries as Entry[]);
+          entry.baseEntries = newEntries;
+          entry.lastSeq = maxEntrySeq(newEntries);
+          entry.hasFetched = true;
+          if (newEntries.length) {
+            noteTimelineOffers(entry.agentId, newEntries);
+            noteAgentSeq(entry.agentId, entry.lastSeq);
+          }
+          entry.snapshot = { ...entry.snapshot, error: null, loaded: true };
+          rebuildSharedSnapshot(entry);
+        }
+      } catch (e) {
+        if (!entry.disposed) {
+          entry.snapshot = { ...entry.snapshot, error: String(e), loaded: true };
+          for (const cb of entry.subs) cb();
+        }
+      }
+      resolve();
+    });
+  });
+}
+
+function acquireSharedChatAsk(agentId: string, status: string, predecessorId?: string): SharedChatAskEntry {
+  const existing = sharedChatAsks.get(agentId);
+  if (existing && !existing.disposed) {
+    if (existing.idleTimer) {
+      clearTimeout(existing.idleTimer);
+      existing.idleTimer = null;
+    }
+    existing.refCount++;
+    if (existing.status !== status) {
+      existing.status = status;
+      if (existing.hasFetched) void loadSharedChatAsk(existing);
+    }
+    if (predecessorId && predecessorId !== existing.predecessorId && !DEMO) {
+      existing.predecessorId = predecessorId;
+      enqueueSharedFetch(async () => {
+        if (existing.disposed || existing.predecessorId !== predecessorId) return;
+        try {
+          const t = await agentRef(predecessorId).timeline.refetch({ direction: "tail", limit: 40, projection: "projected" });
+          if (existing.disposed || existing.predecessorId !== predecessorId) return;
+          existing.predEntries = coalesceReplies((t.entries ?? []) as Entry[]).map((e) => ({ ...e, sourceAgentId: predecessorId }));
+          rebuildSharedSnapshot(existing);
+        } catch {
+          // ignore predecessor fetch failure
+        }
+      });
+    }
+    return existing;
+  }
+  const entry: SharedChatAskEntry = {
+    agentId,
+    predecessorId,
+    status,
+    refCount: 1,
+    baseEntries: [],
+    predEntries: [],
+    snapshot: EMPTY_SHARED_SNAPSHOT,
+    lastSeq: null,
+    subs: new Set(),
+    timer: null,
+    idleTimer: null,
+    runnerRefresh: null,
+    unsub: null,
+    disposed: false,
+    hasFetched: false,
+  };
+  sharedChatAsks.set(agentId, entry);
+  void refreshDismissedCards();
+  if (predecessorId && !DEMO) {
+    enqueueSharedFetch(async () => {
+      if (entry.disposed) return;
+      try {
+        const t = await agentRef(predecessorId).timeline.refetch({ direction: "tail", limit: 40, projection: "projected" });
+        if (entry.disposed) return;
+        entry.predEntries = coalesceReplies((t.entries ?? []) as Entry[]).map((e) => ({ ...e, sourceAgentId: predecessorId }));
+        rebuildSharedSnapshot(entry);
+      } catch {
+        // ignore predecessor fetch failure
+      }
+    });
+  }
+  void loadSharedChatAsk(entry);
+  if (!DEMO) {
+    const handle = agentRef(agentId);
+    const soon = (delay: number, debounce: boolean) => {
+      if (entry.timer) {
+        if (!debounce) return;
+        clearTimeout(entry.timer);
+      }
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        void loadSharedChatAsk(entry);
+      }, delay);
+    };
+    const runnerRefresh = isRunnerId(agentId) ? createRefreshScheduler({ load: () => void loadSharedChatAsk(entry), isActive: () => !entry.disposed }) : null;
+    entry.runnerRefresh = runnerRefresh;
+    const sub = handle.timeline.subscribe((ev: PaseoAgentTimelineEvent) => {
+      if (entry.disposed) return;
+      if (ev.event.type === "timeline") {
+        const item = ev.event.item;
+        const seq = "seq" in ev ? ev.seq : undefined;
+        const ts = "timestamp" in ev ? ev.timestamp : undefined;
+        entry.baseEntries = mergeLiveItem(entry.baseEntries, item, ts, seq, (ev.event as any).turnId);
+        const need = syncNeeded(entry.lastSeq, seq);
+        if (seq != null && (entry.lastSeq == null || seq > entry.lastSeq)) entry.lastSeq = seq;
+        rebuildSharedSnapshot(entry);
+        if (need === "gap") soon(600, false);
+        else if (need === "unverified") soon(2500, true);
+      } else {
+        if (/^turn_(started|completed|failed|canceled)$/.test(String(ev.event.type))) {
+          entry.baseEntries = markTurnBoundary(entry.baseEntries);
+          rebuildSharedSnapshot(entry);
+        }
+        if (runnerRefresh) {
+          if (String(ev.event.type) === "runner-catchup") runnerRefresh.catchUp();
+          else runnerRefresh.request();
+        } else soon(2500, true);
+      }
+    });
+    entry.unsub = () => {
+      if (typeof sub === "function") sub();
+      else if (sub && typeof (sub as any).unsubscribe === "function") (sub as any).unsubscribe();
+    };
+  }
+  return entry;
+}
+
+function releaseSharedChatAsk(entry: SharedChatAskEntry): void {
+  entry.refCount--;
+  if (entry.refCount > 0 || entry.disposed) return;
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  entry.idleTimer = setTimeout(() => {
+    entry.idleTimer = null;
+    if (entry.refCount > 0 || entry.disposed) return;
+    entry.disposed = true;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.runnerRefresh?.dispose();
+    entry.unsub?.();
+    if (sharedChatAsks.get(entry.agentId) === entry) sharedChatAsks.delete(entry.agentId);
+  }, SHARED_IDLE_TTL_MS);
+  (entry.idleTimer as { unref?: () => void }).unref?.();
+}
+
+/**
+ * Shared ref-counted timeline hook for `InboxChatDecisions` observers.
+ * Guarantees at most one subscription and one initial tail fetch per agentId across the whole app.
+ */
+export function useSharedChatAskTimeline(agentId: string, status: string, predecessorId?: string): SharedChatAskSnapshot {
+  const entryRef = useRef<SharedChatAskEntry | null>(null);
+  const [snap, setSnap] = useState<SharedChatAskSnapshot>(() => {
+    const existing = sharedChatAsks.get(agentId);
+    return existing && !existing.disposed ? existing.snapshot : EMPTY_SHARED_SNAPSHOT;
+  });
+
+  useEffect(() => {
+    const entry = acquireSharedChatAsk(agentId, status, predecessorId);
+    entryRef.current = entry;
+    const onUpdate = () => setSnap(entry.snapshot);
+    entry.subs.add(onUpdate);
+    setSnap(entry.snapshot);
+    return () => {
+      entry.subs.delete(onUpdate);
+      releaseSharedChatAsk(entry);
+      if (entryRef.current === entry) entryRef.current = null;
+    };
+  }, [agentId, predecessorId]);
+
+  useEffect(() => {
+    const entry = entryRef.current;
+    if (!entry || entry.agentId !== agentId || entry.disposed) return;
+    if (entry.status !== status) {
+      entry.status = status;
+      if (entry.hasFetched) void loadSharedChatAsk(entry);
+    }
+  }, [agentId, status]);
+
+  return snap;
+}
+
 // ─── PinnedTodo ───────────────────────────────────────────────────────────────
 
 function PinnedTodo({ entry }: { entry: Entry }) {
@@ -1603,6 +1894,7 @@ function ToolRunRow({
   expanded,
   onToggle,
   onExpandForJump,
+  openTools,
 }: {
   run: Extract<ToolRunGroup<Entry>, { kind: "run" }>;
   agentId: string;
@@ -1619,7 +1911,9 @@ function ToolRunRow({
   expanded: boolean;
   onToggle: () => void;
   onExpandForJump: () => void;
+  openTools: ReadonlySet<Entry>;
 }) {
+  const mock = useContext(MockChatContext);
   useEffect(() => {
     if (
       pendingJumpSeq != null &&
@@ -1634,7 +1928,7 @@ function ToolRunRow({
   const thinking = tools.length < run.count;
   const toolCount = `${tools.length} ${tools.length === 1 ? "tool" : "tools"}`;
   const compactSummary = thinking ? (tools.length ? `Thinking & ${toolCount}` : "Thinking") : toolCount;
-  const toolSummary = compactOverlordChat ? compactSummary : boring ? summarizeTools(tools.map((x) => x.item)) : run.label;
+  const toolSummary = mock ? toolRunSummary(run.entries, (x) => openTools.has(x)) : compactOverlordChat ? compactSummary : boring ? summarizeTools(tools.map((x) => x.item)) : run.label;
   const Toggle = compactOverlordChat ? "button" : "div";
   return (
     <>
@@ -1656,9 +1950,12 @@ function ToolRunRow({
           }
         }}
       >
-        <span aria-hidden="true" className="tl-cursor">{expanded ? "▾" : "▸"}</span>{" "}
+        {!mock && <><span aria-hidden="true" className="tl-cursor">{expanded ? "▾" : "▸"}</span>{" "}</>}
         {compactOverlordChat ? (
-          <span className="boring-toolgroup-summary">{toolSummary}</span>
+          <>
+            <span className="boring-toolgroup-summary">{toolSummary}</span>
+            {mock && <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>}
+          </>
         ) : boring ? (
           <span className="boring-toolgroup-summary" data-testid="boring-toolgroup-summary">
             {run.entries.some((x) => isFailedTool(x.item, x.item?.detail ?? {})) ? null : <span className="bt-sum-ok" aria-label="all ok">✓ </span>}
@@ -1689,6 +1986,7 @@ function ToolRunRow({
                   onParkText={onParkText}
                   onRewound={onRewound}
                   latestReasoning={entry === latestReasoningEntry}
+                  toolOpen={openTools.has(entry)}
                   compactOverlordChat={compactOverlordChat}
                   blip={blips.get(entry) ?? null}
                   selected={selectedEntryKey === key}
@@ -1792,6 +2090,9 @@ export function Timeline({
   const [expandedBackstage, setExpandedBackstage] = useState<Set<string>>(() => new Set());
   useEffect(() => setExpandedBackstage(new Set()), [agentId]);
   const [agentTrafficOpen, setAgentTrafficOpen] = useState(false);
+  const mock = useContext(MockChatContext);
+  const mockOn = mock !== null;
+  const trafficList = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState<TimelineFilter>("all");
   const [barOpen, setBarOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -1816,12 +2117,14 @@ export function Timeline({
         if (agentTrafficSender(entry)) runs.delete(entry);
       }
     }
+    if (mockOn) unfoldMixedWork(base, runs);
     return runs;
-  }, [backstageEnabled, base, compactOverlordChat, openTools]);
+  }, [backstageEnabled, base, compactOverlordChat, openTools, mockOn]);
   const shown = useMemo(() => groupToolRuns(filtered, compactOverlordChat || collapseTools, undefined,
     backstage ? (a, b) => backstage.get(a) === backstage.get(b) : undefined,
     compactOverlordChat,
-  ), [filtered, collapseTools, backstage, compactOverlordChat]);
+    mockOn,
+  ), [filtered, collapseTools, backstage, compactOverlordChat, mockOn]);
   const agentTraffic = shown.flatMap((row, index) =>
     compactOverlordChat && row.kind === "entry" && agentTrafficSender(row.entry) ? [index] : [],
   );
@@ -1842,7 +2145,7 @@ export function Timeline({
     if (run && !expandedBackstage.has(run.key)) return [];
     const { text } = row.entry.item;
     if (!text.includes("prop-")) return [];
-    return proposalSlots(tokenizeMarkdown(text), agentId, row.entry);
+    return proposalSlots(tokenizeMarkdown(text), agentId, row.entry, proposalTeam);
   }) : []), [proposalTeam, shown, backstage, expandedBackstage, agentId, dismissed]);
   const [openChips, setOpenChips] = useState<ReadonlyMap<string, string>>(() => new Map());
   const setChip = (message: string, id?: string) => setOpenChips(previous => {
@@ -2075,6 +2378,17 @@ export function Timeline({
   const applyTarget = pin && (pin.lead?.agent.id === agentId || (isHubPin(pin) && pin.brainstorm?.agent.id === agentId))
     ? { teamId: pin.squad.id, laneId: pin.lane.id } : undefined;
 
+  const trafficButton = (
+    <button type="button" aria-expanded={agentTrafficOpen} onClick={() => {
+      pinned.current = false;
+      setIsPinned(false);
+      setAgentTrafficOpen(open => !open);
+      // The button sits away from the rows it opens, so bring them into view.
+      if (mockOn && !agentTrafficOpen) requestAnimationFrame(() => trafficList.current?.scrollIntoView({ block: "start" }));
+    }}>
+      {mockOn ? `Agent traffic ${agentTraffic.length}` : `Agent traffic (${agentTraffic.length})`}
+    </button>
+  );
   const renderShownRow = (e: (typeof shown)[number], i: number) => {
     const run = backstage?.get(e.kind === "run" ? e.entries[0] : e.entry);
     const expanded = run ? expandedBackstage.has(run.key) : true;
@@ -2099,6 +2413,7 @@ export function Timeline({
           pinned.current = false;
           setExpandedRunKeys((prev) => toggleRunExpanded(e, prev));
         }}
+        openTools={openTools}
         onExpandForJump={() => setExpandedRunKeys((prev) => (isRunExpanded(e, prev) ? prev : toggleRunExpanded(e, prev, true)))}
       />
     ) : (
@@ -2265,18 +2580,13 @@ export function Timeline({
           ...(receiptSlots.before[i] ?? []).map((r) => <ReceiptLine key={r.id} receipt={r} />),
           ...(agentTrafficRows.has(i) ? [] : [renderShownRow(e, i)]),
         ])}
-        {agentTraffic.length > 0 && (
-          <div className="shell-v2-chat-traffic">
-            <button type="button" aria-expanded={agentTrafficOpen} onClick={() => {
-              pinned.current = false;
-              setIsPinned(false);
-              setAgentTrafficOpen(open => !open);
-            }}>
-              Agent traffic ({agentTraffic.length})
-            </button>
+        {agentTraffic.length > 0 && (!mock?.trafficSlot || agentTrafficOpen) && (
+          <div className="shell-v2-chat-traffic" ref={trafficList}>
+            {!mock?.trafficSlot && trafficButton}
             {agentTrafficOpen && agentTraffic.map(i => renderShownRow(shown[i], i))}
           </div>
         )}
+        {agentTraffic.length > 0 && mock?.trafficSlot && createPortal(trafficButton, mock.trafficSlot)}
       </ProposalTimelineContext.Provider>
       {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
       {receiptSlots.tail.map((r) => <ReceiptLine key={r.id} receipt={r} />)}

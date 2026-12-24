@@ -5,14 +5,22 @@ import { setProposalCounts, setProposalStatus } from "./proposalCounts";
 import type { ApplyItem } from "./proposalApplyLogic";
 
 const POLL_MS = 15_000;
+let waitingOwnerMounts = 0;
+
+/** True while a BoringProposalsWaiting section is mounted and owns polling/local done/dismiss state. */
+export const hasWaitingProposalsOwner = () => waitingOwnerMounts > 0;
 
 /** Every open, promised, not-yet-authorized proposal across the Squad's lanes (A1 pending list). Each row is an A2 card. */
-export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidden }: {
+export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidden, targetedAskId, onWaitingChange }: {
   teamIds: readonly string[];
   visibleIds: ReadonlySet<string>;
   nameOf?: (teamId: string) => string;
   /** One tap to widen the project filter so hidden proposals show. */
   onShowHidden?: () => void;
+  /** Targeted proposal askId (`proposal:<teamId>:<laneId>:<proposalId>`) from Build jump. */
+  targetedAskId?: string | null;
+  /** Optional listener for already-loaded pending rows (e.g. Decide mock queue summary; zero extra fetches). */
+  onWaitingChange?: (info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }) => void;
 }) {
   const [rows, setRows] = useState<WaitingRow[]>([]);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -61,10 +69,21 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   }, [key]);
 
   const [done, setDone] = useState<ReadonlySet<string>>(new Set());  // cards that no longer need action (authorized)
-  const needs = (r: WaitingRow) => !done.has(waitingKey(r));
+  const needs = useCallback((r: WaitingRow) => !done.has(waitingKey(r)), [done]);
   const shown = useMemo(() => visibleWaiting(rows, visibleIds, dismissed), [rows, visibleIds, dismissed]);
-  const shownNeeding = shown.filter(needs);
-  const hidden = rows.filter((r) => !dismissed.has(waitingKey(r)) && needs(r)).length - shownNeeding.length;
+  const shownNeeding = useMemo(() => shown.filter(needs), [shown, needs]);
+  const hiddenInfo = useMemo(() => {
+    const byTeam: Record<string, number> = {};
+    let total = 0;
+    for (const r of rows) {
+      if (dismissed.has(waitingKey(r)) || !needs(r)) continue;
+      if (visibleIds.has(r.teamId.toLowerCase())) continue;
+      byTeam[r.teamId] = (byTeam[r.teamId] ?? 0) + 1;
+      total += 1;
+    }
+    return { byTeam, total };
+  }, [rows, visibleIds, dismissed, needs]);
+  const hidden = hiddenInfo.total;
   const groups = useMemo(() => groupWaiting(shown), [shown]);
   const doneRows = shown.filter((r) => !needs(r));
   // Counts per Squad for the project pills and the Decide summary: every row that still needs action, filter-independent.
@@ -74,26 +93,39 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     return out;
   }, [rows, dismissed, done]);
   useEffect(() => { setProposalCounts(byTeam); }, [byTeam]);
-  useEffect(() => () => { setProposalCounts({}); setProposalStatus("loading"); }, []);
-  const card = (r: WaitingRow) => (
-    <div key={waitingKey(r)} className="boring-proposals-waiting-row" data-testid={needs(r) ? "boring-proposals-waiting-row" : "boring-proposals-authorized-row"}
-      data-squad={r.teamId} onClickCapture={(event) => {
-        if (event.target instanceof Element && event.target.closest('[data-testid="proposal-apply-card"]')) {
-          touched.current.add(waitingKey(r));
-        }
-      }}>
-      <ChatProposalApplyCard teamId={r.teamId} laneId={r.laneId} proposalId={r.proposal.id}
-        onActionable={(a) => setDone((d) => { const k = waitingKey(r); if (a === !d.has(k)) return d; const n = new Set(d); if (a) n.delete(k); else n.add(k); return n; })}
-        onDismiss={() => setDismissed((d) => new Set(d).add(waitingKey(r)))} />
-    </div>
-  );
+  useEffect(() => {
+    onWaitingChange?.({ rows: shownNeeding, hiddenByTeam: hiddenInfo.byTeam, hidden: hiddenInfo.total });
+  }, [shownNeeding, hiddenInfo, onWaitingChange]);
+  useEffect(() => {
+    waitingOwnerMounts += 1;
+    return () => { waitingOwnerMounts = Math.max(0, waitingOwnerMounts - 1); };
+  }, []);
+  const card = (r: WaitingRow) => {
+    const askId = `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}`;
+    const targeted = targetedAskId === askId;
+    return (
+      <div key={waitingKey(r)} id={`boring-decision-card-${askId}`} tabIndex={-1}
+        className={`boring-proposals-waiting-row${targeted ? " is-flash" : ""}`}
+        data-ask-id={askId} data-targeted={targeted || undefined}
+        data-testid={needs(r) ? "boring-proposals-waiting-row" : "boring-proposals-authorized-row"}
+        data-squad={r.teamId} onClickCapture={(event) => {
+          if (event.target instanceof Element && event.target.closest('[data-testid="proposal-apply-card"]')) {
+            touched.current.add(waitingKey(r));
+          }
+        }}>
+        <ChatProposalApplyCard teamId={r.teamId} laneId={r.laneId} proposalId={r.proposal.id}
+          onActionable={(a) => setDone((d) => { const k = waitingKey(r); if (a === !d.has(k)) return d; const n = new Set(d); if (a) n.delete(k); else n.add(k); return n; })}
+          onDismiss={() => setDismissed((d) => new Set(d).add(waitingKey(r)))} />
+      </div>
+    );
+  };
   const errorTeams = Object.keys(errors).filter((t) => visibleIds.has(t.toLowerCase()));
   const anyError = Object.keys(errors).length > 0;
   if (shown.length === 0 && hidden === 0 && !anyError) return null;
   return (
     <section className="boring-proposals-waiting" data-testid="boring-proposals-waiting" aria-label="Proposals waiting for you">
       <div className="boring-decision-section-head">
-        <h2 className="boring-decision-section-title">Proposals waiting for you · <span data-testid="boring-proposals-waiting-count">{shownNeeding.length}</span></h2>
+        <h2 className="boring-decision-section-title">Proposals waiting for you · <span data-testid="boring-proposals-waiting-count">{anyError ? "—" : shownNeeding.length}</span></h2>
         <button type="button" className="boring-decision-refresh" data-testid="boring-proposals-waiting-refresh" onClick={() => void load(true)}>{anyError ? "Retry" : "Refresh proposals"}</button>
       </div>
       {hidden > 0 && (
@@ -116,12 +148,15 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
       )}
       {/* One flat keyed list under one parent: a card moving from waiting to "Just authorized" is reordered, never remounted (no lost Undo state). */}
       {[
-        ...groups.filter((g) => g.rows.some(needs)).flatMap((g) => [
-          <h3 key={`h:${g.teamId}`} className="boring-proposals-waiting-squad" data-testid={`boring-proposals-waiting-group-${g.teamId}`}>
-            {nameOf?.(g.teamId) ?? g.teamId} · <span data-testid={`boring-proposals-waiting-group-count-${g.teamId}`}>{g.rows.filter(needs).length}</span>
-          </h3>,
-          ...g.rows.filter(needs).map(card),
-        ]),
+        ...groups.filter((g) => g.rows.some(needs)).flatMap((g) => {
+          const n = g.rows.filter(needs).length;
+          return [
+            <h3 key={`h:${g.teamId}`} className="boring-proposals-waiting-squad" data-testid={`boring-proposals-waiting-group-${g.teamId}`}>
+              {nameOf?.(g.teamId) ?? g.teamId} · <span data-testid={`boring-proposals-waiting-group-count-${g.teamId}`}>{n}</span> {n === 1 ? "proposal" : "proposals"}
+            </h3>,
+            ...g.rows.filter(needs).map(card),
+          ];
+        }),
         ...(doneRows.length > 0 ? [
           <h3 key="h:done" className="boring-proposals-waiting-squad" data-testid="boring-proposals-authorized-heading">
             Just authorized · <span data-testid="boring-proposals-authorized-count">{doneRows.length}</span>

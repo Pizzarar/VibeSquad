@@ -34,7 +34,7 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     let proposalsUnavailable = true;
     const { page } = await openPage({
       url: `${baseUrl}/?demo=1&focus=1`, defaultTimeout: 8_000,
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");`,
       contextOptions: { viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 15) Chrome/131.0 Mobile Safari/537.36" },
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
@@ -63,8 +63,9 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     await tabs.waitFor();
     assert.equal(await cockpit.getAttribute("data-android"), "true");
     assert.ok(await cockpit.locator(".phone-bar").evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 36));
+    // proposals/find returns 503 above while proposalsUnavailable=true, so Needs you shows the unknown marker "—".
     const tabLabels = (await tabs.getByRole("tab").allTextContents()).map(label => label.replace(/\s*\d+$/, ""));
-    assert.deepEqual(tabLabels, ["Chat", "Try", "Needs you", "Projects"]);
+    assert.deepEqual(tabLabels, ["Chat", "Try", "Needs you—", "Projects"]);
     assert.equal(await tabs.evaluate(el => el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth), true);
     await pick("Try");
     await page.getByRole("link", { name: "Test preview" }).waitFor();
@@ -89,6 +90,7 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     const track = card.getByTestId("phone-action-slide");
     const undo = page.getByTestId("proposal-apply-undo");
     await track.waitFor();
+    assert.equal(await tabs.getByRole("tab", { name: /^Needs you/ }).locator(".shell-v2-decide-count").textContent(), "1");
     await page.clock.install();
     await slide(page, track, 0.2);
     assert.equal(await undo.count(), 0);

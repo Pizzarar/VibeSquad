@@ -41,44 +41,88 @@ for (const theme of ["dark", "light"]) for (const [w, h] of [[1440, 720], [1920,
         const { context, page } = await openPage({
           label,
           contextOptions: { viewport: { width: w, height: h }, colorScheme: theme },
-          initScript: `try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`,
+          initScript: `try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`,
           routes: false,
           url: `${baseUrl}/?demo=1&riff=1&crowd=1&view=decisions`,
           defaultTimeout: STEP_MS,
         });
         try {
-          await step(`${label}: verify the full Needs-you list fits without nested scrolling`, async () => {
-            await page.waitForSelector(".boring-needs-rows .boring-needs-item", { timeout: 20000 });
+          await step(`${label}: verify the full Decide ask list scrolls as one surface without nested scrolling`, async () => {
+            await page.waitForSelector('[data-testid="boring-decision-feed"] article.boring-decision-card', { timeout: 20000 });
             const m = await page.evaluate(() => {
-              const ul = document.querySelector(".boring-needs-rows");
-              const items = [...ul.querySelectorAll(".boring-needs-item")];
-              return { sh: ul.scrollHeight, ch: ul.clientHeight, sw: ul.scrollWidth, cw: ul.clientWidth, n: items.length, overflow: getComputedStyle(ul).overflowY };
+              const feed = document.querySelector('[data-testid="boring-decision-feed"]');
+              const lists = [...feed.querySelectorAll(".boring-decision-cards")];
+              const cards = [...feed.querySelectorAll("article.boring-decision-card")];
+              const listMetrics = lists.map((el) => ({
+                sh: el.scrollHeight,
+                ch: el.clientHeight,
+                sw: el.scrollWidth,
+                cw: el.clientWidth,
+                overflow: getComputedStyle(el).overflowY,
+              }));
+              const scroller = feed.closest(".boring-decision-wrap") ?? document.scrollingElement;
+              return {
+                feedOverflow: getComputedStyle(feed).overflowY,
+                feedSh: feed.scrollHeight,
+                feedCh: feed.clientHeight,
+                feedSw: feed.scrollWidth,
+                feedCw: feed.clientWidth,
+                n: cards.length,
+                listMetrics,
+                pageScrollable: scroller.scrollHeight > scroller.clientHeight,
+                scrollerSh: scroller.scrollHeight,
+                scrollerCh: scroller.clientHeight,
+              };
             });
             console.log(`${theme} ${w}x${h}`, JSON.stringify(m));
-            assert.equal(m.overflow, "visible");
-            assert.ok(m.sh <= m.ch + 1, "all rows fit in the list");
-            assert.ok(m.sw <= m.cw + 1, "no horizontal clip/scroll");
-            assert.ok(m.n >= 10, "fixture uses actual queue rows");
-            const summary = page.getByTestId("boring-decision-summary");
-            await summary.scrollIntoViewIfNeeded();
-            const bounds = await summary.boundingBox();
-            assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= h, "decision summary is reachable by page scrolling");
+            assert.equal(m.feedOverflow, "visible", "feed itself must not trap vertical scrolling");
+            assert.ok(m.feedSh <= m.feedCh + 1, "all cards fit vertically in the feed without nested clipping");
+            assert.ok(m.feedSw <= m.feedCw + 1, "no horizontal clip/scroll in the feed");
+            for (const lm of m.listMetrics) {
+              assert.equal(lm.overflow, "visible", "card group must not trap vertical scrolling");
+              assert.ok(lm.sh <= lm.ch + 1, "all cards fit vertically in each group");
+              assert.ok(lm.sw <= lm.cw + 1, "no horizontal clip/scroll in each group");
+            }
+            assert.ok(m.n >= 10, `expected populated Decide queue, got ${m.n}`);
+            assert.equal(m.pageScrollable, true, "long Decide queue requires scrolling the page surface");
+            const count = page.getByTestId("one-decide-count");
+            await count.scrollIntoViewIfNeeded();
+            const bounds = await count.boundingBox();
+            assert.ok(bounds && bounds.y >= 0 && bounds.y + bounds.height <= h, "Decide count header is reachable by page scrolling");
           });
 
-          await step(`${label}: verify the last row menu stays visible`, async () => {
-            const more = page.locator(".boring-needs-rows .boring-needs-item .boring-needs-more").last();
-            await more.scrollIntoViewIfNeeded();
-            await more.focus();
+          await step(`${label}: verify the last ask card and focused control stay visible and unoccluded`, async () => {
+            const lastCard = page.locator('[data-testid="boring-decision-feed"] article.boring-decision-card').last();
+            const control = lastCard.locator("button:not(:disabled)").first();
+            await lastCard.scrollIntoViewIfNeeded();
+            await control.focus();
             const r = await page.evaluate(() => {
-              const ul = document.querySelector(".boring-needs-rows");
-              const lr = ul.getBoundingClientRect();
-              const menu = [...ul.querySelectorAll(".boring-needs-menu")].pop();
-              const mr = menu.getBoundingClientRect();
-              return { list: [lr.top, lr.bottom, lr.left], menu: [mr.top, mr.bottom, mr.left, mr.width], shown: getComputedStyle(menu).display };
+              const cards = [...document.querySelectorAll('[data-testid="boring-decision-feed"] article.boring-decision-card')];
+              const card = cards.at(-1);
+              const btn = document.activeElement;
+              const cr = card.getBoundingClientRect();
+              const br = btn.getBoundingClientRect();
+              const bar = document.querySelector('[data-testid="boring-decision-bar"]');
+              const barTop = bar ? bar.getBoundingClientRect().top : window.innerHeight;
+              const cx = br.left + br.width / 2;
+              const cy = br.top + br.height / 2;
+              const hit = document.elementFromPoint(cx, cy);
+              return {
+                vh: window.innerHeight,
+                vw: window.innerWidth,
+                card: [cr.top, cr.bottom, cr.left, cr.right],
+                btn: [br.top, br.bottom, br.left, br.right],
+                barTop,
+                insideCard: card.contains(btn),
+                hitOk: !!hit && (btn === hit || btn.contains(hit)),
+              };
             });
-            console.log("menu", JSON.stringify(r));
-            assert.equal(r.shown, "flex");
-            assert.ok(r.menu[0] >= r.list[0] - 0.5 && r.menu[1] <= r.list[1] + 0.5 && r.menu[2] >= r.list[2] - 0.5, "row menu fully inside the list");
+            console.log("lastCard", JSON.stringify(r));
+            assert.equal(r.insideCard, true, "focused control belongs to the last ask card");
+            assert.ok(r.btn[0] >= 0 && r.btn[1] <= r.vh && r.btn[1] <= r.barTop + 1, "focused control stays in view above any sticky bar");
+            assert.ok(r.btn[2] >= 0 && r.btn[3] <= r.vw, "focused control stays horizontally in view");
+            assert.ok(r.btn[0] >= r.card[0] - 0.5 && r.btn[1] <= r.card[1] + 0.5 && r.btn[2] >= r.card[2] - 0.5, "focused control stays inside its card");
+            assert.equal(r.hitOk, true, "focused control is not covered by a sticky bar or overlay");
           });
         } finally {
           await withStepTimeout("context.close", () => context.close(), 5_000).catch(() => {});

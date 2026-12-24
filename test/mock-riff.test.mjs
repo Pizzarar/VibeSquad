@@ -246,3 +246,15 @@ test("L2: riff built on an import version stores createdBy seat (never owner) an
   assert.equal(v2.body.createdBy, "seat");
   assert.deepEqual(listMockVersions("demo", v1.body.artifactId, opts).map(v => v.createdBy), ["import", "seat"]);
 });
+
+test("a riff saves its instruction as a short one-line note; pasted versions have none", async () => {
+  const v1 = await createMockHandler("demo", { html: doc("cap"), note: "client text" }, opts);
+  const id = v1.body.artifactId;
+  await riffHandler("demo", id, { instruction: "  hide <b>details</b>\n‮until I tap " }, { ...opts, dispatch: async () => fence("a") });
+  await riffHandler("demo", id, { instruction: "x".repeat(500) }, { ...opts, dispatch: async () => fence("b") });
+  const notes = listMockVersions("demo", id, opts).map(v => v.note);
+  assert.equal(notes[0], null);
+  assert.equal(notes[1], "hide <b>details</b> until I tap");
+  assert.equal([...notes[2]].length, 140);
+  assert.ok(notes[2].endsWith("…"));
+});

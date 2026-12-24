@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
-// Owner rule: the cockpit has the right rail plus ONE header chip. No Decide button, Direction tab, gate bar or gated→Decide pill.
+// One Decide (idea-3140): the cockpit has ONE Decide button in the header. No rail Needs you, header needs chip, Direction tab, or gate bar.
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
@@ -20,47 +20,52 @@ async function visit(t, { items = [], width = 1440, height = 900, registry = TEA
       ],
       url: baseUrl + path,
       contextOptions: { viewport: { width, height } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
     });
-    await page.getByTestId("shell-v2-needs-chip").first().waitFor();
+    await page.getByTestId("shell-v2-decide-open").waitFor();
     await page.waitForTimeout(800);
     await body(page);
   });
 }
 
 for (const width of [1440, 1280]) for (const [label, items] of [["0 asks", []], ["2 asks", [ask("a1"), ask("a2")]]]) {
-  test(`cockpit ${width}, ${label}: exactly one Needs-you surface, no Decide/Direction/gate bar`, { skip }, async t => {
+  test(`cockpit ${width}, ${label}: One Decide button replaces rail Needs you and chip, no Direction/gate bar`, { skip }, async t => {
     await visit(t, { items, width, height: 800 }, async page => {
-      assert.ok(await page.locator('[aria-label="Needs you"]').count() <= 1, "at most one Needs you section");
-      assert.equal(await page.locator('[aria-label="Needs you"]').count(), items.length ? 1 : 0, "the rail section exists only with asks");
-      assert.equal(await page.locator('section[aria-label="Needs you"]').locator("xpath=ancestor::*[@data-testid='shell-v2-station-panel']").count(), 0);
-      assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 0, "no Decide button");
-      assert.equal(await page.getByRole("button", { name: /^Decide/ }).count(), 0);
+      assert.equal(await page.locator('[aria-label="Needs you"]').count(), 0, "no Needs you section in the rail");
+      assert.equal(await page.getByTestId("shell-v2-needs-chip").count(), 0, "no header needs chip");
+      assert.equal(await page.getByTestId("shell-v2-decide-open").count(), 1, "exactly one Decide button");
+      if (items.length > 0) {
+        await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").getByText(String(items.length), { exact: true }).waitFor();
+      } else {
+        assert.equal(await page.getByTestId("shell-v2-decide-open").locator(".shell-v2-decide-count").count(), 0, "0 asks hides the count badge");
+        assert.equal(await page.getByTestId("shell-v2-decide-open").getAttribute("title"), "0 open across all projects");
+      }
       assert.equal(await page.locator("#station-tab-direction").count(), 0, "no Direction tab");
       assert.equal(await page.getByRole("button", { name: /Direction queue/ }).count(), 0);
       assert.equal(await page.getByTestId("shell-v2-build-needs").count(), 0, "no build-gates bar");
       assert.equal(await page.locator(".shell-v2-build-gated-chip").count(), 0, "no gated → Needs you pill");
-      assert.equal(await page.getByTestId("shell-v2-needs-chip").count(), 1, "exactly one header chip");
     });
   });
 }
 
-test("gated flow cards are state only: no Decide/answer control on them", { skip }, async t => {
+test("gated flow cards route to Decide: no inline answer control on them", { skip }, async t => {
   await visit(t, { items: [ask("a1"), ask("a2")] }, async page => {
     const gated = page.getByTestId("shell-v2-build-timeline").getByTestId("shell-v2-build-node-gated");
-    for (const node of await gated.all()) assert.equal(await node.getByRole("button", { name: /^Decide|Answer/ }).count(), 0);
+    for (const node of await gated.all()) assert.equal(await node.getByRole("button", { name: /^Answer/ }).count(), 0);
   });
 });
 
 for (const width of [1091, 1100, 1280]) {
-  test(`the "more in other lanes/projects → Decision Desk" line has no overflow at ${width}`, { skip }, async t => {
+  test(`Decide shows asks from other projects without horizontal overflow at ${width}`, { skip }, async t => {
     await visit(t, { items: [ask("a1"), ask("a2"), { ...ask("o1"), squad: "studio" }], width, height: 800 }, async page => {
-      const section = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" });
-      const link = section.getByTestId("needs-you-elsewhere").getByRole("link");
-      await link.waitFor();
-      const r = await link.evaluate(el => ({ sw: el.scrollWidth, cw: el.clientWidth, right: el.getBoundingClientRect().right, left: el.getBoundingClientRect().left, box: el.closest("section").getBoundingClientRect() }));
-      assert.ok(r.sw <= r.cw + 1, `text clipped ${JSON.stringify(r)}`);
-      assert.ok(r.right <= r.box.right + 1 && r.left >= r.box.left - 1, `link pokes out of the rail ${JSON.stringify(r)}`);
+      await page.getByTestId("shell-v2-decide-open").click();
+      const view = page.getByTestId("boring-decisions-view");
+      await view.waitFor();
+      await view.getByTestId("one-decide-count").getByText("3 asks need you", { exact: true }).waitFor();
+      for (const id of ["a1", "a2", "o1"]) {
+        await view.getByTestId(`boring-decision-card-${id}`).waitFor();
+      }
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `no horizontal overflow at ${width}`);
     });
   });
 }
@@ -91,13 +96,14 @@ test("status unavailable: warning-styled chip and no green Building card", { ski
   });
 });
 
-test("0 asks: the chip opens the column with More, so Done recently stays reachable", { skip }, async t => {
+test("0 asks: Decide opens cleanly with More so Done recently stays reachable", { skip }, async t => {
   await visit(t, { items: [] }, async page => {
-    const stack = page.getByTestId("shell-v2-right-stack");
-    assert.equal(await stack.getByRole("region", { name: "Needs you" }).count(), 0, "collapsed at 0 asks");
-    await page.getByTestId("shell-v2-needs-chip").click();
-    await stack.getByTestId("needs-you-more").waitFor();
-    assert.equal(await stack.getByRole("region", { name: "Needs you" }).count(), 1);
-    assert.match(await stack.getByTestId("needs-you-more").innerText(), /Done recently/);
+    assert.equal(await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).count(), 0);
+    await page.getByTestId("shell-v2-decide-open").click();
+    const view = page.getByTestId("boring-decisions-view");
+    await view.waitFor();
+    const more = view.locator("details").filter({ has: page.locator("summary", { hasText: /^More: Done recently/ }) });
+    await more.locator("summary").click();
+    await more.getByRole("region", { name: "Done recently" }).waitFor();
   });
 });

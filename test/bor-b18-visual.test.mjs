@@ -107,7 +107,7 @@ const chromium = resolvePlaywright({ npx: false })?.chromium ?? null;
 const exe = findBrowser();
 const skip = browserSkipReason({ pw: chromium, exe });
 const STEP_MS = 30_000;
-const initScript = (theme) => `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.vibePicked","1");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"boring","app.theme":"${theme}"}))}catch(e){}`;
+const initScript = (theme) => `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"boring","app.theme":"${theme}"}))}catch(e){}`;
 async function openPicker({ openPage, step }, baseUrl, w, h, dpr, theme) {
   // ui-overlap's registry has ONE project; add the demo cast's other teams (efi, plugins, site) so the disclosure has something to list.
   const mk = (id, name, lanes) => ({ ...TEAMS_REGISTRY.teams[0], id, name, lanes: lanes.map((l) => ({ id: l, name: l })), paths: [name] });
@@ -127,8 +127,7 @@ async function openPicker({ openPage, step }, baseUrl, w, h, dpr, theme) {
     await openProjects.click();
     await page.locator("#station-projects-list").getByRole("button", { name: "Plugins", exact: true }).waitFor();
     await openProjects.click();
-    await page.getByTestId("boring-decisions-nav").click();
-    await page.getByTestId("boring-needs-open-demo-aud").click({ timeout: STEP_MS });
+    await page.goto(`${baseUrl}/?demo=1&agent=demo-aud`);
     await page.locator('[data-testid="boring-chat-column"]').waitFor({ timeout: STEP_MS });
     await page.waitForFunction(
       () => {

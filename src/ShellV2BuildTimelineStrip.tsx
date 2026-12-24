@@ -5,8 +5,9 @@ import { useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
 import type { ProposedSlot, SchedulerStatus, SchedulerWork } from "./shellV2Logic";
 import { RIGHT_STACK_DECISION_LIMIT, rightStackDecisions } from "./shellV2RightStackLogic";
 import { countsAsNeedsYou, isHiddenLane, type TeamView } from "./teams";
+import { holdReason, workWaitsOnOwner } from "./timelineBoardLogic";
 import { derived, subscribeTree } from "./ui";
-import { jumpToAsk } from "./shellV2ProjectRailLogic";
+import { openDecideAt } from "./decideLink";
 import { runningCopy, liveRunning, liveClaim, lastKnownCopy, type RunnerLink } from "./workingSignalLogic";
 import { UnknownNote, useRunnerLink } from "./WorkingSignal";
 
@@ -23,10 +24,15 @@ export type BuildFlowNode = {
 };
 export type BuildNeed = {
   id: string;
+  projectId?: string;
+  projectName?: string;
   laneId: string;
   laneName: string;
   title: string;
   reason: string;
+  workId?: string;
+  since?: number;
+  agentIds?: string[];
 };
 export type BuildPageModel = {
   nodes: BuildFlowNode[];
@@ -119,6 +125,70 @@ function attentionNeed(row: NeedsYouRow, laneName: (id: string) => string): Buil
   };
 }
 
+/** Blocked scheduler promises for one project, in the same shape as the old right rail's `blocked:` cards. */
+export function blockedWorkNeeds(
+  projectId: string,
+  status: SchedulerStatus | null,
+  view: TeamView | undefined,
+  lanes: readonly Lane[] = [],
+): BuildNeed[] {
+  const project = projectId.toLowerCase();
+  const { names, visible } = laneDefinitions(view, lanes);
+  const laneName = (id: string) => names.get(id.toLowerCase()) || id;
+  const out: BuildNeed[] = [];
+  for (const item of status?.work ?? []) {
+    if (item.project.toLowerCase() !== project || !visible(item.lane) || item.state !== "blocked") continue;
+    const node = makeNode(item, laneName(item.lane));
+    out.push({
+      id: `blocked:${item.workId}`,
+      projectId: view?.team.id ?? projectId,
+      projectName: view?.team.name || view?.team.id || projectId,
+      laneId: item.lane,
+      laneName: node.laneName,
+      title: node.title,
+      reason: text(item.promiseRef) || "Promise blocked — owner action required",
+    });
+  }
+  return out;
+}
+
+/** Held scheduler work waiting on the owner to resume it (same rule as the Timeline). */
+export function heldWorkNeeds(
+  projectId: string,
+  status: SchedulerStatus | null,
+  view: TeamView | undefined,
+  lanes: readonly Lane[] = [],
+): BuildNeed[] {
+  const project = projectId.toLowerCase();
+  const { names } = laneDefinitions(view, lanes);
+  const laneName = (id: string) => names.get(id.toLowerCase()) || id;
+  const out: BuildNeed[] = [];
+  for (const item of status?.work ?? []) {
+    if (item.project.toLowerCase() !== project || !workWaitsOnOwner(item)) continue;
+    const node = makeNode(item, laneName(item.lane));
+    const heldRaw = item.heldAt || item.updatedAt || item.createdAt || "";
+    const parsedTs = heldRaw ? Date.parse(heldRaw) : Number.NaN;
+    const agentIds = Array.from(new Set(
+      (item.dispatch?.attempts ?? [])
+        .map(att => att?.agentId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    ));
+    out.push({
+      id: `held:${item.workId}`,
+      workId: item.workId,
+      projectId: view?.team.id ?? projectId,
+      projectName: view?.team.name || view?.team.id || projectId,
+      laneId: item.lane,
+      laneName: node.laneName,
+      title: node.title,
+      reason: holdReason(item, "held") || text(item.blockReason) || "On hold — waiting for your resume",
+      ...(Number.isFinite(parsedTs) && parsedTs > 0 ? { since: parsedTs } : {}),
+      ...(agentIds.length > 0 ? { agentIds } : {}),
+    });
+  }
+  return out;
+}
+
 export function modelFor(input: ModelInput, view: TeamView | undefined, decisions: readonly DecisionItem[], attention: NeedsYouRow[], link: RunnerLink = "up"): BuildPageModel {
   const { projectId, status, lanes, proposal } = input;
   const project = projectId.toLowerCase();
@@ -135,6 +205,8 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
   const activeWorkLanes = new Set<string>();
   const blockedWorkLanes = new Set<string>();
 
+  const blockedNeeds = blockedWorkNeeds(projectId, status, view, lanes);
+  const blockedById = new Map(blockedNeeds.map(item => [item.id, item]));
   for (const item of work) {
     const node = makeNode(item, laneName(item.lane));
     original.set(node, node.label);
@@ -147,13 +219,8 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
     if (node.state === "active" && !isLive) activeWorkLanes.add(item.lane.toLowerCase());
     if (node.state === "gated") {
       blockedWorkLanes.add(item.lane.toLowerCase());
-      needs.push({
-        id: `blocked:${item.workId}`,
-        laneId: item.lane,
-        laneName: node.laneName,
-        title: node.title,
-        reason: text(item.promiseRef) || "Promise blocked — owner action required",
-      });
+      const need = blockedById.get(node.id);
+      if (need) needs.push(need);
     }
     nodes.push(node);
   }
@@ -196,12 +263,17 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
       });
       activeWorkLanes.add(key);
     }
+    const decisionAskers = new Set(decisions.map(d => d.asker?.id ?? d.askerId).filter((id): id is string => Boolean(id)));
     if (state.gated && !blockedWorkLanes.has(key)) {
+      const laneRow = attention.find(row =>
+        (row.member.laneId ?? "").toLowerCase() === key
+        && !row.chatDecisionId
+        && (row.item.kind !== "label" || !decisionAskers.has(row.item.agent.id)));
       nodes.push({
-        id: `gate:${key}`,
+        id: laneRow ? `attention:${laneRow.item.id}` : `gate:${key}`,
         laneId,
         laneName: laneName(laneId),
-        title: state.reason || "Lane needs an owner decision",
+        title: state.reason || laneRow?.who || "Lane needs an owner decision",
         state: "gated",
         label: "Gated",
       });
@@ -219,7 +291,7 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
   }
   if (proposal) {
     const need: BuildNeed = {
-      id: `proposal:${proposal.key}`,
+      id: proposal.key.startsWith("proposal:") ? proposal.key : `proposal:${proposal.key}`,
       laneId: proposal.row.laneId,
       laneName: laneName(proposal.row.laneId),
       title: proposal.title,
@@ -297,7 +369,7 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
 }) {
   const openDecide = (needId?: string) => {
     if (onOpenDecide) onOpenDecide(needId);
-    else jumpToAsk(needId);
+    else openDecideAt(needId);
   };
   const flowRef = useRef<HTMLOListElement>(null);
   const tiles = flowTiles(model.nodes);
@@ -351,17 +423,22 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
         }
         const { node } = tile;
         const gated = node.state === "gated";
-        const needId = node.id.startsWith("decision:") ? node.id.slice("decision:".length) : undefined;
+        const needId = node.id.startsWith("decision:")
+          ? node.id.slice("decision:".length)
+          : (node.id.startsWith("blocked:") || node.id.startsWith("proposal:") || node.id.startsWith("attention:"))
+            ? node.id
+            : undefined;
+        const hasDecideTarget = Boolean(needId);
         return <li key={node.id} data-state={node.state} data-stale={node.state === "active" && (stale || model.loading) || undefined} data-unknown={!gated && model.unknown || undefined} data-testid={`shell-v2-build-node-${node.state}`}>
-        <button type="button" title={gated ? `${node.laneName} · ${node.title} — Open in Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
-          aria-label={gated ? `${node.laneName} · ${node.title} · Gated — Open in Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
-          onClick={() => gated ? openDecide(needId) : onOpenLane(node.laneId)}>
+        <button type="button" title={hasDecideTarget ? `${node.laneName} · ${node.title} — Open in Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
+          aria-label={hasDecideTarget ? `${node.laneName} · ${node.title} · Gated — Open in Decide` : `${node.laneName} · ${node.title} · ${node.label}`}
+          onClick={() => hasDecideTarget ? openDecide(needId) : onOpenLane(node.laneId)}>
           {gated ? <BuildStationIcon kind="broken-link" /> : <span className="shell-v2-build-node-dot" aria-hidden="true" />}
           <span className="shell-v2-build-node-copy">
             <span className="shell-v2-build-node-lane">{node.laneName}</span>
             <strong title={node.title}>{node.title}</strong>
           </span>
-          <span className="shell-v2-build-node-state">{gated ? "Open in Decide" : node.label}</span>
+          <span className="shell-v2-build-node-state">{hasDecideTarget ? "Open in Decide" : node.label}</span>
         </button>
       </li>;
       })}

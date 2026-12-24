@@ -12,6 +12,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
 import { readOpenUnitsSync, nextUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
+import { getTimelineHistory } from "./timeline-history.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
@@ -72,8 +73,8 @@ function filterWork(state, opts) {
     (!opts.project || same(w.project, opts.project)) && (!opts.lane || same(w.lane, opts.lane)));
 }
 
-export function fail(message, status = 400) {
-  throw Object.assign(new Error(message), { status });
+export function fail(message, status = 400, code) {
+  throw Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
 }
 
 export function findWork(state, workId) {
@@ -283,11 +284,17 @@ function listPromises(cfg, work, opts) {
         const workIds = work
           .filter(w => w.state !== "done" && w.promiseRef === `proposal:${p.id}` && w.authRevision != null && String(w.authRevision) === String(revision) && registryNames(cfg, w).row === t && same(registryNames(cfg, w).lane, l.id))
           .map(w => w.workId);
+        // Read-only pass-through of recorded dependency ids (never stored or synthesized here).
+        const depsSrc = Array.isArray(p.promise?.dependencies) ? p.promise.dependencies
+          : Array.isArray(p.promise?.dependsOn) ? p.promise.dependsOn
+          : Array.isArray(p.dependsOn) ? p.dependsOn : [];
+        const dependencies = depsSrc.filter(d => typeof d === "string" && d.trim()).map(d => d.trim());
         out.push({
           project: t.id, lane: l.id, proposalId: p.id, title: p.title ?? null,
           revision, authorizedAt: p.buildAuthorization?.authorizedAt ?? null,
           kind: r.kind ?? p.promise.kind ?? null, spendingLimit: r.spendingLimit ?? p.promise.spendingLimit ?? null,
           deadlineAt: r.deadlineAt ?? p.promise.deadlineAt ?? null,
+          ...(dependencies.length ? { dependencies } : {}),
           // idea-3479: an explicit lead stamp on this authorized revision. "landed" wins over live rows (the lead said done);
           // live work under "part-landed" stays in-progress and carries the landing fields.
           ...promiseState(workIds, currentLanding(p)), workIds,
@@ -306,13 +313,90 @@ function listLaneNext(cfg, opts) {
     try {
       const dir = String(l.id || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
       const units = readOpenUnitsSync(join(base, "docs", "lanes", dir, "TASKS.json"), base, nextUnitsOf).slice(0, LANE_NEXT_CAP)
-        .map(u => ({ id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo") }));
+        .map(u => {
+          const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
+          return {
+            id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo"),
+            ...(dependsOn.length ? { dependsOn } : {}),
+          };
+        });
       if (units.length) out[`${t.id}/${l.id}`] = units;
     } catch { /* bad lane path: omitted */ }
   }
   return out;
 }
 const safely = (fn, empty) => { try { return fn(); } catch { return empty; } };
+const SHA_HEX_RE = /^[0-9a-f]{7,40}$/i;
+const WORK_KINDS = new Set(["deliver", "explore"]);
+
+function recordedShasOfWork(w) {
+  const out = new Set();
+  const add = v => {
+    if (typeof v !== "string") return;
+    const s = v.trim().toLowerCase();
+    if (SHA_HEX_RE.test(s)) out.add(s);
+  };
+  add(w?.landedSha);
+  add(w?.landing?.sha);
+  for (const cp of Array.isArray(w?.checkpoints) ? w.checkpoints : []) add(cp?.verificationSha);
+  for (const a of Array.isArray(w?.dispatch?.attempts) ? w.dispatch.attempts : []) {
+    if (a?.outcome === "passed") add(a?.tip);
+  }
+  return out;
+}
+
+/**
+ * Resolve missing history unit `kind` values from recorded scheduler work items by recorded id only:
+ * 1) unit.workId === work.workId, 2) unambiguous recorded landing/verification SHA, 3) unit.unit === work.workId.
+ * Never joins by worktree path, title, lane or time; conflicting or unmatched entries stay unknown (null).
+ */
+export function resolveHistoryWorkKinds(history, workRows, project = null) {
+  if (!history || !Array.isArray(history.units) || !history.units.length) return history;
+  const scoped = (Array.isArray(workRows) ? workRows : []).filter(w =>
+    w && typeof w.workId === "string" && w.workId.trim() && WORK_KINDS.has(w.kind) && (!project || same(w.project, project)));
+  if (!scoped.length) return history;
+
+  const byWorkId = new Map();
+  const shaEntries = [];
+  const exactShaKinds = new Map();
+  for (const w of scoped) {
+    byWorkId.set(w.workId.trim().toLowerCase(), w.kind);
+    for (const sha of recordedShasOfWork(w)) {
+      shaEntries.push([sha, w.kind]);
+      let kinds = exactShaKinds.get(sha);
+      if (!kinds) { kinds = new Set(); exactShaKinds.set(sha, kinds); }
+      kinds.add(w.kind);
+    }
+  }
+
+  const kindFromSha = raw => {
+    if (typeof raw !== "string") return null;
+    const s = raw.trim().toLowerCase();
+    if (!SHA_HEX_RE.test(s)) return null;
+    const exact = exactShaKinds.get(s);
+    if (exact) return exact.size === 1 ? [...exact][0] : null;
+    const matched = new Set();
+    for (const [sha, kind] of shaEntries) {
+      if (sha.startsWith(s) || s.startsWith(sha)) matched.add(kind);
+    }
+    return matched.size === 1 ? [...matched][0] : null;
+  };
+
+  let changed = false;
+  const units = history.units.map(u => {
+    if (!u || typeof u !== "object" || u.kind) return u;
+    const workId = typeof u.workId === "string" ? u.workId.trim().toLowerCase() : "";
+    const unitId = typeof u.unit === "string" ? u.unit.trim().toLowerCase() : "";
+    const resolved = (workId && byWorkId.get(workId))
+      || kindFromSha(u.landedSha)
+      || (unitId && byWorkId.get(unitId))
+      || null;
+    if (!resolved) return u;
+    changed = true;
+    return { ...u, kind: resolved };
+  });
+  return changed ? { ...history, units } : history;
+}
 
 export function schedulerStatus(opts = {}) {
   const { projects, work, events, pending, ownerChecks = [] } = readSchedulerState(opts);
@@ -325,6 +409,7 @@ export function schedulerStatus(opts = {}) {
     work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
     promises: safely(() => listPromises(cfg, Object.values(work), opts), []),
     laneNext: safely(() => listLaneNext(cfg, opts), {}),
+    history: safely(() => resolveHistoryWorkKinds(getTimelineHistory({ ...opts, teamsConfig: cfg }), Object.values(work), opts.project), null),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
     // Effects that need the owner (e.g. a legacy release with no frozen scope): one card each on status/Desk.
     ownerChecks: ownerChecks.filter(c => !opts.project || same(c.project, opts.project)),
@@ -773,6 +858,29 @@ export function checkpointWork(workId, input = {}, opts = {}) {
   });
 }
 
+// Reuse the scheduler's existing hold markers: a held work item uses the id of the scheduler checkpoint
+// written at `heldAt` (unique per hold even within the same ms), falling back to `heldAt` for legacy records.
+// Project holds have no checkpoints, so they use `heldAt`.
+export function workHoldId(w) {
+  if (!w || w.state !== "held") return null;
+  const at = typeof w.heldAt === "string" && w.heldAt ? w.heldAt : null;
+  if (!at) return null;
+  const cp = Array.isArray(w.checkpoints)
+    ? w.checkpoints.filter(c => c && c.actor === "scheduler" && c.ts === at).at(-1)
+    : null;
+  return typeof cp?.id === "string" && cp.id ? cp.id : at;
+}
+
+function workHoldReason(w) {
+  const at = typeof w?.heldAt === "string" && w.heldAt ? w.heldAt : null;
+  if (!at || !Array.isArray(w.checkpoints)) return "";
+  const cp = w.checkpoints.filter(c => c && c.actor === "scheduler" && c.ts === at).at(-1);
+  const summary = typeof cp?.summary === "string" ? cp.summary.trim() : "";
+  return summary === "hold" || summary === "park" ? "" : summary;
+}
+
+const projectHoldId = p => (typeof p?.heldAt === "string" && p.heldAt ? p.heldAt : null);
+
 function transition(action, input, opts) {
   return mutate(action, input, opts, (state, cfg, ts) => {
     const target = input.workId != null ? findWork(state, input.workId) : null;
@@ -780,6 +888,9 @@ function transition(action, input, opts) {
       fail("invalid work target");
     }
     if (input.reason != null && typeof input.reason !== "string") fail("invalid reason");
+    if (Object.hasOwn(input, "holdId") && input.holdId !== undefined && (typeof input.holdId !== "string" || !input.holdId.trim())) {
+      fail("invalid holdId");
+    }
     // A project action covers every lane; naming one would dodge that lane's Desk fence (see releaseScope).
     if (!target && input.lane != null) fail("project actions cover every lane; hold one lane's work by workId");
     const p = projectInfo(target?.project ?? input.project, state, cfg);
@@ -800,6 +911,19 @@ function transition(action, input, opts) {
       }
       p.posture = posture;
     } else if (!target) {
+      if (action === "unhold" && input.holdId !== undefined) {
+        const currentHoldId = projectHoldId(p);
+        if (!p.held || currentHoldId !== input.holdId) {
+          const msg = p.held
+            ? "The hold changed before you confirmed. Review the new hold before resuming."
+            : "The hold was already lifted.";
+          throw Object.assign(new Error(msg), {
+            status: 409,
+            code: p.held ? "HOLD_CHANGED" : "NOT_HELD",
+            hold: { project: p.project, held: p.held, holdId: currentHoldId, heldAt: p.heldAt ?? null },
+          });
+        }
+      }
       p.held = action === "hold";
       if (p.held) p.heldAt = ts;
       else p.resumedAt = ts;
@@ -822,7 +946,21 @@ function transition(action, input, opts) {
           }
         }
       } else if (event === "resume" || event === "unhold") {
-        if (target && w.state !== "held") fail("work is not held", 409);
+        if (target && w.state !== "held") fail("work is not held", 409, "NOT_HELD");
+        if (target && event === "unhold" && input.holdId !== undefined) {
+          const currentHoldId = workHoldId(w);
+          if (currentHoldId !== input.holdId) {
+            const reason = workHoldReason(w);
+            const msg = reason
+              ? `The hold changed before you confirmed. New reason: ${reason}`
+              : "The hold changed before you confirmed. Review the new hold before resuming.";
+            throw Object.assign(new Error(msg), {
+              status: 409,
+              code: "HOLD_CHANGED",
+              hold: { workId: w.workId, holdId: currentHoldId, heldAt: w.heldAt ?? null, reason },
+            });
+          }
+        }
         if (target || w.state === "parked") {
           w.state = w.beforeHold === "blocked" ? "blocked" : "queued";
           delete w.beforeHold;
@@ -1165,7 +1303,7 @@ export async function dispatchUnit(workId, input, opts) {
       // runner's pre-spawn recheck (checkStudioSpawnGate dispatchAttempt) and the receipt refuse a re-flipped run.
       const step = { id: randomUUID(), profile, tip, ts, runId: input.runId ?? null };
       d.attempts.push(step);
-      const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.scheduler-attempt": step.id,
+      const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.work-kind": w.kind, "vs.scheduler-attempt": step.id,
         ...(step.runId && { "vs.controller-run": step.runId }) };
       if (profile === "Review") {
         step.reviewBase = risk.elevated ? risk.base : base;

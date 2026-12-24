@@ -37,6 +37,9 @@ import {
   getTeams,
   hasServerTeamsSnapshot,
   isExampleTeams,
+  refreshTeams,
+  teamsErrorNow,
+  teamsSettledNow,
   leadLadderFor,
   matchesSearch,
   resolve,
@@ -61,7 +64,7 @@ import { CommandPaletteHost, agentCtxItems, dateBucket, teamCtxItems, openContex
 import { RunnerUsageHeaderChip } from "./RunnerSettingsSection";
 import { MobileBar, useMobileTeamView } from "./MobileBar";
 import { BORING_OPEN_AGENT_EVENT, BoringApp, boringAgentLanding } from "./BoringAde";
-import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, refreshDecisions, useBoringDecisionView, useOpenDecisions } from "./BoringDecisionDesk";
+import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, refreshDecisions, useBoringDecisionView, useDecisionKnown, useOpenDecisions } from "./BoringDecisionDesk";
 import { deskLandingAtLoad, deskLandingGate, urlSyncAgent, urlSyncDecision, urlSyncScreen } from "./urlSync";
 import { BlueprintHost } from "./BlueprintView";
 import { blueprintBackInFlight, closeBlueprint, getBlueprintTarget, readBlueprintProject, takeBlueprintReplace, useBlueprintTarget } from "./blueprintNavigation";
@@ -72,12 +75,13 @@ import { storybookProjectFromSearch } from "./storybook/studioGraphModel";
 import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
 import { PhoneCockpit, usePhoneShell } from "./PhoneCockpit";
 import { isPhoneShell } from "./phoneCockpitLogic";
+import { useSkinAttribute } from "./useSkin";
 import { openPhoneUsage } from "./phoneUsageStore";
 import { PhonePairSheet } from "./PhonePairSheet";
 import { PhoneBugPill } from "./PhoneBugSheet";
 import { TesterCockpit } from "./TesterCockpit";
 import { FocusRail } from "./FocusRail";
-import { topNeedsYouId } from "./needsYouTop";
+import { openDecideAt } from "./decideLink";
 import { nowTickValue, useNowTick } from "./useNowTick";
 import { BoringInbox, type NeedsYouRow } from "./BoringInbox";
 import { attentionItems, needsYouCount, needsYouTotal } from "./attentionItems";
@@ -1083,6 +1087,13 @@ const TeamPage = memo(function TeamPage(props: {
 }) {
   const { view, unassignedMembers, onPick, query, showOld, archivedMembers } = props;
   const full = useFullView();
+  const decisionsKnown = useDecisionKnown();
+  const openDecisions = useOpenDecisions();
+  const awakeIds = new Set(filterAwakeViews(derived().views, getFolders()).map((v) => v.team.id.toLowerCase()));
+  const portfolioDecisions = openDecisions.filter((d) => awakeIds.has(d.squad.toLowerCase())).length;
+  const teamDecisions = openDecisions.filter((d) => d.squad.toLowerCase() === view.team.id.toLowerCase()).length;
+  const hubNeedCount = decisionsKnown ? Math.max(view.needsYou, portfolioDecisions) : null;
+  const teamNeedCount = decisionsKnown ? Math.max(view.needsYou, teamDecisions) : null;
   const [showDoneAlerts, setShowDoneAlerts] = useState(false);
   const alerts = view.members.filter((m) => m.attention && m.attention.tone !== "finished" && m.kind !== "old-lead").sort(alertOrder);
   const doneAlerts = view.members.filter((m) => m.attention?.tone === "finished" && m.kind !== "old-lead").sort(alertOrder);
@@ -1110,7 +1121,7 @@ const TeamPage = memo(function TeamPage(props: {
               </>
             )}
             <span className="h1-stats">
-              {teamCount} TEAMS · <span className={view.needsYou > 0 ? "stat-alert" : ""}>{view.needsYou} NEED YOU</span>
+              {teamCount} TEAMS · <span className={(hubNeedCount ?? 0) > 0 ? "stat-alert" : ""}>{hubNeedCount ?? "—"} NEED YOU</span>
             </span>
           </h1>
           <div className="team-actions">
@@ -1152,7 +1163,7 @@ const TeamPage = memo(function TeamPage(props: {
           )}
           <span className="h1-stats">
             <span className="stat-cyan">{view.running} WORKING</span> ·{" "}
-            <span className={view.needsYou > 0 ? "stat-alert" : ""}>{view.needsYou} NEED YOU</span> · {view.members.length} AGENTS
+            <span className={(teamNeedCount ?? 0) > 0 ? "stat-alert" : ""}>{teamNeedCount ?? "—"} NEED YOU</span> · {view.members.length} AGENTS
           </span>
         </h1>
         <div className="team-actions">
@@ -1405,15 +1416,10 @@ function onShortcut(e: KeyboardEvent) {
 }
 
 function openTopNeedsYou() {
-  // Row 0 of the SAME list that renders boring-needs-you-count (R6-2), in Normal and in the Psycho sidebar spine; empty = no-op.
-  const id = topNeedsYouId(filterAwakeViews(derived().views, getFolders()), nowTickValue()); // R11-1: asleep projects are not in the visible Needs-you list
-  if (!id) return;
   closeBlueprint("replace");
   closeDarkroom("replace");
   closeStorybook("replace"); // a Storybook takeover must not swallow the jump
-  // Normal mode opens it like a Needs-you click (keeps ?agent= in step); otherwise the plain open.
-  const handled = !window.dispatchEvent(new CustomEvent("vs:boring-open-agent", { detail: { agentId: id }, cancelable: true }));
-  if (!handled) openAgent(id);
+  openDecideAt();
 }
 
 const LICENSES_FALLBACK =
@@ -1527,6 +1533,7 @@ export function App() {
   const sheet = useSheet();
   const split = useSplit();
   const mobileTeamView = useMobileTeamView();
+  useSkinAttribute(); // before usePhoneShell, so html[data-skin] is right before a resize swaps the layout
   const phoneShell = usePhoneShell();
   const [vibe] = usePref("app.vibe");
   useEffect(() => {
@@ -2270,10 +2277,16 @@ export function App() {
       <QuotaAlertBanner canOpenUsage />
       <PhoneCockpit
         views={sidebarViews}
+        folders={getFolders()}
+        teamsLoaded={teamsSettledNow()}
+        teamsError={teamsErrorNow()}
+        onRetryTeams={refreshTeams}
+        rosterLoaded={rosterLoaded}
         view={view}
         onSquad={onTeam}
         ownerCanFlip={ownerConfirmed && deviceRole === "owner" && !localReadOnly}
         runnerConn={runnerConn}
+        navGen={navGen}
         onSuccessor={paneSuccessor}
         onHandoffCreated={selectAgent}
         onSpinUp={onSpinUpPin}

@@ -8,17 +8,21 @@ import { useSyncExternalStore } from "react";
  *  - Needs you (right column): this project's open chat offers and decisions only. A different, project-scoped list.
  * useCockpitAttention publishes the snapshot; surfaces that live outside its tree read it here.
  */
-export type AttentionSnapshot = { total: number; counts: ReadonlyMap<string, number> };
+export type AttentionSnapshot = { total: number | null; counts: ReadonlyMap<string, number> };
 
 export function attentionBadges(snapshot: AttentionSnapshot | null, projectId: string | null) {
   if (!snapshot) return null;
   const direction = projectId ? snapshot.counts.get(projectId) ?? snapshot.counts.get(projectId.toLowerCase()) ?? 0 : null;
-  return { decide: snapshot.total, direction: direction === null ? null : Math.min(direction, snapshot.total) };
+  return {
+    decide: snapshot.total,
+    direction: direction === null ? null : snapshot.total === null ? direction : Math.min(direction, snapshot.total),
+  };
 }
 
 /** The Decide number every surface shows: the published portfolio total, or the caller's local count while no snapshot exists. */
-export function decideBadgeCount(snapshot: AttentionSnapshot | null, projectId: string | null, fallback: number): number {
-  return attentionBadges(snapshot, projectId)?.decide ?? fallback;
+export function decideBadgeCount(snapshot: AttentionSnapshot | null, projectId: string | null, fallback: number | null): number | null {
+  if (!snapshot) return fallback;
+  return snapshot.total;
 }
 
 let current: AttentionSnapshot | null = null;

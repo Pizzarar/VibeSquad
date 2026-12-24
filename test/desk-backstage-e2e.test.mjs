@@ -64,7 +64,7 @@ for (const theme of ["dark", "light"]) {
         url: null,
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
         initScript: `
-          localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
           localStorage.setItem("vs.firstRunDone", "1");
           localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": ${JSON.stringify(theme)}}));
           class FixtureEventSource {

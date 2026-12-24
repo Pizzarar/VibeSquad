@@ -66,14 +66,39 @@ export function assembleDarkroomSendPayload({ markdown, overview, crops }: Expor
   throw new Error("The overview and notes exceed the send limit. Try a smaller image or shorter notes.");
 }
 
-export function assembleMissingSlotBrief(slot: { title: string; kind?: string; brief?: string; unit?: string }) {
+type SlotBrief = { title: string; kind?: string; brief?: string; unit?: string };
+/** The recorded look of a place: its style anchor file and palette. */
+export type DarkroomLook = { anchor?: string; palette?: readonly string[] };
+
+const slotLines = (slot: SlotBrief) => [
+  "Title: " + slot.title,
+  slot.kind && "Kind: " + slot.kind,
+  slot.unit && "Unit: " + slot.unit,
+  slot.brief,
+];
+const lookLines = (look?: DarkroomLook) => [
+  look?.anchor && "Match the style of: " + look.anchor,
+  look?.palette?.length && "Palette: " + look.palette.join(" "),
+];
+
+export function assembleMissingSlotBrief(slot: SlotBrief, look?: DarkroomLook) {
+  return ["Generate a take for this Darkroom art slot.", ...slotLines(slot), ...lookLines(look)].filter(Boolean).join("\n");
+}
+
+/** One brief for every missing slot, so the whole batch is a single send. */
+export function assembleMissingBatchBrief(slots: readonly SlotBrief[], look?: DarkroomLook) {
+  if (!slots.length) throw new Error("Nothing is missing.");
+  if (slots.length === 1) return assembleMissingSlotBrief(slots[0], look);
   return [
-    "Generate a take for this Darkroom art slot.",
-    "Title: " + slot.title,
-    slot.kind && "Kind: " + slot.kind,
-    slot.unit && "Unit: " + slot.unit,
-    slot.brief,
-  ].filter(Boolean).join("\n");
+    `Generate one take for each of these ${slots.length} missing Darkroom art slots. Skip any that already have art.`,
+    ...slots.map((slot, i) => [`Slot ${i + 1} of ${slots.length}`, ...slotLines(slot)].filter(Boolean).join("\n")),
+    lookLines(look).filter(Boolean).join("\n"),
+  ].filter(Boolean).join("\n\n");
+}
+
+/** Who takes a batch: a live Art Agent, else the Squad's lead or Buddy. Never an unrelated worker. */
+export function batchTarget({ artAgents, otherAgents }: Pick<ReturnType<typeof resolveDarkroomTargets>, "artAgents" | "otherAgents">) {
+  return artAgents[0] ?? otherAgents.find(a => a.labels.role === "lead") ?? otherAgents.find(a => a.labels.role === "brainstorm");
 }
 
 export function assembleNewTakeBrief(title: string, asset: MediaAsset, tweak: string) {

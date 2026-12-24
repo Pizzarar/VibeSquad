@@ -6,6 +6,7 @@ import type { PaseoAgent } from "./agentTypes";
 import { archiveAgent, archiveWorkspace, detachAgent, getPaseoState, retireAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
 import { DEMO } from "./demoFlag";
 import { canonicalCardId } from "../server/pin-ideas.mjs";
+import { chatAskDismissKey, parseScopedChatAskId } from "./decisionLogic";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { isRemote } from "./remoteSession";
 import {
@@ -448,6 +449,7 @@ export function resetDismissedCards(): void {
   dismissedVer = 0;
   lastDismissedFetch = 0;
   known = null;
+  ambiguousChatAskBases = new Set();
 }
 
 /** `legacyIds`: the pre-D1 `${agentId}:${messageId}` ids of this card, still written by a tab on an old bundle. */
@@ -764,7 +766,29 @@ export const isSendToDismissed = (messageId: string, legacyIds?: string[]): bool
 export const dismissSendTo = (messageId: string): void => dismiss(SEND_TO_KEY, messageId);
 
 const DECISION_KEY = "vibesquad.decisionDismissed";
-export const isDecisionDismissed = (cardId: string): boolean => isDismissed(DECISION_KEY, cardId);
+// Base chat ask ids (`decision:*:...`) shared by 2+ distinct projects. A legacy unscoped dismissal cannot tell
+// those projects apart, so we prefer showing both asks until the owner explicitly dismisses one.
+let ambiguousChatAskBases = new Set<string>();
+export function setAmbiguousChatAskBases(bases: Iterable<string>): void {
+  const next = new Set(bases);
+  if (next.size === ambiguousChatAskBases.size && [...next].every((id) => ambiguousChatAskBases.has(id))) return;
+  ambiguousChatAskBases = next;
+  bumpDismissed();
+}
+export const isDecisionDismissed = (
+  cardId: string,
+  legacyIds: string[] = [],
+  opts?: { allowLegacyBase?: boolean; sourceRef?: string },
+): boolean => {
+  const parsed = parseScopedChatAskId(cardId);
+  const checkBase = opts?.allowLegacyBase !== false && parsed.baseId !== cardId && !ambiguousChatAskBases.has(parsed.baseId);
+  const extra = [...(checkBase ? [parsed.baseId] : []), ...legacyIds];
+  if (opts?.sourceRef) {
+    const exactKey = chatAskDismissKey(cardId, opts.sourceRef);
+    return isDismissed(DECISION_KEY, exactKey, [cardId, ...extra]);
+  }
+  return isDismissed(DECISION_KEY, cardId, extra);
+};
 export const dismissDecision = (cardId: string): void => dismiss(DECISION_KEY, cardId);
 
 const SPIN_OFF_KEY = "vibesquad.spinOffDismissed";

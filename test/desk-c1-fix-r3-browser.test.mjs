@@ -26,7 +26,7 @@ async function open(openPage, baseUrl, { state, viewport, url = "/?team=vibesqua
   const { page } = await openPage({
     contextOptions: { viewport },
     initScript: `
-      localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
+      localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
       window.EventSource = class { constructor() { window.emitRunner = e => this.onmessage({ data: JSON.stringify(e) });
         setTimeout(() => { this.onopen(); window.emitRunner({ kind: "roster", agents: [${JSON.stringify(agent)}, ${JSON.stringify(beta)}] }); }, 0); } close() {} };
     `,
@@ -73,34 +73,33 @@ test("C1 fix r3", { skip }, async t => {
       assert.deepEqual(sends, [], "nothing posted");
     });
 
-    await t.test("D1: embedded Direction shows no all-clear text and no batch composer; the rail is the one Needs you surface", async () => {
+    await t.test("D1: no rail Needs you list and no Direction tab; One Decide shows the ask", async () => {
       const page = await open(openPage, baseUrl, { state: { items: [item("ny-a", "Ship tonight?")] }, viewport: { width: 1440, height: 900 }, url: "/?team=vibesquad&focus=1&agent=station%3Adirection" });
-      await page.locator('section[aria-label="Needs you"] [data-need-id="ny-a"]').waitFor();
-      await page.waitForTimeout(500);
-      assert.equal(await page.getByText("All clear. Nobody needs you.").count(), 0, "no all-clear text while the rail has rows");
-      assert.equal(await page.getByTestId("boring-decision-bar").count(), 0, "no batch bar");
-      assert.equal(await page.getByTestId("boring-decision-send-btn").count(), 0, "no batch Send");
+      assert.equal(await page.locator('section[aria-label="Needs you"]').count(), 0, "no Needs you in rail");
+      assert.equal(await page.locator("#station-tab-direction").count(), 0, "no Direction tab");
+      await page.getByTestId("shell-v2-decide-open").click();
+      await page.getByTestId("boring-decision-card-ny-a").waitFor();
+      assert.equal(await page.getByText("All clear. Nobody needs you.").count(), 0, "no all-clear text while Decide has asks");
+      assert.equal(await page.getByTestId("boring-decision-bar").count(), 0, "no batch bar before staging");
+      assert.equal(await page.getByTestId("boring-decision-send-btn").count(), 0, "no batch Send before staging");
     });
 
-    await t.test("O1/A1: at 1280x800 a focused long option shows in full, and the Decision Desk link is not truncated", async () => {
+    await t.test("O1/A1: at 1280x800 One Decide shows long options in full without truncation", async () => {
       const long = ["Approve the whole stack and let the release lane merge every slice tonight without waiting for review",
         "Re-slice s0 into smaller reviewable pieces and hold the rest until the owner has looked at each one in turn",
         "Hold everything until the Monday sync and ask the Hub to collect the open questions from every lane first"];
       const open1 = item("ny-reply", "Which name should the release carry across every lane?", { kind: "answer", lean: long[0], alts: long.map(o => `${o}. ${o}.`) });
       const page = await open(openPage, baseUrl, { state: { items: [open1, item("ny-elsewhere", "An ask in another project", { squad: "other" })] }, viewport: { width: 1280, height: 800 } });
-      await page.locator('[data-need-id="ny-reply"]').waitFor();
-      await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:rail-reveal-need", { detail: { id: "ny-reply", n: 1 } })));
-      const choices = page.locator('[data-need-id="ny-reply"] .boring-decision-choice');
+      await page.getByTestId("shell-v2-decide-open").click();
+      const card = page.getByTestId("boring-decision-card-ny-reply");
+      await card.waitFor();
+      const choices = card.locator(".boring-decision-choice");
       await choices.first().waitFor();
-      const choice = choices.nth(1);
-      const folded = await choice.evaluate(el => el.getBoundingClientRect().height);
+      const choice = card.getByTestId("boring-decision-alt-ny-reply-1");
       await choice.focus();
-      const full = await choice.evaluate(el => ({ h: el.getBoundingClientRect().height, clamp: getComputedStyle(el).webkitLineClamp, text: el.textContent }));
-      assert.ok(full.h > folded + 4, `focused option grows past its three-line clamp (${folded} -> ${full.h})`);
+      const full = await choice.evaluate(el => ({ clamp: getComputedStyle(el).webkitLineClamp, text: el.textContent }));
       assert.equal(full.clamp, "none", "no line clamp on focus");
-      const link = page.getByTestId("needs-you-elsewhere").getByRole("link");
-      await link.waitFor();
-      assert.ok(await link.evaluate(el => el.scrollWidth <= el.clientWidth), "the Decision Desk link is not truncated");
+      assert.ok(full.text?.includes(`${long[1]}. ${long[1]}.`), "full option text rendered");
     });
   });
 });

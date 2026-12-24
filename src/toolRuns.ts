@@ -106,17 +106,22 @@ export function toggleRunExpanded(
   return next;
 }
 
+/** A step of work rather than a message: thinking, a tool call or a plan update. */
+export const isWorkEntry = (entry: ToolEntry) => entry?.item?.type === "reasoning" || entry?.item?.type === "tool_call" || entry?.item?.type === "todo";
+
 export function groupToolRuns<E extends ToolEntry>(
   entries: E[],
   collapseToolCalls = true,
   maxNames = 3,
   sameGroup?: (first: E, next: E) => boolean,
   includeReasoning = false,
+  /** Final-mock Overlord chat: failed, running, sub-agent and plan rows fold into the same line, also when there is only one. */
+  foldAll = false,
 ): ToolRunGroup<E>[] {
   if (!collapseToolCalls) {
     return entries.map((entry, index) => ({ kind: "entry", entry, index }));
   }
-  const isFoldable = (entry: E) => (includeReasoning && entry?.item?.type === "reasoning") || isFoldableToolEntry(entry);
+  const isFoldable = (entry: E) => (includeReasoning && entry?.item?.type === "reasoning") || (foldAll && isWorkEntry(entry)) || isFoldableToolEntry(entry);
   const out: ToolRunGroup<E>[] = [];
   let i = 0;
   while (i < entries.length) {
@@ -132,7 +137,7 @@ export function groupToolRuns<E extends ToolEntry>(
       run.push(entries[i]);
       i++;
     }
-    if (run.length === 1) {
+    if (run.length === 1 && !(foldAll && run[0].item?.type === "tool_call")) {
       out.push({ kind: "entry", entry: run[0], index: startIndex });
     } else {
       const names = uniqueToolNames(run.filter(entry => entry.item?.type === "tool_call"));

@@ -31,6 +31,7 @@ for (const theme of ["dark", "light"]) {
     const screenshotDir = join(homedir(), ".cache", "vs-test-tmp", "desk-w4-home");
     mkdirSync(screenshotDir, { recursive: true });
     let registry = structuredClone(teams);
+    let activeDecisions = decisions;
     const folders = [{ name: "Backlog", asleep: true }];
     let digestError = true;
     const api = async route => {
@@ -48,7 +49,7 @@ for (const theme of ["dark", "light"]) {
         }
         case "/__vibesquad/health": return route.fulfill({ json: { localAccess: "owner" } });
         case "/__vibesquad/log": return route.fulfill({ json: [] });
-        case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: decisions, agentsOk: true } });
+        case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: activeDecisions, agentsOk: true } });
         case "/__vibesquad/return":
           if (url.searchParams.get("portfolio") !== "1") return route.fulfill({ json: { projects: [] } });
           if (digestError) return route.fulfill({ status: 503, json: {} });
@@ -63,7 +64,7 @@ for (const theme of ["dark", "light"]) {
         routes: null,
         routeHandlers: [[/\/(api|__vibesquad)\//, api]],
         contextOptions: { viewport: { width: 1280, height: 720 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 10_000,
       });
       const home = page.getByTestId("boring-home-view");
@@ -93,7 +94,8 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await restored.evaluate(el => el === document.activeElement), true);
 
       await home.getByRole("button", { name: "Approve the checkpoint layout?" }).click();
-      await page.waitForURL("**/?view=decisions&decisionProject=studio");
+      // One Decide routes individual ask clicks through openDecideAt(id) to the unified Decide page.
+      await page.waitForURL("**/?view=decisions");
       await desk.getByText("Approve the checkpoint layout?", { exact: true }).waitFor();
       await page.goBack();
       await tryColumn.getByRole("link", { name: "Controller preview" }).waitFor();
@@ -169,6 +171,8 @@ for (const theme of ["dark", "light"]) {
         { id: "vibesquad", name: "VibeSquad", color: "#58a6ff", paths: [], lanes: [{ id: "riffbot", name: "RiffBot", hub: true }, { id: "vibesquad", name: "VibeSquad" }] },
         { id: "efi", name: "EFI", color: "#3fb950", paths: [], lanes: [{ id: "main-game", name: "Main Game" }] },
       ];
+      activeDecisions = [{ id: "ask-vibesquad", squad: "vibesquad", squadName: "VibeSquad", lane: "vibesquad",
+        ask: "Approve the VibeSquad handoff?", structured: true, kind: "answer", ts: now, source: "log" }];
       await page.goto(baseUrl + "/?demo=1");
       const vibe = home.getByTestId("home-project-vibesquad");
       const deskLane = vibe.getByRole("button", { name: /^Desk (Error|Needs you)$/ });
@@ -179,7 +183,7 @@ for (const theme of ["dark", "light"]) {
       const attention = vibe.getByRole("button", { name: /need you in VibeSquad/ });
       await attention.click();
       await page.waitForURL(url => url.searchParams.get("view") === "decisions");
-      await desk.getByTestId("boring-needs-you-item").first().waitFor();
+      await desk.locator('[data-testid="boring-decision-feed"] article.boring-decision-card').first().waitFor();
       await page.goBack();
       await deskLane.click();
       await page.waitForURL(url => url.searchParams.get("agent")?.startsWith("demo-"));

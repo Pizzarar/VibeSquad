@@ -14,7 +14,7 @@ const teams = [
 const stamp = new Date(1700000000000).toISOString();
 const offer = "```vs:decision\nsummary: Hub fallback choice\ndo: Take the hub path\nalt: Hold the hub path\n```";
 
-test("M1: a hub-fallback offer is answerable in the expanded fallback chat and is not listed as a project row", {
+test("M1: a hub-fallback offer jumps to Decide, is answerable there, and is not counted under the other project", {
   skip: browserSkipReason({ pw, exe }),
 }, async t => {
   const entries = [{ item: { type: "assistant_message", text: offer }, timestamp: stamp, seqStart: 1 }];
@@ -22,7 +22,7 @@ test("M1: a hub-fallback offer is answerable in the expanded fallback chat and i
     const { page } = await openPage({ onPageError: e => console.log("PE", e.stack?.slice(0,700)),
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: `
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.firstRunDone", "1");
         window.EventSource = class {
@@ -52,11 +52,25 @@ test("M1: a hub-fallback offer is answerable in the expanded fallback chat and i
     const sticky = stack.getByTestId("decision-sticky-stack");
     await sticky.waitFor();
     await sticky.getByText("Hub fallback choice").first().waitFor();
-    assert.ok(await sticky.getByRole("button", { name: /Take the hub path/ }).count() > 0, "answer control is present in the fallback chat");
-    // One number: the rail shows the portfolio Decide total. The hub offer is answered in the fallback chat above, not listed as a
-    // project row, so the rail says it waits "elsewhere" instead of counting it as this project's.
-    assert.deepEqual(await stack.locator(".shell-v2-right-count").allInnerTexts(), ["1"]);
-    assert.equal(await stack.getByTestId("needs-you-elsewhere").count(), 1, "the offer is not listed as a row of this project");
-    assert.equal(await stack.getByRole("list", { name: "Open decisions" }).count(), 0);
+    // One Decide: no inline answer buttons outside Decide; the fallback chat shows a jump row to Decide.
+    assert.equal(await sticky.getByRole("button", { name: /Take the hub path/ }).count(), 0, "no inline answer button in the fallback chat");
+    const jump = sticky.getByRole("button", { name: /Open in Decide/ });
+    assert.equal(await jump.count(), 1, "jump control to Decide is present in the fallback chat");
+    assert.equal(await stack.getByRole("region", { name: "Needs you" }).count(), 0, "One Decide: no Needs you region in the rail");
+    // Decide count matches the single unanswered hub offer (count = 1).
+    const decideBtn = page.getByTestId("shell-v2-decide-open");
+    await decideBtn.waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-decide-open"]')?.textContent?.includes("1"));
+    // Clicking the jump opens Decide with the hub offer visible, answerable, and counted once under Project (vibesquad), not Other Project.
+    await jump.click();
+    const desk = page.getByTestId("boring-decision-desk");
+    await desk.waitFor();
+    assert.match(await page.getByTestId("one-decide-count").innerText(), /^1 ask needs you$/);
+    const offerCard = desk.locator('[data-ask-id]').filter({ hasText: "Hub fallback choice" });
+    await offerCard.waitFor();
+    assert.equal(await desk.locator('[data-ask-id]').count(), 1, "Decide card count matches Decide count");
+    assert.equal(await offerCard.count(), 1, "hub offer appears once on Decide");
+    assert.ok(await offerCard.getByRole("button", { name: /Take the hub path/ }).isVisible(), "hub offer is answerable on Decide");
+    assert.equal(await desk.getByTestId("boring-decision-pill-other").locator(".boring-decision-pill-count").innerText(), "0", "not counted under Other Project");
   });
 });

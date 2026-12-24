@@ -74,7 +74,7 @@ for (const { phone, theme } of [
     const context = await browser.newContext({ viewport, isMobile: phone, hasTouch: phone });
     try {
       await context.addInitScript(theme => {
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
       }, theme);
       const page = await context.newPage();

@@ -1,4 +1,5 @@
 import { UNASSIGNED_TEAM_ID } from "./identity.ts";
+import { readSkin } from "./skin.ts";
 import type { WaitingRow } from "./proposalsWaiting";
 
 // Shell v2 (PLAN_DESK_SHELL_V2 U3): pure logic for the frame toggle, plain mode, the spend pill,
@@ -14,8 +15,11 @@ export const SHELL_EVENT = "vs:shell-changed";
 /** A surface picked a scheduled card (detail.workId). The shell makes it the selected card, the one Hold card / Lift act on.
  *  The removed Promise track column used to set it; since 12-22 the Timeline board publishes it (idea-3140). */
 export const SHELL_SELECT_CARD_EVENT = "vs:shell-select-card";
-export function publishShellCard(workId: string) {
-  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(SHELL_SELECT_CARD_EVENT, { detail: { workId } }));
+export function publishShellCard(workId: string, title?: string) {
+  if (typeof window !== "undefined") {
+    const cleanTitle = typeof title === "string" ? title.trim() : "";
+    window.dispatchEvent(new CustomEvent(SHELL_SELECT_CARD_EVENT, { detail: { workId, ...(cleanTitle ? { title: cleanTitle } : {}) } }));
+  }
 }
 export const PLAIN_EVENT = "vs:plain-changed";
 export const SCHEDULER_STATUS_PATH = "/__vibesquad/scheduler/status";
@@ -86,13 +90,18 @@ export type SchedulerWork = {
   retired?: { outcome?: string; reason?: string | null; ts?: string } | null;
   writerProvenance?: { sha?: string; family?: string | null }[];
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
+  /** Recorded dependency ids (work ids or proposal refs). Already sent verbatim by /scheduler/status. */
+  dependencies?: string[];
+  /** Optional deadline timestamp recorded on the work item. */
+  deadlineAt?: string | null;
   /** Free text, often empty. Set when work is blocked. */
-  blockReason?: string | null; updatedAt?: string; publish?: { finishedAt?: string } | null;
+  blockReason?: string | null; createdAt?: string; updatedAt?: string; resumedAt?: string | null;
+  publish?: { state?: string; sha?: string; startedAt?: string; finishedAt?: string } | null;
   /** Scheduler history. A hold or park writes one with actor "scheduler", ts = heldAt/parkedAt and the reason as its summary. */
-  checkpoints?: { ts?: string; summary?: string; actor?: string }[]; heldAt?: string; parkedAt?: string;
+  checkpoints?: { id?: string; ts?: string; summary?: string; actor?: string }[]; heldAt?: string; parkedAt?: string;
 };
 export type SchedulerProject = {
-  project?: string; held?: boolean; posture?: string; spendingLimit?: Limit;
+  project?: string; held?: boolean; heldAt?: string | null; posture?: string; spendingLimit?: Limit;
   waveNumber?: number; kickoffCount?: number;
   today?: { landed?: number; hitsFixed?: number; decided?: number };
   agentSpend?: AgentSpend[];
@@ -101,18 +110,39 @@ export type SchedulerProject = {
 export type SchedulerPromise = {
   project: string; lane: string; proposalId: string; title?: string; revision?: number; authorizedAt?: string;
   kind?: string; spendingLimit?: Limit; deadlineAt?: string | null; state?: string; workIds?: string[];
+  /** Optional recorded dependency ids passed through read-only from the proposal/promise store. */
+  dependencies?: string[]; dependsOn?: string[];
   /** idea-3479: a lead's landing stamp on this revision ("landed" | "part-landed"), with its merge commit. */
   landing?: string; landedSha?: string; landedAt?: string;
 };
 /** Optional read model: next open units per lane, keyed "<project>/<lane>" (docs/lanes/<lane>/TASKS.json), capped server-side. */
-export type SchedulerLaneNextUnit = { id: string; goal: string; status: string };
+export type SchedulerLaneNextUnit = { id: string; goal: string; status: string; dependsOn?: string[] };
 /** Optional read model: blocked units per lane, keyed like laneNext, capped at 10; laneBlockedTotal holds the uncapped count per key. */
 export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; needsOwner?: boolean };
+/** Optional read model: read-only timeline unit history from agent logs and git merges (server/timeline-history.mjs). */
+export type TimelineHistoryUnit = {
+  unit: string;
+  feature: string | null;
+  kind: string | null;
+  writerStartAt: number | null;
+  lastEventAt: number | null;
+  landedAt: number | null;
+  landedSha: string | null;
+  /** Optional recorded attempt/revision links when emitted by a history producer. */
+  workId?: string | null;
+  runId?: string | null;
+  attemptId?: string | null;
+  agentId?: string | null;
+  promiseId?: string | null;
+  revision?: number | string | null;
+};
+export type TimelineHistory = { generatedAt: number; units: TimelineHistoryUnit[] };
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
   laneBlocked?: Record<string, SchedulerLaneBlockedUnit[]>;
   laneBlockedTotal?: Record<string, number>;
+  history?: TimelineHistory | null;
 };
 /** Client-only id prefix for an authorized Promise that has no scheduler row yet. Never sent to hold/unhold. */
 export const AUTHORIZED_WORK_PREFIX = "promise:";
@@ -140,6 +170,8 @@ function parsePromises(raw: unknown): SchedulerPromise[] | undefined {
       ...(p.deadlineAt === null || typeof p.deadlineAt === "string" ? { deadlineAt: p.deadlineAt as string | null } : {}),
       ...(str(p.state) ? { state: str(p.state) } : {}),
       ...(Array.isArray(p.workIds) ? { workIds: p.workIds.filter((id): id is string => typeof id === "string") } : {}),
+      ...(Array.isArray(p.dependencies) ? { dependencies: p.dependencies.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()) } : {}),
+      ...(Array.isArray(p.dependsOn) ? { dependsOn: p.dependsOn.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()) } : {}),
       ...(str(p.landing) ? { landing: str(p.landing) } : {}),
       ...(str(p.landedSha) ? { landedSha: str(p.landedSha) } : {}),
       ...(str(p.landedAt) ? { landedAt: str(p.landedAt) } : {}),
@@ -161,7 +193,13 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawNext && typeof rawNext === "object" && !Array.isArray(rawNext)) {
     for (const [lane, units] of Object.entries(rawNext)) {
       const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneNextUnit => !!u && typeof u.id === "string"
-        && typeof u.goal === "string").map(u => ({ id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo" })) : [];
+        && typeof u.goal === "string").map(u => {
+          const dependsOn = Array.isArray(u.dependsOn) ? u.dependsOn.filter((d): d is string => typeof d === "string" && !!d.trim()).map(d => d.trim()) : [];
+          return {
+            id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo",
+            ...(dependsOn.length ? { dependsOn } : {}),
+          };
+        }) : [];
       if (kept.length) laneNext[lane] = kept;
     }
   }
@@ -180,13 +218,53 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawTotal && typeof rawTotal === "object" && !Array.isArray(rawTotal)) {
     for (const [lane, n] of Object.entries(rawTotal)) if (typeof n === "number" && Number.isFinite(n) && n >= 0) laneBlockedTotal[lane] = Math.floor(n);
   }
+  const rawHistory = (body as { history?: unknown }).history;
+  const history = parseTimelineHistory(rawHistory);
   return {
     projects, work,
     ...(promises?.length ? { promises } : {}),
     ...(Object.keys(laneNext).length ? { laneNext } : {}),
     ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
     ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
+    ...(history !== undefined ? { history } : {}),
   };
+}
+
+const finiteOrNull = (x: unknown): number | null => (typeof x === "number" && Number.isFinite(x) ? x : null);
+const strOrNull = (x: unknown): string | null => (typeof x === "string" && x ? x : null);
+
+function parseTimelineHistory(raw: unknown): TimelineHistory | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as { generatedAt?: unknown; units?: unknown };
+  if (typeof r.generatedAt !== "number" || !Number.isFinite(r.generatedAt) || !Array.isArray(r.units)) return undefined;
+  const units: TimelineHistoryUnit[] = [];
+  for (const u of r.units as Record<string, unknown>[]) {
+    if (!u || typeof u !== "object" || typeof u.unit !== "string" || !u.unit) continue;
+    const workId = strOrNull(u.workId);
+    const runId = strOrNull(u.runId);
+    const attemptId = strOrNull(u.attemptId);
+    const agentId = strOrNull(u.agentId);
+    const promiseId = strOrNull(u.promiseId);
+    const revision = finiteOrNull(u.revision) ?? strOrNull(typeof u.revision === "string" ? u.revision.trim() : u.revision);
+    units.push({
+      unit: u.unit,
+      feature: strOrNull(u.feature),
+      kind: strOrNull(u.kind),
+      writerStartAt: finiteOrNull(u.writerStartAt),
+      lastEventAt: finiteOrNull(u.lastEventAt),
+      landedAt: finiteOrNull(u.landedAt),
+      landedSha: strOrNull(u.landedSha),
+      ...(workId ? { workId } : {}),
+      ...(runId ? { runId } : {}),
+      ...(attemptId ? { attemptId } : {}),
+      ...(agentId ? { agentId } : {}),
+      ...(promiseId ? { promiseId } : {}),
+      ...(revision !== null ? { revision } : {}),
+    });
+  }
+  return { generatedAt: r.generatedAt, units };
 }
 
 const workOf = (status: SchedulerStatus | null, projectId: string | null) =>
@@ -488,17 +566,42 @@ export function cockpitTrack(status: SchedulerStatus | null, projectId: string |
 }
 
 export type HoldScope = "card" | "lane" | "all";
-export type HoldRequest = { path: "/__vibesquad/scheduler/hold" | "/__vibesquad/scheduler/unhold"; body: { workId?: string; project?: string; reason: string } };
+export type HoldRequest = { path: "/__vibesquad/scheduler/hold" | "/__vibesquad/scheduler/unhold"; body: { workId?: string; project?: string; reason: string; holdId?: string } };
 export type HoldTarget = {
   scope: HoldScope; label: string; held: boolean;
   /** Why the control is off; null when it can be used. */
   disabled: string | null;
+  /** Latest human-readable hold reason for display if a hold changes under an open confirmation. */
+  holdReason?: string;
+  holdReasons?: Record<string, string>;
   place: HoldRequest[]; lift: HoldRequest[];
 };
 
 const HOLDABLE = ["active", "queued", "blocked"];
 const hold = (body: HoldRequest["body"]): HoldRequest => ({ path: "/__vibesquad/scheduler/hold", body });
 const unhold = (body: HoldRequest["body"]): HoldRequest => ({ path: "/__vibesquad/scheduler/unhold", body });
+
+/** Matches server/studio-scheduler.mjs workHoldId: scheduler checkpoint id at heldAt, else heldAt. */
+export function workHoldId(w: SchedulerWork | null | undefined): string | null {
+  if (!w || w.state !== "held") return null;
+  const at = typeof w.heldAt === "string" && w.heldAt ? w.heldAt : null;
+  if (!at) return null;
+  const cp = Array.isArray(w.checkpoints)
+    ? w.checkpoints.filter(c => c && c.actor === "scheduler" && c.ts === at).at(-1)
+    : null;
+  return typeof cp?.id === "string" && cp.id ? cp.id : at;
+}
+
+function workHoldReason(w: SchedulerWork | null | undefined): string {
+  const at = typeof w?.heldAt === "string" && w.heldAt ? w.heldAt : null;
+  if (!w || !at || !Array.isArray(w.checkpoints)) return "";
+  const cp = w.checkpoints.filter(c => c && c.actor === "scheduler" && c.ts === at).at(-1);
+  const summary = typeof cp?.summary === "string" ? cp.summary.trim() : "";
+  return summary === "hold" || summary === "park" ? "" : summary;
+}
+
+const projectHoldId = (p: SchedulerProject | undefined): string | null =>
+  typeof p?.heldAt === "string" && p.heldAt ? p.heldAt : null;
 
 /**
  * What each Hold control would do right now. Card = one work item, Lane = every holdable work item in the
@@ -508,6 +611,7 @@ const unhold = (body: HoldRequest["body"]): HoldRequest => ({ path: "/__vibesqua
  */
 export function holdTargets(status: SchedulerStatus | null, o: {
   projectId: string | null; projectName?: string | null; laneId: string | null; laneName?: string | null; workId: string | null;
+  finalMock?: boolean;
 }): Record<HoldScope, HoldTarget> {
   const work = workOf(status, o.projectId);
   const card = o.workId ? work.find(w => w.workId === o.workId) : undefined;
@@ -522,27 +626,44 @@ export function holdTargets(status: SchedulerStatus | null, o: {
   const project = o.projectId ? status?.projects[o.projectId.toLowerCase()] : undefined;
   const projectName = o.projectName || o.projectId;
   const loading = status ? null : "Scheduler status is not loaded";
+  const finalMock = o.finalMock ?? readSkin();
+  const pickCardHint = finalMock
+    ? "Pick a row on the Timeline chart first"
+    : "Pick a card first: open the project's Timeline and pick a Features row or a card in the Board view";
+  const cardHoldId = card ? workHoldId(card) : null;
+  const cardHoldReason = card?.state === "held" ? workHoldReason(card) : "";
+  const laneHoldReasons: Record<string, string> = {};
+  for (const w of laneHeld) {
+    const reason = workHoldReason(w);
+    if (reason) laneHoldReasons[`w:${w.workId}`] = reason;
+  }
+  const allHoldId = project?.held === true ? projectHoldId(project) : null;
   return {
     card: {
       scope: "card", label: card ? card.nextAction?.trim() || card.workId : "card", held: card?.state === "held",
       disabled: loading ?? (o.workId?.startsWith(AUTHORIZED_WORK_PREFIX) ? "No work started yet"
-        : !card ? "Pick a card first: open the project's Timeline and pick a Features row or a card in the Board view"
+        : !card ? pickCardHint
         : card.state !== "held" && !HOLDABLE.includes(card.state) ? `A ${card.state} card cannot be held` : null),
+      ...(cardHoldReason ? { holdReason: cardHoldReason, holdReasons: { [`w:${card!.workId}`]: cardHoldReason } } : {}),
       place: card ? [hold({ workId: card.workId, reason: "Hold card (Shell v2)" })] : [],
-      lift: card ? [unhold({ workId: card.workId, reason: "Lift card hold (Shell v2)" })] : [],
+      lift: card ? [unhold({ workId: card.workId, reason: "Lift card hold (Shell v2)", ...(cardHoldId ? { holdId: cardHoldId } : {}) })] : [],
     },
     lane: {
       scope: "lane", label: laneName ?? "lane", held: laneOpen.length === 0 && laneHeld.length > 0,
       disabled: loading ?? (!laneId ? "Open a lane or select a card first"
         : laneOpen.length + laneHeld.length === 0 ? `No scheduled work in ${laneName} to hold` : null),
+      ...(Object.keys(laneHoldReasons).length ? { holdReasons: laneHoldReasons } : {}),
       place: laneOpen.map(w => hold({ workId: w.workId, reason: "Hold lane (Shell v2)" })),
-      lift: laneHeld.map(w => unhold({ workId: w.workId, reason: "Lift lane hold (Shell v2)" })),
+      lift: laneHeld.map(w => {
+        const holdId = workHoldId(w);
+        return unhold({ workId: w.workId, reason: "Lift lane hold (Shell v2)", ...(holdId ? { holdId } : {}) });
+      }),
     },
     all: {
       scope: "all", label: projectName ?? "project", held: project?.held === true,
       disabled: loading ?? (!o.projectId ? "Open a project to hold all of its work" : null),
       place: o.projectId ? [hold({ project: o.projectId, reason: "Hold all (Shell v2)" })] : [],
-      lift: o.projectId ? [unhold({ project: o.projectId, reason: "Lift hold on all (Shell v2)" })] : [],
+      lift: o.projectId ? [unhold({ project: o.projectId, reason: "Lift hold on all (Shell v2)", ...(allHoldId ? { holdId: allHoldId } : {}) })] : [],
     },
   };
 }

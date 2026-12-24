@@ -90,6 +90,83 @@ export function decisionCardId(_agentId: string, d: Decision, sourceRef?: string
   return `decision:*:${d.riffLane ?? "-"}:${hash.toString(36)}`;
 }
 
+/** Normalize a project/origin scope key (lowercase, trimmed). Empty string when absent. */
+export function normalizeAskScope(scope?: string | null): string {
+  return String(scope ?? "").trim().toLowerCase();
+}
+
+/**
+ * Canonical ask id for a chat decision card in a project/origin scope.
+ * Keeps `decisionCardId`'s agent-free base id so dismissals survive agent resumes and work across devices,
+ * while keeping identical choice asks from different projects distinct. Non-`decision:` and already-scoped ids pass through.
+ */
+export function scopedChatAskId(baseId: string, scope?: string | null): string {
+  const raw = String(baseId ?? "");
+  if (!raw || raw.startsWith("decision-p:") || !raw.startsWith("decision:")) return raw;
+  const normScope = normalizeAskScope(scope);
+  if (!normScope) return raw;
+  return `decision-p:${encodeURIComponent(normScope)}:${raw.slice("decision:".length)}`;
+}
+
+/** Extract the legacy unscoped `decision:*:...` base id and optional project scope from a chat ask id. */
+export function parseScopedChatAskId(id: string): { baseId: string; scope: string | null } {
+  const raw = String(id ?? "");
+  if (!raw.startsWith("decision-p:")) return { baseId: raw, scope: null };
+  const rest = raw.slice("decision-p:".length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return { baseId: raw, scope: null };
+  let scope = rest.slice(0, sep);
+  try {
+    scope = decodeURIComponent(scope);
+  } catch {
+    // keep raw segment
+  }
+  return { baseId: `decision:${rest.slice(sep + 1)}`, scope: normalizeAskScope(scope) || null };
+}
+
+/** Per-occurrence dismissal/send key when a chat ask carries a message sourceRef (keeps new asks with identical wording open). */
+export function chatAskDismissKey(canonicalId: string, sourceRef?: string | null): string {
+  const ref = String(sourceRef ?? "").trim();
+  return ref ? `${canonicalId}@${ref}` : canonicalId;
+}
+
+/**
+ * Compute base chat ask ids (`decision:*:...`) that appear in 2+ distinct scopes/projects.
+ * Legacy unscoped dismissals cannot tell those projects apart, so callers must keep both asks visible.
+ */
+export function ambiguousChatAskBases(
+  entries: Iterable<{ baseId: string; scope?: string | null }>,
+): Set<string> {
+  const scopesByBase = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    const scope = normalizeAskScope(entry.scope);
+    if (!entry.baseId || !scope) continue;
+    const set = scopesByBase.get(entry.baseId) ?? new Set<string>();
+    set.add(scope);
+    scopesByBase.set(entry.baseId, set);
+  }
+  const out = new Set<string>();
+  for (const [baseId, scopes] of scopesByBase) {
+    if (scopes.size > 1) out.add(baseId);
+  }
+  return out;
+}
+
+/**
+ * True only when an agent's active owner `needs-you` label explicitly matches the answered chat ask summary.
+ * Prevents answering an unlogged chat ask from clearing an unrelated `needs-you` label on the same agent.
+ */
+export function needsYouMatchesChatOffer(
+  ny: { reason: string; at?: string } | null | undefined,
+  offer: Pick<Decision, "summary">,
+): boolean {
+  if (!ny) return false;
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+  const reason = norm(ny.reason);
+  const summary = norm(offer.summary);
+  return reason.length > 0 && reason === summary;
+}
+
 /** A fence nested in another fence is an example. */
 function decisionsFromText(agentId: string, text: string, sourceRef?: string): (DecisionOffer | null)[] {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
@@ -162,7 +239,7 @@ function matchesReply(offer: DecisionOffer, source: string, reply: UserReply, ag
 export function chatDecisionStates(
   agentId: string,
   entries: readonly DecisionEntry[],
-  isDismissed: (id: string) => boolean = () => false,
+  isDismissed: (id: string, sourceRef?: string) => boolean = () => false,
 ) {
   const offers = new Map<string, { offer: DecisionOffer; chatId: string; answered: boolean }>();
   for (const entry of entries) {
@@ -172,9 +249,11 @@ export function chatDecisionStates(
     if (item.type === "assistant_message") {
       for (const offer of decisionsFromText(agentId, item.text, messageSourceRef(agentId, entry))) {
         if (!offer) continue;
-        const answered = offers.get(offer.id)?.answered ?? false;
-        offers.delete(offer.id);
-        offers.set(offer.id, { offer, chatId, answered });
+        // Key by offer.id + sourceRef when present so a NEW ask with the same wording never inherits an earlier answered state.
+        const key = offer.sourceRef ? `${offer.id}\u0000${offer.sourceRef}` : offer.id;
+        const answered = offers.get(key)?.answered ?? false;
+        offers.delete(key);
+        offers.set(key, { offer, chatId, answered });
       }
     } else {
       const reply = parseUserReply(agentId, entry);
@@ -186,7 +265,7 @@ export function chatDecisionStates(
     }
   }
   return [...offers.values()].reverse().map(({ offer, answered }) => ({
-    ...offer, answered: answered || isDismissed(offer.id),
+    ...offer, answered: answered || isDismissed(offer.id, offer.sourceRef),
   }));
 }
 
@@ -194,7 +273,7 @@ export function chatDecisionStates(
 export function decisionFromEntries(
   agentId: string,
   entries: readonly (DecisionEntry | undefined)[],
-  isDismissed: (id: string) => boolean = () => false,
+  isDismissed: (id: string, sourceRef?: string) => boolean = () => false,
 ): DecisionOffer | null {
   let newest = true;
   const replies: UserReply[] = [];
@@ -212,7 +291,7 @@ export function decisionFromEntries(
     if (offer) {
       const matchIdx = replies.findIndex(r => matchesReply(offer, chatId, r, agentId));
       if (matchIdx !== -1) replies.splice(matchIdx, 1);
-      else if (!isDismissed(offer.id) && (offer.kind === "answer" || newest)) return offer;
+      else if (!isDismissed(offer.id, offer.sourceRef) && (offer.kind === "answer" || newest)) return offer;
     }
     newest = false;
   }
@@ -251,14 +330,15 @@ export const approvalText = (d: Pick<Decision, "action">): string => `Approved: 
 export const alternativeText = (alt: string): string => `Not the recommended fix. Do this instead: ${alt}`;
 
 /** Cap explicit and legacy answer questions among the open cards in the current feed. */
-export function splitCreativeQuestions<T extends { squad: string; kind?: string; lean?: string; ts: number }>(
+export function splitCreativeQuestions<T extends { squad: string; kind?: string; lean?: string; ts: number; reviewOverrideAsk?: boolean; action?: unknown }>(
   items: readonly T[],
 ): { prominent: T[]; deferred: T[] } {
   const prominent: T[] = [];
   const deferred: T[] = [];
   const projects = new Set<string>();
   for (const item of [...items].sort((a, b) => a.ts - b.ts)) {
-    const creative = item.kind === "answer" || (!item.kind && !item.lean?.trim());
+    const grantAsk = item.reviewOverrideAsk === true && !item.action;
+    const creative = !grantAsk && (item.kind === "answer" || (!item.kind && !item.lean?.trim()));
     if (!creative) {
       prominent.push(item);
       continue;

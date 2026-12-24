@@ -3,7 +3,7 @@ import type { ActiveTurnBehavior, PaseoAgent, PaseoWorkspace } from "./agentType
 import { applyLabelsOptimistic } from "./attentionItems";
 import { clearUnreadLocal, dismissLocal, markUnreadLocal, subscribeAttentionLocal } from "./attentionLocal";
 import { runnerSpawnRequest } from "./spawn-env";
-import { isRunnerId, runnerArchive, runnerCancel, runnerListArchived, runnerSend, runnerSpawn, runnerUpdate, runnerStatusLoaded, startRunnerBridge, onRunnerStatusChange, noteLocalUpsert, noteLocalRemove } from "./runnerBridge";
+import { isRunnerDefinitelyRejected, isRunnerId, runnerArchive, runnerCancel, runnerListArchived, runnerSend, runnerSpawn, runnerUpdate, runnerStatusLoaded, startRunnerBridge, onRunnerStatusChange, noteLocalUpsert, noteLocalRemove } from "./runnerBridge";
 export { setOptimisticConfig, clearOptimisticConfig } from "./runnerBridge";
 import { useSyncExternalStore } from "react";
 import { refreshTeams, retiredLeadTitle } from "./teams";
@@ -14,7 +14,7 @@ import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { DEMO } from "./demoFlag";
 import { demoAgents, demoArchived, demoProviderUsage, demoWorkspaces } from "./demo";
 import { perfRecord, perfSendBegin, perfSendResolved } from "./perf";
-import { addPending, failPending, getPending, markDelivered, retryPending } from "./pendingSend";
+import { addPending, dismissPending, failPending, getPending, markDelivered, retryPending } from "./pendingSend";
 import { invalidateBareNameMisses } from "./fileLinks";
 import { clearAgentCwd } from "./attachments";
 
@@ -219,6 +219,198 @@ export async function sendMessage(
 export async function retrySend(id: string): Promise<void> {
   if (!getPending().some((p) => p.id === id && p.state === "failed")) return;
   await retryableSends.get(id)?.().catch(() => undefined);
+}
+
+// ---- Per-ask prepared sends (canonical ask id, shared across One Decide, remounts, and Timeline retry) ---------------
+export type AskSendStatus = "idle" | "sending" | "failed" | "delivered";
+export type AskSendFailureKind = "rejected" | "uncertain";
+export type AskSendSnapshot = {
+  askId: string;
+  agentId: string;
+  text: string;
+  clientMsgId: string | null;
+  status: AskSendStatus;
+  error?: string;
+  failureKind?: AskSendFailureKind;
+};
+type AskSendEntry = AskSendSnapshot & {
+  attempt?: Promise<void>;
+  onDelivered?: () => void;
+  deliveredNotified: boolean;
+  send: () => Promise<void>;
+};
+
+const askSends = new Map<string, AskSendEntry>();
+const askSendSnapshots = new Map<string, AskSendSnapshot>();
+const askSendSubs = new Set<() => void>();
+const notifyAskSend = (entry: AskSendEntry) => {
+  askSendSnapshots.set(entry.askId, {
+    askId: entry.askId,
+    agentId: entry.agentId,
+    text: entry.text,
+    clientMsgId: entry.clientMsgId,
+    status: entry.status,
+    ...(entry.error ? { error: entry.error } : {}),
+    ...(entry.failureKind ? { failureKind: entry.failureKind } : {}),
+  });
+  for (const l of askSendSubs) l();
+};
+
+export const subscribeAskSend = (l: () => void): (() => void) => {
+  askSendSubs.add(l);
+  return () => { askSendSubs.delete(l); };
+};
+
+export function getAskSendState(askId: string): AskSendSnapshot | null {
+  return askSendSnapshots.get(askId) ?? null;
+}
+
+export function useAskSendState(askId: string): AskSendSnapshot | null {
+  return useSyncExternalStore(
+    subscribeAskSend,
+    () => askSendSnapshots.get(askId) ?? null,
+    () => null,
+  );
+}
+
+/**
+ * Prepare (or reuse) the single optimistic send for a canonical ask id.
+ * Calling again after a lost response/failure — from One Decide's "Send again" or from Timeline's failed chat bubble
+ * `retrySend(clientMsgId)` — always reuses the exact same `clientMsgId` and shared state so the runner cannot receive
+ * the answer twice.
+ */
+export function prepareAskSend(
+  askId: string,
+  agentId: string,
+  text: string,
+  opts?: SendArgs & { onDelivered?: () => void },
+): () => Promise<void> {
+  const existing = askSends.get(askId);
+  if (existing) {
+    if (opts?.onDelivered) existing.onDelivered = opts.onDelivered;
+    return existing.send;
+  }
+  const entry: AskSendEntry = {
+    askId,
+    agentId,
+    text,
+    clientMsgId: null,
+    status: "idle",
+    onDelivered: opts?.onDelivered,
+    deliveredNotified: false,
+    send: async () => {
+      if (entry.status === "delivered") return;
+      if (DEMO) {
+        entry.status = "delivered";
+        entry.error = undefined;
+        notifyAskSend(entry);
+        if (!entry.deliveredNotified) {
+          entry.deliveredNotified = true;
+          entry.onDelivered?.();
+        }
+        return;
+      }
+      if (entry.attempt) return entry.attempt;
+      const prevFailureKind = entry.failureKind;
+      if (entry.clientMsgId) {
+        retryPending(entry.clientMsgId);
+      } else {
+        entry.clientMsgId = addPending(entry.agentId, entry.text);
+        retryableSends.set(entry.clientMsgId, entry.send);
+      }
+      const sendId = entry.clientMsgId;
+      entry.status = "sending";
+      entry.error = undefined;
+      notifyAskSend(entry);
+      entry.attempt = deliver(entry.agentId, entry.text, { images: opts?.images, opts: opts?.opts }, sendId).then(
+        () => {
+          retryableSends.delete(sendId);
+          markDelivered(sendId);
+          if (askSends.get(askId) !== entry) return;
+          entry.attempt = undefined;
+          entry.status = "delivered";
+          entry.error = undefined;
+          entry.failureKind = undefined;
+          notifyAskSend(entry);
+          if (!entry.deliveredNotified) {
+            entry.deliveredNotified = true;
+            entry.onDelivered?.();
+          }
+        },
+        (error) => {
+          const msg = error instanceof Error ? error.message : String(error);
+          failPending(sendId, msg);
+          if (askSends.get(askId) !== entry) {
+            retryableSends.delete(sendId);
+            throw error;
+          }
+          entry.attempt = undefined;
+          entry.status = "failed";
+          entry.error = msg;
+          // Once a clientMsgId has had an uncertain failure, keep it uncertain so edited retries never reuse it.
+          const nextKind: AskSendFailureKind = isRunnerDefinitelyRejected(error) ? "rejected" : "uncertain";
+          entry.failureKind = prevFailureKind === "uncertain" ? "uncertain" : nextKind;
+          notifyAskSend(entry);
+          throw error;
+        },
+      );
+      return entry.attempt;
+    },
+  };
+  askSends.set(askId, entry);
+  notifyAskSend(entry);
+  return entry.send;
+}
+
+export async function sendAskMessage(
+  askId: string,
+  agentId: string,
+  text: string,
+  opts?: SendArgs & { onDelivered?: () => void },
+): Promise<void> {
+  return prepareAskSend(askId, agentId, text, opts)();
+}
+
+export async function retryAskSend(askId: string, nextText?: string): Promise<void> {
+  const entry = askSends.get(askId);
+  if (!entry || entry.status === "delivered") return;
+  if (entry.attempt) return entry.attempt;
+  const edited = typeof nextText === "string" && nextText.trim() !== "" && nextText !== entry.text;
+  if (entry.status === "failed" && edited) {
+    if (entry.failureKind !== "rejected") {
+      throw new Error("Previous attempt may have arrived; send the original reply again or dismiss this card.");
+    }
+    if (entry.clientMsgId) {
+      retryableSends.delete(entry.clientMsgId);
+      dismissPending(entry.clientMsgId);
+    }
+    entry.clientMsgId = null;
+    entry.text = nextText;
+    entry.failureKind = undefined;
+  }
+  await entry.send();
+}
+
+export function getAskSendIds(): string[] {
+  return [...askSends.keys()];
+}
+
+/** Drop a prepared send once its ask is answered, dismissed, or closed so it can never be reused or resent. */
+export function forgetAskSend(askId: string): void {
+  const entry = askSends.get(askId);
+  if (!entry && !askSendSnapshots.has(askId)) return;
+  if (entry?.clientMsgId) retryableSends.delete(entry.clientMsgId);
+  askSends.delete(askId);
+  askSendSnapshots.delete(askId);
+  for (const l of askSendSubs) l();
+}
+
+export function resetAskSendsForTest(): void {
+  for (const entry of askSends.values()) {
+    if (entry.clientMsgId) retryableSends.delete(entry.clientMsgId);
+  }
+  askSends.clear();
+  askSendSnapshots.clear();
 }
 
 export async function archiveAgent(agentId: string): Promise<{ archivedAt: string }> {

@@ -25,7 +25,7 @@ async function board(openPage, baseUrl, width, height, theme = "dark") {
   const { page, context } = await openPage({
     url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
     contextOptions: { viewport: { width, height }, colorScheme: theme },
-    initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.timeline.view.v2","board");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"${theme}"}));`,
+    initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.timeline.view.v2","board");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"${theme}"}));`,
     routeHandlers: routes, defaultTimeout: 10000 });
   await page.locator(".tb-tile").first().waitFor();
   return { page, context };

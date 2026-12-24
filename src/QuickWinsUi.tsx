@@ -4,9 +4,11 @@ import { updateAgent } from "./paseo";
 import { getPanes, pruneRestoredTabs } from "./panes";
 import { exitSquadsHome, getPinFocus } from "./pinFocus";
 import { planAgentRename, renameDraftFor } from "./renameAgent";
-import { UNASSIGNED, saveTeams, type Member, type TeamDef } from "./teams";
-import { needsYouTotal } from "./attentionItems";
-import { useNowTick } from "./useNowTick";
+import { UNASSIGNED, getFolders, saveTeams, type TeamDef, type TeamView } from "./teams";
+import { computeDecideCounts } from "./decideCounts";
+import { useDecisionKnown, useOpenDecisions } from "./BoringDecisionDesk";
+import { useProposalCounts } from "./proposalCounts";
+import { usePublishedAttention } from "./shellV2AttentionCounts";
 import {
   BASE_TITLE,
   BUSY_DELAY_MS,
@@ -23,22 +25,25 @@ import { chromeGlyphStyle } from "./chromeFont";
 let baseIcon: HTMLImageElement | null = null;
 let originalHref: string | null = null;
 let dottedHref: string | null = null;
+let unknownHref: string | null = null;
 
-function paintFavicon(count: number) {
+function paintFavicon(count: number | null) {
   const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (!link) return;
   originalHref ??= link.href;
   const origType = "image/x-icon";
-  if (count <= 0) {
+  if (count !== null && count <= 0) {
     if (link.href !== originalHref) {
       link.href = originalHref;
       link.type = origType;
     }
     return;
   }
-  if (dottedHref) {
+  const unknown = count === null;
+  const cached = unknown ? unknownHref : dottedHref;
+  if (cached) {
     link.type = "image/png";
-    link.href = dottedHref;
+    link.href = cached;
     return;
   }
   const draw = (img: HTMLImageElement) => {
@@ -49,14 +54,16 @@ function paintFavicon(count: number) {
     g.drawImage(img, 0, 0, 64, 64);
     g.beginPath();
     g.arc(46, 18, 16, 0, Math.PI * 2);
-    g.fillStyle = "#ff3d8b";
+    g.fillStyle = unknown ? "#9ca3af" : "#ff3d8b";
     g.fill();
     g.lineWidth = 4;
     g.strokeStyle = "#090714";
     g.stroke();
     link.type = "image/png";
-    dottedHref = c.toDataURL("image/png");
-    link.href = dottedHref;
+    const href = c.toDataURL("image/png");
+    if (unknown) unknownHref = href;
+    else dottedHref = href;
+    link.href = href;
   };
   if (baseIcon?.complete) return draw(baseIcon);
   baseIcon = new Image();
@@ -65,10 +72,22 @@ function paintFavicon(count: number) {
 }
 
 /** "(3) VibeSquad" in the tab title and a dot on the favicon while anything needs you. */
-export function useAttentionTitle(views: ReadonlyArray<{ members: Member[] }>) {
-  // R5-2: the same number as the Needs-you heading (needsYouTotal, stalled agents included), re-evaluated on the same 30s cadence as the sidebar's `now`.
-  const now = useNowTick();
-  const count = needsYouTotal(views, now);
+export function useAttentionTitle(views: readonly TeamView[]) {
+  // One Decide: tab title and favicon match Decide's count (awake answerable asks + waiting proposals).
+  // Prefer the published Shell v2 snapshot when present so unanswered chat offers are included too.
+  const openDecisions = useOpenDecisions();
+  const decisionsKnown = useDecisionKnown();
+  const proposalCounts = useProposalCounts();
+  const published = usePublishedAttention();
+  const local = computeDecideCounts({
+    decisions: openDecisions,
+    views,
+    folders: getFolders(),
+    chatOffersByProject: new Map(),
+    proposalCounts,
+    decisionsKnown,
+  });
+  const count: number | null = published ? published.total : local.total;
   useEffect(() => {
     document.title = tabTitle(count);
     paintFavicon(count);

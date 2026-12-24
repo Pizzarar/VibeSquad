@@ -21,7 +21,7 @@ async function open(openPage, baseUrl, items, theme) {
   const live = [...items];
   const { page } = await openPage({
     url: baseUrl + "/?focus=1&squad=vibesquad",
-    initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}));`,
+    initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}));`,
     contextOptions: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme },
     routeHandlers: [
       teams,
@@ -67,7 +67,8 @@ test("phone cockpit 390x844: one Needs you entry with the count, no Decide or Di
     const cdp = await page.context().newCDPSession(page);
     const touch = (type, dx = 0) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: x + Math.round(dx), y }] });
     await touch("touchStart"); await touch("touchMove", travel); await touch("touchEnd");
-    await page.getByTestId("phone-action-result").waitFor();
+    await page.getByTestId("sweep-result").waitFor();
+    assert.match(await page.getByTestId("sweep-result").innerText(), /1 deleted/);
     assert.deepEqual(runs, [{ cardId: five[0].id, verb: "sweep-apply", previewHash: H1 }]);
     await entry.locator(".shell-v2-decide-count").getByText("4", { exact: true }).waitFor();
   });

@@ -32,7 +32,7 @@ async function visit(t, { link = "connected", sched = "up", width = 1440, height
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: theme },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${init}
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${init}
         window.EventSource = class { constructor(){ window.__fxEs = this; setTimeout(()=>{this.onopen&&this.onopen(); ${JSON.stringify(events)}.forEach(e => this.onmessage({data:JSON.stringify(e)})); this.onmessage({data:JSON.stringify({kind:"roster",agents:JSON.parse(sessionStorage.getItem("__fxRoster") || "null") || ${JSON.stringify([...AGENTS, ...agents])}})});},0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", r => r.fulfill({ json: { teams: [...teams, ...extraTeams], folders: [] } })],
@@ -346,7 +346,7 @@ test("Major 1: Esc with a row detail open closes the detail and refocuses its ro
 test("minors: Needs-you caption visible, Done reads 'not tracked' (not a dash), no 'Next up' on Coming rows, Quiet header only", { skip, timeout: 90_000 }, async t => {
   await visit(t, {}, async page => {
     const fx = page.getByTestId("feature-timeline");
-    assert.match(await fx.getByTestId("fx-needs-caption").innerText(), /^Features only\. .*Needs you/);
+    assert.match(await fx.getByTestId("fx-needs-caption").innerText(), /^Features only\. .*Decide/);
     assert.equal((await fx.getByTestId("fx-tile-done").locator("b").innerText()).trim(), "not tracked");
     const text = await fx.getByTestId("fx-list").innerText();
     assert.doesNotMatch(text, /Everything else/i);

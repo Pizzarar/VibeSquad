@@ -9,7 +9,7 @@ import { ContextAnswerForm } from "./ContextAnswerForm";
 import { findPinForAgent } from "./PinIdeas";
 import { isHubPin } from "./pins";
 import { ChatDecisionContext, DecisionCard, DecisionStickyStack, useChatDecisions, usePinnedDecision, type ChatDecisionState } from "./DecisionCard";
-import { canDismissPinnedAnswer } from "./decisionLogic";
+import { canDismissPinnedAnswer, chatAskDismissKey, scopedChatAskId } from "./decisionLogic";
 import { dismissDecision, isDecisionDismissed } from "./pinActions";
 import { getDeviceRole, getLocalReadOnly } from "./userName";
 import { getPaseoState, removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
@@ -177,8 +177,8 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const stickyDecisions = pinDecisions && (Boolean(compactOverlordChat) ||
     Boolean(hubPin && isHubPin(hubPin) && hubPin.lead?.agent.id === agent.id));
   const pinnedDecision = usePinnedDecision(agent.id, entries, pinDecisions && !stickyDecisions);
-  const chatDecisions = useChatDecisions(agent.id, entries, stickyDecisions);
-  const decisionStates = useMemo(() => new Map(chatDecisions.map(offer => [offer.id, offer.answered])), [chatDecisions]);
+  const chatDecisions = useChatDecisions(agent.id, entries, true);
+  const decisionStates = useMemo(() => new Map(chatDecisions.map(offer => [chatAskDismissKey(offer.id, offer.sourceRef), offer.answered])), [chatDecisions]);
   useEffect(() => onChatDecisions?.(agent.id, chatDecisions), [agent.id, chatDecisions, onChatDecisions]);
   // Staged switches survive a drawer remount (Boring tab changes, re-keying) for the same agent: kept per agent id outside React state.
   const { providers } = useProfiles();
@@ -486,6 +486,9 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     const typed = draft;
     const sendTargetId = agent.id;
     const pinnedAnswer = pinnedDecision;
+    const pinnedProjectScope = findPinForAgent(sendTargetId)?.squad.id ?? labels.team ?? "";
+    const pinnedCanonicalId = pinnedAnswer ? scopedChatAskId(pinnedAnswer.id, pinnedProjectScope) : "";
+    const pinnedDismissKey = pinnedAnswer ? chatAskDismissKey(pinnedCanonicalId, pinnedAnswer.sourceRef) : "";
     const dismissPinnedAfterSend =
       !stickyDecisions &&
       canDismissPinnedAnswer(pinnedAnswer, {
@@ -494,7 +497,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
         typedText: typed,
         slashCommands: FALLBACK_COMMANDS,
         overrideText,
-        alreadyDismissed: pinnedAnswer ? isDecisionDismissed(pinnedAnswer.id) : false,
+        alreadyDismissed: pinnedAnswer ? isDecisionDismissed(pinnedCanonicalId, [], { sourceRef: pinnedAnswer.sourceRef }) : false,
         canAnswer: getDeviceRole() === "owner" && !getLocalReadOnly(),
       });
     setSendError(null);
@@ -628,8 +631,8 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
         } else {
           await sendMessage(agent.id, text, undefined, { activeTurnBehavior: behavior });
         }
-        if (dismissPinnedAfterSend && pinnedAnswer && !isDecisionDismissed(pinnedAnswer.id)) {
-          dismissDecision(pinnedAnswer.id);
+        if (dismissPinnedAfterSend && pinnedAnswer && !isDecisionDismissed(pinnedCanonicalId, [], { sourceRef: pinnedAnswer.sourceRef })) {
+          dismissDecision(pinnedDismissKey);
         }
         atts.clear();
         ctxSrc.clear();
@@ -759,7 +762,7 @@ ${draft}`);
   const contextAnswerForm = active && <ContextAnswerForm key={agent.id} agentId={agent.id} />;
 
   return (
-    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly || stickyDecisions, sticky: stickyDecisions, decisionStates, pinnedAnswerId: pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
+    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly || stickyDecisions, sticky: stickyDecisions && !decisionsInRail, decisionStates, pinnedAnswerId: pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
     <aside
       className={boringChat ? "drawer boring-drawer" : "drawer"}
       style={boringChat ? (boringChatVars(agent) as CSSProperties) : undefined}

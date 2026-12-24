@@ -27,7 +27,7 @@ const exe = findBrowser();
 const skip = browserSkipReason({ pw: chromium, exe });
 const STEP_MS = Math.max(30_000, WAIT);
 
-const init = (theme) => `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.vibePicked","1");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"boring","app.theme":"${theme}"}));}catch{}`;
+const init = (theme) => `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"boring","app.theme":"${theme}"}));}catch{}`;
 
 async function openSplitApp({ openPage, step }, baseUrl, w, h, theme, label = "b18e-split") {
   const { context: ctx, page } = await openPage({

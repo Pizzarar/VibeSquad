@@ -73,7 +73,7 @@ test("hub chat keeps promise controls in the header and opens captured proposals
         label: theme, url: `${baseUrl}/?demo&riff=1&agent=${agent}`, routes: null,
         routeHandlers: [[/\/__vibesquad\//, routes]],
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 8_000,
       });
       try {

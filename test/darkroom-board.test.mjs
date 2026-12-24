@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  addMissingSlot, assetStatus, buildSubjects, cleanupTakeLabel, filterAudioTracks, filterSubjects, loadMissingSlots, mergeMissingSlots, parseMissingSlots,
-  otherPrunableTakes, removeMissingSlot, saveMissingSlots, subjectTitle, switchTake, takeLabel, takeLabels, unresolvedSlots,
+  addMissingSlot, ASKED_TTL_MS, assetStatus, buildSubjects, cleanupTakeLabel, filterAudioTracks, filterSubjects, loadAskedSlots, loadMissingSlots, markSlotsAsked, mergeMissingSlots, parseMissingSlots,
+  otherPrunableTakes, removeMissingSlot, saveMissingSlots, slotsWithoutArt, subjectTitle, switchTake, takeLabel, takeLabels, unresolvedSlots,
 } from "../src/darkroomBoard.ts";
 import { assetKey, formatAudioTime, indexGeneratedMedia, indexMedia, partitionDarkroomAudio } from "../src/darkroomLogic.ts";
 
@@ -170,4 +170,30 @@ test("searches audio by display title, path, and source, and formats playback ti
   assert.deepEqual(filterAudioTracks(tracks, "missing"), []);
   assert.deepEqual([NaN, Infinity, -2, 0, 9.9, 60, 100].map(formatAudioTime),
     ["0:00", "0:00", "0:00", "0:00", "0:09", "1:00", "1:40"]);
+});
+
+test("a slot whose take is waiting for review is not counted as having no art", () => {
+  const slots = [
+    { id: "a", title: "Night Pilot", unit: "D4" },
+    { id: "b", title: "North Gate", unit: "D4" },
+    { id: "c", title: "Night Pilot", unit: "D5" },
+  ];
+  const subjects = buildSubjects([generated("night_pilot.png")], {});
+  assert.deepEqual(slotsWithoutArt(slots, subjects).map(({ id }) => id), ["b", "c"]);
+  assert.deepEqual(slotsWithoutArt([], subjects), []);
+});
+
+test("asked-for slots survive a reload, expire, and ignore damaged storage", () => {
+  const data = new Map();
+  const storage = { getItem: (key) => data.get(key) ?? null, setItem: (key, value) => data.set(key, value) };
+  assert.deepEqual(loadAskedSlots("p", storage), {});
+  markSlotsAsked("p", storage, ["a"], 1000);
+  markSlotsAsked("p", storage, ["b"], 2000);
+  assert.deepEqual(loadAskedSlots("p", storage, 3000), { a: 1000, b: 2000 });
+  assert.deepEqual(loadAskedSlots("other", storage, 3000), {});
+  assert.deepEqual(loadAskedSlots("p", storage, 1000 + ASKED_TTL_MS), { b: 2000 });
+  for (const broken of ["{", "[]", "null", '{"a":"soon"}']) {
+    for (const key of data.keys()) data.set(key, broken);
+    assert.deepEqual(loadAskedSlots("p", storage, 3000), {});
+  }
 });

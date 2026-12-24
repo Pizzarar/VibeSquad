@@ -29,16 +29,23 @@ async function loadTimelineModule() {
     "./demoFlag": moduleUrl("export const DEMO = false;"),
     "./drafts": moduleUrl("export const clearDraft = () => {}, getDraft = () => '', setDraft = () => {};"),
     "./prefillOverlordChat": moduleUrl("export const prefillOverlordChat = () => {};"),
-    "./panes": moduleUrl("export const openAgent = () => {};"),
+    "./panes": moduleUrl('export const openAgent = () => {}, featureTabId = (key) => `feature:${key}`;'),
     "./paseo": moduleUrl("export const sendMessage = async () => {};"),
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),
     "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),
     "./shellV2Stamp": new URL("../src/shellV2Stamp.ts", import.meta.url).href,
     "./ShellV2Weird": moduleUrl("export const StampRow = () => null;"),
     "./shellV2Logic": new URL("../src/shellV2Logic.ts", import.meta.url).href,
+    "./useSkin": moduleUrl("export const useSkin = () => false;"), // the old look, which these tests cover
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./FeatureTimelineView": moduleUrl("export const FeatureTimelineView = () => null;"),
+    "./FeatureGantt": moduleUrl("export const FeatureGantt = () => null;"),
     "./featureTimelineLogic": new URL("../src/featureTimelineLogic.ts", import.meta.url).href,
+    "./featureTimelineTiming": new URL("../src/featureTimelineTiming.ts", import.meta.url).href,
+    "./IdeaInbox": moduleUrl("export const useInboxCards = () => [];"),
+    "./decideLink": moduleUrl("export const openDecideAt = () => {};"),
+    "./BoringDecisionDesk": moduleUrl("export const useOpenDecisions = () => [];"),
+    "./attentionItems": new URL("../src/attentionItems.ts", import.meta.url).href,
     "./timelineBoardLayout": new URL("../src/timelineBoardLayout.ts", import.meta.url).href,
     "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
     "./tabReturn": new URL("../src/tabReturn.ts", import.meta.url).href,
@@ -98,7 +105,7 @@ async function openTimeline(openPage, baseUrl, options = {}) {
   const { page } = await openPage({
     url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
     contextOptions: { viewport: options.viewport ?? { width: 1920, height: 1080 }, colorScheme: options.theme ?? "dark" },
-    initScript: options.initScript ?? 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
+    initScript: options.initScript ?? 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
     routeHandlers: options.routes ?? timelineRoutes,
     defaultTimeout: 10_000,
   });
@@ -193,7 +200,7 @@ test("Timeline derives waves, dependencies, lenses and empty/error-safe storage 
 });
 
 test("Timeline registration is a scoped station with no shell/track/rail overlap", () => {
-  assert.deepEqual(stationTabs.slice(0, 4).map(tab => tab.id), ["try", "direction", "timeline", "storybook"]);
+  assert.deepEqual(stationTabs.slice(0, 4).map(tab => tab.id), ["try", "timeline", "storybook", "blueprint"]);
   assert.equal(stationTabs.find(tab => tab.id === "timeline").n, 16);
   const descriptor = readFileSync(new URL("../src/stations/timeline.ts", import.meta.url), "utf8");
   const builtins = readFileSync(new URL("../src/stations/builtins.ts", import.meta.url), "utf8");
@@ -208,6 +215,42 @@ test("Timeline registration is a scoped station with no shell/track/rail overlap
   assert.match(css, /\.tl-top \{[^}]*min-height: 52px/);
   assert.match(css, /--tl-sky: #6cc4ff/);
   assert.match(css, /html\[data-theme="light"\] \.shell-v2-timeline \{[^}]*--tl-sky: #0b6aa8/);
+});
+
+test("Timeline Go to Decide routes through openDecideAt and resolves the matching ask", async () => {
+  const { resolveTimelineDecideTarget } = await loadTimelineModule();
+  const source = readFileSync(new URL("../src/ShellV2Timeline.tsx", import.meta.url), "utf8");
+  assert.match(source, /import \{ openDecideAt \} from "\.\/decideLink";/);
+  assert.doesNotMatch(source, /NEEDS_CHIP_OPEN_EVENT|shellV2NeedsChip/);
+  const base = {
+    project: "vibesquad",
+    openDecisions: [
+      { id: "dec-1", squad: "VibeSquad", asker: { id: "agent-a", title: "Lead", live: true } },
+      { id: "dec-other", squad: "other-proj", askerId: "agent-b" },
+    ],
+    pending: [{ teamId: "VibeSquad", laneId: "track", proposal: { id: "light-theme" } }],
+    work: [
+      { workId: "w-blocked", project: "vibesquad", state: "blocked" },
+      { workId: "w-held", project: "vibesquad", state: "held" },
+    ],
+    view: {
+      team: { id: "vibesquad" },
+      members: [
+        { agent: { id: "agent-perm", status: "running", labels: {}, pendingPermissions: [{ id: "p1" }] }, attention: { tone: "permission", reason: "Approve" } },
+        { agent: { id: "agent-err", status: "error", labels: {} }, attention: { tone: "error", reason: "Crashed" } },
+      ],
+    },
+    now: 1000,
+  };
+  assert.equal(resolveTimelineDecideTarget({ key: "proposal:vibesquad:track:light-theme" }, base), "proposal:vibesquad:track:light-theme");
+  assert.equal(resolveTimelineDecideTarget({ key: "proposal:vibesquad:track:missing" }, base), undefined);
+  assert.equal(resolveTimelineDecideTarget({ askId: "agent-a", key: "work:w1", agentIds: ["agent-a"] }, base), "dec-1");
+  assert.equal(resolveTimelineDecideTarget({ askId: "agent-b", key: "work:w2", agentIds: ["agent-b"] }, base), undefined, "other-project decision is ignored");
+  assert.equal(resolveTimelineDecideTarget({ askId: "agent-perm", key: "work:w3", agentIds: ["agent-perm"] }, base), "attention:agent-perm");
+  assert.equal(resolveTimelineDecideTarget({ askId: "agent-err", key: "work:w4", agentIds: ["agent-err"] }, base), undefined, "error attention items are not Waiting in chat");
+  assert.equal(resolveTimelineDecideTarget({ key: "work:w-blocked" }, base), "blocked:w-blocked");
+  assert.equal(resolveTimelineDecideTarget({ key: "work:w-held" }, base), "held:w-held");
+  assert.equal(resolveTimelineDecideTarget(undefined, base), undefined);
 });
 
 test("Timeline lenses, elastic focus, inspector selection, local replan and Undo work live", { skip: browserSkip }, async t => {
@@ -327,7 +370,7 @@ test("Timeline handles no cards, malformed local plans and refresh failure witho
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves"); localStorage.setItem("vs.timeline.waves.v1:vibesquad", "broken");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves"); localStorage.setItem("vs.timeline.waves.v1:vibesquad", "broken");',
       routeHandlers: routes,
     });
     const station = page.getByTestId("shell-v2-timeline");
@@ -356,7 +399,7 @@ test("Timeline header reads quiet when the whole roster is idle and there are no
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&idle=1&team=vibesquad&focus=1&agent=station%3Atimeline",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v1", "waves");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: {}, work: [] } })],
@@ -615,7 +658,7 @@ test("laneBlocked and laneBlockedTotal: listed once, unlisted part as blockedMor
 });
 
 // ---- T2b board, in a real browser ----
-const boardInit = (extra = "") => `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); if (!localStorage.getItem("vs.timeline.view.v2")) localStorage.setItem("vs.timeline.view.v2", "board");${extra}`;
+const boardInit = (extra = "") => `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); if (!localStorage.getItem("vs.timeline.view.v2")) localStorage.setItem("vs.timeline.view.v2", "board");${extra}`;
 const boardStatus = {
   projects: { vibesquad: { waveNumber: 3, kickoffCount: 3 } },
   work: [
@@ -1092,6 +1135,7 @@ test("Capture T2b board shots (set T2B_SHOTS_DIR)", { skip: browserSkip || (!sho
         const s = await openBoard(openPage, baseUrl, { routes: flaky, viewport, theme });
         await s.board.getByText("Dock rework").waitFor();
         fail = true;
+        await s.page.waitForTimeout(1300);
         await s.page.evaluate(() => window.dispatchEvent(new Event("focus")));
         await s.board.locator(".tb-notice").waitFor();
         await shot("stale-refresh", s.page);
@@ -1139,10 +1183,10 @@ test("Capture T2b round 3 shots (set T2B_SHOTS_DIR)", { skip: browserSkip || (!s
     await com.board.locator(".tb-lane").first().waitFor();
     await com.board.locator('.tb-tile[data-bucket="coming"]').click();
     await com.page.screenshot({ path: out("coming-filter-840-light.png"), animations: "disabled" });
-    const ex = await openPage({ url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
-      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" }, initScript: boardInit(), routeHandlers: expRoutes, defaultTimeout: 8000 });
-    await ex.page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^Exploring · \d+/ }).click();
-    await ex.page.getByRole("region", { name: "Exploring" }).getByRole("button", { name: /^\+\d+ more$/ }).waitFor();
+    const ex = await openBoard(openPage, baseUrl, { routes: expRoutes, viewport: { width: 1440, height: 900 }, theme: "dark" });
+    await ex.board.locator(".tb-quiet > button").click();
+    await ex.board.locator(".tb-quiet-list").waitFor();
+    await ex.board.locator(".tb-quiet-list li", { hasText: "Passive exploration 0" }).waitFor();
     await ex.page.screenshot({ path: out("exploring-overflow-1440-dark.png"), animations: "disabled" });
     const f = await openBoard(openPage, baseUrl, { routes: down, viewport: { width: 1440, height: 900 }, theme: "dark" });
     await f.board.locator(".tb-notice").waitFor();

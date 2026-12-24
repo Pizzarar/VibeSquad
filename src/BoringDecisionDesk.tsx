@@ -1,14 +1,23 @@
 import { ContextChip } from "./ContextChip";
-import { openContextAnswer } from "./chatContext";
-import { messageSource } from "./contextChipLogic";
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { encodeChatTransfer, messageSource } from "./contextChipLogic";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode, type RefObject } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
+import { isClosedMirrorRef, offerSourceRefAmbiguity, resetClosedMirrorsForTest, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { cardTypeLabel } from "./inboxCardType";
 import { CardPayloadLine } from "./CardPayloadLine";
-import { formatAge } from "./attentionItems";
-import { etDateTime } from "./etTime";
-import { splitCreativeQuestions } from "./decisionLogic";
+import { formatAge, matchesChatDecision } from "./attentionItems";
+import { etClock, etDateTime } from "./etTime";
+import { clearDecideTarget, consumeDecideHeadingFocus, forgetRememberedChatAsk, useDecideTarget, useRememberedChatAsks } from "./decideLink";
+import { computeDecideCounts } from "./decideCounts";
+import type { DecideFeatureResult } from "./DecideFeatureWatch";
+import { chatAskMembersForView, formatDecisionAnswerText, InboxChatDecisions, isDecisionAnswerLog, needsYouReason, openNeedsYouRow, RECENT_DONE_VISIBLE, type NeedsYouRow } from "./BoringInbox";
+import type { ChatDecisionState } from "./DecisionCard";
+import { dismissDecision, dismissedVersion, isDecisionDismissed, setAmbiguousChatAskBases, subscribeDismissed } from "./pinActions";
+import { clearNeedsYou, forgetAskSend, getAskSendIds, getAskSendState, getPaseoState, retryAskSend, sendAskMessage, useAskSendState } from "./paseo";
+import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
+import { getDeviceRole, getLocalReadOnly } from "./userName";
+import { alternativeText, ambiguousChatAskBases, approvalText, chatAskDismissKey, needsYouMatchesChatOffer, parseScopedChatAskId, scopedChatAskId, splitCreativeQuestions } from "./decisionLogic";
 import { laneCode, laneDisplayName } from "./boringLocation";
 import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from "./pins";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -16,19 +25,24 @@ import type { FolderDef, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
+import { capsText, clip } from "./proposalApplyLogic";
+import { waitingKey, type WaitingRow } from "./proposalsWaiting";
+import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
-  answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, isLockedBy, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, takeUnshownNotices,
-  unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
+  answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearChatAskDraft, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getChatAskDraft, getDecisionDrafts, getDecisionNote, isLockedBy, lockDecisionAsks, markDraftGone, migrateLegacyChatAskDrafts, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, setChatAskDraft, setDecisionNote, takeUnshownNotices,
+  unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useChatAskDraft, useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerSurfaceKind, type StagedChoice,
 } from "./decisionDrafts";
 // Shared answer state lives in ./decisionDrafts (no UI imports); re-exported so existing importers and test stubs keep working.
 export {
-  ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getDecisionDrafts,
-  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, isLockedBy, lockDecisionAsks, notSentText, pruneDecisionDrafts, pushAnswerNotice, takeUnshownNotices, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
-  useDecisionDrafts, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
+  ANSWER_RANK, answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearChatAskDraft, clearDecisionDrafts, dismissAnswerNotice, getAnswerNotices, getAnswerOwners, getChatAskDraft, getDecisionDrafts, getDecisionNote,
+  draftTypedText, endUndoWindow, goneDraftText, isAutoDraft, isLockedBy, lockDecisionAsks, markDraftGone, migrateLegacyChatAskDrafts, notSentText, pruneDecisionDrafts, pushAnswerNotice, setChatAskDraft, setDecisionNote, takeUnshownNotices, unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners,
+  useChatAskDraft, useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
   type AnswerNotice, type AnswerOwners, type AnswerSurfaceKind, type DraftState,
 } from "./decisionDrafts";
+import { isViewAsleep } from "./boringFolders";
+import { useSkin } from "./useSkin";
 import {
   applyActivePreset,
   applyAllPreset,
@@ -36,12 +50,14 @@ import {
   decisionFilterPresetState,
   filterDecisionItems,
   formatHiddenStagedLabel,
+  isSquadVisible,
   readDecisionFilterOverrides,
   summarizeHiddenStaged,
   toggleDecisionPill,
   visibleSquadIds,
   writeDecisionFilterOverrides,
   type DecisionFilterOverrides,
+  type DecisionFilterPill,
 } from "./decisionFilter";
 
 // @desk D4 (docs/PLAN_DESK_DECISION_DESK.md): cross-Squad Decision Desk.
@@ -201,13 +217,18 @@ export function hasDecisionOptions(item: Pick<DecisionItem, "kind" | "lean" | "a
  * Returns that option's index, or -1 when the lean is not a bare letter or no option carries the letter.
  */
 export function resolveLeanAlt(item: Pick<DecisionItem, "lean" | "alts">): number {
-  const m = /^\s*(?:option\s+)?\(?([A-Za-z])\)?[.:]?\s*$/i.exec(item.lean ?? "");
-  if (!m) return -1;
-  const letter = m[1].toUpperCase();
-  return (item.alts ?? []).findIndex((a) => {
-    const am = /^\s*(?:option\s+([A-Za-z])(?![A-Za-z0-9])|\(([A-Za-z])\)|([A-Za-z])(?:[.:)]|\s+[-–—]|\s*$))/i.exec(a);
-    return Boolean(am) && (am![1] ?? am![2] ?? am![3]).toUpperCase() === letter;
-  });
+  const leanRaw = (item.lean ?? "").trim();
+  if (!leanRaw) return -1;
+  const m = /^\s*(?:option\s+)?\(?([A-Za-z])\)?[.:]?\s*$/i.exec(leanRaw);
+  if (m) {
+    const letter = m[1].toUpperCase();
+    return (item.alts ?? []).findIndex((a) => {
+      const am = /^\s*(?:option\s+([A-Za-z])(?![A-Za-z0-9])|\(([A-Za-z])\)|([A-Za-z])(?:[.:)]|\s+[-–—]|\s*$))/i.exec(a);
+      return Boolean(am) && (am![1] ?? am![2] ?? am![3]).toUpperCase() === letter;
+    });
+  }
+  const normLean = leanRaw.replace(/\s+/g, " ").toLowerCase();
+  return (item.alts ?? []).findIndex((a) => a.trim().replace(/\s+/g, " ").toLowerCase() === normLean);
 }
 
 /** Staged choice for "go with the lean": the lettered option it names when it resolves (C2b G1), else the lean. */
@@ -325,6 +346,36 @@ export function formatSentChoiceSummary(
     return "dismissed";
   }
   return text ? `${base} + reply ${quoteShortClient(text)}` : base;
+}
+
+/** Wording for "no longer open" notices: option label without internal "option N" index, plus note when present. */
+export function formatGoneChoiceSummary(
+  item: Pick<DecisionItem, "lean" | "alts">,
+  ans: Pick<AnswerPayloadItem, "choice" | "text">,
+): string {
+  const quote = (s: string) => quoteShortClientBase(s, Infinity);
+  const text = typeof ans.text === "string" ? ans.text.trim() : "";
+  let base: string;
+  if (ans.choice === "lean") {
+    const li = resolveLeanAlt(item);
+    const label = li >= 0 ? (item.alts ?? [])[li] : item.lean;
+    base = typeof label === "string" && label.trim()
+      ? quote(label)
+      : li >= 0 ? `option ${li + 1}` : "lean";
+  } else if (ans.choice.startsWith("alt:")) {
+    const idx = Number(ans.choice.slice(4));
+    const label = (item.alts ?? [])[idx];
+    base = typeof label === "string" && label.trim()
+      ? quote(label)
+      : Number.isInteger(idx) && idx >= 0 ? `option ${idx + 1}` : ans.choice;
+  } else if (ans.choice === "not") {
+    base = decisionOptionCount(item) >= 2 ? "none of these" : "not that";
+  } else if (ans.choice === "reply") {
+    return `reply ${quote(text)}`;
+  } else {
+    return "dismissed";
+  }
+  return text ? `${base} + reply ${quote(text)}` : base;
 }
 
 /** A send whose Send bar is gone failed for this answer: it is still a draft, and this says what it held. */
@@ -734,17 +785,35 @@ type DecisionStoreState = {
   loaded: boolean;
   /** A load has succeeded at least once (the count in the store is real, not a default). */
   everOk?: boolean;
+  updatedAt?: number | null;
   loading: boolean;
   error: string | null;
   demoFallback: boolean;
 };
 
-let storeState: DecisionStoreState = { items: [], loaded: false, loading: false, error: null, demoFallback: false };
+let storeState: DecisionStoreState = { items: [], loaded: false, updatedAt: null, loading: false, error: null, demoFallback: false };
+const seenDecisionItems = new Map<string, DecisionItem>();
 const storeSubs = new Set<() => void>();
-let inFlightFetch: Promise<void> | null = null;
+let feedEpoch = 0;
+let inFlightFetch: { promise: Promise<void>; epoch: number; abort: AbortController } | null = null;
+
+function rememberDecisionItems(items: readonly DecisionItem[]): void {
+  const { drafts, locked } = getDecisionDrafts();
+  const open = new Set(items.map((i) => i.id));
+  for (const item of items) seenDecisionItems.set(item.id, item);
+  for (const id of [...seenDecisionItems.keys()]) {
+    if (!open.has(id) && !(id in drafts) && !locked.has(id)) seenDecisionItems.delete(id);
+  }
+}
+
+function describeGoneDraft(id: string, d: StagedChoice, fallback?: ReadonlyMap<string, DecisionItem>): { ask: string; answer: string } {
+  const it = fallback?.get(id) ?? seenDecisionItems.get(id);
+  return { ask: it?.ask ?? id, answer: it ? formatGoneChoiceSummary(it, d.choice === "dismiss" ? { choice: "dismiss" } : d) : draftTypedText(d) || d.choice };
+}
 
 function setStore(next: Partial<DecisionStoreState>) {
   storeState = { ...storeState, ...next };
+  if (next.items) rememberDecisionItems(next.items);
   for (const f of storeSubs) f();
 }
 
@@ -758,11 +827,14 @@ export function useOpenDecisions(): DecisionItem[] {
 }
 
 export function resetDecisionStoreForTest() {
-  storeState = { items: [], loaded: false, loading: false, error: null, demoFallback: false };
+  storeState = { items: [], loaded: false, updatedAt: null, loading: false, error: null, demoFallback: false };
+  seenDecisionItems.clear();
+  feedEpoch = 0;
   inFlightFetch = null;
   filterOverrides = null;
   decisionsTimeoutMs = DECISIONS_TIMEOUT_MS;
   resetDecisionDraftsForTest();
+  resetClosedMirrorsForTest();
 }
 
 /** The decisions feed answers in milliseconds; past this it counts as down. */
@@ -778,11 +850,22 @@ function raceTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 
 type FeedRead = { ok: true; data: unknown } | { ok: false; status: number; body: { error?: string } };
 
+function invalidateInFlightDecisions(refresh: boolean): void {
+  feedEpoch++;
+  if (inFlightFetch) {
+    const stale = inFlightFetch;
+    inFlightFetch = null;
+    stale.abort.abort();
+  }
+  if (refresh) void refreshDecisions();
+}
+
 export async function refreshDecisions(): Promise<void> {
-  if (inFlightFetch) return inFlightFetch;
+  if (inFlightFetch && inFlightFetch.epoch === feedEpoch) return inFlightFetch.promise;
   if (typeof fetch !== "function") return;
   setStore({ loading: true });
   const abort = new AbortController();
+  const myEpoch = feedEpoch;
   // The whole request (headers AND body) sits under the timeout: a stalled body must end as "unknown" with a working Retry.
   const read = async (): Promise<FeedRead> => {
     const res = await fetch("/__vibesquad/decisions", { headers: { accept: "application/json" }, signal: abort.signal });
@@ -792,13 +875,17 @@ export async function refreshDecisions(): Promise<void> {
   const demoFallback = () => setStore({
     items: storeState.demoFallback ? storeState.items : demoDecisionItems(),
     loaded: true,
+    everOk: true,
+    updatedAt: Date.now(),
     loading: false,
     error: null,
     demoFallback: true,
   });
-  inFlightFetch = (async () => {
+  const entry: { promise: Promise<void>; epoch: number; abort: AbortController } = { promise: Promise.resolve(), epoch: myEpoch, abort };
+  entry.promise = (async () => {
     try {
       const got = await raceTimeout(read(), decisionsTimeoutMs).catch((e) => { abort.abort(); throw e; });
+      if (myEpoch !== feedEpoch) return;
       if (!got.ok) {
         if (DEMO) { demoFallback(); return; }
         setStore({ loaded: true, loading: false, error: got.body?.error || `Could not load decisions (${got.status})` });
@@ -809,20 +896,19 @@ export async function refreshDecisions(): Promise<void> {
       if (!Array.isArray(data?.items)) throw new Error("The decisions feed answered without a list");
       const items = data.items as DecisionItem[];
       const before = new Map(storeState.items.map((i) => [i.id, i]));
-      setStore({ items, loaded: true, everOk: true, loading: false, error: null, demoFallback: false });
+      setStore({ items, loaded: true, everOk: true, updatedAt: Date.now(), loading: false, error: null, demoFallback: false });
       // H1: a draft whose ask left the feed is never dropped silently (typed text stays, with a notice).
-      pruneDecisionDrafts(new Set(items.map((i) => i.id)), (id, d) => {
-        const it = before.get(id);
-        return { ask: it?.ask ?? id, answer: it ? formatSentChoiceSummary(it, d.choice === "dismiss" ? { choice: "dismiss" } : d, Infinity) : draftTypedText(d) || d.choice };
-      });
+      pruneDecisionDrafts(new Set(items.map((i) => i.id)), (id, d) => describeGoneDraft(id, d, before));
     } catch (e) {
+      if (myEpoch !== feedEpoch) return;
       if (DEMO) demoFallback();
       else setStore({ loaded: true, loading: false, error: String((e as Error)?.message ?? e) });
     } finally {
-      inFlightFetch = null;
+      if (inFlightFetch === entry) inFlightFetch = null;
     }
   })();
-  return inFlightFetch;
+  inFlightFetch = entry;
+  return entry.promise;
 }
 
 let decisionViewOpen = false;
@@ -861,14 +947,26 @@ export function useDecisionRefreshError(): boolean {
   return useSyncExternalStore(subscribeStore, () => Boolean(storeState.error), () => false);
 }
 
+const deferredOpeners = new WeakMap<HTMLDetailsElement, () => void>();
+
 /** Scroll to (and focus) the answerable card for an ask; opens its Deferred fold if needed. */
 export function jumpToAnswerColumnCard(itemId: string): void {
-  revealDecisionCard(`${DECISION_CARD_ID_PREFIX}${itemId}`, () => {});
+  revealDecisionCard(`${DECISION_CARD_ID_PREFIX}${itemId}`, (fold) => {
+    if (fold) deferredOpeners.get(fold)?.();
+  });
 }
 
 /** A decisions load has completed (success or failure). Until then no surface may claim "all clear". */
 export function useDecisionLoaded(): boolean {
   return useSyncExternalStore(subscribeStore, () => storeState.loaded, () => false);
+}
+/** True only when decisions have loaded and the last read succeeded. */
+export function useDecisionKnown(): boolean {
+  return useSyncExternalStore(subscribeStore, () => storeState.loaded && !storeState.error, () => false);
+}
+/** Timestamp (ms) of the last successful decisions load, or null. */
+export function useDecisionUpdatedAt(): number | null {
+  return useSyncExternalStore(subscribeStore, () => storeState.updatedAt ?? null, () => null);
 }
 /** Open asks in the store, whatever the project filter hides. */
 export function useAllOpenDecisionCount(): number {
@@ -910,7 +1008,7 @@ export function useDecisionScope(views: TeamView[], folders: FolderDef[], initia
     [items, visibleIds, initialProject, portfolioItems]);
   const waitingProposals = [...visibleIds].reduce((n, id) => n + (proposalCounts[id] ?? 0), 0);
   const totalProposals = Object.values(proposalCounts).reduce((n, count) => n + count, 0);
-  return { overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems, waitingProposals, totalProposals };
+  return { overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems, waitingProposals, totalProposals, proposalCounts };
 }
 
 export function useDecisionRefresh(): void {
@@ -979,10 +1077,31 @@ export function sendingStatusText(progress: { sent: number; total: number } | nu
   return progress && progress.total > ANSWER_CHUNK_SIZE ? `Sending ${progress.sent} of ${progress.total} answers…` : "Sending answers…";
 }
 
+/** True when the server rejected an answer because the ask is no longer open. */
+function isUnknownOrClosedError(err: string | undefined): boolean {
+  return Boolean(err && err.trim().toLowerCase() === "unknown or closed decision id");
+}
+
+/** True when a 409 error says the ask was already answered (never matches an in-flight "being sent" conflict). */
+function isAlreadyAnsweredError(err: string | undefined): boolean {
+  return Boolean(err && /\balready answered\b/i.test(err) && !/\bbeing sent\b/i.test(err));
+}
+
+function closeAlreadyAnswered(ids: Iterable<string>): void {
+  const closed = new Set(ids);
+  if (closed.size === 0) return;
+  setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
+  clearDecisionDrafts(closed);
+  invalidateInFlightDecisions(true);
+}
+
 export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = ""): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
   if (storeState.demoFallback) {
     const closed = new Set(batch.map((b) => b.id));
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
+    clearDecisionDrafts(closed);
+    clearAnswerNoticesForAsks(closed);
+    invalidateInFlightDecisions(false);
     return { ok: true, results: batch.map((b) => ({ id: b.id, choice: b.choice, status: b.choice === "dismiss" ? "dismissed" : "delivered" })) };
   }
   const res = await fetch("/__vibesquad/decisions/answer", {
@@ -991,15 +1110,41 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
     body: JSON.stringify(buildAnswerRequestBody(batch, note)),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) return { ok: false, results: [], error: body?.error || `Answer request failed (${res.status})` };
+  if (!res.ok) {
+    if (res.status === 409) {
+      if (Array.isArray(body?.results) && body.results.length > 0) {
+        const results = body.results as AnswerResultItem[];
+        const closed = results.filter((r) => r.status === "delivered" || r.status === "dismissed" || r.already).map((r) => r.id);
+        const resolved = results.filter((r) => r.status === "delivered" || r.status === "dismissed").map((r) => r.id);
+        if (closed.length > 0) closeAlreadyAnswered(closed);
+        if (resolved.length > 0) clearAnswerNoticesForAsks(resolved);
+        return { ok: false, results };
+      }
+      if (isAlreadyAnsweredError(body?.error)) {
+        const target = typeof body?.id === "string" ? batch.find((b) => b.id === body.id) : batch.length === 1 ? batch[0] : undefined;
+        if (target) {
+          closeAlreadyAnswered([target.id]);
+          return {
+            ok: false,
+            results: [{ id: target.id, choice: target.choice, status: "rejected", already: true, error: body?.error || "already answered" }],
+          };
+        }
+      }
+    }
+    return { ok: false, results: [], error: body?.error || `Answer request failed (${res.status})` };
+  }
   const results = Array.isArray(body?.results) ? (body.results as AnswerResultItem[]) : [];
   // L4: a 200 that says ok:false and reports no answer took nothing: a request-level failure, so every draft is kept.
   if (!body?.ok && results.length === 0) return { ok: false, results: [], error: body?.error || "The server did not take the answers" };
+  const resolved = results.filter((r) => r.status === "delivered" || r.status === "dismissed").map((r) => r.id);
   const closed = new Set(results.filter((r) => r.status === "delivered" || r.status === "dismissed" || r.already).map((r) => r.id));
+  const hasClosedErr = results.some((r) => r.status === "rejected" && !r.already && isUnknownOrClosedError(r.error));
   if (closed.size > 0) {
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
     clearDecisionDrafts(closed);
   }
+  if (resolved.length > 0) clearAnswerNoticesForAsks(resolved);
+  if (closed.size > 0 || hasClosedErr) invalidateInFlightDecisions(true);
   return { ok: Boolean(body?.ok), results };
 }
 
@@ -1019,7 +1164,12 @@ export async function requestOverrideGrant(item: DecisionItem): Promise<{ ok: bo
     body: JSON.stringify(grantOverrideRequestBody(item)),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) return { ok: false, error: body?.error || `Grant request failed (${res.status})` };
+  if (!res.ok) {
+    if (res.status === 409 && isAlreadyAnsweredError(body?.error)) {
+      closeAlreadyAnswered([item.id]);
+    }
+    return { ok: false, error: body?.error || `Grant request failed (${res.status})` };
+  }
   if (body?.ok) setStore({ items: storeState.items.filter((i) => i.id !== item.id) });
   return {
     ok: Boolean(body?.ok), ref: body?.grant?.ref, expiresAt: body?.grant?.expiresAt,
@@ -1873,11 +2023,11 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
 }
 
 
-function revealDecisionCard(id: string, openDeferred: () => void): HTMLElement | null {
+function revealDecisionCard(id: string, openDeferred: (fold?: HTMLDetailsElement) => void): HTMLElement | null {
   const card = document.getElementById(id);
   const fold = card?.closest<HTMLDetailsElement>("details.boring-decision-deferred");
   if (fold) {
-    openDeferred();
+    openDeferred(fold);
     fold.open = true; // Give the card a layout box before scrolling or focusing it.
   }
   card?.scrollIntoView?.({ block: "center", behavior: "smooth" });
@@ -1901,22 +2051,38 @@ export function refocusAfterClose(candidates: readonly FocusCandidate[]): void {
     }
   }, 0);
 }
-/** Where focus goes when the last notice or bar message closes: the bar status, else the page's main region. */
+const visibleEl = (selector: string): HTMLElement | null => {
+  const el = document.querySelector<HTMLElement>(selector);
+  if (!el || !el.isConnected || el.closest("[hidden]")) return null;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 ? el : null;
+};
+/** Where focus goes when the last notice or bar message closes: the bar status, desktop main, or a labelled phone target (never bare phone-cockpit when one exists, never a text field). */
 const pageFallbackFocus = (from: Element | null): FocusCandidate[] => [
   () => document.querySelector<HTMLElement>('[data-testid="boring-decision-bar-status"]'),
   from?.closest<HTMLElement>("main") ?? null,
   () => document.querySelector<HTMLElement>("main"),
+  () => visibleEl('[data-testid="phone-back-decide"]'),
+  () => visibleEl('[data-testid="phone-back-overlord"]'),
+  () => visibleEl(".boring-one-decide-title"),
+  () => visibleEl('.shell-v2-phone-chat-tabs [role="tab"][aria-selected="true"]'),
+  () => visibleEl('.phone-tabs [role="tab"][aria-selected="true"]'),
+  () => visibleEl('.shell-v2-phone-tabs [role="tab"][aria-selected="true"]'),
+  from?.closest<HTMLElement>('[data-testid="phone-cockpit"]') ?? null,
+  () => document.querySelector<HTMLElement>('[data-testid="phone-cockpit"]'),
 ];
 /**
- * UX Major 2: a new warning (an ask closed while the owner typed in it) is shown where they look. Only when focus fell to
- * the page body (the card they were in is gone): scroll it into view and focus it. If they are busy in another control,
- * nothing moves under them; role=alert still announces it.
+ * UX Major 2: a new warning (an ask closed while the owner typed in it, or rejected as closed after Send left focus on
+ * the passive bar status) is shown where they look. Only when focus fell to the page body or sits on the passive bar
+ * status: scroll it into view and focus it. If they are busy in a text field or another control, nothing moves under
+ * them; role=alert still announces it.
  */
 export function revealFreshNotice(li: HTMLElement | null | undefined): boolean {
   if (!li || typeof document === "undefined") return false;
   const active = document.activeElement;
-  if (active && active !== document.body) return false;
-  li.scrollIntoView?.({ block: "nearest" });
+  const passiveBarStatus = active?.getAttribute?.("data-testid") === "boring-decision-bar-status";
+  if (active && active !== document.body && !passiveBarStatus) return false;
+  li.scrollIntoView?.({ block: "center" });
   li.focus?.({ preventScroll: true });
   return true;
 }
@@ -1938,12 +2104,15 @@ function AnswerNoticeItems({ notices, className, testId }: { notices: readonly A
   };
   return (
     <ul ref={listRef} className={className} data-testid={testId} aria-label="Answer notices">
-      {notices.map((n) => (
-        <li key={n.key} role={n.tone === "ok" ? "status" : "alert"} className={`is-${n.tone}`} data-testid={`answer-notice-${n.id}`} data-notice-key={n.key} tabIndex={-1}>
-          <span className="boring-decision-notice-text">{n.text}</span>
-          <button type="button" className="boring-decision-pill-preset" aria-label={`Close: ${n.text}`} onClick={(e) => close(n, e.currentTarget)}>Close</button>
-        </li>
-      ))}
+      {notices.map((n) => {
+        const closeLabel = n.savedDraft && n.id.startsWith("gone:") ? "Discard draft" : "Close";
+        return (
+          <li key={n.key} role={n.tone === "ok" ? "status" : "alert"} className={`is-${n.tone}`} data-testid={`answer-notice-${n.id}`} data-notice-key={n.key} tabIndex={-1}>
+            <span className="boring-decision-notice-text">{n.text}</span>
+            <button type="button" className="boring-decision-pill-preset" aria-label={`${closeLabel}: ${n.text}`} onClick={(e) => close(n, e.currentTarget)}>{closeLabel}</button>
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -1965,9 +2134,38 @@ export function AnswerNoticeList({ token, className = "boring-decision-notices" 
 export function AnswerNoticeDock() {
   const notices = useAnswerNotices();
   const hosted = useHasNoticeHost();
+  const dockRef = useRef<HTMLElement | null>(null);
+  const [overflows, setOverflows] = useState(false);
+  useEffect(() => {
+    const el = dockRef.current;
+    if (hosted || !el || notices.length <= 1) {
+      setOverflows(false);
+      return;
+    }
+    const measure = () => setOverflows(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    ro?.observe(el);
+    for (const child of el.children) ro?.observe(child);
+    window.addEventListener("resize", measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [hosted, notices.length]);
   if (hosted || notices.length === 0) return null;
   return (
-    <section className="boring-decision-notice-dock" data-testid="answer-notice-dock" aria-label="Answer notices">
+    <section
+      ref={dockRef}
+      className={`boring-decision-notice-dock${overflows ? " is-scrollable" : ""}`}
+      data-testid="answer-notice-dock"
+      aria-label="Answer notices"
+    >
+      {notices.length > 1 && (
+        <div className="boring-decision-notice-head" data-testid="answer-notice-count">
+          {notices.length} notices{overflows ? " · Scroll for more" : ""}
+        </div>
+      )}
       <AnswerNoticeItems notices={notices} className="boring-decision-notices" testId="answer-notices" />
     </section>
   );
@@ -2061,41 +2259,386 @@ export function DecisionDeskWorkspace({ active, attention, centerTitle, children
   return (
     // Keep the workspace subtree mounted as the frame adds or removes its columns.
     <div className={active ? "boring-decision-desk shell-v2-workspace" : "boring-frame-content"}
-      data-testid={active ? "shell-v2-workspace" : undefined} data-no-needs={(active && !desk) || undefined}>
-      {desk ? <section className="shell-v2-column" aria-labelledby="shell-v2-attention-title">
-        <WorkspaceTitle id="shell-v2-attention-title">Needs you</WorkspaceTitle>
-        <div className="shell-v2-attention-body">{attention}</div>
-      </section> : !active && <section className="boring-frame-content"><div className="boring-frame-content">{attention}</div></section>}
+      data-testid={active ? "shell-v2-workspace" : undefined} data-no-needs={active || undefined}>
+      {!active && <section className="boring-frame-content"><div className="boring-frame-content">{attention}</div></section>}
       <section className={active ? "shell-v2-column shell-v2-center" : "boring-frame-content"}
         aria-labelledby={active ? "shell-v2-center-title" : undefined}>
-        {active && <WorkspaceTitle id="shell-v2-center-title">{centerTitle}</WorkspaceTitle>}
-        {children}
+        {active && <WorkspaceTitle id="shell-v2-center-title">{desk ? "Decide" : centerTitle}</WorkspaceTitle>}
+        {desk ? attention : children}
       </section>
     </div>
   );
 }
 
+const RESUME_HELD_VERBS = new Set(["unhold", "resume", "resume-work", "unhold-work", "scheduler.unhold"]);
+
+/**
+ * True only when a logged decision explicitly references the exact same held work item and offers the same
+ * resume/unhold action. An unrelated ask from a worker listed in dispatch attempts must never hide Resume.
+ */
+export function decisionCoversHeldWork(
+  item: Pick<DecisionItem, "id" | "squad" | "kind" | "action" | "payload" | "sourceIds">,
+  held: Pick<BuildNeed, "id" | "projectId" | "workId">,
+): boolean {
+  if (!held.projectId || !held.workId) return false;
+  if (item.squad.toLowerCase() !== held.projectId.toLowerCase()) return false;
+  const workId = held.workId;
+  const argsWorkId = item.action?.args && typeof item.action.args === "object"
+    ? (item.action.args as Record<string, unknown>).workId
+    : undefined;
+  const payloadWorkId = item.payload && typeof item.payload === "object"
+    ? (item.payload as Record<string, unknown>).workId
+    : undefined;
+  const refsWork =
+    item.id === `held:${workId}` ||
+    Boolean(item.sourceIds?.includes(`held:${workId}`)) ||
+    argsWorkId === workId ||
+    payloadWorkId === workId;
+  if (!refsWork) return false;
+  const verb = typeof item.action?.verb === "string" ? item.action.verb.toLowerCase() : "";
+  return item.kind === "action" && RESUME_HELD_VERBS.has(verb);
+}
+
+function OneDecideChatAskCard({
+  projectId,
+  projectName,
+  laneLabel,
+  agentId,
+  agentTitle,
+  offer,
+  targeted,
+  revealed = false,
+}: {
+  projectId: string;
+  projectName: string;
+  laneLabel?: string;
+  agentId: string;
+  agentTitle: string;
+  offer: ChatDecisionState;
+  targeted: boolean;
+  revealed?: boolean;
+}) {
+  const sendKey = chatAskDismissKey(offer.id, offer.sourceRef);
+  const dismissKey = sendKey;
+  const reply = useChatAskDraft(offer.id);
+  const setReply = (value: string) => setChatAskDraft(offer.id, value);
+  const sendState = useAskSendState(sendKey);
+  const sending = sendState?.status === "sending";
+  const failed = sendState?.status === "failed";
+  const delivered = sendState?.status === "delivered";
+  const uncertainFail = failed && sendState?.failureKind !== "rejected";
+  const controlsLocked = sending || delivered;
+  const inputsLocked = controlsLocked || uncertainFail;
+  const encodedReply = reply.trim() ? encodeChatTransfer(reply.trim(), offer.sourceRef, agentTitle) : "";
+  const editedAfterFail = failed && !uncertainFail && Boolean(encodedReply && encodedReply !== sendState?.text);
+  const [err, setErr] = useState("");
+  const canAnswer = getDeviceRole() === "owner" && !getLocalReadOnly();
+
+  const finalizeDelivered = useCallback(() => {
+    const agent = getPaseoState().agents.get(agentId);
+    const ny = agent ? ownerNeedsYouOf(agent) : null;
+    if (ny && needsYouMatchesChatOffer(ny, offer)) {
+      void clearNeedsYou(agent!, { optimistic: true }).catch(() => undefined);
+    }
+    clearChatAskDraft(offer.id);
+    forgetRememberedChatAsk(offer.id, offer.sourceRef);
+    dismissDecision(dismissKey);
+    forgetAskSend(sendKey);
+  }, [agentId, offer, dismissKey, sendKey]);
+
+  const send = async (text: string) => {
+    if (!canAnswer || controlsLocked) return;
+    if (uncertainFail && text !== sendState?.text) return;
+    setErr("");
+    try {
+      if (failed) await retryAskSend(sendKey, uncertainFail ? undefined : text);
+      else await sendAskMessage(sendKey, agentId, text, { onDelivered: finalizeDelivered });
+    } catch (e) {
+      setErr(`Could not send: ${(e as Error)?.message ?? e}`);
+    }
+  };
+
+  const retry = async (nextText?: string) => {
+    if (!canAnswer || !failed || sending) return;
+    setErr("");
+    try {
+      await retryAskSend(sendKey, uncertainFail ? undefined : nextText);
+    } catch (e) {
+      setErr(`Could not send: ${(e as Error)?.message ?? e}`);
+    }
+  };
+
+  const dismiss = () => {
+    if (!canAnswer || sending || delivered) return;
+    clearChatAskDraft(offer.id);
+    forgetRememberedChatAsk(offer.id, offer.sourceRef);
+    dismissDecision(dismissKey);
+    forgetAskSend(sendKey);
+  };
+
+  const errDetail = err || (failed && sendState?.error ? sendState.error : "");
+  const shownErr = err || (failed && sendState?.error ? `Could not send: ${sendState.error}` : "");
+
+  return (
+    <article
+      tabIndex={-1}
+      className={`boring-decision-card boring-chat-ask-card${targeted || revealed ? " is-flash" : ""}`}
+      data-ask-id={offer.id}
+      data-targeted={targeted || undefined}
+      data-revealed={revealed || undefined}
+      data-testid={`decide-chat-ask-${offer.id}`}
+      data-project-id={projectId}
+    >
+      <div className="boring-decision-card-meta">
+        <span className="boring-decision-tag is-chat">chat</span>
+        <span>{projectName} › {laneLabel ? `@${laneLabel.replace(/^@/, "")}` : "Desk"} · {agentTitle}</span>
+      </div>
+      <div className="boring-decision-ask">{offer.summary}</div>
+      {offer.decides && (
+        <div className="boring-decision-decides">
+          <span className="boring-decision-decides-label">Decides:</span> {offer.decides}
+        </div>
+      )}
+      {canAnswer && (
+        <>
+          <div className="boring-decision-choices" role="group" aria-label={`Options for ${offer.summary}`}>
+            {offer.action && (
+              <button
+                type="button"
+                className="boring-decision-choice is-lean suggested"
+                data-testid={`decide-chat-lean-${offer.id}`}
+                disabled={inputsLocked}
+                onClick={() => void send(approvalText(offer))}
+              >
+                <span className="boring-decision-choice-tag">Lean</span>
+                <span>{offer.action}</span>
+              </button>
+            )}
+            {offer.alternatives.map((alt, idx) => (
+              <button
+                key={`${offer.id}-alt-${idx}`}
+                type="button"
+                className="boring-decision-choice"
+                data-testid={`decide-chat-alt-${offer.id}-${idx}`}
+                disabled={inputsLocked}
+                onClick={() => void send(alternativeText(alt))}
+              >
+                <span className="boring-decision-choice-tag is-alt">Or</span>
+                <span>{alt}</span>
+              </button>
+            ))}
+          </div>
+          <div className="boring-decision-answer-row">
+            <input
+              type="text"
+              className="boring-decision-input"
+              data-testid={`decide-chat-input-${offer.id}`}
+              aria-label={`Reply to ${offer.summary}`}
+              placeholder="Type a reply…"
+              disabled={inputsLocked}
+              value={reply}
+              onChange={(e) => setReply(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !inputsLocked && reply.trim()) {
+                  e.preventDefault();
+                  void send(encodedReply);
+                }
+              }}
+            />
+            {failed ? (
+              <button
+                type="button"
+                className="boring-decision-send-btn"
+                data-testid={`decide-chat-retry-${offer.id}`}
+                onClick={() => void (editedAfterFail ? retry(encodedReply) : retry())}
+              >
+                {editedAfterFail ? "Send" : "Send again"}
+              </button>
+            ) : reply.trim() && (
+              <button
+                type="button"
+                className="boring-decision-send-btn"
+                data-testid={`decide-chat-send-${offer.id}`}
+                disabled={controlsLocked}
+                onClick={() => void send(encodedReply)}
+              >
+                Send
+              </button>
+            )}
+            <button
+              type="button"
+              className="boring-decision-dismiss"
+              data-testid={`decide-chat-dismiss-${offer.id}`}
+              disabled={sending || delivered}
+              onClick={dismiss}
+            >
+              Not now
+            </button>
+          </div>
+          {uncertainFail && (
+            <div className="boring-decision-row-err" role="alert" data-testid={`decide-chat-uncertain-${offer.id}`}>
+              We didn&apos;t get a clear answer from the server, so your first try may have arrived. Editing is locked — tap Send again to retry the same reply, or Not now to dismiss.{errDetail ? ` (${errDetail})` : ""}
+            </div>
+          )}
+        </>
+      )}
+      {sending && (
+        <span className="boring-decision-bar-status" role="status" data-testid={`decide-chat-sending-${offer.id}`}>
+          Sending…
+        </span>
+      )}
+      {!(uncertainFail && canAnswer) && shownErr && <div className="boring-decision-row-err" role="alert">{shownErr}</div>}
+    </article>
+  );
+}
+
+type DecisionAttachment = { url: string; caption?: string; label?: string };
+function isSafeAttachmentUrl(raw: string): boolean {
+  const s = raw.trim();
+  if (!s) return false;
+  if (s.startsWith("/") && !s.startsWith("//")) return true;
+  if (/^https?:\/\//i.test(s)) return true;
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,/i.test(s)) return true;
+  return false;
+}
+
+/** Extracts a real safe image attachment from a decision payload; returns null when absent. */
+export function getDecisionAttachment(item: Pick<DecisionItem, "payload">): DecisionAttachment | null {
+  const p = item.payload;
+  if (!p || typeof p !== "object") return null;
+  const obj = p.attachment && typeof p.attachment === "object" ? (p.attachment as Record<string, unknown>) : null;
+  const candidates = [
+    obj?.url,
+    obj?.src,
+    p.attachmentUrl,
+    p.imageUrl,
+    p.screenshotUrl,
+    p.screenshot,
+    p.previewUrl,
+  ];
+  const url = candidates.find((v): v is string => typeof v === "string" && isSafeAttachmentUrl(v));
+  if (!url) return null;
+  const caption = [obj?.caption, p.attachmentCaption, p.previewCaption].find(
+    (v): v is string => typeof v === "string" && v.trim().length > 0,
+  );
+  const label = [obj?.label, p.attachmentLabel].find(
+    (v): v is string => typeof v === "string" && v.trim().length > 0,
+  );
+  return { url: url.trim(), caption: caption?.trim(), label: label?.trim() };
+}
+
+function getDecisionIfWait(item: Pick<DecisionItem, "payload">): string | null {
+  const raw = item.payload?.ifWait;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
+function getDecisionRationale(item: Pick<DecisionItem, "payload">): string | null {
+  const p = item.payload;
+  if (!p || typeof p !== "object") return null;
+  const raw = typeof p.rationale === "string" ? p.rationale : typeof p.reason === "string" ? p.reason : "";
+  return raw.trim() ? raw.trim() : null;
+}
+
+function useMockTheme(): "dark" | "light" {
+  const read = (): "dark" | "light" =>
+    typeof document !== "undefined" && document.documentElement?.dataset?.theme === "light" ? "light" : "dark";
+  const [theme, setTheme] = useState<"dark" | "light">(read);
+  useEffect(() => {
+    const sync = () => setTheme(read());
+    sync();
+    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(sync) : null;
+    if (mo && document.documentElement) {
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    }
+    return () => mo?.disconnect();
+  }, []);
+  return theme;
+}
+
+type DecideFeatureWatchType = typeof import("./DecideFeatureWatch").DecideFeatureWatch;
+
+/** The feature watcher, loaded only once the mock layout is on: with the skin off its code and feeds stay out of the page. */
+function useDecideFeatureWatch(active: boolean): DecideFeatureWatchType | null {
+  const [Watch, setWatch] = useState<DecideFeatureWatchType | null>(null);
+  useEffect(() => {
+    if (!active) return;
+    let current = true;
+    import("./DecideFeatureWatch").then(
+      (mod) => { if (current) setWatch(() => mod.DecideFeatureWatch); },
+      () => {}, // Optional side column: the question stays fully answerable without it.
+    );
+    return () => { current = false; };
+  }, [active]);
+  return Watch;
+}
+
+function formatMockAge(ts: number, now: number): string {
+  const s = formatAge(ts, now);
+  return s ? s.replace(/\s+ago$/i, "") : "";
+}
+
+function formatMockProjectLabel(views: TeamView[], squadId: string, fallback?: string): string {
+  return views.find((v) => v.team.id.toLowerCase() === squadId.toLowerCase())?.team.name?.trim() || fallback || squadId;
+}
+
+function parseMockAnsweredDecision(entry: FeedEntry): { question: string; answer: string } {
+  const formatted = formatDecisionAnswerText(entry.text).replace(/^You answered:\s*/, "");
+  const arrowIdx = formatted.lastIndexOf(" → ");
+  if (arrowIdx !== -1) {
+    return { question: formatted.slice(0, arrowIdx).trim(), answer: formatted.slice(arrowIdx + 3).trim() };
+  }
+  return { question: formatted.trim(), answer: "" };
+}
+
 export function BoringDecisionDesk({
   views,
+  folders = [],
   now,
   onOpenAgent,
   onOpenProject,
+  onOpenLane,
+  onOpenFeature,
+  onOpenNeedsRow,
   undoMs = DECISION_UNDO_MS,
   scope,
   attention,
+  doneSlot,
+  onLogChanged,
+  waitingInChat = [],
+  stoppedAgents = [],
+  heldWork = [],
+  heldWorkUnknown = false,
+  renderHeldResume,
+  blockedWork = [],
+  blockedWorkUnknown = false,
   hasQueueAttention = false,
   inWorkspace = false,
   embedded = false,
   moreOnly = false,
   cardsOnly = false,
+  slideConfirm = false,
+  mockFrame,
 }: {
   views: TeamView[];
+  folders?: FolderDef[];
   now: number;
   onOpenAgent?: (view: TeamView, agentId: string) => void;
   onOpenProject?: (teamId: string) => void;
+  onOpenLane?: (laneId: string, projectId?: string) => void;
+  onOpenFeature?: (featureKey: string, projectId: string) => void;
+  onOpenNeedsRow?: (row: NeedsYouRow) => void;
   undoMs?: number;
   scope: ReturnType<typeof useDecisionScope>;
   attention?: React.ReactNode;
+  doneSlot?: React.ReactNode;
+  onLogChanged?: () => void;
+  waitingInChat?: NeedsYouRow[];
+  stoppedAgents?: NeedsYouRow[];
+  heldWork?: BuildNeed[];
+  heldWorkUnknown?: boolean;
+  renderHeldResume?: (need: BuildNeed) => React.ReactNode;
+  blockedWork?: BuildNeed[];
+  blockedWorkUnknown?: boolean;
   hasQueueAttention?: boolean;
   inWorkspace?: boolean;
   embedded?: boolean;
@@ -2103,18 +2646,56 @@ export function BoringDecisionDesk({
   moreOnly?: boolean;
   /** Workspace Needs-you column with asks: just the cards (and the batch bar once an answer is queued). Filters, waivers and Live status sit behind More. */
   cardsOnly?: boolean;
+  /** Confirm destructive owner actions with a slide control (phone). */
+  slideConfirm?: boolean;
+  /** Shared final-mock window frame adapter (title bar + portaled subbar + focusable H1 ref). */
+  mockFrame?: {
+    Subbar: ComponentType<{ ownActions?: boolean; children: ReactNode }>;
+    onTitle: (title: string | null) => void;
+    headingRef: RefObject<HTMLHeadingElement | null>;
+  };
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
-  const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
+  const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
+  const canAnswer = getDeviceRole() === "owner" && !getLocalReadOnly();
+  const isOneDecide = !cardsOnly && !moreOnly && !embedded;
+  const mockSkin = useSkin();
+  const useMockLayout = isOneDecide && mockSkin;
+  const inMockFrame = useMockLayout && Boolean(mockFrame);
+  const mockTheme = useMockTheme();
+  const [mockSort, setMockSort] = useState<"oldest" | "newest">("oldest");
+  const [mockFocusKey, setMockFocusKey] = useState<string | null>(null);
+  const [mockStoppedOpen, setMockStoppedOpen] = useState(true);
+  const [mockProposalInfo, setMockProposalInfo] = useState<{ rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }>({ rows: [], hiddenByTeam: {}, hidden: 0 });
+  const handleMockProposalsChange = useCallback((info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }) => {
+    setMockProposalInfo(info);
+  }, []);
+  const [permBusyId, setPermBusyId] = useState<string | null>(null);
+  const [permErr, setPermErr] = useState<string | null>(null);
+  const proposalsPaneRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!useMockLayout) return;
+    void import("./boringDecideMock.css");
+  }, [useMockLayout]);
+  const { overrides, updateOverrides, pills: scopePills, visibleItems: scopeVisibleItems, waitingProposals, totalProposals, proposalCounts } = scope;
+  const dedupedHeldWork = useMemo(() => {
+    if (!isOneDecide || heldWork.length === 0) return heldWork;
+    return heldWork.filter((h) => !store.items.some((d) => decisionCoversHeldWork(d, h)));
+  }, [isOneDecide, heldWork, store.items]);
   const [deferredOpen, setDeferredOpen] = useState(false);
   // Drafts are shared with every other surface showing the same ask (R9); `locked` = asks in a send anywhere.
   const { drafts: staged, locked, undoable } = useDecisionDrafts();
   const setStaged = updateDecisionDrafts;
   const owners = useAnswerOwners();
-  const [note, setNote] = useState("");
+  const note = useDecisionNote();
+  const setNote = setDecisionNote;
   const trimmedNote = note.trim();
-  const [logsByTeam, setLogsByTeam] = useState<Record<string, FeedEntry[]>>({});
   const [logRev, setLogRev] = useState(0);
+  const onLogChangedRef = useRef(onLogChanged);
+  onLogChangedRef.current = onLogChanged;
+  useEffect(() => {
+    if (logRev > 0) onLogChangedRef.current?.();
+  }, [logRev]);
   const [pending, setPending] = useState<PendingSend | null>(null);
   const [sending, setSending] = useState(false);
   const [progress, setProgress] = useState<{ sent: number; total: number } | null>(null);
@@ -2127,7 +2708,7 @@ export function BoringDecisionDesk({
   const ownerResultHeading = useRef<HTMLHeadingElement>(null);
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
   const [lastSent, setLastSent] = useState<SentAnswerSummary[] | null>(null);
-  const wide = useWideRail() && !inWorkspace;
+  const wide = useWideRail() && !inWorkspace && !isOneDecide;
   const [quietOpen, setQuietOpen] = useState<Record<string, boolean>>({});
   const [sourceOpen, setSourceOpen] = useState<Record<string, boolean>>({});
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
@@ -2172,29 +2753,14 @@ export function BoringDecisionDesk({
     return () => setBoringDecisionView(false);
   }, [embedded]);
 
-  // Load per-Squad logs for the live status strip (refetches when logRev bumps after sending).
-  useEffect(() => {
-    if (typeof fetch !== "function" || views.length === 0) return;
-    let live = true;
-    void Promise.all(
-      views.map(async (v) => {
-        try {
-          const res = await fetch(`/__vibesquad/log?team=${encodeURIComponent(v.team.id)}`);
-          if (res.ok) {
-            const rows = await res.json();
-            if (Array.isArray(rows)) return [v.team.id, rows as FeedEntry[]] as const;
-          }
-        } catch {}
-        return [v.team.id, DEMO ? demoLog() : []] as const;
-      }),
-    ).then((pairs) => {
-      if (!live) return;
-      const next: Record<string, FeedEntry[]> = {};
-      for (const [id, rows] of pairs) next[id] = rows;
-      setLogsByTeam(next);
-    });
-    return () => { live = false; };
-  }, [teamKey, logRev]);
+  // Load per-Squad logs into the shared store for the live status strip and closed-mirror checks
+  // (deduped with useCockpitAttention; refetches when logRev bumps after sending or changing waivers).
+  const teamIds = useMemo(() => (teamKey ? teamKey.split("|") : []), [teamKey]);
+  const logsByTeam = useTeamLogs(teamIds, {
+    enabled: teamIds.length > 0,
+    refreshKey: logRev,
+    demoFallback: DEMO ? demoLog : undefined,
+  });
 
   // Clean up timers on unmount. A send still in its undo window goes out now, once: the owner pressed Send, and the Undo
   // bar that could stop it is gone. It keeps this surface's lock, so no other surface can send it again; anything it
@@ -2206,6 +2772,7 @@ export function BoringDecisionDesk({
       if (timerRef.current) clearTimeout(timerRef.current);
       if (tickRef.current) clearInterval(tickRef.current);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      if (flashSquadTimerRef.current) clearTimeout(flashSquadTimerRef.current);
       const queued = pendingSendRef.current;
       if (timerRef.current && queued && !sendingRef.current) {
         timerRef.current = null;
@@ -2218,11 +2785,589 @@ export function BoringDecisionDesk({
     };
   }, []);
 
-  const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
+  const [chatSnapshots, setChatSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
+  const [chatStatuses, setChatStatuses] = useState<Record<string, { loaded: boolean; error: string | null }>>({});
+  const noteChatOffers = useCallback((id: string, offers: ChatDecisionState[]) => {
+    setChatSnapshots((prev) => {
+      if (offers.length) return { ...prev, [id]: offers };
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+  const noteChatStatus = useCallback((id: string, status: { loaded: boolean; error: string | null }) => {
+    setChatStatuses((prev) => {
+      const cur = prev[id];
+      if (cur && cur.loaded === status.loaded && cur.error === status.error) return prev;
+      return { ...prev, [id]: status };
+    });
+  }, []);
+  const decideTarget = useDecideTarget();
+  const rememberedChatAsks = useRememberedChatAsks();
+  const decideHeadingRef = useRef<HTMLHeadingElement>(null);
+  const heldSectionRef = useRef<HTMLElement>(null);
+  const heldHeadingRef = useRef<HTMLHeadingElement>(null);
+  const pendingResumeRef = useRef<{ id: string; nextIds: string[]; prevIds: string[] } | null>(null);
+  const moreOpenRef = useRef(false);
+  useEffect(() => {
+    if (!isOneDecide) return;
+    if (consumeDecideHeadingFocus()) ((inMockFrame ? mockFrame?.headingRef.current : null) ?? decideHeadingRef.current)?.focus({ preventScroll: true });
+  }, [isOneDecide, decideTarget.focusHeadingSeq, inMockFrame, mockFrame]);
+  useEffect(() => {
+    if (!isOneDecide || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    const onLiftError = (event: Event) => {
+      if (event.target instanceof Node && heldSectionRef.current?.contains(event.target)) {
+        pendingResumeRef.current = null;
+      }
+    };
+    document.addEventListener("vs:hold-lift-error", onLiftError);
+    return () => document.removeEventListener("vs:hold-lift-error", onLiftError);
+  }, [isOneDecide]);
+  // Track message sourceRefs belonging to logged needs-you entries so a closed logged mirror never reappears as a
+  // second answerable chat card when the chat transcript still contains the original fence.
+  const closedMirrorRefsByProject = useClosedMirrorRefs(store.loaded && !store.error, store.items, logsByTeam);
+  const chatCollection = useMemo(() => {
+    // First collect every (scope, baseId) across live and remembered asks so legacy unscoped dismissals never hide
+    // two projects' asks when the saved id cannot tell them apart.
+    const scopeEntries: { baseId: string; scope: string }[] = [];
+    const rawOffersByProject = new Map<string, { id: string; sourceRef?: string; summary?: string }[]>();
+    const noteRawOffer = (proj: string, id: string, sourceRef: string | undefined, summary: string | undefined) => {
+      const canonicalId = scopedChatAskId(id, proj);
+      scopeEntries.push({ baseId: parseScopedChatAskId(canonicalId).baseId, scope: proj });
+      const list = rawOffersByProject.get(proj) ?? [];
+      list.push({ id: canonicalId, sourceRef, summary });
+      rawOffersByProject.set(proj, list);
+    };
+    for (const v of views) {
+      const proj = v.team.id.toLowerCase();
+      for (const member of chatAskMembersForView(v)) {
+        for (const offer of chatSnapshots[member.agent.id] ?? []) {
+          noteRawOffer(proj, offer.id, offer.sourceRef, offer.summary);
+        }
+      }
+    }
+    for (const saved of rememberedChatAsks.values()) {
+      const proj = saved.projectId.toLowerCase();
+      if (!proj) continue;
+      noteRawOffer(proj, saved.offer.id, saved.offer.sourceRef, saved.offer.summary);
+    }
+    const ambiguousBaseIds = ambiguousChatAskBases(scopeEntries);
+    const refAmbiguityByProject = new Map<string, ReturnType<typeof offerSourceRefAmbiguity>>();
+    for (const [proj, list] of rawOffersByProject) {
+      refAmbiguityByProject.set(proj, offerSourceRefAmbiguity(list));
+    }
+
+    const offersByProject = new Map<string, ChatDecisionState[]>();
+    const metaById = new Map<string, { projectId: string; projectName: string; laneLabel?: string; agentId: string; agentTitle: string }>();
+    const indexByProject = new Map<string, Map<string, number>>();
+    const addOffer = (
+      projectId: string,
+      projectName: string,
+      agentId: string,
+      agentTitle: string,
+      rawOffer: ChatDecisionState,
+      laneLabel?: string,
+    ) => {
+      const proj = projectId.toLowerCase();
+      const canonicalId = scopedChatAskId(rawOffer.id, proj);
+      const baseId = parseScopedChatAskId(canonicalId).baseId;
+      const ambig = refAmbiguityByProject.get(proj);
+      const closedMirror = isClosedMirrorRef(
+        closedMirrorRefsByProject,
+        proj,
+        rawOffer.sourceRef,
+        rawOffer.sourceRef ? {
+          summary: rawOffer.summary,
+          ambiguous: Boolean(ambig?.shared.has(rawOffer.sourceRef)),
+          duplicateSummary: Boolean(ambig?.duplicateSummary.has(rawOffer.sourceRef)),
+        } : undefined,
+      );
+      const answered = rawOffer.answered || closedMirror || isDecisionDismissed(canonicalId, [], {
+        allowLegacyBase: !ambiguousBaseIds.has(baseId),
+        sourceRef: rawOffer.sourceRef,
+      });
+      const offer: ChatDecisionState = canonicalId === rawOffer.id && answered === rawOffer.answered
+        ? rawOffer
+        : { ...rawOffer, id: canonicalId, answered };
+      const list = offersByProject.get(proj) ?? [];
+      const projIndex = indexByProject.get(proj) ?? new Map<string, number>();
+      const existingIdx = projIndex.get(canonicalId);
+      if (existingIdx != null) {
+        // An unanswered newer ask with the same wording must win over an older answered occurrence.
+        if (list[existingIdx].answered && !offer.answered) {
+          list[existingIdx] = offer;
+          metaById.set(canonicalId, { projectId, projectName, laneLabel, agentId, agentTitle });
+        }
+        return;
+      }
+      projIndex.set(canonicalId, list.length);
+      indexByProject.set(proj, projIndex);
+      list.push(offer);
+      offersByProject.set(proj, list);
+      if (!metaById.has(canonicalId)) {
+        metaById.set(canonicalId, { projectId, projectName, laneLabel, agentId, agentTitle });
+      }
+    };
+
+    for (const v of views) {
+      const proj = v.team.id;
+      const projName = v.team.name || proj;
+      for (const member of chatAskMembersForView(v)) {
+        const offers = chatSnapshots[member.agent.id] ?? [];
+        const labels = (member.agent.labels ?? {}) as Record<string, string>;
+        const laneLabel = labels.lane && labels.lane !== "hub" && labels.lane !== "riffbot" ? labels.lane : undefined;
+        const agentTitle = cleanTitle(member.agent.title) || (member.kind === "lead" && !laneLabel ? "Overlord" : member.kind === "brainstorm" ? "Buddy" : "Worker");
+        for (const offer of offers) {
+          addOffer(proj, projName, member.agent.id, agentTitle, offer, laneLabel);
+        }
+      }
+    }
+
+    // Include unlogged chat asks remembered from jumps (older timeline entries, loading/errored chats, or other projects)
+    // until answered, dismissed, observed as answered, or closed as a logged mirror.
+    for (const saved of rememberedChatAsks.values()) {
+      const view = saved.projectId ? views.find((v) => v.team.id.toLowerCase() === saved.projectId.toLowerCase()) : undefined;
+      const proj = view?.team.id ?? saved.projectId;
+      const projName = view?.team.name || saved.projectName || "Chat";
+      addOffer(
+        proj,
+        projName,
+        saved.agentId,
+        saved.agentTitle || "Chat",
+        { ...saved.offer, answered: false },
+        saved.laneLabel,
+      );
+    }
+
+    return { offersByProject, metaById, ambiguousBaseIds, refAmbiguityByProject };
+  }, [views, chatSnapshots, rememberedChatAsks, closedMirrorRefsByProject, dismissedRev]);
+  useEffect(() => {
+    if (!isOneDecide) return;
+    setAmbiguousChatAskBases(chatCollection.ambiguousBaseIds);
+  }, [isOneDecide, chatCollection.ambiguousBaseIds]);
+  const chatOffersByProject = chatCollection.offersByProject;
+  const decideCounts = useMemo(
+    () => computeDecideCounts({
+      decisions: store.items,
+      views,
+      folders,
+      chatOffersByProject,
+      proposalCounts,
+      decisionsKnown: store.loaded && !store.error,
+    }),
+    [store.items, store.loaded, store.error, views, folders, chatOffersByProject, proposalCounts],
+  );
+  // Single per-project asleep ask count (logged asleep decisions + unlogged chat asks + waiting proposals)
+  // used for asleep pills, aria-labels, the hidden-asleep summary line, and "Show them" target selection.
+  const asleepCountByProject = useMemo(() => {
+    const asleepIds = new Set(
+      views.filter((v) => isViewAsleep(v, folders)).map((v) => v.team.id.toLowerCase()),
+    );
+    const counts = new Map<string, number>();
+    for (const item of decideCounts.asleepDecisions) {
+      const key = item.squad.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    for (const [key, offers] of decideCounts.unloggedChatOffersByProject) {
+      if (!asleepIds.has(key)) continue;
+      counts.set(key, (counts.get(key) ?? 0) + offers.length);
+    }
+    for (const [rawKey, rawCount] of Object.entries(proposalCounts)) {
+      const key = rawKey.toLowerCase();
+      if (!asleepIds.has(key)) continue;
+      const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+      if (count === 0) continue;
+      counts.set(key, (counts.get(key) ?? 0) + count);
+    }
+    return counts;
+  }, [views, folders, decideCounts.asleepDecisions, decideCounts.unloggedChatOffersByProject, proposalCounts]);
+  const asleepAskCount = (squadId: string) => asleepCountByProject.get(squadId.toLowerCase()) ?? 0;
+  const pills = useMemo(() => {
+    if (!isOneDecide) return scopePills;
+    const attentionSquads = new Set<string>();
+    for (const r of waitingInChat) attentionSquads.add(r.teamId.toLowerCase());
+    for (const r of stoppedAgents) attentionSquads.add(r.teamId.toLowerCase());
+    for (const h of dedupedHeldWork) if (h.projectId) attentionSquads.add(h.projectId.toLowerCase());
+    for (const [key, count] of asleepCountByProject) if (count > 0) attentionSquads.add(key);
+    if (attentionSquads.size === 0) return scopePills;
+    const seen = new Set(scopePills.all.map((p) => p.squadId.toLowerCase()));
+    const extraOnHold: DecisionFilterPill[] = [];
+    for (const v of views) {
+      const key = v.team.id.toLowerCase();
+      if (seen.has(key) || !attentionSquads.has(key) || !isViewAsleep(v, folders)) continue;
+      seen.add(key);
+      extraOnHold.push({
+        squadId: v.team.id,
+        squadName: v.team.name,
+        openCount: 0,
+        asleep: true,
+        active: isSquadVisible(key, true, overrides),
+        overridden: Object.prototype.hasOwnProperty.call(overrides, key),
+      });
+    }
+    if (extraOnHold.length === 0) return scopePills;
+    const order = new Map(views.map((v, i) => [v.team.id.toLowerCase(), i]));
+    const onHold = [...scopePills.onHold, ...extraOnHold].sort(
+      (a, b) => (order.get(a.squadId.toLowerCase()) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.squadId.toLowerCase()) ?? Number.MAX_SAFE_INTEGER),
+    );
+    return { awake: scopePills.awake, onHold, all: [...scopePills.awake, ...onHold] };
+  }, [isOneDecide, scopePills, waitingInChat, stoppedAgents, dedupedHeldWork, asleepCountByProject, views, folders, overrides]);
+  const visibleIds = useMemo(() => visibleSquadIds(pills.all), [pills.all]);
+  // Logged decisions always win over unanswered chat mirrors on One Decide so answers go through server claim/closed checks.
+  const visibleItems = useMemo(() => {
+    if (!isOneDecide) return scopeVisibleItems;
+    const canonicalIds = new Set([...decideCounts.awakeDecisions, ...decideCounts.asleepDecisions].map((i) => i.id));
+    return scopeVisibleItems.filter((i) => canonicalIds.has(i.id));
+  }, [isOneDecide, scopeVisibleItems, decideCounts.awakeDecisions, decideCounts.asleepDecisions]);
+  // The rendered chat asks come straight from the same collection computeDecideCounts counted.
+  const chatAsks = useMemo(() => {
+    if (!isOneDecide) return [];
+    const out: { projectId: string; projectName: string; laneLabel?: string; agentId: string; agentTitle: string; offer: ChatDecisionState }[] = [];
+    for (const [proj, offers] of decideCounts.unloggedChatOffersByProject) {
+      for (const offer of offers) {
+        const meta = chatCollection.metaById.get(offer.id);
+        out.push({
+          projectId: meta?.projectId ?? proj,
+          projectName: meta?.projectName ?? proj,
+          laneLabel: meta?.laneLabel,
+          agentId: meta?.agentId ?? "",
+          agentTitle: meta?.agentTitle ?? "Chat",
+          offer,
+        });
+      }
+    }
+    return out;
+  }, [isOneDecide, decideCounts.unloggedChatOffersByProject, chatCollection.metaById]);
+  const observedChatIds = useMemo(
+    () => views.flatMap((v) => chatAskMembersForView(v).map((m) => m.agent.id)),
+    [views],
+  );
+  const allChatsLoaded = observedChatIds.every((id) => chatStatuses[id]?.loaded);
+  const anyChatError = observedChatIds.some((id) => Boolean(chatStatuses[id]?.error));
+  // Forget remembered chat asks and prepared sends once answered, dismissed, or closed as a logged mirror.
+  useEffect(() => {
+    if (!isOneDecide) return;
+    if (rememberedChatAsks.size > 0) {
+      for (const saved of rememberedChatAsks.values()) {
+        const proj = saved.projectId.toLowerCase();
+        const canonicalId = scopedChatAskId(saved.offer.id, proj);
+        const baseId = parseScopedChatAskId(canonicalId).baseId;
+        const observed = chatOffersByProject.get(proj)?.find((o) =>
+          o.id === canonicalId && (!saved.offer.sourceRef || !o.sourceRef || o.sourceRef === saved.offer.sourceRef),
+        );
+        const ambig = chatCollection.refAmbiguityByProject.get(proj);
+        const closedMirror = isClosedMirrorRef(
+          closedMirrorRefsByProject,
+          proj,
+          saved.offer.sourceRef,
+          saved.offer.sourceRef ? {
+            summary: saved.offer.summary,
+            ambiguous: Boolean(ambig?.shared.has(saved.offer.sourceRef)),
+            duplicateSummary: Boolean(ambig?.duplicateSummary.has(saved.offer.sourceRef)),
+          } : undefined,
+        );
+        const dismissed = isDecisionDismissed(canonicalId, [], {
+          allowLegacyBase: !chatCollection.ambiguousBaseIds.has(baseId),
+          sourceRef: saved.offer.sourceRef,
+        });
+        if (observed?.answered || closedMirror || dismissed) {
+          forgetRememberedChatAsk(canonicalId, saved.offer.sourceRef);
+          forgetAskSend(chatAskDismissKey(canonicalId, saved.offer.sourceRef));
+          forgetAskSend(canonicalId);
+        }
+      }
+    }
+    const sendIds = getAskSendIds();
+    if (sendIds.length > 0) {
+      const answeredKeys = new Set<string>();
+      const openKeys = new Set<string>();
+      for (const offers of chatOffersByProject.values()) {
+        for (const o of offers) {
+          const k = chatAskDismissKey(o.id, o.sourceRef);
+          if (o.answered) answeredKeys.add(k);
+          else {
+            openKeys.add(k);
+            openKeys.add(o.id);
+          }
+        }
+      }
+      for (const key of sendIds) {
+        if (answeredKeys.has(key)) {
+          forgetAskSend(key);
+          continue;
+        }
+        const atIdx = key.indexOf("@message:");
+        const baseAskId = atIdx > 0 ? key.slice(0, atIdx) : key;
+        const sourceRef = atIdx > 0 ? key.slice(atIdx + 1) : undefined;
+        const parsed = parseScopedChatAskId(baseAskId);
+        if (isDecisionDismissed(baseAskId, [], {
+          allowLegacyBase: !chatCollection.ambiguousBaseIds.has(parsed.baseId),
+          sourceRef,
+        })) {
+          forgetAskSend(key);
+          continue;
+        }
+        const ambig = parsed.scope ? chatCollection.refAmbiguityByProject.get(parsed.scope) : undefined;
+        const matchedOffer = parsed.scope && sourceRef
+          ? chatOffersByProject.get(parsed.scope)?.find((o) => o.id === baseAskId && o.sourceRef === sourceRef)
+          : undefined;
+        if (parsed.scope && isClosedMirrorRef(
+          closedMirrorRefsByProject,
+          parsed.scope,
+          sourceRef,
+          sourceRef ? {
+            summary: matchedOffer?.summary,
+            ambiguous: Boolean(ambig?.shared.has(sourceRef)),
+            duplicateSummary: Boolean(ambig?.duplicateSummary.has(sourceRef)),
+          } : undefined,
+        )) {
+          forgetAskSend(key);
+          continue;
+        }
+        const snap = getAskSendState(key);
+        if (snap && snap.status !== "sending" && !openKeys.has(key)) {
+          // Only drop non-sending prepared sends when all relevant feeds loaded cleanly and the ask is gone.
+          if (store.loaded && !store.error && allChatsLoaded && !anyChatError) {
+            forgetAskSend(key);
+          }
+        }
+      }
+    }
+  }, [isOneDecide, rememberedChatAsks, chatOffersByProject, chatCollection.ambiguousBaseIds, chatCollection.refAmbiguityByProject, closedMirrorRefsByProject, dismissedRev, store.loaded, store.error, allChatsLoaded, anyChatError]);
+  // Migrate legacy unscoped chat ask drafts when exactly one open ask shares that legacy base id.
+  useEffect(() => {
+    if (!isOneDecide || chatAsks.length === 0) return;
+    migrateLegacyChatAskDrafts(chatAsks.map((c) => ({
+      id: c.offer.id,
+      legacyId: parseScopedChatAskId(c.offer.id).baseId,
+    })));
+  }, [isOneDecide, chatAsks]);
+  const [revealSquad, setRevealSquad] = useState<string | null>(null);
+  const [flashSquadId, setFlashSquadId] = useState<string | null>(null);
+  const flashSquadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [stoppedOpen, setStoppedOpen] = useState(false);
+  const [waitingAllOpen, setWaitingAllOpen] = useState(false);
+  const [heldAllOpen, setHeldAllOpen] = useState(false);
+  const [blockedAllOpen, setBlockedAllOpen] = useState(false);
+  const WAITING_IN_CHAT_VISIBLE = 5;
+  const HELD_WORK_VISIBLE = 5;
+  const BLOCKED_WORK_VISIBLE = 5;
+  const visibleHeldWork = useMemo(
+    () => dedupedHeldWork.filter((h) => !h.projectId || visibleIds.has(h.projectId.toLowerCase())),
+    [dedupedHeldWork, visibleIds],
+  );
+  useEffect(() => {
+    const pending = pendingResumeRef.current;
+    if (!pending || typeof document === "undefined") return;
+    if (visibleHeldWork.some((h) => h.id === pending.id)) return;
+    pendingResumeRef.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) return;
+    const scope = heldSectionRef.current;
+    const focusRow = (id: string) => {
+      const row = scope?.querySelector<HTMLElement>(`[data-testid="decide-held-${CSS.escape(id)}"]`);
+      if (!row) return false;
+      const btn = row.querySelector<HTMLButtonElement>('[data-testid="shell-v2-hold-card"]');
+      (btn ?? row).focus();
+      return true;
+    };
+    for (const id of pending.nextIds) if (focusRow(id)) return;
+    for (const id of pending.prevIds) if (focusRow(id)) return;
+    if (heldHeadingRef.current) { heldHeadingRef.current.focus(); return; }
+    ((inMockFrame ? mockFrame?.headingRef.current : null) ?? decideHeadingRef.current)?.focus();
+  }, [visibleHeldWork, heldWorkUnknown, inMockFrame, mockFrame]);
+  const visibleWaitingInChat = useMemo(
+    () => waitingInChat.filter((r) => visibleIds.has(r.teamId.toLowerCase())),
+    [waitingInChat, visibleIds],
+  );
+  const visibleStoppedAgents = useMemo(
+    () => stoppedAgents.filter((r) => visibleIds.has(r.teamId.toLowerCase())),
+    [stoppedAgents, visibleIds],
+  );
+  const visibleChatAsks = useMemo(
+    () => chatAsks.filter((c) => !c.projectId || visibleIds.has(c.projectId.toLowerCase()) || c.offer.id === decideTarget.askId),
+    [chatAsks, visibleIds, decideTarget.askId],
+  );
   const proposalStatus = useProposalStatus();
+  const [targetedAskId, setTargetedAskId] = useState<string | null>(null);
+  const [askGoneNotice, setAskGoneNotice] = useState(false);
+  const handledTargetSeq = useRef(0);
+  const targetSettleRef = useRef<{ seq: number; stop: () => void } | null>(null);
+  useEffect(() => () => {
+    targetSettleRef.current?.stop();
+    targetSettleRef.current = null;
+  }, []);
+  useEffect(() => {
+    if (!isOneDecide) return;
+    if (!decideTarget.askId) {
+      targetSettleRef.current?.stop();
+      targetSettleRef.current = null;
+      setTargetedAskId(null);
+      setAskGoneNotice(false);
+      return;
+    }
+    const askId = decideTarget.askId;
+    const chatAskRef = decideTarget.chatAsk;
+    const targetProj = chatAskRef?.projectId?.toLowerCase();
+    const targetAmbig = targetProj ? chatCollection.refAmbiguityByProject.get(targetProj) : undefined;
+    const targetRef = chatAskRef?.offer.sourceRef;
+    const matchedItem = store.items.find((i) =>
+      i.id === askId ||
+      i.sourceIds?.includes(askId) ||
+      Boolean(chatAskRef && matchesChatDecision(
+        i,
+        { id: askId, sourceRef: targetRef, summary: chatAskRef.offer.summary },
+        targetRef && targetAmbig ? {
+          ambiguousSourceRef: targetAmbig.shared.has(targetRef),
+          duplicateSummary: targetAmbig.duplicateSummary.has(targetRef),
+        } : undefined,
+      )),
+    );
+    const resolvedId = matchedItem ? matchedItem.id : askId;
+    const el = typeof document !== "undefined"
+      ? (document.querySelector<HTMLElement>(`[data-ask-id="${CSS.escape(askId)}"]`)
+        ?? document.querySelector<HTMLElement>(`[data-ask-id="${CSS.escape(resolvedId)}"]`))
+      : null;
+    if (el) {
+      const deferredFold = el.closest('[data-testid="boring-decision-deferred"]');
+      if (deferredFold && !deferredFold.hasAttribute("open")) {
+        setDeferredOpen(true);
+        return;
+      }
+      const stoppedFold = el.closest('[data-testid="decide-stopped-agents"]');
+      if (stoppedFold && !stoppedFold.hasAttribute("open")) {
+        setStoppedOpen(true);
+        return;
+      }
+      if (handledTargetSeq.current !== decideTarget.seq) {
+        handledTargetSeq.current = decideTarget.seq;
+        targetSettleRef.current?.stop();
+        const desk = el.closest<HTMLElement>(".boring-decision-desk") ?? el.parentElement;
+        const align = () => {
+          if (!el.isConnected) return;
+          const rect = el.getBoundingClientRect();
+          let scroller = el.parentElement;
+          while (scroller && scroller !== document.documentElement) {
+            const cs = getComputedStyle(scroller);
+            if (/(auto|scroll)/.test(cs.overflowY) && scroller.scrollHeight > scroller.clientHeight + 2) break;
+            scroller = scroller.parentElement;
+          }
+          const sRect = scroller && scroller !== document.documentElement
+            ? scroller.getBoundingClientRect()
+            : { top: 0, bottom: window.innerHeight, height: window.innerHeight };
+          const fits = rect.height <= sRect.height;
+          if (rect.top < sRect.top || rect.bottom > sRect.bottom) {
+            el.scrollIntoView?.({ block: fits ? "center" : "start", behavior: "auto" });
+          }
+          if (document.activeElement !== el && (!document.activeElement || document.activeElement === document.body)) {
+            el.focus?.({ preventScroll: true });
+          }
+        };
+        el.scrollIntoView?.({ block: "center", behavior: "auto" });
+        el.focus?.({ preventScroll: true });
+        let stopped = false;
+        let rafId = 0;
+        const scheduleAlign = () => {
+          if (stopped) return;
+          if (rafId) cancelAnimationFrame(rafId);
+          rafId = requestAnimationFrame(() => { rafId = 0; align(); });
+        };
+        const ro = typeof ResizeObserver === "function" && desk ? new ResizeObserver(scheduleAlign) : null;
+        if (ro && desk) ro.observe(desk);
+        const timer = window.setTimeout(() => stop(), 1500);
+        const onUser = () => stop();
+        const events = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+        for (const ev of events) window.addEventListener(ev, onUser, { passive: true, capture: true });
+        const stop = () => {
+          if (stopped) return;
+          stopped = true;
+          if (rafId) cancelAnimationFrame(rafId);
+          window.clearTimeout(timer);
+          ro?.disconnect();
+          for (const ev of events) window.removeEventListener(ev, onUser, { capture: true });
+          if (targetSettleRef.current?.seq === decideTarget.seq) targetSettleRef.current = null;
+        };
+        targetSettleRef.current = { seq: decideTarget.seq, stop };
+      }
+      setTargetedAskId(el.dataset.askId ?? resolvedId);
+      setAskGoneNotice(false);
+      return;
+    }
+    // Auto-reveal a targeted ask whose project is currently hidden by filter/asleep scope, or sitting in Deferred.
+    if (matchedItem) {
+      const proj = matchedItem.squad.toLowerCase();
+      if (!visibleIds.has(proj)) {
+        const pill = pills.all.find((p) => p.squadId.toLowerCase() === proj);
+        updateOverrides({ ...overrides, [proj]: true });
+        return;
+      }
+      if (!deferredOpen) setDeferredOpen(true);
+      return;
+    }
+    const inChats = chatAsks.some((c) => c.offer.id === askId);
+    if (inChats) return;
+    if (askId.startsWith("attention:")) {
+      const matchedRow = waitingInChat.find((r) => `attention:${r.item.id}` === askId);
+      if (matchedRow) {
+        const proj = matchedRow.teamId.toLowerCase();
+        if (!visibleIds.has(proj)) {
+          updateOverrides({ ...overrides, [proj]: true });
+        } else {
+          const idx = visibleWaitingInChat.findIndex((r) => `attention:${r.item.id}` === askId);
+          if (idx >= WAITING_IN_CHAT_VISIBLE && !waitingAllOpen) setWaitingAllOpen(true);
+        }
+        return;
+      }
+      const matchedStopped = stoppedAgents.find((r) => `attention:${r.item.id}` === askId);
+      if (matchedStopped) {
+        const proj = matchedStopped.teamId.toLowerCase();
+        if (!visibleIds.has(proj)) {
+          updateOverrides({ ...overrides, [proj]: true });
+          return;
+        }
+        if (!stoppedOpen) setStoppedOpen(true);
+        return;
+      }
+    }
+    if (askId.startsWith("proposal:")) {
+      const parts = askId.split(":");
+      const proj = parts[1]?.toLowerCase();
+      if (proj && !visibleIds.has(proj)) {
+        updateOverrides({ ...overrides, [proj]: true });
+        return;
+      }
+      if (proposalStatus === "loading") return;
+    }
+    if (askId.startsWith("held:")) {
+      const matchedHeld = dedupedHeldWork.find((h) => h.id === askId);
+      if (matchedHeld) {
+        const proj = matchedHeld.projectId?.toLowerCase();
+        if (proj && !visibleIds.has(proj)) {
+          updateOverrides({ ...overrides, [proj]: true });
+        } else {
+          const idx = visibleHeldWork.findIndex((h) => h.id === askId);
+          if (idx >= HELD_WORK_VISIBLE && !heldAllOpen) setHeldAllOpen(true);
+        }
+        return;
+      }
+      if (heldWorkUnknown) return;
+    }
+    const blockedIdx = blockedWork.findIndex((b) => b.id === askId);
+    if (blockedIdx >= 0) {
+      if (blockedIdx >= BLOCKED_WORK_VISIBLE && !blockedAllOpen) setBlockedAllOpen(true);
+      return;
+    }
+    if (askId.startsWith("blocked:") && blockedWorkUnknown) return;
+    if (!store.loaded || store.error || !allChatsLoaded || anyChatError) return;
+    setTargetedAskId(null);
+    setAskGoneNotice(true);
+  }, [isOneDecide, decideTarget.askId, decideTarget.seq, decideTarget.chatAsk, store.loaded, store.error, store.items, chatAsks, waitingInChat, visibleWaitingInChat, waitingAllOpen, stoppedAgents, stoppedOpen, proposalStatus, dedupedHeldWork, visibleHeldWork, heldAllOpen, heldWorkUnknown, blockedWork, blockedAllOpen, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
+
+  const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
   // The one empty-state rule (decisionEmptyState); the queue summary and the empty block below both read it.
-  const emptyState = decisionEmptyState({ loaded: store.loaded, error: Boolean(store.error), visible: visibleItems.length + (hasQueueAttention ? 1 : 0),
+  const emptyState = decisionEmptyState({ loaded: store.loaded, error: Boolean(store.error), visible: visibleItems.length + visibleChatAsks.length + (hasQueueAttention ? 1 : 0),
     hidden: Math.max(0, store.items.length - visibleItems.length), lastKnown: store.everOk ? store.items.length : null });
   const summaryText = (() => {
     if (emptyState.kind === "unknown") return `Status unknown${emptyState.lastKnown === null ? "" : ` · last known: ${emptyState.lastKnown}`}`;
@@ -2232,11 +3377,21 @@ export function BoringDecisionDesk({
     if (totalProposals === 0 && proposalStatus === "loading" && visibleItems.length === 0) return "Checking for proposals…";
     if (proposalStatus === "error" && visibleItems.length === 0 && !hasQueueAttention) return `No open decisions · Couldn't check proposals`;
     if (proposalStatus === "error" && totalProposals === 0) return `${base} · Couldn't check proposals`;
-    if (totalProposals === 0) return base;  // all-clear only when no proposal is pending anywhere, filter or not
+    const heldTail = heldWorkUnknown
+      ? visibleHeldWork.length > 0 ? `On hold unknown · last known ${visibleHeldWork.length}` : "On hold unknown"
+      : visibleHeldWork.length > 0 ? `${visibleHeldWork.length} on hold` : "";
+    const blockedTail = blockedWorkUnknown
+      ? blockedWork.length > 0 ? `Blocked work unknown · last known ${blockedWork.length}` : "Blocked work unknown"
+      : blockedWork.length > 0 ? `${blockedWork.length} blocked` : "";
+    if (totalProposals === 0) {
+      if (!blockedTail && !heldTail) return base;  // all-clear only when no proposal, held or blocked work is pending anywhere
+      const lead = visibleItems.length > 0 ? base : hasQueueAttention ? "" : "No open decisions";
+      return [lead, heldTail, blockedTail].filter(Boolean).join(" · ");
+    }
     const hiddenTail = hiddenProposals > 0 ? `${hiddenProposals} waiting in projects hidden by the filter` : "";
     const tail = waitingProposals > 0 ? `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting` : "";
     const lead = visibleItems.length > 0 ? base : hasQueueAttention ? "" : "No open decisions";
-    return [lead, tail, hiddenTail].filter(Boolean).join(" · ");
+    return [lead, tail, hiddenTail, heldTail, blockedTail].filter(Boolean).join(" · ");
   })();
   const visibleViews = useMemo(() => views.filter((v) => visibleIds.has(v.team.id.toLowerCase())), [views, visibleIds]);
 
@@ -2278,6 +3433,19 @@ export function BoringDecisionDesk({
   // L3 idea-1161: only sendable leans are batch-staged; bare letters no option defines are skipped (card button still works by hand).
   const unstagedLeanIds = useMemo(
     () => ownedFeed.filter((i) => classifyDecisionRow(i) === "yesno" && Boolean(i.lean) && !isUnresolvedBareLean(i) && !staged[i.id] && !locked.has(i.id)).map((i) => i.id),
+    [ownedFeed, staged, locked],
+  );
+  // "Go with all N picks": strictly lean questions that need no separate confirmation (never permissions, actions, or review overrides).
+  const goWithAllLeanIds = useMemo(
+    () => ownedFeed.filter((i) =>
+      classifyDecisionRow(i) === "yesno"
+      && Boolean(i.lean?.trim())
+      && !isUnresolvedBareLean(i)
+      && !i.action
+      && !i.reviewOverrideAsk
+      && !staged[i.id]
+      && !locked.has(i.id),
+    ).map((i) => i.id),
     [ownedFeed, staged, locked],
   );
   // S2 idea-1164: ordered by visual squadFeed order so repeat clicks cycle top-to-bottom.
@@ -2381,20 +3549,24 @@ export function BoringDecisionDesk({
       unlockDecisionAsks(ids, lockOwner);
       heldRef.current = [];
       if (mountedRef.current) setBanner({ tone: "err", text: NOT_SENT_ELSEWHERE_TEXT });
-      else pushAnswerNotice(`elsewhere:${ids[0] ?? ""}`, NOT_SENT_ELSEWHERE_TEXT); // the bar is gone: the dock says why
+      else pushAnswerNotice(`elsewhere:${ids[0] ?? ""}`, NOT_SENT_ELSEWHERE_TEXT, "warn", ids); // the bar is gone: the dock says why
       return;
     }
-    endUndoWindow(ids);
-    heldRef.current = ids;
+    let pruneFallback: Map<string, DecisionItem> | undefined;
     // L1: from here on the locks are held, so everything (state updates included) sits inside the try and its finally
     // releases them and `sending`, whatever throws.
     try {
+      endUndoWindow(ids);
+      heldRef.current = ids;
       setSending(true);
       setProgress(toSend.length > ANSWER_CHUNK_SIZE ? { sent: 0, total: toSend.length } : null);
       setBanner(null);
       setBannerOpen(false);
       setLastSent(null); // a send that errors must never expose the previous batch's details
-      const itemsById = new Map(store.items.map((i) => [i.id, i]));
+      const itemsById = new Map<string, DecisionItem>(seenDecisionItems);
+      for (const i of store.items) itemsById.set(i.id, i);
+      for (const i of storeState.items) itemsById.set(i.id, i);
+      pruneFallback = itemsById;
       const payloadById = new Map(toSend.map((b) => [b.id, b]));
       const res = await sendAnswersInChunks(toSend, (chunk) => dispatchAnswerBatch(chunk, noteToSend), (sent, total) => setProgress({ sent, total }));
       if (res.error && res.results.length === 0) {
@@ -2405,13 +3577,17 @@ export function BoringDecisionDesk({
         return;
       }
       const nextErrs: Record<string, string> = {};
+      const closedErrIds = new Set<string>();
       const succeeded = new Set<string>();
       const sentDetails: SentAnswerSummary[] = [];
       const notSent: string[] = [];
       let deliveredCount = 0;
       for (const r of res.results) {
         if (r.status === "delivered" || r.status === "dismissed" || r.already) succeeded.add(r.id);
-        else nextErrs[r.id] = r.error || "Delivery failed";
+        else {
+          nextErrs[r.id] = r.error || "Delivery failed";
+          if (r.status === "rejected" && isUnknownOrClosedError(r.error)) closedErrIds.add(r.id);
+        }
         // Someone answered first: the ask closes, but what the owner picked or typed is shown, never dropped silently.
         if (r.already && r.status !== "delivered" && r.status !== "dismissed") {
           const it = itemsById.get(r.id);
@@ -2438,25 +3614,46 @@ export function BoringDecisionDesk({
       // it stays a draft with a row note saying so.
       const reported = new Set(res.results.map((r) => r.id));
       const unconfirmed = toSend.filter((b) => !reported.has(b.id) && !res.unsent.some((u) => u.id === b.id));
-      setRowErrors({ ...nextErrs, ...Object.fromEntries(unconfirmed.map((b) => [b.id, UNCONFIRMED_ROW_TEXT])) });
       clearDecisionDrafts(succeeded);
+      const goneIds = new Set<string>();
+      if (closedErrIds.size > 0) {
+        await refreshDecisions();
+        if (!storeState.error) {
+          const openAfter = new Set(storeState.items.map((i) => i.id));
+          for (const id of closedErrIds) {
+            if (openAfter.has(id)) continue;
+            goneIds.add(id);
+            delete nextErrs[id];
+            const it = itemsById.get(id);
+            const pay = payloadById.get(id);
+            const answerText = it && pay ? formatGoneChoiceSummary(it, pay) : pay?.text ?? pay?.choice ?? id;
+            markDraftGone(id, it?.ask ?? id, answerText);
+          }
+        }
+      }
+      setRowErrors({ ...nextErrs, ...Object.fromEntries(unconfirmed.map((b) => [b.id, UNCONFIRMED_ROW_TEXT])) });
       if (!mountedRef.current) {
         for (const [id, err] of Object.entries(nextErrs)) { const b = payloadById.get(id); if (b) pushAnswerNotice(id, notSentFailedText(itemsById.get(id), b, err)); }
         for (const b of unconfirmed) pushAnswerNotice(b.id, unconfirmedText(itemsById.get(b.id), b));
-        for (const b of res.unsent) if (!nextErrs[b.id]) pushAnswerNotice(b.id, notSentFailedText(itemsById.get(b.id), b, res.error ?? "Not sent"));
+        for (const b of res.unsent) if (!nextErrs[b.id] && !goneIds.has(b.id)) pushAnswerNotice(b.id, notSentFailedText(itemsById.get(b.id), b, res.error ?? "Not sent"));
         // M3: the bar that would say "Sent" is gone; the shared notices confirm what the server delivered.
         if (sentDetails.length > 0) pushAnswerNotice(`sent:${sentDetails[0].id}`, sentNoticeText(sentDetails), "ok");
       }
       const okCount = sentDetails.length;
       const failCount = Object.keys(nextErrs).length;
+      const goneCount = goneIds.size;
       setLastSent(okCount > 0 ? sentDetails : null);
+      const goneLine = goneCount > 0
+        ? [{ tone: "err" as const, text: `${goneCount} no longer open (kept as ${goneCount === 1 ? "a draft" : "drafts"} in the notice).` }]
+        : [];
       const unconfirmedLine = unconfirmed.length > 0
         ? [{ tone: "err" as const, text: `${unconfirmed.length} not confirmed: no reply from the server, ${unconfirmed.length === 1 ? "it" : "they"} may have gone out (kept as ${unconfirmed.length === 1 ? "a draft" : "drafts"} below).` }]
         : [];
-      if (notSent.length > 0 || unconfirmed.length > 0) {
+      if (notSent.length > 0 || unconfirmed.length > 0 || goneCount > 0) {
         setBanner(bannerOf("err", [
           ...(okCount > 0 ? [{ tone: "ok" as const, text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}.` }] : []),
           ...notSent.map((text) => ({ tone: "err" as const, text })),
+          ...goneLine,
           ...unconfirmedLine,
           ...(res.error ? [{ tone: "err" as const, text: res.error }] : failCount > 0 ? [{ tone: "err" as const, text: `${failCount} failed (kept open below).` }] : []),
         ]));
@@ -2464,30 +3661,42 @@ export function BoringDecisionDesk({
         setBanner({ tone: "err", text: partialFailureText(okCount, toSend.length, res.unsent.length, failCount, res.error) });
       } else if (failCount > 0) setBanner({ tone: "err", text: okCount > 0 ? `Sent ${okCount}; ${failCount} failed (kept open below).` : `Not sent: ${failCount} failed (kept open below).` });
       else {
-        if (deliveredCount > 0) setNote("");
+        if (deliveredCount > 0 && noteToSend && getDecisionNote().trim() === noteToSend) setNote("");
         setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}${noteToSend && deliveredCount > 0 ? " + note" : ""}.` });
       }
-      await refreshDecisions();
+      if (closedErrIds.size === 0) await refreshDecisions();
       setLogRev((n) => n + 1);
     } catch (e) {
       // Drafts are cleared only for answers the server confirmed, so whatever did not go out is still a draft.
       const msg = e instanceof Error ? e.message : String(e);
       setBanner({ tone: "err", text: `Send stopped (${msg}). Answers not confirmed are kept as drafts.` });
-      if (!mountedRef.current) pushAnswerNotice(`stopped:${ids[0] ?? ""}`, `Send stopped (${msg}). Answers not confirmed are kept as drafts.`);
+      if (!mountedRef.current) pushAnswerNotice(`stopped:${ids[0] ?? ""}`, `Send stopped (${msg}). Answers not confirmed are kept as drafts.`, "warn", ids);
     } finally {
       unlockDecisionAsks(ids, lockOwner);
       heldRef.current = [];
       setSending(false);
       setProgress(null);
+      // Drafts left behind after a failed/unconfirmed send whose ask already left the feed are pruned right away instead of waiting for the next 15s poll.
+      if (storeState.everOk && !storeState.error && ids.some((id) => id in getDecisionDrafts().drafts)) {
+        pruneDecisionDrafts(new Set(storeState.items.map((i) => i.id)), (id, d) => describeGoneDraft(id, d, pruneFallback));
+      }
     }
   };
 
-  const startSend = () => {
-    if (batch.length === 0 || sending || pending || sendingRef.current || timerRef.current) return;
-    const toSend = [...batch];
-    if (!lockDecisionAsks(toSend.map((b) => b.id), { undo: true, owner: lockOwner })) return;
-    heldRef.current = toSend.map((b) => b.id);
-    const noteSnapshot = trimmedNote;
+  /**
+   * `stage` puts the batch's picks in the drafts, only when the lock is free, so a refused send changes no draft. It runs
+   * just before the lock (same tick, so nothing can take the asks in between): drafts of locked asks can't be changed.
+   */
+  const startBatchSend = (toSend: AnswerPayloadItem[], noteSnapshot = "", stage?: () => void) => {
+    if (toSend.length === 0 || sending || pending || sendingRef.current || timerRef.current) return;
+    const ids = toSend.map((b) => b.id);
+    const taken = ids.some((id) => getDecisionDrafts().locked.has(id));
+    if (!taken) stage?.();
+    if (taken || !lockDecisionAsks(ids, { undo: true, owner: lockOwner })) {
+      setBanner({ tone: "err", text: NOT_SENT_ELSEWHERE_TEXT });
+      return;
+    }
+    heldRef.current = ids;
     const deadline = Date.now() + undoMs;
     setBanner(null);
     focusAfterRef.current = "undo";
@@ -2502,31 +3711,67 @@ export function BoringDecisionDesk({
     }, undoMs);
   };
 
+  const startSend = () => startBatchSend([...batch], trimmedNote);
+
+  const startGoWithAllLeans = () => {
+    if (!canAnswer || pending || sending || sendingRef.current || timerRef.current || goWithAllLeanIds.length === 0) return;
+    const eligibleSet = new Set(goWithAllLeanIds);
+    const eligibleItems = ownedFeed.filter((i) => eligibleSet.has(i.id));
+    if (eligibleItems.length === 0) return;
+    const leanDrafts: Record<string, StagedChoice> = {};
+    for (const it of eligibleItems) leanDrafts[it.id] = leanStage(it);
+    setBannerOpen(false);
+    startBatchSend(buildAnswerBatch(eligibleItems, leanDrafts), "", () => setStaged((cur) => ({ ...cur, ...leanDrafts })));
+  };
+
+  // Demo only: outside it respondToPermission always refuses (runner agents raise no prompt it could answer), so the row
+  // and its card offer Open chat instead.
+  const canQuickPermit = (row: NeedsYouRow) => DEMO && row.item.kind === "permission" && Boolean(row.item.quickPermission);
+
+  const answerPermissionRow = (row: NeedsYouRow, behavior: "allow" | "deny") => {
+    if (!canAnswer || permBusyId) return;
+    setPermBusyId(row.item.id);
+    setPermErr(null);
+    void (async () => {
+      try {
+        const [{ answerItem }, { clearUnreadLocal, dismissLocal, snoozeLocal }, { bumpAgents, clearAgentAttention, clearNeedsYou, snoozeNeedsYou }, { respondToPermission }] = await Promise.all([
+          import("./attentionItems"),
+          import("./attentionLocal"),
+          import("./paseo"),
+          import("./PermissionCard"),
+        ]);
+        await answerItem(row.item, behavior, {
+          clearNeedsYou: (a) => clearNeedsYou(a, { optimistic: true }),
+          snoozeNeedsYou: (a, ms) => snoozeNeedsYou(a, ms, { optimistic: true }),
+          clearAgentAttention: (id) => clearAgentAttention(id),
+          respondToPermission,
+          snoozeLocal,
+          dismissLocal,
+          clearUnreadLocal: (id) => clearUnreadLocal(id),
+          now: () => Date.now(),
+          after: (ms, fn) => void setTimeout(fn, Math.min(ms, 2 ** 31 - 1)),
+          refresh: bumpAgents,
+        });
+      } catch (e) {
+        setPermErr(e instanceof Error ? e.message : String(e));
+      } finally {
+        setPermBusyId(null);
+      }
+    })();
+  };
+
   const openAsker = (item: DecisionItem) => {
     if (!onOpenAgent || !item.asker?.id) return;
     const v = views.find((x) => x.team.id.toLowerCase() === item.squad.toLowerCase());
     if (v) onOpenAgent(v, item.asker.id);
   };
 
-  const openAnswerContext = (item: DecisionItem) => {
+  const openAskChat = (item: DecisionItem) => {
     const source = messageSource(item.sourceRef);
     const agentId = source?.agentId ?? item.asker?.id;
     const view = views.find(candidate => candidate.team.id.toLowerCase() === item.squad.toLowerCase());
     if (!onOpenAgent || !view || !agentId) return;
-    openContextAnswer({
-      agentId,
-      sourceRef: item.sourceRef,
-      question: item.ask,
-      askedAt: item.ts,
-      undoMs,
-      send: async text => {
-        const result = await dispatchAnswerBatch([{ id: item.id, choice: "reply", text }]);
-        const reply = result.results.find(entry => entry.id === item.id);
-        if (reply?.status !== "delivered" && !reply?.already) {
-          throw new Error(reply?.error ?? result.error ?? "Could not deliver the answer.");
-        }
-      },
-    }, () => onOpenAgent(view, agentId));
+    onOpenAgent(view, agentId);
   };
 
   const jumpToOffscreen = () => document.querySelector('[data-testid="boring-decision-offscreen"]')?.scrollIntoView?.({ block: "start", behavior: "smooth" });
@@ -2586,11 +3831,82 @@ export function BoringDecisionDesk({
   const leadStateLabelRaw = (s: StatusLaneLine["leadState"]) =>
     s === "running" ? "running" : s === "needs-you" ? "needs you" : s === "error" ? "error" : s === "idle" ? "idle" : "no lead";
 
-  const renderSquadFeed = (groups: ReturnType<typeof groupFeedBySquad>, testId = "boring-decision-squad") => groups.map((grp) => (
-    <div key={grp.squad} className="boring-decision-squad-group" data-testid={`${testId}-${grp.squad}`}>
+  const shownAsleepPills = pills.onHold.filter((p) => p.active);
+  const hiddenAsleepPills = pills.onHold.filter((p) => !p.active);
+  const hiddenAsleepIds = new Set(hiddenAsleepPills.map((p) => p.squadId.toLowerCase()));
+  const hiddenAsleepCount = hiddenAsleepPills.reduce((sum, p) => sum + asleepAskCount(p.squadId), 0);
+  const hiddenAsleepWaitingRows = waitingInChat.filter((r) => hiddenAsleepIds.has(r.teamId.toLowerCase()));
+  const hiddenAsleepStoppedRows = stoppedAgents.filter((r) => hiddenAsleepIds.has(r.teamId.toLowerCase()));
+  const hiddenAsleepHeldRows = dedupedHeldWork.filter((h) => h.projectId && hiddenAsleepIds.has(h.projectId.toLowerCase()));
+  const hiddenAsleepWaitingCount = hiddenAsleepWaitingRows.length;
+  const hiddenAsleepStoppedCount = hiddenAsleepStoppedRows.length;
+  const hiddenAsleepHeldCount = hiddenAsleepHeldRows.length;
+  const hasHiddenAsleep = hiddenAsleepCount > 0 || hiddenAsleepWaitingCount > 0 || hiddenAsleepStoppedCount > 0 || hiddenAsleepHeldCount > 0;
+  const hiddenAsleepParts: string[] = [];
+  if (hiddenAsleepCount > 0) hiddenAsleepParts.push(`${hiddenAsleepCount} ${hiddenAsleepCount === 1 ? "ask" : "asks"}`);
+  if (hiddenAsleepWaitingCount > 0) hiddenAsleepParts.push(`${hiddenAsleepWaitingCount} ${hiddenAsleepWaitingCount === 1 ? "waiting worker" : "waiting workers"}`);
+  if (hiddenAsleepStoppedCount > 0) hiddenAsleepParts.push(`${hiddenAsleepStoppedCount} ${hiddenAsleepStoppedCount === 1 ? "stopped worker" : "stopped workers"}`);
+  if (hiddenAsleepHeldCount > 0) hiddenAsleepParts.push(`${hiddenAsleepHeldCount} ${hiddenAsleepHeldCount === 1 ? "held item" : "held items"}`);
+  const hiddenAsleepSummary = hiddenAsleepParts.length <= 1
+    ? (hiddenAsleepParts[0] ?? "")
+    : hiddenAsleepParts.length === 2
+      ? `${hiddenAsleepParts[0]} and ${hiddenAsleepParts[1]}`
+      : `${hiddenAsleepParts.slice(0, -1).join(", ")} and ${hiddenAsleepParts[hiddenAsleepParts.length - 1]}`;
+  const hiddenAsleepOldest = [
+    ...decideCounts.asleepDecisions.flatMap((item) =>
+      hiddenAsleepIds.has(item.squad.toLowerCase()) && Number.isFinite(item.ts) && item.ts > 0 ? [{ ts: item.ts, label: "ask" }] : []),
+    ...[...(decideCounts.unloggedChatOffersByProject?.entries() ?? [])].flatMap(([projectId, offers]) =>
+      hiddenAsleepIds.has(projectId.toLowerCase())
+        ? offers.flatMap((offer) => {
+          const ts = Date.parse(messageSource(offer.sourceRef)?.timestamp ?? "");
+          return Number.isFinite(ts) && ts > 0 ? [{ ts, label: "ask" }] : [];
+        })
+        : []),
+    ...hiddenAsleepWaitingRows.flatMap((r) => (Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "waiting" }] : [])),
+    ...hiddenAsleepStoppedRows.flatMap((r) => (Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "stopped" }] : [])),
+    ...hiddenAsleepHeldRows.flatMap((r) => (r.since && Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "held" }] : [])),
+  ].reduce<{ ts: number; label: string } | null>((best, cur) => (best === null || cur.ts < best.ts ? cur : best), null);
+  const anyAsleepShown = shownAsleepPills.length > 0;
+
+  useEffect(() => {
+    if (!revealSquad || typeof document === "undefined") return;
+    const key = revealSquad;
+    const keyLower = key.toLowerCase();
+    const firstChatAsk = chatAsks.find((c) => c.projectId.toLowerCase() === keyLower);
+    const firstWaiting = waitingInChat.find((r) => r.teamId.toLowerCase() === keyLower);
+    const firstHeld = dedupedHeldWork.find((h) => h.projectId?.toLowerCase() === keyLower);
+    const target =
+      document.querySelector<HTMLElement>(`[data-testid="boring-decision-squad-${CSS.escape(key)}"]`)
+      ?? document.querySelector<HTMLElement>(`[data-testid="boring-decision-deferred-squad-${CSS.escape(key)}"]`)
+      ?? document.querySelector<HTMLElement>(`[data-testid="boring-proposals-waiting-group-${CSS.escape(key)}"]`)
+      ?? document.querySelector<HTMLElement>(`[data-squad="${CSS.escape(key)}"]`)
+      ?? (firstChatAsk ? document.querySelector<HTMLElement>(`[data-testid="decide-chat-ask-${CSS.escape(firstChatAsk.offer.id)}"]`) : null)
+      ?? (firstWaiting ? document.querySelector<HTMLElement>(`[data-testid="decide-waiting-in-chat-${CSS.escape(firstWaiting.item.id)}"]`) : null)
+      ?? (firstWaiting ? document.querySelector<HTMLElement>(`[data-testid="decide-waiting-in-chat"]`) : null)
+      ?? (firstHeld ? document.querySelector<HTMLElement>(`[data-testid="decide-held-${CSS.escape(firstHeld.id)}"]`) : null)
+      ?? (firstHeld ? document.querySelector<HTMLElement>(`[data-testid="decide-held-work"]`) : null)
+      ?? (stoppedAgents.some((r) => r.teamId.toLowerCase() === keyLower) ? document.querySelector<HTMLElement>(`[data-testid="decide-stopped-agents"]`) : null);
+    if (!target) return;
+    target.scrollIntoView?.({ block: "center", behavior: "auto" });
+    setFlashSquadId(key);
+    setRevealSquad(null);
+    if (flashSquadTimerRef.current) clearTimeout(flashSquadTimerRef.current);
+    flashSquadTimerRef.current = setTimeout(() => setFlashSquadId(null), 1500);
+  }, [revealSquad, visibleIds, store.items, chatAsks, waitingInChat, dedupedHeldWork, stoppedAgents]);
+
+  const renderSquadFeed = (groups: ReturnType<typeof groupFeedBySquad>, testId = "boring-decision-squad") => groups.map((grp) => {
+    const squadKey = grp.squad.toLowerCase();
+    const pillCount = isOneDecide
+      ? (decideCounts.byProject.get(squadKey) ?? pills.all.find((p) => p.squadId.toLowerCase() === squadKey)?.openCount)
+      : undefined;
+    const countLabel = pillCount !== undefined && pillCount > grp.items.length
+      ? `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total)`
+      : `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"}`;
+    return (
+    <div key={grp.squad} className={`boring-decision-squad-group${flashSquadId === grp.squad ? " is-flash" : ""}`} data-testid={`${testId}-${grp.squad}`} data-revealed={flashSquadId === grp.squad || undefined}>
       <div className="boring-decision-squad-label">
         <span>{views.find(view => view.team.id.toLowerCase() === grp.squad.toLowerCase())?.team.name?.trim() || grp.squadName}</span>
-        <span className="boring-decision-squad-count">{grp.items.length}</span>
+        <span className="boring-decision-squad-count">{countLabel}</span>
       </div>
       <div className="boring-decision-cards">
         {grp.items.map((item) => {
@@ -2612,8 +3928,10 @@ export function BoringDecisionDesk({
             <article
               key={item.id}
               tabIndex={-1}
-              className={`boring-decision-card${isStaged ? " staged" : ""}${flashCardId === item.id ? " is-flash" : ""}`}
+              className={`boring-decision-card${isStaged ? " staged" : ""}${flashCardId === item.id || targetedAskId === item.id ? " is-flash" : ""}`}
               id={`${DECISION_CARD_ID_PREFIX}${item.id}`}
+              data-ask-id={item.id}
+              data-targeted={targetedAskId === item.id || undefined}
               data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`}
               data-row-type={rowType}
             >
@@ -2650,7 +3968,7 @@ export function BoringDecisionDesk({
               </div>
               <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
               {rowType === "action" ? (
-                <OwnerActionCard views={views} item={item} onSweep={(result) => {
+                canAnswer ? <OwnerActionCard views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
                   setSweepResult(result);
                   setCatchUpResult(null);
                   setLogRev((n) => n + 1);
@@ -2664,11 +3982,11 @@ export function BoringDecisionDesk({
                   setWaiverResult(result);
                   setLogRev((n) => n + 1);
                   void refreshDecisions();
-                }} />
+                }} /> : null
               ) : <>
               {item.kind === "answer" && item.asker?.live && onOpenAgent && (
-                <button type="button" className="btn ghost small" onClick={() => openAnswerContext(item)}>
-                  Answer in context
+                <button type="button" className="btn ghost small" data-testid={`boring-decision-open-chat-${item.id}`} onClick={() => openAskChat(item)}>
+                  Open chat
                 </button>
               )}
               {item.decides && (
@@ -2676,7 +3994,7 @@ export function BoringDecisionDesk({
                   <span className="boring-decision-decides-label">Decides:</span> {item.decides}
                 </div>
               )}
-              <GrantOverrideButton item={item} />
+              {canAnswer && <GrantOverrideButton item={item} />}
 
               <SourceDisclosure
                 item={item}
@@ -2684,9 +4002,9 @@ export function BoringDecisionDesk({
                 onToggle={() => setSourceOpen((cur) => ({ ...cur, [item.id]: !cur[item.id] }))}
               />
 
-              {hasOptions && (
+              {canAnswer && hasOptions && (
                 <div className="boring-decision-choices" role="group" aria-label={`Options for ${item.ask}`}>
-                  {item.lean && leanAlt < 0 && (
+                  {item.lean?.trim() && leanAlt < 0 && (
                     <button
                       type="button"
                       className={`boring-decision-choice is-lean${leanStaged ? " selected staged" : " suggested"}`}
@@ -2701,6 +4019,7 @@ export function BoringDecisionDesk({
                     </button>
                   )}
                   {(item.alts ?? []).map((alt, idx) => {
+                    if (!alt.trim()) return null;
                     const key = `alt:${idx}` as const;
                     const isLean = idx === leanAlt;
                     const on = sel?.choice === key || (isLean && sel?.choice === "lean"); // a stale {lean} on a resolved lean is this option
@@ -2734,7 +4053,7 @@ export function BoringDecisionDesk({
                 </div>
               )}
 
-              <div className="boring-decision-answer-row">
+              {canAnswer && <div className="boring-decision-answer-row">
                 <input
                   type="text"
                   className="boring-decision-input"
@@ -2756,7 +4075,7 @@ export function BoringDecisionDesk({
                     {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
                   </button>
                 )}
-              </div>
+              </div>}
 
               {locked.has(item.id) && !pending && !sending && (
                 <div className="boring-decision-staged-mark" data-testid={`boring-decision-locked-${item.id}`}>{undoable.has(item.id) ? "Being sent · Undo is in the other Send bar" : "Being sent…"}</div>
@@ -2772,31 +4091,1399 @@ export function BoringDecisionDesk({
         })}
       </div>
     </div>
-  ));
+    );
+  });
+
+  const totalStatusLanes = statusGroups.reduce((n, g) => n + g.lanes.length, 0);
+  const liveStatusSection = (
+    <section
+      ref={stripRef}
+      className={`boring-decision-strip${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
+      data-testid="boring-decision-strip"
+      data-scroll-more={!wide && stripScrollMore ? "true" : undefined}
+      onScroll={updateStripScroll}
+      aria-label="Squad status"
+    >
+      <div className="boring-decision-section-head">
+        <h2 className="boring-decision-section-title">Live Status</h2>
+        <span className="boring-decision-section-meta">{totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</span>
+      </div>
+      <div className="boring-decision-strip-groups">
+        {stripGroups.map((g) => (
+          <div key={g.squadId} className="boring-decision-strip-squad" data-testid={`boring-decision-strip-squad-${g.squadId}`}>
+            <button type="button" className="boring-decision-strip-squad-btn" onClick={() => onOpenProject?.(g.squadId)}>
+              {g.squadName}
+            </button>
+            <div className="boring-decision-strip-lanes">
+              {(() => {
+                const { shown, quiet } = splitQuietLanes(g.lanes, now);
+                const open = Boolean(quietOpen[g.squadId]);
+                const lines = open ? [...shown, ...quiet] : shown;
+                return (
+                  <>
+                    {lines.map((lane) => {
+                      const waiting = lane.openDecisions > 0 && (lane.leadState === "idle" || lane.leadState === "none" || lane.leadState === "running");
+                      const stClass = waiting ? "needs-you" : lane.leadState;
+                      return (
+                        <button
+                          key={lane.key}
+                          type="button"
+                          className="boring-decision-strip-line"
+                          data-testid={`boring-decision-strip-lane-${g.squadId}-${lane.laneId}`}
+                          onClick={() => (lane.openAgentId && onOpenAgent ? onOpenAgent(g.view, lane.openAgentId) : onOpenProject?.(g.squadId))}
+                        >
+                          <span className={`boring-decision-dot st-${stClass}`} aria-hidden="true" />
+                          <span className="boring-decision-strip-lane-name">{lane.label}</span>
+                          <span className="boring-decision-code-slot">{lane.code ? <code className="boring-decision-code" title={lane.code}>{lane.code}</code> : null}</span>
+                          <span className={`boring-decision-strip-state st-${stClass}`}>{leadStateLabel(lane)}</span>
+                          <span className="boring-decision-strip-event" title={lane.lastEvent || undefined}>
+                            {lane.lastEvent ? (
+                              <>
+                                {lane.lastEventType && <span className="boring-decision-ev-tag">{lane.lastEventType}</span>}
+                                <span>{lane.lastEvent}</span>
+                              </>
+                            ) : (
+                              <span className="boring-decision-muted">No recent done/decision</span>
+                            )}
+                          </span>
+                          {lane.age && <span className="boring-decision-age">{lane.age}</span>}
+                        </button>
+                      );
+                    })}
+                    {quiet.length > 0 && (
+                      <button
+                        type="button"
+                        className="boring-decision-quiet-btn"
+                        data-testid={`boring-decision-strip-quiet-${g.squadId}`}
+                        aria-expanded={open}
+                        title={open ? "Fold quiet lanes" : `${quiet.map((q) => q.label).join(", ")}: idle, no event in the last 2h`}
+                        onClick={() => setQuietOpen((cur) => ({ ...cur, [g.squadId]: !cur[g.squadId] }))}
+                      >
+                        {open ? `− hide ${quiet.length} quiet` : `+${quiet.length} quiet`}
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+          </div>
+        ))}
+      </div>
+      {!wide && <div className="boring-decision-strip-fade" data-testid="boring-decision-strip-fade" aria-hidden="true" />}
+    </section>
+  );
+
+  const stoppedOldestSince = visibleStoppedAgents.reduce<number | null>((min, row) => {
+    if (!Number.isFinite(row.since) || row.since <= 0) return min;
+    return min === null ? row.since : Math.min(min, row.since);
+  }, null);
+
+  // Sorted & resolved focus state for final-mock Decide layout (skin-on only).
+  const mockSortedQuestions = useMemo(() => {
+    const dir = mockSort === "newest" ? -1 : 1;
+    const rows: Array<
+      | { kind: "chat"; key: string; id: string; ts: number; chat: (typeof visibleChatAsks)[number] }
+      | { kind: "decision"; key: string; id: string; ts: number; item: DecisionItem }
+      | { kind: "offscreen"; key: string; id: string; ts: number; item: DecisionItem }
+    > = [];
+    for (const c of visibleChatAsks) {
+      rows.push({ kind: "chat", key: `chat:${c.offer.id}`, id: c.offer.id, ts: 0, chat: c });
+    }
+    for (const item of [...prominent, ...deferred]) {
+      rows.push({ kind: "decision", key: `decision:${item.id}`, id: item.id, ts: item.ts, item });
+    }
+    rows.sort((a, b) => (a.ts - b.ts) * dir);
+    return rows;
+  }, [visibleChatAsks, prominent, deferred, mockSort]);
+
+  const mockSortedOffscreen = useMemo(() => {
+    const dir = mockSort === "newest" ? -1 : 1;
+    return [...offscreenItems].sort((a, b) => (a.ts - b.ts) * dir);
+  }, [offscreenItems, mockSort]);
+
+  const mockValidKeys = useMemo(() => {
+    const list: string[] = [];
+    for (const r of mockSortedQuestions) list.push(r.key);
+    for (const o of mockSortedOffscreen) list.push(`offscreen:${o.id}`);
+    for (const r of visibleWaitingInChat) list.push(`agent:${r.item.id}`);
+    for (const r of visibleStoppedAgents) list.push(`stopped:${r.item.id}`);
+    if (waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error") list.push("proposals");
+    return list;
+  }, [mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents, waitingProposals, hiddenProposals, proposalStatus]);
+
+  useEffect(() => {
+    if (!useMockLayout || !decideTarget.askId) return;
+    const target = decideTarget.askId;
+    if (mockSortedQuestions.some((r) => r.kind === "decision" && r.id === target)) setMockFocusKey(`decision:${target}`);
+    else if (mockSortedQuestions.some((r) => r.kind === "chat" && r.id === target)) setMockFocusKey(`chat:${target}`);
+    else if (mockSortedOffscreen.some((o) => o.id === target)) setMockFocusKey(`offscreen:${target}`);
+    else if (target.startsWith("proposal:")) setMockFocusKey("proposals");
+    else if (target.startsWith("attention:")) {
+      const aid = target.slice("attention:".length);
+      if (visibleWaitingInChat.some((r) => r.item.id === aid)) setMockFocusKey(`agent:${aid}`);
+      else if (visibleStoppedAgents.some((r) => r.item.id === aid)) setMockFocusKey(`stopped:${aid}`);
+    }
+  }, [useMockLayout, decideTarget.askId, decideTarget.seq, mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents]);
+
+  const resolvedMockKey = (mockFocusKey && mockValidKeys.includes(mockFocusKey))
+    ? mockFocusKey
+    : (mockValidKeys[0] ?? null);
+
+  const selectedMockQuestion = resolvedMockKey?.startsWith("decision:")
+    ? mockSortedQuestions.find((r): r is { kind: "decision"; key: string; id: string; ts: number; item: DecisionItem } => r.key === resolvedMockKey && r.kind === "decision") ?? null
+    : null;
+  const selectedMockChat = resolvedMockKey?.startsWith("chat:")
+    ? mockSortedQuestions.find((r): r is { kind: "chat"; key: string; id: string; ts: number; chat: (typeof visibleChatAsks)[number] } => r.key === resolvedMockKey && r.kind === "chat") ?? null
+    : null;
+  const selectedMockOffscreen = resolvedMockKey?.startsWith("offscreen:")
+    ? mockSortedOffscreen.find((o) => `offscreen:${o.id}` === resolvedMockKey) ?? null
+    : null;
+  const selectedMockAgent = resolvedMockKey?.startsWith("agent:")
+    ? visibleWaitingInChat.find((r) => `agent:${r.item.id}` === resolvedMockKey) ?? null
+    : null;
+  const selectedMockStopped = resolvedMockKey?.startsWith("stopped:")
+    ? visibleStoppedAgents.find((r) => `stopped:${r.item.id}` === resolvedMockKey) ?? null
+    : null;
+
+  const mockFeatureItem = useMockLayout ? selectedMockQuestion?.item ?? selectedMockOffscreen : null;
+  const FeatureWatch = useDecideFeatureWatch(useMockLayout);
+  const [mockFeature, setMockFeature] = useState<DecideFeatureResult | null>(null);
+  // Only the open question's own answer counts; a result for the previous question is never shown.
+  const mockLinkedFeature = mockFeatureItem && mockFeature?.itemId === mockFeatureItem.id && mockFeature.squad === mockFeatureItem.squad ? mockFeature : null;
+
+  const activeSingleProject = useMemo(() => {
+    const activePills = pills.all.filter((p) => p.active);
+    if (pills.all.length > 1 && activePills.length === 1) return activePills[0].squadId.toLowerCase();
+    return "__all__";
+  }, [pills.all]);
+
+  /** Same per-project numbers as the skin-off pills. Asleep projects are not part of the title's total, so they say "asleep". */
+  const mockProjectCount = (p: DecisionFilterPill): number | string => {
+    if (decideCounts.total === null) return "—";
+    return p.asleep ? asleepAskCount(p.squadId) : decideCounts.byProject.get(p.squadId.toLowerCase()) ?? 0;
+  };
+
+  const applyMockProjectFilter = (value: string) => {
+    if (value === "__all__") {
+      updateOverrides(applyAllPreset(pills.all));
+      return;
+    }
+    const next: DecisionFilterOverrides = {};
+    for (const p of pills.all) next[p.squadId.toLowerCase()] = p.squadId.toLowerCase() === value.toLowerCase();
+    updateOverrides(next);
+  };
+
+  const refreshMockProposals = () => {
+    void refreshDecisions();
+    setLogRev((n) => n + 1);
+    const btn = proposalsPaneRef.current?.querySelector<HTMLButtonElement>('[data-testid="boring-proposals-waiting-refresh"]');
+    btn?.click();
+  };
+
+  const mascotSrc = mockTheme === "light"
+    ? "/ui/shell-v2/mascot-coordinator-light.png"
+    : "/ui/shell-v2/mascot-coordinator-dark.png";
+
+  const renderMockFocusItem = (item: DecisionItem, isOffscreen: boolean) => {
+    const rowType = classifyDecisionRow(item);
+    const hasOptions = hasDecisionOptions(item);
+    const sel = staged[item.id];
+    const age = formatMockAge(item.ts, now);
+    const projectLabel = formatMockProjectLabel(views, item.squad, item.squadName);
+    const laneLabel = item.lane ? item.lane.replace(/^@/, "") : "Desk";
+    const leanAlt = resolveLeanAlt(item);
+    const hasLean = Boolean(item.lean?.trim());
+    const bareUnresolved = hasLean && isUnresolvedBareLean(item);
+    const leanStaged = sel?.choice === "lean" || (leanAlt >= 0 && sel?.choice === `alt:${leanAlt}`);
+    const leanTitle = leanAlt >= 0 ? (item.alts?.[leanAlt] ?? item.lean ?? "") : (item.lean ?? "");
+    const replyValue = sel && sel.choice !== "dismiss" ? (sel.text ?? "") : "";
+    const where = elsewhere(item.id);
+    const groupCount = item.groupSize && item.groupSize > 1 ? item.groupSize : Array.isArray(item.sourceIds) && item.sourceIds.length > 1 ? item.sourceIds.length : 0;
+    const askedByChip = formatAskedByChip(item);
+    const rationale = getDecisionRationale(item);
+    const ifWait = getDecisionIfWait(item);
+    const attachment = getDecisionAttachment(item);
+    const linkedFeature = mockLinkedFeature;
+    const showSide = Boolean(attachment || linkedFeature);
+    const leanChoice: StagedChoice = leanAlt >= 0 ? { choice: `alt:${leanAlt}` } : { choice: "lean" };
+    const nonLeanAlts = (item.alts ?? [])
+      .map((alt, idx) => ({ alt, idx }))
+      .filter(({ alt, idx }) => alt.trim().length > 0 && idx !== leanAlt);
+
+    return (
+      <article
+        key={item.id}
+        tabIndex={-1}
+        id={`${DECISION_CARD_ID_PREFIX}${item.id}`}
+        className="bdd-mock-focus-card"
+        data-ask-id={item.id}
+        data-targeted={targetedAskId === item.id || undefined}
+        data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`}
+        data-row-type={isOffscreen ? "offscreen" : rowType}
+      >
+        <div className={`bdd-mock-focus-grid${showSide ? "" : " is-single"}`}>
+          <div className="bdd-mock-focus-main">
+            <div className="bdd-mock-focus-meta">
+              <span>{[projectLabel, laneLabel, age ? `waiting ${age}` : ""].filter(Boolean).join(", ")}</span>
+              {item.inferred && <span className="boring-decision-inferred" data-testid={`boring-decision-inferred-${item.id}`}>inferred</span>}
+              {askedByChip && <span className="boring-decision-asked-by" title={askedByChip.title}>{askedByChip.label}</span>}
+              {groupCount > 0 && <span className="boring-decision-grouped">{`×${groupCount} grouped`}</span>}
+            </div>
+            <h2 className="bdd-mock-focus-title">
+              {cardTypeLabel(item.cardType) && <span className="boring-decision-type-badge" data-testid="decision-type-badge">{cardTypeLabel(item.cardType)} </span>}
+              {item.ask}
+            </h2>
+            <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
+            {item.decides && (
+              <p className="bdd-mock-decides">
+                <strong>What it decides:</strong> {item.decides}
+              </p>
+            )}
+            <div className="mock-rule" aria-hidden="true" />
+            {where ? (
+              <AnswerJumpRow item={item} where={where} staged={Boolean(sel)} sendingNow={locked.has(item.id)} undoNow={undoable.has(item.id)} rowType={isOffscreen ? "offscreen" : rowType} />
+            ) : rowType === "action" && !isOffscreen ? (
+              canAnswer ? <OwnerActionCard views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
+                setSweepResult(result);
+                setCatchUpResult(null);
+                setLogRev((n) => n + 1);
+                void refreshDecisions();
+              }} onCatchUp={(result) => {
+                setCatchUpResult(result);
+                setSweepResult(null);
+                setLogRev((n) => n + 1);
+                void refreshDecisions();
+              }} onWaiver={(result) => {
+                setWaiverResult(result);
+                setLogRev((n) => n + 1);
+                void refreshDecisions();
+              }} /> : null
+            ) : isOffscreen ? (
+              <>
+                {canAnswer && (
+                  <div className="bdd-mock-lean-actions">
+                    <button
+                      type="button"
+                      className="mock-b1"
+                      data-testid={`boring-decision-done-${item.id}`}
+                      disabled={busy(item.id)}
+                      onClick={() => toggleChoice(item.id, { choice: "reply", text: "Done off-screen" })}
+                    >
+                      {sel?.choice === "reply" ? "✓ Done" : "Mark done"}
+                    </button>
+                    <button
+                      type="button"
+                      className={`mock-t${sel?.choice === "dismiss" ? " is-staged" : ""}`}
+                      data-testid={`boring-decision-dismiss-${item.id}`}
+                      disabled={busy(item.id)}
+                      onClick={() => toggleChoice(item.id, { choice: "dismiss" })}
+                    >
+                      {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
+                    </button>
+                  </div>
+                )}
+                {canAnswer && <GrantOverrideButton item={item} />}
+                <SourceDisclosure
+                  item={item}
+                  open={Boolean(sourceOpen[item.id])}
+                  onToggle={() => setSourceOpen((cur) => ({ ...cur, [item.id]: !cur[item.id] }))}
+                />
+              </>
+            ) : (
+              <>
+                {canAnswer && hasLean && !bareUnresolved && (
+                  <div className={`bdd-mock-lean-box${leanStaged ? " is-staged" : ""}`} data-testid={`decide-mock-lean-box-${item.id}`}>
+                    <img className="bdd-mock-mascot" src={mascotSrc} alt="" width={64} height={64} />
+                    <div className="bdd-mock-lean-content">
+                      <span className="bdd-mock-lean-kicker mock-px">I&apos;d pick this</span>
+                      <span className="bdd-mock-lean-title">{leanTitle}</span>
+                      {rationale && <p className="bdd-mock-lean-rationale">{rationale}</p>}
+                      <div className="bdd-mock-lean-actions">
+                        <button
+                          type="button"
+                          className="mock-b1"
+                          data-testid={leanAlt >= 0 ? `boring-decision-alt-${item.id}-${leanAlt}` : `boring-decision-lean-${item.id}`}
+                          aria-pressed={leanStaged}
+                          disabled={busy(item.id)}
+                          onClick={() => toggleChoice(item.id, leanAlt >= 0 && sel?.choice === "lean" ? { choice: "lean" } : leanChoice)}
+                        >
+                          {leanStaged ? "✓ Picked" : "Go with this"}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {canAnswer && bareUnresolved && (
+                  <div className="bdd-mock-alts">
+                    <button
+                      type="button"
+                      className={`bdd-mock-alt-btn${leanStaged ? " is-staged" : ""}`}
+                      data-testid={`boring-decision-lean-${item.id}`}
+                      aria-pressed={leanStaged}
+                      disabled={busy(item.id)}
+                      onClick={() => toggleChoice(item.id, { choice: "lean" })}
+                    >
+                      <span>{item.lean}</span>
+                      <span className="bdd-mock-q-sub">{hasSourceDisclosure(item) ? "(letter only; see Show source)" : "(letter only; option not defined)"}</span>
+                    </button>
+                  </div>
+                )}
+                {canAnswer && nonLeanAlts.length > 0 && (
+                  <div className="bdd-mock-alts" role="group" aria-label={`Alternatives for ${item.ask}`}>
+                    {nonLeanAlts.map(({ alt, idx }) => {
+                      const key = `alt:${idx}` as const;
+                      const on = sel?.choice === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          className={`bdd-mock-alt-btn${on ? " is-staged" : ""}`}
+                          data-testid={`boring-decision-alt-${item.id}-${idx}`}
+                          aria-pressed={on}
+                          disabled={busy(item.id)}
+                          onClick={() => toggleChoice(item.id, { choice: key })}
+                        >
+                          <span>{on ? `✓ ${alt}` : alt}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {canAnswer && (
+                  <div className="bdd-mock-reply-row">
+                    <input
+                      type="text"
+                      className="boring-decision-input"
+                      data-testid={`boring-decision-input-${item.id}`}
+                      aria-label={`Answer for ${item.ask}`}
+                      placeholder={hasOptions ? "Add a note or reply…" : "One-line answer…"}
+                      disabled={busy(item.id)}
+                      value={replyValue}
+                      onChange={(e) => setReplyText(item.id, e.target.value)}
+                    />
+                  </div>
+                )}
+                <div className="bdd-mock-links">
+                  {canAnswer && rowType === "yesno" && (
+                    <button
+                      type="button"
+                      className={`mock-t${sel?.choice === "not" ? " is-staged" : ""}`}
+                      data-testid={`boring-decision-not-${item.id}`}
+                      aria-pressed={sel?.choice === "not"}
+                      disabled={busy(item.id)}
+                      onClick={() => toggleChoice(item.id, { choice: "not" })}
+                    >
+                      {sel?.choice === "not" ? `✓ ${notChoiceLabel(item)}` : notChoiceLabel(item)}
+                    </button>
+                  )}
+                  {canAnswer && (
+                    <button
+                      type="button"
+                      className={`mock-t${sel?.choice === "dismiss" ? " is-staged" : ""}`}
+                      data-testid={`boring-decision-dismiss-${item.id}`}
+                      disabled={busy(item.id)}
+                      onClick={() => toggleChoice(item.id, { choice: "dismiss" })}
+                    >
+                      {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
+                    </button>
+                  )}
+                  {item.kind === "answer" && item.asker?.live && onOpenAgent && (
+                    <button type="button" className="mock-t" data-testid={`boring-decision-open-chat-${item.id}`} onClick={() => openAskChat(item)}>
+                      Open chat
+                    </button>
+                  )}
+                  {canAnswer && <GrantOverrideButton item={item} />}
+                  <SourceDisclosure
+                    item={item}
+                    open={Boolean(sourceOpen[item.id])}
+                    onToggle={() => setSourceOpen((cur) => ({ ...cur, [item.id]: !cur[item.id] }))}
+                  />
+                </div>
+                {ifWait && (
+                  <p className="bdd-mock-if-wait">
+                    <strong>If you wait:</strong> {ifWait}
+                  </p>
+                )}
+              </>
+            )}
+            {locked.has(item.id) && !pending && !sending && (
+              <div className="boring-decision-staged-mark" data-testid={`boring-decision-locked-${item.id}`}>
+                {undoable.has(item.id) ? "Being sent · Undo is in the other Send bar" : "Being sent…"}
+              </div>
+            )}
+            {rowErrors[item.id] && (
+              <div className="boring-decision-row-err" role="alert">
+                {rowErrors[item.id]}
+              </div>
+            )}
+          </div>
+          {showSide && (
+            <aside className="bdd-mock-focus-side">
+              {attachment && (
+                <section className="bdd-mock-side-block" data-testid="decide-mock-see-it">
+                  <div className="bdd-mock-section-head">
+                    <h3 className="bdd-mock-section-title">See it</h3>
+                    <div className="mock-rule" aria-hidden="true" />
+                  </div>
+                  <div className="bdd-mock-see-well">
+                    <img className="bdd-mock-see-img" src={attachment.url} alt={attachment.caption || `Attachment for ${item.ask}`} />
+                  </div>
+                  <div className="bdd-mock-see-foot">
+                    <span className="bdd-mock-see-caption">{attachment.caption || ""}</span>
+                    <a
+                      className="mock-b2"
+                      href={attachment.url}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      data-testid="decide-mock-see-it-open"
+                    >
+                      {attachment.label || "Open"}
+                    </a>
+                  </div>
+                </section>
+              )}
+              {linkedFeature && (
+                <section className="bdd-mock-side-block" data-testid="decide-mock-feature">
+                  <div className="bdd-mock-section-head">
+                    <h3 className="bdd-mock-section-title">The feature</h3>
+                    <div className="mock-rule" aria-hidden="true" />
+                  </div>
+                  {linkedFeature.key && onOpenFeature ? (
+                    <button
+                      type="button"
+                      className="bdd-mock-feature-link"
+                      data-testid="decide-mock-feature-link"
+                      onClick={() => onOpenFeature(linkedFeature.key, item.squad)}
+                    >
+                      {linkedFeature.name}
+                    </button>
+                  ) : (
+                    <span className="bdd-mock-feature-name" data-testid="decide-mock-feature-name">
+                      {linkedFeature.name}
+                    </span>
+                  )}
+                  <div className="bdd-mock-stage-bar" role="progressbar" aria-valuemin={1} aria-valuemax={linkedFeature.stages.length} aria-valuenow={linkedFeature.stageIndex + 1} aria-valuetext={linkedFeature.stageLabel}>
+                    {linkedFeature.stages.map((label, idx) => (
+                      <span
+                        key={label}
+                        className={`bdd-mock-stage-seg${idx < linkedFeature.stageIndex ? " is-done" : idx === linkedFeature.stageIndex ? " is-current" : ""}`}
+                        title={label}
+                      />
+                    ))}
+                  </div>
+                  <span className="bdd-mock-stage-label">{linkedFeature.stageLabel}</span>
+                </section>
+              )}
+            </aside>
+          )}
+        </div>
+      </article>
+    );
+  };
+
+  const handleMoreFoldToggle = (e: React.SyntheticEvent<HTMLDetailsElement>) => {
+    const isOpen = e.currentTarget.open;
+    const wasOpen = moreOpenRef.current;
+    moreOpenRef.current = isOpen;
+    if (!wasOpen && isOpen) {
+      e.currentTarget.querySelector<HTMLElement>(".boring-decision-more-content > *")?.scrollIntoView?.({ block: "nearest" });
+    }
+  };
+
+  const { mockAnsweredRows, mockFinishedRows } = useMemo(() => {
+    if (!useMockLayout || !doneSlot) return { mockAnsweredRows: [], mockFinishedRows: [] };
+    const answered: Array<{ key: string; question: string; answer: string; time: string; title: string; ts: string }> = [];
+    const finished: Array<{ key: string; text: string; project: string; time: string; title: string; ts: string }> = [];
+    for (const v of views) {
+      if (!visibleIds.has(v.team.id.toLowerCase())) continue;
+      const entries = logsByTeam[v.team.id] ?? [];
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry || typeof entry.ts !== "string" || typeof entry.text !== "string") continue;
+        const tsMs = Date.parse(entry.ts);
+        const time = Number.isFinite(tsMs) ? etClock(tsMs) : "";
+        const key = `${v.team.id}|${entry.ts}|${entry.agent}|${i}`;
+        if (isDecisionAnswerLog(entry)) {
+          const { question, answer } = parseMockAnsweredDecision(entry);
+          answered.push({ key, question, answer, time, title: formatDecisionAnswerText(entry.text), ts: entry.ts });
+        } else if (entry.type === "done") {
+          finished.push({ key, text: entry.text, project: v.team.name, time, title: entry.text, ts: entry.ts });
+        }
+      }
+    }
+    answered.sort((a, b) => b.ts.localeCompare(a.ts));
+    finished.sort((a, b) => b.ts.localeCompare(a.ts));
+    return {
+      mockAnsweredRows: answered.slice(0, RECENT_DONE_VISIBLE),
+      mockFinishedRows: finished.slice(0, RECENT_DONE_VISIBLE),
+    };
+  }, [useMockLayout, doneSlot, views, visibleIds, logsByTeam]);
+
+  const asleepHiddenScope = (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-one-decide-scope"} data-testid="decide-asleep-scope">
+      <span>
+        {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepSummary} in {anyAsleepShown ? "other " : ""}asleep projects not shown
+        {hiddenAsleepOldest ? ` (oldest ${hiddenAsleepOldest.label} ${formatAge(hiddenAsleepOldest.ts, now)})` : ""}
+        {!useMockLayout && " · "}
+      </span>
+      <button type="button" className={useMockLayout ? "mock-t" : "boring-decision-offscreen-link"} data-testid="decide-show-asleep" onClick={() => {
+        const firstHidden = hiddenAsleepPills.find((p) => asleepAskCount(p.squadId) > 0) ?? hiddenAsleepPills[0];
+        if (firstHidden) setRevealSquad(firstHidden.squadId);
+        updateOverrides(applyAllPreset(pills.all));
+      }}>Show them</button>
+    </div>
+  );
+
+  const asleepShownNote = (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-one-decide-scope"} data-testid="decide-asleep-shown-note">
+      <span>
+        Showing asleep projects too · heading counts awake projects only
+        {!useMockLayout && " · "}
+      </span>
+      <button type="button" className={useMockLayout ? "mock-t" : "boring-decision-offscreen-link"} data-testid="decide-hide-asleep" onClick={() => {
+        const next = { ...overrides };
+        for (const p of pills.onHold) delete next[p.squadId.toLowerCase()];
+        updateOverrides(next);
+      }}>Hide asleep</button>
+    </div>
+  );
+
+  const askGoneAlert = (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-decision-alert"} role="status" data-testid="decide-ask-gone-notice">
+      <span>That ask was already answered or closed.</span>
+      <button type="button" className={useMockLayout ? "mock-t" : "boring-decision-pill-preset"} data-testid="decide-ask-gone-close" onClick={() => {
+        setAskGoneNotice(false);
+        clearDecideTarget();
+      }}>Close</button>
+    </div>
+  );
+
+  const loadErrorAlert = (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-decision-alert err"} role="alert" data-testid="boring-decision-error" title={store.error ?? undefined}>
+      <span data-testid="boring-decision-unknown">{unknownCopy(store.everOk ? store.items.length : null)}</span>
+      <button type="button" className={useMockLayout ? "mock-t" : "boring-decision-pill-preset"} data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
+    </div>
+  );
+
+  const emptyStateContent = (
+    <div className="boring-decision-empty" data-testid="boring-decision-empty">
+      {emptyState.kind === "unknown" ? (
+        <>
+          <span data-testid="boring-decision-unknown" title={store.error ?? undefined}>{unknownCopy(emptyState.lastKnown)}</span>
+          <button type="button" className={useMockLayout ? "mock-b2" : "boring-decision-pill-preset"} data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
+        </>
+      ) : emptyState.kind === "checking" ? (
+        <span data-testid="boring-decision-empty-loading">{CHECKING_COPY}</span>
+      ) : emptyState.kind === "hidden" ? (
+        <>
+          <span>
+            {`No open decisions in the selected projects (${emptyState.hidden} ${emptyState.hidden === 1 ? "item" : "items"} hidden by the filter).`}
+          </span>
+          <button
+            type="button"
+            className={useMockLayout ? "mock-b2" : "boring-decision-pill-preset"}
+            data-testid="boring-decision-empty-show-all"
+            onClick={() => updateOverrides(applyAllPreset(pills.all))}
+          >
+            Show all
+          </button>
+        </>
+      ) : proposalStatus === "loading" ? (
+        <span data-testid="boring-decision-empty-checking">Checking for proposals…</span>
+      ) : proposalStatus === "error" ? (
+        <span data-testid="boring-decision-empty-unchecked">{"No open decisions, but we couldn't check proposals."}</span>
+      ) : waitingProposals > 0 || hiddenProposals > 0 ? (
+        <span data-testid="boring-decision-empty-proposals">
+          {waitingProposals > 0
+            ? `${waitingProposals} ${waitingProposals === 1 ? "proposal is" : "proposals are"} waiting ${useMockLayout ? "in the list" : "below"}.`
+            : `${hiddenProposals} ${hiddenProposals === 1 ? "proposal is" : "proposals are"} waiting in projects hidden by the filter.`}
+        </span>
+      ) : blockedWork.length > 0 || blockedWorkUnknown || visibleHeldWork.length > 0 || heldWorkUnknown ? (
+        <span data-testid={blockedWork.length > 0 || blockedWorkUnknown ? "boring-decision-empty-blocked" : "boring-decision-empty-held"}>
+          {blockedWorkUnknown && blockedWork.length === 0 && visibleHeldWork.length === 0 && !heldWorkUnknown
+            ? "No open decisions · Blocked work status unknown."
+            : [
+              "No open decisions",
+              visibleWaitingInChat.length > 0 ? `${visibleWaitingInChat.length} waiting in chat` : "",
+              heldWorkUnknown
+                ? visibleHeldWork.length > 0 ? `On hold unknown (last known ${visibleHeldWork.length})` : "On hold status unknown"
+                : visibleHeldWork.length > 0 ? `${visibleHeldWork.length} on hold` : "",
+              blockedWorkUnknown
+                ? blockedWork.length > 0 ? `Blocked work unknown (last known ${blockedWork.length})` : "Blocked work status unknown"
+                : blockedWork.length > 0 ? `${blockedWork.length} blocked ${blockedWork.length === 1 ? "item" : "items"}` : "",
+            ].filter(Boolean).join(" · ") + (useMockLayout ? " in the list." : " below.")}
+        </span>
+      ) : visibleWaitingInChat.length > 0 ? (
+        <span data-testid="boring-decision-empty-waiting">
+          {`No open decisions · ${visibleWaitingInChat.length} waiting in chat ${useMockLayout ? "in the list" : "below"}.`}
+        </span>
+      ) : (
+        "No open decisions right now. Lanes are running on their own."
+      )}
+    </div>
+  );
+
+  const proposalsWaitingNode = (
+    <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
+      targetedAskId={targetedAskId}
+      onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
+      onWaitingChange={useMockLayout ? handleMockProposalsChange : undefined}
+      nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
+  );
+
+  const waitingInChatSection = (
+    <section className={useMockLayout ? "bdd-mock-subgroup" : "boring-decision-offscreen"} data-testid="decide-waiting-in-chat" aria-label="Waiting in chat">
+      {!useMockLayout && (
+        <>
+          <div className="boring-decision-section-head">
+            <h2 className="boring-decision-section-title">Waiting in chat</h2>
+            <span className="boring-decision-section-meta" data-testid="decide-waiting-in-chat-count">{visibleWaitingInChat.length}</span>
+          </div>
+          <p className="boring-decision-section-meta" data-testid="decide-waiting-in-chat-note">
+            Not counted above · answer in that worker&apos;s chat.
+          </p>
+        </>
+      )}
+      <div className={useMockLayout ? "bdd-mock-sublist" : "boring-decision-offscreen-list"}>
+        {(waitingAllOpen ? visibleWaitingInChat : visibleWaitingInChat.slice(0, WAITING_IN_CHAT_VISIBLE)).map((row) => {
+          const askId = `attention:${row.item.id}`;
+          const mockKey = `agent:${row.item.id}`;
+          const mockSelected = useMockLayout && resolvedMockKey === mockKey;
+          const quick = canQuickPermit(row);
+          const busyPerm = permBusyId === row.item.id;
+          return (
+            <div key={askId} id={`${DECISION_CARD_ID_PREFIX}${askId}`} tabIndex={-1}
+              className={useMockLayout
+                ? `mock-row bdd-mock-q-row is-agent bdd-mock-list-row${mockSelected ? " is-selected" : ""}${targetedAskId === askId ? " is-flash" : ""}`
+                : `boring-decision-offscreen-row is-neutral${targetedAskId === askId ? " is-flash" : ""}`}
+              data-ask-id={askId} data-lane-id={row.member.laneId ?? undefined}
+              data-targeted={targetedAskId === askId || undefined}
+              data-testid={`decide-waiting-in-chat-${row.item.id}`} data-row-type="waiting-in-chat">
+              {useMockLayout ? (
+                <button type="button" className="bdd-mock-row-main" aria-current={mockSelected ? "true" : undefined}
+                  title={[needsYouReason(row.item), [row.project, row.lane].filter(Boolean).join(", ")].filter(Boolean).join("\n")}
+                  onClick={() => setMockFocusKey(mockKey)}>
+                  <span className="bdd-mock-dot" aria-hidden="true" />
+                  <span className="bdd-mock-q-body">
+                    <span className="bdd-mock-q-title">{row.who}</span>
+                    <span className="bdd-mock-q-sub boring-decision-decides">{needsYouReason(row.item)}</span>
+                  </span>
+                </button>
+              ) : (
+                <div className="boring-decision-offscreen-main">
+                  <div className="boring-decision-card-meta">
+                    <span className="boring-decision-offscreen-squad">{row.project}</span>
+                    <span className="boring-decision-lane-pill">{row.lane}</span>
+                    {row.age && <span className="boring-decision-age">{row.age}</span>}
+                  </div>
+                  <div className="boring-decision-ask">{row.who}</div>
+                  <div className="boring-decision-decides">{needsYouReason(row.item)}</div>
+                </div>
+              )}
+              <div className={useMockLayout ? "boring-decision-offscreen-actions bdd-mock-row-actions" : "boring-decision-offscreen-actions"}>
+                {useMockLayout && canAnswer && quick && (
+                  <>
+                    <button
+                      type="button"
+                      className="bdd-mock-q-perm-btn"
+                      data-testid={`decide-mock-allow-${row.item.id}`}
+                      disabled={busyPerm}
+                      onClick={() => answerPermissionRow(row, "allow")}
+                    >
+                      Allow
+                    </button>
+                    <button
+                      type="button"
+                      className="bdd-mock-q-perm-btn"
+                      data-testid={`decide-mock-deny-${row.item.id}`}
+                      disabled={busyPerm}
+                      onClick={() => answerPermissionRow(row, "deny")}
+                    >
+                      Deny
+                    </button>
+                  </>
+                )}
+                {/* The mock row opens its card on the right, which carries Open chat. */}
+                {!useMockLayout && (
+                  <button type="button" className="boring-decision-choice"
+                    onClick={() => (onOpenNeedsRow ? openNeedsYouRow(row, onOpenNeedsRow) : onOpenAgent?.(row.view, row.item.agent.id))}>
+                    Open chat
+                  </button>
+                )}
+              </div>
+              {useMockLayout && row.age && <span className="bdd-mock-q-age boring-decision-age">{row.age.replace(/\s+ago$/i, "")}</span>}
+            </div>
+          );
+        })}
+      </div>
+      {visibleWaitingInChat.length > WAITING_IN_CHAT_VISIBLE && (
+        <button
+          type="button"
+          className={useMockLayout ? "mock-t bdd-mock-more-btn" : "boring-idle-toggle"}
+          data-testid="decide-waiting-in-chat-more"
+          aria-expanded={waitingAllOpen}
+          onClick={() => setWaitingAllOpen((v) => !v)}
+        >
+          {waitingAllOpen ? "Show fewer" : `Show ${visibleWaitingInChat.length - WAITING_IN_CHAT_VISIBLE} more`}
+        </button>
+      )}
+    </section>
+  );
+
+  // Mock: the note shares the heading line, so a held row and its open confirmation fit the column.
+  const heldWorkNote = (
+    <p className={useMockLayout ? "bdd-mock-q-note" : "boring-decision-section-meta"} data-testid="decide-held-work-note">
+      {renderHeldResume
+        ? useMockLayout ? "Not counted above" : "Not counted above · resume to let this work run again."
+        : useMockLayout ? "Not counted above · open the lane to resume" : "Not counted above · open the lane to resume this work."}
+    </p>
+  );
+  const heldWorkSection = (
+    <section ref={heldSectionRef} className={useMockLayout ? "bdd-mock-q-group bdd-mock-work-group" : "boring-decision-offscreen"} data-testid="decide-held-work" aria-label="On hold">
+      <div className={useMockLayout ? "bdd-mock-q-heading-row" : "boring-decision-section-head"}>
+        <h2 ref={heldHeadingRef} tabIndex={-1} className={useMockLayout ? "bdd-mock-q-heading mock-px" : "boring-decision-section-title"}>On hold</h2>
+        <span className={useMockLayout ? "bdd-mock-q-num mock-px" : "boring-decision-section-meta"} data-testid="decide-held-work-count">
+          {heldWorkUnknown ? (visibleHeldWork.length ? `last known ${visibleHeldWork.length}` : "— unknown") : visibleHeldWork.length}
+        </span>
+        {useMockLayout && heldWorkNote}
+      </div>
+      {!useMockLayout && heldWorkNote}
+      {visibleHeldWork.length > 0 ? (
+        <>
+          <div className={useMockLayout ? "bdd-mock-sublist" : "boring-decision-offscreen-list"}>
+            {(heldAllOpen ? visibleHeldWork : visibleHeldWork.slice(0, HELD_WORK_VISIBLE)).map((need) => (
+              <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
+                className={useMockLayout
+                  ? `mock-row bdd-mock-q-row bdd-mock-work-row${targetedAskId === need.id ? " is-flash" : ""}`
+                  : `boring-decision-offscreen-row is-neutral${targetedAskId === need.id ? " is-flash" : ""}`}
+                data-ask-id={need.id} data-need-id={need.id} data-targeted={targetedAskId === need.id || undefined}
+                data-testid={`decide-held-${need.id}`} data-row-type="held">
+                <div className="boring-decision-offscreen-main">
+                  <div className={useMockLayout ? "bdd-mock-work-meta" : "boring-decision-card-meta"}>
+                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-offscreen-squad"}>{need.projectName || "On hold"}</span>
+                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-lane-pill"}>{need.laneName}</span>
+                    {need.since && <span className={useMockLayout ? "bdd-mock-q-age boring-decision-age" : "boring-decision-age"}>{formatAge(need.since, now)}</span>}
+                  </div>
+                  <div className={useMockLayout ? "boring-decision-ask bdd-mock-q-title" : "boring-decision-ask"}>{need.title}</div>
+                  {need.reason && <div className={useMockLayout ? "boring-decision-decides bdd-mock-q-sub" : "boring-decision-decides"}>{need.reason}</div>}
+                </div>
+                <div className={useMockLayout ? "boring-decision-offscreen-actions bdd-mock-work-actions" : "boring-decision-offscreen-actions"} onClickCapture={(e) => {
+                  if (!(e.target instanceof Element) || !e.target.closest('[data-testid="shell-v2-lift-yes"]')) return;
+                  const idx = visibleHeldWork.findIndex((h) => h.id === need.id);
+                  if (idx < 0) return;
+                  pendingResumeRef.current = {
+                    id: need.id,
+                    nextIds: visibleHeldWork.slice(idx + 1).map((h) => h.id),
+                    prevIds: visibleHeldWork.slice(0, idx).reverse().map((h) => h.id),
+                  };
+                }}>
+                  {renderHeldResume && need.workId ? renderHeldResume(need) : (
+                    <button type="button" className={useMockLayout ? "bdd-mock-q-perm-btn" : "boring-decision-choice"} onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+          {visibleHeldWork.length > HELD_WORK_VISIBLE && (
+            <button
+              type="button"
+              className={useMockLayout ? "mock-t bdd-mock-more-btn" : "boring-idle-toggle"}
+              data-testid="decide-held-work-more"
+              aria-expanded={heldAllOpen}
+              onClick={() => setHeldAllOpen((v) => !v)}
+            >
+              {heldAllOpen ? "Show fewer" : `Show ${visibleHeldWork.length - HELD_WORK_VISIBLE} more`}
+            </button>
+          )}
+        </>
+      ) : (
+        <div className={useMockLayout ? "bdd-mock-q-empty" : "boring-decision-empty"} data-testid="decide-held-work-unknown">
+          Status unknown: cannot tell what work is on hold.
+        </div>
+      )}
+    </section>
+  );
+
+  const blockedWorkSection = (
+    <section className={useMockLayout ? "bdd-mock-q-group bdd-mock-work-group" : "boring-decision-offscreen"} data-testid="decide-blocked-work" aria-label="Blocked work">
+      <div className={useMockLayout ? "bdd-mock-q-heading-row" : "boring-decision-section-head"}>
+        <h2 className={useMockLayout ? "bdd-mock-q-heading mock-px" : "boring-decision-section-title"}>Blocked work</h2>
+        <span className={useMockLayout ? "bdd-mock-q-num mock-px" : "boring-decision-section-meta"} data-testid="decide-blocked-work-count">
+          {blockedWorkUnknown ? (blockedWork.length ? `last known ${blockedWork.length}` : "— unknown") : blockedWork.length}
+        </span>
+      </div>
+      <p className={useMockLayout ? "bdd-mock-q-note" : "boring-decision-section-meta"} data-testid="decide-blocked-work-note">
+        Nothing to answer here — waiting on work or a lane to unblock.
+      </p>
+      {blockedWork.length > 0 ? (
+        <>
+          <div className={useMockLayout ? "bdd-mock-sublist" : "boring-decision-offscreen-list"}>
+            {(blockedAllOpen ? blockedWork : blockedWork.slice(0, BLOCKED_WORK_VISIBLE)).map((need) => (
+              <div key={need.id} id={`${DECISION_CARD_ID_PREFIX}${need.id}`} tabIndex={-1}
+                className={useMockLayout
+                  ? `mock-row bdd-mock-q-row bdd-mock-work-row${targetedAskId === need.id ? " is-flash" : ""}`
+                  : `boring-decision-offscreen-row is-neutral${targetedAskId === need.id ? " is-flash" : ""}`}
+                data-ask-id={need.id} data-need-id={need.id} data-targeted={targetedAskId === need.id || undefined}
+                data-testid={`decide-blocked-${need.id}`} data-row-type="blocked">
+                <div className="boring-decision-offscreen-main">
+                  <div className={useMockLayout ? "bdd-mock-work-meta" : "boring-decision-card-meta"}>
+                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-offscreen-squad"}>{need.projectName || "Blocked"}</span>
+                    <span className={useMockLayout ? "bdd-mock-q-sub" : "boring-decision-lane-pill"}>{need.laneName}</span>
+                  </div>
+                  <div className={useMockLayout ? "boring-decision-ask bdd-mock-q-title" : "boring-decision-ask"}>{need.title}</div>
+                  {need.reason && <div className={useMockLayout ? "boring-decision-decides bdd-mock-q-sub" : "boring-decision-decides"}>{need.reason}</div>}
+                </div>
+                <div className={useMockLayout ? "boring-decision-offscreen-actions bdd-mock-work-actions" : "boring-decision-offscreen-actions"}>
+                  <button type="button" className={useMockLayout ? "bdd-mock-q-perm-btn" : "boring-decision-choice"} onClick={() => onOpenLane?.(need.laneId, need.projectId)}>Open lane</button>
+                </div>
+              </div>
+            ))}
+          </div>
+          {blockedWork.length > BLOCKED_WORK_VISIBLE && (
+            <button
+              type="button"
+              className={useMockLayout ? "mock-t bdd-mock-more-btn" : "boring-idle-toggle"}
+              data-testid="decide-blocked-work-more"
+              aria-expanded={blockedAllOpen}
+              onClick={() => setBlockedAllOpen((v) => !v)}
+            >
+              {blockedAllOpen ? "Show fewer" : `Show ${blockedWork.length - BLOCKED_WORK_VISIBLE} more`}
+            </button>
+          )}
+        </>
+      ) : (
+        <div className={useMockLayout ? "bdd-mock-q-empty" : "boring-decision-empty"} data-testid="decide-blocked-work-unknown">
+          Status unknown: cannot tell what work is blocked.
+        </div>
+      )}
+    </section>
+  );
+
+  const stoppedAgentsSection = (
+    <details
+      className={useMockLayout ? "bdd-mock-stopped-fold" : "boring-decision-stopped-fold"}
+      data-testid="decide-stopped-agents"
+      open={useMockLayout ? mockStoppedOpen : stoppedOpen}
+      onToggle={(e) => (useMockLayout ? setMockStoppedOpen(e.currentTarget.open) : setStoppedOpen(e.currentTarget.open))}
+    >
+      <summary className={useMockLayout ? "bdd-mock-stopped-summary" : "boring-decision-stopped-summary"}>
+        <span className={useMockLayout ? "bdd-mock-dot is-err" : "boring-decision-dot st-error"} aria-hidden="true" />
+        <span>{visibleStoppedAgents.length} {visibleStoppedAgents.length === 1 ? "agent" : "agents"} stopped with an error</span>
+        <span className={useMockLayout ? "bdd-mock-stopped-meta" : "boring-decision-stopped-meta"}>
+          {useMockLayout
+            ? `not counted${stoppedOldestSince ? ` · oldest ${formatAge(stoppedOldestSince, now)}` : ""}`
+            : `not counted${stoppedOldestSince ? ` · oldest ${formatAge(stoppedOldestSince, now)}` : ""} · Open`}
+        </span>
+      </summary>
+      <ul className={useMockLayout ? "bdd-mock-sublist" : "boring-decision-stopped-list"}>
+        {visibleStoppedAgents.map((row) => {
+          const askId = `attention:${row.item.id}`;
+          const mockKey = `stopped:${row.item.id}`;
+          const mockSelected = useMockLayout && resolvedMockKey === mockKey;
+          return (
+            <li key={row.item.id} className={useMockLayout ? "bdd-mock-stopped-item" : "boring-decision-stopped-item"}>
+              <button
+                type="button"
+                className={useMockLayout ? `mock-row bdd-mock-q-row is-agent boring-decision-stopped-link${mockSelected ? " is-selected" : ""}` : "boring-decision-stopped-link"}
+                data-ask-id={askId}
+                data-targeted={targetedAskId === askId || undefined}
+                data-testid={useMockLayout ? `decide-mock-stopped-${row.item.id}` : undefined}
+                aria-current={mockSelected ? "true" : undefined}
+                onClick={() => {
+                  if (useMockLayout) {
+                    setMockFocusKey(mockKey);
+                  } else if (onOpenNeedsRow) {
+                    openNeedsYouRow(row, onOpenNeedsRow);
+                  } else {
+                    onOpenAgent?.(row.view, row.item.agent.id);
+                  }
+                }}
+              >
+                {useMockLayout ? (
+                  <>
+                    <span className="bdd-mock-dot is-err" aria-hidden="true" />
+                    <span className="bdd-mock-q-body">
+                      <span className="bdd-mock-q-title">{row.who}</span>
+                      <span className="bdd-mock-q-sub boring-decision-stopped-reason">{row.item.reason}</span>
+                    </span>
+                    {row.age && <span className="bdd-mock-q-age">{row.age.replace(/\s+ago$/i, "")}</span>}
+                  </>
+                ) : (
+                  <>
+                    <span className="boring-decision-stopped-who">{row.project} › {row.lane} · {row.who}</span>
+                    <span className="boring-decision-stopped-reason">{row.item.reason}</span>
+                    {row.age && <span className="boring-decision-age">{row.age}</span>}
+                  </>
+                )}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
+
+  // Held and blocked work sits below the mock's three groups, so a pinned line of counts keeps every group in view or one press away.
+  const mockJumps = [
+    { testId: "decide-mock-questions", label: "Questions", count: mockSortedQuestions.length + mockSortedOffscreen.length as number | string, show: true },
+    { testId: "decide-mock-agents-waiting", label: "Agents", count: visibleWaitingInChat.length + visibleStoppedAgents.length, show: visibleWaitingInChat.length + visibleStoppedAgents.length > 0 },
+    { testId: "decide-mock-proposals-group", label: "Proposals", count: proposalStatus === "error" ? "—" : waitingProposals, show: waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error" },
+    { testId: "decide-held-work", label: "On hold", count: heldWorkUnknown && !visibleHeldWork.length ? "—" : visibleHeldWork.length, show: visibleHeldWork.length > 0 || heldWorkUnknown },
+    { testId: "decide-blocked-work", label: "Blocked", count: blockedWorkUnknown && !blockedWork.length ? "—" : blockedWork.length, show: blockedWork.length > 0 || blockedWorkUnknown },
+  ].filter((j) => j.show);
+  const jumpToMockGroup = (from: HTMLElement, testId: string) => {
+    const heading = from.closest(".bdd-mock-queue")?.querySelector<HTMLElement>(`[data-testid="${testId}"] h2`);
+    if (!heading) return;
+    heading.tabIndex = -1;
+    // The pinned line wraps when the column is narrow; the heading must land below all of it.
+    const pinned = from.closest<HTMLElement>(".bdd-mock-jumps")?.offsetHeight;
+    if (pinned) heading.style.scrollMarginTop = `${pinned + 10}px`;
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView?.({ block: "start" });
+  };
+
+  const mockRampTitle = decideCounts.total === null ? "Decide: — unknown" : `Decide: ${decideCounts.total} waiting`;
+  useLayoutEffect(() => {
+    if (!inMockFrame || !mockFrame) return;
+    mockFrame.onTitle(mockRampTitle);
+    return () => { mockFrame.onTitle(null); };
+  }, [inMockFrame, mockFrame, mockRampTitle]);
+
+  const mockToolbar = (
+          <div className="bdd-mock-toolbar" role="toolbar" aria-label="Decide controls">
+            <div className="bdd-mock-toolbar-left">
+              <span className="bdd-mock-select-wrap">
+                <select
+                  className="bdd-mock-select"
+                  aria-label="Sort decisions"
+                  data-testid="decide-mock-sort"
+                  value={mockSort}
+                  onChange={(e) => setMockSort(e.target.value === "newest" ? "newest" : "oldest")}
+                >
+                  <option value="oldest">Oldest first</option>
+                  <option value="newest">Newest first</option>
+                </select>
+                <span className="bdd-mock-select-caret" aria-hidden="true">▾</span>
+              </span>
+
+              {pills.all.length > 0 && (
+                <span className="bdd-mock-select-wrap">
+                  <select
+                    className="bdd-mock-select"
+                    aria-label="Filter by project"
+                    data-testid="decide-mock-project-filter"
+                    value={activeSingleProject}
+                    onChange={(e) => applyMockProjectFilter(e.target.value)}
+                  >
+                    <option value="__all__">{`All projects (${decideCounts.total ?? "—"})`}</option>
+                    {pills.all.map((p) => (
+                      <option key={p.squadId} value={p.squadId.toLowerCase()}>
+                        {`${p.squadName} (${mockProjectCount(p)}${p.asleep ? ", asleep" : ""})`}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="bdd-mock-select-caret" aria-hidden="true">▾</span>
+                </span>
+              )}
+
+              {canAnswer && goWithAllLeanIds.length > 0 && (
+                <button
+                  type="button"
+                  className="mock-t"
+                  data-testid="decide-mock-go-all-picks"
+                  disabled={sending || Boolean(pending)}
+                  onClick={startGoWithAllLeans}
+                >
+                  {`Go with all ${goWithAllLeanIds.length} ${goWithAllLeanIds.length === 1 ? "pick" : "picks"}`}
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="mock-t"
+                data-testid="boring-decision-refresh"
+                disabled={store.loading}
+                onClick={refreshMockProposals}
+              >
+                {store.loading ? "Refreshing…" : "Refresh proposals"}
+              </button>
+            </div>
+            <div className="bdd-mock-toolbar-right">
+              <span className="bdd-mock-toolbar-note">Questions are only answered here</span>
+            </div>
+          </div>
+  );
 
   return (
-    <div className={`boring-decision-desk${wide ? " is-wide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
-      {attention}
-      {!cardsOnly && <header className="boring-decision-head">
-        <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
-          <span className="boring-decision-sub-label">Decisions · </span>
-          <span data-testid="boring-decision-summary">
-            {summaryText}
-          </span>
-          {hiddenProposals > 0 && (
-            <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-summary-show-hidden" onClick={() => updateOverrides(applyAllPreset(pills.all))}>
-              show
-            </button>
+    <div className={`boring-decision-desk${wide && !isOneDecide ? " is-wide" : ""}${useMockLayout ? " is-mock-decide" : ""}`} data-testid="boring-decision-desk" data-answer-surface={moreOnly ? undefined : cardsOnly ? "column" : "queue"}>
+      {isOneDecide && views.flatMap((v) =>
+        chatAskMembersForView(v).map((member) => (
+          <InboxChatDecisions key={member.agent.id} member={member} onChange={noteChatOffers} onStatus={noteChatStatus} />
+        )),
+      )}
+      {FeatureWatch && mockFeatureItem && (
+        <FeatureWatch item={mockFeatureItem} views={views} now={now} onChange={setMockFeature} />
+      )}
+      {useMockLayout && (
+        <div className={inMockFrame ? "bdd-mock-win" : "mock-win bdd-mock-win"} data-testid={inMockFrame ? undefined : "decide-mock-win"}>
+          {inMockFrame && mockFrame ? (
+            <mockFrame.Subbar ownActions>{mockToolbar}</mockFrame.Subbar>
+          ) : (
+            <>
+              <div className="mock-ramp bdd-mock-ramp">
+                <h1 className="bdd-mock-ramp-title" ref={decideHeadingRef} tabIndex={-1} data-testid="one-decide-count">
+                  {mockRampTitle}
+                </h1>
+                <div className="mock-win-btns" aria-hidden="true">
+                  <span className="mock-win-btn-min" />
+                  <span className="mock-win-btn-max" />
+                  <span className="mock-win-btn-close" />
+                </div>
+              </div>
+              {mockToolbar}
+            </>
           )}
-          {offscreenCount > 0 && (
-            <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-offscreen-link" onClick={jumpToOffscreen}>
-              jump to off-screen
-            </button>
+
+          {hasHiddenAsleep && asleepHiddenScope}
+          {!hasHiddenAsleep && anyAsleepShown && asleepShownNote}
+          {askGoneNotice && askGoneAlert}
+          {store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && loadErrorAlert}
+
+          {permErr && (
+            <div className="bdd-mock-scope-bar" role="alert" data-testid="decide-mock-perm-error">
+              <span>Could not answer permission: {permErr}</span>
+              <button type="button" className="mock-t" onClick={() => setPermErr(null)}>Close</button>
+            </div>
           )}
-        </span>
-        <button type="button" className="boring-decision-refresh" data-testid="boring-decision-refresh" disabled={store.loading} onClick={() => { void refreshDecisions(); setLogRev((n) => n + 1); }}>
-          {store.loading ? "Refreshing…" : "Refresh"}
-        </button>
+
+          <div className="bdd-mock-split">
+            <aside className="bdd-mock-queue" aria-label="Decision queue" data-testid="decide-mock-queue">
+              {mockJumps.length > 1 && (
+                <nav className="bdd-mock-jumps" aria-label="Jump to a group" data-testid="decide-mock-jumps">
+                  {mockJumps.map((j) => (
+                    <button key={j.testId} type="button" className="mock-t" data-testid={`${j.testId}-jump`} onClick={(e) => jumpToMockGroup(e.currentTarget, j.testId)}>
+                      {j.label} <span className="bdd-mock-jump-n">{j.count}</span>
+                    </button>
+                  ))}
+                </nav>
+              )}
+              <div className="bdd-mock-q-group" data-testid="decide-mock-questions">
+                <h2 className="bdd-mock-q-heading mock-px">
+                  Questions <span className="bdd-mock-q-num">{mockSortedQuestions.length + mockSortedOffscreen.length}</span>
+                </h2>
+                {mockSortedQuestions.length === 0 && mockSortedOffscreen.length === 0 && (
+                  <p className="bdd-mock-q-empty">No open questions right now.</p>
+                )}
+                {mockSortedQuestions.map((row) => {
+                  const selected = resolvedMockKey === row.key;
+                  if (row.kind === "chat") {
+                    const c = row.chat;
+                    const sub = [c.projectName, c.laneLabel ? `@${c.laneLabel.replace(/^@/, "")}` : "Desk"].filter(Boolean).join(", ");
+                    return (
+                      <button
+                        key={row.key}
+                        type="button"
+                        className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
+                        data-testid={`decide-mock-q-${row.id}`}
+                        aria-current={selected ? "true" : undefined}
+                        onClick={() => setMockFocusKey(row.key)}
+                      >
+                        <span className="bdd-mock-q-body">
+                          <span className="bdd-mock-q-title">{c.offer.summary}</span>
+                          <span className="bdd-mock-q-sub">{sub}</span>
+                        </span>
+                        <span className="bdd-mock-q-age">chat</span>
+                      </button>
+                    );
+                  }
+                  const item = row.item;
+                  const proj = formatMockProjectLabel(views, item.squad, item.squadName);
+                  const lane = item.lane ? item.lane.replace(/^@/, "") : "Desk";
+                  const isStaged = Boolean(staged[item.id]);
+                  return (
+                    <button
+                      key={row.key}
+                      type="button"
+                      className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
+                      data-testid={`decide-mock-q-${item.id}`}
+                      aria-current={selected ? "true" : undefined}
+                      onClick={() => setMockFocusKey(row.key)}
+                    >
+                      <span className="bdd-mock-q-body">
+                        <span className="bdd-mock-q-title">
+                          {isStaged && <span className="bdd-mock-q-staged" aria-label="Staged">✓</span>}
+                          {item.ask}
+                        </span>
+                        <span className="bdd-mock-q-sub">{`${proj}, ${lane}`}</span>
+                      </span>
+                      <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
+                    </button>
+                  );
+                })}
+                {mockSortedOffscreen.map((item) => {
+                  const key = `offscreen:${item.id}`;
+                  const selected = resolvedMockKey === key;
+                  const proj = formatMockProjectLabel(views, item.squad, item.squadName);
+                  const lane = item.lane ? item.lane.replace(/^@/, "") : "Desk";
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
+                      data-testid={`decide-mock-q-${item.id}`}
+                      aria-current={selected ? "true" : undefined}
+                      onClick={() => setMockFocusKey(key)}
+                    >
+                      <span className="bdd-mock-q-body">
+                        <span className="bdd-mock-q-title">
+                          {staged[item.id] && <span className="bdd-mock-q-staged" aria-label="Staged">✓</span>}
+                          {item.ask}
+                        </span>
+                        <span className="bdd-mock-q-sub">{`${proj}, ${lane}, off-screen`}</span>
+                      </span>
+                      <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {(visibleWaitingInChat.length > 0 || visibleStoppedAgents.length > 0) && (
+                <div className="bdd-mock-q-group" data-testid="decide-mock-agents-waiting">
+                  <h2 className="bdd-mock-q-heading mock-px">
+                    Agents waiting <span className="bdd-mock-q-num">{visibleWaitingInChat.length + visibleStoppedAgents.length}</span>
+                  </h2>
+                  {visibleWaitingInChat.length > 0 && waitingInChatSection}
+                  {visibleStoppedAgents.length > 0 && stoppedAgentsSection}
+                </div>
+              )}
+
+              {(waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error") && (
+                <div className="bdd-mock-q-group" data-testid="decide-mock-proposals-group">
+                  <h2 className="bdd-mock-q-heading mock-px">
+                    Proposals <span className="bdd-mock-q-num">{proposalStatus === "error" ? "—" : waitingProposals}</span>
+                  </h2>
+                  {proposalStatus === "error" || mockProposalInfo.rows.length === 0 ? (
+                    <button
+                      type="button"
+                      className={`mock-row bdd-mock-q-row${resolvedMockKey === "proposals" ? " is-selected" : ""}`}
+                      data-testid="decide-mock-proposals-btn"
+                      aria-current={resolvedMockKey === "proposals" ? "true" : undefined}
+                      onClick={() => setMockFocusKey("proposals")}
+                    >
+                      <span className="bdd-mock-q-body">
+                        <span className="bdd-mock-q-title">
+                          {proposalStatus === "error" ? "Couldn't check proposals" : `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting`}
+                        </span>
+                        <span className="bdd-mock-q-sub">
+                          {hiddenProposals > 0 ? `${hiddenProposals} more in hidden projects` : "Open to review or authorize"}
+                        </span>
+                      </span>
+                    </button>
+                  ) : (
+                    <>
+                      {mockProposalInfo.rows.map((r, idx) => {
+                        const projName = formatMockProjectLabel(views, r.teamId);
+                        const caps = capsText(r.proposal.promise);
+                        const rawShort = typeof r.proposal.summary === "string" && r.proposal.summary.trim()
+                          ? r.proposal.summary.trim()
+                          : r.proposal.promise?.kind === "explore" && typeof r.proposal.promise.curiosity === "string"
+                            ? r.proposal.promise.curiosity.trim()
+                            : typeof r.proposal.promise?.direction === "string"
+                              ? r.proposal.promise.direction.trim()
+                              : "";
+                        const shortLine = rawShort ? clip(rawShort, 96) : "";
+                        const metaParts = [projName, ...caps].join(", ");
+                        const subLine = shortLine ? `${metaParts}. ${shortLine}` : metaParts;
+                        const rowAskId = `proposal:${r.teamId.toLowerCase()}:${r.laneId}:${r.proposal.id}`;
+                        return (
+                          <button
+                            key={waitingKey(r)}
+                            type="button"
+                            className={`mock-row bdd-mock-q-row${resolvedMockKey === "proposals" ? " is-selected" : ""}`}
+                            data-testid={idx === 0 ? "decide-mock-proposals-btn" : `decide-mock-proposal-${r.proposal.id}`}
+                            aria-current={resolvedMockKey === "proposals" ? "true" : undefined}
+                            onClick={() => {
+                              setMockFocusKey("proposals");
+                              window.setTimeout(() => {
+                                document.getElementById(`${DECISION_CARD_ID_PREFIX}${rowAskId}`)?.scrollIntoView?.({ block: "nearest" });
+                              }, 0);
+                            }}
+                          >
+                            <span className="bdd-mock-q-body">
+                              <span className="bdd-mock-q-title">{r.proposal.title}</span>
+                              <span className="bdd-mock-q-sub">{subLine}</span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                      {mockProposalInfo.hidden > 0 && (
+                        <p className="bdd-mock-q-note" data-testid="decide-mock-proposals-hidden">
+                          {Object.entries(mockProposalInfo.hiddenByTeam).length > 0
+                            ? Object.entries(mockProposalInfo.hiddenByTeam)
+                              .map(([tid, count], i) => `${i === 0 ? `${count} more` : count} in ${formatMockProjectLabel(views, tid)}`)
+                              .join(", ")
+                            : `${mockProposalInfo.hidden} more in hidden projects`}
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {(visibleHeldWork.length > 0 || heldWorkUnknown) && heldWorkSection}
+              {(blockedWork.length > 0 || blockedWorkUnknown) && blockedWorkSection}
+            </aside>
+
+            <div className="bdd-mock-focus" data-testid="decide-mock-focus">
+              {sweepResult && <SweepResultCard result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
+              {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
+
+              {selectedMockQuestion && renderMockFocusItem(selectedMockQuestion.item, false)}
+              {selectedMockOffscreen && renderMockFocusItem(selectedMockOffscreen, true)}
+              {selectedMockChat && (
+                <OneDecideChatAskCard
+                  key={chatAskDismissKey(selectedMockChat.chat.offer.id, selectedMockChat.chat.offer.sourceRef)}
+                  projectId={selectedMockChat.chat.projectId}
+                  projectName={selectedMockChat.chat.projectName}
+                  laneLabel={selectedMockChat.chat.laneLabel}
+                  agentId={selectedMockChat.chat.agentId}
+                  agentTitle={selectedMockChat.chat.agentTitle}
+                  offer={selectedMockChat.chat.offer}
+                  targeted={targetedAskId === selectedMockChat.chat.offer.id}
+                  revealed={flashSquadId !== null && flashSquadId.toLowerCase() === selectedMockChat.chat.projectId.toLowerCase()}
+                />
+              )}
+              {selectedMockAgent && (
+                <article className="bdd-mock-focus-card" data-testid={`decide-mock-agent-focus-${selectedMockAgent.item.id}`}>
+                  <div className="bdd-mock-focus-meta">
+                    <span>{[selectedMockAgent.project, selectedMockAgent.lane, selectedMockAgent.age ? `waiting ${selectedMockAgent.age.replace(/\s+ago$/i, "")}` : ""].filter(Boolean).join(", ")}</span>
+                  </div>
+                  <h2 className="bdd-mock-focus-title">{selectedMockAgent.who}</h2>
+                  <p className="bdd-mock-decides">{needsYouReason(selectedMockAgent.item)}</p>
+                  <div className="mock-rule" aria-hidden="true" />
+                  <div className="bdd-mock-lean-actions">
+                    {canAnswer && canQuickPermit(selectedMockAgent) && (
+                      <>
+                        <button type="button" className="mock-b1" disabled={permBusyId === selectedMockAgent.item.id} onClick={() => answerPermissionRow(selectedMockAgent, "allow")}>Allow</button>
+                        <button type="button" className="mock-b2" disabled={permBusyId === selectedMockAgent.item.id} onClick={() => answerPermissionRow(selectedMockAgent, "deny")}>Deny</button>
+                      </>
+                    )}
+                    <button type="button" className={canAnswer && canQuickPermit(selectedMockAgent) ? "mock-t" : "mock-b1"} onClick={() => (onOpenNeedsRow ? openNeedsYouRow(selectedMockAgent, onOpenNeedsRow) : onOpenAgent?.(selectedMockAgent.view, selectedMockAgent.item.agent.id))}>
+                      Open chat
+                    </button>
+                  </div>
+                </article>
+              )}
+              {selectedMockStopped && (
+                <article className="bdd-mock-focus-card" data-testid={`decide-mock-stopped-focus-${selectedMockStopped.item.id}`}>
+                  <div className="bdd-mock-focus-meta">
+                    <span>{[selectedMockStopped.project, selectedMockStopped.lane, selectedMockStopped.age ? `stopped ${selectedMockStopped.age.replace(/\s+ago$/i, "")}` : ""].filter(Boolean).join(", ")}</span>
+                  </div>
+                  <h2 className="bdd-mock-focus-title">{selectedMockStopped.who}</h2>
+                  <p className="bdd-mock-decides">{selectedMockStopped.item.reason}</p>
+                  <div className="mock-rule" aria-hidden="true" />
+                  <div className="bdd-mock-lean-actions">
+                    <button type="button" className="mock-b1" onClick={() => (onOpenNeedsRow ? openNeedsYouRow(selectedMockStopped, onOpenNeedsRow) : onOpenAgent?.(selectedMockStopped.view, selectedMockStopped.item.agent.id))}>
+                      Open chat
+                    </button>
+                  </div>
+                </article>
+              )}
+
+              {/* Always mounted so proposal polling & waitingProposals count stay live without losing Undo state. */}
+              <div ref={proposalsPaneRef} hidden={resolvedMockKey !== "proposals"}>
+                {proposalsWaitingNode}
+              </div>
+
+              {!resolvedMockKey && emptyStateContent}
+
+              {doneSlot && (
+                <section className="bdd-mock-answered" data-testid="decide-mock-answered">
+                  <div className="bdd-mock-section-head">
+                    <h3 className="bdd-mock-section-title">Already answered</h3>
+                    <div className="mock-rule" aria-hidden="true" />
+                  </div>
+                  {mockAnsweredRows.length > 0 ? (
+                    <div className="boring-recent-done" data-testid="boring-recent-done">
+                      <ul className="boring-done-rows">
+                        {mockAnsweredRows.map((row) => (
+                          <li key={row.key} className="boring-done-row bdd-mock-answered-row" data-testid="boring-recent-done-item" title={row.title}>
+                            <span className="bdd-mock-answered-q" title={row.question}>{row.question}</span>
+                            {row.answer && <strong className="bdd-mock-answered-a" title={row.answer}>{row.answer}</strong>}
+                            {row.time && <span className="bdd-mock-answered-t">{row.time}</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : (
+                    <p className="bdd-mock-answered-empty" data-testid="decide-mock-answered-empty">No questions answered yet.</p>
+                  )}
+                </section>
+              )}
+
+              <details className="bdd-mock-more-fold" data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
+                <summary>More: {doneSlot && mockFinishedRows.length > 0 ? "Finished work · " : ""}Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</summary>
+                <div className="boring-decision-more-content">
+                  {doneSlot && mockFinishedRows.length > 0 && (
+                    <section className="bdd-mock-finished" data-testid="decide-mock-finished">
+                      <h4 className="bdd-mock-finished-title">Finished work</h4>
+                      <ul className="boring-done-rows">
+                        {mockFinishedRows.map((row) => (
+                          <li key={row.key} className="boring-done-row bdd-mock-answered-row" data-testid="decide-mock-finished-item" title={row.title}>
+                            <span className="bdd-mock-answered-q" title={row.text}>{row.text}</span>
+                            {row.project && <span className="bdd-mock-answered-meta">{row.project}</span>}
+                            {row.time && <span className="bdd-mock-answered-t">{row.time}</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
+                  {canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+                  {liveStatusSection}
+                </div>
+              </details>
+            </div>
+          </div>
+        </div>
+      )}
+      {!useMockLayout && !isOneDecide && attention}
+      {!useMockLayout && !cardsOnly && <header className="boring-decision-head">
+        {isOneDecide ? (
+          <div className="boring-one-decide-title-row">
+            <h1 className="boring-one-decide-title" ref={decideHeadingRef} tabIndex={-1}>Decide</h1>
+            <span className={`boring-one-decide-count${decideCounts.total === 0 ? " is-zero" : ""}`} data-testid="one-decide-count">
+              {decideCounts.total === null ? "Status unknown" : `${decideCounts.total} ${decideCounts.total === 1 ? "ask needs" : "asks need"} you`}
+            </span>
+            <div className="boring-one-decide-actions">
+              {store.updatedAt && <span className="boring-one-decide-updated" data-testid="one-decide-updated">Updated {etClock(store.updatedAt)}</span>}
+              <button type="button" className="boring-decision-refresh" data-testid="boring-decision-refresh" disabled={store.loading} onClick={() => { void refreshDecisions(); setLogRev((n) => n + 1); }}>
+                {store.loading ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
+              <span className="boring-decision-sub-label">Decisions · </span>
+              <span data-testid="boring-decision-summary">
+                {summaryText}
+              </span>
+              {hiddenProposals > 0 && (
+                <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-summary-show-hidden" onClick={() => updateOverrides(applyAllPreset(pills.all))}>
+                  show
+                </button>
+              )}
+              {offscreenCount > 0 && (
+                <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-offscreen-link" onClick={jumpToOffscreen}>
+                  jump to off-screen
+                </button>
+              )}
+            </span>
+            <button type="button" className="boring-decision-refresh" data-testid="boring-decision-refresh" disabled={store.loading} onClick={() => { void refreshDecisions(); setLogRev((n) => n + 1); }}>
+              {store.loading ? "Refreshing…" : "Refresh"}
+            </button>
+          </>
+        )}
         {(!embedded || moreOnly) && pills.all.length > 0 && (
           <div className="boring-decision-pills" data-testid="boring-decision-pills" role="region" aria-label="Filter by project">
             <div className="boring-decision-pill-presets">
@@ -2823,6 +5510,8 @@ export function BoringDecisionDesk({
               <div className="boring-decision-pill-group" data-testid="boring-decision-pills-awake">
                 {pills.awake.map((p) => {
                   const hiddenCount = !p.active ? (hiddenStaged.bySquad[p.squadId.toLowerCase()] ?? 0) : 0;
+                  const pillKey = p.squadId.toLowerCase();
+                  const pillCount = decideCounts.byProject.get(pillKey) ?? 0;
                   return (
                     <button
                       key={p.squadId}
@@ -2830,7 +5519,7 @@ export function BoringDecisionDesk({
                       className={`boring-decision-pill${p.active ? " on" : ""}${hiddenCount > 0 ? " has-hidden-staged" : ""}`}
                       data-testid={`boring-decision-pill-${p.squadId}`}
                       aria-pressed={p.active}
-                      aria-label={hiddenCount > 0 ? `${p.squadName}, ${p.openCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${p.openCount} open`}
+                      aria-label={hiddenCount > 0 ? `${p.squadName}, ${pillCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${pillCount} open`}
                       title={hiddenCount > 0 ? `${hiddenCount} staged ${hiddenCount === 1 ? "answer" : "answers"} hidden` : undefined}
                       onClick={() => updateOverrides(toggleDecisionPill(overrides, p.squadId, p.asleep))}
                     >
@@ -2838,7 +5527,7 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-pill-staged-dot" data-testid={`boring-decision-pill-staged-dot-${p.squadId}`} aria-hidden="true" />
                       )}
                       <span className="boring-decision-pill-name">{p.squadName}</span>
-                      <span className="boring-decision-pill-count">{p.openCount}</span>
+                      <span className="boring-decision-pill-count">{decideCounts.total === null ? "—" : pillCount}</span>
                     </button>
                   );
                 })}
@@ -2848,7 +5537,9 @@ export function BoringDecisionDesk({
               <div className="boring-decision-pill-group is-on-hold" data-testid="boring-decision-pills-on-hold">
                 <span className="boring-decision-pill-group-label" title="In an asleep folder. Click a pill to show anyway.">Asleep</span>
                 {pills.onHold.map((p) => {
-                  const hiddenCount = !p.active ? (hiddenStaged.bySquad[p.squadId.toLowerCase()] ?? 0) : 0;
+                  const asleepKey = p.squadId.toLowerCase();
+                  const hiddenCount = !p.active ? (hiddenStaged.bySquad[asleepKey] ?? 0) : 0;
+                  const asleepPillCount = asleepAskCount(p.squadId);
                   return (
                     <button
                       key={p.squadId}
@@ -2857,19 +5548,24 @@ export function BoringDecisionDesk({
                       data-testid={`boring-decision-pill-${p.squadId}`}
                       data-asleep="true"
                       aria-pressed={p.active}
-                      aria-label={hiddenCount > 0 ? `${p.squadName}, ${p.openCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${p.openCount} open`}
+                      aria-label={hiddenCount > 0 ? `${p.squadName}, ${asleepPillCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${asleepPillCount} open`}
                       title={
                         hiddenCount > 0
                           ? `${hiddenCount} staged ${hiddenCount === 1 ? "answer" : "answers"} hidden. In an asleep folder. Click to show.`
-                          : "In an asleep folder. Click to show anyway."
+                          : p.active
+                            ? "In an asleep folder. Shown now — click to hide."
+                            : "In an asleep folder. Click to show anyway."
                       }
-                      onClick={() => updateOverrides(toggleDecisionPill(overrides, p.squadId, p.asleep))}
+                      onClick={() => {
+                        if (!p.active) setRevealSquad(p.squadId);
+                        updateOverrides(toggleDecisionPill(overrides, p.squadId, p.asleep));
+                      }}
                     >
                       {hiddenCount > 0 && (
                         <span className="boring-decision-pill-staged-dot" data-testid={`boring-decision-pill-staged-dot-${p.squadId}`} aria-hidden="true" />
                       )}
                       <span className="boring-decision-pill-name">{p.squadName}</span>
-                      <span className="boring-decision-pill-count">{p.openCount}</span>
+                      <span className="boring-decision-pill-count">{decideCounts.total === null ? "—" : asleepPillCount}</span>
                     </button>
                   );
                 })}
@@ -2879,63 +5575,47 @@ export function BoringDecisionDesk({
         )}
       </header>}
 
-      {store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && (
-        <div className="boring-decision-alert err" role="alert" data-testid="boring-decision-error" title={store.error}>
-          <span data-testid="boring-decision-unknown">{unknownCopy(store.everOk ? store.items.length : null)}</span>
-          <button type="button" className="boring-decision-pill-preset" data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
-        </div>
-      )}
-
-      {/* 0. @desk A4: open, promised, unauthorized proposals across every lane; follows the project tabs. */}
-      <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
-        onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
-        nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
+      {!useMockLayout && isOneDecide && hasHiddenAsleep && asleepHiddenScope}
+      {!useMockLayout && isOneDecide && !hasHiddenAsleep && anyAsleepShown && asleepShownNote}
+      {!useMockLayout && isOneDecide && askGoneNotice && askGoneAlert}
+      {!useMockLayout && store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && loadErrorAlert}
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
-      {moreOnly ? (!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
-        <div className="boring-decision-section-head">
-          <h2 className="boring-decision-section-title">Decisions</h2>
+      {!useMockLayout && (moreOnly ? (canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />) : <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
+        {(!isOneDecide || deferred.length > 0) && <div className="boring-decision-section-head">
+          {!isOneDecide && <h2 className="boring-decision-section-title">Decisions</h2>}
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
-        </div>
-        {!DEMO && !cardsOnly && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+        </div>}
+        {canAnswer && !DEMO && !cardsOnly && !isOneDecide && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
         {sweepResult && <SweepResultCard result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
         {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
 
-        {feedItems.length === 0 && offscreenItems.length === 0 && !hasQueueAttention && emptyState.kind !== "items" && (
-          <div className="boring-decision-empty" data-testid="boring-decision-empty">
-            {emptyState.kind === "unknown" ? (
-              <>
-                <span data-testid="boring-decision-unknown" title={store.error ?? undefined}>{unknownCopy(emptyState.lastKnown)}</span>
-                <button type="button" className="boring-decision-pill-preset" data-testid="boring-decision-retry" onClick={() => void refreshDecisions()}>Retry</button>
-              </>
-            ) : emptyState.kind === "checking" ? (
-              <span data-testid="boring-decision-empty-loading">{CHECKING_COPY}</span>
-            ) : emptyState.kind === "hidden" ? (
-              <>
-                <span>
-                  {`No open decisions in the selected projects (${emptyState.hidden} ${emptyState.hidden === 1 ? "item" : "items"} hidden by the filter).`}
-                </span>
-                <button
-                  type="button"
-                  className="boring-decision-pill-preset"
-                  data-testid="boring-decision-empty-show-all"
-                  onClick={() => updateOverrides(applyAllPreset(pills.all))}
-                >
-                  Show all
-                </button>
-              </>
-            ) : proposalStatus === "loading" ? (
-              <span data-testid="boring-decision-empty-checking">Checking for proposals…</span>
-            ) : proposalStatus === "error" ? (
-              <span data-testid="boring-decision-empty-unchecked">{"No open decisions, but we couldn't check proposals."}</span>
-            ) : (
-              "No open decisions right now. Lanes are running on their own."
-            )}
+        {feedItems.length === 0 && offscreenItems.length === 0 && visibleChatAsks.length === 0 && !hasQueueAttention && emptyState.kind !== "items" && emptyStateContent}
+        {visibleChatAsks.length > 0 && (
+          <div className="boring-decision-cards" data-testid="decide-chat-asks">
+            {visibleChatAsks.map((c) => (
+              <OneDecideChatAskCard
+                key={chatAskDismissKey(c.offer.id, c.offer.sourceRef)}
+                projectId={c.projectId}
+                projectName={c.projectName}
+                laneLabel={c.laneLabel}
+                agentId={c.agentId}
+                agentTitle={c.agentTitle}
+                offer={c.offer}
+                targeted={targetedAskId === c.offer.id}
+                revealed={flashSquadId !== null && flashSquadId.toLowerCase() === c.projectId.toLowerCase()}
+              />
+            ))}
           </div>
         )}
         {renderSquadFeed(squadFeed)}
         {deferred.length > 0 && (
-          <details className="boring-decision-deferred" data-testid="boring-decision-deferred" open={deferredOpen || stagedDeferred}>
+          <details
+            ref={(el) => { if (el) deferredOpeners.set(el, () => setDeferredOpen(true)); }}
+            className="boring-decision-deferred"
+            data-testid="boring-decision-deferred"
+            open={deferredOpen || stagedDeferred}
+          >
             <summary
               className="boring-decision-section-head boring-decision-deferred-summary"
               aria-labelledby="boring-decision-deferred-title"
@@ -2955,10 +5635,10 @@ export function BoringDecisionDesk({
             <div className="boring-decision-deferred-cards">{renderSquadFeed(deferredFeed, "boring-decision-deferred-squad")}</div>
           </details>
         )}
-      </section>}
+      </section>)}
 
       {/* 2. Off-screen strip: hands-on test, money/keys, release (follows feed in both stacked & tab order) */}
-      {!moreOnly && offscreenItems.length > 0 && (
+      {!useMockLayout && !moreOnly && offscreenItems.length > 0 && (
         <section className="boring-decision-offscreen" data-testid="boring-decision-offscreen" aria-label="Off-screen items">
           <div className="boring-decision-section-head">
             <h2 className="boring-decision-section-title">Off-screen · Test, money &amp; release</h2>
@@ -2976,7 +5656,9 @@ export function BoringDecisionDesk({
                   key={item.id}
                   id={`${DECISION_CARD_ID_PREFIX}${item.id}`}
                   tabIndex={-1}
-                  className={`boring-decision-offscreen-row${sel ? " staged" : ""}`}
+                  className={`boring-decision-offscreen-row${sel ? " staged" : ""}${targetedAskId === item.id ? " is-flash" : ""}`}
+                  data-ask-id={item.id}
+                  data-targeted={targetedAskId === item.id || undefined}
                   data-testid={`boring-decision-offscreen-${item.id}`}
                   data-row-type="offscreen"
                 >
@@ -3004,14 +5686,14 @@ export function BoringDecisionDesk({
                         <span className="boring-decision-decides-label">Decides:</span> {item.decides}
                       </div>
                     )}
-                    <GrantOverrideButton item={item} />
+                    {canAnswer && <GrantOverrideButton item={item} />}
                     <SourceDisclosure
                       item={item}
                       open={Boolean(sourceOpen[item.id])}
                       onToggle={() => setSourceOpen((cur) => ({ ...cur, [item.id]: !cur[item.id] }))}
                     />
                   </div>
-                  <div className="boring-decision-offscreen-actions">
+                  {canAnswer && <div className="boring-decision-offscreen-actions">
                     <button
                       type="button"
                       className={`boring-decision-choice${sel?.choice === "reply" ? " selected staged" : ""}`}
@@ -3030,7 +5712,7 @@ export function BoringDecisionDesk({
                     >
                       {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
                     </button>
-                  </div>
+                  </div>}
                 </div>
               );
             })}
@@ -3038,86 +5720,39 @@ export function BoringDecisionDesk({
         </section>
       )}
 
-      {/* 3. Live Status Strip: one line per lane, grouped by Squad (after off-screen & scroll-capped < 1900px; right rail in .is-wide) */}
-      {(!embedded || moreOnly) && !cardsOnly && <section
-        ref={stripRef}
-        className={`boring-decision-strip${!wide && stripScrollMore ? " has-scroll-more" : ""}`}
-        data-testid="boring-decision-strip"
-        data-scroll-more={!wide && stripScrollMore ? "true" : undefined}
-        onScroll={updateStripScroll}
-        aria-label="Squad status"
-      >
-        <div className="boring-decision-section-head">
-          <h2 className="boring-decision-section-title">Live Status</h2>
-          {(() => { const total = statusGroups.reduce((n, g) => n + g.lanes.length, 0); return <span className="boring-decision-section-meta">{total} {total === 1 ? "lane" : "lanes"}</span>; })()}
-        </div>
-        <div className="boring-decision-strip-groups">
-          {stripGroups.map((g) => (
-            <div key={g.squadId} className="boring-decision-strip-squad" data-testid={`boring-decision-strip-squad-${g.squadId}`}>
-              <button type="button" className="boring-decision-strip-squad-btn" onClick={() => onOpenProject?.(g.squadId)}>
-                {g.squadName}
-              </button>
-              <div className="boring-decision-strip-lanes">
-                {(() => {
-                  const { shown, quiet } = splitQuietLanes(g.lanes, now);
-                  const open = Boolean(quietOpen[g.squadId]);
-                  const lines = open ? [...shown, ...quiet] : shown;
-                  return (
-                    <>
-                      {lines.map((lane) => {
-                        const waiting = lane.openDecisions > 0 && (lane.leadState === "idle" || lane.leadState === "none" || lane.leadState === "running");
-                        const stClass = waiting ? "needs-you" : lane.leadState;
-                        return (
-                          <button
-                            key={lane.key}
-                            type="button"
-                            className="boring-decision-strip-line"
-                            data-testid={`boring-decision-strip-lane-${g.squadId}-${lane.laneId}`}
-                            onClick={() => (lane.openAgentId && onOpenAgent ? onOpenAgent(g.view, lane.openAgentId) : onOpenProject?.(g.squadId))}
-                          >
-                            <span className={`boring-decision-dot st-${stClass}`} aria-hidden="true" />
-                            <span className="boring-decision-strip-lane-name">{lane.label}</span>
-                            <span className="boring-decision-code-slot">{lane.code ? <code className="boring-decision-code" title={lane.code}>{lane.code}</code> : null}</span>
-                            <span className={`boring-decision-strip-state st-${stClass}`}>{leadStateLabel(lane)}</span>
-                            <span className="boring-decision-strip-event" title={lane.lastEvent || undefined}>
-                              {lane.lastEvent ? (
-                                <>
-                                  {lane.lastEventType && <span className="boring-decision-ev-tag">{lane.lastEventType}</span>}
-                                  <span>{lane.lastEvent}</span>
-                                </>
-                              ) : (
-                                <span className="boring-decision-muted">No recent done/decision</span>
-                              )}
-                            </span>
-                            {lane.age && <span className="boring-decision-age">{lane.age}</span>}
-                          </button>
-                        );
-                      })}
-                      {quiet.length > 0 && (
-                        <button
-                          type="button"
-                          className="boring-decision-quiet-btn"
-                          data-testid={`boring-decision-strip-quiet-${g.squadId}`}
-                          aria-expanded={open}
-                          title={open ? "Fold quiet lanes" : `${quiet.map((q) => q.label).join(", ")}: idle, no event in the last 2h`}
-                          onClick={() => setQuietOpen((cur) => ({ ...cur, [g.squadId]: !cur[g.squadId] }))}
-                        >
-                          {open ? `− hide ${quiet.length} quiet` : `+${quiet.length} quiet`}
-                        </button>
-                      )}
-                    </>
-                  );
-                })()}
-              </div>
-            </div>
-          ))}
-        </div>
-        {!wide && <div className="boring-decision-strip-fade" data-testid="boring-decision-strip-fade" aria-hidden="true" />}
-      </section>}
+      {/* @desk A4: open, promised, unauthorized proposals across every lane; follows real asks. */}
+      {!useMockLayout && !moreOnly && proposalsWaitingNode}
+
+      {/* Attention rows with no Decide card (pick/permission/label/stalled); outside Decide total, opens worker's chat. */}
+      {!useMockLayout && !moreOnly && isOneDecide && visibleWaitingInChat.length > 0 && waitingInChatSection}
+
+      {/* Held scheduler work waiting for the owner to resume; outside Decide total and project pills. */}
+      {!useMockLayout && !moreOnly && isOneDecide && (visibleHeldWork.length > 0 || heldWorkUnknown) && heldWorkSection}
+
+      {/* Blocked scheduler work for visible projects; outside Decide total and project pills. */}
+      {!useMockLayout && !moreOnly && isOneDecide && (blockedWork.length > 0 || blockedWorkUnknown) && blockedWorkSection}
+
+      {/* 3. Live Status Strip: folded under More on One Decide; inline for moreOnly/embedded */}
+      {!useMockLayout && !isOneDecide && (!embedded || moreOnly) && !cardsOnly && liveStatusSection}
+
+      {!useMockLayout && isOneDecide && (
+        <details className="boring-decision-more-fold" data-testid="decide-more-fold" onToggle={handleMoreFoldToggle}>
+          <summary className="boring-decision-more-summary">
+            <span>More: Done recently · Standing waivers · Live status · {totalStatusLanes} {totalStatusLanes === 1 ? "lane" : "lanes"}</span>
+          </summary>
+          <div className="boring-decision-more-content">
+            {doneSlot}
+            {canAnswer && !DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+            {liveStatusSection}
+          </div>
+        </details>
+      )}
+
+      {!useMockLayout && isOneDecide && visibleStoppedAgents.length > 0 && stoppedAgentsSection}
 
       {!moreOnly && <AnswerNoticeList token={surfaceToken} />}
       {/* 4. Sticky batch Send bar with 5s Undo */}
-      {!moreOnly && (batch.length > 0 || hiddenStaged.total > 0 || pending || sending || banner || (lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar" ref={barRef}>
+      {!moreOnly && canAnswer && (batch.length > 0 || hiddenStaged.total > 0 || pending || sending || banner || (lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar" ref={barRef}>
         <div className="boring-decision-bar-status" data-testid="boring-decision-bar-status" role="status" aria-live="polite" tabIndex={-1}>
           {pending ? (
             <span className="boring-decision-undo-msg" data-testid="boring-decision-undo-msg">

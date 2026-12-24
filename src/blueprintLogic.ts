@@ -228,3 +228,414 @@ export function zoomViewport(view: Viewport, factor: number, anchor: Point, stag
     scale,
   }, stage, graph);
 }
+
+const FLOW_CARD = { width: 156, height: 48 };
+const FLOW_COL_GAP = 68;
+const FLOW_PADDING = 36;
+const FLOW_TOP = 36;
+const FLOW_BOTTOM_GAP_X = 48;
+const FLOW_BOTTOM_GAP_Y = 28;
+
+function countLayerCrossings(
+  left: readonly BlueprintNode[],
+  right: readonly BlueprintNode[],
+  adj: ReadonlyMap<string, ReadonlySet<string>>,
+) {
+  const rightPos = new Map(right.map((node, index) => [node.id, index]));
+  const edges: [number, number][] = [];
+  for (let i = 0; i < left.length; i++) {
+    const neighbors = adj.get(left[i].id);
+    if (!neighbors) continue;
+    for (const target of neighbors) {
+      const j = rightPos.get(target);
+      if (j !== undefined) edges.push([i, j]);
+    }
+  }
+  let crossings = 0;
+  for (let a = 0; a < edges.length; a++) {
+    for (let b = a + 1; b < edges.length; b++) {
+      const [u1, v1] = edges[a];
+      const [u2, v2] = edges[b];
+      if ((u1 < u2 && v1 > v2) || (u1 > u2 && v1 < v2)) crossings++;
+    }
+  }
+  return crossings;
+}
+
+function orderLayerByReference(
+  layer: readonly BlueprintNode[],
+  ref: readonly BlueprintNode[],
+  adj: ReadonlyMap<string, ReadonlySet<string>>,
+) {
+  const refPos = new Map(ref.map((node, index) => [node.id, index]));
+  const weighted = layer.map((node, index) => {
+    const neighbors = adj.get(node.id);
+    let sum = 0;
+    let count = 0;
+    if (neighbors) {
+      for (const id of neighbors) {
+        const pos = refPos.get(id);
+        if (pos !== undefined) {
+          sum += pos;
+          count++;
+        }
+      }
+    }
+    return { node, index, score: count > 0 ? sum / count : null };
+  });
+  return weighted
+    .sort((a, b) => {
+      if (a.score === null && b.score === null) return a.index - b.index;
+      if (a.score === null || b.score === null) return a.index - b.index;
+      return a.score - b.score || a.index - b.index;
+    })
+    .map((entry) => entry.node);
+}
+
+function centerForwardNodes(
+  layer: readonly BlueprintNode[],
+  outAdj: ReadonlyMap<string, ReadonlySet<string>>,
+  nextIds: ReadonlySet<string>,
+) {
+  const forward: BlueprintNode[] = [];
+  const rest: BlueprintNode[] = [];
+  for (const node of layer) {
+    const outs = outAdj.get(node.id);
+    let hasNext = false;
+    if (outs) {
+      for (const target of outs) {
+        if (nextIds.has(target)) {
+          hasNext = true;
+          break;
+        }
+      }
+    }
+    if (hasNext) forward.push(node);
+    else rest.push(node);
+  }
+  if (!forward.length || !rest.length) return [...layer];
+  const beforeCount = Math.floor(rest.length / 2);
+  return [...rest.slice(0, beforeCount), ...forward, ...rest.slice(beforeCount)];
+}
+
+export function layoutBlueprintFlow(
+  nodes: readonly BlueprintNode[],
+  edges: readonly Pick<BlueprintEdge, "from" | "to">[],
+  deadIds?: ReadonlySet<string>,
+) {
+  const placements = new Map<string, Placement>();
+  const groups: { kind: NodeKind; x: number }[] = [];
+  if (!nodes.length) {
+    return { groups, placements, width: FLOW_PADDING * 2, height: FLOW_PADDING * 2, startId: undefined as string | undefined };
+  }
+
+  const sorted = [...nodes].sort((a, b) => compare(a.label, b.label) || compare(a.id, b.id));
+  const byId = new Map(sorted.map((node) => [node.id, node]));
+  const outAdj = new Map<string, Set<string>>();
+  const inAdj = new Map<string, Set<string>>();
+  const undirAdj = new Map<string, Set<string>>();
+  const ensureSet = (map: Map<string, Set<string>>, id: string) => {
+    let set = map.get(id);
+    if (!set) {
+      set = new Set();
+      map.set(id, set);
+    }
+    return set;
+  };
+
+  for (const edge of edges) {
+    if (edge.from === edge.to) continue;
+    if (!byId.has(edge.from) || !byId.has(edge.to)) continue;
+    ensureSet(outAdj, edge.from).add(edge.to);
+    ensureSet(inAdj, edge.to).add(edge.from);
+    ensureSet(undirAdj, edge.from).add(edge.to);
+    ensureSet(undirAdj, edge.to).add(edge.from);
+  }
+
+  const isDead = (node: BlueprintNode) => Boolean(deadIds?.has(node.id) || node.status === "dead");
+  const bottomNodes: BlueprintNode[] = [];
+  const activeNodes: BlueprintNode[] = [];
+  for (const node of sorted) {
+    const degree = undirAdj.get(node.id)?.size ?? 0;
+    if (degree === 0 || isDead(node)) bottomNodes.push(node);
+    else activeNodes.push(node);
+  }
+
+  const activeSet = new Set(activeNodes.map((node) => node.id));
+  // If an active node only connected to dead nodes, keep it in the bottom tray with them.
+  const remainingActive: BlueprintNode[] = [];
+  for (const node of activeNodes) {
+    const neighbors = undirAdj.get(node.id);
+    let hasActiveNeighbor = false;
+    if (neighbors) {
+      for (const id of neighbors) {
+        if (activeSet.has(id)) {
+          hasActiveNeighbor = true;
+          break;
+        }
+      }
+    }
+    if (hasActiveNeighbor) remainingActive.push(node);
+    else bottomNodes.push(node);
+  }
+  bottomNodes.sort((a, b) => compare(a.label, b.label) || compare(a.id, b.id));
+
+  // Partition active nodes into connected components.
+  const remainingSet = new Set(remainingActive.map((node) => node.id));
+  const visited = new Set<string>();
+  const components: BlueprintNode[][] = [];
+  for (const seed of remainingActive) {
+    if (visited.has(seed.id)) continue;
+    const comp: BlueprintNode[] = [];
+    const queue = [seed.id];
+    visited.add(seed.id);
+    while (queue.length) {
+      const id = queue.shift()!;
+      const node = byId.get(id)!;
+      comp.push(node);
+      const neighbors = undirAdj.get(id);
+      if (!neighbors) continue;
+      for (const next of neighbors) {
+        if (remainingSet.has(next) && !visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    comp.sort((a, b) => compare(a.label, b.label) || compare(a.id, b.id));
+    components.push(comp);
+  }
+
+  type ComponentLayout = { start: BlueprintNode; columns: BlueprintNode[][]; maxRows: number; size: number };
+  const built: ComponentLayout[] = [];
+  const maxRowsTarget = Math.max(6, Math.min(10, Math.ceil(Math.sqrt(Math.max(1, remainingActive.length) * 2.2))));
+
+  for (const comp of components) {
+    const compSet = new Set(comp.map((node) => node.id));
+    const compOut = (id: string) => [...(outAdj.get(id) ?? [])].filter((next) => compSet.has(next));
+    const compIn = (id: string) => [...(inAdj.get(id) ?? [])].filter((prev) => compSet.has(prev));
+
+    const directedReach = (rootId: string) => {
+      const seen = new Set([rootId]);
+      const q = [rootId];
+      while (q.length) {
+        const cur = q.shift()!;
+        for (const next of compOut(cur)) {
+          if (!seen.has(next)) {
+            seen.add(next);
+            q.push(next);
+          }
+        }
+      }
+      return seen.size;
+    };
+
+    const start = [...comp].sort((a, b) => {
+      const aRoot = Number(a.route === "/");
+      const bRoot = Number(b.route === "/");
+      if (aRoot !== bRoot) return bRoot - aRoot;
+
+      const aIn = compIn(a.id).length;
+      const bIn = compIn(b.id).length;
+      const aOut = compOut(a.id).length;
+      const bOut = compOut(b.id).length;
+      const aEntry = Number(aIn === 0 && aOut > 0);
+      const bEntry = Number(bIn === 0 && bOut > 0);
+      if (aEntry !== bEntry) return bEntry - aEntry;
+
+      const reachDiff = directedReach(b.id) - directedReach(a.id);
+      if (reachDiff !== 0) return reachDiff;
+      if (bOut !== aOut) return bOut - aOut;
+      const degDiff = (bIn + bOut) - (aIn + aOut);
+      if (degDiff !== 0) return degDiff;
+      return compare(a.label, b.label) || compare(a.id, b.id);
+    })[0];
+
+    // Directed BFS layering from start; fallback undirected for reverse-only nodes.
+    const depth = new Map<string, number>([[start.id, 0]]);
+    const dirQueue = [start.id];
+    while (dirQueue.length) {
+      const cur = dirQueue.shift()!;
+      const d = depth.get(cur)!;
+      const outs = compOut(cur).sort((a, b) => {
+        const na = byId.get(a)!;
+        const nb = byId.get(b)!;
+        return compare(na.label, nb.label) || compare(na.id, nb.id);
+      });
+      for (const next of outs) {
+        if (!depth.has(next)) {
+          depth.set(next, d + 1);
+          dirQueue.push(next);
+        }
+      }
+    }
+    if (depth.size < comp.length) {
+      const undirQueue = [...depth.keys()];
+      while (undirQueue.length) {
+        const cur = undirQueue.shift()!;
+        const d = depth.get(cur)!;
+        const neighbors = [...(undirAdj.get(cur) ?? [])].filter((n) => compSet.has(n));
+        neighbors.sort((a, b) => {
+          const na = byId.get(a)!;
+          const nb = byId.get(b)!;
+          return compare(na.label, nb.label) || compare(na.id, nb.id);
+        });
+        for (const next of neighbors) {
+          if (!depth.has(next)) {
+            depth.set(next, d + 1);
+            undirQueue.push(next);
+          }
+        }
+      }
+    }
+
+    const maxDepth = Math.max(...depth.values());
+    const layers: BlueprintNode[][] = Array.from({ length: maxDepth + 1 }, () => []);
+    for (const node of comp) {
+      layers[depth.get(node.id) ?? 0].push(node);
+    }
+
+    // Center nodes that feed the next layer inside each layer for straight trunk lines.
+    for (let i = 0; i < layers.length - 1; i++) {
+      const nextIds = new Set(layers[i + 1].map((node) => node.id));
+      layers[i] = centerForwardNodes(layers[i], outAdj, nextIds);
+    }
+
+    // Deterministic crossing reduction: accept reorder only if crossings strictly decrease.
+    for (let sweep = 0; sweep < 4; sweep++) {
+      for (let i = 1; i < layers.length; i++) {
+        const before = countLayerCrossings(layers[i - 1], layers[i], undirAdj);
+        if (before === 0) continue;
+        const candidate = orderLayerByReference(layers[i], layers[i - 1], undirAdj);
+        const after = countLayerCrossings(layers[i - 1], candidate, undirAdj);
+        if (after < before) layers[i] = candidate;
+      }
+      for (let i = layers.length - 2; i >= 1; i--) {
+        const before = countLayerCrossings(layers[i], layers[i + 1], undirAdj);
+        if (before === 0) continue;
+        const candidate = orderLayerByReference(layers[i], layers[i + 1], undirAdj);
+        const after = countLayerCrossings(layers[i], candidate, undirAdj);
+        if (after < before) layers[i] = candidate;
+      }
+    }
+
+    // Split overly tall layers into balanced sub-columns so 40+ screen graphs stay readable.
+    const columns: BlueprintNode[][] = [];
+    for (const layer of layers) {
+      if (layer.length <= maxRowsTarget) {
+        columns.push(layer);
+        continue;
+      }
+      const subCols = Math.ceil(layer.length / maxRowsTarget);
+      const base = Math.floor(layer.length / subCols);
+      const rem = layer.length % subCols;
+      let offset = 0;
+      for (let c = 0; c < subCols; c++) {
+        const take = base + (c < rem ? 1 : 0);
+        columns.push(layer.slice(offset, offset + take));
+        offset += take;
+      }
+    }
+    const maxRows = Math.max(...columns.map((col) => col.length));
+    built.push({ start, columns, maxRows, size: comp.length });
+  }
+
+  built.sort((a, b) => b.size - a.size || compare(a.start.label, b.start.label) || compare(a.start.id, b.start.id));
+
+  const primaryMaxRows = built[0]?.maxRows ?? 0;
+  const rowGap = primaryMaxRows <= 4 ? 72 : primaryMaxRows <= 6 ? 44 : 28;
+  let maxMainWidth = 0;
+  for (const comp of built) {
+    const w = comp.columns.length * FLOW_CARD.width + Math.max(0, comp.columns.length - 1) * FLOW_COL_GAP;
+    if (w > maxMainWidth) maxMainWidth = w;
+  }
+
+  // Decide bottom grid dimensions before laying out so both sections can share total width cleanly.
+  let bottomCols = 0;
+  let bottomWidth = 0;
+  if (bottomNodes.length) {
+    if (built.length === 0) {
+      bottomCols = Math.max(1, Math.min(bottomNodes.length, Math.ceil(Math.sqrt(bottomNodes.length * 1.4))));
+    } else {
+      const targetWidth = Math.max(maxMainWidth, 3 * FLOW_CARD.width + 2 * FLOW_BOTTOM_GAP_X);
+      const maxPerRow = Math.max(1, Math.floor((targetWidth + FLOW_BOTTOM_GAP_X) / (FLOW_CARD.width + FLOW_BOTTOM_GAP_X)));
+      bottomCols = Math.min(bottomNodes.length, maxPerRow);
+    }
+    bottomWidth = bottomCols * FLOW_CARD.width + Math.max(0, bottomCols - 1) * FLOW_BOTTOM_GAP_X;
+  }
+
+  const contentWidth = Math.max(maxMainWidth, bottomWidth);
+  let cursorY = FLOW_TOP;
+
+  for (const comp of built) {
+    const compWidth = comp.columns.length * FLOW_CARD.width + Math.max(0, comp.columns.length - 1) * FLOW_COL_GAP;
+    const compHeight = comp.maxRows * FLOW_CARD.height + Math.max(0, comp.maxRows - 1) * rowGap;
+    const startX = FLOW_PADDING + (contentWidth - compWidth) / 2;
+    comp.columns.forEach((col, colIndex) => {
+      const colHeight = col.length * FLOW_CARD.height + Math.max(0, col.length - 1) * rowGap;
+      const x = startX + colIndex * (FLOW_CARD.width + FLOW_COL_GAP);
+      const colTop = cursorY + (compHeight - colHeight) / 2;
+      col.forEach((node, rowIndex) => {
+        placements.set(node.id, {
+          node,
+          x,
+          y: colTop + rowIndex * (FLOW_CARD.height + rowGap),
+          ...FLOW_CARD,
+        });
+      });
+    });
+    cursorY += compHeight + Math.max(rowGap, 48);
+  }
+
+  let contentBottom = built.length ? cursorY - Math.max(rowGap, 48) : FLOW_TOP;
+  if (bottomNodes.length) {
+    const bottomTop = built.length ? cursorY + 12 : FLOW_TOP;
+    const totalRows = Math.ceil(bottomNodes.length / bottomCols);
+    for (let r = 0; r < totalRows; r++) {
+      const slice = bottomNodes.slice(r * bottomCols, (r + 1) * bottomCols);
+      const rowWidth = slice.length * FLOW_CARD.width + Math.max(0, slice.length - 1) * FLOW_BOTTOM_GAP_X;
+      const startX = FLOW_PADDING + (contentWidth - rowWidth) / 2;
+      const y = bottomTop + r * (FLOW_CARD.height + FLOW_BOTTOM_GAP_Y);
+      slice.forEach((node, colIndex) => {
+        placements.set(node.id, {
+          node,
+          x: startX + colIndex * (FLOW_CARD.width + FLOW_BOTTOM_GAP_X),
+          y,
+          ...FLOW_CARD,
+        });
+      });
+    }
+    contentBottom = bottomTop + totalRows * FLOW_CARD.height + Math.max(0, totalRows - 1) * FLOW_BOTTOM_GAP_Y;
+  }
+
+  return {
+    groups,
+    placements,
+    width: FLOW_PADDING * 2 + contentWidth,
+    height: contentBottom + FLOW_PADDING,
+    startId: built[0]?.start.id,
+  };
+}
+
+export const FLOW_COL_STEP = FLOW_CARD.width + FLOW_COL_GAP;
+
+/** Spreads a flow layout over the canvas it has, cards unchanged. A map too big for the canvas is left alone. */
+export function spreadBlueprintFlow<T extends Size & { placements: Map<string, Placement> }>(layout: T, stage: Size): T & { colStep: number } {
+  const grow = (size: number, room: number, card: number) => {
+    const span = size - FLOW_PADDING * 2 - card;
+    // Just under the canvas size, so fitting it never shrinks the cards.
+    const target = Math.min(size * 2.2, room * 0.95);
+    return span > 0 && target > size ? (target - FLOW_PADDING * 2 - card) / span : 1;
+  };
+  const fits = layout.width <= stage.width * 0.95 && layout.height <= stage.height * 0.95;
+  const kx = fits ? grow(layout.width, stage.width, FLOW_CARD.width) : 1;
+  const ky = fits ? grow(layout.height, stage.height, FLOW_CARD.height) : 1;
+  const spread = (at: number, k: number) => FLOW_PADDING + (at - FLOW_PADDING) * k;
+  return {
+    ...layout,
+    placements: new Map([...layout.placements].map(([id, box]) => [id, { ...box, x: spread(box.x, kx), y: spread(box.y, ky) }])),
+    width: layout.width + (layout.width - FLOW_PADDING * 2 - FLOW_CARD.width) * (kx - 1),
+    height: layout.height + (layout.height - FLOW_PADDING * 2 - FLOW_CARD.height) * (ky - 1),
+    colStep: FLOW_COL_STEP * kx,
+  };
+}

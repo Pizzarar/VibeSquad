@@ -866,6 +866,52 @@ export function unlinkScreenMock(project: string, screenId: string, store: Store
   }
 }
 
+const chosenStorageKey = (project: string) => `vibesquad.wireframe.chosen.v1:${project}`;
+
+/** The version the owner picked per mock artifact (Make step). Bad or foreign data reads as nothing chosen. */
+export function loadChosenVersions(project: string, store: Store | null = defaultStore()): Record<string, number> {
+  if (!store || !project) return {};
+  try {
+    const raw = store.getItem(chosenStorageKey(project));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isObj(parsed) || parsed.v !== 1 || !isObj(parsed.chosen)) return {};
+    const out: Record<string, number> = {};
+    for (const [artifactId, version] of Object.entries(parsed.chosen)) {
+      if (MOCK_ARTIFACT_ID_RE.test(artifactId) && Number.isInteger(version) && (version as number) > 0) out[artifactId] = version as number;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Save (or with null, clear) the chosen version for one artifact. False = not saved. */
+export function saveChosenVersion(project: string, artifactId: string, version: number | null, store: Store | null = defaultStore()): boolean {
+  if (!store || !project || !MOCK_ARTIFACT_ID_RE.test(artifactId)) return false;
+  if (version !== null && (!Number.isInteger(version) || version < 1)) return false;
+  try {
+    const chosen = loadChosenVersions(project, store);
+    if (version === null) delete chosen[artifactId];
+    else chosen[artifactId] = version;
+    store.setItem(chosenStorageKey(project), JSON.stringify({ v: 1, chosen }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** What Implement drafts in the One Chat: which screen, which picked version and where its file is. The owner sends it. */
+export function buildRequestText(o: { screenName: string; screenId?: string; version: number; note?: string | null; file?: string; artifactId: string }): string {
+  return [
+    `Build this Wireframe mock into the real app: ${o.screenName}, version ${o.version}.`,
+    ...(o.note ? [`Last change: "${o.note}"`] : []),
+    ...(o.screenId ? [`Screen: ${o.screenId}`] : []),
+    `Mock: ${o.file ?? `${o.artifactId} v${o.version}`}`,
+    "Use the app's existing components, build it on a branch, and show me before and after. Do not merge it until I accept it.",
+  ].join("\n");
+}
+
 const seededStorageKey = (project: string) => `vibesquad.wireframe.seeded.v1:${project}`;
 
 export function loadSeededScreens(project: string, store: Store | null = defaultStore()): Record<string, true> {

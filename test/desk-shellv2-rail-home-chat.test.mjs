@@ -12,7 +12,7 @@ test("with no project selected the rail lists projects, offers New project, and 
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&view=home",
       contextOptions: { viewport: { width: 1600, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
     });
     const rail = page.getByRole("navigation", { name: "Projects", exact: true });
@@ -46,7 +46,7 @@ for (const [width, height] of [[1280, 720], [1600, 900]]) {
         const { page } = await openPage({
           url: baseUrl + `/?demo=1&riff=1&view=${view}`,
           contextOptions: { viewport: { width, height } },
-          initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+          initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
           routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
         });
         const area = page.locator("#shell-v2-overlord-chat textarea").first();
@@ -76,7 +76,7 @@ test("the Lead lane composer is not collapsed at 1600x900", { skip }, async t =>
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs",
       contextOptions: { viewport: { width: 1600, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
     });
     const area = page.locator(".shell-v2-center footer.composer textarea").first();
@@ -92,7 +92,7 @@ for (const [width, height] of [[1280, 720], [1600, 900]]) {
       const { page } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&crowd=1&team=vibesquad",
         contextOptions: { viewport: { width, height } },
-        initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+        initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
         routes: null,
         routeHandlers: [[/\/(api|__vibesquad)\//, route => {
           const path = new URL(route.request().url()).pathname;
@@ -126,23 +126,35 @@ test("rendered Decide surfaces agree: rail badge equals the Decide queue, Direct
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&view=decisions",
       contextOptions: { viewport: { width: 1600, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
-      routeHandlers: [["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+      routes: null,
+      routeHandlers: [
+        ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, localAccess: "owner" } })],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+      ],
     });
     const rail = page.getByRole("navigation", { name: "Projects", exact: true });
     await rail.waitFor();
     const badge = async () => Number((await rail.getByRole("link", { name: /^Decide/ }).locator(".shell-v2-rail-badge").textContent())?.trim() ?? NaN);
-    const inbox = page.getByTestId("boring-needs-you-count");
-    await inbox.waitFor({ timeout: 15_000 });
-    const total = Number((await inbox.textContent())?.trim());
+    const decideCount = page.getByTestId("one-decide-count");
+    await decideCount.waitFor({ timeout: 15_000 });
+    await page.waitForFunction(() => {
+      const txt = document.querySelector('[data-testid="one-decide-count"]')?.textContent?.trim() ?? "";
+      return /^[1-9]\d* asks? needs? you$/.test(txt);
+    }, null, { timeout: 15_000 });
+    const countText = (await decideCount.textContent())?.trim() ?? "";
+    const countMatch = countText.match(/^(\d+) asks? needs? you$/);
+    assert.ok(countMatch, `Decide count text matches expected format (got ${JSON.stringify(countText)})`);
+    const total = Number(countMatch[1]);
     assert.ok(total > 0, "demo has open decisions");
-    assert.equal(await badge(), total, "rail Decide badge equals the Decide queue count");
+    assert.equal(await badge(), total, "rail Decide badge equals the Decide total");
     // Open the project cockpit: Direction (this project's subset) never exceeds the portfolio total.
     await rail.locator("[data-rail-project]").first().click();
     await page.getByTestId("shell-v2-right-stack").waitFor({ timeout: 15_000 });
-    // B1: the project cockpit rail has no Decide link; per-project badges stay within the portfolio total.
-    assert.equal(await rail.getByRole("link", { name: /^Decide/ }).count(), 0, "cockpit rail has no Decide link");
-    const badges = await rail.locator(".shell-v2-rail-badge").allTextContents();
+    // One Decide: the project cockpit rail keeps the Decide link with the portfolio total; per-project badges stay within it.
+    assert.equal(await rail.getByRole("link", { name: /^Decide/ }).count(), 1, "cockpit rail shows the Decide link");
+    assert.equal(await badge(), total, "cockpit rail Decide badge equals the Decide total");
+    const badges = await rail.locator("[data-rail-project] .shell-v2-rail-badge").allTextContents();
     assert.ok(badges.reduce((sum, text) => sum + Number(text), 0) <= total, "project badges are within the Decide queue count");
     // Cockpit rail: round initials badges, one Settings in the whole page, the gear is the last rail control.
     const initialsText = await rail.locator('[data-testid="rail-initials"]').allTextContents();

@@ -30,6 +30,7 @@ const { BoringStationBar } = await vite.ssrLoadModule("/src/BoringStationBar.tsx
 const { boringActiveSelection, boringSidebarModel } = await vite.ssrLoadModule("/src/BoringAde.tsx");
 const { isCountedAttention, needsYouTotal } = await vite.ssrLoadModule("/src/attentionItems.ts");
 const { groupFeedBySquad } = await vite.ssrLoadModule("/src/BoringDecisionDesk.tsx");
+const { computeDecideCounts } = await vite.ssrLoadModule("/src/decideCounts.ts");
 const { buildDecisionPills, filterDecisionItems, visibleSquadIds } = await vite.ssrLoadModule("/src/decisionFilter.ts");
 
 const now = Date.parse("2026-12-19T00:00:00Z");
@@ -73,13 +74,14 @@ function shell(views, decisions) {
   const selection = boringActiveSelection({ ...selectionInput, mode: "decisions" });
   const focused = boringActiveSelection({ ...selectionInput, mode: "chat", agentId: "worker-unit-4-19" });
   const inbox = { views, rows, now, logs: [] };
+  const decideCounts = computeDecideCounts({ decisions, views, folders: [], chatOffersByProject: new Map(), decisionsKnown: true });
   return {
     rows, pending, models, pills, feed, focused,
-    home: render(BoringHome, { owner: "Owner", views, folders: [], attention: pending, decisions, now, projectModel: boringSidebarModel, renderDirection: () => null }),
+    home: render(BoringHome, { owner: "Owner", views, folders: [], attention: pending, decisions, decideCount: decideCounts.total, now, projectModel: boringSidebarModel, renderDirection: () => null }),
     collapsed: render(BoringInbox, inbox),
     expanded: render(BoringInbox, { ...inbox, showEveryRow: true }),
     station: render(BoringStationBar, {
-      selection, crumbs: [], projects, attentionCount: pending.length + decisions.length,
+      selection, crumbs: [], projects, attentionCount: decideCounts.total,
       attentionError: pending.some(({ item }) => item.kind === "error"),
     }),
   };
@@ -111,14 +113,14 @@ test("100 units keep Home, Decide, Needs you and project badges in agreement", (
   assert.match(result.collapsed, /Done recently · 8/);
   const [homeDecide] = result.home.match(/<section[^>]+aria-labelledby="home-decide"[\s\S]*?<\/section>/) ?? [];
   assert.ok(homeDecide, "Home shows a Decide section");
-  assert.match(homeDecide, /title="Open items">90</);
+  assert.match(homeDecide, /title="Open items">10</);
   assert.equal(matches(homeDecide, /class="home-row-link"/g), 5);
-  assert.match(homeDecide, /85 more in Decide/);
-  assert.match(result.station, /aria-label="Decide, 90 open" aria-current="page"/);
-  assert.match(result.station, /data-testid="boring-decisions-nav-count"[^>]+data-tone="error">· 90</);
+  assert.match(homeDecide, /5 more in Decide/);
+  assert.match(result.station, /aria-label="Decide, 10 open" aria-current="page"/);
+  assert.match(result.station, /data-testid="boring-decisions-nav-count"[^>]+data-tone="error">· 10</);
 
   const withoutError = shell(views.slice(0, 4), decisions.filter(item => item.squad !== "project-4"));
-  assert.match(withoutError.station, /data-testid="boring-decisions-nav-count"[^>]+data-tone="attention">· 72</);
+  assert.match(withoutError.station, /data-testid="boring-decisions-nav-count"[^>]+data-tone="attention">· 8</);
 });
 
 test("ten warm 100-unit derivation and SSR passes fit a generous 2s budget", (t) => {
@@ -165,6 +167,7 @@ for (const [label, status, fields, attention, active] of [
     assert.equal(model.projectErr, active);
     assert.equal(result.pending.length, active ? 3 : 0);
     assert.equal(matches(result.home, /data-status="error">Error</g), active ? 3 : 0);
-    assert.equal(matches(result.home, /data-status="error" aria-label="3 need you in Project"/g), active ? 1 : 0);
+    // One Decide R2: Home project card "need you" badge matches Decide counts (0 when no decisions/proposals), not errored agents.
+    assert.equal(matches(result.home, /home-attention/g), 0);
   });
 }

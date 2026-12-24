@@ -161,7 +161,7 @@ async function newDeskPage(t, context) {
 async function openDesk({ theme, width, height, dpr = 1, fresh = false }, t) {
   const context = await newDeskContext(t, { viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme });
   await bstep("openDesk: context.addInitScript", () => context.addInitScript(HISTORY_WRAP), t);
-  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`), t);
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`), t);
   const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
@@ -335,10 +335,10 @@ for (const cfg of [
       // 1. Explicit Decision Desk route + sidebar badge + URL agreement
       assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions", "explicit Decision Desk route keeps ?view=decisions");
       assert.deepEqual(await page.evaluate(() => window.__urls.filter((u) => new URLSearchParams(u).get("team"))), [], "m3: landing never writes ?team= before the Desk");
-      assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${12 + await page.getByTestId("boring-needs-you-item").count()}`);
-      assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "12 open · 9 here · 3 off-screen");
+      assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 12");
+      assert.equal(await page.locator('[data-testid="one-decide-count"]').textContent(), "12 asks need you");
 
-      // 2. Live status strip: every lane line visible without leaving the page
+      // 2. Live status strip: folded under More on One Decide, every lane line present without leaving the page
       const stripLines = await page.locator('[data-testid="boring-decision-strip"] .boring-decision-strip-line').count();
       assert.ok(stripLines >= 3, `status strip shows all lanes (found ${stripLines})`);
       assert.equal(await page.locator('[data-testid="boring-decision-inferred-ny-00000000000000000006"]').textContent(), "inferred");
@@ -395,8 +395,9 @@ for (const cfg of [
             ["ny-00000000000000000003", "reply", "45000"],
           ],
         );
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${9 + await page.getByTestId("boring-needs-you-item").count()}`);
-        assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "9 open · 6 here · 3 off-screen");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 9");
+        assert.equal(await page.locator('[data-testid="one-decide-count"]').textContent(), "9 asks need you");
+        assert.equal(await page.locator('[data-testid="boring-decision-offscreen"] .boring-decision-offscreen-row').count(), 3);
         const stripText = await page.locator('[data-testid="boring-decision-strip"]').textContent();
         assert.match(stripText, /Answered: alt:0/, "status strip updated with latest lane event");
 
@@ -432,7 +433,7 @@ for (const cfg of [
         await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
         await page.waitForTimeout(500);
         assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions");
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${9 + await page.getByTestId("boring-needs-you-item").count()}`);
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 9");
       }
 
       assert.deepEqual(errs, [], `zero pageerrors: ${errs.join("; ")}`);
@@ -446,7 +447,7 @@ test("D4 UX R37 M2: with 20+ lanes the strip folds quiet lanes and a decision ca
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
   const context = await newDeskContext(t, { viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, colorScheme: "dark" });
-  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"dark"})); }catch{}`), t);
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"dark"})); }catch{}`), t);
   const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
@@ -454,20 +455,19 @@ test("D4 UX R37 M2: with 20+ lanes the strip folds quiet lanes and a decision ca
     await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&lanes=24&view=decisions`, { waitUntil: "domcontentloaded" }), t);
     await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
     await page.waitForTimeout(800);
+    // One Decide folds Live status under More so decision cards stay above the fold.
+    const aboveBefore = await page.evaluate(() => {
+      const barEl = document.querySelector('[data-testid="boring-decision-bar"]');
+      const bar = barEl ? barEl.getBoundingClientRect() : { top: innerHeight, bottom: innerHeight };
+      const cards = [...document.querySelectorAll(".boring-decision-card")].map((c) => c.getBoundingClientRect());
+      return cards.filter((r) => r.top >= 0 && r.bottom <= bar.top).length;
+    });
+    assert.ok(aboveBefore >= 1, `at least 1 decision card above the fold (got ${aboveBefore})`);
+    await page.locator('[data-testid="decide-more-fold"] > summary').click();
     const quietBtn = page.locator('[data-testid^="boring-decision-strip-quiet-"]').first();
     assert.ok(await quietBtn.count(), "a +N quiet fold exists");
     const m = /^\+(\d+) quiet$/.exec((await quietBtn.textContent()).trim());
     assert.ok(m && Number(m[1]) >= 20, `at least 20 idle lanes are folded (got ${m?.[0]})`);
-    const geo = await page.evaluate(() => {
-      const strip = document.querySelector('[data-testid="boring-decision-strip"]').getBoundingClientRect();
-      // The batch box only exists once an answer is queued (needs-collapse rule): with none, the fold is the viewport bottom.
-      const barEl = document.querySelector('[data-testid="boring-decision-bar"]');
-      const bar = barEl ? barEl.getBoundingClientRect() : { top: innerHeight, bottom: innerHeight };
-      const cards = [...document.querySelectorAll(".boring-decision-card")].map((c) => c.getBoundingClientRect());
-      return { stripBottom: strip.bottom, barTop: bar.top, innerHeight, above: cards.filter((r) => r.top >= 0 && r.bottom <= bar.top).length };
-    });
-    assert.ok(geo.stripBottom < geo.innerHeight, `strip bottom ${geo.stripBottom} is above innerHeight ${geo.innerHeight}`);
-    assert.ok(geo.above >= 1, `at least 1 decision card above the fold (got ${geo.above})`);
     await page.screenshot({ path: path.join(SHOTS_DIR, "lanes-24-1920.png"), fullPage: false });
     const before = await page.locator('[data-testid="boring-decision-strip"] .boring-decision-strip-line').count();
     await quietBtn.click();
@@ -480,19 +480,21 @@ test("D4 UX R37 M2: with 20+ lanes the strip folds quiet lanes and a decision ca
   }
 });
 
-test("D4 UX R37 M2: at 3200 wide the strip sits in a right rail beside the feed", { timeout: 240_000 }, async (t) => {
+test("D4 UX R37 M2: at 3200 wide One Decide keeps Live status folded under More below the feed", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
   const { context, page } = await openDesk({ theme: "dark", width: 3200, height: 1800, dpr: 1 }, t);
   try {
+    const fold = page.getByTestId("decide-more-fold");
+    assert.equal(await fold.evaluate((el) => el.open), false, "More fold starts closed on One Decide");
+    await fold.locator("summary").click();
     const g = await page.evaluate(() => {
       const strip = document.querySelector('[data-testid="boring-decision-strip"]').getBoundingClientRect();
       const feed = document.querySelector('[data-testid="boring-decision-feed"]').getBoundingClientRect();
-      const w = document.querySelector(".boring-decision-wrap"), d = document.querySelector(".boring-decision-desk");
-      return { stripLeft: strip.left, feedRight: feed.right, stripTop: strip.top, feedTop: feed.top, wrapW: w.clientWidth, cont: getComputedStyle(w).containerType, disp: getComputedStyle(d).display, deskW: d.clientWidth };
+      return { stripTop: strip.top, feedBottom: feed.bottom, sw: document.documentElement.scrollWidth, iw: window.innerWidth };
     });
-    assert.ok(g.stripLeft >= g.feedRight, `strip is right of the feed ${JSON.stringify(g)}`);
-    assert.ok(Math.abs(g.stripTop - g.feedTop) < 40, "strip and feed start at the same height");
+    assert.ok(g.stripTop >= g.feedBottom - 1, `strip sits below feed inside More ${JSON.stringify(g)}`);
+    assert.ok(g.sw <= g.iw, `no horizontal overflow at 3200 (${g.sw} <= ${g.iw})`);
   } finally {
     await closeContext(context);
   }
@@ -503,7 +505,7 @@ test("D4 r3 (R38 m1): a fresh ?view=decisions load never writes ?team= (no flash
   resetBackend();
   const context = await newDeskContext(t, { viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, colorScheme: "dark" });
   await bstep("openDesk: context.addInitScript", () => context.addInitScript(HISTORY_WRAP), t);
-  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`), t);
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`), t);
   const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
@@ -583,7 +585,7 @@ for (const cfg of [
     if (unavailable) { t.skip(unavailable); return; }
     resetBackend();
     const context = await newDeskContext(t, { viewport: { width: cfg.width, height: cfg.height }, deviceScaleFactor: cfg.dpr, colorScheme: cfg.theme });
-    await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${cfg.theme}"})); }catch{}`), t);
+    await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${cfg.theme}"})); }catch{}`), t);
     const page = await newDeskPage(t, context);
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
@@ -591,6 +593,17 @@ for (const cfg of [
       await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&lanes=24&view=decisions`, { waitUntil: "domcontentloaded" }), t);
       await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
       await page.waitForTimeout(700);
+      // Measure landing fold before expanding More below Waiting in chat / Blocked work (which scrolls the page down).
+      const landingCardsAbove = await page.evaluate(() => {
+        const barEl = document.querySelector('[data-testid="boring-decision-bar"]');
+        const barTop = barEl ? barEl.getBoundingClientRect().top : innerHeight;
+        return [...document.querySelectorAll(".boring-decision-card")]
+          .map((c) => c.getBoundingClientRect())
+          .filter((r) => r.top >= 0 && r.bottom <= barTop).length;
+      });
+      // One Decide folds Live status under More (no is-wide right rail); open More to inspect the stacked strip.
+      await page.locator('[data-testid="decide-more-fold"] > summary').click();
+      await page.waitForTimeout(150);
 
       const g = await page.evaluate(() => {
         const desk = document.querySelector('[data-testid="boring-decision-desk"]');
@@ -662,72 +675,15 @@ for (const cfg of [
         };
       });
 
-      assert.equal(g.isWide, cfg.wide, `is-wide class matches viewport (${cfg.width})`);
+      assert.equal(g.isWide, false, `One Decide keeps single-column stacked layout (no is-wide right rail at ${cfg.width})`);
       assert.equal(g.domOrderOk, true, "P2b m1: DOM order is feed -> off-screen -> strip");
       assert.ok(
         g.tabOrder.lastFeed >= 0 && g.tabOrder.lastFeed < g.tabOrder.firstOff && g.tabOrder.lastOff < g.tabOrder.firstStrip,
         `P2b m1: Tab focus order is feed -> off-screen -> strip (${JSON.stringify(g.tabOrder)})`,
       );
-      assert.ok(g.cardsAbove >= 1, `at least 1 decision card sits above the send bar (got ${g.cardsAbove})`);
+      assert.ok(landingCardsAbove >= 1, `at least 1 decision card sits above the send bar (got ${landingCardsAbove})`);
 
-      if (cfg.wide) {
-        assert.ok(g.strip.left >= g.feed.right, `wide rail sits right of feed (${JSON.stringify(g)})`);
-        assert.ok(Math.abs(g.strip.top - g.feed.top) < 40, "wide rail aligns with top of feed");
-        assert.equal(g.fade.present, false, "P2b r2 L1: no strip fade element in wide mode");
-        {
-          const gaps = g.dots.map((d) => d.gap), hs = g.dots.map((d) => d.h);
-          assert.ok(Math.min(...gaps) >= 0, `P2b r3: status dot never overlaps lane name (min gap ${Math.min(...gaps)})`);
-          assert.ok(Math.max(...hs) - Math.min(...hs) <= 1, `P2b r3: rail lines uniform height (${Math.min(...hs)}..${Math.max(...hs)}) ${JSON.stringify(g.dots.map((d) => d.dbg))}`);
-          assert.ok(g.dots.every((d) => !d.codeWrap), "P2b r3: code chips do not wrap");
-          console.log(`P2b r3 ${cfg.name}: minDotNameGap=${Math.min(...gaps)} lineH=${Math.min(...hs)}..${Math.max(...hs)}`);
-        }
-        {
-          const stL = g.cols.map((c) => c.st), evL = g.cols.map((c) => c.ev);
-          assert.ok(g.cols.length >= 10, `rail has many lines (${g.cols.length})`);
-          assert.ok(Math.max(...stL) - Math.min(...stL) <= 1, `P2b r2 m1: state column left edges equal (spread ${Math.max(...stL) - Math.min(...stL)})`);
-          assert.ok(Math.max(...evL) - Math.min(...evL) <= 1, `P2b r2 m1: event column left edges equal (spread ${Math.max(...evL) - Math.min(...evL)})`);
-          console.log(`P2b r2 ${cfg.name}: lines=${g.cols.length} stateSpread=${Math.max(...stL) - Math.min(...stL)} eventSpread=${Math.max(...evL) - Math.min(...evL)} state@${stL[0]} event@${evL[0]} truncated=${g.eventTrunc.length} widths=${g.widths}`);
-        }
-        if (cfg.checkWideRail) {
-          const q = page.locator('[data-testid^="boring-decision-strip-quiet-"]').first();
-          if (await q.count()) {
-            await q.click();
-            await page.waitForTimeout(150);
-            const t2 = await page.evaluate(() => {
-              const ls = [...document.querySelectorAll(".boring-decision-strip-line")];
-              const st = ls.map((l) => l.querySelector(".boring-decision-strip-state").getBoundingClientRect().left);
-              const ev = ls.map((l) => l.querySelector(".boring-decision-strip-event").getBoundingClientRect().left);
-              const tr = [...document.querySelectorAll(".boring-decision-strip-event > span:last-child")].filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent);
-              return { n: ls.length, st: Math.max(...st) - Math.min(...st), ev: Math.max(...ev) - Math.min(...ev), tr };
-            });
-            console.log(`P2b r2 ${cfg.name} quiet open: ${JSON.stringify({ n: t2.n, st: t2.st, ev: t2.ev, trunc: t2.tr.length })}`);
-            assert.ok(t2.st <= 1 && t2.ev <= 1, `columns aligned with quiet fold open (${JSON.stringify(t2)})`);
-            assert.deepEqual(t2.tr, [], "0 event texts truncated at 3200 with quiet fold open");
-          }
-        }
-        if (cfg.check1920Events) {
-          const r39Named = [
-            "Decision Desk approved",
-            "Merged U1+U2",
-            "Shipped D2 owner-only",
-            "Standardized PNG compression",
-          ];
-          for (const needle of r39Named) {
-            const ev = g.eventSpans.find((e) => e.text.includes(needle));
-            assert.ok(ev, `P2b m3: expected R39 event line containing "${needle}"`);
-            assert.ok(ev.scrollW <= ev.clientW + 1, `P2b m3: event text "${ev.text}" should not truncate at 1920 (scrollW=${ev.scrollW}, clientW=${ev.clientW})`);
-          }
-        }
-        if (cfg.checkWideRail) {
-          assert.ok(g.strip.width > 580, `m2: rail width at 3200@1.2 must exceed 580px (got ${g.strip.width})`);
-          assert.ok(g.feed.width >= 600 && g.feed.width <= 1200, `m2: feed keeps a readable measure (got ${g.feed.width})`);
-          const tracked = g.eventSpans.filter((e) => e.text.includes("Nightly build green") || e.text.includes("Standardized PNG compression"));
-          assert.ok(tracked.length >= 2, "expected demo event lines present");
-          for (const ev of tracked) {
-            assert.ok(ev.scrollW <= ev.clientW + 1, `m2: event text "${ev.text}" should not truncate at 3200 (scrollW=${ev.scrollW}, clientW=${ev.clientW})`);
-          }
-        }
-      } else {
+      {
         const cap = Math.min(320, Math.round(g.innerHeight * 0.35)) + 2;
         assert.ok(g.feed.bottom <= g.off.top + 1, `P2b m1: feed precedes off-screen in stacked layout (feed.bottom=${g.feed.bottom}, off.top=${g.off.top})`);
         assert.ok(g.off.bottom <= g.strip.top + 1, `P2b m1: off-screen precedes strip in stacked layout (off.bottom=${g.off.bottom}, strip.top=${g.strip.top})`);

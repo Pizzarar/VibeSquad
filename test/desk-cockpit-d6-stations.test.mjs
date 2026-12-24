@@ -7,9 +7,10 @@ import { getStations, registerStation } from "../src/stations/index.ts";
 import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 test("station catalog and body registry keep the mock order and support replacing a descriptor by id", () => {
-  assert.deepEqual(stationTabs.map(tab => tab.n).sort((a, b) => a - b), [...Array(17).keys()]);
-  assert.equal(new Set(stationTabs.map(tab => tab.id)).size, 17);
-  assert.deepEqual(stationTabs.slice(0, 4).map(tab => tab.id), ["try", "direction", "timeline", "storybook"]);
+  // Direction queue (n: 15) was removed in One Decide (cd0d8d5cc): Decide is the one place for asks.
+  assert.deepEqual(stationTabs.map(tab => tab.n).sort((a, b) => a - b), [...Array(15).keys(), 16]);
+  assert.equal(new Set(stationTabs.map(tab => tab.id)).size, 16);
+  assert.deepEqual(stationTabs.slice(0, 4).map(tab => tab.id), ["try", "timeline", "storybook", "blueprint"]);
   const descriptor = { ...stationTabs.find(tab => tab.id === "wireframe"), Body: () => null };
   registerStation({ ...stationTabs.find(tab => tab.id === "usage"), Body: () => null });
   registerStation(descriptor);
@@ -37,7 +38,7 @@ test("station takeover keeps attention (no Promise track column), labels concept
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
       defaultTimeout: 8_000,
     });
@@ -48,16 +49,17 @@ test("station takeover keeps attention (no Promise track column), labels concept
       return [parseFloat(style.paddingInlineStart), parseFloat(style.paddingInlineEnd)];
     });
     assert.ok(insets.every(inset => inset >= 4), "The station strip keeps its minimum safe-area padding");
-    assert.equal(await strip.getByRole("button").count(), 17);
+    assert.equal(await strip.getByRole("button").count(), 16);
     assert.equal(await strip.getByRole("button", { name: /, Next$/ }).count(), 0);
     const panel = page.getByTestId("shell-v2-station-panel");
-    const attention = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }); // the one Needs-you lives in the rail
+    const decideBtn = page.getByTestId("shell-v2-decide-open"); // One Decide: header Decide button replaces the rail's Needs you
     const monitor = page.locator(".shell-v2-center");
     const usage = strip.getByRole("button", { name: "Usage", exact: true });
     await usage.click();
     await panel.getByText("Live", { exact: true }).waitFor();
     assert.equal(await page.getByTestId("shell-v2-track").count(), 0, "no Promise track column (removed 12-22; its list is Timeline's Coming)");
-    assert.equal(await attention.isVisible(), true);
+    assert.equal(await decideBtn.isVisible(), true);
+    assert.equal(await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Needs you" }).count(), 0);
     assert.equal(await monitor.isVisible(), false);
     for (const name of ["Playtest", "Phone play", "Dial Room", "Soundboard"]) {
       await strip.getByRole("button", { name, exact: true }).click();
@@ -86,10 +88,14 @@ test("station takeover keeps attention (no Promise track column), labels concept
     assert.match(text, /Looking at: Concept: coming later/);
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
+    // df03b2ba3 made Try a panel-opening tab off-cockpit (tryOpensPanel = !cockpit || skinOn): Escape leaves no tab pressed
+    // and returns focus to the station tab that was open (Soundboard).
     const tryTab = strip.getByRole("button", { name: "Try", exact: true });
-    assert.equal(await tryTab.getAttribute("aria-pressed"), "true");
-    // Try must get focus and then HOLD it past focusOneChat's 1.5s window, so a late tick that steals it back is caught.
-    await tryTab.evaluate(node => new Promise(resolve => {
+    const soundTab = strip.getByRole("button", { name: "Soundboard", exact: true });
+    assert.equal(await tryTab.getAttribute("aria-pressed"), "false");
+    assert.equal(await soundTab.getAttribute("aria-pressed"), "false");
+    // The restored tab must get focus and then HOLD it past focusOneChat's 1.5s window, so a late tick that steals it back is caught.
+    await soundTab.evaluate(node => new Promise(resolve => {
       const start = Date.now();
       let since = 0;
       const check = () => {
@@ -100,7 +106,7 @@ test("station takeover keeps attention (no Promise track column), labels concept
       };
       check();
     }));
-    assert.equal(await tryTab.evaluate(node => document.activeElement === node), true);
+    assert.equal(await soundTab.evaluate(node => document.activeElement === node), true);
 
     // Resize the strip itself to the narrowest desktop fallback. A real phone uses PhoneCockpit.
     await strip.evaluate(node => { node.style.width = "320px"; node.style.boxSizing = "border-box"; });
@@ -134,7 +140,7 @@ test("project cockpit stations replace the Build workspace beneath the station s
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })]],
       defaultTimeout: 8_000,
     });
@@ -179,7 +185,7 @@ test("registered Release station renders display-only: no send/ask/hit controls 
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
         ["**/__vibesquad/log**", route => route.fulfill({ json: [{ ts: "2026-12-21T01:00:00Z", agent: "x", lane: "", type: "done", text: "release FAIL 3/3/0 abc1234" }, { ts: "2026-12-21T00:00:00Z", agent: "x", lane: "", type: "done", text: "release malformed ???" }] })],

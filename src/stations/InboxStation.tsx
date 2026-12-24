@@ -178,7 +178,8 @@ export function InboxStationBody({ project }: { project: string; screenId?: stri
         await triageInbox({
           action: "update",
           cardId: item.id,
-          patch: { parkedAt: nextParked ? new Date().toISOString() : undefined },
+          // The server stamps a park itself. Unpark clears the stamp only: "accepted" would also approve the item.
+          patch: nextParked ? { status: "parked" } : { status: "parked", parkedAt: null },
         });
       } catch (err) {
         rollbackKey(setParkedMap, item.id, prevHad, prevVal);

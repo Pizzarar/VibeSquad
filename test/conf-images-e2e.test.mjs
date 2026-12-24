@@ -72,7 +72,7 @@ for (const phone of [false, true]) {
     try {
       const theme = phone ? "dark" : "light";
       await context.addInitScript(theme => {
-        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
       }, theme);
       const page = await context.newPage();

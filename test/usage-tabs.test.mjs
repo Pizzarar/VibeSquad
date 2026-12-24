@@ -89,7 +89,7 @@ async function newPage({ phone = false } = {}) {
     if (u.includes("/providers/usage") && !u.includes("review") && !u.includes("export")) return r.fulfill({ contentType: "application/json", body: FIXTURE });
     return r.fulfill({ contentType: "application/json", body: "{}" });
   });
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); }catch{}`);
   const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));

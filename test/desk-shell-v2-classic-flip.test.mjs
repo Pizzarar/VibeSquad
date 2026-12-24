@@ -13,13 +13,12 @@ test("Back to Classic keeps the loaded chat and hands off keyboard focus", { ski
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     for (const [width, height] of [[1440, 900], [1280, 720], [1920, 1080]]) {
       const { page, context } = await openPage({
-        url: baseUrl + "/?demo=1&riff=1",
+        url: baseUrl + "/?demo=1&riff=1&agent=demo-aud",
         contextOptions: { viewport: { width, height }, colorScheme: "light" },
-        initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+        initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       });
       const id = name => page.getByTestId(name);
       await id("shell-v2-workspace").waitFor();
-      await page.keyboard.press("Control+j");
       const chat = id("boring-chat-column");
       const timeline = chat.locator(".timeline");
       await timeline.waitFor();

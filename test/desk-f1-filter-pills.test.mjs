@@ -206,13 +206,13 @@ test("F1 source contracts: BoringAde passes allViews+folders, CSS scoped to .bor
   const dd = readSrc("BoringDecisionDesk.tsx");
   const css = readSrc("boring.css");
   assert.match(ade, /useDecisionScope\(allViews, folders, shownDecisionProject\)/);
-  assert.match(ade, /const localDecideCount = pendingAttention\.length \+ decisionScope\.portfolioItems\.length/);
-  assert.match(ade, /const decideCount = shellV2 \? decideBadgeCount\(publishedAttention, shellProject\?\.id \?\? null, localDecideCount\) : localDecideCount/);
+  assert.match(ade, /const localDecideCounts = computeDecideCounts\(\{/);
+  assert.match(ade, /const decideCount = shellV2 \? decideBadgeCount\(publishedAttention, shellProject\?\.id \?\? null, localDecideCounts\.total\) : localDecideCounts\.total/);
   assert.match(ade, /attentionCount=\{decideCount\}/);
   assert.match(ade, /const awakeViews = filterAwakeViews\(allViews, folders\);/);
   assert.match(ade, /const inboxRows = shownDecisionProject \? withoutDecisionAskers\(decisionScope.visibleItems\) : portfolioAttention;/);
-  assert.match(ade, /attention={<BoringInbox views=\{awakeViews\} rows=\{inboxRows\}/);
-  assert.match(ade, /<BoringDecisionDesk views=\{allViews\} scope=\{decisionScope\}/);
+  assert.match(ade, /doneSlot=\{<BoringInbox views=\{awakeViews\} rows=\{inboxRows\}[^>]*doneOnly \/>\}/);
+  assert.match(ade, /<BoringDecisionDesk views=\{allViews\} folders=\{folders\} scope=\{decisionScope\}/);
   assert.match(dd, /export const DECISION_LEANS_OPT_IN = true;/);
   assert.match(dd, /data-testid="boring-decision-pills"/);
   assert.match(dd, /data-testid="boring-decision-preset-active"/);
@@ -220,7 +220,7 @@ test("F1 source contracts: BoringAde passes allViews+folders, CSS scoped to .bor
   assert.match(dd, /data-testid="boring-decision-pills-on-hold"/);
   assert.match(dd, /data-testid="boring-decision-empty-show-all"/);
   assert.match(dd, />Asleep<\/span>/);
-  assert.match(dd, /aria-label=\{hiddenCount > 0 \? `\$\{p\.squadName\}, \$\{p\.openCount\} open, \$\{hiddenCount\} staged hidden` : `\$\{p\.squadName\}, \$\{p\.openCount\} open`\}/);
+  assert.match(dd, /aria-label=\{hiddenCount > 0 \? `\$\{p\.squadName\}, \$\{asleepPillCount\} open, \$\{hiddenCount\} staged hidden` : `\$\{p\.squadName\}, \$\{asleepPillCount\} open`\}/);
   assert.match(dd, /hiddenStagedLabel\.suffix/);
   assert.match(dd, /data-testid=\{`boring-decision-pill-staged-dot-\$\{p\.squadId\}`\}/);
 

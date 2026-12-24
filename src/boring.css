@@ -2505,6 +2505,7 @@ html[data-vibe="boring"] .boring-decision-decides {
   font-size: 13px;
   line-height: 18px;
   color: var(--text-2);
+  overflow-wrap: anywhere;
 }
 html[data-vibe="boring"] .boring-decision-decides-label {
   font-weight: 600;
@@ -2621,6 +2622,7 @@ html[data-vibe="boring"] .boring-decision-notice-dock { flex: none; position: re
   border-block-start: 1px solid var(--border); background: var(--surface-1); }
 html[data-vibe="boring"] .boring-decision-notice-dock .boring-decision-notices { margin: 0; }
 html[data-vibe="boring"] .boring-main > .boring-decision-notice-dock { padding-block-end: max(6px, env(safe-area-inset-bottom)); }
+html[data-vibe="boring"] .boring-decision-notice-head { display: none; }
 
 /* Off-screen strip */
 html[data-vibe="boring"] .boring-decision-offscreen {
@@ -2647,6 +2649,10 @@ html[data-vibe="boring"] .boring-decision-offscreen-row.staged {
   border-color: var(--accent);
   border-left-color: var(--accent);
 }
+html[data-vibe="boring"] .boring-decision-offscreen-row.is-neutral {
+  border-left: 1px solid var(--border);
+  background: var(--surface-2);
+}
 html[data-vibe="boring"] .boring-decision-offscreen-main {
   display: flex;
   flex-direction: column;
@@ -2663,6 +2669,13 @@ html[data-vibe="boring"] .boring-decision-offscreen-actions {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+html[data-vibe="boring"] .boring-decision-offscreen-row .boring-decision-ask {
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"] .boring-decision-offscreen-row[data-row-type="held"] .boring-decision-offscreen-actions {
+  max-width: 65%;
+  min-width: 0;
 }
 
 /* Sticky Send bar */
@@ -2704,8 +2717,11 @@ html[data-vibe="boring"] .boring-decision-banner-line.is-err::before { content: 
 html[data-vibe="boring"] .boring-decision-bar-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  flex-shrink: 0;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
 }
 html[data-vibe="boring"] .boring-decision-leans-btn,
 html[data-vibe="boring"] .boring-decision-undo-btn {
@@ -2728,6 +2744,8 @@ html[data-vibe="boring"] .boring-decision-send-btn {
   background: var(--accent);
   color: var(--on-accent);
   font: 700 13px/18px var(--sans);
+  min-width: 0;
+  max-width: 100%;
   font-variant-numeric: tabular-nums;
   min-width: 158px;
   cursor: pointer;
@@ -2999,7 +3017,35 @@ html[data-vibe="boring"] .boring-decision-need-look:hover { background: var(--su
 html[data-vibe="boring"] .boring-decision-need-look:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 html[data-vibe="boring"] .boring-decision-card:focus { outline: none; }
 html[data-vibe="boring"] .boring-decision-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-html[data-vibe="boring"] .boring-decision-card.is-flash { border-color: var(--st-attn); box-shadow: 0 0 0 2px var(--st-attn); transition: box-shadow 0.25s ease, border-color 0.25s ease; }
+html[data-vibe="boring"] .boring-decision-card.is-flash,
+html[data-vibe="boring"] .boring-decision-squad-group.is-flash,
+html[data-vibe="boring"] .boring-decision-card[data-targeted="true"],
+html[data-vibe="boring"] .boring-decision-offscreen-row[data-targeted="true"],
+html[data-vibe="boring"] .boring-proposals-waiting-row[data-targeted="true"],
+html[data-vibe="boring"] .boring-decision-stopped-link[data-targeted="true"] { border-color: var(--st-attn); box-shadow: 0 0 0 2px var(--st-attn); transition: box-shadow 0.25s ease, border-color 0.25s ease; }
+
+/* One Decide page */
+html[data-vibe="boring"] .boring-one-decide-title-row { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; width: 100%; }
+html[data-vibe="boring"] .boring-one-decide-title { margin: 0; font-size: 22px; font-weight: 800; color: var(--text-1); }
+html[data-vibe="boring"] .boring-one-decide-count { font-size: 15px; font-weight: 700; color: var(--st-attn); }
+html[data-vibe="boring"] .boring-one-decide-count.is-zero { color: var(--text-3); }
+html[data-vibe="boring"] .boring-one-decide-actions { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+html[data-vibe="boring"] .boring-one-decide-updated { font-size: 12px; color: var(--text-3); }
+html[data-vibe="boring"] .boring-one-decide-scope { font-size: 13px; color: var(--text-2); margin: 4px 0 12px; }
+html[data-vibe="boring"] .boring-decision-tag.is-chat { font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--st-done) 40%, transparent); color: var(--st-done); }
+html[data-vibe="boring"] .boring-chat-ask-card { border-color: color-mix(in srgb, var(--st-done) 35%, var(--border)); }
+html[data-vibe="boring"] .boring-decision-choice-tag.is-alt { color: var(--text-3); }
+html[data-vibe="boring"] .boring-decision-more-fold { margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-1); padding: 10px 14px; }
+html[data-vibe="boring"] .boring-decision-more-summary { cursor: pointer; font-size: 13px; color: var(--text-2); font-weight: 600; }
+html[data-vibe="boring"] .boring-decision-more-content { margin-top: 12px; display: flex; flex-direction: column; gap: 14px; }
+html[data-vibe="boring"] .boring-decision-stopped-fold { margin-top: 8px; border: 1px dashed var(--border); border-radius: 10px; padding: 10px 14px; color: var(--text-3); }
+html[data-vibe="boring"] .boring-decision-stopped-summary { cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px; }
+html[data-vibe="boring"] .boring-decision-stopped-meta { margin-left: auto; font-size: 12px; color: var(--text-3); }
+html[data-vibe="boring"] .boring-decision-stopped-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+html[data-vibe="boring"] .boring-decision-stopped-item { margin: 0; }
+html[data-vibe="boring"] .boring-decision-stopped-link { width: 100%; text-align: left; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); cursor: pointer; font-size: 12px; }
+html[data-vibe="boring"] .boring-decision-stopped-who { font-weight: 600; color: var(--text-1); max-width: 100%; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .boring-decision-stopped-reason { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
 html[data-vibe="boring"] .boring-decision-banner-item { display: block; overflow-wrap: anywhere; }
 html[data-vibe="boring"] .boring-decision-banner-lane { margin-right: 6px; }
 html[data-vibe="boring"] .boring-decision-banner-summary { margin-right: 6px; }
@@ -3019,9 +3065,10 @@ html[data-vibe="boring"] .boring-decision-asked-by {
 html[data-vibe="boring"] .boring-decision-bar { flex-wrap: wrap; }
 html[data-vibe="boring"] .boring-decision-bar-actions { flex-wrap: wrap; }
 html[data-vibe="boring"] .boring-decision-note-input {
-  flex: 0 1 auto;
-  width: clamp(200px, 18vw, 320px);
-  min-width: 160px;
+  flex: 1 1 160px;
+  width: clamp(140px, 18vw, 320px);
+  min-width: 0;
+  max-width: 100%;
   padding: 7px 11px;
   border: 1px solid var(--border-strong);
   border-radius: 7px;
@@ -3543,6 +3590,8 @@ html[data-vibe="boring"] .boring-decision-compact { display: flex; align-items: 
 html[data-vibe="boring"] .boring-decision-compact .boring-decision-ask { flex: 1 1 8rem; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-vibe="boring"] .boring-decision-compact { flex-direction: row; flex-wrap: wrap; } /* the card base is a column: without row the ask's 8rem basis becomes a 128px-tall empty band */
 html[data-vibe="boring"] .boring-decision-compact .boring-decision-staged-mark { flex: 1 0 100%; font-size: 0.85em; color: var(--accent, var(--text-2)); }
+html[data-vibe="boring"] .boring-decision-compact .dc-decides,
+html[data-vibe="boring"] .boring-decision-compact .decision-apply-slot { flex: 1 0 100%; }
 
 /* Phone Decide confirmation uses the cockpit's existing viewport gate. */
 html[data-vibe="boring"] .phone-action-diff {

@@ -231,7 +231,7 @@ test("One Chat composer: verbs, chip and one-send recipient; other composers are
     const open = (path, shell) => openPage({
       url: baseUrl + path, routeHandlers,
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "${shell}");`,
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "${shell}");`,
     });
     const { page } = await open("/?demo=1&view=home", "v2");
     const chat = page.locator("#shell-v2-overlord-chat");

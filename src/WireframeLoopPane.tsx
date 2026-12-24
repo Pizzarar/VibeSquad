@@ -1,0 +1,366 @@
+// Final-mock Wireframe: one mock drawn as Mock -> Riff -> Make -> Implement. The page owns the step; MockStation owns the data.
+import { useEffect, useRef, useState } from "react";
+import { getDraft } from "./drafts";
+import { CapturedScreenGrid, MockStage, useRiffChip, type MockArtifactPaneProps } from "./MockArtifactPane";
+import MockFrame from "./MockFrame";
+import { getMock } from "./mockApi";
+import { formatCapturedAt, isOutsideVersion, looksLikeFullPage, previousVersion, resolveSelected, type MockVersion, type UiPackScreen } from "./mockArtifactView";
+import { looksLikeHtml } from "./mockStationLogic";
+import { setOneChatChip } from "./oneChatPrefill";
+import { openOneChat } from "./openOneChat";
+import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
+import type { LoopStep } from "./stations/wireframeRoute";
+import { buildRequestText, loadChosenVersions, saveChosenVersion } from "./wireframeStationLogic";
+
+export type WireframeLoopPaneProps = MockArtifactPaneProps & {
+  project: string;
+  screenId?: string;
+  screenName?: string;
+  step: LoopStep;
+  onStep: (step: LoopStep) => void;
+  onOpenBoxes: () => void;
+  onCompare: () => void;
+  /** What a slow request is doing, in plain words. */
+  working?: string | null;
+};
+
+type StartKind = "screen" | "html" | "words";
+const STARTS: readonly { id: StartKind; label: string; hint: string }[] = [
+  { id: "screen", label: "A real screen", hint: "The app as it looks now" },
+  { id: "html", label: "HTML", hint: "Paste a page you already have" },
+  { id: "words", label: "A description", hint: "Say what the screen should do" },
+];
+
+// Versions never change once saved, so their HTML is kept (a small, bounded number of them) while thumbnails scroll in and out.
+const HTML_CACHE_MAX = 40;
+const htmlCache = new Map<string, Promise<string>>();
+function versionHtml(project: string, artifactId: string, version: number): Promise<string> {
+  const key = `${project}\0${artifactId}\0${version}`;
+  const hit = htmlCache.get(key);
+  if (hit) return hit;
+  const made = getMock(project, artifactId, version).then((m) => {
+    if (typeof m.html !== "string") throw new Error("No page in this version");
+    return m.html;
+  });
+  htmlCache.set(key, made);
+  made.catch(() => { if (htmlCache.get(key) === made) htmlCache.delete(key); });
+  if (htmlCache.size > HTML_CACHE_MAX) htmlCache.delete(htmlCache.keys().next().value!);
+  return made;
+}
+
+/** A still, script-less picture of one version. Fetches its page only once it scrolls into view. */
+function VersionPicture({ project, artifactId, version }: { project: string; artifactId: string; version: MockVersion }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  const [seen, setSeen] = useState(false);
+  const [fetched, setFetched] = useState<{ html?: string; failed?: boolean }>({});
+  const html = version.html ?? fetched.html;
+
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const measure = () => setWidth(el.clientWidth);
+    measure();
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    ro?.observe(el);
+    if (typeof IntersectionObserver === "undefined") { setSeen(true); return () => ro?.disconnect(); }
+    const io = new IntersectionObserver((rows) => { if (rows.some((r) => r.isIntersecting)) { setSeen(true); io.disconnect(); } });
+    io.observe(el);
+    return () => { ro?.disconnect(); io.disconnect(); };
+  }, []);
+
+  const need = seen && version.html === undefined;
+  useEffect(() => {
+    if (!need) return;
+    let live = true;
+    setFetched({});
+    versionHtml(project, artifactId, version.version).then(
+      (h) => { if (live) setFetched({ html: h }); },
+      () => { if (live) setFetched({ failed: true }); },
+    );
+    return () => { live = false; };
+  }, [need, project, artifactId, version.version]);
+
+  const frameWidth = looksLikeFullPage(html, version.createdBy) ? 1440 : 864;
+  return (
+    <div className="wfl-pic" ref={box} inert aria-hidden="true">
+      {seen && html !== undefined && width > 0 ? (
+        <div className="wfl-pic-page" style={{ width: frameWidth, height: frameWidth * 0.625, transform: `scale(${width / frameWidth})` }}>
+          <MockFrame html={html} title={`Version ${version.version}`} className="mock-artifact-frame mock-artifact-frame-fixed" />
+        </div>
+      ) : (
+        <span className="wfl-pic-note">{fetched.failed ? "Preview did not load" : "Loading"}</span>
+      )}
+    </div>
+  );
+}
+
+function captionOf(v: MockVersion): string {
+  if (v.note) return `“${v.note}”`;
+  if (v.createdBy === "snapshot") return "The real screen, as captured";
+  if (isOutsideVersion(v)) return "Pasted from outside";
+  if (v.version === 1) return "Drawn from your description";
+  return v.createdAt ? `Made ${formatCapturedAt(v.createdAt)}` : "";
+}
+
+function screenPicture(screens: readonly UiPackScreen[], screenId?: string): UiPackScreen | undefined {
+  if (!screenId) return undefined;
+  const mine = screens.filter((s) => s.screenId === screenId);
+  const theme = typeof document !== "undefined" && document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  return mine.find((s) => s.theme === theme) ?? mine[0];
+}
+
+export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
+  const {
+    project, screenId, screenName, step, onStep, onOpenBoxes, onCompare, working,
+    versions, selectedVersion, busy = false, error, missingLink = false, onClearMissingLink, active = true,
+    screens = [], screensLoading = false, screensError = null, currentArtifactId = null, mockHistory = [], onSelectHistoryMock,
+    pendingCapture = null, onStartFreshCapture, onDismissPendingCapture, onPickScreen, onCreate, onRiff, onPin, onSelect,
+    scriptsAllowed = false, onRunScripts, onPauseScripts,
+  } = props;
+  const current = resolveSelected(versions, selectedVersion);
+  const name = screenName ?? current?.title?.trim() ?? "this mock";
+  const at: LoopStep = current ? step : "mock";
+
+  const [start, setStart] = useState<StartKind>("screen");
+  const [page, setPage] = useState("");
+  const [words, setWords] = useState("");
+  const [scaleMode, setScaleMode] = useState<"fit" | "actual">("fit");
+  const [chosenMap, setChosenMap] = useState(() => loadChosenVersions(project));
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
+  const [drafted, setDrafted] = useState<string | null>(null);
+
+  // Leaving Riff drops our chip, so the next Send in chat is never swallowed as a riff.
+  const riff = useRiffChip({
+    active: active && at === "riff",
+    current,
+    currentArtifactId,
+    busy,
+    chipLabel: current ? `Riffing on ${name}, version ${current.version}` : "",
+    onRiff,
+  });
+  useEffect(() => { setLocalError(null); setDrafted(null); }, [at, currentArtifactId]);
+  // A new step starts at its top, not at the last step's scroll position.
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const panel = active ? root.current?.closest(".wf-viewpanel") : null;
+    if (panel) panel.scrollTop = 0;
+  }, [at]);
+
+  const chosen = currentArtifactId ? versions.find((v) => v.version === chosenMap[currentArtifactId]) ?? null : null;
+  const newest = [...versions].sort((a, b) => b.version - a.version);
+
+  const choose = (version: number) => {
+    if (!currentArtifactId) return;
+    if (!saveChosenVersion(project, currentArtifactId, version)) {
+      setLocalError("Your pick could not be saved in this browser.");
+      return;
+    }
+    setLocalError(null);
+    setChosenMap(loadChosenVersions(project));
+  };
+
+  const askToBuild = async () => {
+    if (!chosen || !currentArtifactId || asking) return;
+    const text = buildRequestText({ screenName: name, screenId, version: chosen.version, note: chosen.note, file: chosen.file, artifactId: currentArtifactId });
+    setAsking(true); setLocalError(null); setDrafted(null);
+    try {
+      const target = await openOneChat();
+      if (!target) { setLocalError("The chat did not open, so nothing was sent. Open the chat on the right and try again."); return; }
+      setOneChatChip(null); // any armed chip would take this Send for itself
+      if (getDraft(`${target}:draft`).includes(text)) focusOneChat(target, { atEnd: true, flash: true });
+      else prefillOverlordChat(target, text);
+      setDrafted("The build request is in the chat box. Read it, then press Send.");
+    } finally {
+      setAsking(false);
+    }
+  };
+
+  const problem = localError ?? error;
+  const errorLine = problem ? <div className="wfl-error" role="alert" data-testid="mock-error">{problem}</div> : null;
+
+  if (at === "mock") {
+    const startWith = (text: string) => { setLocalError(null); onCreate(text); };
+    return (
+      <div ref={root} className="wfl wfl-start" data-testid="wfl-mock">
+        <section className="wfl-from" aria-label="Start from">
+          <h3 className="wfl-head"><span className="mock-px">Start from</span><span className="mock-rule" aria-hidden="true" /></h3>
+          <div className="wfl-from-list">
+            {STARTS.map((s) => (
+              <button key={s.id} type="button" className="wfl-from-row" aria-pressed={start === s.id} data-testid={`wfl-start-${s.id}`} onClick={() => { setStart(s.id); setLocalError(null); }}>
+                <b>{s.label}</b><span>{s.hint}</span>
+              </button>
+            ))}
+            <button type="button" className="wfl-from-row" data-testid="wfl-start-boxes" onClick={onOpenBoxes}>
+              <b>Blank boxes</b><span>Draw the layout yourself in Boxes</span>
+            </button>
+          </div>
+          {current ? (
+            <p className="wfl-quiet">
+              {`${name} is open at version ${current.version}. `}
+              <button type="button" className="wfl-link" onClick={() => onStep("riff")}>Back to it</button>
+            </p>
+          ) : null}
+        </section>
+        <section className="wfl-start-panel" aria-label={STARTS.find((s) => s.id === start)!.label}>
+          {missingLink ? (
+            <div className="wfl-banner" role="status" data-testid="mock-missing-link">
+              <span>The mock for this screen is missing or was removed. Pick a new start below.</span>
+              {onClearMissingLink ? <button type="button" className="mock-b2" data-testid="mock-clear-missing" onClick={onClearMissingLink}>Start fresh</button> : null}
+            </div>
+          ) : null}
+          {busy ? <p className="wfl-quiet" role="status">{working ?? "Loading"}</p> : null}
+          {errorLine}
+          {start === "screen" ? (
+            <CapturedScreenGrid screens={screens} screensLoading={screensLoading} screensError={screensError} busy={busy} onPickScreen={onPickScreen} />
+          ) : start === "html" ? (
+            <>
+              <textarea className="wfl-text" data-testid="wfl-html" aria-label="Paste HTML" placeholder="Paste the whole page here" value={page} onChange={(e) => setPage(e.target.value)} />
+              <div className="wfl-row">
+                <span className="wfl-quiet">Scripts in a pasted page stay off until you turn them on.</span>
+                <button
+                  type="button" className="mock-b1" data-testid="wfl-html-start" disabled={busy || !page.trim()}
+                  onClick={() => (looksLikeHtml(page) ? startWith(page) : setLocalError("That does not look like HTML. Use A description for plain words."))}
+                >Start</button>
+              </div>
+            </>
+          ) : (
+            <>
+              <textarea className="wfl-text" data-testid="wfl-words" aria-label="Describe the screen" placeholder="What should this screen show, and what should you be able to do on it?" value={words} onChange={(e) => setWords(e.target.value)} />
+              <div className="wfl-row">
+                <span className="wfl-quiet">An agent draws the first version.</span>
+                <button type="button" className="mock-b1" data-testid="wfl-words-start" disabled={busy || !words.trim()} onClick={() => startWith(words)}>Start</button>
+              </div>
+            </>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  if (!current || !currentArtifactId) return null;
+
+  if (at === "make") {
+    return (
+      <div ref={root} className="wfl wfl-make" data-testid="wfl-make">
+        <div className="wfl-row">
+          <span className="wfl-line">{chosen ? `Version ${chosen.version} is your pick.` : versions.length > 1 ? "Look at them side by side and pick one." : "There is one version so far. Pick it, or go back and riff."}</span>
+          <button type="button" className="mock-b2" onClick={() => onStep("riff")}>Back to riffing</button>
+          <button type="button" className="mock-b1" data-testid="wfl-to-implement" disabled={!chosen} onClick={() => onStep("implement")}>Build this one</button>
+        </div>
+        {errorLine}
+        <ul className="wfl-pair" aria-label="Versions">
+          {newest.map((v) => {
+            const picked = chosen?.version === v.version;
+            return (
+              <li key={v.version} className="wfl-card" data-picked={picked || undefined}>
+                <VersionPicture project={project} artifactId={currentArtifactId} version={v} />
+                <div className="wfl-row">
+                  <span className="wfl-cap"><b>{`Version ${v.version}`}</b><span>{captionOf(v)}</span></span>
+                  <button type="button" className={picked ? "mock-b2" : "mock-b1"} aria-pressed={picked} aria-label={picked ? `Version ${v.version}, your pick` : `Pick version ${v.version}`} data-testid={`wfl-pick-${v.version}`} onClick={() => choose(v.version)}>
+                    {picked ? "Your pick" : "Pick this one"}
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    );
+  }
+
+  if (at === "implement") {
+    const today = screenPicture(screens, screenId);
+    if (!chosen) {
+      return (
+        <div ref={root} className="wfl wfl-make" data-testid="wfl-implement">
+          <div className="wfl-row">
+            <span className="wfl-line">Pick a version first, then it can be built.</span>
+            <button type="button" className="mock-b1" onClick={() => onStep("make")}>Pick one</button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div ref={root} className="wfl wfl-make" data-testid="wfl-implement">
+        <ul className="wfl-pair" aria-label="Before and after">
+          <li className="wfl-card">
+            {today ? <img className="wfl-pic wfl-shot" src={today.pngUrl} alt={`${name} as it looks today`} /> : <div className="wfl-pic"><span className="wfl-pic-note">No picture of this screen has been captured.</span></div>}
+            <span className="wfl-cap"><b>Today</b><span>{today ? `Captured ${formatCapturedAt(today.capturedAt)}` : ""}</span></span>
+          </li>
+          <li className="wfl-card" data-picked="true">
+            <VersionPicture project={project} artifactId={currentArtifactId} version={chosen} />
+            <span className="wfl-cap"><b>{`Your pick, version ${chosen.version}`}</b><span>{captionOf(chosen)}</span></span>
+          </li>
+        </ul>
+        <div className="wfl-row">
+          <span className="wfl-line" role="status" data-testid="wfl-build-status">{drafted ?? "This writes the build request in chat. Nothing is sent until you press Send."}</span>
+          <button type="button" className="mock-b2" data-testid="wfl-compare" onClick={onCompare}>Compare layouts</button>
+          <button type="button" className="mock-b1" data-testid="wfl-build" disabled={asking} onClick={() => void askToBuild()}>Ask to build it</button>
+        </div>
+        {errorLine}
+      </div>
+    );
+  }
+
+  const prev = previousVersion(versions, current.version);
+  const fullPage = looksLikeFullPage(current.html, current.createdBy);
+  return (
+    <div ref={root} className="wfl wfl-riff" data-testid="wfl-riff">
+      <section className="wfl-main" aria-label={`${name}, version ${current.version}`}>
+        {pendingCapture ? (
+          <div className="wfl-banner" role="status" data-testid="mock-existing-capture-banner">
+            <span>{`This is the mock you already have for ${pendingCapture.name}.`}</span>
+            {onStartFreshCapture ? <button type="button" className="mock-b2" data-testid="mock-start-fresh-capture" disabled={busy} onClick={() => onStartFreshCapture(pendingCapture.screenEntryId)}>Start fresh from the screen</button> : null}
+            {onDismissPendingCapture ? <button type="button" className="mock-b2" data-testid="mock-dismiss-capture" onClick={onDismissPendingCapture}>Keep this one</button> : null}
+          </div>
+        ) : null}
+        <MockStage current={current} active={active} scaleMode={scaleMode} scriptsAllowed={scriptsAllowed} />
+        <div className="wfl-row">
+          <span className="wfl-line" role="status">
+            {`Version ${current.version}. `}
+            {working ?? (
+              <button type="button" className="wfl-link" data-testid="mock-riff-arm" disabled={busy} onClick={() => { if (riff.folded) riff.armRiff(); else void riff.handleOpenChat(); }}>
+                Say the next change in chat.
+              </button>
+            )}
+          </span>
+          <button type="button" className="mock-b2" data-testid="mock-undo" disabled={busy || prev === null} onClick={() => prev !== null && onSelect(prev)}>Undo</button>
+          <button type="button" className="mock-b1" data-testid="wfl-to-make" disabled={busy} onClick={() => onStep("make")}>Pick one</button>
+        </div>
+        {riff.chatHint ? <div className="wfl-quiet" role="status" data-testid="mock-chat-hint">{riff.chatHint}</div> : null}
+        {errorLine}
+        <div className="wfl-tools" role="group" aria-label="Preview options">
+          <span className="wfl-quiet">{`${isOutsideVersion(current) ? "From outside. " : ""}${scriptsAllowed ? "Scripts are on." : "Scripts are off."}`}</span>
+          {scriptsAllowed
+            ? onPauseScripts ? <button type="button" className="mock-t" data-testid="mock-pause-scripts" onClick={() => onPauseScripts(current.version)}>Turn off</button> : null
+            : onRunScripts ? <button type="button" className="mock-t" data-testid="mock-run-scripts" onClick={() => onRunScripts(current.version)}>Run scripts</button> : null}
+          {fullPage ? <button type="button" className="mock-t" data-testid="mock-scale-toggle" aria-pressed={scaleMode === "actual"} onClick={() => setScaleMode((m) => (m === "fit" ? "actual" : "fit"))}>Actual size</button> : null}
+          <button type="button" className="mock-t" data-testid="mock-pin" disabled={busy} onClick={() => onPin(current.version)}>Save as layout</button>
+          {mockHistory.length > 1 && onSelectHistoryMock ? (
+            <select className="wfl-select" data-testid="mock-history-picker" aria-label="Earlier mocks of this screen" disabled={busy} value={currentArtifactId} onChange={(e) => onSelectHistoryMock(e.target.value)}>
+              {mockHistory.map((id, i) => <option key={id} value={id}>{i === 0 ? "Latest mock" : `Earlier mock ${i}`}</option>)}
+            </select>
+          ) : null}
+        </div>
+      </section>
+      <aside className="wfl-rail" aria-label="Versions">
+        <h3 className="wfl-head"><span className="mock-px">Versions</span><span className="mock-rule" aria-hidden="true" /></h3>
+        <ul className="wfl-versions" data-testid="wfl-versions">
+          {newest.map((v) => {
+            const on = v.version === current.version;
+            return (
+              <li key={v.version} className="wfl-version" data-on={on || undefined}>
+                <VersionPicture project={project} artifactId={currentArtifactId} version={v} />
+                <button type="button" className="wfl-cap" aria-current={on ? "true" : undefined} disabled={busy && !on} data-testid={`wfl-version-${v.version}`} onClick={() => { if (!on) onSelect(v.version); }}>
+                  <b>{`Version ${v.version}${chosen?.version === v.version ? ", your pick" : ""}`}</b><span>{captionOf(v)}</span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </aside>
+    </div>
+  );
+}

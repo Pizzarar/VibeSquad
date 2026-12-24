@@ -14,7 +14,7 @@ import { messageSource } from "./contextChipLogic";
 import { useChatDecisions, type ChatDecisionState } from "./DecisionCard";
 import type { DecisionItem } from "./BoringDecisionDesk";
 import { skyZonesFor } from "./skyZonesLogic";
-import { useTimeline } from "./Timeline";
+import { useSharedChatAskTimeline } from "./Timeline";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { isReasonClipped, showReasonToggle } from "./reasonClip";
 import { UtilityIcon } from "./utilityIcons";
@@ -148,13 +148,43 @@ export function needsYouRows(views: TeamView[], now = Date.now()): NeedsYouRow[]
 }
 
 export type DoneRow = { entry: FeedEntry; project: string; teamId: string };
-/** Newest `done` entries across every Squad. */
+const DECISION_REF_PREFIX = "decision:";
+
+/** True when a log entry records an owner decision answer written by server/decisions.mjs (`type: "you"`, `refs: ["decision:..."]`). */
+export function isDecisionAnswerLog(entry: FeedEntry | null | undefined): boolean {
+  if (!entry || (entry.type !== "you" && entry.type !== "user")) return false;
+  return Array.isArray(entry.refs) && entry.refs.some((r) => typeof r === "string" && r.startsWith(DECISION_REF_PREFIX));
+}
+
+/** Format a server/decisions.mjs `deliveryLogSummary` string as "You answered: <ask> → <choice>". */
+export function formatDecisionAnswerText(rawText: string): string {
+  const body = rawText.replace(/^Decision Desk:\s*/, "");
+  const reIdx = body.lastIndexOf(' re "');
+  if (reIdx !== -1 && body.endsWith('"')) {
+    const askJson = body.slice(reIdx + 4);
+    try {
+      const ask = JSON.parse(askJson);
+      if (typeof ask === "string" && ask.length > 0) {
+        let choice = body.slice(0, reIdx);
+        const arrowIdx = choice.lastIndexOf(" → ");
+        const lastQuoteIdx = choice.lastIndexOf('"');
+        if (arrowIdx !== -1 && arrowIdx > lastQuoteIdx) {
+          choice = choice.slice(0, arrowIdx);
+        }
+        return `You answered: ${ask} → ${choice.trim()}`;
+      }
+    } catch { /* fall through to plain prefix */ }
+  }
+  return `You answered: ${body}`;
+}
+
+/** Newest `done` entries and answered decision (`you` + `decision:` ref) entries across every Squad. */
 export function recentDone(logs: DoneLog[], limit = 12): DoneRow[] {
   const out: DoneRow[] = [];
   for (const l of logs) {
     if (!Array.isArray(l?.entries)) continue;
     for (const entry of l.entries) {
-      if (entry?.type === "done" && typeof entry.ts === "string" && typeof entry.text === "string") {
+      if ((entry?.type === "done" || isDecisionAnswerLog(entry)) && typeof entry.ts === "string" && typeof entry.text === "string") {
         out.push({ entry, project: l.project, teamId: l.teamId });
       }
     }
@@ -163,10 +193,16 @@ export function recentDone(logs: DoneLog[], limit = 12): DoneRow[] {
 }
 
 type DoneItem = { key: string; text: string; where: string; age: string; ts: number; row?: NeedsYouRow };
-/** Done recently: agents that finished and wait to be read, plus the newest `done` log entries; newest first, capped. */
+/** Done recently: agents that finished and wait to be read, plus the newest `done` and decision-answer log entries; newest first, capped. */
 export function doneRecently(finished: NeedsYouRow[], logs: DoneLog[], limit = RECENT_DONE_VISIBLE, now = Date.now(), views: TeamView[] = []): DoneItem[] {
   const fromAgents: DoneItem[] = finished.map((r) => ({ key: `fin|${r.item.id}`, text: needsYouReason(r.item), where: `${r.project} › ${r.lane}`, age: r.age, ts: Number.isFinite(r.since) ? r.since : 0, row: r }));
-  const fromLog: DoneItem[] = recentDone(logs, limit).map((d) => ({ key: `${d.teamId}|${d.entry.ts}|${d.entry.agent}`, text: d.entry.text, where: `${d.project} › ${boringLocationLane(views.find((v) => v.team.id === d.teamId)?.team ?? { id: d.teamId, lanes: [] }, d.entry.lane, views.find((v) => v.team.id === d.teamId)?.lanes?.map((l) => l.lane))}`, age: formatAge(Date.parse(d.entry.ts), now), ts: Date.parse(d.entry.ts) || 0 }));
+  const fromLog: DoneItem[] = recentDone(logs, limit).map((d) => ({
+    key: `${d.teamId}|${d.entry.ts}|${d.entry.agent}`,
+    text: isDecisionAnswerLog(d.entry) ? formatDecisionAnswerText(d.entry.text) : d.entry.text,
+    where: `${d.project} › ${boringLocationLane(views.find((v) => v.team.id === d.teamId)?.team ?? { id: d.teamId, lanes: [] }, d.entry.lane, views.find((v) => v.team.id === d.teamId)?.lanes?.map((l) => l.lane))}`,
+    age: formatAge(Date.parse(d.entry.ts), now),
+    ts: Date.parse(d.entry.ts) || 0,
+  }));
   return [...fromAgents, ...fromLog].sort((a, b) => b.ts - a.ts).slice(0, limit);
 }
 
@@ -175,21 +211,47 @@ export function doneRecently(finished: NeedsYouRow[], logs: DoneLog[], limit = R
  * `sidebarMenu` (Psycho left sidebar, default false = Normal markup unchanged): the hover `⋯` menu drops role="menu"/"menuitem", because the
  * always-mounted hidden menu would match SKY_ESC_POPOVER_SELECTOR (`[role='menu']`) and make an open sky takeover ignore Esc.
  */
-export function InboxChatDecisions({ member, onChange }: {
+/**
+ * Live, non-retired members of a project view whose chats can contain open unlogged `vs:decision` asks
+ * (Overlord, lane leads, Buddies, and workers). Deduplicated by agent id.
+ */
+export function chatAskMembersForView(view: TeamView): Member[] {
+  const seen = new Set<string>();
+  const out: Member[] = [];
+  const add = (m: Member | null | undefined) => {
+    if (!m?.agent?.id || seen.has(m.agent.id)) return;
+    if (m.kind === "old-lead" || m.agent.archived || m.agent.archivedAt || m.agent.status === "closed") return;
+    const role = String(((m.agent.labels ?? {}) as Record<string, string>).role ?? "").toLowerCase();
+    if (role === "former-lead" || role === "former-brainstorm") return;
+    seen.add(m.agent.id);
+    out.push(m);
+  };
+  add(skyZonesFor(view).overlord.member);
+  for (const m of view.members ?? []) add(m);
+  return out;
+}
+
+export function InboxChatDecisions({ member, onChange, onStatus }: {
   member: Member;
   onChange: (agentId: string, decisions: ChatDecisionState[]) => void;
+  onStatus?: (agentId: string, status: { loaded: boolean; error: string | null }) => void;
 }) {
   const { id, status, labels } = member.agent;
   const restartedFrom = labels?.["vs.restarted-from"];
   const predecessorId = restartedFrom && restartedFrom !== "start-brainstorm" ? restartedFrom : undefined;
-  const { entries } = useTimeline(id, status, true, predecessorId);
-  const offers = useChatDecisions(id, entries);
+  const projectScope = member.team?.id ?? labels?.team ?? "";
+  const { entries, loaded, error } = useSharedChatAskTimeline(id, status, predecessorId);
+  const offers = useChatDecisions(id, entries, true, projectScope);
   useEffect(() => onChange(id, offers), [id, offers, onChange]);
-  useEffect(() => () => onChange(id, []), [id, onChange]);
+  useEffect(() => onStatus?.(id, { loaded, error }), [id, loaded, error, onStatus]);
+  useEffect(() => () => {
+    onChange(id, []);
+    onStatus?.(id, { loaded: true, error: null });
+  }, [id, onChange, onStatus]);
   return null;
 }
 
-export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions, chat, doneOnly = false, noDone = false, hideEmpty = false }: { doneOnly?: boolean; noDone?: boolean; hideEmpty?: boolean; views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[]; chat?: { offers: readonly ChatDecisionState[]; render: (offer: ChatDecisionState, agentId: string) => React.ReactNode } }) {
+export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount, logDecisions, chat, doneOnly = false, noDone = false, hideEmpty = false, refreshKey = 0 }: { doneOnly?: boolean; noDone?: boolean; hideEmpty?: boolean; refreshKey?: number; views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number; logDecisions?: readonly DecisionItem[]; chat?: { offers: readonly ChatDecisionState[]; render: (offer: ChatDecisionState, agentId: string) => React.ReactNode } }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -203,7 +265,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
       if (live) setFetched(all.filter((x): x is DoneLog => x !== null));
     });
     return () => { live = false; };
-  }, [teamKey, injected]);
+  }, [teamKey, injected, refreshKey]);
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
   const [offersByAgent, setOffersByAgent] = useState<Record<string, ChatDecisionState[]>>({});
@@ -222,8 +284,37 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
   }) : [];
   const chatRows: NeedsYouRow[] = overlords.flatMap(({ member, view }) => {
     const { agent } = member;
-    return (chat?.offers ?? offersByAgent[agent.id] ?? []).filter(offer => !offer.answered &&
-      !logDecisions?.some(item => item.squad.toLowerCase() === view.team.id.toLowerCase() && matchesChatDecision(item, offer))).map(offer => {
+    const agentOffers = chat?.offers ?? offersByAgent[agent.id] ?? [];
+    const summariesByRef = new Map<string, Map<string, string>>();
+    const duplicateSummaryRefs = new Set<string>();
+    for (const o of agentOffers) {
+      if (!o.sourceRef) continue;
+      let byId = summariesByRef.get(o.sourceRef);
+      if (!byId) {
+        byId = new Map<string, string>();
+        summariesByRef.set(o.sourceRef, byId);
+      }
+      if (byId.has(o.id)) continue;
+      const sum = o.summary.replace(/\s+/g, " ").trim().toLowerCase();
+      if (sum) {
+        for (const other of byId.values()) {
+          if (other === sum) {
+            duplicateSummaryRefs.add(o.sourceRef);
+            break;
+          }
+        }
+      }
+      byId.set(o.id, sum);
+    }
+    return agentOffers.filter(offer => !offer.answered &&
+      !logDecisions?.some(item => item.squad.toLowerCase() === view.team.id.toLowerCase() && matchesChatDecision(
+        item,
+        offer,
+        offer.sourceRef ? {
+          ambiguousSourceRef: (summariesByRef.get(offer.sourceRef)?.size ?? 0) > 1,
+          duplicateSummary: duplicateSummaryRefs.has(offer.sourceRef),
+        } : undefined,
+      ))).map(offer => {
       const ts = Date.parse(messageSource(offer.sourceRef)?.timestamp ?? "");
       const since = Number.isFinite(ts) ? ts : null;
       const item: AttentionItem = { id: agent.id, agent, who: "Overlord", kind: "label", reason: offer.summary };
@@ -313,10 +404,14 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
         </button>
       )}
       {!showAll && !noDone && <div className="boring-recent-done" data-testid="boring-recent-done">
-        <button type="button" className="boring-idle-toggle" data-testid="boring-recent-done-toggle" aria-expanded={doneOpen} onClick={() => setDoneOpen((v) => !v)}>
-          {doneOpen ? "▾" : "▸"} {doneLabel(done.length)}
-        </button>
-        {doneOpen && (
+        {doneOnly ? (
+          <div className="boring-section-label" data-testid="boring-recent-done-head">{doneLabel(done.length)}</div>
+        ) : (
+          <button type="button" className="boring-idle-toggle" data-testid="boring-recent-done-toggle" aria-expanded={doneOpen} onClick={() => setDoneOpen((v) => !v)}>
+            {doneOpen ? "▾" : "▸"} {doneLabel(done.length)}
+          </button>
+        )}
+        {(doneOnly || doneOpen) && (
           <ul className="boring-done-rows">
             {done.map((d) =>
               d.row ? (

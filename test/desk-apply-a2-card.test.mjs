@@ -490,3 +490,19 @@ test("R6b-M2: the actual scroller and disclosures carry footer-height scroll ins
   assert.match(css, /\.boring-decision-wrap \{[^}]*scroll-padding-bottom: 140px/);
   assert.match(css, /\.proposal-apply-full summary \{ scroll-margin-bottom: 140px; \}/);
 });
+
+test("idea-3597: spending caps render once in plain words; unknown keys remain visible", () => {
+  const out = html({ item: item("none", { promise: { ...deliver, spendingLimit: { maxUsd: 5 } } }) });
+  assert.match(out, /data-testid="proposal-apply-caps">Caps: up to \$5</);
+  assert.doesNotMatch(out, /Cap maxUsd/);
+  const mixed = html({ item: item("none", { promise: { ...deliver, spendingLimit: { maxUsd: 5, customCap: 7 } } }) });
+  assert.match(mixed, /data-testid="proposal-apply-caps">Caps: up to \$5</);
+  assert.doesNotMatch(mixed, /Cap maxUsd/);
+  assert.match(mixed, /customCap<\/dt><dd>7<\/dd>/);
+  const exact = html({ item: item("none", { promise: { ...deliver, spendingLimit: { maxUsd: 1.0001, maxTokens: 1049 } } }) });
+  assert.match(exact, /data-testid="proposal-apply-caps">Caps: up to \$1\.0001 · 1,049 tok</);
+  assert.doesNotMatch(exact, /Cap maxUsd|Cap maxTokens/);
+  const zero = html({ item: item("none", { promise: { ...deliver, spendingLimit: { maxUsd: 0 } } }) });
+  assert.doesNotMatch(zero, /data-testid="proposal-apply-caps"/);
+  assert.match(zero, /Cap maxUsd<\/dt><dd>0<\/dd>/);
+});

@@ -119,7 +119,7 @@ for (const theme of ["dark", "light"]) {
           const { context, page } = await openPage({
             url: baseUrl + "/?demo=1&team=vibesquad",
             contextOptions: { viewport: { width, height }, colorScheme: theme },
-            initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}))`,
+            initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}))`,
             routeHandlers: [
               [/\/(api\/teams|__vibesquad\/teams)(\/|$)/, route => {
                 const request = route.request();

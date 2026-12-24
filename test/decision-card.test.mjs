@@ -105,7 +105,7 @@ test("needs-you is active on the current or legacy label, not once cleared, neve
   assert.equal(ownerNeedsYouOf({ "needs-you": "cleared", [LEGACY_NEEDS_LABEL]: "cleared" }), null);
   assert.equal(ownerNeedsYouOf(undefined), null);
   assert.equal(ownerNeedsYouOf({ "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON }), null);
-  assert.match(readFileSync(new URL("../src/DecisionCard.tsx", import.meta.url), "utf8"), /agent && ownerNeedsYouOf\(agent\)\) await clearNeedsYou/);
+  assert.match(readFileSync(new URL("../src/BoringDecisionDesk.tsx", import.meta.url), "utf8"), /ownerNeedsYouOf\(agent\)[\s\S]{0,120}needsYouMatchesChatOffer\(ny, offer\)[\s\S]{0,80}clearNeedsYou/);
 });
 
 test("double-tap: the second synchronous acquire is refused until released", async () => {
@@ -207,4 +207,51 @@ test("Direction queue keeps unrelated log decisions and suppresses a chat mirror
   assert.deepEqual(withoutChatDecisionMirrors(log, "Desk", [offer]), [other, independent]);
   assert.deepEqual(withoutChatDecisionMirrors(log, "desk", chatDecisionStates("overlord", entries, () => true)), [other, independent]);
   assert.deepEqual(withoutChatDecisionMirrors(log, "desk", []), log);
+});
+
+test("typed reply carrying sourceRef marks only the older of two open asks answered", () => {
+  const agentId = "rn-overlord";
+  const olderTs = "2026-12-20T14:30:00.000Z";
+  const newerTs = "2026-12-20T14:35:00.000Z";
+  const olderRef = messageSourceRef(agentId, { timestamp: olderTs });
+  const entries = [
+    { timestamp: olderTs, item: { type: "assistant_message", text: FENCE("summary: Older ask\ndo: Ship A\nalt: Ship B") } },
+    { timestamp: newerTs, item: { type: "assistant_message", text: FENCE("summary: Newer ask\ndo: Ship C\nalt: Ship D") } },
+  ];
+  const encoded = encodeChatTransfer("Go with option B after tests", olderRef, "Overlord");
+  assert.match(encoded, /\[vs:transfer /);
+  const states = chatDecisionStates(agentId, [
+    ...entries,
+    { item: { type: "user_message", text: encoded } },
+  ], () => false);
+  assert.deepEqual(
+    states.map(({ summary, answered }) => [summary, answered]),
+    [["Newer ask", false], ["Older ask", true]],
+  );
+  // OneDecideChatAskCard encodes typed replies with offer.sourceRef and leaves choice sends unwrapped.
+  const deskSrc = readFileSync("src/BoringDecisionDesk.tsx", "utf8");
+  assert.match(deskSrc, /encodeChatTransfer\(reply\.trim\(\), offer\.sourceRef, agentTitle\)/);
+  assert.match(deskSrc, /void send\(approvalText\(offer\)\)/);
+  assert.match(deskSrc, /void send\(alternativeText\(alt\)\)/);
+});
+
+test("Answer-in-context reply carries sourceRef and chatDecisionStates marks it answered with isDismissed false", () => {
+  const agentId = "rn-overlord";
+  const ts = "2026-12-20T14:40:00.000Z";
+  const ref = messageSourceRef(agentId, { timestamp: ts });
+  const entries = [
+    { timestamp: ts, item: { type: "assistant_message", text: FENCE("summary: Name the release?\nkind: answer") } },
+  ];
+  const replyText = encodeChatTransfer("Call it v2.4", ref, "Overlord");
+  assert.ok(replyText.includes(ref), "encoded reply carries sourceRef");
+  const states = chatDecisionStates(agentId, [
+    ...entries,
+    { item: { type: "user_message", text: replyText } },
+  ], () => false);
+  assert.equal(states.length, 1);
+  assert.equal(states[0].answered, true);
+  // DecisionCard jumps to One Decide instead of answering in context; OneDecideChatAskCard encodes typed replies with offer.sourceRef.
+  const cardSrc = readFileSync("src/DecisionCard.tsx", "utf8");
+  assert.match(cardSrc, /openDecideAt\(canonicalId\b/);
+  assert.doesNotMatch(cardSrc, /openContextAnswer|decision-do|decision-more/);
 });

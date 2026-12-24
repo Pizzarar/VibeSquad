@@ -1,5 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, shadowSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerUsageText, providerBoxes, boxCreditLines, boxSubCapLines, boxPlanStatusLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, providersWithPricingGaps, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { useSkin } from "./useSkin";
+import { UsageMockView } from "./UsageMockView";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
@@ -438,7 +440,20 @@ function BurstSplit({ cohorts }: { cohorts: BurstCohorts }) {
   );
 }
 
-export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } = {}) {
+export function UsageDashboard({ perfection, project }: {
+  perfection?: UsagePerfection;
+  /** The project the shell header names; "" when it names none. Leave out where no header passes one (phone): ?team= is used. */
+  project?: string;
+}) {
+  const skinOn = useSkin();
+  const [mockDetailsOpen, setMockDetailsOpen] = useState<boolean>(() => {
+    if (typeof location === "undefined") return false;
+    try {
+      const p = new URLSearchParams(location.search);
+      const t = parseUsageTab(p.get(USAGE_TAB_PARAM));
+      return Boolean((t && t !== "overview") || p.get(USAGE_PROVIDER_PARAM));
+    } catch { return false; }
+  });
   const [squad, setSquad] = useState<string | null>(() => {
     try { return localStorage.getItem(USAGE_SQUAD_KEY) || null; } catch { return null; }
   });
@@ -1395,7 +1410,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
       )}
     </>
   );
-  return (
+  const classicDashboard = (
     <div className={`squads-dashboard${stale ? " is-stale" : ""}`} data-testid="squads-dashboard" aria-busy={stale}>
       <div className="usage-title-row">
         <div className="usage-title">Usage</div>
@@ -1452,4 +1467,22 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
       </div>
     </div>
   );
+  if (skinOn) {
+    return (
+      <UsageMockView
+        data={data}
+        boxes={boxes}
+        now={now}
+        activeSquad={activeSquad}
+        headerProject={project}
+        stale={stale}
+        onPickSquad={pickSquad}
+        detailsOpen={mockDetailsOpen}
+        onOpenTab={(next) => { pickTab(next); setMockDetailsOpen(true); }}
+        onBackToSummary={() => setMockDetailsOpen(false)}
+        detailsContent={classicDashboard}
+      />
+    );
+  }
+  return classicDashboard;
 }

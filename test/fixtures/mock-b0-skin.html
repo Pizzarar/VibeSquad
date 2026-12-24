@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-vibe="boring">
+  <head>
+    <meta charset="UTF-8" />
+    <title>B0 Mock Skin Fixture</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <link rel="stylesheet" href="/src/boring-fonts.css" />
+    <link rel="stylesheet" href="/src/shellV2MockSkin.css" />
+    <style>
+      html, body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+        font-size: 14px;
+        line-height: 1.5;
+        color: var(--text);
+        background: var(--bg);
+      }
+      .b0-stage {
+        display: flex;
+        gap: 10px;
+        padding: 12px;
+        width: 100%;
+        height: 100%;
+        box-sizing: border-box;
+      }
+      .b0-main {
+        flex: 1 1 0;
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+      .b0-chat {
+        flex: 0 0 460px;
+        display: flex;
+        flex-direction: column;
+      }
+      .b0-subbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        height: 34px;
+        padding: 0 8px;
+        background: var(--panel-hi);
+      }
+      .b0-kpis {
+        display: flex;
+        gap: 20px;
+        padding: 12px 14px;
+        background: var(--bg-future, var(--panel));
+        align-items: baseline;
+      }
+      .b0-kpi {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+      }
+      .b0-body {
+        flex: 1 1 0;
+        padding: 12px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .b0-heading {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .b0-well-pad {
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .b0-actions {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .b0-row-item {
+        padding: 8px 10px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .b0-muted {
+        color: var(--muted);
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body class="mock-stars">
+    <div class="b0-stage">
+      <section class="mock-win b0-main" aria-label="Main window">
+        <div class="mock-ramp">
+          <span class="mock-px" data-testid="b0-ramp-title">Timeline: VibeSquad</span>
+          <span class="mock-win-btns" aria-hidden="true">
+            <i class="mock-win-btn-min"></i>
+            <i class="mock-win-btn-max"></i>
+            <i class="mock-win-btn-close"></i>
+          </span>
+        </div>
+        <div class="b0-subbar">
+          <button type="button" class="mock-t" data-testid="b0-text-btn">Ask Overlord</button>
+          <span class="b0-muted" data-testid="b0-muted-text">As of 8:36 PM ET. Times after now are guesses</span>
+        </div>
+        <div class="b0-kpis">
+          <div class="b0-kpi"><span class="mock-px-kpi" style="color: var(--mint-t)">3</span><span class="b0-muted">moving</span></div>
+          <div class="b0-kpi"><span class="mock-px-kpi" style="color: var(--pink-t)">1</span><span class="b0-muted">frozen</span></div>
+          <div class="b0-kpi"><span class="mock-px-kpi" style="color: var(--amber-t)">2</span><span class="b0-muted">waiting on you</span></div>
+          <div class="b0-kpi"><span class="mock-px-kpi" style="color: var(--planned, var(--violet-t))">3</span><span class="b0-muted">planned</span></div>
+        </div>
+        <div class="b0-body">
+          <div class="b0-heading">
+            <span class="mock-px" data-testid="b0-px-heading">Build page layout and station strip</span>
+            <span class="mock-rule" aria-hidden="true"></span>
+          </div>
+          <div class="mock-well b0-well-pad" data-testid="b0-well">
+            <button type="button" class="mock-row b0-row-item" data-testid="b0-row">
+              <span>Fix the drawer crash</span>
+              <span class="b0-muted">Building, Claude and Grok</span>
+            </button>
+            <button type="button" class="mock-row b0-row-item">
+              <span>Verify card density at 1440px</span>
+              <span class="b0-muted">Ready for you to try</span>
+            </button>
+            <div class="b0-muted" data-testid="b0-latin-sample">
+              <span class="mock-px">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 !@#$%^&amp;*()-_=+[]{}|;:'&quot;,.&lt;&gt;?/</span>
+            </div>
+          </div>
+          <div class="b0-actions">
+            <button type="button" class="mock-b1" data-testid="b0-b1">Go to Decide</button>
+            <button type="button" class="mock-b2" data-testid="b0-b2">Open feature</button>
+            <button type="button" class="mock-t" data-testid="b0-t">Plan it</button>
+            <span class="mock-chip" data-testid="b0-chip">11</span>
+          </div>
+        </div>
+      </section>
+
+      <aside class="mock-win b0-chat" aria-label="Overlord chat">
+        <div class="mock-vbar">
+          <span class="mock-px" data-testid="b0-vbar-title">Overlord</span>
+          <span style="font-size: 13px; font-weight: 600;">6 agents working</span>
+          <span class="mock-win-btns" aria-hidden="true">
+            <i class="mock-win-btn-min"></i>
+            <i class="mock-win-btn-max"></i>
+            <i class="mock-win-btn-close"></i>
+          </span>
+        </div>
+        <div class="b0-body">
+          <div class="mock-well b0-well-pad" style="flex: 1 1 0;">
+            <div style="background: var(--panel-hi); padding: 10px;">
+              <div>You · 6:57 PM</div>
+              <div data-testid="b0-well-body">Run the neon-noir Painter + Director loop.</div>
+            </div>
+            <div data-testid="b0-panel-body">Dispatching Art Painter and Art Director.</div>
+          </div>
+          <div class="b0-actions">
+            <button type="button" class="mock-t">Status</button>
+            <button type="button" class="mock-t">Cut scope</button>
+            <button type="button" class="mock-t">Blocked?</button>
+            <button type="button" class="mock-b1" style="margin-left: auto;">Send</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </body>
+</html>

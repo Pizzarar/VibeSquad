@@ -14,12 +14,12 @@ const teams = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "H
 const entries = Array.from({ length: 30 }, (_, i) => ({ item: { type: "assistant_message", text: `Chat update ${i}` },
   timestamp: new Date(1700000000000 + i * 1000).toISOString(), seqStart: i + 1 }));
 
-async function open(openPage, baseUrl, columnWidth) {
+async function open(openPage, baseUrl, columnWidth, skin) {
   const posts = [], keys = [];
   const { page } = await openPage({
     contextOptions: { viewport: { width: 1920, height: 1040 } },
     initScript: `
-      localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
+      localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "${skin}"); localStorage.setItem("vs.firstRunDone", "1");
       ${columnWidth ? `localStorage.setItem("vs.cockpitChatWidth.v2", "${columnWidth}");` : ""}
       window.EventSource = class { constructor() { window.emitRunner = e => this.onmessage({ data: JSON.stringify(e) });
         setTimeout(() => { this.onopen(); window.emitRunner({ kind: "roster", agents: ${JSON.stringify([worker, overlord])} }); }, 0); } close() {} };
@@ -61,9 +61,9 @@ const inside = (inner, outer) => inner.x >= outer.x - 1 && inner.x + inner.width
 
 test("One Chat bars: context meter, Tools panel, Stop and Interrupt", { skip: browserSkipReason({ pw, exe }) }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
-    for (const width of [0, 260]) {
-      await t.test(width ? `${width}px column` : "default column", async () => {
-        const { page, chat, posts, keys } = await open(openPage, baseUrl, width);
+    for (const [skin, width] of [["off", 0], ["off", 260], ["final-mock", 0]]) {
+      await t.test(`${skin === "off" ? "old" : "new"} look, ${width ? `${width}px` : "default"} column`, async () => {
+        const { page, chat, posts, keys } = await open(openPage, baseUrl, width, skin);
         const column = await chat.boundingBox();
         if (width) assert.ok(column.width <= width, `column is ${column.width}px`);
 

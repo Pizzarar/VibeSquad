@@ -286,18 +286,16 @@ const lin = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 
 const lum = (c) => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
 const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
 
-const init = (theme, vibe = "boring") => `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.vibePicked","1");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"${vibe}","app.theme":"${theme}"}));}catch{}`;
+const init = (theme, vibe = "boring") => `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"${vibe}","app.theme":"${theme}"}));}catch{}`;
 async function app({ openPage, step }, baseUrl, w, hh, dpr, theme, qs = "?demo=1", label = `b17-${w}x${hh}-${theme}`) {
   const { context: ctx, page } = await openPage({
     label,
     contextOptions: { viewport: { width: w, height: hh }, deviceScaleFactor: dpr, colorScheme: theme },
     initScript: init(theme),
-    url: `${baseUrl}/${qs}`,
+    url: `${baseUrl}/${qs}${qs.includes("?") ? "&" : "?"}agent=demo-aud`,
     defaultTimeout: STEP_MS,
   });
   await step(`${label}: open demo-aud chat`, async () => {
-    await page.getByTestId("boring-decisions-nav").click();
-    await page.getByTestId("boring-needs-open-demo-aud").click({ timeout: 15000 });
     await page.locator('[data-testid="boring-chat-column"]').waitFor({ timeout: STEP_MS });
     await page.waitForFunction(
       () => {
@@ -364,15 +362,14 @@ test("browser: split picker in the real app: strip matches station attention cou
         const label = `picker-${w}x${hh}-${theme}`;
         const { ctx, page } = await app({ openPage, step }, baseUrl, w, hh, dpr, theme, "?demo=1", label);
         await step(`${label}: open split picker and check layout/contrast`, async () => {
-          const needsCount = Number((await page.getByTestId("boring-decisions-nav-count").innerText()).replace(/\D/g, ""));
           await page.locator('[data-testid="boring-split-toggle"]').click();
           const empty = page.locator('[data-testid="boring-split-empty"]');
           await empty.waitFor();
           // UX L2: the filter takes focus when the picker opens
           assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "boring-pp-filter", "filter focused on open");
-          // UX M1 / Gemini L2: the station’s Needs-you count has a needs-you card in the strip
+          // Under One Decide, the station Decide count tracks asks only (0 on empty /__vibesquad/decisions); agent attention cards stay in the split picker.
           const attn = await page.locator('[data-testid^="boring-pp-agent-"].attn').count();
-          assert.ok(needsCount > 0 && attn >= Math.min(needsCount, 4), `strip needs-you cards ${attn} vs station count ${needsCount}`);
+          assert.ok(attn >= 4, `strip needs-you cards ${attn} (expected >= 4 demo attention agents)`);
           const noOverflow = await page.evaluate(() => { const e = document.querySelector('[data-testid="boring-split-empty"]'); return { doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, pane: e.scrollWidth - e.clientWidth }; });
           assert.ok(noOverflow.doc <= 0 && noOverflow.pane <= 0, `no horizontal overflow ${w}: ${JSON.stringify(noOverflow)}`);
           // UX M2: lane names keep at least 8 visible characters of room (never "R." / "B…")

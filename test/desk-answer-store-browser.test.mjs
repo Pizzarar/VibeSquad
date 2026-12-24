@@ -34,7 +34,7 @@ async function visit(t, items, body, width = 1440, { shell = "v2" } = {}) {
       ],
       url: baseUrl + DESK,
       contextOptions: { viewport: { width, height: 900 } },
-      initScript: shell === "v2" ? 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")' : 'localStorage.setItem("vs.vibePicked", "1"); localStorage.removeItem("vs.shell")',
+      initScript: shell === "v2" ? 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")' : 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.removeItem("vs.shell")',
     });
     await body(page, state);
   });
@@ -320,22 +320,21 @@ test("classic shell (no vs.shell=v2): send, go Home in the countdown, the dock s
 
 const LONG_ASK = "Name the overview tab, the credits line, and the release order for the whole weekend so nothing is misread by anybody who skims the list?";
 for (const width of [1440, 1920]) {
-  test(`a long ask's jump row keeps its Answer button inside the card @${width}`, { skip, timeout: 120_000 }, async t => {
+  test(`a long ask keeps its text, reply box and action button inside the One Decide card @${width}`, { skip, timeout: 120_000 }, async t => {
     await visit(t, [yn("j1", "Ship the desk change tonight?"), ask("j2", LONG_ASK), yn("j3", "Keep the old rail link?")], async page => {
-      await page.getByRole("button", { name: /Direction queue/ }).first().click();
-      const row = page.getByTestId("boring-decision-compact-j2");
-      await row.waitFor({ timeout: 8000 });
-      await row.scrollIntoViewIfNeeded();
-      const m = await row.evaluate(card => {
-        const c = card.getBoundingClientRect(), b = card.querySelector('[data-testid="boring-decision-jump-j2"]').getBoundingClientRect(), a = card.querySelector(".boring-decision-ask");
+      const card = page.getByTestId("boring-decision-card-j2");
+      await card.waitFor({ timeout: 8000 });
+      await card.scrollIntoViewIfNeeded();
+      const m = await card.evaluate(el => {
+        const c = el.getBoundingClientRect();
+        const b = el.querySelector('[data-testid="boring-decision-dismiss-j2"]').getBoundingClientRect();
+        const a = el.querySelector(".boring-decision-ask");
         return { c: c.toJSON(), b: b.toJSON(), askW: a.getBoundingClientRect().width, clipped: a.scrollWidth > a.clientWidth };
       });
-      assert.ok(m.b.left >= m.c.left - 0.5 && m.b.right <= m.c.right + 0.5 && m.b.width > 0, `the jump button ${JSON.stringify(m.b)} stays in the card ${JSON.stringify(m.c)}`);
+      assert.ok(m.b.left >= m.c.left - 0.5 && m.b.right <= m.c.right + 0.5 && m.b.width > 0, `the action button ${JSON.stringify(m.b)} stays in the card ${JSON.stringify(m.c)}`);
       assert.ok(m.askW <= m.c.width + 0.5, `the ask (${m.askW}px) fits the card (${m.c.width}px)`);
-      // A jump row is one line (the button may wrap under it): no empty band from the card base's column direction.
-      assert.ok(m.c.height <= 100, `the jump row is ${m.c.height}px tall`);
-      assert.ok(await page.getByTestId("boring-decision-jump-j2").isVisible());
-      // UX minor 3: the column's reply box for the same ask is wide enough to read (Dismiss wraps under it).
+      assert.ok(await page.getByTestId("boring-decision-dismiss-j2").isVisible());
+      // UX minor 3: the reply box for the same ask is wide enough to read (Dismiss wraps under it if tight).
       const box = page.locator('[data-testid="boring-decision-input-j2"]:visible').first();
       const bw = await box.evaluate(e => ({ w: e.getBoundingClientRect().width, row: e.parentElement.getBoundingClientRect().width }));
       assert.ok(bw.w >= Math.min(150, bw.row - 1), `the reply box is ${bw.w}px in a ${bw.row}px row`);
@@ -366,8 +365,8 @@ test("an ask closes while typing in it: the notice is scrolled into view and foc
       if (SHOTS) await page.screenshot({ path: join(SHOTS, `gone-revealed-1440-${theme}.png`) });
     }
     await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-    // Minor 2: Close by keyboard keeps focus on the page (not BODY).
-    await notice.getByRole("button", { name: /^Close/ }).focus();
+    // Minor 2: Discard draft by keyboard keeps focus on the page (not BODY).
+    await notice.getByRole("button", { name: /^Discard draft/ }).focus();
     await page.keyboard.press("Enter");
     await notice.waitFor({ state: "detached", timeout: 3000 });
     await page.waitForTimeout(50);
@@ -377,16 +376,40 @@ test("an ask closes while typing in it: the notice is scrolled into view and foc
     const other = page.locator('[data-testid="boring-decision-input-g1"]:visible').first();
     await other.focus();
     await page.keyboard.type("note");
-    // Every scrolled element before the ask closes: after it, each may only be where it was, or pulled back by the browser
-    // clamping to its new (shorter) max scroll when the closed card leaves. Anything else is the page moving under the owner.
-    await page.evaluate(() => { window.__scrolled = [document.scrollingElement, ...[...document.querySelectorAll("*")].filter(e => e.scrollTop > 0)].map(e => [e, e.scrollTop]); });
+    // Every element before the ask closes (including containers starting at scrollTop 0): after it, each may only stay
+    // where it was, or be pulled back by the browser clamping to its new (shorter) max scroll when the closed card leaves.
+    // Also flag any newly added element with scrollTop > 0. Anything else is the page moving under the owner.
+    await page.evaluate(() => {
+      const seen = new Map();
+      for (const e of [document.scrollingElement, ...document.querySelectorAll("*")]) {
+        if (e) seen.set(e, e.scrollTop);
+      }
+      window.__scrolled = seen;
+    });
     const boxTop = await other.evaluate(e => e.getBoundingClientRect().top);
     state.items = state.items.filter(i => i.id !== "g3");
     await page.locator('[data-testid="answer-notice-gone:g3"]').first().waitFor({ timeout: 20_000 });
     await page.waitForTimeout(100);
     assert.equal(await activeTestId(page), "boring-decision-input-g1", "focus stays in the box the owner is typing in");
-    const moved = await page.evaluate(() => window.__scrolled.map(([e, was]) => ({ was, now: e.scrollTop, clamp: Math.max(0, Math.min(was, e.scrollHeight - e.clientHeight)) }))
-      .filter(r => Math.abs(r.now - r.was) > 1 && Math.abs(r.now - r.clamp) > 1));
+    const moved = await page.evaluate(() => {
+      const desc = e => ({
+        tag: e.tagName,
+        id: e.id || undefined,
+        testId: e.getAttribute?.("data-testid") || undefined,
+        cls: typeof e.className === "string" && e.className ? e.className : undefined,
+      });
+      const out = [];
+      const seen = window.__scrolled;
+      for (const [e, was] of seen) {
+        const now = e.scrollTop;
+        const clamp = Math.max(0, Math.min(was, e.scrollHeight - e.clientHeight));
+        if (Math.abs(now - was) > 1 && Math.abs(now - clamp) > 1) out.push({ ...desc(e), was, now, clamp });
+      }
+      for (const e of [document.scrollingElement, ...document.querySelectorAll("*")]) {
+        if (e && !seen.has(e) && e.scrollTop > 1) out.push({ ...desc(e), was: 0, now: e.scrollTop, clamp: 0, added: true });
+      }
+      return out;
+    });
     assert.deepEqual(moved, [], "nothing scrolled (beyond the browser clamping to a shorter page)");
     assert.ok(await inViewport(other), "the reply box the owner is typing in stays on screen");
     const boxNow = await other.evaluate(e => e.getBoundingClientRect().top);
@@ -410,5 +433,234 @@ test("the bar message's Close by keyboard keeps focus on the bar, not BODY", { s
     assert.notEqual(now, "BODY");
     assert.equal(now, "boring-decision-bar-status");
     assert.equal(state.posts.length, 1);
+  });
+});
+
+// ---- desk254: real browser tests for review items 1, 2, and 5 -------------------------------------------------------
+test("review item 1 (browser): a stale poll resolving late after a send cannot bring an answered ask back", { skip, timeout: 120_000 }, async t => {
+  const a1 = ask("br1", "Answered in browser?");
+  const a2 = ask("br2", "Still open in browser?");
+  const state = { items: [a1, a2], gets: 0, posts: [] };
+  let releaseStale = null;
+  let staleHeld = false;
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/__vibesquad/decisions", async route => {
+          state.gets++;
+          if (state.gets === 2 && !staleHeld) {
+            staleHeld = true;
+            await new Promise(r => { releaseStale = r; });
+            return route.fulfill({ json: { items: [a1, a2] } }).catch(() => {});
+          }
+          return route.fulfill({ json: { items: state.items } });
+        }],
+        ["**/__vibesquad/decisions/answer", route => {
+          const req = route.request().postDataJSON();
+          state.posts.push(req);
+          const ids = new Set(req.answers.map(a => a.id));
+          state.items = state.items.filter(i => !ids.has(i.id));
+          return route.fulfill({ json: { ok: true, results: req.answers.map(a => ({ id: a.id, choice: a.choice, status: "delivered" })) } });
+        }],
+      ],
+      url: baseUrl + DESK,
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+    });
+    await page.getByTestId("boring-decision-card-br1").waitFor({ timeout: 8000 });
+    await page.getByTestId("boring-decision-card-br2").waitFor({ state: "attached", timeout: 8000 });
+    // Trigger a refresh GET that hangs with the old snapshot [a1, a2].
+    await page.getByTestId("boring-decision-refresh").first().click();
+    await page.waitForFunction(() => true);
+    for (let i = 0; i < 40 && !releaseStale; i++) await page.waitForTimeout(25);
+    assert.ok(releaseStale, "stale poll GET is in flight");
+    // Send br1 while the stale poll is still hanging.
+    await typeAnswer(page, "br1", "Ship it");
+    await keyboardSend(page);
+    await waitActive(page, "boring-decision-undo-btn", 3000);
+    await page.getByTestId("boring-decision-send-now-btn").first().click();
+    await page.getByTestId("boring-decision-card-br1").waitFor({ state: "detached", timeout: 8000 });
+    assert.equal(state.posts.length, 1);
+    assert.ok(state.gets >= 3, `expected fresh GET after send, got ${state.gets}`);
+    // Now release the stale poll that would have returned [a1, a2].
+    releaseStale();
+    await page.waitForTimeout(300);
+    assert.equal(await page.getByTestId("boring-decision-card-br1").count(), 0, "answered ask br1 must not come back");
+    assert.equal(await page.getByTestId("boring-decision-card-br2").isVisible(), true, "still-open ask br2 stays visible");
+  });
+});
+
+test("review item 2 (browser): closed-elsewhere rejection shows one readable gone notice and never says kept open below", { skip, timeout: 120_000 }, async t => {
+  const item = yn("bc1", "Pick a color?");
+  item.alts = ["Red", "Blue"];
+  const state = { items: [item], posts: [] };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: state.items } })],
+        ["**/__vibesquad/decisions/answer", route => {
+          const req = route.request().postDataJSON();
+          state.posts.push(req);
+          state.items = []; // closed elsewhere
+          return route.fulfill({ json: { ok: false, results: req.answers.map(a => ({ id: a.id, choice: a.choice, status: "rejected", error: "unknown or closed decision id" })) } });
+        }],
+      ],
+      url: baseUrl + DESK,
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+    });
+    const card = page.getByTestId("boring-decision-card-bc1");
+    await card.waitFor({ timeout: 8000 });
+    await card.getByRole("button", { name: /Blue/ }).click();
+    await keyboardSend(page);
+    await waitActive(page, "boring-decision-undo-btn", 3000);
+    await page.getByTestId("boring-decision-send-now-btn").first().click();
+    const notice = page.locator('[data-testid="answer-notice-gone:bc1"]').first();
+    await notice.waitFor({ timeout: 8000 });
+    const allNotices = await page.locator('[data-testid="answer-notices"] > li').allInnerTexts();
+    assert.equal(allNotices.length, 1, `expected exactly 1 notice, got ${JSON.stringify(allNotices)}`);
+    assert.match(allNotices[0], /No longer open, your draft is saved/);
+    assert.match(allNotices[0], /Pick a color\?/);
+    assert.match(allNotices[0], /· "Blue"/);
+    assert.doesNotMatch(allNotices[0], /option 2/);
+    assert.doesNotMatch(allNotices[0], /\balt:1\b/);
+    assert.doesNotMatch(allNotices[0], /\bbc1\b/);
+    const closeBtn = notice.getByRole("button", { name: /^Discard draft:/ });
+    assert.equal((await closeBtn.innerText()).trim(), "Discard draft");
+    const bannerText = await page.getByTestId("boring-decision-banner").innerText();
+    assert.doesNotMatch(bannerText, /kept open below/i, "banner must not say kept open below for a gone card");
+    assert.match(bannerText, /no longer open/i);
+    assert.equal(state.posts.length, 1);
+  });
+});
+
+test("review item 5 (browser): answer notice dock stays visible while a station panel is open without covering its controls at 1440x900", { skip, timeout: 120_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const state = { items: [ask("st1", "Notice over station?")], posts: [] };
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: state.items } })],
+        ["**/__vibesquad/decisions/answer", route => {
+          const req = route.request().postDataJSON();
+          state.posts.push(req);
+          const ids = new Set(req.answers.map(a => a.id));
+          state.items = state.items.filter(i => !ids.has(i.id));
+          return route.fulfill({ json: { ok: true, results: req.answers.map(a => ({ id: a.id, choice: a.choice, status: "delivered" })) } });
+        }],
+      ],
+      url: baseUrl + DESK,
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+    });
+    const notice = await sendAndLeave(page, "st1", "Keep visible");
+    await page.getByTestId("answer-notice-dock").waitFor({ timeout: 5000 });
+    // Open the Usage station panel while the dock is up.
+    const usageTab = page.locator("#station-tab-usage");
+    await usageTab.waitFor({ timeout: 8000 });
+    await usageTab.click();
+    const panel = page.getByTestId("shell-v2-station-panel");
+    await panel.waitFor({ timeout: 8000 });
+    await notice.waitFor({ state: "attached", timeout: 5000 });
+    const checkDockWithPanel = (label) => page.evaluate((lbl) => {
+      const dock = document.querySelector('[data-testid="answer-notice-dock"]');
+      const panelEl = document.querySelector('[data-testid="shell-v2-station-panel"]');
+      const dockBox = dock?.getBoundingClientRect().toJSON() ?? null;
+      const dockDisplay = dock ? getComputedStyle(dock).display : "missing";
+      const controls = [...(panelEl?.querySelectorAll("button, input, select, textarea, a, [role='button']") ?? [])]
+        .map(el => ({ text: (el.textContent || el.getAttribute("aria-label") || el.tagName).trim(), box: el.getBoundingClientRect().toJSON() }))
+        .filter(c => c.box.width > 0 && c.box.height > 0);
+      const overlaps = dockBox
+        ? controls.filter(c => dockBox.left < c.box.right && c.box.left < dockBox.right && dockBox.top < c.box.bottom && c.box.top < dockBox.bottom)
+        : [];
+      return {
+        lbl,
+        directChild: Boolean(panelEl && panelEl.parentElement?.classList.contains("boring-main")),
+        dockDisplay,
+        dockBox,
+        overlaps,
+        vw: innerWidth,
+        vh: innerHeight,
+        sw: document.documentElement.scrollWidth,
+      };
+    }, label);
+    // 1. Workspace layout with Usage station panel open.
+    const ws = await checkDockWithPanel("workspace");
+    assert.notEqual(ws.dockDisplay, "none", "answer notice dock visible with workspace station panel");
+    assert.ok(ws.dockBox && ws.dockBox.height > 0 && ws.dockBox.bottom <= ws.vh + 1, `dock is on screen: ${JSON.stringify(ws.dockBox)}`);
+    assert.deepEqual(ws.overlaps, [], `dock must not cover station panel controls: ${JSON.stringify(ws.overlaps)}`);
+    assert.ok(ws.sw <= ws.vw, `no horizontal overflow (${ws.sw} > ${ws.vw})`);
+    // 2. Direct-child layout (.boring-main > .shell-v2-station-panel), matching ShellV2StationStrip's non-workspace portal host.
+    await page.evaluate(() => {
+      const main = document.querySelector(".boring-main");
+      const panelEl = document.querySelector('[data-testid="shell-v2-station-panel"]');
+      const dock = document.querySelector('[data-testid="answer-notice-dock"]');
+      if (main && panelEl && dock && panelEl.parentElement !== main) main.insertBefore(panelEl, dock);
+    });
+    const direct = await checkDockWithPanel("direct");
+    assert.equal(direct.directChild, true, "station panel is a direct child of .boring-main");
+    assert.notEqual(direct.dockDisplay, "none", "answer notice dock must stay visible when station panel is a direct child of .boring-main");
+    assert.ok(direct.dockBox && direct.dockBox.height > 0 && direct.dockBox.bottom <= direct.vh + 1, `dock is on screen: ${JSON.stringify(direct.dockBox)}`);
+    assert.deepEqual(direct.overlaps, [], `dock must not cover station panel controls: ${JSON.stringify(direct.overlaps)}`);
+    assert.ok(direct.sw <= direct.vw, `no horizontal overflow (${direct.sw} > ${direct.vw})`);
+    await notice.getByRole("button", { name: /^Close/ }).click();
+    await page.getByTestId("answer-notice-dock").waitFor({ state: "detached", timeout: 3000 });
+    assert.equal(state.posts.length, 1);
+  });
+});
+
+test("m1 + m2 + m3 (browser, phone 390x844): closed-elsewhere notice scrolls into view, omits option number, reads Discard draft in page and dock", { skip, timeout: 120_000 }, async t => {
+  const item = yn("pm1", "Pick a color?");
+  item.alts = ["Red", "Blue"];
+  const state = { items: [item], posts: [] };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: state.items } })],
+        ["**/__vibesquad/decisions/answer", route => {
+          const req = route.request().postDataJSON();
+          state.posts.push(req);
+          state.items = []; // closed elsewhere
+          return route.fulfill({ json: { ok: false, results: req.answers.map(a => ({ id: a.id, choice: a.choice, status: "rejected", error: "unknown or closed decision id" })) } });
+        }],
+      ],
+      url: baseUrl + DESK,
+      contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true },
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
+    });
+    await page.locator("button", { hasText: /^Needs you/ }).first().click();
+    const card = page.getByTestId("boring-decision-card-pm1");
+    await card.waitFor({ timeout: 8000 });
+    await card.getByRole("button", { name: /Blue/ }).click();
+    await page.getByTestId("boring-decision-send-btn").first().click();
+    await page.getByTestId("boring-decision-send-now-btn").first().click();
+    const notice = page.locator('[data-testid="answer-notice-gone:pm1"]').first();
+    await notice.waitFor({ timeout: 8000 });
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "answer-notice-gone:pm1", null, { timeout: 3000 });
+    const noticeBox = await notice.boundingBox();
+    const barBox = await page.getByTestId("boring-decision-bar").boundingBox();
+    assert.ok(noticeBox && noticeBox.y >= -1 && noticeBox.y + noticeBox.height <= 845, `notice is in phone viewport: ${JSON.stringify(noticeBox)}`);
+    assert.ok(!barBox || noticeBox.y + noticeBox.height <= barBox.y + 1, `notice is not hidden behind sticky bar: notice=${JSON.stringify(noticeBox)} bar=${JSON.stringify(barBox)}`);
+    const text = await notice.innerText();
+    assert.match(text, /· "Blue"/);
+    assert.doesNotMatch(text, /option 2/);
+    const pageBtn = notice.getByRole("button", { name: /^Discard draft:/ });
+    assert.equal((await pageBtn.innerText()).trim(), "Discard draft");
+    // Switch to Chat tab so AnswerNoticeDock renders the notice on phone.
+    await page.locator("button", { hasText: /^Chat$/ }).first().click();
+    const dock = page.getByTestId("answer-notice-dock");
+    await dock.waitFor({ timeout: 5000 });
+    const dockBtn = dock.locator('[data-testid="answer-notice-gone:pm1"]').getByRole("button", { name: /^Discard draft:/ });
+    assert.equal((await dockBtn.innerText()).trim(), "Discard draft");
+    await dockBtn.click();
+    await dock.waitFor({ state: "detached", timeout: 3000 });
+    // Reopening the ask has no saved draft left.
+    state.items = [item];
+    await page.locator("button", { hasText: /^Needs you/ }).first().click();
+    await card.waitFor({ timeout: 8000 });
+    assert.equal(await page.getByTestId("boring-decision-send-btn").count(), 0, "discarded draft did not come back");
   });
 });

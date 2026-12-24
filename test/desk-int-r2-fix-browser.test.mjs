@@ -16,7 +16,7 @@ async function visit(t, { width = 1440, height = 900, asks = 0, down = true, url
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.timeline.view.v2","board");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.timeline.view.v2","board");
         window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen(); this.onmessage({data:JSON.stringify({kind:"roster",agents:[${JSON.stringify(agent)}]})});},0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", r => r.fulfill({ json: { teams, folders: [] } })],
@@ -74,21 +74,20 @@ test("scheduler down: exactly one visible Retry", { skip }, async t => {
   });
 });
 
-test("More body at 5 asks: Live status heading is not under the +N more footer", { skip }, async t => {
+test("More body at 5 asks on Decide: Live status heading is visible and uncovered", { skip }, async t => {
   await visit(t, { asks: 5, down: false }, async page => {
-    const needs = page.getByRole("region", { name: "Needs you" });
-    await needs.getByRole("button", { name: /^More/ }).click();
-    const body = page.getByTestId("needs-you-more");
-    await body.waitFor();
-    const heading = body.getByText(/live status/i).first();
+    await page.getByTestId("shell-v2-decide-open").click();
+    const view = page.getByTestId("boring-decisions-view");
+    await view.waitFor();
+    const fold = view.getByTestId("decide-more-fold");
+    await fold.locator("summary.boring-decision-more-summary").click();
+    const heading = fold.locator(".boring-decision-more-content").getByText(/live status/i).first();
     await heading.scrollIntoViewIfNeeded();
-    const h = await heading.boundingBox();
-    const b = await body.boundingBox();
-    assert.ok(h.y >= b.y - 1 && h.y + h.height <= b.y + b.height + 1, `heading clipped by the body: ${JSON.stringify({ h, b })}`);
-    const footer = page.getByTestId("needs-you-more-below");
-    if (await footer.count()) {
-      const f = await footer.boundingBox();
-      assert.ok(f.y + f.height <= b.y + 1 || f.y >= b.y + b.height - 1, `footer overlaps the More body: ${JSON.stringify({ f, b })}`);
-    }
+    const seen = await heading.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      const top = document.elementFromPoint(r.left + Math.min(8, r.width / 2), r.top + Math.min(4, r.height / 2));
+      return { visible: r.height > 4 && r.top >= 0 && r.bottom <= innerHeight + 1, covered: !(top === el || el.contains(top) || top?.contains(el)), r: { top: r.top, bottom: r.bottom, h: r.height } };
+    });
+    assert.ok(seen.visible && !seen.covered, `Live status heading visible and uncovered: ${JSON.stringify(seen)}`);
   });
 });

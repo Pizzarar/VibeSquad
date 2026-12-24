@@ -66,6 +66,8 @@ async function loadStrip() {
     "./shellV2RightStackLogic": url("export const rightStackDecisions = () => [], RIGHT_STACK_DECISION_LIMIT = 3;"),
     "./shellV2CockpitNeeds": url("export const railRowId = id => id, revealRailNeedsYou = () => {};"),
     "./shellV2ProjectRailLogic": url("export const jumpToAsk = () => {};"),
+    "./decideLink": url("export const openDecideAt = () => {};"),
+    "./timelineBoardLogic": url("export const holdReason = () => ''; export const workWaitsOnOwner = (w) => w.state === 'held';"),
     "./teams": url("export const countsAsNeedsYou = m => !!m.attention, isHiddenLane = () => false;"),
     "./ui": url("export const derived = () => ({ views: [] }), subscribeTree = () => () => {};"),
     "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
@@ -114,7 +116,7 @@ test("three placements animate with running agents, go still under reduced motio
       const { page } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Atimeline",
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.timeline.view.v1","waves");localStorage.setItem("vs.theme","${theme}")`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.timeline.view.v1","waves");localStorage.setItem("vs.theme","${theme}")`,
         defaultTimeout: 10_000,
         // A fresh scheduler snapshot: without one the header says "Status unknown" and makes no live claim.
         routeHandlers: [["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { projects: { vibesquad: { waveNumber: 3 } }, work: [] } })]],

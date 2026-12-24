@@ -36,7 +36,7 @@ test("Try monitor tags a playable build and retries a failed send without duplic
       }],
     ];
     const url = baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs&focus=needs-you";
-    const initScript = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
+    const initScript = 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
     const { page } = await openPage({ routeHandlers, url, initScript, contextOptions: { viewport: { width: 1920, height: 1080 } } });
     const openTry = page.locator(".shell-v2-header").getByRole("button", { name: "Try", exact: true });
     const hits = page.getByRole("region", { name: "Bugs hits" });

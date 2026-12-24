@@ -63,7 +63,7 @@ for (const theme of ["dark", "light"]) {
           ],
           url: baseUrl + "/?demo=1&riff=1",
           contextOptions: { viewport, colorScheme: theme },
-          initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.timeline.view.v2", "waves"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+          initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.timeline.view.v2", "waves"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
           defaultTimeout: 8_000,
         });
         // Every request that can change something. GET and HEAD are reads (the app probes /api/storybook/<project> with HEAD).
@@ -204,12 +204,19 @@ for (const theme of ["dark", "light"]) {
         assert.deepEqual(writes, [["/hold", "w-active"], ["/hold", "w-queued"]]);
         await navigation.click();
         await id("shell-v2-hold-all").click();
+        await id("shell-v2-hold-confirm").waitFor();
+        await id("shell-v2-hold-no").click();
+        assert.equal(await id("shell-v2-hold-confirm").count(), 0);
+        assert.equal(writes.filter(([, target]) => target === "vibesquad").length, 0);
+        await id("shell-v2-hold-all").click();
+        await id("shell-v2-hold-yes").click();
         await page.locator('[data-testid="shell-v2-hold-all"][aria-pressed="true"]').waitFor();
         assert.deepEqual(writes.at(-1), ["/hold", "vibesquad"]);
         // The project hold shows as held on the transport button (Resume, labelled Lift hold); the two held cards say Held on the Board
         // (these replace the track's "All held" text and its held rows).
         assert.equal((await id("shell-v2-hold-all").innerText()).trim(), "▶ Resume");
         assert.match(await id("shell-v2-hold-all").getAttribute("aria-label"), /^Lift hold: /);
+        assert.equal((await id("shell-v2-held-badge").innerText()).trim(), "Held");
         await closeNavigation();
         await page.waitForFunction(() => ["w-active", "w-queued"].every(w => /Held/.test(document.querySelector(`[data-timeline-card="work:${w}"]`)?.getAttribute("aria-label") ?? "")));
         await shot("v2-held");
@@ -270,7 +277,7 @@ async function openFromLaneStrip(t, lane, body) {
       ],
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");',
       defaultTimeout: 8_000,
     });
     const station = page.getByTestId("boring-station-bar");
@@ -333,7 +340,7 @@ for (const theme of ["dark", "light"]) {
         ],
         url: baseUrl + "/?demo=1&riff=1",
         contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 8_000,
       });
       await page.locator(".phone-cockpit").first().waitFor();

@@ -3,6 +3,7 @@
 import type { PaseoAgent } from "./agentTypes";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal.ts";
 import { BORING_STALL_SECONDS, boringNeedsYouStall, formatToolMinutes, shortToolName } from "./boringHeaderStrip.ts";
+import { parseScopedChatAskId } from "./decisionLogic.ts";
 import type { Member } from "./teams.ts";
 
 export const LATER_MS = 2 * 3_600_000;
@@ -175,7 +176,12 @@ export function itemSince(item: AttentionItem): number | null {
   const a = item.agent as PaseoAgent & { lastActivityAt?: string | null };
   const labels = (a.labels ?? {}) as Record<string, string>;
   const stamp = item.kind === "label" ? Date.parse(labels["needs-you-at"] ?? "") : NaN;
-  const t = Number.isNaN(stamp) ? Date.parse(a.updatedAt ?? a.lastActivityAt ?? "") : stamp;
+  const permStamp = item.kind === "permission" ? Date.parse((a.pendingPermissions?.[0] as { timestamp?: string } | undefined)?.timestamp ?? "") : NaN;
+  const attStamp = Date.parse(a.attentionTimestamp ?? "");
+  const t = !Number.isNaN(stamp) ? stamp
+    : !Number.isNaN(permStamp) ? permStamp
+    : !Number.isNaN(attStamp) ? attStamp
+    : Date.parse(a.updatedAt ?? a.lastActivityAt ?? "");
   return Number.isNaN(t) ? null : t;
 }
 
@@ -320,13 +326,61 @@ export async function applyLabelsOptimistic(
 }
 
 
+const normAskText = (s: string | undefined): string =>
+  typeof s === "string" ? s.replace(/\s+/g, " ").trim().toLowerCase() : "";
+
+function sourceRefAmbiguity(offers: readonly { id: string; sourceRef?: string; summary?: string }[]) {
+  const summariesByRef = new Map<string, Map<string, string>>();
+  const duplicateSummary = new Set<string>();
+  for (const offer of offers) {
+    if (!offer.sourceRef) continue;
+    let byId = summariesByRef.get(offer.sourceRef);
+    if (!byId) {
+      byId = new Map<string, string>();
+      summariesByRef.set(offer.sourceRef, byId);
+    }
+    if (byId.has(offer.id)) continue;
+    const sum = normAskText(offer.summary);
+    if (sum) {
+      for (const other of byId.values()) {
+        if (other === sum) {
+          duplicateSummary.add(offer.sourceRef);
+          break;
+        }
+      }
+    }
+    byId.set(offer.id, sum);
+  }
+  const shared = new Set<string>();
+  for (const [ref, byId] of summariesByRef) {
+    if (byId.size > 1) shared.add(ref);
+  }
+  return { shared, duplicateSummary };
+}
+
 /** A chat offer and a Decision Desk row can point to the same ask. */
 export function matchesChatDecision(
-  item: { id: string; decisionId?: string; sourceIds?: readonly string[]; sourceRef?: string },
-  offer: { id: string; sourceRef?: string },
+  item: { id: string; decisionId?: string; sourceIds?: readonly string[]; sourceRef?: string; squad?: string; ask?: string; rawText?: string },
+  offer: { id: string; sourceRef?: string; summary?: string },
+  opts?: { ambiguousSourceRef?: boolean; duplicateSummary?: boolean },
 ): boolean {
-  return item.id === offer.id || item.decisionId === offer.id || Boolean(item.sourceIds?.includes(offer.id)) ||
-    Boolean(offer.sourceRef && item.sourceRef === offer.sourceRef);
+  const parsed = parseScopedChatAskId(offer.id);
+  if (parsed.scope && item.squad && item.squad.toLowerCase() !== parsed.scope) return false;
+  const base = parsed.baseId !== offer.id ? parsed.baseId : null;
+  if (
+    item.id === offer.id || item.decisionId === offer.id || Boolean(item.sourceIds?.includes(offer.id)) ||
+    Boolean(base && (item.id === base || item.decisionId === base || item.sourceIds?.includes(base)))
+  ) {
+    return true;
+  }
+  if (!offer.sourceRef || item.sourceRef !== offer.sourceRef) return false;
+  if (!opts?.ambiguousSourceRef) return true;
+  if (opts.duplicateSummary) return false;
+  const offerSummary = normAskText(offer.summary);
+  if (!offerSummary) return false;
+  const itemAsk = normAskText(item.ask);
+  const itemRaw = normAskText(item.rawText);
+  return (itemAsk.length > 0 && itemAsk === offerSummary) || (itemRaw.length > 0 && itemRaw === offerSummary);
 }
 
 
@@ -337,5 +391,9 @@ export function withoutChatDecisionMirrors<T extends Parameters<typeof matchesCh
   offers: readonly Parameters<typeof matchesChatDecision>[1][],
 ): T[] {
   const project = projectId?.toLowerCase();
-  return items.filter(item => item.squad.toLowerCase() !== project || !offers.some(offer => matchesChatDecision(item, offer)));
+  const ambig = sourceRefAmbiguity(offers);
+  return items.filter(item => item.squad.toLowerCase() !== project || !offers.some(offer => matchesChatDecision(item, offer, offer.sourceRef ? {
+    ambiguousSourceRef: ambig.shared.has(offer.sourceRef),
+    duplicateSummary: ambig.duplicateSummary.has(offer.sourceRef),
+  } : undefined)));
 }

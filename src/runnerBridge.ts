@@ -9,6 +9,20 @@ const BASE = "/__vibesquad/runner";
 
 class RunnerTransportError extends Error {}
 
+/** HTTP statuses that provably reject a runner POST /input before runner.send() can accept or append it.
+ * 400 is intentionally excluded (treated as uncertain) because runner/server.mjs maps any uncaught throw to 400. */
+const DEFINITELY_REJECTED_STATUSES = new Set([401, 403, 404, 409, 413, 422, 429]);
+
+export class RunnerRejectedError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export const isRunnerDefinitelyRejected = (error: unknown): boolean => error instanceof RunnerRejectedError;
+
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     ...init,
@@ -21,6 +35,9 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     const message = (body as { error?: string }).error ?? `runner ${res.status}`;
     if (res.status === 502 || res.status === 504 || message === "VibeSquad server unreachable") {
       throw new RunnerTransportError(message);
+    }
+    if (DEFINITELY_REJECTED_STATUSES.has(res.status)) {
+      throw new RunnerRejectedError(message, res.status);
     }
     throw new Error(message);
   }
@@ -141,9 +158,16 @@ export function subscribeCommitmentChanges(
   };
 }
 
+/** A 200 can still carry no history: `call` turns a cut-off or non-JSON body into {}. Say so, rather than fail on it or show an empty chat. */
+async function callTimeline(path: string): Promise<TimelineResult> {
+  const page = await call<TimelineResult & { error?: unknown }>(path);
+  if (!page?.error && !Array.isArray(page?.entries)) throw new Error("the server's reply had no chat history in it");
+  return page;
+}
+
 /** The agent handle Timeline.tsx and the pin previews use: refetch over HTTP, subscribe to the runner event stream (no polling). */
 export function runnerHandle(id: string) {
-  const refetch = async (opts: { limit?: number } = {}): Promise<TimelineResult> => call<TimelineResult>(`/agents/${id}/timeline?limit=${opts.limit ?? 60}`);
+  const refetch = async (opts: { limit?: number } = {}): Promise<TimelineResult> => callTimeline(`/agents/${id}/timeline?limit=${opts.limit ?? 60}`);
   return {
     timeline: {
       refetch,
@@ -170,7 +194,7 @@ export const runnerFetchTimeline = (id: string, opts: { limit?: number; cursor?:
     q.set("direction", "before");
     q.set("cursor", String(opts.cursor.seq));
   }
-  return call<TimelineResult>(`/agents/${id}/timeline?${q}`);
+  return callTimeline(`/agents/${id}/timeline?${q}`);
 };
 
 export type RunnerStreamEvent =

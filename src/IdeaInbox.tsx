@@ -274,7 +274,8 @@ export async function triageInbox(body: {
   teamId?: string;
   laneId?: string;
   scope?: InboxScope;
-  patch?: Partial<InboxCard>;
+  /** parkedAt: null with status "parked" lifts an explicit park; the server sets the stamp itself otherwise. */
+  patch?: Partial<Omit<InboxCard, "parkedAt">> & { parkedAt?: string | null };
   archive?: boolean;
 }): Promise<{ card?: InboxCard; cards: InboxCard[] }> {
   const res = await fetch("/__vibesquad/inbox/triage", {

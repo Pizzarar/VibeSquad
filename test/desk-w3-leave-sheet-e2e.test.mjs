@@ -43,7 +43,7 @@ for (const theme of ["dark", "light"]) {
       const { page } = await openPage({
         url: baseUrl + "/?team=studio", routes: null, routeHandlers: [[/\/(?:api|__vibesquad)\//, api]],
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme, timezoneId: "America/New_York" },
-        initScript: 'localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":' + JSON.stringify(theme) + '}))',
+        initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":' + JSON.stringify(theme) + '}))',
         defaultTimeout: 8_000,
       });
       const trigger = page.getByRole("button", { name: "Before you leave" });

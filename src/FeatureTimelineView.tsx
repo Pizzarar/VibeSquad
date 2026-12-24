@@ -9,8 +9,10 @@ import { explainCode } from "./timelineBoardLogic";
 import { dismissLocal, isLocallyHidden, subscribeAttentionLocal } from "./attentionLocal";
 import { isInboxLoadedOnce, refreshInboxCards, useInboxCards } from "./IdeaInbox";
 import { bustUrl } from "./boringBusts";
-import { openAgent } from "./panes";
-import { NEEDS_CHIP_OPEN_EVENT, useNeedsChip } from "./shellV2NeedsChip";
+import { openAgent, featureTabId } from "./panes";
+import { useSkin } from "./useSkin";
+import { useNeedsChip } from "./shellV2NeedsChip";
+import { openDecideAt } from "./decideLink";
 
 export type FeatureList = "now" | "needs" | "coming" | "done";
 export const DONE_NOT_TRACKED = "not tracked";
@@ -20,7 +22,7 @@ const LIST_LABEL: Record<FeatureList, string> = { now: "Now", needs: "Needs you"
  *  (decisions, permissions, ideas not tied to a feature), so the tile names what it counts to keep the two numbers from reading as a bug. */
 const TILE_LABEL: Record<FeatureList, string> = { ...LIST_LABEL, needs: "Features need you" };
 const TILE_TITLE: Partial<Record<FeatureList, string>> = {
-  needs: "Features waiting on your answer. The Needs you count in the top bar counts every open ask, including ones not tied to a feature.",
+  needs: "Features waiting on your answer. The Decide count in the top bar counts every open ask, including ones not tied to a feature.",
 };
 const STATE_LABEL: Record<WorkState, string> = { running: "Now", "needs-owner": "Needs you", errored: "Errored", idle: "Idle", done: "Done", unknown: "Status unknown" };
 const STATE_KIND: Record<WorkState, string> = { running: "run", "needs-owner": "needs", errored: "err", idle: "idle", done: "done", unknown: "unknown" };
@@ -191,7 +193,7 @@ const QUIET_GLYPH: Record<WorkState, string> = { idle: "·", done: "✓", errore
  *  Promise track column offered). open: the row's lane conversation. Either is absent when it has no target. */
 export type ComingActions = { approve?: () => void; open?: () => void };
 
-export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onSelect, onAsk, onOpenAgent, onOpenTry, laneName, asOf, viewToggle, problems, onRetry, loading = false, projectId = "", comingActions }: {
+export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onSelect, onAsk, onOpenAgent, onOpenTry, onOpenDecide, laneName, asOf, viewToggle, problems, onRetry, loading = false, projectId = "", comingActions }: {
   timeline: FeatureTimeline;
   /** The project shown. Keys the error-group "new" baselines, so one project's never reads as another's. */
   projectId?: string;
@@ -203,6 +205,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   onAsk: (row: FeatureRow) => void;
   onOpenAgent?: (agentId: string) => void;
   onOpenTry?: () => void;
+  onOpenDecide?: () => void;
   laneName: (laneId: string) => string;
   asOf?: string;
   viewToggle?: ReactNode;
@@ -214,6 +217,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   const rootRef = useRef<HTMLElement>(null);
   const [list, setList] = useState<FeatureList>("now");
   const [quietOpen, setQuietOpen] = useState(false);
+  const finalMock = useSkin();
   const quietRef = useRef<HTMLDivElement>(null);
   // Opening Quiet brings its list on screen: it sits at the end of the list, often below the fold.
   useEffect(() => { if (quietOpen) quietRef.current?.scrollIntoView?.({ block: "nearest" }); }, [quietOpen]);
@@ -391,7 +395,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
           title={[which === "now" ? "Show what is running and what needs you" : list === which ? "Back to Now" : which === "done" && timeline.doneWindow ? `Show Done · counts ${timeline.doneWindow}` : `Show ${LIST_LABEL[which]}`, TILE_TITLE[which]].filter(Boolean).join(". ")}
           onKeyDown={e => tileKeys(e, which)} onClick={() => choose(which)}><span>{TILE_LABEL[which]}</span><b>{tileCount(which)}</b></button>)}
       </div>
-      {known && <NeedsCaption features={counts.needsYou} openAsks={openAsks} />}
+      {known && <NeedsCaption features={counts.needsYou} openAsks={openAsks} onOpenDecide={onOpenDecide} />}
       {asOf && <small className="fx-asof">{asOf}</small>}
       {viewToggle}
     </header>
@@ -412,6 +416,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
         </div>
         <div className="tb-detail-actions">
           <button type="button" className="tb-ask" onClick={() => onAsk(selected)}>Ask about this</button>
+          {finalMock && <button type="button" data-testid="fx-open-feature" onClick={() => openAgent(featureTabId(selected.key))}>Open feature</button>}
           {onOpenAgent && selected.agentIds.slice(0, 3).map((id, i) => <button type="button" key={id} onClick={() => onOpenAgent(id)}>{selected.agentIds.length > 1 ? `Open agent ${i + 1}` : "Open agent"}</button>)}
           {onOpenTry && <button type="button" onClick={onOpenTry}>Open in Try</button>}
         </div>
@@ -485,14 +490,14 @@ function ErrorGroup({ group, live, render, projectId, baseline }: { group: Error
 }
 const NO_REASON_TEXT = "No reason recorded";
 
-/** Visible next to the tiles: the Needs-you tile counts features only; every other open ask waits in the Needs you list (desk175 minor 1). */
-export function NeedsCaption({ features, openAsks }: { features: number | null; openAsks: number | null }) {
-  const open = () => window.dispatchEvent(new CustomEvent(NEEDS_CHIP_OPEN_EVENT));
-  const text = openAsks === null ? "Features only. Other open asks are in Needs you."
+/** Visible next to the tiles: the Needs-you tile counts features only; every other open ask waits in Decide (desk175 minor 1, One Decide). */
+export function NeedsCaption({ features, openAsks, onOpenDecide }: { features: number | null; openAsks: number | null; onOpenDecide?: () => void }) {
+  const open = () => (onOpenDecide ? onOpenDecide() : openDecideAt());
+  const text = openAsks === null ? "Features only. Other open asks are in Decide."
     : openAsks === 0 ? "Features only. No other ask is open."
-    : `Features only. ${openAsks.toLocaleString("en-US")} open ${openAsks === 1 ? "ask waits" : "asks wait"} in Needs you${features === 0 ? ", none tied to a feature" : ""}.`;
+    : `Features only. ${openAsks.toLocaleString("en-US")} open ${openAsks === 1 ? "ask waits" : "asks wait"} in Decide${features === 0 ? ", none tied to a feature" : ""}.`;
   return <small className="fx-needs-cap" data-testid="fx-needs-caption">{text}
-    {openAsks !== 0 && <button type="button" className="fx-linkbtn" onClick={open} title="Open the Needs you list">Open Needs you</button>}</small>;
+    {openAsks !== 0 && <button type="button" className="fx-linkbtn" onClick={open} title="Open Decide">Open in Decide</button>}</small>;
 }
 
 /** "✦ Ideas (N)": N = ideas the owner still has to triage: status "parked" with no parkedAt (a parkedAt marks a deferred idea, which the

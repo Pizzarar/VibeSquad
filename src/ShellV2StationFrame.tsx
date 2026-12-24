@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { createContext, type ReactNode, type Ref, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { UnknownNote, useRunnerLink, useStationSchedulerFresh } from "./WorkingSignal";
 import { DEMO } from "./demoFlag";
 import { getDraft } from "./drafts";
@@ -9,6 +10,7 @@ import { oneChatOnScreen } from "./paletteOneChat";
 import { isLive, pinsForSquad } from "./pins";
 import { getPaseoState, sendMessage } from "./paseo";
 import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
+import { useSkin } from "./useSkin";
 import { MascotBadge } from "./ShellV2Weird";
 import { mascotRoleFor } from "./shellV2WeirdAssets";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -19,7 +21,120 @@ import type { StationDescriptor } from "./stations/types";
 import { getDeviceRole, getLocalReadOnly, useLocalReadOnly } from "./userName";
 
 const pending = new Set<string>();
+
+type StationFrameApi = {
+  subbarSlot: HTMLDivElement | null;
+  setTitle: (id: symbol, text: string | null) => void;
+  registerSubbar: (ownActions: boolean) => () => void;
+};
+
+const StationFrameContext = createContext<StationFrameApi | null>(null);
+
+/** True when rendered inside ShellV2StationFrame with the shared final-mock window chrome active. */
+export function useStationMockFrame(): boolean {
+  return useContext(StationFrameContext) !== null;
+}
+
+/** Override the shared final-mock window title bar text while mounted (restores default on unmount or null). */
+export function useStationFrameTitle(title: string | null | undefined): void {
+  const frame = useContext(StationFrameContext);
+  const idRef = useRef<symbol | null>(null);
+  if (idRef.current === null) idRef.current = Symbol("station-title");
+  useLayoutEffect(() => {
+    if (!frame) return;
+    const id = idRef.current!;
+    frame.setTitle(id, title ?? null);
+    return () => { frame.setTitle(id, null); };
+  }, [frame, title]);
+}
+
+/** Portal a station's single toolbar row into the shared 34px .shell-v2-station-subbar under final-mock.
+ *  Pass ownActions when the toolbar already renders its own Pin a hit / Ask Overlord controls (e.g. Conference).
+ *  When rendered outside the shared mock frame (skin off, standalone route, or unit test), renders children inline. */
+export function StationSubbar({ children, ownActions = false }: { children: ReactNode; ownActions?: boolean }) {
+  const frame = useContext(StationFrameContext);
+  useLayoutEffect(() => {
+    if (!frame) return;
+    return frame.registerSubbar(ownActions);
+  }, [frame, ownActions]);
+  if (!frame) return <>{children}</>;
+  if (!frame.subbarSlot) return null;
+  return createPortal(children, frame.subbarSlot);
+}
 const LANE_ASK = "Review this part of the station and draft a Promise for owner approval before building.";
+function useStationFrameState() {
+  const [titleOverrides, setTitleOverrides] = useState<{ id: symbol; text: string }[]>([]);
+  const [subbarSlot, setSubbarSlot] = useState<HTMLDivElement | null>(null);
+  const [subbarCount, setSubbarCount] = useState(0);
+  const [ownActionsCount, setOwnActionsCount] = useState(0);
+  const setTitle = useCallback((id: symbol, text: string | null) => {
+    setTitleOverrides(prev => {
+      if (text == null) {
+        return prev.some(item => item.id === id) ? prev.filter(item => item.id !== id) : prev;
+      }
+      if (prev.length > 0 && prev[prev.length - 1].id === id && prev[prev.length - 1].text === text) {
+        return prev;
+      }
+      return [...prev.filter(item => item.id !== id), { id, text }];
+    });
+  }, []);
+  const registerSubbar = useCallback((ownActions: boolean) => {
+    setSubbarCount(n => n + 1);
+    if (ownActions) setOwnActionsCount(n => n + 1);
+    return () => {
+      setSubbarCount(n => Math.max(0, n - 1));
+      if (ownActions) setOwnActionsCount(n => Math.max(0, n - 1));
+    };
+  }, []);
+  const frameApi = useMemo<StationFrameApi>(() => ({ subbarSlot, setTitle, registerSubbar }), [subbarSlot, setTitle, registerSubbar]);
+  return { titleOverrides, setSubbarSlot, subbarCount, ownActionsCount, frameApi };
+}
+
+/** Shared final-mock window chrome (.mock-win + .mock-ramp + optional 34px .shell-v2-station-subbar)
+ *  for top-level views outside ShellV2StationFrame (such as Home). Children use useStationMockFrame,
+ *  useStationFrameTitle, and StationSubbar just like stations. */
+export function MockWindowFrame({ title, testId, className, heading, headingTestId, headingTabIndex, headingRef, actions, children }: {
+  title: string;
+  testId?: string;
+  className?: string;
+  heading?: boolean;
+  headingTestId?: string;
+  headingTabIndex?: number;
+  headingRef?: Ref<HTMLHeadingElement>;
+  /** Page controls drawn inside the title bar (Chat), so the page needs no second row for them. */
+  actions?: ReactNode;
+  children: ReactNode;
+}) {
+  const { titleOverrides, setSubbarSlot, subbarCount, frameApi } = useStationFrameState();
+  const hasSubbar = subbarCount > 0;
+  const activeRampTitle = (titleOverrides.length > 0 ? titleOverrides[titleOverrides.length - 1].text : null) ?? title;
+  return (
+    <section
+      className={className ? `shell-v2-station-panel mock-win ${className}` : "shell-v2-station-panel mock-win"}
+      data-testid={testId}
+    >
+      <header className="shell-v2-station-header mock-ramp" data-testid="shell-v2-station-ramp">
+        {heading
+          ? <h1 ref={headingRef} tabIndex={headingTabIndex} data-testid={headingTestId} className="mock-px shell-v2-station-ramp-title">{activeRampTitle}</h1>
+          : <span className="mock-px shell-v2-station-ramp-title">{activeRampTitle}</span>}
+        {actions}
+        <span className="mock-win-btns" aria-hidden="true">
+          <span className="mock-win-btn-min" />
+          <span className="mock-win-btn-max" />
+          <span className="mock-win-btn-close" />
+        </span>
+      </header>
+      <div className="shell-v2-station-subbar" data-testid="shell-v2-station-subbar" data-merged={hasSubbar || undefined} hidden={!hasSubbar || undefined}>
+        <div ref={setSubbarSlot} className="shell-v2-station-subbar-slot" hidden={!hasSubbar || undefined} />
+      </div>
+      <div className="shell-v2-station-body">
+        <StationFrameContext.Provider value={frameApi}>
+          {children}
+        </StationFrameContext.Provider>
+      </div>
+    </section>
+  );
+}
 
 export function ShellV2StationFrame({ tab, station, project, projectName, screenId, artifactId, owner, hideTitle, hidden }: {
   tab: StationTab;
@@ -35,11 +150,14 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   hidden?: boolean;
 }) {
   const view = useStationProject(project);
+  const skinOn = useSkin();
+  const ownMockFrame = skinOn && tab.id === "timeline";
   const [pin, setPin] = useState(false);
   const [tag, setTag] = useState("");
   const [menu, setMenu] = useState(false);
   const [sending, setSending] = useState(false);
   const [result, setResult] = useState<{ text: string; error?: boolean }>();
+  const { titleOverrides, setSubbarSlot, subbarCount, ownActionsCount, frameApi } = useStationFrameState();
   const readOnly = useLocalReadOnly();
   const link = useRunnerLink();
   const schedulerFresh = useStationSchedulerFresh();
@@ -114,9 +232,56 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
     }
   }
 
+  const mockTitle = projectName ? `${label}: ${projectName}` : label;
+  const mockFrame = skinOn && !ownMockFrame;
+  const hasSubbar = mockFrame && subbarCount > 0;
+  const hasOwnActions = mockFrame && ownActionsCount > 0;
+  const activeRampTitle = (mockFrame && titleOverrides.length > 0 ? titleOverrides[titleOverrides.length - 1].text : null) ?? mockTitle;
+
   return (
-    <section className="shell-v2-station-panel" data-testid="shell-v2-station-panel" data-looking-at={lookingAt} hidden={hidden || undefined} aria-labelledby={`station-tab-${tab.id}`}>
-      <header className="shell-v2-station-header">
+    <section
+      className={mockFrame ? "shell-v2-station-panel mock-win" : "shell-v2-station-panel"}
+      data-testid="shell-v2-station-panel"
+      data-looking-at={lookingAt}
+      data-mock-own-frame={ownMockFrame || undefined}
+      hidden={hidden || undefined}
+      aria-labelledby={`station-tab-${tab.id}`}
+    >
+      {!ownMockFrame && (mockFrame ? <>
+        <header className="shell-v2-station-header mock-ramp" data-testid="shell-v2-station-ramp">
+          <span className="mock-px shell-v2-station-ramp-title">{activeRampTitle}</span>
+          <span className="mock-win-btns" aria-hidden="true">
+            <span className="mock-win-btn-min" />
+            <span className="mock-win-btn-max" />
+            <span className="mock-win-btn-close" />
+          </span>
+        </header>
+        <div className="shell-v2-station-subbar" data-testid="shell-v2-station-subbar" data-merged={hasSubbar || undefined}>
+          <div ref={setSubbarSlot} className="shell-v2-station-subbar-slot" hidden={!hasSubbar || undefined} />
+          {!displayOnly && !hasOwnActions && <div className="shell-v2-station-actions" data-merged={hasSubbar || undefined}>
+            <button type="button" className="mock-t" aria-pressed={pin} onClick={() => { setPin(!pin); setMenu(false); }}>
+              {pin ? "Click what’s wrong" : "Pin a hit"}
+            </button>
+            <button type="button" className="mock-t" title="Add this to the right-side chat draft. Nothing is sent."
+              onClick={() => {
+                setMenu(false);
+                const id = document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId ?? overlord?.agent.id;
+                if (!id) { setResult({ text: "No chat is open to add this to.", error: true }); return; }
+                setOneChatRecipient(null);
+                prefillOverlordChat(id, `${spot}\n`);
+                setResult({ text: "Added to the Overlord chat draft. Nothing was sent." });
+              }}>Ask Overlord</button>
+            <button type="button" className="mock-t" aria-expanded={menu} disabled={!canSend} onClick={() => { setMenu(!menu); setPin(false); }}>
+              Send to lane ▾
+            </button>
+          </div>}
+          {!hasSubbar && <div className="shell-v2-station-subbar-meta">
+            {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
+            {(!Body || (link === "up" && schedulerFresh)) ? <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>
+              : <UnknownNote className="shell-v2-station-unknown" testId="shell-v2-station-unknown" />}
+          </div>}
+        </div>
+      </> : <header className="shell-v2-station-header">
         {mascot && <MascotBadge role={mascot} more={moreLanes} moreLabel={`${moreLanes} more live ${moreLanes === 1 ? "lane" : "lanes"}`} />}
         {!hideTitle && <strong>{label}</strong>}
         {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
@@ -141,8 +306,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
             Send to lane ▾
           </button>
         </div>}
-      </header>
-      {menu && <div className="shell-v2-station-menu" aria-label="Send to lane">
+      </header>)}
+      {!ownMockFrame && menu && <div className="shell-v2-station-menu" aria-label="Send to lane">
         {lanes.length === 0 && <span>No live lanes in this project.</span>}
         {inChat && lanes.length > 0 && <span>Adds this to the One Chat draft. Nothing is sent until you press Send in One Chat. For:</span>}
         {lanes.map(({ id, label: lane, agent }) =>
@@ -151,8 +316,8 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
             void toLane(agent.id, lane);
           }}>{lane}</button>)}
       </div>}
-      {!displayOnly && pin && <div className="shell-v2-station-for">Click what looks wrong, then Ask Overlord.</div>}
-      {Body && forLine && <p className="shell-v2-station-for">{forLine}</p>}
+      {!ownMockFrame && !displayOnly && pin && <div className="shell-v2-station-for">Click what looks wrong, then Ask Overlord.</div>}
+      {!ownMockFrame && !mockFrame && Body && forLine && <p className="shell-v2-station-for">{forLine}</p>}
       <div className="shell-v2-station-body" data-pinning={pin || undefined} onClickCapture={event => {
         if (!pin || !(event.target instanceof Element)) return;
         event.preventDefault();
@@ -162,10 +327,12 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
           || target.getAttribute("title") || target.textContent || label).trim().slice(0, 120) || label);
         setPin(false);
       }}>
-        {!Body ? <StationConceptCard description={station?.forLine ?? tab.forLine} />
-          : project || tab.id === "usage" || tab.id === "gallery"
-            ? <Body project={project} screenId={screenId} artifactId={artifactId} />
-            : <p className="shell-v2-station-empty">Choose a project to open this station.</p>}
+        <StationFrameContext.Provider value={mockFrame ? frameApi : null}>
+          {!Body ? <StationConceptCard description={station?.forLine ?? tab.forLine} />
+            : project || tab.id === "usage" || tab.id === "gallery"
+              ? <Body project={project} screenId={screenId} artifactId={artifactId} />
+              : <p className="shell-v2-station-empty">Choose a project to open this station.</p>}
+        </StationFrameContext.Provider>
       </div>
       {result && <p className="shell-v2-station-result" role={result.error ? "alert" : "status"}>{result.text}</p>}
     </section>

@@ -1,11 +1,22 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { publishAttention } from "./shellV2AttentionCounts";
 import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems";
 import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
-import { BoringDecisionDesk, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
-import { BoringInbox, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
+import { isClosedMirrorRef, offerSourceRefAmbiguity, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
+import { computeDecideCounts } from "./decideCounts";
+import { DEMO } from "./demoFlag";
+import { demoLog } from "./demo";
+import { forgetRememberedChatAsk, useRememberedChatAsks } from "./decideLink";
+import { ambiguousChatAskBases, chatAskDismissKey, parseScopedChatAskId, scopedChatAskId } from "./decisionLogic";
+import { dismissedVersion, isDecisionDismissed, setAmbiguousChatAskBases, subscribeDismissed } from "./pinActions";
+import { forgetAskSend } from "./paseo";
+import { BoringDecisionDesk, useDecisionKnown, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
+import { BoringInbox, chatAskMembersForView, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { DecisionCard, type ChatDecisionState } from "./DecisionCard";
-import { useProposalCounts } from "./proposalCounts";
+import { hasWaitingProposalsOwner } from "./BoringProposalsWaiting";
+import { isWaiting } from "./proposalsWaiting";
+import type { ApplyItem } from "./proposalApplyLogic";
+import { setProposalCounts, setProposalStatus, useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
@@ -13,13 +24,79 @@ import { useDeviceRole, useLocalReadOnly } from "./userName";
 const noFolders: FolderDef[] = [];
 
 /** Counter and queue data shared by the desktop and phone cockpit. */
-export function useCockpitAttention(views: TeamView[], enabled: boolean) {
+export function useCockpitAttention(views: TeamView[], enabled: boolean, folders: FolderDef[] = []) {
   const owner = useDeviceRole() === "owner";
   const readOnly = useLocalReadOnly();
   const canDecide = enabled && owner && !readOnly;
   const open = useOpenDecisions();
+  const decisionsKnown = useDecisionKnown();
   const proposals = useProposalCounts();
+  const proposalStatus = useProposalStatus();
+  const proposalsRef = useRef(proposals);
+  proposalsRef.current = proposals;
+  const teamIdsKey = views.map(view => view.team.id).join("|");
+  const teamIds = useMemo(() => (teamIdsKey ? teamIdsKey.split("|") : []), [teamIdsKey]);
+  const logsByTeam = useTeamLogs(teamIds, { enabled: canDecide, demoFallback: DEMO ? demoLog : undefined });
+  const closedMirrorRefsByProject = useClosedMirrorRefs(decisionsKnown, open, logsByTeam);
+  useEffect(() => {
+    if (!canDecide || typeof fetch !== "function") return;
+    if (!teamIdsKey) {
+      if (!hasWaitingProposalsOwner()) {
+        setProposalCounts({});
+        setProposalStatus("ready");
+      }
+      return;
+    }
+    let alive = true;
+    let ac: AbortController | null = null;
+    const ids = teamIdsKey.split("|");
+    const activeKeys = new Set(ids.map((id) => id.toLowerCase()));
+    if (!hasWaitingProposalsOwner()) {
+      const pruned: Record<string, number> = {};
+      for (const [k, v] of Object.entries(proposalsRef.current)) {
+        if (activeKeys.has(k.toLowerCase())) pruned[k] = v;
+      }
+      setProposalCounts(pruned);
+    }
+    const load = async () => {
+      if (hasWaitingProposalsOwner()) return;
+      ac?.abort();
+      const controller = new AbortController();
+      ac = controller;
+      const settled = await Promise.all(ids.map(async (teamId) => {
+        try {
+          const res = await fetch(`/__vibesquad/proposals/find?${new URLSearchParams({ teamId, pending: "1" })}`, { signal: controller.signal });
+          const body = await res.json().catch(() => null) as { ok?: boolean; items?: unknown } | null;
+          if (!res.ok || !body?.ok || !Array.isArray(body.items)) return null;
+          return { key: teamId.toLowerCase(), count: (body.items as ApplyItem[]).filter(isWaiting).length };
+        } catch {
+          return null;
+        }
+      }));
+      if (!alive || controller.signal.aborted || hasWaitingProposalsOwner()) return;
+      const next: Record<string, number> = {};
+      let failed = false;
+      for (const entry of settled) {
+        if (!entry) {
+          failed = true;
+          continue;
+        }
+        if (entry.count > 0) next[entry.key] = entry.count;
+      }
+      setProposalCounts(next);
+      setProposalStatus(failed ? "error" : "ready");
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 15_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      ac?.abort();
+    };
+  }, [canDecide, teamIdsKey]);
   const published = usePublishedExtras();
+  const rememberedChatAsks = useRememberedChatAsks();
+  const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const [snapshots, setSnapshots] = useState<Record<string, ChatDecisionState[]>>({});
   const noteOffers = useCallback((id: string, offers: ChatDecisionState[]) => {
     setSnapshots(previous => {
@@ -31,43 +108,162 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean) {
     });
   }, []);
 
+  const { ambiguousBaseIds, refAmbiguityByProject } = useMemo(() => {
+    const entries: { baseId: string; scope: string }[] = [];
+    const offersByProj = new Map<string, { id: string; sourceRef?: string; summary?: string }[]>();
+    const recordOffer = (proj: string, id: string, sourceRef: string | undefined, summary: string | undefined) => {
+      const canonicalId = scopedChatAskId(id, proj);
+      entries.push({ baseId: parseScopedChatAskId(canonicalId).baseId, scope: proj });
+      const list = offersByProj.get(proj) ?? [];
+      list.push({ id: canonicalId, sourceRef, summary });
+      offersByProj.set(proj, list);
+    };
+    for (const v of views) {
+      const proj = v.team.id.toLowerCase();
+      for (const m of chatAskMembersForView(v)) {
+        for (const raw of snapshots[m.agent.id] ?? []) {
+          recordOffer(proj, raw.id, raw.sourceRef, raw.summary);
+        }
+      }
+    }
+    for (const saved of rememberedChatAsks.values()) {
+      const proj = saved.projectId.toLowerCase();
+      if (!proj) continue;
+      recordOffer(proj, saved.offer.id, saved.offer.sourceRef, saved.offer.summary);
+    }
+    const refAmbiguity = new Map<string, ReturnType<typeof offerSourceRefAmbiguity>>();
+    for (const [proj, list] of offersByProj) {
+      refAmbiguity.set(proj, offerSourceRefAmbiguity(list));
+    }
+    return { ambiguousBaseIds: ambiguousChatAskBases(entries), refAmbiguityByProject: refAmbiguity };
+  }, [views, snapshots, rememberedChatAsks]);
+
+  const closedOptsFor = (proj: string, sourceRef: string | undefined, summary: string | undefined) => {
+    if (!sourceRef) return undefined;
+    const ambig = refAmbiguityByProject.get(proj);
+    return {
+      summary,
+      ambiguous: Boolean(ambig?.shared.has(sourceRef)),
+      duplicateSummary: Boolean(ambig?.duplicateSummary.has(sourceRef)),
+    };
+  };
+
+  useEffect(() => {
+    if (!canDecide) return;
+    setAmbiguousChatAskBases(ambiguousBaseIds);
+  }, [canDecide, ambiguousBaseIds]);
+
   const now = Date.now();
   const projects = new Map<string, { offers: ChatDecisionState[]; rows: NeedsYouRow[] }>();
-  const counts = new Map<string, number>();
+  const chatOffersByProject = new Map<string, ChatDecisionState[]>();
   const queueOnly = new Map<string, number>();
+  const forgettableRemembered: { canonicalId: string; sourceRef?: string }[] = [];
   let items = open;
-  const observers = canDecide ? views.map(view => {
+  const observers = canDecide ? views.flatMap(view => {
     const project = view.team.id.toLowerCase();
-    const member = skyZonesFor(view).overlord.member;
-    const offers = (member && snapshots[member.agent.id]) || [];
+    const overlord = skyZonesFor(view).overlord.member;
+    const members = chatAskMembersForView(view);
+    const offerIndex = new Map<string, number>();
+    const offers: ChatDecisionState[] = [];
+    for (const m of members) {
+      for (const raw of snapshots[m.agent.id] ?? []) {
+        const canonicalId = scopedChatAskId(raw.id, project);
+        const baseId = parseScopedChatAskId(canonicalId).baseId;
+        const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, raw.sourceRef, closedOptsFor(project, raw.sourceRef, raw.summary));
+        const answered = raw.answered || closedMirror || isDecisionDismissed(canonicalId, [], {
+          allowLegacyBase: !ambiguousBaseIds.has(baseId),
+          sourceRef: raw.sourceRef,
+        });
+        const normalized = canonicalId === raw.id && answered === raw.answered ? raw : { ...raw, id: canonicalId, answered };
+        const existingIdx = offerIndex.get(canonicalId);
+        if (existingIdx != null) {
+          if (offers[existingIdx].answered && !normalized.answered) offers[existingIdx] = normalized;
+          continue;
+        }
+        offerIndex.set(canonicalId, offers.length);
+        offers.push(normalized);
+      }
+    }
+    for (const saved of rememberedChatAsks.values()) {
+      if (saved.projectId.toLowerCase() !== project) continue;
+      const canonicalId = scopedChatAskId(saved.offer.id, project);
+      const baseId = parseScopedChatAskId(canonicalId).baseId;
+      const existingIdx = offerIndex.get(canonicalId);
+      const existing = existingIdx != null ? offers[existingIdx] : undefined;
+      const matchingAnswered = existing?.answered && (!saved.offer.sourceRef || !existing.sourceRef || existing.sourceRef === saved.offer.sourceRef);
+      const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, saved.offer.sourceRef, closedOptsFor(project, saved.offer.sourceRef, saved.offer.summary));
+      const dismissed = isDecisionDismissed(canonicalId, [], {
+        allowLegacyBase: !ambiguousBaseIds.has(baseId),
+        sourceRef: saved.offer.sourceRef,
+      });
+      if (matchingAnswered || closedMirror || dismissed) {
+        forgettableRemembered.push({ canonicalId, sourceRef: saved.offer.sourceRef });
+        continue;
+      }
+      if (existingIdx != null) {
+        // An unanswered newer remembered ask with the same wording must win over an older answered/closed occurrence.
+        if (existing?.answered) {
+          offers[existingIdx] = { ...saved.offer, id: canonicalId, answered: false };
+        }
+        continue;
+      }
+      offerIndex.set(canonicalId, offers.length);
+      offers.push({ ...saved.offer, id: canonicalId, answered: false });
+    }
+    if (offers.length) chatOffersByProject.set(project, offers);
     const visibleItems = withoutChatDecisionMirrors(open.filter(item => item.squad.toLowerCase() === project), project, offers);
     if (offers.length) items = withoutChatDecisionMirrors(items, project, offers);
     const askers = new Set(visibleItems.map(item => item.asker?.id ?? item.askerId));
     const unanswered = offers.filter(offer => !offer.answered);
-    if (member && unanswered.length) askers.add(member.agent.id);
+    if (overlord && unanswered.length) askers.add(overlord.agent.id);
     const allRows = needsYouRows([view], now);
     const rows = allRows.filter(({ item }) => item.kind !== "label" || !askers.has(item.agent.id));
-    // The project's count IS its Needs you card list (cockpitNeeds). Blocked and proposal cards are known only for the project on screen;
-    // other projects fall back to the shared proposal count.
     const onScreen = published?.projectId.toLowerCase() === project;
-    const cards = cockpitNeeds({ decisions: open, projectId: project, offers, offerAgentId: member?.agent.id, attention: allRows, extra: onScreen ? published.extra : [] });
+    const cards = cockpitNeeds({ decisions: open, projectId: project, offers, offerAgentId: overlord?.agent.id, attention: allRows, extra: onScreen ? published.extra : [] });
     const kinds = cockpitNeedKinds(cards);
     const extra = kinds.offer + kinds.attention;
     if (extra > 0) queueOnly.set(view.team.id, extra);
-    const count = cards.length + (onScreen ? 0 : proposals[project] ?? 0);
     projects.set(project, { offers, rows });
-    counts.set(project, count);
-    return member && <InboxChatDecisions key={member.agent.id} member={member} onChange={noteOffers} />;
+    return members.map(m => <InboxChatDecisions key={m.agent.id} member={m} onChange={noteOffers} />);
   }) : [];
-  // The portfolio still includes open records for projects absent from the registry.
-  const otherItems = items.filter(item => !projects.has(item.squad.toLowerCase())).length;
-  const otherProposals = Object.entries(proposals).reduce((sum, [id, count]) => sum + (projects.has(id) ? 0 : count), 0);
-  const total = canDecide ? [...counts.values()].reduce((sum, count) => sum + count, otherItems + otherProposals) : 0;
+  for (const saved of rememberedChatAsks.values()) {
+    const project = saved.projectId.toLowerCase();
+    if (project && views.some(v => v.team.id.toLowerCase() === project)) continue;
+    const canonicalId = scopedChatAskId(saved.offer.id, project);
+    const baseId = parseScopedChatAskId(canonicalId).baseId;
+    const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, saved.offer.sourceRef, closedOptsFor(project, saved.offer.sourceRef, saved.offer.summary));
+    if (closedMirror || isDecisionDismissed(canonicalId, [], {
+      allowLegacyBase: !ambiguousBaseIds.has(baseId),
+      sourceRef: saved.offer.sourceRef,
+    })) {
+      forgettableRemembered.push({ canonicalId, sourceRef: saved.offer.sourceRef });
+      continue;
+    }
+    const list = chatOffersByProject.get(project) ?? [];
+    if (!list.some(o => o.id === canonicalId)) {
+      chatOffersByProject.set(project, [...list, { ...saved.offer, id: canonicalId, answered: false }]);
+    }
+  }
+  const forgettableKey = forgettableRemembered.map(f => `${f.canonicalId}\u0000${f.sourceRef ?? ""}`).join("\n");
+  useEffect(() => {
+    if (!canDecide || !forgettableKey) return;
+    for (const line of forgettableKey.split("\n")) {
+      const [canonicalId, ref] = line.split("\u0000");
+      if (!canonicalId) continue;
+      const sourceRef = ref || undefined;
+      forgetRememberedChatAsk(canonicalId, sourceRef);
+      forgetAskSend(chatAskDismissKey(canonicalId, sourceRef));
+      forgetAskSend(canonicalId);
+    }
+  }, [canDecide, forgettableKey, dismissedRev]);
+  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown: decisionsKnown && proposalStatus !== "error" });
+  const counts = decideCounts.byProject;
+  const total = canDecide ? decideCounts.total : 0;
   useEffect(() => {
     publishAttention(canDecide ? { total, counts } : null);
   });
   useEffect(() => () => publishAttention(null), []);
-  return { canDecide, counts, items, now, observers, projects, queueOnly, total };
+  return { canDecide, counts, decideCounts, items, now, observers, projects, queueOnly, total };
 }
 
 export function DirectionQueueSummary({ counts, projectId, onOpen }: {

@@ -133,15 +133,18 @@ stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; 
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
 stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner"; export const useLocalReadOnly = () => false;`);
-stub("BoringDecisionDesk.mjs", `export function DecisionDeskWorkspace() { return null; } export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionRefresh = () => {}; export const useDecisionScope = (views) => ({ visibleItems: globalThis.__visibleDecisions ?? [], portfolioItems: globalThis.__visibleDecisions ?? [], visibleIds: new Set(views.map(v => v.team.id.toLowerCase())) }); export const useDecisionRefreshError = () => false; export const useOpenDecisions = () => globalThis.__visibleDecisions ?? []; export const WorkspaceNeedsMore = ({ children }) => children;`);
-stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; } export const useTimeline = () => ({ entries: [] });`);
+stub("BoringDecisionDesk.mjs", `export function DecisionDeskWorkspace() { return null; } export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionRefresh = () => {}; export const useDecisionScope = (views) => ({ visibleItems: globalThis.__visibleDecisions ?? [], portfolioItems: globalThis.__visibleDecisions ?? [], visibleIds: new Set(views.map(v => v.team.id.toLowerCase())) }); export const useDecisionRefreshError = () => false; export const useOpenDecisions = () => globalThis.__visibleDecisions ?? []; export const useDecisionKnown = () => true; export const WorkspaceNeedsMore = ({ children }) => children;`);
+stub("decideLink.mjs", `export const OPEN_DECIDE_EVENT = "vs:open-decide"; export const SHOW_DECIDE_EVENT = "vs:show-decide"; export const openDecideAt = () => {}; export const consumePendingDecideOpen = () => false; export const requestDecideHeadingFocus = () => {}; export const clearDecideTarget = () => {}; export const consumeDecideHeadingFocus = () => false; export const getDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 }); export const useDecideTarget = () => ({ askId: null, seq: 0, chatAsk: null, focusHeadingSeq: 0 });`);
+stub("decideCounts.mjs", `export const computeDecideCounts = ({ decisions, decisionsKnown }) => ({ total: decisionsKnown ? decisions.length : null, byProject: new Map(), asleepCount: 0, asleepOldestTs: null, awakeDecisions: decisions, asleepDecisions: [] });`);
+stub("proposalCounts.mjs", `export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};`);
+stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; } export const useTimeline = () => ({ entries: [] }); export const useSharedChatAskTimeline = () => ({ entries: [], loaded: true, error: null });`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => { globalThis.__laneRemove = o?.onRemove; return ["lane", v.team.id, p.lane.id, Boolean(o?.onRemove), o?.displayName]; }; export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; export const parseUrlState = (search) => { const p = new URLSearchParams(search); return { team: p.get("team") || null, agent: p.get("agent") || null }; };`);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
 stub("PinRemove.mjs", `export function RemoveTeamDialog() { return null; }`);
 writeFileSync(join(dir, "ctxMenuLogic.mjs"), transformSync("ctxMenuLogic.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "ctxMenuLogic.ts"), "utf8"), { lang: "ts" }).code);
 writeFileSync(join(dir, "projectOrder.mjs"), transformSync("projectOrder.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "projectOrder.ts"), "utf8"), { lang: "ts" }).code);
 writeFileSync(join(dir, "crunchMode.mjs"), transformSync("crunchMode.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "crunchMode.ts"), "utf8"), { lang: "ts" }).code);
-stub("panes.mjs", `export const resolveTabKind = () => null; export const openAgent = ${rec("openAgent")}; export const openAgentInTab = ${rec("openAgentInTab")}; export const toggleSplit = (...a) => { globalThis.__calls.push(["toggleSplit", ...a]); if (globalThis.__panes) globalThis.__panes = { ...globalThis.__panes, split: !globalThis.__panes.split }; }; export const collapseSplit = (...a) => { globalThis.__calls.push(["collapseSplit", ...a]); const p = globalThis.__panes; if (p) { const r = a[0] === "active" && p.activePane === "right"; const keep = (r ? p.rightActiveId : p.leftActiveId) ?? (r ? p.leftActiveId : p.rightActiveId); globalThis.__panes = { ...p, split: false, activePane: "left", leftActiveId: keep, rightActiveId: null }; } }; export const getPanes = () => globalThis.__panes ?? { activePane: "left", leftActiveId: null, rightActiveId: null, split: false }; export const setActivePane = ${rec("setActivePane")}; export const clearRightPane = ${rec("clearRightPane")}; export const closeTab = ${rec("closeTab")}; export const usePanes = () => globalThis.__panes ?? { activePane: "left", leftActiveId: null, rightActiveId: null, split: false };`);
+stub("panes.mjs", `export const featureTabId = (k) => "feature:" + k; export const resolveTabKind = () => null; export const openAgent = ${rec("openAgent")}; export const openAgentInTab = ${rec("openAgentInTab")}; export const toggleSplit = (...a) => { globalThis.__calls.push(["toggleSplit", ...a]); if (globalThis.__panes) globalThis.__panes = { ...globalThis.__panes, split: !globalThis.__panes.split }; }; export const collapseSplit = (...a) => { globalThis.__calls.push(["collapseSplit", ...a]); const p = globalThis.__panes; if (p) { const r = a[0] === "active" && p.activePane === "right"; const keep = (r ? p.rightActiveId : p.leftActiveId) ?? (r ? p.leftActiveId : p.rightActiveId); globalThis.__panes = { ...p, split: false, activePane: "left", leftActiveId: keep, rightActiveId: null }; } }; export const getPanes = () => globalThis.__panes ?? { activePane: "left", leftActiveId: null, rightActiveId: null, split: false }; export const setActivePane = ${rec("setActivePane")}; export const clearRightPane = ${rec("clearRightPane")}; export const closeTab = ${rec("closeTab")}; export const usePanes = () => globalThis.__panes ?? { activePane: "left", leftActiveId: null, rightActiveId: null, split: false };`);
 stub("paseo.mjs", `export const sendMessage = ${rec("sendMessage")}; export const usePaseo = () => ({ agents: globalThis.__agents, rosterLoaded: globalThis.__rosterLoaded });`);
 stub("pinActions.mjs", `export const createQuickBugsPin = (id) => { globalThis.__calls.push(["createQuickBugsPin", id]); return Promise.resolve({ lane: { id: "bug" } }); };`);
 stub("pinFocusBoring.mjs", `export const openPinMember = ${rec("openPinMember")}; export const spinUpPin = (...a) => globalThis.__spinUpPin(...a); export const setBoringShownAgent = () => {}; export const setBoringScreenKeys = (k) => { globalThis.__screenKeys = k; }; export const setBoringLandedGen = () => {};`);
@@ -176,8 +179,12 @@ writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.strin
   + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/from "react"/, 'from "./react-hooks.mjs"').replace('from "./shellV2Logic"', 'from "./shellV2Logic.mjs"').replace('from "./utilityIcons"', 'from "./utilityIcons.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
-stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => [globalThis.__shellMode, mode => { globalThis.__shellMode = mode; }]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`);
+stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export function CardResumeControl() { return null; } export const useShellMode = () => [globalThis.__shellMode, mode => { globalThis.__shellMode = mode; }]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`);
+stub("ShellV2StationStrip.mjs", `export const openShellStation = () => {}; export const useBackedOutTab = () => null;`);
+stub("ShellV2StationFrame.mjs", `export const MockWindowFrame = ({ children }) => children; export const StationSubbar = ({ children }) => children;`);
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
+stub("skin.mjs", `export const writeSkin = () => {};`);
+stub("useSkin.mjs", `export const useSkin = () => false; export const useSkinAttribute = () => {};`); // the old look, which these tests cover
 stub("shellV2Logic.mjs", `
 export const cockpitTrack = () => ({ slots: [] });
 export const SHELL_SELECT_CARD_EVENT = "vs:shell-select-card";
@@ -188,6 +195,7 @@ export const parseExploringLaneKey = () => null;
 export const resolveSelectedWork = () => null;
 export const spendSummary = () => null; export const hasRecordedSpend = () => false; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ShellV2PromiseTrack.mjs", `export const explorationStages = {}; export const liveLaneState = () => "Idle";`); // BoringAde reads the track's shared state rule
+stub("ShellV2BuildTimelineStrip.mjs", `export const blockedWorkNeeds = () => []; export const heldWorkNeeds = () => [];`); // BoringAde reads blocked/held work for Decide
 stub("WorkingSignal.mjs", `export const reportStationSchedulerFresh = () => {};`); // BoringAde reports scheduler freshness to the shared liveness gate
 writeFileSync(join(dir, "shellV2AttentionCounts.mjs"), transformSync("shellV2AttentionCounts.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "shellV2AttentionCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("decisionFilter.mjs", "export const applyAllPreset = (filter) => filter;");
@@ -282,7 +290,7 @@ const stationOf = tree => byType(tree, "BoringStationBar");
 const openDecide = p => {
   byId(render(p), "boring-decisions-nav").props.onClick();
   const { attention } = byType(render(p), "DecisionDeskWorkspace").props;
-  return byType(attention, "BoringDecisionDesk").props.attention;
+  return byType(attention, "BoringDecisionDesk").props.doneSlot;
 };
 const render = (p) => ((hs.i = 0), BoringApp(p));
 const laneBtn = (t, lane) => walk(byId(t, `boring-lane-row-${lane}`), (n) => n.props?.className === "boring-lane-cell")[0];
@@ -812,7 +820,9 @@ test("B6: dock parity, project stations, and removed Cards and Map modes", () =>
   assert.match(ade, /boring-global-search-btn[\s\S]*openOverlay\("search"\)/);
   assert.match(ade, /boring-shortcuts-btn[\s\S]*openOverlay\("shortcuts"\)/);
   assert.match(ade, /active pinDecisions \/>/);
-  assert.match(ade, /\{banners\}/);
+  // New look: banners go to the top bar's notices chip and nowhere else; every other look keeps the full banner rows.
+  assert.match(ade, /notices=\{mockSingleBar \? <>\{bannerItems\.filter\(banner => banner !== exposure\)\}\{asleepBar\}<\/> : undefined\}/);
+  assert.match(ade, /\{!mockSingleBar && banners\}/);
   assert.match(app, /banners=\{topBanners\}/);
   assert.match(app, /\{topBanners\}/);
   // B6b
@@ -990,17 +1000,26 @@ writeFileSync(join(dir, "attentionLocal.mjs"), `export const isMarkedUnread = ()
 writeFileSync(join(dir, "boringHeaderStripStub.mjs"), tsx("boringHeaderStrip.ts"));
 // isHubLane stub: the real one pulls in React via teams.ts (same rule, covered by teams tests).
 writeFileSync(join(dir, "identity.mjs"), tsx("identity.ts").replace("\"../teams.example.json\"", JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "..", "teams.example.json")).href)));
+writeFileSync(join(dir, "objectRef.mjs"), tsx("objectRef.ts"));
+writeFileSync(
+  join(dir, "contextChipLogic.mjs"),
+  tsx("contextChipLogic.ts").replace(/from "\.\/objectRef\.ts"/, `from "./objectRef.mjs"`),
+);
+writeFileSync(
+  join(dir, "decisionLogic.mjs"),
+  tsx("decisionLogic.ts").replace(/from "\.\/contextChipLogic\.ts"/, `from "./contextChipLogic.mjs"`),
+);
 writeFileSync(
   join(dir, "attentionItems.mjs"),
   tsx("attentionItems.ts")
     .replace(/from "\.\/attentionLocal\.ts"/, `from "./attentionLocal.mjs"`)
     .replace(/from "\.\/boringHeaderStrip\.ts"/, `from "./boringHeaderStripStub.mjs"`)
+    .replace(/from "\.\/decisionLogic\.ts"/, `from "./decisionLogic.mjs"`)
 );
 globalThis.__resp = [];
 globalThis.__cleared = [];
 stub("paseoInbox.mjs", `export const bumpAgents = () => {}; export const clearAgentAttention = (id) => { globalThis.__cleared.push(["attention", id]); return Promise.resolve(); }; export const clearNeedsYou = (a) => { globalThis.__cleared.push(["needs-you", a.id]); return Promise.resolve(); }; export const snoozeNeedsYou = () => Promise.resolve();`);
 stub("PermissionCard.mjs", `export const respondToPermission = (...a) => { globalThis.__resp.push(a); return Promise.resolve(); };`);
-stub("contextChipLogic.mjs", "export const messageSource = () => null;");
 stub("DecisionCard.mjs", "const offers = []; export const useChatDecisions = () => offers;");
 writeFileSync(join(dir, "reasonClip.mjs"), tsx("reasonClip.ts"));
 writeFileSync(
@@ -1092,7 +1111,7 @@ test("Decide counts an agent label and its open decision once and keeps permissi
   ];
   const queue = openDecide(props(view));
   assert.deepEqual(queue.props.rows.map(({ item }) => item.id), ["owner", "other"]);
-  assert.equal(stationOf(render(props(view))).props.attentionCount, 5);
+  assert.equal(stationOf(render(props(view))).props.attentionCount, 3);
 });
 
 // ---- D2 2.3-2.5: breadcrumb, selection from the active agent, workers in the tree, header tabs ---------------

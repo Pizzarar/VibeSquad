@@ -5,48 +5,21 @@ import { useEffect, useRef, useState } from "react";
 import { useBugPill } from "./BugButton";
 import type { TeamView } from "./teams";
 import { PHONE_BUG_MAX_BYTES, PHONE_BUG_MAX_SHOTS, PHONE_BUG_MIMES, submitPhoneBug, type PhoneBugContext } from "./phoneBugCapture";
-
-type Recognizer = { lang: string; interimResults: boolean; onresult: ((e: any) => void) | null; onend: (() => void) | null; start(): void; stop(): void };
-type SpeechCtor = new () => Recognizer;
-const speechCtor = (): SpeechCtor | null => {
-  const w = window as unknown as { SpeechRecognition?: SpeechCtor; webkitSpeechRecognition?: SpeechCtor };
-  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
-};
+import { appendSaid, useDictation } from "./useDictation";
 
 export function PhoneBugSheet({ teamId, bugLaneId, ctx, onClose, onSent }: { teamId: string; bugLaneId: string; ctx: PhoneBugContext; onClose: () => void; onSent?: (cardId: string) => void }) {
   const [text, setText] = useState("");
   const [shots, setShots] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const [listening, setListening] = useState(false);
-  const rec = useRef<Recognizer | null>(null);
   const area = useRef<HTMLTextAreaElement>(null);
-  const canSpeak = typeof window !== "undefined" && speechCtor() !== null;
-  useEffect(() => {
-    area.current?.focus();
-    return () => rec.current?.stop();
-  }, []);
+  const { supported: canSpeak, listening, toggle: toggleMic } = useDictation((said) => setText((t) => appendSaid(t, said)), setErr);
+  useEffect(() => { area.current?.focus(); }, []);
   const addFiles = (list: FileList | null) => {
     const all = Array.from(list ?? []);
     const ok = all.filter((f) => PHONE_BUG_MIMES.includes(f.type) && f.size <= PHONE_BUG_MAX_BYTES);
     if (ok.length < all.length) setErr("Screenshots must be PNG/JPEG/WebP under 8 MB");
     setShots((s) => [...s, ...ok].slice(0, PHONE_BUG_MAX_SHOTS));
-  };
-  const toggleMic = () => {
-    if (listening) return rec.current?.stop();
-    const C = speechCtor();
-    if (!C) return;
-    const r = new C();
-    r.lang = navigator.language || "en-US";
-    r.interimResults = false;
-    r.onresult = (e) => {
-      const said = Array.from(e.results as ArrayLike<any>).map((x) => x[0].transcript).join(" ");
-      setText((t) => `${t}${t && !/\s$/.test(t) ? " " : ""}${said}`);
-    };
-    r.onend = () => setListening(false);
-    rec.current = r;
-    setListening(true);
-    r.start();
   };
   const send = async () => {
     setBusy(true);

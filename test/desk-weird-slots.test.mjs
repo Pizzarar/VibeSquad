@@ -83,7 +83,7 @@ for (const theme of ["dark", "light"]) {
       const { page } = await openPage({
         url: `${baseUrl}/?demo=1&riff=1&team=vibesquad&focus=1`,
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v2", "waves"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.view.v2", "waves"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         routeHandlers: [
           ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
           ["**/__vibesquad/scheduler/**", route => route.fulfill({ json: { ok: true, ...scheduler(), events: [], pending: {} } })],

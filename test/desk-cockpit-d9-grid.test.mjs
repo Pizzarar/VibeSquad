@@ -14,7 +14,7 @@ test("Build uses the new grid while station takeovers keep the chat splitter and
       defaultTimeout: 6000,
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
         ["**/__vibesquad/scheduler/status", route => route.fulfill({ json: { work: [
@@ -97,11 +97,17 @@ test("Build uses the new grid while station takeovers keep the chat splitter and
       assert.ok(send.y + send.height <= chatBounds.y + chatBounds.height);
       assert.ok(chatBounds.y + chatBounds.height <= bounds.y + bounds.height);
       assert.ok(await right.evaluate(node => node.scrollWidth <= node.clientWidth));
-      if (!build) assert.ok(await right.evaluate(node => {
-        const panels = Array.from(node.querySelectorAll(".shell-v2-right-panels > section"), panel => panel.getBoundingClientRect());
-        return panels.length === 3 && panels.every((panel, index) => !index || panel.top >= panels[index - 1].bottom)
-          && panels[2].height > Math.max(panels[0].height, panels[1].height);
-      }));
+      if (!build) {
+        // One Decide removes the "Needs you" section from the right stack (moved to the header Decide button);
+        // Bugs hits and Overlord chat remain stacked with chat taller than Bugs.
+        assert.equal(await right.locator('section[aria-label="Needs you"]').count(), 0);
+        assert.equal(await header.getByTestId("shell-v2-decide-open").isVisible(), true);
+        assert.ok(await right.evaluate(node => {
+          const panels = Array.from(node.querySelectorAll(".shell-v2-right-panels > section"), panel => panel.getBoundingClientRect());
+          return panels.length === 2 && panels[1].top >= panels[0].bottom
+            && panels[1].height > panels[0].height;
+        }));
+      }
       assert.equal(await toggle.isVisible(), false);
       t.diagnostic(`${viewportWidth}px viewport: ${Math.round(textarea.width)}px draft / ${Math.round(bounds.width)}px right column`);
     }
@@ -136,6 +142,8 @@ test("Build uses the new grid while station takeovers keep the chat splitter and
     await page.setViewportSize({ width: 1280, height: 800 });
     await checkComposer(1280, false);
     await page.setViewportSize({ width: 1920, height: 1080 });
+    await stationBar.locator(".shell-v2-cockpit-stations").waitFor({ state: "detached" });
+    await page.locator("#station-tab-try").waitFor();
 
     await page.keyboard.press("Escape");
     await timeline.waitFor();
@@ -158,7 +166,7 @@ test("Overlord chat splitter clamps, persists and resets its width", { skip }, a
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
-      initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
+      initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
     });
     const splitter = page.getByRole("separator", { name: "Overlord chat width" });
     const stack = page.getByTestId("shell-v2-right-stack");

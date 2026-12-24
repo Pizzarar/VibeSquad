@@ -39,7 +39,7 @@ export function failPending(id: string, error: string): void {
 export function retryPending(id: string): PendingSend | undefined {
   const p = all.find((x) => x.id === id);
   if (p?.state !== "failed") return undefined;
-  // Keep the original send window so an echo from the first attempt can still match.
+  // Keep the original send window and text so an echo from the first attempt can still match the same id.
   all = all.map((x) => (x.id === id ? { ...x, state: "pending", error: undefined, delivered: false } : x));
   emit();
   return p;

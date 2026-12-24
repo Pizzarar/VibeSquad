@@ -23,7 +23,7 @@ async function open(t, openPage, baseUrl, url, viewport) {
   const { page } = await openPage({
     contextOptions: { viewport },
     initScript: `
-      localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
+      localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.firstRunDone", "1");
       window.EventSource = class { constructor() { window.emitRunner = e => this.onmessage({ data: JSON.stringify(e) });
         setTimeout(() => { this.onopen(); window.emitRunner({ kind: "roster", agents: [${JSON.stringify(agent)}] }); }, 0); } close() {} };
     `,
@@ -61,8 +61,10 @@ test("one Needs-you: no middle Needs-you or Selected-card column, rail 1/5-1/4, 
         await t.test(`${name} ${width}x${height}`, async () => {
           const page = await open(t, openPage, baseUrl, url, { width, height });
           const rail = page.getByTestId("shell-v2-right-stack");
-          await rail.getByRole("region", { name: "Needs you" }).waitFor();
+          const decideBtn = page.getByTestId("shell-v2-decide-open");
+          await decideBtn.locator(".shell-v2-decide-count").waitFor();
           await page.waitForTimeout(300);
+          assert.equal(await rail.getByRole("region", { name: "Needs you" }).count(), 0, "One Decide: no Needs you region in rail");
           const m = await measure(page);
           assert.equal(m.needsCol, 0, "no Needs-you / Selected-card column");
           assert.equal(m.selected, false, "no Selected card panel");
@@ -74,20 +76,16 @@ test("one Needs-you: no middle Needs-you or Selected-card column, rail 1/5-1/4, 
           assert.ok(m.chatH >= m.railH * 0.6, `One Chat ${m.chatH}px of ${m.railH}px rail`);
           const chatBottom = await page.evaluate(() => document.querySelector("#shell-v2-overlord-chat").getBoundingClientRect().bottom - document.querySelector(".shell-v2-right-stack").getBoundingClientRect().bottom);
           assert.ok(chatBottom >= -2 && chatBottom <= 2, `One Chat bottom is ${chatBottom}px off the rail bottom`);
-          // One count: the rail header number is the Decide badge's.
-          // The mock session is not the owner, so the project rail has no Decide link here; the rail count must still equal the rows it lists plus the "more elsewhere" line.
-          const count = Number(await rail.locator(".shell-v2-right-count").first().innerText());
-          const rows = await rail.getByRole("list", { name: "Open decisions" }).locator("> li").count();
-          const elsewhere = Number(/^(\d+) more in other lanes\/projects → Decision Desk$/.exec(await rail.getByTestId("needs-you-elsewhere").innerText().catch(() => "0 more in other lanes/projects → Decision Desk"))?.[1]);
-          assert.equal(count, rows + elsewhere, `rail count ${count} = ${rows} listed + ${elsewhere} elsewhere`);
-          // The cockpit has no station bar, so the Decide badge on screen is the active project tile's (read by aria-current, not by position).
+          // One count: the Decide button badge matches the active project tile badge and Decide labels.
+          const count = Number((await decideBtn.locator(".shell-v2-decide-count").innerText()).trim());
+          assert.ok(count >= items.length, `Decide count ${count} includes the ${items.length} logged decisions`);
           const activeBadge = page.locator('.shell-v2-project-rail [data-rail-project][aria-current="true"] .shell-v2-rail-badge');
           assert.equal(await activeBadge.count(), 1, "the active project tile carries one Decide badge");
           const badgeText = (await activeBadge.innerText()).trim();
           assert.notEqual(badgeText, "", "the Decide badge is not empty");
-          assert.equal(Number(badgeText), count, `Decide badge ${badgeText} equals the rail count ${count}`);
+          assert.equal(Number(badgeText), count, `Project tile badge ${badgeText} equals the Decide count ${count}`);
           const labels = await page.evaluate(() => [...document.querySelectorAll('[aria-label^="Decide"]')].map(e => e.getAttribute("aria-label")));
-          for (const label of labels) assert.equal(Number(/(\d+)/.exec(label)?.[1]), count, `Decide badge ${label} equals the rail count`);
+          for (const label of labels) assert.equal(Number(/(\d+)/.exec(label)?.[1]), count, `Decide label ${label} equals the Decide count`);
           assert.equal(await rail.getByText("This project only").count(), 0);
         });
       }

@@ -14,7 +14,7 @@ function subscribeToCompactMetrics(widthQuery: string, update: () => void) {
 
 const pendingSettings = new Map<string, Promise<void>>();
 
-function KeepBuilding({ projectId }: { projectId: string }) {
+export function KeepBuilding({ projectId }: { projectId: string }) {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");

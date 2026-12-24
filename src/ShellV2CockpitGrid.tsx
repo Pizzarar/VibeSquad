@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { UnknownNote } from "./WorkingSignal";
 import { useCockpitColumns } from "./ShellV2ChatSplitter";
-import { CockpitNeedsContext, publishCockpitExtras, revealRailNeedsYou } from "./shellV2CockpitNeeds";
+import { CockpitNeedsContext, publishCockpitExtras } from "./shellV2CockpitNeeds";
+import { openDecideAt } from "./decideLink";
 import {
   BuildStationIcon,
   ShellV2BuildTimelineStrip,
@@ -87,7 +88,7 @@ export function ShellV2CockpitGrid({ rail, right, station, more, ...center }: Co
     const toggle = gridRef.current?.querySelector(".shell-v2-right-toggle");
     toggle?.setAttribute("aria-label", build ? `Needs you and ${toggle.getAttribute("data-chat-label") ?? "Overlord chat"}` : "Needs you, Bugs and Overlord");
   });
-  const onOpenDecide = useCallback(() => { revealRailNeedsYou(); }, []);
+  const onOpenDecide = useCallback((needId?: string) => { openDecideAt(needId); }, []);
   const { chatSplitter } = useCockpitColumns(gridRef);
   // The rail's cards cover decisions, chat offers and attention rows themselves; the model contributes blocked promises and the proposal.
   const extra = useMemo(() => model.needs.filter(need => need.id.startsWith("blocked:") || need.id.startsWith("proposal:")), [model.needs]);
@@ -101,7 +102,7 @@ export function ShellV2CockpitGrid({ rail, right, station, more, ...center }: Co
   <div ref={gridRef} className="shell-v2-cockpit-grid" data-testid="shell-v2-cockpit-grid" data-build={build || undefined}>
     <div className="shell-v2-rail-slot">{rail}</div>
     {station ? null : <ShellV2BuildTimelineStrip key={center.projectId} model={model} onRefresh={center.onRefresh}
-      onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} />}
+      onOpenLane={laneId => center.onOpenLane(center.projectId, laneId)} onOpenDecide={onOpenDecide} />}
     <div className="shell-v2-cockpit-center">
       {station || <BuildOverview key={center.projectId} model={model} projectId={center.projectId}
         onOpenLane={center.onOpenLane} />}

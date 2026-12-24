@@ -44,6 +44,7 @@ for (const [name, rel, lang] of MODS) {
   for (const [dep] of MODS) {
     code = code.replace(new RegExp(`from "(?:\\.\\.?/)+(?:stations/)?${dep}(?:\\.ts)?"`, "g"), `from "./${dep}.mjs"`);
   }
+  code = code.replace(/from "\.\.\/ShellV2StationFrame"/g, 'from "data:text/javascript,export const useStationMockFrame=()=>false;export const useStationFrameTitle=()=>{};export const StationSubbar=()=>null"');
   code = code.replace(/from "\.\.\/MockStation"/g, 'from "./MockStation.mjs"');
   writeFileSync(path.join(dir, `${name}.mjs`), code);
 }
@@ -150,11 +151,13 @@ async function buildWireframeBundle() {
         if (source === entry) return entry;
         if (source.endsWith("/mockApi") || source === "./mockApi") return "\0stub:mockApi";
         if (source.endsWith("/wireframeApi") || source === "./wireframeApi") return "\0stub:wireframeApi";
+        if (source.endsWith("/ShellV2StationFrame")) return "\0stub:frame"; // skin off: no shared frame around the page
         if (source.endsWith(".css")) return "\0stub:css";
       },
       load(id) {
         if (id === "\0stub:mockApi") return mockApiStub;
         if (id === "\0stub:wireframeApi") return wfApiStub;
+        if (id === "\0stub:frame") return `export const useStationMockFrame = () => false; export const useStationFrameTitle = () => {}; export const StationSubbar = ({ children }) => children;`;
         if (id === "\0stub:css") return "";
         if (id !== entry) return;
         return `
