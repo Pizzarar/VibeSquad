@@ -460,6 +460,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-elsewhere {
 
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tune { padding: 0 16px 8px; }
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tune label { display: grid; grid-template-columns: 1fr auto; gap: 6px; font-size: 13px; color: var(--text); }
+html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tune .try-mock-soon { white-space: nowrap; }
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-tune input { grid-column: 1 / -1; width: 100%; }
 
 /* Drawn over somebody else's page, so mark colours stay the bright ones in both themes. */

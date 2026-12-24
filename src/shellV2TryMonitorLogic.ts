@@ -287,7 +287,7 @@ export async function keepTry(projectId: string, versionId: string, objectRef: s
 }
 
 /** Reopen a closed mark, then tell Bugs. A delivered card is never sent twice, so the thread line is what reaches the agent. */
-export async function reopenTryMark(projectId: string, mark: TryMark, build: TryBuild, fixed = false, request = fetch): Promise<{ told: boolean }> {
+export async function reopenTryMark(projectId: string, mark: TryMark, build: TryBuild, request = fetch, fixed = false): Promise<{ told: boolean }> {
   const post = (path: string, body: object) => request(path, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });

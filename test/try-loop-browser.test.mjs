@@ -32,7 +32,7 @@ test("Try loop: pick work, build it, mark a scrolled spot, and come back to it i
   const app = text => {
     writeFileSync(join(repoRoot, "index.html"), `<!doctype html><html><head><script type="module" src="/app.js"></script></head>
       <body style="margin:0;height:3000px;background:#234;color:#fff"><a href="#boss">Boss</a><p style="margin-top:900px">${text}</p><i id="ticks">0</i></body></html>`);
-    writeFileSync(join(repoRoot, "app.js"), `localStorage.setItem("seen", "1"); let n = 0;
+    writeFileSync(join(repoRoot, "app.js"), `localStorage.setItem("seen", "1"); navigator.serviceWorker.addEventListener("message", () => {}); let n = 0;
       const tick = () => { document.getElementById("ticks").textContent = ++n; requestAnimationFrame(tick); }; tick();`);
     git(repoRoot, "add", "-A");
   };

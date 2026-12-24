@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildKeepRef, defaultMarkText, fetchTryMarks, formatPlayed, keepTry, landedInBuild, listTryBuilds, markKeepRef, readTryMarks,
-  reopenTryMark, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, tagTryPoint, tryMarkStatus,
+  reopenTryMark, sendTryHit, shapeFromDrag, shapeSpot, stillCrop, tagTryPoint, tryMarkStatus, fixesText, opensHere, placeHref, readTryPlace
 } from "../src/shellV2TryMonitorLogic.ts";
 
 const version = {
@@ -152,4 +152,20 @@ test("Still off reopens first, then tells Bugs, and says when nobody was told", 
     return new Response(null, { status: 403 });
   }), /Couldn't reopen/);
   assert.equal(calls.length, 1, "a failed reopen must not message Bugs");
+});
+
+test("a place stays inside the build, fixes name the owner's own numbers, and a loopback build is known to open only here", () => {
+  const build = { versionId: "pv_aaaaaa", label: "A", href: "http://127.0.0.1:4100/" };
+  assert.deepEqual(readTryPlace({ place: "/level?x=1#boss", scroll: [0, 640] }), { place: "/level?x=1#boss", scroll: [0, 640] });
+  assert.deepEqual(readTryPlace({ place: "/", scroll: ["a"] }), { place: "/", scroll: [0, 0] });
+  for (const place of ["//evil.test/", "/\\evil.test", "https://evil.test/", "", null, `/${"a".repeat(300)}`]) assert.equal(readTryPlace({ place }), null);
+  assert.equal(placeHref(build, readTryPlace({ place: "/level#boss" })), "http://127.0.0.1:4100/level#boss");
+  assert.equal(placeHref(build, null), build.href);
+  const marks = ["a", "b", "c"].map((cardId, i) => ({ cardId, n: i + 1 }));
+  assert.equal(fixesText(["b"], marks), "fixes mark 2");
+  assert.equal(fixesText(["c", "a", "b"], marks), "fixes marks 1, 2 and 3");
+  assert.equal(fixesText(["someone-else"], marks), null);
+  assert.equal(opensHere(build.href, "localhost"), true);
+  assert.equal(opensHere(build.href, "box.example"), false);
+  assert.equal(opensHere("https://play.example/", "box.example"), true);
 });

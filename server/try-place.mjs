@@ -1,5 +1,5 @@
 // What a build served by branch-preview-serve.mjs gets when (and only when) it is opened inside a frame, as the Try page does.
-// The frame is sandboxed with no origin of its own, so storage is stood in for in memory. The script tells the Try page where
+// The frame is sandboxed with no origin of its own, so storage and service workers are stood in for. The script tells the Try page where
 // the owner is (address and scroll), goes back there on request, and holds the picture still while the owner draws on it.
 function bridge() {
   if (window.parent === window) return;
@@ -12,6 +12,11 @@ function bridge() {
         get length() { return kept.size; },
       } });
     }
+  }
+  try { void navigator.serviceWorker; } catch {
+    const none = { controller: null, ready: new Promise(() => {}), register: () => Promise.reject(new Error("Not available while trying a build")),
+      getRegistration: async () => undefined, getRegistrations: async () => [], addEventListener() {}, removeEventListener() {} };
+    Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: none });
   }
   const real = window.requestAnimationFrame.bind(window), cancel = window.cancelAnimationFrame.bind(window);
   const frames = new Map();

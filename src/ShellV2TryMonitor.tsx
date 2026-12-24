@@ -500,7 +500,8 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
       {diagnostics && <DiagnosticsModal onClose={() => setDiagnostics(false)} />}
     </section>;
   }
-  return <TryMockStage {...{ projectId, reportHits, build, changes, marks, marksError, error, refresh, options, starting, startError }} onStart={start} builds={builds ?? [build]}
+  return <TryMockStage {...{ projectId, reportHits, changes, marks, marksError, error, refresh, options, starting, startError }} onStart={start} builds={builds ?? [build]}
+    build={builds?.find(item => item.versionId === build.versionId) ?? build}
     newBuild={builds?.[0] && builds[0].versionId !== seenNewest && builds[0].versionId !== build.versionId ? builds[0] : null}
     onLater={() => setSeenNewest(builds?.[0]?.versionId ?? null)}
     onSwitch={next => { setBuild(next); setSeenNewest(builds?.[0]?.versionId ?? null); }} />;
@@ -760,7 +761,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     return text;
   });
   const stillOff = (item: TryMark) => save(markKeepRef(item.cardId), async () => {
-    const { told } = await reopenTryMark(projectId, item, build, build.fixes.includes(item.cardId));
+    const { told } = await reopenTryMark(projectId, item, build, undefined, build.fixes.includes(item.cardId));
     refresh();
     return told ? `Mark ${item.n} is open again and Bugs was told.` : `Mark ${item.n} is open again, but no Bugs agent is running to tell.`;
   });
@@ -932,7 +933,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
       </div>
       <div className="try-mock-tune">
         <div className="try-mock-head"><h3 className="mock-px">Tune</h3><div className="mock-rule" aria-hidden="true" /></div>
-        <label>Change values while you play <span>Coming soon</span><input type="range" disabled /></label>
+        <label>Change values while you play <span className="try-mock-soon">Coming soon</span><input type="range" disabled /></label>
       </div>
       {error && <p className="try-mock-quiet" role="alert">Could not check for new builds. <button type="button" className="mock-t" onClick={refresh}>Retry</button></p>}
       {startError && !picking && <p className="try-mock-quiet" role="alert">{startError}</p>}
