@@ -84,6 +84,7 @@ export async function reviewOverrideGrant({ caller, team, reason, ref, authorize
   const id = owner ? "owner" : caller?.id || "unknown";
   let auth = "";
   let grantModel = "";
+  let decisionDetail = "";
   if (owner) auth = "owner";
   else if (sameTeam && caller.role === "lead" && caller.overlord === true) auth = "overlord";
   else if (sameTeam && reference && why) {
@@ -94,19 +95,38 @@ export async function reviewOverrideGrant({ caller, team, reason, ref, authorize
       if (typeof verdict === "object" && typeof verdict.model === "string" && verdict.model) grantModel = verdict.model;
     } else if (kind) {
       auth = "decision";
+    } else if (typeof verdict === "object" && verdict && typeof verdict.detail === "string" && verdict.detail) {
+      decisionDetail = verdict.detail;
     }
   }
   const cause = !why ? "missing-reason" : auth ? "" : reference ? "invalid-decision" : "missing-auth";
+  let detail = "";
+  if (cause === "missing-reason") {
+    detail = "overrideReason is required";
+  } else if (cause === "missing-auth") {
+    if (!caller) detail = "caller identity could not be verified";
+    else if (caller.kind !== "agent" || !caller.id) detail = "caller is not owner or a verified agent";
+    else if (!effectiveTeam || effectiveTeam === UNASSIGNED_TEAM) detail = `caller ${caller.id} has no Squad team`;
+    else if (callerTeam !== effectiveTeam) detail = `caller ${caller.id} team ${callerTeam || "none"} does not match target team ${effectiveTeam}`;
+    else detail = `caller ${caller.id} (role=${caller.role || "unknown"}) is not owner/Overlord and supplied no overrideAuthRef`;
+  } else if (cause === "invalid-decision") {
+    if (decisionDetail) detail = decisionDetail;
+    else if (!caller) detail = "caller identity could not be verified";
+    else if (!effectiveTeam || effectiveTeam === UNASSIGNED_TEAM) detail = `caller ${caller.id || "unknown"} has no Squad team`;
+    else if (callerTeam !== effectiveTeam) detail = `caller ${caller.id} team ${callerTeam || "none"} does not match target team ${effectiveTeam}`;
+    else detail = `decision ${reference} did not match a valid override-auth record`;
+  }
   return {
     caller: id, reason: why, auth,
     ref: auth === "decision" || auth === "decision-window" ? reference : "",
     cause,
+    ...(detail ? { detail } : {}),
     ...(grantModel ? { grantModel } : {}),
   };
 }
 
 export function reviewOverrideMetric(grant, provider, model, lane = "") {
-  const { caller, reason, auth, ref, cause } = grant;
+  const { caller, reason, auth, ref, cause, detail } = grant;
   const outcome = cause ? "refused" : "authorized";
   // Keep scorecard tokens unambiguous even when a free-form reason quotes another metric.
   const value = v => JSON.stringify(String(v || "-")).replaceAll("=", "\\u003d");
@@ -115,6 +135,7 @@ export function reviewOverrideMetric(grant, provider, model, lane = "") {
     cause ? `cause=${cause}` : `auth=${auth}${ref ? " ref=" + ref : ""}`,
     lane ? `lane=${lane}` : "",
     `provider=${value(provider)} model=${value(model)} reason=${value(reason)}`,
+    detail ? `detail=${value(detail)}` : "",
   ].filter(Boolean).join(" ");
 }
 
@@ -305,8 +326,10 @@ export function formatReviewOverrideWindowAuth({ lanes, until, model, note } = {
   return `${REVIEW_OVERRIDE_AUTH_TOKEN} lanes=${g} until=${canonUntil}${m ? " model=" + m : ""}${n ? "; " + n : ""}`;
 }
 
-export function reviewOverrideRefusal(cause) {
+export function reviewOverrideRefusal(cause, detail = "") {
+  const why = field(detail);
+  const label = why ? `${cause}: ${why}` : cause;
   return Object.assign(new Error(
-    `${REVIEW_OVERRIDE_UNAUTHORIZED} (${cause}): omit Review pins or supply overrideReason and owner/Overlord authorization or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision: review-override-auth caller=<agent-id> lane=<lane-id> within 15 minutes, or standing review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>] up to 12h; optional "; <note>").`,
+    `${REVIEW_OVERRIDE_UNAUTHORIZED} (${label}): overrideAuthRef authorizes a provider/model pin only (never waives writer-family or Tier A checks). Omit Review pins or supply overrideReason and owner/Overlord authorization or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision: review-override-auth caller=<agent-id> lane=<lane-id> within 15 minutes, or standing review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>] up to 12h; optional "; <note>").`,
   ), { code: REVIEW_OVERRIDE_UNAUTHORIZED, status: 403, spawnRefused: true });
 }
