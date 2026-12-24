@@ -1,0 +1,1207 @@
+// Phone pane branch deploy (@and P5a, docs/PLAN_ANDROID_PHONE_PANE_1219.md, threat model docs/lanes/android-app/PHONE_THREAT_MODEL.md).
+// Picks a validated ref (checkRef), pins it to a commit sha, clones into managed scratch, runs a debug-signed preview APK
+// build (--preview, --out inside scratch) in a scrubbed env and its own process group, installs and launches via DeviceHost.
+// Never uses the release keystore, never touches dist-desktop/VibeSquad.apk, never touches the device's StreamLease.
+// State: <vibesquadHome>/device-deploys/<project>/<jobId>.json (one file per job, bounded retention).
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path";
+import { pidAlive as defaultPidAlive, readLock, tryCreateLock } from "../runner/lock.mjs";
+import { ANDROID_TARGETS, resolveAndroidEnv } from "./build-android.mjs";
+import { isLockStale, processStart as defaultProcessStart, reapStaleLock } from "./file-lock.mjs";
+import { assertManagedScratchPath, createLocalScratch, removeLocalScratch, resolveManagedScratchRoot } from "./managed-scratch.mjs";
+import { previewSlug, readJson, safeNameOf } from "./preview-read.mjs";
+import { PreviewError, checkRef, scrubbedEnv } from "./preview-safe.mjs";
+import { killTree } from "./proc-tree.mjs";
+import { vibesquadHome } from "./teams-file.mjs";
+
+export const DEPLOY_PHASES = Object.freeze(["queued", "preparing", "building", "installing", "launching", "done", "failed", "cancelled"]);
+export const TERMINAL_PHASES = Object.freeze(new Set(["done", "failed", "cancelled"]));
+export const VALID_TARGETS = Object.freeze(["x86_64", "aarch64"]);
+export const ANDROID_PACKAGE = "com.vibesquad.desktop";
+export const ANDROID_ACTIVITY = "com.vibesquad.desktop.MainActivity";
+export const DEFAULT_BUILD_TIMEOUT_MS = 15 * 60_000;
+export const DEFAULT_MAX_CACHED_APKS = 5;
+export const DEFAULT_MAX_RETAINED_JOBS = 50;
+export const DEFAULT_CANCEL_WAIT_MS = 1500;
+export const DEFAULT_SHUTDOWN_WAIT_MS = 2000;
+export const DEFAULT_ERROR_TAIL_BYTES = 4096;
+export const DEFAULT_ERROR_TAIL_LINES = 40;
+const MAX_CAPTURE_BYTES = 64 * 1024;
+const SHA_RE = /^[0-9a-f]{40}$/i;
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+const FAKE_FAIL_RE = /(?:^|\/)(?:fake[-_/])?fail(?:[-_/](preparing|building|installing|launching))?$/i;
+
+export class DeployError extends Error {
+  constructor(code, message, { status = 500, missing = null, job = null } = {}) {
+    super(message);
+    this.name = "DeployError";
+    this.code = code;
+    this.status = status;
+    if (missing) this.missing = missing;
+    if (job) this.job = job;
+  }
+}
+
+export const deployStateDir = (project, home) => join(home ?? vibesquadHome(), "device-deploys", safeNameOf(project, "project"));
+export const deployStateFile = (project, jobId, home) => join(deployStateDir(project, home), `${safeNameOf(jobId, "jobId")}.json`);
+export const apkCacheDir = (project, home) => join(deployStateDir(project, home), "apks");
+
+function writeJsonAtomic(file, obj) {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { flag: "wx" });
+  try {
+    renameSync(tmp, file);
+  } catch (e) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw e;
+  }
+}
+
+/**
+ * Plain-text bounded error tail with ANSI stripped and secrets/home paths/serials redacted.
+ * Never leaks more than existing device errors already show.
+ */
+export function sanitizeErrorTail(text, {
+  maxBytes = DEFAULT_ERROR_TAIL_BYTES,
+  maxLines = DEFAULT_ERROR_TAIL_LINES,
+  homeDir = homedir(),
+  scratchPath = null,
+} = {}) {
+  let s = String(text ?? "");
+  // Strip ANSI escape sequences and control chars other than \n / \t.
+  s = s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+  if (scratchPath) {
+    const esc = String(scratchPath).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    s = s.replace(new RegExp(esc, "g"), "<scratch>");
+  }
+  if (homeDir) {
+    const esc = String(homeDir).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    s = s.replace(new RegExp(esc, "g"), "~");
+  }
+  // Redact generic home dirs, tokens, provider keys, keystore passwords, and raw device serials.
+  s = s
+    .replace(/\/home\/[A-Za-z0-9._-]+/g, "~")
+    .replace(/\/Users\/[A-Za-z0-9._-]+/g, "~")
+    .replace(/[A-Za-z]:\\Users\\[A-Za-z0-9._-]+/g, "~")
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1<redacted>")
+    .replace(/\b(x-vibesquad-token|x-vs-[a-z-]+|authorization)\s*[:=]\s*\S+/gi, "$1: <redacted>")
+    .replace(/\b((?:VS_KS_PASS|VS_DEBUG_KS_PASS|VIBESQUAD_[A-Z0-9_]+|VS_[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASS)[A-Z0-9_]*|ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GH_TOKEN|GITHUB_TOKEN|NPM_TOKEN|AWS_SECRET_ACCESS_KEY|PASSWORD|PASS|SECRET|TOKEN|API_KEY))\s*=\s*\S+/gi, "$1=<redacted>")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{20,})\b/g, "<redacted>")
+    .replace(/emulator-\d+/g, "emulator-<redacted>")
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}\b/g, "<addr>");
+
+  const lines = s.trimEnd().split("\n");
+  let truncated = false;
+  let kept = lines;
+  if (kept.length > maxLines) {
+    kept = kept.slice(-maxLines);
+    truncated = true;
+  }
+  let out = kept.join("\n").trim();
+  const prefix = "… (truncated)\n";
+  const budget = Math.max(64, maxBytes - (truncated ? Buffer.byteLength(prefix, "utf8") : 0));
+  if (Buffer.byteLength(out, "utf8") > budget) {
+    truncated = true;
+    const raw = Buffer.from(out, "utf8");
+    out = raw.subarray(raw.length - Math.max(32, maxBytes - Buffer.byteLength(prefix, "utf8"))).toString("utf8");
+    // Drop a leading partial UTF-8 replacement char or half-line if cleanly separable.
+    const nl = out.indexOf("\n");
+    if (nl > 0 && nl < out.length - 1) out = out.slice(nl + 1);
+  }
+  return truncated ? `${prefix}${out}` : out;
+}
+
+/**
+ * Scrubbed env for running branch Android preview build code.
+ * Starts from preview-safe's scrubbedEnv(tmpDir) (zero inherited tokens, VS_, VIBESQUAD_, provider, or signing vars) and adds
+ * ONLY explicit allowlisted Android/Java/Rust toolchain paths.
+ */
+export function buildScrubbedAndroidEnv(tmpDir, hostEnv = process.env, { home = homedir() } = {}) {
+  const base = scrubbedEnv(tmpDir);
+  const resolved = resolveAndroidEnv(hostEnv);
+  const cargoHome = hostEnv.CARGO_HOME || join(home, ".cargo");
+  const rustupHome = hostEnv.RUSTUP_HOME || join(home, ".rustup");
+  const gradleHome = join(tmpDir, ".gradle");
+  mkdirSync(gradleHome, { recursive: true });
+  const extraBins = [
+    join(cargoHome, "bin"),
+    resolved.ANDROID_HOME ? join(resolved.ANDROID_HOME, "platform-tools") : "",
+    resolved.JAVA_HOME ? join(resolved.JAVA_HOME, "bin") : "",
+  ].filter(Boolean);
+  const pathParts = [...new Set([...base.PATH.split(delimiter), ...extraBins].filter(Boolean))];
+  return {
+    ...base,
+    PATH: pathParts.join(delimiter),
+    ...(resolved.ANDROID_HOME ? { ANDROID_HOME: resolved.ANDROID_HOME, ANDROID_SDK_ROOT: resolved.ANDROID_HOME } : {}),
+    ...(resolved.NDK_HOME ? { NDK_HOME: resolved.NDK_HOME, ANDROID_NDK_HOME: resolved.NDK_HOME } : {}),
+    ...(resolved.JAVA_HOME ? { JAVA_HOME: resolved.JAVA_HOME } : {}),
+    CARGO_HOME: cargoHome,
+    RUSTUP_HOME: rustupHome,
+    GRADLE_USER_HOME: gradleHome,
+  };
+}
+
+/**
+ * Preflight check for SDK, NDK, JDK and the Rust Android target BEFORE creating scratch or starting a build.
+ * Throws DeployError("MISSING_TOOLCHAIN", ...) listing every missing prerequisite clearly.
+ */
+export function checkAndroidToolchain({ target = "x86_64", env = process.env, exec = execFileSync, home = homedir() } = {}) {
+  const triple = ANDROID_TARGETS[target];
+  if (!triple) throw new DeployError("BAD_TARGET", `unsupported target ${JSON.stringify(target)} (want x86_64 or aarch64)`, { status: 400 });
+  const resolved = resolveAndroidEnv(env);
+  const missing = [];
+  const exe = process.platform === "win32" ? ".exe" : "";
+
+  // 1. Android SDK
+  const sdkHome = resolved.ANDROID_HOME;
+  const hasSdk = Boolean(
+    sdkHome
+    && existsSync(sdkHome)
+    && (existsSync(join(sdkHome, "platform-tools")) || existsSync(join(sdkHome, "platforms")) || existsSync(join(sdkHome, "build-tools"))),
+  );
+  if (!hasSdk) missing.push("Android SDK (set ANDROID_HOME/ANDROID_SDK_ROOT)");
+
+  // 2. Android NDK
+  const ndkHome = resolved.NDK_HOME;
+  if (!ndkHome || !existsSync(ndkHome)) missing.push("Android NDK (set NDK_HOME/ANDROID_NDK_HOME or install under <sdk>/ndk)");
+
+  // 3. JDK
+  const javaInHome = resolved.JAVA_HOME ? join(resolved.JAVA_HOME, "bin", `java${exe}`) : "";
+  let hasJava = Boolean(javaInHome && existsSync(javaInHome));
+  if (!hasJava) {
+    try {
+      exec(`java${exe}`, ["-version"], { env: resolved, stdio: ["ignore", "pipe", "pipe"], timeout: 5000 });
+      hasJava = true;
+    } catch { /* missing */ }
+  }
+  if (!hasJava) missing.push("JDK (set JAVA_HOME or install JDK 17+)");
+
+  // 4. Rust target via rustup
+  const cargoBin = join(env.CARGO_HOME || join(home, ".cargo"), "bin");
+  const rustupBin = existsSync(join(cargoBin, `rustup${exe}`)) ? join(cargoBin, `rustup${exe}`) : `rustup${exe}`;
+  try {
+    const out = String(exec(rustupBin, ["target", "list", "--installed"], { env: resolved, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000 }) ?? "");
+    const installed = new Set(out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+    if (!installed.has(triple)) missing.push(`Rust target ${triple} (run: rustup target add ${triple})`);
+  } catch {
+    missing.push(`Rust toolchain / target ${triple} (rustup not found)`);
+  }
+
+  if (missing.length) {
+    throw new DeployError(
+      "MISSING_TOOLCHAIN",
+      `Cannot build Android preview APK: missing ${missing.join("; ")}`,
+      { status: 503, missing },
+    );
+  }
+  return { ok: true, target, triple, sdkHome, ndkHome, javaHome: resolved.JAVA_HOME || null };
+}
+
+/**
+ * Run argv (no shell) in its own process group, capturing a bounded tail of stdout+stderr.
+ * Kills the entire process group on timeout, AbortSignal cancel/shutdown, AND normal exit (no orphan grandchildren).
+ */
+export function runBuildProcess(argv, {
+  cwd,
+  env,
+  timeoutMs = DEFAULT_BUILD_TIMEOUT_MS,
+  signal = null,
+  maxCaptureBytes = MAX_CAPTURE_BYTES,
+  onSpawn = null,
+} = {}) {
+  return new Promise((resolveDone) => {
+    if (signal?.aborted) {
+      return resolveDone({ code: null, signal: "SIGKILL", timedOut: false, cancelled: true, output: "" });
+    }
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        cwd,
+        env,
+        shell: false,
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      return resolveDone({ code: 1, signal: null, timedOut: false, cancelled: false, output: String(e?.message ?? e) });
+    }
+    try { onSpawn?.(child.pid ?? null); } catch {}
+
+    let chunks = [];
+    let bytes = 0;
+    const push = (buf) => {
+      const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf));
+      chunks.push(b);
+      bytes += b.length;
+      while (bytes > maxCaptureBytes && chunks.length > 1) {
+        bytes -= chunks.shift().length;
+      }
+      if (bytes > maxCaptureBytes && chunks.length === 1) {
+        chunks[0] = chunks[0].subarray(chunks[0].length - maxCaptureBytes);
+        bytes = chunks[0].length;
+      }
+    };
+    child.stdout?.on("data", push);
+    child.stderr?.on("data", push);
+
+    let timedOut = false;
+    let cancelled = false;
+    let done = false;
+    const killGroup = () => {
+      if (child.pid) killTree(child.pid, { sync: true });
+    };
+    const onAbort = () => {
+      cancelled = true;
+      killGroup();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, timeoutMs);
+    timer.unref?.();
+
+    const finish = (code, sig) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      killGroup();
+      resolveDone({
+        code: code ?? (timedOut || cancelled ? null : 1),
+        signal: sig ?? null,
+        timedOut,
+        cancelled,
+        output: Buffer.concat(chunks).toString("utf8"),
+      });
+    };
+    child.once("error", (e) => {
+      push(`\n${e?.message ?? e}`);
+      finish(1, null);
+    });
+    child.once("close", (code, sig) => finish(code, sig));
+  });
+}
+
+const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+function cleanupScratch(repoRoot, scratchPath, scratchRoot) {
+  if (!scratchPath) return;
+  let info = null;
+  if (scratchRoot) {
+    try {
+      info = assertManagedScratchPath(scratchPath, scratchRoot);
+    } catch (e) {
+      if (e?.code === "ENOENT") {
+        // Directory already removed: still derive project/unit if lexically under scratchRoot so its registry record is dropped.
+        try {
+          const rootR = realpathSync.native(resolve(scratchRoot));
+          const rel = relative(rootR, resolve(scratchPath));
+          const segs = rel.split(sep);
+          if (rel && !rel.startsWith("..") && segs.length === 2 && !segs.some((s) => !s || s.startsWith("."))) {
+            info = { project: segs[0], unit: segs[1] };
+          }
+        } catch {}
+      } else {
+        // Refused (escape/link): do not delete anything outside managed scratch.
+        return;
+      }
+    }
+  }
+  if (repoRoot) {
+    try { git(repoRoot, "worktree", "remove", "--force", scratchPath); } catch { /* not registered or already gone */ }
+  }
+  try { rmSync(join(scratchPath, "node_modules"), { force: true }); } catch {}
+  if (scratchRoot) {
+    try {
+      removeLocalScratch({ root: scratchRoot, path: scratchPath, project: info?.project ?? null, unit: info?.unit ?? null });
+    } catch { /* already gone or refused */ }
+  } else {
+    try { rmSync(scratchPath, { recursive: true, force: true }); } catch {}
+  }
+  if (repoRoot) {
+    try { git(repoRoot, "worktree", "prune"); } catch {}
+  }
+}
+
+/**
+ * True ONLY when we can prove the owning process is gone (PID dead, OR PID alive with a different OS start identity).
+ * When unsure (missing start identity on a live PID, or unreadable OS start), returns false so we leave the job alone.
+ */
+function isOwnerProvablyDead(pid, recordedStart, { alive = defaultPidAlive, getProcessStart = defaultProcessStart } = {}) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  if (!alive(pid)) return true;
+  if (typeof recordedStart !== "string" || !recordedStart) return false;
+  const current = getProcessStart(pid);
+  if (!current) return false;
+  return current !== recordedStart;
+}
+
+/**
+ * True ONLY when `pid` is alive and its OS process start identity matches `recordedStart`.
+ * Prevents killing an unrelated process that reused `buildPid`.
+ */
+function isExactProcessMatch(pid, recordedStart, { alive = defaultPidAlive, getProcessStart = defaultProcessStart } = {}) {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false;
+  if (!alive(pid)) return false;
+  if (typeof recordedStart !== "string" || !recordedStart) return false;
+  const current = getProcessStart(pid);
+  return Boolean(current && current === recordedStart);
+}
+
+function sha256File(filePath) {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+function writeTextAtomic(file, text) {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, text, { flag: "wx" });
+  try {
+    renameSync(tmp, file);
+  } catch (e) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw e;
+  }
+}
+
+function publicView(rec) {
+  if (!rec) return null;
+  return {
+    jobId: rec.jobId,
+    deviceId: rec.deviceId,
+    project: rec.project,
+    ref: rec.ref,
+    slug: rec.slug,
+    sha: rec.sha,
+    target: rec.target,
+    phase: rec.phase,
+    reusedApk: Boolean(rec.reusedApk),
+    startedAt: rec.startedAt,
+    updatedAt: rec.updatedAt,
+    finishedAt: rec.finishedAt ?? null,
+    code: rec.code ?? null,
+    error: rec.error ?? null,
+  };
+}
+
+/**
+ * createDeviceDeployManager(opts) -> { startDeploy, getDeploy, getDeployById, cancelDeploy, reconcileOnStart, closeAll, listCachedApks }.
+ * Manages branch -> build -> install -> launch jobs with per-host build serialization, bounded APK cache, managed scratch
+ * cleanup, scrubbed build env, process-group cancel/timeout, and restart recovery.
+ */
+export function createDeviceDeployManager({
+  repoRoot = resolve(import.meta.dirname, ".."),
+  project = null,
+  home = undefined,
+  scratchRoot = undefined,
+  env = process.env,
+  buildTimeoutMs = DEFAULT_BUILD_TIMEOUT_MS,
+  maxCachedApks = DEFAULT_MAX_CACHED_APKS,
+  maxRetainedJobs = DEFAULT_MAX_RETAINED_JOBS,
+  cancelWaitMs = DEFAULT_CANCEL_WAIT_MS,
+  shutdownWaitMs = DEFAULT_SHUTDOWN_WAIT_MS,
+  errorTailBytes = DEFAULT_ERROR_TAIL_BYTES,
+  errorTailLines = DEFAULT_ERROR_TAIL_LINES,
+  checkToolchain = checkAndroidToolchain,
+  builder = null, // optional test seam: async ({ cwd, outDir, target, ref, sha, env, signal, onSpawn }) => apkPath
+  fakeStepDelayMs = 25,
+  now = Date.now,
+  pidAlive = defaultPidAlive,
+  getProcessStart = defaultProcessStart,
+} = {}) {
+  const projectName = safeNameOf(project ?? basename(resolve(repoRoot)), "project");
+  const getScratchRoot = () => scratchRoot ?? resolveManagedScratchRoot(env);
+  const nowIso = () => new Date(now()).toISOString();
+  const ownProcessStart = getProcessStart(process.pid) ?? null;
+  const procCheckOpts = { alive: pidAlive, getProcessStart };
+
+  const activeByDevice = new Map(); // deviceId -> live job control (also reserved synchronously before listDevices, and kept while an unabortable install settles)
+  const latestByDevice = new Map(); // deviceId -> latest persisted rec
+  const byJobId = new Map(); // jobId -> rec
+  const hostQueues = new Map(); // hostKey -> tail Promise (one build at a time per host in-process)
+  const inUseApks = new Map(); // apk basename -> count (in-process pin defense in depth)
+
+  function pruneRetainedJobs() {
+    const dir = deployStateDir(projectName, home);
+    if (!existsSync(dir)) return;
+    const finished = [];
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".json")) continue;
+      const full = join(dir, f);
+      const rec = readJson(full);
+      if (!rec || typeof rec.jobId !== "string") continue;
+      if (!TERMINAL_PHASES.has(rec.phase)) continue;
+      finished.push({ full, jobId: rec.jobId, sortKey: String(rec.finishedAt ?? rec.updatedAt ?? "") });
+    }
+    finished.sort((a, b) => (b.sortKey < a.sortKey ? -1 : b.sortKey > a.sortKey ? 1 : 0));
+    const keep = Math.max(0, maxRetainedJobs);
+    for (const old of finished.slice(keep)) {
+      try { rmSync(old.full, { force: true }); } catch {}
+      const latestForDev = [...latestByDevice.values()].some((r) => r.jobId === old.jobId);
+      if (!latestForDev) byJobId.delete(old.jobId);
+    }
+  }
+
+  function saveRec(rec) {
+    rec.updatedAt = nowIso();
+    const file = deployStateFile(projectName, rec.jobId, home);
+    writeJsonAtomic(file, rec);
+    latestByDevice.set(rec.deviceId, { ...rec });
+    byJobId.set(rec.jobId, { ...rec });
+    if (TERMINAL_PHASES.has(rec.phase)) pruneRetainedJobs();
+  }
+
+  /**
+   * Reconcile any in-flight state files left behind by a provably dead server process: mark them failed/INTERRUPTED,
+   * kill any build process whose pid+start identity matches, and clean up any leftover managed scratch (including registry).
+   * Jobs owned by a live server (or when owner liveness/identity cannot be proven) are left untouched.
+   */
+  function reconcileOnStart() {
+    const dir = deployStateDir(projectName, home);
+    if (!existsSync(dir)) return { recovered: 0 };
+    let recovered = 0;
+    const files = readdirSync(dir).filter((f) => f.endsWith(".json"));
+    for (const f of files) {
+      const full = join(dir, f);
+      const rec = readJson(full);
+      if (!rec || typeof rec.jobId !== "string" || typeof rec.deviceId !== "string") continue;
+      if (!TERMINAL_PHASES.has(rec.phase)) {
+        // Never touch our own active jobs, a live peer server's jobs, or any job whose owner death cannot be proven.
+        if (rec.serverPid === process.pid && (!rec.serverProcessStart || rec.serverProcessStart === ownProcessStart)) {
+          continue;
+        }
+        if (!isOwnerProvablyDead(rec.serverPid, rec.serverProcessStart, procCheckOpts)) {
+          continue;
+        }
+        if (isExactProcessMatch(rec.buildPid, rec.buildProcessStart, procCheckOpts)) {
+          killTree(rec.buildPid, { sync: true });
+        }
+        if (rec.scratch) {
+          try {
+            cleanupScratch(rec.repoRoot ?? repoRoot, rec.scratch, getScratchRoot());
+          } catch { /* outside managed scratch or already gone */ }
+        }
+        rec.phase = "failed";
+        rec.code = "INTERRUPTED";
+        rec.error = "deploy interrupted by server restart";
+        rec.finishedAt = nowIso();
+        rec.updatedAt = rec.finishedAt;
+        rec.buildPid = null;
+        rec.buildProcessStart = null;
+        rec.scratch = null;
+        writeJsonAtomic(full, rec);
+        recovered++;
+      }
+      byJobId.set(rec.jobId, { ...rec });
+      const prev = latestByDevice.get(rec.deviceId);
+      if (!prev || String(rec.updatedAt ?? "") >= String(prev.updatedAt ?? "")) {
+        latestByDevice.set(rec.deviceId, { ...rec });
+      }
+    }
+    pruneRetainedJobs();
+    return { recovered };
+  }
+
+  reconcileOnStart();
+
+  function cacheFileFor(sha, target) {
+    if (!SHA_RE.test(sha) || !VALID_TARGETS.includes(target)) return null;
+    return join(apkCacheDir(projectName, home), `${sha.toLowerCase()}-${target}.apk`);
+  }
+
+  const apkShaFile = (apkPath) => `${apkPath}.sha256`;
+
+  function verifyCachedApk(apkPath) {
+    if (!apkPath || !existsSync(apkPath)) return false;
+    const shaPath = apkShaFile(apkPath);
+    if (!existsSync(shaPath)) return false;
+    try {
+      const st = lstatSync(apkPath);
+      const shaSt = lstatSync(shaPath);
+      if (!st.isFile() || st.isSymbolicLink() || st.size === 0) return false;
+      if (!shaSt.isFile() || shaSt.isSymbolicLink()) return false;
+      const expected = readFileSync(shaPath, "utf8").trim().split(/\s+/)[0];
+      if (!SHA256_RE.test(expected)) return false;
+      return sha256File(apkPath) === expected.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  /** Pin an APK against eviction across processes (this server + peer servers sharing home). */
+  function pinApk(apkPath) {
+    const base = basename(apkPath);
+    const dir = dirname(apkPath);
+    mkdirSync(dir, { recursive: true });
+    const pinFile = join(dir, `${base}.use.${process.pid}.${randomBytes(4).toString("hex")}`);
+    writeJsonAtomic(pinFile, { pid: process.pid, processStart: ownProcessStart, createdAt: now() });
+    inUseApks.set(base, (inUseApks.get(base) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      try { rmSync(pinFile, { force: true }); } catch {}
+      const n = (inUseApks.get(base) ?? 1) - 1;
+      if (n <= 0) inUseApks.delete(base);
+      else inUseApks.set(base, n);
+    };
+  }
+
+  /** Acquire and pin a verified cached APK. Closes TOCTOU by pinning BEFORE verifying existence + sha256. */
+  function acquireCachedApk(sha, target) {
+    const p = cacheFileFor(sha, target);
+    if (!p || !existsSync(p)) return null;
+    const releasePin = pinApk(p);
+    if (!verifyCachedApk(p)) {
+      releasePin();
+      return null;
+    }
+    const t = now() / 1000;
+    try { utimesSync(p, t, t); } catch {}
+    return { apkPath: p, releasePin };
+  }
+
+  /** Store built APK + sha256 sidecar atomically, pin it BEFORE pruning, and return { apkPath, releasePin }. */
+  function storeCachedApk(sha, target, builtApkPath) {
+    const dest = cacheFileFor(sha, target);
+    if (!dest) return { apkPath: builtApkPath, releasePin: () => {} };
+    const dir = dirname(dest);
+    mkdirSync(dir, { recursive: true });
+    const tmp = `${dest}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    copyFileSync(builtApkPath, tmp);
+    let digest;
+    try {
+      digest = sha256File(tmp);
+      renameSync(tmp, dest);
+    } catch (e) {
+      try { rmSync(tmp, { force: true }); } catch {}
+      throw e;
+    }
+    writeTextAtomic(apkShaFile(dest), `${digest}\n`);
+    const releasePin = pinApk(dest);
+    pruneApkCache();
+    return { apkPath: dest, releasePin };
+  }
+
+  function pruneApkCache() {
+    const dir = apkCacheDir(projectName, home);
+    if (!existsSync(dir)) return;
+    const pinned = new Set();
+    for (const [name, count] of inUseApks) {
+      if (count > 0) pinned.add(name);
+    }
+    const names = readdirSync(dir);
+    for (const name of names) {
+      const idx = name.indexOf(".use.");
+      if (idx <= 0) continue;
+      const apkName = name.slice(0, idx);
+      const pinPath = join(dir, name);
+      const info = readJson(pinPath);
+      if (info && isOwnerProvablyDead(info.pid, info.processStart, procCheckOpts)) {
+        try { rmSync(pinPath, { force: true }); } catch {}
+      } else {
+        // Owner is alive or unsure: never evict this APK.
+        pinned.add(apkName);
+      }
+    }
+    const entries = [];
+    for (const name of names) {
+      if (!name.endsWith(".apk")) continue;
+      const p = join(dir, name);
+      try {
+        const st = lstatSync(p);
+        if (st.isFile() && !st.isSymbolicLink()) entries.push({ name, p, mtimeMs: st.mtimeMs });
+      } catch {}
+    }
+    entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const old of entries.slice(Math.max(0, maxCachedApks))) {
+      if (pinned.has(old.name)) continue;
+      try { rmSync(old.p, { force: true }); } catch {}
+      try { rmSync(apkShaFile(old.p), { force: true }); } catch {}
+    }
+  }
+
+  function listCachedApks() {
+    const dir = apkCacheDir(projectName, home);
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir).filter((n) => n.endsWith(".apk")).sort();
+  }
+
+  function resolveRefSha(ref, isFake) {
+    try {
+      const sha = git(repoRoot, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`);
+      if (SHA_RE.test(sha)) return sha;
+    } catch { /* fall through */ }
+    if (isFake) {
+      return createHash("sha256").update(`fake-ref:${ref}`).digest("hex").slice(0, 40);
+    }
+    throw new DeployError("BAD_REF", `unknown ref: ${ref}`, { status: 400 });
+  }
+
+  /** Cross-process lock for host build serialization (cancellable while queued behind another server). */
+  async function acquireCrossProcessBuildLock(hostKey, signal) {
+    const lockFile = join(deployStateDir(projectName, home), `build-${safeNameOf(hostKey, "host")}.lock`);
+    mkdirSync(dirname(lockFile), { recursive: true });
+    const token = randomBytes(8).toString("hex");
+    const body = { token, processStart: ownProcessStart };
+    const staleMs = Math.max(buildTimeoutMs + 60_000, 60_000);
+    const staleOpts = { staleMs, alive: pidAlive, checkProcessStart: true, getProcessStart };
+
+    while (true) {
+      if (signal?.aborted) return null;
+      let created = false;
+      try {
+        created = tryCreateLock(lockFile, process.pid, { body, budgetMs: 0 });
+      } catch {
+        created = false;
+      }
+      if (created) {
+        return () => {
+          const cur = readLock(lockFile);
+          if (cur?.pid === process.pid && cur?.token === token) {
+            try { rmSync(lockFile, { force: true }); } catch {}
+          }
+        };
+      }
+      const info = readLock(lockFile);
+      let mtime = null;
+      try { mtime = statSync(lockFile).mtimeMs; } catch {}
+      if (mtime !== null && isLockStale(info, mtime, staleOpts)) {
+        if (reapStaleLock(lockFile, info, mtime, staleOpts)) continue;
+      }
+      await new Promise((resolveWait) => {
+        if (signal?.aborted) return resolveWait();
+        const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolveWait(); }, 25);
+        t.unref?.();
+        const onAbort = () => { clearTimeout(t); resolveWait(); };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+  }
+
+  /** Wait for this host's build slot (in-process + cross-process); aborts cleanly if cancelled while queued. */
+  async function withHostBuildSlot(hostKey, signal, fn) {
+    const prev = hostQueues.get(hostKey) ?? Promise.resolve();
+    let release;
+    const myTurn = new Promise((r) => { release = r; });
+    const next = prev.then(() => myTurn, () => myTurn);
+    hostQueues.set(hostKey, next);
+
+    // Wait for prior in-process build OR abort signal while queued.
+    let aborted = false;
+    if (signal) {
+      await new Promise((resolveWait) => {
+        if (signal.aborted) { aborted = true; return resolveWait(); }
+        const onAbort = () => { aborted = true; resolveWait(); };
+        signal.addEventListener("abort", onAbort, { once: true });
+        prev.finally(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolveWait();
+        });
+      });
+    } else {
+      await prev.catch(() => {});
+    }
+
+    if (aborted || signal?.aborted) {
+      release();
+      if (hostQueues.get(hostKey) === next) hostQueues.delete(hostKey);
+      return { skipped: true };
+    }
+    let releaseCrossLock = null;
+    try {
+      releaseCrossLock = await acquireCrossProcessBuildLock(hostKey, signal);
+      if (!releaseCrossLock || signal?.aborted) return { skipped: true };
+      return await fn();
+    } finally {
+      try { releaseCrossLock?.(); } catch {}
+      release();
+      if (hostQueues.get(hostKey) === next) hostQueues.delete(hostKey);
+    }
+  }
+
+  async function runFakeBuild({ outDir, target, ref, host, signal }) {
+    const waitStep = (ms) => new Promise((res, rej) => {
+      if (signal?.aborted) return rej(new DeployError("CANCELLED", "deploy cancelled"));
+      const t = setTimeout(res, ms);
+      const onAbort = () => { clearTimeout(t); rej(new DeployError("CANCELLED", "deploy cancelled")); };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    await waitStep(fakeStepDelayMs);
+    const failMatch = FAKE_FAIL_RE.exec(ref);
+    if (failMatch && (!failMatch[1] || failMatch[1].toLowerCase() === "building")) {
+      throw new DeployError("BUILD_FAILED", "error[E0425]: cannot find value `fake_broken` in this scope\n> Task :app:compileX86_64DebugKotlin FAILED");
+    }
+    if (host?.deployFail?.build > 0) {
+      host.deployFail.build--;
+      throw new DeployError("BUILD_FAILED", "FAILURE: Build failed with an exception.\n* What went wrong:\nExecution failed for task ':app:assembleDebug' (fake build error)");
+    }
+    mkdirSync(outDir, { recursive: true });
+    const apkPath = join(outDir, `VibeSquad-preview-${target}.apk`);
+    writeFileSync(apkPath, `FAKE_APK:${ref}:${target}\n`);
+    return apkPath;
+  }
+
+  async function runRealBuild({ cwd, outDir, target, env: buildEnv, signal, onSpawn }) {
+    const script = join(cwd, "server", "build-android.mjs");
+    if (!existsSync(script)) {
+      throw new DeployError("BUILD_FAILED", "branch does not contain server/build-android.mjs");
+    }
+    const r = await runBuildProcess(
+      [process.execPath, script, "--preview", "--target", target, "--out", outDir],
+      { cwd, env: buildEnv, timeoutMs: buildTimeoutMs, signal, onSpawn },
+    );
+    if (r.cancelled) throw new DeployError("CANCELLED", "deploy cancelled");
+    if (r.timedOut) {
+      const tail = sanitizeErrorTail(r.output, { maxBytes: errorTailBytes, maxLines: errorTailLines, scratchPath: cwd });
+      throw new DeployError("BUILD_TIMEOUT", `preview build timed out after ${Math.round(buildTimeoutMs / 1000)}s${tail ? `\n${tail}` : ""}`);
+    }
+    if (r.code !== 0) {
+      const tail = sanitizeErrorTail(r.output, { maxBytes: errorTailBytes, maxLines: errorTailLines, scratchPath: cwd });
+      throw new DeployError("BUILD_FAILED", tail || `preview build failed (exit ${r.code})`);
+    }
+    const apkPath = join(outDir, `VibeSquad-preview-${target}.apk`);
+    if (!existsSync(apkPath)) {
+      throw new DeployError("BUILD_FAILED", `preview build exited 0 but did not produce ${basename(apkPath)}`);
+    }
+    return apkPath;
+  }
+
+  /**
+   * Start a deploy job for `deviceId` and `ref`. Reserves the per-device slot synchronously BEFORE any await,
+   * validates ref/device/toolchain, releases the slot on every early failure, then kicks off the async pipeline.
+   */
+  async function startDeploy({ host, deviceId, ref, target = null } = {}) {
+    try {
+      checkRef(ref);
+    } catch (e) {
+      throw new DeployError("BAD_REF", e instanceof PreviewError ? e.message : `invalid ref: ${JSON.stringify(ref)}`, { status: 400 });
+    }
+    if (target !== null && target !== undefined && !VALID_TARGETS.includes(target)) {
+      throw new DeployError("BAD_TARGET", `target must be x86_64 or aarch64 (got ${JSON.stringify(target)})`, { status: 400 });
+    }
+
+    const existing = activeByDevice.get(deviceId);
+    if (existing) {
+      const msg = existing.installStillRunning
+        ? "a previous install for this device is still in progress"
+        : "a deploy is already running for this device";
+      throw new DeployError("DEPLOY_BUSY", msg, {
+        status: 409,
+        job: existing.rec ? publicView(existing.rec) : null,
+      });
+    }
+
+    // Reserve per-device slot synchronously BEFORE any await (H1).
+    const ac = new AbortController();
+    const live = {
+      reserving: true,
+      rec: null,
+      abortController: ac,
+      cancelRequested: false,
+      shutdownRequested: false,
+      terminal: false,
+      installStillRunning: false,
+      scratchPath: null,
+      done: null,
+    };
+    activeByDevice.set(deviceId, live);
+
+    let rec;
+    let isFake;
+    let isFakeFailRef;
+    let resolvedTarget;
+    let sha;
+    let slug;
+    try {
+      let devices;
+      try {
+        devices = await host.listDevices();
+      } catch {
+        throw new DeployError("HOST_ERROR", "device host unavailable", { status: 503 });
+      }
+      if (ac.signal.aborted) {
+        throw new DeployError(
+          live.shutdownRequested ? "INTERRUPTED" : "CANCELLED",
+          live.shutdownRequested ? "deploy interrupted by server shutdown" : "deploy cancelled",
+          { status: 503 },
+        );
+      }
+      const dev = devices.find((d) => d.id === deviceId && d.state === "device");
+      if (!dev) {
+        throw new DeployError("UNKNOWN_DEVICE", "no such device online", { status: 404 });
+      }
+
+      resolvedTarget = target ?? (dev.kind === "emulator" ? "x86_64" : "aarch64");
+      isFake = host.kind === "fake";
+      sha = resolveRefSha(ref, isFake);
+      slug = previewSlug(ref);
+
+      // Check verified APK cache before preflight: if we already have a verified cached APK for this exact sha+target,
+      // we don't need the build SDK.
+      isFakeFailRef = isFake && FAKE_FAIL_RE.test(ref);
+      const hasValidCache = !isFakeFailRef && verifyCachedApk(cacheFileFor(sha, resolvedTarget));
+      if (!hasValidCache && !isFake && !builder) {
+        checkToolchain({ target: resolvedTarget, env });
+      }
+
+      const startedAt = nowIso();
+      const jobId = `dep_${randomBytes(8).toString("base64url")}`;
+      rec = {
+        jobId,
+        deviceId,
+        project: projectName,
+        ref,
+        slug,
+        sha,
+        target: resolvedTarget,
+        phase: "queued",
+        reusedApk: false,
+        startedAt,
+        updatedAt: startedAt,
+        finishedAt: null,
+        code: null,
+        error: null,
+        serverPid: process.pid,
+        serverProcessStart: ownProcessStart,
+        buildPid: null,
+        buildProcessStart: null,
+        scratch: null,
+        repoRoot,
+      };
+      live.rec = rec;
+      live.reserving = false;
+      saveRec(rec);
+    } catch (e) {
+      if (activeByDevice.get(deviceId) === live) activeByDevice.delete(deviceId);
+      throw e;
+    }
+
+    const setPhase = (phase) => {
+      if (live.terminal || TERMINAL_PHASES.has(rec.phase)) return;
+      rec.phase = phase;
+      saveRec(rec);
+    };
+
+    const checkCancelled = () => {
+      if (live.cancelRequested || live.shutdownRequested || live.terminal || ac.signal.aborted) {
+        throw new DeployError(
+          live.shutdownRequested ? "INTERRUPTED" : "CANCELLED",
+          live.shutdownRequested ? "deploy interrupted by server shutdown" : "deploy cancelled",
+        );
+      }
+    };
+
+    const hostKey = String(host.targetKey ?? host.kind ?? "default");
+
+    live.done = (async () => {
+      let scratchPath = null;
+      let releaseApkPin = null;
+      try {
+        let apkToInstall = null;
+
+        await withHostBuildSlot(hostKey, ac.signal, async () => {
+          checkCancelled();
+          setPhase("preparing");
+
+          if (isFakeFailRef) {
+            const m = FAKE_FAIL_RE.exec(ref);
+            if (m?.[1]?.toLowerCase() === "preparing") {
+              throw new DeployError("PREPARE_FAILED", "fake prepare error: git checkout failed");
+            }
+          }
+
+          // Re-check and pin verified cache once we hold the host build slot (an earlier queued job may have just built this sha).
+          const cached = isFakeFailRef ? null : acquireCachedApk(sha, resolvedTarget);
+          if (cached) {
+            rec.reusedApk = true;
+            apkToInstall = cached.apkPath;
+            releaseApkPin = cached.releasePin;
+            return;
+          }
+
+          const sRoot = getScratchRoot();
+          const unit = safeNameOf(`deploy-${slug.slice(0, 50)}-${randomBytes(3).toString("hex")}`, "unit");
+          const sc = createLocalScratch({ root: sRoot, project: projectName, unit, branch: ref, repoRoot });
+          assertManagedScratchPath(sc.path, sRoot);
+          scratchPath = sc.path;
+          live.scratchPath = scratchPath;
+          rec.scratch = scratchPath;
+          saveRec(rec);
+
+          // In fake mode without a custom builder, skip git worktree add if ref was synthesized; otherwise checkout exact sha.
+          if (!isFake || builder) {
+            if (existsSync(join(scratchPath, ".git"))) git(scratchPath, "checkout", "--detach", "--force", sha);
+            else git(repoRoot, "worktree", "add", "--detach", "--force", scratchPath, sha);
+            const nm = join(scratchPath, "node_modules");
+            if (!existsSync(nm) && existsSync(join(repoRoot, "node_modules"))) {
+              symlinkSync(join(repoRoot, "node_modules"), nm, "dir");
+            }
+          }
+
+          checkCancelled();
+          setPhase("building");
+
+          const tmpHome = join(scratchPath, ".vs-home");
+          const buildEnv = buildScrubbedAndroidEnv(tmpHome, env);
+          // Placed under <tmpHome>/.vibesquad/scratch/<project>/<unit> so build-android.mjs's assertPreviewOutDir
+          // passes with HOME=tmpHome and ZERO VIBESQUAD_* / VS_* variables in the child env.
+          const outDir = join(tmpHome, ".vibesquad", "scratch", projectName, unit);
+          mkdirSync(outDir, { recursive: true });
+
+          const onSpawn = (pid) => {
+            rec.buildPid = pid;
+            rec.buildProcessStart = pid ? (getProcessStart(pid) ?? null) : null;
+            saveRec(rec);
+          };
+
+          let builtApk;
+          if (builder) {
+            builtApk = await builder({
+              cwd: scratchPath,
+              outDir,
+              target: resolvedTarget,
+              ref,
+              sha,
+              env: buildEnv,
+              signal: ac.signal,
+              timeoutMs: buildTimeoutMs,
+              onSpawn,
+              runBuildProcess,
+            });
+          } else if (isFake) {
+            builtApk = await runFakeBuild({ outDir, target: resolvedTarget, ref, host, signal: ac.signal });
+          } else {
+            builtApk = await runRealBuild({ cwd: scratchPath, outDir, target: resolvedTarget, env: buildEnv, signal: ac.signal, onSpawn });
+          }
+
+          rec.buildPid = null;
+          rec.buildProcessStart = null;
+          checkCancelled();
+
+          if (!builtApk || !existsSync(builtApk)) {
+            throw new DeployError("BUILD_FAILED", "builder did not produce an APK file");
+          }
+          // Copy to bounded cache + sha256 sidecar and pin BEFORE scratch cleanup removes scratchPath.
+          const stored = storeCachedApk(sha, resolvedTarget, builtApk);
+          apkToInstall = stored.apkPath;
+          releaseApkPin = stored.releasePin;
+        });
+
+        checkCancelled();
+        setPhase("installing");
+
+        if (isFakeFailRef && FAKE_FAIL_RE.exec(ref)?.[1]?.toLowerCase() === "installing") {
+          throw new DeployError("INSTALL_FAILED", "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: fake install error]");
+        }
+        try {
+          await host.install(deviceId, apkToInstall, { signal: ac.signal });
+        } catch (e) {
+          checkCancelled();
+          throw new DeployError(
+            e?.code ?? "INSTALL_FAILED",
+            sanitizeErrorTail(e?.message ?? "adb install failed", { maxBytes: errorTailBytes, maxLines: errorTailLines, scratchPath }),
+          );
+        }
+
+        // Release APK pin as soon as install has settled.
+        try { releaseApkPin?.(); } catch {}
+        releaseApkPin = null;
+
+        // After cancel or shutdown is accepted, launch MUST NEVER run (M3).
+        checkCancelled();
+        setPhase("launching");
+
+        if (isFakeFailRef && FAKE_FAIL_RE.exec(ref)?.[1]?.toLowerCase() === "launching") {
+          throw new DeployError("LAUNCH_FAILED", "Error: Activity class does not exist (fake launch error)");
+        }
+        const launchRes = await host.shell(deviceId, ["am", "start", "-n", `${ANDROID_PACKAGE}/${ANDROID_ACTIVITY}`], { signal: ac.signal });
+        checkCancelled();
+        if (launchRes && launchRes.code !== 0) {
+          throw new DeployError(
+            "LAUNCH_FAILED",
+            sanitizeErrorTail(launchRes.stderr || launchRes.stdout || `am start exited ${launchRes.code}`, {
+              maxBytes: errorTailBytes,
+              maxLines: errorTailLines,
+              scratchPath,
+            }),
+          );
+        }
+
+        checkCancelled();
+        live.terminal = true;
+        rec.phase = "done";
+        rec.finishedAt = nowIso();
+        rec.code = null;
+        rec.error = null;
+        saveRec(rec);
+      } catch (e) {
+        if (!live.terminal) {
+          live.terminal = true;
+          if (live.shutdownRequested) {
+            rec.phase = "failed";
+            rec.code = "INTERRUPTED";
+            rec.error = "deploy interrupted by server shutdown";
+          } else if (live.cancelRequested || ac.signal.aborted) {
+            rec.phase = "cancelled";
+            rec.code = "CANCELLED";
+            rec.error = "deploy cancelled";
+          } else {
+            rec.phase = "failed";
+            rec.code = e?.code ?? "DEPLOY_FAILED";
+            rec.error = sanitizeErrorTail(e?.message ?? String(e), {
+              maxBytes: errorTailBytes,
+              maxLines: errorTailLines,
+              scratchPath,
+            });
+          }
+          rec.finishedAt = nowIso();
+          rec.buildPid = null;
+          rec.buildProcessStart = null;
+          saveRec(rec);
+        }
+      } finally {
+        try { releaseApkPin?.(); } catch {}
+        releaseApkPin = null;
+        if (rec.buildPid) {
+          killTree(rec.buildPid, { sync: true });
+          rec.buildPid = null;
+          rec.buildProcessStart = null;
+        }
+        if (scratchPath) {
+          cleanupScratch(repoRoot, scratchPath, getScratchRoot());
+          scratchPath = null;
+          live.scratchPath = null;
+          rec.scratch = null;
+          saveRec(rec);
+        }
+        live.installStillRunning = false;
+        if (activeByDevice.get(deviceId) === live) activeByDevice.delete(deviceId);
+      }
+    })();
+
+    return publicView(rec);
+  }
+
+  function getDeploy(deviceId) {
+    const live = activeByDevice.get(deviceId);
+    if (live?.rec) return publicView(live.rec);
+    const latest = latestByDevice.get(deviceId);
+    return latest ? publicView(latest) : null;
+  }
+
+  function getDeployById(deviceId, jobId) {
+    const rec = byJobId.get(jobId);
+    if (!rec || rec.deviceId !== deviceId) return null;
+    return publicView(rec);
+  }
+
+  async function cancelDeploy(deviceId) {
+    const live = activeByDevice.get(deviceId);
+    if (!live || live.reserving || live.terminal) {
+      throw new DeployError("NO_ACTIVE_DEPLOY", "no deploy in progress for this device", {
+        status: 409,
+        job: getDeploy(deviceId),
+      });
+    }
+    live.cancelRequested = true;
+    if (live.rec.buildPid) killTree(live.rec.buildPid, { sync: true });
+    live.abortController.abort("cancelled");
+
+    let timer;
+    const settled = await Promise.race([
+      live.done.then(() => true, () => true),
+      new Promise((r) => { timer = setTimeout(() => r(false), cancelWaitMs); timer.unref?.(); }),
+    ]);
+    clearTimeout(timer);
+
+    if (!settled && !live.terminal) {
+      // Install (or shell) ignored AbortSignal and could not be stopped safely: report truthfully and keep
+      // activeByDevice occupied until live.done settles so no new deploy to this device can overlap it (M3).
+      live.terminal = true;
+      live.installStillRunning = true;
+      live.rec.phase = "cancelled";
+      live.rec.code = "CANCELLED_INSTALL_IN_FLIGHT";
+      live.rec.error = "deploy cancelled while install was in progress; the install could not be stopped safely and may still complete on the device";
+      live.rec.finishedAt = nowIso();
+      live.rec.buildPid = null;
+      live.rec.buildProcessStart = null;
+      saveRec(live.rec);
+    }
+    return publicView(live.rec);
+  }
+
+  async function closeAll() {
+    const jobs = [...activeByDevice.values()];
+    for (const live of jobs) {
+      live.shutdownRequested = true;
+      if (live.rec?.buildPid) killTree(live.rec.buildPid, { sync: true });
+      live.abortController.abort("shutdown");
+    }
+    const waitable = jobs.filter((j) => j.done);
+    if (waitable.length) {
+      let timer;
+      await Promise.race([
+        Promise.allSettled(waitable.map((j) => j.done)),
+        new Promise((r) => { timer = setTimeout(r, shutdownWaitMs); timer.unref?.(); }),
+      ]);
+      clearTimeout(timer);
+    }
+    for (const live of jobs) {
+      if (live.rec && !live.terminal) {
+        live.terminal = true;
+        live.rec.phase = "failed";
+        live.rec.code = "INTERRUPTED";
+        live.rec.error = "deploy interrupted by server shutdown (install may still be in progress on the device)";
+        live.rec.finishedAt = nowIso();
+        live.rec.buildPid = null;
+        live.rec.buildProcessStart = null;
+        if (live.scratchPath) {
+          cleanupScratch(repoRoot, live.scratchPath, getScratchRoot());
+          live.scratchPath = null;
+          live.rec.scratch = null;
+        }
+        saveRec(live.rec);
+      }
+    }
+    return jobs.filter((j) => j.rec).map((j) => ({ jobId: j.rec.jobId, deviceId: j.rec.deviceId, phase: j.rec.phase }));
+  }
+
+  /** Wait for an active deploy on deviceId to settle (test helper). */
+  async function waitForDeploy(deviceId) {
+    const live = activeByDevice.get(deviceId);
+    if (live) await live.done;
+    return getDeploy(deviceId);
+  }
+
+  return {
+    startDeploy,
+    getDeploy,
+    getDeployById,
+    cancelDeploy,
+    reconcileOnStart,
+    closeAll,
+    listCachedApks,
+    waitForDeploy,
+  };
+}

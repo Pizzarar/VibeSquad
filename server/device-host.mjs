@@ -110,22 +110,26 @@ function scrubbedDeviceEnv(base = process.env, extra = {}) {
  * Run argv (no shell) with a hard timeout. Output capped. POSIX children start detached (own group) so the timeout kill
  * reaches grandchildren via killTree(); win32 uses taskkill /T. Resolves {code, stdout, stderr}; rejects ETIMEDOUT / ESPAWN.
  */
-function runArgv(file, args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, env = scrubbedDeviceEnv(), cwd } = {}) {
+function runArgv(file, args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, env = scrubbedDeviceEnv(), cwd, signal = null } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new DeviceHostError("ABORTED", `${file} aborted`));
     let child;
     try {
       child = spawn(file, args, { shell: false, detached: process.platform !== "win32", windowsHide: true, env, cwd, stdio: ["ignore", "pipe", "pipe"] });
     } catch (e) { return reject(new DeviceHostError("ESPAWN", `cannot start ${file}: ${e.message}`)); }
-    let stdout = "", stderr = "", timedOut = false, done = false;
+    let stdout = "", stderr = "", timedOut = false, aborted = false, done = false;
     const cap = (s, d) => (s.length < OUT_CAP ? s + d : s);
     child.stdout.on("data", (d) => { stdout = cap(stdout, d); });
     child.stderr.on("data", (d) => { stderr = cap(stderr, d); });
+    const onAbort = () => { aborted = true; if (child.pid) killTree(child.pid, { sync: true }); };
+    signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => { timedOut = true; killTree(child.pid, { sync: true }); }, timeoutMs);
-    const finish = (fn, v) => { if (done) return; done = true; clearTimeout(timer); fn(v); };
+    const finish = (fn, v) => { if (done) return; done = true; clearTimeout(timer); signal?.removeEventListener("abort", onAbort); fn(v); };
     child.on("error", (e) => finish(reject, new DeviceHostError("ESPAWN", `cannot start ${file}: ${e.message}`)));
-    child.on("close", (code, signal) => {
-      if (timedOut) finish(reject, new DeviceHostError("ETIMEDOUT", `${file} timed out after ${timeoutMs}ms (process tree killed)`));
-      else finish(resolve, { code: code ?? 1, signal: signal ?? null, stdout, stderr });
+    child.on("close", (code, signalName) => {
+      if (aborted) finish(reject, new DeviceHostError("ABORTED", `${file} aborted (process tree killed)`));
+      else if (timedOut) finish(reject, new DeviceHostError("ETIMEDOUT", `${file} timed out after ${timeoutMs}ms (process tree killed)`));
+      else finish(resolve, { code: code ?? 1, signal: signalName ?? null, stdout, stderr });
     });
   });
 }
@@ -366,13 +370,16 @@ class BaseHost {
     return t.replace(/emulator-\d+/g, "emulator-<redacted>").replace(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}\b/g, "<addr>");
   }
   /** The ONE place adb runs. Private; unredacted. `serial` is added here, never by callers. */
-  async #adb(args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, sdkTimeoutMs } = {}) {
+  async #adb(args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, sdkTimeoutMs, signal = null } = {}) {
     assertAdbArgs(args);
+    if (signal?.aborted) throw new DeviceHostError("ABORTED", "adb command aborted");
     const needsServer = args[0] !== "version" && args[0] !== "kill-server" && args[0] !== "start-server";
     if (needsServer) this.#fence(); // fail fast: no adb command is accepted while a shutdown is pending (a stray client would auto-start a daemon)
     const { adb } = await this.#t.sdkPaths({ timeoutMs: sdkTimeoutMs ?? timeoutMs });
+    if (signal?.aborted) throw new DeviceHostError("ABORTED", "adb command aborted");
     if (needsServer) { await this.#ensureServer(adb, timeoutMs); this.#fence(); } // re-checked right before exec: the wait may have outlived a shutdown request or a poisoning
-    return this.#t.run(adb, ["-P", String(this.#serverPort), ...args], { timeoutMs });
+    if (signal?.aborted) throw new DeviceHostError("ABORTED", "adb command aborted");
+    return this.#t.run(adb, ["-P", String(this.#serverPort), ...args], { timeoutMs, ...(signal ? { signal } : {}) });
   }
   /** Refuse while poisoned or while a shutdown is queued/running. */
   #fence() {
@@ -584,10 +591,10 @@ class BaseHost {
   }
 
   /** argv goes to the DEVICE's shell parser (after `adb -s <serial> shell`). Output is serial-redacted. */
-  async shell(id, argv, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS } = {}) {
+  async shell(id, argv, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, signal = null } = {}) {
     this.#guard();
     if (!Array.isArray(argv) || argv.length === 0) throw new DeviceHostError("BAD_ARGS", "shell needs a non-empty argv");
-    return this.#adbRedacted(["-s", this.#serialOf(id), "shell", ...argv], { timeoutMs });
+    return this.#adbRedacted(["-s", this.#serialOf(id), "shell", ...argv], { timeoutMs, signal });
   }
 
   /**
@@ -814,12 +821,13 @@ class BaseHost {
     this.#state.ports.delete(Number(serial.slice("emulator-".length)));
   }
 
-  /** -> {ok:true, stageCleanup:'ok'|'failed'}; throws INSTALL_FAILED (with .stageCleanup). */
-  async install(id, apkPath) {
+  /** -> {ok:true, stageCleanup:'ok'|'failed'}; throws INSTALL_FAILED (with .stageCleanup) or ABORTED. */
+  async install(id, apkPath, { signal = null } = {}) {
     this.#guard();
     const serial = this.#serialOf(id);
     if (typeof apkPath !== "string" || !/\.apk$/i.test(apkPath)) throw new DeviceHostError("BAD_ARGS", "install needs a .apk path");
-    return this.#transfer(apkPath, (p) => this.#adbRedacted(["-s", serial, "install", "-r", p], { timeoutMs: 300_000 }), "INSTALL_FAILED");
+    if (signal?.aborted) throw new DeviceHostError("ABORTED", "install aborted");
+    return this.#transfer(apkPath, (p) => this.#adbRedacted(["-s", serial, "install", "-r", p], { timeoutMs: 300_000, signal }), "INSTALL_FAILED");
   }
   async pushFile(id, localPath, remotePath) {
     this.#guard();
