@@ -108,6 +108,7 @@ function useRailRow(id: string, defaultOpen: boolean, reveal: RailReveal | undef
 }
 
 const readViews = () => derived().views;
+const readRosterLoaded = () => getPaseoState().rosterLoaded;
 type OwnerResults = { onSweep: (result: SweepResult) => void; onCatchUp: (result: CatchUpResult) => void };
 function DecisionRow({ item, defaultOpen, reveal, chatReady, onDecide, results }: { item: DecisionItem; defaultOpen: boolean; reveal?: RailReveal; chatReady: boolean; onDecide?: () => void; results: OwnerResults }) {
   const { folded, setFolded, row } = useRailRow(item.id, defaultOpen, reveal);

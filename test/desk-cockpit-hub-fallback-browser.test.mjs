@@ -48,6 +48,7 @@ test("M1: a hub-fallback offer jumps to Decide, is answerable there, and is not 
       url: baseUrl + "/?team=other&focus=1",
     });
     const stack = page.getByTestId("shell-v2-right-stack");
+    await stack.getByRole("button", { name: "Message Project's Overlord instead" }).click();
     await stack.getByText(/this project has none/).waitFor();
     const sticky = stack.getByTestId("decision-sticky-stack");
     await sticky.waitFor();

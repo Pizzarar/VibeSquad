@@ -722,6 +722,23 @@ html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-right
   background: var(--cyan-fill);
   color: var(--on-cyan-fill);
 }
+/* The other chat is the second choice: a plain link, so Start Overlord stays the one drawn button. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat-none button.shell-v2-right-chat-other,
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat-own button {
+  border: 0;
+  border-image: none;
+  background: none;
+  height: auto;
+  min-height: 24px;
+  padding: 0;
+  color: var(--mock-body);
+  font: inherit;
+  font-size: 12px;
+  text-align: start;
+  text-decoration: underline;
+  cursor: pointer;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat-own { padding: 4px 14px 0; }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat .timeline {
   display: flex;
   flex-direction: column;
