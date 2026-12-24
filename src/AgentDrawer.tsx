@@ -205,11 +205,13 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const predecessorId = predLink?.id;
   const switchLabel = formatSwitchLabel(agent);
   const laneLabel = labels.lane || labels.lead || "";
+  const autoPageForOwner = Boolean(isBrainstormAgent(agent) || bustRoleForAgent(agent) === "overlord" || compactOverlordChat);
   const handoffOpts = useMemo(
     () =>
       handoffChain
         ? {
             handoffChain: true,
+            autoPageForOwner,
             switchLabelOf: formatSwitchLabel,
             currentAgent: {
               id: agent.id,
@@ -227,8 +229,10 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
               },
             },
           }
-        : undefined,
-    [handoffChain, agent.id, agent.provider, agent.model, agent.title, agent.createdAt, labels.team, laneLabel, labels.role, handoffFrom, restartedFrom, restartReason],
+        : autoPageForOwner
+          ? { autoPageForOwner: true }
+          : undefined,
+    [handoffChain, autoPageForOwner, agent.id, agent.provider, agent.model, agent.title, agent.createdAt, labels.team, laneLabel, labels.role, handoffFrom, restartedFrom, restartReason],
   );
   const conversationKey = handoffChain ? handoffMountKey(handoffOpts?.currentAgent) : agent.id;
   const { entries, error, hasMore, loadingMore, loadMore, loaded } = useHandoffTimeline(agent.id, agent.status, active, predecessorId, switchLabel, handoffOpts);

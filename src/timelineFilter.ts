@@ -196,6 +196,157 @@ export function syncNeeded(lastSeq: number | null, seq: number | undefined): "no
   return seq > lastSeq + 1 ? "gap" : "none";
 }
 
+/** Lowest canonical seq covered by the loaded entries (null when none carry a seq). */
+export function minEntrySeq(entries: Ent[]): number | null {
+  let min: number | null = null;
+  const bump = (n: number | undefined) => {
+    if (n != null && (min === null || n < min)) min = n;
+  };
+  for (const e of entries) {
+    bump(e.seqStart ?? e.seqEnd);
+    e.liveSeqs?.forEach(bump);
+    e.sourceSeqRanges?.forEach((r) => bump(r.startSeq));
+  }
+  return min;
+}
+
+function serverMaxSeq(entries: Ent[]): number | null {
+  let max: number | null = null;
+  for (const e of entries) {
+    if (typeof e.seqStart !== "number") continue;
+    const hi = e.seqEnd ?? e.seqStart;
+    if (max === null || hi > max) max = hi;
+  }
+  return max;
+}
+
+function hasDivergedOverlap(prev: Ent[], next: Ent[]): boolean {
+  const bySeq = new Map<number, Ent>();
+  for (const e of prev) {
+    if (typeof e.seqStart === "number") bySeq.set(e.seqStart, e);
+  }
+  for (const e of next) {
+    if (typeof e.seqStart !== "number") continue;
+    const old = bySeq.get(e.seqStart);
+    if (!old) continue;
+    const oldType = old.item?.type;
+    const nextType = e.item?.type;
+    if (oldType !== nextType) return true;
+    if (oldType === "user_message" && old.item?.text !== e.item?.text) return true;
+  }
+  return false;
+}
+
+export type TailMergeOpts = {
+  prevCursor: any;
+  prevEpoch: string | null;
+  prevHasMore: boolean;
+  nextCursor: any;
+  nextEpoch: string | null;
+  nextHasMore: boolean;
+};
+
+export type TailMergeResult<T extends Ent> =
+  | { kind: "replace"; entries: T[]; earliestCursor: any; earliestEpoch: string | null; hasMore: boolean }
+  | { kind: "merge"; entries: T[]; earliestCursor: any; earliestEpoch: string | null; hasMore: boolean }
+  | { kind: "keep" }
+  | { kind: "gap" };
+
+/**
+ * Merge a freshly fetched tail page into the currently loaded entries for the same agent.
+ * Never drops already-loaded older messages on normal overlapping refetches; preserves the older
+ * cursor/epoch/hasMore; keeps trailing optimistic live items ahead of a lagging refetch; signals
+ * "gap" when the new tail does not overlap what is loaded; and replaces on real resets
+ * (new real epoch, empty clear, rewind where server max seq drops, or diverged overlapping seqStart).
+ */
+export function mergeTailPage<T extends Ent>(prev: T[], next: T[], opts: TailMergeOpts): TailMergeResult<T> {
+  const { prevCursor, prevEpoch, prevHasMore, nextCursor, nextEpoch, nextHasMore } = opts;
+  const replace = (): TailMergeResult<T> => ({
+    kind: "replace",
+    entries: next,
+    earliestCursor: nextCursor,
+    earliestEpoch: nextEpoch,
+    hasMore: nextHasMore,
+  });
+
+  if (prev.length === 0) return replace();
+  if (prevEpoch && nextEpoch && prevEpoch !== nextEpoch) return replace();
+  if (next.length === 0) return nextHasMore ? { kind: "keep" } : replace();
+
+  const nextFirstSeq = firstSeqOf(next[0]);
+  const nextLastSeq = maxEntrySeq(next);
+  const prevServerMax = serverMaxSeq(prev);
+  const prevMax = prevServerMax ?? maxEntrySeq(prev);
+
+  if (nextFirstSeq == null || nextLastSeq == null || prevMax == null) return replace();
+  // Real server rewind: the authoritative tail now ends strictly before the highest server-loaded seq.
+  if (prevServerMax != null && nextLastSeq < prevServerMax) return replace();
+  // Non-overlapping window: caller must bridge the gap or fall back to a contiguous window (never a silent hole).
+  if (nextFirstSeq > prevMax) return { kind: "gap" };
+  if (hasDivergedOverlap(prev, next)) return replace();
+
+  // Keep older entries strictly before `nextFirstSeq`, plus any trailing thought row that sits inside
+  // the last kept coalesced reply's seq range (e.g. `[msg(1..3), thought(2)]` when `next` starts at 2).
+  const prefix: T[] = [];
+  let prefixMaxEnd = -Infinity;
+  for (const e of prev) {
+    const lo = firstSeqOf(e);
+    const hi = lastSeqOf(e);
+    if (lo != null && lo < nextFirstSeq) {
+      prefix.push(e);
+      if (hi != null && hi > prefixMaxEnd) prefixMaxEnd = hi;
+    } else if (e.item?.type === "reasoning" && hi != null && hi <= prefixMaxEnd) {
+      prefix.push(e);
+    } else if (typeof e.seqStart === "number" && e.seqStart >= nextFirstSeq) {
+      break;
+    }
+  }
+
+  // Keep trailing unconfirmed live SSE items whose seq lies past the fetched tail.
+  const trailingLive: T[] = [];
+  for (let i = prev.length - 1; i >= 0; i--) {
+    const e = prev[i];
+    if (typeof e.seqStart === "number") break;
+    const lo = firstSeqOf(e);
+    if (lo != null && lo > nextLastSeq) trailingLive.unshift(e);
+  }
+
+  // If the last entry in `prefix` already absorbed rows past `nextFirstSeq` (coalesced reply), skip those duplicated rows.
+  let tail = next;
+  if (prefix.length > 0) {
+    const coveredEnd = maxEntrySeq(prefix);
+    if (coveredEnd != null && coveredEnd >= nextFirstSeq) {
+      let skip = 0;
+      while (skip < tail.length) {
+        const hi = lastSeqOf(tail[skip]);
+        if (hi != null && hi <= coveredEnd) skip++;
+        else break;
+      }
+      if (skip > 0) tail = tail.slice(skip);
+    }
+  }
+
+  const mergedCore = prefix.length > 0 ? joinPages(prefix, tail) : tail;
+  const entries = trailingLive.length > 0 ? [...mergedCore, ...trailingLive] : mergedCore;
+
+  if (prefix.length > 0) {
+    return {
+      kind: "merge",
+      entries,
+      earliestCursor: prevCursor,
+      earliestEpoch: prevEpoch,
+      hasMore: prevHasMore,
+    };
+  }
+  return {
+    kind: "merge",
+    entries,
+    earliestCursor: nextCursor,
+    earliestEpoch: nextEpoch,
+    hasMore: nextHasMore,
+  };
+}
+
 /** "Load older" stays available when the daemon says so, else when the raw (pre-coalesce) page was full. */
 export function hasMoreOf(t: { hasOlder?: boolean; entries?: unknown[] }, limit = 60): boolean {
   return t.hasOlder ?? (t.entries?.length ?? 0) >= limit;
