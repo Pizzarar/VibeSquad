@@ -1,4 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
+import { isAndroidUserAgent, isPhoneShell } from "./phoneShell";
 import { applySkin, onSkinStorage, readSkin, readSkinChoice, SKIN_EVENT } from "./skin";
 
 /** Another tab's change, or a resize across the phone width, reaches html[data-skin] before any reader re-renders, so CSS and components switch together. */
@@ -19,6 +20,11 @@ const off = () => false;
 
 /** True while the new look is on. The one way for components to read the look. */
 export const useSkin = (): boolean => useSyncExternalStore(subscribeSkin, readSkin, off);
+
+const readDesktopSkin = () => readSkin() && !isPhoneShell(isAndroidUserAgent(), window.innerWidth);
+
+/** True while the new look is on outside the phone shell. For wording the phone keeps as it was. */
+export const useDesktopSkin = (): boolean => useSyncExternalStore(subscribeSkin, readDesktopSkin, off);
 
 /** The saved choice, even while Psycho mode keeps the new look off. For the Settings switch only. */
 export const useSkinChoice = (): boolean => useSyncExternalStore(subscribeSkin, readSkinChoice, off);
