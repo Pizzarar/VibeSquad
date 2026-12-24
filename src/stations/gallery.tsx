@@ -6,7 +6,7 @@ import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../She
 import { useTheme } from "../useBotFace";
 import { useStationProject } from "./project";
 import "./gallery.css";
-import { GalleryNewArt, useNewArt, type NewArt } from "./GalleryNewArt";
+import { GalleryNewArt, useProjectArt, type NewArt } from "./GalleryNewArt";
 import { StationConceptCard } from "./StationConceptCard";
 import type { StationDescriptor } from "./types";
 
@@ -45,8 +45,8 @@ const MOCK_ROLE_DESCRIPTIONS: Record<string, string> = {
   overlord: "Runs the squad",
   riffbot: "Riffs on ideas",
   bugs: "Catches what’s broken",
-  buddy: "Helps plan the lane",
-  lead: "Runs a feature lane",
+  buddy: "Helps plan the work",
+  lead: "Runs one feature",
   worker: "Does one job and leaves",
   "guest-claude": "Sits in Conference",
   "guest-other": "Sits in Conference",
@@ -158,6 +158,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
   useStationFrameTitle(skinOn && inMockFrame ? (projectName ? `Gallery: how ${projectName} looks` : "Gallery") : null);
   const [manifest, setManifest] = useState<BustManifest | null>(null);
   const [loadError, setLoadError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [askNote, setAskNote] = useState<{ text: string; error?: boolean } | null>(null);
   const appTheme = useTheme();
   const [overrideTheme, setOverrideTheme] = useState<"dark" | "light" | null>(null);
@@ -170,6 +171,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
 
   useEffect(() => {
     const controller = new AbortController();
+    setLoadError(false);
     fetch("/ui/busts/busts.json", { signal: controller.signal })
       .then((res) => {
         if (!res.ok) throw new Error("Mascot manifest unavailable");
@@ -185,10 +187,10 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
         if (!controller.signal.aborted) setLoadError(true);
       });
     return () => controller.abort();
-  }, []);
+  }, [attempt]);
 
   const roles = manifest?.roles ?? [];
-  const newArt = useNewArt(project, skinOn);
+  const newArt = useProjectArt(project, skinOn);
 
   const toggleDefault = (role: BustManifestRole) => {
     const nextValue = !defaults[role.id];
@@ -267,13 +269,13 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
             {roles.length === 0 && (
               <p className="sg-empty sg-mock-empty" role="status">
                 {loadError ? "Could not load the mascot cast." : manifest ? "No mascots in the cast yet." : "Loading mascots…"}
+                {loadError && <>{" "}<button type="button" className="mock-t" onClick={() => setAttempt((n) => n + 1)}>Try again</button></>}
               </p>
             )}
             <div className="sg-mock-cast-grid" role="list" aria-label="Agent mascot cast">
               {roles.map((role) => {
                 const meta = ROLE_META[role.id];
                 const subtitle = MOCK_ROLE_DESCRIPTIONS[role.id] ?? meta?.note ?? role.id;
-                const isDefault = Boolean(defaults[role.id]);
                 const imgSrc = theme === "light"
                   ? (role.light ?? bustUrl(role.id as BustRole, "light"))
                   : (role.src ?? bustUrl(role.id as BustRole, "dark"));
@@ -291,11 +293,11 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                     <span className="sg-mock-cast-note">{subtitle}</span>
                     <button
                       type="button"
-                      className={`sg-mock-default-btn${isDefault ? " is-default" : ""}`}
-                      aria-pressed={isDefault}
-                      onClick={() => toggleDefault(role)}
+                      className="sg-mock-default-btn"
+                      disabled
+                      title="Coming soon: use this look for the role everywhere"
                     >
-                      {isDefault ? "Default (local)" : "Set as role default"}
+                      Use for this role: Coming soon
                     </button>
                   </article>
                 );
@@ -361,7 +363,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                 </div>
               )}
             </section>
-            {newArt.cwd && <GalleryNewArt key={project} cwd={newArt.cwd} waiting={newArt.waiting} keep={newArt.keep} onRedraw={askRedraw} />}
+            <GalleryNewArt key={project} art={newArt} onRedraw={askRedraw} />
           </div>
         </div>
       </div>
