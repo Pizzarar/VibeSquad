@@ -1,0 +1,205 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildDonutSlices,
+  countDonePieces,
+  countReadyParts,
+  defaultSelectedPartId,
+  formatPartsCount,
+  groupStatusLabel,
+  missingPiecesText,
+  otherPromisesOf,
+  parseTimelinePromisesResponse,
+  partAccessibleLabel,
+  partDoneShare,
+  PROMISE_VIEW_KEY,
+  promiseGroupsWithParts,
+  readPromiseViewMode,
+  safePartImageUrl,
+  writePromiseViewMode,
+} from "../src/timelinePromiseLogic.ts";
+
+function makeMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+    raw: map,
+  };
+}
+
+function sampleParts() {
+  return [
+    {
+      id: "top-bar-and-rail",
+      title: "Top bar and rail",
+      groupId: "around",
+      image: "/ui/promise/top-bar-and-rail.webp",
+      pieces: [
+        { id: "p1", text: "Top bar", done: true },
+        { id: "p2", text: "Left rail", done: true },
+      ],
+      ready: true,
+      working: [],
+    },
+    {
+      id: "timeline",
+      title: "Timeline",
+      groupId: "running",
+      image: "/ui/promise/timeline.webp",
+      pieces: [
+        { id: "p1", text: "Rows open to their pieces", done: true },
+        { id: "p2", text: "Workers show where work is happening", done: true },
+        { id: "p3", text: "Showing a promise and all its parts", done: false },
+      ],
+      ready: false,
+      working: [{ agentId: "ag-1", title: "Hub UI" }],
+    },
+    {
+      id: "wireframe",
+      title: "Wireframe",
+      groupId: "making",
+      image: null,
+      pieces: [
+        { id: "p1", text: "Draw mockups", done: true },
+        { id: "p2", text: "Accept or undo", done: false },
+        { id: "p3", text: "Diff preview", done: false },
+      ],
+      ready: false,
+      working: [],
+    },
+  ];
+}
+
+test("view mode storage defaults to map and remembers explicit choices", () => {
+  const store = makeMemoryStorage();
+  assert.equal(readPromiseViewMode(store), "map");
+  writePromiseViewMode(store, "donut");
+  assert.equal(readPromiseViewMode(store), "donut");
+  assert.equal(store.raw.get(PROMISE_VIEW_KEY), "donut");
+  writePromiseViewMode(store, "timeline");
+  assert.equal(readPromiseViewMode(store), "timeline");
+  store.setItem(PROMISE_VIEW_KEY, "bogus");
+  assert.equal(readPromiseViewMode(store), "map");
+  assert.equal(readPromiseViewMode(null), "map");
+});
+
+test("parseTimelinePromisesResponse handles ok, sorting, empty, absent, and error states", () => {
+  const okBody = JSON.stringify({
+    promises: [
+      { id: "p2", title: "Second", detail: "", order: 2, groups: [], parts: [], updatedAt: "2026-12-24T00:00:00Z" },
+      { id: "p1", title: "First", detail: "Details", order: 1, groups: [{ id: "g1", title: "G1" }], parts: sampleParts(), updatedAt: "2026-12-24T00:00:00Z" },
+    ],
+  });
+  const ok = parseTimelinePromisesResponse(200, "application/json; charset=utf-8", okBody);
+  assert.equal(ok.kind, "ok");
+  assert.deepEqual(ok.promises.map((p) => p.id), ["p1", "p2"]);
+
+  const empty = parseTimelinePromisesResponse(200, "application/json", JSON.stringify({ promises: [] }));
+  assert.deepEqual(empty, { kind: "ok", promises: [] });
+
+  assert.deepEqual(parseTimelinePromisesResponse(404, "application/json", "{}"), { kind: "absent" });
+  assert.deepEqual(parseTimelinePromisesResponse(200, "text/html; charset=utf-8", "<!doctype html>"), { kind: "absent" });
+
+  const err500 = parseTimelinePromisesResponse(500, "application/json", JSON.stringify({ error: "boom" }));
+  assert.equal(err500.kind, "error");
+  assert.match(err500.message, /could not load/i);
+
+  const errBadJson = parseTimelinePromisesResponse(200, "application/json", "{not json");
+  assert.equal(errBadJson.kind, "error");
+
+  const errWrongShape = parseTimelinePromisesResponse(200, "application/json", JSON.stringify({ items: [] }));
+  assert.equal(errWrongShape.kind, "error");
+});
+
+test("counts, shares, missing text, and accessible labels", () => {
+  const parts = sampleParts();
+  assert.deepEqual(countReadyParts(parts), { ready: 1, total: 3 });
+  assert.equal(formatPartsCount(parts), "1 of 3");
+  assert.deepEqual(countDonePieces(parts[1].pieces), { done: 2, total: 3 });
+
+  assert.equal(partDoneShare(parts[0]), 1);
+  assert.ok(Math.abs(partDoneShare(parts[1]) - 2 / 3) < 1e-6);
+  assert.ok(Math.abs(partDoneShare(parts[2]) - 1 / 3) < 1e-6);
+  assert.equal(partDoneShare({ pieces: [], ready: false }), 0);
+  assert.equal(partDoneShare({ pieces: [], ready: true }), 1);
+
+  assert.equal(missingPiecesText(parts[0]), "Ready to check");
+  assert.equal(missingPiecesText(parts[1]), "Showing a promise and all its parts");
+  assert.equal(missingPiecesText(parts[2]), "Accept or undo · Diff preview");
+  assert.equal(missingPiecesText({ pieces: [], ready: false }), "Not ready yet");
+
+  assert.deepEqual(groupStatusLabel([]), { text: "No parts", allReady: false });
+  assert.deepEqual(groupStatusLabel([parts[0]]), { text: "All ready", allReady: true });
+  assert.deepEqual(groupStatusLabel(parts), { text: "1 of 3 ready", allReady: false });
+
+  const label = partAccessibleLabel(parts[1]);
+  assert.match(label, /Timeline/);
+  assert.match(label, /Not ready/);
+  assert.match(label, /2 of 3 pieces done/);
+  assert.match(label, /1 agent working/);
+  assert.match(partAccessibleLabel(parts[0]), /Ready to check/);
+});
+
+test("defaultSelectedPartId picks first working, else first not ready, else first ready", () => {
+  const parts = sampleParts();
+  assert.equal(defaultSelectedPartId({ id: "a", title: "A", detail: "", order: 0, groups: [], parts, updatedAt: "" }), "timeline");
+
+  const noWorking = parts.map((p) => ({ ...p, working: [] }));
+  assert.equal(defaultSelectedPartId({ id: "a", title: "A", detail: "", order: 0, groups: [], parts: noWorking, updatedAt: "" }), "timeline");
+
+  const allReady = parts.map((p) => ({ ...p, ready: true, working: [] }));
+  assert.equal(defaultSelectedPartId({ id: "a", title: "A", detail: "", order: 0, groups: [], parts: allReady, updatedAt: "" }), "top-bar-and-rail");
+
+  assert.equal(defaultSelectedPartId({ id: "a", title: "A", detail: "", order: 0, groups: [], parts: [], updatedAt: "" }), null);
+});
+
+test("promiseGroupsWithParts preserves order and buckets orphans into Other", () => {
+  const groups = promiseGroupsWithParts({
+    id: "p1",
+    title: "UI complete",
+    detail: "",
+    order: 0,
+    groups: [
+      { id: "around", title: "Around every page" },
+      { id: "running", title: "Running the work" },
+    ],
+    parts: sampleParts(),
+    updatedAt: "",
+  });
+  assert.deepEqual(groups.map((g) => g.title), ["Around every page", "Running the work", "Other"]);
+  assert.equal(groups[0].allReady, true);
+  assert.equal(groups[0].statusText, "All ready");
+  assert.equal(groups[2].parts[0].id, "wireframe");
+});
+
+test("buildDonutSlices produces valid paths and handles zero share and single slice", () => {
+  const parts = [
+    { id: "a", title: "A", groupId: "g", image: null, pieces: [{ id: "1", text: "x", done: false }], ready: false, working: [] },
+    { id: "b", title: "B", groupId: "g", image: null, pieces: [{ id: "1", text: "x", done: true }], ready: true, working: [] },
+  ];
+  const slices = buildDonutSlices(parts, { cx: 300, cy: 250, rInner: 80, rOuter: 150, labelRadius: 180 });
+  assert.equal(slices.length, 2);
+  assert.equal(slices[0].fillPath, "");
+  assert.match(slices[0].outerPath, /^M /);
+  assert.match(slices[1].fillPath, /^M /);
+
+  const single = buildDonutSlices([parts[1]], { cx: 300, cy: 250, rInner: 80, rOuter: 150, labelRadius: 180 });
+  assert.equal(single.length, 1);
+  assert.match(single[0].outerPath, /A 150 150 0 1 1/);
+});
+
+test("safePartImageUrl allows root-relative and http(s) only, and otherPromisesOf excludes active", () => {
+  assert.equal(safePartImageUrl("/ui/promise/home.webp"), "/ui/promise/home.webp");
+  assert.equal(safePartImageUrl("https://example.com/a.webp"), "https://example.com/a.webp");
+  assert.equal(safePartImageUrl("javascript:alert(1)"), null);
+  assert.equal(safePartImageUrl("data:image/png;base64,abc"), null);
+  assert.equal(safePartImageUrl(null), null);
+
+  const others = otherPromisesOf([
+    { id: "a", title: "A", detail: "", order: 0, groups: [], parts: [], updatedAt: "" },
+    { id: "b", title: "B", detail: "", order: 1, groups: [], parts: [], updatedAt: "" },
+  ], "a");
+  assert.deepEqual(others.map((p) => p.id), ["b"]);
+});

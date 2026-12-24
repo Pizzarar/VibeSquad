@@ -1,0 +1,302 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { createServer } from "node:http";
+import path from "node:path";
+import test from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession, REPO_ROOT } from "../scripts/ui-overlap/env.mjs";
+import { PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+const DIST_FONTS_DIR = path.join(REPO_ROOT, "dist", "fonts");
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".svg": "image/svg+xml",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+};
+
+async function serveDistWithWebp() {
+  const distDir = path.join(REPO_ROOT, "dist");
+  const server = createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+    let filePath = path.join(distDir, pathname === "/" ? "index.html" : pathname);
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) filePath = path.join(distDir, "index.html");
+    res.setHeader("content-type", MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream");
+    fs.createReadStream(filePath).on("error", () => { res.statusCode = 404; res.end("Not found"); }).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise((r) => server.close(() => r())),
+  };
+}
+
+export function makeDemoPromisesPayload() {
+  const img = (id) => `/ui/promise/${id}.webp`;
+  const part = (id, title, groupId, pieces, ready, working = []) => ({
+    id,
+    title,
+    groupId,
+    image: img(id),
+    pieces: pieces.map(([text, done], i) => ({ id: `${id}-p${i + 1}`, text, done })),
+    ready,
+    working,
+  });
+
+  return {
+    promises: [
+      {
+        id: "ui-complete",
+        title: "VibeSquad's UI is complete",
+        detail: "Every screen is made and you can open it, click around and test it. It doesn't have to be hooked up yet.",
+        order: 1,
+        updatedAt: "2026-12-24T20:00:00Z",
+        groups: [
+          { id: "around", title: "Around every page" },
+          { id: "running", title: "Running the work" },
+          { id: "making", title: "Making things" },
+          { id: "testing", title: "Testing and shipping" },
+        ],
+        parts: [
+          part("top-bar-and-rail", "Top bar and rail", "around", [["Top bar chrome", true], ["Project rail", true], ["Status chips", true]], true),
+          part("one-chat", "One chat", "around", [["Message thread", true], ["Draft composer", true]], true),
+          part("home", "Home", "running", [["Squad overview", true], ["Active cards", true], ["Quick actions", true]], true),
+          part("decide", "Decide", "running", [["Open asks queue", true], ["Option cards", true], ["Answer submit", true]], true),
+          part("timeline", "Timeline", "running", [["Rows open to their pieces", true], ["Workers show where work is happening", true], ["Showing a promise and all its parts", false]], false, [{ agentId: "hub-ui", title: "Hub UI builder" }]),
+          part("feature-page", "Feature page", "running", [["Status header", true], ["Action bar", true], ["The picture of the plan", false]], false),
+          part("conference", "Conference", "making", [["Multi-seat relay", true], ["Slate output", true], ["Topic controls", true]], true),
+          part("wireframe", "Wireframe", "making", [["Canvas draw", true], ["Render preview", true], ["Accept or undo after a screen is built", false]], false),
+          part("blueprint", "Blueprint", "making", [["Screen graph", true], ["Edges", true], ["Opening a screen from the map", false]], false),
+          part("darkroom", "Darkroom", "making", [["Image loupe", true], ["Markup pins", true], ["Compare split", true]], true),
+          part("gallery", "Gallery", "making", [["Mascot cast", true], ["Palette swatches", true], ["Picking which look a role uses", false]], false),
+          part("storybook", "Storybook", "making", [["Story arc", true], ["Scenes list", true], ["Glossary", true]], true),
+          part("try", "Try", "testing", [["Preview iframe", true], ["Device presets", true], ["Live tuning, and games that run in their own window", false]], false),
+          part("usage", "Usage", "testing", [["Provider limits", true], ["Spend chart", true], ["Alert banner", true]], true),
+          part("release", "Release", "testing", [["Channel status", true], ["Release notes", true], ["Recent logs", true]], true),
+        ],
+      },
+      {
+        id: "one-chat-solid",
+        title: "One chat holds everything, and nothing gets lost",
+        detail: "Every reply, link and draft stays put across restarts.",
+        order: 2,
+        updatedAt: "2026-12-24T19:00:00Z",
+        groups: [{ id: "chat", title: "Chat guarantees" }],
+        parts: Array.from({ length: 9 }, (_, i) =>
+          part(`chat-${i + 1}`, `Guarantee ${i + 1}`, "chat", [["Verified", i < 7]], i < 7),
+        ),
+      },
+      {
+        id: "reviews-fast",
+        title: "Reviews never hold work up",
+        detail: "Safe slices move forward while reviews run alongside.",
+        order: 3,
+        updatedAt: "2026-12-24T18:00:00Z",
+        groups: [{ id: "rev", title: "Review flow" }],
+        parts: Array.from({ length: 6 }, (_, i) =>
+          part(`rev-${i + 1}`, `Check ${i + 1}`, "rev", [["Wired", i < 5]], i < 5),
+        ),
+      },
+      {
+        id: "work-keeps-going",
+        title: "Work keeps going until the promise is done",
+        detail: "No silent stalls between handoffs.",
+        order: 4,
+        updatedAt: "2026-12-24T17:00:00Z",
+        groups: [{ id: "auto", title: "Continuity" }],
+        parts: [part("auto-1", "Resume loop", "auto", [["Auto-resume after restart", false]], false)],
+      },
+      {
+        id: "model-pick",
+        title: "A model pick never falls back to the wrong model",
+        detail: "Failover respects the tier and reports clearly.",
+        order: 5,
+        updatedAt: "2026-12-24T16:00:00Z",
+        groups: [{ id: "models", title: "Model routing" }],
+        parts: Array.from({ length: 3 }, (_, i) =>
+          part(`mod-${i + 1}`, `Guard ${i + 1}`, "models", [["Checked", false]], false),
+        ),
+      },
+    ],
+  };
+}
+
+const DEMO_TEAMS = [
+  {
+    id: "vibesquad",
+    name: "VibeSquad",
+    color: "#b07cf5",
+    lanes: [
+      { id: "hub", name: "Hub", hub: true },
+      { id: "ui", name: "UI" },
+    ],
+  },
+];
+
+const DEMO_AGENTS = [
+  {
+    id: "rn-overlord",
+    provider: "gemini",
+    title: "Overlord",
+    status: "idle",
+    cwd: "/workspace/project",
+    labels: { team: "vibesquad", lane: "hub", role: "lead" },
+  },
+];
+
+function makeRoutes(promisesHandler) {
+  return [
+    ["**/fonts/*.woff2", (r) => {
+      const fname = path.basename(new URL(r.request().url()).pathname);
+      const fpath = path.join(DIST_FONTS_DIR, fname);
+      if (fs.existsSync(fpath)) {
+        return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
+      }
+      return r.continue();
+    }],
+    ["**/api/teams", (r) => r.fulfill({ json: { teams: DEMO_TEAMS, folders: [] } })],
+    [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: [] })],
+    ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+    ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+    ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } })],
+    [/\/__vibesquad\/scheduler\/status(?:\?|$)/, (r) => r.fulfill({
+      json: {
+        ok: true,
+        projects: { vibesquad: { waveNumber: 4 } },
+        work: [],
+        laneNext: {},
+        promises: [],
+        history: { units: [] },
+      },
+    })],
+    [/\/__vibesquad\/bugs\/hits(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+    [/\/__vibesquad\/leave(?:\?|$)/, (r) => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
+    [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
+    ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items: [] } })],
+    [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, items: [], proposals: [] } })],
+    ["**/__vibesquad/proposals/find?*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
+    [/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } })],
+    [/\/__vibesquad\/timeline-promises(?:\?|$)/, promisesHandler],
+  ];
+}
+
+function makeInitScript(extra = "") {
+  return `
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.firstRunDone", "1");
+    localStorage.setItem("vs.skin", "final-mock");
+    localStorage.setItem("vs.theme", "dark");
+    ${extra}
+    window.EventSource = class {
+      constructor() {
+        setTimeout(() => {
+          this.onopen && this.onopen();
+          this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+          this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(DEMO_AGENTS)} }) });
+        }, 0);
+      }
+      close() {}
+    };
+  `;
+}
+
+test("Timeline promise views switch, select, keep map stationary, remember choice, and handle empty/error", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+
+    // 1. Populated promises: Map default, drawer doesn't move map, Donut switching, Other promises, remember choice
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+        initScript: makeInitScript(),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: makeDemoPromisesPayload() })),
+        url,
+      });
+
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.match(await page.getByTestId("pv-promise-count").innerText(), /9 of 15/);
+      assert.equal(await page.getByTestId("pv-map-worker-timeline").count(), 1);
+      assert.equal(await page.getByTestId("pv-map-worker-home").count(), 0);
+
+      // Clicking a map part opens drawer without moving the map
+      const timelineBtn = page.getByTestId("pv-map-part-timeline");
+      const beforeBox = await timelineBtn.boundingBox();
+      await timelineBtn.click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      const afterBox = await timelineBtn.boundingBox();
+      assert.deepEqual(beforeBox, afterBox, "Opening Map detail drawer must not move the map");
+
+      // Escape closes drawer
+      await page.keyboard.press("Escape");
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+
+      // Switch to Donut; first selection is working part ("timeline")
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+      assert.match(await page.getByTestId("pv-donut-center").innerText(), /9 of 15/);
+      assert.equal(await page.getByTestId("pv-donut-label-timeline").getAttribute("aria-pressed"), "true");
+      assert.match(await page.getByTestId("pv-detail").innerText(), /Timeline/);
+
+      // Clicking another slice/label updates detail
+      await page.getByTestId("pv-donut-label-wireframe").click();
+      assert.equal(await page.getByTestId("pv-donut-label-wireframe").getAttribute("aria-pressed"), "true");
+      assert.match(await page.getByTestId("pv-detail").innerText(), /Wireframe/);
+
+      // Clicking another promise swaps it into view
+      await page.getByTestId("pv-other-one-chat-solid").click();
+      assert.match(await page.getByTestId("pv-donut-center").innerText(), /7 of 9/);
+
+      // Reload remembers Donut
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "donut");
+
+      // Switch to Timeline shows existing bar view unchanged and remembers it
+      await page.getByTestId("pv-switch-timeline").click();
+      await page.getByTestId("feature-gantt").waitFor({ state: "visible" });
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "timeline");
+      await context.close();
+    }
+
+    // 2. Empty promises -> bar view, NO switch
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: { promises: [] } })),
+        url,
+      });
+      await page.getByTestId("feature-gantt").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(300);
+      assert.equal(await page.getByTestId("pv-switch").count(), 0);
+      await context.close();
+    }
+
+    // 3. Error state -> says could not load, never "0 of 0"
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ status: 500, json: { error: "boom" } })),
+        url,
+      });
+      await page.getByTestId("pv-error").waitFor({ state: "visible", timeout: 20_000 });
+      const errText = await page.getByTestId("pv-error").innerText();
+      assert.match(errText, /could not load/i);
+      assert.doesNotMatch(errText, /0 of 0/);
+      await context.close();
+    }
+  });
+});

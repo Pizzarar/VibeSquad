@@ -705,6 +705,9 @@ export async function installRoutes(context) {
     if (p === "/__vibesquad/proposals/find" && req.method() === "GET") {
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, items: [] }) });
     }
+    if (p === "/__vibesquad/timeline-promises" && req.method() === "GET") {
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ promises: [] }) });
+    }
     if (p.startsWith("/__vibesquad/")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true }) });
     return route.continue();
   });
