@@ -303,8 +303,9 @@ test("Timeline (calm view): blocked work row under other jobs and frozen count r
     await gantt.waitFor({ timeout: 10_000 });
     assert.equal(await gantt.getAttribute("data-calm"), "true");
 
-    // Unnamed blocked job behind "1 other job".
-    await gantt.getByTestId("fg-kpi-unmatched").click();
+    // Both unnamed blocked job (w-blocked-only) and named blocked feature (Frozen nav) sit under "2 frozen".
+    assert.equal(await gantt.getByTestId("fg-kpi-unmatched").count(), 0);
+    await gantt.getByTestId("fg-kpi-frozen").click();
     const row = gantt.locator(`.fg-row[data-rows*='"work:w-blocked-only"']`);
     await row.waitFor({ timeout: 10_000 });
     await row.click();
@@ -312,9 +313,7 @@ test("Timeline (calm view): blocked work row under other jobs and frozen count r
     assert.equal(await sel.getByRole("button", { name: "Go to Decide" }).count(), 0);
     assert.equal(await sel.getByRole("button", { name: "Ask what happened" }).count(), 1);
 
-    // Named blocked feature behind "1 frozen", plus wrapped action left-text alignment check.
-    await gantt.getByTestId("fg-filter-clear").click();
-    await gantt.getByTestId("fg-kpi-frozen").click();
+    // Named blocked feature in the same frozen list, plus wrapped action left-text alignment check.
     const fzRow = gantt.locator(".fg-row", { hasText: "Frozen nav" });
     await fzRow.waitFor({ timeout: 10_000 });
     await fzRow.click();

@@ -620,6 +620,35 @@ html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-rows {
   padding: 8px 14px 4px;
 }
 
+html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-more-waiting {
+  color: var(--fg-amber-text);
+}
+
+html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-piece:is([data-state="built"], [data-state="live"]) {
+  height: auto;
+  min-height: 23px;
+  padding: 3px 8px;
+  align-items: flex-start;
+}
+
+html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-piece:is([data-state="built"], [data-state="live"]) .fg-mark {
+  margin-top: 5px;
+}
+
+html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-piece:is([data-state="built"], [data-state="live"]) .fg-piece-title {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+html[data-skin="final-mock"] .fg-win[data-calm="true"] .fg-piece:is([data-state="built"], [data-state="live"]) .fg-piece-state {
+  line-height: 1.35;
+}
+
 @media (max-width: 1100px) {
   html[data-skin="final-mock"] .fg-bottom { gap: 18px; }
 }
