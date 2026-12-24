@@ -354,6 +354,22 @@ test("mounted WireframeBody: items 1-5 (unlinked mocks, hidden views, screen A->
     await page.evaluate((props) => globalThis.__mountBody({ ...props, key: "after" }), cleared);
     assert.equal(await page.locator('[data-testid="wireframe-unified"]').getAttribute("data-artifact"), null, "the cleared mock must not come back");
 
+    // Another project in the same open page and back: the first one is as it was left.
+    const body = page.locator('[data-testid="wireframe-unified"]');
+    const show = (props) => page.evaluate((p) => globalThis.__mountBody({ key: "stay", ...p }), props);
+    const left = { project: "p1", screenId: "blank", artifactId: "mock_deleted_997" };
+    await show(left);
+    await page.locator('[data-slot="screen:blank"] [data-testid="mock-clear-missing"]').click();
+    await page.getByTestId("wf-screen-picker").selectOption("cockpit");
+    await show({ project: "other", screenId: "blank" });
+    await page.locator('[data-testid="wireframe-unified"][data-project="other"][data-screen="blank"]').waitFor();
+    await show(left);
+    await page.locator('[data-testid="wireframe-unified"][data-project="p1"]').waitFor();
+    assert.equal(await body.getAttribute("data-screen"), "cockpit", "back on the screen that was open");
+    await page.getByTestId("wf-screen-picker").selectOption("blank");
+    assert.equal(await body.getAttribute("data-artifact"), null, "the cleared mock stays cleared after a project switch");
+
+
     // --- ITEM 5: Picking a captured screen opens/links that screen's tab (not Settings) ---
     await page.evaluate(() => {
       localStorage.clear();
