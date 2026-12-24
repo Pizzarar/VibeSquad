@@ -753,6 +753,33 @@ test("unproven, disabled, capped and unknown seats are refused even with forged 
   assert.equal(calls, 0);
 });
 
+test("an unavailable seat can always be taken out, even beside another one, but never kept in any other edit", async () => {
+  const { id } = await service.create({ ...spec, lineup: lineup(3) });
+  await updateJsonFile(join(opts.baseHome, "conference-rooms.json"), ({ rooms }) => {
+    const seats = rooms[0].lineup;
+    seats[0] = { ...seats[0], model: "gone-1", label: "Gone 1" };
+    seats[1] = { ...seats[1], model: "gone-2", label: "Gone 2" };
+  });
+  const before = stored()[0].lineup;
+  const patch = lineup => call("PATCH", `rooms/${id}`, { lineup });
+  assert.equal((await patch([before[1], before[0], before[2]])).status, 403, "reorder");
+  assert.equal((await patch([before[1], { ...before[2], model: "other" }])).status, 403, "swap");
+  const one = await patch([{ ...before[1], label: "forged" }, before[2]]);
+  assert.equal(one.status, 200);
+  assert.deepEqual(one.room.lineup, before.slice(1), "stored records are kept, not the client's");
+  assert.equal(one.room.finalizer, 1);
+  assert.equal((await call("POST", `${id}/round`, { message: "go" })).status, 403, "a round still checks every seat");
+  assert.equal((await patch([before[2]])).status, 200);
+  assert.equal((await call("POST", `${id}/round`, { message: "go" })).status, 202);
+  while (stored()[0].rounds.at(-1).status === "running") await new Promise(r => setTimeout(r, 5));
+});
+
+test("the finalizer is asked to list where the seats agree and disagree; other seats are not", () => {
+  const base = { slate: "", owner: "go", replies: [] };
+  assert.match(buildRelayPrompt({ ...base, isFinalizer: true }), /"## Where the seats agree" and "## Where the seats disagree"/);
+  assert.doesNotMatch(buildRelayPrompt({ ...base, isFinalizer: false }), /Where the seats agree/);
+});
+
 test("retention bounds both collections", async () => {
   let room;
   for (let i = 0; i < 101; i++) room = await service.create({ ...spec, title: String(i), lineup: lineup(1) });

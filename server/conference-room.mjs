@@ -28,6 +28,7 @@ export const PREAMBLE = [
 const finalize = [
   "End your reply with a fenced ```slate block (at most " + MAX_SLATE_CHARS.toLocaleString("en-US") + " characters).",
   "Merge the discussion into decisions and open questions. Do not recap each seat.",
+  'In the Slate, include two sections with these exact headings: "## Where the seats agree" and "## Where the seats disagree". Under each, one short bullet per point, naming the seats. Write "- None" when a section is empty.',
   "Fold key facts from any attached docs into the Slate.",
   "Fold key facts from any attached images, whether you saw them or other seats described them, into the Slate.",
   "Include the pitch and capture unresolved tradeoffs and dissent under open questions. Close it with ``` on its own line.",
@@ -242,6 +243,21 @@ function validateLineup(lineup, capOpts, minSeats = 1) {
   });
 }
 
+/**
+ * A lineup edit that only takes seats out, in the same order. The seats left were validated when they were added and are
+ * validated again before every round, so one unavailable seat never blocks removing another (which would leave the room stuck).
+ * Returns the stored seat records, never the client's copy; null when the edit is anything else.
+ */
+function removedSeats(stored, lineup) {
+  if (!Array.isArray(lineup) || !stored || lineup.length >= stored.length) return null;
+  const kept = [];
+  for (const seat of stored) {
+    const next = lineup[kept.length];
+    if (next && next.provider === seat.provider && next.model === seat.model) kept.push(seat);
+  }
+  return kept.length === lineup.length ? kept : null;
+}
+
 function edit(room, input, capOpts) {
   if (input.title !== undefined) room.title = required(input.title, "title", 200);
   if (input.archived !== undefined) {
@@ -249,7 +265,7 @@ function edit(room, input, capOpts) {
     room.archived = input.archived;
   }
   if (input.lineup !== undefined || !room.lineup) {
-    room.lineup = validateLineup(input.lineup === undefined ? [] : input.lineup, capOpts, 0);
+    room.lineup = removedSeats(room.lineup, input.lineup) ?? validateLineup(input.lineup === undefined ? [] : input.lineup, capOpts, 0);
     room.finalizer = room.lineup.length - 1;
     delete room.finalizerPinned;
   }

@@ -86,7 +86,8 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
         <div role="alert">{loadError} <button type="button" className="btn ghost small" onClick={() => setAttempt(n => n + 1)}>Retry seats</button></div>
       ) : <div>Checking seats…</div> : (
         <>
-          <div>{resolved.map(seat => seat.label).join(" → ") || "Choose seats in the room"}</div>
+          <div>{resolved.map(seat => seat.label).join(" → ")
+            || (spec.seats.length && !checking ? "None of these models can answer now. Pick others in the room." : "Choose seats in the room")}</div>
           {!!unknown.length && <div className="launch-warning">⚠ Skipping unknown seats · {unknown.join(", ")}</div>}
           {!!unavailable.length && (
             <div className="launch-warning">

@@ -186,7 +186,7 @@ export const conference = {
   addImage: uploadImage,
   removeImage: (id: string, imageId: string) => request<{ room: Room }>(`${roomPath(id)}/attachments/${encodeURIComponent(imageId)}`, "DELETE"),
   seats: (signal?: AbortSignal) => request<{ seats: TraySeat[] }>("/__vibesquad/council/seats", "GET", undefined, signal),
-  list: (squad: string, signal: AbortSignal) => request<{ rooms: RoomSummary[] }>(`${roomsPath}?squad=${encodeURIComponent(squad)}`, "GET", undefined, signal),
+  list: (squad: string, signal: AbortSignal, includeArchived = false) => request<{ rooms: RoomSummary[] }>(`${roomsPath}?squad=${encodeURIComponent(squad)}${includeArchived ? "&includeArchived=1" : ""}`, "GET", undefined, signal),
   get: (id: string, signal?: AbortSignal) => request<{ room: Room }>(roomPath(id), "GET", undefined, signal),
   create: (input: { squad: string; title: string; lineup: Seat[]; docPaths?: string[]; draftPitch?: string }) =>
     request<{ room: Room }>(roomsPath, "POST", input),
