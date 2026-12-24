@@ -24,6 +24,7 @@ export const ACK_OPTIONAL_FIELDS = Object.freeze([
   "waitReason",
   "waitNext",
   "supersededBy",
+  "parentId",
   "workId",
   "ref",
   "sha",

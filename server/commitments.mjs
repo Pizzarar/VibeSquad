@@ -11,7 +11,7 @@ import { readPreview, shasMatch } from "./preview-read.mjs";
 export { shasMatch };
 
 export const COMMITMENT_SCHEMA_VERSION = 1;
-export const COMMITMENT_KINDS = Object.freeze(["feedback", "bug", "idea", "work"]);
+export const COMMITMENT_KINDS = Object.freeze(["feedback", "bug", "idea", "work", "ask"]);
 export const BUILD_SOURCES = Object.freeze(["runtime", "preview"]);
 export const COMMITMENT_STATES = Object.freeze([
   "noted",
@@ -123,6 +123,16 @@ function normalizeText(value, name, max, { required = true } = {}) {
   return trimmed;
 }
 
+/** Format an owner message into an auto-intake commitment title (<= maxLen chars, default 80). */
+export function formatAutoIntakeTitle(text, maxLen = 80) {
+  const limit = Math.min(MAX_TITLE_LENGTH, Math.max(2, Math.floor(maxLen)));
+  const collapsed = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!collapsed) fail("title must be a non-empty string");
+  if (collapsed.length <= limit) return collapsed;
+  const cut = collapsed.slice(0, limit - 1).trimEnd();
+  return `${cut}…`;
+}
+
 function normalizeOptionalString(value, name, max) {
   if (value === undefined) return undefined;
   if (value === null) return null;
@@ -189,6 +199,10 @@ function validateCommitment(record, { allowRecoverableReady = false } = {}) {
   if (record.ref !== undefined) normalizeOptionalString(record.ref, "ref", MAX_REF_LENGTH);
   if (record.sha !== undefined) normalizeSha(record.sha);
   if (record.previewRef !== undefined) normalizeOptionalString(record.previewRef, "previewRef", MAX_REF_LENGTH);
+  if (record.parentId !== undefined) {
+    checkId(record.parentId, "parentId");
+    if (record.parentId === record.id) fail("Commitment cannot be its own parent");
+  }
   if (record.buildSource !== undefined && !BUILD_SOURCES.includes(record.buildSource)) {
     fail(`Invalid commitment buildSource: ${record.buildSource}`);
   }
@@ -802,6 +816,76 @@ export async function supersedeCommitment(scope, id, byId, opts = {}) {
 }
 
 /**
+ * Atomically split a mutable commitment into one or more child commitments sharing its sourceMsgId
+ * (with derived sourceIndex values and parentId pointing to the parent), and supersede the parent
+ * with the first created child.
+ */
+export async function splitCommitment(scope, id, children, opts = {}) {
+  checkId(id, "id");
+  if (!Array.isArray(children) || children.length === 0) {
+    fail("split requires at least one child commitment");
+  }
+  const normalizedChildren = children.map((child) => {
+    if (!child || typeof child !== "object" || Array.isArray(child)) {
+      fail("Invalid split child commitment");
+    }
+    if (!COMMITMENT_KINDS.includes(child.kind)) {
+      fail(`Invalid commitment kind: ${child.kind}`);
+    }
+    const title = normalizeText(child.title, "title", MAX_TITLE_LENGTH, { required: true });
+    return { ...child, title };
+  });
+
+  const res = await mutateLedger(scope, opts, (doc, { now, nowMs }) => {
+    const parent = findOrThrow(doc.commitments, id);
+    assertMutable(parent);
+    assertExpectedRevision(parent, opts.expectedRevision);
+
+    let maxSourceIndex = parent.sourceIndex;
+    for (const c of doc.commitments) {
+      if (c.sourceMsgId === parent.sourceMsgId && c.sourceIndex > maxSourceIndex) {
+        maxSourceIndex = c.sourceIndex;
+      }
+    }
+    let nextIndex = maxSourceIndex + 1;
+    const existingIds = new Set(doc.commitments.map((c) => c.id));
+    const created = [];
+
+    for (const child of normalizedChildren) {
+      const rec = {
+        id: generateId(existingIds, nowMs),
+        kind: child.kind,
+        title: child.title,
+        state: "noted",
+        revision: 1,
+        sourceMsgId: parent.sourceMsgId,
+        sourceIndex: nextIndex++,
+        parentId: parent.id,
+        buildRevision: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      applyOptionalMeta(rec, child);
+      existingIds.add(rec.id);
+      doc.commitments.push(rec);
+      created.push(rec);
+    }
+
+    delete parent.heldFrom;
+    parent.state = "superseded";
+    parent.supersededBy = created[0].id;
+    parent.revision += 1;
+    parent.updatedAt = now;
+
+    return {
+      parent: structuredClone(parent),
+      commitments: created.map((c) => structuredClone(c)),
+    };
+  });
+  return { parent: res.parent, commitments: res.commitments };
+}
+
+/**
  * Guarded transition to ready_to_try.
  * Only succeeds when state === "building" AND buildRevision === revision AND stamp matches.
  * - Immutable states (adopted/superseded) throw COMMITMENT_IMMUTABLE.
@@ -1127,10 +1211,6 @@ export async function reconcileCommitments(scope, opts = {}) {
   const receipt = opts.receipt !== undefined
     ? opts.receipt
     : readReplyReceipt({ teamId, laneId, baseHome: rootDir });
-  const resolvedStamp = resolveStampCommit(opts);
-  const stampCommit = typeof resolvedStamp === "string" && resolvedStamp.trim()
-    ? resolvedStamp.trim()
-    : null;
 
   const replayedItems = opts.replayedItems ?? [];
   if (!Array.isArray(replayedItems)) fail("replayedItems must be an array");
@@ -1179,6 +1259,11 @@ export async function reconcileCommitments(scope, opts = {}) {
       };
 
   const res = await mutateLedger(scope, { ...opts, allowRecoverableReady: true }, (doc, { now, nowMs }) => {
+    // M1 (idea-3093): resolve runtime build stamp inside the locked ledger mutation.
+    const resolvedStamp = resolveStampCommit(opts);
+    const stampCommit = typeof resolvedStamp === "string" && resolvedStamp.trim()
+      ? resolvedStamp.trim()
+      : null;
     let dirty = false;
     const preExistingSourceMsgIds = new Set(doc.commitments.map((c) => c.sourceMsgId));
     const dedupedSourceMsgIds = new Set();
@@ -1332,6 +1417,7 @@ export function openCommitmentLedger(scope, defaultOpts = {}) {
     hold: (id, patch, opts) => holdCommitment(scope, id, patch, merged(opts)),
     release: (id, patch, opts) => releaseCommitment(scope, id, patch, merged(opts)),
     supersede: (id, byId, opts) => supersedeCommitment(scope, id, byId, merged(opts)),
+    split: (id, children, opts) => splitCommitment(scope, id, children, merged(opts)),
     markReady: (id, input, opts) => markReady(scope, id, input, merged(opts)),
     adopt: (id, opts) => adoptCommitment(scope, id, merged(opts)),
     reconcile: (opts) => reconcileCommitments(scope, merged(opts)),

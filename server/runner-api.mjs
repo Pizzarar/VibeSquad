@@ -11,7 +11,7 @@ import { defangPromptFences } from "./write-guards.mjs";
 import { hasPilotLanes, isPilotLead, sendPilotChat } from "./lead-handoff.mjs";
 import { ownerReviewWaiver } from "./review-waiver.mjs";
 import { SEAT_OWNER_READ, isSeatTranscript, redactSeatStreamEvent, redactSeatTimeline, seatOfStreamEvent } from "../runner/seat-transcript.mjs";
-import { onCommitmentChange } from "./commitments.mjs";
+import { addCommitment, formatAutoIntakeTitle, onCommitmentChange } from "./commitments.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
 import { chatGrantPostSink, handleChatGrantOwnerInput, hasPendingChatGrantFor } from "./chat-grant.mjs";
 
@@ -153,12 +153,13 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           const inputText = String(body?.text ?? "");
           // Only owner text directed to a pilot lead participates in reply delivery.
           let pilot = null;
-          if (!agent && !steerOnly && inputText && hasPilotLanes()) {
+          const pilotRootOpts = rootDir ? { rootDir } : undefined;
+          if (!agent && !steerOnly && inputText && hasPilotLanes(pilotRootOpts)) {
             // Local registry check first: with no one-chat lane configured a Classic send makes no runner read at all (pre-B7
             // baseline). Pilot-ness needs the agent's lane labels, so with pilot lanes present use the backend's known-agent
             // snapshot and fetch only on a miss; only a pilot lead pays for the roster read.
             const target = backend.live?.known?.get?.(id) ?? (await backend.fetchAgent(id))?.agent;
-            if (isPilotLead(target)) pilot = target;
+            if (isPilotLead(target, pilotRootOpts)) pilot = target;
           }
           let sendResult = null;
           const send = async (text, opts) => {
@@ -176,8 +177,36 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             return sendResult;
           };
           const serverMsgAt = caller?.kind === "owner" && !steerOnly ? Date.now() : undefined;
-          const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), inputText, send) : await send(inputText);
+          const pilotChatOpts = {
+            ...(rootDir ? { rootDir } : {}),
+            ...(homeDir ? { baseHome: homeDir } : {}),
+            clientMsgId: body?.clientMsgId,
+          };
+          const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), inputText, send, pilotChatOpts) : await send(inputText);
           if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
+          // One Chat K6: auto-create one "ask" commitment per owner message to a lane coordinator.
+          // Idempotent on sourceMsgId; skips agent-to-agent sends, slash commands, and empty text.
+          // A store failure logs a warning and never blocks delivery.
+          const trimmedInput = inputText.trim();
+          if (caller?.kind === "owner" && pilot && r?.ok && r.scope && trimmedInput && !trimmedInput.startsWith("/")) {
+            try {
+              const sourceMsgId = r.sourceMsgId
+                || (typeof body?.clientMsgId === "string" && body.clientMsgId.trim())
+                || `seq:${r.seq}`;
+              await addCommitment(
+                r.scope,
+                {
+                  kind: "ask",
+                  title: formatAutoIntakeTitle(trimmedInput),
+                  sourceMsgId,
+                  sourceIndex: 0,
+                },
+                homeDir ? { rootDir: homeDir } : {},
+              );
+            } catch (err) {
+              console.warn(`[vibesquad] auto-intake commitment failed for ${id}: ${err?.message ?? err}`);
+            }
+          }
           if (caller?.kind === "owner" && !steerOnly && hasPendingChatGrantFor(id)) {
             try {
               await handleChatGrantOwnerInput({ actor: caller, targetAgentId: id, text: inputText, msgId: body?.clientMsgId, msgAt: serverMsgAt, postChat: chatGrantPostSink(backend, appendLog), homeDir });

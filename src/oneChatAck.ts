@@ -1,7 +1,7 @@
 // One Chat mixed-intent acknowledgment parser & helpers (idea-3077).
 // Parses structured entry metadata (`entry.oneChatAck` / `entry.commitments`) or fenced `vs:ack` JSON blocks.
 
-export type OneChatCommitmentKind = "feedback" | "bug" | "idea" | "work";
+export type OneChatCommitmentKind = "ask" | "feedback" | "bug" | "idea" | "work";
 
 export type OneChatCommitmentState =
   | "noted"
@@ -33,6 +33,7 @@ export type OneChatAck = {
 };
 
 export const ONE_CHAT_KIND_LABEL: Record<OneChatCommitmentKind, string> = {
+  ask: "Ask",
   feedback: "Feedback",
   bug: "Bug",
   idea: "Idea",
@@ -50,6 +51,7 @@ export const ONE_CHAT_STATE_LABEL: Record<OneChatCommitmentState, string> = {
 };
 
 const KIND_ALIASES: Record<string, OneChatCommitmentKind> = {
+  ask: "ask",
   feedback: "feedback",
   bug: "bug",
   idea: "idea",

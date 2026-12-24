@@ -504,6 +504,10 @@ export function parseArgs(argv) {
       throw new Error("--owner-go needs a non-empty approval reference");
     }
     if (flags._[0] === "review-waiver" && key === "branch") (flags.branches ??= []).push(value);
+    else if (flags._[0] === "commitment" && flags._[1] === "split" && key === "kind") {
+      (flags.splitKinds ??= []).push(value);
+      flags.kind = value;
+    }
     else if (key === "ref") flags.ref.push(value);
     else if (key === "alt") flags.alt.push(value);
     else flags[key] = value;
@@ -761,8 +765,9 @@ Usage:
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
   vs scheduler work spend <id> [--units N] [--tokens N] [--usd N] [--minutes N]
   All scheduler writes accept --idempotency-key <key> and --json.
-  vs commitment add "<title>" --kind <feedback|bug|idea|work> --source-msg-id <id> [--source-index <n>] [--work-id <id>] [--ref <ref>] [--sha <sha>] [--preview-ref <ref>] [--wait-reason <text>] [--wait-next <text>] [--team <t>] [--lane <l>] [--json]
+  vs commitment add "<title>" --kind <ask|feedback|bug|idea|work> --source-msg-id <id> [--source-index <n>] [--work-id <id>] [--ref <ref>] [--sha <sha>] [--preview-ref <ref>] [--wait-reason <text>] [--wait-next <text>] [--team <t>] [--lane <l>] [--json]
   vs commitment set <id> [--state <s>] [--title <t>] [--kind <k>] [--wait-reason <text>] [--wait-next <text>] [--work-id <id>] [--ref <ref>] [--sha <sha>] [--preview-ref <ref>] [--expected-revision <n>] [--build-revision <n>] [--stamp-commit <sha>] [--by <id>] [--team <t>] [--lane <l>] [--json]
+  vs commitment split <id> "<title>" --kind <k> ["<title2>" --kind <k2> ...] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
   vs commitment list [--state <s1,s2>] [--kind <k1,k2>] [--source-msg-id <id>] [--work-id <id>] [--open|--closed] [--limit <n>] [--team <t>] [--lane <l>] [--json]
   vs commitment hold <id> [--wait-reason <text>|--reason <text>] [--wait-next <text>] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
   vs commitment release <id> [--state <s>] [--wait-reason <text>] [--wait-next <text>] [--expected-revision <n>] [--team <t>] [--lane <l>] [--json]
@@ -5151,12 +5156,47 @@ export async function commandCommitment(flags, ctx = createContext(), out = s =>
       byId,
       ...(flags.expectedRevision !== undefined ? { expectedRevision: parsePosInt(flags.expectedRevision, "--expected-revision") } : {}),
     });
+  } else if (sub === "split") {
+    const id = first;
+    const titles = flags._.slice(2).length ? flags._.slice(2) : (flags.title !== undefined ? [flags.title] : []);
+    const kinds = Array.isArray(flags.splitKinds) && flags.splitKinds.length
+      ? flags.splitKinds
+      : (flags.kind !== undefined ? [flags.kind] : []);
+    if (!id || !titles.length || !kinds.length) {
+      throw new Error('usage: vs commitment split <id> "<title>" --kind <k> ["<title2>" --kind <k2> ...]');
+    }
+    if (kinds.length !== titles.length && kinds.length !== 1) {
+      throw new Error(`commitment split: expected 1 or ${titles.length} --kind flags, got ${kinds.length}`);
+    }
+    const children = titles.map((title, idx) => ({
+      title,
+      kind: kinds.length === 1 ? kinds[0] : kinds[idx],
+    }));
+    result = await postToVsServer(ctx, route, {
+      action: "split",
+      team,
+      lane,
+      id,
+      children,
+      ...(flags.expectedRevision !== undefined ? { expectedRevision: parsePosInt(flags.expectedRevision, "--expected-revision") } : {}),
+    });
   } else {
-    throw new Error(`unknown commitment subcommand "${sub}". Use: vs commitment add | set | list | hold | release | supersede`);
+    throw new Error(`unknown commitment subcommand "${sub}". Use: vs commitment add | set | split | list | hold | release | supersede`);
+  }
+
+  // L1 (idea-3093): non-zero exit + reason text on readiness refusal.
+  if (result?.ready === false) {
+    const reason = result.reason || "refused";
+    if (flags.json) out(JSON.stringify(result) + "\n");
+    else if (result?.commitment) out(`not ready (${reason}): ${formatLine(result.commitment)}\n`);
+    else out(`not ready (${reason})\n`);
+    return 1;
   }
 
   if (flags.json) out(JSON.stringify(result) + "\n");
-  else if (result?.commitment) out(formatLine(result.commitment) + "\n");
+  else if (result?.parent && Array.isArray(result.commitments)) {
+    out([result.parent, ...result.commitments].map(formatLine).join("\n") + "\n");
+  } else if (result?.commitment) out(formatLine(result.commitment) + "\n");
   else out(JSON.stringify(result) + "\n");
   return 0;
 }

@@ -568,7 +568,7 @@ export function hasPilotLanes({ rootDir = REPO_ROOT } = {}) {
 }
 
 // All real sends, including restart and adoption, use the durable receipt.
-export async function sendPilotChat(agent, list, text, send, { rootDir = REPO_ROOT, baseHome } = {}) {
+export async function sendPilotChat(agent, list, text, send, { rootDir = REPO_ROOT, baseHome, clientMsgId } = {}) {
   const scope = pilotLaneScope(agent, rootDir);
   if (!scope) throw new Error("Pilot lane changed");
   return withReplyLane({ ...scope, baseHome }, async lane => {
@@ -578,7 +578,8 @@ export async function sendPilotChat(agent, list, text, send, { rootDir = REPO_RO
     const chips = pilotLaneChipsFor(fresh, agents, { rootDir, baseHome });
     if (!chips) throw new Error("Pilot context unavailable");
     const reply = lane.reply?.agentId !== agent.id ? lane.savedFor(fresh) : null;
-    return lane.deliver({ kind: "chat", agent: fresh, chips, reply, text, send });
+    const delivered = await lane.deliver({ kind: "chat", agent: fresh, chips, reply, text, send, clientMsgId });
+    return { ...delivered, scope };
   });
 }
 
