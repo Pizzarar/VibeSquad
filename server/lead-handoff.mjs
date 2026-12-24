@@ -648,6 +648,101 @@ export function buildPostCompactNote({
   return out.length > maxChars ? out.slice(0, maxChars) : out;
 }
 
+const MISS_STOP_WORDS = new Set([
+  "this", "that", "with", "from", "have", "been", "will", "were", "they", "them", "when", "what", "where", "which",
+  "there", "their", "about", "into", "your", "just", "some", "more", "also", "only", "then", "than", "keep", "make",
+  "does", "would", "could", "should", "after", "before", "still", "over", "under", "each", "same", "once", "here",
+]);
+
+function distinctiveTokens(text) {
+  const raw = String(text ?? "").toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? [];
+  const out = [];
+  const seen = new Set();
+  for (const w of raw) {
+    const isRef = /^(?:idea|hub|wrk|cmt|msg)[_-]?\d+$/i.test(w) || /\d/.test(w);
+    if (!isRef && (w.length < 4 || MISS_STOP_WORDS.has(w))) continue;
+    if (seen.has(w)) continue;
+    seen.add(w);
+    out.push(w);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function recordInSummary(summaryNorm, text, id = "") {
+  const cleanId = String(id ?? "").trim().toLowerCase();
+  if (cleanId.length >= 4 && summaryNorm.includes(cleanId)) return true;
+  const tokens = distinctiveTokens(text);
+  if (!tokens.length) {
+    const needle = String(text ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+    return Boolean(needle) && summaryNorm.includes(needle);
+  }
+  let hits = 0;
+  for (const tok of tokens) if (summaryNorm.includes(tok)) hits += 1;
+  const needed = tokens.length >= 3 ? Math.max(2, Math.ceil(tokens.length * 0.5)) : 1;
+  return hits >= needed;
+}
+
+/**
+ * One Chat N3: compare saved records (open tasks, recent owner decisions, last unanswered owner message) against the
+ * compacted summary text. When summary text is unavailable for a provider, returns `{ available: false }` instead of guessing.
+ */
+export function checkCompactSummaryMisses({ summary, records } = {}) {
+  const openTasks = Array.isArray(records?.openTasks) ? records.openTasks : [];
+  const recentDecisions = Array.isArray(records?.recentDecisions) ? records.recentDecisions : [];
+  const unanswered = records?.unansweredOwnerMessage?.text ? records.unansweredOwnerMessage : null;
+  const totalChecked = openTasks.length + recentDecisions.length + (unanswered ? 1 : 0);
+
+  if (typeof summary !== "string" || !summary.trim()) {
+    return {
+      available: false,
+      totalChecked,
+      totalTasks: openTasks.length,
+      totalDecisions: recentDecisions.length,
+      hasUnanswered: Boolean(unanswered),
+      missingCount: 0,
+      missingTasks: [],
+      missingDecisions: [],
+      missingUnanswered: false,
+    };
+  }
+
+  const summaryNorm = summary.toLowerCase().replace(/\s+/g, " ");
+  const missingTasks = openTasks.filter((t) => !recordInSummary(summaryNorm, `${t.label ?? ""} ${t.nextAction ?? ""}`, t.id));
+  const missingDecisions = recentDecisions.filter((d) => !recordInSummary(summaryNorm, d.text));
+  const missingUnanswered = Boolean(unanswered && !recordInSummary(summaryNorm, unanswered.text));
+  const missingCount = missingTasks.length + missingDecisions.length + (missingUnanswered ? 1 : 0);
+
+  return {
+    available: true,
+    totalChecked,
+    totalTasks: openTasks.length,
+    totalDecisions: recentDecisions.length,
+    hasUnanswered: Boolean(unanswered),
+    missingCount,
+    missingTasks,
+    missingDecisions,
+    missingUnanswered,
+  };
+}
+
+/** One Chat N3: format the single metric line logged after each one-chat compaction (metric only, never starts with "compact-step "). */
+export function compactMissMetric({ id, provider, count, result }) {
+  const prov = String(provider ?? "?").trim() || "?";
+  if (!result?.available) {
+    return `compact-miss-check lead agent=${id} provider=${prov} count=${count} summary=unavailable checked=${result?.totalChecked ?? 0}`;
+  }
+  const lacks = [
+    ...result.missingTasks.map((t) => `task:${clipInline(t.id || t.label, 32)}`),
+    ...result.missingDecisions.map((d) => `decision:${clipInline(d.text, 32)}`),
+    ...(result.missingUnanswered ? ["unanswered"] : []),
+  ];
+  const base = `compact-miss-check lead agent=${id} provider=${prov} count=${count} summary=ok missing=${result.missingCount} tasks=${result.missingTasks.length}/${result.totalTasks} decisions=${result.missingDecisions.length}/${result.totalDecisions} unanswered=${result.hasUnanswered ? (result.missingUnanswered ? "1/1" : "0/1") : "0/0"}`;
+  if (!lacks.length) return base;
+  const full = `${base} lacks=${lacks.join(",")}`;
+  return full.length <= 240 ? full : `${full.slice(0, 239)}…`;
+}
+
 export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome, decisions = [], commitments }) {
   const openCommitments = commitments !== undefined ? commitments : openLaneCommitments(teamId, laneId, baseHome);
   return buildContextChips({
@@ -2517,7 +2612,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
 
     const pilotLane = !!pilotLaneScope(lead, rootDir);
-    const deliverPostCompactNote = async (compactCount) => {
+    const deliverPostCompactNote = async (compactCount, preloadedRecords) => {
       if (!pilotLane || !Number.isInteger(compactCount) || compactCount <= 0) return { sent: false, reason: "skip" };
       const prevRaw = String(labels[COMPACT_NOTE_COUNT_LABEL] ?? "").trim();
       const prevCount = Number(prevRaw) || 0;
@@ -2552,7 +2647,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         return { sent: false, reason: "changed" };
       }
       labels = { ...labels, [COMPACT_NOTE_COUNT_LABEL]: String(compactCount) };
-      const records = collectPostCompactRecords({ teamId, laneId, baseHome: getBase() });
+      const records = preloadedRecords ?? collectPostCompactRecords({ teamId, laneId, baseHome: getBase() });
       const note = buildPostCompactNote({ laneId, ...records });
       try {
         await sendMessage(lead.id, note, { serverPing: true });
@@ -2615,7 +2710,21 @@ export function createLeadHandoffCoordinator(deps = {}) {
             await patchLeadLabels(lead, patch, { what: "compact soft-flag clear" })
               .catch((e) => console.warn(`[vibesquad] compact soft-flag clear ${lead.id}: ${e?.message ?? e}`));
           }
-          const postCompactNote = pilotLane ? await deliverPostCompactNote(plan.count) : undefined;
+          let postCompactNote;
+          if (pilotLane) {
+            const records = collectPostCompactRecords({ teamId, laneId, baseHome: getBase() });
+            // One Chat N3: metric-only miss check against the compacted summary (never swaps).
+            const missCheck = checkCompactSummaryMisses({ summary: res.summary ?? null, records });
+            try {
+              appendLog(teamId, {
+                lane: laneId,
+                agent: lead.id,
+                type: "metric",
+                text: compactMissMetric({ id: lead.id, provider: lead.provider, count: plan.count, result: missCheck }),
+              });
+            } catch { /* logging never blocks the ladder */ }
+            postCompactNote = await deliverPostCompactNote(plan.count, records);
+          }
           return {
             stage: "compact",
             triggered: true,

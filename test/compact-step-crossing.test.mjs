@@ -798,3 +798,76 @@ test("N2: post-compaction recall note never delivers mid-turn, delivers once idl
   assert.equal(recallNotes(r).length, 1);
   w.stop();
 });
+
+// ---- One Chat Never Ends (N3) ----
+
+test("N3: one-chat compaction logs one metric line naming lacked saved records (metric only, no swap)", async () => {
+  const { r, w, laneLog, compactLogs } = setupOneChat("ok", {
+    compactor: undefined,
+  });
+  w.stop();
+  const baseHome = process.env.VIBESQUAD_HOME;
+  const ledger = openCommitmentLedger({ teamId: "t", laneId: "l" }, { rootDir: baseHome });
+  await ledger.add({ kind: "work", title: "Finish Hub466 compaction ladder", sourceMsgId: "msg-1", sourceIndex: 0 });
+  appendVsLogEntry({ teamId: "t", laneId: "l", agent: "owner", type: "decision", text: "Keep purple theme for dashboard", homeDir: baseHome });
+  await withReplyLane({ teamId: "t", laneId: "l", baseHome }, async (lane) => {
+    await lane.deliver({
+      agent: lead("rn-oc"),
+      kind: "chat",
+      chips: "# chips",
+      reply: null,
+      text: "Did the midnight backup finish?",
+      send: async () => ({ ok: true }),
+    });
+  });
+
+  // Summary mentions the task, but lacks the decision and the unanswered owner message.
+  let cLogs = 0;
+  const c = createCompactor({
+    runner: r,
+    timeoutMs: budget(2000),
+    settleMs: 20,
+    readEvents: () => [
+      { type: "input", text: `/compact ${LEAD_COMPACT_FOCUS}` },
+      { type: "compacted", summary: "Working on Hub466 compaction ladder." },
+      { type: "turn_done", costUsd: 0.01 },
+    ],
+    log: ({ agent, text, teamId, laneId }) => {
+      cLogs += 1;
+      return appendVsLogEntry({ teamId, laneId, agent, type: "metric", text });
+    },
+  });
+  const wWithSummary = startTokenWatcher({ runner: r, rootDir: process.env.VIBESQUAD_ROOT, baseHome, compactor: c, restartBuddy: async () => {} });
+  r.agents.set("rn-oc", lead("rn-oc"));
+  await step(r, "rn-oc", FLAG + 100, () => cLogs >= 1 && !compactPending.has("rn-oc"));
+  await tick(50);
+
+  const missLines = laneLog().split("\n").filter((l) => l.includes("compact-miss-check"));
+  assert.equal(missLines.length, 1);
+  assert.match(missLines[0], /compact-miss-check lead agent=rn-oc provider=claude count=1 summary=ok missing=2 tasks=0\/1 decisions=1\/1 unanswered=1\/1/);
+  assert.match(missLines[0], /lacks=decision:.*unanswered/);
+  assert.equal(r.created.length, 0); // metric only: no automatic swap
+  wWithSummary.stop();
+});
+
+test("N3: when summary text is unavailable, logs summary=unavailable instead of guessing; classic logs none", async () => {
+  const { r, w, laneLog, compactLogs } = setupOneChat("ok");
+  const baseHome = process.env.VIBESQUAD_HOME;
+  appendVsLogEntry({ teamId: "t", laneId: "l", agent: "owner", type: "decision", text: "Ship beta on Friday", homeDir: baseHome });
+  r.agents.set("rn-oc", lead("rn-oc"));
+  await step(r, "rn-oc", FLAG + 100, () => compactLogs() >= 1 && !compactPending.has("rn-oc"));
+  await tick(50);
+
+  const missLines = laneLog().split("\n").filter((l) => l.includes("compact-miss-check"));
+  assert.equal(missLines.length, 1);
+  assert.match(missLines[0], /compact-miss-check lead agent=rn-oc provider=claude count=1 summary=unavailable checked=1/);
+  assert.equal(r.created.length, 0);
+  w.stop();
+
+  // Classic lane never logs compact-miss-check.
+  const classic = setup("ok");
+  classic.r.agents.set("rn-cl", lead("rn-cl"));
+  await step(classic.r, "rn-cl", FLAG + 100, () => classic.compactLogs() >= 1 && !compactPending.has("rn-cl"));
+  assert.equal(classic.laneLog().includes("compact-miss-check"), false);
+  classic.w.stop();
+});

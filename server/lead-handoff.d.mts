@@ -2,6 +2,30 @@ export const LEAD_FLAG_DEFAULT: number;
 export const LEAD_COMPACT_LIFE_CAP: number;
 export const COMPACT_NOTE_COUNT_LABEL: string;
 export const POST_COMPACT_NOTE_MAX_CHARS: number;
+export function collectPostCompactRecords(opts: { teamId: string; laneId: string; baseHome?: string }): {
+  openTasks: Array<{ id: string; kind: string; state?: string; label: string; nextAction?: string }>;
+  recentDecisions: Array<{ ts: string; type: string; text: string }>;
+  unansweredOwnerMessage: { id: string | null; sourceMsgId: string | null; text: string } | null;
+};
+export function buildPostCompactNote(opts?: {
+  laneId?: string;
+  openTasks?: Array<{ id?: string; label?: string; nextAction?: string }>;
+  recentDecisions?: Array<{ text?: string }>;
+  unansweredOwnerMessage?: { text?: string } | null;
+  maxChars?: number;
+}): string;
+export function checkCompactSummaryMisses(opts?: { summary?: string | null; records?: any }): {
+  available: boolean;
+  totalChecked: number;
+  totalTasks: number;
+  totalDecisions: number;
+  hasUnanswered: boolean;
+  missingCount: number;
+  missingTasks: any[];
+  missingDecisions: any[];
+  missingUnanswered: boolean;
+};
+export function compactMissMetric(opts: { id: string; provider?: string; count: number; result: any }): string;
 export const LEAD_AUTO_HANDOFF_DEFAULT: number;
 export const LEAD_HARD_CAP_DEFAULT: number;
 export const LEAD_TURN_HANDOFF_DEFAULT: number;

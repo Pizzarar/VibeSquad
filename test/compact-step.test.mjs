@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
-import { createCompactor, compactSpendFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
+import { createCompactor, compactSpendFromLog, compactSummaryFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
 import { COMPACT_COUNT_LABEL, compactNotAttempted, createCrossingTracker } from "../server/compact-crossing.mjs";
 import { LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, SOFT_FLAG_NUDGE } from "../server/lead-handoff.mjs";
 
@@ -777,3 +777,34 @@ for (const [what, opts, fresh, outcome, reason, { queued = false, compactorOpts 
     assert.equal(a.labels[COMPACT_COUNT_LABEL], "1", "the count the caller passed is not rolled back");
   });
 }
+
+test("N3: compactSummaryFromLog reads compacted.summary, falls back to /compact turn output, or returns null when absent", () => {
+  assert.equal(
+    compactSummaryFromLog([
+      { type: "input", text: "/compact keep everything" },
+      { type: "compacted", summary: "Summary from boundary." },
+      { type: "turn_done", costUsd: 0.01 },
+    ]),
+    "Summary from boundary.",
+  );
+  assert.equal(
+    compactSummaryFromLog([
+      { type: "input", text: "/compact keep everything" },
+      { type: "output", text: "Prior turn output" },
+      { type: "turn_done", costUsd: 0.01 },
+      { type: "compacted" },
+      { type: "output", text: "Actual summary line 1" },
+      { type: "output", text: "Actual summary line 2" },
+      { type: "turn_done", costUsd: 0.02 },
+    ]),
+    "Actual summary line 1\nActual summary line 2",
+  );
+  assert.equal(
+    compactSummaryFromLog([
+      { type: "input", text: "/compact" },
+      { type: "compacted", before: 160_000, after: 40_000 },
+      { type: "turn_done", costUsd: 0.02 },
+    ]),
+    null,
+  );
+});
