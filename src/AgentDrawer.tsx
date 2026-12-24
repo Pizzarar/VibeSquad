@@ -1,6 +1,6 @@
 import { stageHandoffDraft, type HandoffDraft } from "./handoffDraft";
 import { useProfiles } from "./profiles";
-import { memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { MockChatContext } from "./mockChat";
 import { expandFolderMentions } from "./projectContext";
 import { appendContext, useCtxSources } from "./contextSources";
@@ -41,14 +41,15 @@ import { parkIdeasInInbox } from "./IdeaInbox";
 import { providerSpec, TokenMeter } from "./pixel";
 import { openAgentInTab, paneOfAgent } from "./panes";
 import { setLastBrainstormProfile } from "./pinActions";
-import { useTimeline, Timeline, TimelineErrorBoundary, stripBootPreamble } from "./Timeline";
+import { useHandoffTimeline, Timeline, TimelineErrorBoundary, stripBootPreamble } from "./Timeline";
 import { PermissionCard } from "./PermissionCard";
 import { Composer, FALLBACK_COMMANDS, formatBtwPrompt, shouldQueueOnSend } from "./Composer";
 import { CouncilAskModal, CouncilVerbHost, draftCouncilVerb } from "./CouncilAskModal";
 import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
 import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attachments";
-import { dismissOneChatSwap, oneChatSwapFor, retryOneChatSwap, swapBlockedReason, swapRetryAction, unfinishedSwapReason, useOneChatSwap } from "./oneChatSwap";
+import { dismissOneChatSwap, moveComposer, oneChatSwapFor, retryOneChatSwap, swapBlockedReason, swapRetryAction, unfinishedSwapReason, useOneChatSwap } from "./oneChatSwap";
+import { handoffMountKey, handoffPredecessorIdOf } from "./oneChatHandoff";
 import { BoringAgentHeader, readableLeadTitle } from "./BoringAgentHeader";
 import { ChatPromiseStatus } from "./ChatPromiseStatus";
 import { laneDisplayName } from "./boringLocation";
@@ -171,9 +172,39 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const labels = (agent.labels ?? {}) as Record<string, string>;
   const prov = providerSpec(agent.provider);
   const restartedFrom = labels["vs.restarted-from"] || "";
-  const predecessorId = restartedFrom && restartedFrom !== "start-brainstorm" ? restartedFrom : undefined;
+  const handoffFrom = handoffPredecessorIdOf(agent);
+  const roleLower = (labels.role ?? "").trim().toLowerCase();
+  const handoffChain = Boolean(
+    (compactOverlordChat || roleLower === "lead" || roleLower === "former-lead") &&
+    (handoffFrom || roleLower === "lead"),
+  );
+  const predecessorId = (restartedFrom && restartedFrom !== "start-brainstorm" ? restartedFrom : undefined) ?? handoffFrom;
   const switchLabel = `${prov.symbol} ${prov.name}${agent.model ? ` (${agent.model})` : ""}`;
-  const { entries, error, hasMore, loadingMore, loadMore, loaded } = useTimeline(agent.id, agent.status, active, predecessorId, switchLabel);
+  const laneLabel = labels.lane || labels.lead || "";
+  const handoffOpts = useMemo(
+    () =>
+      handoffChain
+        ? {
+            handoffChain: true,
+            currentAgent: {
+              id: agent.id,
+              provider: agent.provider,
+              model: agent.model,
+              title: agent.title ?? undefined,
+              createdAt: agent.createdAt,
+              labels: {
+                team: labels.team,
+                lane: laneLabel,
+                role: labels.role,
+                ...(handoffFrom ? { "vs.handoff-from": handoffFrom } : {}),
+              },
+            },
+          }
+        : undefined,
+    [handoffChain, agent.id, agent.provider, agent.model, agent.title, agent.createdAt, labels.team, laneLabel, labels.role, handoffFrom],
+  );
+  const conversationKey = handoffChain ? handoffMountKey(handoffOpts?.currentAgent) : agent.id;
+  const { entries, error, hasMore, loadingMore, loadMore, loaded } = useHandoffTimeline(agent.id, agent.status, active, predecessorId, switchLabel, handoffOpts);
   const hubPin = pinDecisions && labels.role === "lead" ? findPinForAgent(agent.id) : null;
   const stickyDecisions = pinDecisions && (Boolean(compactOverlordChat) ||
     Boolean(hubPin && isHubPin(hubPin) && hubPin.lead?.agent.id === agent.id));
@@ -197,6 +228,16 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     setStagedSwitchState(t);
   };
   const [draft, setDraft, clearDraft] = useDraft(`${agent.id}:draft`);
+  // On a live server-initiated lead handoff (same mounted drawer, new agent.id), carry over any unsent draft & attachments before paint.
+  // UI-initiated swaps (oneChatSwapFor) own moving unsent drafts and clearing sent ones.
+  const prevComposerAgentRef = useRef(agent.id);
+  useLayoutEffect(() => {
+    const prevId = prevComposerAgentRef.current;
+    if (prevId === agent.id) return;
+    prevComposerAgentRef.current = agent.id;
+    if (oneChatSwapFor(agent)) return;
+    moveComposer(prevId, agent.id);
+  }, [agent.id]);
   const [busy, setBusy] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [summaryOpen, setSummaryOpen] = useState(false);
@@ -751,6 +792,7 @@ ${draft}`);
     <TimelineErrorBoundary fallbackLabel="timeline">
       <Timeline
         agentId={agent.id}
+        conversationKey={conversationKey}
         backstageEnabled={isBs || bustRoleForAgent(agent) === "overlord"}
         compactOverlordChat={compactOverlordChat}
         agentStatus={agent.status}

@@ -68,6 +68,7 @@ export const runnerUnarchive = (id: string) => post(id, "unarchive").then(() => 
 /** Resume a closed agent in place. Resolves the agent as it is after: still "closed" means the runner could not resume it. */
 export const runnerResume = (id: string) => post(id, "resume").then((r) => (r as { agent: PaseoAgent }).agent);
 export const runnerListArchived = () => call<{ agents?: PaseoAgent[] }>("/agents?archived=1").then((r) => r.agents ?? []);
+export const runnerFetchAgent = (id: string) => call<{ agent?: PaseoAgent }>(`/agents/${encodeURIComponent(id)}`).then((r) => r.agent ?? null);
 export const runnerArchive = (id: string) => post(id, "archive").then(() => ({ archivedAt: new Date().toISOString() }));
 /** Live model / mode / thinking change; applies from the next turn (busy = a turn is running and keeps its old settings). */
 export type RunnerConfigResult = { appliesFrom: "next-turn"; busy: boolean };
