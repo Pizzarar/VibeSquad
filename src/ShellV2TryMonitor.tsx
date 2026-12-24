@@ -5,10 +5,12 @@ import { getTeams, isHubLane, useTeams } from "./teams";
 import { useStaleBuild } from "./userName";
 import { vsGitCommits, vsGitStatus, type VsCommitMeta } from "./vsGit";
 import { subscribeBugsHits } from "./shellV2BugsHits";
+import { openOneChat } from "./openOneChat";
+import { prefillOverlordChat } from "./prefillOverlordChat";
 import { StationSubbar, useStationMockFrame } from "./ShellV2StationFrame";
 import {
   agoText, buildKeepRef, defaultMarkText, fetchTryMarks, fetchTryOptions, fixesText, formatPlayed, keepTry, landedInBuild, listTryBuilds,
-  markKeepRef, opensHere, placeHref, readTryPlace, reopenTryMark,
+  markKeepRef, opensHere, placeHref, plainLanding, previousBuild, readTryPlace, reopenTryMark,
   selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, startTryOption, stillCrop, tagTryPoint, TryHitError,
   type TryBucket, type TryBuild, type TryBuildEntry, type TryMark, type TryOption, type TryPlace, type TryPoint, type TryShape, type TryTag,
 } from "./shellV2TryMonitorLogic";
@@ -322,7 +324,7 @@ function TryPicker({ options, currentId, starting, error, onOpen, onStart }: {
     <ul>{options.map(option => {
       const busy = option.state === "building" || starting === option.ref;
       const open = option.state === "running";
-      return <li key={option.ref} title={option.ref}>
+      return <li key={option.ref}>
         <div>
           <b>{option.landed ? "Everything finished so far" : option.title}</b>
           <span role={busy ? "status" : undefined}>{busy ? "Building now. This can take a few minutes" : option.state === "failed" ? option.error
@@ -334,6 +336,33 @@ function TryPicker({ options, currentId, starting, error, onOpen, onStart }: {
       </li>;
     })}</ul>
   </section>;
+}
+
+const ASK_FOR_BUILD = "Make a version of this project I can open in the browser from the Try page.";
+
+/** No build and nothing that can become one, such as a game made in an engine. */
+function TryNothingYet({ changes, unavailable }: { changes: ReturnProject["changes"]; unavailable: boolean }) {
+  const [note, setNote] = useState<string | null>(null);
+  const finished = changes.flatMap(group => group.entries).filter(entry => entry.kind === "merge")
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).flatMap(entry => plainLanding(entry.text) ?? []).slice(0, 8);
+  async function ask() {
+    const target = await openOneChat();
+    if (!target) { setNote("The chat did not open, so nothing was added. Open the chat on the right and try again."); return; }
+    prefillOverlordChat(target, ASK_FOR_BUILD);
+    setNote("Added to the chat. Nothing was sent.");
+  }
+  return <div className="try-mock-picks" data-testid="try-nothing-yet">
+    {!unavailable && <>
+      <h3 className="mock-px">No browser version yet</h3>
+      <p>Try opens web pages and web games. A game that runs in its own window can’t open here yet. <span className="try-mock-soon">Coming soon</span></p>
+      <button type="button" className="mock-b1" onClick={() => void ask()}>Ask Overlord for a browser version</button>
+      {note && <p role="status">{note}</p>}
+    </>}
+    {finished.length > 0 && <>
+      <h3 className="mock-px">Recently finished</h3>
+      <ul>{finished.map((text, index) => <li key={index}><div>{text}</div></li>)}</ul>
+    </>}
+  </div>;
 }
 
 function StageMark({ n, label, mark, size, bucket, ghost, shift }: {
@@ -407,7 +436,6 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
   const [seenNewest, setSeenNewest] = useState<string | null>(null);
   const [marks, setMarks] = useState<TryMark[] | null>(null);
   const [marksError, setMarksError] = useState(false);
-  const [diagnostics, setDiagnostics] = useState(false);
   const [checking, setChecking] = useState(false);
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision(value => value + 1), []);
@@ -492,12 +520,11 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
     return <section className="try-mock-empty" aria-label="Try monitor" data-testid="shell-v2-try-monitor">
       <header>
         <span role="status">{loading ? "Checking for a playable build…" : error ? "Could not check for a playable build."
-          : options.length ? "Nothing is open yet." : "No registered web preview for this project."}</span>
+          : options.length ? "Nothing is open yet." : "There is nothing to open here yet."}</span>
         {!loading && <button type="button" className="mock-b2" disabled={checking} onClick={refresh}>{error ? "Retry" : "Refresh"}</button>}
       </header>
       {!loading && (options.length ? <TryPicker {...{ options, starting }} error={startError} onOpen={refresh} onStart={option => void start(option)} />
-        : <TryFallback projectId={projectId} changes={changes} digestUnavailable={error} onOpenDiagnostics={() => setDiagnostics(true)} />)}
-      {diagnostics && <DiagnosticsModal onClose={() => setDiagnostics(false)} />}
+        : <TryNothingYet changes={changes} unavailable={error} />)}
     </section>;
   }
   return <TryMockStage {...{ projectId, reportHits, changes, marks, marksError, error, refresh, options, starting, startError }} onStart={start} builds={builds ?? [build]}
@@ -573,7 +600,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   useEffect(() => { if (drafting && !capturing) note.current?.focus(); }, [drafting, capturing]);
 
   const index = builds.findIndex(item => item.versionId === build.versionId);
-  const previous = index < 0 ? undefined : builds[index + 1];
+  const previous = previousBuild(builds, build);
   const landed = landedInBuild(changes, build, previous);
   const keptRefs = [...(builds[index]?.keptRefs ?? build.keptRefs), ...kept];
   const nextNumber = (marks?.length ?? 0) + 1;
@@ -802,7 +829,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
       <button type="button" className="mock-t" onClick={fullScreen}>Full screen</button>
       <button type="button" className="mock-t" aria-pressed={phone} disabled={locked} title={lockTitle} onClick={() => setPhone(value => !value)}>Phone size</button>
       <a className="mock-t" href={build.href} target="_blank" rel="noopener noreferrer">Open in a tab</a>
-      {reportHits && <span className="try-mock-hint">{talks ? "The picture holds still while you mark" : "The build keeps running while you mark"}</span>}
+      {reportHits && <span className="try-mock-hint">{talks ? "Holds still while you mark" : "Keeps running while you mark"}</span>}
     </StationSubbar>
     <div className="try-mock-main">
       <div className="try-mock-work">
@@ -933,7 +960,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
       </div>
       <div className="try-mock-tune">
         <div className="try-mock-head"><h3 className="mock-px">Tune</h3><div className="mock-rule" aria-hidden="true" /></div>
-        <label>Change values while you play <span className="try-mock-soon">Coming soon</span><input type="range" disabled /></label>
+        <label>Live tuning <span className="try-mock-soon">Coming soon</span><input type="range" disabled /></label>
       </div>
       {error && <p className="try-mock-quiet" role="alert">Could not check for new builds. <button type="button" className="mock-t" onClick={refresh}>Retry</button></p>}
       {startError && !picking && <p className="try-mock-quiet" role="alert">{startError}</p>}

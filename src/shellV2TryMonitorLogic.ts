@@ -51,6 +51,24 @@ export function listTryBuilds(digest: ReturnDigest, projectId: string): TryBuild
   });
 }
 
+/** The build this one can be compared with: the last one of the same work, never a different feature that happens to be older. */
+export function previousBuild(builds: TryBuildEntry[], build: TryBuildEntry): TryBuildEntry | undefined {
+  const index = builds.findIndex(item => item.versionId === build.versionId);
+  return index < 0 ? undefined : builds.slice(index + 1).find(item => (item.branch ?? null) === (build.branch ?? null));
+}
+
+/** A log line about finished work, without the work names, ids and commit codes around it. Null when nothing readable is left. */
+export function plainLanding(text: string): string | null {
+  const plain = text.split("\n")[0]
+    .replace(/^(?:(?:PASS|\[merge\])[:\s]+)?merge[ds]?\b[:\s]*/i, "")
+    .replace(/\s*\([^()]*(?:@|#\d|\b(?:idea|ny|rn|ib|msg)-|\b[0-9a-f]{7,40}\b)[^()]*\)/gi, "")
+    .replace(/(?:^|\s)@[\w-]+/g, "")
+    .replace(/\b(?:(?:idea|ny|rn|ib)-[\w-]+|(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{7,40})\b/gi, "")
+    .replace(/^\s*(?:[\w./]+-[\w./-]+)\s*:/, "")
+    .replace(/\s+([,.;:])/g, "$1").replace(/\s{2,}/g, " ").replace(/^[\s,.;:]+/, "").trim();
+  return /[a-z]{3}/i.test(plain) ? plain[0].toUpperCase() + plain.slice(1) : null;
+}
+
 /** What merged after the build before this one and up to this one. Empty unless both build times are known. */
 export function landedInBuild(changes: ReturnProject["changes"], build: TryBuildEntry, previous?: TryBuildEntry): string[] {
   const from = Date.parse(previous?.createdAt ?? "");
@@ -58,7 +76,7 @@ export function landedInBuild(changes: ReturnProject["changes"], build: TryBuild
   if (!Number.isFinite(from) || !Number.isFinite(to)) return [];
   return changes.flatMap(group => group.entries)
     .filter(entry => entry.kind === "merge" && Date.parse(entry.at) > from && Date.parse(entry.at) <= to)
-    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).map(entry => entry.text);
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).flatMap(entry => plainLanding(entry.text) ?? []);
 }
 
 export function tagTryPoint(x: number, y: number, w: number, h: number): TryTag | null {
