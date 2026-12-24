@@ -795,6 +795,27 @@ for (const [width, height] of [[1440, 900], [1920, 1040]]) test(`Home final-mock
   });
 });
 
+for (const width of [1920, 620]) test(`Home final-mock: stopped work shows as one plain line for its project (${width}px)`, { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      routeHandlers: [
+        ...makeRoutes(),
+        ["**/__vibesquad/scheduler/status?project=*", route => route.fulfill({ json: { projects: {}, work: [],
+          ...(route.request().url().endsWith("=alpha") ? { workStopped: { since: new Date().toISOString(), left: ["Usage page", "Final walk"] } } : {}) } })],
+      ],
+      url: baseUrl + "/?view=home",
+      contextOptions: { viewport: { width, height: 900 }, colorScheme: "dark" },
+      initScript: skinInit("dark"),
+      defaultTimeout: 10_000,
+    });
+    const note = page.getByTestId("home-work-stopped");
+    await note.waitFor();
+    assert.match(await note.innerText(), /^Work stopped at .+: Usage page \(\+1 more\)$/);
+    assert.equal(await note.count(), 1);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  });
+});
+
 test("Home final-mock: with nothing to decide, Start here offers the first result; a failed project feed says so and Retry recovers", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     let failing = true;

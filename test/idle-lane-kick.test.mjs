@@ -362,7 +362,7 @@ test("laneOpenWork (idea-2236): claude-cross skipped while gemini capped via the
 
 test("open work and registry reads are cached across ticks within the TTL", async () => {
   let calls = 0;
-  const s = setup({ deps: { openWork: () => (calls++, ["A"]) } });
+  const s = setup({ deps: { openWork: (_team, lane) => (calls += lane === "bug" ? 1 : 0, ["A"]) } });
   await s.kick.tick();
   s.advance(11 * MIN);
   await s.kick.tick(); // kicks, 1 read
@@ -377,7 +377,7 @@ for (const [name, over] of [
   ["pending permission", { agents: [ag("L", "lead", "bug", { pendingPermissions: [{ id: "p" }] })] }],
   ["no open work", { deps: { openWork: () => [] } }],
   ["lead mid-turn per fresh status", { deps: { freshAgent: async () => ({ status: "running" }) } }],
-  ["hub lane", { agents: [ag("OV", "lead", "vs")] }],
+  ["hub lane with only cards or plan blocks", { agents: [ag("OV", "lead", "vs")] }],
 ]) {
   test(`exclusion: ${name} -> no kick`, async () => {
     const s = setup(over);

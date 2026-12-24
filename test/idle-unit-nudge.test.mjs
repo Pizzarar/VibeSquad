@@ -1,0 +1,221 @@
+// Owner 12-24: the Overlord sat idle 7.5 h with promised work open. Open TASKS.json units nudge an idle lead again and again.
+import "./setup/hermetic.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { armedWatchOwners, createIdleLaneKick, laneHasOpenNeedsYou, unitsHeldByQuestion } from "../server/idle-lane-kick.mjs";
+import { laneArtifactDir } from "../server/lane-spec.mjs";
+import { parseSchedulerStatus, workStoppedText } from "../src/shellV2Logic.ts";
+import { schedulerStatus } from "../server/studio-scheduler.mjs";
+import { clearWorkStopped, workStoppedOf } from "../server/work-stopped.mjs";
+
+const MIN = 60_000;
+const START = Date.parse("2026-12-24T04:46:00Z"); // 11:46 PM ET
+const ag = (id, role, lane, extra = {}) => ({ id, status: "idle", labels: { role, team: "vs", lane }, ...extra });
+const unit = (id, status = "todo", goal = `goal ${id}`) => ({ id, status, goal });
+const dirs = [];
+test.after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
+
+/** A real TASKS.json, inbox, lane log and watches.json in a temp home; only the clock, roster and send are fake. */
+function setup({ lane = "vs", units = [unit("pages", "running"), unit("walk")], agents, deps = {} } = {}) {
+  clearWorkStopped("vs/vs"); // one server has one store; each test is a fresh server
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "iun-")); dirs.push(home);
+  const proj = path.join(home, "proj");
+  const tasks = path.join(proj, "docs", "lanes", lane, "TASKS.json");
+  fs.mkdirSync(path.dirname(tasks), { recursive: true });
+  fs.mkdirSync(path.join(home, "logs"));
+  const write = (list) => fs.writeFileSync(tasks, JSON.stringify({ units: list }));
+  write(units);
+  const cfg = { teams: [{ id: "vs", name: "VS", paths: [proj], lanes: [{ id: "vs", hub: true }, { id: "bug" }] }] };
+  fs.writeFileSync(path.join(home, "teams.json"), JSON.stringify(cfg));
+  let t = START;
+  const s = { home, proj, cfg, tasks, write, sent: [], logs: [], results: [], agents: agents ?? [ag("OV", "lead", "vs")], now: () => t };
+  const readUnits = () => JSON.parse(fs.readFileSync(tasks, "utf8")).units
+    .filter((u) => ["todo", "running"].includes(u.status)).map((u) => ({ text: `${u.id}: ${u.goal}`, unit: u }));
+  s.kick = createIdleLaneKick({
+    rootDir: home, baseHome: home, env: {}, teams: () => cfg.teams, asleepTeams: () => new Set(),
+    listAgents: async () => s.agents, now: () => t, openWork: async () => readUnits(), cappedFamilies: () => [],
+    send: async (id, text) => { s.sent.push({ id, text, at: (t - START) / MIN }); },
+    log: (e) => s.logs.push(e.text), ...deps,
+  });
+  s.run = async (mins) => { for (let i = 0; i < mins; i++) { s.results.push(...await s.kick.tick()); t += MIN; } };
+  s.logEntry = (e) => fs.appendFileSync(path.join(home, "logs", `vs--${lane}.jsonl`), JSON.stringify({ ts: new Date(t).toISOString(), ...e }) + "\n");
+  s.ats = () => s.sent.map((x) => x.at);
+  return s;
+}
+
+test("replay of last night: idle from 11:46 PM with open units nudges at 10, 20, 40, then every 60 min, with an owner question open", async () => {
+  const s = setup();
+  s.logEntry({ type: "needs-you", text: "Does the new page look right?" });
+  await s.run(451); // to 7:17 AM
+  assert.deepEqual(s.ats(), [10, 30, 70, 130, 190, 250, 310, 370, 430]);
+  assert.ok(s.sent.every((x) => x.id === "OV"));
+  assert.match(s.sent[0].text, /pages: goal pages; walk: goal walk/);
+  assert.match(s.sent[0].text, /Act on your lean/);
+  assert.match(s.sent[0].text, /do not stop to ask/);
+});
+
+test("two ignored nudges put one note on the project's status; it goes when the units are done, and nothing fires after", async () => {
+  const s = setup();
+  await s.run(40);
+  assert.equal(workStoppedOf("vs"), null);
+  await s.run(2);
+  assert.deepEqual(workStoppedOf("vs"), { project: "vs", lane: "vs", since: new Date(START).toISOString(), left: ["goal pages", "goal walk"] });
+  const opts = { homeDir: s.home, rootDir: s.home, teamsConfig: s.cfg, readProposalsFn: () => ({ proposals: [] }) };
+  assert.equal(schedulerStatus({ ...opts, project: "VS" }).workStopped.since, new Date(START).toISOString());
+  assert.equal("workStopped" in schedulerStatus(opts), false);
+  s.write([unit("pages", "done"), unit("walk", "blocked")]);
+  await s.run(600);
+  assert.equal(s.sent.length, 2);
+  assert.equal(workStoppedOf("vs"), null);
+  assert.equal(s.results.filter((r) => r.action === "work-stopped").length, 1);
+});
+
+test("Home words the note in one plain line", () => {
+  const body = { work: [], projects: {}, workStopped: { since: new Date(START).toISOString(), left: ["Usage page", "Final walk", 7] } };
+  const note = parseSchedulerStatus(body).workStopped;
+  assert.match(workStoppedText(note, START + 60 * MIN), /^Work stopped at \d{1,2}:46\s[AP]M: Usage page \(\+1 more\)$/);
+  assert.match(workStoppedText(note, START + 48 * 60 * MIN), /^Work stopped at \w{3},? /);
+  assert.equal(workStoppedText(undefined, START), null);
+  assert.equal("workStopped" in parseSchedulerStatus({ work: [], workStopped: { left: "x" } }), false);
+});
+
+test("units finished since the cached read are not nudged", async () => {
+  const s = setup();
+  await s.run(9);
+  s.write([unit("pages", "done")]);
+  await s.run(60);
+  assert.deepEqual(s.sent, []);
+});
+
+test("a short reply to a nudge keeps the gaps growing; a long turn, a later turn or a worker resets them", async () => {
+  const s = setup();
+  const turn = async (mins) => { s.agents[0].status = "running"; await s.run(mins); s.agents[0].status = "idle"; };
+  await s.run(11);
+  await turn(1); // "ok" and idle again
+  await s.run(60);
+  assert.deepEqual(s.ats(), [10, 30, 70]);
+  await turn(7); // real work from 72 to 79
+  await s.run(12);
+  assert.deepEqual(s.ats(), [10, 30, 70, 89]);
+  await s.run(5);
+  await turn(1); // not a reply to the last nudge: the owner or a report woke it
+  const from = s.now();
+  await s.run(11);
+  assert.equal(s.sent.length, 5);
+  assert.equal(START + s.sent[4].at * MIN, from + 10 * MIN);
+  s.agents.push(ag("W", "worker", "vs", { status: "running" }));
+  await s.run(120);
+  assert.equal(s.sent.length, 5);
+  s.agents[1].status = "idle"; // its report is on the way: a full idle stretch first
+  await s.run(9);
+  assert.equal(s.sent.length, 5);
+  await s.run(3);
+  assert.equal(s.sent.length, 6);
+});
+
+test("an owner turn minutes after a quick reply counts as new work", async () => {
+  const s = setup();
+  const turn = async () => { s.agents[0].status = "running"; await s.run(1); s.agents[0].status = "idle"; };
+  await s.run(11);
+  await turn(); // reply to the nudge at 10
+  await s.run(3);
+  await turn(); // minute 15: someone else woke it
+  await s.run(12);
+  assert.deepEqual(s.ats(), [10, 26]);
+});
+
+test("a changed unit list starts the gaps again", async () => {
+  const s = setup();
+  await s.run(75); // 10, 30, 70
+  s.write([unit("pages", "done"), unit("walk")]);
+  await s.run(20);
+  assert.equal(s.sent.length, 4);
+  assert.match(s.sent[3].text, /open recorded work: walk: goal walk\. /);
+});
+
+const inboxOnly = [{ id: "idea-1", title: "Old card", teamId: "vs", laneId: "vs", status: "parked" }];
+test("the hub is never nudged for inbox cards, and its default reader uses the file `vs task list` reads", async () => {
+  const s = setup({ units: [], deps: { openWork: undefined } });
+  assert.equal(path.join(laneArtifactDir("vs", "vs", s.home, s.proj), "TASKS.json"), s.tasks);
+  fs.writeFileSync(path.join(s.home, "inbox.json"), JSON.stringify(inboxOnly));
+  await s.run(60);
+  assert.deepEqual(s.sent, []);
+});
+
+test("a hub Buddy is not nudged in the Overlord's place", async () => {
+  const s = setup({ agents: [ag("B", "brainstorm", "vs")] });
+  await s.run(60);
+  assert.deepEqual(s.sent, []);
+});
+
+for (const [name, over, extra] of [
+  ["busy worker", { agents: [ag("OV", "lead", "vs"), ag("W", "worker", "vs", { status: "running" })] }],
+  ["armed watch", { deps: { armedOwners: async () => new Set(["OV"]) } }],
+  ["pending permission", { agents: [ag("OV", "lead", "vs", { pendingPermissions: [{ id: "p" }] })] }],
+  ["asleep project", { deps: { asleepTeams: () => new Set(["vs"]) } }],
+  ["capped provider", { agents: [ag("OV", "lead", "vs", { provider: "claude" })], deps: { cappedFamilies: () => ["claude"] } }],
+  ["mid-turn on a fresh read", { deps: { freshAgent: async () => ({ status: "running" }) } }],
+  ["quiet hours", {}, (s) => fs.writeFileSync(path.join(s.home, "settings.json"),
+    JSON.stringify({ runner: { quietHours: { enabled: true, start: "00:00", end: "23:59", exemptSquads: [], until: null } } }))],
+  ["project hold", {}, (s) => {
+    fs.mkdirSync(path.join(s.home, "studio-scheduler"));
+    fs.writeFileSync(path.join(s.home, "studio-scheduler", "state.json"),
+      JSON.stringify({ projects: { vs: { held: true } }, work: {}, events: [], opLog: {}, opOrder: [], pending: {} }));
+  }],
+  ["question naming every unit", { units: [unit("pages")] }, (s) => s.logEntry({ type: "needs-you", text: "OK to ship pages?" })],
+]) {
+  test(`guard: ${name} -> no nudge`, async () => {
+    const s = setup(over);
+    extra?.(s);
+    await s.run(130);
+    assert.deepEqual(s.sent, []);
+    assert.equal(workStoppedOf("vs"), null);
+  });
+}
+
+test("a question holds only the unit it names, until it is answered", async () => {
+  const s = setup();
+  s.logEntry({ type: "needs-you", text: "Which look for the pages?", refs: ["pages"] });
+  await s.run(11);
+  assert.match(s.sent[0].text, /work: walk: goal walk\./);
+  const units = [unit("pages"), unit("page")];
+  const line = (type, text) => JSON.stringify({ ts: new Date(START).toISOString(), type, text });
+  const held = (...l) => [...unitsHeldByQuestion(l.join("\n"), units, START)];
+  assert.deepEqual(held(line("needs-you", "pages?")), ["pages"]);
+  assert.deepEqual(held(line("needs-you", "pages?"), line("decision", "page: go")), ["pages"]);
+  assert.deepEqual(held(line("needs-you", "pages?"), line("you", "yes")), []);
+  assert.equal(await laneHasOpenNeedsYou({ teamId: "vs", laneId: "vs", baseHome: s.home, nowMs: s.now() }), true);
+});
+
+test("other lanes: units repeat too, with one escalation to the Overlord; a failed send is not counted as ignored", async () => {
+  const s = setup({ lane: "bug", agents: [ag("L", "lead", "bug"), ag("OV", "lead", "vs", { status: "running" })] });
+  await s.run(135);
+  assert.deepEqual(s.sent.map((x) => [x.id, x.at]), [["L", 10], ["L", 30], ["OV", 40], ["L", 70], ["L", 130]]);
+  const f = setup({ deps: { send: async () => ({ delivered: false }) } });
+  await f.run(60);
+  assert.equal(workStoppedOf("vs"), null);
+  assert.deepEqual(f.results, []);
+});
+
+test("a watch counts as armed only while something in it can still finish", async () => {
+  const s = setup();
+  const set = (items, extra) => fs.writeFileSync(path.join(s.home, "watches.json"), JSON.stringify({ sets: [{ id: "w", owner: "OV", items, ...extra }] }));
+  const agent = (ref, state) => ({ kind: "agent", ref, state });
+  const armed = async (...agents) => (await armedWatchOwners(s.home, agents)).has("OV");
+  set([agent("W", "waiting")]);
+  assert.equal(await armed(ag("W", "worker", "vs", { status: "running" })), true);
+  assert.equal(await armed(), false, "archived worker");
+  set([agent("W", "stalled"), agent("X", "done")]);
+  assert.equal(await armed(ag("W", "worker", "vs"), ag("X", "worker", "vs")), false, "finished without a report");
+  assert.equal(await armed(ag("W", "worker", "vs", { status: "running" })), true, "silent but turning");
+  set([{ kind: "suite", ref: "any", state: "waiting" }]);
+  assert.equal(await armed(), true);
+  set([{ kind: "suite", ref: "any", state: "stalled" }]);
+  assert.equal(await armed(), false);
+  set([agent("W", "stalled")]);
+  await s.run(11);
+  assert.equal(s.sent.length, 1);
+});
