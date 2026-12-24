@@ -892,7 +892,7 @@ export function TimelinePromiseView({
   const countLabel = promises.length
     ? `${promises.length} ${promises.length === 1 ? "promise" : "promises"}`
     : "";
-  const ownsMapEscape = !error && Boolean(activePromise) && mode === "map" && mapDetailOpen;
+  const ownsMapEscape = Boolean(activePromise) && mode === "map" && mapDetailOpen;
 
   return (
     <section
@@ -927,10 +927,19 @@ export function TimelinePromiseView({
         </div>
       </div>
 
-      {error && (
+      {error && !activePromise && (
         <div className="pv-state-box pv-state-error" role="alert" data-testid="pv-error">
           <p>{error}</p>
           <button type="button" className="mock-t pv-retry-btn" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {error && activePromise && (
+        <div className="tl-notice" role="alert" data-testid="pv-refresh-error">
+          <span>{error}</span>
+          <button type="button" onClick={onRetry}>
             Retry
           </button>
         </div>
@@ -942,7 +951,7 @@ export function TimelinePromiseView({
         </div>
       )}
 
-      {!error && activePromise && (
+      {activePromise && (
         <div className="pv-body-scroll">
           <div className="pv-main">
             {mode === "map" ? (
@@ -981,9 +990,13 @@ export function TimelinePromiseView({
 export function TimelinePromisePlaceholder({
   projectName,
   slow,
+  mode,
+  onModeChange,
 }: {
   projectName: string;
   slow: boolean;
+  mode: TimelinePromiseViewMode;
+  onModeChange: (next: TimelinePromiseViewMode) => void;
 }) {
   return (
     <section
@@ -1003,6 +1016,12 @@ export function TimelinePromisePlaceholder({
           <i className="mock-win-btn-close" />
         </span>
       </header>
+      <div className="pv-subbar">
+        <span />
+        <div className="pv-subbar-right">
+          <PromiseViewSwitch mode={mode} onChange={onModeChange} />
+        </div>
+      </div>
       <div className="pv-placeholder-body">
         {slow && <span className="pv-placeholder-text">Loading promises…</span>}
       </div>

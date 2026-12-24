@@ -315,11 +315,11 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
         }),
         url,
       });
-      // L2: During initial load, quiet placeholder shows — neither FeatureGantt nor Map view flashes
+      // L2 + H1: During initial load, quiet placeholder shows (neither FeatureGantt nor Map view flashes) and the switch stays reachable so Timeline is not blocked
       await page.getByTestId("pv-loading-placeholder").waitFor({ state: "visible", timeout: 20_000 });
       assert.equal(await page.getByTestId("feature-gantt").count(), 0);
       assert.equal(await page.getByTestId("pv-map-view").count(), 0);
-      assert.equal(await page.getByTestId("pv-switch").count(), 0);
+      assert.equal(await page.getByTestId("pv-switch-timeline").isVisible(), true);
       release();
       await page.getByTestId("feature-gantt").waitFor({ state: "visible", timeout: 20_000 });
       await page.waitForTimeout(250);
@@ -516,6 +516,178 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
         return el ? el.scrollHeight - el.clientHeight : 999;
       });
       assert.ok(donutOverflow <= 2, `Donut scrolled by ${donutOverflow}px at ${vp.width}x${vp.height}`);
+      await context.close();
+    }
+
+    // 8. H1: Hung first request leaves original Timeline reachable, aborts on FIRST_LOAD_MS timeout, shows error with Retry that recovers
+    {
+      let calls = 0;
+      const aborted = [];
+      const timeoutHook = `
+        const __origSetTimeout = window.setTimeout.bind(window);
+        window.__firstLoadTimers = [];
+        window.setTimeout = (fn, ms, ...args) => {
+          if (ms === 20000) {
+            const id = __origSetTimeout(fn, ms, ...args);
+            window.__firstLoadTimers.push({ id, fn: () => fn(...args) });
+            return id;
+          }
+          return __origSetTimeout(fn, ms, ...args);
+        };
+      `;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});\n${timeoutHook}`),
+        routeHandlers: makeRoutes(async (r) => {
+          calls += 1;
+          if (calls === 1) {
+            // Hang the first request until the client aborts it on timeout.
+            await new Promise(() => {});
+            return;
+          }
+          await r.fulfill({ json: makeDemoPromisesPayload() });
+        }),
+        url,
+      });
+      page.on("requestfailed", (req) => {
+        if (req.url().includes("/__vibesquad/timeline-promises")) {
+          aborted.push(req.failure()?.errorText ?? "failed");
+        }
+      });
+
+      await page.getByTestId("pv-loading-placeholder").waitFor({ state: "visible", timeout: 20_000 });
+      // Timeline is reachable immediately even while the first promises GET is hung
+      await page.getByTestId("pv-switch-timeline").click();
+      await page.getByTestId("feature-gantt").waitFor({ state: "visible", timeout: 20_000 });
+
+      // Trigger the FIRST_LOAD_MS abort timer registered by useTimelinePromises
+      const firedCount = await page.evaluate(() => {
+        const list = window.__firstLoadTimers ?? [];
+        for (const t of list) {
+          window.clearTimeout(t.id);
+          t.fn();
+        }
+        return list.length;
+      });
+      assert.equal(firedCount, 1, "Expected exactly one FIRST_LOAD_MS timeout timer for timeline-promises");
+
+      await page.getByTestId("pv-switch-map").waitFor({ state: "visible", timeout: 20_000 });
+      assert.ok(aborted.length >= 1, `Expected hung request to abort, got ${JSON.stringify(aborted)}`);
+
+      await page.getByTestId("pv-switch-map").click();
+      await page.getByTestId("pv-error").waitFor({ state: "visible", timeout: 20_000 });
+      assert.match(await page.getByTestId("pv-error").innerText(), /could not load|timed out/i);
+
+      await page.getByRole("button", { name: "Retry" }).click();
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.match(await page.getByTestId("pv-promise-count").innerText(), /9 of 15/);
+      assert.equal(calls, 2);
+      await context.close();
+    }
+
+    // 9. M1: Poll failure after a good load keeps Map/Donut visible with a notice and Retry that clears it
+    {
+      let calls = 0;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => {
+          calls += 1;
+          if (calls === 2) {
+            return r.fulfill({ status: 500, json: { error: "poll failed" } });
+          }
+          return r.fulfill({ json: makeDemoPromisesPayload() });
+        }),
+        url,
+      });
+
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.match(await page.getByTestId("pv-promise-count").innerText(), /9 of 15/);
+
+      await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+      await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 20_000 });
+      assert.equal(await page.getByTestId("pv-error").count(), 0, "Full error box must not replace loaded Map");
+      assert.equal(await page.getByTestId("pv-map-view").isVisible(), true);
+      assert.match(await page.getByTestId("pv-refresh-error").innerText(), /could not load/i);
+
+      await page.getByTestId("pv-refresh-error").getByRole("button", { name: "Retry" }).click();
+      await page.getByTestId("pv-refresh-error").waitFor({ state: "hidden", timeout: 20_000 });
+      assert.equal(await page.getByTestId("pv-map-view").isVisible(), true);
+      assert.equal(await page.getByTestId("pv-loading-placeholder").count(), 0);
+      assert.equal(calls, 3);
+      await context.close();
+    }
+
+    // 10. H1: In-app project change aborts the previous project's in-flight request
+    {
+      const abortedTeams = [];
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes(async (r) => {
+          const team = new URL(r.request().url()).searchParams.get("team");
+          if (team === "vibesquad") {
+            await new Promise(() => {});
+            return;
+          }
+          await r.fulfill({
+            json: {
+              promises: [{
+                id: "pl-promise",
+                title: "PlayLab ships",
+                detail: "PlayLab specific promise",
+                order: 1,
+                updatedAt: "2026-12-24T20:00:00Z",
+                groups: [{ id: "g1", title: "Core" }],
+                parts: [{ id: "pl-1", title: "Game loop", groupId: "g1", image: null, pieces: [{ id: "c1", text: "Runs", done: true }], ready: true, working: [] }],
+              }],
+            },
+          });
+        }),
+        url,
+      });
+      page.on("requestfailed", (req) => {
+        if (req.url().includes("/__vibesquad/timeline-promises")) {
+          abortedTeams.push(new URL(req.url()).searchParams.get("team"));
+        }
+      });
+
+      await page.getByTestId("pv-loading-placeholder").waitFor({ state: "visible", timeout: 20_000 });
+      await page.getByTestId("shell-v2-project-switcher").click();
+      await page.locator("#shell-v2-mock-project-list button", { hasText: "PlayLab" }).click();
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.match(await page.getByTestId("pv-map-view").innerText(), /PlayLab ships/);
+      assert.ok(abortedTeams.includes("vibesquad"), `Expected vibesquad request to be aborted, got ${JSON.stringify(abortedTeams)}`);
+      await context.close();
+    }
+
+    // 11. L1: Waves shows promiseError in .tl-notice and its Retry refreshes promises
+    {
+      let calls = 0;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+        initScript: makeInitScript(`
+          localStorage.setItem("vs.skin", "off");
+          localStorage.setItem("vs.timeline.view.v2", "waves");
+          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "timeline");
+        `),
+        routeHandlers: makeRoutes((r) => {
+          calls += 1;
+          if (calls === 1) {
+            return r.fulfill({ status: 500, json: { error: "waves fail" } });
+          }
+          return r.fulfill({ json: makeDemoPromisesPayload() });
+        }),
+        url,
+      });
+
+      const notice = page.locator(".tl-notice");
+      await notice.waitFor({ state: "visible", timeout: 20_000 });
+      assert.match(await notice.innerText(), /could not load/i);
+      await notice.getByRole("button", { name: "Retry" }).click();
+      await notice.waitFor({ state: "hidden", timeout: 20_000 });
+      assert.equal(calls, 2);
+      await page.getByTestId("pv-switch").waitFor({ state: "visible", timeout: 20_000 });
       await context.close();
     }
   });

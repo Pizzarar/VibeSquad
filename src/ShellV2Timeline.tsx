@@ -408,9 +408,25 @@ function useTimelinePromises(projectId: string) {
       setEntry({ projectId, state: { kind: "absent" } });
       return;
     }
-    setEntry({ projectId, state: { kind: "loading", slow: false } });
+    setEntry(prev =>
+      prev.projectId === projectId && prev.state.kind === "ok" && prev.state.promises.length > 0
+        ? prev
+        : { projectId, state: { kind: "loading", slow: false } },
+    );
     let current = true;
     let revision = 0;
+    let activeController: AbortController | null = null;
+    let activeTimeout: number | undefined;
+    const abortActive = () => {
+      if (activeTimeout !== undefined) {
+        window.clearTimeout(activeTimeout);
+        activeTimeout = undefined;
+      }
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
+    };
     const slowTimer = window.setTimeout(() => {
       if (current) {
         setEntry(prev =>
@@ -423,9 +439,17 @@ function useTimelinePromises(projectId: string) {
 
     const load = async () => {
       const at = ++revision;
+      abortActive();
+      const controller = new AbortController();
+      activeController = controller;
+      let timedOut = false;
+      activeTimeout = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, FIRST_LOAD_MS);
       try {
         const url = `${TIMELINE_PROMISES_PATH}?team=${encodeURIComponent(projectId)}`;
-        const response = await fetch(url, { cache: "no-store" });
+        const response = await fetch(url, { cache: "no-store", signal: controller.signal });
         const bodyText = await response.text();
         const parsed = parseTimelinePromisesResponse(
           response.status,
@@ -447,12 +471,22 @@ function useTimelinePromises(projectId: string) {
         }
       } catch {
         if (!current || at !== revision) return;
+        if (controller.signal.aborted && !timedOut) return;
         window.clearTimeout(slowTimer);
+        const message = timedOut ? "Could not load promises (timed out)." : "Could not load promises.";
         setEntry(prev =>
           prev.projectId === projectId && prev.state.kind === "ok" && prev.state.promises.length > 0
-            ? { projectId, state: { ...prev.state, refreshError: "Could not load promises." } }
-            : { projectId, state: { kind: "error", message: "Could not load promises." } },
+            ? { projectId, state: { ...prev.state, refreshError: message } }
+            : { projectId, state: { kind: "error", message } },
         );
+      } finally {
+        if (activeController === controller) {
+          if (activeTimeout !== undefined) {
+            window.clearTimeout(activeTimeout);
+            activeTimeout = undefined;
+          }
+          activeController = null;
+        }
       }
     };
 
@@ -464,6 +498,7 @@ function useTimelinePromises(projectId: string) {
     window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     return () => {
       current = false;
+      abortActive();
       window.clearTimeout(slowTimer);
       window.clearInterval(timer);
       stopListening();
@@ -1087,10 +1122,15 @@ export function ShellV2Timeline({ project }: { project: string }) {
     else openDecideAt();
   };
 
-  // L2: During the initial load, show a quiet placeholder (no Timeline flash and no Map flash).
+  // L2: During the initial load, show a quiet placeholder (no Timeline flash and no Map flash) while keeping the view switch reachable (H1).
   if (promiseViewMode !== "timeline" && promisesFeed.state.kind === "loading") {
     return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view={finalMock ? "final-mock" : undefined}>
-      <TimelinePromisePlaceholder projectName={view?.team.name ?? ""} slow={promisesFeed.state.slow} />
+      <TimelinePromisePlaceholder
+        projectName={view?.team.name ?? ""}
+        slow={promisesFeed.state.slow}
+        mode={promiseViewMode === "donut" ? "donut" : "map"}
+        onModeChange={choosePromiseView}
+      />
       {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
     </section>;
   }
@@ -1190,9 +1230,9 @@ export function ShellV2Timeline({ project }: { project: string }) {
       </div>
     </header>
 
-    {(scheduler.error || pending.error || previewHits.error) && <div className="tl-notice" role="alert">
-      {scheduler.error && <span>Promise progress could not refresh.</span>}{pending.error && <span>Proposals could not refresh.</span>}{previewHits.error && <span>Preview hits could not refresh.</span>}
-      <button type="button" onClick={() => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); }}>Retry</button>
+    {(scheduler.error || pending.error || previewHits.error || promiseError) && <div className="tl-notice" role="alert">
+      {scheduler.error && <span>Promise progress could not refresh.</span>}{pending.error && <span>Proposals could not refresh.</span>}{previewHits.error && <span>Preview hits could not refresh.</span>}{promiseError && <span>{promiseError}</span>}
+      <button type="button" onClick={retryAll}>Retry</button>
     </div>}
 
     <div className="tl-work">
