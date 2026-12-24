@@ -2,6 +2,7 @@
 // a restart that request fired (or one started after it was requested) finishes it. Fixtures are the real 12-12 records
 // (~/.vibesquad restart-2026-12-12T20-21-49-450Z.json for rr-45a3, restart-2026-12-12T20-33-00-364Z.json for rr-dd6c,
 // restart-request.json current + history) trimmed to the fields the watcher reads.
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
