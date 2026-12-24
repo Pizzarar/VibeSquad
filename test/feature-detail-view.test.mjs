@@ -1098,6 +1098,9 @@ test("Feature page: hold-up links and actions work, Esc goes back, a failed refr
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByTestId("fd-back").click(); // opened by link: Back falls to the Timeline
+    // w-stalled has no named feature, so Calm mode keeps it behind the unmatched count.
+    const unmatched = page.getByTestId("fg-kpi-unmatched");
+    if (await unmatched.count()) await unmatched.click();
     await page.locator(`.fg-row[data-rows*='"work:w-stalled"']`).click();
     await page.getByTestId("fg-open-feature").click();
     await page.getByTestId("fd-ask-what").click();

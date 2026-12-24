@@ -1,0 +1,229 @@
+// Calm Timeline rules (pure, zero React). Keeps the default Timeline screen quiet on messy days:
+//   - Only named features (or owner decisions) get rows; unmatched work sits behind a count in the top strip.
+//   - Job ids and slugs never appear as feature rows.
+//   - An owner decision always shows, even without a feature name, titled with the decision itself.
+//   - At most CALM_MAX_ROWS (5) features on the first screen, waiting first, then moving.
+//   - A feature with both moving and frozen pieces stays in moving, reporting its frozen piece count.
+//   - A one-piece feature renders its name and a state word (no full-width bar, no "0 of 1 built").
+import { ownerText } from "./featureTimelineLogic.ts";
+import type { FeatureGroup, FeatureGroupCategory, FeatureGroups, PieceState } from "./featureGroups.ts";
+
+export const CALM_MAX_ROWS = 5;
+
+export type CalmFilter = FeatureGroupCategory | "unmatched" | "live";
+
+export type CalmRowMeta = {
+  askText?: string | null;
+  reason?: string | null;
+};
+
+export type CalmGroup = FeatureGroup & {
+  calmCategory: FeatureGroupCategory;
+  frozenCount: number;
+  named: boolean;
+  isDecision: boolean;
+  singlePiece: boolean;
+  displayTitle: string;
+};
+
+export type CalmTimeline = {
+  /** Named features plus any owner decisions (whether named or not), ordered waiting -> moving -> frozen -> builtNotLive -> planned. */
+  features: CalmGroup[];
+  /** Work with no named feature (or a job id / slug) that is not waiting on the owner. */
+  unmatched: CalmGroup[];
+  /** Live features, kept reachable from the top strip instead of a fold line. */
+  live: CalmGroup[];
+  /** Counts for the 5 top strip buckets, computed over `features` using calmCategory. */
+  counts: { moving: number; frozen: number; waiting: number; builtNotLive: number; planned: number };
+  /** Total pieces across named features + decisions. */
+  pieceTotal: number;
+  /** Count of named (non-decision-only) features for header text. */
+  namedCount: number;
+};
+
+const GENERIC_TITLES = new Set(["unnamed work", "queued work", "question for you", "needs you", "no reason recorded"]);
+
+/** True when a title reads like a job id, ticket number, branch slug, or agent name rather than a product feature. */
+export function isJobSlug(raw: string): boolean {
+  const t = raw.trim();
+  if (!t) return true;
+  if (GENERIC_TITLES.has(t.toLowerCase())) return true;
+  // Opaque agent/unit/record prefixes ("rn-123", "work-42", "hub-walk-fixes", "prop-abc").
+  if (/^(?:rn|work|wrk|wk|run|agent|promise|proposal|unit|idea|prop|bug|fix|task|chore|feat|hub|desk|ui|art|mod|stu|vs)[-_:/]/i.test(t)) return true;
+  // Slug prefix followed by colon ("wave-bind-epoch: redesign...").
+  if (/^[a-z0-9]+(?:-[a-z0-9]+)+:/i.test(t)) return true;
+  // Single-token kebab/snake/dot/slash slug ("clean-chat-column", "foo_bar", "a/b").
+  if (!/\s/.test(t) && (/[_-]/.test(t) || /[\\/]/.test(t) || /^[A-Za-z]+\d+$/.test(t) || /^[0-9a-f]{7,40}$/i.test(t))) return true;
+  // Starts with a ticket/issue number ("3109 lead guard", "56 default", "#123 fix").
+  if (/^#?\d{2,}\b/.test(t)) return true;
+  // Short ticket/queue code in a 1-2 word job title ("Quiet q1", "Step 2", "Item p3").
+  const words = t.split(/\s+/);
+  if (words.length <= 2 && /\b[qrlps]\d+\b/i.test(t)) return true;
+  // Mostly lowercase abbreviated label with a bare trailing digit ("foo 2", "check 1").
+  if (words.length === 2 && /^\d+$/.test(words[1])) return true;
+  return false;
+}
+
+const isGenericDecisionText = (raw: string): boolean => {
+  const t = raw.trim().toLowerCase();
+  return !t || GENERIC_TITLES.has(t) || t === "waiting on you" || t === "on hold" || t === "blocked";
+};
+
+function clipDecision(raw: string, max = 80): string {
+  const cleaned = ownerText(raw).replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  const capped = cleaned.length > max
+    ? `${cleaned.slice(0, max - 1).replace(/\s+\S*$/, "").replace(/[\s,;:.\-–—]+$/, "") || cleaned.slice(0, max - 1).trimEnd()}…`
+    : cleaned;
+  return capped.charAt(0).toUpperCase() + capped.slice(1);
+}
+
+/** Calm category: moving beats frozen so a feature with both moving and frozen pieces stays in moving. */
+export function calmCategory(group: Pick<FeatureGroup, "pieces">): FeatureGroupCategory {
+  const has = (...s: PieceState[]) => group.pieces.some(p => s.includes(p.state));
+  if (has("waiting")) return "waiting";
+  if (has("building", "checking")) return "moving";
+  if (has("frozen", "neverStarted")) return "frozen";
+  return group.pieces.length > 0 && group.pieces.every(p => p.state === "built" || p.state === "live") ? "builtNotLive" : "planned";
+}
+
+export function frozenPieceCount(group: Pick<FeatureGroup, "pieces">): number {
+  return group.pieces.filter(p => p.state === "frozen" || p.state === "neverStarted").length;
+}
+
+export function isNamedFeatureGroup(group: Pick<FeatureGroup, "groupedBy" | "title">): boolean {
+  return (group.groupedBy === "promise" || group.groupedBy === "feature") && !isJobSlug(group.title);
+}
+
+/** Title for an owner decision that has no feature name: the decision itself. */
+export function decisionTitleOf(group: FeatureGroup, rowMeta?: (key: string | null) => CalmRowMeta | undefined): string {
+  const waitingPieces = group.pieces.filter(p => p.state === "waiting");
+  for (const p of waitingPieces) {
+    for (const item of p.actionableItems) {
+      const text = clipDecision(item.text);
+      if (text && !isGenericDecisionText(text)) return text;
+    }
+    const meta = rowMeta?.(p.rowKey);
+    const ask = clipDecision(meta?.askText ?? "");
+    if (ask && !isGenericDecisionText(ask)) return ask;
+    const reason = clipDecision(meta?.reason ?? "");
+    if (reason && !isGenericDecisionText(reason)) return reason;
+  }
+  const fallback = clipDecision(group.title);
+  return fallback && !isGenericDecisionText(fallback) ? fallback : "Decision waiting on you";
+}
+
+function toCalmGroup(group: FeatureGroup, rowMeta?: (key: string | null) => CalmRowMeta | undefined): CalmGroup {
+  const isDecision = group.pieces.some(p => p.state === "waiting");
+  const named = isNamedFeatureGroup(group);
+  const category = calmCategory(group);
+  return {
+    ...group,
+    calmCategory: category,
+    frozenCount: frozenPieceCount(group),
+    named,
+    isDecision,
+    singlePiece: group.pieces.length === 1,
+    displayTitle: isDecision && !named ? decisionTitleOf(group, rowMeta) : group.title,
+  };
+}
+
+const CALM_TIER: Record<FeatureGroupCategory, number> = {
+  waiting: 0,
+  moving: 1,
+  frozen: 2,
+  builtNotLive: 3,
+  planned: 4,
+};
+
+/** Transform grouped features into the calm Timeline model. */
+export function buildCalmTimeline(
+  grouped: FeatureGroups,
+  rowMeta?: (key: string | null) => CalmRowMeta | undefined,
+): CalmTimeline {
+  const features: CalmGroup[] = [];
+  const unmatched: CalmGroup[] = [];
+
+  for (const raw of grouped.groups) {
+    const g = toCalmGroup(raw, rowMeta);
+    if (g.named || g.isDecision) features.push(g);
+    else unmatched.push(g);
+  }
+
+  features.sort((a, b) => {
+    const dt = CALM_TIER[a.calmCategory] - CALM_TIER[b.calmCategory];
+    if (dt !== 0) return dt;
+    // Unnamed decisions rise above waiting features only if both are waiting; otherwise alphabetical keeps refreshes calm.
+    return a.displayTitle.localeCompare(b.displayTitle, "en") || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  });
+
+  const live = grouped.live.map(raw => toCalmGroup(raw, rowMeta));
+  const count = (cat: FeatureGroupCategory) => features.filter(g => g.calmCategory === cat).length;
+  return {
+    features,
+    unmatched,
+    live,
+    counts: {
+      moving: count("moving"),
+      frozen: count("frozen"),
+      waiting: count("waiting"),
+      builtNotLive: count("builtNotLive"),
+      planned: count("planned"),
+    },
+    pieceTotal: features.reduce((sum, g) => sum + g.pieces.length, 0),
+    namedCount: features.length,
+  };
+}
+
+/**
+ * Select the rows to show in Calm mode.
+ *   - No filter (default): waiting first, then moving, capped at min(CALM_MAX_ROWS, fit). A selected feature stays in view.
+ *   - Any filter ("moving" | "frozen" | "waiting" | "builtNotLive" | "planned" | "unmatched" | "live"): that bucket's rows.
+ */
+export function selectCalmRows(
+  model: CalmTimeline,
+  filter: CalmFilter | null,
+  fit: number,
+  selectedKey: string | null = null,
+): CalmGroup[] {
+  if (filter === "unmatched") return model.unmatched;
+  if (filter === "live") return model.live;
+  if (filter !== null) return model.features.filter(g => g.calmCategory === filter);
+
+  const candidates = model.features.filter(g => g.calmCategory === "waiting" || g.calmCategory === "moving");
+  const cap = Math.min(CALM_MAX_ROWS, Math.max(0, fit));
+  if (cap === 0 || candidates.length === 0) return [];
+  if (candidates.length <= cap) return candidates;
+  const at = selectedKey === null ? -1 : candidates.findIndex(g => g.key === selectedKey);
+  if (at >= cap) return [...candidates.slice(0, cap - 1), candidates[at]];
+  return candidates.slice(0, cap);
+}
+
+/** Calm state word for a single-piece feature row (never "0 of 1 built"). */
+export function calmSingleStateWord(state: PieceState): string {
+  switch (state) {
+    case "built": return "Built, not live";
+    case "checking": return "Checking";
+    case "building": return "Building";
+    case "idle": return "Idle";
+    case "notStarted": return "Not started";
+    case "neverStarted": return "Never started";
+    case "frozen": return "Frozen";
+    case "waiting": return "Waiting on you";
+    case "live": return "Live";
+  }
+}
+
+/** Pure calm-mode summary for bottom panels: empty panels are not drawn. */
+export function calmBottomPanels(opts: {
+  hasSelected: boolean;
+  missingCount: number;
+  inboxLoaded: boolean;
+  ideasFailed: boolean;
+  openIdeasCount: number;
+}): { showSelected: boolean; showMissing: boolean; showIdeas: boolean; showFooter: boolean } {
+  const showSelected = opts.hasSelected;
+  const showMissing = opts.missingCount > 0;
+  const showIdeas = (opts.inboxLoaded && opts.openIdeasCount > 0) || (!opts.inboxLoaded && opts.ideasFailed);
+  return { showSelected, showMissing, showIdeas, showFooter: showSelected || showMissing || showIdeas };
+}
