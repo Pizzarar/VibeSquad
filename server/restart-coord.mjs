@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { toAgent } from "./backend/runner-backend.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
-import { effectiveAgentRole, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner } from "./identity.mjs";
+import { effectiveAgentRole, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { shellCmdTail } from "../runner/background.mjs";
 import { maskCommandSecrets } from "../runner/mask-cmd.mjs";
