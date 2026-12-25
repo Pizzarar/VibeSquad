@@ -61,31 +61,81 @@ export function resetPending(): void {
 const CLOCK_SKEW_MS = 5000;
 /** Timeline.tsx fetches the newest 60 entries; a full window is the only one that can have scrolled a message out. */
 const TAIL_WINDOW = 60;
+/** Upper bound for scanning past a prepended `# Context chips ` block (CHIPS_MAX_CHARS=6000 plus saved-reply margin). */
+const CHIPS_PREFIX_BOUND = 6500;
+const SYNTHETIC_DIVIDERS = new Set(["handoff_pickup", "provider_switch", "timeline_gap"]);
+
+const isSyntheticDivider = (e: Ent): boolean => SYNTHETIC_DIVIDERS.has(String(e.item?.type ?? ""));
+
+const isOwnerUserEntry = (e: Ent): boolean => {
+  const it = e.item;
+  if (!it || it.type !== "user_message") return false;
+  if (it.owner === false || it.serverPing === true || it.resume === true) return false;
+  if (typeof it.senderId === "string" && it.senderId) return false;
+  if (typeof it.origin === "string" && it.origin) return false;
+  return true;
+};
+
+const hasOtherClientId = (e: Ent, p: PendingSend): boolean =>
+  typeof e.item?.clientMsgId === "string" && e.item.clientMsgId.length > 0 && e.item.clientMsgId !== p.clientMsgId;
+
+/** Exact trimmed match, or matching the trailing owner text after a legacy `# Context chips ` preamble. */
+function matchesEntryText(raw: string, want: string): boolean {
+  if (raw.trim() === want) return true;
+  if (!raw.startsWith("# Context chips ")) return false;
+  let pos = 0;
+  const limit = Math.min(raw.length, CHIPS_PREFIX_BOUND);
+  while (pos < limit) {
+    const idx = raw.indexOf("\n\n", pos);
+    if (idx === -1 || idx > limit) break;
+    if (raw.slice(idx + 2).trim() === want) return true;
+    pos = idx + 2;
+  }
+  return false;
+}
 
 export type Match = { id: string; agentId: string; seq: number | null };
 
 /**
- * Pass 1 matches exact text for pending sends first, then for failed sends with a late echo.
+ * Pass 0 matches exact `clientMsgId` (authoritative even across server restarts before ack, missing baselineSeq, or rewritten text).
+ * Pass 1 matches exact text (or trailing text after legacy context chips) for entries without a different `clientMsgId`, pending before failed.
  * Pass 2 gives a delivered pending send the oldest unclaimed user_message past its baseline (e.g. text rewritten by a hook).
  * Pass 2 works in send order until an earlier pending send for the agent goes unmatched.
  */
 export function reconcile(pending: PendingSend[], entries: Ent[]): Match[] {
   const used = new Set<number>();
   const hits = new Map<string, Match>();
-  const firstSeq = entries.reduce<number | null>((m, e) => (e.seqStart != null && (m === null || e.seqStart < m) ? e.seqStart : m), null);
+  let firstSeq: number | null = null;
+  let realEntryCount = 0;
+  for (const e of entries) {
+    if (isSyntheticDivider(e)) continue;
+    realEntryCount++;
+    if (e.seqStart != null && e.seqStart >= 0 && (firstSeq === null || e.seqStart < firstSeq)) firstSeq = e.seqStart;
+  }
   const take = (p: PendingSend, i: number) => {
     used.add(i);
     hits.set(p.id, { id: p.id, agentId: p.agentId, seq: entries[i].seqStart ?? null });
   };
-  const exactMatchOrder = [
+  const matchOrder = [
     ...pending.filter((p) => p.state === "pending"),
     ...pending.filter((p) => p.state === "failed"),
   ];
-  for (const p of exactMatchOrder) {
+  for (const p of matchOrder) {
+    if (!p.clientMsgId) continue;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (used.has(i) || !isOwnerUserEntry(e) || e.item.clientMsgId !== p.clientMsgId) continue;
+      take(p, i);
+      break;
+    }
+  }
+  for (const p of matchOrder) {
+    if (hits.has(p.id)) continue;
     const want = p.text.trim();
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i];
-      if (used.has(i) || e.item?.type !== "user_message" || String(e.item.text ?? "").trim() !== want) continue;
+      if (used.has(i) || !isOwnerUserEntry(e) || hasOtherClientId(e, p)) continue;
+      if (!matchesEntryText(String(e.item.text ?? ""), want)) continue;
       if (e.seqStart != null && p.baselineSeq != null && e.seqStart <= p.baselineSeq) continue;
       const t = e.timestamp ? Date.parse(e.timestamp) : NaN;
       if (!Number.isNaN(t) && t < p.at - CLOCK_SKEW_MS) continue;
@@ -99,13 +149,13 @@ export function reconcile(pending: PendingSend[], entries: Ent[]): Match[] {
     if (!blocked.has(p.agentId) && p.delivered && p.baselineSeq != null) {
       for (let i = 0; i < entries.length; i++) {
         const e = entries[i];
-        if (!used.has(i) && e.item?.type === "user_message" && e.seqStart != null && e.seqStart > p.baselineSeq) {
+        if (!used.has(i) && isOwnerUserEntry(e) && !hasOtherClientId(e, p) && e.seqStart != null && e.seqStart > p.baselineSeq) {
           take(p, i);
           break;
         }
       }
       // The tail window now starts after the baseline: the message landed and scrolled out of the window.
-      if (!hits.has(p.id) && entries.length >= TAIL_WINDOW && firstSeq !== null && firstSeq > p.baselineSeq) {
+      if (!hits.has(p.id) && realEntryCount >= TAIL_WINDOW && firstSeq !== null && firstSeq > p.baselineSeq) {
         hits.set(p.id, { id: p.id, agentId: p.agentId, seq: null });
       }
     }

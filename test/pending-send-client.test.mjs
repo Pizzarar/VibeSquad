@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
-import { addPending, dropMatched, failPending, getPending, noteAgentSeq, reconcile, resetPending } from "../src/pendingSend.ts";
+import { addPending, dropMatched, failPending, getPending, markDelivered, noteAgentSeq, reconcile, resetPending } from "../src/pendingSend.ts";
 
 test("a late timeline echo removes a failed optimistic bubble", () => {
   resetPending();
@@ -133,4 +133,119 @@ test("fallback ids distinguish sends created at the same time", (t) => {
   const second = addPending("fallback", "same text", 10_000);
   assert.notEqual(first, second);
   assert.deepEqual(getPending().map((pending) => pending.clientMsgId), [first, second]);
+});
+
+test("restart before ack + reconnect clears ghost bubbles by clientMsgId (even with chip-prefixed text and null baselineSeq)", () => {
+  resetPending();
+  const agent = "rn-hub73";
+  // No noteAgentSeq yet (right after handoff): baselineSeq is null, delivered is false (ack lost in server restart).
+  const p1 = addPending(agent, "will it need a new install?\n\nAnywy release 0.5", 10_000);
+  const p2 = addPending(agent, "yeye", 11_000);
+  assert.equal(getPending()[0].baselineSeq, null);
+  assert.equal(getPending()[0].delivered, false);
+
+  const chipWrapped = (body, clientMsgId, seqStart) => ({
+    seqStart,
+    item: {
+      type: "user_message",
+      owner: true,
+      clientMsgId,
+      text: `# Context chips (vibesquad, from vs records; capped 6000 chars)\n\n## Active work\n- none\n\n${body}`,
+    },
+    timestamp: new Date(9_000 + seqStart).toISOString(),
+  });
+  const divider = { item: { type: "handoff_pickup", label: "Overlord picked up where it left off", agentId: agent }, seqStart: -1, sourceAgentId: agent };
+  const entries = [
+    divider,
+    chipWrapped("will it need a new install?\n\nAnywy release 0.5", p1, 1),
+    chipWrapped("yeye", p2, 5),
+  ];
+
+  const matches = reconcile(getPending(), entries);
+  assert.deepEqual(matches.map((m) => m.id), [p1, p2]);
+  dropMatched(matches);
+  assert.deepEqual(getPending(), []);
+});
+
+test("two identical texts sent on purpose stay distinct by clientMsgId; an undelivered twin stays visible", () => {
+  resetPending();
+  const agent = "rn-twin";
+  noteAgentSeq(agent, 20);
+  const first = addPending(agent, "yeye", 10_000);
+  const second = addPending(agent, "yeye", 10_500);
+  const entryFor = (clientMsgId, seqStart) => ({
+    seqStart,
+    item: { type: "user_message", owner: true, clientMsgId, text: "yeye" },
+    timestamp: new Date(10_000 + seqStart).toISOString(),
+  });
+
+  // Only the second message landed: first stays visible as unsent.
+  const onlySecond = reconcile(getPending(), [entryFor(second, 21)]);
+  assert.deepEqual(onlySecond.map((m) => m.id), [second]);
+  dropMatched(onlySecond);
+  assert.deepEqual(getPending().map((p) => p.id), [first]);
+
+  // Now simulate both sent and both arriving: both match their own entries (two distinct messages).
+  const third = addPending(agent, "yeye", 11_000);
+  const both = reconcile(getPending(), [entryFor(first, 22), entryFor(third, 23)]);
+  assert.deepEqual(both.map((m) => m.id), [first, third]);
+  dropMatched(both);
+  assert.deepEqual(getPending(), []);
+});
+
+test("truly undelivered message stays visible and cannot be cleared by another message's clientMsgId or agent traffic", () => {
+  resetPending();
+  const agent = "rn-unsent";
+  noteAgentSeq(agent, 30);
+  const unsent = addPending(agent, "yeye", 10_000);
+  const otherOwnerMsg = {
+    seqStart: 31,
+    item: { type: "user_message", owner: true, clientMsgId: "other-tab-id", text: "yeye" },
+    timestamp: new Date(10_100).toISOString(),
+  };
+  const collidingAgentMsg = {
+    seqStart: 32,
+    item: { type: "user_message", owner: false, senderId: "rn-worker", clientMsgId: unsent, text: "yeye" },
+    timestamp: new Date(10_200).toISOString(),
+  };
+  assert.deepEqual(reconcile(getPending(), [otherOwnerMsg, collidingAgentMsg]), []);
+  assert.equal(getPending().length, 1);
+
+  // Even a full 60-entry tail scrolled past baseline must not clear an undelivered bubble.
+  const tail = Array.from({ length: 60 }, (_, i) => ({ item: { type: "assistant_message", text: "x" }, seqStart: 100 + i }));
+  assert.deepEqual(reconcile(getPending(), tail), []);
+});
+
+test("legacy # Context chips entry without clientMsgId still matches multi-paragraph owner text", () => {
+  resetPending();
+  const agent = "rn-legacy";
+  const body = "first paragraph\n\nsecond paragraph";
+  const id = addPending(agent, body, 10_000);
+  const legacyEntry = {
+    seqStart: 4,
+    item: {
+      type: "user_message",
+      owner: true,
+      text: `# Context chips (vibesquad, from vs records; capped 6000 chars)\n\n## Active work\n- none\n\n${body}`,
+    },
+    timestamp: new Date(10_200).toISOString(),
+  };
+  const matches = reconcile(getPending(), [legacyEntry]);
+  assert.deepEqual(matches.map((m) => m.id), [id]);
+  dropMatched(matches);
+  assert.deepEqual(getPending(), []);
+});
+
+test("handoff_pickup divider (seqStart: -1) does not disable Pass 2 tail scroll-out clearing", () => {
+  resetPending();
+  const agent = "rn-handoff-tail";
+  noteAgentSeq(agent, 50);
+  const id = addPending(agent, "original", 10_000);
+  const divider = { item: { type: "handoff_pickup", label: "Overlord picked up where it left off", agentId: agent }, seqStart: -1, sourceAgentId: agent };
+  const tail = Array.from({ length: 60 }, (_, i) => ({ item: { type: "assistant_message", text: "x" }, seqStart: 100 + i }));
+  // Undelivered stays visible.
+  assert.deepEqual(reconcile(getPending(), [divider, ...tail]), []);
+  // Delivered clears even with the synthetic divider present.
+  markDelivered(id);
+  assert.deepEqual(reconcile(getPending(), [divider, ...tail]).map((m) => m.id), [id]);
 });

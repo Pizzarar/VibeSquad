@@ -17,7 +17,7 @@ import { createAcpAdapter } from "../runner/adapters/acp.mjs";
 import { LogStore, redactSecrets } from "../runner/log.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, authHeadersFor } from "../server/backend/runner-client.mjs";
 import * as runnerClientModule from "../server/backend/runner-client.mjs";
-import { RunnerBackend, VS_SERVER_SPAWN_TIMEOUT_MS, spawnViaVsServer } from "../server/backend/runner-backend.mjs";
+import { RunnerBackend, VS_SERVER_SPAWN_TIMEOUT_MS, spawnViaVsServer, toTimeline } from "../server/backend/runner-backend.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
 import { checkPoolBudget } from "../server/provider-budget.mjs";
 import http from "node:http";
@@ -1108,6 +1108,33 @@ test("clientMsgId receipts expire from the original send and are scoped to the s
     now = 600_000;
     assert.equal((await s.call("admin", "POST", route, msg)).status, 202);
     assert.equal(inputCount(), 3);
+  } finally {
+    await s.stop();
+  }
+});
+
+test("clientMsgId is persisted on input events and projected onto user_message timeline entries", async () => {
+  const s = await squad();
+  try {
+    const id = s.ids.worker;
+    const route = `/agents/${id}/input`;
+    assert.equal((await s.call("admin", "POST", route, { text: "first", clientMsgId: "cid-1", owner: true })).status, 202);
+    // Retried POST with the same clientMsgId dedupes and leaves exactly one entry.
+    assert.equal((await s.call("admin", "POST", route, { text: "first", clientMsgId: "cid-1", owner: true })).status, 202);
+    // Distinct clientMsgId with identical text produces a second distinct entry.
+    assert.equal((await s.call("admin", "POST", route, { text: "first", clientMsgId: "cid-2", owner: true })).status, 202);
+    // Invalid clientMsgId is not persisted.
+    assert.equal((await s.call("admin", "POST", route, { text: "bad-id", clientMsgId: "bad\nid", owner: true })).status, 202);
+
+    const userEntries = toTimeline(s.runner.timeline(id)).filter((e) => e.item?.type === "user_message");
+    assert.deepEqual(
+      userEntries.map((e) => ({ text: e.item.text, clientMsgId: e.item.clientMsgId })),
+      [
+        { text: "first", clientMsgId: "cid-1" },
+        { text: "first", clientMsgId: "cid-2" },
+        { text: "bad-id", clientMsgId: undefined },
+      ],
+    );
   } finally {
     await s.stop();
   }
