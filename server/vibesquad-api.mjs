@@ -3850,8 +3850,20 @@ export function handleDesktopUpdateJson(req, res, rootDir = REPO_ROOT) {
   const { port, meshnetIp, lanIp } = netConfig();
   const lanUsableIp = lanIp && lanCertCoverage(lanIp, meshnetIp).covered ? lanIp : null;
   const reqHost = String(req.headers.host || "").split(":")[0];
-  const ip = reqHost && (reqHost === lanUsableIp || reqHost === meshnetIp) ? reqHost : lanUsableIp || meshnetIp || "127.0.0.1";
+  const remoteHost = reqHost && (reqHost === lanUsableIp || reqHost === meshnetIp) ? reqHost : lanUsableIp || meshnetIp || null;
   const version = readDesktopVersion(rootDir);
+  if (!remoteHost && !(req?.socket && isLocal(req))) {
+    return sendJson(res, 200, {
+      version,
+      notes: "VibeSquad Desktop App (Tauri 2)",
+      pub_date: new Date().toISOString(),
+      available: false,
+      size: 0,
+      url: null,
+      platforms: {},
+    });
+  }
+  const ip = remoteHost || "127.0.0.1";
   const file = resolveDesktopInstallerPath(rootDir);
   const exists = existsSync(file);
   const stat = exists ? statSync(file) : null;

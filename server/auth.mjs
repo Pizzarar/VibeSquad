@@ -1726,7 +1726,7 @@ export async function handlePairStart(req, res, readBody) {
   const tls = getTls();
   const lanCert = lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
   const lanUsableIp = lanIp && lanCert.covered ? lanIp : null;
-  if (!effectiveMeshnetIp && !lanUsableIp) {
+  const noDirectPair503 = () => {
     const why = lanCert.reason || "No home network or Meshnet address was detected (check Wi-Fi/Ethernet or NordVPN Meshnet).";
     return sendJson(res, 503, {
       error: `Phone pairing isn't available right now. ${why}`,
@@ -1735,19 +1735,31 @@ export async function handlePairStart(req, res, readBody) {
       lanCertReason: lanCert.reason,
       lanCertOldIp: lanCert.oldIp,
     });
+  };
+  // E5 §7 item 8: only refuse 503 when neither direct pairing nor a running relay can carry the code.
+  // Probe before createPairCode so a 503 never mints a live code or fires pairCodeMintedListeners.
+  if (!effectiveMeshnetIp && !lanUsableIp && !relayPairingFor("000000")) {
+    const minterId = minter?.id ?? null;
+    for (const [c, v] of codes) if (v.mintedBy === minterId) codes.delete(c);
+    return noDirectPair503();
   }
   const code = createPairCode(CODE_TTL_MS, minter?.id ?? null, scope);
   const expiresAt = codes.get(code).expiresAt;
-  // `fp` (CA SHA-256, hex) lets the Android app pin this PC's VS CA at pairing (see src-tauri/android/VsTrust.kt).
-  const fpQuery = pairFpQuery();
-  // idea-69: pair by the Meshnet IP first (its CA survives LAN-IP changes), never by host name; LAN IP only as fallback.
-  const pairHost = effectiveMeshnetIp || lanUsableIp;
-  const pairUrl = `https://${pairHost}:${port}/pair?code=${code}${fpQuery}`;
-  const pairIpUrl = `https://${effectiveMeshnetIp || lanUsableIp}:${port}/pair?code=${code}${fpQuery}`;
-  const lanPairUrl = lanUsableIp ? `https://${lanUsableIp}:${port}/pair?code=${code}${fpQuery}` : null;
   // E5 §7 item 8: the same one-time code also redeems inside the E2EE relay channel, so the dialog can show a relay
   // link/QR whenever the relay is running (the fragment carries the code; the server never sees it in a URL).
   const relayOffer = relayPairingFor(code);
+  if (!effectiveMeshnetIp && !lanUsableIp && !relayOffer) {
+    codes.delete(code);
+    return noDirectPair503();
+  }
+  // `fp` (CA SHA-256, hex) lets the Android app pin this PC's VS CA at pairing (see src-tauri/android/VsTrust.kt).
+  const fpQuery = pairFpQuery();
+  // idea-69: pair by the Meshnet IP first (its CA survives LAN-IP changes), never by host name; LAN IP only as fallback.
+  const pairHost = effectiveMeshnetIp || lanUsableIp || null;
+  const pairUrl = pairHost ? `https://${pairHost}:${port}/pair?code=${code}${fpQuery}` : null;
+  const pairIpUrl = pairHost ? `https://${pairHost}:${port}/pair?code=${code}${fpQuery}` : null;
+  const lanPairUrl = lanUsableIp ? `https://${lanUsableIp}:${port}/pair?code=${code}${fpQuery}` : null;
+  const caHttpUrl = effectiveMeshnetIp ? `http://${effectiveMeshnetIp}:${port}/ca.crt` : null;
   sendJson(res, 200, {
     code,
     relay: relayOffer ? { ...relayOffer, qrSvg: await qrSvg(relayOffer.link) } : null,
@@ -1763,7 +1775,7 @@ export async function handlePairStart(req, res, readBody) {
     lanAndroidApkUrl: apkHttpsUrl(lanUsableIp, port),
     lanPairUrl,
     lanQrSvg: lanPairUrl ? await qrSvg(lanPairUrl) : null,
-    caHttpUrl: `http://${effectiveMeshnetIp}:${port}/ca.crt`,
+    caHttpUrl,
     desktopSetupHttpUrl: installerHttpsUrl(effectiveMeshnetIp, port),
     androidApkHttpUrl: apkHttpsUrl(effectiveMeshnetIp, port),
     androidApkAvailable: isAndroidApkBuilt(),
@@ -1777,8 +1789,8 @@ export async function handlePairStart(req, res, readBody) {
     mintedByDeviceId: minter?.id ?? null,
     role: scope.role,
     allowedTeams: scope.allowedTeams,
-    qrSvg: await qrSvg(pairUrl),
-    qrSvgIp: await qrSvg(pairIpUrl),
+    qrSvg: pairUrl ? await qrSvg(pairUrl) : null,
+    qrSvgIp: pairIpUrl ? await qrSvg(pairIpUrl) : null,
   });
 }
 
