@@ -925,6 +925,12 @@ test("P2 item 1: Try list keeps scroll place and restores focus on Back button, 
     await page.waitForFunction(() => true);
     for (let i = 0; i < 50 && !refreshRequested; i++) await page.waitForTimeout(20);
     assert.equal(refreshRequested, true, "delayed refresh should be in flight");
+    // Refresh sits at the top of the list so tapping it scrolls to 0; return to scrollBefore before tapping card 6.
+    const scrollBeforeRemoved = await list.evaluate(el => {
+      el.querySelector('[data-try-key="pv_scroll06"]')?.scrollIntoView({ block: "center" });
+      return el.scrollTop;
+    });
+    assert.ok(Math.abs(scrollBeforeRemoved - scrollBefore) <= 2, `re-centered card 6 moved: before=${scrollBefore}, got=${scrollBeforeRemoved}`);
     await card6.getByRole("button", { name: "Try Build 6 preview" }).tap();
     await viewer.waitFor();
     releaseDelayedRefresh();

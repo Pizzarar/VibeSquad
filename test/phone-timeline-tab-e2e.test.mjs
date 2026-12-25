@@ -147,8 +147,13 @@ async function openRealPhone(openPage, baseUrl, opts = {}) {
     partial = false,
     failSend = false,
     initScript = "",
+    quotaAlerts = [],
+    tripwireAlerts = [],
+    teamsRegistry = REGISTRY,
+    digestPayload = null,
+    agentsPayload = null,
   } = opts;
-  const agents = makeAgents(status);
+  const agents = agentsPayload ?? makeAgents(status);
   const promisesPayload = makePromisesPayload();
   const opened = await openPage({
     url: `${baseUrl}${routePath}`,
@@ -156,11 +161,11 @@ async function openRealPhone(openPage, baseUrl, opts = {}) {
     contextOptions: { viewport, hasTouch: true, isMobile: true, colorScheme: "dark", userAgent: ANDROID_UA },
     routeHandlers: [
       ["**/__fixture/preview.html", r => r.fulfill({ contentType: "text/html", body: "<!doctype html><body>Preview</body>" })],
-      ["**/api/teams", r => r.fulfill({ json: REGISTRY })],
+      ["**/api/teams", r => r.fulfill({ json: teamsRegistry })],
       ["**/api/auth/status", r => r.fulfill({ json: { hostLabel: "Home PC", localAccess: "owner", role: "owner", restartRequest: null } })],
       ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } })],
       ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
-      ["**/__vibesquad/providers/quota-alerts", r => r.fulfill({ json: { quotaAlerts: [], tripwireAlerts: [] } })],
+      ["**/__vibesquad/providers/quota-alerts", r => r.fulfill({ json: { quotaAlerts, tripwireAlerts } })],
       ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
       [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
       [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
@@ -168,7 +173,7 @@ async function openRealPhone(openPage, baseUrl, opts = {}) {
       ["**/__vibesquad/proposals/find*", r => r.fulfill({ json: { ok: true, items: [] } })],
       ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
       ["**/__vibesquad/timeline-promises*", r => r.fulfill({ json: promisesPayload })],
-      ["**/__vibesquad/return*", r => r.fulfill({ json: makeDigest(baseUrl, { partial }) })],
+      ["**/__vibesquad/return*", r => r.fulfill({ json: digestPayload ?? makeDigest(baseUrl, { partial }) })],
       [/\/runner\/agents\/([^/]+)\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
       [/\/runner\/agents\/([^/]+)\/input$/, async r => {
         if (failSend) return r.fulfill({ status: 500, json: { error: "Runner offline" } });
@@ -474,6 +479,41 @@ test("Donut is default Timeline view at 390px and 320px, status text is unclippe
       assert.equal(await pv.getByTestId("pv-map-fit").count(), 0, "Full view button hidden on phone");
       assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.promiseView.v1")), "map");
 
+      // Measure every visible row's status text with getBoundingClientRect() on Map's FIRST view
+      await page.evaluate(() => document.fonts?.ready);
+      await page.waitForTimeout(200);
+      const mapStatusCheck = await page.evaluate(() => {
+        const vw = window.innerWidth;
+        const vpRect = document.querySelector("[data-testid='pv-map-viewport']")?.getBoundingClientRect();
+        const rows = [...document.querySelectorAll(".pv-part-status")]
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            return {
+              text: el.textContent?.trim() ?? "",
+              left: Math.round(r.left * 10) / 10,
+              right: Math.round(r.right * 10) / 10,
+              top: Math.round(r.top * 10) / 10,
+              bottom: Math.round(r.bottom * 10) / 10,
+              fitsX: r.left >= -1 && r.right <= vw + 1,
+              inViewportY: Boolean(vpRect && r.bottom > vpRect.top && r.top < vpRect.bottom),
+            };
+          })
+          .filter((row) => row.inViewportY && row.text.length > 0);
+        return {
+          vw,
+          zoomScale: document.querySelector("[data-testid='pv-map-viewport']")?.getAttribute("data-zoom-scale"),
+          zoomX: document.querySelector("[data-testid='pv-map-viewport']")?.getAttribute("data-zoom-x"),
+          visibleCount: rows.length,
+          clipped: rows.filter((row) => !row.fitsX),
+        };
+      });
+      assert.ok(mapStatusCheck.visibleCount > 0, `width=${vp.width}: expected visible Map status rows`);
+      assert.deepEqual(
+        mapStatusCheck.clipped,
+        [],
+        `width=${vp.width}: Map first view clips status text: ${JSON.stringify(mapStatusCheck)}`,
+      );
+
       await page.reload();
       await page.getByTestId("phone-cockpit").waitFor();
       await page.waitForFunction(() => window.__esList?.length > 0);
@@ -485,5 +525,155 @@ test("Donut is default Timeline view at 390px and 320px, status text is unclippe
       assert.equal(await page.getByTestId("promise-view").getAttribute("data-mode"), "map", "Saved Map pick persists");
       await page.close();
     }
+  });
+});
+
+test("popstate guard blocks Decide navigation while __vsPvPartSheet is still set (PhoneCockpit.tsx:346)", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openRealPhone(openPage, baseUrl, { viewport: { width: 390, height: 844 } });
+    await page.locator("#shell-v2-phone-tab-timeline").tap();
+    const pv = page.getByTestId("promise-view");
+    await pv.waitFor();
+
+    // Open a Timeline part sheet so history.state.__vsPvPartSheet is set.
+    const openSheetBtn = pv.locator(".pv-phone-part-card, .pv-phone-open-btn, [data-testid='pv-phone-open-part']").first();
+    await openSheetBtn.waitFor();
+    await openSheetBtn.tap();
+    await page.waitForFunction(() => Boolean(history.state?.__vsPvPartSheet));
+    const sheetToken = await page.evaluate(() => history.state.__vsPvPartSheet);
+
+    // Push a menu layer on top so history.back() triggers a real popstate where __vsPvPartSheet is STILL set.
+    await page.getByTestId("phone-more").tap();
+    await page.waitForFunction(() => Array.isArray(history.state?.__vsPhoneLayers) && history.state.__vsPhoneLayers.length === 1);
+
+    // Dispatch OPEN_DECIDE_EVENT: onOpenDecide calls history.back() and attaches the guarded popstate listener.
+    const urlBefore = page.url();
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("vs:open-decide", { detail: { askId: null } }));
+    });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    await page.waitForTimeout(100);
+
+    // Guard must keep us on Timeline with the sheet open — no Decide or worker navigation.
+    assert.equal(await page.evaluate(() => history.state?.__vsPvPartSheet), sheetToken, "__vsPvPartSheet still set");
+    assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true", "stayed on Timeline tab");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "false", "did not navigate to Needs you/Decide");
+    assert.equal(await page.getByTestId("phone-worker-head").count(), 0, "did not navigate to a worker");
+    assert.equal(page.url(), urlBefore, "URL unchanged");
+    await page.close();
+  });
+});
+
+test("320px limits strip shows reset time or degrades sensibly without overflow", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const resetsAt = new Date(Date.now() + 3 * 3600_000 + 15 * 60_000).toISOString();
+    const { page } = await openRealPhone(openPage, baseUrl, {
+      viewport: { width: 320, height: 640 },
+      quotaAlerts: [
+        { provider: "claude", window: "5h", usedPct: 96, resetsAt },
+        { provider: "codex", window: "weekly", usedPct: 99, resetsAt },
+      ],
+    });
+    const strip = page.getByTestId("phone-quota-strip");
+    await strip.waitFor();
+    const trigger = page.getByTestId("phone-quota-trigger");
+    const metrics = await page.evaluate(() => {
+      const stripEl = document.querySelector("[data-testid='phone-quota-strip']");
+      const triggerEl = document.querySelector("[data-testid='phone-quota-trigger']");
+      const textEl = stripEl?.querySelector(".phone-quota-text");
+      const moreEl = stripEl?.querySelector("[data-testid='phone-quota-more']");
+      const sr = stripEl?.getBoundingClientRect();
+      const tr = triggerEl?.getBoundingClientRect();
+      const mr = moreEl?.getBoundingClientRect();
+      return {
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        stripH: sr?.height ?? 0,
+        triggerRight: tr?.right ?? 999,
+        stripRight: sr?.right ?? 0,
+        text: textEl?.textContent?.trim() ?? "",
+        textOverflow: textEl ? getComputedStyle(textEl).textOverflow : "",
+        aria: triggerEl?.getAttribute("aria-label") ?? "",
+        moreVisible: Boolean(mr && mr.width > 0 && mr.right <= (sr?.right ?? 0) + 1),
+      };
+    });
+    assert.equal(metrics.docOverflow, 0, `320px limits strip caused overflow: ${JSON.stringify(metrics)}`);
+    assert.ok(metrics.stripH > 0 && metrics.stripH <= 80, `unexpected strip height: ${JSON.stringify(metrics)}`);
+    assert.ok(metrics.triggerRight <= metrics.stripRight + 1, `trigger clipped right: ${JSON.stringify(metrics)}`);
+    assert.match(metrics.text, /resets\s+\d+[dhm]/i, `limits strip text should include reset time: ${metrics.text}`);
+    assert.match(metrics.aria, /resets\s+/i, `limits strip aria-label should include reset time: ${metrics.aria}`);
+    assert.equal(metrics.textOverflow, "ellipsis", "limits text should degrade with ellipsis when narrow");
+    assert.equal(metrics.moreVisible, true, "+1 more badge must stay visible at 320px");
+    await page.close();
+  });
+});
+
+test("Home scrolled to the bottom keeps the last card above the tab bar", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const manyTeams = Array.from({ length: 8 }, (_, idx) => ({
+      id: `proj-${idx + 1}`,
+      name: `Project ${idx + 1}`,
+      color: "#9b72e8",
+      paths: [],
+      lanes: [{ id: "hub", name: "Hub", hub: true }],
+    }));
+    const now = new Date().toISOString();
+    const previewUrl = `${baseUrl}/__fixture/preview.html`;
+    const bigDigest = {
+      since: new Date(Date.now() - 86_400_000).toISOString(),
+      generatedAt: now,
+      studioBudget: null,
+      registryFault: null,
+      projects: manyTeams.map((team, idx) => ({
+        projectId: team.id,
+        name: team.name,
+        playable: idx < 4 ? [{ kind: "preview", label: `Playable build ${idx + 1}`, href: `${previewUrl}?p=${idx + 1}`, noteCount: 0 }] : [],
+        changes: [],
+        decisions: { openCount: 0, recentCount: 0 },
+        status: { posture: "push", asleep: false, held: false, blockedCount: 0, running: true, budgetTracked: false, budget: "untracked", stoppedAtBudget: null },
+      })),
+    };
+    const { page } = await openRealPhone(openPage, baseUrl, {
+      viewport: { width: 320, height: 640 },
+      path: "/?team=proj-1",
+      teamsRegistry: { folders: [], teams: manyTeams },
+      digestPayload: bigDigest,
+      agentsPayload: manyTeams.map((team) => ({
+        id: `lead-${team.id}`,
+        title: `${team.name} Overlord`,
+        status: "running",
+        provider: "claude",
+        model: "claude-opus-4-6",
+        cwd: `/ws/${team.id}`,
+        updatedAt: now,
+        labels: { team: team.id, lane: "hub", role: "lead", profile: "claude-opus" },
+      })),
+    });
+    const home = page.getByTestId("phone-home");
+    await home.waitFor();
+    await page.locator(".phone-home-card").nth(7).waitFor();
+
+    const clearance = await page.evaluate(() => {
+      const homeEl = document.querySelector(".phone-home");
+      const maxScroll = homeEl.scrollHeight - homeEl.clientHeight;
+      homeEl.scrollTop = homeEl.scrollHeight;
+      const cards = [...homeEl.querySelectorAll(".phone-home-card")];
+      const last = cards[cards.length - 1];
+      const lastRect = last.getBoundingClientRect();
+      const tabsRect = document.querySelector(".shell-v2-phone-tabs").getBoundingClientRect();
+      return {
+        cardCount: cards.length,
+        maxScroll,
+        scrollTop: homeEl.scrollTop,
+        lastBottom: Math.round(lastRect.bottom * 10) / 10,
+        tabsTop: Math.round(tabsRect.top * 10) / 10,
+      };
+    });
+    assert.ok(clearance.maxScroll > 100, `expected scrollable Home list, got ${JSON.stringify(clearance)}`);
+    assert.ok(clearance.scrollTop > 0, `expected Home scrolled down, got ${JSON.stringify(clearance)}`);
+    assert.ok(
+      clearance.lastBottom <= clearance.tabsTop + 1,
+      `last Home card bottom (${clearance.lastBottom}) sits behind tab bar top (${clearance.tabsTop}): ${JSON.stringify(clearance)}`,
+    );
+    await page.close();
   });
 });

@@ -2848,22 +2848,26 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
 .pv-win[data-phone="true"] .pv-group-parts-col {
   padding-left: 0;
   border-left: 0;
-  gap: 4px;
+  gap: 8px;
 }
 
 .pv-win[data-phone="true"] .pv-part-row,
 .pv-win[data-phone="true"] .pv-part-row[aria-pressed="true"] {
-  flex-direction: row;
-  align-items: center;
-  gap: 10px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
 }
 
 .pv-win[data-phone="true"] .pv-part-card {
-  width: 224px;
+  width: 256px;
   flex: none;
 }
 
 .pv-win[data-phone="true"] .pv-part-meta {
+  width: 256px;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 4px 6px;
   padding-left: 0;
 }
 
