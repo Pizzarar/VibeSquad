@@ -106,14 +106,15 @@ Draft release notes for VibeSquad v0.5.0 (Windows installer and Android APK, pen
 - Your Overlord chat stays one continuous conversation across handoffs, restarts, and provider switches, keeping your place and returning cleanly to your draft, while agent-to-agent noise folds out of the way.
 
 ### The phone app (Android redesign)
-- The Android APK ships with 0.5.0 if the release key is ready; otherwise 0.5.0 is desktop-only and the APK follows.
+- The Android app (VibeSquad.apk) ships with 0.5.0, signed with the new release key. A phone with an older test build needs that build uninstalled first.
 - Phones now open directly in the new look with simple tabs, a single Overlord chat, a cleaner phone menu with approval confirmations (plus RiffBot and Ask a second model access where available), and Look controls placed first in Settings.
 - Pairing a phone is now a three-step flow (install, scan, Pair) with separate QR codes for the app download and pairing, while advanced options and browser-certificate fallback stay tucked away.
 - Phone **Needs you** and **Limits** improvements: clearer single-item vs. undo-all labels, a capped Undo picker, larger touch targets, hidden desktop-only window buttons, and last-known usage limits shown with their age when readings are stale.
 - Capture a screenshot of the phone screen and draw on it directly inside a bug report to point out exactly what needs fixing.
 - Slide-to-confirm with a before/after diff sheet on phone Decide protects risky actions like sweep deletes, waiver grants, and shared-main catch-ups.
 - Tighter phone padding, softer quota warnings, and improved layouts across short and narrow screens.
-- **[PLACEHOLDER — pending merge]:** phone chat update and Android Back fix (leaving the page when the phone menu is open).
+- Phone chat: the phone app's chat is now the same chat as on the PC.
+- Android Back: pressing Back while the phone menu is open closes the menu instead of leaving the page.
 
 ### Other changes since v0.4.0
 - **Release and version:** Bumped VibeSquad to `0.5.0` across desktop, Android, and Rust packages.
