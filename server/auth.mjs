@@ -385,14 +385,39 @@ function caHasWideConstraints(caText) {
  * Checks a certificate + private key pair using node:crypto only (never invokes openssl).
  * Returns { status: "missing" | "unreadable" | "invalid" | "ok", ... }.
  */
+function statTlsEntry(filePath) {
+  try {
+    return { status: "exists", stat: statSync(filePath) };
+  } catch (err) {
+    if (err?.code === "ENOENT") return { status: "missing", stat: null };
+    return { status: "unreadable", stat: null, code: err?.code || "read error" };
+  }
+}
+
+function tlsFileExists(filePath, errDir) {
+  const res = statTlsEntry(filePath);
+  if (res.status === "unreadable") throw unreadableTlsError(errDir, res.code);
+  return res.status === "exists";
+}
+
+function listBackupFiles(backupPath) {
+  try {
+    return new Set(readdirSync(backupPath));
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw unreadableTlsError(backupPath, err?.code || "read error");
+  }
+}
+
 function checkCertKeyPair(crtFile, keyFile) {
   let crtPem;
   let keyPem;
+  let crtMissing = false;
   try {
     crtPem = readFileSync(crtFile);
   } catch (err) {
-    if (err?.code === "ENOENT") return { status: "missing" };
-    return { status: "unreadable", error: err, code: err?.code || "read error" };
+    if (err?.code === "ENOENT") crtMissing = true;
+    else return { status: "unreadable", error: err, code: err?.code || "read error" };
   }
   try {
     keyPem = readFileSync(keyFile);
@@ -400,6 +425,7 @@ function checkCertKeyPair(crtFile, keyFile) {
     if (err?.code === "ENOENT") return { status: "missing" };
     return { status: "unreadable", error: err, code: err?.code || "read error" };
   }
+  if (crtMissing) return { status: "missing" };
   try {
     const cert = new X509Certificate(crtPem);
     const priv = createPrivateKey(keyPem);
@@ -439,7 +465,7 @@ function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync) {
     copyFileSync(srcPath, tmpPath);
     if (process.platform !== "win32" && dstPath.endsWith(".key")) chmodSync(tmpPath, 0o600);
     // On Windows, renaming over an existing file can fail; remove only after the copy succeeded.
-    if (process.platform === "win32" && existsSync(dstPath)) rmSync(dstPath, { force: true });
+    if (process.platform === "win32" && tlsFileExists(dstPath, resolve(dstPath, ".."))) rmSync(dstPath, { force: true });
     renameFn(tmpPath, dstPath);
   } catch (err) {
     try {
@@ -453,8 +479,9 @@ function listLeftoverEntries(dir) {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return { backups: [], stages: [], restoreTmps: [] };
+  } catch (err) {
+    if (err?.code === "ENOENT") return { backups: [], stages: [], restoreTmps: [] };
+    throw unreadableTlsError(dir, err?.code || "read error");
   }
   const backups = [];
   const stages = [];
@@ -466,7 +493,10 @@ function listLeftoverEntries(dir) {
         let mtimeMs = 0;
         try {
           mtimeMs = statSync(full).mtimeMs;
-        } catch {}
+        } catch (err) {
+          if (err?.code === "ENOENT") continue;
+          throw unreadableTlsError(full, err?.code || "read error");
+        }
         backups.push({ name: entry.name, path: full, mtimeMs });
       } else if (entry.name.startsWith(".renew-")) {
         stages.push({ name: entry.name, path: full });
@@ -493,22 +523,26 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
   const live = checkLiveCaAndLeaf(dir);
   if (live.unreadable) throw unreadableTlsError(dir, live.unreadable.code);
 
+  // Read every backup directory up front so an unreadable backup folder throws immediately and is never deleted.
+  const readableBackups = [];
+  for (const backup of backups) {
+    const files = listBackupFiles(backup.path);
+    if (files === null) continue;
+    readableBackups.push({ ...backup, files });
+  }
+
   let restored = false;
   if (live.ca.status !== "ok") {
-    for (const backup of backups) {
-      const hasBackupCaPart =
-        existsSync(join(backup.path, "ca.crt")) || existsSync(join(backup.path, "ca.key"));
+    for (const backup of readableBackups) {
+      const hasBackupCaPart = backup.files.has("ca.crt") || backup.files.has("ca.key");
       if (!hasBackupCaPart) continue;
-      const overlayPath = (name) => {
-        const bkPath = join(backup.path, name);
-        return existsSync(bkPath) ? bkPath : join(dir, name);
-      };
+      const overlayPath = (name) => (backup.files.has(name) ? join(backup.path, name) : join(dir, name));
       const candidateCa = checkCertKeyPair(overlayPath("ca.crt"), overlayPath("ca.key"));
       if (candidateCa.status === "unreadable") throw unreadableTlsError(backup.path, candidateCa.code);
       if (candidateCa.status !== "ok") continue;
       for (const name of TLS_SWAP_FILES) {
+        if (!backup.files.has(name)) continue;
         const src = join(backup.path, name);
-        if (!existsSync(src)) continue;
         try {
           copyFileIntoPlace(src, join(dir, name), renameFn);
         } catch (err) {
@@ -532,7 +566,7 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
   const finalLive = checkLiveCaAndLeaf(dir);
   if (finalLive.unreadable) throw unreadableTlsError(dir, finalLive.unreadable.code);
   if (finalLive.complete) {
-    for (const d of [...backups, ...stages]) {
+    for (const d of [...readableBackups, ...stages]) {
       try {
         rmSync(d.path, { recursive: true, force: true });
       } catch {}
@@ -760,7 +794,7 @@ function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = rena
   const stageDir = mkdtempSync(join(dir, ".renew-"));
   try {
     lockDown(stageDir);
-    if (existsSync(join(dir, "ca.srl"))) {
+    if (tlsFileExists(join(dir, "ca.srl"), dir)) {
       copyFileSync(join(dir, "ca.srl"), join(stageDir, "ca.srl"));
     }
     writeLeafFiles(stageDir, addrs, opensslFn, { caDir: dir });
@@ -771,10 +805,10 @@ function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = rena
     }
     for (const name of ["leaf.cnf", "ca.srl", "server.key", "server.crt"]) {
       const src = join(stageDir, name);
-      if (!existsSync(src)) continue;
+      if (!tlsFileExists(src, stageDir)) continue;
       const dst = join(dir, name);
       if (process.platform !== "win32" && name.endsWith(".key")) chmodSync(src, 0o600);
-      if (process.platform === "win32" && existsSync(dst)) rmSync(dst, { force: true });
+      if (process.platform === "win32" && tlsFileExists(dst, dir)) rmSync(dst, { force: true });
       renameFn(src, dst);
     }
   } finally {
@@ -809,12 +843,12 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
 
     backupDir = mkdtempSync(join(dir, ".backup-"));
     lockDown(backupDir);
-    const toSwap = TLS_SWAP_FILES.filter((n) => existsSync(join(stageDir, n)));
+    const toSwap = TLS_SWAP_FILES.filter((n) => tlsFileExists(join(stageDir, n), stageDir));
     const installed = [];
     try {
       for (const name of toSwap) {
         const livePath = join(dir, name);
-        if (existsSync(livePath)) {
+        if (tlsFileExists(livePath, dir)) {
           renameFn(livePath, join(backupDir, name));
           backedUp.push(name);
         }
@@ -962,8 +996,8 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
           }
         }
       } else if (caPair.status === "missing") {
-        const hasCrt = existsSync(f("ca.crt"));
-        const hasKey = existsSync(f("ca.key"));
+        const hasCrt = tlsFileExists(f("ca.crt"), dir);
+        const hasKey = tlsFileExists(f("ca.key"), dir);
         if (hasCrt && !hasKey) rotateReason = "its private key was missing";
         else if (hasKey && !hasCrt) rotateReason = "its certificate file was missing";
       } else if (caPair.status === "invalid") {
@@ -1044,7 +1078,10 @@ export function inspectTls(cfg = netConfig(), { opensslFn = openssl } = {}) {
   const metaFile = join(dir, "meta.json");
   const { okHost: liveHost, okMeshIp: liveIp, okLanIp: liveLanIp } = validateTlsConfig(cfg);
   const live = { host: liveHost, ip: liveIp, lanIp: liveLanIp };
-  if (!existsSync(caFile)) {
+  const caStat = statTlsEntry(caFile);
+  const leafStat = statTlsEntry(leafFile);
+  const metaStat = statTlsEntry(metaFile);
+  if (caStat.status === "missing") {
     return {
       dir,
       caFile,
@@ -1052,12 +1089,12 @@ export function inspectTls(cfg = netConfig(), { opensslFn = openssl } = {}) {
       usable: false,
       fingerprint: { full: null, short: null },
       validTo: null,
-      metaStatus: existsSync(metaFile) ? "present" : "missing",
+      metaStatus: metaStat.status === "unreadable" ? "unreadable" : metaStat.status === "exists" ? "present" : "missing",
       stored: null,
       constraints: null,
       live,
-      drift: ["ca-missing"],
-      leaf: { exists: existsSync(leafFile), san: null },
+      drift: metaStat.status === "unreadable" ? ["ca-missing", "meta-unreadable"] : ["ca-missing"],
+      leaf: { exists: leafStat.status === "exists", san: null },
     };
   }
   const caPair = checkCertKeyPair(caFile, keyFile);
@@ -1103,7 +1140,7 @@ export function inspectTls(cfg = netConfig(), { opensslFn = openssl } = {}) {
     else if (live.lanIp && stored.lanIp !== live.lanIp) drift.push("lan-ip-changed");
   }
   let leafSan = null;
-  if (existsSync(leafFile)) {
+  if (leafStat.status === "exists") {
     try {
       leafSan = new X509Certificate(readFileSync(leafFile)).subjectAltName ?? null;
     } catch {}
@@ -1120,7 +1157,7 @@ export function inspectTls(cfg = netConfig(), { opensslFn = openssl } = {}) {
     constraints,
     live,
     drift,
-    leaf: { exists: existsSync(leafFile), san: leafSan },
+    leaf: { exists: leafStat.status === "exists", san: leafSan },
   };
 }
 
@@ -1160,8 +1197,14 @@ export function getTls() {
 // Read-only: never creates the CA. Unauthenticated GETs (/ca.crt, auth/status, devices) reach this, so CA creation
 // stays with getTls(): LAN/meshnet startup and POST /__vibesquad/pair/start.
 export function caCrtPem() {
-  const file = join(tlsDir(), "ca.crt");
-  return existsSync(file) ? readFileSync(file) : null;
+  const dir = tlsDir();
+  const file = join(dir, "ca.crt");
+  try {
+    return readFileSync(file);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw unreadableTlsError(dir, err?.code || "read error");
+  }
 }
 
 /** Rule 4: SHA-256 of the CA's DER bytes, as XX:XX:... plus an 8-pair short form. */

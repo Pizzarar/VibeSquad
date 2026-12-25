@@ -1257,6 +1257,80 @@ describe("idea-3775 round 3: partial backup overlay, keep good live CA, staged l
   });
 });
 
+describe("idea-3775 round 4: unreadable backups, crash-safe replace log, missing CA pair log, signer-ranked backup, leaf signer verify, unreadable meta", () => {
+  const SWAP_FILES = ["ca.key", "ca.crt", "server.key", "server.crt", "ca.srl", "ca.cnf", "leaf.cnf", "meta.json"];
+  const skipChmod = process.platform === "win32" || process.getuid?.() === 0;
+
+  function saveBackup(d, name, files = SWAP_FILES) {
+    const bk = join(d, name);
+    mkdirSync(bk, { mode: 0o700 });
+    for (const f of files) {
+      if (existsSync(join(d, f))) writeFileSync(join(bk, f), readFileSync(join(d, f)), { mode: f.endsWith(".key") ? 0o600 : 0o644 });
+    }
+    return bk;
+  }
+
+  test("M1: unreadable backup dir (mode 000) throws plain error, changes nothing, and is never deleted", { skip: skipChmod }, () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const fp0 = caSha256();
+    const d = join(home, "tls");
+    const bk = saveBackup(d, ".backup-locked");
+
+    // Case A: live CA missing + backup mode 000 -> throws plain unreadable error, no new CA, backup kept
+    rmSync(join(d, "ca.crt"));
+    rmSync(join(d, "ca.key"));
+    chmodSync(bk, 0o000);
+    try {
+      assert.throws(
+        () => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }),
+        /Could not read your existing phone security certificate or key \(EACCES\)\. Existing files were kept/,
+      );
+      assert.equal(existsSync(join(d, "ca.crt")), false, "must not build a new CA when backup is unreadable");
+      assert.equal(existsSync(join(d, "ca.key")), false, "must not build a new key when backup is unreadable");
+      assert.equal(existsSync(bk), true, "unreadable backup dir must remain");
+    } finally {
+      chmodSync(bk, 0o700);
+    }
+    assert.equal(existsSync(join(bk, "ca.crt")), true, "backup contents still intact");
+
+    // Once readable again, ensureTls recovers original CA from backup.
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(caSha256(), fp0, "original CA recovered once backup is readable again");
+
+    // Case B: live CA present + backup mode 000 -> throws plain unreadable error, never deletes backup
+    const bk2 = saveBackup(d, ".backup-locked-live");
+    chmodSync(bk2, 0o000);
+    try {
+      assert.throws(
+        () => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }),
+        /Could not read your existing phone security certificate or key \(EACCES\)\. Existing files were kept/,
+      );
+      assert.equal(existsSync(bk2), true, "unreadable backup dir must not be deleted even when live CA is ok");
+    } finally {
+      chmodSync(bk2, 0o700);
+    }
+
+    // Case C: ca.crt missing + ca.key mode 000 -> throws plain unreadable error instead of rotating
+    rmSync(join(d, "ca.crt"));
+    chmodSync(join(d, "ca.key"), 0o000);
+    try {
+      assert.throws(
+        () => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }),
+        /Could not read your existing phone security certificate or key \(EACCES\)\. Existing files were kept/,
+      );
+      assert.equal(existsSync(join(d, "ca.crt")), false, "must not generate a replacement CA");
+    } finally {
+      chmodSync(join(d, "ca.key"), 0o600);
+    }
+  });
+});
+
 describe("LAN-only host (no Meshnet IP): a LAN-IP change still rotates", () => {
   test("CA rotates to the new /32 LAN IP, logs one plain line, and openssl verify passes", () => {
     const warns = [];
