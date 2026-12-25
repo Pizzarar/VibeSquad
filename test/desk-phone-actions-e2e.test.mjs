@@ -447,12 +447,12 @@ for (const cfg of [
         return route.fulfill({ json: { result: { grant: { id: "g1", expires: Date.now() + 3600000 } } } });
       });
       await needsTab(page).click();
-      // Phone queue caps visible rows at 3 (PHONE_QUEUE_CAP); expand "Show N more" so the 5th item (waiver) is selectable.
+      // Select the waiver card directly (expand the phone 3-row queue cap first) and open the More fold so any duplicate ReviewWaivers receipt would also be visible.
+      const moreQ = page.getByTestId("decide-mock-q-more");
+      if (await moreQ.count() > 0 && await moreQ.isVisible()) {
+        await moreQ.click();
+      }
       const qBtn = page.getByTestId(`decide-mock-q-${waiverItem.id}`);
-      const moreBtn = page.getByTestId("decide-mock-q-more");
-      await moreBtn.or(qBtn).first().waitFor();
-      if (await moreBtn.isVisible().catch(() => false)) await moreBtn.click();
-      // Select the waiver card directly and open the More fold so any duplicate ReviewWaivers receipt would also be visible.
       await qBtn.scrollIntoViewIfNeeded();
       await qBtn.click();
       const fold = page.getByTestId("decide-more-fold");
