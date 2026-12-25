@@ -917,3 +917,650 @@ test("Real vibesquad-ui promise fits all desktop/narrow viewports and passes scr
     assert.deepEqual(failures, [], `Screen checks failed:\n${failures.join("\n")}`);
   });
 });
+
+// Shared helper run inside the browser to measure real rendered contrast, overlap, clipping, and readability.
+const MEASURE_HELPERS_SRC = `
+  const __parseCanvas = document.createElement("canvas");
+  __parseCanvas.width = 1;
+  __parseCanvas.height = 1;
+  const __parseCtx = __parseCanvas.getContext("2d", { willReadFrequently: true });
+
+  function parseColor(cssColor) {
+    if (!cssColor || cssColor === "transparent") return [0, 0, 0, 0];
+    const rgba = cssColor.match(/^rgba?\\(([^)]+)\\)$/i);
+    if (rgba) {
+      const parts = rgba[1].split(/[\\s,/]+/).filter(Boolean).map(Number);
+      if (parts.length >= 3 && parts.every(Number.isFinite)) {
+        return [parts[0], parts[1], parts[2], parts.length >= 4 ? parts[3] : 1];
+      }
+    }
+    const srgb = cssColor.match(/^color\\(srgb\\s+([^)]+)\\)$/i);
+    if (srgb) {
+      const parts = srgb[1].split(/[\\s/]+/).filter(Boolean).map(Number);
+      if (parts.length >= 3 && parts.every(Number.isFinite)) {
+        return [
+          Math.max(0, Math.min(255, parts[0] * 255)),
+          Math.max(0, Math.min(255, parts[1] * 255)),
+          Math.max(0, Math.min(255, parts[2] * 255)),
+          parts.length >= 4 ? Math.max(0, Math.min(1, parts[3])) : 1,
+        ];
+      }
+    }
+    __parseCtx.clearRect(0, 0, 1, 1);
+    __parseCtx.fillStyle = "rgba(0,0,0,0)";
+    __parseCtx.fillStyle = cssColor;
+    __parseCtx.fillRect(0, 0, 1, 1);
+    const d = __parseCtx.getImageData(0, 0, 1, 1).data;
+    return [d[0], d[1], d[2], d[3] / 255];
+  }
+
+  function compositeOver(fg, bg) {
+    const a = fg[3] + bg[3] * (1 - fg[3]);
+    if (a <= 0) return [0, 0, 0, 0];
+    return [
+      (fg[0] * fg[3] + bg[0] * bg[3] * (1 - fg[3])) / a,
+      (fg[1] * fg[3] + bg[1] * bg[3] * (1 - fg[3])) / a,
+      (fg[2] * fg[3] + bg[2] * bg[3] * (1 - fg[3])) / a,
+      a,
+    ];
+  }
+
+  function effectiveBg(el) {
+    const chain = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      chain.push(parseColor(getComputedStyle(cur).backgroundColor));
+      cur = cur.parentElement;
+    }
+    const isLight = document.documentElement.dataset.theme === "light";
+    let acc = isLight ? [255, 255, 255, 1] : [0, 0, 0, 1];
+    for (let i = chain.length - 1; i >= 0; i -= 1) {
+      acc = compositeOver(chain[i], acc);
+    }
+    return acc;
+  }
+
+  function luminance([r, g, b]) {
+    const toLin = (c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+  }
+
+  function contrastRatio(el) {
+    const bg = effectiveBg(el);
+    const fgRaw = parseColor(getComputedStyle(el).color);
+    const fg = compositeOver(fgRaw, bg);
+    const l1 = luminance(fg);
+    const l2 = luminance(bg);
+    return {
+      ratio: (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05),
+      fg: fg.map((v, i) => (i < 3 ? Math.round(v) : Number(v.toFixed(2)))),
+      bg: bg.map((v, i) => (i < 3 ? Math.round(v) : Number(v.toFixed(2)))),
+      fontSize: parseFloat(getComputedStyle(el).fontSize),
+      fontWeight: parseInt(getComputedStyle(el).fontWeight, 10) || 400,
+    };
+  }
+
+  function rectsOverlap(a, b, tol = 1.5) {
+    return a.right > b.left + tol && a.left < b.right - tol && a.bottom > b.top + tol && a.top < b.bottom - tol;
+  }
+
+  function rectOutside(inner, outer, tol = 2) {
+    return (
+      inner.left < outer.left - tol ||
+      inner.right > outer.right + tol ||
+      inner.top < outer.top - tol ||
+      inner.bottom > outer.bottom + tol
+    );
+  }
+
+  function isElVisible(el) {
+    if (!el) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function minRequiredContrast(fontSize, fontWeight) {
+    if (fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700)) return 3.0;
+    return 4.5;
+  }
+`;
+
+test("Map and Donut fit cleanly at 1920x1200, 3200x1440, and widths 1100/1150/1200 (dark and light)", { skip, timeout: 120_000 }, async (t) => {
+  const realPayload = loadRealUiPromisePayload();
+  const shotsRoot = process.env.VS_TEST_SHOTS_DIR || "";
+  if (shotsRoot) fs.mkdirSync(shotsRoot, { recursive: true });
+
+  const viewports = [
+    { width: 1920, height: 1200 },
+    { width: 3200, height: 1440 },
+    { width: 1100, height: 900 },
+    { width: 1150, height: 900 },
+    { width: 1200, height: 900 },
+  ];
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+    const failures = [];
+    const check = (cond, msg) => {
+      if (!cond) failures.push(msg);
+    };
+
+    for (const theme of ["dark", "light"]) {
+      for (const vp of viewports) {
+        const tag = `${vp.width}x${vp.height} ${theme}`;
+        const { page, context } = await openPage({
+          contextOptions: { viewport: vp, colorScheme: theme },
+          initScript: makeInitScript(`
+            localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
+            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+          `),
+          routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
+          url,
+        });
+
+        await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+        await page.evaluate(() => document.fonts?.ready);
+        await page.waitForTimeout(150);
+
+        if (shotsRoot && theme === "dark" && ((vp.width === 1920 && vp.height === 1200) || (vp.width === 3200 && vp.height === 1440))) {
+          await page.screenshot({ path: path.join(shotsRoot, `map-${vp.width}x${vp.height}.png`) });
+        }
+
+        // Map measurements
+        const mapReport = await page.evaluate((helpersSrc) => {
+          eval(helpersSrc);
+          const doc = document.documentElement;
+          const win = document.querySelector(".pv-win");
+          const bodyScroll = document.querySelector(".pv-body-scroll");
+          const sc = document.querySelector(".pv-map-scroll");
+          const mainEl = document.querySelector(".pv-main");
+          const othersEl = document.querySelector(".pv-others");
+          const vpRect = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+          const scRect = sc?.getBoundingClientRect();
+          const winRect = win?.getBoundingClientRect();
+
+          const partBtns = [...document.querySelectorAll("[data-pv-part-btn]")];
+          const groupBoxes = [...document.querySelectorAll("[data-pv-group-box]")];
+          const promiseCard = document.querySelector("[data-pv-promise-card]");
+          const promiseRect = promiseCard?.getBoundingClientRect();
+          const promiseKpi = promiseCard?.querySelector(".pv-kpi-big");
+          const kpiClipped = Boolean(
+            promiseCard &&
+              promiseKpi &&
+              rectOutside(promiseKpi.getBoundingClientRect(), promiseCard.getBoundingClientRect(), -1),
+          );
+
+          const clippedParts = scRect
+            ? partBtns.filter((el) => rectOutside(el.getBoundingClientRect(), scRect)).map((el) => el.getAttribute("data-pv-part-btn"))
+            : ["missing-scroll"];
+          const clippedViewport = partBtns
+            .filter((el) => rectOutside(el.getBoundingClientRect(), vpRect))
+            .map((el) => el.getAttribute("data-pv-part-btn"));
+
+          const truncatedNames = [...document.querySelectorAll(".pv-part-name")].filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent?.trim());
+          const truncatedStatus = [...document.querySelectorAll(".pv-part-status")].filter((el) => el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent?.trim());
+          const truncatedGroups = [...document.querySelectorAll(".pv-group-title")].filter((el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1).map((el) => el.textContent?.trim());
+
+          const overlaps = [];
+          const gRects = groupBoxes.map((el) => ({ id: el.getAttribute("data-pv-group-box"), rect: el.getBoundingClientRect() }));
+          for (let i = 0; i < gRects.length; i += 1) {
+            if (promiseRect && rectsOverlap(promiseRect, gRects[i].rect)) overlaps.push(`promise↔group:${gRects[i].id}`);
+            for (let j = i + 1; j < gRects.length; j += 1) {
+              if (rectsOverlap(gRects[i].rect, gRects[j].rect)) overlaps.push(`group:${gRects[i].id}↔group:${gRects[j].id}`);
+            }
+          }
+          const pRects = partBtns.map((el) => ({ id: el.getAttribute("data-pv-part-btn"), rect: el.getBoundingClientRect() }));
+          for (let i = 0; i < pRects.length; i += 1) {
+            if (promiseRect && rectsOverlap(promiseRect, pRects[i].rect)) overlaps.push(`promise↔part:${pRects[i].id}`);
+            for (const g of gRects) {
+              if (rectsOverlap(g.rect, pRects[i].rect)) overlaps.push(`group:${g.id}↔part:${pRects[i].id}`);
+            }
+            for (let j = i + 1; j < pRects.length; j += 1) {
+              if (rectsOverlap(pRects[i].rect, pRects[j].rect)) overlaps.push(`part:${pRects[i].id}↔part:${pRects[j].id}`);
+            }
+          }
+          for (const row of partBtns) {
+            const card = row.querySelector(".pv-part-card");
+            const meta = row.querySelector(".pv-part-meta");
+            const thumb = row.querySelector(".pv-thumb");
+            const name = row.querySelector(".pv-part-name");
+            const worker = row.querySelector(".pv-worker-sprite-sm");
+            const pid = row.getAttribute("data-pv-part-btn");
+            if (card && meta && rectsOverlap(card.getBoundingClientRect(), meta.getBoundingClientRect())) {
+              overlaps.push(`card↔meta:${pid}`);
+            }
+            if (thumb && name && rectsOverlap(thumb.getBoundingClientRect(), name.getBoundingClientRect())) {
+              overlaps.push(`thumb↔name:${pid}`);
+            }
+            if (worker && name && rectsOverlap(worker.getBoundingClientRect(), name.getBoundingClientRect())) {
+              overlaps.push(`worker↔name:${pid}`);
+            }
+          }
+          if (mainEl && othersEl && rectsOverlap(mainEl.getBoundingClientRect(), othersEl.getBoundingClientRect())) {
+            overlaps.push("main↔others");
+          }
+
+          const labelSelectors = [
+            ".pv-promise-card-title",
+            ".pv-promise-card-detail",
+            ".pv-kpi-big",
+            ".pv-kpi-sub",
+            ".pv-group-title",
+            ".pv-group-status",
+            ".pv-part-name",
+            ".pv-part-status",
+            ".pv-other-name",
+            ".pv-other-count",
+          ];
+          const readabilityIssues = [];
+          for (const sel of labelSelectors) {
+            for (const el of document.querySelectorAll(sel)) {
+              if (!isElVisible(el) || !el.textContent?.trim()) continue;
+              const c = contrastRatio(el);
+              const minC = minRequiredContrast(c.fontSize, c.fontWeight);
+              if (c.fontSize < 10) {
+                readabilityIssues.push(`${sel}("${el.textContent.trim().slice(0, 24)}"): fontSize=${c.fontSize}px`);
+              }
+              if (c.ratio < minC) {
+                readabilityIssues.push(`${sel}("${el.textContent.trim().slice(0, 24)}"): contrast=${c.ratio.toFixed(2)}<${minC} fg=rgb(${c.fg.slice(0, 3)}) bg=rgb(${c.bg.slice(0, 3)})`);
+              }
+            }
+          }
+
+          // Check whether Map drawer overlaps cards without a backdrop at this width.
+          return {
+            winW: Math.round(winRect?.width ?? 0),
+            pageOverflowY: doc.scrollHeight - doc.clientHeight,
+            pageOverflowX: doc.scrollWidth - doc.clientWidth,
+            winOverflowY: win ? win.scrollHeight - win.clientHeight : 999,
+            winOverflowX: win ? win.scrollWidth - win.clientWidth : 999,
+            bodyOverflowY: bodyScroll ? bodyScroll.scrollHeight - bodyScroll.clientHeight : 999,
+            mapOverflowY: sc ? sc.scrollHeight - sc.clientHeight : 999,
+            mapOverflowX: sc ? sc.scrollWidth - sc.clientWidth : 999,
+            partsCount: partBtns.length,
+            clippedParts,
+            clippedViewport,
+            kpiClipped,
+            truncatedNames,
+            truncatedStatus,
+            truncatedGroups,
+            overlaps,
+            readabilityIssues,
+          };
+        }, MEASURE_HELPERS_SRC);
+
+        check(mapReport.partsCount === 15, `Map ${tag}: expected 15 parts, got ${mapReport.partsCount}`);
+        check(mapReport.pageOverflowY <= 2 && mapReport.pageOverflowX <= 2, `Map ${tag}: page scroll Y=${mapReport.pageOverflowY} X=${mapReport.pageOverflowX}`);
+        check(mapReport.winOverflowY <= 2 && mapReport.winOverflowX <= 2, `Map ${tag}: .pv-win overflow Y=${mapReport.winOverflowY} X=${mapReport.winOverflowX}`);
+        check(mapReport.bodyOverflowY <= 2, `Map ${tag}: .pv-body-scroll overflowY=${mapReport.bodyOverflowY}`);
+        check(mapReport.mapOverflowY <= 2 && mapReport.mapOverflowX <= 2, `Map ${tag}: .pv-map-scroll overflow Y=${mapReport.mapOverflowY} X=${mapReport.mapOverflowX} (pv-win w=${mapReport.winW})`);
+        check(mapReport.clippedParts.length === 0, `Map ${tag}: clipped parts inside scroll: ${mapReport.clippedParts.join(", ")}`);
+        check(mapReport.clippedViewport.length === 0, `Map ${tag}: clipped parts outside viewport: ${mapReport.clippedViewport.join(", ")}`);
+        check(!mapReport.kpiClipped, `Map ${tag}: promise card KPI overflows card border`);
+        check(mapReport.truncatedNames.length === 0, `Map ${tag}: truncated part names: ${mapReport.truncatedNames.join(", ")}`);
+        check(mapReport.truncatedStatus.length === 0, `Map ${tag}: truncated part statuses: ${mapReport.truncatedStatus.join(", ")}`);
+        check(mapReport.truncatedGroups.length === 0, `Map ${tag}: truncated group titles: ${mapReport.truncatedGroups.join(", ")}`);
+        check(mapReport.overlaps.length === 0, `Map ${tag}: overlaps: ${mapReport.overlaps.join(", ")}`);
+        check(mapReport.readabilityIssues.length === 0, `Map ${tag}: readability issues: ${mapReport.readabilityIssues.join("; ")}`);
+
+        // Switch to Donut and measure everything
+        await page.getByTestId("pv-switch-donut").click();
+        await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+        await page.evaluate(() => document.fonts?.ready);
+        await page.waitForTimeout(150);
+
+        if (shotsRoot && theme === "dark" && ((vp.width === 1920 && vp.height === 1200) || (vp.width === 3200 && vp.height === 1440))) {
+          await page.screenshot({ path: path.join(shotsRoot, `donut-${vp.width}x${vp.height}.png`) });
+        }
+
+        const donutReport = await page.evaluate((helpersSrc) => {
+          eval(helpersSrc);
+          const doc = document.documentElement;
+          const win = document.querySelector(".pv-win");
+          const bodyScroll = document.querySelector(".pv-body-scroll");
+          const wrap = document.querySelector(".pv-donut-wrap");
+          const stage = document.querySelector(".pv-donut-stage");
+          const header = document.querySelector(".pv-donut-header");
+          const detailCol = document.querySelector(".pv-donut-detail-col");
+          const mainEl = document.querySelector(".pv-main");
+          const othersEl = document.querySelector(".pv-others");
+          const svg = document.querySelector(".pv-donut-svg");
+          const center = document.querySelector(".pv-donut-center");
+          const kpiBig = center?.querySelector(".pv-kpi-big");
+          const vpRect = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+          const wrapRect = wrap?.getBoundingClientRect();
+          const stageRect = stage?.getBoundingClientRect();
+          const headerRect = header?.getBoundingClientRect();
+          const detailRect = detailCol?.getBoundingClientRect();
+          const svgRect = svg?.getBoundingClientRect();
+          const kpiRect = kpiBig?.getBoundingClientRect();
+          const centerRect = center?.getBoundingClientRect();
+          const scale = svgRect ? svgRect.width / 700 : 1;
+          const cx = svgRect ? svgRect.left + svgRect.width / 2 : 0;
+          const cy = svgRect ? svgRect.top + svgRect.height / 2 : 0;
+          const innerR = 94 * scale;
+          const outerR = 172 * scale;
+          const maxCornerDist = (rect) => {
+            if (!rect) return 9999;
+            return Math.max(
+              Math.hypot(rect.left - cx, rect.top - cy),
+              Math.hypot(rect.right - cx, rect.top - cy),
+              Math.hypot(rect.left - cx, rect.bottom - cy),
+              Math.hypot(rect.right - cx, rect.bottom - cy),
+            );
+          };
+          const minDistToRect = (rect) => {
+            const dx = Math.max(rect.left - cx, 0, cx - rect.right);
+            const dy = Math.max(rect.top - cy, 0, cy - rect.bottom);
+            return Math.hypot(dx, dy);
+          };
+
+          const labels = [...document.querySelectorAll(".pv-donut-label")];
+          const labelRects = labels.map((el) => ({
+            text: el.textContent?.trim() ?? "",
+            rect: el.getBoundingClientRect(),
+          }));
+
+          const clippedLabels = [];
+          const overlaps = [];
+          for (let i = 0; i < labelRects.length; i += 1) {
+            const { text, rect } = labelRects[i];
+            if (wrapRect && rectOutside(rect, wrapRect)) clippedLabels.push(`${text} (outside wrap)`);
+            if (rectOutside(rect, vpRect)) clippedLabels.push(`${text} (outside viewport)`);
+            if (stageRect && rectOutside(rect, stageRect, 4)) clippedLabels.push(`${text} (outside stage by >4px)`);
+            const distToRing = minDistToRect(rect);
+            if (distToRing < outerR - 2) {
+              overlaps.push(`label:${text}↔ring(dist=${distToRing.toFixed(1)}<outerR=${outerR.toFixed(1)})`);
+            }
+            if (headerRect && rectsOverlap(rect, headerRect)) overlaps.push(`label:${text}↔header`);
+            if (detailRect && rectsOverlap(rect, detailRect)) overlaps.push(`label:${text}↔detailCol`);
+            for (let j = i + 1; j < labelRects.length; j += 1) {
+              if (rectsOverlap(rect, labelRects[j].rect)) overlaps.push(`label:${text}↔label:${labelRects[j].text}`);
+            }
+          }
+          if (mainEl && othersEl && rectsOverlap(mainEl.getBoundingClientRect(), othersEl.getBoundingClientRect())) {
+            overlaps.push("main↔others");
+          }
+
+          const truncatedStillOpen = [...document.querySelectorAll(".pv-still-open-missing")]
+            .filter((el) => {
+              const cs = getComputedStyle(el);
+              return cs.whiteSpace === "nowrap" || cs.textOverflow === "ellipsis" || el.scrollWidth > el.clientWidth + 1;
+            })
+            .map((el) => el.textContent?.trim() ?? "");
+
+          const labelSelectors = [
+            ".pv-donut-title",
+            ".pv-donut-detail",
+            ".pv-donut-center .pv-kpi-big",
+            ".pv-donut-center .pv-kpi-sub",
+            ".pv-donut-label",
+            ".pv-detail-title",
+            ".pv-detail-state",
+            ".pv-piece-item",
+            ".pv-still-open-head",
+            ".pv-still-open-name",
+            ".pv-still-open-missing",
+            ".pv-other-name",
+            ".pv-other-count",
+          ];
+          const readabilityIssues = [];
+          for (const sel of labelSelectors) {
+            for (const el of document.querySelectorAll(sel)) {
+              if (!isElVisible(el) || !el.textContent?.trim()) continue;
+              const c = contrastRatio(el);
+              const minC = minRequiredContrast(c.fontSize, c.fontWeight);
+              if (c.fontSize < 10) {
+                readabilityIssues.push(`${sel}("${el.textContent.trim().slice(0, 24)}"): fontSize=${c.fontSize}px`);
+              }
+              if (c.ratio < minC) {
+                readabilityIssues.push(`${sel}("${el.textContent.trim().slice(0, 24)}"): contrast=${c.ratio.toFixed(2)}<${minC} fg=rgb(${c.fg.slice(0, 3)}) bg=rgb(${c.bg.slice(0, 3)})`);
+              }
+            }
+          }
+
+          return {
+            winW: Math.round(win?.getBoundingClientRect().width ?? 0),
+            pageOverflowY: doc.scrollHeight - doc.clientHeight,
+            pageOverflowX: doc.scrollWidth - doc.clientWidth,
+            winOverflowY: win ? win.scrollHeight - win.clientHeight : 999,
+            winOverflowX: win ? win.scrollWidth - win.clientWidth : 999,
+            bodyOverflowY: bodyScroll ? bodyScroll.scrollHeight - bodyScroll.clientHeight : 999,
+            wrapOverflowY: wrap ? wrap.scrollHeight - wrap.clientHeight : 999,
+            wrapOverflowX: wrap ? wrap.scrollWidth - wrap.clientWidth : 999,
+            detailOverflowY: detailCol ? detailCol.scrollHeight - detailCol.clientHeight : 999,
+            innerR,
+            kpiCornerDist: maxCornerDist(kpiRect),
+            centerCornerDist: maxCornerDist(centerRect),
+            labelCount: labels.length,
+            clippedLabels,
+            overlaps,
+            truncatedStillOpen,
+            readabilityIssues,
+          };
+        }, MEASURE_HELPERS_SRC);
+
+        check(donutReport.labelCount === 15, `Donut ${tag}: expected 15 radial labels, got ${donutReport.labelCount}`);
+        check(donutReport.pageOverflowY <= 2 && donutReport.pageOverflowX <= 2, `Donut ${tag}: page scroll Y=${donutReport.pageOverflowY} X=${donutReport.pageOverflowX}`);
+        check(donutReport.winOverflowY <= 2 && donutReport.winOverflowX <= 2, `Donut ${tag}: .pv-win overflow Y=${donutReport.winOverflowY} X=${donutReport.winOverflowX}`);
+        check(donutReport.bodyOverflowY <= 2, `Donut ${tag}: .pv-body-scroll overflowY=${donutReport.bodyOverflowY}`);
+        check(donutReport.wrapOverflowY <= 2 && donutReport.wrapOverflowX <= 2, `Donut ${tag}: .pv-donut-wrap overflow Y=${donutReport.wrapOverflowY} X=${donutReport.wrapOverflowX} (pv-win w=${donutReport.winW})`);
+        check(donutReport.detailOverflowY <= 2, `Donut ${tag}: .pv-donut-detail-col overflowY=${donutReport.detailOverflowY}`);
+        check(donutReport.kpiCornerDist <= donutReport.innerR - 1, `Donut ${tag}: KPI overlaps inner ring (${donutReport.kpiCornerDist.toFixed(1)} > ${donutReport.innerR.toFixed(1)})`);
+        check(donutReport.centerCornerDist <= donutReport.innerR - 1, `Donut ${tag}: center block overlaps inner ring (${donutReport.centerCornerDist.toFixed(1)} > ${donutReport.innerR.toFixed(1)})`);
+        check(donutReport.clippedLabels.length === 0, `Donut ${tag}: clipped labels: ${donutReport.clippedLabels.join(", ")}`);
+        check(donutReport.overlaps.length === 0, `Donut ${tag}: overlaps: ${donutReport.overlaps.join(", ")}`);
+        check(donutReport.truncatedStillOpen.length === 0, `Donut ${tag}: truncated still open: ${donutReport.truncatedStillOpen.join(", ")}`);
+        check(donutReport.readabilityIssues.length === 0, `Donut ${tag}: readability issues: ${donutReport.readabilityIssues.join("; ")}`);
+
+        await context.close();
+      }
+    }
+
+    assert.deepEqual(failures, [], `Size checks failed:\n${failures.join("\n")}`);
+  });
+});
+
+test("Map drawer traps keyboard focus away from content behind backdrop, closes on Escape, and restores focus", { skip, timeout: 120_000 }, async (t) => {
+  const realPayload = loadRealUiPromisePayload();
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+
+    for (const vp of [{ width: 900, height: 900 }, { width: 390, height: 844 }]) {
+      const isPhone = vp.width <= 390;
+      const init = makeInitScript(`
+        localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+        ${isPhone ? 'Object.defineProperty(window, "innerWidth", { get: () => 1200, configurable: true });' : ""}
+      `);
+      const { page, context } = await openPage({
+        contextOptions: { viewport: vp, colorScheme: "dark" },
+        initScript: init,
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
+        url,
+      });
+      if (isPhone) {
+        await page.addStyleTag({ content: ".pv-win { position: fixed !important; inset: 0 !important; z-index: 9999 !important; height: 100vh !important; }" });
+      }
+
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      const trigger = page.getByTestId("pv-map-part-timeline");
+      await trigger.focus();
+      await page.keyboard.press("Enter");
+
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await page.getByTestId("pv-map-backdrop").waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-detail-close");
+
+      // Confirm backdrop actually covers pixels behind the drawer.
+      const backdropOk = await page.evaluate(() => {
+        const bd = document.querySelector(".pv-map-backdrop");
+        if (!bd) return false;
+        const r = bd.getBoundingClientRect();
+        const cs = getComputedStyle(bd);
+        return r.width > 100 && r.height > 100 && cs.display !== "none" && cs.visibility !== "hidden" && cs.backgroundColor !== "rgba(0, 0, 0, 0)";
+      });
+      assert.equal(backdropOk, true, `Expected visible backdrop at ${vp.width}x${vp.height}`);
+
+      // Tab and Shift+Tab repeatedly — focus must NEVER escape the drawer to elements behind the backdrop.
+      const escaped = [];
+      for (let i = 0; i < 8; i += 1) {
+        await page.keyboard.press("Tab");
+        const info = await page.evaluate(() => {
+          const d = document.querySelector(".pv-map-drawer");
+          const ae = document.activeElement;
+          return {
+            inDrawer: Boolean(d && ae && d.contains(ae)),
+            desc: ae ? `${ae.tagName.toLowerCase()}[data-testid=${ae.getAttribute("data-testid") || ""}] "${(ae.textContent || "").trim().slice(0, 30)}"` : "null",
+          };
+        });
+        if (!info.inDrawer) escaped.push(`Tab #${i + 1} -> ${info.desc}`);
+      }
+      for (let i = 0; i < 8; i += 1) {
+        await page.keyboard.press("Shift+Tab");
+        const info = await page.evaluate(() => {
+          const d = document.querySelector(".pv-map-drawer");
+          const ae = document.activeElement;
+          return {
+            inDrawer: Boolean(d && ae && d.contains(ae)),
+            desc: ae ? `${ae.tagName.toLowerCase()}[data-testid=${ae.getAttribute("data-testid") || ""}] "${(ae.textContent || "").trim().slice(0, 30)}"` : "null",
+          };
+        });
+        if (!info.inDrawer) escaped.push(`Shift+Tab #${i + 1} -> ${info.desc}`);
+      }
+      assert.deepEqual(escaped, [], `Focus escaped drawer at ${vp.width}x${vp.height}:\n${escaped.join("\n")}`);
+
+      // Escape closes drawer and returns focus to the button that opened it.
+      await page.keyboard.press("Escape");
+      await drawer.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-map-part-timeline");
+      assert.equal(await page.getByTestId("shell-v2-timeline").isVisible(), true, "Escape must not close Timeline station");
+
+      await context.close();
+    }
+  });
+});
+
+test("Error state Retry is visible, has >= 4.5:1 text contrast, and recovers after failed load (dark and light)", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+
+    for (const theme of ["dark", "light"]) {
+      // 1. Initial load 500 error -> Retry visible, contrast >= 4.5:1, recovers
+      {
+        let calls = 0;
+        const { page, context } = await openPage({
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
+          initScript: makeInitScript(`
+            localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
+            localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});
+          `),
+          routeHandlers: makeRoutes((r) => {
+            calls += 1;
+            if (calls === 1) return r.fulfill({ status: 500, json: { error: "boom" } });
+            return r.fulfill({ json: makeDemoPromisesPayload() });
+          }),
+          url,
+        });
+
+        await page.getByTestId("pv-error").waitFor({ state: "visible", timeout: 20_000 });
+        const metrics = await page.evaluate((helpersSrc) => {
+          eval(helpersSrc);
+          const box = document.querySelector("[data-testid='pv-error']");
+          const msg = box?.querySelector("p");
+          const btn = box?.querySelector("button");
+          const btnRect = btn?.getBoundingClientRect();
+          const hit = btnRect ? document.elementFromPoint(btnRect.left + btnRect.width / 2, btnRect.top + btnRect.height / 2) : null;
+          return {
+            text: box?.innerText ?? "",
+            msgContrast: msg ? contrastRatio(msg) : null,
+            btnVisible: isElVisible(btn),
+            btnInViewport: btnRect ? !rectOutside(btnRect, { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight }) : false,
+            btnNotOccluded: Boolean(btn && hit && (hit === btn || btn.contains(hit))),
+            btnText: btn?.innerText?.trim() ?? "",
+            btnContrast: btn ? contrastRatio(btn) : null,
+            btnSize: btnRect ? { w: btnRect.width, h: btnRect.height } : null,
+          };
+        }, MEASURE_HELPERS_SRC);
+
+        assert.match(metrics.text, /could not load/i, `${theme}: error message missing`);
+        assert.doesNotMatch(metrics.text, /0 of 0/, `${theme}: error state must not say 0 of 0`);
+        assert.equal(metrics.btnVisible, true, `${theme}: Retry button not visible`);
+        assert.equal(metrics.btnInViewport, true, `${theme}: Retry button outside viewport`);
+        assert.equal(metrics.btnNotOccluded, true, `${theme}: Retry button occluded`);
+        assert.equal(metrics.btnText, "Retry", `${theme}: Retry button label mismatch`);
+        assert.ok(metrics.btnSize && metrics.btnSize.w >= 40 && metrics.btnSize.h >= 24, `${theme}: Retry button too small: ${JSON.stringify(metrics.btnSize)}`);
+        assert.ok(
+          metrics.msgContrast && metrics.msgContrast.ratio >= 4.5,
+          `${theme}: error message contrast ${metrics.msgContrast?.ratio?.toFixed(2)} < 4.5 (${JSON.stringify(metrics.msgContrast)})`,
+        );
+        assert.ok(
+          metrics.btnContrast && metrics.btnContrast.ratio >= 4.5,
+          `${theme}: Retry button contrast ${metrics.btnContrast?.ratio?.toFixed(2)} < 4.5 (${JSON.stringify(metrics.btnContrast)})`,
+        );
+
+        await page.getByTestId("pv-error").getByRole("button", { name: "Retry" }).click();
+        await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+        assert.equal(await page.getByTestId("pv-error").count(), 0);
+        assert.match(await page.getByTestId("pv-promise-count").innerText(), /9 of 15/);
+        assert.equal(calls, 2);
+        await context.close();
+      }
+
+      // 2. Refresh error banner (.tl-notice) after good load -> Retry visible, contrast >= 4.5:1, recovers
+      {
+        let calls = 0;
+        const { page, context } = await openPage({
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
+          initScript: makeInitScript(`
+            localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
+            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+          `),
+          routeHandlers: makeRoutes((r) => {
+            calls += 1;
+            if (calls === 2) return r.fulfill({ status: 500, json: { error: "poll boom" } });
+            return r.fulfill({ json: makeDemoPromisesPayload() });
+          }),
+          url,
+        });
+
+        await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+        await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+        await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 20_000 });
+
+        const metrics = await page.evaluate((helpersSrc) => {
+          eval(helpersSrc);
+          const box = document.querySelector("[data-testid='pv-refresh-error']");
+          const msg = box?.querySelector("span");
+          const btn = box?.querySelector("button");
+          return {
+            msgContrast: msg ? contrastRatio(msg) : null,
+            btnVisible: isElVisible(btn),
+            btnContrast: btn ? contrastRatio(btn) : null,
+          };
+        }, MEASURE_HELPERS_SRC);
+
+        assert.equal(metrics.btnVisible, true, `${theme} refresh banner: Retry not visible`);
+        assert.ok(
+          metrics.msgContrast && metrics.msgContrast.ratio >= 4.5,
+          `${theme} refresh banner: message contrast ${metrics.msgContrast?.ratio?.toFixed(2)} < 4.5 (${JSON.stringify(metrics.msgContrast)})`,
+        );
+        assert.ok(
+          metrics.btnContrast && metrics.btnContrast.ratio >= 4.5,
+          `${theme} refresh banner: Retry contrast ${metrics.btnContrast?.ratio?.toFixed(2)} < 4.5 (${JSON.stringify(metrics.btnContrast)})`,
+        );
+
+        await page.getByTestId("pv-refresh-error").getByRole("button", { name: "Retry" }).click();
+        await page.getByTestId("pv-refresh-error").waitFor({ state: "hidden", timeout: 20_000 });
+        assert.equal(calls, 3);
+        await context.close();
+      }
+    }
+  });
+});
