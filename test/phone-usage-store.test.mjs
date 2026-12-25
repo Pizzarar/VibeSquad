@@ -68,3 +68,11 @@ test("usa-82 r1: with the phone view closed (desktop Usage) a tab switch replace
   c.m.closePhoneUsage();
   assert.deepEqual(c.calls[1], ["replace", "/?team=efi"], "close strips ?usage= and ?usageTab= in place");
 });
+
+test("L3: openPhoneUsage({ replace: true }) writes a clean { usage, usageDepth } entry without stale keys", async () => {
+  const { m, hist, calls } = await load("?team=efi");
+  hist.state = { phoneWorkerPushed: true, phoneTryViewer: "item-1", __vsPhoneLayers: ["pl-1"], sb: "other" };
+  m.openPhoneUsage({ replace: true });
+  assert.deepEqual(calls, [["replace", "/?team=efi&usage=1"]]);
+  assert.deepEqual(hist.state, { usage: 1, usageDepth: 0 });
+});
