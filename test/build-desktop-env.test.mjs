@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { appendPathEntry, detachUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword } from "../server/secrets.mjs";
+import { TRACKED_ENTRIES } from "../server/sync-runtime.mjs";
 import {
   displayBuildPath,
   formatCopiedInstallerLog,
@@ -15,6 +16,7 @@ import {
   killTargetVibeSquadProcesses,
   listTargetVibeSquadPids,
   selectTargetVibeSquadPids,
+  stageRuntimeScripts,
 } from "../server/build-desktop.mjs";
 
 // Regression from bf4633ad: build-desktop's env snapshot is a plain object, so on win32 `env.PATH` missed the OS "Path"
@@ -287,5 +289,29 @@ describe("build-desktop.mjs scoped taskkill guard (idea-1245)", () => {
     const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
     assert.doesNotMatch(src, /"\/IM",\s*"VibeSquad\.exe"/);
     assert.match(src, /killTargetVibeSquadProcesses\(targetDirs,\s*\{\s*env\s*\}\)/);
+  });
+});
+
+describe("build-desktop.mjs runtime scripts staging (idea-3760)", () => {
+  test("stageRuntimeScripts copies every scripts/ entry in TRACKED_ENTRIES including scripts/remote/gui-wrapper.ps1", () => {
+    const repoRoot = join(import.meta.dirname, "..");
+    const dest = mkdtempSync(join(tmpdir(), "vs-build-desktop-scripts-"));
+    try {
+      const staged = stageRuntimeScripts(repoRoot, dest);
+      const expected = TRACKED_ENTRIES.filter((e) => e.startsWith("scripts/"));
+      assert.deepEqual(staged, expected);
+      assert.ok(staged.includes("scripts/remote/gui-wrapper.ps1"));
+      for (const rel of expected) {
+        assert.equal(existsSync(join(dest, rel)), true, `expected ${rel} in staged runtime`);
+      }
+      assert.equal(
+        readFileSync(join(dest, "scripts", "remote", "gui-wrapper.ps1"), "utf8"),
+        readFileSync(join(repoRoot, "scripts", "remote", "gui-wrapper.ps1"), "utf8"),
+      );
+    } finally {
+      rmSync(dest, { recursive: true, force: true });
+    }
+    const src = readFileSync(join(repoRoot, "server", "build-desktop.mjs"), "utf8");
+    assert.match(src, /\bstageRuntimeScripts\(rootDir,\s*runtimeDir\)/);
   });
 });

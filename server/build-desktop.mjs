@@ -1,4 +1,5 @@
 import { BUILTIN_SKILLS_PATH, confinedSkillFiles } from "./vs-skills.mjs";
+import { TRACKED_ENTRIES } from "./sync-runtime.mjs";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -90,6 +91,7 @@ if (isMain) {
   cpSync(npmSrc, join(runtimeDir, "node_modules", "npm"), { recursive: true });
   for (const entry of ["dist", "public", "server", "cli", "runner"]) cpSync(join(rootDir, entry), join(runtimeDir, entry), { recursive: true });
   stageBuiltinSkills(rootDir, runtimeDir, { env });
+  stageRuntimeScripts(rootDir, runtimeDir);
   mkdirSync(join(runtimeDir, "docs", "profiles"), { recursive: true });
   copyFileSync(join(rootDir, "docs", "profiles", "DEFAULT_PACK.md"), join(runtimeDir, "docs", "profiles", "DEFAULT_PACK.md"));
   copyFileSync(join(rootDir, "package.json"), join(runtimeDir, "package.json"));
@@ -206,6 +208,23 @@ export function stageBuiltinSkills(srcRoot, destRuntimeDir, { env = process.env 
     copyFileSync(file.path, join(skillsDest, file.name));
   }
   return files.map((file) => file.name);
+}
+
+/**
+ * Stage the runtime `scripts/` entries listed in TRACKED_ENTRIES (e.g. `scripts/remote/gui-wrapper.ps1`,
+ * `scripts/restart-runtime.mjs`, usage-export scorecard helpers) into `destRuntimeDir`.
+ */
+export function stageRuntimeScripts(srcRoot, destRuntimeDir, entries = TRACKED_ENTRIES) {
+  const staged = [];
+  for (const entry of entries) {
+    if (!entry.startsWith("scripts/")) continue;
+    const src = join(srcRoot, entry);
+    const dst = join(destRuntimeDir, entry);
+    mkdirSync(dirname(dst), { recursive: true });
+    copyFileSync(src, dst);
+    staged.push(entry);
+  }
+  return staged;
 }
 
 export function isMainModule(argv1 = process.argv[1], metaUrl = import.meta.url, { platform = process.platform } = {}) {

@@ -2078,6 +2078,7 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
     "server/pin-ideas.mjs",
     "docs/profiles/DEFAULT_PACK.md",
     "scripts/restart-runtime.mjs", // `vs restart` launches it from beside cli/
+    "scripts/remote/gui-wrapper.ps1", // `vs remote --gui` stages it on the remote Windows host
     ...vsImportClosure(repoRoot),
   ];
 

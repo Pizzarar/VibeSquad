@@ -28,13 +28,14 @@ const writer = () => {
   return { write: (c) => { buf += String(c); }, get text() { return buf; } };
 };
 
-function fakeChild({ stdout = "", code = 0 }) {
+function fakeChild({ stdout = "", stderr = "", code = 0 }) {
   const c = new EventEmitter();
   c.stdout = new EventEmitter();
   c.stderr = new EventEmitter();
   c.kill = () => {};
   setTimeout(() => {
     if (stdout) c.stdout.emit("data", Buffer.from(stdout));
+    if (stderr) c.stderr.emit("data", Buffer.from(stderr));
     c.emit("close", code, null);
   }, 2);
   return c;
@@ -53,25 +54,31 @@ const resultLine = (done, out = "", err = "") =>
 const QUERY_ACTIVE = "VSGUI_USER winuser\n USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME\n winuser                 rdp-tcp#0           1  Active         11  12/1/2026 5:34 PM\n";
 
 /** A scenario harness. `answers` overrides per-step ssh output; `api` overrides approval statuses. */
-function harness({ answers = {}, pollStatuses = ["approved"], requestError, consumeError, onStep } = {}) {
+function harness({ answers = {}, pollStatuses = ["approved"], requestError, consumeError, onStep, wrapperPath } = {}) {
   const steps = [];
   const scps = [];
   const posts = [];
+  const events = [];
   const sshEnvs = [];
   let t = 1_000_000;
   const spawnFn = (bin, args, opts) => {
     if (bin === "scp") {
       scps.push(args);
-      return fakeChild({ code: answers.scp ?? 0 });
+      events.push(`scp:${scps.length}`);
+      const a = typeof answers.scp === "function" ? answers.scp(scps.length, args) : answers.scp;
+      if (typeof a === "number") return fakeChild({ code: a });
+      return fakeChild(a ?? { code: 0 });
     }
     sshEnvs.push(opts.env);
     const { step, script, cmd } = decodeStep(args);
     steps.push({ step, script, cmd });
+    events.push(`ssh:${step}`);
     onStep?.(step);
     const a = answers[step];
     const def = {
       query: { stdout: QUERY_ACTIVE },
       setup: { stdout: "VSGUI_DIR_OK\n" },
+      unstage: { stdout: "VSGUI_STAGE_GONE\n" },
       launch: { stdout: /\/query \/tn/.test(script) && !/\/run \/tn/.test(script) ? "VSGUI_CREATE 0\nVSGUI_QUERY 0\n\"\\VS-remote-gui-x\",\"N/A\",\"Ready\"\n" : "VSGUI_CREATE 0\nVSGUI_RUN 0\n" },
       wait: { stdout: resultLine({ exitCode: 0, timedOut: false, secs: 1, shot: "shot.png", killed: 0, error: null }, "hello\n") },
       cleanup: { stdout: "VSGUI_TASK_GONE\n" },
@@ -83,6 +90,7 @@ function harness({ answers = {}, pollStatuses = ["approved"], requestError, cons
   const guiApi = {
     post: async (action, body) => {
       posts.push({ action, body });
+      events.push(`api:${action}`);
       if (action === "request") {
         if (requestError) throw requestError;
         return { ok: true, rid: "gui-0123456789abcdef", id: "ny-abc", expiresAt: "x" };
@@ -117,12 +125,13 @@ function harness({ answers = {}, pollStatuses = ["approved"], requestError, cons
     guiDeps: {
       guiApi,
       approvePollMs: 5000,
+      ...(wrapperPath !== undefined ? { wrapperPath } : {}),
       sleep: async (ms) => { t += ms; },
       registerSignals: (h) => { sigHandler = h; return () => { sigHandler = null; }; },
       exitFn: (c) => exits.push(c),
     },
   };
-  return { deps, steps, scps, posts, sshEnvs, metrics, stdout, stderr, exits, home, signal: (s) => sigHandler?.(s), names: () => steps.map((s) => s.step) };
+  return { deps, steps, scps, posts, events, sshEnvs, metrics, stdout, stderr, exits, home, signal: (s) => sigHandler?.(s), names: () => steps.map((s) => s.step) };
 }
 
 const gui = (...rest) => parseRemoteArgs(["winbox", "--gui", ...rest]);
@@ -152,7 +161,16 @@ describe("remote --gui helpers", () => {
 
   test("every remote step fits the 8100 cap", () => {
     const rel = `vs-scratch\\${"a".repeat(64)}\\gui-0123456789abcdef`;
-    for (const s of [guiScripts.query(), guiScripts.setup(rel), guiScripts.launch(rel, "VS-remote-gui-0123456789abcdef"), guiScripts.launch(rel, "t", { dryRun: true }), guiScripts.wait(rel, 3620), guiScripts.cleanup(rel, "VS-remote-gui-0123456789abcdef")]) {
+    const h = "a".repeat(64);
+    for (const s of [
+      guiScripts.query(),
+      guiScripts.setup(rel),
+      guiScripts.unstage(rel),
+      guiScripts.launch(rel, "VS-remote-gui-0123456789abcdef", { wrapperSha256: h, specSha256: h }),
+      guiScripts.launch(rel, "t", { dryRun: true, wrapperSha256: h }),
+      guiScripts.wait(rel, 3620),
+      guiScripts.cleanup(rel, "VS-remote-gui-0123456789abcdef"),
+    ]) {
       assert.ok(encodedPs(s).length <= MAX_WIN_CMD_LEN, `${s.split("\n")[0]} is ${encodedPs(s).length}`);
     }
     assert.match(guiScripts.launch(rel, "T"), /\/sc ONCE \/sd ' \+ \$sd \+ ' \/st 00:00 \/it \/rl LIMITED \/f/);
@@ -182,67 +200,89 @@ describe("remote --gui helpers", () => {
 });
 
 describe("remote --gui flow", () => {
-  test("owner says no: exit 77, nothing launched, no task created", async () => {
+  test("owner says no: exit 77, nothing launched, no task created, staged folder removed", async () => {
     const h = harness({ pollStatuses: ["pending", "denied"] });
     const code = await runRemote(gui("--", "notepad.exe"), h.deps);
     assert.equal(code, EXIT_GUI_NOT_APPROVED);
-    assert.deepEqual(h.names(), ["query"]);
-    assert.equal(h.scps.length, 0);
+    assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
+    assert.equal(h.scps.length, 1);
+    assert.ok(!h.scps[0].some((a) => /spec\.json/.test(a)), "pre-card stage must never copy spec.json");
     assert.ok(!h.posts.some((p) => p.action === "consume"));
     assert.match(h.stderr.text, /not approved \(denied\)/);
   });
 
-  test("no answer within --approve-wait: exit 77 and the card is cancelled", async () => {
+  test("no answer within --approve-wait: exit 77, card cancelled, staged folder removed", async () => {
     const h = harness({ pollStatuses: ["pending"] });
     const code = await runRemote(gui("--approve-wait", "30s", "--", "notepad.exe"), h.deps);
     assert.equal(code, EXIT_GUI_NOT_APPROVED);
     assert.deepEqual(h.posts.map((p) => p.action).filter((a) => a !== "poll"), ["request", "cancel"]);
     assert.ok(h.posts.filter((p) => p.action === "poll").length <= 6);
     assert.match(h.stderr.text, /no answer within 30s/);
-    assert.deepEqual(h.names(), ["query"]);
+    assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
   });
 
-  test("card cannot be posted (429 / server down): exit 77, nothing run", async () => {
+  test("card cannot be posted (429 / server down): exit 77, nothing run, staged folder removed", async () => {
     const h = harness({ requestError: Object.assign(new Error("429: this agent already has an open gui approval card"), { status: 429 }) });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NOT_APPROVED);
-    assert.deepEqual(h.names(), ["query"]);
+    assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
   });
 
-  test("owner not logged in: exit 78 before any card", async () => {
+  test("owner not logged in: exit 78 before staging or any card", async () => {
     const h = harness({ answers: { query: { stdout: "VSGUI_USER winuser\nNo User exists for *\n" } } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NO_SESSION);
     assert.equal(h.posts.length, 0);
+    assert.equal(h.scps.length, 0);
     assert.match(h.stderr.text, /owner not logged in/);
   });
 
-  test("owner left between approval and run: exit 78 after consume, no task", async () => {
+  test("owner left between approval and run: exit 78 after consume, no task, staged folder removed", async () => {
     const h = harness({ answers: { query: (n) => ({ stdout: n === 1 ? QUERY_ACTIVE : "VSGUI_USER winuser\n winuser   2  Disc  none x\n" }) } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NO_SESSION);
-    assert.deepEqual(h.names(), ["query", "query"]);
+    assert.deepEqual(h.names(), ["query", "setup", "query", "unstage"]);
   });
 
-  test("consume refused (409 binding/expiry): exit 77, nothing launched", async () => {
+  test("consume refused (409 binding/expiry): exit 77, nothing launched, staged folder removed", async () => {
     const h = harness({ consumeError: Object.assign(new Error("409: gui approval is expired"), { status: 409 }) });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NOT_APPROVED);
-    assert.deepEqual(h.names(), ["query"]);
+    assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
   });
 
-  test("approved: consume with the same binding, /it task runs, screenshot back, task deleted, masked metric", async () => {
+  test("approved: pre-stage wrapper before card, consume, re-upload wrapper+spec, hash-checked launch, screenshot, cleanup", async () => {
     const h = harness();
     const code = await runRemote(gui("--timeout", "30", "--screenshot", "10", "--", "notepad.exe", "--token=supersecretvalue123"), h.deps);
     assert.equal(code, 0, h.stderr.text);
-    assert.deepEqual(h.names(), ["query", "query", "setup", "launch", "wait", "cleanup"]);
+    assert.deepEqual(h.names(), ["query", "setup", "query", "launch", "wait", "cleanup"]);
+    assert.deepEqual(h.events, [
+      "ssh:query",
+      "ssh:setup",
+      "scp:1",
+      "api:request",
+      "api:poll",
+      "api:consume",
+      "ssh:query",
+      "scp:2",
+      "ssh:launch",
+      "ssh:wait",
+      "scp:3",
+      "ssh:cleanup",
+    ]);
     const req = h.posts.find((p) => p.action === "request").body;
     const con = h.posts.find((p) => p.action === "consume").body;
     assert.deepEqual({ ...con, id: undefined }, { ...req, id: undefined });
     assert.equal(con.id, "gui-0123456789abcdef");
     assert.deepEqual(req.argv, ["notepad.exe", "--token=supersecretvalue123"]);
-    // ordering: the card is requested before the run steps; the run uses the card's id for task + folder
-    assert.match(h.steps[3].script, /VS-remote-gui-0123456789abcdef/);
-    assert.match(h.steps[3].script, /\/run \/tn VS-remote-gui-0123456789abcdef/);
-    assert.equal(h.scps.length, 2);
+    // ordering: pre-card scp copies wrapper only; post-consume scp copies wrapper + spec.json; launch verifies both hashes
+    assert.ok(!h.scps[0].some((a) => /spec\.json/.test(a)), "pre-card scp must not upload spec.json");
+    assert.ok(h.scps[1].some((a) => /spec\.json/.test(a)), "post-consume scp uploads spec.json");
+    assert.ok(h.scps[1].some((a) => /gui-wrapper\.ps1/.test(a)), "post-consume scp refreshes gui-wrapper.ps1");
+    const launchScript = h.steps.find((s) => s.step === "launch").script;
+    assert.match(launchScript, /VS-remote-gui-0123456789abcdef/);
+    assert.match(launchScript, /\/run \/tn VS-remote-gui-0123456789abcdef/);
+    assert.match(launchScript, /Get-FileHash -Algorithm SHA256.*gui-wrapper\.ps1/);
+    assert.match(launchScript, /Get-FileHash -Algorithm SHA256.*spec\.json/);
+    assert.equal(h.scps.length, 3);
     const png = path.join(h.home, "scratch", "remote-gui", "rn-test1", "gui-0123456789abcdef", "shot.png");
-    assert.equal(h.scps[1][h.scps[1].length - 1], png);
+    assert.equal(h.scps[2][h.scps[2].length - 1], png);
     assert.match(h.stdout.text, new RegExp(`screenshot: ${png.replace(/[.\\]/g, "\\$&")}`));
     assert.match(h.stdout.text, /hello/);
     const spec = JSON.parse(readFileSync(path.join(path.dirname(png), "spec.json"), "utf8"));
@@ -252,6 +292,49 @@ describe("remote --gui flow", () => {
     assert.match(h.metrics[0], /mode=gui exit=0/);
     assert.doesNotMatch(h.metrics[0], /supersecretvalue123/);
     assert.ok(!h.posts.some((p) => p.action === "cancel"), "a consumed approval is not cancelled");
+  });
+
+  test("idea-3760: missing local wrapper exits 1 before any ssh, scp, or approval card", async () => {
+    const h = harness({ wrapperPath: path.join(tmpRoot, "does-not-exist-gui-wrapper.ps1") });
+    const code = await runRemote(gui("--", "notepad.exe"), h.deps);
+    assert.equal(code, 1);
+    assert.equal(h.steps.length, 0);
+    assert.equal(h.scps.length, 0);
+    assert.equal(h.posts.length, 0);
+    assert.match(h.stderr.text, /local wrapper missing or unreadable/);
+  });
+
+  test("idea-3760: staging failure exits 1 before any card is posted and removes staged folder on scp failure", async () => {
+    const hSetup = harness({ answers: { setup: { stdout: "", code: 255 } } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hSetup.deps), 1);
+    assert.equal(hSetup.posts.length, 0);
+    assert.equal(hSetup.scps.length, 0);
+    assert.deepEqual(hSetup.names(), ["query", "setup"]);
+
+    const hScp = harness({ answers: { scp: 255 } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hScp.deps), 1);
+    assert.equal(hScp.posts.length, 0, "no approval card posted when pre-stage scp fails");
+    assert.deepEqual(hScp.names(), ["query", "setup", "unstage"]);
+  });
+
+  test("idea-3760: hash mismatch at launch refuses to run and cleans up", async () => {
+    const h = harness({ answers: { launch: { stdout: "VSGUI_HASH_MISMATCH wrapper\n", code: 24 } } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), 1);
+    assert.match(h.stderr.text, /staged file hash mismatch/);
+    assert.equal(h.names().at(-1), "cleanup");
+  });
+
+  test("idea-3760: dismiss (voided) and post-consume scp failure remove staged folder; spec.json is never written before consume", async () => {
+    const hDismiss = harness({ pollStatuses: ["pending", "voided"] });
+    assert.equal(await runRemote(gui("--", "notepad.exe", "--secret=nope"), hDismiss.deps), EXIT_GUI_NOT_APPROVED);
+    assert.deepEqual(hDismiss.names(), ["query", "setup", "unstage"]);
+    const scratchDir = path.join(hDismiss.home, "scratch", "remote-gui", "rn-test1");
+    assert.equal(existsSync(scratchDir), false, "spec.json dir must not be created before approval is consumed");
+
+    const hPostScp = harness({ answers: { scp: (n) => (n === 2 ? { code: 1 } : { code: 0 }) } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hPostScp.deps), 1);
+    assert.deepEqual(hPostScp.names(), ["query", "setup", "query", "unstage"]);
+    assert.ok(!hPostScp.names().includes("launch"));
   });
 
   test("timeout kill: exit 124 and the task is still deleted", async () => {
@@ -318,7 +401,7 @@ describe("remote --gui flow", () => {
     assert.equal(h.names().filter((s) => s === "cleanup").length, 1);
   });
 
-  test("signal while waiting for the owner: the card is cancelled, exit 130, nothing run", async () => {
+  test("signal while waiting for the owner: card cancelled, staged folder removed, exit 130, nothing run", async () => {
     let h;
     let n = 0;
     h = harness({ pollStatuses: ["pending"] });
@@ -331,7 +414,7 @@ describe("remote --gui flow", () => {
     await new Promise((r) => setTimeout(r, 30));
     assert.deepEqual(h.exits, [130]);
     assert.equal(h.posts.filter((p) => p.action === "cancel").length, 1);
-    assert.deepEqual(h.names(), ["query"]);
+    assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
   });
 
   test("8100 cap: an oversized program line is refused before ssh or a card", async () => {
@@ -342,7 +425,7 @@ describe("remote --gui flow", () => {
     assert.match(h.stderr.text, /exceeds the 8100-char limit/);
   });
 
-  test("approval comes before the host lock; a busy host after approval cancels the approval (exit 75)", async () => {
+  test("approval comes before the host lock; a busy host after approval cancels the approval and removes staged folder (exit 75)", async () => {
     const slotPool = await import("../cli/slot-pool.mjs");
     const { ensureTestLockDir } = await import("../cli/fifo-queue.mjs");
     const h = harness();
@@ -353,7 +436,7 @@ describe("remote --gui flow", () => {
       const code = await runRemote(gui("--wait", "0.05", "--", "notepad.exe"), h.deps);
       assert.equal(code, EXIT_BUSY);
       assert.deepEqual(h.posts.map((p) => p.action).filter((a) => a !== "poll"), ["request", "cancel"]);
-      assert.deepEqual(h.names(), ["query"]);
+      assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
     } finally {
       slotPool.releasePoolSlot(held);
     }
@@ -364,8 +447,8 @@ describe("remote --gui flow", () => {
     const code = await runRemote(gui("--gui-dry-run", "--", "notepad.exe"), h.deps);
     assert.equal(code, 0, h.stderr.text);
     assert.equal(h.posts.length, 0);
-    assert.deepEqual(h.names(), ["query", "query", "setup", "launch", "cleanup"]);
-    assert.doesNotMatch(h.steps[3].script, /\/run \/tn/);
+    assert.deepEqual(h.names(), ["query", "setup", "query", "launch", "cleanup"]);
+    assert.doesNotMatch(h.steps.find((s) => s.step === "launch").script, /\/run \/tn/);
     assert.match(h.stdout.text, /dry run: created VS-remote-gui-/);
     assert.match(h.metrics[0], /mode=gui-dry exit=0/);
   });
@@ -398,5 +481,31 @@ describe("remote --gui flow", () => {
       assert.ok(dd > 0);
       assert.ok(a.slice(0, dd).every((x) => !/spec\.json|gui-wrapper|shot\.png/.test(x)));
     }
+  });
+
+  test("idea-3760: scp failure surfaces trimmed stderr after stripStderrNoise and maskOutputSecrets", async () => {
+    const noisy = "  #< CLIXML\n<Objs Version=\"1.1.0.1\"><S S=\"progress\">noise</S></Objs>scp: stat gui-wrapper.ps1: No such file; ghp_0123456789abcdefghijklmnopqrstuvwxyz  \n";
+    const hPre = harness({ answers: { scp: { code: 255, stderr: noisy } } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hPre.deps), 1);
+    assert.match(hPre.stderr.text, /scp exit 255\): scp: stat gui-wrapper\.ps1: No such file/);
+    assert.doesNotMatch(hPre.stderr.text, /CLIXML|<Objs/);
+    assert.doesNotMatch(hPre.stderr.text, /ghp_0123456789abcdefghijklmnopqrstuvwxyz/);
+
+    const hPost = harness({
+      answers: {
+        scp: (n) => (n === 2 ? { code: 1, stderr: "  Permission denied with Bearer sk-ant-secretvalue1234567890  \n" } : { code: 0 }),
+      },
+    });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hPost.deps), 1);
+    assert.match(hPost.stderr.text, /scp exit 1\): Permission denied/);
+    assert.doesNotMatch(hPost.stderr.text, /sk-ant-secretvalue1234567890/);
+
+    const hShot = harness({
+      answers: {
+        scp: (n) => (n === 3 ? { code: 1, stderr: "  scp: shot.png: No such file or directory  \n" } : { code: 0 }),
+      },
+    });
+    assert.equal(await runRemote(gui("--screenshot", "1", "--", "notepad.exe"), hShot.deps), 0);
+    assert.match(hShot.stderr.text, /could not copy the screenshot back \(scp exit 1\): scp: shot\.png: No such file or directory/);
   });
 });
