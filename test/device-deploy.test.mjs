@@ -2923,3 +2923,466 @@ test("idea-3698: empty device-dev_*.lock stops blocking after 1s grace without d
     await waitExit(livePeer);
   }
 });
+
+// ---- idea-3702 reserving cancel / closeAll / save-fail / unknown-key tests ----
+
+test("idea-3702: closeAll while a start is still reserving answers 503 INTERRUPTED, writes no install-in-flight record, releases lock, and starts nothing on unwind", async () => {
+  const repo = makeGitRepo("repo-3702-closeall-reserving");
+  const { home, scratchRoot } = makeSandbox("sb-3702-closeall-reserving");
+  let buildCalls = 0;
+  let installCalls = 0;
+  let shellCalls = 0;
+
+  const listEntered = makeGate();
+  const listGate = makeGate();
+  let blockList = true;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3702-CLOSE", state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async listDevices() {
+      if (blockList) {
+        blockList = false;
+        listEntered.resolve();
+        await listGate.promise;
+      }
+      return [{ id: ID, serial: "SER-3702-CLOSE", state: "device", kind: "emulator" }];
+    },
+    async install(...args) {
+      installCalls++;
+      return baseHost.install(...args);
+    },
+    async shell(...args) {
+      shellCalls++;
+      return baseHost.shell(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        buildCalls++;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3702-closeall-reserving", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const start1P = api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  try {
+    await listEntered.promise;
+    const statusDuring = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(statusDuring.status, 200);
+    assert.ok(statusDuring.body.job?.jobId, "expected reserving job on GET /deploy");
+    assert.equal(existsSync(lockPath), true, "reservation lock must exist before closeAll");
+
+    const closed = await routes.deploy.closeAll();
+    assert.deepEqual(closed, [], "closeAll must not report a reserving job as interrupted during install");
+
+    const recordsAfterClose = existsSync(stateDir)
+      ? readdirSync(stateDir).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(readFileSync(join(stateDir, f), "utf8")))
+      : [];
+    assert.deepEqual(recordsAfterClose, [], "closeAll must not persist an install-in-flight record for a reserving job");
+
+    listGate.resolve();
+    const start1Res = await start1P;
+    assert.equal(start1Res.status, 503, `expected 503 INTERRUPTED, got ${start1Res.status} ${JSON.stringify(start1Res.body)}`);
+    assert.equal(start1Res.body.code, "INTERRUPTED");
+
+    assert.equal(existsSync(lockPath), false, "lock file must be released after reserving closeAll unwind");
+    const recordsAfterUnwind = existsSync(stateDir)
+      ? readdirSync(stateDir).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(readFileSync(join(stateDir, f), "utf8")))
+      : [];
+    for (const rec of recordsAfterUnwind) {
+      assert.doesNotMatch(String(rec.error ?? ""), /install may still be in progress/i);
+    }
+    assert.deepEqual(recordsAfterUnwind, []);
+    assert.equal(routes.deploy.getDeployStatus(ID, { host: gatedHost }).busy, false);
+    assert.equal(buildCalls, 0);
+    assert.equal(installCalls, 0);
+    assert.equal(shellCalls, 0);
+  } finally {
+    listGate.resolve();
+    await Promise.allSettled([start1P]);
+  }
+});
+
+test("idea-3702: closeAll after a reserving cancel before listDevices settles keeps the record CANCELLED with lock and slot free", async () => {
+  const repo = makeGitRepo("repo-3702-closeall-after-cancel");
+  const { home, scratchRoot } = makeSandbox("sb-3702-closeall-after-cancel");
+  let buildCalls = 0;
+  let installCalls = 0;
+  let shellCalls = 0;
+
+  const listEntered = makeGate();
+  const listGate = makeGate();
+  let blockList = true;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3702-CAC", state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async listDevices() {
+      if (blockList) {
+        blockList = false;
+        listEntered.resolve();
+        await listGate.promise;
+      }
+      return [{ id: ID, serial: "SER-3702-CAC", state: "device", kind: "emulator" }];
+    },
+    async install(...args) {
+      installCalls++;
+      return baseHost.install(...args);
+    },
+    async shell(...args) {
+      shellCalls++;
+      return baseHost.shell(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        buildCalls++;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3702-closeall-after-cancel", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const start1P = api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  try {
+    await listEntered.promise;
+    const status1 = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    const job1Id = status1.body.job?.jobId;
+    assert.ok(job1Id, "expected reserving jobId from GET /deploy");
+
+    const cancel1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1Id },
+    });
+    assert.equal(cancel1.status, 200);
+    assert.equal(cancel1.body.job?.phase, "cancelled");
+    assert.equal(cancel1.body.job?.code, "CANCELLED");
+    assert.equal(existsSync(lockPath), false, "lock must be released after reserving cancel");
+
+    const closed = await routes.deploy.closeAll();
+    assert.deepEqual(closed, [], "closeAll must ignore already-cancelled reserving job");
+
+    const rec1Path = deployStateFile("repo-3702-closeall-after-cancel", job1Id, home);
+    const rec1AfterClose = JSON.parse(readFileSync(rec1Path, "utf8"));
+    assert.equal(rec1AfterClose.phase, "cancelled");
+    assert.equal(rec1AfterClose.code, "CANCELLED");
+    assert.equal(existsSync(lockPath), false, "lock must remain free after closeAll");
+
+    const statusAfterClose = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(statusAfterClose.status, 200);
+    assert.equal(statusAfterClose.body.busy, undefined, "slot must remain free after closeAll");
+    assert.equal(statusAfterClose.body.job?.jobId, job1Id);
+    assert.equal(statusAfterClose.body.job?.phase, "cancelled");
+    assert.equal(statusAfterClose.body.job?.code, "CANCELLED");
+
+    // Slot is genuinely free: a new deploy starts and completes while the first listDevices gate is still closed
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202, `expected restart after closeAll to succeed, got ${start2.status} ${JSON.stringify(start2.body)}`);
+    assert.notEqual(start2.body.job.jobId, job1Id);
+    const done2 = await routes.deploy.waitForDeploy(ID);
+    assert.equal(done2.phase, "done");
+    assert.equal(existsSync(lockPath), false);
+
+    // Late unwind of start1 stays 409 CANCELLED and leaves the cancelled record intact
+    listGate.resolve();
+    const start1Res = await start1P;
+    assert.equal(start1Res.status, 409, `expected 409 CANCELLED, got ${start1Res.status} ${JSON.stringify(start1Res.body)}`);
+    assert.equal(start1Res.body.code, "CANCELLED");
+
+    const rec1AfterUnwind = JSON.parse(readFileSync(rec1Path, "utf8"));
+    assert.equal(rec1AfterUnwind.phase, "cancelled");
+    assert.equal(rec1AfterUnwind.code, "CANCELLED");
+    assert.equal(existsSync(lockPath), false);
+    assert.equal(routes.deploy.getDeployStatus(ID, { host: gatedHost }).busy, false);
+    assert.equal(buildCalls, 1);
+    assert.equal(installCalls, 1);
+    assert.equal(shellCalls, 1);
+  } finally {
+    listGate.resolve();
+    await Promise.allSettled([start1P]);
+  }
+});
+
+test("idea-3702: save failure during a reserving cancel still releases slot, key map, and lock, allows restart, and late unwind leaves newer job alone", async () => {
+  const repo = makeGitRepo("repo-3702-save-fail-cancel");
+  const { home, scratchRoot } = makeSandbox("sb-3702-save-fail-cancel");
+  let buildCalls = 0;
+  let installCalls = 0;
+  let shellCalls = 0;
+
+  const listEntered = makeGate();
+  const listGate = makeGate();
+  const build2Entered = makeGate();
+  const build2Gate = makeGate();
+  let blockList = true;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3702-SAVEFAIL", state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async listDevices() {
+      if (blockList) {
+        blockList = false;
+        listEntered.resolve();
+        await listGate.promise;
+      }
+      return [{ id: ID, serial: "SER-3702-SAVEFAIL", state: "device", kind: "emulator" }];
+    },
+    async install(...args) {
+      installCalls++;
+      return baseHost.install(...args);
+    },
+    async shell(...args) {
+      shellCalls++;
+      return baseHost.shell(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        buildCalls++;
+        build2Entered.resolve();
+        await build2Gate.promise;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3702-save-fail-cancel", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const start1P = api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  try {
+    await listEntered.promise;
+    const status1 = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    const job1Id = status1.body.job?.jobId;
+    assert.ok(job1Id, "expected reserving jobId from GET /deploy");
+
+    // Force writeJsonAtomic's renameSync to fail with EISDIR for job1 only (no production hook, works even as root)
+    const job1File = deployStateFile("repo-3702-save-fail-cancel", job1Id, home);
+    mkdirSync(job1File, { recursive: true });
+    assert.equal(statSync(job1File).isDirectory(), true);
+
+    const cancel1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1Id },
+    });
+    assert.equal(cancel1.status, 500, `expected raw save error (500), got ${cancel1.status} ${JSON.stringify(cancel1.body)}`);
+    assert.equal(cancel1.body.code, "EISDIR");
+
+    // No leftover temp file, lock released, slot released
+    assert.deepEqual(readdirSync(stateDir).filter((f) => f.endsWith(".tmp")), [], "atomic write temp file must be cleaned up");
+    assert.equal(existsSync(lockPath), false, "lock file must be released even when saveRec throws");
+    const statusAfterFail = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(statusAfterFail.status, 200);
+    assert.equal(statusAfterFail.body.busy, undefined, "slot must be released even when saveRec throws");
+
+    // New start succeeds immediately (proves both activeByDevice and activeByDeviceKey were cleared)
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202, `expected new start to succeed after save failure, got ${start2.status} ${JSON.stringify(start2.body)}`);
+    const job2Id = start2.body.job.jobId;
+    assert.notEqual(job2Id, job1Id);
+    await build2Entered.promise;
+
+    const lock2Before = readLock(lockPath);
+    assert.equal(lock2Before?.jobId, job2Id);
+    const rec2Path = deployStateFile("repo-3702-save-fail-cancel", job2Id, home);
+    const rec2Before = JSON.parse(readFileSync(rec2Path, "utf8"));
+
+    // Late unwind of start1 answers 409 CANCELLED and leaves job2's lock and record untouched
+    listGate.resolve();
+    const start1Res = await start1P;
+    assert.equal(start1Res.status, 409, `expected 409 CANCELLED, got ${start1Res.status} ${JSON.stringify(start1Res.body)}`);
+    assert.equal(start1Res.body.code, "CANCELLED");
+
+    const lock2After = readLock(lockPath);
+    assert.equal(lock2After?.jobId, job2Id);
+    assert.equal(lock2After?.token, lock2Before.token);
+    const rec2After = JSON.parse(readFileSync(rec2Path, "utf8"));
+    assert.equal(rec2After.jobId, rec2Before.jobId);
+    assert.equal(rec2After.phase, rec2Before.phase);
+    const statusDuring2 = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(statusDuring2.body.job?.jobId, job2Id);
+    assert.equal(statusDuring2.body.job?.phase, "building");
+
+    build2Gate.resolve();
+    const done2 = await routes.deploy.waitForDeploy(ID);
+    assert.equal(done2.jobId, job2Id);
+    assert.equal(done2.phase, "done");
+    assert.equal(buildCalls, 1);
+    assert.equal(installCalls, 1);
+    assert.equal(shellCalls, 1);
+  } finally {
+    listGate.resolve();
+    build2Gate.resolve();
+    await Promise.allSettled([start1P]);
+  }
+});
+
+test("idea-3702: cancel while deviceKey is unknown returns 200 cancelled, allows immediate restart, and late unwind takes no lock or build", async () => {
+  const repo = makeGitRepo("repo-3702-unknown-key-cancel");
+  const { home, scratchRoot } = makeSandbox("sb-3702-unknown-key-cancel");
+  let buildCalls = 0;
+  let installCalls = 0;
+  let shellCalls = 0;
+  let keyReady = false;
+  let keyCalls = 0;
+
+  const listEntered = makeGate();
+  const listGate = makeGate();
+  let blockList = true;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3702-NOKEY", state: "device", kind: "emulator" }],
+  });
+  const expectedDevKey = baseHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3702-unknown-key-cancel", home);
+  const lockPath = join(stateDir, `device-${expectedDevKey}.lock`);
+
+  const gatedHost = {
+    ...baseHost,
+    deviceKey(id, opts) {
+      keyCalls++;
+      return keyReady ? baseHost.deviceKey(id, opts) : null;
+    },
+    async listDevices() {
+      if (blockList) {
+        blockList = false;
+        listEntered.resolve();
+        await listGate.promise;
+      }
+      return [{ id: ID, serial: "SER-3702-NOKEY", state: "device", kind: "emulator" }];
+    },
+    async install(...args) {
+      installCalls++;
+      return baseHost.install(...args);
+    },
+    async shell(...args) {
+      shellCalls++;
+      return baseHost.shell(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        buildCalls++;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+
+  const start1P = api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  try {
+    await listEntered.promise;
+    assert.equal(existsSync(lockPath), false, "no lock file should exist while deviceKey is unknown");
+
+    const status1 = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(status1.status, 200);
+    assert.equal(status1.body.busy, true);
+    const job1Id = status1.body.job?.jobId;
+    assert.ok(job1Id, "expected reserving jobId from GET /deploy even when deviceKey is unknown");
+
+    const cancel1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1Id },
+    });
+    assert.equal(cancel1.status, 200);
+    assert.equal(cancel1.body.job?.jobId, job1Id);
+    assert.equal(cancel1.body.job?.phase, "cancelled");
+    assert.equal(cancel1.body.job?.code, "CANCELLED");
+    assert.equal(existsSync(lockPath), false, "lock must remain absent after cancel");
+    assert.equal(
+      existsSync(deployStateFile("repo-3702-unknown-key-cancel", job1Id, home)),
+      false,
+      "cancelled job with unknown deviceKey must not persist a keyless record",
+    );
+
+    // Key is now computable; start a new deploy immediately while start1's listDevices gate is still closed
+    keyReady = true;
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202, `expected immediate restart to succeed, got ${start2.status} ${JSON.stringify(start2.body)}`);
+    assert.notEqual(start2.body.job.jobId, job1Id);
+    const done2 = await routes.deploy.waitForDeploy(ID);
+    assert.equal(done2.phase, "done");
+    assert.equal(existsSync(lockPath), false);
+    assert.equal(buildCalls, 1);
+    assert.equal(installCalls, 1);
+    assert.equal(shellCalls, 1);
+
+    // Late unwind with slot free and key now available must take no lock, compute no key, and start no build
+    const keyCallsBeforeUnwind = keyCalls;
+    listGate.resolve();
+    const start1Res = await start1P;
+    assert.equal(start1Res.status, 409, `expected 409 CANCELLED, got ${start1Res.status} ${JSON.stringify(start1Res.body)}`);
+    assert.equal(start1Res.body.code, "CANCELLED");
+    assert.equal(keyCalls, keyCallsBeforeUnwind, "late unwind must not call deviceKey");
+    assert.equal(existsSync(lockPath), false, "late unwind must take no lock");
+    assert.equal(
+      existsSync(deployStateFile("repo-3702-unknown-key-cancel", job1Id, home)),
+      false,
+      "late unwind must not write a record for the cancelled keyless job",
+    );
+    assert.equal(buildCalls, 1);
+    assert.equal(installCalls, 1);
+    assert.equal(shellCalls, 1);
+  } finally {
+    listGate.resolve();
+    await Promise.allSettled([start1P]);
+  }
+});
