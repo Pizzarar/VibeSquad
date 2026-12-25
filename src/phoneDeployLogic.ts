@@ -154,7 +154,7 @@ export function buildDeployTopSummary(opts: {
     if (job.phase === "failed") {
       if (job.code === "RESULT_UNKNOWN") {
         return {
-          text: "Build ended, result unknown.",
+          text: "Result unknown.",
           actionLabel: "Show details",
           tone: "warn",
         };

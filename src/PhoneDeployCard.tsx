@@ -62,7 +62,8 @@ const PHONE_PICTURE_SELECTOR = ".pp-canvas, .pp-device-frame";
 const PRIMARY_RESULT_BTN_SELECTOR =
   '[data-testid="phone-deploy-cancel-btn"], [data-testid="phone-deploy-copy-missing-btn"], [data-testid="phone-deploy-details-btn"]';
 const CANCEL_REASON_ID = "pp-deploy-cancel-reason";
-const CANCEL_STARTING_REASON = "You can cancel once the server starts this build";
+const ERROR_NEXT_ID = "pp-deploy-error-next";
+const CANCEL_STARTING_REASON = "You can cancel in a moment.";
 
 function deployLiveResultKey(
   job: DeployJob | null,
@@ -500,6 +501,7 @@ export function PhoneDeployCard(props: {
       setOtherServerBusy(false);
       setOtherServerBusyNotice(null);
       if (parsed.job && isActiveDeployPhase(parsed.job.phase)) {
+        // Clearing cancelRestoreFocusRef during an in-flight cancel is safe because armPostCancelFocus uses its local restoreState.
         clearPendingCancelFocus();
       } else if (
         parsed.job &&
@@ -1762,6 +1764,7 @@ export function PhoneDeployCard(props: {
   const formDisabled = !isValidDeviceId(deviceId) || submitting || jobIsActive || otherServerBusy;
   const showProgress = otherServerBusy || (job !== null && jobIsActive) || isStarting;
   const cancelDisabledReason = !otherServerBusy && !job && !cancelling ? CANCEL_STARTING_REASON : undefined;
+  const errorNextId = failureView?.nextStep?.trim() ? ERROR_NEXT_ID : undefined;
 
   return (
     <section
@@ -1899,34 +1902,56 @@ export function PhoneDeployCard(props: {
                   Cancel on other server
                 </button>
               ) : (
-                <>
-                  <button
-                    type="button"
-                    className="pp-btn pp-btn-danger pp-btn-sm pp-deploy-action-btn"
-                    data-testid="phone-deploy-cancel-btn"
-                    disabled={cancelling || !job}
-                    aria-disabled={cancelling || !job ? "true" : undefined}
-                    title={cancelDisabledReason}
-                    aria-describedby={cancelDisabledReason ? CANCEL_REASON_ID : undefined}
-                    onClick={() => void handleCancel()}
-                  >
-                    {cancelling ? "Cancelling…" : isBusyOtherBranch ? "Cancel that build" : "Cancel"}
-                  </button>
-                  {cancelDisabledReason && (
-                    <span id={CANCEL_REASON_ID} className="pp-sr-only">
-                      {cancelDisabledReason}
-                    </span>
-                  )}
-                </>
+                <button
+                  type="button"
+                  className="pp-btn pp-btn-danger pp-btn-sm pp-deploy-action-btn"
+                  data-testid="phone-deploy-cancel-btn"
+                  disabled={cancelling || !job}
+                  aria-disabled={cancelling || !job ? "true" : undefined}
+                  aria-describedby={cancelDisabledReason ? CANCEL_REASON_ID : undefined}
+                  style={
+                    cancelling || !job
+                      ? {
+                          background: "transparent",
+                          borderStyle: "dashed",
+                          borderColor: "var(--pp-line)",
+                          color: "var(--pp-tx3)",
+                          boxShadow: "none",
+                        }
+                      : undefined
+                  }
+                  onClick={() => void handleCancel()}
+                >
+                  {cancelling ? "Cancelling…" : isBusyOtherBranch ? "Cancel that build" : "Cancel"}
+                </button>
               )}
             </div>
-            {(job?.ref || (isStarting ? pendingRef : null)) && (
-              <div
-                className="pp-deploy-branch-meta"
-                data-testid="phone-deploy-job-branch"
-                title={job?.ref || pendingRef || undefined}
-              >
-                {job?.ref || pendingRef}
+            {(job?.ref || (isStarting ? pendingRef : null) || cancelDisabledReason) && (
+              <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+                <div
+                  className="pp-deploy-branch-meta"
+                  data-testid="phone-deploy-job-branch"
+                  title={job?.ref || pendingRef || undefined}
+                  style={{ minWidth: 0, flex: "1 1 auto" }}
+                >
+                  {job?.ref || pendingRef}
+                </div>
+                {cancelDisabledReason && (
+                  <span
+                    id={CANCEL_REASON_ID}
+                    className="pp-hint"
+                    data-testid="phone-deploy-cancel-reason"
+                    style={{
+                      flex: "0 0 auto",
+                      fontSize: 11.5,
+                      lineHeight: "16px",
+                      color: "var(--pp-tx2)",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {cancelDisabledReason}
+                  </span>
+                )}
               </div>
             )}
             {pollConnectionLost && (
@@ -2015,10 +2040,15 @@ export function PhoneDeployCard(props: {
               tabIndex={-1}
               className="pp-deploy-status"
               data-testid="phone-deploy-error-title"
+              aria-describedby={errorNextId}
             >
               {failureView.title}
             </strong>
-            <p className="pp-deploy-msg" data-testid="phone-deploy-error-next">
+            <p
+              id={errorNextId}
+              className="pp-deploy-msg"
+              data-testid="phone-deploy-error-next"
+            >
               {failureView.nextStep}
             </p>
             {failureView.missingItems.length > 0 && (

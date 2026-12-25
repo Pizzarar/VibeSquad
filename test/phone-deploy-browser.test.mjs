@@ -3589,28 +3589,79 @@ test("idea-3706 (1): disabled Cancel right after Build & open explains why for m
         await pane.getByTestId("phone-deploy-progress").waitFor();
 
         const startingInfo = await page.evaluate(() => {
+          const parseRgb = (s) => {
+            const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/);
+            if (!m) return null;
+            return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+          };
+          const relLum = ({ r, g, b }) => {
+            const ch = (v) => {
+              const x = v / 255;
+              return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+            };
+            return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+          };
+          const contrast = (fg, bg) => {
+            const l1 = Math.max(relLum(fg), relLum(bg));
+            const l2 = Math.min(relLum(fg), relLum(bg));
+            return (l1 + 0.05) / (l2 + 0.05);
+          };
+          const effectiveBg = (el) => {
+            let cur = el;
+            while (cur) {
+              const c = parseRgb(getComputedStyle(cur).backgroundColor);
+              if (c && c.a > 0.9) return c;
+              cur = cur.parentElement;
+            }
+            return { r: 0, g: 0, b: 0, a: 1 };
+          };
+
           const card = document.querySelector('[data-testid="phone-deploy-card"]');
           const btn = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
           const descId = btn?.getAttribute("aria-describedby") || "";
           const descEl = descId ? document.getElementById(descId) : null;
           const descStyle = descEl ? getComputedStyle(descEl) : null;
+          const descRect = descEl ? descEl.getBoundingClientRect() : null;
+          const btnStyle = btn ? getComputedStyle(btn) : null;
+          const srDupes = Array.from(card?.querySelectorAll(".pp-sr-only") || []).filter(
+            (el) => descEl && el !== descEl && (el.textContent || "").trim() === (descEl.textContent || "").trim(),
+          ).length;
+          const fg = btnStyle ? parseRgb(btnStyle.color) : null;
+          const bg = btn ? effectiveBg(btn) : null;
           return {
             disabled: Boolean(btn?.disabled),
-            title: btn?.getAttribute("title") || "",
+            title: btn?.getAttribute("title"),
+            btnBg: btnStyle?.backgroundColor || "",
+            btnBorderStyle: btnStyle?.borderTopStyle || "",
+            btnContrast: fg && bg ? contrast(fg, bg) : 0,
             descId,
             descText: descEl?.textContent?.trim() || "",
             descPosition: descStyle?.position || "",
+            descVisibility: descStyle?.visibility || "",
+            descWidth: descRect ? descRect.width : 0,
+            descHeight: descRect ? descRect.height : 0,
+            descRole: descEl?.getAttribute("role") || null,
+            descAriaLive: descEl?.getAttribute("aria-live") || null,
+            srDupes,
             cardHeight: card ? Math.round(card.getBoundingClientRect().height) : 0,
             rowHeight: btn?.closest(".pp-deploy-row") ? Math.round(btn.closest(".pp-deploy-row").getBoundingClientRect().height) : 0,
           };
         });
 
         assert.equal(startingInfo.disabled, true, "Cancel must be disabled before job arrives");
-        assert.ok(startingInfo.title.length > 0, `disabled Cancel must have a title tooltip: ${JSON.stringify(startingInfo)}`);
+        assert.equal(startingInfo.title, null, `disabled Cancel should not duplicate visible reason in title: ${JSON.stringify(startingInfo)}`);
         assert.ok(startingInfo.descId.length > 0 && startingInfo.descText.length > 0, `disabled Cancel must have aria-describedby text: ${JSON.stringify(startingInfo)}`);
-        assert.equal(startingInfo.title, startingInfo.descText, "title and aria-describedby reason should match");
-        assert.equal(startingInfo.descPosition, "absolute", `reason element must not add layout height: ${JSON.stringify(startingInfo)}`);
-        assert.doesNotMatch(startingInfo.title, /once the phone is ready/i, "reason must stay truthful while status still says Getting the phone ready");
+        assert.equal(startingInfo.descText, "You can cancel in a moment.", `unexpected starting cancel reason: ${startingInfo.descText}`);
+        assert.notEqual(startingInfo.descPosition, "absolute", `reason element must be visible in layout flow: ${JSON.stringify(startingInfo)}`);
+        assert.equal(startingInfo.descVisibility, "visible", `reason element must be visible: ${JSON.stringify(startingInfo)}`);
+        assert.ok(startingInfo.descWidth > 40 && startingInfo.descHeight >= 12, `reason element must have visible box: ${JSON.stringify(startingInfo)}`);
+        assert.equal(startingInfo.srDupes, 0, `must not duplicate cancel reason in hidden sr-only text: ${JSON.stringify(startingInfo)}`);
+        assert.equal(startingInfo.descRole, null, `reason element must not be a live status region: ${JSON.stringify(startingInfo)}`);
+        assert.equal(startingInfo.descAriaLive, null, `reason element must not have aria-live: ${JSON.stringify(startingInfo)}`);
+        assert.doesNotMatch(startingInfo.descText, /once the phone is ready|starts this build/i, "reason must not clash with Getting the phone ready");
+        assert.equal(startingInfo.btnBg, "rgba(0, 0, 0, 0)", `disabled Cancel should have transparent fill, not solid grey: ${JSON.stringify(startingInfo)}`);
+        assert.equal(startingInfo.btnBorderStyle, "dashed", `disabled Cancel should have dashed border: ${JSON.stringify(startingInfo)}`);
+        assert.ok(startingInfo.btnContrast >= 4.5, `disabled Cancel label contrast must stay readable (>=4.5): ${startingInfo.btnContrast.toFixed(2)}`);
 
         await listEnteredP;
         holdProbe = false;
@@ -3624,16 +3675,19 @@ test("idea-3706 (1): disabled Cancel right after Build & open explains why for m
         const enabledInfo = await page.evaluate(() => {
           const card = document.querySelector('[data-testid="phone-deploy-card"]');
           const btn = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+          const reason = document.querySelector('[data-testid="phone-deploy-cancel-reason"]');
           return {
             disabled: Boolean(btn?.disabled),
             title: btn?.getAttribute("title"),
             descId: btn?.getAttribute("aria-describedby"),
+            reasonPresent: Boolean(reason),
             cardHeight: card ? Math.round(card.getBoundingClientRect().height) : 0,
           };
         });
         assert.equal(enabledInfo.disabled, false);
-        assert.equal(enabledInfo.title, null, "enabled Cancel must clear disabled title");
+        assert.equal(enabledInfo.title, null, "enabled Cancel must not have disabled title");
         assert.equal(enabledInfo.descId, null, "enabled Cancel must clear disabled aria-describedby");
+        assert.equal(enabledInfo.reasonPresent, false, "reason line must unmount once Cancel is enabled");
         assert.ok(Math.abs(enabledInfo.cardHeight - startingInfo.cardHeight) <= 1, `card height must not change: ${startingInfo.cardHeight} -> ${enabledInfo.cardHeight}`);
 
         await page.unroute("**/__vibesquad/device/*/deploy", probeRoute);
@@ -3717,10 +3771,15 @@ test("idea-3706 (2): after Cancel, live region stays quiet when focus moves to r
           page.evaluate(() => {
             window.__liveObs3706?.disconnect();
             const live = document.querySelector('[data-testid="phone-deploy-live"]');
+            const active = document.activeElement;
+            const descId = active?.getAttribute?.("aria-describedby") || "";
+            const descEl = descId ? document.getElementById(descId) : null;
             return {
               currentText: (live?.textContent || "").trim(),
               log: [...(window.__liveLog3706 || [])],
-              activeTestId: document.activeElement?.getAttribute?.("data-testid") ?? null,
+              activeTestId: active?.getAttribute?.("data-testid") ?? null,
+              activeDescId: descId,
+              activeDescText: descEl?.textContent?.trim() ?? "",
             };
           });
 
@@ -3746,6 +3805,8 @@ test("idea-3706 (2): after Cancel, live region stays quiet when focus moves to r
         await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
         const capA = await readLiveCapture();
         assert.equal(capA.activeTestId, "phone-deploy-error-title", `expected focus on result heading: ${JSON.stringify(capA)}`);
+        assert.ok(capA.activeDescId.length > 0, `focused result heading must link next-step via aria-describedby: ${JSON.stringify(capA)}`);
+        assert.equal(capA.activeDescText, "Start another build whenever you're ready.", `unexpected describedby next step: ${JSON.stringify(capA)}`);
         assert.equal(
           capA.log.some((t) => /cancelled/i.test(t)),
           false,
@@ -3810,6 +3871,8 @@ test("idea-3706 (2): after Cancel, live region stays quiet when focus moves to r
         const doneRaceRoute = async (route) => {
           if (route.request().method() === "POST") {
             const reqBody = route.request().postDataJSON();
+            // Cancel the real server job so it does not complete and cache a saved APK for Case D.
+            await route.fetch().catch(() => {});
             await route.fulfill({
               status: 409,
               contentType: "application/json",
@@ -3860,6 +3923,83 @@ test("idea-3706 (2): after Cancel, live region stays quiet when focus moves to r
           `live region must announce done when focus fell back to branch input: ${JSON.stringify(capC)}`,
         );
         await page.unroute("**/__vibesquad/device/*/deploy/cancel", doneRaceRoute);
+        releaseBuildResolve();
+        // Wait for Case C's server-side job (never actually cancelled because doneRaceRoute intercepted) to finish.
+        await page.evaluate(async () => {
+          for (let i = 0; i < 100; i++) {
+            const res = await fetch("/__vibesquad/device/dev_fakeemulator01/deploy", { credentials: "same-origin", cache: "no-store" });
+            const body = await res.json();
+            if (!body.busy) return;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          throw new Error("Case C server job did not finish before Case D");
+        });
+
+        // D. Cancel returns NO_ACTIVE_DEPLOY with RESULT_UNKNOWN -> focus moves to heading linked to next step; live region stays quiet.
+        buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+        releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+        blockBuild = true;
+        const unknownRaceRoute = async (route) => {
+          if (route.request().method() === "POST") {
+            const reqBody = route.request().postDataJSON();
+            await route.fetch().catch(() => {});
+            await route.fulfill({
+              status: 409,
+              contentType: "application/json",
+              body: JSON.stringify({
+                code: "NO_ACTIVE_DEPLOY",
+                error: "already finished",
+                job: {
+                  jobId: reqBody.jobId,
+                  deviceId: "dev_fakeemulator01",
+                  ref: "master",
+                  sha: "1234567890abcdef1234567890abcdef12345678",
+                  phase: "failed",
+                  reusedApk: false,
+                  startedAt: new Date(Date.now() - 2000).toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  finishedAt: new Date().toISOString(),
+                  code: "RESULT_UNKNOWN",
+                  error: "could not save final job record",
+                },
+              }),
+            });
+            return;
+          }
+          await route.continue().catch(() => {});
+        };
+        await page.route("**/__vibesquad/device/*/deploy/cancel", unknownRaceRoute);
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await buildEnteredP;
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await startLiveCapture();
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "failed",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const capD = await readLiveCapture();
+        assert.equal(capD.activeTestId, "phone-deploy-error-title", `expected focus on result heading for RESULT_UNKNOWN: ${JSON.stringify(capD)}`);
+        assert.ok(capD.activeDescId.length > 0, `RESULT_UNKNOWN heading must link next-step via aria-describedby: ${JSON.stringify(capD)}`);
+        assert.equal(
+          capD.activeDescText,
+          "Its result could not be saved. Check the phone, or build again.",
+          `unexpected RESULT_UNKNOWN describedby next step: ${JSON.stringify(capD)}`,
+        );
+        assert.equal(capD.currentText, "", `live region must stay quiet so RESULT_UNKNOWN is announced once: ${JSON.stringify(capD)}`);
+        assert.equal(
+          capD.log.some((t) => /result unknown/i.test(t)),
+          false,
+          `live region must not double-announce RESULT_UNKNOWN: ${JSON.stringify(capD)}`,
+        );
+        await page.unroute("**/__vibesquad/device/*/deploy/cancel", unknownRaceRoute);
         releaseBuildResolve();
         await page.close();
       },
@@ -4470,13 +4610,18 @@ test("RESULT_UNKNOWN: card shows warn tone, plain unknown-result wording, top su
           const title = document.querySelector('[data-testid="phone-deploy-error-title"]');
           const next = document.querySelector('[data-testid="phone-deploy-error-next"]');
           const top = document.querySelector('[data-testid="phone-deploy-top-status"]');
+          const topTextEl = top?.querySelector(".pp-deploy-top-text");
           const live = document.querySelector('[data-testid="phone-deploy-live"]');
           return {
             boxClass: box?.className ?? "",
             title: title?.textContent?.trim() ?? "",
+            titleDescId: title?.getAttribute("aria-describedby") ?? "",
+            titleDescText: (title?.getAttribute("aria-describedby") ? document.getElementById(title.getAttribute("aria-describedby"))?.textContent?.trim() : "") ?? "",
             next: next?.textContent?.trim() ?? "",
             topText: top?.textContent?.trim() ?? "",
-            topTone: top?.getAttribute("data-tone") ?? "",
+            topClass: top?.className ?? "",
+            topTextScrollW: topTextEl ? topTextEl.scrollWidth : 0,
+            topTextClientW: topTextEl ? topTextEl.clientWidth : 0,
             live: live?.textContent?.trim() ?? "",
           };
         });
@@ -4485,7 +4630,14 @@ test("RESULT_UNKNOWN: card shows warn tone, plain unknown-result wording, top su
         assert.equal(view.boxClass.includes("pp-deploy-box-err"), false, `must not use error box class, got ${view.boxClass}`);
         assert.equal(view.title, "Build ended, result unknown");
         assert.equal(view.next, "Its result could not be saved. Check the phone, or build again.");
-        assert.ok(view.topText.includes("Build ended, result unknown."), `unexpected top status: ${view.topText}`);
+        assert.ok(view.titleDescId.length > 0 && view.titleDescText === view.next, `expected title aria-describedby to link next step: ${JSON.stringify(view)}`);
+        assert.ok(view.topClass.includes("is-warn"), `expected warn tone on top status, got ${view.topClass}`);
+        assert.ok(view.topText.includes("Result unknown."), `unexpected top status: ${view.topText}`);
+        assert.equal(view.topText.includes("Build ended, result unknown."), false, `top status should use short wording: ${view.topText}`);
+        assert.ok(
+          view.topTextClientW > 0 && view.topTextScrollW <= view.topTextClientW,
+          `top status text must not be truncated at 1440x900: scrollWidth=${view.topTextScrollW}, clientWidth=${view.topTextClientW}`,
+        );
         assert.equal(view.live, "Build ended, result unknown. Its result could not be saved. Check the phone, or build again.");
         assert.doesNotMatch(
           `${view.title} ${view.next} ${view.topText} ${view.live}`,

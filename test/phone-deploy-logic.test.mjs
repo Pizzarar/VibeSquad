@@ -430,7 +430,7 @@ test("RESULT_UNKNOWN uses warn tone and avoids claiming failure, success, or can
 
   const summary = buildDeployTopSummary({ job: unknownJob, requestError: null });
   assert.deepEqual(summary, {
-    text: "Build ended, result unknown.",
+    text: "Result unknown.",
     actionLabel: "Show details",
     tone: "warn",
   });
