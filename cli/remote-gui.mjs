@@ -1,18 +1,21 @@
 // idea-1395 B4 (tierA-security): `vs remote <host> --gui -- <program> [args...]` opens one window on the owner's desktop.
 // G gate = ask first (docs/lanes/forge-host/PLAN_REMOTE_EXEC.md "G gate"). Order, fail-closed at every step:
-//   1. cap check (8100) and `query user` (owner logged in, session Active) before any card: exit 1 / 78, nothing posted.
+//   1. cap check (8100), local wrapper check (scripts/remote/gui-wrapper.ps1 exists), `query user` (owner logged in,
+//      session Active), and pre-stage wrapper only (no spec.json) on the host before any card: exit 1 / 78, nothing posted.
 //   2. the VS server posts a yes/no card for this agent (server/remote-gui-approvals.mjs); poll up to --approve-wait
-//      (default 15m). Only the owner's explicit "Yes" pick approves; no / dismiss / lean / timeout = exit 77.
+//      (default 15m). Only the owner's explicit "Yes" pick approves; no / dismiss / lean / timeout / error / signal
+//      removes the staged folder and exits 77.
 //   3. only then the per-host slot lock, with wait semantics (--wait, default 300 s): a 15-min human wait never holds it.
 //   4. consume the approval (single use, bound to host + argv + timeout + screenshot), re-check `query user`.
-//   5. upload scripts/remote/gui-wrapper.ps1 + spec.json to %USERPROFILE%\vs-scratch\<agent>\gui-<id>\, then
+//   5. write spec.json only after consume, re-upload wrapper + spec.json, verify their SHA-256 hashes on the host, then
 //      `schtasks /create /it /rl LIMITED` + `/run`; wait for done.json (timeout + grace). The wrapper kills at --timeout.
-//   6. ALWAYS (finally + signal handlers): kill tracked pids, `schtasks /end`, `schtasks /delete /f`, confirm with /query.
+//   6. ALWAYS (finally + signal handlers): kill tracked pids, `schtasks /end`, `schtasks /delete /f`, confirm with /query
+//      (or remove the staged folder if launch was never reached).
 //   7. --screenshot <s>: the wrapper saves a PNG at s seconds; it is copied back to forge and its path printed.
-// --gui-dry-run: steps 1, 3, 5 without /run and 6, with no card (proves create + delete leaves nothing behind).
+// --gui-dry-run: steps 1, 3, 5 (wrapper only, no spec.json, no /run) and 6, with no card (proves create + delete leaves nothing behind).
 import { spawn as nodeSpawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -95,12 +98,29 @@ const INVOKE_NATIVE = [
 export const guiScripts = {
   query: () => ["# vsgui:query", "Write-Output ('VSGUI_USER ' + $env:USERNAME)", "$q = & query.exe user 2>&1 | Out-String", "Write-Output $q"].join("\n"),
   setup: (rel) => ["# vsgui:setup", "$ProgressPreference = 'SilentlyContinue'", runDirExpr(rel), "New-Item -ItemType Directory -Force -Path $d | Out-Null", "Write-Output 'VSGUI_DIR_OK'"].join("\n"),
-  launch: (rel, task, { dryRun = false } = {}) =>
+  unstage: (rel) =>
+    [
+      "# vsgui:unstage",
+      "$ProgressPreference = 'SilentlyContinue'",
+      runDirExpr(rel),
+      "if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }",
+      "if (Test-Path -LiteralPath $d) { Write-Output 'VSGUI_STAGE_LEFT'; exit 31 } else { Write-Output 'VSGUI_STAGE_GONE' }",
+    ].join("\n"),
+  launch: (rel, task, { dryRun = false, wrapperSha256 = null, specSha256 = null } = {}) =>
     [
       "# vsgui:launch",
       INVOKE_NATIVE,
       runDirExpr(rel),
       "if (-not (Test-Path -LiteralPath (Join-Path $d 'gui-wrapper.ps1'))) { Write-Output 'VSGUI_NO_WRAPPER'; exit 21 }",
+      ...(wrapperSha256
+        ? [`if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $d 'gui-wrapper.ps1')).Hash -ine '${safeName(wrapperSha256)}') { Write-Output 'VSGUI_HASH_MISMATCH wrapper'; exit 24 }`]
+        : []),
+      ...(specSha256
+        ? [
+            "if (-not (Test-Path -LiteralPath (Join-Path $d 'spec.json'))) { Write-Output 'VSGUI_NO_SPEC'; exit 24 }",
+            `if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $d 'spec.json')).Hash -ine '${safeName(specSha256)}') { Write-Output 'VSGUI_HASH_MISMATCH spec'; exit 24 }`,
+          ]
+        : []),
       GUI_START_DATE_PS,
       `$tr = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \\"' + $d + '\\gui-wrapper.ps1\\"'`,
       `$c = Invoke-Native 'schtasks.exe' ('/create /tn ${safeName(task)} /tr "' + $tr + '" /sc ONCE /sd ' + $sd + ' /st 00:00 /it /rl LIMITED /f')`,
@@ -283,12 +303,19 @@ export async function runRemoteGui(
   };
 
   const startedAt = now();
-  const state = { rid: null, consumed: false, slot: null, leaveQueue: () => {}, taskMaybeCreated: false, aborted: false };
+  const state = { rid: null, consumed: false, slot: null, leaveQueue: () => {}, staged: false, taskMaybeCreated: false, aborted: false };
   const localId = randomBytes(8).toString("hex");
   let runId = localId;
   const scratchAgent = sanitizeScratchAgent(agentId);
-  const rel = () => `vs-scratch\\${scratchAgent}\\gui-${runId}`;
+  const stageRel = `vs-scratch\\${scratchAgent}\\gui-${localId}`;
+  const remoteDir = `${hostCfg.sshHost}:${stageRel.replace(/\\/g, "/")}/`;
   const task = () => `VS-remote-gui-${runId}`;
+
+  const hashFile = (filePath) => {
+    const st = statSync(filePath);
+    if (!st.isFile()) throw Object.assign(new Error("not a regular file"), { code: "ENOTFILE" });
+    return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+  };
 
   const cancelCard = async () => {
     if (!state.rid || state.consumed || !guiApi) return;
@@ -303,6 +330,23 @@ export async function runRemoteGui(
     state.leaveQueue = () => {};
   };
   /**
+   * Removes the pre-staged remote folder when a run exits before launch (denial, timeout, error, or signal).
+   * Memoized so `finally` and the signal handler await the same in-flight ssh call.
+   */
+  let unstagePromise = null;
+  const removeStagedDir = () => {
+    if (!state.staged || state.taskMaybeCreated) return Promise.resolve(true);
+    unstagePromise ??= (async () => {
+      try {
+        const r = await sshPs(guiScripts.unstage(stageRel), 30_000);
+        return /^VSGUI_STAGE_GONE\s*$/m.test(String(r.stdout ?? ""));
+      } catch {
+        return false;
+      }
+    })();
+    return unstagePromise;
+  };
+  /**
    * ALWAYS-run task removal: up to 3 tries until /query confirms the task is gone. Resolves true when confirmed.
    * Memoized: the `finally` path and the signal handler await the SAME in-flight promise, so a signal that lands
    * mid-cleanup never exits before `schtasks /delete` has finished.
@@ -312,7 +356,7 @@ export async function runRemoteGui(
     if (!state.taskMaybeCreated) return Promise.resolve(true);
     cleanupPromise ??= (async () => {
       for (let i = 0; i < 3; i++) {
-        const r = await sshPs(guiScripts.cleanup(rel(), task()), 60_000);
+        const r = await sshPs(guiScripts.cleanup(stageRel, task()), 60_000);
         if (/^VSGUI_TASK_GONE\s*$/m.test(String(r.stdout ?? ""))) return true;
         if (i < 2) await sleep(1500);
       }
@@ -330,6 +374,7 @@ export async function runRemoteGui(
       try {
         await cancelCard();
         await cleanupTask();
+        await removeStagedDir();
       } finally {
         releaseSlot();
         exitFn(code);
@@ -340,7 +385,15 @@ export async function runRemoteGui(
   let cleanupOk = true;
   const body = async () => {
     // 0. every remote step under the cap (fixed-size scripts; checked with the real ids before anything runs).
-    for (const s of [guiScripts.query(), guiScripts.setup(rel()), guiScripts.launch(rel(), task(), { dryRun }), guiScripts.wait(rel(), timeoutSec + GUI_WAIT_GRACE_SEC, maxBytes), guiScripts.cleanup(rel(), task())]) {
+    const dummyHash = "0".repeat(64);
+    for (const s of [
+      guiScripts.query(),
+      guiScripts.setup(stageRel),
+      guiScripts.unstage(stageRel),
+      guiScripts.launch(stageRel, task(), { dryRun, wrapperSha256: dummyHash, specSha256: dryRun ? null : dummyHash }),
+      guiScripts.wait(stageRel, timeoutSec + GUI_WAIT_GRACE_SEC, maxBytes),
+      guiScripts.cleanup(stageRel, task()),
+    ]) {
       const len = encodedPs(s).length;
       if (len > MAX_WIN_CMD_LEN) {
         say(`a remote step is ${len} chars (exceeds the ${MAX_WIN_CMD_LEN}-char limit); nothing was posted or run`);
@@ -348,12 +401,35 @@ export async function runRemoteGui(
       }
     }
 
-    // 1. the owner must be at the desktop before anyone is asked.
+    // 1a. verify the local wrapper exists before any ssh call or approval card.
+    let wrapperHash;
+    try {
+      wrapperHash = hashFile(wrapperPath);
+    } catch (e) {
+      say(`local wrapper missing or unreadable (${wrapperPath}: ${e?.code ?? e?.message ?? e}); nothing was posted or run`);
+      return 1;
+    }
+
+    // 1b. the owner must be at the desktop before staging or posting a card.
     let sess = await checkSession();
     if (!sess.ok) {
       say(`${sess.why} (exit ${EXIT_GUI_NO_SESSION})`);
       return EXIT_GUI_NO_SESSION;
     }
+
+    // 1c. pre-stage wrapper ONLY (never spec.json) before asking for approval so a broken copy never spends a card.
+    const setup = await sshPs(guiScripts.setup(stageRel), 30_000);
+    if (!/^VSGUI_DIR_OK\s*$/m.test(String(setup.stdout ?? ""))) {
+      say(`could not create the run folder on ${hostCfg.name} (ssh exit ${setup.exitCode})`);
+      return 1;
+    }
+    state.staged = true;
+    const preStage = await runScp([wrapperPath, remoteDir], { spawnFn, env });
+    if (preStage.exitCode !== 0) {
+      say(`could not copy the wrapper to ${hostCfg.name} (scp exit ${preStage.exitCode})`);
+      return 1;
+    }
+    if (state.aborted) return 130;
 
     // 2. the card (never in a dry run).
     if (!dryRun) {
@@ -433,26 +509,35 @@ export async function runRemoteGui(
         return EXIT_GUI_NO_SESSION;
       }
 
-      // 5. stage wrapper + spec, create the one-shot /it task, run it, wait for done.json.
+      // 5. close the staging gap: write spec.json only after consume, re-upload wrapper + spec.json, and verify hashes at launch.
       const localDir = path.join(vsHome(env), "scratch", "remote-gui", scratchAgent, `gui-${runId}`);
       mkdirSync(localDir, { recursive: true });
-      // Dry run stages only the wrapper: no spec.json, so the caller's argv never leaves forge without an approval.
-      if (!dryRun) writeFileSync(path.join(localDir, "spec.json"), JSON.stringify(buildGuiSpec({ argv, timeoutSec, screenshotSec })), { mode: 0o600 });
-      const setup = await sshPs(guiScripts.setup(rel()), 30_000);
-      if (!/^VSGUI_DIR_OK\s*$/m.test(String(setup.stdout ?? ""))) {
-        say(`could not create the run folder on ${hostCfg.name} (ssh exit ${setup.exitCode})`);
-        return 1;
-      }
-      const remoteDir = `${hostCfg.sshHost}:${rel().replace(/\\/g, "/")}/`;
-      const up = await runScp([wrapperPath, ...(dryRun ? [] : [path.join(localDir, "spec.json")]), remoteDir], { spawnFn, env });
-      if (up.exitCode !== 0) {
-        say(`could not copy the wrapper to ${hostCfg.name} (scp exit ${up.exitCode})`);
-        return 1;
+      let specHash = null;
+      if (!dryRun) {
+        const specText = JSON.stringify(buildGuiSpec({ argv, timeoutSec, screenshotSec }));
+        const specPath = path.join(localDir, "spec.json");
+        writeFileSync(specPath, specText, { mode: 0o600 });
+        specHash = createHash("sha256").update(specText).digest("hex");
+        try {
+          wrapperHash = hashFile(wrapperPath);
+        } catch (e) {
+          say(`local wrapper missing or unreadable (${wrapperPath}: ${e?.code ?? e?.message ?? e}); nothing was run`);
+          return 1;
+        }
+        const up = await runScp([wrapperPath, specPath, remoteDir], { spawnFn, env });
+        if (up.exitCode !== 0) {
+          say(`could not copy the wrapper and spec to ${hostCfg.name} (scp exit ${up.exitCode})`);
+          return 1;
+        }
       }
       if (state.aborted) return 130;
       state.taskMaybeCreated = true;
-      const launch = await sshPs(guiScripts.launch(rel(), task(), { dryRun }), 60_000);
+      const launch = await sshPs(guiScripts.launch(stageRel, task(), { dryRun, wrapperSha256: wrapperHash, specSha256: specHash }), 60_000);
       const lout = String(launch.stdout ?? "");
+      if (/^VSGUI_HASH_MISMATCH\b/m.test(lout)) {
+        say(`staged file hash mismatch on ${hostCfg.name} before launch (refusing to run): ${capTail(maskOutputSecrets(lout), 500).text.trim()}`);
+        return 1;
+      }
       if (lineVal(lout, "VSGUI_CREATE") !== "0") {
         say(`schtasks /create failed on ${hostCfg.name} (ssh exit ${launch.exitCode}): ${capTail(maskOutputSecrets(lout), 2000).text.trim()}`);
         return 1;
@@ -468,7 +553,7 @@ export async function runRemoteGui(
         return 1;
       }
       stderr.write(`vs remote --gui: launched on ${hostCfg.name} for ${timeoutSec}s (task ${task()})\n`);
-      const waited = await sshPs(guiScripts.wait(rel(), timeoutSec + GUI_WAIT_GRACE_SEC, maxBytes), (timeoutSec + GUI_WAIT_GRACE_SEC + 30) * 1000);
+      const waited = await sshPs(guiScripts.wait(stageRel, timeoutSec + GUI_WAIT_GRACE_SEC, maxBytes), (timeoutSec + GUI_WAIT_GRACE_SEC + 30) * 1000);
       const result = parseGuiResult(waited.stdout);
       let code;
       if (!result || !result.done) {
@@ -510,6 +595,7 @@ export async function runRemoteGui(
   } finally {
     disposeSignals();
     await cancelCard();
+    await removeStagedDir();
     releaseSlot();
   }
   if (!cleanupOk) code = EXIT_GUI_CLEANUP;
