@@ -43,7 +43,7 @@ test("Back to Classic keeps the loaded chat and hands off keyboard focus", { ski
       assert.equal(await id("boring-breadcrumb").innerText(), crumb);
       assert.equal(await original.evaluate(node => node.isConnected), true, "transcript stays mounted");
       assert.equal(await main.evaluate(node => node === document.activeElement), true);
-      assert.equal(await page.evaluate(() => localStorage.getItem("vs.shell")), null);
+      assert.equal(await page.evaluate(() => localStorage.getItem("vs.shell")), "classic");
       assert.equal(await draft.inputValue(), "Unsent draft through the frame switch");
       assert.equal(await timeline.evaluate(node => node.scrollTop), 0);
       const station = id("boring-station-bar");

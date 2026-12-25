@@ -54,7 +54,20 @@ import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
 import { ShellV2PhoneProjects, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
-import { readShell, writeShell } from "./shellV2Logic";
+import { onShellStorage, readShell, SHELL_EVENT, writeShell } from "./shellV2Logic";
+import { writeSkin } from "./skin";
+
+const subscribeShell = (notify: () => void) => {
+  const onStorage = (event: StorageEvent) => { onShellStorage(event); notify(); };
+  window.addEventListener(SHELL_EVENT, notify);
+  window.addEventListener("storage", onStorage);
+  window.addEventListener("resize", notify);
+  return () => {
+    window.removeEventListener(SHELL_EVENT, notify);
+    window.removeEventListener("storage", onStorage);
+    window.removeEventListener("resize", notify);
+  };
+};
 
 // E1 (docs/PLAN_ANDROID_END_STATE.md): the whole phone UI. The Trinity (Overlord, RiffBot, Bugs; idea-463) plus an opened Buddy, one chat each, no desktop chrome and no way back to it.
 // Chats are the existing AgentDrawer in chatOnly mode, so Timeline, composer and needs-you handling are reused, not forked.
@@ -255,7 +268,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const teamIds = useMemo(() => views.map((v) => v.team.id), [views]);
   const teamName = (id: string) => views.find((v) => v.team.id === id)?.team.name ?? id;
   const [vibe] = usePref("app.vibe");
-  const shellV2 = vibe === "boring" && readShell() === "v2";
+  const savedShell = useSyncExternalStore(subscribeShell, readShell, () => "v2" as const);
+  const shellV2 = vibe === "boring" && savedShell === "v2";
   const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
   const attention = useCockpitAttention(views, shellV2, folders);
   const decideScope = useDecisionScope(views, folders, null);
@@ -291,7 +305,14 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [attentionAgentId, setAttentionAgentId] = useState<string>();
   const attentionAgent = view?.members.find(({ agent }) => agent.id === attentionAgentId)?.agent;
   const [undoHost, setUndoHost] = useState<HTMLDivElement | null>(null);
-  const [surface, setSurface] = useState<PhoneSurface>(() => defaultSurface(needsYou));
+  const [surface, setSurface] = useState<PhoneSurface>(() => (shellV2 ? "overlord" : defaultSurface(needsYou)));
+  const prevShellV2 = useRef(shellV2);
+  useEffect(() => {
+    if (shellV2 && !prevShellV2.current && (surface === "riffbot" || surface === "bugs")) {
+      setSurface("overlord");
+    }
+    prevShellV2.current = shellV2;
+  }, [shellV2, surface]);
   const [buddyLane, setBuddyLane] = useState<string | null>(null);
   const [workerAgentId, setWorkerAgentId] = useState<string | null>(() => {
     if (typeof location === "undefined") return null;
@@ -441,7 +462,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       ? pickVisible('[data-testid="phone-back-decide"]')
       : target === "decide"
         ? (pickVisible(".boring-one-decide-title") ?? pickVisible('[data-testid="boring-decision-desk"]'))
-        : (pickVisible('[data-testid="phone-back-overlord"]') ?? pickVisible('.shell-v2-phone-chat-tabs [role="tab"][aria-selected="true"]') ?? pickVisible('.phone-tabs [role="tab"][aria-selected="true"]'));
+        : (pickVisible('[data-testid="phone-back-overlord"]') ?? pickVisible('.phone-tabs [role="tab"][aria-selected="true"]') ?? pickVisible('.shell-v2-phone-tabs [role="tab"][aria-selected="true"]'));
     el?.focus({ preventScroll: true });
   }, [popFocusSeq]);
 
@@ -617,10 +638,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const hadWaivers = useRef(false);
   useEffect(() => {
     if (hadWaivers.current && !hasWaivers && !ownerActions && !feedError && surface === "decide") {
-      setSurface(defaultSurface(needsYou));
+      setSurface(shellV2 ? "overlord" : defaultSurface(needsYou));
     }
     hadWaivers.current = hasWaivers;
-  }, [hasWaivers, ownerActions, feedError, surface, needsYou]);
+  }, [hasWaivers, ownerActions, feedError, surface, needsYou, shellV2]);
 
   const shown = effectiveSurface(surface, buddyLane);
   const zones = skyZonesFor(view);
@@ -923,7 +944,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           </button>
           {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => { setMenu(false); onConference(); }}>Conference</button>}
           {vibe === "boring" && <button type="button" className="btn ghost phone-usage-btn" onClick={() => {
-            writeShell(shellV2 ? "classic" : "v2");
+            const next = shellV2 ? "classic" : "v2";
+            writeSkin(next === "v2");
+            writeShell(next);
             setUtilityTab(null);
             setMenu(false);
           }}>{shellV2 ? "Back to Classic" : "Try Shell v2"}</button>}
@@ -995,12 +1018,16 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             </span>
           </div>
         )}
-        {activeTab === "Chat" && !workerAgentId && shown === "buddy" && (
-          <div className="phone-buddy-head">
+        {activeTab === "Chat" && !workerAgentId && (shown === "buddy" || (shellV2 && (shown === "bugs" || shown === "riffbot"))) && (
+          <div className="phone-buddy-head" data-testid={shown === "buddy" ? undefined : "phone-thread-head"}>
             <button type="button" className="phone-back-pill" data-testid="phone-back-overlord" onClick={() => pick("overlord")}>
               ← Back to Overlord
             </button>
-            <span className="phone-buddy-name">@{buddyLane}{buddy ? ` · ${cleanTitle(buddy.agent.title)}` : ""}</span>
+            <span className="phone-buddy-name">
+              {shown === "buddy"
+                ? `@${buddyLane}${buddy ? ` · ${cleanTitle(buddy.agent.title)}` : ""}`
+                : `${SURFACE_LABEL[shown]}${activeMember ? ` · ${cleanTitle(activeMember.agent.title)}` : ""}`}
+            </span>
           </div>
         )}
         {activeTab === "Chat" && activeMember && activeProv && (
@@ -1069,12 +1096,6 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             {switchError && <p role="alert" className="stat-alert small">{switchError}</p>}
           </Modal>
         )}
-        {shellV2 && activeTab === "Chat" && !workerAgentId && <nav className="phone-tabs shell-v2-phone-chat-tabs" role="tablist" aria-label="Chats">
-          {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
-          {tab("riffbot", SURFACE_LABEL.riffbot)}
-          {tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
-          {buddyLane && tab("buddy", `@${buddyLane}`)}
-        </nav>}
         {shellV2 && activeTab === "Chat" && !workerAgentId && shown === "overlord" && finishedWorkerNote && view?.team.id.toLowerCase() === finishedWorkerNote.toLowerCase() && (
           <div className="phone-worker-finished-note" role="status" data-testid="phone-worker-finished-note">
             <span>{zones.overlord.member ? "That worker has finished. Showing Overlord." : "That worker has finished."}</span>

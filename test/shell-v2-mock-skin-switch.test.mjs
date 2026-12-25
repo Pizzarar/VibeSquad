@@ -145,10 +145,11 @@ test("index.html pre-paint script agrees with skin.ts for every saved value, vib
         matchMedia: () => ({ matches: true }),
       });
       const label = `width=${width} ua=${ua} vibe=${vibe} skin=${String(val)}`;
-      const on = (val === "final-mock" || (val !== "off" && !phone)) && vibe !== "fun";
+      const on = val !== "off" && vibe !== "fun";
       assert.equal(documentElement.dataset.vibe, vibe === "fun" ? "fun" : "boring", label);
       assert.equal(documentElement.dataset.skin, on ? "final-mock" : undefined, label);
       assert.equal(withGlobals({ localStorage, navigator, window, document: { documentElement } }, readSkin), on, `skin.ts ${label}`);
+      void phone;
     }
   }
 });

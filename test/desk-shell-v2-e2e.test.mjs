@@ -245,7 +245,7 @@ for (const theme of ["dark", "light"]) {
         await navigation.click();
         await id("shell-v2-back-classic").click();
         await frame.waitFor({ state: "detached" });
-        assert.equal(await stored("vs.shell"), null);
+        assert.equal(await stored("vs.shell"), "classic");
         assert.equal(await id("boring-spend-pill").count(), 0);
         assert.equal(page.url(), classicUrl);
         assert.deepEqual(await page.getByTestId("boring-main").boundingBox(), classicMain);

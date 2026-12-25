@@ -110,3 +110,110 @@ html[data-vibe="boring"] .quota-alert { box-shadow: none; }
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+
+#root:has(> .phone-cockpit) {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  max-width: 100vw;
+  overflow: hidden;
+}
+
+#root:has(> .phone-cockpit) > .phone-cockpit {
+  flex: 1 1 0;
+  min-height: 0;
+  height: auto;
+}
+
+.phone-quota-strip {
+  flex: none;
+  width: 100%;
+  box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px);
+  background: #b3122b;
+  color: #fff;
+  border-bottom: 1px solid #ff5a73;
+  overflow: hidden;
+}
+
+#root:has(> .phone-cockpit[data-android="true"]) > .phone-quota-strip {
+  padding-top: max(env(safe-area-inset-top, 0px), 28px);
+}
+
+.phone-quota-strip + .phone-cockpit .phone-bar {
+  padding-top: 8px;
+}
+
+html[data-skin="final-mock"] .phone-quota-strip {
+  background: var(--amber);
+  color: var(--mock-ink);
+  border-bottom-color: color-mix(in srgb, var(--mock-ink) 28%, transparent);
+}
+
+.phone-quota-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 44px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 max(10px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.phone-quota-trigger:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -2px;
+}
+
+html[data-skin="final-mock"] .phone-quota-trigger:focus-visible {
+  outline-color: var(--cyan);
+}
+
+.phone-quota-icon {
+  flex: none;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.phone-quota-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.phone-quota-more {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #fff;
+  color: #7a0a1c;
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-skin="final-mock"] .phone-quota-more {
+  border-radius: 2px;
+  background: var(--mock-ink);
+  color: var(--amber);
+}
+
+.phone-quota-chevron {
+  flex: none;
+  font-size: 16px;
+  line-height: 1;
+  opacity: 0.9;
+}

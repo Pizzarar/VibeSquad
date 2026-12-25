@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { pruneDismissed, requestOpenUsage, quotaAlertKey, quotaAlertText, QUOTA_DISMISS_KEY, QUOTA_ALERTS_URL, visibleQuotaAlerts, type QuotaAlert } from "./usageHelpers";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { isAndroidUserAgent, isPhoneShell } from "./phoneShell";
+import { pruneDismissed, providerLabel, requestOpenUsage, quotaAlertKey, quotaAlertText, QUOTA_DISMISS_KEY, QUOTA_ALERTS_URL, visibleQuotaAlerts, type QuotaAlert } from "./usageHelpers";
 import type { MouseEvent, ReactNode } from "react";
 import "./QuotaAlertBanner.css";
 
@@ -7,6 +8,29 @@ const POLL_MS = 60_000;
 const readDismissed = (): string[] => {
   try { const v = JSON.parse(localStorage.getItem(QUOTA_DISMISS_KEY) || "[]"); return Array.isArray(v) ? v.filter((x) => typeof x === "string") : []; } catch { return []; }
 };
+const subscribePhone = (notify: () => void) => {
+  window.addEventListener("resize", notify);
+  return () => window.removeEventListener("resize", notify);
+};
+const readPhone = () => typeof window !== "undefined" && isPhoneShell(isAndroidUserAgent(), window.innerWidth);
+
+function compareQuotaUrgency(a: QuotaAlert, b: QuotaAlert): number {
+  if (b.usedPct !== a.usedPct) return b.usedPct - a.usedPct;
+  const ta = a.resetsAt ? Date.parse(a.resetsAt) : Infinity;
+  const tb = b.resetsAt ? Date.parse(b.resetsAt) : Infinity;
+  return (Number.isFinite(ta) ? ta : Infinity) - (Number.isFinite(tb) ? tb : Infinity);
+}
+
+function phoneCompactQuotaText(a: QuotaAlert, now: number): string {
+  const left = Math.max(0, Math.round(100 - a.usedPct));
+  const label = `${providerLabel(a.provider)} ${a.window}`;
+  const t = a.resetsAt ? Date.parse(a.resetsAt) : NaN;
+  if (!Number.isFinite(t)) return `${label}: ${left}% left`;
+  const mins = Math.max(0, Math.floor((t - now) / 60_000));
+  const d = Math.floor(mins / 1440), h = Math.floor((mins % 1440) / 60), m = mins % 60;
+  const rel = d > 0 ? `${d}d` : h > 0 ? `${h}h` : `${m}m`;
+  return `${label}: ${left}% left · ${rel}`;
+}
 
 /** usa-48: red banner per active quota alert (usage payload `quotaAlerts`). App-level; polls lightly and tolerates failures. */
 export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = false, children }: {
@@ -19,6 +43,7 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
   const panelId = useId();
   const panel = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(false);
+  const isPhone = useSyncExternalStore(subscribePhone, readPhone, () => false);
   const detectCockpit = useCallback((node: HTMLDivElement | null) => {
     if (node) setCompact(Boolean(node.closest('.boring-app[data-shell="v2"][data-cockpit]')));
   }, []);
@@ -77,6 +102,48 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
     setDismissed(next);
     try { localStorage.setItem(QUOTA_DISMISS_KEY, JSON.stringify(next)); } catch { /* storage unavailable */ }
   };
+  const readOnlyBanner = readOnly && (
+    <div
+      ref={compact || count ? undefined : detectCockpit}
+      className={compact ? "cockpit-alert-read-only" : "read-only-banner"}
+      data-testid="read-only-banner"
+      role="alert"
+      style={compact ? undefined : { gridColumn: "1 / -1", background: "#ffb000", color: "#05060d", fontWeight: 800, padding: "6px 12px", textAlign: "center" }}
+    >
+      Read-only: this tab has no VibeSquad local token. Open VibeSquad from its launcher or desktop app, or run vs open.
+    </div>
+  );
+
+  // On phones outside the Usage overlay (canOpenUsage=true), collapse any warnings into one tappable line.
+  if (isPhone && canOpenUsage && !compact) {
+    if (count === 0) return <>{children}{readOnlyBanner}</>;
+    const topQuota = [...shown].sort(compareQuotaUrgency)[0];
+    const leadText = topQuota ? phoneCompactQuotaText(topQuota, now) : shownTrip[0].text;
+    const more = count - 1;
+    const fullAria = `${topQuota ? quotaAlertText(topQuota, now) : shownTrip[0].text}${more > 0 ? ` Plus ${more} more warning${more === 1 ? "" : "s"}.` : ""} Tap to open limits and usage.`;
+    return (
+      <>
+        <div className="phone-quota-strip" data-testid="phone-quota-strip">
+          <button
+            type="button"
+            className="phone-quota-trigger"
+            data-testid="phone-quota-trigger"
+            role="alert"
+            aria-label={fullAria}
+            onClick={requestOpenUsage}
+          >
+            <span className="phone-quota-icon" aria-hidden="true">⚠</span>
+            <span className="phone-quota-text">{leadText}</span>
+            {more > 0 && <span className="phone-quota-more" data-testid="phone-quota-more">+{more} more</span>}
+            <span className="phone-quota-chevron" aria-hidden="true">›</span>
+          </button>
+        </div>
+        {children}
+        {readOnlyBanner}
+      </>
+    );
+  }
+
   const quota = count > 0 ? (
     <div className="quota-alerts" data-testid="quota-alerts" ref={compact ? undefined : detectCockpit}>
       {shown.map((a) => (
@@ -99,18 +166,6 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
       ))}
     </div>
   ) : null;
-
-  const readOnlyBanner = readOnly && (
-    <div
-      ref={compact || count ? undefined : detectCockpit}
-      className={compact ? "cockpit-alert-read-only" : "read-only-banner"}
-      data-testid="read-only-banner"
-      role="alert"
-      style={compact ? undefined : { gridColumn: "1 / -1", background: "#ffb000", color: "#05060d", fontWeight: 800, padding: "6px 12px", textAlign: "center" }}
-    >
-      Read-only: this tab has no VibeSquad local token. Open VibeSquad from its launcher or desktop app, or run vs open.
-    </div>
-  );
 
   if (!compact || (!count && !readOnly)) return <>{quota}{children}{readOnlyBanner}</>;
 

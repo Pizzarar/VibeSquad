@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  applyPlain, exploringLaneKey, exploringLanes, formatTokens, formatUsd, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_KEY, promiseTrack, readPlain,
+  applyPlain, exploringLaneKey, exploringLanes, formatTokens, formatUsd, holdTargets, onShellStorage, parseExploringLaneKey, parseSchedulerStatus, PLAIN_KEY, promiseTrack, readPlain,
   readShell, SHELL_KEY, spendPillText, spendSummary, TRACK_COLLAPSE_AT, WEIRD_SLOTS, writePlain, writeShell,
 } from "../src/shellV2Logic.ts";
 
@@ -38,7 +38,7 @@ function fakeBrowser(t) {
   return { storage, calls };
 }
 
-test("vs.shell defaults to classic and flipping it is one local write with no network call", t => {
+test("vs.shell defaults to classic on desktop, v2 on phones, saves explicit classic, and makes no network call", t => {
   const { storage, calls } = fakeBrowser(t);
   assert.equal(readShell(), "classic");
   storage.set(SHELL_KEY, "something-else");
@@ -47,10 +47,43 @@ test("vs.shell defaults to classic and flipping it is one local write with no ne
   assert.equal(storage.get(SHELL_KEY), "v2");
   assert.equal(readShell(), "v2");
   writeShell("classic");
-  assert.equal(storage.has(SHELL_KEY), false);
-  assert.deepEqual([...storage.keys()], []);
+  assert.equal(storage.get(SHELL_KEY), "classic");
+  assert.equal(readShell(), "classic");
   assert.deepEqual(calls.events, ["vs:shell-changed", "vs:shell-changed"]);
   assert.equal(calls.fetches, 0);
+
+  // Phone viewport (and Android UA) default to v2 when unset, unknown, or unreadable, while honoring saved "classic".
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const savedNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (savedWindow) Object.defineProperty(globalThis, "window", savedWindow); else delete globalThis.window;
+    if (savedNav) Object.defineProperty(globalThis, "navigator", savedNav); else delete globalThis.navigator;
+  });
+  Object.defineProperty(globalThis, "window", { configurable: true, writable: true, value: { innerWidth: 390, dispatchEvent: event => calls.events.push(event.type) } });
+  Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: { userAgent: "Mozilla/5.0 (Linux; Android 15)" } });
+  storage.clear();
+  assert.equal(readShell(), "v2");
+  storage.set(SHELL_KEY, "something-else");
+  assert.equal(readShell(), "v2");
+  storage.set(SHELL_KEY, "classic");
+  assert.equal(readShell(), "classic");
+  storage.set(SHELL_KEY, "v2");
+  assert.equal(readShell(), "v2");
+
+  // Unreadable / throwing storage counts as unset (v2 on phone) and in-tab writes still work until another tab writes.
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true, writable: true,
+    value: { getItem: () => { throw new Error("denied"); }, setItem: () => { throw new Error("denied"); }, removeItem: () => { throw new Error("denied"); } },
+  });
+  assert.equal(readShell(), "v2");
+  writeShell("classic");
+  assert.equal(readShell(), "classic");
+  onShellStorage({ key: "other" });
+  assert.equal(readShell(), "classic");
+  onShellStorage({ key: SHELL_KEY });
+  assert.equal(readShell(), "v2");
+  Object.defineProperty(globalThis, "localStorage", prevStorage);
 });
 
 test("vs.plain persists and mirrors onto html[data-plain]", t => {
