@@ -14,7 +14,7 @@ import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
 import { isStorybookMissing, openStorybook, useStorybookProbes } from "./StorybookView";
 import { paletteWindow } from "./paletteWindow";
 import { useSkin } from "./useSkin";
-import { usePhoneBackLayer } from "./phoneBack";
+import { navigateFromPhoneLayersToUrl, usePhoneBackLayer } from "./phoneBack";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { LaneStageBadges, useLaneStages } from "./LaneStageBadges";
 import { runnerFetchTimeline } from "./runnerBridge";
@@ -1327,8 +1327,7 @@ export function CommandPaletteHost(props: {
 
   const openDraftProject = (projectId: string) => {
     // Through the URL, like the Decision Desk jump: onTeam alone leaves an open lane chat (and its project's One Chat) on screen.
-    history.pushState(null, "", `${location.pathname}${serializeUrlState({ team: projectId, agent: null }, location.search)}${location.hash}`);
-    window.dispatchEvent(new PopStateEvent("popstate"));
+    navigateFromPhoneLayersToUrl(`${location.pathname}${serializeUrlState({ team: projectId, agent: null }, location.search)}${location.hash}`);
   };
 
   const submitAsk = async () => {

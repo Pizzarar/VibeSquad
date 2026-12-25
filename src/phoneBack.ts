@@ -237,17 +237,21 @@ export function takePhoneLayerReplace(): boolean {
 }
 
 /** Run a navigation action from inside an open phone overlay without racing menu pop against destination push.
- * `fn(replace)` receives `true` when the overlay's own history entry should be replaced in place. */
-export function navigateFromPhoneLayers(fn: (replace: boolean) => void): void {
+ * `fn(replace)` receives `true` when the overlay's own history entry should be replaced in place.
+ * Pass `closeLayers: true` when the caller has not already closed open overlays itself. */
+export function navigateFromPhoneLayers(fn: (replace: boolean) => void, opts?: { closeLayers?: boolean }): void {
   initPhoneBack();
   const tail = contiguousTailCount();
+  const dropped = tail === 0 ? entries.splice(0, entries.length) : entries.splice(entries.length - tail, tail);
+  if (opts?.closeLayers) {
+    for (let i = dropped.length - 1; i >= 0; i--) {
+      try { dropped[i].onBack(); } catch { /* best-effort close before navigation */ }
+    }
+  }
   if (tail === 0) {
-    entries.length = 0;
     fn(false);
     return;
   }
-  const start = entries.length - tail;
-  entries.splice(start, tail);
   if (tail === 1) {
     fn(true);
     return;
@@ -255,6 +259,20 @@ export function navigateFromPhoneLayers(fn: (replace: boolean) => void): void {
   pendingNav = fn;
   armBackInFlight(tail - 1);
   history.go(-(tail - 1));
+}
+
+/** Close any open phone layers, push/replace the destination URL, and notify non-overlay popstate listeners. */
+export function navigateFromPhoneLayersToUrl(url: string, opts?: { replace?: boolean }): void {
+  navigateFromPhoneLayers((layerReplace) => {
+    if (opts?.replace) {
+      history.replaceState(withoutPhoneLayers(history.state), "", url);
+    } else if (layerReplace) {
+      history.replaceState(null, "", url);
+    } else {
+      history.pushState(null, "", url);
+    }
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }, { closeLayers: true });
 }
 
 /** Bind an open phone overlay (menu, drawer, sheet, modal) to Android/browser Back. */

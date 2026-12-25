@@ -75,7 +75,7 @@ import { readDarkroomProject } from "./darkroomLogic";
 import { storybookProjectFromSearch } from "./storybook/studioGraphModel";
 import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
 import { PhoneCockpit, usePhoneShell } from "./PhoneCockpit";
-import { takePhoneLayerReplace, withoutPhoneLayers } from "./phoneBack";
+import { navigateFromPhoneLayersToUrl, takePhoneLayerReplace, withoutPhoneLayers } from "./phoneBack";
 import { isPhoneShell } from "./phoneCockpitLogic";
 import { useSkinAttribute } from "./useSkin";
 import { openPhoneUsage } from "./phoneUsageStore";
@@ -1800,8 +1800,7 @@ export function App() {
       return;
     }
     const search = serializeUrlState({ team: conferenceTarget?.squad ?? activeTeamId, agent: null }, location.search);
-    history.replaceState(history.state, "", `${location.pathname}${search}${location.hash}`);
-    window.dispatchEvent(new PopStateEvent("popstate"));
+    navigateFromPhoneLayersToUrl(`${location.pathname}${search}${location.hash}`, { replace: true });
   };
   const popGen = useRef(0); // U2: the latest pop, synchronously (navGen is its render-time copy); the URL sync waits for BoringApp to land it
   useEffect(() => {
@@ -2278,8 +2277,7 @@ export function App() {
         onDecision={() => {
           const search = serializeUrlState({ team: null, agent: null, view: "decisions" }, location.search);
           if (search === location.search) return;
-          history.pushState(null, "", `${location.pathname}${search}${location.hash}`);
-          window.dispatchEvent(new PopStateEvent("popstate"));
+          navigateFromPhoneLayersToUrl(`${location.pathname}${search}${location.hash}`);
         }}
         actions={paletteActions}
       />

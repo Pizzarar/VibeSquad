@@ -1552,3 +1552,73 @@ test("phone Back over Try viewer preserves pending verdict and note state", { ti
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
+
+test("phone Back M1/L1: in-app synthetic nav clears single and stacked phone layers without stale Back", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const decisionItem = {
+    id: "ny-00000000000000000991",
+    kind: "yesno",
+    source: "log",
+    ask: "Ship synthetic nav fix?",
+    squad: "vibesquad",
+    lane: "android-app",
+    ts: Date.now(),
+  };
+  const { context, page, appUrl, errors } = await openPhone("?demo=&riff=1&team=vibesquad", {
+    setupRoutes: async (p) => {
+      await p.route("**/__vibesquad/decisions", (r) => r.fulfill({
+        json: { ok: true, items: [decisionItem], count: 1, agentsOk: true, generatedAt: new Date().toISOString() },
+      }));
+    },
+  });
+  try {
+    const pickDecisionFromPalette = async () => {
+      await page.keyboard.press("Control+k");
+      const palette = page.locator(".cmd-palette");
+      await palette.waitFor();
+      await palette.locator("input").fill(decisionItem.ask);
+      const row = palette.locator(".cmd-item", { hasText: decisionItem.ask }).first();
+      await row.waitFor();
+      await row.click();
+      await page.keyboard.press("Enter");
+      await palette.waitFor({ state: "detached" });
+    };
+
+    // 1. Single open layer (⋯ menu) -> DeskPalette decision jump closes layer and replaces entry cleanly.
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    await pickDecisionFromPalette();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+    await page.goBack();
+    await page.waitForFunction((u) => location.href === u, appUrl);
+    assert.equal(await page.getByTestId("phone-drawer").count(), 0, "Back from Decisions does not reopen closed menu");
+    await page.goBack();
+    await page.waitForURL("about:blank");
+    assert.equal(page.url(), "about:blank", "no dead Back left after single-layer synthetic nav");
+
+    // 2. Stacked layers (⋯ menu + Pair another device) -> DeskPalette decision jump closes both layers and unwinds history.
+    await page.goto(appUrl, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-cockpit").waitFor();
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-pair-open").scrollIntoViewIfNeeded();
+    await page.getByTestId("phone-pair-open").tap();
+    await page.getByTestId("phone-pair-sheet").waitFor();
+    await pickDecisionFromPalette();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+    await page.getByTestId("phone-pair-sheet").waitFor({ state: "detached" });
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+    await page.goBack();
+    await page.waitForFunction((u) => location.href === u, appUrl);
+    assert.equal(await page.getByTestId("phone-drawer").count(), 0, "Back from Decisions does not reopen stacked menu");
+    assert.equal(await page.getByTestId("phone-pair-sheet").count(), 0, "Back from Decisions does not reopen stacked pair sheet");
+    await page.goBack();
+    await page.waitForURL("about:blank");
+    assert.equal(page.url(), "about:blank", "no dead Back left after stacked synthetic nav");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
