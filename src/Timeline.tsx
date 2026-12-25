@@ -1783,7 +1783,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   }, []);
 
   const commitGap = useCallback((nextGap: TimelineGap<Entry>, opts?: { trimFront?: boolean; replace?: boolean }) => {
-    const hadGap = Boolean(gapRef.current);
+    const prevGap = gapRef.current;
+    const hadGap = Boolean(prevGap);
     const bounded = boundGapWindow({
       entries: entriesRef.current,
       cursor: earliestCursor.current,
@@ -1803,20 +1804,13 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     gapRef.current = bounded.gap;
     lastSeq.current = maxEntrySeq(bounded.gap ? bounded.gap.entries : bounded.entries);
     setGap(bounded.gap);
-    if (!bounded.gap) {
+    // Cleared, new, replaced, or anchor-moved gaps supersede any in-flight fill so retries can start immediately.
+    if (!bounded.gap || !hadGap || opts?.replace || !sameGapAnchor(prevGap, bounded.gap)) {
       gapIdRef.current++;
       fillReqIdRef.current++;
       fillingGapRef.current = false;
       setFillingGap(false);
       setGapError(null);
-    } else if (!hadGap || opts?.replace) {
-      gapIdRef.current++;
-      if (opts?.replace) {
-        fillReqIdRef.current++;
-        fillingGapRef.current = false;
-        setFillingGap(false);
-        setGapError(null);
-      }
     }
   }, []);
 

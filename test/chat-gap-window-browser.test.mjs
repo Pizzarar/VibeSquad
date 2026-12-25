@@ -867,3 +867,284 @@ test("idea-3684: live lead handoff while a fill is in flight drops stale fill an
     }
   });
 });
+
+// ─── idea-3691: supersede a hung fillGap when a gap moves so retries start immediately ───
+
+test("idea-3691: hung fill is superseded when gap moves so retry completes and late answer changes nothing", { skip }, async (t) => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    let all = makeMessages(160);
+    let holdFirstBefore = false;
+    const firstCaptured = makeDeferred();
+    const releaseFirst = makeDeferred();
+    const beforeCursors = [];
+
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      defaultTimeout: 10_000,
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"], ["vs.skin", "final-mock"]]) localStorage.setItem(k, v);
+        window.__sseSources = [];
+        window.EventSource = class {
+          constructor(url) {
+            this.url = url;
+            window.__sseSources.push(this);
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} });
+            }, 0);
+          }
+          close() {}
+        };`,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\//, async (route) => {
+          const reqUrl = route.request().url();
+          const { pathname, searchParams } = new URL(reqUrl);
+          if (pathname.endsWith("/timeline")) {
+            const direction = searchParams.get("direction") || "tail";
+            if (direction === "before") {
+              beforeCursors.push(searchParams.get("cursor"));
+              if (holdFirstBefore) {
+                holdFirstBefore = false;
+                firstCaptured.resolve();
+                await releaseFirst.promise;
+                const poison = {
+                  entries: [{
+                    seqStart: 140,
+                    seqEnd: 140,
+                    timestamp: "2026-12-24T00:02:20.000Z",
+                    item: { type: "user_message", text: "STALE_POISON_9999_Q late superseded fill" },
+                  }],
+                  hasOlder: false,
+                  startCursor: { epoch: "runner", seq: 140 },
+                };
+                await route.fulfill({ json: poison }).catch(() => {});
+                return;
+              }
+            }
+            return route.fulfill({ json: pageFor(all, reqUrl) });
+          }
+          return commonRoutes(route, pathname);
+        }],
+      ],
+    });
+
+    try {
+      await page.goto(`${baseUrl}/?team=vibesquad`);
+      const chat = page.locator("#shell-v2-overlord-chat");
+      const list = chat.locator(".timeline");
+      await chat.getByText("MSG_0159_A").waitFor({ state: "visible" });
+      await chat.getByText("MSG_0110_Q").scrollIntoViewIfNeeded();
+
+      // Advance 420 rows so auto-bridge caps gap tail at 360 rows (220..579).
+      all = makeMessages(580);
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, agents.map((a) => (a.id === OVERLORD ? { ...a, status: "running" } : a)));
+      await chat.getByText("MSG_0579_A").waitFor({ state: "attached", timeout: 10_000 });
+      const banner = chat.getByTestId("tl-gap-banner");
+      await banner.waitFor({ state: "attached", timeout: 10_000 });
+      await banner.scrollIntoViewIfNeeded();
+      await chat.getByText("MSG_0220_Q").waitFor({ state: "attached", timeout: 10_000 });
+
+      // Start first fill request (before 220) and leave it hanging.
+      const beforeStartCount = beforeCursors.length;
+      holdFirstBefore = true;
+      const fillBtn = chat.getByTestId("tl-gap-fill-btn");
+      await fillBtn.click();
+      await firstCaptured.promise;
+      assert.equal(await fillBtn.isDisabled(), true, "fill button disabled while first fill is in flight");
+      assert.equal(beforeCursors.length, beforeStartCount + 1, "first fill request started");
+
+      // Advance 10 more rows (580..589): live rows trim 220..229 so gap moves to 230..589.
+      all = makeMessages(590);
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, agents.map((a) => (a.id === OVERLORD ? { ...a, status: "idle" } : a)));
+      await chat.getByText("MSG_0589_A").waitFor({ state: "attached", timeout: 10_000 });
+      await page.waitForTimeout(150);
+      assert.equal(await chat.getByText("MSG_0220_Q").count(), 0, "front of gap tail trimmed to 230");
+
+      // First request is still hanging, yet the moved gap must supersede it and re-enable retry immediately.
+      assert.equal(await fillBtn.isEnabled(), true, "fill button must re-enable when gap moves while first request hangs");
+
+      // Second fill (before 230) starts and completes cleanly while first request is still hanging.
+      await fillBtn.click();
+      await chat.getByText("MSG_0170_Q").waitFor({ state: "attached", timeout: 10_000 });
+      await page.waitForTimeout(150);
+      assert.equal(beforeCursors.length, beforeStartCount + 2, "second fill request fired while first remained hung");
+      assert.notEqual(beforeCursors[beforeStartCount + 1], beforeCursors[beforeStartCount], "second fill targets the moved gap cursor");
+      assert.equal(await banner.count(), 1, "gap stays open with rows 160..169 still missing");
+      assert.equal(await fillBtn.isEnabled(), true, "fill button re-enabled after second partial fill completes");
+
+      const bannerBeforeLate = await banner.innerText();
+      const idsBeforeLate = await list.evaluate((el) =>
+        [...el.innerText.matchAll(/MSG_(\d{4})_[QA]/g)].map((m) => Number(m[1])),
+      );
+
+      // Resolve the hung first request late with poisoned content: nothing must change.
+      releaseFirst.resolve();
+      await page.waitForTimeout(300);
+
+      assert.equal(await list.evaluate((el) => el.innerText.includes("STALE_POISON_9999_Q")), false, "late superseded fill must not write messages");
+      assert.equal(await banner.innerText(), bannerBeforeLate, "late superseded fill must not change gap marker");
+      assert.equal(await fillBtn.isEnabled(), true, "late superseded fill must not break fill button state");
+      assert.equal(await chat.locator(".tl-gap-err").count(), 0, "late superseded fill must not show error");
+      const idsAfterLate = await list.evaluate((el) =>
+        [...el.innerText.matchAll(/MSG_(\d{4})_[QA]/g)].map((m) => Number(m[1])),
+      );
+      assert.deepEqual(idsAfterLate, idsBeforeLate, "late superseded fill must not add, drop, or reorder rows");
+
+      // Finish closing the remaining gap (160..169) and verify contiguous ordering with zero duplicates.
+      await fillBtn.click();
+      await banner.waitFor({ state: "detached", timeout: 10_000 });
+      const finalIds = await list.evaluate((el) =>
+        [...el.innerText.matchAll(/MSG_(\d{4})_[QA]/g)].map((m) => Number(m[1])),
+      );
+      assert.equal(finalIds.length, new Set(finalIds).size, "no duplicate messages after closing gap");
+      for (let i = 1; i < finalIds.length; i++) {
+        assert.ok(finalIds[i] > finalIds[i - 1], `out of order at index ${i}: ${finalIds[i - 1]} before ${finalIds[i]}`);
+      }
+      for (let expected = 100; expected <= 589; expected++) {
+        assert.ok(finalIds.includes(expected), `missing row MSG_${String(expected).padStart(4, "0")}`);
+      }
+    } finally {
+      releaseFirst.resolve();
+    }
+  });
+});
+
+test("idea-3691: late error from superseded fill does not clear newer retry in-flight state", { skip }, async (t) => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    let all = makeMessages(160);
+    let captureFills = false;
+    let fillCall = 0;
+    const firstCaptured = makeDeferred();
+    const releaseFirst = makeDeferred();
+    const secondCaptured = makeDeferred();
+    const releaseSecond = makeDeferred();
+    const beforeCursors = [];
+
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      defaultTimeout: 10_000,
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"], ["vs.skin", "final-mock"]]) localStorage.setItem(k, v);
+        window.__sseSources = [];
+        window.EventSource = class {
+          constructor(url) {
+            this.url = url;
+            window.__sseSources.push(this);
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} });
+            }, 0);
+          }
+          close() {}
+        };`,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\//, async (route) => {
+          const reqUrl = route.request().url();
+          const { pathname, searchParams } = new URL(reqUrl);
+          if (pathname.endsWith("/timeline")) {
+            const direction = searchParams.get("direction") || "tail";
+            if (direction === "before" && captureFills) {
+              fillCall++;
+              beforeCursors.push(searchParams.get("cursor"));
+              if (fillCall === 1) {
+                firstCaptured.resolve();
+                await releaseFirst.promise;
+                await route.fulfill({ status: 500, json: { error: "STALE_REQ1_ERROR" } }).catch(() => {});
+                return;
+              }
+              if (fillCall === 2) {
+                const payload = pageFor(all, reqUrl);
+                secondCaptured.resolve();
+                await releaseSecond.promise;
+                await route.fulfill({ json: payload }).catch(() => {});
+                return;
+              }
+            }
+            return route.fulfill({ json: pageFor(all, reqUrl) });
+          }
+          return commonRoutes(route, pathname);
+        }],
+      ],
+    });
+
+    try {
+      await page.goto(`${baseUrl}/?team=vibesquad`);
+      const chat = page.locator("#shell-v2-overlord-chat");
+      const list = chat.locator(".timeline");
+      await chat.getByText("MSG_0159_A").waitFor({ state: "visible" });
+      await chat.getByText("MSG_0110_Q").scrollIntoViewIfNeeded();
+
+      all = makeMessages(580);
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, agents.map((a) => (a.id === OVERLORD ? { ...a, status: "running" } : a)));
+      await chat.getByText("MSG_0579_A").waitFor({ state: "attached", timeout: 10_000 });
+      const banner = chat.getByTestId("tl-gap-banner");
+      await banner.waitFor({ state: "attached", timeout: 10_000 });
+      await banner.scrollIntoViewIfNeeded();
+
+      // Hang first fill (before 220).
+      captureFills = true;
+      const fillBtn = chat.getByTestId("tl-gap-fill-btn");
+      await fillBtn.click();
+      await firstCaptured.promise;
+
+      // Move gap to 230..589 so retry can start while first fill is still hung.
+      all = makeMessages(590);
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, agents.map((a) => (a.id === OVERLORD ? { ...a, status: "idle" } : a)));
+      await chat.getByText("MSG_0589_A").waitFor({ state: "attached", timeout: 10_000 });
+      await page.waitForTimeout(150);
+
+      // Start second fill (before 230) and hold it in flight.
+      assert.equal(await fillBtn.isEnabled(), true, "retry button must re-enable after gap moves");
+      await fillBtn.click();
+      await secondCaptured.promise;
+      assert.equal(await fillBtn.isDisabled(), true, "button disabled while second fill is in flight");
+      assert.equal(beforeCursors.length, 2, "two distinct requests started across moved gap");
+
+      // Late failing response from first fill must NOT clear second fill's in-flight state or show an error.
+      releaseFirst.resolve();
+      await page.waitForTimeout(300);
+      assert.equal(await fillBtn.isDisabled(), true, "late first fill must not clear second fill in-flight state");
+      assert.equal(await chat.locator(".tl-gap-err").count(), 0, "late first fill error must not appear");
+      assert.equal(beforeCursors.length, 2, "no extra fill started for the same gap");
+
+      // Release second fill and complete the remaining gap.
+      releaseSecond.resolve();
+      await chat.getByText("MSG_0170_Q").waitFor({ state: "attached", timeout: 10_000 });
+      await fillBtn.click();
+      await banner.waitFor({ state: "detached", timeout: 10_000 });
+      const finalIds = await list.evaluate((el) =>
+        [...el.innerText.matchAll(/MSG_(\d{4})_[QA]/g)].map((m) => Number(m[1])),
+      );
+      assert.equal(finalIds.length, new Set(finalIds).size, "no duplicate messages after closing gap");
+      for (let i = 1; i < finalIds.length; i++) {
+        assert.ok(finalIds[i] > finalIds[i - 1], `out of order at index ${i}: ${finalIds[i - 1]} before ${finalIds[i]}`);
+      }
+      for (let expected = 100; expected <= 589; expected++) {
+        assert.ok(finalIds.includes(expected), `missing row MSG_${String(expected).padStart(4, "0")}`);
+      }
+    } finally {
+      releaseFirst.resolve();
+      releaseSecond.resolve();
+    }
+  });
+});
