@@ -1649,7 +1649,13 @@ test("Map drawer Tab trap ignores chat, top bar, rail, and wide layout while blo
       });
       assert.equal(bdDisplay, "none", "Expected no backdrop on wide layout");
 
-      // Forward Tab leaves the drawer normally (into Other promises).
+      // Forward Tab reaches the preview button, then leaves the drawer normally (into Other promises).
+      await page.keyboard.press("Tab");
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "pv-preview-open",
+        "Tab from drawer close should reach the full-size preview button",
+      );
       await page.keyboard.press("Tab");
       const wideAfterTab = await page.evaluate(() => {
         const d = document.querySelector(".pv-map-drawer");
@@ -2866,6 +2872,136 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
       await waitForSettle(page);
       await checkNoticeNoOverlap(page, `phone 390x844 ${scheme} Donut`);
+      await context.close();
+    }
+  });
+});
+
+test("Donut preview at 2000x1070 with chat open fills right column without cropping, and opens/closes lightbox by click and keyboard in Donut and Map", { skip, timeout: 120_000 }, async (t) => {
+  const realPayload = loadRealUiPromisePayload();
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&agent=station%3Atimeline`;
+
+    for (const theme of ["dark", "light"]) {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 2000, height: 1070 }, colorScheme: theme },
+        initScript: makeInitScript(`
+          localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
+          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");
+        `),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
+        url,
+      });
+
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.evaluate(() => document.fonts?.ready);
+      await page.waitForTimeout(200);
+
+      const m = await page.evaluate(() => {
+        const wrap = document.querySelector(".pv-donut-wrap")?.getBoundingClientRect();
+        const colEl = document.querySelector(".pv-donut-detail-col");
+        const col = colEl?.getBoundingClientRect();
+        const media = document.querySelector(".pv-donut-detail-col .pv-detail-media")?.getBoundingClientRect();
+        const imgEl = document.querySelector(".pv-donut-detail-col .pv-thumb-lg img:not(.pv-worker-sprite)");
+        const img = imgEl?.getBoundingClientRect();
+        const imgCs = imgEl ? getComputedStyle(imgEl) : null;
+        const pieces = document.querySelector(".pv-donut-detail-col .pv-piece-list")?.getBoundingClientRect();
+        const so = document.querySelector("[data-testid='pv-donut-still-open']")?.getBoundingClientRect();
+        const soList = document.querySelector(".pv-donut-detail-col .pv-still-open-list");
+        const stage = document.querySelector(".pv-donut-stage")?.getBoundingClientRect();
+        const labels = [...document.querySelectorAll(".pv-donut-label")];
+        const clippedLabels = stage
+          ? labels
+              .filter((el) => {
+                const r = el.getBoundingClientRect();
+                return r.left < stage.left - 2 || r.right > stage.right + 2 || r.top < stage.top - 2 || r.bottom > stage.bottom + 2;
+              })
+              .map((el) => el.textContent?.trim() ?? "")
+          : ["no-stage"];
+        return {
+          wrap: wrap ? { bottom: wrap.bottom } : null,
+          col: col ? { w: col.width, top: col.top, bottom: col.bottom, left: col.left, right: col.right } : null,
+          media: media ? { w: media.width, h: media.height, top: media.top, bottom: media.bottom, left: media.left, right: media.right } : null,
+          img: img ? { w: img.width, h: img.height, top: img.top, bottom: img.bottom, left: img.left, right: img.right, nw: imgEl.naturalWidth, nh: imgEl.naturalHeight, fit: imgCs.objectFit } : null,
+          pieces: pieces ? { top: pieces.top, bottom: pieces.bottom } : null,
+          so: so ? { bottom: so.bottom } : null,
+          colOverflowY: colEl ? colEl.scrollHeight - colEl.clientHeight : 999,
+          soOverflowY: soList ? soList.scrollHeight - soList.clientHeight : 999,
+          hasChat: Boolean(document.querySelector("#shell-v2-overlord-chat")),
+          clippedLabels,
+        };
+      });
+
+      assert.equal(m.hasChat, true, `${theme}: expected chat open alongside Timeline`);
+      assert.deepEqual(m.clippedLabels, [], `${theme}: radial labels clipped outside stage: ${m.clippedLabels.join(", ")}`);
+      assert.ok(m.col && m.col.w >= 620, `${theme}: right column should be clearly wider than before (got ${m.col?.w})`);
+      assert.ok(m.img && m.img.w >= 580 && m.img.h >= 320, `${theme}: preview image should be clearly bigger than before (got ${m.img?.w}x${m.img?.h})`);
+      assert.equal(m.img.fit, "contain", `${theme}: preview image must use object-fit: contain to avoid cropping`);
+      assert.ok(m.img.nw > 0 && m.img.nh > 0, `${theme}: preview image must be loaded`);
+      assert.ok(
+        m.img.left >= m.col.left - 1 && m.img.right <= m.col.right + 1 && m.img.top >= m.col.top - 1 && m.img.bottom <= m.col.bottom + 1,
+        `${theme}: whole image must fit inside visible right column (${JSON.stringify({ img: m.img, col: m.col })})`,
+      );
+      assert.ok(
+        m.pieces && m.pieces.top >= m.col.top - 1 && m.pieces.bottom <= m.col.bottom + 1,
+        `${theme}: pieces must be visible inside right column without scrolling`,
+      );
+      assert.equal(m.colOverflowY, 0, `${theme}: right column should not scroll at 2000x1070`);
+      assert.equal(m.soOverflowY, 0, `${theme}: Still open (6) should fit without scrolling at 2000x1070`);
+      assert.ok(m.so && m.wrap && m.wrap.bottom - m.so.bottom <= 28, `${theme}: no large empty band at bottom (gap=${m.wrap && m.so ? (m.wrap.bottom - m.so.bottom).toFixed(1) : "?"}px)`);
+
+      const openBtn = page.getByTestId("pv-preview-open");
+      const lightbox = page.getByTestId("pv-image-lightbox");
+      const closeBtn = page.getByTestId("pv-image-lightbox-close");
+
+      // 1. Click opens, close button shuts, focus returns.
+      await openBtn.click();
+      await lightbox.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-image-lightbox-close");
+      const lbImg = await page.evaluate(() => {
+        const el = document.querySelector(".pv-lightbox-img");
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { w: r.width, h: r.height, fit: getComputedStyle(el).objectFit };
+      });
+      assert.ok(lbImg && lbImg.w > m.img.w && lbImg.h > m.img.h, `${theme}: lightbox image should be larger than column preview (${JSON.stringify({ lbImg, preview: m.img })})`);
+      assert.equal(lbImg.fit, "contain", `${theme}: lightbox image must use object-fit: contain`);
+      await closeBtn.click();
+      await lightbox.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-preview-open");
+
+      // 2. Enter opens, Escape shuts, focus returns.
+      await openBtn.focus();
+      await page.keyboard.press("Enter");
+      await lightbox.waitFor({ state: "visible" });
+      await page.keyboard.press("Escape");
+      await lightbox.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-preview-open");
+
+      // 3. Space opens, click outside image shuts, focus returns.
+      await page.keyboard.press("Space");
+      await lightbox.waitFor({ state: "visible" });
+      await lightbox.click({ position: { x: 10, y: 10 } });
+      await lightbox.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-preview-open");
+
+      // 4. Map view drawer large picture opens lightbox and Escape closes only the lightbox (leaving drawer open).
+      if (theme === "dark") {
+        await page.getByTestId("pv-switch-map").click();
+        await page.getByTestId("pv-map-view").waitFor({ state: "visible" });
+        await page.getByTestId("pv-map-part-timeline").click();
+        await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+        const mapOpenBtn = page.locator(".pv-map-drawer [data-testid='pv-preview-open']");
+        await mapOpenBtn.waitFor({ state: "visible" });
+        await mapOpenBtn.click();
+        await lightbox.waitFor({ state: "visible" });
+        await page.keyboard.press("Escape");
+        await lightbox.waitFor({ state: "hidden" });
+        assert.equal(await page.getByTestId("pv-map-drawer").isVisible(), true, "Escape on lightbox must leave Map drawer open");
+        await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-preview-open");
+      }
+
       await context.close();
     }
   });
