@@ -184,6 +184,12 @@ describe("Meshnet host: a LAN-IP change never rotates the pinned CA", () => {
 });
 
 describe("idea-3775: keep the pinned main CA when addresses disappear, change, or meta is corrupt", () => {
+  const NO_IFACES_PRELOAD =
+    "data:text/javascript," +
+    encodeURIComponent(
+      'import os from "node:os"; import { syncBuiltinESMExports } from "node:module"; os.networkInterfaces = () => ({ lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, netmask: "255.0.0.0", mac: "00:00:00:00:00:00" }] }); syncBuiltinESMExports();',
+    );
+
   function runVs(args, extraEnv = {}) {
     const env = {
       ...process.env,
@@ -196,7 +202,7 @@ describe("idea-3775: keep the pinned main CA when addresses disappear, change, o
       VIBESQUAD_LAN_IP: "",
       ...extraEnv,
     };
-    const r = spawnSync(process.execPath, [VS, ...args], { env, encoding: "utf8", input: "", windowsHide: true, timeout: 30_000 });
+    const r = spawnSync(process.execPath, ["--import", NO_IFACES_PRELOAD, VS, ...args], { env, encoding: "utf8", input: "", windowsHide: true, timeout: 30_000 });
     return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
   }
 
