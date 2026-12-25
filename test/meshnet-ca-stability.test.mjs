@@ -9,14 +9,18 @@ import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>`
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
 
 const MESH_IP = "100.64.0.10";
+const MESH_IP_B = "100.64.0.11";
+const MESH_HOST = "pc.example";
+const MESH_HOST_B = "other.example";
 const LAN_A = "192.168.1.10";
 const LAN_B = "192.168.1.99";
+const VS = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
 const baseHome = mkdtempSync(join(tmpdir(), "vs-mesh-ca-base-"));
 process.env.VIBESQUAD_HOME = baseHome;
 process.env.PASEO_HOME = join(baseHome, "paseo");
@@ -147,20 +151,382 @@ describe("Meshnet host: a LAN-IP change never rotates the pinned CA", () => {
     }
   });
 
-  test("a Meshnet-IP change or a missing CA file still rotates the CA (the guard is LAN-IP only)", () => {
+  test("a Meshnet-IP change keeps the CA and warns; a missing ca.key still rotates the CA", () => {
     auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_A });
+    const ca0 = caBytes();
     const fp0 = caSha256();
-    auth.ensureTls({ meshnetIp: "100.64.0.11", meshnetHost: "", lanIp: LAN_A });
-    assert.notEqual(caSha256(), fp0, "a new Meshnet IP rotates");
-    assertExactSlash32(["100.64.0.11", LAN_A]);
+    const leaf0 = readFileSync(tls("server.crt"));
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warns.push(a.join(" "));
+    try {
+      auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: "", lanIp: LAN_A });
+      auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: "", lanIp: LAN_A });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.ok(caBytes().equals(ca0), "a new Meshnet IP keeps the CA");
+    assert.equal(caSha256(), fp0, "CA SHA-256 unchanged on Meshnet IP change");
+    assert.ok(readFileSync(tls("server.crt")).equals(leaf0), "leaf unchanged on Meshnet IP change");
+    assert.doesNotMatch(leafSan(), new RegExp(esc(MESH_IP_B)), "negative: leaf never contains unpermitted new Meshnet IP");
+    assert.match(leafSan(), new RegExp(`IP Address:${esc(MESH_IP)}`));
+    assert.equal(warns.filter((w) => w.includes("vs tls renew")).length, 1, "one clear warning naming vs tls renew");
+    assertExactSlash32([MESH_IP, LAN_A]);
     assert.equal(opensslVerify().status, 0);
-    const fp1 = caSha256();
+
     rmSync(tls("ca.key"));
-    auth.ensureTls({ meshnetIp: "100.64.0.11", meshnetHost: "", lanIp: LAN_B });
-    assert.notEqual(caSha256(), fp1, "a missing ca.key rotates");
-    assertExactSlash32(["100.64.0.11", LAN_B]);
+    auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: "", lanIp: LAN_B });
+    assert.notEqual(caSha256(), fp0, "a missing ca.key rotates");
+    assertExactSlash32([MESH_IP_B, LAN_B]);
     assert.match(leafSan(), new RegExp(`IP Address:${esc(LAN_B)}`), "a fresh CA permits and the leaf carries the current LAN IP");
     assert.equal(opensslVerify().status, 0);
+  });
+});
+
+describe("idea-3775: keep the pinned main CA when addresses disappear, change, or meta is corrupt", () => {
+  function runVs(args, extraEnv = {}) {
+    const env = {
+      ...process.env,
+      VIBESQUAD_HOME: home,
+      VS_AGENT_ID: "",
+      PASEO_AGENT_ID: "",
+      VS_AGENT_TOKEN: "",
+      VIBESQUAD_MESHNET_IP: "",
+      VIBESQUAD_MESHNET_HOST: "",
+      VIBESQUAD_LAN_IP: "",
+      ...extraEnv,
+    };
+    const r = spawnSync(process.execPath, [VS, ...args], { env, encoding: "utf8", input: "", windowsHide: true, timeout: 30_000 });
+    return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+  }
+
+  function assertNoKeyMaterial(text) {
+    assert.doesNotMatch(text, /PRIVATE KEY|BEGIN EC|-----BEGIN/, "negative: never print key material");
+    if (existsSync(tls("ca.key"))) {
+      const keyBody = readFileSync(tls("ca.key"), "utf8").split("\n").find((l) => l && !l.startsWith("---"));
+      if (keyBody) assert.ok(!text.includes(keyBody), "negative: ca.key contents never appear in output");
+    }
+  }
+
+  function writeCustomCa({ nameConstraints = null, host = MESH_HOST, ip = MESH_IP, metaJson = undefined }) {
+    const d = join(home, "tls");
+    rmSync(d, { recursive: true, force: true });
+    const cnf = [
+      "[req]",
+      "distinguished_name = dn",
+      "prompt = no",
+      "[dn]",
+      "CN = VibeSquad Local CA",
+      "[v3_ca]",
+      "basicConstraints = critical, CA:TRUE, pathlen:0",
+      "keyUsage = critical, keyCertSign, cRLSign",
+      "subjectKeyIdentifier = hash",
+      ...(nameConstraints ? [`nameConstraints = critical, ${nameConstraints}`] : []),
+      "",
+    ].join("\n");
+    auth.ensureTls({ meshnetIp: ip, meshnetHost: host, lanIp: LAN_A });
+    writeFileSync(join(d, "ca.cnf"), cnf);
+    auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", join(d, "ca.key")]);
+    auth.openssl(["req", "-x509", "-new", "-key", join(d, "ca.key"), "-sha256", "-days", "365", "-config", join(d, "ca.cnf"), "-extensions", "v3_ca", "-out", join(d, "ca.crt")]);
+    if (metaJson === null) rmSync(join(d, "meta.json"), { force: true });
+    else if (metaJson !== undefined) writeFileSync(join(d, "meta.json"), metaJson);
+  }
+
+  test("case 1: Meshnet down then up, host unset, and both unset keep CA SHA-256, leaf SANs, and meta", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const ca0 = caBytes();
+    const fp0 = caSha256();
+    const leaf0 = readFileSync(tls("server.crt"));
+    const meta0 = meta();
+
+    // Meshnet IP down
+    auth.ensureTls({ meshnetIp: "", meshnetHost: MESH_HOST, lanIp: LAN_A });
+    assert.ok(caBytes().equals(ca0), "CA bytes unchanged when Meshnet IP is missing");
+    assert.equal(caSha256(), fp0);
+    assert.ok(readFileSync(tls("server.crt")).equals(leaf0), "leaf unchanged when Meshnet IP is missing");
+    assert.deepEqual(meta().ca, meta0.ca, "missing IP is not written into meta");
+    assert.match(leafSan(), new RegExp(`IP Address:${esc(MESH_IP)}`));
+    assert.match(leafSan(), new RegExp(`DNS:${esc(MESH_HOST)}`));
+    assert.equal(opensslVerify().status, 0);
+
+    // Host unset
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_A });
+    assert.ok(caBytes().equals(ca0), "CA bytes unchanged when Meshnet host is unset");
+    assert.deepEqual(meta().ca, meta0.ca, "missing host is not written into meta");
+    assert.match(leafSan(), new RegExp(`DNS:${esc(MESH_HOST)}`));
+
+    // Both unset (and LAN missing too)
+    auth.ensureTls({ meshnetIp: null, meshnetHost: "", lanIp: null });
+    assert.ok(caBytes().equals(ca0), "CA bytes unchanged when both Meshnet IP and host are unset");
+    assert.deepEqual(meta().ca, meta0.ca);
+    assert.match(leafSan(), new RegExp(`IP Address:${esc(MESH_IP)}`));
+    assert.match(leafSan(), new RegExp(`DNS:${esc(MESH_HOST)}`));
+
+    // Missing leaf while Meshnet is down re-issues leaf covering stored Meshnet host and IP
+    rmSync(tls("server.crt"));
+    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
+    assert.ok(caBytes().equals(ca0), "CA still unchanged when re-issuing leaf offline");
+    assert.match(leafSan(), new RegExp(`IP Address:${esc(MESH_IP)}`));
+    assert.match(leafSan(), new RegExp(`DNS:${esc(MESH_HOST)}`));
+    assert.match(leafSan(), new RegExp(`IP Address:${esc(LAN_A)}`));
+    assert.equal(opensslVerify().status, 0);
+
+    // Meshnet back up
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    assert.ok(caBytes().equals(ca0));
+    assert.equal(caSha256(), fp0);
+    assert.deepEqual(meta().ca, meta0.ca);
+  });
+
+  test("case 2: changed Meshnet host keeps CA and leaf and warns once naming vs tls renew", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const ca0 = caBytes();
+    const leaf0 = readFileSync(tls("server.crt"));
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warns.push(a.join(" "));
+    try {
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST_B, lanIp: LAN_A });
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST_B, lanIp: LAN_A });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.ok(caBytes().equals(ca0));
+    assert.ok(readFileSync(tls("server.crt")).equals(leaf0));
+    assert.doesNotMatch(leafSan(), new RegExp(esc(MESH_HOST_B)), "negative: leaf never contains unpermitted new host");
+    assert.match(leafSan(), new RegExp(`DNS:${esc(MESH_HOST)}`));
+    assert.equal(warns.filter((w) => w.includes("vs tls renew")).length, 1, "one clear warning naming vs tls renew");
+    assert.equal(opensslVerify().status, 0);
+  });
+
+  test("case 3: LAN-only CA keeps the CA when live LAN IP is missing", () => {
+    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
+    const ca0 = caBytes();
+    const fp0 = caSha256();
+    const meta0 = meta();
+    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: null });
+    assert.ok(caBytes().equals(ca0), "LAN-only CA unchanged when LAN IP is missing");
+    assert.equal(caSha256(), fp0);
+    assert.deepEqual(meta().ca, meta0.ca);
+    assert.equal(opensslVerify().status, 0);
+  });
+
+  test("case 4: LAN-only CA rotates when a Meshnet address appears for the first time", () => {
+    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
+    const fp0 = caSha256();
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    assert.notEqual(caSha256(), fp0, "first-time Meshnet rotates LAN-only CA");
+    assert.deepEqual(meta().ca, { host: MESH_HOST, ip: MESH_IP, lanIp: LAN_A, v: 4 });
+    assert.match(leafSan(), new RegExp(`IP Address:${esc(MESH_IP)}`));
+    assert.match(leafSan(), new RegExp(`DNS:${esc(MESH_HOST)}`));
+    assert.equal(opensslVerify().status, 0);
+  });
+
+  test("case 5: old CA version and wide 10.0.0.0 constraints still rotate", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_A });
+    const fp0 = caSha256();
+    writeFileSync(tls("meta.json"), JSON.stringify({ ...meta(), ca: { ...meta().ca, v: 3 } }));
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_A });
+    assert.notEqual(caSha256(), fp0, "old CA version rotates");
+    assert.equal(meta().ca.v, 4);
+
+    writeCustomCa({ nameConstraints: "permitted;DNS:localhost, permitted;IP:127.0.0.1/255.255.255.255, permitted;IP:10.0.0.0/255.0.0.0, permitted;IP:100.64.0.10/255.255.255.255", ip: MESH_IP, host: "" });
+    const fpWide = caSha256();
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_A });
+    assert.notEqual(caSha256(), fpWide, "wide 10.0.0.0 constraint rotates");
+    assertExactSlash32([MESH_IP, LAN_A]);
+    assert.equal(opensslVerify().status, 0);
+  });
+
+  test("case 5: corrupt or missing meta.json rebuilds from nameConstraints without rotating the CA", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const ca0 = caBytes();
+    const fp0 = caSha256();
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      writeFileSync(tls("meta.json"), "{corrupt json");
+      auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: "" });
+      assert.ok(caBytes().equals(ca0), "corrupt meta keeps CA");
+      assert.equal(caSha256(), fp0);
+      assert.deepEqual(meta().ca, { host: MESH_HOST, ip: MESH_IP, lanIp: LAN_A, v: 4 });
+      assert.match(leafSan(), new RegExp(`IP Address:${esc(MESH_IP)}`));
+      assert.match(leafSan(), new RegExp(`DNS:${esc(MESH_HOST)}`));
+      assert.equal(opensslVerify().status, 0);
+
+      rmSync(tls("meta.json"));
+      auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: "" });
+      assert.ok(caBytes().equals(ca0), "missing meta keeps CA");
+      assert.deepEqual(meta().ca, { host: MESH_HOST, ip: MESH_IP, lanIp: LAN_A, v: 4 });
+      assert.equal(opensslVerify().status, 0);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  test("case 5: corrupt meta.json with unrebuildable CA keeps files and fails with a clear error", () => {
+    writeCustomCa({ nameConstraints: null, metaJson: "{not json" });
+    const ca0 = caBytes();
+    const key0 = readFileSync(tls("ca.key"));
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      assert.throws(
+        () => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }),
+        /vs tls renew|name constraints|rebuild/i,
+      );
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.ok(caBytes().equals(ca0), "unrebuildable CA cert is preserved");
+    assert.ok(readFileSync(tls("ca.key")).equals(key0), "unrebuildable CA key is preserved");
+  });
+
+  test("case 7: build-desktop --pin-local-ca call shape (ensureTls() with no args and unset Meshnet env) keeps CA", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const ca0 = caBytes();
+    const fp0 = caSha256();
+    const meta0 = meta();
+    const saved = {
+      ip: process.env.VIBESQUAD_MESHNET_IP,
+      host: process.env.VIBESQUAD_MESHNET_HOST,
+      lan: process.env.VIBESQUAD_LAN_IP,
+    };
+    delete process.env.VIBESQUAD_MESHNET_IP;
+    delete process.env.VIBESQUAD_MESHNET_HOST;
+    delete process.env.VIBESQUAD_LAN_IP;
+    try {
+      // Exact call shape of server/build-desktop.mjs:34
+      auth.ensureTls();
+    } finally {
+      if (saved.ip === undefined) delete process.env.VIBESQUAD_MESHNET_IP; else process.env.VIBESQUAD_MESHNET_IP = saved.ip;
+      if (saved.host === undefined) delete process.env.VIBESQUAD_MESHNET_HOST; else process.env.VIBESQUAD_MESHNET_HOST = saved.host;
+      if (saved.lan === undefined) delete process.env.VIBESQUAD_LAN_IP; else process.env.VIBESQUAD_LAN_IP = saved.lan;
+    }
+    assert.ok(caBytes().equals(ca0), "build-desktop call shape never rotates CA");
+    assert.equal(caSha256(), fp0);
+    assert.deepEqual(meta().ca, meta0.ca);
+    assert.equal(opensslVerify().status, 0);
+  });
+
+  test("case 6: vs tls show [--json], vs tls renew, no-address refusal, confirmation, and agent refusal", () => {
+    // Missing CA: show reports missing and does not create one
+    let r = runVs(["tls", "show", "--json"]);
+    assert.equal(r.status, 0, r.stderr);
+    const empty = JSON.parse(r.stdout);
+    assert.equal(empty.exists, false);
+    assert.equal(existsSync(tls("ca.crt")), false, "show never creates a CA");
+
+    // Seed a Meshnet CA
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const ca0 = caBytes();
+    const fp0 = caSha256();
+
+    // Agent refused
+    for (const args of [["tls", "show"], ["tls", "renew", "--yes"]]) {
+      const ar = runVs(args, { VS_AGENT_ID: "agent-test-1", VS_AGENT_TOKEN: "tok-test-1" });
+      assert.equal(ar.status, 1);
+      assert.match(ar.stderr, /owner verb|never runs from an agent/i);
+    }
+    assert.ok(caBytes().equals(ca0), "agent refusal leaves CA untouched");
+
+    // Owner show (text + json)
+    r = runVs(["tls", "show"], { VIBESQUAD_MESHNET_IP: MESH_IP_B, VIBESQUAD_MESHNET_HOST: MESH_HOST, VIBESQUAD_LAN_IP: LAN_A });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /CA fingerprint:/i);
+    assert.match(r.stdout, new RegExp(esc(MESH_IP)));
+    assert.match(r.stdout, new RegExp(esc(MESH_IP_B)));
+    assertNoKeyMaterial(r.stdout + r.stderr);
+
+    r = runVs(["tls", "show", "--json"], { VIBESQUAD_MESHNET_IP: MESH_IP_B, VIBESQUAD_MESHNET_HOST: MESH_HOST, VIBESQUAD_LAN_IP: LAN_A });
+    assert.equal(r.status, 0, r.stderr);
+    const info = JSON.parse(r.stdout);
+    assert.equal(info.exists, true);
+    assert.equal(info.usable, true);
+    assert.equal(info.fingerprint.full.replace(/:/g, "").toLowerCase(), fp0);
+    assert.ok(info.drift.includes("meshnet-ip-changed"), JSON.stringify(info.drift));
+    assertNoKeyMaterial(r.stdout);
+
+    // Non-interactive renew without --yes refuses
+    r = runVs(["tls", "renew"], { VIBESQUAD_MESHNET_IP: MESH_IP_B, VIBESQUAD_MESHNET_HOST: MESH_HOST, VIBESQUAD_LAN_IP: LAN_A });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /--yes/);
+    assert.ok(caBytes().equals(ca0));
+
+    // Renew with no address detected refuses
+    r = runVs(["tls", "renew", "--yes"]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /no.*address|no.*IP/i);
+    assert.ok(caBytes().equals(ca0));
+
+    // Renew success
+    r = runVs(["tls", "renew", "--yes"], { VIBESQUAD_MESHNET_IP: MESH_IP_B, VIBESQUAD_MESHNET_HOST: MESH_HOST, VIBESQUAD_LAN_IP: LAN_A });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /pair again/i);
+    assert.match(r.stdout, /restart/i);
+    assertNoKeyMaterial(r.stdout + r.stderr);
+    assert.notEqual(caSha256(), fp0, "renew replaces the CA");
+    assert.deepEqual(meta().ca, { host: MESH_HOST, ip: MESH_IP_B, lanIp: LAN_A, v: 4 });
+    assert.match(leafSan(), new RegExp(`IP Address:${esc(MESH_IP_B)}`));
+    assert.equal(opensslVerify().status, 0);
+
+    // Subsequent show reports no drift
+    r = runVs(["tls", "show", "--json"], { VIBESQUAD_MESHNET_IP: MESH_IP_B, VIBESQUAD_MESHNET_HOST: MESH_HOST, VIBESQUAD_LAN_IP: LAN_A });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout).drift, []);
+  });
+
+  test("case 6: renewTls failing halfway leaves the old CA and leaf completely intact", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const ca0 = caBytes();
+    const key0 = readFileSync(tls("ca.key"));
+    const leaf0 = readFileSync(tls("server.crt"));
+    const leafKey0 = readFileSync(tls("server.key"));
+    const meta0 = readFileSync(tls("meta.json"), "utf8");
+
+    let calls = 0;
+    assert.throws(
+      () =>
+        auth.renewTls(
+          { meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST, lanIp: LAN_A },
+          {
+            opensslFn: (args, cwd) => {
+              calls++;
+              // Fail while signing the new leaf (after CA key, CA cert, leaf key, and CSR are built in staging)
+              if (args[0] === "x509" && args.includes("-req")) throw new Error("simulated openssl failure");
+              return auth.openssl(args, cwd);
+            },
+          },
+        ),
+      /simulated openssl failure/,
+    );
+    assert.ok(calls >= 5, "reached leaf signing before failing");
+    assert.ok(caBytes().equals(ca0), "old ca.crt untouched");
+    assert.ok(readFileSync(tls("ca.key")).equals(key0), "old ca.key untouched");
+    assert.ok(readFileSync(tls("server.crt")).equals(leaf0), "old server.crt untouched");
+    assert.ok(readFileSync(tls("server.key")).equals(leafKey0), "old server.key untouched");
+    assert.equal(readFileSync(tls("meta.json"), "utf8"), meta0, "old meta.json untouched");
+    assert.deepEqual(
+      readdirSync(join(home, "tls")).filter((n) => n.startsWith(".renew-") || n.startsWith(".backup-")),
+      [],
+      "no leftover staging or backup dir",
+    );
+    assert.equal(opensslVerify().status, 0);
+  });
+
+  test("case 6: createMeshnetMux still starts cleanly when Meshnet is down and CA was kept", async () => {
+    const { createMeshnetMux } = await import("../server/serve.mjs");
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const ca0 = caBytes();
+    const tlsObj = auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
+    assert.ok(caBytes().equals(ca0));
+    const { mux } = createMeshnetMux({ port: 4180, meshnetHost: "", meshnetIp: null, tls: tlsObj });
+    await new Promise((ok) => mux.listen(0, "127.0.0.1", ok));
+    try {
+      assert.ok(mux.address().port > 0);
+    } finally {
+      await new Promise((ok) => mux.close(ok));
+    }
   });
 });
 
