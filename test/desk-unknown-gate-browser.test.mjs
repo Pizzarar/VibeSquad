@@ -34,6 +34,8 @@ const ALLOW = [
   '[data-testid^="shell-v2-keep-building"]', '.tb-legend', '.tl-map-foot',
   // Section headings name a section ("Active / Ready"); they are not a claim, the count beside them is gated.
   'h2',
+  // Phone Home needs-you counts (decisions API, not the scheduler).
+  '[data-testid="phone-home-kpi-decide"]', '[data-testid="phone-home-project-needs"]',
   // Usage station inbox counts come from the inbox API, not the scheduler.
   '.usage-inbox-count',
 ];

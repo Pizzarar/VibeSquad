@@ -812,7 +812,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     target?.focus({ preventScroll: true });
   }, [retrySettledSeq, teamsLoaded, teamsError, workerAgentId, activeTab]);
   const needsTabActive = shellV2 && attention.canDecide && activeTab === "Needs";
-  const schedulerFeed = useSchedulerStatus(needsTabActive);
+  const schedulerFeed = useSchedulerStatus(needsTabActive || (shellV2 && activeTab === "Home"));
   const phoneBlockedViews = needsTabActive
     ? views.filter(v => decideScope.visibleIds.has(v.team.id.toLowerCase()))
     : [];
@@ -1377,6 +1377,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               counts={attention.counts}
               needsTotal={attention.total}
               decisions={allOpenDecisions}
+              schedulerFresh={Boolean(schedulerFeed.status && !schedulerFeed.error)}
               teamsLoaded={teamsLoaded}
               teamsError={teamsLoadError}
               onRetryTeams={onRetryTeams ? handleRetryTeams : undefined}
