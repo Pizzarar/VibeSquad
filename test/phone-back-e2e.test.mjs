@@ -503,7 +503,8 @@ test("phone Back handles waiver confirmation, secret input, ref popover, and tea
   {
     const { context, page, appUrl, errors } = await openPhone();
     try {
-      const secretVal = "vs-test-secret-never-persist-987654";
+      // Fake secret fixture (0.5 B1 gitleaks gate).
+      const secretVal = "vs-test-secret-never-persist-987654"; // gitleaks:allow
       await page.locator("#shell-v2-phone-tab-chat").tap();
       await page.getByTestId("composer-more-btn").tap();
       await page.getByTestId("composer-more-menu").waitFor();
