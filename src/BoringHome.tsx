@@ -28,8 +28,7 @@ import { UtilityIcon } from "./utilityIcons";
 import { formatUsd, workStoppedNotes, type SchedulerStatus } from "./shellV2Logic";
 import { useSkin } from "./useSkin";
 import type { SchedulerFeed } from "./BoringShellV2";
-import { useUsage } from "./UsageDashboard";
-import { OPEN_USAGE_EVENT, providerBoxes } from "./usageHelpers";
+import { OPEN_USAGE_EVENT, providerBoxes, USAGE_LIMITS_URL, type UsageLimits } from "./usageHelpers";
 import { railInitials } from "./shellV2RailInitials";
 import { inkFor } from "./pixel";
 import { useHomeProjectStatuses, type HomeProjectStatus } from "./homeFeatureStatus";
@@ -253,7 +252,31 @@ function HomeMockView({
 }: HomeMockViewProps) {
   const inMockFrame = useStationMockFrame();
   useStationFrameTitle(inMockFrame ? "Home: all projects" : null);
-  const usage = useUsage(null);
+  const [limits, setLimits] = useState<{ data: UsageLimits | null; error: boolean }>({ data: null, error: false });
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const res = await fetch(USAGE_LIMITS_URL, { cache: "no-store" });
+        if (!res.ok) throw new Error(`limits ${res.status}`);
+        const json = (await res.json()) as UsageLimits;
+        if (alive && Array.isArray(json?.providers)) setLimits({ data: json, error: false });
+      } catch {
+        if (alive) setLimits(prev => (prev.data ? prev : { data: null, error: true }));
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => { if (document.visibilityState !== "hidden") void load(); }, 60_000);
+    const onFocus = () => void load();
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
+  }, []);
   // Sorted so a drag reorder does not restart the feed.
   const okProjectIds = useMemo(() => views.map(view => view.team.id).filter(id => id !== UNASSIGNED.id).sort(), [views]);
   const waitingOk = usePendingPromises(okProjectIds);
@@ -294,9 +317,9 @@ function HomeMockView({
   const { active, discovery } = useMemo(() => buildHomePortfolio(digest, [], history, now, undefined, units), [digest, history, now, units]);
   const moreTry = active.length - HOME_TRY_VISIBLE;
   const limitRows = useMemo(() => {
-    const boxes = providerBoxes(usage.data?.providers, now);
+    const boxes = providerBoxes(limits.data?.providers, now);
     return homeLimitsRows(boxes, 4);
-  }, [usage.data?.providers, now]);
+  }, [limits.data?.providers, now]);
 
   const agentsWorking = views.reduce((sum, v) => sum + (v.running > 0 ? v.running : 0), 0);
   const topDecide = decideRows[0] ?? null;
@@ -627,7 +650,7 @@ function HomeMockView({
               </ul>
             ) : (
               <p className="home-mock-empty">
-                {usage.error ? "Limit data unavailable." : usage.data ? "No limit data yet." : "Loading limits…"}
+                {limits.error ? "Limit data unavailable." : limits.data ? "No limit data yet." : "Loading limits…"}
               </p>
             )}
             <button type="button" className="mock-t home-mock-lane-more" onClick={() => window.dispatchEvent(new Event(OPEN_USAGE_EVENT))}>Open Usage</button>
