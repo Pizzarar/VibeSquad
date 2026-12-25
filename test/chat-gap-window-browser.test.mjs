@@ -366,3 +366,504 @@ test("idea-3674: memory stays bounded when falling far behind (>1300 rows)", { s
     assert.equal(await chat.getByTestId("tl-load-older-btn").count(), 1, "load older remains available");
   });
 });
+
+// ─── idea-3684: drop stale fillGap results when gap moves, agent switches, or lead hands off ───
+
+function makePrefixedMessages(total, prefix) {
+  const events = [];
+  let seq = 0;
+  for (let i = 0; i < total; i++) {
+    const isUser = i % 2 === 0;
+    events.push({
+      seq: seq++,
+      ts: Date.parse("2026-12-24T00:00:00Z") + i * 1000,
+      type: isUser ? "input" : "output",
+      ...(isUser ? { owner: true } : {}),
+      text: `${prefix}${String(i).padStart(4, "0")}_${isUser ? "Q" : "A"} unique body for row ${i}`,
+    });
+    if (!isUser) {
+      events.push({ seq: seq++, ts: Date.parse("2026-12-24T00:00:00Z") + i * 1000 + 500, type: "turn_done" });
+    }
+  }
+  return toTimeline(events);
+}
+
+function makeDeferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+function commonRoutes(route, pathname) {
+  if (pathname.endsWith("/health")) return route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, exposedIps: [] } });
+  if (pathname.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true } });
+  if (pathname.endsWith("/first-run/status")) return route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
+  if (pathname.endsWith("/log")) return route.fulfill({ json: [] });
+  if (pathname.endsWith("/decisions") || pathname.endsWith("/proposals/find")) return route.fulfill({ json: { ok: true, items: [] } });
+  if (pathname.endsWith("/proposals/stages")) return route.fulfill({ json: { ok: true, stages: {} } });
+  if (pathname.includes("/scheduler/")) return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
+  if (pathname.endsWith("/leave")) return route.fulfill({ json: { ok: true, projects: [] } });
+  if (pathname.includes("/conference/")) return route.fulfill({ json: { ok: true, rooms: [] } });
+  return route.fulfill({ json: { ok: true } });
+}
+
+test("idea-3684: fill in flight is dropped when live rows trim the gap front, then retry closes gap cleanly", { skip }, async (t) => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    let all = makeMessages(160);
+    let holdNextBefore = false;
+    const heldCaptured = makeDeferred();
+    const releaseHeld = makeDeferred();
+    let heldPayload = null;
+    const beforeCursors = [];
+
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      defaultTimeout: 10_000,
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"], ["vs.skin", "final-mock"]]) localStorage.setItem(k, v);
+        window.__sseSources = [];
+        window.EventSource = class {
+          constructor(url) {
+            this.url = url;
+            window.__sseSources.push(this);
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} });
+            }, 0);
+          }
+          close() {}
+        };`,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\//, async (route) => {
+          const reqUrl = route.request().url();
+          const { pathname, searchParams } = new URL(reqUrl);
+          if (pathname.endsWith("/timeline")) {
+            const direction = searchParams.get("direction") || "tail";
+            if (direction === "before") {
+              beforeCursors.push(searchParams.get("cursor"));
+              if (holdNextBefore) {
+                holdNextBefore = false;
+                heldPayload = pageFor(all, reqUrl);
+                heldCaptured.resolve();
+                await releaseHeld.promise;
+                await route.fulfill({ json: heldPayload }).catch(() => {});
+                return;
+              }
+            }
+            return route.fulfill({ json: pageFor(all, reqUrl) });
+          }
+          return commonRoutes(route, pathname);
+        }],
+      ],
+    });
+
+    try {
+      await page.goto(`${baseUrl}/?team=vibesquad`);
+      const chat = page.locator("#shell-v2-overlord-chat");
+      const list = chat.locator(".timeline");
+      await chat.getByText("MSG_0159_A").waitFor({ state: "visible" });
+      await chat.getByText("MSG_0110_Q").scrollIntoViewIfNeeded();
+
+      // Advance server 420 rows so auto-bridge caps gap tail at MAX_GAP_TAIL_ENTRIES (360: 220..579).
+      all = makeMessages(580);
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, agents.map((a) => (a.id === OVERLORD ? { ...a, status: "running" } : a)));
+      await chat.getByText("MSG_0579_A").waitFor({ state: "attached", timeout: 10_000 });
+      const banner = chat.getByTestId("tl-gap-banner");
+      await banner.waitFor({ state: "attached", timeout: 10_000 });
+      await banner.scrollIntoViewIfNeeded();
+      await chat.getByText("MSG_0220_Q").waitFor({ state: "attached", timeout: 10_000 });
+
+      // Start fillGap and hold its response (covering 160..219, before 220).
+      holdNextBefore = true;
+      const fillBtn = chat.getByTestId("tl-gap-fill-btn");
+      await fillBtn.click();
+      await heldCaptured.promise;
+      assert.equal(await fillBtn.isDisabled(), true, "fill button shows loading while request is held");
+
+      // While fillGap is in flight, 10 new live rows arrive (580..589), trimming 220..229 from gap front.
+      all = makeMessages(590);
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, agents.map((a) => (a.id === OVERLORD ? { ...a, status: "idle" } : a)));
+      await chat.getByText("MSG_0589_A").waitFor({ state: "attached", timeout: 10_000 });
+      await page.waitForTimeout(150);
+      assert.equal(await chat.getByText("MSG_0220_Q").count(), 0, "front of gap tail was trimmed by live rows");
+
+      // Release the late fillGap response (160..219). It must be dropped so 220..229 are not lost.
+      releaseHeld.resolve();
+      await page.waitForTimeout(300);
+
+      assert.equal(await banner.count(), 1, "gap banner must stay when late fill response is dropped");
+      assert.equal(await fillBtn.isEnabled(), true, "fill button must re-enable after stale fill is dropped");
+      assert.equal(await chat.locator(".tl-gap-err").count(), 0, "stale fill drop must not show an error");
+
+      // Clicking Load missed messages again fills from the moved gap cursor (230) with zero holes or duplicates.
+      const cursorsBeforeRetry = beforeCursors.length;
+      for (let i = 0; i < 6; i++) {
+        if ((await banner.count()) === 0) break;
+        await fillBtn.click();
+        await page.waitForTimeout(200);
+      }
+      assert.equal(await banner.count(), 0, "gap banner must disappear once refilled cleanly");
+      assert.ok(beforeCursors.length > cursorsBeforeRetry, "retry must request the gap again");
+      const firstRetryCursor = beforeCursors[cursorsBeforeRetry];
+      assert.ok(firstRetryCursor !== beforeCursors[cursorsBeforeRetry - 1], `retry cursor must advance to moved gap front, got ${firstRetryCursor} vs ${beforeCursors[cursorsBeforeRetry - 1]}`);
+
+      const ids = await list.evaluate((el) =>
+        [...el.innerText.matchAll(/MSG_(\d{4})_[QA]/g)].map((m) => Number(m[1])),
+      );
+      assert.equal(ids.length, new Set(ids).size, "no duplicate messages after refilling gap");
+      for (let i = 1; i < ids.length; i++) {
+        assert.ok(ids[i] > ids[i - 1], `out of order at index ${i}: ${ids[i - 1]} before ${ids[i]}`);
+      }
+      for (let expected = 100; expected <= 589; expected++) {
+        assert.ok(ids.includes(expected), `missing row MSG_${String(expected).padStart(4, "0")} after refill`);
+      }
+    } finally {
+      releaseHeld.resolve();
+    }
+  });
+});
+
+test("idea-3684: switching agent in the app while a fill is in flight drops stale fill and preserves new agent fill state", { skip }, async (t) => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const AGENT_A = "rn-proj-a";
+    const AGENT_B = "rn-proj-b";
+    const twoAgents = [
+      { id: AGENT_A, title: "Alpha", status: "idle", model: "claude-opus-5-6", cwd: "/workspace/VibeSquad", provider: "claude", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } },
+      { id: AGENT_B, title: "Beta", status: "idle", model: "claude-opus-5-6", cwd: "/workspace/OtherProj", provider: "claude", labels: { team: "otherproj", lane: "otherproj", role: "lead" } },
+    ];
+    const twoTeams = [
+      { id: "vibesquad", name: "VibeSquad", color: "#9b72e8", paths: ["VibeSquad"], lanes: [{ id: "vibesquad", name: "VibeSquad", hub: true, paths: ["VibeSquad"] }] },
+      { id: "otherproj", name: "OtherProj", color: "#4da3ff", paths: ["OtherProj"], lanes: [{ id: "otherproj", name: "OtherProj", hub: true, paths: ["OtherProj"] }] },
+    ];
+
+    let rowsA = makePrefixedMessages(160, "A_MSG_");
+    let rowsB = makePrefixedMessages(160, "B_MSG_");
+    let holdA = false;
+    let holdB = false;
+    const capturedA = makeDeferred();
+    const releaseA = makeDeferred();
+    const capturedB = makeDeferred();
+    const releaseB = makeDeferred();
+
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      defaultTimeout: 10_000,
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"], ["vs.skin", "final-mock"]]) localStorage.setItem(k, v);
+        window.__sseSources = [];
+        window.EventSource = class {
+          constructor(url) {
+            this.url = url;
+            window.__sseSources.push(this);
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents: twoAgents }))} });
+            }, 0);
+          }
+          close() {}
+        };`,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams: twoTeams, folders: [] } })],
+        [/\/__vibesquad\//, async (route) => {
+          const reqUrl = route.request().url();
+          const { pathname, searchParams } = new URL(reqUrl);
+          if (pathname.endsWith("/timeline")) {
+            const direction = searchParams.get("direction") || "tail";
+            if (pathname.includes(AGENT_A)) {
+              if (direction === "before" && holdA) {
+                holdA = false;
+                capturedA.resolve();
+                await releaseA.promise;
+                await route.fulfill({ status: 500, json: { error: "STALE_AGENT_A_ERROR" } }).catch(() => {});
+                return;
+              }
+              return route.fulfill({ json: pageFor(rowsA, reqUrl) });
+            }
+            if (pathname.includes(AGENT_B)) {
+              if (direction === "before" && holdB) {
+                holdB = false;
+                const payload = pageFor(rowsB, reqUrl);
+                capturedB.resolve();
+                await releaseB.promise;
+                await route.fulfill({ json: payload }).catch(() => {});
+                return;
+              }
+              return route.fulfill({ json: pageFor(rowsB, reqUrl) });
+            }
+          }
+          return commonRoutes(route, pathname);
+        }],
+      ],
+    });
+
+    try {
+      await page.goto(`${baseUrl}/?team=vibesquad`);
+      const chat = page.locator("#shell-v2-overlord-chat");
+      await chat.getByText("A_MSG_0159_A").waitFor({ state: "visible" });
+      await chat.getByText("A_MSG_0110_Q").scrollIntoViewIfNeeded();
+
+      // Create gap on Agent A and hold its fillGap request.
+      rowsA = makePrefixedMessages(580, "A_MSG_");
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, twoAgents.map((a) => (a.id === AGENT_A ? { ...a, status: "running" } : a)));
+      await chat.getByText("A_MSG_0579_A").waitFor({ state: "attached", timeout: 10_000 });
+      const banner = chat.getByTestId("tl-gap-banner");
+      await banner.waitFor({ state: "attached", timeout: 10_000 });
+      await banner.scrollIntoViewIfNeeded();
+
+      holdA = true;
+      const fillBtn = chat.getByTestId("tl-gap-fill-btn");
+      await fillBtn.click();
+      await capturedA.promise;
+
+      // Switch to Agent B IN THE APP via the project rail (no page.goto reload).
+      await page.locator('[data-rail-project="otherproj"]').click();
+      await chat.getByText("B_MSG_0159_A").waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(await banner.count(), 0, "Agent A gap banner must not leak to Agent B");
+
+      // Create gap on Agent B (59 missed rows so one fill bridges cleanly) and start Agent B's own fillGap (held).
+      await chat.getByText("B_MSG_0110_Q").scrollIntoViewIfNeeded();
+      rowsB = makePrefixedMessages(579, "B_MSG_");
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, twoAgents.map((a) => (a.id === AGENT_B ? { ...a, status: "running" } : a)));
+      await chat.getByText("B_MSG_0578_Q").waitFor({ state: "attached", timeout: 10_000 });
+      await banner.waitFor({ state: "attached", timeout: 10_000 });
+      await banner.scrollIntoViewIfNeeded();
+
+      holdB = true;
+      await fillBtn.click();
+      await capturedB.promise;
+      assert.equal(await fillBtn.isDisabled(), true, "Agent B fill button disabled while loading");
+
+      // Release Agent A's late failing fill: must NOT show error, leak rows, or re-enable Agent B's button.
+      releaseA.resolve();
+      await page.waitForTimeout(300);
+
+      assert.equal(await fillBtn.isDisabled(), true, "Agent A late fill must not clobber Agent B fillingGap state");
+      assert.equal(await chat.locator(".tl-gap-err").count(), 0, "Agent A error must not leak onto Agent B");
+      assert.equal(await chat.locator(".timeline").evaluate((el) => el.innerText.includes("A_MSG_")), false, "no Agent A rows in Agent B");
+
+      // Now release Agent B's own fill and confirm it completes cleanly.
+      releaseB.resolve();
+      await page.waitForTimeout(300);
+      assert.equal(await banner.count(), 0, "Agent B gap closes once its own fill resolves");
+      const idsB = await chat.locator(".timeline").evaluate((el) =>
+        [...el.innerText.matchAll(/B_MSG_(\d{4})_[QA]/g)].map((m) => Number(m[1])),
+      );
+      assert.equal(idsB.length, new Set(idsB).size, "no duplicates in Agent B");
+      for (let expected = 100; expected <= 578; expected++) {
+        assert.ok(idsB.includes(expected), `missing row B_MSG_${String(expected).padStart(4, "0")}`);
+      }
+    } finally {
+      releaseA.resolve();
+      releaseB.resolve();
+    }
+  });
+});
+
+test("idea-3684: live lead handoff while a fill is in flight drops stale fill and preserves successor fill state", { skip }, async (t) => {
+  await session(t, async ({ openPage, baseUrl }) => {
+    const LEAD_0 = {
+      id: "rn-lead-0",
+      title: "(old) Hub0",
+      status: "closed",
+      archivedAt: "2026-12-24T18:30:00.000Z",
+      model: "gemini-3-pro",
+      cwd: "/workspace/VibeSquad",
+      provider: "gemini",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "former-lead", ord: "0" },
+    };
+    const LEAD_1 = {
+      id: "rn-lead-1",
+      title: "★ HUB ord1",
+      status: "idle",
+      model: "claude-opus-4-6",
+      cwd: "/workspace/VibeSquad",
+      provider: "claude",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", "vs.handoff-from": "rn-lead-0" },
+    };
+    const LEAD_1_OLD = {
+      ...LEAD_1,
+      title: "(old) Hub1",
+      status: "closed",
+      archivedAt: "2026-12-24T19:10:00.000Z",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "former-lead", ord: "1", "vs.handoff-from": "rn-lead-0" },
+    };
+    const LEAD_2 = {
+      id: "rn-lead-2",
+      title: "★ HUB ord2",
+      status: "idle",
+      model: "gpt-5.4",
+      cwd: "/workspace/VibeSquad",
+      provider: "codex",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "2", "vs.handoff-from": "rn-lead-1" },
+    };
+    const oneTeam = [{
+      id: "vibesquad",
+      name: "VibeSquad",
+      color: "#9b72e8",
+      paths: ["VibeSquad"],
+      lanes: [{ id: "vibesquad", name: "VibeSquad", hub: true, paths: ["VibeSquad"] }],
+    }];
+
+    let rows1 = makePrefixedMessages(160, "L1_MSG_");
+    let rows2 = makePrefixedMessages(160, "L2_MSG_");
+    let hold1 = false;
+    let hold2 = false;
+    const captured1 = makeDeferred();
+    const release1 = makeDeferred();
+    const captured2 = makeDeferred();
+    const release2 = makeDeferred();
+    let rosterAgents = [LEAD_1];
+
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      defaultTimeout: 10_000,
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"], ["vs.skin", "final-mock"]]) localStorage.setItem(k, v);
+        window.__sseSources = [];
+        window.EventSource = class {
+          constructor(url) {
+            this.url = url;
+            window.__sseSources.push(this);
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents: [LEAD_0, LEAD_1] }))} });
+            }, 0);
+          }
+          close() {}
+        };`,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams: oneTeam, folders: [] } })],
+        [/\/__vibesquad\//, async (route) => {
+          const reqUrl = route.request().url();
+          const { pathname, searchParams } = new URL(reqUrl);
+          if (pathname.endsWith("/timeline")) {
+            const direction = searchParams.get("direction") || "tail";
+            if (pathname.includes(LEAD_0.id)) {
+              return route.fulfill({ json: pageFor(makePrefixedMessages(2, "L0_MSG_"), reqUrl) });
+            }
+            if (pathname.includes(LEAD_1.id)) {
+              if (direction === "before" && hold1) {
+                hold1 = false;
+                captured1.resolve();
+                await release1.promise;
+                await route.fulfill({ status: 500, json: { error: "STALE_LEAD_1_ERROR" } }).catch(() => {});
+                return;
+              }
+              return route.fulfill({ json: pageFor(rows1, reqUrl) });
+            }
+            if (pathname.includes(LEAD_2.id)) {
+              if (direction === "before" && hold2) {
+                hold2 = false;
+                const payload = pageFor(rows2, reqUrl);
+                captured2.resolve();
+                await release2.promise;
+                await route.fulfill({ json: payload }).catch(() => {});
+                return;
+              }
+              return route.fulfill({ json: pageFor(rows2, reqUrl) });
+            }
+          }
+          if (pathname.includes(`/agents/${LEAD_0.id}`) && !pathname.endsWith("/timeline")) return route.fulfill({ json: LEAD_0 });
+          if (pathname.includes(`/agents/${LEAD_1.id}`) && !pathname.endsWith("/timeline")) return route.fulfill({ json: LEAD_1_OLD });
+          if (pathname.includes(`/agents/${LEAD_2.id}`) && !pathname.endsWith("/timeline")) return route.fulfill({ json: LEAD_2 });
+          return commonRoutes(route, pathname);
+        }],
+      ],
+    });
+
+    try {
+      await page.goto(`${baseUrl}/?team=vibesquad`);
+      const chat = page.locator("#shell-v2-overlord-chat");
+      await chat.getByText("L1_MSG_0159_A").waitFor({ state: "visible" });
+      await chat.getByText("L1_MSG_0110_Q").scrollIntoViewIfNeeded();
+
+      // Create gap on lead 1 and hold its fillGap request.
+      rows1 = makePrefixedMessages(580, "L1_MSG_");
+      rosterAgents = [LEAD_0, { ...LEAD_1, status: "running" }];
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, rosterAgents);
+      await chat.getByText("L1_MSG_0579_A").waitFor({ state: "attached", timeout: 10_000 });
+      const banner = chat.getByTestId("tl-gap-banner");
+      await banner.waitFor({ state: "attached", timeout: 10_000 });
+      await banner.scrollIntoViewIfNeeded();
+
+      hold1 = true;
+      const fillBtn = chat.getByTestId("tl-gap-fill-btn");
+      await fillBtn.click();
+      await captured1.promise;
+
+      // Live lead handoff (same rootKey/lane!) from rn-lead-1 to rn-lead-2 while lead 1's fill is in flight.
+      rosterAgents = [LEAD_0, LEAD_1_OLD, LEAD_2];
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, rosterAgents);
+      await chat.getByText("L2_MSG_0159_A").waitFor({ state: "attached", timeout: 10_000 });
+      assert.equal(await banner.count(), 0, "lead 1 gap banner must clear on live handoff");
+
+      // Create gap on lead 2 (59 missed rows so one fill bridges cleanly) and start lead 2's own fillGap (held).
+      await chat.getByText("L2_MSG_0110_Q").scrollIntoViewIfNeeded();
+      rows2 = makePrefixedMessages(579, "L2_MSG_");
+      rosterAgents = [LEAD_0, LEAD_1_OLD, { ...LEAD_2, status: "running" }];
+      await page.evaluate((payload) => {
+        for (const es of window.__sseSources) {
+          es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: payload }) });
+        }
+      }, rosterAgents);
+      await chat.getByText("L2_MSG_0578_Q").waitFor({ state: "attached", timeout: 10_000 });
+      await banner.waitFor({ state: "attached", timeout: 10_000 });
+      await banner.scrollIntoViewIfNeeded();
+
+      hold2 = true;
+      await fillBtn.click();
+      await captured2.promise;
+      assert.equal(await fillBtn.isDisabled(), true, "lead 2 fill button disabled while loading");
+
+      // Release lead 1's late fill: must NOT clobber lead 2's fillingGap state or leak an error.
+      release1.resolve();
+      await page.waitForTimeout(300);
+
+      assert.equal(await fillBtn.isDisabled(), true, "lead 1 stale fill must not clobber lead 2 fillingGap state");
+      assert.equal(await chat.locator(".tl-gap-err").count(), 0, "lead 1 error must not leak onto lead 2");
+
+      // Release lead 2's own fill and confirm it completes cleanly with no duplicates or holes.
+      release2.resolve();
+      await page.waitForTimeout(300);
+      assert.equal(await banner.count(), 0, "lead 2 gap closes once its own fill resolves");
+      const ids2 = await chat.locator(".timeline").evaluate((el) =>
+        [...el.innerText.matchAll(/L2_MSG_(\d{4})_[QA]/g)].map((m) => Number(m[1])),
+      );
+      assert.equal(ids2.length, new Set(ids2).size, "no duplicates in lead 2");
+      for (let expected = 100; expected <= 578; expected++) {
+        assert.ok(ids2.includes(expected), `missing row L2_MSG_${String(expected).padStart(4, "0")}`);
+      }
+    } finally {
+      release1.resolve();
+      release2.resolve();
+    }
+  });
+});

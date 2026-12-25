@@ -28,7 +28,7 @@ import { MockChatContext, splitBareRefs, toolRunSummary, unfoldMixedWork } from 
 import { openDecideAt } from "./decideLink";
 import { openRightDockTab } from "./RightDock";
 import { perfEndPainted, perfSendEvent } from "./perf";
-import { TIMELINE_FILTERS, MAX_TIMELINE_ENTRIES, adjacentPrompt, boundGapWindow, calcMissedSeqs, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, mergeTailPage, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, trimOldestEntries, type SearchLocation, type TimelineFilter, type TimelineGap, type TimelinePrompt } from "./timelineFilter";
+import { TIMELINE_FILTERS, MAX_TIMELINE_ENTRIES, adjacentPrompt, boundGapWindow, calcMissedSeqs, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, mergeTailPage, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, sameGapAnchor, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, trimOldestEntries, type SearchLocation, type TimelineFilter, type TimelineGap, type TimelinePrompt } from "./timelineFilter";
 import { BARE_NAME_RE, bareNameOf, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, literalClickTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
 import { toolStartsExpanded, usePref } from "./prefs";
 import { TOOL_OUTPUT_FOLD_LINES, diffStats, foldLines, formatDuration, formatElapsed, openToolEntries, summarizeTools, toolDurationMs, toolKind, toolStartMs, toolTarget } from "./toolRows";
@@ -1514,6 +1514,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   entriesRef.current = entries;
   const gapRef = useRef<TimelineGap<Entry> | null>(gap);
   gapRef.current = gap;
+  const gapIdRef = useRef(0);
+  const fillReqIdRef = useRef(0);
   const fillingGapRef = useRef(false);
   const hasMoreRef = useRef(hasMore);
   hasMoreRef.current = hasMore;
@@ -1552,6 +1554,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     autoPageStateRef.current = { count: 0, lastSig: "" };
     entriesRef.current = [];
     hasMoreRef.current = false;
+    gapIdRef.current++;
+    fillReqIdRef.current++;
     gapRef.current = null;
     fillingGapRef.current = false;
     loadedAgentIdRef.current = null;
@@ -1749,6 +1753,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   }, [agentId]);
 
   const clearGap = useCallback(() => {
+    gapIdRef.current++;
+    fillReqIdRef.current++;
     gapRef.current = null;
     fillingGapRef.current = false;
     setGap(null);
@@ -1776,7 +1782,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     setLoadedAgentId(targetAgentId);
   }, []);
 
-  const commitGap = useCallback((nextGap: TimelineGap<Entry>, opts?: { trimFront?: boolean }) => {
+  const commitGap = useCallback((nextGap: TimelineGap<Entry>, opts?: { trimFront?: boolean; replace?: boolean }) => {
+    const hadGap = Boolean(gapRef.current);
     const bounded = boundGapWindow({
       entries: entriesRef.current,
       cursor: earliestCursor.current,
@@ -1797,9 +1804,19 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     lastSeq.current = maxEntrySeq(bounded.gap ? bounded.gap.entries : bounded.entries);
     setGap(bounded.gap);
     if (!bounded.gap) {
+      gapIdRef.current++;
+      fillReqIdRef.current++;
       fillingGapRef.current = false;
       setFillingGap(false);
       setGapError(null);
+    } else if (!hadGap || opts?.replace) {
+      gapIdRef.current++;
+      if (opts?.replace) {
+        fillReqIdRef.current++;
+        fillingGapRef.current = false;
+        setFillingGap(false);
+        setGapError(null);
+      }
     }
   }, []);
 
@@ -1866,7 +1883,7 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
           epoch: nextEpoch,
           hasMore: nextHasMore,
           missedSeqs: calcMissedSeqs(entriesRef.current, newEntries, nextCursor),
-        }, { trimFront: true });
+        }, { trimFront: true, replace: true });
         return;
       }
       // Rewind or diverged overlap relative to the gap tail: replace cleanly and clear the gap.
@@ -1961,6 +1978,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       const demo = demoTimeline(agentId) as Entry[];
       entriesRef.current = demo;
       hasMoreRef.current = false;
+      gapIdRef.current++;
+      fillReqIdRef.current++;
       gapRef.current = null;
       fillingGapRef.current = false;
       loadedAgentIdRef.current = agentId;
@@ -2012,6 +2031,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       predFetchedForRef.current = agentId;
       entriesRef.current = [];
       hasMoreRef.current = false;
+      gapIdRef.current++;
+      fillReqIdRef.current++;
       gapRef.current = null;
       fillingGapRef.current = false;
       loadedAgentIdRef.current = null;
@@ -2025,6 +2046,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       setLoadedAgentId(null);
       // Keep `loaded` true so no skeleton/empty flash appears during the live handoff!
     } else {
+      gapIdRef.current++;
+      fillReqIdRef.current++;
       gapRef.current = null;
       fillingGapRef.current = false;
       setGap(null);
@@ -2286,18 +2309,26 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   const fillGap = useCallback(async () => {
     if (DEMO || fillingGapRef.current || !gapRef.current) return;
     const startGap = gapRef.current;
+    const startGapId = gapIdRef.current;
+    const reqId = ++fillReqIdRef.current;
     fillingGapRef.current = true;
     setFillingGap(true);
     setGapError(null);
     const gen = chainGenRef.current;
     const targetAgentId = agentId;
+    const isCurrentFill = () =>
+      fillReqIdRef.current === reqId &&
+      gen === chainGenRef.current &&
+      loadedAgentIdRef.current === targetAgentId &&
+      gapIdRef.current === startGapId &&
+      sameGapAnchor(startGap, gapRef.current);
     try {
       const page = await runnerFetchTimeline(targetAgentId, {
         direction: "before",
         cursor: startGap.cursor ?? undefined,
         limit: 60,
       });
-      if (gen !== chainGenRef.current || loadedAgentIdRef.current !== targetAgentId) return;
+      if (!isCurrentFill()) return;
       const pageAny = page as any;
       if (pageAny?.error) {
         setGapError(String(pageAny.error));
@@ -2353,11 +2384,11 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         missedSeqs: calcMissedSeqs(entriesRef.current, nextGapEntries, nextCursor),
       }, { trimFront: false });
     } catch (e) {
-      if (gen === chainGenRef.current && loadedAgentIdRef.current === targetAgentId) {
+      if (isCurrentFill()) {
         setGapError(String(e));
       }
     } finally {
-      if (gen === chainGenRef.current) {
+      if (fillReqIdRef.current === reqId) {
         fillingGapRef.current = false;
         setFillingGap(false);
       }
