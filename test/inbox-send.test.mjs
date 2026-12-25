@@ -215,3 +215,71 @@ test("Send includes card type and payload; Merge keeps typed fields on the targe
   await sendInboxCard({ cardId: "c", baseHome: base2, agentClient: c2 }, repoRoot);
   assert.match(c2.calls.sent[0].text, /Merged owner-confirm card #b payload: .*Embargo\?/);
 });
+
+test("idea-3682 item 6: inbox card wakes auto-archived Buddy/lead via sendAgentPrompt; never wakes manually archived", async (t) => {
+  const base = seed(t, [
+    { id: "aa1", laneId: "bug-chaser" },
+    { id: "aa2", laneId: "ui-bois" },
+    { id: "man1", laneId: "empty-lane" },
+  ]);
+  const allAgents = [
+    agent("bud-manual", "brainstorm", "bug-chaser", { status: "closed", archivedAt: "2026-11-01T00:00:00Z" }),
+    agent("bud-auto", "brainstorm", "bug-chaser", { status: "closed", archivedAt: "2026-11-02T00:00:00Z", labels: { role: "brainstorm", team: "vibesquad", lane: "bug-chaser", "vs.auto-archived": "1" } }),
+    agent("lead-auto", "lead", "ui-bois", { status: "closed", archivedAt: "2026-11-02T00:00:00Z", labels: { role: "lead", team: "vibesquad", lane: "ui-bois", "vs.auto-archived": "1" } }),
+    agent("lead-manual", "lead", "empty-lane", { status: "closed", archivedAt: "2026-11-01T00:00:00Z" }),
+  ];
+  const sent = [];
+  const client = {
+    async fetchAgents(opts) {
+      const inc = Boolean(opts?.filter?.includeArchived);
+      const list = inc ? allAgents : allAgents.filter((a) => !a.archivedAt);
+      return { entries: list.map((a) => ({ agent: a })) };
+    },
+    async sendAgentPrompt(id, text, opts) {
+      sent.push({ id, text, opts });
+      return { ok: true };
+    },
+    async createAgent() {
+      throw new Error("Send must never create an agent");
+    },
+  };
+
+  // Lane with only an auto-archived Buddy (plus a manually archived Buddy): wakes the auto-archived Buddy.
+  const r1 = await sendInboxCard({ cardId: "aa1", baseHome: base, agentClient: client }, repoRoot);
+  assert.equal(r1.agentId, "bud-auto");
+  assert.equal(sent[0].id, "bud-auto");
+
+  // Lane with only an auto-archived lead: wakes the auto-archived lead.
+  const r2 = await sendInboxCard({ cardId: "aa2", baseHome: base, agentClient: client }, repoRoot);
+  assert.equal(r2.agentId, "lead-auto");
+  assert.equal(sent[1].id, "lead-auto");
+
+  // Lane with only a manually archived lead: refuses and never wakes it.
+  await assert.rejects(
+    sendInboxCard({ cardId: "man1", baseHome: base, agentClient: client }, repoRoot),
+    /No live Buddy or lead/,
+  );
+  assert.equal(sent.length, 2, "manually archived agent must never be sent to");
+});
+
+test("idea-3682 item 6: inbox card records redirectedTo when auto-archived revive redirects to winner", async (t) => {
+  const base = seed(t, [{ id: "rd1", laneId: "bug-chaser" }]);
+  const allAgents = [
+    agent("bud-auto", "brainstorm", "bug-chaser", { status: "closed", archivedAt: "2026-11-01T00:00:00Z", title: "Old Buddy", labels: { role: "brainstorm", team: "vibesquad", lane: "bug-chaser", "vs.auto-archived": "1" } }),
+  ];
+  const client = {
+    async fetchAgents(opts) {
+      const inc = Boolean(opts?.filter?.includeArchived);
+      const list = inc ? allAgents : allAgents.filter((a) => !a.archivedAt);
+      return { entries: list.map((a) => ({ agent: a })) };
+    },
+    async sendAgentPrompt(id) {
+      if (id === "bud-auto") return { ok: true, redirectedTo: "bud-live-raced" };
+      return { ok: true };
+    },
+    async createAgent() { throw new Error("never create"); },
+  };
+  const r = await sendInboxCard({ cardId: "rd1", baseHome: base, agentClient: client }, repoRoot);
+  assert.equal(r.agentId, "bud-live-raced");
+  assert.equal(readInboxCards(base)[0].deliveredTo, "bud-live-raced");
+});

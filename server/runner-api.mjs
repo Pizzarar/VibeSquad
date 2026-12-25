@@ -301,7 +301,9 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
               activeTurnBehavior: !steerOnly && body?.activeTurnBehavior === "interrupt" ? "interrupt" : undefined,
               // Only the owner's composer is a human send; an agent's send is forwarded as that agent (the runner sets
               // senderId from the verified caller, ignores a body `owner`, and downgrades an interrupt it may not cancel).
+              // Also pass the verified agent id as senderId on non-steerOnly sends so same-Squad sends redirect like MCP.
               owner: !agent,
+              ...(agent && !steerOnly ? { senderId: agent.id } : {}),
               ...(steerOnly ? { steerOnly: true } : {}),
               ...as,
             });
@@ -368,6 +370,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           const hasWaitMeta = ack && typeof ack === "object" && (ack.queued === true || ack.deliveryBlocked === true || ack.waitReason != null);
           return sendJson(res, 200, {
             ok: true,
+            ...(ack?.redirectedTo ? { redirectedTo: ack.redirectedTo } : {}),
             ...(hasWaitMeta ? {
               ...(ack.queued !== undefined ? { queued: ack.queued } : {}),
               ...(ack.ahead !== undefined ? { ahead: ack.ahead } : {}),

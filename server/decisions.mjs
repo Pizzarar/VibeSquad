@@ -279,13 +279,14 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
 }
 
 /** Newest-first read of one Squad log, stopping at the lookback cutoff or the line cap. */
-export async function readSquadLog(file, cutoff) {
+export async function readSquadLog(file, cutoff, { maxLines = DECISIONS_MAX_LINES } = {}) {
   const out = [];
   if (!existsSync(file)) return out;
   let n = 0;
   let oldRun = 0;
+  const hasCutoff = Number.isFinite(cutoff);
   for await (const line of linesFromEnd(file)) {
-    if (++n > DECISIONS_MAX_LINES) break;
+    if (++n > maxLines) break;
     let e;
     try {
       e = JSON.parse(line);
@@ -295,7 +296,7 @@ export async function readSquadLog(file, cutoff) {
     // A log is appended roughly in time order, but a stray line can be out of order (a backfill, clock skew, an import).
     // So one old line is skipped, not a stop: only a run of DECISIONS_OLD_RUN consecutive lines older than the cutoff ends
     // the read. Closing `you` entries are always newer than what they close, so this loses nothing in the window.
-    if (!(tsOf(e?.ts) >= cutoff)) {
+    if (hasCutoff && !(tsOf(e?.ts) >= cutoff)) {
       if (++oldRun >= DECISIONS_OLD_RUN) break;
       continue;
     }
@@ -327,15 +328,15 @@ function checkedOwners(owners) {
 }
 
 /** Reads every registry Squad's log and returns the open items. */
-export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds = undefined, maxItems = DECISIONS_MAX_ITEMS, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName), strict = false }) {
-  const cutoff = now - DECISIONS_LOOKBACK_MS;
+export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds = undefined, maxItems = DECISIONS_MAX_ITEMS, lookbackMs = DECISIONS_LOOKBACK_MS, maxLines = DECISIONS_MAX_LINES, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName), strict = false }) {
+  const cutoff = Number.isFinite(lookbackMs) ? now - lookbackMs : -Infinity;
   const squads = [];
   for (const t of selectedTeams ?? []) {
     const id = String(t?.id ?? "");
     if (!SQUAD_ID.test(id)) continue;
     const dir = join(homeDir, "teams", id);
     // The tail reader returns newest first. Preserve append order for audit events with the same timestamp.
-    const entries = (await readSquadLog(join(dir, "log.jsonl"), cutoff)).reverse();
+    const entries = (await readSquadLog(join(dir, "log.jsonl"), cutoff, { maxLines })).reverse();
     let owners;
     try {
       owners = checkedOwners(JSON.parse(await readFile(join(dir, "decision-owners.json"), "utf8")));
@@ -348,7 +349,7 @@ export async function collectOpenDecisions({ teams, selectedTeams = teams, agent
     squads.push({ id, name: String(t.name ?? id), entries, owners });
   }
   pruneClosed(now);
-  return openDecisions({ squads, agents, teams, now, maxItems, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
+  return openDecisions({ squads, agents, teams, now, maxItems, lookbackMs, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
 }
 
 // F4b. Ownership is server state, never a field accepted from the public log.

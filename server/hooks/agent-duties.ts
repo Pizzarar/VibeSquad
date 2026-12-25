@@ -7049,25 +7049,26 @@ ${detail}` : text, refs: [d.setId] };
       const lookupLane = rawLane || target.labels?.lane || target.labels?.lead || "";
       const current = await findLead(paseo, team, lookupLane, role);
       // The successor talking to its predecessor (handoff questions) is not a misroute.
-      // Guard: a live lead sending to an auto-archived role=lead must not revive a second live lead (C).
+      // Guard: a live lead/Buddy sending to an auto-archived lead/Buddy in the same role must not revive a second live holder (C).
       if (current && senderId && current.id === senderId) {
-        if (isAutoArchivedLeadOrBuddy && rawRole === "lead") {
-          throw new Error(`${extractLeadShortName(target)} is auto-archived and ${current.id} is already the live lead for ${team}/${lane}`);
+        if (isAutoArchivedLeadOrBuddy) {
+          throw new Error(`${extractLeadShortName(target)} is auto-archived and ${current.id} is already the live ${role === "brainstorm" ? "Buddy" : "lead"} for ${team}/${lane}`);
         }
         return undefined;
       }
       // A lone closed-but-resumable holder is its own winner: resume it in place, no redirect.
       if (current && current.id === target.id) return undefined;
       // H2/B/C: an auto-archived former-lead/former-brainstorm, lead, or Buddy with NO live winner revives on send instead of failing.
-      // When two auto-archived role=lead agents share a lane (C), reuse resolveLeadWinner so only the winner is revived.
+      // When two auto-archived role=lead or role=brainstorm/buddy agents share a lane (C), reuse resolveLeadWinner so only the winner is revived.
       if (!current && isAutoArchived) {
-        if (rawRole === "lead") {
+        if (LEAD_BUDDY_SWEEP_ROLES.has(rawRole)) {
           const all = await workerRoster(paseo, true).catch(() => null);
           if (all) {
             const wantLane = lookupLane.toLowerCase();
+            const matchesRole = (r: string) => (role === "brainstorm" ? r === "brainstorm" || r === "buddy" : r === "lead");
             const candidates = [...all.values()]
               .filter((a) => a && a.archivedAt && a.labels?.[AUTO_ARCHIVED_LABEL] === "1")
-              .filter((a) => String(a.labels?.role ?? "").trim().toLowerCase() === "lead")
+              .filter((a) => matchesRole(String(a.labels?.role ?? "").trim().toLowerCase()))
               .filter((a) => !isFormerLeadSnap(a))
               .filter((a) => {
                 const d = deriveTeamForSpawn(a.labels, a.cwd, currentTeams());
@@ -7600,12 +7601,16 @@ ${detail}` : text, refs: [d.setId] };
     }
 
     /**
-     * B1 (lean boot): archive finished WORKERS and retired roles (isRetiredRole, e.g. former-lead) that waited out their cutoff.
-     * Same archive path as `vs archive` / closeFinishedWorker (deps.archiveAgent + the auto-archived marker, so a later send revives).
-     * Active roles (lead, brainstorm, overlord) are never archived however old. Running/queued/starting agents, agents with pending
-     * permissions, live duet partners, and agents an armed watch set is waiting on are never archived.
+     * B1 (lean boot): archive finished WORKERS, retired roles (isRetiredRole, e.g. former-lead), and aged non-hub/non-release-desk
+     * leads & Buddies that waited out their cutoff. Same archive path as `vs archive` / closeFinishedWorker (deps.archiveAgent +
+     * the auto-archived marker, so a later send revives).
+     * Overlords, hub leads/Buddies, and release-desk leads/Buddies (plus unknown team/lane, failing closed) are never archived
+     * however old. Running/queued/starting agents, bgHeld agents, agents with pending permissions, agents with open owner asks
+     * (label or logged, any age), live duet partners, and agents/lanes covered by an armed watch set are never archived.
      * - Aged workers (7d without a turn): archived regardless of git/folder state (archiving never touches folders/branches/files).
      * - Retired roles (24h without activity): archived if idle/closed with no pending permission.
+     * - Non-hub/non-release-desk leads & Buddies (14d without activity): archived if idle/closed with no active lane agents,
+     *   no pending permission, no armed watch covering the agent or lane, and no open owner ask.
      * - Non-aged workers: unchanged (idle, no attention, merged PASS past grace).
      * B3: `sweepDoneWorkersReport` is the same predicate with `apply: false` (dry run: no marker, no archive) and a per-Squad/lane
      * breakdown of what it would archive and why the rest is kept; `apply: true` archives through the identical path in yielding batches.
@@ -7712,6 +7717,8 @@ ${detail}` : text, refs: [d.setId] };
               agents: rosterList,
               now,
               homeDir: baseDir(),
+              lookbackMs: Infinity,
+              maxLines: Infinity,
               maxItems: Infinity,
               strict: true,
             });

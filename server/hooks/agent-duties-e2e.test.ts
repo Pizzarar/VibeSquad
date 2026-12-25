@@ -3584,3 +3584,57 @@ test(
     }
   }),
 );
+
+test(
+  "idea-3683 item 3: open log asks older than 14 days still protect leads, Buddies, and workers from sweep archive",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const d30 = new Date(now - 30 * 86400_000).toISOString();
+    const d29 = new Date(now - 29 * 86400_000).toISOString();
+    const d20 = new Date(now - 20 * 86400_000).toISOString();
+    writeFileSync(join(vsHome, "teams.json"), JSON.stringify({
+      teams: [
+        {
+          id: "alpha",
+          name: "Alpha",
+          lanes: [
+            { id: "hub", hub: true },
+            { id: "l-open" },
+            { id: "l-worker" },
+            { id: "l-answered" },
+          ],
+        },
+      ],
+    }));
+    mkdirSync(join(vsHome, "teams", "alpha"), { recursive: true });
+    writeFileSync(join(vsHome, "teams", "alpha", "log.jsonl"), [
+      JSON.stringify({ ts: d30, agent: "lead-old-ask", lane: "l-open", type: "needs-you", text: "Still waiting on decision?" }),
+      JSON.stringify({ ts: d30, agent: "worker-old-ask", lane: "l-worker", type: "needs-you", text: "Still blocked on owner?" }),
+      JSON.stringify({ ts: d30, agent: "lead-old-answered", lane: "l-answered", type: "needs-you", text: "Old answered ask" }),
+      JSON.stringify({ ts: d29, agent: "you", lane: "l-answered", type: "you", text: "Answered" }),
+    ].join("\n") + "\n");
+    const mk = (id: string, lane: string, role: string) => ({
+      id, title: id, cwd: briefRoot, status: "idle", updatedAt: d20,
+      labels: { team: "alpha", lane, role },
+    });
+    const agents = new Map<string, any>([
+      ["hub-lead", mk("hub-lead", "hub", "lead")],
+      ["lead-old-ask", mk("lead-old-ask", "l-open", "lead")],
+      ["worker-old-ask", mk("worker-old-ask", "l-worker", "worker")],
+      ["lead-old-answered", mk("lead-old-answered", "l-answered", "lead")],
+    ]);
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("hub-lead"));
+      const rep = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(rep.archive.map((a: any) => a.id), ["lead-old-answered"], "only the answered 30d-old ask archives");
+      assert.deepEqual(
+        rep.kept["needs-attention"].map((a: any) => a.id).sort(),
+        ["lead-old-ask", "worker-old-ask"],
+        "open log asks older than 14d must protect their agents regardless of age",
+      );
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
