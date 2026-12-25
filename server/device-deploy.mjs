@@ -546,12 +546,16 @@ export function createDeviceDeployManager({
     }
   }
 
+  function rememberRecInMemory(rec) {
+    byJobId.set(rec.jobId, { ...rec });
+    recordLatestForKey(rec);
+  }
+
   function saveRec(rec) {
     rec.updatedAt = nowIso();
     const file = deployStateFile(projectName, rec.jobId, home);
     writeJsonAtomic(file, rec);
-    recordLatestForKey(rec);
-    byJobId.set(rec.jobId, { ...rec });
+    rememberRecInMemory(rec);
     if (TERMINAL_PHASES.has(rec.phase)) pruneRetainedJobs();
   }
 
@@ -1635,7 +1639,13 @@ export function createDeviceDeployManager({
       live.abortController.abort("cancelled");
       try {
         if (isValidDeviceKey(live.rec.deviceKey)) {
-          saveRec(live.rec);
+          try {
+            saveRec(live.rec);
+          } catch (e) {
+            const errCode = typeof e?.code === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(e.code) ? e.code : "UNKNOWN";
+            console.error(`[device-deploy] failed to save cancelled job ${live.rec.jobId} (${errCode})`);
+            try { rememberRecInMemory(live.rec); } catch {}
+          }
         } else {
           live.rec.updatedAt = live.rec.finishedAt;
         }
