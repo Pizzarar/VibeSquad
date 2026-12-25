@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { AskText, type DecisionItem } from "./BoringDecisionDesk";
 import { formatWaitingDuration, homeTryLabel } from "./homePortfolio";
 import { prepareMessage } from "./paseo";
@@ -23,10 +23,11 @@ const TAB_LABEL: Record<ShellV2PhoneTab | "Direction", string> = {
   Direction: "Needs you",
 };
 
-export function ShellV2PhoneTabs({ active, onPick, needsCount }: {
+export function ShellV2PhoneTabs({ active, onPick, needsCount, tryCount }: {
   active: ShellV2PhoneTab;
   onPick: (tab: ShellV2PhoneTab) => void;
   needsCount: number | null;
+  tryCount?: number | null;
 }) {
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     const index = Math.max(0, PHONE_TABS.indexOf(active));
@@ -43,7 +44,9 @@ export function ShellV2PhoneTabs({ active, onPick, needsCount }: {
     {PHONE_TABS.map(tab => <button key={tab} type="button" role="tab" id={`shell-v2-phone-tab-${tab.toLowerCase()}`}
       aria-controls="shell-v2-phone-panel" aria-selected={tab === active} tabIndex={tab === active ? 0 : -1}
       onClick={() => onPick(tab)}>
-      {TAB_LABEL[tab]}{tab === "Needs" && (needsCount === null || needsCount > 0) && <span className="shell-v2-decide-count">{needsCount === null ? "—" : needsCount}</span>}
+      {TAB_LABEL[tab]}
+      {tab === "Try" && typeof tryCount === "number" && tryCount > 0 && <span className="shell-v2-decide-count">{tryCount}</span>}
+      {tab === "Needs" && (needsCount === null || needsCount > 0) && <span className="shell-v2-decide-count">{needsCount === null ? "—" : needsCount}</span>}
     </button>)}
   </nav>;
 }
@@ -145,9 +148,22 @@ function formatFeedbackText(action: "good" | "back", item: ReturnPlayable, label
   return `Try feedback — Send it back: ${label}${suffix}${cleanNote ? `\nNote: ${cleanNote}` : ""}`;
 }
 
+export function countToTry(digest: ReturnDigest | null | undefined): number | null {
+  if (!digest || !Array.isArray(digest.projects)) return null;
+  let count = 0;
+  for (const proj of digest.projects) {
+    if (!Array.isArray(proj.playable)) continue;
+    const keptForProj = readKeptTryKeys(proj.projectId);
+    for (const item of playableTryItems(proj.playable)) {
+      if (!isItemKept(item, keptForProj)) count++;
+    }
+  }
+  return count;
+}
+
 export function ShellV2PhoneHome({
   views, current, counts, needsTotal, decisions, teamsLoaded = true, teamsError = false, onRetryTeams,
-  onOpenProject, onOpenNeeds, onOpenTryItem, onOpenTryTab, now,
+  onOpenProject, onOpenNeeds, onOpenTryItem, onOpenTryTab, onTryCountChange, now,
 }: {
   views: TeamView[];
   current: string | undefined;
@@ -161,6 +177,7 @@ export function ShellV2PhoneHome({
   onOpenNeeds: (projectId?: string) => void;
   onOpenTryItem: (projectId: string, itemKey: string) => void;
   onOpenTryTab: () => void;
+  onTryCountChange?: (count: number | null) => void;
   now?: number;
 }) {
   const link = useRunnerLink();
@@ -207,6 +224,9 @@ export function ShellV2PhoneHome({
   const partialFailure = Boolean(digest?.registryFault)
     || Boolean(digest && digest.projects.some(proj => !Array.isArray(proj.playable)));
   const toTryCount = tryRows.filter(row => !row.kept).length;
+  useEffect(() => {
+    if (digest) onTryCountChange?.(toTryCount);
+  }, [digest, toTryCount, onTryCountChange]);
   const tryKpiNum = !digest ? "—" : partialFailure ? (toTryCount > 0 ? `${toTryCount}+` : "—") : String(toTryCount);
   const tryKpiLabel = !digest ? (error ? "status unknown" : "waiting for you to try") : partialFailure ? "waiting for you to try (partial)" : "waiting for you to try";
   const tryHeaderCount = partialFailure ? (tryRows.length > 0 ? `${tryRows.length}+` : "—") : String(tryRows.length);
@@ -382,13 +402,14 @@ type PendingVerdict = { key: string; kind: "good" | "back" };
 type ItemFeedback = { text: string; tone: "ok" | "error" };
 
 export function ShellV2PhoneTry({
-  project, projectView, initialItemKey, initialItemProject, onConsumeInitialItem,
+  project, projectView, initialItemKey, initialItemProject, onConsumeInitialItem, onTryCountChange,
 }: {
   project: string | undefined;
   projectView?: TeamView;
   initialItemKey?: string | null;
   initialItemProject?: string | null;
   onConsumeInitialItem?: (project: string, key: string) => void;
+  onTryCountChange?: (count: number | null) => void;
 }) {
   const [result, setResult] = useState<{ project: string; value: ReturnProject | null; fault?: string; error?: boolean }>();
   const [attempt, setAttempt] = useState(0);
@@ -402,6 +423,12 @@ export function ShellV2PhoneTry({
   const inFlight = useRef(false);
   const closingViewer = useRef(false);
   const preparedSends = useRef<Map<string, () => Promise<void>>>(new Map());
+  const lastDigestRef = useRef<ReturnDigest | null>(null);
+  const listRef = useRef<HTMLElement>(null);
+  const savedScrollRef = useRef(0);
+  const lastOpenedKeyRef = useRef<string | null>(null);
+  const lastOpenedIndexRef = useRef(-1);
+  const wasViewerOpenRef = useRef(false);
   const shown = result?.project === project ? result : undefined;
 
   useEffect(() => {
@@ -415,6 +442,8 @@ export function ShellV2PhoneTry({
     fetchReturnDigest({ project, portfolio: true, signal: controller.signal }).then(digest => {
       if (controller.signal.aborted) return;
       if (!Array.isArray(digest?.projects)) throw new Error("Invalid return digest");
+      lastDigestRef.current = digest;
+      onTryCountChange?.(countToTry(digest));
       const value = digest.projects.find(item => item.projectId.toLowerCase() === project.toLowerCase()) ?? null;
       const fault = digest.registryFault ? (digest.registryFault.title || "Some project results are unavailable.") : undefined;
       setResult({ project, value, fault, error: false });
@@ -429,10 +458,35 @@ export function ShellV2PhoneTry({
       if (!controller.signal.aborted) setRefreshing(false);
     });
     return () => controller.abort();
-  }, [project, attempt]);
+  }, [project, attempt, onTryCountChange]);
 
   const playable = useMemo(() => playableTryItems(shown?.value?.playable), [shown]);
   const projectName = shown?.value?.name || projectView?.team.name || project || "";
+  const openIndex = openKey ? playable.findIndex(item => tryItemKey(item) === openKey) : -1;
+  const openItem = openIndex >= 0 ? playable[openIndex] : null;
+  const viewerOpen = Boolean(openItem && openItem.href);
+  if (openIndex >= 0) lastOpenedIndexRef.current = openIndex;
+
+  useLayoutEffect(() => {
+    if (wasViewerOpenRef.current && !viewerOpen) {
+      const list = listRef.current;
+      if (list) {
+        list.scrollTop = savedScrollRef.current;
+        const cards = Array.from(list.querySelectorAll<HTMLElement>("[data-try-key]"));
+        const targetKey = lastOpenedKeyRef.current;
+        const exactCard = targetKey ? cards.find(el => el.getAttribute("data-try-key") === targetKey) : undefined;
+        const fallbackCard = !exactCard && cards.length > 0
+          ? cards[Math.min(Math.max(0, lastOpenedIndexRef.current), cards.length - 1)]
+          : undefined;
+        const targetBtn = (exactCard ?? fallbackCard)?.querySelector<HTMLElement>("[data-try-open]")
+          ?? list.querySelector<HTMLButtonElement>("button:not(:disabled)")
+          ?? list;
+        targetBtn.focus({ preventScroll: true });
+      }
+      lastOpenedKeyRef.current = null;
+    }
+    wasViewerOpenRef.current = viewerOpen;
+  }, [viewerOpen]);
 
   useEffect(() => {
     const onPop = () => {
@@ -457,6 +511,10 @@ export function ShellV2PhoneTry({
 
   function openViewer(key: string) {
     clearPending();
+    if (!viewerOpen) savedScrollRef.current = listRef.current?.scrollTop ?? 0;
+    lastOpenedKeyRef.current = key;
+    const idx = playable.findIndex(item => tryItemKey(item) === key);
+    if (idx >= 0) lastOpenedIndexRef.current = idx;
     if (typeof window !== "undefined" && typeof history !== "undefined") {
       const base = history.state && typeof history.state === "object" ? history.state : {};
       if (base.phoneTryViewer !== key) {
@@ -542,6 +600,7 @@ export function ShellV2PhoneTry({
         writeKeptTryKeys(project, next);
         return next;
       });
+      if (lastDigestRef.current) onTryCountChange?.(countToTry(lastDigestRef.current));
       setPending(null);
       setFeedback(prev => ({
         ...prev,
@@ -600,13 +659,14 @@ export function ShellV2PhoneTry({
     }
   }
 
-  function renderVerdictControls(item: ReturnPlayable) {
+  function renderVerdictControls(item: ReturnPlayable, scope: "list" | "viewer") {
     const key = tryItemKey(item);
     const label = homeTryLabel(item);
     const kept = isItemKept(item, keptKeys);
     const itemPending = pending?.key === key ? pending : null;
     const busy = busyKey === key;
     const itemFeedback = feedback[key];
+    const noteId = scope === "viewer" ? `phone-try-viewer-note-${key}` : `phone-try-note-${key}`;
 
     return <div className="phone-try-verdict-wrap">
       {itemPending?.kind === "good" && (
@@ -622,9 +682,9 @@ export function ShellV2PhoneTry({
       )}
       {itemPending?.kind === "back" && (
         <div className="phone-try-confirm" role="group" aria-label={`Send ${label} back with a note`}>
-          <label className="phone-try-note-label" htmlFor={`phone-try-note-${key}`}>What needs fixing?</label>
+          <label className="phone-try-note-label" htmlFor={noteId}>What needs fixing?</label>
           <textarea
-            id={`phone-try-note-${key}`}
+            id={noteId}
             className="phone-try-note-input"
             rows={2}
             maxLength={1000}
@@ -659,89 +719,99 @@ export function ShellV2PhoneTry({
 
   if (!project) return <p className="shell-v2-phone-cards phone-home-muted">Select a project to see its playable results.</p>;
 
-  const openItem = openKey ? playable.find(item => tryItemKey(item) === openKey) ?? null : null;
-  if (openItem && openItem.href) {
-    const label = homeTryLabel(openItem);
-    const safeHref = safeTryHref(openItem.href);
-    const localOk = safeHref ? canOpenHere(safeHref) : false;
-    return <section className="phone-try-viewer" aria-label={`Trying ${label}`} data-testid="phone-try-viewer">
-      <header className="phone-try-viewer-bar">
-        <button type="button" className="mock-b2 phone-try-viewer-back" aria-label="Back to Try" onClick={closeViewer}>← Back</button>
-        <h2 className="phone-try-viewer-title">{label}</h2>
-        {safeHref && (
-          <a className="mock-t phone-try-viewer-ext" href={safeHref} target="_blank" rel="noopener noreferrer" aria-label={`Open ${label} externally`}>Open ↗</a>
-        )}
-      </header>
-      <div className="phone-try-stage">
-        {!safeHref
-          ? <div className="phone-try-elsewhere" role="alert">
-              <p>This link can't be opened here.</p>
-            </div>
-          : localOk
-            ? <iframe src={safeHref} title={label} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer" />
-            : <div className="phone-try-elsewhere" role="status">
-                <p>This build opens only on the computer that runs VibeSquad.</p>
-                <a className="mock-b2" href={safeHref} target="_blank" rel="noopener noreferrer">Open link</a>
-              </div>}
-      </div>
-      <div className="phone-try-viewer-footer">
-        {renderVerdictControls(openItem)}
-      </div>
-    </section>;
-  }
+  const openLabel = openItem ? homeTryLabel(openItem) : "";
+  const openSafeHref = openItem?.href ? safeTryHref(openItem.href) : null;
+  const openLocalOk = openSafeHref ? canOpenHere(openSafeHref) : false;
 
-  return <section className="phone-try" aria-label="Playable results" data-testid="phone-try">
-    <div className="phone-home-head">
-      <h2 className="mock-px">Playable results</h2>
-      <span className="mock-rule" aria-hidden="true" />
-      {!shown?.error && !shown?.fault && (
-        <button type="button" className="mock-b2" disabled={!shown || refreshing} onClick={refresh}>
-          {refreshing ? "Refreshing…" : "Refresh"}
-        </button>
+  return <>
+    <section
+      ref={listRef}
+      className="phone-try"
+      aria-label="Playable results"
+      data-testid="phone-try"
+      tabIndex={-1}
+      hidden={viewerOpen}
+      aria-hidden={viewerOpen || undefined}
+      inert={viewerOpen || undefined}
+    >
+      <div className="phone-home-head">
+        <h2 className="mock-px">Playable results</h2>
+        <span className="mock-rule" aria-hidden="true" />
+        {!shown?.error && !shown?.fault && (
+          <button type="button" className="mock-b2" disabled={!shown || refreshing} onClick={refresh}>
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+        )}
+      </div>
+      {shown && !shown.error && (playable.length > 0 || shown.fault) && (
+        <p className="phone-try-scope" data-testid="phone-try-count">
+          {shown.fault ? (playable.length > 0 ? `${playable.length}+` : "—") : playable.length} for {projectName}
+        </p>
       )}
-    </div>
-    {shown && !shown.error && (playable.length > 0 || shown.fault) && (
-      <p className="phone-try-scope" data-testid="phone-try-count">
-        {shown.fault ? (playable.length > 0 ? `${playable.length}+` : "—") : playable.length} for {projectName}
-      </p>
-    )}
-    {shown?.fault && (
-      <div className="phone-home-alert" role="alert">
-        <span>{shown.fault}</span>
-        {!shown.error && <button type="button" className="mock-b2" disabled={refreshing} onClick={refresh}>Retry</button>}
-      </div>
-    )}
-    {shown?.error && (
-      <div className="phone-home-alert" role="alert">
-        <span>{playable.length > 0 ? "Could not refresh playable results. Showing the last list." : "Playable results are unavailable. Tap Retry to try again."}</span>
-        <button type="button" className="mock-b2" disabled={refreshing} onClick={refresh}>Retry</button>
-      </div>
-    )}
-    {!shown ? (
-      <p className="phone-home-muted" role="status">Loading playable results…</p>
-    ) : playable.length === 0 && !shown.error ? (
-      <p className="phone-home-muted">No playable results yet.</p>
-    ) : playable.length > 0 && (
-      <div className="phone-try-list">
-        {playable.map(item => {
-          const key = tryItemKey(item);
-          const label = homeTryLabel(item);
-          return <article key={key} className="phone-try-card" data-testid="phone-try-card">
-            <div className="phone-try-card-top">
-              <div className="phone-home-card-body">
-                <h3 className="phone-try-card-title">{label}</h3>
-                <div className="phone-home-card-meta">
-                  <span className="phone-home-proj-tag">{tryItemKindLabel(item)}</span>
-                  {item.noteCount ? <span className="phone-home-count-pill">{item.noteCount} {item.noteCount === 1 ? "note" : "notes"}</span> : null}
+      {shown?.fault && (
+        <div className="phone-home-alert" role="alert">
+          <span>{shown.fault}</span>
+          {!shown.error && <button type="button" className="mock-b2" disabled={refreshing} onClick={refresh}>Retry</button>}
+        </div>
+      )}
+      {shown?.error && (
+        <div className="phone-home-alert" role="alert">
+          <span>{playable.length > 0 ? "Could not refresh playable results. Showing the last list." : "Playable results are unavailable. Tap Retry to try again."}</span>
+          <button type="button" className="mock-b2" disabled={refreshing} onClick={refresh}>Retry</button>
+        </div>
+      )}
+      {!shown ? (
+        <p className="phone-home-muted" role="status">Loading playable results…</p>
+      ) : playable.length === 0 && !shown.error ? (
+        <p className="phone-home-muted">No playable results yet.</p>
+      ) : playable.length > 0 && (
+        <div className="phone-try-list">
+          {playable.map(item => {
+            const key = tryItemKey(item);
+            const label = homeTryLabel(item);
+            return <article key={key} className="phone-try-card" data-testid="phone-try-card" data-try-key={key}>
+              <div className="phone-try-card-top">
+                <div className="phone-home-card-body">
+                  <h3 className="phone-try-card-title">{label}</h3>
+                  <div className="phone-home-card-meta">
+                    <span className="phone-home-proj-tag">{tryItemKindLabel(item)}</span>
+                    {item.noteCount ? <span className="phone-home-count-pill">{item.noteCount} {item.noteCount === 1 ? "note" : "notes"}</span> : null}
+                  </div>
                 </div>
+                <button type="button" className="mock-b1" data-try-open="" aria-label={`Try ${label}`}
+                  onClick={() => openViewer(key)}>Try it</button>
               </div>
-              <button type="button" className="mock-b1" aria-label={`Try ${label}`}
-                onClick={() => openViewer(key)}>Try it</button>
-            </div>
-            {renderVerdictControls(item)}
-          </article>;
-        })}
-      </div>
+              {renderVerdictControls(item, "list")}
+            </article>;
+          })}
+        </div>
+      )}
+    </section>
+    {viewerOpen && openItem && (
+      <section className="phone-try-viewer" aria-label={`Trying ${openLabel}`} data-testid="phone-try-viewer">
+        <header className="phone-try-viewer-bar">
+          <button type="button" className="mock-b2 phone-try-viewer-back" aria-label="Back to Try" onClick={closeViewer}>← Back</button>
+          <h2 className="phone-try-viewer-title">{openLabel}</h2>
+          {openSafeHref && (
+            <a className="mock-t phone-try-viewer-ext" href={openSafeHref} target="_blank" rel="noopener noreferrer" aria-label={`Open ${openLabel} externally`}>Open ↗</a>
+          )}
+        </header>
+        <div className="phone-try-stage">
+          {!openSafeHref
+            ? <div className="phone-try-elsewhere" role="alert">
+                <p>This link can't be opened here.</p>
+              </div>
+            : openLocalOk
+              ? <iframe src={openSafeHref} title={openLabel} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer" />
+              : <div className="phone-try-elsewhere" role="status">
+                  <p>This build opens only on the computer that runs VibeSquad.</p>
+                  <a className="mock-b2" href={openSafeHref} target="_blank" rel="noopener noreferrer">Open link</a>
+                </div>}
+        </div>
+        <div className="phone-try-viewer-footer">
+          {renderVerdictControls(openItem, "viewer")}
+        </div>
+      </section>
     )}
-  </section>;
+  </>;
 }

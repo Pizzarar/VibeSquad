@@ -4074,6 +4074,14 @@ export function BoringDecisionDesk({
     // "Sending…" strip and the failure/already notice never appear on screen together (including during refreshDecisions).
     const deferredNotices: Array<Parameters<typeof pushAnswerNotice>> = [];
     const deferredGone: Array<Parameters<typeof markDraftGone>> = [];
+    const goneNotices: Array<Parameters<typeof pushAnswerNotice>> = [];
+    let goneNoticesFlushed = false;
+    let bannerShown = false;
+    const flushGoneNotices = () => {
+      if (goneNoticesFlushed) return;
+      goneNoticesFlushed = true;
+      for (const args of goneNotices) deferredNotices.push(args);
+    };
     // L1: from here on the locks are held, so everything (state updates included) sits inside the try and its finally
     // releases them and `sending`, whatever throws.
     try {
@@ -4115,8 +4123,8 @@ export function BoringDecisionDesk({
           const pay = payloadById.get(r.id);
           const text = notSentText(it?.ask ?? r.id, it && pay ? formatSentChoiceSummary(it, pay, Infinity) : pay?.text ?? r.choice, r.error);
           notSent.push(text);
-          // This surface is gone (unmounted or parked behind another phone tab): its banner can't show it, the shared notices can.
-          if (surfaceGone()) deferredNotices.push([r.id, text]);
+          // This surface may be gone (now, or by the time refreshDecisions() settles): queue for shared notices once.
+          goneNotices.push([r.id, text]);
         }
         if (r.status === "delivered") deliveredCount++;
         if (r.status === "delivered" || r.status === "dismissed") {
@@ -4156,14 +4164,13 @@ export function BoringDecisionDesk({
         }
       }
       setRowErrors({ ...nextErrs, ...Object.fromEntries(unconfirmed.map((b) => [b.id, UNCONFIRMED_ROW_TEXT])) });
+      for (const [id, err] of Object.entries(nextErrs)) { const b = payloadById.get(id); if (b) goneNotices.push([id, notSentFailedText(itemsById.get(id), b, err)]); }
+      for (const b of unconfirmed) goneNotices.push([b.id, unconfirmedText(itemsById.get(b.id), b)]);
+      for (const b of res.unsent) if (!nextErrs[b.id] && !goneIds.has(b.id)) goneNotices.push([b.id, notSentFailedText(itemsById.get(b.id), b, res.error ?? "Not sent")]);
+      // M3: the bar that would say "Sent" is gone; the shared notices confirm what the server delivered.
+      if (sentDetails.length > 0) goneNotices.push([`sent:${sentDetails[0].id}`, sentNoticeText(sentDetails), "ok"]);
       const gone = surfaceGone();
-      if (gone) {
-        for (const [id, err] of Object.entries(nextErrs)) { const b = payloadById.get(id); if (b) deferredNotices.push([id, notSentFailedText(itemsById.get(id), b, err)]); }
-        for (const b of unconfirmed) deferredNotices.push([b.id, unconfirmedText(itemsById.get(b.id), b)]);
-        for (const b of res.unsent) if (!nextErrs[b.id] && !goneIds.has(b.id)) deferredNotices.push([b.id, notSentFailedText(itemsById.get(b.id), b, res.error ?? "Not sent")]);
-        // M3: the bar that would say "Sent" is gone; the shared notices confirm what the server delivered.
-        if (sentDetails.length > 0) deferredNotices.push([`sent:${sentDetails[0].id}`, sentNoticeText(sentDetails), "ok"]);
-      }
+      if (gone) flushGoneNotices();
       const okCount = sentDetails.length;
       const failCount = Object.keys(nextErrs).length;
       const goneCount = goneIds.size;
@@ -4177,6 +4184,7 @@ export function BoringDecisionDesk({
       const allClean = notSent.length === 0 && unconfirmed.length === 0 && goneCount === 0 && !res.error && failCount === 0;
       if (allClean && deliveredCount > 0 && noteToSend && getDecisionNote().trim() === noteToSend) setNote("");
       if (!gone) {
+        bannerShown = true;
         if (notSent.length > 0 || unconfirmed.length > 0 || goneCount > 0) {
           setBanner(bannerOf("err", [
             ...(okCount > 0 ? [{ tone: "ok" as const, text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}.` }] : []),
@@ -4199,6 +4207,13 @@ export function BoringDecisionDesk({
       if (!surfaceGone()) setBanner({ tone: "err", text: `Send stopped (${msg}). Answers not confirmed are kept as drafts.` });
       else deferredNotices.push([`stopped:${ids[0] ?? ""}`, `Send stopped (${msg}). Answers not confirmed are kept as drafts.`, "warn", ids]);
     } finally {
+      if (!goneNoticesFlushed && goneNotices.length > 0 && surfaceGone()) {
+        flushGoneNotices();
+        if (bannerShown && mountedRef.current) {
+          setBanner(null);
+          setMockReceipt(null);
+        }
+      }
       unlockDecisionAsks(ids, lockOwner);
       heldRef.current = [];
       setSending(false);

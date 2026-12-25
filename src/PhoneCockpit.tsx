@@ -55,7 +55,8 @@ import { HandoffModal } from "./HandoffModal";
 import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
-import { ShellV2PhoneHome, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
+import { countToTry, ShellV2PhoneHome, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
+import { fetchReturnDigest } from "./returnDigest";
 import { onShellStorage, readShell, SHELL_EVENT, writeShell } from "./shellV2Logic";
 import { writeSkin } from "./skin";
 
@@ -726,6 +727,17 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (workerAgentId && shellV2 ? "Chat" : shown === "decide" ? "Needs" : "Chat");
   activeTabRef.current = activeTab;
+  const [tryCount, setTryCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (!shellV2 || activeTab === "Home" || activeTab === "Try" || tryCount !== null) return;
+    const controller = new AbortController();
+    fetchReturnDigest({ portfolio: true, signal: controller.signal }).then(digest => {
+      if (controller.signal.aborted) return;
+      const count = countToTry(digest);
+      if (count !== null) setTryCount(count);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [shellV2, activeTab, tryCount]);
   const tabKey = activeTab.toLowerCase();
   const needsHidden = activeTab !== "Needs";
   const keepNeedsMounted = shellV2 && (!needsHidden || proposalBusy || Boolean(decisionUndo));
@@ -1292,6 +1304,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               projectView={view}
               initialItemKey={pendingTryItem && view?.team.id && pendingTryItem.projectId.toLowerCase() === view.team.id.toLowerCase() ? pendingTryItem.key : null}
               initialItemProject={pendingTryItem?.projectId ?? null}
+              onTryCountChange={setTryCount}
               onConsumeInitialItem={(consumedProject, consumedKey) => {
                 setPendingTryItem(cur => (
                   cur && cur.projectId.toLowerCase() === consumedProject.toLowerCase() && cur.key === consumedKey
@@ -1311,6 +1324,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               teamsLoaded={teamsLoaded}
               teamsError={teamsLoadError}
               onRetryTeams={onRetryTeams ? handleRetryTeams : undefined}
+              onTryCountChange={setTryCount}
               now={attention.now}
               onOpenProject={id => { onSquad(id); pick("overlord"); }}
               onOpenNeeds={projectId => { if (projectId) onSquad(projectId); pick("decide"); }}
@@ -1387,7 +1401,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       )}
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} needsCount={attention.total} />
+        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} needsCount={attention.total} tryCount={tryCount} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}

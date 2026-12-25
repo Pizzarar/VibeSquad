@@ -29,6 +29,9 @@ test("phone tabs: Home, Chat, Try, one Needs you entry with its count; no Decide
   assert.match(html, /Needs you<span class="shell-v2-decide-count">3<\/span>/);
   assert.doesNotMatch(html, /Decide|Direction|Projects/);
   assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0 })), /shell-v2-decide-count|Decide|Direction|Projects/);
+  assert.match(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: 3 })), /Try<span class="shell-v2-decide-count">3<\/span>/);
+  assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: 0 })), /shell-v2-decide-count/);
+  assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: null })), /shell-v2-decide-count/);
 });
 
 test("phone tab navigation wraps and focuses the same tab it activates", () => {

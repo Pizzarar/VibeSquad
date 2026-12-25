@@ -794,3 +794,196 @@ test("P2 fix 6 & 7: cross-project Home launch opens target project viewer and 36
     }
   });
 });
+
+test("P2 item 1: Try list keeps scroll place and restores focus on Back button, browser Back, and removed item; hidden list is inert", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const now = new Date().toISOString();
+    const previewUrl = `${baseUrl}/__fixture/preview.html`;
+    const makeItems = (excludeIds = []) => Array.from({ length: 8 }, (_, idx) => {
+      const n = idx + 1;
+      const versionId = `pv_scroll0${n}`;
+      return {
+        kind: "version",
+        versionId,
+        label: `Build ${n} preview`,
+        status: "ready",
+        createdAt: now,
+        href: previewUrl,
+        noteCount: n % 3 === 0 ? 1 : 0,
+        reviewPosition: null,
+        contextRefs: [],
+        evidence: [],
+        verdicts: [],
+        rejectHistory: [],
+      };
+    }).filter(item => !excludeIds.includes(item.versionId));
+
+    const makeDigest = (excludeIds = []) => ({
+      since: new Date(Date.now() - 86_400_000).toISOString(),
+      generatedAt: now,
+      studioBudget: null,
+      registryFault: null,
+      projects: [{
+        projectId: "alpha",
+        name: "Alpha Game",
+        playable: makeItems(excludeIds),
+        changes: [],
+        decisions: { openCount: 0, recentCount: 0 },
+        status: { posture: "push", asleep: false, held: false, blockedCount: 0, running: true, budgetTracked: false, budget: "untracked", stoppedAtBudget: null },
+      }],
+    });
+
+    let dropCard6 = false;
+    let releaseDelayedRefresh = null;
+    let refreshRequested = false;
+
+    const { page } = await openPhone(openPage, baseUrl, {
+      path: "/?team=alpha",
+      viewport: { width: 390, height: 640 },
+      digest: async r => {
+        const u = new URL(r.request().url());
+        if (dropCard6 && u.searchParams.get("project") === "alpha") {
+          refreshRequested = true;
+          await new Promise(res => { releaseDelayedRefresh = res; });
+          return r.fulfill({ json: makeDigest(["pv_scroll06"]) });
+        }
+        return r.fulfill({ json: makeDigest() });
+      },
+    });
+
+    await page.locator("#shell-v2-phone-tab-try").tap();
+    const list = page.getByTestId("phone-try");
+    await list.waitFor();
+    await page.locator('[data-try-key="pv_scroll08"]').waitFor();
+
+    // Scroll down to card 6
+    const card6 = page.locator('[data-try-key="pv_scroll06"]');
+    const scrollBefore = await list.evaluate(el => {
+      const target = el.querySelector('[data-try-key="pv_scroll06"]');
+      target.scrollIntoView({ block: "center" });
+      return el.scrollTop;
+    });
+    assert.ok(scrollBefore > 100, `expected scrolled Try list > 100px, got ${scrollBefore}`);
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, "try-scroll-before.png") });
+
+    // Open viewer for card 6
+    await card6.getByRole("button", { name: "Try Build 6 preview" }).tap();
+    const viewer = page.getByTestId("phone-try-viewer");
+    await viewer.waitFor();
+
+    // Hidden list must not be focusable or read out
+    const hiddenCheck = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="phone-try"]');
+      const btn = el?.querySelector('[data-try-open]');
+      btn?.focus();
+      return {
+        hidden: el?.hasAttribute("hidden") ?? false,
+        inert: el?.hasAttribute("inert") ?? false,
+        ariaHidden: el?.getAttribute("aria-hidden"),
+        display: el ? getComputedStyle(el).display : null,
+        focusInsideHidden: Boolean(el && el.contains(document.activeElement)),
+      };
+    });
+    assert.deepEqual(hiddenCheck, {
+      hidden: true,
+      inert: true,
+      ariaHidden: "true",
+      display: "none",
+      focusInsideHidden: false,
+    });
+    assert.equal(await page.getByRole("button", { name: "Try Build 6 preview" }).count(), 0);
+
+    // 1) In-app Back button keeps scroll position and focuses card 6's Try it button
+    await viewer.getByRole("button", { name: "Back to Try" }).tap();
+    await viewer.waitFor({ state: "detached" });
+    await list.waitFor();
+    const afterBack = await list.evaluate(el => ({
+      scrollTop: el.scrollTop,
+      focusedKey: document.activeElement?.closest("[data-try-key]")?.getAttribute("data-try-key") ?? null,
+      focusedOpen: document.activeElement?.hasAttribute("data-try-open") ?? false,
+    }));
+    assert.ok(Math.abs(afterBack.scrollTop - scrollBefore) <= 2, `scroll jumped after Back button: before=${scrollBefore}, after=${afterBack.scrollTop}`);
+    assert.equal(afterBack.focusedKey, "pv_scroll06");
+    assert.equal(afterBack.focusedOpen, true);
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, "try-scroll-after-back.png") });
+
+    // 2) Browser Back keeps scroll position and focuses card 6's Try it button
+    await card6.getByRole("button", { name: "Try Build 6 preview" }).tap();
+    await viewer.waitFor();
+    await page.goBack();
+    await viewer.waitFor({ state: "detached" });
+    await list.waitFor();
+    const afterGoBack = await list.evaluate(el => ({
+      scrollTop: el.scrollTop,
+      focusedKey: document.activeElement?.closest("[data-try-key]")?.getAttribute("data-try-key") ?? null,
+      focusedOpen: document.activeElement?.hasAttribute("data-try-open") ?? false,
+    }));
+    assert.ok(Math.abs(afterGoBack.scrollTop - scrollBefore) <= 2, `scroll jumped after browser Back: before=${scrollBefore}, after=${afterGoBack.scrollTop}`);
+    assert.equal(afterGoBack.focusedKey, "pv_scroll06");
+    assert.equal(afterGoBack.focusedOpen, true);
+
+    // 3) Judged item leaves the list while viewer is open: keeps scroll place and focuses nearest neighbour (Build 7)
+    dropCard6 = true;
+    await page.getByRole("button", { name: "Refresh" }).tap();
+    await page.waitForFunction(() => true);
+    for (let i = 0; i < 50 && !refreshRequested; i++) await page.waitForTimeout(20);
+    assert.equal(refreshRequested, true, "delayed refresh should be in flight");
+    await card6.getByRole("button", { name: "Try Build 6 preview" }).tap();
+    await viewer.waitFor();
+    releaseDelayedRefresh();
+    await viewer.waitFor({ state: "detached" });
+    await list.waitFor();
+    await page.locator('[data-try-key="pv_scroll06"]').waitFor({ state: "detached" });
+    const afterRemoved = await list.evaluate(el => ({
+      scrollTop: el.scrollTop,
+      maxScroll: Math.max(0, el.scrollHeight - el.clientHeight),
+      focusedKey: document.activeElement?.closest("[data-try-key]")?.getAttribute("data-try-key") ?? null,
+      focusedOpen: document.activeElement?.hasAttribute("data-try-open") ?? false,
+    }));
+    const expectedScroll = Math.min(scrollBefore, afterRemoved.maxScroll);
+    assert.ok(Math.abs(afterRemoved.scrollTop - expectedScroll) <= 2, `scroll jumped when item left list: expected~${expectedScroll}, got=${afterRemoved.scrollTop}`);
+    assert.equal(afterRemoved.focusedKey, "pv_scroll07", "focus should move to nearest neighbour card");
+    assert.equal(afterRemoved.focusedOpen, true);
+  });
+});
+
+test("P2 item 4: Try tab shows same count badge as Home, updates when kept, hides at 0, and loads on Chat tab", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    // 1) Home says 3 waiting for you to try -> Try tab badge shows 3, decrements when kept
+    const { page } = await openPhone(openPage, baseUrl, {
+      onAgentInput: r => r.fulfill({ json: { ok: true } }),
+    });
+    await page.getByTestId("phone-home-kpi-try").getByText("3").waitFor();
+    const tryBadge = page.locator("#shell-v2-phone-tab-try .shell-v2-decide-count");
+    await tryBadge.waitFor();
+    assert.equal(await tryBadge.innerText(), "3");
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, "try-badge-3.png") });
+
+    // Mark one item good on Try -> badge drops to 2 immediately and matches Home
+    await page.locator("#shell-v2-phone-tab-try").tap();
+    const playtestCard = page.getByTestId("phone-try-card").filter({ hasText: "Menu redesign preview" });
+    await playtestCard.waitFor();
+    await playtestCard.getByRole("button", { name: "It's good" }).tap();
+    await playtestCard.getByRole("button", { name: "Yes, it's good" }).tap();
+    await playtestCard.getByTestId("phone-try-kept").waitFor();
+    assert.equal(await tryBadge.innerText(), "2");
+    await page.locator("#shell-v2-phone-tab-home").tap();
+    await page.getByTestId("phone-home-kpi-try").getByText("2", { exact: true }).waitFor();
+    await page.close();
+
+    // 2) At 0 items -> Try tab badge is hidden
+    const empty = await openPhone(openPage, baseUrl, { digest: makeReturnDigest(baseUrl, { empty: true }) });
+    await empty.page.getByText("Nothing ready to try yet.").waitFor();
+    assert.equal(await empty.page.getByTestId("phone-home-kpi-try").locator(".phone-home-kpi-num").innerText(), "0");
+    assert.equal(await empty.page.locator("#shell-v2-phone-tab-try .shell-v2-decide-count").count(), 0);
+    await empty.page.close();
+
+    // 3) Starting directly on Chat tab still fetches the Try badge count
+    const chat = await openPhone(openPage, baseUrl, { path: "/?team=alpha&agent=worker-alpha-1" });
+    await chat.page.getByTestId("phone-worker-head").waitFor();
+    const chatTryBadge = chat.page.locator("#shell-v2-phone-tab-try .shell-v2-decide-count");
+    await chatTryBadge.waitFor();
+    assert.equal(await chatTryBadge.innerText(), "3");
+    await chat.page.close();
+  });
+});

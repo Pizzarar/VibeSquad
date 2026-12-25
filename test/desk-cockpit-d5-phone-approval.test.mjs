@@ -28,7 +28,7 @@ async function slide(page, track, fraction) {
 }
 
 async function pickAndVerify(tabs, name) {
-  const tab = tabs.getByRole("tab", { name, exact: name !== "Needs you" });
+  const tab = tabs.getByRole("tab", { name, exact: name !== "Needs you" && name !== "Try" });
   await tab.tap();
   const handle = await tab.elementHandle();
   await tab.page().waitForFunction(el => el.getAttribute("aria-selected") === "true", handle, { timeout: 5_000 });
@@ -306,7 +306,7 @@ test("360x640 phone decision Undo names answer and question, handles multiple an
     await pickAndVerify(tabs, "Needs you");
     await page.getByTestId("boring-decision-lean-ny-u1").waitFor();
 
-    // 1. Single answer names answer and question on Needs and on parked Home strip.
+    // 1. Single short answer names answer and question on Needs and on parked Home strip without cutting "Ship it" at 320px or 390px.
     await page.getByTestId("boring-decision-lean-ny-u1").tap();
     const undoMsg = page.getByTestId("boring-decision-undo-msg");
     await undoMsg.waitFor();
@@ -318,10 +318,41 @@ test("360x640 phone decision Undo names answer and question, handles multiple an
     assert.match(parkedText, /in \ds/);
     assert.ok(parkedText.includes("Ship it"), `expected answer in parked strip: ${parkedText}`);
     assert.ok(parkedText.includes("Ship the new HUD layout?"), `expected question in parked strip: ${parkedText}`);
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 640 });
+      await page.waitForTimeout(60);
+      const shortFit = await page.evaluate(() => {
+        const vw = innerWidth;
+        const btn = document.querySelector('[data-testid="phone-parked-decision-undo-btn"]')?.getBoundingClientRect();
+        const ansEl = document.querySelector(".shell-v2-phone-undo-ans");
+        const askEl = document.querySelector(".shell-v2-phone-undo-ask");
+        return {
+          overflow: document.documentElement.scrollWidth > vw,
+          undoVisible: Boolean(btn && btn.width > 0 && btn.right <= vw + 1),
+          ansText: ansEl?.textContent ?? "",
+          ansCut: Boolean(ansEl && ansEl.scrollWidth > ansEl.clientWidth + 1),
+          askVisible: Boolean(askEl && askEl.getBoundingClientRect().width > 0 && askEl.getBoundingClientRect().right <= vw + 1),
+          askCut: Boolean(askEl && askEl.scrollWidth > askEl.clientWidth + 1),
+        };
+      });
+      assert.equal(shortFit.overflow, false, `short answer overflow at ${width}`);
+      assert.equal(shortFit.undoVisible, true, `Undo hidden at ${width}`);
+      assert.equal(shortFit.ansText, "\"Ship it\"", `unexpected ansText at ${width}: ${shortFit.ansText}`);
+      assert.equal(shortFit.ansCut, false, `short answer cut at ${width}`);
+      assert.equal(shortFit.askVisible, true, `ask hidden at ${width}`);
+      if (width === 320) assert.equal(shortFit.askCut, true, "question should shorten first at 320px");
+      if (process.env.UNDO_SHOTS) {
+        const { mkdirSync } = await import("node:fs");
+        const { join } = await import("node:path");
+        mkdirSync(process.env.UNDO_SHOTS, { recursive: true });
+        await page.screenshot({ path: join(process.env.UNDO_SHOTS, `undo-short-${width}.png`) });
+      }
+    }
+    await page.setViewportSize({ width: 360, height: 640 });
     await page.getByTestId("phone-parked-decision-undo-btn").tap();
     await parked.waitFor({ state: "detached" });
 
-    // 2. Long answer + long question ellipsizes without hiding countdown, Undo, or Send now at 360px.
+    // 2. Long answer + long question ellipsizes without hiding countdown, Undo, or Send now at 320px, 360px, and 390px.
     await pickAndVerify(tabs, "Needs you");
     await page.getByTestId("decide-mock-q-ny-u2").tap();
     await page.getByTestId("boring-decision-input-ny-u2").fill(longReply);
@@ -347,19 +378,33 @@ test("360x640 phone decision Undo names answer and question, handles multiple an
 
     await pickAndVerify(tabs, "Home");
     await parked.waitFor();
-    const parkedFit = await page.evaluate(() => {
-      const vw = innerWidth;
-      const btn = document.querySelector('[data-testid="phone-parked-decision-undo-btn"]')?.getBoundingClientRect();
-      const head = document.querySelector(".shell-v2-phone-undo-head")?.getBoundingClientRect();
-      const askEl = document.querySelector(".shell-v2-phone-undo-ask");
-      return {
-        overflow: document.documentElement.scrollWidth > vw,
-        headVisible: Boolean(head && head.width > 0 && head.right <= vw + 1),
-        undoVisible: Boolean(btn && btn.width > 0 && btn.right <= vw + 1),
-        ellipsized: Boolean(askEl && getComputedStyle(askEl).textOverflow === "ellipsis" && askEl.scrollWidth > askEl.clientWidth),
-      };
-    });
-    assert.deepEqual(parkedFit, { overflow: false, headVisible: true, undoVisible: true, ellipsized: true });
+    for (const width of [320, 360, 390]) {
+      await page.setViewportSize({ width, height: 640 });
+      await page.waitForTimeout(60);
+      const parkedFit = await page.evaluate(() => {
+        const vw = innerWidth;
+        const btn = document.querySelector('[data-testid="phone-parked-decision-undo-btn"]')?.getBoundingClientRect();
+        const head = document.querySelector(".shell-v2-phone-undo-head")?.getBoundingClientRect();
+        const ansEl = document.querySelector(".shell-v2-phone-undo-ans");
+        const askEl = document.querySelector(".shell-v2-phone-undo-ask");
+        const ar = askEl?.getBoundingClientRect();
+        return {
+          overflow: document.documentElement.scrollWidth > vw,
+          headVisible: Boolean(head && head.width > 0 && head.right <= vw + 1),
+          undoVisible: Boolean(btn && btn.width > 0 && btn.right <= vw + 1),
+          ansEllipsized: Boolean(ansEl && getComputedStyle(ansEl).textOverflow === "ellipsis" && ansEl.scrollWidth > ansEl.clientWidth),
+          askVisible: Boolean(ar && ar.width > 0 && ar.right <= vw + 1),
+          ellipsized: Boolean(askEl && getComputedStyle(askEl).textOverflow === "ellipsis" && askEl.scrollWidth > askEl.clientWidth),
+        };
+      });
+      assert.deepEqual(parkedFit, { overflow: false, headVisible: true, undoVisible: true, ansEllipsized: true, askVisible: true, ellipsized: true }, `long answer fit at ${width}`);
+      if (process.env.UNDO_SHOTS && width === 320) {
+        const { mkdirSync } = await import("node:fs");
+        const { join } = await import("node:path");
+        mkdirSync(process.env.UNDO_SHOTS, { recursive: true });
+        await page.screenshot({ path: join(process.env.UNDO_SHOTS, "undo-long-320.png") });
+      }
+    }
     await page.getByTestId("phone-parked-decision-undo-btn").tap();
     await parked.waitFor({ state: "detached" });
     await page.close();
@@ -479,6 +524,88 @@ test("360x640 phone decision send failure and closed-elsewhere while on Home sho
         await input.waitFor();
         assert.equal(await input.inputValue(), "Keep this draft", "failed draft must remain after returning to Needs");
       }
+      await page.close();
+    }
+  });
+});
+
+test("360x640 leaving Needs you during refreshDecisions after a failed or partly failed send shows the failure notice once with no duplicate banner", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const registry = {
+      folders: [],
+      teams: [{ id: "alpha", name: "Alpha Game", color: "#9b72e8", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }] }],
+    };
+    for (const mode of ["failed", "partial"]) {
+      const items = mode === "failed"
+        ? [{ id: "ny-rfail-1", kind: "yesno", source: "log", ask: "Ship while refreshing?", decides: "Tests flip during refresh.", lean: "Yes", alts: ["No"], squad: "alpha", lane: "hub", ts: Date.now() - 60_000, structured: true }]
+        : [
+            { id: "ny-rfail-1", kind: "yesno", source: "log", ask: "Ship while refreshing?", decides: "Fails in partial batch.", lean: "Yes", alts: ["No"], squad: "alpha", lane: "hub", ts: Date.now() - 60_000, structured: true },
+            { id: "ny-rfail-2", kind: "yesno", source: "log", ask: "Keep the other answer?", decides: "Delivers in partial batch.", lean: "Yes", alts: ["No"], squad: "alpha", lane: "hub", ts: Date.now() - 50_000, structured: true },
+          ];
+      let afterAnswer = false;
+      let refreshStarted = false;
+      let releaseRefresh = () => {};
+      let answerCalls = 0;
+      const { page } = await openPage({
+        url: `${baseUrl}/?team=alpha`,
+        initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.shell", "v2");`,
+        contextOptions: { viewport: { width: 360, height: 640 }, isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 15) Chrome/131.0 Mobile Safari/537.36" },
+        routeHandlers: [
+          ["**/api/teams", route => route.fulfill({ json: registry })],
+          ["**/__vibesquad/decisions", async route => {
+            if (afterAnswer && !refreshStarted) {
+              refreshStarted = true;
+              await new Promise(resolve => { releaseRefresh = resolve; });
+            }
+            return route.fulfill({ json: { items } });
+          }],
+          ["**/__vibesquad/decisions/answer", route => {
+            answerCalls++;
+            afterAnswer = true;
+            const body = route.request().postDataJSON();
+            const results = body.answers.map(a => (
+              a.id === "ny-rfail-1"
+                ? { id: a.id, choice: a.choice, status: "failed", error: "delivery failed" }
+                : { id: a.id, choice: a.choice, status: "delivered" }
+            ));
+            return route.fulfill({ json: { ok: false, results } });
+          }],
+          ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+          ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
+        ],
+      });
+      const tabs = page.getByRole("tablist", { name: "Cockpit", exact: true });
+      await tabs.waitFor();
+      await pickAndVerify(tabs, "Needs you");
+      await page.getByTestId("boring-decision-input-ny-rfail-1").waitFor();
+      await page.getByTestId("boring-decision-input-ny-rfail-1").fill("Draft kept during refresh");
+      if (mode === "partial") {
+        await page.getByTestId("boring-decision-lean-ny-rfail-2").tap();
+      }
+      await page.getByTestId("boring-decision-send-btn").tap();
+      await page.getByTestId("boring-decision-send-now-btn").tap();
+
+      for (let i = 0; i < 100 && !refreshStarted; i++) await page.waitForTimeout(20);
+      assert.equal(refreshStarted, true, `${mode}: refreshDecisions should be in flight`);
+
+      // User leaves Needs you while refreshDecisions() is still awaiting.
+      await pickAndVerify(tabs, "Home");
+      await page.getByTestId("phone-home").waitFor();
+
+      releaseRefresh();
+      const dock = page.getByTestId("answer-notice-dock");
+      await dock.waitFor({ timeout: 5_000 });
+      assert.equal(answerCalls, 1);
+      const notice = page.getByTestId("answer-notice-ny-rfail-1");
+      assert.equal(await notice.count(), 1, `${mode}: failure notice must appear exactly once`);
+      assert.match(await notice.textContent(), /Not sent \(delivery failed\), kept as a draft/);
+      assert.match(await notice.textContent(), /Ship while refreshing\?/);
+
+      // Returning to Needs you keeps exactly one notice and no duplicate banner.
+      await pickAndVerify(tabs, "Needs you");
+      assert.equal(await page.getByTestId("answer-notice-ny-rfail-1").count(), 1, `${mode}: still exactly one notice on Needs`);
+      assert.equal(await page.getByTestId("boring-decision-banner").count(), 0, `${mode}: no duplicate banner after flipping`);
+      assert.equal(await page.getByTestId("boring-decision-input-ny-rfail-1").inputValue(), "Draft kept during refresh");
       await page.close();
     }
   });

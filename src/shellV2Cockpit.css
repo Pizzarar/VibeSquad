@@ -188,8 +188,9 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-card {
 .shell-v2-phone-undo-head { font-size: 13px; font-weight: 600; line-height: 1.25; color: var(--text, var(--text-1)); white-space: nowrap; }
 .shell-v2-phone-undo-sub { display: flex; align-items: baseline; min-width: 0; font-size: 12px; line-height: 1.3; color: var(--text-2, var(--muted)); }
 .shell-v2-phone-undo-fix { flex: none; white-space: pre; }
-.shell-v2-phone-undo-ans { flex: 0 1 auto; max-width: 45%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.shell-v2-phone-undo-ask { flex: 0 4 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shell-v2-phone-undo-ans { flex: 0 0 auto; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shell-v2-phone-undo-ans:not(:only-child) { max-width: min(65%, calc(100% - 6em)); }
+.shell-v2-phone-undo-ask { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shell-v2-phone-undo button { min-height: 44px; flex: none; }
 .shell-v2-phone-undo[data-tone="error"] { border-color: var(--st-err); }
 .shell-v2-phone-undo[data-tone="error"]::after { display: none; }
@@ -240,6 +241,9 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-card {
 .phone-try {
   padding: 12px 12px 18px;
   gap: 12px;
+}
+.phone-try[hidden] {
+  display: none;
 }
 .phone-home-kpi-strip {
   display: grid;
