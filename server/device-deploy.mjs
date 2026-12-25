@@ -520,6 +520,9 @@ export function createDeviceDeployManager({
   function recordLatestForKey(rec) {
     if (!rec || !isValidDeviceKey(rec.deviceKey)) return;
     const prev = latestByDeviceKey.get(rec.deviceKey);
+    if (prev && rec.jobId === prev.jobId && TERMINAL_PHASES.has(prev.phase) && !TERMINAL_PHASES.has(rec.phase)) {
+      return;
+    }
     if (!prev || compareRecRecency(rec, prev) >= 0) {
       latestByDeviceKey.set(rec.deviceKey, { ...rec });
     }
@@ -546,6 +549,10 @@ export function createDeviceDeployManager({
     }
   }
 
+  function safeErrorCode(e) {
+    return typeof e?.code === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(e.code) ? e.code : "UNKNOWN";
+  }
+
   function rememberRecInMemory(rec) {
     byJobId.set(rec.jobId, { ...rec });
     recordLatestForKey(rec);
@@ -557,6 +564,31 @@ export function createDeviceDeployManager({
     writeJsonAtomic(file, rec);
     rememberRecInMemory(rec);
     if (TERMINAL_PHASES.has(rec.phase)) pruneRetainedJobs();
+  }
+
+  function saveRecBestEffort(rec, label) {
+    try {
+      saveRec(rec);
+      return true;
+    } catch (e) {
+      console.error(`[device-deploy] failed to save ${label} job ${rec.jobId} (${safeErrorCode(e)})`);
+      try { rememberRecInMemory(rec); } catch {}
+      return false;
+    }
+  }
+
+  function releaseLive(live, deviceId) {
+    if (live.deviceKey && activeByDeviceKey.get(live.deviceKey) === live) {
+      activeByDeviceKey.delete(live.deviceKey);
+    }
+    if (activeByDevice.get(deviceId) === live) {
+      activeByDevice.delete(deviceId);
+    }
+    const unlock = live.releaseDeviceLock;
+    live.releaseDeviceLock = null;
+    if (unlock) {
+      try { unlock(); } catch {}
+    }
   }
 
   /**
@@ -1229,9 +1261,7 @@ export function createDeviceDeployManager({
       live.reserving = false;
       saveRec(rec);
     } catch (e) {
-      if (deviceKey && activeByDeviceKey.get(deviceKey) === live) activeByDeviceKey.delete(deviceKey);
-      if (activeByDevice.get(deviceId) === live) activeByDevice.delete(deviceId);
-      try { releaseDeviceLock?.(); } catch {}
+      releaseLive(live, deviceId);
       throw e;
     }
 
@@ -1397,7 +1427,7 @@ export function createDeviceDeployManager({
         rec.finishedAt = nowIso();
         rec.code = null;
         rec.error = null;
-        saveRec(rec);
+        saveRecBestEffort(rec, "done");
       } catch (e) {
         if (!live.terminal) {
           live.terminal = true;
@@ -1421,27 +1451,34 @@ export function createDeviceDeployManager({
           rec.finishedAt = nowIso();
           rec.buildPid = null;
           rec.buildProcessStart = null;
-          saveRec(rec);
+          saveRecBestEffort(rec, "terminal");
         }
       } finally {
-        try { releaseApkPin?.(); } catch {}
-        releaseApkPin = null;
-        if (rec.buildPid) {
-          killTree(rec.buildPid, { sync: true });
-          rec.buildPid = null;
-          rec.buildProcessStart = null;
+        try {
+          try { releaseApkPin?.(); } catch {}
+          releaseApkPin = null;
+          if (rec.buildPid) {
+            try { killTree(rec.buildPid, { sync: true }); } catch {}
+            rec.buildPid = null;
+            rec.buildProcessStart = null;
+          }
+          if (scratchPath) {
+            let cleaned = false;
+            try {
+              cleanupScratch(repoRoot, scratchPath, getScratchRoot());
+              cleaned = true;
+            } catch (e) {
+              console.error(`[device-deploy] failed to clean scratch for job ${rec.jobId} (${safeErrorCode(e)})`);
+            }
+            scratchPath = null;
+            live.scratchPath = null;
+            if (cleaned) rec.scratch = null;
+            saveRecBestEffort(rec, "cleanup");
+          }
+        } finally {
+          live.installStillRunning = false;
+          releaseLive(live, deviceId);
         }
-        if (scratchPath) {
-          cleanupScratch(repoRoot, scratchPath, getScratchRoot());
-          scratchPath = null;
-          live.scratchPath = null;
-          rec.scratch = null;
-          saveRec(rec);
-        }
-        live.installStillRunning = false;
-        if (deviceKey && activeByDeviceKey.get(deviceKey) === live) activeByDeviceKey.delete(deviceKey);
-        if (activeByDevice.get(deviceId) === live) activeByDevice.delete(deviceId);
-        try { releaseDeviceLock?.(); } catch {}
       }
     })();
 
@@ -1457,6 +1494,9 @@ export function createDeviceDeployManager({
         if (!f.endsWith(".json")) continue;
         const rec = readJson(join(dir, f));
         if (!rec || typeof rec.jobId !== "string" || !isValidDeviceKey(rec.deviceKey) || rec.deviceKey !== deviceKey) {
+          continue;
+        }
+        if (best && rec.jobId === best.jobId && TERMINAL_PHASES.has(best.phase) && !TERMINAL_PHASES.has(rec.phase)) {
           continue;
         }
         if (!best || compareRecRecency(rec, best) >= 0) {
@@ -1639,20 +1679,12 @@ export function createDeviceDeployManager({
       live.abortController.abort("cancelled");
       try {
         if (isValidDeviceKey(live.rec.deviceKey)) {
-          try {
-            saveRec(live.rec);
-          } catch (e) {
-            const errCode = typeof e?.code === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(e.code) ? e.code : "UNKNOWN";
-            console.error(`[device-deploy] failed to save cancelled job ${live.rec.jobId} (${errCode})`);
-            try { rememberRecInMemory(live.rec); } catch {}
-          }
+          saveRecBestEffort(live.rec, "cancelled");
         } else {
           live.rec.updatedAt = live.rec.finishedAt;
         }
       } finally {
-        if (live.deviceKey && activeByDeviceKey.get(live.deviceKey) === live) activeByDeviceKey.delete(live.deviceKey);
-        if (activeByDevice.get(deviceId) === live) activeByDevice.delete(deviceId);
-        try { live.releaseDeviceLock?.(); } catch {}
+        releaseLive(live, deviceId);
       }
       return publicView(live.rec, { deviceId });
     }
@@ -1664,7 +1696,9 @@ export function createDeviceDeployManager({
       });
     }
     live.cancelRequested = true;
-    if (live.rec.buildPid) killTree(live.rec.buildPid, { sync: true });
+    if (live.rec.buildPid) {
+      try { killTree(live.rec.buildPid, { sync: true }); } catch {}
+    }
     live.abortController.abort("cancelled");
 
     let timer;
@@ -1685,7 +1719,7 @@ export function createDeviceDeployManager({
       live.rec.finishedAt = nowIso();
       live.rec.buildPid = null;
       live.rec.buildProcessStart = null;
-      saveRec(live.rec);
+      saveRecBestEffort(live.rec, "cancelled");
     }
     return publicView(live.rec, { deviceId });
   }
@@ -1694,7 +1728,9 @@ export function createDeviceDeployManager({
     const jobs = [...activeByDevice.values()];
     for (const live of jobs) {
       live.shutdownRequested = true;
-      if (live.rec?.buildPid) killTree(live.rec.buildPid, { sync: true });
+      if (live.rec?.buildPid) {
+        try { killTree(live.rec.buildPid, { sync: true }); } catch {}
+      }
       live.abortController.abort("shutdown");
     }
     const waitable = jobs.filter((j) => j.done);
@@ -1716,11 +1752,19 @@ export function createDeviceDeployManager({
         live.rec.buildPid = null;
         live.rec.buildProcessStart = null;
         if (live.scratchPath) {
-          cleanupScratch(repoRoot, live.scratchPath, getScratchRoot());
-          live.scratchPath = null;
-          live.rec.scratch = null;
+          let cleaned = false;
+          try {
+            cleanupScratch(repoRoot, live.scratchPath, getScratchRoot());
+            cleaned = true;
+          } catch (e) {
+            console.error(`[device-deploy] failed to clean scratch for job ${live.rec.jobId} (${safeErrorCode(e)})`);
+          }
+          if (cleaned) {
+            live.scratchPath = null;
+            live.rec.scratch = null;
+          }
         }
-        saveRec(live.rec);
+        saveRecBestEffort(live.rec, "interrupted");
       }
     }
     return jobs.filter((j) => j.rec && !j.reserving).map((j) => ({ jobId: j.rec.jobId, deviceId: j.rec.deviceId, phase: j.rec.phase }));

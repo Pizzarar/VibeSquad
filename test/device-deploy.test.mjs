@@ -3430,3 +3430,751 @@ test("idea-3702: cancel while deviceKey is unknown returns 200 cancelled, allows
     await Promise.allSettled([start1P]);
   }
 });
+
+// ---- idea-3705 end-of-build / cancel / closeAll save-failure & lock-release tests ----
+
+test("idea-3705: scratch build done save failure keeps done in memory, releases slot/key/lock, logs safely, and allows restart", async () => {
+  const repo = makeGitRepo("repo-3705-scratch-done-savefail");
+  const { home, scratchRoot } = makeSandbox("sb-3705-scratch-done-savefail");
+  const shellEntered = makeGate();
+  const shellGate = makeGate();
+  let blockShell = true;
+  let capturedScratch = null;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3705-SDONE", state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async shell(...args) {
+      if (blockShell) {
+        blockShell = false;
+        shellEntered.resolve();
+        await shellGate.promise;
+      }
+      return baseHost.shell(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ cwd, outDir, target, sha }) => {
+        capturedScratch = cwd;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3705-scratch-done-savefail", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const errLogs = [];
+  const origConsoleError = console.error;
+  try {
+    const start1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start1.status, 202);
+    const job1Id = start1.body.job.jobId;
+
+    await shellEntered.promise;
+    assert.ok(capturedScratch, "expected scratch build");
+    assert.equal(existsSync(lockPath), true);
+
+    const job1File = deployStateFile("repo-3705-scratch-done-savefail", job1Id, home);
+    rmSync(job1File, { force: true });
+    mkdirSync(job1File, { recursive: true });
+    assert.equal(statSync(job1File).isDirectory(), true);
+
+    console.error = (...args) => { errLogs.push(args.map(String).join(" ")); };
+    shellGate.resolve();
+    const settled = await routes.deploy.waitForDeploy(ID);
+    assert.equal(settled?.jobId, job1Id);
+    assert.equal(settled?.phase, "done");
+    assert.equal(settled?.code, null);
+    assert.equal(settled?.error, null);
+
+    const saveLog = errLogs.find((l) => l.includes(job1Id) && l.includes("EISDIR"));
+    assert.ok(saveLog, `expected console.error with jobId and EISDIR, got ${JSON.stringify(errLogs)}`);
+    for (const l of errLogs) {
+      assert.equal(l.includes(ID), false, "log must not contain deviceId");
+      assert.equal(l.includes("SER-3705-SDONE"), false, "log must not contain serial");
+      assert.equal(l.includes(home), false, "log must not contain home/file path");
+    }
+
+    assert.equal(existsSync(lockPath), false, "lock file must be released after done save failure");
+    assert.equal(existsSync(capturedScratch), false, "scratch dir must be cleaned up");
+    assert.deepEqual(readdirSync(stateDir).filter((f) => f.endsWith(".tmp")), []);
+
+    const status = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(status.status, 200);
+    assert.equal(status.body.busy, undefined, "slot must be free after done save failure");
+    assert.equal(status.body.job?.jobId, job1Id);
+    assert.equal(status.body.job?.phase, "done");
+    assert.equal(status.body.job?.code, null);
+    assert.equal(status.body.job?.error, null);
+
+    const byId = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${job1Id}`, { headers: LOCAL });
+    assert.equal(byId.status, 200);
+    assert.equal(byId.body.job?.jobId, job1Id);
+    assert.equal(byId.body.job?.phase, "done");
+    assert.equal(byId.body.job?.code, null);
+
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202, `expected restart to succeed, got ${start2.status} ${JSON.stringify(start2.body)}`);
+    const done2 = await routes.deploy.waitForDeploy(ID);
+    assert.equal(done2.phase, "done");
+    assert.equal(existsSync(lockPath), false);
+  } finally {
+    console.error = origConsoleError;
+    shellGate.resolve();
+  }
+});
+
+test("idea-3705: cached APK done save failure keeps done in memory (not launching or failed), releases lock, logs safely, and allows restart", async () => {
+  const repo = makeGitRepo("repo-3705-cache-done-savefail");
+  const { home, scratchRoot } = makeSandbox("sb-3705-cache-done-savefail");
+  const shellEntered = makeGate();
+  const shellGate = makeGate();
+  let blockShell = false;
+  let buildCalls = 0;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3705-CDONE", state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async shell(...args) {
+      if (blockShell) {
+        blockShell = false;
+        shellEntered.resolve();
+        await shellGate.promise;
+      }
+      return baseHost.shell(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        buildCalls++;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3705-cache-done-savefail", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const errLogs = [];
+  const origConsoleError = console.error;
+  try {
+    // Warm up verified APK cache
+    const warm = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(warm.status, 202);
+    const warmDone = await routes.deploy.waitForDeploy(ID);
+    assert.equal(warmDone.phase, "done");
+    assert.equal(buildCalls, 1);
+
+    // Second deploy hits cache (no scratchPath)
+    blockShell = true;
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202);
+    const job2Id = start2.body.job.jobId;
+
+    await shellEntered.promise;
+    assert.equal(existsSync(lockPath), true);
+
+    const job2File = deployStateFile("repo-3705-cache-done-savefail", job2Id, home);
+    rmSync(job2File, { force: true });
+    mkdirSync(job2File, { recursive: true });
+
+    console.error = (...args) => { errLogs.push(args.map(String).join(" ")); };
+    shellGate.resolve();
+    const settled = await routes.deploy.waitForDeploy(ID);
+    assert.equal(settled?.jobId, job2Id);
+    assert.equal(settled?.phase, "done");
+    assert.equal(settled?.reusedApk, true);
+    assert.equal(settled?.code, null);
+    assert.equal(settled?.error, null);
+    assert.equal(buildCalls, 1, "must have reused cached APK");
+
+    const saveLog = errLogs.find((l) => l.includes(job2Id) && l.includes("EISDIR"));
+    assert.ok(saveLog, `expected console.error with jobId and EISDIR, got ${JSON.stringify(errLogs)}`);
+    for (const l of errLogs) {
+      assert.equal(l.includes(ID), false, "log must not contain deviceId");
+      assert.equal(l.includes("SER-3705-CDONE"), false, "log must not contain serial");
+      assert.equal(l.includes(home), false, "log must not contain home/file path");
+    }
+
+    assert.equal(existsSync(lockPath), false);
+    assert.deepEqual(readdirSync(stateDir).filter((f) => f.endsWith(".tmp")), []);
+
+    const status = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(status.status, 200);
+    assert.equal(status.body.busy, undefined);
+    assert.equal(status.body.job?.jobId, job2Id);
+    assert.equal(status.body.job?.phase, "done");
+    assert.equal(status.body.job?.reusedApk, true);
+    assert.equal(status.body.job?.code, null);
+
+    const byId = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${job2Id}`, { headers: LOCAL });
+    assert.equal(byId.status, 200);
+    assert.equal(byId.body.job?.jobId, job2Id);
+    assert.equal(byId.body.job?.phase, "done");
+    assert.equal(byId.body.job?.reusedApk, true);
+
+    const start3 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start3.status, 202);
+    const done3 = await routes.deploy.waitForDeploy(ID);
+    assert.equal(done3.phase, "done");
+  } finally {
+    console.error = origConsoleError;
+    shellGate.resolve();
+  }
+});
+
+test("idea-3705: scratch build failed save failure keeps failed/INSTALL_FAILED in memory, releases lock, and allows restart", async () => {
+  const repo = makeGitRepo("repo-3705-scratch-fail-savefail");
+  const { home, scratchRoot } = makeSandbox("sb-3705-scratch-fail-savefail");
+  const installEntered = makeGate();
+  const installGate = makeGate();
+  let blockInstall = true;
+  let failInstall = true;
+  let capturedScratch = null;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3705-SFAIL", state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async install(...args) {
+      if (blockInstall) {
+        blockInstall = false;
+        installEntered.resolve();
+        await installGate.promise;
+      }
+      if (failInstall) {
+        failInstall = false;
+        throw new DeployError("INSTALL_FAILED", "fake install exploded");
+      }
+      return baseHost.install(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ cwd, outDir, target, sha }) => {
+        capturedScratch = cwd;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3705-scratch-fail-savefail", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const errLogs = [];
+  const origConsoleError = console.error;
+  try {
+    const start1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start1.status, 202);
+    const job1Id = start1.body.job.jobId;
+
+    await installEntered.promise;
+    assert.ok(capturedScratch);
+
+    const job1File = deployStateFile("repo-3705-scratch-fail-savefail", job1Id, home);
+    rmSync(job1File, { force: true });
+    mkdirSync(job1File, { recursive: true });
+
+    console.error = (...args) => { errLogs.push(args.map(String).join(" ")); };
+    installGate.resolve();
+    const settled = await routes.deploy.waitForDeploy(ID);
+    assert.equal(settled?.jobId, job1Id);
+    assert.equal(settled?.phase, "failed");
+    assert.equal(settled?.code, "INSTALL_FAILED");
+
+    const saveLog = errLogs.find((l) => l.includes(job1Id) && l.includes("EISDIR"));
+    assert.ok(saveLog, `expected console.error with jobId and EISDIR, got ${JSON.stringify(errLogs)}`);
+    for (const l of errLogs) {
+      assert.equal(l.includes(ID), false);
+      assert.equal(l.includes("SER-3705-SFAIL"), false);
+      assert.equal(l.includes(home), false);
+    }
+
+    assert.equal(existsSync(lockPath), false, "lock file must be released after failed save failure");
+    assert.equal(existsSync(capturedScratch), false, "scratch dir must be cleaned up");
+    assert.deepEqual(readdirSync(stateDir).filter((f) => f.endsWith(".tmp")), []);
+
+    const status = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(status.body.busy, undefined);
+    assert.equal(status.body.job?.jobId, job1Id);
+    assert.equal(status.body.job?.phase, "failed");
+    assert.equal(status.body.job?.code, "INSTALL_FAILED");
+
+    const byId = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${job1Id}`, { headers: LOCAL });
+    assert.equal(byId.body.job?.phase, "failed");
+    assert.equal(byId.body.job?.code, "INSTALL_FAILED");
+
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202);
+    const done2 = await routes.deploy.waitForDeploy(ID);
+    assert.equal(done2.phase, "done");
+  } finally {
+    console.error = origConsoleError;
+    installGate.resolve();
+  }
+});
+
+test("idea-3705: cached APK failed save failure keeps failed/INSTALL_FAILED in memory (not installing) and releases lock", async () => {
+  const repo = makeGitRepo("repo-3705-cache-fail-savefail");
+  const { home, scratchRoot } = makeSandbox("sb-3705-cache-fail-savefail");
+  const installEntered = makeGate();
+  const installGate = makeGate();
+  let blockInstall = false;
+  let failInstall = false;
+  let buildCalls = 0;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3705-CFAIL", state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async install(...args) {
+      if (blockInstall) {
+        blockInstall = false;
+        installEntered.resolve();
+        await installGate.promise;
+      }
+      if (failInstall) {
+        failInstall = false;
+        throw new DeployError("INSTALL_FAILED", "fake cached install exploded");
+      }
+      return baseHost.install(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        buildCalls++;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3705-cache-fail-savefail", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const errLogs = [];
+  const origConsoleError = console.error;
+  try {
+    const warm = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(warm.status, 202);
+    assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+    assert.equal(buildCalls, 1);
+
+    blockInstall = true;
+    failInstall = true;
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202);
+    const job2Id = start2.body.job.jobId;
+
+    await installEntered.promise;
+    const job2File = deployStateFile("repo-3705-cache-fail-savefail", job2Id, home);
+    rmSync(job2File, { force: true });
+    mkdirSync(job2File, { recursive: true });
+
+    console.error = (...args) => { errLogs.push(args.map(String).join(" ")); };
+    installGate.resolve();
+    const settled = await routes.deploy.waitForDeploy(ID);
+    assert.equal(settled?.jobId, job2Id);
+    assert.equal(settled?.phase, "failed");
+    assert.equal(settled?.code, "INSTALL_FAILED");
+    assert.equal(settled?.reusedApk, true);
+    assert.equal(buildCalls, 1);
+
+    assert.ok(errLogs.find((l) => l.includes(job2Id) && l.includes("EISDIR")));
+    for (const l of errLogs) {
+      assert.equal(l.includes(ID), false);
+      assert.equal(l.includes("SER-3705-CFAIL"), false);
+      assert.equal(l.includes(home), false);
+    }
+
+    assert.equal(existsSync(lockPath), false);
+    const status = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(status.body.busy, undefined);
+    assert.equal(status.body.job?.phase, "failed");
+    assert.equal(status.body.job?.code, "INSTALL_FAILED");
+    const byId = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${job2Id}`, { headers: LOCAL });
+    assert.equal(byId.body.job?.phase, "failed");
+    assert.equal(byId.body.job?.code, "INSTALL_FAILED");
+  } finally {
+    console.error = origConsoleError;
+    installGate.resolve();
+  }
+});
+
+test("idea-3705: scratch build cancel save failure keeps cancelled in memory, releases lock/scratch, and allows restart", async () => {
+  const repo = makeGitRepo("repo-3705-scratch-cancel-savefail");
+  const { home, scratchRoot } = makeSandbox("sb-3705-scratch-cancel-savefail");
+  const buildEntered = makeGate();
+  let capturedScratch = null;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3705-SCANCEL", state: "device", kind: "emulator" }],
+  });
+
+  const { routes, port } = await startServer({
+    host: baseHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ cwd, outDir, target, sha, signal }) => {
+        capturedScratch = cwd;
+        buildEntered.resolve();
+        await new Promise((_, reject) => {
+          if (signal.aborted) return reject(new DeployError("CANCELLED", "cancelled"));
+          signal.addEventListener("abort", () => reject(new DeployError("CANCELLED", "cancelled")), { once: true });
+        });
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, baseHost);
+  const devKey = baseHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3705-scratch-cancel-savefail", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const errLogs = [];
+  const origConsoleError = console.error;
+  try {
+    const start1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start1.status, 202);
+    const job1Id = start1.body.job.jobId;
+
+    await buildEntered.promise;
+    assert.ok(capturedScratch);
+
+    const job1File = deployStateFile("repo-3705-scratch-cancel-savefail", job1Id, home);
+    rmSync(job1File, { force: true });
+    mkdirSync(job1File, { recursive: true });
+
+    console.error = (...args) => { errLogs.push(args.map(String).join(" ")); };
+    const cancel1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1Id },
+    });
+    assert.equal(cancel1.status, 200);
+    assert.equal(cancel1.body.job?.jobId, job1Id);
+    assert.equal(cancel1.body.job?.phase, "cancelled");
+    assert.equal(cancel1.body.job?.code, "CANCELLED");
+
+    assert.ok(errLogs.find((l) => l.includes(job1Id) && l.includes("EISDIR")));
+    for (const l of errLogs) {
+      assert.equal(l.includes(ID), false);
+      assert.equal(l.includes("SER-3705-SCANCEL"), false);
+      assert.equal(l.includes(home), false);
+    }
+
+    assert.equal(existsSync(lockPath), false, "lock must be released after cancelled scratch build");
+    assert.equal(existsSync(capturedScratch), false, "scratch must be cleaned up");
+    assert.deepEqual(readdirSync(stateDir).filter((f) => f.endsWith(".tmp")), []);
+
+    const status = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(status.body.busy, undefined);
+    assert.equal(status.body.job?.phase, "cancelled");
+    assert.equal(status.body.job?.code, "CANCELLED");
+    const byId = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${job1Id}`, { headers: LOCAL });
+    assert.equal(byId.body.job?.phase, "cancelled");
+    assert.equal(byId.body.job?.code, "CANCELLED");
+
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202);
+    await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: start2.body.job.jobId },
+    });
+    assert.equal(existsSync(lockPath), false);
+  } finally {
+    console.error = origConsoleError;
+  }
+});
+
+test("idea-3705: cancel of running unabortable install with save failure returns 200 CANCELLED_INSTALL_IN_FLIGHT, holds lock until install finishes, then releases cleanly", async () => {
+  const repo = makeGitRepo("repo-3705-running-cancel-savefail");
+  const { home, scratchRoot } = makeSandbox("sb-3705-running-cancel-savefail");
+  const installEntered = makeGate();
+  const installGate = makeGate();
+  let blockInstall = true;
+  let capturedScratch = null;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3705-INFLIGHT", state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async install(...args) {
+      if (blockInstall) {
+        blockInstall = false;
+        installEntered.resolve();
+        await installGate.promise;
+      }
+      return baseHost.install(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      cancelWaitMs: 50,
+      builder: async ({ cwd, outDir, target, sha }) => {
+        capturedScratch = cwd;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3705-running-cancel-savefail", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const errLogs = [];
+  const origConsoleError = console.error;
+  try {
+    const start1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start1.status, 202);
+    const job1Id = start1.body.job.jobId;
+
+    await installEntered.promise;
+    assert.ok(capturedScratch);
+
+    const job1File = deployStateFile("repo-3705-running-cancel-savefail", job1Id, home);
+    rmSync(job1File, { force: true });
+    mkdirSync(job1File, { recursive: true });
+
+    console.error = (...args) => { errLogs.push(args.map(String).join(" ")); };
+    const cancel1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1Id },
+    });
+    assert.equal(cancel1.status, 200, `expected 200 CANCELLED_INSTALL_IN_FLIGHT, got ${cancel1.status} ${JSON.stringify(cancel1.body)}`);
+    assert.equal(cancel1.body.job?.jobId, job1Id);
+    assert.equal(cancel1.body.job?.phase, "cancelled");
+    assert.equal(cancel1.body.job?.code, "CANCELLED_INSTALL_IN_FLIGHT");
+    const cancelText = JSON.stringify(cancel1.body);
+    assert.equal(cancelText.includes("EISDIR"), false, "cancel reply must not leak EISDIR");
+    assert.equal(cancelText.includes(home), false, "cancel reply must not leak home/file path");
+    assert.equal(cancelText.includes("SER-3705-INFLIGHT"), false, "cancel reply must not leak serial");
+
+    assert.ok(errLogs.find((l) => l.includes(job1Id) && l.includes("EISDIR")));
+    for (const l of errLogs) {
+      assert.equal(l.includes(ID), false);
+      assert.equal(l.includes("SER-3705-INFLIGHT"), false);
+      assert.equal(l.includes(home), false);
+    }
+
+    // Slot and lock stay held while unabortable install is still in flight (M3)
+    assert.equal(existsSync(lockPath), true, "lock must stay held until install settles");
+    const statusDuring = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(statusDuring.body.busy, true);
+    assert.equal(statusDuring.body.job?.phase, "cancelled");
+    assert.equal(statusDuring.body.job?.code, "CANCELLED_INSTALL_IN_FLIGHT");
+    const blockedStart = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(blockedStart.status, 409);
+    assert.equal(blockedStart.body.code, "DEPLOY_BUSY");
+
+    // Once install settles, lock and scratch are released and cancelled status stays readable from memory
+    installGate.resolve();
+    const settled = await routes.deploy.waitForDeploy(ID);
+    assert.equal(settled?.jobId, job1Id);
+    assert.equal(settled?.phase, "cancelled");
+    assert.equal(settled?.code, "CANCELLED_INSTALL_IN_FLIGHT");
+    assert.equal(existsSync(lockPath), false, "lock must be released after install finishes");
+    assert.equal(existsSync(capturedScratch), false);
+    assert.deepEqual(readdirSync(stateDir).filter((f) => f.endsWith(".tmp")), []);
+
+    const byIdAfter = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${job1Id}`, { headers: LOCAL });
+    assert.equal(byIdAfter.body.job?.phase, "cancelled");
+    assert.equal(byIdAfter.body.job?.code, "CANCELLED_INSTALL_IN_FLIGHT");
+
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202);
+    assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+  } finally {
+    console.error = origConsoleError;
+    installGate.resolve();
+  }
+});
+
+test("idea-3705: closeAll keeps handling other active jobs when one job's save fails", async () => {
+  const repo = makeGitRepo("repo-3705-closeall-savefail");
+  const { home, scratchRoot } = makeSandbox("sb-3705-closeall-savefail");
+  const install1Entered = makeGate();
+  const install2Entered = makeGate();
+  const installGate = makeGate();
+  let blocked1 = true;
+  let blocked2 = true;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [
+      { id: ID, serial: "SER-3705-CA1", state: "device", kind: "emulator" },
+      { id: ID2, serial: "SER-3705-CA2", state: "device", kind: "emulator" },
+    ],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async install(devId, apkPath, opts) {
+      if (devId === ID && blocked1) {
+        blocked1 = false;
+        install1Entered.resolve();
+        await installGate.promise;
+      }
+      if (devId === ID2 && blocked2) {
+        blocked2 = false;
+        install2Entered.resolve();
+        await installGate.promise;
+      }
+      return baseHost.install(devId, apkPath, opts);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      shutdownWaitMs: 50,
+      builder: async ({ outDir, target, sha }) => {
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  routes.deploy.rememberDeviceKey(ID2, gatedHost);
+  const stateDir = deployStateDir("repo-3705-closeall-savefail", home);
+  const lock1Path = join(stateDir, `device-${gatedHost.deviceKey(ID)}.lock`);
+  const lock2Path = join(stateDir, `device-${gatedHost.deviceKey(ID2)}.lock`);
+
+  const errLogs = [];
+  const origConsoleError = console.error;
+  try {
+    const start1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start1.status, 202);
+    const job1Id = start1.body.job.jobId;
+    await install1Entered.promise;
+
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID2}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202);
+    const job2Id = start2.body.job.jobId;
+    await install2Entered.promise;
+
+    // Force job 1's save to fail with EISDIR; leave job 2's state file writable
+    const job1File = deployStateFile("repo-3705-closeall-savefail", job1Id, home);
+    rmSync(job1File, { force: true });
+    mkdirSync(job1File, { recursive: true });
+
+    console.error = (...args) => { errLogs.push(args.map(String).join(" ")); };
+    const closed = await routes.deploy.closeAll();
+    assert.equal(closed.length, 2, `expected closeAll to handle both jobs, got ${JSON.stringify(closed)}`);
+    assert.deepEqual(
+      closed.map((c) => ({ jobId: c.jobId, phase: c.phase })),
+      [
+        { jobId: job1Id, phase: "failed" },
+        { jobId: job2Id, phase: "failed" },
+      ],
+    );
+
+    assert.ok(errLogs.find((l) => l.includes(job1Id) && l.includes("EISDIR")));
+    for (const l of errLogs) {
+      assert.equal(l.includes(ID), false);
+      assert.equal(l.includes(ID2), false);
+      assert.equal(l.includes("SER-3705-CA1"), false);
+      assert.equal(l.includes("SER-3705-CA2"), false);
+      assert.equal(l.includes(home), false);
+    }
+
+    // Job 2 must have been persisted as INTERRUPTED even though job 1's save failed
+    const job2Disk = JSON.parse(readFileSync(deployStateFile("repo-3705-closeall-savefail", job2Id, home), "utf8"));
+    assert.equal(job2Disk.phase, "failed");
+    assert.equal(job2Disk.code, "INTERRUPTED");
+
+    installGate.resolve();
+    const s1 = await routes.deploy.waitForDeploy(ID);
+    const s2 = await routes.deploy.waitForDeploy(ID2);
+    assert.equal(s1?.phase, "failed");
+    assert.equal(s1?.code, "INTERRUPTED");
+    assert.equal(s2?.phase, "failed");
+    assert.equal(s2?.code, "INTERRUPTED");
+
+    assert.equal(existsSync(lock1Path), false);
+    assert.equal(existsSync(lock2Path), false);
+    assert.deepEqual(readdirSync(stateDir).filter((f) => f.endsWith(".tmp")), []);
+
+    const byId1 = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${job1Id}`, { headers: LOCAL });
+    assert.equal(byId1.body.job?.phase, "failed");
+    assert.equal(byId1.body.job?.code, "INTERRUPTED");
+  } finally {
+    console.error = origConsoleError;
+    installGate.resolve();
+  }
+});
