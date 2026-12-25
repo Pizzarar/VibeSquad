@@ -74,7 +74,8 @@ const firstLine = (err) => String(err?.message ?? err).split("\n")[0];
  */
 // package.json carries the version server-start.mjs logs; without it the runtime's copy goes stale (idea-496).
 export const TRACKED_ENTRIES = Object.freeze([
-  "public", "server", "cli", "runner", BUILTIN_SKILLS_PATH, "package.json", "scripts/restart-runtime.mjs",
+  "public", "server", "cli", "runner", BUILTIN_SKILLS_PATH, "package.json",
+  "scripts/restart-runtime.mjs", "scripts/remote/gui-wrapper.ps1",
   // Imports of the usage export's scorecard worker.
   "scripts/audit-trust.mjs", "scripts/w1-scorecard.mjs", "scripts/audit-owner-stamps.mjs", "scripts/comms-labeler.mjs",
 ]);

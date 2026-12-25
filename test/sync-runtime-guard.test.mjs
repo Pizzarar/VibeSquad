@@ -3,11 +3,11 @@ import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { cpSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { guardIgnoresDirt, parseSyncArgv, removeTempWorktree, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
+import { dirname, join, posix, relative, resolve } from "node:path";
+import { TRACKED_ENTRIES, guardIgnoresDirt, parseSyncArgv, removeTempWorktree, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
 import { guardHandler } from "../server/safe-handler.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -776,4 +776,134 @@ test("M1: syncRuntimeDir rejects git-tracked symlinks under docs/skills before p
   assert.equal(read(runtime, "server/a.mjs"), "a1", "rejection must happen before publishing other files");
   assert.equal(read(runtime, "docs/skills/good.md"), "---\nname: good\ntrigger: test\n---\nBody\n");
   assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base, "build-stamp.json must not advance on refusal");
+});
+
+// idea-3760: every scripts/ file resolved at run time by cli/, server/, runner/ (and transitive imports of tracked scripts/)
+// must be covered by TRACKED_ENTRIES so the synced runtime never misses a file like scripts/remote/gui-wrapper.ps1.
+function stripJsComments(src) {
+  return src.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (m) =>
+    m.startsWith("//") || m.startsWith("/*") ? " " : m,
+  );
+}
+
+function walkRuntimeSourceFiles(repoRoot, dirs) {
+  const out = [];
+  const walk = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) {
+        if (e.name !== "node_modules") walk(p);
+      } else if (/\.(?:mjs|js|ts|mts|cjs)$/.test(e.name)) {
+        out.push(p);
+      }
+    }
+  };
+  for (const d of dirs) walk(join(repoRoot, d));
+  return out;
+}
+
+function extractRuntimeScriptRefs(relFile, src) {
+  const clean = stripJsComments(src);
+  const refs = new Set();
+  const relDir = posix.dirname(relFile);
+  const addNormalized = (rawPath, { relativeToFile = false } = {}) => {
+    const norm = relativeToFile
+      ? posix.normalize(posix.join(relDir, rawPath))
+      : posix.normalize(rawPath).replace(/^(?:\.\.\/)+/, "");
+    if (norm.startsWith("scripts/") && norm.length > "scripts/".length && !norm.includes("*")) refs.add(norm);
+  };
+
+  // 1. new URL("...scripts/...", import.meta.url)
+  for (const m of clean.matchAll(/\bnew\s+URL\(\s*(["'`])([^"'`\n]+)\1\s*,\s*import\.meta\.url\s*\)/g)) {
+    addNormalized(m[2], { relativeToFile: true });
+  }
+  // 2. static import/export ... from "...scripts/..." and dynamic import("...scripts/...")
+  for (const m of clean.matchAll(/(?:\bfrom\s+|\bimport\s*\(\s*)(["'`])([^"'`\n]+)\1/g)) {
+    if (m[2].startsWith(".")) addNormalized(m[2], { relativeToFile: true });
+  }
+  // 3. path.join / path.resolve / join / resolve(..., "scripts", "a", "b") or (..., "../scripts/...")
+  for (const m of clean.matchAll(/\b(?:path\.)?(?:join|resolve)\s*\(([^()]*)\)/g)) {
+    const args = [];
+    for (const part of m[1].split(",")) {
+      const lit = /^\s*(["'`])([^"'`\n]+)\1\s*$/.exec(part);
+      args.push(lit ? lit[2] : null);
+    }
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (!a) continue;
+      if (a === "scripts") {
+        const tail = [];
+        for (let j = i + 1; j < args.length && args[j] !== null; j++) tail.push(args[j]);
+        if (tail.length) addNormalized(["scripts", ...tail].join("/"));
+      } else if (/(?:^|\/)scripts\//.test(a)) {
+        const idx = a.indexOf("scripts/");
+        const tail = [a.slice(idx)];
+        for (let j = i + 1; j < args.length && args[j] !== null; j++) tail.push(args[j]);
+        addNormalized(tail.join("/"));
+      }
+    }
+  }
+  return [...refs];
+}
+
+const REPO_ONLY_SCRIPT_REFS = new Map([
+  ["server/release.mjs -> scripts/sign-windows.mjs", "release script runs only from a repo checkout (Release Desk), never from the installed runtime"],
+]);
+
+const isCoveredByTrackedEntries = (relPath) =>
+  TRACKED_ENTRIES.some((entry) => entry === relPath || relPath.startsWith(`${entry.replace(/\/+$/, "")}/`));
+
+test("idea-3760: every scripts/ path resolved at run time by cli/, server/, runner/ is covered by TRACKED_ENTRIES", () => {
+  const repoRoot = resolve(import.meta.dirname, "..");
+  assert.ok(TRACKED_ENTRIES.includes("scripts/remote/gui-wrapper.ps1"), "scripts/remote/gui-wrapper.ps1 must be in TRACKED_ENTRIES");
+  assert.ok(trackedRuntimeFiles(repoRoot, "HEAD").includes("scripts/remote/gui-wrapper.ps1"), "trackedRuntimeFiles(HEAD) must include scripts/remote/gui-wrapper.ps1");
+
+  const missing = [];
+  const seenRefs = new Set();
+  const seenExemptions = new Set();
+  const visited = new Set();
+  const queue = walkRuntimeSourceFiles(repoRoot, ["cli", "server", "runner"]);
+
+  // Also follow relative imports from tracked scripts/ files so transitive scripts/ dependencies stay covered.
+  for (const entry of TRACKED_ENTRIES) {
+    if (entry.startsWith("scripts/") && /\.(?:mjs|js|ts|mts|cjs)$/.test(entry)) {
+      const abs = join(repoRoot, entry);
+      if (existsSync(abs)) queue.push(abs);
+    }
+  }
+
+  while (queue.length) {
+    const abs = queue.shift();
+    if (visited.has(abs)) continue;
+    visited.add(abs);
+    const relFile = relative(repoRoot, abs).replace(/\\/g, "/");
+    const refs = extractRuntimeScriptRefs(relFile, readFileSync(abs, "utf8"));
+    for (const ref of refs) {
+      const key = `${relFile} -> ${ref}`;
+      if (REPO_ONLY_SCRIPT_REFS.has(key)) {
+        seenExemptions.add(key);
+        continue;
+      }
+      seenRefs.add(key);
+      assert.ok(existsSync(join(repoRoot, ref)), `referenced runtime script does not exist in repo: ${key}`);
+      if (!isCoveredByTrackedEntries(ref)) {
+        missing.push(key);
+      } else if (/\.(?:mjs|js|ts|mts|cjs)$/.test(ref)) {
+        queue.push(join(repoRoot, ref));
+      }
+    }
+  }
+
+  assert.deepEqual(missing, [], `runtime code resolves scripts/ paths missing from TRACKED_ENTRIES: ${missing.join(", ")}`);
+  // Non-vacuous check: scanner must catch all three real forms (new URL, path.resolve, static import).
+  for (const expected of [
+    "cli/remote-gui.mjs -> scripts/remote/gui-wrapper.ps1",
+    "cli/vs.mjs -> scripts/restart-runtime.mjs",
+    "server/usage-export-worker.mjs -> scripts/audit-trust.mjs",
+  ]) {
+    assert.ok(seenRefs.has(expected), `expected scanner to find ${expected}`);
+  }
+  for (const key of REPO_ONLY_SCRIPT_REFS.keys()) {
+    assert.ok(seenExemptions.has(key), `stale exemption in REPO_ONLY_SCRIPT_REFS (no longer referenced): ${key}`);
+  }
 });
