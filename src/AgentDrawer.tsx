@@ -982,6 +982,7 @@ ${draft}`);
         conversationKey={conversationKey}
         backstageEnabled={isBs || bustRoleForAgent(agent) === "overlord"}
         compactOverlordChat={compactOverlordChat}
+        phoneChat={phoneChat}
         assistantSpeaker={compactTarget}
         agentStatus={agent.status}
         queuedAhead={(agent as { queued?: { ahead: number } }).queued?.ahead}
