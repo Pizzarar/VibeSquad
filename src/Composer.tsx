@@ -974,7 +974,7 @@ export function Composer({
           </button>
         )}
         <button className={compactOverlordChat ? "btn shell-v2-chat-send" : "btn"} disabled={busy || draftEmpty || sendOff} onClick={send} title={sendBlocked ? sendBlocked : running ? "Queue for after current turn (or click Send this now to steer)" : undefined}>
-          {switching ? "Switching…" : running && !compactOverlordChat ? "Queue" : "Send"}
+          {switching ? "Switching…" : running && (!compactOverlordChat || phoneChat) ? "Queue" : "Send"}
         </button>
         {!compactOverlordChat && turnButtons}
           </>

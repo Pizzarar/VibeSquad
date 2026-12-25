@@ -37,7 +37,7 @@ export function useDictation(onSaid: (said: string) => void, onError?: (message:
     r.onerror = (e) => {
       setListening(false);
       if (e?.error === "aborted" || e?.error === "no-speech") return;
-      failed.current?.(e?.error === "not-allowed" ? "Dictation needs permission to use the microphone." : "Dictation isn't working on this device right now.");
+      failed.current?.(e?.error === "not-allowed" || e?.error === "service-not-allowed" ? "Dictation needs permission to use the microphone." : "Dictation isn't working on this device right now.");
     };
     rec.current = r;
     setListening(true);

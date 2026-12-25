@@ -180,11 +180,11 @@ test("mock chat: proposals are named by title, never by id, and untitled ones ar
   });
 });
 
-test("new look: View and Apply name the proposal by title on desktop; the phone keeps the id and reads nothing extra", { skip }, async t => {
+test("new look: View and Apply name the proposal by title on desktop; the phone links to Decide with the id and reads nothing extra", { skip }, async t => {
   await session(t, async ({ openPage, baseUrl }) => {
     for (const [viewport, wanted] of [
       [{ width: 1920, height: 1040 }, ["Apply Fixture 2", "View Fixture 5"]],
-      [{ width: 390, height: 844 }, ["Apply prop-a3000002", "View prop-a3000005"]],
+      [{ width: 390, height: 844 }, ["Open prop-a3000002 in Decide ↗", "Open prop-a3000005 in Decide ↗"]],
     ]) {
       const read = new Set();
       const { page } = await openPage({

@@ -56,6 +56,8 @@ import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
 import { ShellV2PhoneProjects, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
 import { onShellStorage, readShell, SHELL_EVENT, writeShell } from "./shellV2Logic";
 import { writeSkin } from "./skin";
+import { useSkin } from "./useSkin";
+import { PhoneMockChatFrame } from "./PhoneMockChatFrame";
 
 const subscribeShell = (notify: () => void) => {
   const onStorage = (event: StorageEvent) => { onShellStorage(event); notify(); };
@@ -781,13 +783,28 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     }
   };
 
+  const skinOn = useSkin();
+  const mockPhoneChat = shellV2 && skinOn;
+  const [phoneTrafficSlot, setPhoneTrafficSlot] = useState<HTMLElement | null>(null);
+  const phonePrompts = mockPhoneChat ? (
+    <div className="shell-v2-right-prompts" role="group" aria-label="Chat prompts">
+      <span className="shell-v2-right-traffic-slot" ref={setPhoneTrafficSlot} />
+    </div>
+  ) : undefined;
+  // In the new look, keep the last chat surface mounted while browsing Needs you / Try / Projects
+  // so timeline DOM, scroll position, and draft survive tab switches without re-fetching.
+  const lastChatSurfaceRef = useRef<Exclude<PhoneSurface, "decide">>("overlord");
+  if (shown !== "decide") lastChatSurfaceRef.current = shown;
+  const chatShown = mockPhoneChat && shown === "decide" ? lastChatSurfaceRef.current : shown;
   let body: ReactNode;
+  let bodyAgentId: string | undefined;
   if (teamsLoadError && (activeTab === "Chat" || (shellV2 && workerAgentId))) {
     body = <Empty what={TEAMS_ERROR_TEXT} action="Retry projects" busy={retryingTeams} busyLabel="Retrying…" ariaDisabled onAction={onRetryTeams ? handleRetryTeams : undefined} />;
   } else if (shellV2 && workerAgentId) {
     const m = waitingForTeams ? null : workerMatch?.member;
+    bodyAgentId = m?.agent.id;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions compactOverlordChat={mockPhoneChat} compactTarget={mockPhoneChat ? (cleanTitle(m.agent.title) || "Worker") : undefined} composerPrompts={phonePrompts} onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : waitingForTeams || waitingForRoster || workerFallbackView || stationFallback ? (
       <Empty what="Loading…" action="" />
     ) : (
@@ -797,37 +814,41 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         action=""
       />
     );
-  } else if (shown === "overlord") {
+  } else if (chatShown === "overlord") {
     const m = zones.overlord.member;
+    bodyAgentId = m?.agent.id;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions compactOverlordChat={mockPhoneChat} composerPrompts={phonePrompts} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what={view ? `${view.team.name || view.team.id} has no Overlord running.` : "No Overlord is running."}
         error={view && !overlordBusy && overlordError?.squadId === view.team.id ? `Could not start the Overlord: ${overlordError.message}` : undefined}
         hint={view && !canStartOverlord ? "No AI provider is ready to run one. Check Settings." : undefined}
         action="Start Overlord" busy={overlordBusy} onAction={view && canStartOverlord ? () => onSpinUpOverlord(view) : undefined} />
     );
-  } else if (shown === "riffbot") {
+  } else if (chatShown === "riffbot") {
     const m = zones.riffbot.member;
+    bodyAgentId = m?.agent.id;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat compactOverlordChat={mockPhoneChat} compactTarget={mockPhoneChat ? "RiffBot" : undefined} composerPrompts={phonePrompts} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what="RiffBot isn't running yet." action="Start RiffBot" onAction={zones.hub && defaultProv ? () => onSpinUp(zones.hub!, brainstormProfile(zones.hub!.lane.id)) : undefined} />
     );
-  } else if (shown === "bugs") {
+  } else if (chatShown === "bugs") {
     const m = bugs.member;
+    bodyAgentId = m?.agent.id;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat compactOverlordChat={mockPhoneChat} compactTarget={mockPhoneChat ? "Bugs" : undefined} composerPrompts={phonePrompts} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : bugs.pin ? (
       <Empty what="Bugs isn't running yet." action="Start Bugs" onAction={defaultProv ? () => onSpinUp(bugs.pin!, brainstormProfile(bugs.pin!.lane.id)) : undefined} />
     ) : (
       <Empty what="No Bugs lane in this Squad yet." action="" />
     );
-  } else if (shown === "decide") {
+  } else if (chatShown === "decide") {
     body = null;  // mounted below in a stable host so the proposal feed and badge survive tab switches
   } else {
+    bodyAgentId = buddy?.agent.id;
     body = buddy ? (
-      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly phoneChat onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(buddy.agent.id, profile, draft)} />
+      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly phoneChat compactOverlordChat={mockPhoneChat} compactTarget={mockPhoneChat ? (cleanTitle(buddy.agent.title) || `@${buddyLane}`) : undefined} composerPrompts={phonePrompts} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(buddy.agent.id, profile, draft)} />
     ) : (
       <Empty what={`@${buddyLane} Buddy isn't running.`} action="" />
     );
@@ -1143,7 +1164,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                   teamIds={teamIds} nameOf={teamName} />
               </div>
             )}
-            {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
+            {shellV2 && (
+              <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>
+                {mockPhoneChat && bodyAgentId ? (
+                  <PhoneMockChatFrame active={activeTab === "Chat"} chatKey={bodyAgentId} trafficSlot={phoneTrafficSlot}>
+                    {body}
+                  </PhoneMockChatFrame>
+                ) : body}
+              </div>
+            )}
             {!shellV2 && shown !== "decide" && body}
           </PhoneProposalApprovalContext.Provider>
           {shellV2 && activeTab === "Try" && <ShellV2PhoneTry key={view?.team.id} project={view?.team.id} />}

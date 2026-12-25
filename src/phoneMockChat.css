@@ -1,0 +1,461 @@
+/* New-look phone chat (mirrors desktop .shell-v2-right-chat-panel.mock-win in shellV2Chat.css).
+   Strictly scoped to html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
+   so desktop and the old phone look are never affected. */
+
+/* On-screen keyboard open: shrink #root to visualViewport so composer, last reply, and tabs stay visible. */
+html[data-vibe="boring"][data-skin="final-mock"] #root[data-vv-open="true"]:has(> .phone-cockpit) {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--phone-vv-h, 100dvh);
+  transform: translateY(var(--phone-vv-top, 0px));
+}
+
+/* The compact composer's model picker already holds Provider, Model, Think, Mode and Switch provider. */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit:has(.phone-mock-chat) .phone-body > .phone-provider-bar {
+  display: none;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat {
+  --cockpit-chat-type: 14px;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  color: var(--text);
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat > .drawer,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat > .drawer > .drawer-shell {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  background: transparent;
+}
+
+/* ── Timeline bubbles, faces, names and timestamps ─────────────────────────── */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline {
+  display: flex;
+  flex-direction: column;
+  justify-content: safe flex-end;
+  gap: 14px;
+  padding: 12px 12px 8px;
+  min-height: 0;
+  background: transparent;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user {
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+  width: auto;
+  max-width: none;
+  margin: 0 0 0 42px;
+  padding: 9px 12px 11px;
+  border: 0;
+  border-radius: 0;
+  background: var(--panel-hi);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-assistant {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+  width: auto;
+  max-width: none;
+  min-height: 40px;
+  margin: 0;
+  padding: 0 0 0 50px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-assistant p {
+  margin: 0 0 6px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-assistant p:last-child {
+  margin-bottom: 0;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-assistant::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 40px;
+  height: 40px;
+  background: var(--boring-bust, url("/ui/busts/overlord.png")) 0 0 / 40px 40px no-repeat;
+  image-rendering: pixelated;
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-theme="light"] .phone-cockpit .phone-mock-chat .timeline .tl-assistant::before {
+  background-image: var(--boring-bust-light, url("/ui/busts/overlord-light.png"));
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .timeline .tl-assistant::before {
+  content: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .timeline .tl-assistant {
+  padding-left: 0;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-meta {
+  order: -1;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 3px;
+  font-family: "DotGothic16", monospace;
+  letter-spacing: 0.08em;
+  font-size: 15px;
+  font-weight: 400;
+  color: var(--text);
+  text-shadow: 0.5px 0 currentColor;
+  line-height: 1.25;
+  white-space: normal;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-meta > time {
+  letter-spacing: normal;
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  text-shadow: none;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .tl-ref-link.tl-icode {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--cyan-t);
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: currentColor;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline :is(.shell-v2-chat-tool, .tl-tool, .tl-reasoning, .tl-backstage) {
+  align-self: center;
+  width: 100%;
+  max-width: 100%;
+  margin-inline: auto;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline button.tl-tool[aria-expanded] {
+  align-self: center;
+  width: auto;
+  max-width: 100%;
+  gap: 5px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  justify-content: center;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-tool[aria-expanded] > .boring-toolgroup-summary {
+  white-space: normal;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-traffic {
+  align-items: flex-end;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-traffic > button {
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* ── Compact status row (context meter + Tools) ────────────────────────────── */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-right-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-right-prompts:not(:has(button)) {
+  display: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-right-traffic-slot {
+  margin-inline-start: auto;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-block-end: 4px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-status > .btn {
+  flex: none;
+  min-height: 26px;
+  margin-inline-start: auto;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: var(--panel-hi);
+  color: var(--mock-body);
+  font-size: 12px;
+  font-weight: 600;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-status > .btn::after {
+  content: "▸" / "";
+  margin-inline-start: 5px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-status > .btn[aria-expanded="true"]::after {
+  content: "▾" / "";
+}
+
+/* ── Compact docked Tools panel ────────────────────────────────────────────── */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .drawer-shell:has(> .chat-tools-panel[data-docked]) {
+  flex-direction: column;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .drawer-shell:has(> .chat-tools-panel[data-docked]) > :not(.chat-tools-panel) {
+  visibility: inherit;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .drawer-shell:has(> .chat-tools-panel[data-docked]) > .timeline-col {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+/* ── Compact composer well (matches desktop's single tidy box) ─────────────── */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat > .drawer > .composer {
+  flex: none;
+  gap: 4px;
+  padding: 4px 8px 6px;
+  border-top: 0;
+  background: transparent;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row {
+  container: phone-chat-row / inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  box-sizing: border-box;
+  border-style: solid;
+  border-width: 0;
+  border-radius: 0;
+  border-image: var(--mock-well-img) 16 / 16px repeat;
+  image-rendering: pixelated;
+  background: var(--bg);
+  padding: 8px 10px;
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .composer-row {
+  border-image: none;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > textarea {
+  flex: 1 0 100%;
+  min-width: 0;
+  min-height: 36px;
+  height: calc(1.4em + 6px);
+  max-height: 134px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 2px 0 4px;
+  resize: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  font-size: 16px;
+  line-height: 1.4;
+  outline: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > textarea::placeholder {
+  color: var(--muted);
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn) {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: auto;
+  min-width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 0;
+  background: var(--panel-hi);
+  color: var(--mock-body);
+  font-size: 13px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn):disabled {
+  color: var(--muted);
+  opacity: 0.6;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row .composer-interrupt-label {
+  display: none;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .shell-v2-chat-config-toggle {
+  display: flex;
+  flex: 1 1 56px;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: max-content;
+  min-height: 32px;
+  margin-inline: 0 auto;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: start;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .shell-v2-chat-config-toggle > span {
+  flex: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .shell-v2-chat-config-toggle > .shell-v2-chat-config-model {
+  flex: 0 1 auto;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .shell-v2-chat-dictate {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .shell-v2-chat-dictate > svg {
+  display: block;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .shell-v2-chat-dictate > span {
+  display: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .shell-v2-chat-dictate:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  background: var(--violet);
+  color: var(--mock-ink);
+}
+
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send {
+  flex: none;
+  margin-left: 0;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 14px 3px 12px;
+  border-style: solid;
+  border-width: 0;
+  border-radius: 0;
+  border-image: var(--mock-b1-img) 8 fill / 8px repeat;
+  image-rendering: pixelated;
+  background: none;
+  color: var(--mock-ink-btn);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:disabled {
+  opacity: 1;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:hover:not(:disabled) {
+  border-image-source: var(--mock-b1-hover-img);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:active:not(:disabled) {
+  border-image-source: var(--mock-b1-active-img);
+  transform: translate(1px, 1px);
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send {
+  border-image: none;
+  border: 1px solid var(--cyan-fill);
+  background: var(--cyan-fill);
+  color: var(--on-cyan-fill);
+}
+
+/* Narrow phone widths (360px): keep all busy controls, model picker and Queue on one tidy row. */
+@container phone-chat-row (max-width: 340px) {
+  html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn, .shell-v2-chat-dictate) {
+    min-width: 28px;
+    padding-inline: 5px;
+  }
+  html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send {
+    padding-inline: 10px 12px;
+  }
+}
+
+/* Photo thumbnails sit compactly above the well. */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 2px 4px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumb {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 68px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--panel-hi);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumb > img {
+  width: 100%;
+  height: 48px;
+  object-fit: cover;
+  display: block;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumb > .thumb-x,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumb > .composer-thumb-remove {
+  position: absolute;
+  top: -8px;
+  right: -8px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  line-height: 1;
+}
+
+/* Dictation / attach notices stay readable above the box without covering the messages. */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer > .chip.warn {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 0;
+}
