@@ -709,7 +709,7 @@ test("phone Back handles allow rules, apply to promise, and chat file actions vi
     } finally { await context.close(); }
   }
 
-  // 2. Apply to Promise sheet (opened from assistant message Apply to Promise button).
+  // 2. Apply to Promise sheet (opened from assistant message header ⋯ bottom sheet).
   {
     const { context, page, errors } = await openPhone("?team=vibesquad", { initScript: makeRunnerInit(false), setupRoutes: runnerRoutes });
     try {
@@ -717,10 +717,10 @@ test("phone Back handles allow rules, apply to promise, and chat file actions vi
       const riffUrl = page.url();
       const assistantMsg = page.locator(".tl-assistant").first();
       await assistantMsg.waitFor();
-      await assistantMsg.tap();
-      const applyBtn = assistantMsg.getByRole("button", { name: "Apply to Promise" });
-      await applyBtn.waitFor();
-      await applyBtn.tap();
+      await assistantMsg.getByTestId("tl-msg-menu-btn").tap();
+      const msgSheet = page.getByTestId("tl-msg-menu-sheet");
+      await msgSheet.waitFor();
+      await msgSheet.getByRole("button", { name: "Apply to Promise" }).tap();
       const sheet = page.locator("dialog.promise-sheet");
       await sheet.waitFor();
 
@@ -728,7 +728,9 @@ test("phone Back handles allow rules, apply to promise, and chat file actions vi
       await sheet.waitFor({ state: "detached" });
       assert.equal(page.url(), riffUrl, "Back closes ApplyToPromiseSheet and stays on page");
 
-      await applyBtn.tap();
+      await assistantMsg.getByTestId("tl-msg-menu-btn").tap();
+      await msgSheet.waitFor();
+      await msgSheet.getByRole("button", { name: "Apply to Promise" }).tap();
       await sheet.waitFor();
       await sheet.getByRole("button", { name: "Cancel" }).tap();
       await sheet.waitFor({ state: "detached" });
@@ -907,7 +909,7 @@ test("phone Back handles new phone chat layers in Overlord and worker chats (Com
   };
   const timelineEntries = [
     { timestamp: "2026-12-25T15:00:00.000Z", seqStart: 0, seqEnd: 0, item: { type: "user_message", text: "Hello from phone" } },
-    { timestamp: "2026-12-25T15:00:05.000Z", seqStart: 1, seqEnd: 1, item: { type: "assistant_message", text: "Reply ready for long-press menu." } },
+    { timestamp: "2026-12-25T15:00:05.000Z", seqStart: 1, seqEnd: 1, item: { type: "assistant_message", text: "Reply ready for file menu on `docs/example.md`." } },
   ];
   const initScript = `
     try { localStorage.setItem("vs.firstRunDone", "1"); } catch {}
@@ -928,6 +930,15 @@ test("phone Back handles new phone chat layers in Overlord and worker chats (Com
     await p.route("**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false } }));
     await p.route("**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } }));
     await p.route(/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: timelineEntries, hasOlder: false } }));
+    await p.route("**/__vibesquad/fs/resolve?*", (r) => {
+      const name = new URL(r.request().url()).searchParams.get("name");
+      return r.fulfill({ json: { ok: true, cwd: CWD, path: name === "docs/example.md" ? "docs/example.md" : null } });
+    });
+    await p.route("**/__vibesquad/fs/read?*", (r) => r.fulfill({
+      status: 200,
+      body: "# Example\n\nPhone test file.\n",
+      headers: { "content-type": "text/markdown", "x-vs-size": "29", "x-vs-modified": new Date().toISOString() },
+    }));
     await p.route("**/__vibesquad/log*", (r) => r.fulfill({ json: [] }));
   };
   const seedDraftAndPhoto = async (page, text) => {
@@ -946,11 +957,13 @@ test("phone Back handles new phone chat layers in Overlord and worker chats (Com
     assert.equal(await page.locator(".phone-mock-chat .composer-thumb").count(), 1, `${label}: photo survived`);
   };
   const openCtxOnReply = async (page) => {
-    const msg = page.locator(".phone-mock-chat .tl-assistant").first();
-    await msg.waitFor();
-    await msg.scrollIntoViewIfNeeded();
-    const box = await msg.boundingBox();
-    await msg.dispatchEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 });
+    // Plain message text leaves contextmenu unhandled on phone so native press-and-hold selection works;
+    // file links inside replies still open ContextMenuHost.
+    const docLink = page.locator(".phone-mock-chat .tl-assistant .tl-file-link", { hasText: "docs/example.md" }).first();
+    await docLink.waitFor();
+    await docLink.scrollIntoViewIfNeeded();
+    const box = await docLink.boundingBox();
+    await docLink.dispatchEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 });
     const menu = page.getByTestId("custom-context-menu");
     await menu.waitFor();
     return menu;

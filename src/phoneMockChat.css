@@ -117,7 +117,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin: 0 0 3px;
+  min-height: 28px;
+  margin: 0 0 4px;
   font-family: "DotGothic16", monospace;
   letter-spacing: 0.08em;
   font-size: 15px;
