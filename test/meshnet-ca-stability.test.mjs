@@ -1493,6 +1493,73 @@ describe("idea-3775 round 4: unreadable backups, crash-safe replace log, missing
     assert.equal(opensslVerify().status, 0);
   });
 
+  test("L2: meta.json rewrite after logCaReplaced and flushPendingReplaceLog uses temp file + rename and cleans leftovers", () => {
+    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
+    const renames = [];
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      // Post-logCaReplaced rewrite during LAN rotation uses meta.json.restore-tmp -> meta.json
+      auth.ensureTls(
+        { meshnetIp: "", meshnetHost: "", lanIp: LAN_B },
+        {
+          renameFn: (from, to) => {
+            renames.push({ from, to });
+            return renameSync(from, to);
+          },
+        },
+      );
+    } finally {
+      console.warn = origWarn;
+    }
+    const metaRewrite = renames.find((r) => r.from.endsWith("meta.json.restore-tmp") && r.to.endsWith("meta.json"));
+    assert.ok(metaRewrite, `expected atomic meta.json rename after logCaReplaced, got ${JSON.stringify(renames.slice(-4))}`);
+    assert.equal(existsSync(tls("meta.json.restore-tmp")), false, "no temp file left after rename");
+    assert.equal(meta().pendingReplaceLog, undefined);
+
+    // Fail during flushPendingReplaceLog rename: temp file cleaned up, meta.json stays intact valid JSON.
+    const metaWithPending = {
+      ...meta(),
+      pendingReplaceLog: "simulated interrupted replace",
+      pendingReplaceCaSha256: caSha256(),
+    };
+    writeFileSync(tls("meta.json"), JSON.stringify(metaWithPending));
+    const flushRenames = [];
+    assert.throws(
+      () =>
+        auth.ensureTls(
+          { meshnetIp: "", meshnetHost: "", lanIp: LAN_B },
+          {
+            renameFn: (from, to) => {
+              flushRenames.push({ from, to });
+              if (from.endsWith("meta.json.restore-tmp")) throw new Error("simulated meta rename failure");
+              return renameSync(from, to);
+            },
+          },
+        ),
+      /simulated meta rename failure/,
+    );
+    assert.ok(
+      flushRenames.some((r) => r.from.endsWith("meta.json.restore-tmp") && r.to.endsWith("meta.json")),
+      "expected flushPendingReplaceLog to rename meta.json.restore-tmp -> meta.json",
+    );
+    assert.equal(existsSync(tls("meta.json.restore-tmp")), false, "failed flush cleans up temp file");
+    assert.equal(meta().pendingReplaceLog, "simulated interrupted replace", "existing meta.json kept intact on rename failure");
+
+    // Leftover meta.json.restore-tmp is cleaned up on the next start and pending log flushes atomically.
+    writeFileSync(tls("meta.json.restore-tmp"), '{"partial":');
+    const warns = [];
+    console.warn = (...a) => warns.push(a.join(" "));
+    try {
+      auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_B });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(existsSync(tls("meta.json.restore-tmp")), false, "leftover meta.json.restore-tmp removed at next start");
+    assert.equal(meta().pendingReplaceLog, undefined, "pending replace log cleared on recovery");
+    assert.equal(warns.filter((w) => /simulated interrupted replace/.test(w)).length, 1);
+  });
+
   test("M1: damaged or empty server.crt (and zeroed CA+leaf) still restores backup on first start", () => {
     const hashRaw = (p) => createHash("sha256").update(new X509Certificate(readFileSync(p)).raw).digest("hex");
     for (const variant of ["garbage-leaf", "empty-leaf", "zeroed-ca-and-leaf"]) {

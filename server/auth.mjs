@@ -475,6 +475,21 @@ function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync) {
   }
 }
 
+function writeMetaAtomic(metaPath, value, renameFn = renameSync) {
+  const tmpPath = `${metaPath}.restore-tmp`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(value));
+    // On Windows, renaming over an existing file can fail; remove only after the temp write succeeded.
+    if (process.platform === "win32" && tlsFileExists(metaPath, resolve(metaPath, ".."))) rmSync(metaPath, { force: true });
+    renameFn(tmpPath, metaPath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {}
+    throw err;
+  }
+}
+
 function listLeftoverEntries(dir) {
   let entries;
   try {
@@ -546,7 +561,7 @@ function readRawTlsMeta(metaPath, errDir) {
   }
 }
 
-function flushPendingReplaceLog(metaPath, errDir, liveCaFp, loggedFps) {
+function flushPendingReplaceLog(metaPath, errDir, liveCaFp, loggedFps, renameFn = renameSync) {
   const m = readRawTlsMeta(metaPath, errDir);
   const val = m.value;
   if (!val || typeof val.pendingReplaceLog !== "string" || !val.pendingReplaceLog) return false;
@@ -559,7 +574,7 @@ function flushPendingReplaceLog(metaPath, errDir, liveCaFp, loggedFps) {
   const cleaned = { ...val };
   delete cleaned.pendingReplaceLog;
   delete cleaned.pendingReplaceCaSha256;
-  writeFileSync(metaPath, JSON.stringify(cleaned));
+  writeMetaAtomic(metaPath, cleaned, renameFn);
   return true;
 }
 
@@ -600,7 +615,7 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
     const liveCa = checkCertKeyPair(join(dir, "ca.crt"), join(dir, "ca.key"));
     if (liveCa.status === "unreadable") throw unreadableTlsError(dir, liveCa.code);
     if (liveCa.status === "ok") {
-      flushPendingReplaceLog(join(dir, "meta.json"), dir, sha256Hex(liveCa.cert.raw), new Set());
+      flushPendingReplaceLog(join(dir, "meta.json"), dir, sha256Hex(liveCa.cert.raw), new Set(), renameFn);
     }
     return false;
   }
@@ -666,9 +681,9 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
   if (finalLive.ca.status === "ok") {
     const liveCaFp = sha256Hex(finalLive.ca.cert.raw);
     const loggedFps = new Set();
-    flushPendingReplaceLog(join(dir, "meta.json"), dir, liveCaFp, loggedFps);
+    flushPendingReplaceLog(join(dir, "meta.json"), dir, liveCaFp, loggedFps, renameFn);
     for (const stage of stages) {
-      flushPendingReplaceLog(join(stage.path, "meta.json"), stage.path, liveCaFp, loggedFps);
+      flushPendingReplaceLog(join(stage.path, "meta.json"), stage.path, liveCaFp, loggedFps, renameFn);
     }
   }
   if (finalLive.complete) {
@@ -1131,7 +1146,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
         metaDirty = false;
         if (rotateReason) {
           logCaReplaced(rotateReason);
-          writeFileSync(metaFile, JSON.stringify(meta));
+          writeMetaAtomic(metaFile, meta, renameFn);
         }
       } else {
         const leafPair = checkCertKeyPair(f("server.crt"), f("server.key"));
