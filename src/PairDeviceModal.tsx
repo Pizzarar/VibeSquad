@@ -575,33 +575,6 @@ export function PairDeviceModal({
           </div>
         </div>
 
-        {androidApkAvailable && apkUrl && !isPlaytestRole && (
-          <div className="preview" style={{ marginBottom: 0 }} data-testid="android-apk-card">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-              <div>
-                <div className="field-label">🤖 ANDROID APP (direct install · {isLan ? "HOME LAN" : "MESHNET"})</div>
-                <div className="muted small" style={{ marginTop: 2 }}>
-                  Install the app, then scan with the in-app Scan (not the phone camera). Direct HTTPS link: <code>{apkUrl}</code>
-                </div>
-                <ArtifactSha label="APK" sha={apkSha} testId="android-apk-sha256" />
-              </div>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                <a
-                  className="btn ok small"
-                  data-testid="download-android-apk"
-                  href={apkUrl}
-                  download="VibeSquad.apk"
-                >
-                  ⬇ Download VibeSquad.apk (Android)
-                </a>
-                <button type="button" className="btn ghost small" onClick={() => copyText("apk", apkUrl)}>
-                  {copied === "apk" ? "✓ Copied APK URL" : "Copy APK URL"}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
         <div className="preview" style={{ marginBottom: 0 }} data-testid="pair-role-select">
           <div className="field-label">DEVICE ACCESS ROLE</div>
           <div className="muted small" style={{ marginTop: 2 }}>Choose what this device can open.</div>
@@ -729,188 +702,255 @@ export function PairDeviceModal({
         )}
 
         {!isPlaytestRole && (
-        <div className={isOwnerRole || (pair?.relay?.link && remainingSec > 0) ? "na-grid" : undefined} style={isOwnerRole || (pair?.relay?.link && remainingSec > 0) ? undefined : { display: "flex", flexDirection: "column", gap: 10 }}>
-          <div className="na-col" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div className="preview" style={{ marginBottom: 0 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <span className="field-label">
-                  PHONE — SCAN QR TO PAIR ({isLan ? `HOME LAN ${lanIp}` : "MESHNET"})
-                </span>
-                {!isLan && (
-                  <div className="seg">
-                    <button className={!effectiveIpMode ? "on" : ""} onClick={() => setUseIpMode(false)}>
-                      Meshnet Host
-                    </button>
-                    <button className={effectiveIpMode ? "on" : ""} onClick={() => setUseIpMode(true)}>
-                      Meshnet IP
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {pair && remainingSec > 0 && activePairUrl ? (
-                <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
-                  <div
-                    style={{ width: 148, height: 148, flex: "none", background: "#fff", padding: 4, border: "2px solid var(--cyan)" }}
-                    dangerouslySetInnerHTML={{ __html: activeQrSvg }}
-                  />
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0, flex: 1 }}>
-                    <div className="small">
-                      Expires in{" "}
-                      <b style={{ color: remainingSec < 60 ? "var(--pink-t)" : "var(--cyan-t)" }}>
-                        {mins}:{String(secs).padStart(2, "0")}
-                      </b>
-                    </div>
-                    <div className="field-label">DIRECT PAIRING LINK ({isLan ? "HOME LAN" : "MESHNET"})</div>
-                    <a
-                      href={activePairUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ color: "var(--cyan-t)", wordBreak: "break-all", fontSize: 11 }}
-                      data-testid="active-pair-url"
-                    >
-                      {activePairUrl}
-                    </a>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 2 }}>
-                      <button className="btn ok small" onClick={() => copyText("pair", activePairUrl)}>
-                        {copied === "pair" ? "✓ Copied Link" : "Copy Pairing Link"}
-                      </button>
-                      <button className="btn ghost small" disabled={busy || testerBlocked} onClick={mintCurrent}>
-                        {busy ? "Generating…" : "↻ New QR Code"}
-                      </button>
-                    </div>
-                  </div>
+        <div className="pair-phone-stack">
+          <div className="preview pair-phone-card" data-testid="pair-phone-card">
+            <div className="pair-phone-head">
+              <div>
+                <div className="field-label pair-phone-kicker">
+                  PHONE APP — NO CERTIFICATE NEEDED ({isLan ? `HOME LAN ${lanIp}` : "MESHNET"})
                 </div>
-              ) : (
-                <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                  <span className="muted small">
-                    {busy
-                      ? "Generating one-time pairing code…"
-                      : isTesterRole && !pair
-                        ? "Pick at least one project, then create a tester invite."
-                        : pair && remainingSec > 0 && !activePairUrl
-                          ? "No LAN or Meshnet address available for pairing."
-                          : "Pairing code expired or unavailable."}
-                  </span>
-                  <button className="btn ok small" data-testid={isTesterRole && !pair ? "pair-generate" : undefined} disabled={busy || testerBlocked} onClick={mintCurrent}>
-                    {isTesterRole && !pair ? "Create tester invite" : "↻ New QR Code"}
+                <div className="muted small pair-phone-lead" data-testid="pair-no-cert-note">
+                  The VibeSquad app needs no security certificate — it checks this computer&apos;s security code automatically when you scan the QR code.
+                </div>
+              </div>
+              {!isLan && (
+                <div className="seg">
+                  <button className={!effectiveIpMode ? "on" : ""} onClick={() => setUseIpMode(false)}>
+                    Meshnet Host
+                  </button>
+                  <button className={effectiveIpMode ? "on" : ""} onClick={() => setUseIpMode(true)}>
+                    Meshnet IP
                   </button>
                 </div>
               )}
             </div>
-          </div>
 
-          <div className="na-col" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {pair?.relay?.link && remainingSec > 0 && (
-              <div className="preview pair-relay-card" data-testid="relay-pair-card">
-                <div className="field-label">RELAY PAIRING LINK (AWAY FROM LAN &amp; MESHNET · END-TO-END ENCRYPTED)</div>
-                <div className="muted small pair-relay-help">
-                  For the VibeSquad app on your phone, away from home Wi-Fi and Meshnet. Same one-time code; it never reaches a server log.
-                </div>
-                <div className="pair-relay-row">
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "center" }}>
-                    <div className="pair-relay-qr" dangerouslySetInnerHTML={{ __html: pair.relay.qrSvg }} />
-                    <span className="muted small" data-testid="relay-qr-caption">
-                      Scan with the VibeSquad app
-                    </span>
-                  </div>
-                  <div className="pair-relay-body">
-                    <span className={`pair-relay-state${pair.relay.connected ? "" : " off"}`} data-testid="relay-pair-state">
-                      {pair.relay.connected ? "● relay connected" : "○ relay not connected yet (link works once it is)"}
-                    </span>
-                    <span className="muted small">via {pair.relay.endpoint}</span>
-                    <code className="small pair-relay-link" data-testid="relay-pair-link">
-                      {pair.relay.link}
-                    </code>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      <button className="btn ghost small" data-testid="relay-app-copy" onClick={() => copyText("relay", pair.relay!.link)}>
-                        {copied === "relay" ? "✓ Copied App Link" : copied === "!relay" ? "Couldn't copy: select the link above" : "Copy App Link (phone)"}
-                      </button>
+            <ol className="pair-phone-steps" data-testid="pair-phone-steps">
+              <li className="pair-phone-step" data-testid="pair-step-install">
+                <div className="pair-phone-step-title">Install the app</div>
+                {androidApkAvailable && apkUrl ? (
+                  <div className="pair-phone-step-box" data-testid="android-apk-card">
+                    <div className="pair-phone-apk-row">
+                      <div className="pair-phone-apk-copy">
+                        <div className="muted small">
+                          Direct HTTPS link ({isLan ? "Home LAN" : "Meshnet"}): <code>{apkUrl}</code>
+                        </div>
+                        <div className="muted small pair-phone-browser-note">
+                          Your phone&apos;s browser may warn once on the first download because this computer uses its own certificate. Verify the file check code below if unsure.
+                        </div>
+                        <ArtifactSha label="APK" sha={apkSha} testId="android-apk-sha256" />
+                      </div>
+                      <div className="pair-phone-apk-actions">
+                        <a
+                          className="btn ok small"
+                          data-testid="download-android-apk"
+                          href={apkUrl}
+                          download="VibeSquad.apk"
+                        >
+                          ⬇ Download VibeSquad.apk (Android)
+                        </a>
+                        <button type="button" className="btn ghost small" onClick={() => copyText("apk", apkUrl)}>
+                          {copied === "apk" ? "✓ Copied APK URL" : "Copy APK URL"}
+                        </button>
+                      </div>
                     </div>
-                    {pair.relay.browserLink && (
-                      <div data-testid="relay-browser-card" style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-                        <span className="field-label">OPEN ON ANOTHER COMPUTER (ANY BROWSER, NO APP)</span>
-                        <span className="muted small">Open on another computer: paste into any browser, no app needed. Same one-time code.</span>
-                        <code className="small pair-relay-link" data-testid="relay-browser-link">
-                          {pair.relay.browserLink}
-                        </code>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          <button className="btn ok small" data-testid="relay-browser-copy" onClick={() => copyText("relay-browser", pair.relay!.browserLink!)}>
-                            {copied === "relay-browser" ? "✓ Copied Computer Link" : copied === "!relay-browser" ? "Couldn't copy: select the link above" : "Copy Computer Link"}
+                  </div>
+                ) : (
+                  <div className="pair-phone-step-box muted small" data-testid="android-apk-missing">
+                    No Android app build is available yet on this computer. Build one first, then reopen this window to download it.
+                  </div>
+                )}
+              </li>
+
+              <li className="pair-phone-step" data-testid="pair-step-scan">
+                <div className="pair-phone-step-title">Scan the code in the app</div>
+                <div className="pair-phone-step-box">
+                  <div className="field-label">
+                    PHONE — SCAN QR TO PAIR ({isLan ? `HOME LAN ${lanIp}` : "MESHNET"})
+                  </div>
+                  <div className="muted small" style={{ marginTop: 2 }}>
+                    Open VibeSquad on your phone and scan with the in-app Scan (not the phone camera).
+                  </div>
+
+                  {pair && remainingSec > 0 && activePairUrl ? (
+                    <div className="pair-phone-qr-row">
+                      <div
+                        className="pair-phone-qr"
+                        dangerouslySetInnerHTML={{ __html: activeQrSvg }}
+                      />
+                      <div className="pair-phone-qr-meta">
+                        <div className="small">
+                          Expires in{" "}
+                          <b style={{ color: remainingSec < 60 ? "var(--pink-t)" : "var(--cyan-t)" }}>
+                            {mins}:{String(secs).padStart(2, "0")}
+                          </b>
+                        </div>
+                        <div className="field-label">DIRECT PAIRING LINK ({isLan ? "HOME LAN" : "MESHNET"})</div>
+                        <a
+                          href={activePairUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ color: "var(--cyan-t)", wordBreak: "break-all", fontSize: 11 }}
+                          data-testid="active-pair-url"
+                        >
+                          {activePairUrl}
+                        </a>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 2 }}>
+                          <button className="btn ok small" onClick={() => copyText("pair", activePairUrl)}>
+                            {copied === "pair" ? "✓ Copied Link" : "Copy Pairing Link"}
+                          </button>
+                          <button className="btn ghost small" disabled={busy || testerBlocked} onClick={mintCurrent}>
+                            {busy ? "Generating…" : "↻ New QR Code"}
                           </button>
                         </div>
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  ) : (
+                    <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                      <span className="muted small">
+                        {busy
+                          ? "Generating one-time pairing code…"
+                          : isTesterRole && !pair
+                            ? "Pick at least one project, then create a tester invite."
+                            : pair && remainingSec > 0 && !activePairUrl
+                              ? "No LAN or Meshnet address available for pairing."
+                              : "Pairing code expired or unavailable."}
+                      </span>
+                      <button className="btn ok small" data-testid={isTesterRole && !pair ? "pair-generate" : undefined} disabled={busy || testerBlocked} onClick={mintCurrent}>
+                        {isTesterRole && !pair ? "Create tester invite" : "↻ New QR Code"}
+                      </button>
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
-            {isOwnerRole && <div className="preview" style={{ marginBottom: 0 }}>
-              <div className="field-label">BROWSER OR iPHONE — TRUST THIS COMPUTER FIRST (ONE-TIME)</div>
-              <div className="muted small" style={{ margin: "4px 0 8px" }}>
-                On {isLan ? "Home LAN" : "Meshnet"}, download the security certificate first so your browser trusts VibeSquad. App installers always download securely. If you installed an older certificate before LAN mode, install it again once.
-              </div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 8 }}>
-                <a className="btn ok small" href="/ca.crt" download="vibesquad-ca.crt">
-                  ⬇ Download security certificate
-                </a>
-                <a className="btn ghost small" href={caUrl} target="_blank" rel="noreferrer" data-testid="ca-http-link">
-                  {caUrl}
-                </a>
-                <button className="btn ghost small" onClick={() => copyText("ca", caUrl)}>
-                  {copied === "ca" ? "✓ Copied" : "Copy URL"}
-                </button>
-              </div>
+              </li>
 
-              <div className="field-label">SECURITY CODE</div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
+              <li className="pair-phone-step" data-testid="pair-step-pair">
+                <div className="pair-phone-step-title">Tap Pair</div>
+                <div className="muted small">Tap Pair on your phone to finish connecting.</div>
+              </li>
+            </ol>
+
+            {isOwnerRole && (
+              <div className="pair-fp-row" data-testid="pair-security-code">
+                <span className="field-label">SECURITY CODE</span>
                 <code style={{ color: "var(--cyan-t)", fontWeight: 700 }}>{fp?.short ?? "generating…"}</code>
                 {fp?.full && (
-                  <button className="btn ghost small" onClick={() => setShowFullFp((v) => !v)}>
+                  <button type="button" className="btn ghost small" onClick={() => setShowFullFp((v) => !v)}>
                     {showFullFp ? "Hide full code" : "Show full code"}
                   </button>
                 )}
-              </div>
-              {showFullFp && fp?.full && (
-                <div style={{ marginTop: 4, wordBreak: "break-all" }}>
-                  <code className="small">{fp.full}</code>
-                </div>
-              )}
-
-              <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
-                <button className="btn ghost small" onClick={() => setShowWinHelp((v) => !v)}>
-                  {showWinHelp ? "▾" : "▸"} Windows browser install steps (not needed for Desktop App)
-                </button>
-                {showWinHelp && (
-                  <div style={{ padding: "6px 8px", background: "var(--navy)", border: "1px solid var(--line)" }}>
-                    <div className="muted small">PowerShell (CurrentUser Root store, no admin prompt needed):</div>
-                    <pre style={{ margin: "4px 0", whiteSpace: "pre-wrap", wordBreak: "break-all", fontSize: 11, color: "var(--cyan-t)" }}>
-                      {psCmd}
-                    </pre>
-                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                      <button className="btn ghost small" onClick={() => copyText("ps", psCmd)}>
-                        {copied === "ps" ? "✓ Copied PowerShell" : "Copy PowerShell"}
-                      </button>
-                      <span className="muted small">
-                        or <code>certutil -user -addstore Root vibesquad-ca.crt</code>
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                <button className="btn ghost small" onClick={() => setShowAndroidHelp((v) => !v)}>
-                  {showAndroidHelp ? "▾" : "▸"} Android / iPhone install steps ({isLan ? "Home LAN" : "Meshnet"})
-                </button>
-                {showAndroidHelp && (
-                  <div className="muted small" style={{ padding: "6px 8px", background: "var(--navy)", border: "1px solid var(--line)" }}>
-                    1. On your phone connected to {isLan ? "Home Wi-Fi" : "NordVPN Meshnet"}, open <code>{caUrl}</code> in Chrome/Safari to download <code>vibesquad-ca.crt</code>.<br />
-                    2. <b>Android:</b> Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate (Tap &ldquo;Install anyway&rdquo;).<br />
-                    3. Verify the SHA-256 fingerprint starts with <code>{fp?.short ?? ""}</code>, then scan the pairing QR code above!
-                  </div>
+                {showFullFp && fp?.full && (
+                  <code className="small" style={{ wordBreak: "break-all", flexBasis: "100%" }}>{fp.full}</code>
                 )}
               </div>
-            </div>}
+            )}
           </div>
+
+          {pair?.relay?.link && remainingSec > 0 && (
+            <div className="preview pair-relay-card" data-testid="relay-pair-card">
+              <div className="field-label">RELAY PAIRING LINK (AWAY FROM LAN &amp; MESHNET · END-TO-END ENCRYPTED)</div>
+              <div className="muted small pair-relay-help">
+                For the VibeSquad app on your phone, away from home Wi-Fi and Meshnet. Same one-time code; it never reaches a server log.
+              </div>
+              <div className="pair-relay-row">
+                <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "center" }}>
+                  <div className="pair-relay-qr" dangerouslySetInnerHTML={{ __html: pair.relay.qrSvg }} />
+                  <span className="muted small" data-testid="relay-qr-caption">
+                    Scan with the VibeSquad app
+                  </span>
+                </div>
+                <div className="pair-relay-body">
+                  <span className={`pair-relay-state${pair.relay.connected ? "" : " off"}`} data-testid="relay-pair-state">
+                    {pair.relay.connected ? "● relay connected" : "○ relay not connected yet (link works once it is)"}
+                  </span>
+                  <span className="muted small">via {pair.relay.endpoint}</span>
+                  <code className="small pair-relay-link" data-testid="relay-pair-link">
+                    {pair.relay.link}
+                  </code>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button className="btn ghost small" data-testid="relay-app-copy" onClick={() => copyText("relay", pair.relay!.link)}>
+                      {copied === "relay" ? "✓ Copied App Link" : copied === "!relay" ? "Couldn't copy: select the link above" : "Copy App Link (phone)"}
+                    </button>
+                  </div>
+                  {pair.relay.browserLink && (
+                    <div data-testid="relay-browser-card" style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                      <span className="field-label">OPEN ON ANOTHER COMPUTER (ANY BROWSER, NO APP)</span>
+                      <span className="muted small">Open on another computer: paste into any browser, no app needed. Same one-time code.</span>
+                      <code className="small pair-relay-link" data-testid="relay-browser-link">
+                        {pair.relay.browserLink}
+                      </code>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <button className="btn ok small" data-testid="relay-browser-copy" onClick={() => copyText("relay-browser", pair.relay!.browserLink!)}>
+                          {copied === "relay-browser" ? "✓ Copied Computer Link" : copied === "!relay-browser" ? "Couldn't copy: select the link above" : "Copy Computer Link"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isOwnerRole && (
+            <details className="preview pair-browser-details" data-testid="pair-browser-details">
+              <summary className="pair-browser-summary" data-testid="pair-browser-toggle">
+                Use a browser instead
+              </summary>
+              <div className="pair-browser-body" data-testid="pair-browser-body">
+                <div className="field-label">BROWSER OR iPHONE — TRUST THIS COMPUTER FIRST (ONE-TIME)</div>
+                <div className="muted small" style={{ margin: "4px 0 8px" }}>
+                  On {isLan ? "Home LAN" : "Meshnet"}, download the security certificate first so your browser trusts VibeSquad. App installers always download securely. If you installed an older certificate before LAN mode, install it again once.
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 8 }}>
+                  <a className="btn ok small" href="/ca.crt" download="vibesquad-ca.crt">
+                    ⬇ Download security certificate
+                  </a>
+                  <a className="btn ghost small" href={caUrl} target="_blank" rel="noreferrer" data-testid="ca-http-link">
+                    {caUrl}
+                  </a>
+                  <button type="button" className="btn ghost small" onClick={() => copyText("ca", caUrl)}>
+                    {copied === "ca" ? "✓ Copied" : "Copy URL"}
+                  </button>
+                </div>
+                <div className="muted small" style={{ marginBottom: 8 }}>
+                  Verify the certificate matches the security code above (<code>{fp?.short ?? "generating…"}</code>).
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <button type="button" className="btn ghost small" onClick={() => setShowWinHelp((v) => !v)}>
+                    {showWinHelp ? "▾" : "▸"} Windows browser install steps (not needed for Desktop App)
+                  </button>
+                  {showWinHelp && (
+                    <div style={{ padding: "6px 8px", background: "var(--navy)", border: "1px solid var(--line)" }}>
+                      <div className="muted small">PowerShell (CurrentUser Root store, no admin prompt needed):</div>
+                      <pre style={{ margin: "4px 0", whiteSpace: "pre-wrap", wordBreak: "break-all", fontSize: 11, color: "var(--cyan-t)" }}>
+                        {psCmd}
+                      </pre>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <button type="button" className="btn ghost small" onClick={() => copyText("ps", psCmd)}>
+                          {copied === "ps" ? "✓ Copied PowerShell" : "Copy PowerShell"}
+                        </button>
+                        <span className="muted small">
+                          or <code>certutil -user -addstore Root vibesquad-ca.crt</code>
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  <button type="button" className="btn ghost small" onClick={() => setShowAndroidHelp((v) => !v)}>
+                    {showAndroidHelp ? "▾" : "▸"} Android / iPhone install steps ({isLan ? "Home LAN" : "Meshnet"})
+                  </button>
+                  {showAndroidHelp && (
+                    <div className="muted small" style={{ padding: "6px 8px", background: "var(--navy)", border: "1px solid var(--line)" }}>
+                      1. On your phone connected to {isLan ? "Home Wi-Fi" : "NordVPN Meshnet"}, open <code>{caUrl}</code> in Chrome/Safari to download <code>vibesquad-ca.crt</code>.<br />
+                      2. <b>Android:</b> Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate (Tap &ldquo;Install anyway&rdquo;).<br />
+                      3. Verify the SHA-256 fingerprint starts with <code>{fp?.short ?? ""}</code>, then scan the pairing QR code above!
+                    </div>
+                  )}
+                </div>
+              </div>
+            </details>
+          )}
         </div>
         )}
 

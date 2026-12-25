@@ -133,6 +133,242 @@
   }
 }
 
+.pair-phone-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pair-phone-card {
+  margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border: 1px solid var(--cyan);
+}
+
+.pair-phone-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pair-phone-kicker {
+  color: var(--cyan-t);
+}
+
+.pair-phone-lead {
+  margin-top: 3px;
+}
+
+.pair-phone-steps {
+  list-style: none;
+  counter-reset: pair-step;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pair-phone-step {
+  counter-increment: pair-step;
+  position: relative;
+  padding-left: 34px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pair-phone-step::before {
+  content: counter(pair-step);
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--cyan-fill, var(--cyan));
+  color: var(--on-cyan-fill, var(--on-pastel, #07040f));
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.pair-phone-step-title {
+  font-weight: 700;
+  font-size: 13px;
+  line-height: 24px;
+  color: var(--text);
+}
+
+.pair-phone-step-box {
+  background: var(--navy);
+  border: 1px solid var(--line);
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.pair-phone-apk-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.pair-phone-apk-copy {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.pair-phone-browser-note {
+  margin-top: 4px;
+}
+
+.pair-phone-apk-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.pair-phone-qr-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.pair-phone-qr {
+  width: 148px;
+  height: 148px;
+  flex: none;
+  background: #fff;
+  padding: 4px;
+  border: 2px solid var(--cyan);
+}
+
+.pair-phone-qr svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.pair-phone-qr-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 190px;
+}
+
+.pair-fp-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.pair-browser-details {
+  margin-bottom: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.pair-browser-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  user-select: none;
+}
+
+.pair-browser-summary::-webkit-details-marker {
+  display: none;
+}
+
+.pair-browser-summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 12px;
+  flex: none;
+}
+
+.pair-browser-details[open] > .pair-browser-summary::before {
+  content: "▾";
+}
+
+.pair-browser-summary:hover {
+  background: color-mix(in srgb, var(--panel-hi, var(--panel)) 70%, transparent);
+}
+
+.pair-browser-summary:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+
+.pair-browser-body {
+  padding: 0 12px 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+html[data-skin="final-mock"] .pair-phone-card {
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--cyan) 35%, transparent);
+}
+
+html[data-skin="final-mock"] .pair-phone-step-box {
+  background: var(--well);
+  border-color: var(--line);
+}
+
+html[data-skin="final-mock"] .pair-phone-step::before {
+  border-radius: 4px;
+  background: var(--cyan);
+  color: var(--on-cyan-fill, var(--on-pastel, #07040f));
+}
+
+html[data-skin="final-mock"] .pair-browser-details {
+  background: color-mix(in srgb, var(--panel) 88%, var(--navy));
+}
+
+@media (max-width: 480px) {
+  .pair-phone-step {
+    padding-left: 30px;
+  }
+
+  .pair-phone-step::before {
+    width: 22px;
+    height: 22px;
+    font-size: 11px;
+  }
+
+  .pair-phone-step-box {
+    padding: 8px 10px;
+  }
+
+  .pair-phone-qr {
+    width: 136px;
+    height: 136px;
+  }
+}
+
 .pair-revoke-confirm {
   display: flex;
   flex-wrap: wrap;

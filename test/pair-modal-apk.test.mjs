@@ -96,7 +96,13 @@ describe("PairDeviceModal rendered APK download & gating", () => {
     assert.match(html, /href="https:\/\/192\.0\.2\.10:4180\/VibeSquad\.apk"/);
     assert.match(html, /download="VibeSquad\.apk"/);
     assert.match(html, /⬇ Download VibeSquad\.apk \(Android\)/);
-    assert.match(html, /Install the app, then scan with the in-app Scan \(not the phone camera\)\./);
+    assert.match(html, /The VibeSquad app needs no security certificate/);
+    assert.match(html, /Install the app/);
+    assert.match(html, /Scan the code in the app/);
+    assert.match(html, /Tap Pair/);
+    assert.match(html, /scan with the in-app Scan \(not the phone camera\)\./);
+    assert.match(html, /<details[^>]*data-testid="pair-browser-details"/);
+    assert.doesNotMatch(html, /<details[^>]*data-testid="pair-browser-details"[^>]*\bopen(?:=|\s|>)/);
     assert.doesNotMatch(html, /paseo|relay|#offer=/i);
   });
 
@@ -114,10 +120,12 @@ describe("PairDeviceModal rendered APK download & gating", () => {
     assert.doesNotMatch(html, />Hide full code</);
   });
 
-  test("hides the APK download card when androidApkAvailable=false", () => {
+  test("hides the APK download card when androidApkAvailable=false and shows a plain missing-APK note", () => {
     const html = renderModal(basePair({ androidApkAvailable: false }));
     assert.doesNotMatch(html, /data-testid="download-android-apk"/);
     assert.doesNotMatch(html, /data-testid="android-apk-card"/);
+    assert.match(html, /data-testid="android-apk-missing"/);
+    assert.match(html, /No Android app build is available yet on this computer\./);
   });
 
   test("hides APK link and QR/pairing link when meshnetHost, meshnetIp and lanIp are all empty", () => {
