@@ -103,8 +103,11 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
   const busy = phase === "waiting" || phase === "sending";
   const phoneConfirm = phoneApproval && controls.apply && !busy && !cut;
   const undo = <button type="button" className={`${plain ? "mock-b2" : "btn warn"} proposal-apply-undo`} data-testid="proposal-apply-undo" onClick={props.onUndo}>Undo</button>;
+  const waitTitle = proposal.title?.trim();
   const undoStatus = <p role="status" className="proposal-apply-wait" data-testid="proposal-apply-wait">
-    {plain ? <>Going ahead in {remainingSec}s.</> : <>Authorizing {proposal.id} r{proposal.revision} in {remainingSec}s.</>} Undo, or closing this tab, sends nothing.
+    {plain ? <>Going ahead in {remainingSec}s.</>
+      : phoneApproval ? <>Approving {waitTitle ? `“${waitTitle}”` : "this proposal"} in {remainingSec}s.</>
+        : <>Authorizing {proposal.id} r{proposal.revision} in {remainingSec}s.</>} Undo, or closing this tab, sends nothing.
   </p>;
   const toastHost = owner && waiting ? phoneApproval?.undoHost : null;
   const stateLabel = state === "authorized" ? `Authorized r${proposal.buildAuthorization?.revision ?? proposal.revision} ✓`
@@ -289,7 +292,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
         }
         if (result.ok) { setPhase("done"); try { await load(); } catch { /* keep the last view */ } return; }
         setPhase("error"); setError(result.error);
-        phoneApproval?.onSendError?.(item.proposal.title || item.proposal.id, result.error);
+        phoneApproval?.onSendError?.(item.proposal.title?.trim() || "this proposal", result.error);
         try { await load(); } catch { /* keep the last view */ }  // surfaces a stale revision as a diff
       },
     });

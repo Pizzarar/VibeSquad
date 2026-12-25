@@ -341,7 +341,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const needsPanelRef = useRef<HTMLDivElement>(null);
   const proposalBusyCountRef = useRef(0);
   const [proposalBusy, setProposalBusy] = useState(false);
-  const [decisionUndo, setDecisionUndo] = useState<{ text: string; canUndo: boolean } | null>(null);
+  const [decisionUndo, setDecisionUndo] = useState<{ text: string; head: string; answer: string; join: string; ask: string; multi: boolean; canUndo: boolean } | null>(null);
   const [parkedApprovalError, setParkedApprovalError] = useState<{ label: string; error: string } | null>(null);
   const activeTabRef = useRef<ShellV2PhoneTab>("Home");
   const onProposalBusyChange = useCallback((active: boolean) => {
@@ -719,7 +719,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       return;
     }
     const active = typeof document !== "undefined" ? document.activeElement : null;
-    if (active instanceof HTMLElement && needsPanelRef.current?.contains(active)) {
+    if (typeof HTMLElement !== "undefined" && active instanceof HTMLElement && needsPanelRef.current?.contains(active)) {
       active.blur();
     }
   }, [needsHidden]);
@@ -734,12 +734,20 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       const undoEl = root.querySelector('[data-testid="boring-decision-undo-msg"]');
       const sendEl = undoEl ? null : root.querySelector('[data-testid="boring-decision-sending-msg"]');
       const next = undoEl
-        ? { text: undoEl.textContent?.trim() || "Sending answer…", canUndo: true }
+        ? {
+            text: undoEl.textContent?.trim() || "Sending answer…",
+            head: undoEl.getAttribute("data-undo-head") ?? "",
+            answer: undoEl.getAttribute("data-undo-answer") ?? "",
+            join: undoEl.getAttribute("data-undo-join") ?? "",
+            ask: undoEl.getAttribute("data-undo-ask") ?? "",
+            multi: undoEl.getAttribute("data-undo-multi") === "1",
+            canUndo: true,
+          }
         : sendEl
-          ? { text: sendEl.textContent?.trim() || "Sending…", canUndo: false }
+          ? { text: sendEl.textContent?.trim() || "Sending…", head: "", answer: "", join: "", ask: "", multi: false, canUndo: false }
           : null;
       setDecisionUndo(prev => (
-        prev?.text === next?.text && prev?.canUndo === next?.canUndo ? prev : next
+        prev?.text === next?.text && prev?.head === next?.head && prev?.canUndo === next?.canUndo ? prev : next
       ));
     };
     sync();
@@ -1214,7 +1222,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               >
                 {!attention.canDecide
                   ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
-                  : <BoringDecisionDesk views={views} folders={folders} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"}
+                  : <BoringDecisionDesk views={views} folders={folders} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"} parked={needsHidden}
                       doneSlot={<BoringInbox views={awakeViews} rows={phoneAllAttentionRows} now={attention.now} onOpen={(row) => openWorker(row.item.id, row.teamId, true)} refreshKey={doneLogRev} showEveryRow doneOnly />}
                       onLogChanged={() => setDoneLogRev((n) => n + 1)}
                       waitingInChat={phoneWaitingInChat}
@@ -1312,7 +1320,21 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           data-testid="phone-parked-decision-undo"
           style={{ "--shell-v2-undo-duration": "5000ms" } as CSSProperties}
         >
-          <p role="status" data-testid="phone-parked-decision-undo-msg">{decisionUndo.text}</p>
+          <p role="status" data-testid="phone-parked-decision-undo-msg" className={decisionUndo.head ? "shell-v2-phone-undo-parts" : undefined}>
+            {decisionUndo.head ? (
+              <>
+                <span className="shell-v2-phone-undo-head">{decisionUndo.head}</span>
+                {(decisionUndo.answer || decisionUndo.ask) && (
+                  <span className="shell-v2-phone-undo-sub">
+                    {decisionUndo.multi ? <span className="shell-v2-phone-undo-fix">First: </span> : null}
+                    {decisionUndo.answer && <span className="shell-v2-phone-undo-ans">{decisionUndo.answer}</span>}
+                    {!decisionUndo.multi && decisionUndo.join && <span className="shell-v2-phone-undo-fix">{decisionUndo.join}</span>}
+                    {decisionUndo.ask && <span className="shell-v2-phone-undo-ask">{decisionUndo.ask}</span>}
+                  </span>
+                )}
+              </>
+            ) : decisionUndo.text}
+          </p>
           {decisionUndo.canUndo && (
             <button
               type="button"

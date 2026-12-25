@@ -30,7 +30,8 @@ async function slide(page, track, fraction) {
 async function pickAndVerify(tabs, name) {
   const tab = tabs.getByRole("tab", { name, exact: name !== "Needs you" });
   await tab.tap();
-  assert.equal(await tab.getAttribute("aria-selected"), "true", `expected "${name}" tab to become selected`);
+  const handle = await tab.elementHandle();
+  await tab.page().waitForFunction(el => el.getAttribute("aria-selected") === "true", handle, { timeout: 5_000 });
 }
 
 test("320px Android Shell v2 approval slides, survives real tab switch to Try, undoes and rechecks the reviewed revision", { skip }, async t => {
@@ -195,7 +196,9 @@ test("320px Android Shell v2 approval sends exactly once after real tab switches
     assert.equal(await undo.isVisible(), true, "Undo strip must stay visible on Try");
     assert.deepEqual(writes, []);
     // Let the 8s window expire while on Try -> sent exactly once.
+    const authorizeDone = page.waitForResponse(r => r.url().includes("/__vibesquad/proposals/authorize") && r.request().method() === "POST");
     await page.clock.fastForward(8_100);
+    await authorizeDone;
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="proposal-apply-undo"]').length === 0);
     assert.deepEqual(writes, [{ team: "vibesquad", lane: "vibesquad", proposalId: proposal.id, revision: 4, targetSha: "c".repeat(40) }]);
     // Extra time never sends a second time.
@@ -265,6 +268,259 @@ test("360x640 phone decision-desk Undo survives tab switches (Undo cancels, send
         await page.clock.fastForward(8_000);
         assert.equal(posts.length, 1);
       }
+      await page.close();
+    }
+  });
+});
+
+test("360x640 phone decision Undo names answer and question, handles multiple answers, and ellipsizes long text without hiding controls", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const longAsk = "Should we replace the entire HUD header, footer, rail badges, and status pills across every phone and desktop viewport right now?";
+    const longReply = "Keep the compact top bar with a subtle pulse indicator and defer the larger layout overhaul until after the next owner playtest";
+    const registry = {
+      folders: [],
+      teams: [{ id: "alpha", name: "Alpha Game", color: "#9b72e8", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }] }],
+    };
+    const decisions = [
+      { id: "ny-u1", kind: "pick", source: "log", ask: "Ship the new HUD layout?", decides: "Updates HUD.", lean: "Ship it", alts: ["Keep old"], squad: "alpha", lane: "hub", ts: Date.now() - 60_000, structured: true },
+      { id: "ny-u2", kind: "answer", source: "log", ask: longAsk, decides: "Sets rollout.", lean: "", alts: [], squad: "alpha", lane: "hub", ts: Date.now() - 30_000, structured: true },
+    ];
+    const posts = [];
+    const { page } = await openPage({
+      url: `${baseUrl}/?team=alpha`,
+      initScript: `localStorage.setItem("vs.vibePicked", "1");`,
+      contextOptions: { viewport: { width: 360, height: 640 }, isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 15) Chrome/131.0 Mobile Safari/537.36" },
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: decisions } })],
+        ["**/__vibesquad/decisions/answer", route => {
+          posts.push(route.request().postDataJSON());
+          return route.fulfill({ json: { ok: true, results: [] } });
+        }],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
+      ],
+    });
+    const tabs = page.getByRole("tablist", { name: "Cockpit", exact: true });
+    await tabs.waitFor();
+    await pickAndVerify(tabs, "Needs you");
+    await page.getByTestId("boring-decision-lean-ny-u1").waitFor();
+
+    // 1. Single answer names answer and question on Needs and on parked Home strip.
+    await page.getByTestId("boring-decision-lean-ny-u1").tap();
+    const undoMsg = page.getByTestId("boring-decision-undo-msg");
+    await undoMsg.waitFor();
+    assert.match(await undoMsg.textContent(), /Sending "Ship it" for "Ship the new HUD layout\?" in \ds/);
+    await pickAndVerify(tabs, "Home");
+    const parked = page.getByTestId("phone-parked-decision-undo");
+    await parked.waitFor();
+    const parkedText = await page.getByTestId("phone-parked-decision-undo-msg").textContent();
+    assert.match(parkedText, /in \ds/);
+    assert.ok(parkedText.includes("Ship it"), `expected answer in parked strip: ${parkedText}`);
+    assert.ok(parkedText.includes("Ship the new HUD layout?"), `expected question in parked strip: ${parkedText}`);
+    await page.getByTestId("phone-parked-decision-undo-btn").tap();
+    await parked.waitFor({ state: "detached" });
+
+    // 2. Long answer + long question ellipsizes without hiding countdown, Undo, or Send now at 360px.
+    await pickAndVerify(tabs, "Needs you");
+    await page.getByTestId("decide-mock-q-ny-u2").tap();
+    await page.getByTestId("boring-decision-input-ny-u2").fill(longReply);
+    await page.getByTestId("decide-mock-reply-send-ny-u2").tap();
+    await undoMsg.waitFor();
+    const needsFit = await page.evaluate(() => {
+      const vw = innerWidth;
+      const undo = document.querySelector('[data-testid="boring-decision-undo-btn"]')?.getBoundingClientRect();
+      const sendNow = document.querySelector('[data-testid="boring-decision-send-now-btn"]')?.getBoundingClientRect();
+      const msg = document.querySelector('[data-testid="boring-decision-undo-msg"]');
+      const askEl = msg?.querySelector(".boring-decision-undo-ask");
+      const tailEl = msg?.querySelector(".boring-decision-undo-fix:last-child");
+      const tr = tailEl?.getBoundingClientRect();
+      return {
+        overflow: document.documentElement.scrollWidth > vw,
+        tailVisible: Boolean(tr && tr.width > 0 && tr.right <= vw + 1),
+        undoVisible: Boolean(undo && undo.width > 0 && undo.right <= vw + 1),
+        sendNowVisible: Boolean(sendNow && sendNow.width > 0 && sendNow.right <= vw + 1),
+        ellipsized: Boolean(askEl && getComputedStyle(askEl).textOverflow === "ellipsis" && askEl.scrollWidth > askEl.clientWidth),
+      };
+    });
+    assert.deepEqual(needsFit, { overflow: false, tailVisible: true, undoVisible: true, sendNowVisible: true, ellipsized: true });
+
+    await pickAndVerify(tabs, "Home");
+    await parked.waitFor();
+    const parkedFit = await page.evaluate(() => {
+      const vw = innerWidth;
+      const btn = document.querySelector('[data-testid="phone-parked-decision-undo-btn"]')?.getBoundingClientRect();
+      const head = document.querySelector(".shell-v2-phone-undo-head")?.getBoundingClientRect();
+      const askEl = document.querySelector(".shell-v2-phone-undo-ask");
+      return {
+        overflow: document.documentElement.scrollWidth > vw,
+        headVisible: Boolean(head && head.width > 0 && head.right <= vw + 1),
+        undoVisible: Boolean(btn && btn.width > 0 && btn.right <= vw + 1),
+        ellipsized: Boolean(askEl && getComputedStyle(askEl).textOverflow === "ellipsis" && askEl.scrollWidth > askEl.clientWidth),
+      };
+    });
+    assert.deepEqual(parkedFit, { overflow: false, headVisible: true, undoVisible: true, ellipsized: true });
+    await page.getByTestId("phone-parked-decision-undo-btn").tap();
+    await parked.waitFor({ state: "detached" });
+    await page.close();
+
+    // 3. Multiple answers show count + first question (batch Send bar on classic skin).
+    const multi = await openPage({
+      url: `${baseUrl}/?team=alpha`,
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.skin", "off");`,
+      contextOptions: { viewport: { width: 360, height: 640 }, isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 15) Chrome/131.0 Mobile Safari/537.36" },
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: registry })],
+        ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: decisions } })],
+        ["**/__vibesquad/decisions/answer", route => {
+          posts.push(route.request().postDataJSON());
+          return route.fulfill({ json: { ok: true, results: [] } });
+        }],
+        ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+        ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
+      ],
+    });
+    const mPage = multi.page;
+    const mTabs = mPage.getByRole("tablist", { name: "Cockpit", exact: true });
+    await mTabs.waitFor();
+    await pickAndVerify(mTabs, "Needs you");
+    await mPage.getByTestId("boring-decision-lean-ny-u1").tap();
+    await mPage.getByTestId("boring-decision-input-ny-u2").fill("Ship after playtest");
+    await mPage.getByTestId("boring-decision-send-btn").tap();
+    const mUndo = mPage.getByTestId("boring-decision-undo-msg");
+    await mUndo.waitFor();
+    const multiText = await mUndo.textContent();
+    assert.match(multiText, /Sending 2 answers in \ds/);
+    assert.ok(multiText.includes("Ship the new HUD layout?"), `expected first question in multi-answer strip: ${multiText}`);
+    await pickAndVerify(mTabs, "Home");
+    const mParked = mPage.getByTestId("phone-parked-decision-undo");
+    await mParked.waitFor();
+    const multiParked = await mPage.getByTestId("phone-parked-decision-undo-msg").textContent();
+    assert.match(multiParked, /Sending 2 answers in \ds/);
+    assert.ok(multiParked.includes("Ship the new HUD layout?"), `expected first question in multi parked strip: ${multiParked}`);
+    await mPage.getByTestId("phone-parked-decision-undo-btn").tap();
+    assert.equal(posts.length, 0);
+    await mPage.close();
+  });
+});
+
+test("360x640 phone decision send failure and closed-elsewhere while on Home show once in AnswerNoticeDock and keep failed draft open", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const registry = {
+      folders: [],
+      teams: [{ id: "alpha", name: "Alpha Game", color: "#9b72e8", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }] }],
+    };
+    for (const mode of ["failed", "already"]) {
+      let items = [
+        { id: "ny-fail-1", kind: "yesno", source: "log", ask: "Ship the failed ask?", decides: "Tests failure dock.", lean: "Yes", alts: ["No"], squad: "alpha", lane: "hub", ts: Date.now() - 60_000, structured: true },
+      ];
+      let answerCalls = 0;
+      const { page } = await openPage({
+        url: `${baseUrl}/?team=alpha`,
+        initScript: `localStorage.setItem("vs.vibePicked", "1");`,
+        contextOptions: { viewport: { width: 360, height: 640 }, isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 15) Chrome/131.0 Mobile Safari/537.36" },
+        routeHandlers: [
+          ["**/api/teams", route => route.fulfill({ json: registry })],
+          ["**/__vibesquad/decisions", route => route.fulfill({ json: { items } })],
+          ["**/__vibesquad/decisions/answer", route => {
+            answerCalls++;
+            const body = route.request().postDataJSON();
+            if (mode === "failed") {
+              return route.fulfill({
+                json: { ok: false, results: body.answers.map(a => ({ id: a.id, choice: a.choice, status: "failed", error: "delivery failed" })) },
+              });
+            }
+            items = [];
+            return route.fulfill({
+              json: { ok: true, results: body.answers.map(a => ({ id: a.id, choice: a.choice, status: "rejected", already: true, error: "already answered" })) },
+            });
+          }],
+          ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })],
+          ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
+        ],
+      });
+      const tabs = page.getByRole("tablist", { name: "Cockpit", exact: true });
+      await tabs.waitFor();
+      await pickAndVerify(tabs, "Needs you");
+      await page.getByTestId("boring-decision-lean-ny-fail-1").waitFor();
+      await page.clock.install();
+      if (mode === "failed") {
+        await page.getByTestId("boring-decision-input-ny-fail-1").fill("Keep this draft");
+        await page.getByTestId("decide-mock-reply-send-ny-fail-1").tap();
+      } else {
+        await page.getByTestId("boring-decision-lean-ny-fail-1").tap();
+      }
+      await page.getByTestId("boring-decision-undo-msg").waitFor();
+      await pickAndVerify(tabs, "Home");
+      await page.getByTestId("phone-home").waitFor();
+      await page.getByTestId("phone-parked-decision-undo").waitFor();
+
+      await page.clock.fastForward(6_000);
+      const dock = page.getByTestId("answer-notice-dock");
+      await dock.waitFor({ timeout: 5_000 });
+      assert.equal(answerCalls, 1);
+      assert.equal(await page.getByTestId("phone-parked-decision-undo").count(), 0);
+      const notice = page.getByTestId("answer-notice-ny-fail-1");
+      assert.equal(await notice.count(), 1, `${mode}: notice must appear once on Home`);
+      const text = await notice.textContent();
+      assert.ok(text.includes("Ship the failed ask?"), `${mode}: notice names ask: ${text}`);
+      if (mode === "failed") {
+        assert.match(text, /Not sent \(delivery failed\), kept as a draft/);
+      } else {
+        assert.match(text, /Not sent, already answered/);
+      }
+
+      // Switch back to Needs you: shown once (no duplicate banner), and for failed the draft and ask remain open.
+      await pickAndVerify(tabs, "Needs you");
+      assert.equal(await page.getByTestId("answer-notice-ny-fail-1").count(), 1, `${mode}: notice shown once on Needs`);
+      assert.equal(await page.getByTestId("boring-decision-banner").count(), 0, `${mode}: no duplicate banner`);
+      if (mode === "failed") {
+        const input = page.getByTestId("boring-decision-input-ny-fail-1");
+        await input.waitFor();
+        assert.equal(await input.inputValue(), "Keep this draft", "failed draft must remain after returning to Needs");
+      }
+      await page.close();
+    }
+  });
+});
+
+test("320px phone approval countdown uses proposal title and falls back to plain words, never raw id", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    for (const tc of [
+      { id: "prop-d5title1", title: "Preview build", expect: /Approving “Preview build” in 8s\./ },
+      { id: "prop-d5blank1", title: "   ", expect: /Approving this proposal in 8s\./ },
+    ]) {
+      const proposal = { id: tc.id, title: tc.title, status: "open", revision: 2, targetSha: "d".repeat(40),
+        promise: { kind: "deliver", direction: "Deploy", spendingLimit: { maxUsd: 5 } } };
+      const item = { proposal, laneId: "vibesquad", authorizationState: "none" };
+      const { page } = await openPage({
+        url: `${baseUrl}/?demo=1&focus=1`, defaultTimeout: 8_000,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");`,
+        contextOptions: { viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 15) Chrome/131.0 Mobile Safari/537.36" },
+        routeHandlers: [
+          ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
+          ["**/__vibesquad/decisions", route => route.fulfill({ json: { items: [] } })],
+          ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [] } })],
+          ["**/__vibesquad/proposals/find?*", route => {
+            const query = new URL(route.request().url()).searchParams;
+            const items = query.get("teamId") === "vibesquad" ? [item] : [];
+            return route.fulfill({ json: { ok: true, ...(query.has("pending") ? { items } : item) } });
+          }],
+        ],
+      });
+      const tabs = page.getByRole("tablist", { name: "Cockpit", exact: true });
+      await tabs.waitFor();
+      await pickAndVerify(tabs, "Needs you");
+      const track = page.getByTestId("phone-action-slide");
+      await track.waitFor();
+      await page.clock.install();
+      await slide(page, track, 1);
+      const waitEl = page.getByTestId("proposal-apply-wait");
+      await waitEl.waitFor();
+      const text = await waitEl.innerText();
+      assert.match(text, tc.expect);
+      assert.ok(!text.includes(tc.id), `approval countdown must not show raw id ${tc.id}: ${text}`);
+      await page.getByTestId("proposal-apply-undo").tap();
       await page.close();
     }
   });

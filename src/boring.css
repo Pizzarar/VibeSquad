@@ -2708,9 +2708,36 @@ html[data-vibe="boring"] .boring-decision-bar-status {
   min-width: 0;
 }
 html[data-vibe="boring"] .boring-decision-bar-hint { color: var(--text-2); }
+html[data-vibe="boring"] .boring-decision-bar-status:has(> .boring-decision-undo-msg) {
+  flex: 1 1 auto;
+  max-width: 100%;
+}
 html[data-vibe="boring"] .boring-decision-undo-msg {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
   font-weight: 600;
   color: var(--text-1);
+}
+html[data-vibe="boring"] .boring-decision-undo-fix {
+  flex: none;
+  white-space: pre;
+}
+html[data-vibe="boring"] .boring-decision-undo-ans {
+  flex: 0 1 auto;
+  max-width: 40%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-decision-undo-ask {
+  flex: 0 1 auto;
+  min-width: min(12ch, 35%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 html[data-vibe="boring"] .boring-decision-banner.ok { color: var(--st-ok); font-weight: 600; }
 html[data-vibe="boring"] .boring-decision-banner.err { color: var(--st-err); font-weight: 600; }
