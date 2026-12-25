@@ -107,17 +107,43 @@ const BUG_FALLBACK_IDS = ["bug-runner", "bug-chaser"];
 const AUDIT_FALLBACK_IDS = ["perfection"];
 type LaneLike = { id: string; kind?: string; bug?: boolean; hub?: boolean };
 const kindOfLane = (l: LaneLike): "bug" | "audit" | undefined => (l.kind === "bug" || l.kind === "audit" ? l.kind : l.bug === true ? "bug" : undefined);
-const kindLaneId = (lanes: LaneLike[], kind: "bug" | "audit", fallback: string[]): string | undefined =>
-  (lanes.find((l) => kindOfLane(l) === kind) ?? lanes.find((l) => kindOfLane(l) === undefined && fallback.includes(l.id)))?.id;
+const kindLaneIdCache = new WeakMap<object, { len: number; bug: string | undefined; audit: string | undefined; byId: Map<string, LaneLike> }>();
+function cachedLaneMeta(lanes: LaneLike[]) {
+  let c = kindLaneIdCache.get(lanes);
+  if (!c || c.len !== lanes.length) {
+    const scan = (kind: "bug" | "audit", fallback: string[]) =>
+      (lanes.find((l) => kindOfLane(l) === kind) ?? lanes.find((l) => kindOfLane(l) === undefined && fallback.includes(l.id)))?.id;
+    const byId = new Map<string, LaneLike>();
+    for (const l of lanes) {
+      if (l.id) {
+        const key = l.id.toLowerCase();
+        if (!byId.has(key)) byId.set(key, l);
+      }
+      const aliases = (l as { aliases?: string[] }).aliases;
+      if (aliases) {
+        for (const a of aliases) {
+          if (a) {
+            const key = a.toLowerCase();
+            if (!byId.has(key)) byId.set(key, l);
+          }
+        }
+      }
+    }
+    c = { len: lanes.length, bug: scan("bug", BUG_FALLBACK_IDS), audit: scan("audit", AUDIT_FALLBACK_IDS), byId };
+    kindLaneIdCache.set(lanes, c);
+  }
+  return c;
+}
 const inExplicitlyHiddenLane = (m: Member): boolean => {
   const id = m.laneId?.toLowerCase();
   if (!id || !m.team?.lanes) return false;
   const lanes = m.team.lanes as LaneLike[];
-  const lane = m.team.lanes.find((l) => l.id.toLowerCase() === id || l.aliases?.some((a) => a.toLowerCase() === id));
+  const meta = cachedLaneMeta(lanes);
+  const lane = meta.byId.get(id) as (LaneLike & { hidden?: boolean; standing?: boolean }) | undefined;
   if (lane?.hidden !== true || lane.hub || lane.standing || kindOfLane(lane)) return false;
   // Legacy hub / bug / audit lanes carry no flag, only a fallback id.
   const legacyHub = !lanes.some((l) => l.hub === true) && lane.id === m.team.id;
-  return !(legacyHub || kindLaneId(lanes, "bug", BUG_FALLBACK_IDS) === lane.id || kindLaneId(lanes, "audit", AUDIT_FALLBACK_IDS) === lane.id);
+  return !(legacyHub || meta.bug === lane.id || meta.audit === lane.id);
 };
 
 /**

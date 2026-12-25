@@ -118,5 +118,6 @@ export interface RunnerUsage {
   byLane: (UsageTotals & { lane: string })[];
   byDay: (UsageTotals & { day: string })[];
 }
-/** Shared by the sidebar poll, the runner-up refetch and the settings chip: one in-flight call, reused for 30s (idea-239). */
-export const loadRunnerUsage: (force?: boolean) => Promise<RunnerUsage> = cachedLoader(() => catalogGet<RunnerUsage>("/usage"), 30_000);
+/** Shared by the sidebar poll, the runner-up refetch and the settings chip: one in-flight call, reused for 30s (idea-239).
+ * Uses ?summary=1 (~52KB) instead of the full 12MB+ usage payload. */
+export const loadRunnerUsage: (force?: boolean) => Promise<RunnerUsage> = cachedLoader(() => catalogGet<RunnerUsage>("/usage?summary=1"), 30_000);

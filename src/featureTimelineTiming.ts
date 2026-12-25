@@ -22,12 +22,15 @@ import { BORING_NEEDS_YOU_STALL_SECONDS } from "./boringHeaderStrip.ts";
 import {
   buildFeatureTimeline,
   featureName,
+  isHexSha,
   parseRevision,
   promiseRevisionMapsConflict,
+  promiseRevisionSetsConflict,
   sameRecordedIdentity,
   shaSetHas,
   shaSetsConflict,
   shaSetsOverlap,
+  shasMatch,
   titleKey,
   workerWrites,
   type FeatureTimeline,
@@ -745,6 +748,76 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   const { rosterById, memberById, agentLastSign } = collectRoster(views, projectId);
   const historyUnits = Array.isArray(input.history?.units) ? input.history.units : [];
   const sampleWindowStartMs = now - HISTORY_SAMPLE_WINDOW_MS;
+  const rosterByLowerId = new Map<string, PaseoAgent>();
+  for (const [id, agent] of rosterById.entries()) {
+    const key = low(id);
+    if (!rosterByLowerId.has(key)) rosterByLowerId.set(key, agent);
+  }
+
+  type HistTimingMeta = {
+    idx: number;
+    u: TimelineHistoryUnit;
+    sha: string;
+    workId: string;
+    unit: string;
+    agentId: string;
+    runId: string;
+    attemptId: string;
+    promiseId: string;
+    rev: number | null;
+    feat: string;
+    landedAt: number | null;
+    builtAt: number | null;
+    writerStartAt: number | null;
+    kind: string | null;
+  };
+  const pushIdx = (map: Map<string, HistTimingMeta[]>, key: string, val: HistTimingMeta) => {
+    let arr = map.get(key);
+    if (!arr) map.set(key, (arr = []));
+    arr.push(val);
+  };
+  const histMeta: HistTimingMeta[] = [];
+  const histByUnit = new Map<string, HistTimingMeta[]>();
+  const histByWorkId = new Map<string, HistTimingMeta[]>();
+  const histByRunId = new Map<string, HistTimingMeta[]>();
+  const histByAttemptId = new Map<string, HistTimingMeta[]>();
+  const histByAgentId = new Map<string, HistTimingMeta[]>();
+  const histByPromiseId = new Map<string, HistTimingMeta[]>();
+  const histByFeat = new Map<string, HistTimingMeta[]>();
+  const histByShaExact = new Map<string, HistTimingMeta[]>();
+  const histBySha7 = new Map<string, HistTimingMeta[]>();
+  const histUnlanded: HistTimingMeta[] = [];
+  for (let i = 0; i < historyUnits.length; i++) {
+    const u = historyUnits[i];
+    if (!u) continue;
+    const sha = low(clean(u.landedSha));
+    const workId = low(clean(u.workId));
+    const unit = low(clean(u.unit));
+    const agentId = low(clean(u.agentId));
+    const runId = low(clean(u.runId));
+    const attemptId = low(clean(u.attemptId));
+    const promiseId = low(clean(u.promiseId));
+    const rev = parseRev(u.revision);
+    const feat = normFeature(u.feature);
+    const landedAt = validEpochMs(u.landedAt);
+    const builtAt = validEpochMs(u.builtAt);
+    const writerStartAt = validEpochMs(u.writerStartAt);
+    const kind = normalizeKind(u.kind);
+    const m: HistTimingMeta = { idx: i, u, sha, workId, unit, agentId, runId, attemptId, promiseId, rev, feat, landedAt, builtAt, writerStartAt, kind };
+    histMeta.push(m);
+    if (unit) pushIdx(histByUnit, unit, m);
+    if (workId) pushIdx(histByWorkId, workId, m);
+    if (runId) pushIdx(histByRunId, runId, m);
+    if (attemptId) pushIdx(histByAttemptId, attemptId, m);
+    if (agentId) pushIdx(histByAgentId, agentId, m);
+    if (promiseId) pushIdx(histByPromiseId, promiseId, m);
+    if (feat) pushIdx(histByFeat, feat, m);
+    if (sha) {
+      pushIdx(histByShaExact, sha, m);
+      if (isHexSha(sha)) pushIdx(histBySha7, sha.slice(0, 7), m);
+    }
+    if (landedAt === null) histUnlanded.push(m);
+  }
 
   // Collect unit dependsOn from laneNext (keyed "<project>/<lane>").
   const unitDeps = new Map<string, string[]>();
@@ -760,6 +833,8 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   // 1. Deduplicate confirmed completions across work, promise, and history using the shared identity rule
   //    (work id, run id, landing SHA, promise id WITH revision; conflicting SHAs or revisions never merge).
   type CompletionRec = {
+    seq?: number;
+    dead?: boolean;
     key: string;
     source: "work" | "promise" | "history";
     name: string;
@@ -780,22 +855,77 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   };
 
   const completions: CompletionRec[] = [];
+  let nextCompSeq = 0;
+  const compByUnitOrWork = new Map<string, Set<CompletionRec>>();
+  const compByRun = new Map<string, Set<CompletionRec>>();
+  const compByPromise = new Map<string, Set<CompletionRec>>();
+  const compByShaExact = new Map<string, Set<CompletionRec>>();
+  const compBySha7 = new Map<string, Set<CompletionRec>>();
+  const addCompKey = (map: Map<string, Set<CompletionRec>>, key: string, rec: CompletionRec) => {
+    if (!key) return;
+    let set = map.get(key);
+    if (!set) map.set(key, (set = new Set()));
+    set.add(rec);
+  };
+  const indexCompletion = (rec: CompletionRec) => {
+    for (const id of rec.workIds) addCompKey(compByUnitOrWork, id, rec);
+    for (const id of rec.rawUnitIds) addCompKey(compByUnitOrWork, id, rec);
+    for (const id of rec.runIds) addCompKey(compByRun, id, rec);
+    for (const pid of rec.promiseRevs.keys()) addCompKey(compByPromise, pid, rec);
+    for (const sha of rec.shas) {
+      const ls = low(clean(sha));
+      if (!ls) continue;
+      addCompKey(compByShaExact, ls, rec);
+      if (isHexSha(ls)) addCompKey(compBySha7, ls.slice(0, 7), rec);
+    }
+  };
+  const findCandidateMatch = (rec: CompletionRec, skip?: CompletionRec): CompletionRec | undefined => {
+    const cands = new Set<CompletionRec>();
+    const gather = (set: Set<CompletionRec> | undefined) => {
+      if (!set) return;
+      for (const c of set) if (!c.dead && c !== skip) cands.add(c);
+    };
+    for (const id of rec.workIds) gather(compByUnitOrWork.get(id));
+    for (const id of rec.rawUnitIds) gather(compByUnitOrWork.get(id));
+    for (const id of rec.runIds) gather(compByRun.get(id));
+    for (const pid of rec.promiseRevs.keys()) gather(compByPromise.get(pid));
+    for (const sha of rec.shas) {
+      const ls = low(clean(sha));
+      if (!ls) continue;
+      gather(compByShaExact.get(ls));
+      if (isHexSha(ls)) gather(compBySha7.get(ls.slice(0, 7)));
+    }
+    if (!cands.size) return undefined;
+    // Preserve exact first-match order from completions.find(...)
+    let best: CompletionRec | undefined;
+    for (const c of cands) {
+      if (best && (c.seq ?? 0) >= (best.seq ?? 0)) continue;
+      if (sameRecordedIdentity(c, rec)) best = c;
+    }
+    return best;
+  };
   const mergeCompletion = (incoming: CompletionRec) => {
-    const match = completions.find(existing => sameRecordedIdentity(existing, incoming));
+    const match = findCandidateMatch(incoming);
     if (!match) {
-      completions.push(incoming.source === "history" && incoming.endedAt !== null
-        ? { ...incoming, endedAtFromHistory: true }
-        : incoming);
+      const rec = incoming.source === "history" && incoming.endedAt !== null
+        ? { ...incoming, endedAtFromHistory: true, seq: nextCompSeq++ }
+        : { ...incoming, seq: nextCompSeq++ };
+      completions.push(rec);
+      indexCompletion(rec);
       return;
     }
     absorbCompletion(match, incoming);
+    indexCompletion(match);
     // The new record can tie two earlier ones together (history knows both the work id and the landing SHA
     // of a promise). Keep folding until no recorded link is left, so one feature never shows twice.
     for (;;) {
-      const at = completions.findIndex(other => other !== match && sameRecordedIdentity(match, other));
-      if (at < 0) return;
-      const [linked] = completions.splice(at, 1);
+      const linked = findCandidateMatch(match, match);
+      if (!linked) return;
+      linked.dead = true;
+      const at = completions.indexOf(linked);
+      if (at >= 0) completions.splice(at, 1);
       absorbCompletion(match, linked);
+      indexCompletion(match);
     }
   };
   function absorbCompletion(match: CompletionRec, incoming: CompletionRec): void {
@@ -1203,14 +1333,28 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const extraW = w as { landedSha?: string; landing?: { sha?: string } };
     const shas = [w.publish?.sha, extraW.landedSha, extraW.landing?.sha].map(v => low(clean(v))).filter(Boolean);
     const id = low(clean(w.workId)), runs = new Set(workRunIds(w));
-    const recs = historyUnits.filter(u => {
-      const uWork = low(clean(u?.workId));
-      if (uWork) return uWork === id;
-      return low(clean(u?.unit)) === id || [u?.runId, u?.attemptId].some(v => runs.has(low(clean(v))))
-        || (shas.length > 0 && shas.some(sha => shaSetHas(new Set([sha]), low(clean(u?.landedSha)))));
-    });
-    const landedAt = Math.max(0, ...recs.map(u => validEpochMs(u.landedAt) ?? 0));
-    return landedAt > 0 && landedAt >= Math.max(0, ...recs.map(u => validEpochMs(u.builtAt) ?? 0));
+    const cands = new Set<HistTimingMeta>();
+    for (const m of histByWorkId.get(id) ?? []) cands.add(m);
+    for (const m of histByUnit.get(id) ?? []) if (!m.workId) cands.add(m);
+    for (const r of runs) {
+      for (const m of histByRunId.get(r) ?? []) if (!m.workId) cands.add(m);
+      for (const m of histByAttemptId.get(r) ?? []) if (!m.workId) cands.add(m);
+    }
+    for (const sha of shas) {
+      for (const m of histByShaExact.get(sha) ?? []) if (!m.workId) cands.add(m);
+      if (isHexSha(sha)) {
+        for (const m of histBySha7.get(sha.slice(0, 7)) ?? []) {
+          if (!m.workId && m.sha && shasMatch(sha, m.sha)) cands.add(m);
+        }
+      }
+    }
+    let landedAt = 0;
+    let builtAt = 0;
+    for (const m of cands) {
+      if (m.landedAt !== null && m.landedAt > landedAt) landedAt = m.landedAt;
+      if (m.builtAt !== null && m.builtAt > builtAt) builtAt = m.builtAt;
+    }
+    return landedAt > 0 && landedAt >= builtAt;
   };
   const partsOf = (works: readonly SchedulerWork[], promised: boolean, liveWord: FeatureFinishedRow["liveWord"], landedUnits: readonly string[]): Pick<FeatureFinishedRow, "parts"> => {
     const parts = works.map(w => ({ workId: w.workId, live: landedUnits.includes(low(w.workId)) || isLiveWork(w) }));
@@ -1383,13 +1527,18 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     for (const rw of rosterWorkers) {
       if (rw.workId && finishedWorkIds.has(rw.workId)) recordFeatureLanding(rw.feat, c.endedAt);
     }
-    for (const u of historyUnits) {
-      if (!u) continue;
-      const uSha = low(clean(u.landedSha));
-      const uWorkId = low(clean(u.workId));
-      const uUnit = low(clean(u.unit));
-      if ((uSha && shaSetHas(c.shas, uSha)) || (uWorkId && c.unitIds.has(uWorkId)) || (uUnit && c.unitIds.has(uUnit))) {
-        recordFeatureLanding(u.feature, c.endedAt);
+    for (const uid of c.unitIds) {
+      for (const m of histByWorkId.get(uid) ?? []) recordFeatureLanding(m.u.feature, c.endedAt);
+      for (const m of histByUnit.get(uid) ?? []) recordFeatureLanding(m.u.feature, c.endedAt);
+    }
+    for (const sha of c.shas) {
+      const ls = low(clean(sha));
+      if (!ls) continue;
+      for (const m of histByShaExact.get(ls) ?? []) recordFeatureLanding(m.u.feature, c.endedAt);
+      if (isHexSha(ls)) {
+        for (const m of histBySha7.get(ls.slice(0, 7)) ?? []) {
+          if (m.sha && shasMatch(ls, m.sha)) recordFeatureLanding(m.u.feature, c.endedAt);
+        }
       }
     }
   }
@@ -1477,95 +1626,121 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       return floor;
     };
 
-    const matched = historyUnits.length > 0 ? historyUnits.filter(u => {
-      if (!u) return false;
-      const uSha = low(clean(u.landedSha));
-      const uWorkId = low(clean(u.workId));
-      const uUnit = low(clean(u.unit));
-      const uAgentId = low(clean(u.agentId));
-      const uRunId = low(clean(u.runId));
-      const uAttemptId = low(clean(u.attemptId));
-      const uPromiseId = low(clean(u.promiseId));
-      const uRev = parseRev(u.revision);
-      const uFeat = normFeature(u.feature);
-      const uLanded = validEpochMs(u.landedAt);
-
-      const uShaSet = uSha ? new Set([uSha]) : new Set<string>();
-      const uPromiseRevMap = new Map<string, Set<number | null>>();
-      if (uPromiseId) addPromiseRev(uPromiseRevMap, uPromiseId, uRev);
-
+    const matchedMeta: HistTimingMeta[] = [];
+    if (histMeta.length > 0) {
+      const cands = new Set<HistTimingMeta>();
+      const addAll = (list: HistTimingMeta[] | undefined) => {
+        if (!list) return;
+        for (const m of list) cands.add(m);
+      };
       if (r.state === "done") {
-        if (shaSetsConflict(r.shas, uShaSet)) return false;
-        if (promiseRevisionMapsConflict(rowPromiseRevMap, uPromiseRevMap)) return false;
-        if (uSha && shaSetHas(r.shas, uSha)) return true;
-        const idMatch = (uWorkId && rowWorkIds.has(uWorkId)) || (!uWorkId && uUnit && rowWorkIds.has(uUnit));
-        if (!idMatch) return false;
-        if (uRev !== null) {
-          const matchedWork = r.works.find(wk => low(wk.workId) === (uWorkId || uUnit));
-          const wRev = workAuthRevision(matchedWork);
-          if (wRev !== null && wRev !== uRev) return false;
+        for (const wid of rowWorkIds) {
+          addAll(histByWorkId.get(wid));
+          addAll(histByUnit.get(wid));
         }
-        return true;
+        for (const sha of r.shas) {
+          const ls = low(clean(sha));
+          if (!ls) continue;
+          addAll(histByShaExact.get(ls));
+          if (isHexSha(ls)) addAll(histBySha7.get(ls.slice(0, 7)));
+        }
+      } else if (r.state !== "planned" && !r.stopped) {
+        for (const aid of rowAgentIds) addAll(histByAgentId.get(aid));
+        for (const rid of rowRunIds) addAll(histByRunId.get(rid));
+        for (const att of rowWorkRunIds) addAll(histByAttemptId.get(att));
+        for (const wid of rowWorkIds) addAll(histByWorkId.get(wid));
+        for (const pid of rowPromiseRevs.keys()) addAll(histByPromiseId.get(pid));
+        for (const feat of rowFeatures) addAll(histByFeat.get(feat));
       }
-
-      // Planned or stopped rows never inherit start times from history.
-      if (r.state === "planned" || r.stopped) return false;
-      // Non-done row: never inherit from a prior landing.
-      if (uLanded !== null) return false;
-      // Reject conflicting recorded work/run/attempt/revision identities.
-      if (uWorkId && rowWorkIds.size > 0 && !rowWorkIds.has(uWorkId)) return false;
-      if (uRunId && rowControllerRunIds.size > 0 && !rowControllerRunIds.has(uRunId)) return false;
-      if (uAttemptId && rowWorkRunIds.size > 0 && !rowWorkRunIds.has(uAttemptId)) return false;
-      if (promiseRevisionMapsConflict(rowPromiseRevMap, uPromiseRevMap)) return false;
-      // Require explicit attempt / run / agent / work / revision / feature link.
-      if (uAgentId && rowAgentIds.has(uAgentId)) return true;
-      if ((uRunId && rowRunIds.has(uRunId)) || (uAttemptId && rowWorkRunIds.has(uAttemptId))) return true;
-      if (uWorkId && rowWorkIds.has(uWorkId)) {
-        const matchedWork = r.works.find(wk => low(wk.workId) === uWorkId);
-        const wRev = workAuthRevision(matchedWork);
-        if (uRev === null || wRev === null || uRev === wRev) return true;
+      for (const m of cands) {
+        if (r.state === "done") {
+          if (m.sha && r.shas.size > 0 && !shaSetHas(r.shas, m.sha)) continue;
+          if (m.promiseId) {
+            const pRevs = rowPromiseRevMap.get(m.promiseId);
+            if (pRevs && m.rev !== null) {
+              let hasConflict = false;
+              let hasKnown = false;
+              let hasMatch = false;
+              for (const pr of pRevs) {
+                if (pr === null) continue;
+                hasKnown = true;
+                if (pr === m.rev) { hasMatch = true; break; }
+              }
+              if (hasKnown && !hasMatch) hasConflict = true;
+              if (hasConflict) continue;
+            }
+          }
+          if (m.sha && shaSetHas(r.shas, m.sha)) { matchedMeta.push(m); continue; }
+          const idMatch = (m.workId && rowWorkIds.has(m.workId)) || (!m.workId && m.unit && rowWorkIds.has(m.unit));
+          if (!idMatch) continue;
+          if (m.rev !== null) {
+            const matchedWork = r.works.find(wk => low(wk.workId) === (m.workId || m.unit));
+            const wRev = workAuthRevision(matchedWork);
+            if (wRev !== null && wRev !== m.rev) continue;
+          }
+          matchedMeta.push(m);
+          continue;
+        }
+        // Non-done row: never inherit from a prior landing.
+        if (m.landedAt !== null) continue;
+        // Reject conflicting recorded work/run/attempt/revision identities.
+        if (m.workId && rowWorkIds.size > 0 && !rowWorkIds.has(m.workId)) continue;
+        if (m.runId && rowControllerRunIds.size > 0 && !rowControllerRunIds.has(m.runId)) continue;
+        if (m.attemptId && rowWorkRunIds.size > 0 && !rowWorkRunIds.has(m.attemptId)) continue;
+        if (m.promiseId) {
+          const pRevs = rowPromiseRevMap.get(m.promiseId);
+          if (pRevs && m.rev !== null) {
+            let hasKnown = false;
+            let hasMatch = false;
+            for (const pr of pRevs) {
+              if (pr === null) continue;
+              hasKnown = true;
+              if (pr === m.rev) { hasMatch = true; break; }
+            }
+            if (hasKnown && !hasMatch) continue;
+          }
+        }
+        // Require explicit attempt / run / agent / work / revision / feature link.
+        if (m.agentId && rowAgentIds.has(m.agentId)) { matchedMeta.push(m); continue; }
+        if ((m.runId && rowRunIds.has(m.runId)) || (m.attemptId && rowWorkRunIds.has(m.attemptId))) { matchedMeta.push(m); continue; }
+        if (m.workId && rowWorkIds.has(m.workId)) {
+          const matchedWork = r.works.find(wk => low(wk.workId) === m.workId);
+          const wRev = workAuthRevision(matchedWork);
+          if (m.rev === null || wRev === null || m.rev === wRev) { matchedMeta.push(m); continue; }
+        }
+        if (m.promiseId && m.rev !== null && rowPromiseRevs.has(m.promiseId)) {
+          const pRev = rowPromiseRevs.get(m.promiseId);
+          if (pRev !== null && pRev === m.rev) { matchedMeta.push(m); continue; }
+        }
+        if (m.feat && rowFeatures.has(m.feat)) { matchedMeta.push(m); continue; }
       }
-      if (uPromiseId && uRev !== null && rowPromiseRevs.has(uPromiseId)) {
-        const pRev = rowPromiseRevs.get(uPromiseId);
-        if (pRev !== null && pRev === uRev) return true;
-      }
-      if (uFeat && rowFeatures.has(uFeat)) return true;
-      return false;
-    }) : [];
+      if (matchedMeta.length > 1) matchedMeta.sort((a, b) => a.idx - b.idx);
+    }
+    const matched = matchedMeta.map(m => m.u);
 
     if (r.startedAt === null) {
       const startCandidates: number[] = [];
-      for (const u of matched) {
-        const x = validEpochMs(u.writerStartAt);
+      for (const m of matchedMeta) {
+        const x = m.writerStartAt;
         if (x === null) continue;
         if (r.state === "done") {
           startCandidates.push(x);
           continue;
         }
         if (x > now) continue;
-        const uAgentId = low(clean(u.agentId));
-        const uAgentKey = uAgentId ? [...rosterById.keys()].find(k => low(k) === uAgentId) : undefined;
-        const uAgentCreatedAt = uAgentKey ? parseMs(rosterById.get(uAgentKey)?.createdAt) : null;
+        const uAgentCreatedAt = m.agentId ? parseMs(rosterByLowerId.get(m.agentId)?.createdAt) : null;
         if (uAgentCreatedAt !== null && x < uAgentCreatedAt) continue;
-        const uFeat = normFeature(u.feature);
-        const landingFloor = featureLandingFloor(uFeat);
+        const landingFloor = featureLandingFloor(m.feat);
         if (landingFloor !== null && x <= landingFloor) continue;
         // Require a worker agent (not lead/buddy) when matched solely by uAgentId.
-        const nonAgentMatch = (() => {
-          const uWorkId = low(clean(u.workId));
-          const uRunId = low(clean(u.runId));
-          const uAttemptId = low(clean(u.attemptId));
-          const uPromiseId = low(clean(u.promiseId));
-          const uRev = parseRev(u.revision);
-          return !!(
-            (uRunId && rowRunIds.has(uRunId))
-            || (uAttemptId && rowWorkRunIds.has(uAttemptId))
-            || (uWorkId && rowWorkIds.has(uWorkId))
-            || (uPromiseId && uRev !== null && rowPromiseRevs.has(uPromiseId))
-            || (uFeat && rowFeatures.has(uFeat))
-          );
-        })();
-        if (!nonAgentMatch && uAgentId && !rowWorkerAgentIds.has(uAgentId)) continue;
+        const nonAgentMatch = !!(
+          (m.runId && rowRunIds.has(m.runId))
+          || (m.attemptId && rowWorkRunIds.has(m.attemptId))
+          || (m.workId && rowWorkIds.has(m.workId))
+          || (m.promiseId && m.rev !== null && rowPromiseRevs.has(m.promiseId))
+          || (m.feat && rowFeatures.has(m.feat))
+        );
+        if (!nonAgentMatch && m.agentId && !rowWorkerAgentIds.has(m.agentId)) continue;
         startCandidates.push(x);
       }
 
@@ -1604,19 +1779,16 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   }
 
   // For unstarted planned laneNext units with no timestamps, allow metadata-only kind lookup by exact unit id (never timestamps).
-  if (historyUnits.length > 0) {
+  if (histMeta.length > 0) {
     for (const r of rawRows) {
       if (r.state !== "planned" || r.kind !== null || !r.key.startsWith("next:")) continue;
       const unitId = low(clean(r.key.split(":").slice(2).join(":")));
       if (!unitId) continue;
-      const metaMatches = historyUnits.filter(u =>
-        u &&
-        low(clean(u.unit)) === unitId &&
-        validEpochMs(u.writerStartAt) === null &&
-        validEpochMs(u.landedAt) === null,
+      const metaMatches = (histByUnit.get(unitId) ?? []).filter(m =>
+        m.writerStartAt === null && m.landedAt === null,
       );
       if (!metaMatches.length) continue;
-      const kinds = [...new Set(metaMatches.map(u => normalizeKind(u.kind)).filter((k): k is string => k !== null))];
+      const kinds = [...new Set(metaMatches.map(m => m.kind).filter((k): k is string => k !== null))];
       if (kinds.length === 1) r.kind = kinds[0];
     }
   }

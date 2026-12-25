@@ -885,8 +885,6 @@ export function ShellV2Timeline({ project }: { project: string }) {
   }), [scheduler.status, project, pending.rows, view, previewHits.hits, overrides]);
   const board = useMemo(() => buildTimelineBoard({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [] }),
     [scheduler.status, project, pending.rows, view]);
-  const features = useMemo(() => buildFeatureTimeline({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], now }),
-    [scheduler.status, project, pending.rows, view, now]);
   const unplacedIdeas = useMemo(() => inboxCards.filter(c => c.status === "parked" && !c.parkedAt && ideaInProject(c, project)).length, [inboxCards, project]);
   const timing = useMemo(() => finalMock ? buildFeatureTimelineTiming({
     status: scheduler.status,
@@ -898,6 +896,10 @@ export function ShellV2Timeline({ project }: { project: string }) {
     unplacedIdeas,
     history: scheduler.status?.history ?? null,
   }) : null, [finalMock, scheduler.status, project, pending.rows, view, now, previewHits.hits, unplacedIdeas]);
+  const features = useMemo(
+    () => timing ? timing.timeline : buildFeatureTimeline({ status: scheduler.status, projectId: project, pending: pending.rows, views: view ? [view] : [], now }),
+    [timing, scheduler.status, project, pending.rows, view, now],
+  );
   const groupsExtra = useMemo(() => ({ status: scheduler.status, projectId: project, views: view ? [view] : [], history: scheduler.status?.history ?? null }),
     [scheduler.status, project, view]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
