@@ -8,14 +8,28 @@
 //   "Cargo note"). VS_SHARED_CARGO_TARGET=1 opts a host in. A remote host shares it safely because it also has one clone
 //   per project (`vs remote <host> --build-clone`, cli/remote.mjs).
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 // idea-2994: scratch-paths, not team-worktrees (which re-exports it): team-worktrees drags runner-backend, deps-sync etc.
 // (~80 ms) into every source-shim call through dir-guard.mjs.
 import { resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 
-export const resolveManagedCacheRoot = (env = process.env) => join(dirname(resolveManagedWorktreeRoot(env)), "cache");
+export const resolveManagedCacheRoot = (env = process.env, home = homedir()) => join(dirname(resolveManagedWorktreeRoot(env, home)), "cache");
+
+/**
+ * Default local Android SDK folder under the managed cache root (`<managed cache>/android-sdk`).
+ * Keeps using the legacy `<home>/.vibesquad/android-sdk` folder when it exists and the new default does not.
+ * A dangling symlink at the new default is still returned so callers' path-safety checks refuse it.
+ */
+export function resolveDefaultAndroidSdkRoot(env = process.env, home = homedir()) {
+  const next = join(resolveManagedCacheRoot(env, home), "android-sdk");
+  let nextPresent = false;
+  try { lstatSync(next); nextPresent = true; } catch { /* absent */ }
+  const legacy = join(home, ".vibesquad", "android-sdk");
+  if (!nextPresent && existsSync(legacy)) return legacy;
+  return next;
+}
 
 /**
  * The key of the repo at `dir`: its folder name plus a short hash of its absolute path, so two repos with the same folder

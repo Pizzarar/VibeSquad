@@ -2,8 +2,8 @@
 .SYNOPSIS
     Starts a game locally in Godot and connects its vs_playtest addon to a VibeSquad server.
 .DESCRIPTION
-    Per-game config lives in games.json; owner-specific settings (VibeSquad address, optional
-    saved Godot path, branch overrides) live in local-settings.json (gitignored, asked once).
+    Per-game config lives in games.json; owner-specific settings (VibeSquad address, game repo
+    addresses, optional saved Godot path, branch overrides) live in local-settings.json (gitignored, asked once).
     Keeps its own portable Godot download under engines\ and its own separate game clone under
     games\<id>\repo so it never modifies any existing copy on this PC.
     Compatible with Windows PowerShell 5.1 and PowerShell 7+.
@@ -67,6 +67,7 @@ function New-EmptySettings {
         godotPaths     = [PSCustomObject]@{}
         godotApprovals = [PSCustomObject]@{}
         gameBranches   = [PSCustomObject]@{}
+        gameRepos      = [PSCustomObject]@{}
         teamIds        = [PSCustomObject]@{}
     }
 }
@@ -121,11 +122,7 @@ function Resolve-GameEntry {
     if ($null -eq $entry) {
         throw "Game '$id' is not listed in games.json."
     }
-    $repoUrl = [string](Get-ObjProp -Obj $entry -Name "repoUrl" -Default "")
     $godotVer = [string](Get-ObjProp -Obj $entry -Name "godotVersion" -Default "")
-    if ([string]::IsNullOrWhiteSpace($repoUrl)) {
-        throw "Game '$id' is missing 'repoUrl' in games.json."
-    }
     if ([string]::IsNullOrWhiteSpace($godotVer)) {
         throw "Game '$id' is missing 'godotVersion' in games.json."
     }
@@ -146,6 +143,9 @@ function Load-LocalSettings {
     }
     if ($null -eq (Get-ObjProp -Obj $obj -Name "gameBranches")) {
         Set-ObjProp -Obj $obj -Name "gameBranches" -Value ([PSCustomObject]@{})
+    }
+    if ($null -eq (Get-ObjProp -Obj $obj -Name "gameRepos")) {
+        Set-ObjProp -Obj $obj -Name "gameRepos" -Value ([PSCustomObject]@{})
     }
     if ($null -eq (Get-ObjProp -Obj $obj -Name "teamIds")) {
         Set-ObjProp -Obj $obj -Name "teamIds" -Value ([PSCustomObject]@{})
@@ -256,6 +256,137 @@ function Resolve-ServerUrl {
     Set-ObjProp -Obj $Settings -Name "serverUrl" -Value $clean
     Save-LocalSettings -Path $SettingsPath -Settings $Settings
     Write-Host "Saved VibeSquad address to $SettingsPath" -ForegroundColor Green
+    return $clean
+}
+
+function Assert-SafeRepoUrl {
+    <#
+    .SYNOPSIS
+        Validates a game Git repository URL from local-settings.json, games.json, an existing
+        clone origin, or first-run prompt. Allows only https://, git@, or file:// URLs.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Url)
+    $u = $Url.Trim()
+    if ([string]::IsNullOrWhiteSpace($u)) {
+        throw "Game repo URL cannot be empty."
+    }
+    if ($u -match '[\r\n\0]') {
+        throw "Refusing unsupported repo URL (contains control characters)."
+    }
+    if (-not ($u -match '^(https://|git@|file://)')) {
+        throw "Refusing unsupported repo URL '$u' (expected https://, git@, or file://)."
+    }
+    if ($u -match '^https://') {
+        if ($u -match '[\s\\?#@]') {
+            throw "Game repo URL must not contain spaces, backslashes, userinfo (@), query (?), or fragment (#)."
+        }
+        if ($u -notmatch '^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::([0-9]{1,5}))?/[A-Za-z0-9._~/%-]+$') {
+            throw "Game repo URL must look like https://github.com/org/repo.git (got '$u')."
+        }
+        $portStr = $Matches[2]
+        if (-not [string]::IsNullOrEmpty($portStr)) {
+            $port = [int]$portStr
+            if ($port -lt 1 -or $port -gt 65535) {
+                throw "Game repo URL port must be between 1 and 65535."
+            }
+        }
+    } elseif ($u -match '^git@') {
+        if ($u -match '\s') {
+            throw "Game repo URL must not contain spaces."
+        }
+        if ($u -notmatch '^git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+$') {
+            throw "Game repo URL must look like git@github.com:org/repo.git (got '$u')."
+        }
+    }
+    return $u
+}
+
+function Get-ExistingCloneOriginUrl {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoDir,
+        [Parameter(Mandatory = $true)][string]$GitExe
+    )
+    if ([string]::IsNullOrWhiteSpace($RepoDir) -or [string]::IsNullOrWhiteSpace($GitExe)) { return "" }
+    $parent = Split-Path -Parent $RepoDir
+    if (-not [string]::IsNullOrEmpty($parent) -and (Test-IsReparsePoint -Path $parent)) { return "" }
+    if (-not (Test-Path -LiteralPath $RepoDir -PathType Container)) { return "" }
+    if (Test-IsReparsePoint -Path $RepoDir) { return "" }
+    $gitDir = Join-Path $RepoDir ".git"
+    if (-not (Test-Path -LiteralPath $gitDir -PathType Container)) { return "" }
+    if (Test-IsReparsePoint -Path $gitDir) { return "" }
+    if (-not (Test-LauncherRepoMarker -RepoDir $RepoDir)) { return "" }
+    $origin = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("remote", "get-url", "origin")
+    if ($origin.ExitCode -ne 0) { return "" }
+    return $origin.StdOut.Trim()
+}
+
+function Resolve-GameRepoUrl {
+    param(
+        [Parameter(Mandatory = $true)][string]$GameId,
+        [string]$GameName = "",
+        [Parameter(Mandatory = $false)]$GameEntry = $null,
+        [Parameter(Mandatory = $true)]$Settings,
+        [Parameter(Mandatory = $true)][string]$SettingsPath,
+        [string]$RepoDir = "",
+        [string]$GitExe = "",
+        [string]$Override = "",
+        [scriptblock]$PromptFunc = $null
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Override)) {
+        return (Assert-SafeRepoUrl -Url $Override)
+    }
+    $savedRepos = Get-ObjProp -Obj $Settings -Name "gameRepos"
+    if ($null -eq $savedRepos) {
+        $savedRepos = [PSCustomObject]@{}
+        Set-ObjProp -Obj $Settings -Name "gameRepos" -Value $savedRepos
+    }
+    $saved = [string](Get-ObjProp -Obj $savedRepos -Name $GameId -Default "")
+    if (-not [string]::IsNullOrWhiteSpace($saved)) {
+        return (Assert-SafeRepoUrl -Url $saved)
+    }
+    $fromConfig = [string](Get-ObjProp -Obj $GameEntry -Name "repoUrl" -Default "")
+    if (-not [string]::IsNullOrWhiteSpace($fromConfig)) {
+        return (Assert-SafeRepoUrl -Url $fromConfig)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RepoDir) -and -not [string]::IsNullOrWhiteSpace($GitExe)) {
+        $existingOrigin = Get-ExistingCloneOriginUrl -RepoDir $RepoDir -GitExe $GitExe
+        if (-not [string]::IsNullOrWhiteSpace($existingOrigin)) {
+            $cleanExisting = Assert-SafeRepoUrl -Url $existingOrigin
+            Set-ObjProp -Obj $savedRepos -Name $GameId -Value $cleanExisting
+            Save-LocalSettings -Path $SettingsPath -Settings $Settings
+            Write-Host "Saved existing game repo address for '$GameId' to $SettingsPath" -ForegroundColor Green
+            return $cleanExisting
+        }
+    }
+    $label = if (-not [string]::IsNullOrWhiteSpace($GameName)) { $GameName } else { $GameId }
+    $missingMsg = "Missing Git repository address for $label (gameRepos.$GameId in $SettingsPath is not set, and there is no existing clone). Paste an address such as https://github.com/your-name/your-game.git or git@github.com:your-name/your-game.git (saved to $SettingsPath under gameRepos.$GameId)."
+    if ($null -eq $PromptFunc) {
+        $PromptFunc = {
+            Write-Host ""
+            Write-Host $missingMsg -ForegroundColor Cyan
+            try {
+                return (Read-Host "Game repo address")
+            } catch {
+                return ""
+            }
+        }
+    }
+    $entered = ""
+    try {
+        $entered = [string](& $PromptFunc)
+    } catch {
+        if ($_.Exception -is [System.Management.Automation.PSInvalidOperationException] -or $_.Exception -is [System.InvalidOperationException]) {
+            throw $missingMsg
+        }
+        throw
+    }
+    if ([string]::IsNullOrWhiteSpace($entered)) {
+        throw $missingMsg
+    }
+    $clean = Assert-SafeRepoUrl -Url $entered
+    Set-ObjProp -Obj $savedRepos -Name $GameId -Value $clean
+    Save-LocalSettings -Path $SettingsPath -Settings $Settings
+    Write-Host "Saved game repo address for '$GameId' to $SettingsPath" -ForegroundColor Green
     return $clean
 }
 
@@ -1020,7 +1151,7 @@ function Test-LauncherRepoMarker {
 }
 
 function Get-BlockingDirtyEntries {
-    param([Parameter(Mandatory = $true)][string]$PorcelainZ)
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$PorcelainZ)
     $blocking = New-Object System.Collections.Generic.List[string]
     if ([string]::IsNullOrEmpty($PorcelainZ)) { return $blocking.ToArray() }
     $parts = $PorcelainZ.Split([char]0)
@@ -1158,9 +1289,7 @@ function Sync-GameCheckout {
     if (-not (Test-BranchName -Name $Branch)) {
         throw "Invalid branch name '$Branch'."
     }
-    if (-not ($RepoUrl -match '^(https://|git@|file://)')) {
-        throw "Refusing unsupported repo URL '$RepoUrl' (expected https://, git@, or file://)."
-    }
+    $RepoUrl = Assert-SafeRepoUrl -Url $RepoUrl
     if ([string]::IsNullOrWhiteSpace($LogDir)) {
         $LogDir = Join-Path (Split-Path -Parent $RepoDir) "logs"
     }
@@ -1625,7 +1754,6 @@ function Invoke-PlayLocal {
         $gameId = [string](Get-ObjProp -Obj $cfg -Name "defaultGame")
     }
     $gameName = [string](Get-ObjProp -Obj $entry -Name "name" -Default $gameId)
-    $repoUrl = [string](Get-ObjProp -Obj $entry -Name "repoUrl")
     $defaultBranch = [string](Get-ObjProp -Obj $entry -Name "defaultBranch" -Default "main")
     $minPlaytestVer = [string](Get-ObjProp -Obj $entry -Name "minPlaytestVersion" -Default "")
     $consoleCandidates = @(Get-ObjProp -Obj $entry -Name "godotConsoleCandidates" -Default @())
@@ -1654,6 +1782,7 @@ function Invoke-PlayLocal {
 
     $resolvedUrl = Resolve-ServerUrl -Settings $settings -SettingsPath $SettingsPath -Override $ServerUrl
     $gitExe = Resolve-GitExe
+    $repoUrl = Resolve-GameRepoUrl -GameId $gameId -GameName $gameName -GameEntry $entry -Settings $settings -SettingsPath $SettingsPath -RepoDir $repoDir -GitExe $gitExe
 
     $godotExe = Find-MatchingGodot -GameEntry $entry -Settings $settings -RootDir $RootDir -ExplicitPath $GodotPath -SettingsPath $SettingsPath
     if ([string]::IsNullOrEmpty($godotExe)) {

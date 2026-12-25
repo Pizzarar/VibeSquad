@@ -15,6 +15,7 @@ import { createHmac, randomBytes, randomInt } from "node:crypto";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { endianness, homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
+import { resolveDefaultAndroidSdkRoot } from "./build-caches.mjs";
 import { killTree } from "./proc-tree.mjs"; // process-group (POSIX) / taskkill /T (win32) tree kill, reused
 
 const OUT_CAP = 4 * 1024 * 1024;
@@ -1386,7 +1387,7 @@ export function createHostWithTransport(transport, { targetKey = "test", serverP
 
 function localTransport(config, serverPort) {
   const home = config.home ?? homedir();
-  const sdkRootOf = () => { const env = config.env ?? process.env; return config.sdkRoot ?? env.ANDROID_SDK_ROOT ?? env.ANDROID_HOME ?? join(home, ".vibesquad", "android-sdk"); };
+  const sdkRootOf = () => { const env = config.env ?? process.env; return config.sdkRoot ?? env.VS_DEVICE_SDK_ROOT ?? env.ANDROID_SDK_ROOT ?? env.ANDROID_HOME ?? resolveDefaultAndroidSdkRoot(env, home); };
   // The VS-managed layout gets the shared AVD env (same as the installer and probe); other SDKs keep their own AVD location.
   const envOf = () => scrubbedDeviceEnv(config.env ?? process.env, { ANDROID_ADB_SERVER_PORT: String(serverPort), ...(isVsLayout(sdkRootOf(), home) ? vsAvdEnv(home) : {}) });
   return {
@@ -1430,7 +1431,7 @@ function localTransport(config, serverPort) {
       const adb = join(sdkRoot, "platform-tools", `adb${exe}`);
       const emulator = join(sdkRoot, "emulator", `emulator${exe}`);
       const isFile = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
-      if (!isFile(adb)) throw new DeviceHostError("SDK_NOT_INSTALLED", `Android SDK not installed: no adb at ${adb}. Set ANDROID_SDK_ROOT or run the SDK installer (P1b).`);
+      if (!isFile(adb)) throw new DeviceHostError("SDK_NOT_INSTALLED", `Android SDK not installed: no adb at ${adb}. Set VS_DEVICE_SDK_ROOT / ANDROID_SDK_ROOT or run the SDK installer (P1b).`);
       return { adb, emulator: isFile(emulator) ? emulator : null, sdkRoot };
     },
   };
@@ -1492,7 +1493,7 @@ function sshTransport(alias, config, stageRoot, serverPort) {
       return { value, cleanup: done };
     },
     async sdkPaths({ timeoutMs = 20_000 } = {}) {
-      const root = config.sdkRoot;
+      const root = config.sdkRoot ?? (config.env ?? process.env).VS_DEVICE_SDK_ROOT;
       if (!root) throw new DeviceHostError("SDK_NOT_INSTALLED", `Android SDK root for ssh host "${alias}" is not configured (VS_DEVICE_SDK_ROOT).`);
       const base = root.replace(/[\\/]+$/, "");
       const adb = `${base}\\platform-tools\\adb.exe`, emulator = `${base}\\emulator\\emulator.exe`;

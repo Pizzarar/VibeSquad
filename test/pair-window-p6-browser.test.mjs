@@ -1,0 +1,468 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import test from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { transformSync } from "rolldown/utils";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+const shotsDir = process.env.VS_TEST_AND597_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "and597", "screenshots");
+
+const NOW = Date.now();
+const FULL_FP = "aa".repeat(32);
+const SHORT_FP = "AA:AA:AA:AA:AA:AA:AA:AA";
+const APK_SHA_FULL = "cd".repeat(32);
+const APK_SHA_SHORT = "cd".repeat(8);
+const FAKE_CODE = "123456";
+const MESH_IP = "100.64.0.10";
+const LAN_IP = "192.0.2.10";
+const MESH_HOST = "fixture-pc.example";
+const FAKE_QR = (id) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 21 21" data-fixture-qr="${id}"><rect width="21" height="21" fill="#fff"/><rect x="1" y="1" width="7" height="7" fill="#000"/><rect x="3" y="3" width="3" height="3" fill="#fff"/><rect x="4" y="4" width="1" height="1" fill="#000"/><rect x="13" y="1" width="7" height="7" fill="#000"/><rect x="15" y="3" width="3" height="3" fill="#fff"/><rect x="16" y="4" width="1" height="1" fill="#000"/><rect x="1" y="13" width="7" height="7" fill="#000"/><rect x="3" y="15" width="3" height="3" fill="#fff"/><rect x="4" y="16" width="1" height="1" fill="#000"/><rect x="10" y="10" width="3" height="3" fill="#000"/><rect x="14" y="14" width="5" height="5" fill="#000"/></svg>`;
+
+const skinInit = (skin, theme = "dark") =>
+  skin === "final-mock"
+    ? `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.removeItem("vs.plain"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}));`
+    : `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "classic"); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}));`;
+
+const sampleTeams = () => ({
+  ok: true,
+  revision: "rev-1",
+  folders: [],
+  teams: [
+    { id: "alpha", name: "AlphaApp", color: "#9b72e8", paths: ["alpha"], lanes: [{ id: "core", name: "Core engine" }] },
+  ],
+});
+
+const sampleDevices = () => [
+  { id: "dev-cur", name: "Fixture Laptop", createdAt: new Date(NOW - 3600_000).toISOString(), lastSeenAt: new Date(NOW - 10_000).toISOString(), current: true, role: "owner" },
+];
+
+const samplePair = ({ apkAvailable = true } = {}) => ({
+  code: FAKE_CODE,
+  pairUrl: `https://${MESH_HOST}:4180/pair?code=${FAKE_CODE}&fp=${FULL_FP}`,
+  pairIpUrl: `https://${MESH_IP}:4180/pair?code=${FAKE_CODE}&fp=${FULL_FP}`,
+  lanIp: LAN_IP,
+  lanHttpsUrl: `https://${LAN_IP}:4180`,
+  lanCaUrl: `http://${LAN_IP}:4180/ca.crt`,
+  lanDesktopInstallerUrl: `https://${LAN_IP}:4180/VibeSquad-setup.exe`,
+  lanAndroidApkUrl: `https://${LAN_IP}:4180/VibeSquad.apk`,
+  lanPairUrl: `https://${LAN_IP}:4180/pair?code=${FAKE_CODE}&fp=${FULL_FP}`,
+  lanQrSvg: FAKE_QR("lan"),
+  caHttpUrl: `http://${MESH_IP}:4180/ca.crt`,
+  desktopSetupHttpUrl: `https://${MESH_IP}:4180/VibeSquad-setup.exe`,
+  androidApkHttpUrl: `https://${MESH_IP}:4180/VibeSquad.apk`,
+  androidApkAvailable: apkAvailable,
+  caFingerprint: { full: FULL_FP, short: SHORT_FP },
+  desktopInstallerSha256: { full: "ef".repeat(32), short: "ef".repeat(8) },
+  androidApkSha256: apkAvailable ? { full: APK_SHA_FULL, short: APK_SHA_SHORT } : null,
+  meshnetHost: MESH_HOST,
+  meshnetIp: MESH_IP,
+  expiresAt: NOW + 300_000,
+  qrSvg: FAKE_QR("host"),
+  qrSvgIp: FAKE_QR("ip"),
+});
+
+const GH_APK_URL = "https://github.com/Pizzarar/VibeSquad/releases/download/beta/VibeSquad.apk";
+const GH_APK_SHA = "99".repeat(32);
+const GH_APK_SHA_SHORT = "99".repeat(8);
+
+function fixtureRoutes({ apkAvailable = true, githubRelease = { available: false, reason: "no-release" } } = {}) {
+  return [
+    ["**/__vibesquad/android/release", (r) => r.fulfill({ json: githubRelease })],
+    ["**/api/teams", (r) => r.fulfill({ json: sampleTeams() })],
+    ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, role: "owner", localAccess: "owner" } })],
+    ["**/__vibesquad/log", (r) => r.fulfill({ json: [] })],
+    ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { ok: true, items: [], agentsOk: true } })],
+    ["**/__vibesquad/proposals/stages", (r) => r.fulfill({ json: { ok: true, stages: {} } })],
+    ["**/__vibesquad/proposals/find?*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
+    ["**/__vibesquad/leave?*", (r) => r.fulfill({ json: { ok: true, projects: [] } })],
+    ["**/__vibesquad/scheduler/**", (r) => r.fulfill({ json: { ok: true, projects: {}, work: [], promises: [], events: [], pending: {} } })],
+    ["**/__vibesquad/return*", (r) => r.fulfill({ json: { since: new Date(NOW - 3600_000).toISOString(), generatedAt: new Date(NOW).toISOString(), studioBudget: null, projects: [] } })],
+    ["**/__vibesquad/providers/usage*", (r) => r.fulfill({ json: { providers: [], files: 0, totals: { turns: 0, costUsd: 0 }, byModel: [], byLane: [] } })],
+    ["**/__vibesquad/providers/settings*", (r) => r.fulfill({ json: { ok: true, path: "settings.json", runner: { providers: {} } } })],
+    ["**/__vibesquad/providers/offered-models*", (r) => r.fulfill({ json: { ok: true, providers: {} } })],
+    ["**/__vibesquad/providers/modes*", (r) => r.fulfill({ json: { providers: [] } })],
+    ["**/__vibesquad/providers", (r) => r.fulfill({ json: { providers: [{ provider: "claude", available: true, version: "1.0.0" }] } })],
+    ["**/__vibesquad/runner/status*", (r) => r.fulfill({ json: { enabled: true } })],
+    ["**/__vibesquad/roles*", (r) => r.fulfill({ json: { ok: true, roles: {} } })],
+    ["**/__vibesquad/profiles*", (r) => r.fulfill({ json: { ok: true, schemaVersion: 2, providers: ["claude"], installedProviders: ["claude"], profiles: [] } })],
+    ["**/__vibesquad/devices", (r) =>
+      r.fulfill({
+        json: {
+          ok: true,
+          devices: sampleDevices(),
+          caFingerprint: { full: FULL_FP, short: SHORT_FP },
+          meshnetHost: MESH_HOST,
+          meshnetIp: MESH_IP,
+          lanIp: LAN_IP,
+          port: 4180,
+          caHttpUrl: `http://${MESH_IP}:4180/ca.crt`,
+          lanCaUrl: `http://${LAN_IP}:4180/ca.crt`,
+          androidApkAvailable: apkAvailable,
+          androidApkHttpUrl: `https://${MESH_IP}:4180/VibeSquad.apk`,
+          lanAndroidApkUrl: `https://${LAN_IP}:4180/VibeSquad.apk`,
+          desktopInstallerSha256: { full: "ef".repeat(32), short: "ef".repeat(8) },
+          androidApkSha256: apkAvailable ? { full: APK_SHA_FULL, short: APK_SHA_SHORT } : null,
+        },
+      }),
+    ],
+    ["**/__vibesquad/pair/start", (r) => r.fulfill({ json: samplePair({ apkAvailable }) })],
+    ["**/__vibesquad/conference*", (r) => r.fulfill({ json: { ok: true, rooms: [] } })],
+  ];
+}
+
+async function openPairModal(page) {
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:open-overlay", { detail: "palette" })));
+  await page.getByTestId("command-palette").locator("input").fill("settings:");
+  await page.getByTestId("command-palette").getByText("Settings:").first().click();
+  await page.locator(".settings-home").waitFor();
+  await page.getByTestId("settings-nav-team").click();
+  await page.getByTestId("settings-section-team").waitFor();
+  await page.locator('[data-testid="lan-access-section"]').getByRole("button", { name: /Link \/ Pair a Device/i }).click();
+  await page.locator(".pair-modal-dialog").waitFor();
+}
+
+async function shot(target, name) {
+  mkdirSync(shotsDir, { recursive: true });
+  await target.screenshot({ path: join(shotsDir, `${name}.png`) });
+}
+
+test("P6 pair window: 3-step phone flow, closed browser cert section, unchanged QR/link/SHA, final-mock 1440/1024/390", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: skinInit("final-mock", "dark"),
+      routeHandlers: fixtureRoutes({ apkAvailable: true }),
+      defaultTimeout: 10_000,
+    });
+
+    await openPairModal(page);
+    await page.getByTestId("pair-phone-card").waitFor();
+
+    // 1. Plain title, compact 1-line summary, plain no-certificate wording, and 3 numbered steps visible without scrolling at 1440x900.
+    assert.equal((await page.locator(".pair-modal-dialog .modal-head > span").innerText()).trim(), "Pair a device");
+    assert.match(await page.getByTestId("pair-summary-text").innerText(), /NordVPN Meshnet.*Owner \(full access\)/i);
+    assert.equal(await page.getByTestId("pair-options-panel").count(), 0, "network/role options folded by default");
+    assert.match(await page.getByTestId("pair-no-cert-note").innerText(), /needs no security certificate/i);
+    const stepOrder = await page.getByTestId("pair-phone-steps").locator(":scope > li").evaluateAll((els) =>
+      els.map((el) => ({
+        id: el.getAttribute("data-testid"),
+        title: el.querySelector(".pair-phone-step-title")?.textContent?.trim(),
+        top: Math.round(el.getBoundingClientRect().top),
+      })),
+    );
+    assert.deepEqual(
+      stepOrder.map((s) => [s.id, s.title]),
+      [
+        ["pair-step-install", "Install the app"],
+        ["pair-step-scan", "Scan the code in the app"],
+        ["pair-step-pair", "Tap Pair"],
+      ],
+    );
+    assert.ok(stepOrder[0].top < stepOrder[1].top && stepOrder[1].top < stepOrder[2].top, "steps stack top-to-bottom");
+
+    // Visibility without scrolling at 1440x900: all 3 steps, pairing QR, and security code.
+    const checkFold = async (label, { needSteps = true, needQr = true, needSec = true } = {}) => {
+      const bodyBox = await page.locator(".pair-modal-dialog .modal-body").boundingBox();
+      const vis = await page.evaluate((bottom) => {
+        const inside = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return { found: false, ok: false };
+          const r = el.getBoundingClientRect();
+          return { found: true, top: Math.round(r.top), bottom: Math.round(r.bottom), ok: r.top >= 0 && r.bottom <= bottom + 2 };
+        };
+        return {
+          install: inside('[data-testid="pair-step-install"] .pair-phone-step-title'),
+          scan: inside('[data-testid="pair-step-scan"] .pair-phone-step-title'),
+          pair: inside('[data-testid="pair-step-pair"] .pair-phone-step-title'),
+          qr: inside(".pair-phone-qr"),
+          sec: inside('[data-testid="pair-security-code"]'),
+        };
+      }, bodyBox.y + bodyBox.height);
+      if (needSteps) {
+        assert.ok(vis.install.ok, `${label} step 1 visible: ${JSON.stringify(vis.install)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+        assert.ok(vis.scan.ok, `${label} step 2 visible: ${JSON.stringify(vis.scan)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+        assert.ok(vis.pair.ok, `${label} step 3 visible: ${JSON.stringify(vis.pair)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+      } else {
+        assert.ok(vis.install.ok, `${label} step 1 visible: ${JSON.stringify(vis.install)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+      }
+      if (needQr) assert.ok(vis.qr.ok, `${label} pairing QR visible: ${JSON.stringify(vis.qr)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+      if (needSec) assert.ok(vis.sec.ok, `${label} security code visible: ${JSON.stringify(vis.sec)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+    };
+    await checkFold("local-1440");
+
+    // 2. Download link, SHA-256 fingerprint, QR SVG, label, and pairing URL are intact (Meshnet IP default, idea-69).
+    const apkLink = page.getByTestId("download-android-apk");
+    assert.equal(await apkLink.getAttribute("href"), `https://${MESH_IP}:4180/VibeSquad.apk`);
+    assert.equal(await apkLink.getAttribute("download"), "VibeSquad.apk");
+    assert.match(await page.getByTestId("android-apk-sha256").innerText(), /file fingerprint:/i);
+    assert.match(await page.getByTestId("android-apk-sha256").innerText(), new RegExp(APK_SHA_SHORT));
+    assert.match(await page.getByTestId("pair-qr-label").innerText(), /Scan inside the VibeSquad app/i);
+    assert.equal(await page.locator('[data-fixture-qr="ip"]').count(), 1);
+    assert.equal(await page.getByTestId("active-pair-url").getAttribute("href"), `https://${MESH_IP}:4180/pair?code=${FAKE_CODE}&fp=${FULL_FP}`);
+
+    // 3. Security code visible right beside the pairing QR (short form), full hex folded by default, expands in 1 click.
+    assert.match(await page.getByTestId("pair-security-code").innerText(), new RegExp(SHORT_FP));
+    assert.equal(await page.getByTestId("pair-security-code").getByText(FULL_FP).count(), 0);
+    await page.getByTestId("pair-security-code").getByRole("button", { name: "Show full security code" }).click();
+    assert.equal(await page.getByTestId("pair-security-code").getByText(FULL_FP).count(), 1);
+    await page.getByTestId("pair-security-code").getByRole("button", { name: "Hide full security code" }).click();
+    await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
+
+    // 4. "Use a browser instead" and "Windows Desktop App" are both closed by default.
+    const details = page.getByTestId("pair-browser-details");
+    assert.equal(await details.evaluate((el) => el.open), false, "browser section closed by default");
+    assert.equal((await page.getByTestId("pair-browser-toggle").innerText()).trim(), "Use a browser instead");
+    assert.equal(await page.getByTestId("ca-http-link").isVisible(), false, "CA link hidden while closed");
+    const desktopDetails = page.getByTestId("desktop-pair-hero");
+    assert.equal(await desktopDetails.evaluate((el) => el.open), false, "desktop section closed by default");
+
+    // Capture screenshots at 1440, 1085x700, and 1024 (with no horizontal overflow).
+    const checkOverflow = async (label) => {
+      const m = await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => ({
+        sw: el.scrollWidth,
+        cw: el.clientWidth,
+      }));
+      assert.ok(m.sw <= m.cw + 1, `${label} overflow: scrollWidth=${m.sw} > clientWidth=${m.cw}`);
+    };
+
+    await checkOverflow("final-mock-1440");
+    await shot(page.locator(".pair-modal-dialog"), "final-mock-1440-closed");
+
+    // Open browser section and verify everything inside still works.
+    await page.getByTestId("pair-browser-toggle").click();
+    assert.equal(await details.evaluate((el) => el.open), true, "browser section opens on click");
+    assert.equal(await page.getByTestId("ca-http-link").isVisible(), true);
+    assert.equal(await page.getByTestId("ca-http-link").getAttribute("href"), `http://${MESH_IP}:4180/ca.crt`);
+    assert.match(await page.getByTestId("pair-browser-body").innerText(), /Download security certificate/);
+    await page.getByTestId("pair-browser-body").getByRole("button", { name: /Windows browser install steps/i }).click();
+    assert.match(await page.getByTestId("pair-browser-body").innerText(), /PowerShell/);
+    await page.getByTestId("pair-browser-body").getByRole("button", { name: /Android \/ iPhone install steps/i }).click();
+    assert.match(await page.getByTestId("pair-browser-body").innerText(), /Encryption & credentials/);
+    await details.scrollIntoViewIfNeeded();
+    await shot(page.locator(".pair-modal-dialog"), "final-mock-1440-browser-open");
+
+    // Close again for clean responsive shots.
+    await page.getByTestId("pair-browser-toggle").click();
+    assert.equal(await details.evaluate((el) => el.open), false);
+    await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
+
+    // 1085x700: step 1 and pairing QR visible without scrolling.
+    await page.setViewportSize({ width: 1085, height: 700 });
+    await checkFold("local-1085x700", { needSteps: false, needQr: true, needSec: false });
+    await checkOverflow("final-mock-1085x700");
+
+    // 1024x768
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await checkOverflow("final-mock-1024");
+    await shot(page.locator(".pair-modal-dialog"), "final-mock-1024-closed");
+  });
+});
+
+test("P6 pair window: 390px readability check using built dist CSS and real PairDeviceModal markup", { skip }, async (t) => {
+  const repoRoot = resolve(import.meta.dirname, "..");
+  const distAssets = resolve(repoRoot, "dist", "assets");
+  const mainCssFile = readdirSync(distAssets).find((f) => /^index-.*\.css$/.test(f));
+  assert.ok(mainCssFile, "dist/assets/index-*.css exists (run npm run build first)");
+  const css = readFileSync(join(distAssets, mainCssFile), "utf8");
+
+  const tmp = mkdtempSync(join(tmpdir(), "vs-p6-390-"));
+  try {
+    const reactUrl = import.meta.resolve("react");
+    writeFileSync(
+      join(tmp, "TeamActions.mjs"),
+      `import React from ${JSON.stringify(reactUrl)};\nexport function Modal({ title, children, footer, className }) { return React.createElement("div", { className: "modal-back" }, React.createElement("div", { className: "modal wide " + (className || ""), role: "dialog" }, React.createElement("div", { className: "modal-head" }, React.createElement("span", null, title)), React.createElement("div", { className: "modal-body" }, children), React.createElement("div", { className: "modal-foot" }, footer))); }\n`,
+    );
+    writeFileSync(
+      join(tmp, "ui.mjs"),
+      `import React from ${JSON.stringify(reactUrl)};\nexport function Ago({ iso }) { return React.createElement("span", null, iso); }\n`,
+    );
+    const src = readFileSync(resolve(repoRoot, "src", "PairDeviceModal.tsx"), "utf8");
+    const transpiled = transformSync("PairDeviceModal.tsx", src, { lang: "tsx", jsx: { runtime: "classic" } })
+      .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
+      .replace('"react"', JSON.stringify(reactUrl))
+      .replace('"./TeamActions"', '"./TeamActions.mjs"')
+      .replace('"./ui"', '"./ui.mjs"');
+    const modFile = join(tmp, "PairDeviceModal.mjs");
+    writeFileSync(modFile, transpiled);
+    const { PairDeviceModal } = await import(pathToFileURL(modFile).href);
+
+    const markup = renderToStaticMarkup(React.createElement(PairDeviceModal, { onClose: () => {}, initialPair: samplePair({ apkAvailable: true }) }));
+    const html = `<!doctype html><html data-skin="final-mock" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body>${markup}</body></html>`;
+
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        url: baseUrl + "/__p6_390__",
+        contextOptions: { viewport: { width: 390, height: 844 } },
+        routeHandlers: [
+          ["**/__p6_390__", (r) => r.fulfill({ contentType: "text/html; charset=utf-8", body: html })],
+        ],
+        defaultTimeout: 10_000,
+      });
+
+      await page.getByTestId("pair-phone-card").waitFor();
+      const overflow = await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => ({
+        sw: el.scrollWidth,
+        cw: el.clientWidth,
+      }));
+      assert.ok(overflow.sw <= overflow.cw + 1, `final-mock-390 overflow: scrollWidth=${overflow.sw} > clientWidth=${overflow.cw}`);
+      const docOverflow = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+      assert.ok(docOverflow.sw <= docOverflow.cw + 1, `final-mock-390 page overflow: ${docOverflow.sw} > ${docOverflow.cw}`);
+      // Title "Pair a device" stays on one line at 390px.
+      const titleMetrics = await page.locator(".pair-modal-dialog .modal-head > span").evaluate((el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return { rects: range.getClientRects().length, sw: el.scrollWidth, cw: el.clientWidth, text: el.textContent?.trim() };
+      });
+      assert.equal(titleMetrics.text, "Pair a device");
+      assert.equal(titleMetrics.rects, 1, `title wrapped onto ${titleMetrics.rects} lines`);
+      assert.ok(titleMetrics.sw <= titleMetrics.cw + 1, `title clipped: ${titleMetrics.sw} > ${titleMetrics.cw}`);
+      assert.equal(await page.getByTestId("pair-browser-details").evaluate((el) => el.open), false);
+      await page.getByTestId("pair-browser-toggle").click();
+      assert.equal(await page.getByTestId("pair-browser-details").evaluate((el) => el.open), true);
+      await page.getByTestId("pair-browser-toggle").click();
+      await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
+      await shot(page, "final-mock-390-closed");
+    });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P6 pair window: no-app state shows one message, browser button opens & scrolls, I already have the app reveals QR + security code", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: skinInit("final-mock", "dark"),
+      routeHandlers: fixtureRoutes({ apkAvailable: false }),
+      defaultTimeout: 10_000,
+    });
+
+    await openPairModal(page);
+    await page.getByTestId("android-apk-missing").waitFor();
+    assert.equal(await page.getByTestId("download-android-apk").count(), 0);
+    assert.equal(await page.getByTestId("android-apk-card").count(), 0);
+    assert.equal(await page.getByTestId("android-github-unavailable").count(), 0, "no repeated second message");
+    assert.match(await page.getByTestId("android-apk-missing").innerText(), /The phone app isn't published yet\. Use a browser for now\./);
+    assert.equal(await page.locator(".pair-phone-qr").count(), 0, "QR hidden until user says they have the app");
+    assert.match(await page.getByTestId("pair-step-scan").innerText(), /after you install the app/i);
+    assert.match(await page.getByTestId("pair-step-pair").innerText(), /after you install the app/i);
+
+    // Clicking "Use a browser instead" inside Step 1 opens the browser section.
+    await page.getByTestId("pair-no-app-browser-btn").click();
+    assert.equal(await page.getByTestId("pair-browser-details").evaluate((el) => el.open), true);
+    assert.equal(await page.getByTestId("ca-http-link").isVisible(), true);
+    await page.getByTestId("pair-browser-toggle").click();
+    await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
+
+    // Clicking "I already have the app" reveals the QR with the security code beside it.
+    await page.getByTestId("pair-have-app-btn").click();
+    await page.locator(".pair-phone-qr").waitFor();
+    assert.equal(await page.locator(".pair-phone-qr-meta [data-testid='pair-security-code']").count(), 1);
+    assert.match(await page.getByTestId("pair-security-code").innerText(), new RegExp(SHORT_FP));
+    await shot(page.locator(".pair-modal-dialog"), "final-mock-1440-missing-apk");
+
+    // Old look check (classic skin).
+    const oldPage = (
+      await openPage({
+        url: baseUrl + "/",
+        contextOptions: { viewport: { width: 1440, height: 900 } },
+        initScript: skinInit("off", "dark"),
+        routeHandlers: fixtureRoutes({ apkAvailable: true }),
+        defaultTimeout: 10_000,
+      })
+    ).page;
+    await openPairModal(oldPage);
+    await oldPage.getByTestId("pair-phone-card").waitFor();
+    assert.equal(await oldPage.getByTestId("pair-browser-details").evaluate((el) => el.open), false);
+    assert.equal(await oldPage.getByTestId("download-android-apk").getAttribute("href"), `https://${MESH_IP}:4180/VibeSquad.apk`);
+    const m = await oldPage.locator(".pair-modal-dialog .modal-body").evaluate((el) => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+    assert.ok(m.sw <= m.cw + 1, `old-look-1440 overflow: ${m.sw} > ${m.cw}`);
+    await shot(oldPage.locator(".pair-modal-dialog"), "old-look-1440-closed");
+  });
+});
+
+test("P6 pair window: GitHub release available shows separate smaller download QR + bold labels + release sha256 + closed local fallback", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: skinInit("final-mock", "dark"),
+      routeHandlers: fixtureRoutes({
+        apkAvailable: true,
+        githubRelease: {
+          available: true,
+          version: "0.4.1-beta.1",
+          url: GH_APK_URL,
+          sha256: GH_APK_SHA,
+          qrSvg: FAKE_QR("gh-dl"),
+        },
+      }),
+      defaultTimeout: 10_000,
+    });
+
+    await openPairModal(page);
+    await page.getByTestId("android-github-release").waitFor();
+
+    // GitHub link is clean (no code/token/host/IP query or fragment) and carries only the release hash.
+    const ghHref = await page.getByTestId("download-android-github").getAttribute("href");
+    assert.equal(ghHref, GH_APK_URL);
+    assert.equal(new URL(ghHref).search, "");
+    assert.equal(new URL(ghHref).hash, "");
+    assert.match(await page.getByTestId("android-github-sha256").innerText(), new RegExp(GH_APK_SHA_SHORT));
+    assert.doesNotMatch(await page.getByTestId("android-github-sha256").innerText(), new RegExp(APK_SHA_SHORT));
+
+    // Download QR is clearly labeled, smaller than the pairing QR, and no "(not pairing)" caption remains.
+    assert.match(await page.getByTestId("android-github-qr-label").innerText(), /Scan with your phone camera to get the app/i);
+    assert.match(await page.getByTestId("pair-qr-label").innerText(), /Scan inside the VibeSquad app/i);
+    assert.doesNotMatch(await page.locator(".pair-modal-dialog").innerText(), /not pairing/i);
+    const dlBox = await page.getByTestId("android-github-qr").boundingBox();
+    const pairBox = await page.locator(".pair-phone-qr").boundingBox();
+    assert.ok(dlBox.width < pairBox.width && dlBox.height < pairBox.height, `download QR (${dlBox.width}x${dlBox.height}) smaller than pairing QR (${pairBox.width}x${pairBox.height})`);
+    assert.equal(await page.getByTestId("android-github-qr").locator('[data-fixture-qr="gh-dl"]').count(), 1);
+    assert.equal(await page.locator('.pair-phone-qr [data-fixture-qr="ip"]').count(), 1);
+
+    // Visibility without scrolling at 1440x900: all 3 steps, pairing QR, and security code.
+    const bodyBox = await page.locator(".pair-modal-dialog .modal-body").boundingBox();
+    const vis = await page.evaluate((bottom) => {
+      const ok = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.top >= 0 && r.bottom <= bottom + 2;
+      };
+      return {
+        install: ok('[data-testid="pair-step-install"] .pair-phone-step-title'),
+        scan: ok('[data-testid="pair-step-scan"] .pair-phone-step-title'),
+        pair: ok('[data-testid="pair-step-pair"] .pair-phone-step-title'),
+        qr: ok(".pair-phone-qr"),
+        sec: ok('[data-testid="pair-security-code"]'),
+      };
+    }, bodyBox.y + bodyBox.height);
+    assert.deepEqual(vis, { install: true, scan: true, pair: true, qr: true, sec: true });
+
+    // Android "Allow from this source" list is visible directly inside the GitHub card.
+    assert.match(await page.getByTestId("android-github-release").getByTestId("pair-unknown-sources").innerText(), /Allow from this source/i);
+
+    // Local copy is folded behind the GitHub release and opens cleanly on click.
+    const localFallback = page.getByTestId("android-local-fallback");
+    assert.equal(await localFallback.evaluate((el) => el.open), false);
+    await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
+    await shot(page.locator(".pair-modal-dialog"), "final-mock-1440-github-release");
+
+    await page.getByTestId("android-local-fallback-toggle").click();
+    assert.equal(await localFallback.evaluate((el) => el.open), true);
+    assert.equal(await page.getByTestId("download-android-apk").getAttribute("href"), `https://${MESH_IP}:4180/VibeSquad.apk`);
+    assert.match(await page.getByTestId("android-apk-sha256").innerText(), new RegExp(APK_SHA_SHORT));
+  });
+});

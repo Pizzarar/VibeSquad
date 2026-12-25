@@ -53,10 +53,12 @@ test("context: host validation and sdk root", () => {
   assert.throws(() => createSetupContext({ host: "bogus" }), (e) => e.code === "BAD_HOST");
   assert.throws(() => createSetupContext({ host: "ssh:-oProxyCommand=x" }), (e) => e.code === "BAD_ALIAS");
   const l = createSetupContext({ host: "local", env: {}, home: "/h" });
-  assert.equal(l.sdkRoot, "/h/.vibesquad/android-sdk");
+  assert.equal(l.sdkRoot, "/h/.vibesquad/cache/android-sdk");
   assert.equal(toolPaths(l).scrcpy, `/h/.vibesquad/tools/scrcpy/${PINS.scrcpy.linux.dir}/scrcpy`);
   assert.equal(createSetupContext({ host: "local", env: { ANDROID_HOME: "/a" }, home: "/h" }).sdkRoot, "/a");
-  assert.equal(createSetupContext({ host: "local", env: { VS_DEVICE_SDK_ROOT: "/v", ANDROID_HOME: "/a" }, home: "/h" }).sdkRoot, "/v");
+  assert.equal(createSetupContext({ host: "local", env: { ANDROID_SDK_ROOT: "/sr", ANDROID_HOME: "/a" }, home: "/h" }).sdkRoot, "/sr");
+  assert.equal(createSetupContext({ host: "local", env: { VS_DEVICE_SDK_ROOT: "/v", ANDROID_SDK_ROOT: "/sr", ANDROID_HOME: "/a" }, home: "/h" }).sdkRoot, "/v");
+  assert.equal(createSetupContext({ host: "local", sdkRoot: "/cfg", env: { VS_DEVICE_SDK_ROOT: "/v", ANDROID_SDK_ROOT: "/sr", ANDROID_HOME: "/a" }, home: "/h" }).sdkRoot, "/cfg");
   const s = createSetupContext({ host: "ssh:mediapp", env: {} });
   assert.equal(s.kind, "ssh"); assert.equal(s.os, "win"); assert.equal(s.sdkRoot, null);
 });
@@ -460,9 +462,9 @@ test("P1b/r6-L2: <sdkRoot>/licenses itself being an IN-TREE symlink is refused b
 });
 
 test("P1b/final-M5: probe passes the shared AVD env when ~/.vibesquad is a link to a strict child of the profile and the SDK path is the real one", async () => {
-  const home = join(tmp, "m5probe"); mkdirSync(join(home, "data", "vs", "android-sdk"), { recursive: true });
+  const home = join(tmp, "m5probe"); mkdirSync(join(home, "data", "vs", "cache", "android-sdk"), { recursive: true });
   symlinkSync(join(home, "data", "vs"), join(home, ".vibesquad"));
-  const sdkRoot = join(home, "data", "vs", "android-sdk");
+  const sdkRoot = join(home, "data", "vs", "cache", "android-sdk");
   const envs = [];
   const t = toolPaths(createSetupContext({ host: "local", env: {}, home, sdkRoot }));
   const files = new Set([t.adb, t.emulator]);
@@ -471,4 +473,48 @@ test("P1b/final-M5: probe passes the shared AVD env when ~/.vibesquad is a link 
   const avd = envs.filter((e) => e?.ANDROID_AVD_HOME);
   assert.ok(avd.length >= 2, "list-avds and accel-check ran with the VS AVD env");
   assert.equal(avd[0].ANDROID_AVD_HOME, join(home, ".vibesquad", "android-user", "avd"));
+});
+
+test("idea-3737: default SDK path uses managed cache root, falls back to legacy folder only when new is absent, and keeps strict symlink checks", async () => {
+  const home = join(tmp, "sdk3737");
+  const legacy = join(home, ".vibesquad", "android-sdk");
+  const next = join(home, ".vibesquad", "cache", "android-sdk");
+  mkdirSync(legacy, { recursive: true });
+  assert.equal(createSetupContext({ host: "local", env: {}, home }).sdkRoot, legacy, "legacy exists, new absent");
+  mkdirSync(next, { recursive: true });
+  assert.equal(createSetupContext({ host: "local", env: {}, home }).sdkRoot, next, "both exist -> new wins");
+  assert.equal(createSetupContext({ host: "local", env: { ANDROID_HOME: "/a" }, home }).sdkRoot, "/a");
+  assert.equal(createSetupContext({ host: "local", env: { VS_DEVICE_SDK_ROOT: "/v", ANDROID_SDK_ROOT: "/sr", ANDROID_HOME: "/a" }, home }).sdkRoot, "/v");
+
+  const outside = join(tmp, "sdk3737-out");
+  mkdirSync(outside, { recursive: true });
+  const mk = (sdkRoot, env = {}) => createSetupContext({ host: "local", env, home, sdkRoot, platform: "linux", arch: "x64", exists: async () => false, runner: async () => { throw new Error("must not run"); }, download: async () => { throw new Error("must not download"); } });
+
+  // symlinked cache dir escaping ~/.vibesquad
+  const hCacheLink = join(tmp, "sdk3737-cachelink");
+  mkdirSync(join(hCacheLink, ".vibesquad"), { recursive: true });
+  symlinkSync(outside, join(hCacheLink, ".vibesquad", "cache"));
+  const ctxCacheLink = createSetupContext({ host: "local", env: {}, home: hCacheLink, platform: "linux", arch: "x64", exists: async () => false, runner: async () => { throw new Error("must not run"); }, download: async () => { throw new Error("must not download"); } });
+  await assert.rejects(installLocalSdk(ctxCacheLink), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+
+  // symlinked cache/android-sdk escaping ~/.vibesquad and dangling symlink
+  const hSdkLink = join(tmp, "sdk3737-sdklink");
+  mkdirSync(join(hSdkLink, ".vibesquad", "cache"), { recursive: true });
+  symlinkSync(outside, join(hSdkLink, ".vibesquad", "cache", "android-sdk"));
+  const ctxSdkLink = createSetupContext({ host: "local", env: {}, home: hSdkLink, platform: "linux", arch: "x64", exists: async () => false, runner: async () => { throw new Error("must not run"); }, download: async () => { throw new Error("must not download"); } });
+  await assert.rejects(installLocalSdk(ctxSdkLink), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  rmSync(join(hSdkLink, ".vibesquad", "cache", "android-sdk"));
+  symlinkSync(join(tmp, "sdk3737-dangling"), join(hSdkLink, ".vibesquad", "cache", "android-sdk"));
+  const ctxDangling = createSetupContext({ host: "local", env: {}, home: hSdkLink, platform: "linux", arch: "x64", exists: async () => false, runner: async () => { throw new Error("must not run"); }, download: async () => { throw new Error("must not download"); } });
+  await assert.rejects(installLocalSdk(ctxDangling), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  assert.equal(existsSync(join(tmp, "sdk3737-dangling")), false);
+
+  // VIBESQUAD_WORKTREES_DIR outside ~/.vibesquad: with legacy present it falls back to legacy; without legacy it is refused
+  assert.equal(mk(undefined, { VIBESQUAD_WORKTREES_DIR: join(outside, "worktrees") }).sdkRoot, legacy);
+  const hNoLegacy = join(tmp, "sdk3737-nolegacy");
+  mkdirSync(join(hNoLegacy, ".vibesquad"), { recursive: true });
+  const ctxCustomOut = createSetupContext({ host: "local", env: { VIBESQUAD_WORKTREES_DIR: join(outside, "worktrees") }, home: hNoLegacy, platform: "linux", arch: "x64", exists: async () => false, runner: async () => { throw new Error("must not run"); }, download: async () => { throw new Error("must not download"); } });
+  assert.equal(ctxCustomOut.sdkRoot, join(outside, "cache", "android-sdk"));
+  await assert.rejects(installLocalSdk(ctxCustomOut), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  assert.deepEqual(readdirSync(outside), []);
 });

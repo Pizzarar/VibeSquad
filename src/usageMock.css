@@ -475,6 +475,33 @@ html[data-skin="final-mock"] .usage-mock-empty {
   padding: 6px 0;
 }
 
+@media (max-width: 640px) {
+  html[data-skin="final-mock"] .usage-mock-toolbar {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 10px;
+  }
+  html[data-skin="final-mock"] .usage-mock-toolbar-left {
+    gap: 6px;
+  }
+  html[data-skin="final-mock"] .usage-mock-tb-btn,
+  html[data-skin="final-mock"] .usage-mock-select,
+  html[data-skin="final-mock"] .usage-mock-shift-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  html[data-skin="final-mock"] .usage-mock-tb-btn,
+  html[data-skin="final-mock"] .usage-mock-shift-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
+html[data-skin="final-mock"] .usage-mock-reset-note {
+  margin: 0 0 12px;
+}
+
 @media (max-width: 600px) {
   html[data-skin="final-mock"] .usage-mock-toolbar,
   html[data-skin="final-mock"] .usage-mock-banner,
@@ -552,4 +579,12 @@ html[data-skin="final-mock"][data-plain="1"] .usage-mock-shift-btn:disabled {
 /* Hide the redundant station description line above UsageMockView when skin is on */
 html[data-skin="final-mock"] .shell-v2-station-body:has(.usage-mock) {
   padding: 0;
+}
+
+/* Stale last-known readings: keep numbers legible, mute the bar and percentage to mark them old. */
+html[data-skin="final-mock"] .usage-mock-limit-row.is-stale .usage-mock-segbar {
+  opacity: 0.6;
+}
+html[data-skin="final-mock"] .usage-mock-limit-row.is-stale .usage-mock-limit-pct {
+  color: var(--muted);
 }

@@ -162,4 +162,20 @@ test("cap env override: valid number wins, junk falls back to default", () => {
   assert.equal(resolveCapBytes({ VS_COMPILE_CACHE_CAP_BYTES: "-5" }), DEFAULT_CAP_BYTES);
 });
 
+test("android-sdk under a root is untouched even with capBytes=0", () => {
+  const { rootA } = fixture();
+  const sdk = join(rootA, "android-sdk", "platform-tools");
+  mkdirSync(sdk, { recursive: true });
+  const adb = join(sdk, "adb");
+  writeFileSync(adb, "fake");
+  const old = (NOW - 48 * HOUR) / 1000;
+  utimesSync(adb, old, old);
+  utimesSync(sdk, old, old);
+  utimesSync(join(rootA, "android-sdk"), old, old);
+  const r = capCompileCache({ roots: [rootA], capBytes: 0, now: NOW });
+  assert.deepEqual(r.removed, []);
+  assert.equal(r.totalBefore, 0);
+  assert.ok(existsSync(adb));
+});
+
 test.after(() => rmSync(BASE, { recursive: true, force: true }));

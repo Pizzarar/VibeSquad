@@ -3,8 +3,8 @@
 //   node server/device-sdk-setup.mjs install [--no-scrcpy] [--no-sdk]
 // Host: VS_DEVICE_HOST=local|ssh:<alias> (same as server/device-host.mjs).
 //  - ssh:<alias> (mediapp, Windows): REUSES the existing Android Studio SDK + AVDs; adds only scrcpy under %USERPROFILE%\.vibesquad\tools\scrcpy.
-//  - local (forge layout, linux x86_64): JDK 17, cmdline-tools, platform-tools, emulator and one system image under ~/.vibesquad/android-sdk,
-//    scrcpy under ~/.vibesquad/tools/scrcpy.
+//  - local (forge layout, linux x86_64): JDK 17, cmdline-tools, platform-tools, emulator and one system image under ~/.vibesquad/cache/android-sdk
+//    (or legacy ~/.vibesquad/android-sdk if it exists and the new default does not), scrcpy under ~/.vibesquad/tools/scrcpy.
 // Every download is pinned (URL + sha256) and verified before it is unpacked. Nothing here opens a listener or an adb port.
 // Implemented phone pane device host — Thanks to scrcpy by Genymobile (Romain Vimont).
 import { spawn } from "node:child_process";
@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { killTree } from "./proc-tree.mjs";
+import { resolveDefaultAndroidSdkRoot } from "./build-caches.mjs";
 import { DeviceHostError, isUnderVsRoot, isVsLayout, realpathThroughMissing as hostRealpathThroughMissing, resolveVsRoot, vsAvdEnv } from "./device-host.mjs"; // ONE AVD env and ONE canonical-path comparison shared by install, probe and the local DeviceHost
 
 const SCRCPY_VER = "v5.1";
@@ -110,8 +111,8 @@ export function createSetupContext(config = {}) {
   const spec = String(config.host ?? env.VS_DEVICE_HOST ?? "local").trim() || "local";
   if (spec === "local") {
     const platform = config.platform ?? process.platform;
-    const sdkRoot = config.sdkRoot ?? env.VS_DEVICE_SDK_ROOT ?? env.ANDROID_SDK_ROOT ?? env.ANDROID_HOME ?? join(config.home ?? homedir(), ".vibesquad", "android-sdk");
     const home = config.home ?? homedir();
+    const sdkRoot = config.sdkRoot ?? env.VS_DEVICE_SDK_ROOT ?? env.ANDROID_SDK_ROOT ?? env.ANDROID_HOME ?? resolveDefaultAndroidSdkRoot(env, home);
     return {
       kind: "local", target: "local", os: platform === "win32" ? "win" : "posix", platform, arch: config.arch ?? process.arch,
       sdkRoot, home, vsHome: join(home, ".vibesquad"), sep: platform === "win32" ? "\\" : "/",

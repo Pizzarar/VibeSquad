@@ -4,7 +4,7 @@
     "efi": {
       "id": "efi",
       "name": "Escape From Idle",
-      "repoUrl": "https://github.com/IdleMinds-Dev/Escape-From-Idle.git",
+      "repoUrl": "",
       "defaultBranch": "efi-playtest-refresh",
       "minPlaytestVersion": "0.1.0",
       "godotVersion": "4.8-dev7",

@@ -759,7 +759,7 @@ func _test_recent_actions() -> void:
 	edit.grab_focus()
 	check(root.gui_get_focus_owner() == edit, "actions: LineEdit holds GUI focus")
 	InputMap.action_add_event(actions[0], _key_event(KEY_E))
-	var secret := "my_secret_pw_123"
+	var secret := "my_secret_pw_123" # gitleaks:allow
 	for letter in secret:
 		var event := _key_event(letter.to_upper().unicode_at(0))
 		event.unicode = letter.unicode_at(0)

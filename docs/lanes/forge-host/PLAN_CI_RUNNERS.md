@@ -7,8 +7,8 @@ Earlier status: **PARKED 2026-11-24** (owner: move runners later, not soon; trac
 ## 1. Inventory
 
 ### 1a. Runners today (all in the `gh-runner` Hyper-V VM on the dev pp)
-Repo-level runners: `gh api repos/IdleMinds-Dev/{<efi-repo>,SportsBallBattles,Pillbille,ForgeWirk}/actions/runners` → `total_count 0` each.
-Org-level list: `gh api orgs/IdleMinds-Dev/actions/runners` → 403 "must be an org admin" (the VS gh token has `gist, read:org, repo, workflow` only,
+Repo-level runners: `gh api repos/<private-org>/{<efi-repo>,<sbb-repo>,<android-repo>,<forge-game-repo>}/actions/runners` → `total_count 0` each.
+Org-level list: `gh api orgs/<private-org>/actions/runners` → 403 "must be an org admin" (the VS gh token has `gist, read:org, repo, workflow` only,
 and it should stay that way). The runner identities below come from the job API (`.../runs/<id>/jobs` → `runner_name`, `runner_group_name`, `labels`)
 plus `docker inspect` inside the VM.
 
@@ -19,11 +19,11 @@ plus `docker inspect` inside the VM.
 | `gh-runner@1` | `gh-runner-1` | `homelab,linux,x64` | `homelab-<rand>` | 2 GB (3 GB total) | none |
 | `gh-runner@2` | `gh-runner-2` | `homelab,linux,x64` | `homelab-<rand>` | 2 GB (3 GB total) | none |
 
-- All four: image `myoung34/github-runner:ubuntu-noble` (3.32 GB), runner 2.338.2, `RUNNER_SCOPE=org`, `ORG_NAME=IdleMinds-Dev`, `EPHEMERAL=true`,
+- All four: image `myoung34/github-runner:ubuntu-noble` (3.32 GB), runner 2.338.2, `RUNNER_SCOPE=org`, `ORG_NAME=<private-org>`, `EPHEMERAL=true`,
   runner group `default` (pool "Default"), auth by `ACCESS_TOKEN` (a PAT, kept in `~runner/github-runners/.env` in the VM, mode 600).
 - `/usr/local/bin/gh-runner-slot <slot>`: `docker rm -f`, wipe `/tmp/github-runner/slot-<slot>`, then `docker compose run --rm` one job container;
   systemd `Restart=always` makes a fresh container per job. Binds: `/opt/ci-toolcache` (ro, empty, 4 KB), **`/var/run/docker.sock` (rw)**, `/tmp/github-runner` (rw).
-- `homelab-priority` = EFI's reserved pair (EFI AGENTS.md:73-75: "exactly that one label"); `homelab` = shared general pair (SBB, Pillbille).
+- `homelab-priority` = EFI's reserved pair (EFI AGENTS.md:73-75: "exactly that one label"); `homelab` = shared general pair (SBB, <android-repo>).
 
 ### 1b. The VM (dev pp, `Get-VM` / `Get-VHD`, read-only)
 `gh-runner`: Gen 2, Running, 8 vCPU, 12 GB static RAM (`DynamicMemoryEnabled False`), `AutomaticStartAction Start`. Inside: Ubuntu 24.04.5, `/` 76 GB, 11 GB used.
@@ -35,7 +35,7 @@ All three target repos: `private`, `allow_forking false`, Actions enabled `allow
 (`.../actions/secrets` and `.../organization-secrets` both empty), no repo variables. Fork-PR approval does not apply to private repos (API 422).
 Other ~/projects repos: no `homelab` label in any workflow. Public repos (`Pizzarar/VibeSquad`, `Squadz`, `RedFrontier`, `Roster`, `Pssst...`) are
 personal-account repos, so they **cannot** reach the org runners; keep it that way (never register a runner to a public repo).
-ForgeWirk (private, same org) uses no homelab job today but can, since the `default` group serves all org repos.
+<forge-game-repo> (private, same org) uses no homelab job today but can, since the `default` group serves all org repos.
 
 | Repo | Workflow (file:line of `runs-on`) | Trigger | Needs | Recent duration / frequency |
 |---|---|---|---|---|
@@ -46,7 +46,7 @@ ForgeWirk (private, same org) uses no homelab job today but can, since the `defa
 | SBB | balance-report.yml:40 | cron `37 6 * * *` (1:37 AM ET), dispatch | `sudo apt-get install git curl unzip`; Godot; artifact | 0-4 min nightly |
 | SBB | shots.yml:31 | dispatch only | `sudo apt-get install xvfb xauth libgl1-mesa-dri libglx-mesa0` (:37-38) | on demand |
 | SBB | automerge-guard.yml:20 | PR | GITHUB_TOKEN | <1 min |
-| Pillbille | ci.yml:17, automerge-guard.yml:20 `[self-hosted, homelab]` | push, PR, dispatch | setup-java 17, setup-android (android-36), setup-gradle, `./gradlew assembleDebug test` | 4-9 min; rare (last run 2026-10-31) |
+| <android-repo> | ci.yml:17, automerge-guard.yml:20 `[self-hosted, homelab]` | push, PR, dispatch | setup-java 17, setup-android (android-36), setup-gradle, `./gradlew assembleDebug test` | 4-9 min; rare (last run 2026-10-31) |
 
 No workflow uses `docker run`, `container:` or `services:` (grep of all three `.github/workflows/`), so the docker.sock bind is unused.
 Jobs DO need root-in-sandbox (`sudo apt-get`, SBB has no `$SUDO` fallback) and outbound HTTPS (github.com, godot-builds, dl.google.com, Maven).
@@ -90,7 +90,7 @@ Layout:
 - Same labels, new name prefix so `runner_name` proves where a job ran. Four slots keeps today's throughput (EFI already queues up to 14 min with two).
 - Whole `ghrunner` slice: `CPUQuota=800%` (the VM's 8 vCPU), `MemoryMax=14G`, `CPUWeight=20` and `IOWeight=20` (VS units default 100, so VS wins
   contention), `TasksMax=4096`. Containers also get `--cpus 4` and `nice 10` inside the slot script. 12 threads stay free for VS at worst.
-- Slot script (`~ghrunner/bin/forge-runner-slot`, port of `gh-runner-slot`): call `POST /orgs/IdleMinds-Dev/actions/runners/generate-jitconfig`
+- Slot script (`~ghrunner/bin/forge-runner-slot`, port of `gh-runner-slot`): call `POST /orgs/<private-org>/actions/runners/generate-jitconfig`
   (labels, `runner_group_id` 1, name `<prefix>-<rand>`) with the host-side token, then `podman run --rm` the image with the entrypoint overridden to
   `/actions-runner/run.sh --jitconfig <cfg>`. No socket binds, no token in the container env. Verify in A3 that the image's run.sh accepts `--jitconfig`
   (runner 2.338 does upstream); if not, fall back to a 1-hour registration token (`RUNNER_TOKEN`) instead of the PAT.
@@ -109,10 +109,10 @@ Layout:
 - O5 Slice cap: `sudo mkdir -p /etc/systemd/system/user-$(id -u ghrunner).slice.d` and write `caps.conf` there with
   `[Slice]` `CPUQuota=800%` `MemoryMax=14G` `MemorySwapMax=4G` `CPUWeight=20` `IOWeight=20` `TasksMax=4096`; then `sudo systemctl daemon-reload`.
 - O6 Egress: `sudo install -m 644 <agent-drafted file from A2> /etc/nftables.d/ghrunner.nft`, include it from `/etc/nftables.conf`, `sudo systemctl enable --now nftables`.
-- O7 GitHub token: create a fine-grained PAT, resource owner IdleMinds-Dev, org permission **Self-hosted runners: Read and write** only, 90-day expiry
+- O7 GitHub token: create a fine-grained PAT, resource owner <private-org>, org permission **Self-hosted runners: Read and write** only, 90-day expiry
   (or a GitHub App with that permission). Paste it with `sudo -u ghrunner sh -c 'umask 077; cat > /srv/ghrunner/.config/forge-runner/token'` (after A1 creates the dir).
 - O8 Cut-over: when A5 says the forge pool is up, stop the VM pool (dev pp): `ssh gh-runner "sudo systemctl disable --now gh-runner@1 gh-runner@2 gh-runner@priority gh-runner@priority-2"`.
-- O9 Pillbille has no regular traffic: approve one `workflow_dispatch` of Pillbille CI (owner or explicit OK for an agent).
+- O9 <android-repo> has no regular traffic: approve one `workflow_dispatch` of <android-repo> CI (owner or explicit OK for an agent).
 - O10 VM retire (after V-all passes and 7 clean days): on the dev pp, admin PowerShell: `Stop-VM gh-runner`, `Set-VM gh-runner -AutomaticStartAction Nothing`;
   then `Remove-VM gh-runner -Force` and delete both `gh-runner*.vhdx` under `C:\ProgramData\Microsoft\Windows\Virtual Hard Disks\` (70.8 GB back).
   Revoke the VM's old `ACCESS_TOKEN` PAT on GitHub; check Org → Settings → Actions → Runners shows no offline `homelab-*` entries (remove any).
@@ -126,10 +126,10 @@ Layout:
 - A6 Watch load for 24 h: `systemd-cgtop -1 user.slice` and VS suite times stay in their normal range.
 
 ## 6. Done-check (per repo, read-only)
-For the first run after O8: `gh api repos/IdleMinds-Dev/<repo>/actions/runs/<id>/jobs --jq '.jobs[]|[.name,.runner_name,.conclusion]|@tsv'`
+For the first run after O8: `gh api repos/<private-org>/<repo>/actions/runs/<id>/jobs --jq '.jobs[]|[.name,.runner_name,.conclusion]|@tsv'`
 - V-EFI: a `tests` run on a push or PR: every job `runner_name` starts `forge-priority-`, conclusion `success`.
 - V-SBB: one `CI` run (test, web, android, ci jobs on `forge-`, success) and the nightly `Balance report` (1:37 AM ET).
-- V-Pillbille: the O9 dispatch, `ci` job on `forge-`, success.
+- V-<android-repo>: the O9 dispatch, `ci` job on `forge-`, success.
 - V-all: no job in the 3 repos picked up by `homelab-*` after O8, `ghrunner` slice never hit `MemoryMax` (`systemctl show user-$(id -u ghrunner).slice -p MemoryPeak`).
 Rollback any time before O10: stop the forge slots (§7 Rollback) and re-enable the VM units.
 
@@ -139,12 +139,12 @@ Urgency 11-25: the dev pp runner VM is unreachable (EFI CI fully down, ~100 jobs
 This section is the complete Phase-1 runbook. It replaces §4's slot/egress bullets and §5 O1-O7/A1-A6 for Phase 1; do not run those.
 
 ### Decided
-- Additive: VM pool untouched (no O8/O9/O10). Six forge slots `forge-runner@f1`..`@f6` (renamed from `priority-3`/`-4`: the VM now also runs `gh-runner@priority-3`/`-4`; VM pool is now 4 `homelab-priority` + 2 `homelab` after the 11-25 MediaPP check). Start f1, f2; enable f3, f4 after >= 3 h with VS healthy (A6b), then f5, f6 after another >= 3 h healthy at 4 slots (A6c). Label `homelab-priority` only, name prefix `forge-priority-f<n>-<hex>`, org `IdleMinds-Dev`, runner group 1 (Default, as the VM).
+- Additive: VM pool untouched (no O8/O9/O10). Six forge slots `forge-runner@f1`..`@f6` (renamed from `priority-3`/`-4`: the VM now also runs `gh-runner@priority-3`/`-4`; VM pool is now 4 `homelab-priority` + 2 `homelab` after the 11-25 MediaPP check). Start f1, f2; enable f3, f4 after >= 3 h with VS healthy (A6b), then f5, f6 after another >= 3 h healthy at 4 slots (A6c). Label `homelab-priority` only, name prefix `forge-priority-f<n>-<hex>`, org `<private-org>`, runner group 1 (Default, as the VM).
 - Own user `ghrunner` (home `/srv/ghrunner` 0700), rootless Podman 5.7 + pasta, image `myoung34/github-runner:ubuntu-noble` (runner 2.338.2), one fresh container per job, no socket binds.
 - Disk: `/` owns the whole VG (no LV possible), so CI gets a 160 GB ext4 in a loop image, `/var/lib/ghrunner.img` **0600 root** (a 0644 image lets any local user read the PAT off the raw blocks).
 - **Agents never get `(ghrunner) ALL`** (old O4 dropped, never created). Slot script, unit and egress rules are root-owned files the owner installs; the VS login gets one sudo rule for a root-owned wrapper `forge-runner-ctl` with fixed verbs (info, pull, smoke, probe, status, start/stop/restart, enable/disable, logs, envnames) and a slot allow-list. It cannot read the PAT or run free-form code as `ghrunner`.
   Reviewers split (Gemini: revoke O4 before the PAT, wrapper optional; Claude: revoke + root-owned files, status-only wrapper): took never-grant + a fixed-verb wrapper, because no window where agents own the PAT is safer than a revoke step, and agents can still run P2/P4 without the owner.
-- PAT: fine-grained, resource owner IdleMinds-Dev, org permission **Self-hosted runners: Read and write** only, 90 days. Stored `/srv/ghrunner/.config/forge-runner/token` (ghrunner 0600). Read by a root process (`forge-runner-set-token`), never by a VS-uid shell.
+- PAT: fine-grained, resource owner <private-org>, org permission **Self-hosted runners: Read and write** only, 90 days. Stored `/srv/ghrunner/.config/forge-runner/token` (ghrunner 0600). Read by a root process (`forge-runner-set-token`), never by a VS-uid shell.
 - JIT config: the slot script calls `generate-jitconfig` with the PAT fed to curl on stdin (`--config -`), then passes the config as env `ACTIONS_RUNNER_INPUT_JITCONFIG` (podman `--env NAME`, no value in argv).
   Verified in actions/runner `src/Runner.Listener/CommandSettings.cs`: `run` accepts `jitconfig`; env `ACTIONS_RUNNER_INPUT_*` is read, masked as a secret, and removed from the Listener env.
   Reviewers split (Gemini: stdin into `run.sh --jitconfig "$cfg"`; Claude: env): took env, because the stdin wrapper still puts the config in run.sh's argv, which the host `/proc/*/cmdline` shows to every user (no `hidepid`). `/proc/<pid>/environ` is owner-only. No registration-token or PAT fallback, ever: if JIT fails, stop and re-plan.
@@ -277,7 +277,7 @@ umask 077
 export LC_ALL=C
 slot=${1:-}
 [[ $slot =~ ^f[1-6]$ ]] || { echo "bad slot '$slot'" >&2; exit 64; }
-ORG=IdleMinds-Dev
+ORG=<private-org>
 GROUP_ID=1                     # Default group, as the VM runners
 LABEL=homelab-priority
 IMAGE=docker.io/myoung34/github-runner:ubuntu-noble
@@ -486,7 +486,7 @@ If `nft -c` fails, nothing is loaded yet and the script stops: send the error to
 
 ### 7c. Owner O7: the PAT (the only step that needs it)
 1. Org Settings -> Personal access tokens: fine-grained tokens allowed (approve the request if the org requires approval).
-2. Your Settings -> Developer settings -> Fine-grained tokens -> Generate: resource owner **IdleMinds-Dev**, repository access "Public repositories" (no repo permissions), Organization permissions -> **Self-hosted runners: Read and write**, nothing else, expiry 90 days. Set a reminder 7 days before expiry; rotate by re-running step 3.
+2. Your Settings -> Developer settings -> Fine-grained tokens -> Generate: resource owner **<private-org>**, repository access "Public repositories" (no repo permissions), Organization permissions -> **Self-hosted runners: Read and write**, nothing else, expiry 90 days. Set a reminder 7 days before expiry; rotate by re-running step 3.
 3. On the forge: `sudo /usr/local/sbin/forge-runner-set-token` (hidden prompt, root process; the write to `/srv/ghrunner/.config/forge-runner/token` ghrunner 0600 runs as ghrunner via `runuser`; refuses anything not `github_pat_...`). Then tell forge-host "PAT in".
 
 ### 7d. Agent steps after the PAT
@@ -499,7 +499,7 @@ If `nft -c` fails, nothing is loaded yet and the script stops: send the error to
 
 ### Done-check
 1. P0 re-review PASS (0 critical / 0 major open) on the committed plan.
-2. `gh api repos/IdleMinds-Dev/<efi-repo>/actions/runs/<id>/jobs --jq '.jobs[]|[.name,.runner_name,.conclusion]|@tsv'`: a job on `forge-priority-f1-*` (later `-f2-*`..`-f6-*`), conclusion `success`.
+2. `gh api repos/<private-org>/<efi-repo>/actions/runs/<id>/jobs --jq '.jobs[]|[.name,.runner_name,.conclusion]|@tsv'`: a job on `forge-priority-f1-*` (later `-f2-*`..`-f6-*`), conclusion `success`.
 3. Egress from inside a job container and on the host side as ghrunner: A4 `probe` all `blocked` (loopback, LAN, Meshnet, host global IPv6, gateway, `host.containers.internal`, 169.254.1.2) and GitHub `ok`.
 4. Secrets: image `600 root`; no `jitconfig`/`Bearer` in any `/proc/*/cmdline`; `envnames` shows no PAT or registration token; the VS login has no `sudo -u ghrunner`.
 5. Fail closed: `user@<uid>.service` shows `Requires=ghrunner-egress.service` (`systemctl show user@$(id -u ghrunner).service -p Requires`); the slot log never shows `egress block missing`.
