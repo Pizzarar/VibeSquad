@@ -518,6 +518,7 @@ describe("idea-3786: pairing UI wording and real-start env isolation", () => {
     assert.equal(banners.length, 1, "one notice per screen");
     assert.match(html, /Phone security key damaged/);
     assert.match(html, /data-testid="pair-lan-unavailable-retry"/, "And711 Retry button preserved");
+    assert.doesNotMatch(html, /check Wi-Fi or Meshnet/i, "summary strip must not repeat Wi-Fi/Meshnet advice while banner shows");
     const text = html.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)?.[1] ?? "";
     assert.doesNotMatch(text, /`/, "no raw backticks on screen");
     assert.match(text, /Run vs tls renew on this PC, restart VibeSquad, then pair your phones again\./);

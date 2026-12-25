@@ -1044,7 +1044,7 @@ export function PairDeviceModal({
             <span className="muted" aria-hidden="true"> · </span>
             <span className={!isOwnerRole ? "pair-summary-role-highlight" : ""}>{roleSummaryLabel}</span>
             {testerBlocked && <span className="stat-alert small"> — pick a project</span>}
-            {pairChecked && !hasAnyNetwork && !lanCertBlocked && !showNoNetworkBanner && (
+            {pairChecked && !hasAnyNetwork && !showCertNotice && !showNoNetworkBanner && (
               <span className="stat-alert small"> — check Wi-Fi or Meshnet</span>
             )}
             {pairChecked && showFooterErr && <span className="stat-alert small"> — error</span>}
