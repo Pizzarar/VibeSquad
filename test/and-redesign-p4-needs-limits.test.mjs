@@ -194,7 +194,8 @@ function makeFixtures(now) {
 }
 
 async function mountRoutes(page, { agents, decisions, limitsPayload, postedAnswers, now, qrSvg, includeQuotaAlert = false }) {
-  const pairUrl = "https://100.64.0.10:4180/pair?code=123456&host=very-long-meshnet-host-name.internal.example.test&token=abcdef1234567890";
+  // Fake pairing token fixture (0.5 B1 gitleaks gate).
+  const pairUrl = "https://100.64.0.10:4180/pair?code=123456&host=very-long-meshnet-host-name.internal.example.test&token=abcdef1234567890"; // gitleaks:allow
   const browserLink = "https://relay.example.test/pair?code=123456&host=very-long-desktop-relay-host.example.test&from=phone&session=xyz987654321";
   const alerts = includeQuotaAlert ? [{ provider: "claude", window: "5h", usedPct: 95, resetsAt: new Date(now + 3540_000).toISOString() }] : [];
   await page.route("**/api/teams", (r) => r.fulfill({ json: REGISTRY }));
