@@ -1,5 +1,6 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { usePhoneBackLayer } from "./phoneBack";
 
 export function ImageLightbox({
   src,
@@ -17,6 +18,8 @@ export function ImageLightbox({
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  usePhoneBackLayer(true, () => onCloseRef.current());
 
   useEffect(() => {
     const prev =

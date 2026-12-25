@@ -298,11 +298,45 @@ for (const cfg of [
   });
 }
 
-test("phone ⋯ menu closes on outside tap (without pressing underneath) and Escape with no history entries", { timeout: 120_000 }, async (t) => {
+test("phone ⋯ menu closes on outside tap (without pressing underneath) and Escape with no leftover Back presses", { timeout: 120_000 }, async (t) => {
   if (unavailable) return t.skip(unavailable);
-  const { context, page } = await setupMenuPage(browser, { theme: "dark", width: 360, height: 640, withStrip: true });
+  const context = await browser.newContext({ viewport: { width: 360, height: 640 }, deviceScaleFactor: 2, colorScheme: "dark", hasTouch: true, isMobile: true });
+  await context.addInitScript(`try{
+    localStorage.setItem("vs.skin", "final-mock");
+    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.vibePicked", "1");
+    const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}");
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.theme": "dark", "app.vibe": "boring" }));
+  }catch{}`);
+  const page = await context.newPage();
+  page.setDefaultTimeout(20_000);
+  await page.route("**/api/teams*", (r) => r.fulfill({
+    json: {
+      revision: "phone-menu-v2",
+      teams: [{
+        id: "vibesquad",
+        name: "VibeSquad",
+        color: "#b07cf5",
+        lanes: [
+          { id: "riffbot", name: "RiffBot", hub: true, paths: ["VibeSquad"] },
+          { id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"] },
+        ],
+        paths: ["VibeSquad"],
+      }],
+    },
+  }));
+  await page.route("**/__vibesquad/providers/quota-alerts", (r) => r.fulfill({ json: activeQuotaPayload() }));
+  await page.route("**/__vibesquad/decisions", (r) => r.fulfill({ json: { ok: true, items: [], count: 0, agentsOk: true, generatedAt: new Date().toISOString() } }));
+  await page.route("**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } }));
+  await page.route("**/__vibesquad/conference/rooms*", (r) => r.fulfill({ json: { ok: true, rooms: [] } }));
+  await page.route("**/__vibesquad/council/seats*", (r) => r.fulfill({ json: { ok: true, preamble: "", limits: { maxPacketChars: 16000, maxOutputChars: 2500, maxQuestionChars: 2000 }, seats: [] } }));
+  await page.route("**/__vibesquad/council/asks*", (r) => r.fulfill({ json: { ok: true, asks: [] } }));
   try {
-    const historyBefore = await page.evaluate(() => history.length);
+    // Start from about:blank so a single Back with no leftover entries leaves the app page.
+    await page.goto("about:blank");
+    await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-cockpit").waitFor();
+    await page.getByTestId("phone-quota-strip").waitFor();
     const surfaceBefore = await page.getByTestId("phone-cockpit").getAttribute("data-surface");
     await page.getByTestId("phone-more").tap();
     await page.getByTestId("phone-drawer").waitFor();
@@ -311,9 +345,9 @@ test("phone ⋯ menu closes on outside tap (without pressing underneath) and Esc
     const pillBox = await page.getByTestId("phone-squad-pill").boundingBox();
     await page.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2);
     await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
     assert.equal(await page.getByTestId("phone-squad-menu").count(), 0, "tap closing menu must not open squad menu underneath");
     assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), surfaceBefore, "surface unchanged");
-    assert.equal(await page.evaluate(() => history.length), historyBefore, "outside tap must not add history entries");
 
     // Also verify tapping over the limits strip above the cockpit closes the menu without opening Usage.
     await page.getByTestId("phone-more").tap();
@@ -323,17 +357,22 @@ test("phone ⋯ menu closes on outside tap (without pressing underneath) and Esc
     assert.ok(stripBox.y + stripBox.height <= drawerBox.y, "limits strip tap point is outside the drawer");
     await page.touchscreen.tap(stripBox.x + stripBox.width / 2, stripBox.y + stripBox.height / 2);
     await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
     assert.equal(await page.locator(".phone-usage-view").count(), 0, "tap closing menu must not open Usage underneath");
     assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), surfaceBefore, "surface unchanged");
-    assert.equal(await page.evaluate(() => history.length), historyBefore, "outside strip tap must not add history entries");
 
-    // Escape closes the menu, returns focus to ⋯, and adds no history entries.
+    // Escape closes the menu, returns focus to ⋯, and leaves no leftover Back entry.
     await page.getByTestId("phone-more").tap();
     await page.getByTestId("phone-drawer").waitFor();
     await page.keyboard.press("Escape");
     await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "phone-more", "focus returns to ⋯ after Escape");
-    assert.equal(await page.evaluate(() => history.length), historyBefore, "Escape must not add history entries");
+
+    // Note: pushState+history.back() leaves a forward slot in history.length, so measure real Back behavior instead:
+    // one Back must immediately leave the app page back to about:blank.
+    await page.goBack();
+    assert.equal(page.url(), "about:blank", "single Back after Escape/outside-tap must leave the page with no dead Back press");
   } finally { await context.close(); }
 });
 

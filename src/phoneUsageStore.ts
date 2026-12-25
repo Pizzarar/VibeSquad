@@ -17,10 +17,16 @@ const withUsage = (on: boolean): string => {
   return `${location.pathname}${q ? `?${q}` : ""}${location.hash}`;
 };
 
-export function openPhoneUsage(): void {
+export function openPhoneUsage(opts?: { replace?: boolean }): void {
   if (open) return;
   open = true;
-  history.pushState({ usage: 1, usageDepth: 0 }, "", withUsage(true));
+  if (opts?.replace === true) {
+    const cur = history.state && typeof history.state === "object" ? { ...history.state } : {};
+    delete cur.__vsPhoneLayers;
+    history.replaceState({ ...cur, usage: 1, usageDepth: 0 }, "", withUsage(true));
+  } else {
+    history.pushState({ usage: 1, usageDepth: 0 }, "", withUsage(true));
+  }
   pushed = true;
   emit();
 }

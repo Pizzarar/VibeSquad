@@ -44,6 +44,7 @@ import type { Pin } from "./pins";
 import { overlordProfile, skyZonesFor } from "./skyZonesLogic";
 import { openStorybook, useStorybookMissing } from "./StorybookView";
 import { openPhoneUsage } from "./phoneUsageStore";
+import { armPhoneLayerReplace, navigateFromPhoneLayers, usePhoneBackLayer, withoutPhoneLayers } from "./phoneBack";
 import { CrunchToggle } from "./CrunchToggle";
 import { PhoneUsageView } from "./PhoneUsageView";
 import { orderViews } from "./projectOrder";
@@ -97,7 +98,7 @@ type Props = {
   navGen?: number;
   /** Top-right 🐞 Log Bug pill. E3 passes PhoneBugSheet's trigger here. */
   bugSlot?: ReactNode;
-  onConference?: () => void;
+  onConference?: (opts?: { replace?: boolean }) => void;
   /** `⋯` drawer slot for "Pair Another Device / Paired Devices". E4b fills it. */
   pairSlot?: ReactNode;
   onSuccessor: OpenSuccessor;
@@ -389,6 +390,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   workerFromDecideRef.current = workerFromDecide;
   const [menu, setMenu] = useState(false);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
+  usePhoneBackLayer(menu, () => {
+    setMenu(false);
+    moreBtnRef.current?.focus();
+  });
   useEffect(() => {
     if (!menu) return;
     const onKey = (e: KeyboardEvent) => {
@@ -417,6 +422,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     return () => ro.disconnect();
   }, []);
   const [squadMenu, setSquadMenu] = useState(false);
+  usePhoneBackLayer(squadMenu, () => setSquadMenu(false));
   const profilesState = useProfiles();
   const [preferredProfile, setPreferredProfile] = useState(() => getLastBrainstormProfile(""));
   const [stagedDefault, setStagedDefault] = useState<string | null>(null);
@@ -1042,10 +1048,26 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               aria-selected={v.team.id === view?.team.id}
               className={`phone-squad-opt ${v.team.id === view?.team.id ? "on" : ""}`}
               onClick={() => {
-                if (v.team.id !== view?.team.id) setFinishedWorkerNote(null);
-                if (workerAgentId && v.team.id !== view?.team.id) pick(shown); // an open worker chat would pull the pill back to its own squad
-                onSquad(v.team.id);
-                setSquadMenu(false);
+                const switching = v.team.id !== view?.team.id;
+                if (!switching) {
+                  setSquadMenu(false);
+                  return;
+                }
+                navigateFromPhoneLayers((replace) => {
+                  setFinishedWorkerNote(null);
+                  if (workerAgentId) pick(shown); // an open worker chat would pull the pill back to its own squad
+                  if (replace) {
+                    const nextState = withoutPhoneLayers(history.state);
+                    if (nextState && workerAgentId) {
+                      delete nextState.phoneWorkerPushed;
+                      delete nextState.phoneWorkerFromDecide;
+                    }
+                    history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
+                    armPhoneLayerReplace();
+                  }
+                  onSquad(v.team.id);
+                  setSquadMenu(false);
+                });
               }}
             >
               {v.team.name}
@@ -1085,8 +1107,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               className="btn ghost phone-storybook-btn"
               data-testid="phone-storybook-btn"
               onClick={() => {
-                setMenu(false);
-                openStorybook(view.team.id, view.team.name);
+                navigateFromPhoneLayers((replace) => {
+                  setMenu(false);
+                  openStorybook(view.team.id, view.team.name, { replace });
+                });
               }}
             >
               <span className="phone-storybook-label">Open Storybook · </span>
@@ -1103,13 +1127,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             className="btn ghost phone-usage-btn"
             data-testid="phone-usage-btn"
             onClick={() => {
-              setMenu(false);
-              openPhoneUsage();
+              navigateFromPhoneLayers((replace) => {
+                setMenu(false);
+                openPhoneUsage({ replace });
+              });
             }}
           >
             Usage · quota &amp; stats
           </button>
-          {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => { setMenu(false); onConference(); }}>Conference</button>}
+          {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => navigateFromPhoneLayers((replace) => { setMenu(false); onConference({ replace }); })}>Conference</button>}
           {shellV2 && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot")}>RiffBot</button>}
           {shellV2 && zones.riffbot.member && bustRoleForAgent(zones.riffbot.member.agent) === "riffbot" && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-ask-second-model-btn" onClick={() => { pick("riffbot"); setOpenCouncil(true); }}>Ask a second model</button>}
           {vibe === "boring" && <button type="button" className="btn ghost phone-usage-btn" onClick={() => {
@@ -1248,6 +1274,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             title="Switch provider"
             className="phone-provider-dialog"
             onClose={() => { if (!switchInFlight.current) setProviderPicker(null); }}
+            onBack={() => { if (switchInFlight.current) return false; setProviderPicker(null); }}
             footer={hasDestination && (
               <button type="button" className="btn hot" data-testid="phone-apply-provider" disabled={switching || !stagedTarget?.profile} onClick={() => void onSwitchActiveProvider()}>
                 {switching ? "Restarting…" : "Restart"}
