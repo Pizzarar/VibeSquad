@@ -2,6 +2,9 @@
 // Implemented live Android device streaming with touch and keyboard control — Thanks to scrcpy by Genymobile (Romain Vimont).
 //
 //   GET  /__vibesquad/device/list              -> {devices:[{id, kind, state}], fake}
+//   GET  /__vibesquad/device/practice          -> practice phone status (never starts or boots a device host)
+//   POST /__vibesquad/device/practice/start    -> 202 promptly; boots the configured AVD (VS_DEVICE_PRACTICE_AVD; local defaults to vs_pixel_x86_64; ssh unset = not configured)
+//   POST /__vibesquad/device/practice/stop     -> stops only the practice phone this server process started (ends stream first, refuses while a deploy is busy)
 //   POST /__vibesquad/device/<id>/session      -> {token, protocol, expiresInMs}: single use, 30 s, bound to <id> and to the caller
 //   WS   /__vibesquad/device/<id>/stream       Sec-WebSocket-Protocol: "vs-device.v1, vs-token.<token>" (never in the URL;
 //                                              any query string is refused). The server selects "vs-device.v1".
@@ -56,7 +59,7 @@ import {
   ownOrigin as realOwnOrigin,
 } from "./auth.mjs";
 import { isRelayRequest as realIsRelayRequest } from "./relay-tunnel.mjs";
-import { createDeviceHost } from "./device-host.mjs";
+import { AVD_RE, DEFAULT_LOCAL_PRACTICE_AVD, createDeviceHost } from "./device-host.mjs";
 import { createFakeDeviceHost } from "./device-fake.mjs";
 import { DeployError, JOB_ID_RE, createDeviceDeployManager } from "./device-deploy.mjs";
 import { DeviceStream, KEY_ACTION, MAX_TEXT_BYTES, MOTION, encodeKey, encodeResetVideo, encodeTouch, inputCost, retargetTouch, translateInput } from "./device-stream.mjs";
@@ -71,8 +74,55 @@ const ID_RE = /^dev_[A-Za-z0-9_-]{4,64}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
 const MAX_DEPLOY_BODY_BYTES = 4096;
 const DEFAULT_BODY_TIMEOUT_MS = 10_000;
+const PRACTICE_SHUTDOWN_STOP_TIMEOUT_MS = 4_000;
+const SAFE_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,48}$/;
 const TAURI_ORIGINS = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"]);
 const INPUT_TYPES = new Set(["touch", "tap", "swipe", "scroll", "key", "text", "rotate"]);
+
+function sanitizeErrorCode(code, fallback) {
+  return typeof code === "string" && SAFE_ERROR_CODE_RE.test(code) ? code : fallback;
+}
+
+function plainPracticeError(code, action, { hasOwned = false, unregistered = false } = {}) {
+  if (unregistered) {
+    return "The practice phone couldn't be confirmed closed. Close it on that PC if it opened, then press Stop again.";
+  }
+  switch (code) {
+    case "SDK_NOT_INSTALLED":
+      return "The Android tools aren't installed on the device computer yet.";
+    case "NO_FREE_PORT":
+      return "No free port is available on the device computer to start the practice phone.";
+    case "BOOT_TIMEOUT":
+      return hasOwned
+        ? "The practice phone took too long to start and couldn't be stopped yet. Press Stop to try again."
+        : "The practice phone took too long to start. Press Start practice phone to try again.";
+    case "EMULATOR_EXITED":
+      return hasOwned
+        ? "The practice phone closed unexpectedly and couldn't be confirmed stopped yet. Press Stop to try again."
+        : "The practice phone closed before it finished starting. Press Start practice phone to try again.";
+    case "BAD_AVD":
+      return "The practice phone setting on the server isn't valid.";
+    case "HOST_POISONED":
+      return "The device connection needs recovery before starting the practice phone.";
+    case "HOST_SHUTTING_DOWN":
+      return "The server is shutting down, so the practice phone can't start right now.";
+    case "TEARDOWN_FAILED":
+      return "The phone stream didn't finish closing, so the practice phone was left running. Reset the stream or press Stop to try again.";
+    case "EMU_STOP_FAILED":
+      return "The practice phone couldn't be confirmed stopped yet. Press Stop to try again.";
+    case "DEPLOY_BUSY":
+      return "A branch build is running on this practice phone. Wait for it to finish or cancel it before stopping.";
+    case "NOT_OURS":
+      return "This server didn't start that phone, so it won't stop it.";
+    case "NOT_EMULATOR":
+      return "Only a practice phone started by this server can be stopped here.";
+    default:
+      if (hasOwned) return "The practice phone didn't finish starting and couldn't be stopped yet. Press Stop to try again.";
+      return action === "stop"
+        ? "The practice phone couldn't be confirmed stopped yet. Press Stop to try again."
+        : "The practice phone couldn't be started. Press Start practice phone to try again.";
+  }
+}
 
 export const defaultAuth = Object.freeze({
   isRelayRequest: realIsRelayRequest,
@@ -210,13 +260,35 @@ const defaultStreamFactory = (host, id) => new DeviceStream(host, id, host.kind 
  * then destroys the socket); otherwise it answered (101 or an HTTP error).
  */
 export function createDeviceRoutes({
-  getHost = defaultGetHost, auth = defaultAuth, streamFactory = defaultStreamFactory, now = Date.now,
+  getHost = defaultGetHost, auth = defaultAuth, streamFactory = defaultStreamFactory, now = Date.now, env = process.env,
   tokenTtlMs = 30_000, maxPendingTokens = 32, maxViewers = 4, maxStreams = 1, inputRatePerSec = 300, inputBurst = 300,
-  maxQueuedControl = 512, pingMs = 20_000, resetMinGapMs = 1000, bodyTimeoutMs = DEFAULT_BODY_TIMEOUT_MS, deployManager = null, deployOpts = {},
+  maxQueuedControl = 512, pingMs = 20_000, resetMinGapMs = 1000, bodyTimeoutMs = DEFAULT_BODY_TIMEOUT_MS,
+  deployManager = null, deployOpts = {},
+  practiceAvd = undefined, practiceHostKind = undefined, practiceBootOpts = {},
+  practiceShutdownStopTimeoutMs = null, shutdownTimeoutMs = DEVICE_SHUTDOWN_TIMEOUT_MS,
 } = {}) {
   const tokens = new Map(); // token -> {deviceId, principal, expiresAt}
   const sessions = new Map(); // deviceId -> Session
   const deploy = deployManager ?? createDeviceDeployManager({ now, ...deployOpts });
+  const practice = {
+    state: "idle", // idle | starting | running | stopping | stop_failed | failed
+    ownedId: null,
+    ownedHost: null,
+    ownedUnregistered: false,
+    startedAt: null,
+    bootPromise: null,
+    bootAbort: null,
+    stopPromise: null,
+    shutdownFailure: null,
+    shutdownDeadline: null,
+    error: null,
+    errorCode: null,
+    unconfirmed: false,
+    seenMissing: false,
+    lastEvent: null, // "stopped" | "exited" | null
+    closing: false,
+    shutdownSeq: 0,
+  };
   const sweepTokens = () => { const t = now(); for (const [k, v] of tokens) if (v.expiresAt <= t) tokens.delete(k); };
   // Every host getHost() actually handed out: closeAll() shuts down only these, so a restart never stops an adb server
   // (or touches a device host) that the pane never used.
@@ -232,6 +304,70 @@ export function createDeviceRoutes({
     }
     return null;
   };
+  const inferHostKind = (override = null) => {
+    if (override) return override;
+    if (practice.ownedHost?.kind) return practice.ownedHost.kind;
+    for (const h of usedHosts) if (h?.kind) return h.kind;
+    if (practiceHostKind) return practiceHostKind;
+    if (env?.VS_DEVICE_FAKE === "1") return "fake";
+    const spec = String(env?.VS_DEVICE_HOST ?? "local").trim() || "local";
+    return spec.startsWith("ssh:") ? "ssh" : "local";
+  };
+  const resolvePracticeConfig = (hostKindOverride = null) => {
+    const kind = inferHostKind(hostKindOverride);
+    const raw = practiceAvd !== undefined ? practiceAvd : env?.VS_DEVICE_PRACTICE_AVD;
+    if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
+      const trimmed = String(raw).trim();
+      if (!AVD_RE.test(trimmed) || trimmed.startsWith("-") || trimmed.includes("..")) {
+        return {
+          configured: false,
+          avd: null,
+          notSetUpReason: "invalid_config",
+          errorCode: "INVALID_CONFIG",
+          message: "The practice phone setting on the server isn't valid.",
+        };
+      }
+      return { configured: true, avd: trimmed, notSetUpReason: null, errorCode: null, message: null };
+    }
+    if (kind === "ssh") {
+      return {
+        configured: false,
+        avd: null,
+        notSetUpReason: "not_configured",
+        errorCode: "NOT_CONFIGURED",
+        message: "The practice phone isn't set up for this remote computer yet.",
+      };
+    }
+    return { configured: true, avd: DEFAULT_LOCAL_PRACTICE_AVD, notSetUpReason: null, errorCode: null, message: null };
+  };
+  const practiceStatus = (hostKindOverride = null) => {
+    const cfg = resolvePracticeConfig(hostKindOverride);
+    const canStart = cfg.configured && !practice.closing && !practice.ownedId && (practice.state === "idle" || practice.state === "failed");
+    const canStop = Boolean(practice.ownedId && practice.ownedHost && (practice.state === "running" || practice.state === "stop_failed"));
+    const stopUnavailableReason = practice.state === "starting"
+      ? "Stop isn't available while the practice phone is starting."
+      : practice.state === "stopping"
+        ? "Stopping the practice phone now."
+        : null;
+    const elapsedMs = practice.state === "starting" && practice.startedAt !== null
+      ? Math.max(0, now() - practice.startedAt)
+      : null;
+    return {
+      configured: cfg.configured,
+      state: practice.state,
+      deviceId: practice.ownedId,
+      startedAt: practice.state === "starting" ? practice.startedAt : null,
+      elapsedMs,
+      canStart,
+      canStop,
+      stopUnavailableReason,
+      error: practice.error ?? (!cfg.configured ? cfg.message : null),
+      errorCode: practice.errorCode ?? (!cfg.configured ? cfg.errorCode : null),
+      unconfirmed: practice.unconfirmed,
+      lastEvent: practice.lastEvent,
+      notSetUpReason: cfg.configured ? null : cfg.notSetUpReason,
+    };
+  };
   const leaseStateOf = (id) => { try { return host().leaseState?.(id) ?? "none"; } catch { return "none"; } };
   const stuckError = (id) => `device ${id} cleanup is not confirmed (TEARDOWN_FAILED): its adb forward or scrcpy server may remain; POST ${DEVICE_PREFIX}${id}/reset retries`;
 
@@ -239,10 +375,393 @@ export function createDeviceRoutes({
     let h, list;
     try { h = host(); list = await h.listDevices(); } catch (e) { return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" }); }
     for (const d of list) deploy.rememberDeviceKey?.(d.id, h);
+    if (practice.state === "running" && practice.ownedHost === h && practice.ownedId) {
+      if (list.some((d) => d.id === practice.ownedId)) {
+        if (practice.seenMissing) {
+          practice.seenMissing = false;
+          if (practice.lastEvent === "exited") {
+            practice.lastEvent = null;
+            practice.error = null;
+            practice.errorCode = null;
+          }
+        }
+      } else {
+        practice.seenMissing = true;
+        practice.lastEvent = "exited";
+        practice.errorCode = "EMULATOR_EXITED";
+        practice.error = "The practice phone went offline. Press Stop to clear it before starting a new one.";
+      }
+    }
     sendJson(res, 200, { devices: list.map((d) => ({ id: d.id, kind: d.kind, state: d.state })), fake: h.kind === "fake" });
   }
 
+  function runPracticeBoot(targetHost, avd) {
+    const startSeq = practice.shutdownSeq;
+    const abort = new AbortController();
+    practice.bootAbort = abort;
+    const recordLateStopFailure = (id, err, context, hasOwned = true, unregistered = false) => {
+      const code = sanitizeErrorCode(err?.code, "EMU_STOP_FAILED");
+      const msg = plainPracticeError(code, context, { hasOwned, unregistered });
+      practice.ownedId = id;
+      practice.ownedHost = targetHost;
+      practice.ownedUnregistered = unregistered;
+      practice.state = "stop_failed";
+      practice.startedAt = null;
+      practice.unconfirmed = true;
+      practice.errorCode = code;
+      practice.error = msg;
+      practice.lastEvent = null;
+      practice.shutdownFailure = { id: id ?? "practice", error: Object.assign(new Error(msg), { code }) };
+    };
+    const p = (async () => {
+      try {
+        const bootOpts = {
+          ...practiceBootOpts,
+          signal: abort.signal,
+          getCleanupDeadlineMs: () => practice.shutdownDeadline,
+        };
+        if (Number.isFinite(practiceShutdownStopTimeoutMs) && practiceShutdownStopTimeoutMs > 0) {
+          bootOpts.cleanupTimeoutMs = practiceShutdownStopTimeoutMs;
+          bootOpts.cleanupExitBudgetMs = practiceShutdownStopTimeoutMs;
+        }
+        const res = await targetHost.bootEmulator(avd, bootOpts);
+        const id = typeof res?.id === "string" && ID_RE.test(res.id) ? res.id : null;
+        if (!id) throw new Error("boot returned no valid device id");
+        if (practice.closing || practice.shutdownSeq !== startSeq || abort.signal.aborted) {
+          if (typeof targetHost.stopEmulator !== "function") {
+            recordLateStopFailure(id, { code: "UNSUPPORTED" }, "stop");
+            return;
+          }
+          const dl = practice.shutdownDeadline;
+          const rem = dl !== null ? Math.max(1, dl - Date.now()) : (practiceShutdownStopTimeoutMs ?? PRACTICE_SHUTDOWN_STOP_TIMEOUT_MS);
+          try {
+            await targetHost.stopEmulator(id, { timeoutMs: rem, exitBudgetMs: rem, ...(dl !== null ? { deadlineMs: dl } : {}) });
+          } catch (stopErr) {
+            recordLateStopFailure(id, stopErr, "stop");
+            return;
+          }
+          practice.ownedId = null;
+          practice.ownedHost = null;
+          practice.ownedUnregistered = false;
+          practice.state = "idle";
+          practice.startedAt = null;
+          practice.error = null;
+          practice.errorCode = null;
+          practice.unconfirmed = false;
+          practice.lastEvent = "stopped";
+          return;
+        }
+        practice.ownedId = id;
+        practice.ownedHost = targetHost;
+        practice.ownedUnregistered = false;
+        practice.state = "running";
+        practice.startedAt = null;
+        practice.error = null;
+        practice.errorCode = null;
+        practice.unconfirmed = false;
+        practice.seenMissing = false;
+        practice.lastEvent = null;
+      } catch (e) {
+        const leakedId = typeof e?.ownedEmulatorId === "string" && ID_RE.test(e.ownedEmulatorId) ? e.ownedEmulatorId : null;
+        const unregistered = Boolean(e?.unregistered);
+        const unconfirmed = Boolean(e?.unconfirmed || leakedId);
+        const isShutdown = practice.closing || practice.shutdownSeq !== startSeq || abort.signal.aborted;
+        const code = sanitizeErrorCode(e?.code, leakedId ? "EMU_STOP_FAILED" : "BOOT_FAILED");
+        if (isShutdown && leakedId && (unregistered || unconfirmed)) {
+          // Unregistered launch must never receive emu kill (or burn shutdown time waiting for settle).
+          // Registered unconfirmed failure already attempted stop inside bootEmulator.
+          recordLateStopFailure(leakedId, { code }, "start", true, unregistered);
+          return;
+        }
+        if (isShutdown && leakedId) {
+          if (typeof targetHost.stopEmulator !== "function") {
+            recordLateStopFailure(leakedId, { code: "UNSUPPORTED" }, "start");
+            return;
+          }
+          const dl = practice.shutdownDeadline;
+          const rem = dl !== null ? Math.max(1, dl - Date.now()) : (practiceShutdownStopTimeoutMs ?? PRACTICE_SHUTDOWN_STOP_TIMEOUT_MS);
+          try {
+            await targetHost.stopEmulator(leakedId, { timeoutMs: rem, exitBudgetMs: rem, ...(dl !== null ? { deadlineMs: dl } : {}) });
+          } catch (stopErr) {
+            recordLateStopFailure(leakedId, stopErr, "start");
+            return;
+          }
+          practice.ownedId = null;
+          practice.ownedHost = null;
+          practice.ownedUnregistered = false;
+          practice.state = "idle";
+          practice.startedAt = null;
+          practice.error = null;
+          practice.errorCode = null;
+          practice.unconfirmed = false;
+          practice.lastEvent = "stopped";
+          return;
+        }
+        if (leakedId) {
+          practice.ownedId = leakedId;
+          practice.ownedHost = targetHost;
+          practice.ownedUnregistered = unregistered;
+          practice.state = "stop_failed";
+          practice.startedAt = null;
+          practice.unconfirmed = true;
+          practice.errorCode = code;
+          practice.error = plainPracticeError(code, "start", { hasOwned: true, unregistered });
+        } else if (unconfirmed) {
+          const msg = plainPracticeError("EMU_STOP_FAILED", "stop", { unregistered });
+          practice.ownedId = null;
+          practice.ownedHost = targetHost;
+          practice.ownedUnregistered = unregistered;
+          practice.state = "stop_failed";
+          practice.startedAt = null;
+          practice.unconfirmed = true;
+          practice.errorCode = code;
+          practice.error = msg;
+          practice.lastEvent = null;
+          if (isShutdown) {
+            practice.shutdownFailure = { id: "practice", error: Object.assign(new Error(msg), { code }) };
+          }
+        } else if (isShutdown && e?.code === "ABORTED") {
+          practice.ownedId = null;
+          practice.ownedHost = null;
+          practice.ownedUnregistered = false;
+          practice.state = "idle";
+          practice.startedAt = null;
+          practice.error = null;
+          practice.errorCode = null;
+          practice.unconfirmed = false;
+          practice.lastEvent = "stopped";
+        } else {
+          practice.ownedId = null;
+          practice.ownedHost = null;
+          practice.ownedUnregistered = false;
+          practice.state = "failed";
+          practice.startedAt = null;
+          practice.unconfirmed = false;
+          practice.errorCode = code;
+          practice.error = plainPracticeError(code, "start");
+        }
+      } finally {
+        if (practice.bootPromise === p) practice.bootPromise = null;
+        if (practice.bootAbort === abort) practice.bootAbort = null;
+      }
+    })();
+    practice.bootPromise = p;
+    return p;
+  }
+
+  async function startPractice(req, res) {
+    let body;
+    try {
+      body = await readJsonBody(req, { maxBytes: MAX_DEPLOY_BODY_BYTES, timeoutMs: bodyTimeoutMs });
+    } catch (e) {
+      const closeSocket = e?.status === 413 || e?.status === 408;
+      return sendJson(res, e?.status ?? 400, { error: String(e?.message ?? "invalid request body"), code: e?.code ?? "BAD_BODY" }, { closeSocket, req });
+    }
+    if (Object.keys(body).length > 0) {
+      return sendJson(res, 400, { error: "Start does not accept device or emulator options.", code: "BAD_ARGS" });
+    }
+    if (practice.closing) {
+      return sendJson(res, 503, { error: plainPracticeError("HOST_SHUTTING_DOWN", "start"), code: "HOST_SHUTTING_DOWN", ...practiceStatus() });
+    }
+    const earlyCfg = resolvePracticeConfig();
+    if (!earlyCfg.configured) {
+      return sendJson(res, 409, { error: earlyCfg.message, code: earlyCfg.errorCode, ...practiceStatus() });
+    }
+    if (practice.state === "starting") {
+      return sendJson(res, 202, { ...practiceStatus(), joined: true });
+    }
+    if (practice.state === "running") {
+      return sendJson(res, 409, { error: "The practice phone is already running.", code: "ALREADY_RUNNING", ...practiceStatus() });
+    }
+    if (practice.state === "stopping") {
+      return sendJson(res, 409, { error: "The practice phone is stopping. Wait for it to finish first.", code: "STOPPING", ...practiceStatus() });
+    }
+    if (practice.state === "stop_failed" || practice.ownedId) {
+      return sendJson(res, 409, { error: "The previous practice phone couldn't be confirmed stopped yet. Press Stop to try again.", code: "STOP_REQUIRED", ...practiceStatus() });
+    }
+    let h;
+    try { h = host(); } catch (e) {
+      const code = sanitizeErrorCode(e?.code, "HOST_ERROR");
+      return sendJson(res, 503, { error: "Device host is unavailable.", code, ...practiceStatus() });
+    }
+    const cfg = resolvePracticeConfig(h.kind);
+    if (!cfg.configured) {
+      return sendJson(res, 409, { error: cfg.message, code: cfg.errorCode, ...practiceStatus(h.kind) });
+    }
+    if (typeof h.bootEmulator !== "function") {
+      return sendJson(res, 503, { error: "This server cannot start a practice phone.", code: "UNSUPPORTED", ...practiceStatus(h.kind) });
+    }
+    practice.state = "starting";
+    practice.ownedId = null;
+    practice.ownedHost = h;
+    practice.ownedUnregistered = false;
+    practice.startedAt = now();
+    practice.error = null;
+    practice.errorCode = null;
+    practice.unconfirmed = false;
+    practice.seenMissing = false;
+    practice.lastEvent = null;
+    runPracticeBoot(h, cfg.avd);
+    return sendJson(res, 202, { ...practiceStatus(h.kind), joined: false });
+  }
+
+  const waitBounded = (promise, ms) => new Promise((resolve) => {
+    let settled = false;
+    const t = setTimeout(() => { if (!settled) { settled = true; resolve({ timedOut: true }); } }, Math.max(1, ms));
+    t.unref?.();
+    Promise.resolve(promise).then(
+      (value) => { if (!settled) { settled = true; clearTimeout(t); resolve({ timedOut: false, ok: true, value }); } },
+      (error) => { if (!settled) { settled = true; clearTimeout(t); resolve({ timedOut: false, ok: false, error }); } },
+    );
+  });
+
+  async function executePracticeStop({ onShutdown = false, deadlineMs = null } = {}) {
+    if (practice.state === "stopping" && practice.stopPromise) return practice.stopPromise;
+    if (practice.state === "starting") {
+      return { status: 409, ok: false, code: "BOOT_IN_PROGRESS", error: "Stop isn't available while the practice phone is starting. Wait for it to finish starting first." };
+    }
+    const targetId = practice.ownedId;
+    const targetHost = practice.ownedHost;
+    const targetUnregistered = Boolean(practice.ownedUnregistered);
+    if (!targetId || !targetHost) {
+      return { status: 409, ok: false, code: "NOT_OURS", error: plainPracticeError("NOT_OURS", "stop") };
+    }
+    if (!onShutdown && !targetUnregistered) {
+      let deployBusy = false;
+      let deployCheckFailed = false;
+      try { deployBusy = Boolean(deploy.getDeployStatus?.(targetId, { host: targetHost })?.busy); }
+      catch (e) {
+        deployCheckFailed = true;
+        console.warn(`[device-routes] getDeployStatus failed for ${targetId}: ${String(e?.message ?? e)}`);
+      }
+      if (deployCheckFailed) {
+        return {
+          status: 409,
+          ok: false,
+          code: "DEPLOY_BUSY",
+          error: "Couldn't check if a phone build is running, so Stop paused for safety. Wait a moment and press Stop again.",
+        };
+      }
+      if (deployBusy) {
+        return { status: 409, ok: false, code: "DEPLOY_BUSY", error: plainPracticeError("DEPLOY_BUSY", "stop") };
+      }
+    }
+    if (typeof targetHost.stopEmulator !== "function") {
+      return { status: 503, ok: false, code: "UNSUPPORTED", error: "This server cannot stop the practice phone." };
+    }
+    practice.state = "stopping";
+    practice.error = null;
+    practice.errorCode = null;
+    practice.unconfirmed = false;
+    const p = (async () => {
+      try {
+        for (const [tok, entry] of tokens) if (entry.deviceId === targetId) tokens.delete(tok);
+        let teardownUnconfirmed = false;
+        if (!targetUnregistered) {
+          const leaseBudget = onShutdown
+            ? Math.min(1_500, Math.max(100, Math.floor((deadlineMs !== null ? Math.max(0, deadlineMs - Date.now()) : (practiceShutdownStopTimeoutMs ?? PRACTICE_SHUTDOWN_STOP_TIMEOUT_MS)) * 0.25)))
+            : null;
+          const activeSession = sessions.get(targetId);
+          if (activeSession) {
+            const ended = onShutdown
+              ? await waitBounded(activeSession.end("EMULATOR_STOPPING"), leaseBudget)
+              : { timedOut: false, ok: true, value: await activeSession.end("EMULATOR_STOPPING") };
+            if (ended.timedOut || !ended.ok || !ended.value?.ok) {
+              if (!onShutdown) {
+                practice.state = "stop_failed";
+                practice.unconfirmed = true;
+                practice.errorCode = "TEARDOWN_FAILED";
+                practice.error = plainPracticeError("TEARDOWN_FAILED", "stop");
+                return { status: 503, ok: false, code: "TEARDOWN_FAILED", error: practice.error };
+              }
+              teardownUnconfirmed = true;
+            }
+          }
+          const ls = targetHost.leaseState?.(targetId) ?? "none";
+          if (onShutdown) {
+            if ((ls === "stopping" || ls === "stuck") && typeof targetHost.retryLeaseStop === "function") {
+              const remLease = deadlineMs !== null ? Math.max(1, Math.min(leaseBudget, Math.floor(Math.max(0, deadlineMs - Date.now()) * 0.25))) : leaseBudget;
+              const retryRes = await waitBounded(Promise.resolve().then(() => targetHost.retryLeaseStop(targetId)), remLease);
+              if (retryRes.timedOut || !retryRes.ok) teardownUnconfirmed = true;
+            } else if (ls === "stuck") {
+              teardownUnconfirmed = true;
+            }
+          } else if (ls === "stopping" && typeof targetHost.retryLeaseStop === "function") {
+            try { await targetHost.retryLeaseStop(targetId); } catch {
+              practice.state = "stop_failed";
+              practice.unconfirmed = true;
+              practice.errorCode = "TEARDOWN_FAILED";
+              practice.error = plainPracticeError("TEARDOWN_FAILED", "stop");
+              return { status: 503, ok: false, code: "TEARDOWN_FAILED", error: practice.error };
+            }
+          } else if (ls === "stuck") {
+            practice.state = "stop_failed";
+            practice.unconfirmed = true;
+            practice.errorCode = "TEARDOWN_FAILED";
+            practice.error = plainPracticeError("TEARDOWN_FAILED", "stop");
+            return { status: 503, ok: false, code: "TEARDOWN_FAILED", error: practice.error };
+          }
+        }
+        const stopOpts = onShutdown
+          ? (() => {
+              const rem = deadlineMs !== null ? Math.max(0, deadlineMs - Date.now()) : (practiceShutdownStopTimeoutMs ?? PRACTICE_SHUTDOWN_STOP_TIMEOUT_MS);
+              return { timeoutMs: Math.max(1, rem), exitBudgetMs: Math.max(1, rem), ...(deadlineMs !== null ? { deadlineMs } : {}) };
+            })()
+          : undefined;
+        // On shutdown we stop the owned emulator even if the stream lease stayed stuck, otherwise it is orphaned.
+        if (onShutdown && deadlineMs !== null && Date.now() >= deadlineMs) {
+          throw Object.assign(new Error("no shutdown time remaining to stop emulator"), { code: "EMU_STOP_FAILED" });
+        }
+        await targetHost.stopEmulator(targetId, stopOpts);
+        practice.ownedId = null;
+        practice.ownedHost = null;
+        practice.ownedUnregistered = false;
+        practice.state = "idle";
+        practice.startedAt = null;
+        practice.error = null;
+        practice.errorCode = null;
+        practice.unconfirmed = false;
+        practice.seenMissing = false;
+        practice.lastEvent = "stopped";
+        if (teardownUnconfirmed) {
+          return { status: 503, ok: false, code: "TEARDOWN_FAILED", error: plainPracticeError("TEARDOWN_FAILED", "stop") };
+        }
+        return { status: 200, ok: true };
+      } catch (e) {
+        const code = sanitizeErrorCode(e?.code, "EMU_STOP_FAILED");
+        practice.state = "stop_failed";
+        practice.unconfirmed = true;
+        practice.errorCode = code;
+        practice.error = plainPracticeError(code, "stop", { hasOwned: true, unregistered: targetUnregistered });
+        return { status: 503, ok: false, code, error: practice.error };
+      } finally {
+        if (practice.stopPromise === p) practice.stopPromise = null;
+      }
+    })();
+    practice.stopPromise = p;
+    return p;
+  }
+
+  async function stopPractice(req, res) {
+    let body;
+    try {
+      body = await readJsonBody(req, { maxBytes: MAX_DEPLOY_BODY_BYTES, timeoutMs: bodyTimeoutMs });
+    } catch (e) {
+      const closeSocket = e?.status === 413 || e?.status === 408;
+      return sendJson(res, e?.status ?? 400, { error: String(e?.message ?? "invalid request body"), code: e?.code ?? "BAD_BODY" }, { closeSocket, req });
+    }
+    if (Object.keys(body).length > 0) {
+      return sendJson(res, 400, { error: "Stop does not accept device or emulator options.", code: "BAD_ARGS" });
+    }
+    const r = await executePracticeStop({ onShutdown: false });
+    if (r.ok) return sendJson(res, r.status, { ok: true, ...practiceStatus() });
+    return sendJson(res, r.status, { error: r.error, code: r.code, ...practiceStatus() });
+  }
+
   async function mintSession(res, id, principal) {
+    if (practice.ownedId === id && practice.state === "stopping") {
+      return sendJson(res, 409, { error: "the practice phone is stopping", code: "EMULATOR_STOPPING" });
+    }
     // A stuck lease locks only its own device (checked before the list: the host is not asked for anything else).
     if (leaseStateOf(id) === "stuck") return sendJson(res, 503, { error: stuckError(id), code: "TEARDOWN_FAILED" });
     let h, list;
@@ -340,6 +859,19 @@ export function createDeviceRoutes({
         if (req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "method not allowed" });
         return listDevices(res);
       }
+      if (rest.length === 1 && rest[0] === "practice") {
+        req.resume?.();
+        if (req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "method not allowed" });
+        return sendJson(res, 200, practiceStatus());
+      }
+      if (rest.length === 2 && rest[0] === "practice" && rest[1] === "start") {
+        if (req.method !== "POST") { req.resume?.(); return sendJson(res, 405, { error: "method not allowed" }); }
+        return startPractice(req, res);
+      }
+      if (rest.length === 2 && rest[0] === "practice" && rest[1] === "stop") {
+        if (req.method !== "POST") { req.resume?.(); return sendJson(res, 405, { error: "method not allowed" }); }
+        return stopPractice(req, res);
+      }
       if (rest.length === 2 && ID_RE.test(rest[0]) && rest[1] === "session") {
         req.resume?.();
         if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
@@ -417,6 +949,7 @@ export function createDeviceRoutes({
     const entry = TOKEN_RE.test(token) ? tokens.get(token) : undefined;
     if (entry) tokens.delete(token); // single use, also when it does not match below
     if (!entry || entry.expiresAt <= now() || entry.deviceId !== id || entry.principal !== g.principal) { rejectUpgrade(socket, 401, "stream token invalid or expired"); return true; }
+    if (practice.ownedId === id && practice.state === "stopping") { rejectUpgrade(socket, 409, "the practice phone is stopping"); return true; }
     let s = sessions.get(id);
     // A stuck lease locks only this device; it holds no session, so it is not counted against maxStreams below.
     const lease = s ? null : leaseStateOf(id);
@@ -627,21 +1160,118 @@ export function createDeviceRoutes({
    * that device may still hold a scrcpy server or forward.
    */
   const closeAll = async () => {
-    tokens.clear();
-    await deploy.closeAll().catch(() => {});
-    const results = await Promise.all([...sessions.values()].map((s) => s.end("SERVER_CLOSING").then((r) => ({ id: s.id, ...r }))));
-    for (const h of [...usedHosts]) {
-      if (typeof h?.shutdown !== "function") continue;
-      try { await h.shutdown(); } catch (e) {
-        const stuck = Array.isArray(e?.stuck) ? e.stuck : null;
-        if (!stuck) { results.push({ id: `host:${h.targetKey ?? h.kind ?? "device"}`, ok: false, error: e }); continue; }
-        for (const id of stuck) {
-          const r = results.find((x) => x.id === id);
-          if (r) { r.ok = false; r.error = e; } else results.push({ id, ok: false, error: e });
+    const totalMs = Number.isFinite(shutdownTimeoutMs) && shutdownTimeoutMs > 0 ? shutdownTimeoutMs : DEVICE_SHUTDOWN_TIMEOUT_MS;
+    const deadline = Date.now() + totalMs;
+    const remaining = () => Math.max(0, deadline - Date.now());
+    const adbReserve = Math.min(2_000, Math.floor(totalMs * 0.25));
+    const emuDeadline = deadline - adbReserve;
+    const emuRemaining = () => Math.max(0, emuDeadline - Date.now());
+
+    practice.closing = true;
+    practice.shutdownSeq++;
+    practice.shutdownFailure = null;
+    practice.shutdownDeadline = emuDeadline;
+    try {
+      tokens.clear();
+      const results = [];
+      const recordResult = (id, error) => {
+        const existing = results.find((x) => x.id === id);
+        if (existing) { existing.ok = false; existing.error = error; }
+        else results.push({ id, ok: false, error });
+      };
+
+      // Phase 1 (parallel): deploy closeAll + stream session teardown + practice emulator stop / aborted boot cleanup.
+      const deployP = Promise.resolve().then(() => deploy.closeAll()).catch(() => {});
+
+      const activeSessions = [...sessions.values()];
+      const sessionPromises = activeSessions.map((s) =>
+        s.end("SERVER_CLOSING").then((r) => {
+          if (!r.ok) recordResult(s.id, r.error);
+          else if (!results.some((x) => x.id === s.id)) results.push({ id: s.id, ok: true });
+          return { id: s.id, ...r };
+        })
+      );
+
+      const practiceP = (async () => {
+        let reportedPracticeId = null;
+        if (practice.bootPromise || practice.bootAbort) {
+          const bp = practice.bootPromise;
+          practice.bootAbort?.abort();
+          if (bp) {
+            const waited = await waitBounded(bp, Math.max(1, emuRemaining()));
+            if (waited.timedOut) {
+              const id = practice.ownedId ?? "practice";
+              const err = Object.assign(new Error("The practice phone boot did not finish stopping before shutdown timeout."), { code: "EMU_STOP_FAILED" });
+              practice.state = "stop_failed";
+              practice.unconfirmed = true;
+              practice.errorCode = "EMU_STOP_FAILED";
+              practice.error = err.message;
+              recordResult(id, err);
+              reportedPracticeId = id;
+            } else if (practice.shutdownFailure) {
+              recordResult(practice.shutdownFailure.id, practice.shutdownFailure.error);
+              reportedPracticeId = practice.shutdownFailure.id;
+            }
+          }
+        }
+        if (practice.ownedId && practice.ownedHost && practice.ownedId !== reportedPracticeId) {
+          const practiceId = practice.ownedId;
+          const stopped = await executePracticeStop({ onShutdown: true, deadlineMs: emuDeadline });
+          if (!stopped.ok) {
+            const err = Object.assign(new Error(stopped.error ?? "emulator stop unconfirmed"), { code: stopped.code ?? "EMU_STOP_FAILED" });
+            recordResult(practiceId, err);
+          }
+        }
+      })();
+
+      // Emulator cleanup MUST finish or hit emuDeadline BEFORE host.shutdown() sets #stopping.
+      const practiceWait = await waitBounded(practiceP, Math.max(1, emuRemaining()));
+      if (practiceWait.timedOut) {
+        const id = practice.ownedId ?? "practice";
+        const err = Object.assign(new Error("The practice phone stop did not finish before shutdown timeout."), { code: "EMU_STOP_FAILED" });
+        practice.state = "stop_failed";
+        practice.unconfirmed = true;
+        practice.errorCode = "EMU_STOP_FAILED";
+        practice.error = err.message;
+        recordResult(id, err);
+      }
+
+      // Wait for any remaining deploy/session teardowns up to emuDeadline (reserving adbReserve for host.shutdown()).
+      const otherWait = await waitBounded(Promise.allSettled([deployP, ...sessionPromises]), Math.max(1, emuRemaining()));
+      if (otherWait.timedOut) {
+        for (const s of activeSessions) {
+          if (!results.some((x) => x.id === s.id)) {
+            recordResult(s.id, Object.assign(new Error("stream teardown did not finish before shutdown timeout"), { code: "TEARDOWN_FAILED" }));
+          }
         }
       }
+
+      // Phase 2: host.shutdown() gets the remaining budget, in parallel across used hosts.
+      const hosts = [...usedHosts].filter((h) => typeof h?.shutdown === "function");
+      if (hosts.length) {
+        const hostBudget = remaining();
+        await Promise.all(hosts.map(async (h) => {
+          const key = `host:${h.targetKey ?? h.kind ?? "device"}`;
+          if (hostBudget <= 0) {
+            recordResult(key, Object.assign(new Error("no shutdown time remaining for host.shutdown()"), { code: "SHUTDOWN_UNCONFIRMED" }));
+            return;
+          }
+          const hr = await waitBounded(Promise.resolve().then(() => h.shutdown({ timeoutMs: hostBudget })), Math.max(1, hostBudget));
+          if (hr.timedOut) {
+            recordResult(key, Object.assign(new Error("host shutdown did not finish before shutdown timeout"), { code: "SHUTDOWN_UNCONFIRMED" }));
+          } else if (!hr.ok) {
+            const e = hr.error;
+            const stuck = Array.isArray(e?.stuck) ? e.stuck : null;
+            if (!stuck) { recordResult(key, e); }
+            else { for (const id of stuck) recordResult(id, e); }
+          }
+        }));
+      }
+      return results;
+    } finally {
+      practice.shutdownDeadline = null;
+      practice.closing = false;
     }
-    return results;
   };
   return { handleHttp, handleUpgrade, upgradeListener, sessions, closeAll, pendingTokens: () => tokens.size, deploy };
 }

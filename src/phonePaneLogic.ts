@@ -527,6 +527,7 @@ const PERMANENT_ENDED_REASONS = new Set([
   "BAD_STREAM",
   "NO_VIEWERS",
   "STOPPED",
+  "EMULATOR_STOPPING",
 ]);
 
 export function nextReconnectDelayMs(attempt: number): number | null {
@@ -608,14 +609,17 @@ export function classifyListFailure(status: number, code?: string): {
 }
 
 /** Plain-language guidance when /list returns no online devices. */
-export function describeNoOnlineDevice(devices: DeviceInfo[]): string {
+export function describeNoOnlineDevice(devices: DeviceInfo[], practice?: PracticePhoneStatus | null): string {
   if (devices.some((d) => d.state === "unauthorized")) {
     return "A phone is connected, but USB debugging isn't authorized yet. Unlock the phone, accept the prompt, then press Check again.";
   }
   if (devices.length > 0) {
     return "A device is listed, but it is offline. Reconnect the cable or restart the emulator, then press Check again.";
   }
-  return "Start an emulator, or plug in a phone with USB debugging on, then press Check again.";
+  if (practice?.configured && practice?.canStart) {
+    return "No phone is running. Press Start practice phone (takes a few minutes), or plug in a phone.";
+  }
+  return "No phone is running. Plug in a phone.";
 }
 
 const RAW_CODE_PREFIX_RE = /^[A-Z][A-Z0-9_]{2,}:\s*/;
@@ -655,6 +659,8 @@ export function formatEndedReason(reason?: string | null): string {
       return "The phone stream did not finish closing. Reset it to reconnect.";
     case "STOPPED":
       return "The stream was stopped.";
+    case "EMULATOR_STOPPING":
+      return "The practice phone is stopping.";
     case "VIDEO_CLOSED":
       return "The video feed closed.";
     case "NO_VIEWERS":
@@ -690,4 +696,96 @@ export function formatDeviceLabel(device: DeviceInfo, streamName?: string | null
   const suffix = device.id.slice(-6);
   if (streamName) return `${streamName} (${kind})`;
   return `${kind} · ${suffix}`;
+}
+
+// ---- Practice phone start/stop state & formatting ---------------------------------------------------------------
+
+export const PRACTICE_POLL_INTERVAL_MS = 1000;
+
+export type PracticePhoneState = "idle" | "starting" | "running" | "stopping" | "stop_failed" | "failed";
+
+export type PracticePhoneStatus = {
+  configured: boolean;
+  state: PracticePhoneState;
+  deviceId: string | null;
+  startedAt: number | null;
+  elapsedMs: number | null;
+  canStart: boolean;
+  canStop: boolean;
+  stopUnavailableReason: string | null;
+  error: string | null;
+  errorCode: string | null;
+  unconfirmed: boolean;
+  lastEvent: "stopped" | "exited" | null;
+  notSetUpReason: string | null;
+};
+
+const PRACTICE_STATES = new Set<PracticePhoneState>(["idle", "starting", "running", "stopping", "stop_failed", "failed"]);
+
+/** Validates GET/POST /__vibesquad/device/practice* responses as untrusted JSON. */
+export function parsePracticeStatusResponse(raw: unknown): PracticePhoneStatus | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.configured !== "boolean") return null;
+  if (typeof o.state !== "string" || !PRACTICE_STATES.has(o.state as PracticePhoneState)) return null;
+  const state = o.state as PracticePhoneState;
+  const deviceId = isValidDeviceId(o.deviceId) ? o.deviceId : null;
+  const startedAt = typeof o.startedAt === "number" && Number.isFinite(o.startedAt) ? o.startedAt : null;
+  const elapsedMs = typeof o.elapsedMs === "number" && Number.isFinite(o.elapsedMs) && o.elapsedMs >= 0 ? o.elapsedMs : null;
+  const stopUnavailableReason = typeof o.stopUnavailableReason === "string" ? sanitizePlainText(o.stopUnavailableReason, 200) || null : null;
+  const error = typeof o.error === "string" ? sanitizePlainText(o.error, 240) || null : null;
+  const errorCode = typeof o.errorCode === "string" ? sanitizePlainText(o.errorCode, 48) || null : null;
+  const lastEvent = o.lastEvent === "stopped" || o.lastEvent === "exited" ? o.lastEvent : null;
+  const notSetUpReason = typeof o.notSetUpReason === "string" ? sanitizePlainText(o.notSetUpReason, 48) || null : null;
+  return {
+    configured: o.configured,
+    state,
+    deviceId,
+    startedAt,
+    elapsedMs,
+    canStart: o.canStart === true,
+    canStop: o.canStop === true,
+    stopUnavailableReason,
+    error,
+    errorCode,
+    unconfirmed: o.unconfirmed === true,
+    lastEvent,
+    notSetUpReason,
+  };
+}
+
+export function shouldPollPractice(status: PracticePhoneStatus | null): boolean {
+  return status?.state === "starting" || status?.state === "stopping";
+}
+
+export function formatPracticeElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${min}m ${String(sec).padStart(2, "0")}s`;
+}
+
+export function shouldShowPracticeStart(
+  status: PracticePhoneStatus | null,
+  onlineCount: number,
+  panePhase: PanePhase,
+): boolean {
+  if (!status || !status.configured || !status.canStart) return false;
+  if (onlineCount > 0) return false;
+  return panePhase === "no_device" || panePhase === "ended";
+}
+
+export function shouldShowPracticeStop(
+  status: PracticePhoneStatus | null,
+  selectedId: string,
+): boolean {
+  if (!status) return false;
+  if (!status.canStop && status.state !== "stopping" && status.state !== "stop_failed") return false;
+  if (!selectedId) return true;
+  return status.deviceId !== null && status.deviceId === selectedId;
+}
+
+export function describePracticeNotSetUp(_status: PracticePhoneStatus): string {
+  return "The practice phone isn't set up on this server yet. Ask the coordinator in chat to set it up.";
 }

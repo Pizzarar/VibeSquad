@@ -24,23 +24,31 @@ import {
   DEVICE_API_PREFIX,
   formatDeviceLabel,
   formatEndedReason,
+  formatPracticeElapsed,
   formatServerError,
   isValidDeviceId,
   mapClientPointToNormalized,
   mapKeyboardEventToInput,
   nextReconnectDelayMs,
   parseDeviceListResponse,
+  parsePracticeStatusResponse,
   parseServerMessage,
   parseSessionResponse,
   parseVideoFrame,
   PointerSlotTracker,
+  PRACTICE_POLL_INTERVAL_MS,
+  describePracticeNotSetUp,
   sanitizePlainText,
   SDK_MISSING_MESSAGE,
   shouldAutoReconnect,
+  shouldPollPractice,
+  shouldShowPracticeStart,
+  shouldShowPracticeStop,
   splitTextChunks,
   type ClientInputMessage,
   type DeviceInfo,
   type PanePhase,
+  type PracticePhoneStatus,
 } from "./phonePaneLogic";
 import { getActivePhoneScroller, PhoneDeployCard } from "./PhoneDeployCard";
 import type { DeployTopSummary } from "./phoneDeployLogic";
@@ -178,6 +186,13 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const [overlayHasMore, setOverlayHasMore] = useState<boolean>(false);
   const [deploySummary, setDeploySummary] = useState<DeployTopSummary | null>(null);
   const [deployScrollTick, setDeployScrollTick] = useState<number>(0);
+  const [practice, setPractice] = useState<PracticePhoneStatus | null>(null);
+  const [practiceBusyAction, setPracticeBusyAction] = useState<"start" | "stop" | null>(null);
+  const [practiceActionError, setPracticeActionError] = useState<string | null>(null);
+  const [practiceClockMs, setPracticeClockMs] = useState<number>(() => Date.now());
+  const practiceBaselineRef = useRef<{ at: number; elapsedMs: number } | null>(null);
+  const practiceStoppingBaselineRef = useRef<number | null>(null);
+  const prevPracticeStateRef = useRef<PracticePhoneStatus["state"] | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const screenRef = useRef<HTMLDivElement | null>(null);
@@ -569,6 +584,41 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     };
   }, [clearTimers, closeActiveConnection, closeDecoder, codecsSupport.supported, configureDecoder, decodeVideoFrame, releaseAllPointers, sendJson]);
 
+  const applyPracticeStatus = useCallback((next: PracticePhoneStatus) => {
+    const prevState = prevPracticeStateRef.current;
+    prevPracticeStateRef.current = next.state;
+    if (next.state === "starting") {
+      const baseElapsed = next.elapsedMs ?? (next.startedAt !== null ? Math.max(0, Date.now() - next.startedAt) : 0);
+      practiceBaselineRef.current = { at: Date.now(), elapsedMs: baseElapsed };
+      practiceStoppingBaselineRef.current = null;
+      setPracticeClockMs(Date.now());
+    } else if (next.state === "stopping") {
+      practiceBaselineRef.current = null;
+      if (practiceStoppingBaselineRef.current === null) {
+        practiceStoppingBaselineRef.current = Date.now();
+        setPracticeClockMs(Date.now());
+      }
+    } else {
+      practiceBaselineRef.current = null;
+      practiceStoppingBaselineRef.current = null;
+    }
+    setPractice(next);
+    return prevState;
+  }, []);
+
+  const fetchPracticeStatus = useCallback(async (signal?: AbortSignal): Promise<PracticePhoneStatus | null> => {
+    try {
+      const resp = await deviceFetch("/practice", { method: "GET", signal });
+      if (unmountedRef.current || !resp.ok) return null;
+      const parsed = parsePracticeStatusResponse(resp.body);
+      if (!parsed) return null;
+      applyPracticeStatus(parsed);
+      return parsed;
+    } catch {
+      return null;
+    }
+  }, [applyPracticeStatus]);
+
   const loadDevices = useCallback(async (opts: { autoConnect?: boolean; preferId?: string } = {}) => {
     if (!codecsSupport.supported || unmountedRef.current) return;
     const streamOpen = hasActiveStream();
@@ -583,6 +633,8 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
         if (!parsed) return;
         setDevices(parsed.devices);
         setIsFake(parsed.fake);
+        // Fetch practice status AFTER /list returns so server-side exit detection is reflected immediately.
+        void fetchPracticeStatus();
       } catch {
         // Leave active stream and phase untouched on refresh failure.
       } finally {
@@ -608,23 +660,34 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     }
 
     if (unmountedRef.current) return;
-    setRefreshing(false);
-    if (hasActiveStream()) return;
+    if (hasActiveStream()) {
+      setRefreshing(false);
+      return;
+    }
 
     if (!resp.ok) {
+      setRefreshing(false);
       const code = sanitizePlainText(resp.body?.code, 64) || undefined;
       const info = classifyListFailure(resp.status, code);
       setPhase(info.phase);
       setStatusMessage(info.label);
+      void fetchPracticeStatus();
       return;
     }
 
     const parsed = parseDeviceListResponse(resp.body);
     if (!parsed) {
+      setRefreshing(false);
       setPhase("ended");
       setStatusMessage("Server returned an unexpected device list. Press Check again.");
       return;
     }
+
+    // Fetch practice status strictly AFTER /list returns so self-exit (lastEvent: "exited") is fresh on the first Refresh/Check again.
+    const nextPractice = await fetchPracticeStatus();
+    if (unmountedRef.current) return;
+    setRefreshing(false);
+    if (hasActiveStream()) return;
 
     setDevices(parsed.devices);
     setIsFake(parsed.fake);
@@ -632,7 +695,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     if (online.length === 0) {
       setSelectedId("");
       setPhase("no_device");
-      setStatusMessage(describeNoOnlineDevice(parsed.devices));
+      setStatusMessage(describeNoOnlineDevice(parsed.devices, nextPractice));
       return;
     }
 
@@ -647,7 +710,120 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
       setPhase("ready");
       setStatusMessage("Press Connect to start streaming.");
     }
-  }, [codecsSupport.supported, connectToDevice, hasActiveStream, selectedId]);
+  }, [codecsSupport.supported, connectToDevice, fetchPracticeStatus, hasActiveStream, selectedId]);
+
+  const handleStartPractice = useCallback(async () => {
+    if (practiceBusyAction) return;
+    setPracticeBusyAction("start");
+    setPracticeActionError(null);
+    setErrorNotice(null);
+    try {
+      const resp = await deviceFetch("/practice/start", { method: "POST" });
+      if (unmountedRef.current) return;
+      const parsed = parsePracticeStatusResponse(resp.body);
+      if (parsed) applyPracticeStatus(parsed);
+      if (!resp.ok) {
+        const msg = sanitizePlainText(resp.body?.error, 240) || "The practice phone couldn't be started. Try again.";
+        setPracticeActionError(msg);
+      }
+    } catch {
+      if (!unmountedRef.current) {
+        setPracticeActionError("Couldn't reach the server to start the practice phone. Try again.");
+      }
+    } finally {
+      if (!unmountedRef.current) setPracticeBusyAction(null);
+    }
+  }, [applyPracticeStatus, practiceBusyAction]);
+
+  const handleStopPractice = useCallback(async () => {
+    if (practiceBusyAction) return;
+    setPracticeBusyAction("stop");
+    if (practiceStoppingBaselineRef.current === null) {
+      practiceStoppingBaselineRef.current = Date.now();
+      setPracticeClockMs(Date.now());
+    }
+    setPracticeActionError(null);
+    try {
+      const resp = await deviceFetch("/practice/stop", { method: "POST" });
+      if (unmountedRef.current) return;
+      const parsed = parsePracticeStatusResponse(resp.body);
+      if (parsed) applyPracticeStatus(parsed);
+      if (resp.ok) {
+        userDisconnectedRef.current = true;
+        connectSeqRef.current++;
+        closeActiveConnection(false);
+        setRole(null);
+        roleRef.current = null;
+        setControllerState({ held: false, you: false });
+        void loadDevices({ autoConnect: false });
+        return;
+      }
+      const msg = sanitizePlainText(resp.body?.error, 240) || "The practice phone couldn't be confirmed stopped yet. Press Stop to try again.";
+      setPracticeActionError(msg);
+    } catch {
+      if (!unmountedRef.current) {
+        setPracticeActionError("Couldn't reach the server to stop the practice phone. Press Stop to try again.");
+      }
+    } finally {
+      if (!unmountedRef.current) setPracticeBusyAction(null);
+    }
+  }, [applyPracticeStatus, closeActiveConnection, loadDevices, practiceBusyAction]);
+
+  // Poll /practice while starting or stopping, and auto-connect once ready without a reload.
+  useEffect(() => {
+    if (!codecsSupport.supported || !shouldPollPractice(practice)) return;
+    const ctl = new AbortController();
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const tick = async () => {
+      if (cancelled || unmountedRef.current) return;
+      try {
+        const resp = await deviceFetch("/practice", { method: "GET", signal: ctl.signal });
+        if (cancelled || unmountedRef.current || ctl.signal.aborted) return;
+        if (resp.ok) {
+          const parsed = parsePracticeStatusResponse(resp.body);
+          if (parsed) {
+            const prevState = applyPracticeStatus(parsed);
+            if (prevState === "starting" && parsed.state === "running" && parsed.deviceId) {
+              setPracticeActionError(null);
+              void loadDevices({ autoConnect: true, preferId: parsed.deviceId });
+              return;
+            }
+            if (prevState === "stopping" && parsed.state === "idle") {
+              setPracticeActionError(null);
+              void loadDevices({ autoConnect: false });
+              return;
+            }
+            if (!shouldPollPractice(parsed)) return;
+          }
+        }
+      } catch {
+        // Keep polling while server briefly restarts or drops a request
+      }
+      if (!cancelled && !unmountedRef.current) {
+        timerId = window.setTimeout(() => void tick(), PRACTICE_POLL_INTERVAL_MS);
+      }
+    };
+
+    timerId = window.setTimeout(() => void tick(), PRACTICE_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      ctl.abort();
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [applyPracticeStatus, codecsSupport.supported, loadDevices, practice?.state]);
+
+  // Tick elapsed timer smoothly while practice phone is starting or stopping.
+  useEffect(() => {
+    const active = practice?.state === "starting" || practice?.state === "stopping" || practiceBusyAction === "stop";
+    if (!active) return;
+    setPracticeClockMs(Date.now());
+    const id = window.setInterval(() => {
+      if (!unmountedRef.current) setPracticeClockMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [practice?.state, practiceBusyAction]);
 
   // Initial load + cleanup on unmount (never reconnect when station is closed)
   useEffect(() => {
@@ -875,6 +1051,64 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const isLandscape = videoSize !== null && videoSize.width > videoSize.height;
   const onlineDevices = devices.filter((d) => d.state === "device");
   const activeDevice = devices.find((d) => d.id === selectedId) ?? null;
+  const practiceElapsedMs = practice?.state === "starting" && practiceBaselineRef.current
+    ? practiceBaselineRef.current.elapsedMs + Math.max(0, practiceClockMs - practiceBaselineRef.current.at)
+    : (practice?.elapsedMs ?? 0);
+  const practiceStarting = practice?.state === "starting";
+  const practiceStopping = practice?.state === "stopping" || practiceBusyAction === "stop";
+  const practiceStoppingElapsedMs = practiceStopping && practiceStoppingBaselineRef.current !== null
+    ? Math.max(0, practiceClockMs - practiceStoppingBaselineRef.current)
+    : 0;
+  const showPracticeStart = shouldShowPracticeStart(practice, onlineDevices.length, phase);
+  const showPracticeStopInOverlay =
+    !isStreaming &&
+    practice !== null &&
+    ((practice.state === "stop_failed" && practice.canStop) ||
+      ((practice.canStop || practice.state === "stopping") && !isValidDeviceId(selectedId)));
+  const showPracticeStopInHeader =
+    !showPracticeStopInOverlay &&
+    shouldShowPracticeStop(practice, selectedId) &&
+    isValidDeviceId(selectedId);
+  const showPracticeCard =
+    shouldShowPracticeStop(practice, selectedId) && isValidDeviceId(selectedId);
+  const practiceOverlayError =
+    practiceActionError ||
+    (practice && (practice.state === "failed" || practice.state === "stop_failed" || practice.lastEvent === "exited")
+      ? practice.error
+      : null);
+  const practiceNotSetUp = phase === "no_device" && practice !== null && !practice.configured;
+
+  let overlayTitle = pill.text;
+  let overlayLiveMessage = statusMessage;
+  let overlayElapsedText: string | null = null;
+  let overlayIsAlert = false;
+
+  if (practiceStarting && phase === "no_device") {
+    overlayTitle = "Starting practice phone";
+    overlayLiveMessage = "This can take a few minutes. Stop isn't available while it's starting.";
+    overlayElapsedText = `(${formatPracticeElapsed(practiceElapsedMs)})`;
+  } else if (practiceStopping && (phase === "no_device" || phase === "ended" || showPracticeStopInOverlay)) {
+    overlayTitle = "Stopping practice phone";
+    overlayLiveMessage = "Stopping…";
+    overlayElapsedText = `(${formatPracticeElapsed(practiceStoppingElapsedMs)})`;
+  } else if (
+    practiceOverlayError &&
+    (phase === "no_device" ||
+      (phase === "ended" && (practice?.state === "stop_failed" || practice?.lastEvent === "exited")) ||
+      (practice?.state === "stop_failed" && showPracticeStopInOverlay))
+  ) {
+    if (practice?.state === "stop_failed") {
+      overlayTitle = "Stop not confirmed";
+      overlayIsAlert = true;
+    }
+    overlayLiveMessage = practiceOverlayError;
+  } else if (practiceNotSetUp) {
+    overlayLiveMessage = describePracticeNotSetUp(practice);
+  } else if (practice?.lastEvent === "stopped" && phase === "no_device") {
+    overlayLiveMessage = "Practice phone stopped.";
+  } else if (phase === "no_device") {
+    overlayLiveMessage = describeNoOnlineDevice(devices, practice);
+  }
 
   // Track whether the active scroller (.pp-panel/.pp-guide-with-deploy on wide, .pp-body on <= 680px) has more content below.
   useEffect(() => {
@@ -1025,6 +1259,18 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               Disconnect
             </span>
           )}
+          {showPracticeStopInHeader && (
+            <button
+              type="button"
+              className="pp-btn pp-btn-danger pp-practice-header-stop"
+              data-testid="phone-practice-stop-btn"
+              aria-label={practiceStopping ? "Stopping practice phone" : "Stop practice phone"}
+              disabled={practiceStopping}
+              onClick={() => void handleStopPractice()}
+            >
+              {practiceStopping ? "Stopping…" : "Stop"}
+            </button>
+          )}
           <button
             ref={leaveFocusRef}
             type="button"
@@ -1086,8 +1332,30 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               {!isStreaming && (
                 <div ref={overlayRef} className="pp-overlay" data-testid="phone-state-overlay">
                   <div className="pp-overlay-copy">
-                    <p className="pp-overlay-title">{pill.text}</p>
-                    <p className="pp-overlay-msg">{statusMessage}</p>
+                    <p className="pp-overlay-title" data-testid="phone-overlay-title">
+                      {overlayTitle}
+                    </p>
+                    <p className="pp-overlay-msg" data-testid="phone-overlay-msg">
+                      <span
+                        aria-live={overlayIsAlert ? "assertive" : "polite"}
+                        role={overlayIsAlert ? "alert" : undefined}
+                        data-testid="phone-overlay-live"
+                      >
+                        {overlayLiveMessage}
+                      </span>
+                      {overlayElapsedText && (
+                        <>
+                          {" "}
+                          <span
+                            className="pp-practice-elapsed"
+                            aria-live="off"
+                            data-testid="phone-practice-elapsed"
+                          >
+                            {overlayElapsedText}
+                          </span>
+                        </>
+                      )}
+                    </p>
                   </div>
                   {phase === "stuck" && (
                     <button
@@ -1100,7 +1368,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                       {resetting ? "Resetting…" : "Reset stream"}
                     </button>
                   )}
-                  {(phase === "ended" || phase === "ready") && isValidDeviceId(selectedId) && (
+                  {(phase === "ended" || phase === "ready") && isValidDeviceId(selectedId) && !practiceStopping && practice?.state !== "stop_failed" && (
                     <button
                       type="button"
                       className="pp-btn pp-btn-primary"
@@ -1110,10 +1378,32 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                       Connect
                     </button>
                   )}
-                  {(phase === "no_device" || phase === "tools_missing" || (phase === "ended" && !isValidDeviceId(selectedId))) && (
+                  {showPracticeStart && !practiceStarting && !practiceStopping && (
                     <button
                       type="button"
-                      className="pp-btn"
+                      className="pp-btn pp-btn-primary pp-practice-btn"
+                      data-testid="phone-practice-start-btn"
+                      disabled={practiceBusyAction === "start"}
+                      onClick={() => void handleStartPractice()}
+                    >
+                      {practiceBusyAction === "start" ? "Starting…" : "Start practice phone"}
+                    </button>
+                  )}
+                  {showPracticeStopInOverlay && (
+                    <button
+                      type="button"
+                      className="pp-btn pp-btn-danger pp-practice-btn"
+                      data-testid="phone-practice-stop-btn"
+                      disabled={practiceStopping}
+                      onClick={() => void handleStopPractice()}
+                    >
+                      {practiceStopping ? "Stopping…" : "Stop practice phone"}
+                    </button>
+                  )}
+                  {(phase === "no_device" || phase === "tools_missing" || (phase === "ended" && !isValidDeviceId(selectedId))) && !practiceStarting && (
+                    <button
+                      type="button"
+                      className="pp-btn pp-practice-btn"
                       onClick={() => void loadDevices({ autoConnect: true })}
                     >
                       Check again
@@ -1162,6 +1452,35 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                 onStatusSummaryChange={setDeploySummary}
                 scrollRequestTick={deployScrollTick}
               />
+
+              {showPracticeCard && (
+                <section className="pp-card" data-testid="phone-practice-card" aria-label="Practice phone">
+                  <header className="pp-card-head">
+                    <span>Practice phone</span>
+                    <span className="pp-meta" data-testid="phone-practice-card-meta">
+                      {practiceStopping ? (
+                        <>
+                          <span>Stopping…</span>{" "}
+                          <span className="pp-practice-elapsed" aria-live="off" data-testid="phone-practice-elapsed">
+                            ({formatPracticeElapsed(practiceStoppingElapsedMs)})
+                          </span>
+                        </>
+                      ) : practice?.state === "stop_failed" ? (
+                        "Stop failed"
+                      ) : (
+                        "Started by VibeSquad"
+                      )}
+                    </span>
+                  </header>
+                  {!showPracticeStopInOverlay && (practiceActionError || (practice?.state === "stop_failed" && practice.error)) && (
+                    <div className="pp-card-body">
+                      <p className="pp-deploy-cancel-err" role="alert" data-testid="phone-practice-error">
+                        {practiceActionError || practice?.error}
+                      </p>
+                    </div>
+                  )}
+                </section>
+              )}
 
               {isStreaming ? (
                 <>
