@@ -443,3 +443,81 @@ test("Case (c) idea-2490: all worktree deletion paths keep worktrees held by idl
   assert.equal(retRes.repos[0].results.find((r) => r.branch === "u-parked-unmerged")?.reason, "live-cwd");
   assert.ok(existsSync(wtParkedUnmerged), "retentionSweep kept unmerged worktree of parked worker");
 });
+
+test("Case (a) fail-closed: unknown liveAgentIds or unreadable roster keeps scratch with createdBy", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const id = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+  const sc = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-unknown-roster", agentId: id });
+
+  // Explicit liveAgentIds: null -> fails closed
+  const r1 = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: [elsewhere],
+    liveAgentIds: null,
+    holdersOf: () => [],
+    now: NOW,
+  });
+  assert.deepEqual(
+    [r1.results.find((r) => r.unit === "u-unknown-roster")?.action, r1.results.find((r) => r.unit === "u-unknown-roster")?.reason],
+    ["kept", "live-creator-unknown"],
+  );
+  assert.ok(existsSync(sc.path));
+
+  // refreshLiveAgentIds throws -> fails closed
+  const r2 = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: [elsewhere],
+    liveAgentIds: [],
+    refreshLiveAgentIds: () => {
+      throw new Error("roster unreadable");
+    },
+    holdersOf: () => [],
+    now: NOW,
+  });
+  assert.deepEqual(
+    [r2.results.find((r) => r.unit === "u-unknown-roster")?.action, r2.results.find((r) => r.unit === "u-unknown-roster")?.reason],
+    ["kept", "live-creator-unknown"],
+  );
+  assert.ok(existsSync(sc.path));
+
+  // Corrupt runner log when liveAgentIds is omitted -> fails closed
+  const corrupt = join(process.env.VIBESQUAD_HOME, "runner", "agents", "rn-solid1-corrupt.jsonl");
+  writeFileSync(corrupt, "not-json\n");
+  t.after(() => rmSync(corrupt, { force: true }));
+  const r3 = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: [elsewhere],
+    holdersOf: () => [],
+    now: NOW,
+  });
+  assert.deepEqual(
+    [r3.results.find((r) => r.unit === "u-unknown-roster")?.action, r3.results.find((r) => r.unit === "u-unknown-roster")?.reason],
+    ["kept", "live-creator-unknown"],
+  );
+  assert.ok(existsSync(sc.path));
+});
+
+test("Case (a) cleanup still works once creator is archived and no live agent holds the scratch dir", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const deadId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const sc = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-dead-creator", agentId: deadId });
+  const agents = listRunnerAgentsSync({ requireComplete: true });
+  const res = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agents),
+    holdersOf: () => [],
+    now: NOW,
+  });
+  const row = res.results.find((r) => r.unit === "u-dead-creator");
+  assert.equal(row?.action, "removed");
+  assert.equal(existsSync(sc.path), false);
+});
+
