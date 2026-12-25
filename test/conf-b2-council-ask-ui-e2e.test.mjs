@@ -396,3 +396,69 @@ test("council ask modal: a pending seat holds Send, then turns available on its 
     await context.close();
   }
 });
+
+test("new phone layout (v2): ... menu reaches Ask a second model, sends, shows guest card, and survives reload", async () => {
+  const [, vp, extra] = VIEWPORTS[1];
+  const context = await browser.newContext({ viewport: vp, colorScheme: "dark", ...extra });
+  const stored = [];
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"dark"})); }catch{}`);
+  const page = await context.newPage();
+  const calls = { seats: 0, asks: 0, posts: [] };
+  await page.route("**/__vibesquad/council/**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const json = (status, body) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    if (url.pathname.endsWith("/council/seats")) { calls.seats++; return json(200, { ok: true, seats: SEATS, preamble: "You are a guest reviewer.", limits: LIMITS }); }
+    if (url.pathname.endsWith("/council/asks")) { calls.asks++; return json(200, { ok: true, asks: stored }); }
+    if (url.pathname.endsWith("/council/ask") && req.method() === "POST") {
+      const body = JSON.parse(req.postData() ?? "{}");
+      calls.posts.push(body);
+      const ask = rec({ question: body.question, text: SPIN_TEXT });
+      stored.push(ask);
+      return json(200, { ok: true, ask });
+    }
+    return route.fallback();
+  });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  try {
+    await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-cockpit").waitFor({ timeout: 20000 });
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+    await page.getByTestId("phone-more").click();
+    const askBtn = page.getByTestId("phone-ask-second-model-btn");
+    const riffBtn = page.getByTestId("phone-open-riffbot-btn");
+    await askBtn.waitFor();
+    await riffBtn.waitFor();
+    for (const loc of [askBtn, riffBtn]) {
+      const box = await loc.boundingBox();
+      assert.ok(box && box.height >= 44, `phone menu button height >= 44px (${JSON.stringify(box)})`);
+    }
+    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "v2-phone-more-menu.png") });
+    await askBtn.click();
+    const modal = page.getByTestId("council-ask-modal");
+    await modal.waitFor({ timeout: 10000 });
+    await modal.locator('[data-testid="council-seat"]').first().waitFor();
+    assert.ok((await modal.locator('[data-testid="council-question"]').inputValue()).length > 0, "question defaults to owner's last message");
+    assert.ok((await modal.locator('[data-testid="council-msg-check"]').count()) >= 2, "RiffBot thread messages loaded into modal");
+    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "v2-phone-council-modal.png") });
+    await modal.locator('[data-testid="council-send"]').click();
+    await modal.waitFor({ state: "detached" });
+    assert.equal(calls.posts.length, 1);
+    assert.equal(calls.posts[0].agentId, "demo-hub-riff");
+    await page.getByTestId("phone-back-overlord").waitFor();
+    const card = page.getByTestId("tl-guest-card");
+    await card.waitFor();
+    assert.equal(await card.locator('[data-testid="tl-guest-label"]').innerText(), "Claude Sonnet 5.5 · guest");
+    assert.equal(await card.locator("button, a, input, [role=button], [onclick]").count(), 0);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-more").click();
+    await page.getByTestId("phone-open-riffbot-btn").click();
+    await page.getByTestId("tl-guest-card").waitFor({ timeout: 20000 });
+    await page.getByTestId("phone-back-overlord").click();
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});

@@ -527,8 +527,10 @@ for (const phone of [false, true]) {
   });
 }
 
-for (const phone of [false, true]) {
-  test(`Buddy conference launch (${phone ? "phone 390×844" : "desktop 1280×800"})`, { timeout: 45_000 }, async () => {
+for (const mode of [false, "classic", "v2"]) {
+  const phone = mode !== false;
+  const label = mode === false ? "desktop 1280×800" : mode === "v2" ? "phone 390×844 v2" : "phone 390×844 classic";
+  test(`Buddy conference launch (${label})`, { timeout: 45_000 }, async () => {
     const fixture = await relayFixture();
     const context = await browser.newContext({
       viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
@@ -556,9 +558,10 @@ for (const phone of [false, true]) {
     const errors = [];
     const releaseCreate = Promise.withResolvers();
     try {
-      await context.addInitScript(({ agent, phone }) => {
-        localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
-        if (phone) localStorage.setItem("vs.shell", "classic");
+      await context.addInitScript(({ agent, mode, phone }) => {
+        localStorage.setItem("vs.skin", mode === "v2" ? "final-mock" : "off"); localStorage.setItem("vs.vibePicked", "1");
+        if (mode === "classic") localStorage.setItem("vs.shell", "classic");
+        if (mode === "v2") localStorage.setItem("vs.shell", "v2");
         localStorage.setItem("vs.firstRunDone", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": phone ? "dark" : "light" }));
         window.EventSource = class {
@@ -570,7 +573,7 @@ for (const phone of [false, true]) {
           }
           close() {}
         };
-      }, { agent, phone });
+      }, { agent, mode, phone });
       const page = await context.newPage();
       page.setDefaultTimeout(7000);
       page.on("pageerror", e => errors.push(e.message));
@@ -600,8 +603,12 @@ for (const phone of [false, true]) {
         return route.fulfill({ json });
       });
       const visit = async () => {
-        await page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${agent.id}`, { waitUntil: "domcontentloaded" });
-        if (phone) await page.getByTestId("phone-tab-riffbot").click();
+        await page.goto(`${staticHost.baseUrl}/?team=vibesquad${mode === "v2" ? "" : `&agent=${agent.id}`}`, { waitUntil: "domcontentloaded" });
+        if (mode === "classic") await page.getByTestId("phone-tab-riffbot").click();
+        if (mode === "v2") {
+          await page.getByTestId("phone-more").click();
+          await page.getByTestId("phone-open-riffbot-btn").click();
+        }
       };
       await visit();
       const card = page.getByTestId("conference-launch");
@@ -631,7 +638,16 @@ for (const phone of [false, true]) {
       assert.equal(await composer.inputValue(), pitch);
       assert.deepEqual(await screen.getByTestId("conf-lineup-seat").evaluateAll(els => els.map(el => el.dataset.model)), lineup.map(s => s.model));
       const shelf = screen.getByRole("region", { name: "Context", exact: true });
-      assert.equal(await shelf.getByRole("button", { name: /^Context/ }).getAttribute("aria-expanded"), "true");
+      const ensureContextOpen = async () => {
+        if (mode === "v2") {
+          const toggle = screen.getByTestId("conf-context-toggle");
+          if (await toggle.getAttribute("aria-expanded") === "false") await toggle.tap();
+          assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+        } else {
+          assert.equal(await shelf.getByRole("button", { name: /^Context/ }).getAttribute("aria-expanded"), "true");
+        }
+      };
+      await ensureContextOpen();
       await shelf.getByRole("listitem", { name: "context.md" }).waitFor();
       await shelf.getByText(/Docs are sent to every model's provider/).waitFor();
       assert.equal(created.docs[0].text, inertFence);
@@ -646,6 +662,7 @@ for (const phone of [false, true]) {
       await composer.waitFor();
       assert.equal(new URL(page.url()).search, roomUrl);
       assert.equal(await composer.inputValue(), pitch);
+      await ensureContextOpen();
       await shelf.getByRole("listitem", { name: "context.md" }).waitFor();
       assert.equal(await screen.getByTestId("conf-round").count(), 0);
       assert.deepEqual(writes, ["/__vibesquad/conference/rooms"]);
@@ -656,6 +673,7 @@ for (const phone of [false, true]) {
       await composer.waitFor();
       assert.equal(new URL(page.url()).search, roomUrl);
       assert.equal(await composer.inputValue(), pitch);
+      await ensureContextOpen();
       await shelf.getByRole("listitem", { name: "context.md" }).waitFor();
       assert.equal(await screen.getByTestId("conf-round").count(), 0);
       assert.deepEqual(writes, ["/__vibesquad/conference/rooms"]);

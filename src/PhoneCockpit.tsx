@@ -280,6 +280,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerFromDecide(false);
     setFinishedWorkerNote(null);
     setBoringShownAgent(null);
+    setOpenCouncil(false);
     setSurface(s);
     setMenu(false);
     setSquadMenu(false);
@@ -327,6 +328,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const workerFromDecideRef = useRef(false);
   workerFromDecideRef.current = workerFromDecide;
   const [menu, setMenu] = useState(false);
+  const [openCouncil, setOpenCouncil] = useState(false);
+  const clearOpenCouncil = useCallback(() => setOpenCouncil(false), []);
   const cockpitRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<HTMLElement>(null);
   // idea-2801: the squad menu and ⋯ drawer anchor to the real bottom edge of the bar, whatever its height (safe-area, wrapped bug pill).
@@ -810,7 +813,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   } else if (shown === "riffbot") {
     const m = zones.riffbot.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat openCouncil={openCouncil} onCouncilOpened={clearOpenCouncil} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what="RiffBot isn't running yet." action="Start RiffBot" onAction={zones.hub && defaultProv ? () => onSpinUp(zones.hub!, brainstormProfile(zones.hub!.lane.id)) : undefined} />
     );
@@ -943,6 +946,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             Usage · quota &amp; stats
           </button>
           {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => { setMenu(false); onConference(); }}>Conference</button>}
+          {shellV2 && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot")}>RiffBot</button>}
+          {shellV2 && zones.riffbot.member && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-ask-second-model-btn" onClick={() => { pick("riffbot"); setOpenCouncil(true); }}>Ask a second model</button>}
           {vibe === "boring" && <button type="button" className="btn ghost phone-usage-btn" onClick={() => {
             const next = shellV2 ? "classic" : "v2";
             writeSkin(next === "v2");
