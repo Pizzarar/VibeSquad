@@ -12,6 +12,7 @@ import { FeatureGantt, type PickedPart, type TimelineDecideTarget } from "./Feat
 import { PromiseViewSwitch, TimelinePromisePlaceholder, TimelinePromiseView } from "./TimelinePromiseViews";
 import {
   parseTimelinePromisesResponse,
+  PROMISE_REFRESH_MS,
   readPromiseViewMode,
   TIMELINE_PROMISES_PATH,
   writePromiseViewMode,
@@ -395,16 +396,23 @@ function useTimelinePromises(projectId: string) {
   type State =
     | { kind: "loading"; slow: boolean }
     | { kind: "absent" }
-    | { kind: "ok"; promises: TimelinePromise[]; refreshError: string | null }
+    | {
+        kind: "ok";
+        promises: TimelinePromise[];
+        workingUnavailable: boolean;
+        lastUpdatedAt: number;
+        refreshError: string | null;
+      }
     | { kind: "error"; message: string };
   const [entry, setEntry] = useState<{ projectId: string; state: State }>({
     projectId,
     state: projectId ? { kind: "loading", slow: false } : { kind: "absent" },
   });
-  const [attempt, setAttempt] = useState(0);
+  const refreshRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     if (!projectId) {
+      refreshRef.current = () => {};
       setEntry({ projectId, state: { kind: "absent" } });
       return;
     }
@@ -414,7 +422,7 @@ function useTimelinePromises(projectId: string) {
         : { projectId, state: { kind: "loading", slow: false } },
     );
     let current = true;
-    let revision = 0;
+    let inflight = false;
     let activeController: AbortController | null = null;
     let activeTimeout: number | undefined;
     const abortActive = () => {
@@ -438,8 +446,8 @@ function useTimelinePromises(projectId: string) {
     }, 180);
 
     const load = async () => {
-      const at = ++revision;
-      abortActive();
+      if (!current || inflight) return;
+      inflight = true;
       const controller = new AbortController();
       activeController = controller;
       let timedOut = false;
@@ -456,10 +464,19 @@ function useTimelinePromises(projectId: string) {
           response.headers.get("content-type") ?? "",
           bodyText,
         );
-        if (!current || at !== revision) return;
+        if (!current) return;
         window.clearTimeout(slowTimer);
         if (parsed.kind === "ok") {
-          setEntry({ projectId, state: { kind: "ok", promises: parsed.promises, refreshError: null } });
+          setEntry({
+            projectId,
+            state: {
+              kind: "ok",
+              promises: parsed.promises,
+              workingUnavailable: Boolean(parsed.workingUnavailable),
+              lastUpdatedAt: Date.now(),
+              refreshError: null,
+            },
+          });
         } else if (parsed.kind === "absent") {
           setEntry({ projectId, state: { kind: "absent" } });
         } else {
@@ -470,7 +487,7 @@ function useTimelinePromises(projectId: string) {
           );
         }
       } catch {
-        if (!current || at !== revision) return;
+        if (!current) return;
         if (controller.signal.aborted && !timedOut) return;
         window.clearTimeout(slowTimer);
         const message = timedOut ? "Could not load promises (timed out)." : "Could not load promises.";
@@ -487,31 +504,38 @@ function useTimelinePromises(projectId: string) {
           }
           activeController = null;
         }
+        inflight = false;
       }
     };
 
-    const onReturn = dedupedLoader(load);
-    onReturn();
-    const timer = window.setInterval(load, 30_000);
-    const stopListening = listenTabReturn(onReturn);
-    const onChanged = () => void load();
+    refreshRef.current = () => { void load(); };
+    void load();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void load();
+    }, PROMISE_REFRESH_MS);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    const onChanged = () => { void load(); };
+    document.addEventListener("visibilitychange", onVisible);
     window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     return () => {
       current = false;
+      refreshRef.current = () => {};
       abortActive();
       window.clearTimeout(slowTimer);
       window.clearInterval(timer);
-      stopListening();
+      document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     };
-  }, [projectId, attempt]);
+  }, [projectId]);
 
   // Never leak a previous project's promises during the render frame of a project switch.
   const state: State = entry.projectId === projectId
     ? entry.state
     : projectId ? { kind: "loading", slow: false } : { kind: "absent" };
 
-  return { state, refresh: () => setAttempt(value => value + 1) };
+  return { state, refresh: () => refreshRef.current() };
 }
 
 function useTimelineHits(projectId: string) {
@@ -1008,6 +1032,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
   };
   const promiseList = promisesFeed.state.kind === "ok" ? promisesFeed.state.promises : [];
   const hasPromises = promiseList.length > 0;
+  const promiseWorkingUnavailable = promisesFeed.state.kind === "ok" ? promisesFeed.state.workingUnavailable : false;
+  const promiseUpdatedAtMs = promisesFeed.state.kind === "ok" ? promisesFeed.state.lastUpdatedAt : null;
   const promiseError = promisesFeed.state.kind === "error"
     ? promisesFeed.state.message
     : promisesFeed.state.kind === "ok"
@@ -1150,6 +1176,8 @@ export function ShellV2Timeline({ project }: { project: string }) {
         onAskOverlord={() => askOverlordDirect()}
         loading={false}
         error={promisesFeed.state.kind === "error" ? promisesFeed.state.message : promiseError}
+        workingUnavailable={promiseWorkingUnavailable}
+        updatedAtMs={promiseUpdatedAtMs}
         onRetry={promisesFeed.refresh}
       />
       {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}

@@ -15,10 +15,13 @@ import {
   countReadyParts,
   defaultSelectedPartId,
   donutUsesListLabels,
+  formatEasternClockWithSeconds,
   formatPartsCount,
+  lastChangeDisplay,
   missingPiecesText,
   otherPromisesOf,
   partAccessibleLabel,
+  pieceEvidenceLabel,
   promiseGroupsWithParts,
   safePartImageUrl,
   workerNamesText,
@@ -85,15 +88,17 @@ function PartThumbnail({
   part,
   size,
   light,
+  workingUnavailable = false,
 }: {
   part: PromisePart;
   size: "sm" | "lg";
   light: boolean;
+  workingUnavailable?: boolean;
 }) {
   const src = safePartImageUrl(part.image);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const showImg = !!src && failedSrc !== src;
-  const working = part.working.length > 0;
+  const working = !workingUnavailable && part.working.length > 0;
   const workerTitle = workerNamesText(part);
   return (
     <span className={`pv-thumb pv-thumb-${size}`} data-missing={!showImg || undefined}>
@@ -142,12 +147,14 @@ function PieceSquares({ part }: { part: PromisePart }) {
 export function PromisePartDetail({
   part,
   light,
+  workingUnavailable = false,
   onClose,
   headingId,
   closeButtonRef,
 }: {
   part: PromisePart;
   light: boolean;
+  workingUnavailable?: boolean;
   onClose?: () => void;
   headingId?: string;
   closeButtonRef?: RefObject<HTMLButtonElement | null>;
@@ -155,13 +162,16 @@ export function PromisePartDetail({
   const { done, total } = countDonePieces(part.pieces);
   const stateLabel = part.ready ? "Ready to check" : "Not ready yet";
   const pieceSummary = total > 0 ? `${done} of ${total} pieces done` : null;
+  const working = !workingUnavailable && part.working.length > 0;
   const workerTitle = workerNamesText(part);
+  const lastChange = lastChangeDisplay(part.lastChange);
 
   return (
     <div
       className="pv-detail"
       data-ready={part.ready || undefined}
-      data-working={part.working.length > 0 || undefined}
+      data-working={working || undefined}
+      data-working-unknown={workingUnavailable || undefined}
       data-testid="pv-detail"
     >
       {onClose && (
@@ -177,7 +187,7 @@ export function PromisePartDetail({
         </button>
       )}
       <div className="pv-detail-media" data-ready={part.ready || undefined}>
-        <PartThumbnail part={part} size="lg" light={light} />
+        <PartThumbnail part={part} size="lg" light={light} workingUnavailable={workingUnavailable} />
       </div>
       <h3 className="mock-px pv-detail-title" id={headingId}>
         {part.title}
@@ -187,28 +197,65 @@ export function PromisePartDetail({
         <span>{stateLabel}</span>
         {pieceSummary && !part.ready && <span className="pv-detail-ratio"> · {pieceSummary}</span>}
       </p>
-      {part.working.length > 0 && (
-        <p className="pv-detail-working" data-testid="pv-detail-working">
-          <img
-            className="pv-worker-sprite pv-worker-sprite-inline"
-            src={workerSpriteSrc(light)}
-            alt=""
-            title={workerTitle}
-            width={18}
-            height={18}
-          />
-          <span>{workerTitle}</span>
+      {workingUnavailable ? (
+        <p className="pv-detail-working pv-detail-working-unknown" data-testid="pv-detail-working-unavailable">
+          Could not load who is working
+        </p>
+      ) : working ? (
+        <div className="pv-detail-working pv-detail-working-live" data-testid="pv-detail-working">
+          <div className="pv-detail-working-head">
+            <img
+              className="pv-worker-sprite pv-worker-sprite-inline"
+              src={workerSpriteSrc(light)}
+              alt=""
+              title={workerTitle}
+              width={18}
+              height={18}
+            />
+            <span>Working right now</span>
+          </div>
+          <ul className="pv-working-list" aria-label="Agents working on this part">
+            {part.working.map((worker) => (
+              <li key={worker.agentId} className="pv-working-item">{worker.title}</li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <p className="pv-detail-working pv-detail-working-idle" data-testid="pv-detail-working-none">
+          Nobody working right now
+        </p>
+      )}
+      {lastChange && (
+        <p className="pv-detail-last-change" data-testid="pv-detail-last-change">
+          <span className="pv-detail-last-change-time">Last changed {lastChange.time}</span>
+          {lastChange.title && (
+            <span className="pv-detail-last-change-title">{lastChange.title}</span>
+          )}
         </p>
       )}
       {part.pieces.length > 0 ? (
         <ul className="pv-piece-list" aria-label={`Pieces of ${part.title}`}>
-          {part.pieces.map((piece) => (
-            <li key={piece.id} className="pv-piece-item" data-done={piece.done || undefined}>
-              <i className="pv-sq" data-done={piece.done || undefined} aria-hidden="true" />
-              <span className="pv-sr-only">{piece.done ? "Done: " : "Open: "}</span>
-              <span>{piece.text}</span>
-            </li>
-          ))}
+          {part.pieces.map((piece) => {
+            const evLabel = pieceEvidenceLabel(piece);
+            return (
+              <li key={piece.id} className="pv-piece-item" data-done={piece.done || undefined}>
+                <i className="pv-sq" data-done={piece.done || undefined} aria-hidden="true" />
+                <span className="pv-piece-body">
+                  <span className="pv-sr-only">{piece.done ? "Done: " : "Open: "}</span>
+                  <span className="pv-piece-text">{piece.text}</span>
+                  {evLabel && (
+                    <span
+                      className="pv-piece-evidence"
+                      data-evidence-kind={piece.evidence?.kind ?? "none"}
+                      data-testid={`pv-piece-evidence-${piece.id}`}
+                    >
+                      {evLabel}
+                    </span>
+                  )}
+                </span>
+              </li>
+            );
+          })}
         </ul>
       ) : (
         <p className="pv-detail-empty">No pieces listed yet.</p>
@@ -385,6 +432,7 @@ function OtherPromisesBar({
 export function PromiseMapView({
   promise,
   light,
+  workingUnavailable = false,
   selectedPartId,
   detailOpen,
   onOpenPart,
@@ -392,6 +440,7 @@ export function PromiseMapView({
 }: {
   promise: TimelinePromise;
   light: boolean;
+  workingUnavailable?: boolean;
   selectedPartId: string | null;
   detailOpen: boolean;
   onOpenPart: (partId: string) => void;
@@ -423,11 +472,15 @@ export function PromiseMapView({
     restoreFocus();
   };
 
-  // Move focus into the drawer when opening a part (U3).
+  // Move focus into the drawer when opening a part (U3), without stealing focus moved elsewhere before the frame runs.
   useEffect(() => {
     const isOpen = Boolean(selectedPart);
     if (isOpen && !wasOpenRef.current) {
       window.requestAnimationFrame(() => {
+        const active = document.activeElement;
+        if (active && active !== document.body && active !== document.documentElement && !wrapRef.current?.contains(active)) {
+          return;
+        }
         if (closeBtnRef.current) {
           closeBtnRef.current.focus();
         } else {
@@ -596,7 +649,7 @@ export function PromiseMapView({
                   {g.parts.map((part) => {
                     const isSelected = detailOpen && selectedPartId === part.id;
                     const missingText = missingPiecesText(part);
-                    const working = part.working.length > 0;
+                    const working = !workingUnavailable && part.working.length > 0;
                     const workerTitle = workerNamesText(part);
                     return (
                       <button
@@ -607,8 +660,9 @@ export function PromiseMapView({
                         data-testid={`pv-map-part-${part.id}`}
                         data-ready={part.ready || undefined}
                         data-working={working || undefined}
+                        data-working-unknown={workingUnavailable || undefined}
                         aria-pressed={isSelected}
-                        aria-label={partAccessibleLabel(part)}
+                        aria-label={partAccessibleLabel(part, workingUnavailable)}
                         onClick={() => {
                           lastTriggerRef.current = part.id;
                           onOpenPart(part.id);
@@ -618,20 +672,29 @@ export function PromiseMapView({
                           className="pv-part-card"
                           data-pv-part-card={part.id}
                           data-ready={part.ready || undefined}
+                          data-working={working || undefined}
+                          data-working-unknown={workingUnavailable || undefined}
                           data-selected={isSelected || undefined}
                         >
-                          <PartThumbnail part={part} size="sm" light={light} />
+                          <PartThumbnail part={part} size="sm" light={light} workingUnavailable={workingUnavailable} />
                           <span className="pv-part-name" title={part.title}>{part.title}</span>
                           {working && (
-                            <img
-                              className="pv-worker-sprite pv-worker-sprite-sm"
-                              src={workerSpriteSrc(light)}
-                              alt={workerTitle}
-                              title={workerTitle}
-                              width={28}
-                              height={28}
-                              data-testid={`pv-map-worker-${part.id}`}
-                            />
+                            <span className="pv-map-worker-mark" title={workerTitle}>
+                              <img
+                                className="pv-worker-sprite pv-worker-sprite-sm"
+                                src={workerSpriteSrc(light)}
+                                alt={workerTitle}
+                                title={workerTitle}
+                                width={28}
+                                height={28}
+                                data-testid={`pv-map-worker-${part.id}`}
+                              />
+                              {part.working.length > 1 && (
+                                <span className="pv-worker-count" aria-hidden="true">
+                                  {part.working.length}
+                                </span>
+                              )}
+                            </span>
                           )}
                         </span>
                         <span className="pv-part-meta">
@@ -670,6 +733,7 @@ export function PromiseMapView({
             <PromisePartDetail
               part={selectedPart}
               light={light}
+              workingUnavailable={workingUnavailable}
               onClose={handleClose}
               headingId="pv-map-detail-heading"
               closeButtonRef={closeBtnRef}
@@ -692,11 +756,13 @@ const DONUT_LABEL_R = 202;
 export function PromiseDonutView({
   promise,
   light,
+  workingUnavailable = false,
   selectedPartId,
   onSelectPart,
 }: {
   promise: TimelinePromise;
   light: boolean;
+  workingUnavailable?: boolean;
   selectedPartId: string | null;
   onSelectPart: (partId: string) => void;
 }) {
@@ -770,7 +836,7 @@ export function PromiseDonutView({
             >
               {slices.map((s) => {
                 const isSelected = selectedPart?.id === s.part.id;
-                const working = s.part.working.length > 0;
+                const working = !workingUnavailable && s.part.working.length > 0;
                 const workerTitle = workerNamesText(s.part);
                 return (
                   <g
@@ -780,6 +846,7 @@ export function PromiseDonutView({
                     data-ready={s.part.ready || undefined}
                     data-selected={isSelected || undefined}
                     data-working={working || undefined}
+                    data-working-unknown={workingUnavailable || undefined}
                     onClick={() => handlePickPart(s.part.id)}
                   >
                     <title>{s.part.ready ? `${s.part.title} — Ready to check` : `${s.part.title} — ${missingPiecesText(s.part)}`}</title>
@@ -824,6 +891,7 @@ export function PromiseDonutView({
                     transform: `translate(${tx}, -50%)`,
                   };
                   const missing = s.part.ready ? "" : ` — ${missingPiecesText(s.part)}`;
+                  const working = !workingUnavailable && s.part.working.length > 0;
                   return (
                     <button
                       key={s.part.id}
@@ -832,12 +900,14 @@ export function PromiseDonutView({
                       style={style}
                       data-testid={`pv-donut-label-${s.part.id}`}
                       data-ready={s.part.ready || undefined}
+                      data-working={working || undefined}
                       data-selected={isSelected || undefined}
                       aria-pressed={isSelected}
-                      aria-label={partAccessibleLabel(s.part)}
-                      title={`${s.part.title}${missing}`}
+                      aria-label={partAccessibleLabel(s.part, workingUnavailable)}
+                      title={`${s.part.title}${missing}${working ? ` — ${workerNamesText(s.part)}` : ""}`}
                       onClick={() => handlePickPart(s.part.id)}
                     >
+                      {working && <span className="pv-work-dot" aria-hidden="true" />}
                       {s.part.title}
                     </button>
                   );
@@ -860,6 +930,7 @@ export function PromiseDonutView({
               {slices.map((s) => {
                 const isSelected = selectedPart?.id === s.part.id;
                 const missing = missingPiecesText(s.part);
+                const working = !workingUnavailable && s.part.working.length > 0;
                 return (
                   <button
                     key={s.part.id}
@@ -867,14 +938,16 @@ export function PromiseDonutView({
                     className="pv-donut-list-item"
                     data-testid={`pv-donut-label-${s.part.id}`}
                     data-ready={s.part.ready || undefined}
+                    data-working={working || undefined}
                     data-selected={isSelected || undefined}
                     aria-pressed={isSelected}
-                    aria-label={partAccessibleLabel(s.part)}
+                    aria-label={partAccessibleLabel(s.part, workingUnavailable)}
                     title={s.part.ready ? s.part.title : `${s.part.title} — ${missing}`}
                     onClick={() => handlePickPart(s.part.id)}
                   >
                     <span className="pv-donut-list-top">
                       <span className="pv-state-glyph" aria-hidden="true">{s.part.ready ? "✓" : "○"}</span>
+                      {working && <span className="pv-work-dot" aria-hidden="true" />}
                       <span className="pv-donut-list-name">{s.part.title}</span>
                     </span>
                     {!s.part.ready && (
@@ -891,7 +964,7 @@ export function PromiseDonutView({
 
         <aside className="pv-donut-detail-col" ref={detailRef} aria-label="Selected part">
           {selectedPart ? (
-            <PromisePartDetail part={selectedPart} light={light} />
+            <PromisePartDetail part={selectedPart} light={light} workingUnavailable={workingUnavailable} />
           ) : (
             <p className="pv-detail-empty">No parts listed for this promise.</p>
           )}
@@ -940,6 +1013,8 @@ export function TimelinePromiseView({
   onAskOverlord,
   loading,
   error,
+  workingUnavailable = false,
+  updatedAtMs = null,
   onRetry,
 }: {
   promises: readonly TimelinePromise[];
@@ -949,6 +1024,8 @@ export function TimelinePromiseView({
   onAskOverlord: () => void;
   loading: boolean;
   error: string | null;
+  workingUnavailable?: boolean;
+  updatedAtMs?: number | null;
   onRetry: () => void;
 }) {
   const light = useThemeLight();
@@ -1003,6 +1080,7 @@ export function TimelinePromiseView({
   const countLabel = promises.length
     ? `${promises.length} ${promises.length === 1 ? "promise" : "promises"}`
     : "";
+  const updatedLabel = formatEasternClockWithSeconds(updatedAtMs);
   const ownsMapEscape = Boolean(activePromise) && mode === "map" && mapDetailOpen;
 
   return (
@@ -1029,6 +1107,20 @@ export function TimelinePromiseView({
           Ask Overlord
         </button>
         <div className="pv-subbar-right">
+          {workingUnavailable && (
+            <span className="pv-workers-unavailable" data-testid="pv-workers-unavailable" role="status">
+              Workers unavailable
+            </span>
+          )}
+          {updatedLabel && (
+            <span
+              className="pv-updated-at"
+              data-stale={(Boolean(error) && Boolean(activePromise)) || undefined}
+              data-testid="pv-updated-at"
+            >
+              Updated {updatedLabel}{error && activePromise ? " · stale" : ""}
+            </span>
+          )}
           {countLabel && (
             <span className="pv-count-note" data-testid="pv-promises-count">
               {countLabel}
@@ -1048,8 +1140,10 @@ export function TimelinePromiseView({
       )}
 
       {error && activePromise && (
-        <div className="tl-notice" role="alert" data-testid="pv-refresh-error">
-          <span>{error}</span>
+        <div className="tl-notice pv-refresh-notice" role="alert" data-testid="pv-refresh-error">
+          <span>
+            Could not load fresh data — showing older data{updatedLabel ? ` from ${updatedLabel}` : ""}.
+          </span>
           <button type="button" onClick={onRetry}>
             Retry
           </button>
@@ -1069,6 +1163,7 @@ export function TimelinePromiseView({
               <PromiseMapView
                 promise={activePromise}
                 light={light}
+                workingUnavailable={workingUnavailable}
                 selectedPartId={selectedPartId}
                 detailOpen={mapDetailOpen}
                 onOpenPart={(id) => {
@@ -1085,6 +1180,7 @@ export function TimelinePromiseView({
               <PromiseDonutView
                 promise={activePromise}
                 light={light}
+                workingUnavailable={workingUnavailable}
                 selectedPartId={selectedPartId}
                 onSelectPart={(id) => setSelectedPartId(id)}
               />

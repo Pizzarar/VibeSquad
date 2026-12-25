@@ -183,6 +183,27 @@ function pathSetKey(paths) {
   return [...new Set(paths)].sort().join("\0");
 }
 
+function escapeGitFnmatch(value) {
+  return value.replace(/([\\*?\[\]])/g, "\\$1");
+}
+
+/**
+ * Convert stored relative path prefixes into git pathspecs that match:
+ * - exact file or directory contents literally (no glob or pathspec magic interpretation)
+ * - filename / subdirectory prefix when the stored path does not end with "/"
+ */
+export function buildGitPathspecs(paths) {
+  const specs = [];
+  for (const raw of paths ?? []) {
+    if (typeof raw !== "string" || !raw) continue;
+    specs.push(`:(literal,top)${raw}`);
+    if (!raw.endsWith("/")) {
+      specs.push(`:(top)${escapeGitFnmatch(raw)}*`);
+    }
+  }
+  return specs;
+}
+
 function featureMatchKey(teamId, raw) {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
@@ -506,10 +527,11 @@ export async function loadPromiseGitInfo(repoDir, promises, { gitFn = defaultGit
       return;
     }
     try {
+      const specs = buildGitPathspecs(paths);
       const out = await gitFn(repoDir, [
         "log", "--first-parent", "-n", "1",
         "--format=%H%x00%cI%x00%s",
-        masterSha, "--", ...paths,
+        masterSha, "--", ...specs,
       ]);
       if (typeof out === "string") {
         const parsed = parseLastChangeOutput(out);

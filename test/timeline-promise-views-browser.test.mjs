@@ -2015,124 +2015,124 @@ test("Map becomes interactive again after drawer closes, resizes, or switches vi
   });
 });
 
+const waitForSettle = (page) =>
+  page.evaluate(
+    () => new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 220)),
+  );
+
+const inspectMapAndConnectors = (page) =>
+  page.evaluate(() => {
+    const sc = document.querySelector(".pv-map-scroll");
+    const canvas = document.querySelector(".pv-map-canvas");
+    const svg = document.querySelector(".pv-map-lines");
+    const promiseCard = document.querySelector("[data-pv-promise-card]");
+    if (!sc || !canvas || !svg || !promiseCard) {
+      return { error: "missing map elements" };
+    }
+    const cRect = canvas.getBoundingClientRect();
+    const sRect = svg.getBoundingClientRect();
+    const scRect = sc.getBoundingClientRect();
+    const rel = (el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        left: r.left - cRect.left,
+        right: r.right - cRect.left,
+        top: r.top - cRect.top,
+        bottom: r.bottom - cRect.top,
+        cy: r.top - cRect.top + r.height / 2,
+      };
+    };
+    const parseOrthogonal = (d) => {
+      const m = /^M\s+([-\d.]+)\s+([-\d.]+)\s+H\s+([-\d.]+)\s+V\s+([-\d.]+)\s+H\s+([-\d.]+)$/.exec(d.trim());
+      if (!m) return null;
+      return { x0: Number(m[1]), y0: Number(m[2]), midX: Number(m[3]), y1: Number(m[4]), x1: Number(m[5]) };
+    };
+
+    const pBox = rel(promiseCard);
+    const expected = [];
+    const groupSections = [...canvas.querySelectorAll(".pv-group-row")];
+    for (const sec of groupSections) {
+      const gEl = sec.querySelector("[data-pv-group-box]");
+      if (!gEl) continue;
+      const gid = gEl.getAttribute("data-pv-group-box") ?? "";
+      const gBox = rel(gEl);
+      expected.push({ label: `p->${gid}`, x0: pBox.right, y0: pBox.cy, x1: gBox.left, y1: gBox.cy });
+      for (const ptEl of sec.querySelectorAll("[data-pv-part-card]")) {
+        const pid = ptEl.getAttribute("data-pv-part-card") ?? "";
+        const ptBox = rel(ptEl);
+        expected.push({ label: `g:${gid}->${pid}`, x0: gBox.right, y0: gBox.cy, x1: ptBox.left, y1: ptBox.cy });
+      }
+    }
+
+    const pathEls = [...svg.querySelectorAll("path")];
+    const connectorMismatches = [];
+    if (pathEls.length !== expected.length) {
+      connectorMismatches.push(`path count ${pathEls.length} !== expected ${expected.length}`);
+    } else {
+      for (let i = 0; i < expected.length; i += 1) {
+        const parsed = parseOrthogonal(pathEls[i].getAttribute("d") ?? "");
+        const exp = expected[i];
+        if (!parsed) {
+          connectorMismatches.push(`${exp.label}: unparseable path d=${pathEls[i].getAttribute("d")}`);
+          continue;
+        }
+        const dx0 = Math.abs(parsed.x0 - exp.x0);
+        const dy0 = Math.abs(parsed.y0 - exp.y0);
+        const dx1 = Math.abs(parsed.x1 - exp.x1);
+        const dy1 = Math.abs(parsed.y1 - exp.y1);
+        if (dx0 > 2 || dy0 > 2 || dx1 > 2 || dy1 > 2) {
+          connectorMismatches.push(
+            `${exp.label}: delta=(${dx0.toFixed(1)},${dy0.toFixed(1)})->(${dx1.toFixed(1)},${dy1.toFixed(1)})`,
+          );
+        }
+      }
+    }
+
+    const partCards = [...canvas.querySelectorAll("[data-pv-part-card]")].map((el) => ({
+      id: el.getAttribute("data-pv-part-card") ?? "",
+      rect: el.getBoundingClientRect(),
+    }));
+    const overlaps = [];
+    for (let i = 0; i < partCards.length; i += 1) {
+      for (let j = i + 1; j < partCards.length; j += 1) {
+        const a = partCards[i].rect;
+        const b = partCards[j].rect;
+        if (a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5) {
+          overlaps.push(`${partCards[i].id}<->${partCards[j].id}`);
+        }
+      }
+    }
+
+    const smallFonts = [];
+    for (const sel of [".pv-eyebrow", ".pv-kpi-sub", ".pv-promise-card-detail", ".pv-group-title", ".pv-group-status", ".pv-part-name", ".pv-part-status"]) {
+      for (const el of canvas.querySelectorAll(sel)) {
+        const fs = parseFloat(getComputedStyle(el).fontSize);
+        if (fs < 11) smallFonts.push(`${sel}:${fs}px`);
+      }
+    }
+
+    const cutOff = partCards
+      .filter(({ rect }) => rect.top < scRect.top - 1 || rect.bottom > scRect.bottom + 1 || rect.left < scRect.left - 1 || rect.right > scRect.right + 1)
+      .map(({ id }) => id);
+
+    return {
+      client: [sc.clientWidth, sc.clientHeight],
+      scroll: [sc.scrollWidth, sc.scrollHeight],
+      overflowX: sc.scrollWidth - sc.clientWidth,
+      overflowY: sc.scrollHeight - sc.clientHeight,
+      svgAttr: [Number(svg.getAttribute("width") ?? 0), Number(svg.getAttribute("height") ?? 0)],
+      svgOriginDelta: [Math.abs(sRect.left - cRect.left), Math.abs(sRect.top - cRect.top)],
+      partsCount: partCards.length,
+      pathCount: pathEls.length,
+      connectorMismatches,
+      overlaps,
+      smallFonts,
+      cutOff,
+    };
+  });
+
 test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts fit or scroll cleanly at 1280x620", { skip, timeout: 120_000 }, async (t) => {
   const realPayload = loadRealUiPromisePayload();
-
-  const waitForSettle = (page) =>
-    page.evaluate(
-      () => new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 220)),
-    );
-
-  const inspectMapAndConnectors = (page) =>
-    page.evaluate(() => {
-      const sc = document.querySelector(".pv-map-scroll");
-      const canvas = document.querySelector(".pv-map-canvas");
-      const svg = document.querySelector(".pv-map-lines");
-      const promiseCard = document.querySelector("[data-pv-promise-card]");
-      if (!sc || !canvas || !svg || !promiseCard) {
-        return { error: "missing map elements" };
-      }
-      const cRect = canvas.getBoundingClientRect();
-      const sRect = svg.getBoundingClientRect();
-      const scRect = sc.getBoundingClientRect();
-      const rel = (el) => {
-        const r = el.getBoundingClientRect();
-        return {
-          left: r.left - cRect.left,
-          right: r.right - cRect.left,
-          top: r.top - cRect.top,
-          bottom: r.bottom - cRect.top,
-          cy: r.top - cRect.top + r.height / 2,
-        };
-      };
-      const parseOrthogonal = (d) => {
-        const m = /^M\s+([-\d.]+)\s+([-\d.]+)\s+H\s+([-\d.]+)\s+V\s+([-\d.]+)\s+H\s+([-\d.]+)$/.exec(d.trim());
-        if (!m) return null;
-        return { x0: Number(m[1]), y0: Number(m[2]), midX: Number(m[3]), y1: Number(m[4]), x1: Number(m[5]) };
-      };
-
-      const pBox = rel(promiseCard);
-      const expected = [];
-      const groupSections = [...canvas.querySelectorAll(".pv-group-row")];
-      for (const sec of groupSections) {
-        const gEl = sec.querySelector("[data-pv-group-box]");
-        if (!gEl) continue;
-        const gid = gEl.getAttribute("data-pv-group-box") ?? "";
-        const gBox = rel(gEl);
-        expected.push({ label: `p->${gid}`, x0: pBox.right, y0: pBox.cy, x1: gBox.left, y1: gBox.cy });
-        for (const ptEl of sec.querySelectorAll("[data-pv-part-card]")) {
-          const pid = ptEl.getAttribute("data-pv-part-card") ?? "";
-          const ptBox = rel(ptEl);
-          expected.push({ label: `g:${gid}->${pid}`, x0: gBox.right, y0: gBox.cy, x1: ptBox.left, y1: ptBox.cy });
-        }
-      }
-
-      const pathEls = [...svg.querySelectorAll("path")];
-      const connectorMismatches = [];
-      if (pathEls.length !== expected.length) {
-        connectorMismatches.push(`path count ${pathEls.length} !== expected ${expected.length}`);
-      } else {
-        for (let i = 0; i < expected.length; i += 1) {
-          const parsed = parseOrthogonal(pathEls[i].getAttribute("d") ?? "");
-          const exp = expected[i];
-          if (!parsed) {
-            connectorMismatches.push(`${exp.label}: unparseable path d=${pathEls[i].getAttribute("d")}`);
-            continue;
-          }
-          const dx0 = Math.abs(parsed.x0 - exp.x0);
-          const dy0 = Math.abs(parsed.y0 - exp.y0);
-          const dx1 = Math.abs(parsed.x1 - exp.x1);
-          const dy1 = Math.abs(parsed.y1 - exp.y1);
-          if (dx0 > 2 || dy0 > 2 || dx1 > 2 || dy1 > 2) {
-            connectorMismatches.push(
-              `${exp.label}: delta=(${dx0.toFixed(1)},${dy0.toFixed(1)})->(${dx1.toFixed(1)},${dy1.toFixed(1)})`,
-            );
-          }
-        }
-      }
-
-      const partCards = [...canvas.querySelectorAll("[data-pv-part-card]")].map((el) => ({
-        id: el.getAttribute("data-pv-part-card") ?? "",
-        rect: el.getBoundingClientRect(),
-      }));
-      const overlaps = [];
-      for (let i = 0; i < partCards.length; i += 1) {
-        for (let j = i + 1; j < partCards.length; j += 1) {
-          const a = partCards[i].rect;
-          const b = partCards[j].rect;
-          if (a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5) {
-            overlaps.push(`${partCards[i].id}<->${partCards[j].id}`);
-          }
-        }
-      }
-
-      const smallFonts = [];
-      for (const sel of [".pv-eyebrow", ".pv-kpi-sub", ".pv-promise-card-detail", ".pv-group-title", ".pv-group-status", ".pv-part-name", ".pv-part-status"]) {
-        for (const el of canvas.querySelectorAll(sel)) {
-          const fs = parseFloat(getComputedStyle(el).fontSize);
-          if (fs < 11) smallFonts.push(`${sel}:${fs}px`);
-        }
-      }
-
-      const cutOff = partCards
-        .filter(({ rect }) => rect.top < scRect.top - 1 || rect.bottom > scRect.bottom + 1 || rect.left < scRect.left - 1 || rect.right > scRect.right + 1)
-        .map(({ id }) => id);
-
-      return {
-        client: [sc.clientWidth, sc.clientHeight],
-        scroll: [sc.scrollWidth, sc.scrollHeight],
-        overflowX: sc.scrollWidth - sc.clientWidth,
-        overflowY: sc.scrollHeight - sc.clientHeight,
-        svgAttr: [Number(svg.getAttribute("width") ?? 0), Number(svg.getAttribute("height") ?? 0)],
-        svgOriginDelta: [Math.abs(sRect.left - cRect.left), Math.abs(sRect.top - cRect.top)],
-        partsCount: partCards.length,
-        pathCount: pathEls.length,
-        connectorMismatches,
-        overlaps,
-        smallFonts,
-        cutOff,
-      };
-    });
 
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
@@ -2224,6 +2224,236 @@ test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts
         if (!ok) unreachable.push(await card.getAttribute("data-pv-part-card"));
       }
       assert.deepEqual(unreachable, [], `1280x620 with Other promises: unreachable parts: ${unreachable.join(", ")}`);
+      await context.close();
+    }
+  });
+});
+
+function makeLivePromisesPayload({ working = true, workingUnavailable = false, extraLastChange = true, extraPieces = 24 } = {}) {
+  const base = loadRealUiPromisePayload();
+  const promise = base.promises[0];
+  return {
+    ...(workingUnavailable ? { workingUnavailable: true } : {}),
+    promises: [
+      {
+        ...promise,
+        parts: promise.parts.map((p) => {
+          if (p.id === "timeline") {
+            return {
+              ...p,
+              working: working
+                ? [
+                  { agentId: "ag-tl-1", title: "Timeline live builder" },
+                  { agentId: "ag-tl-2", title: "Donut refresh helper" },
+                ]
+                : [],
+              ...(extraLastChange ? {
+                lastChange: {
+                  at: "2026-12-24T15:30:00Z",
+                  commit: "abcdef1234567890abcdef1234567890abcdef12",
+                  title: "Merge hub-promise-live: show live workers and ticks (@vibesquad idea-3705)",
+                },
+              } : {}),
+              pieces: [
+                { id: "tl-merge", text: "Merged piece", done: true, evidence: { kind: "merge", commit: "abcdef1", at: "2026-12-24T15:30:00Z" } },
+                { id: "tl-manual", text: "Manual piece", done: true, evidence: { kind: "manual", at: "2026-12-24T16:15:00Z" } },
+                { id: "tl-legacy", text: "Legacy piece", done: true },
+                { id: "tl-open", text: "Still open piece", done: false },
+                ...Array.from({ length: extraPieces }, (_, i) => ({ id: `tl-pad-${i}`, text: `Extra piece ${i + 1}`, done: false })),
+              ],
+            };
+          }
+          if (p.id === "home") {
+            return {
+              ...p,
+              working: working ? [{ agentId: "ag-home", title: "Home polish worker" }] : [],
+            };
+          }
+          if (p.id === "decide") {
+            return {
+              ...p,
+              working: [],
+              lastChange: undefined,
+            };
+          }
+          return { ...p, working: [] };
+        }),
+      },
+    ],
+  };
+}
+
+test("Live promise status: workers appear and clear on refresh, evidence/lastChange/freshness/failure, drawer survives refresh, and 1280x620 fit with workers", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+
+    // 1. Live refresh cycle on Map & Donut: workers -> cleared -> unavailable -> failed refresh
+    {
+      let mode = "working";
+      let calls = 0;
+      const inFlight = { current: 0, max: 0 };
+      let holdNext = false;
+      let releaseHold = null;
+
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes(async (r) => {
+          calls += 1;
+          inFlight.current += 1;
+          inFlight.max = Math.max(inFlight.max, inFlight.current);
+          try {
+            if (holdNext) {
+              holdNext = false;
+              await new Promise((resolve) => { releaseHold = resolve; });
+            }
+            if (mode === "fail") {
+              return await r.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) });
+            }
+            if (mode === "cleared") return await r.fulfill({ json: makeLivePromisesPayload({ working: false }) });
+            if (mode === "unavailable") return await r.fulfill({ json: makeLivePromisesPayload({ working: false, workingUnavailable: true }) });
+            if (mode === "no-last-change") return await r.fulfill({ json: makeLivePromisesPayload({ working: false, extraLastChange: false }) });
+            return await r.fulfill({ json: makeLivePromisesPayload({ working: true }) });
+          } finally {
+            inFlight.current -= 1;
+          }
+        }),
+        url,
+      });
+
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.getByTestId("pv-updated-at").waitFor({ state: "visible" });
+      const firstUpdated = await page.getByTestId("pv-updated-at").innerText();
+      assert.match(firstUpdated, /^Updated \d{1,2}:\d{2}:\d{2} [AP]M ET$/);
+
+      // Working sprite visible at a glance on Map for both working parts
+      assert.equal(await page.getByTestId("pv-map-worker-timeline").count(), 1);
+      assert.equal(await page.getByTestId("pv-map-worker-home").count(), 1);
+      assert.equal(await page.getByTestId("pv-map-part-timeline").getAttribute("data-working"), "true");
+
+      // Open drawer on Timeline and verify workers list, last change (stripped), and evidence wording
+      await page.getByTestId("pv-map-part-timeline").click();
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible" });
+      const workingText = await page.getByTestId("pv-detail-working").innerText();
+      assert.match(workingText, /Timeline live builder/);
+      assert.match(workingText, /Donut refresh helper/);
+
+      const lcText = await page.getByTestId("pv-detail-last-change").innerText();
+      assert.match(lcText, /Last changed .*ET/);
+      assert.match(lcText, /show live workers and ticks/);
+      assert.doesNotMatch(lcText, /Merge hub-promise-live:/);
+      assert.doesNotMatch(lcText, /@vibesquad|idea-3705/);
+
+      assert.match(await page.getByTestId("pv-piece-evidence-tl-merge").innerText(), /^Finished .*ET$/);
+      assert.match(await page.getByTestId("pv-piece-evidence-tl-manual").innerText(), /^Marked done by hand .*ET$/);
+      assert.equal(await page.getByTestId("pv-piece-evidence-tl-legacy").innerText(), "Marked done by hand");
+
+      // Scroll the drawer partway down (below working header, above bottom clamp) and keep focus on close button
+      await drawer.evaluate((el) => { el.scrollTop = Math.min(180, Math.max(0, el.scrollHeight - el.clientHeight)); });
+      const savedScrollTop = await drawer.evaluate((el) => el.scrollTop);
+      assert.ok(savedScrollTop >= 120, `Expected scrollable drawer, got scrollTop=${savedScrollTop}`);
+      await page.getByTestId("pv-detail-close").focus();
+
+      // Trigger immediate refresh on visibilitychange after >1s so "Updated <time> ET" advances
+      await page.waitForTimeout(1150);
+      mode = "cleared";
+      const prevCalls = calls;
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await page.waitForFunction((n) => n, prevCalls);
+      await page.getByTestId("pv-detail-working-none").waitFor({ state: "visible", timeout: 10_000 });
+      assert.ok(calls > prevCalls, "visibilitychange to visible must refresh right away");
+
+      const secondUpdated = await page.getByTestId("pv-updated-at").innerText();
+      assert.notEqual(secondUpdated, firstUpdated, "Updated <time> ET must change on successful refresh");
+      assert.equal(await page.getByTestId("pv-map-worker-timeline").count(), 0);
+      assert.match(await page.getByTestId("pv-detail-working-none").innerText(), /Nobody working right now/);
+
+      // Open drawer, focus, and scrollTop must survive the refresh
+      assert.equal(await drawer.isVisible(), true, "drawer must stay open across refresh");
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "pv-detail-close",
+        "focus must survive refresh",
+      );
+      const afterScrollTop = await drawer.evaluate((el) => el.scrollTop);
+      assert.equal(afterScrollTop, savedScrollTop, `scrollTop shifted across refresh (${savedScrollTop} -> ${afterScrollTop})`);
+
+      // Verify "no overlapping requests": hold one request and trigger visibilitychange again
+      holdNext = true;
+      mode = "unavailable";
+      const beforeHoldCalls = calls;
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await page.waitForFunction(() => true);
+      await page.waitForTimeout(80);
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await page.waitForTimeout(80);
+      assert.equal(calls, beforeHoldCalls + 1, "overlapping refresh request must not start while one is in flight");
+      assert.equal(inFlight.max, 1, `expected max 1 concurrent request, got ${inFlight.max}`);
+      releaseHold?.();
+
+      // Working unavailable looks clearly different from nobody working
+      await page.getByTestId("pv-workers-unavailable").waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByTestId("pv-detail-working-unavailable").waitFor({ state: "visible" });
+      assert.match(await page.getByTestId("pv-detail-working-unavailable").innerText(), /Could not load who is working/);
+      assert.equal(await page.getByTestId("pv-detail-working-none").count(), 0);
+
+      // Failed refresh shows stale banner while keeping older data visible
+      mode = "fail";
+      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 10_000 });
+      assert.match(await page.getByTestId("pv-refresh-error").innerText(), /Could not load fresh data — showing older data/);
+      assert.equal(await page.getByTestId("pv-updated-at").getAttribute("data-stale"), "true");
+      assert.equal(await drawer.isVisible(), true);
+
+      // Last change line is omitted when there is none
+      mode = "no-last-change";
+      await page.getByTestId("pv-refresh-error").getByRole("button", { name: "Retry" }).click();
+      await page.getByTestId("pv-refresh-error").waitFor({ state: "hidden", timeout: 10_000 });
+      assert.equal(await page.getByTestId("pv-detail-last-change").count(), 0);
+
+      // Donut shows working dot and evidence/lastChange too
+      mode = "working";
+      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await page.getByTestId("pv-map-worker-timeline").waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("pv-donut-label-timeline").getAttribute("data-working"), "true");
+      await page.getByTestId("pv-donut-label-timeline").click();
+      assert.match(await page.getByTestId("pv-detail-working").innerText(), /Timeline live builder/);
+      assert.match(await page.getByTestId("pv-detail-last-change").innerText(), /show live workers and ticks/);
+      assert.match(await page.getByTestId("pv-piece-evidence-tl-merge").innerText(), /^Finished .*ET$/);
+
+      await context.close();
+    }
+
+    // 2. 1280x620 Map fit with agents working on multiple parts (zero added height, all 15 parts fit)
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: makeLivePromisesPayload({ working: true, extraPieces: 2 }) })),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+      const metrics = await inspectMapAndConnectors(page);
+      assert.equal(metrics.error, undefined, metrics.error);
+      assert.equal(metrics.partsCount, 15);
+      assert.ok(metrics.overflowX <= 1, `1280x620 working: overflowX=${metrics.overflowX}px`);
+      assert.ok(metrics.overflowY <= 1, `1280x620 working: overflowY=${metrics.overflowY}px`);
+      assert.deepEqual(metrics.cutOff, [], `1280x620 working: clipped parts: ${metrics.cutOff.join(", ")}`);
+      assert.deepEqual(metrics.overlaps, [], `1280x620 working: overlapping parts: ${metrics.overlaps.join(", ")}`);
+      assert.deepEqual(metrics.smallFonts, [], `1280x620 working: fonts below 11px: ${metrics.smallFonts.join(", ")}`);
       await context.close();
     }
   });

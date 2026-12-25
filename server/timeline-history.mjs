@@ -443,7 +443,7 @@ function addBranchLandings(byUnit, branchLandings, sinceMs) {
   }
 }
 
-function resolveScope(opts) {
+export function resolveScope(opts) {
   const projectKey = typeof opts.project === "string" && opts.project.trim() ? opts.project.trim().toLowerCase() : null;
   if (!projectKey) return null;
 

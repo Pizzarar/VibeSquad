@@ -401,7 +401,7 @@ test("git cache avoids rerunning git for same origin/master SHA; git failure omi
     if (args.includes("--merges")) {
       return `\x1e${fakeSha}\x1f2026-12-24T01:00:00Z\x1fdemo/beta/b1\x1f`;
     }
-    if (args.includes("src/alpha.ts")) {
+    if (args.some((a) => a.includes("src/alpha.ts"))) {
       return `${fakeSha}\x002026-12-24T02:00:00Z\x00Merge alpha update\n`;
     }
     return "";
@@ -540,4 +540,191 @@ test("CLI vs promise part sets/clears links, vs promise list shows links/evidenc
 
   // Direct helper error when neither flag given.
   assert.throws(() => setTimelinePromisePartLinks("vibesquad", "demo", "alpha", {}, { homeDir: home }), /at least one/);
+});
+
+test("prefix paths match exact file, dir contents, and filename prefix literally against a real git repo", async (t) => {
+  const home = makeHome(t);
+  const repo = mkdtempSync(path.join(TEST_TMP_ROOT, "repo-prefix-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  git(repo, ["init", "-b", "master"]);
+  const commitLiteral = (rel, message, isoDate) => {
+    const full = path.join(repo, rel);
+    mkdirSync(path.dirname(full), { recursive: true });
+    writeFileSync(full, `${message}\n`);
+    git(repo, ["add", "--", `:(literal)${rel}`]);
+    git(repo, ["commit", "-m", message], {
+      GIT_AUTHOR_DATE: isoDate,
+      GIT_COMMITTER_DATE: isoDate,
+    });
+  };
+  commitLiteral("src/TimelinePromiseViews.tsx", "prefix-file", "2026-12-21T10:00:00Z");
+  commitLiteral("src/Timeline/sub/deep.ts", "dir-deep", "2026-12-21T11:00:00Z");
+  commitLiteral("src/TimelineFoo/other.ts", "prefix-dir", "2026-12-21T12:00:00Z");
+  commitLiteral("src/exact.ts", "exact-file", "2026-12-21T13:00:00Z");
+  commitLiteral("src/star*file.ts", "literal-star", "2026-12-21T14:00:00Z");
+  commitLiteral("src/starXYZfile.ts", "decoy-star", "2026-12-21T15:00:00Z");
+  commitLiteral("src/a[1]/x.ts", "literal-bracket", "2026-12-21T16:00:00Z");
+  commitLiteral("src/a1/y.ts", "decoy-bracket", "2026-12-21T17:00:00Z");
+  commitLiteral("src/q?file.ts", "literal-q", "2026-12-21T18:00:00Z");
+  commitLiteral("src/qXfile.ts", "decoy-q", "2026-12-21T19:00:00Z");
+  commitLiteral(":(exclude)src/a1/y.ts", "literal-magic", "2026-12-21T20:00:00Z");
+  commitLiteral(":colon.ts", "literal-colon", "2026-12-21T21:00:00Z");
+  const head = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/master", head]);
+
+  importTimelinePromise("vibesquad", makePromise({
+    id: "paths",
+    title: "Path matching",
+    parts: [
+      { id: "prefix", title: "Prefix", groupId: "g1", image: null, paths: ["src/Timeline"], pieces: [] },
+      { id: "dir", title: "Dir", groupId: "g1", image: null, paths: ["src/Timeline/"], pieces: [] },
+      { id: "exact", title: "Exact", groupId: "g1", image: null, paths: ["src/exact.ts"], pieces: [] },
+      { id: "glob-star-absent", title: "Glob star", groupId: "g1", image: null, paths: ["src/Timeline*"], pieces: [] },
+      { id: "literal-star", title: "Literal star", groupId: "g1", image: null, paths: ["src/star*"], pieces: [] },
+      { id: "literal-bracket", title: "Literal bracket", groupId: "g1", image: null, paths: ["src/a[1]"], pieces: [] },
+      { id: "literal-q", title: "Literal q", groupId: "g1", image: null, paths: ["src/q?"], pieces: [] },
+      { id: "literal-magic", title: "Literal magic", groupId: "g1", image: null, paths: [":(exclude)src/a1/y.ts"], pieces: [] },
+      { id: "literal-colon", title: "Literal colon", groupId: "g1", image: null, paths: [":colon"], pieces: [] },
+    ],
+  }), { homeDir: home });
+
+  const [loaded] = await listTimelinePromisesWithGit("vibesquad", {
+    homeDir: home,
+    repoDir: repo,
+    gitCache: createTimelinePromisesGitCache(),
+  });
+  const byId = Object.fromEntries(loaded.parts.map((p) => [p.id, p]));
+  assert.equal(byId.prefix.lastChange?.title, "prefix-dir");
+  assert.equal(byId.dir.lastChange?.title, "dir-deep");
+  assert.equal(byId.exact.lastChange?.title, "exact-file");
+  assert.equal(byId["glob-star-absent"].lastChange, undefined, "glob * in stored path must not match src/Timeline*");
+  assert.equal(byId["literal-star"].lastChange?.title, "literal-star");
+  assert.equal(byId["literal-bracket"].lastChange?.title, "literal-bracket");
+  assert.equal(byId["literal-q"].lastChange?.title, "literal-q");
+  assert.equal(byId["literal-magic"].lastChange?.title, "literal-magic");
+  assert.equal(byId["literal-colon"].lastChange?.title, "literal-colon");
+
+  // Also confirm a filename-only prefix commit (without TimelineFoo) matches src/Timeline.
+  const singleRepo = mkdtempSync(path.join(TEST_TMP_ROOT, "repo-prefix-file-"));
+  t.after(() => rmSync(singleRepo, { recursive: true, force: true }));
+  git(singleRepo, ["init", "-b", "master"]);
+  mkdirSync(path.join(singleRepo, "src"), { recursive: true });
+  writeFileSync(path.join(singleRepo, "src", "TimelinePromiseViews.tsx"), "export {};\n");
+  git(singleRepo, ["add", "."]);
+  git(singleRepo, ["commit", "-m", "only-prefix-file"], {
+    GIT_AUTHOR_DATE: "2026-12-22T10:00:00Z",
+    GIT_COMMITTER_DATE: "2026-12-22T10:00:00Z",
+  });
+  git(singleRepo, ["update-ref", "refs/remotes/origin/master", git(singleRepo, ["rev-parse", "HEAD"])]);
+  const [single] = await listTimelinePromisesWithGit("vibesquad", {
+    homeDir: home,
+    repoDir: singleRepo,
+    gitCache: createTimelinePromisesGitCache(),
+  });
+  assert.equal(single.parts.find((p) => p.id === "prefix").lastChange?.title, "only-prefix-file");
+  assert.equal(single.parts.find((p) => p.id === "dir").lastChange, undefined);
+});
+
+test("handleTimelinePromises resolves requested team repo when rootDir is not a git repo and flags unavailable workers", async (t) => {
+  const sandbox = mkdtempSync(path.join(TEST_TMP_ROOT, "runtime-box-"));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+  const runtimeDir = path.join(sandbox, "runtime");
+  const projA = path.join(sandbox, "ProjectA");
+  const projB = path.join(sandbox, "ProjectB");
+  const home = path.join(sandbox, "home");
+  mkdirSync(runtimeDir, { recursive: true });
+  mkdirSync(projA, { recursive: true });
+  mkdirSync(projB, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  writeFileSync(localTokenPath(home), randomBytes(32).toString("hex") + "\n");
+
+  const initProjectRepo = (dir, rel, msg, isoDate) => {
+    git(dir, ["init", "-b", "master"]);
+    const full = path.join(dir, rel);
+    mkdirSync(path.dirname(full), { recursive: true });
+    writeFileSync(full, "init\n");
+    git(dir, ["add", "."]);
+    git(dir, ["commit", "-m", "init"], {
+      GIT_AUTHOR_DATE: "2026-12-20T10:00:00Z",
+      GIT_COMMITTER_DATE: "2026-12-20T10:00:00Z",
+    });
+    const sha = mergeBranchCommit(dir, {
+      branch: "feat-live",
+      files: { [rel]: "updated\n" },
+      message: msg,
+      isoDate,
+    });
+    return sha;
+  };
+
+  const shaA = initProjectRepo(projA, "src/TimelinePromiseViews.tsx", "Merge feat-live: ProjectA timeline (@hub idea-1)", "2026-12-24T12:00:00Z");
+  const shaB = initProjectRepo(projB, "src/TimelinePromiseViews.tsx", "Merge feat-live: ProjectB timeline (@hub idea-2)", "2026-12-24T13:00:00Z");
+
+  writeFileSync(path.join(home, "teams.json"), JSON.stringify({
+    teams: [
+      { id: "vibesquad", name: "VibeSquad", paths: ["ProjectA"], lanes: [{ id: "hub", hub: true }] },
+      { id: "other", name: "Other", paths: ["ProjectB"], lanes: [{ id: "hub", hub: true }] },
+      { id: "unlinked", name: "Unlinked", paths: [], lanes: [{ id: "hub", hub: true }] },
+    ],
+  }));
+
+  const makeTeamPromise = () => makePromise({
+    id: "p1",
+    title: "Live check",
+    parts: [
+      { id: "tl", title: "Timeline", groupId: "g1", image: null, paths: ["src/Timeline"], pieces: [] },
+    ],
+  });
+  importTimelinePromise("vibesquad", makeTeamPromise(), { homeDir: home });
+  importTimelinePromise("other", makeTeamPromise(), { homeDir: home });
+  importTimelinePromise("unlinked", makeTeamPromise(), { homeDir: home });
+
+  let failAgents = false;
+  const api = createVibesquadMiddleware(runtimeDir, {
+    homeDir: home,
+    gitCache: createTimelinePromisesGitCache(),
+    backend: {
+      listAgents: async () => {
+        if (failAgents) throw new Error("runner down");
+        return [];
+      },
+    },
+  });
+  const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { "x-vibesquad-token": getLocalToken() };
+
+  // vibesquad resolves ProjectA (never ProjectB) even though runtimeDir has no .git.
+  const resA = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, { headers });
+  assert.equal(resA.status, 200);
+  const bodyA = await resA.json();
+  assert.equal(bodyA.workingUnavailable, undefined);
+  assert.deepEqual(bodyA.promises[0].parts[0].lastChange, {
+    at: "2026-12-24T12:00:00Z",
+    commit: shaA,
+    title: "Merge feat-live: ProjectA timeline (@hub idea-1)",
+  });
+
+  // other resolves ProjectB.
+  const resB = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=other`, { headers });
+  assert.equal(resB.status, 200);
+  const bodyB = await resB.json();
+  assert.equal(bodyB.promises[0].parts[0].lastChange.commit, shaB);
+
+  // unlinked team gets 200 without lastChange (never falls back to ProjectA/ProjectB).
+  const resU = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=unlinked`, { headers });
+  assert.equal(resU.status, 200);
+  const bodyU = await resU.json();
+  assert.equal("lastChange" in bodyU.promises[0].parts[0], false);
+
+  // Backend listAgents failure sets workingUnavailable: true instead of looking like nobody working.
+  failAgents = true;
+  const resFail = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, { headers });
+  assert.equal(resFail.status, 200);
+  const bodyFail = await resFail.json();
+  assert.equal(bodyFail.workingUnavailable, true);
+  assert.equal(bodyFail.promises[0].parts[0].lastChange.commit, shaA);
 });
