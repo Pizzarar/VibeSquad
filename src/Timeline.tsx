@@ -788,7 +788,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
             const legacyAnswered = d.kind === "answer" && after >= 0 &&
               entries?.some((entry, index) => index > after && entry.item?.type === "user_message" &&
                 (entry.sourceAgentId ?? agentId) === (citing?.sourceAgentId ?? agentId));
-            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id, sourceRef }} variant="inline" answered={decisionStates?.get(chatAskDismissKey(id, sourceRef)) ?? legacyAnswered} applyCard={!mock && ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
+            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id, sourceRef }} variant="inline" answered={decisionStates?.get(chatAskDismissKey(id, sourceRef)) ?? legacyAnswered} applyCard={(!mock || Boolean(mock.keepDecisionApply)) && ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
           }
         }
         if (lang.startsWith("vs:send-to") || /^\s*vs:send-to\s+[A-Za-z0-9_-]+/m.test(tok.code)) {
@@ -1110,6 +1110,7 @@ export function TimelineItem({
   onSelect,
   latestReasoning = false,
   compactOverlordChat = false,
+  assistantSpeaker,
   blip = null,
   toolOpen = false,
   onFillGap,
@@ -1128,6 +1129,8 @@ export function TimelineItem({
   /** The most recent thought in the loaded timeline opens by default; a user toggle still wins. */
   latestReasoning?: boolean;
   compactOverlordChat?: boolean;
+  /** Speaker label shown on assistant replies in compact/mock mode (defaults to "Overlord"). */
+  assistantSpeaker?: string;
   /** Set when this is a transient error the agent recovered from: renders the "signal interrupted" blip. */
   blip?: { raw: string; line: string } | null;
   /** This tool call is running right now (openToolEntries): its row shows the elapsed clock. */
@@ -1206,7 +1209,7 @@ export function TimelineItem({
         <div className={`tl tl-assistant${selected ? " tl-selected" : ""}`} data-vs-msg={msgId} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, [...messageCtxItems(it.text ?? "", agentId, onParkText, selectionWithin(ev.currentTarget)), ...fileActionItems(agentId, ev.target as Element)])}>
           {typeof it.text === "string" ? <MarkdownRenderer text={it.text} agentId={agentId} messageLegacyId={sendToLegacyId(agentId, e)} entries={entries} citing={e} hasMore={hasMore} /> : it.text}
           {structuredAck && <OneChatAckCard ack={structuredAck} onOpenTry={() => openAgent("station:try")} />}
-          {compactOverlordChat ? <ChatBubbleMeta speaker="Overlord" timestamp={e.timestamp} /> : <Stamp iso={e.timestamp} />}
+          {compactOverlordChat ? <ChatBubbleMeta speaker={assistantSpeaker || "Overlord"} timestamp={e.timestamp} /> : <Stamp iso={e.timestamp} />}
           {(selected || canApply) && <div className={canApply ? "tl-actions promise-actions" : "tl-actions"}>
             {canApply && <button type="button" className="promise-action" onClick={() => openApplyToPromise({
               ...applyTarget,
@@ -2692,6 +2695,7 @@ function ToolRunRow({
   onRewound,
   latestReasoningEntry,
   compactOverlordChat,
+  assistantSpeaker,
   blips,
   selectedEntryKey,
   onSelectEntryKey,
@@ -2709,6 +2713,7 @@ function ToolRunRow({
   onRewound?: (e: Entry) => void;
   latestReasoningEntry?: Entry;
   compactOverlordChat?: boolean;
+  assistantSpeaker?: string;
   blips: ReturnType<typeof recoveredBlips>;
   selectedEntryKey: string | null;
   onSelectEntryKey: (key: string) => void;
@@ -2793,6 +2798,7 @@ function ToolRunRow({
                   latestReasoning={entry === latestReasoningEntry}
                   toolOpen={openTools.has(entry)}
                   compactOverlordChat={compactOverlordChat}
+                  assistantSpeaker={assistantSpeaker}
                   blip={blips.get(entry) ?? null}
                   selected={selectedEntryKey === key}
                   onSelect={() => onSelectEntryKey(key)}
@@ -2833,6 +2839,8 @@ type TimelineProps = {
   conversationKey?: string;
   backstageEnabled?: boolean;
   compactOverlordChat?: boolean;
+  /** Speaker label shown on assistant replies in compact/mock mode (defaults to "Overlord"). */
+  assistantSpeaker?: string;
   entries: Entry[];
   error: string | null;
   onParkText?: (text: string) => void;
@@ -2884,6 +2892,7 @@ export function Timeline({
   guestAsks,
   backstageEnabled = false,
   compactOverlordChat = false,
+  assistantSpeaker,
 }: TimelineProps) {
   const scopeKey = conversationKey || agentId;
   const timelineRef = useRef<HTMLDivElement>(null);
@@ -3312,6 +3321,7 @@ export function Timeline({
         onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
         latestReasoningEntry={compactOverlordChat ? undefined : entries[latestReasoningIndex(entries)]}
         compactOverlordChat={compactOverlordChat}
+        assistantSpeaker={assistantSpeaker}
         blips={blips}
         selectedEntryKey={selectedEntryKey}
         onSelectEntryKey={(key) => setSelectedEntryKey((k) => (k === key ? null : key))}
@@ -3338,6 +3348,7 @@ export function Timeline({
             onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
             latestReasoning={!compactOverlordChat && e.entry === entries[latestReasoningIndex(entries)]}
             compactOverlordChat={compactOverlordChat}
+            assistantSpeaker={assistantSpeaker}
             blip={blips.get(e.entry) ?? null}
             toolOpen={openTools.has(e.entry)}
             onFillGap={handleFillGap}
@@ -3455,6 +3466,7 @@ export function Timeline({
         }}
         onScroll={(e) => {
           const el = e.currentTarget;
+          if (!el.offsetParent || el.clientHeight === 0) return;
           // New-look chat: Tools just took some of the height and a late scroll event got here first. The reader did not move.
           const shrunk = mock && pinned.current && el.clientHeight < seenHeight.current;
           seenHeight.current = el.clientHeight;
