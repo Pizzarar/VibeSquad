@@ -60,7 +60,7 @@ export function takeStorybookReplace(): boolean {
   replaceUntil = 0;
   return r;
 }
-export function openStorybook(projectId: string, name?: string): void {
+export function openStorybook(projectId: string, name?: string, opts?: { replace?: boolean }): void {
   const switching = Boolean(getDarkroomTarget() || getBlueprintTarget());
   const owned = !switching || Boolean(history.state?.dr || history.state?.bp);
   if (switching) {
@@ -71,7 +71,11 @@ export function openStorybook(projectId: string, name?: string): void {
   }
   target = { projectId, name: name || projectId };
   if (switching) history.replaceState(owned ? { sb: projectId } : null, "", withSb(projectId));
-  else history.pushState({ sb: projectId }, "", withSb(projectId));
+  else if (opts?.replace === true) {
+    const base = history.state && typeof history.state === "object" ? { ...history.state } : {};
+    delete base.__vsPhoneLayers;
+    history.replaceState({ ...base, sb: projectId }, "", withSb(projectId));
+  } else history.pushState({ sb: projectId }, "", withSb(projectId));
   pushed = owned;
   popped = false;
   stripOnPop = false;

@@ -8,8 +8,9 @@ import { OPEN_USAGE_EVENT } from "./usageHelpers";
 export function PhoneUsageView() {
   const open = usePhoneUsageOpen();
   useEffect(() => {
-    window.addEventListener(OPEN_USAGE_EVENT, openPhoneUsage);
-    return () => window.removeEventListener(OPEN_USAGE_EVENT, openPhoneUsage);
+    const onOpen = () => openPhoneUsage();
+    window.addEventListener(OPEN_USAGE_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_USAGE_EVENT, onOpen);
   }, []);
   useEffect(() => {
     if (!open) return;

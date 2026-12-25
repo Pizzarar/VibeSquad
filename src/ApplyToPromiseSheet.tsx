@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { usePhoneBackLayer } from "./phoneBack";
 import { ContextChip, SourceChatChip } from "./ContextChip";
 import type { ViewProposal } from "./proposalsViewLogic";
 import { showPinToast } from "./PinIdeas";
@@ -98,6 +99,12 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
     return () => { active = false; };
   }, [conversation]);
 
+  const savingRef = useRef(false);
+  savingRef.current = saving;
+  usePhoneBackLayer(true, () => {
+    if (savingRef.current) return false;
+    close();
+  });
   // Close while the dialog is still connected so the browser restores focus.
   useLayoutEffect(() => {
     const element = dialog.current!;

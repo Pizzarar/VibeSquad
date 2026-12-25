@@ -75,6 +75,7 @@ import { readDarkroomProject } from "./darkroomLogic";
 import { storybookProjectFromSearch } from "./storybook/studioGraphModel";
 import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
 import { PhoneCockpit, usePhoneShell } from "./PhoneCockpit";
+import { takePhoneLayerReplace, withoutPhoneLayers } from "./phoneBack";
 import { isPhoneShell } from "./phoneCockpitLogic";
 import { useSkinAttribute } from "./useSkin";
 import { openPhoneUsage } from "./phoneUsageStore";
@@ -160,7 +161,8 @@ import { etDateTime } from "./etTime";
 function takeWorkspaceReplace() {
   const darkroom = takeDarkroomReplace();
   const blueprint = takeBlueprintReplace();
-  return takeStorybookReplace() || darkroom || blueprint;
+  const phoneLayer = takePhoneLayerReplace();
+  return takeStorybookReplace() || darkroom || blueprint || phoneLayer;
 }
 
 const COLLAPSED_TEAMS_KEY = "vibesquad.collapsedTeams";
@@ -1768,10 +1770,12 @@ export function App() {
     const url = parseUrlState(location.search);
     return url.view === "conference" ? { squad: url.team, roomId: url.room ?? null } : null;
   });
-  const openConference = useCallback((roomId: string | null = null, squad = activeTeamId) => {
+  const conferenceReplaceRef = useRef(false);
+  const openConference = useCallback((roomId: string | null = null, squad = activeTeamId, opts?: { replace?: boolean }) => {
     if (parseUrlState(location.search).view === "conference") return;
     closeBlueprint("replace");
     if (getStorybookTarget()) closeStorybook("replace");
+    conferenceReplaceRef.current = Boolean(opts?.replace);
     setConferenceTarget({ squad, roomId });
   }, [activeTeamId]);
   const launchContext = useMemo(() => ({ squad: activeTeamId, openConference }), [activeTeamId, openConference]);
@@ -1784,7 +1788,10 @@ export function App() {
     if (url.view === "conference" && url.team === squad && (url.room ?? null) === roomId) return;
     const search = serializeUrlState({ team: squad, agent: null, view: "conference", room: roomId }, location.search);
     const next = `${location.pathname}${search}${location.hash}`;
+    const replace = conferenceReplaceRef.current;
+    conferenceReplaceRef.current = false;
     if (url.view === "conference") history.replaceState(history.state, "", next);
+    else if (replace) history.replaceState({ ...(withoutPhoneLayers(history.state) ?? {}), conferenceFromHub: true }, "", next);
     else history.pushState({ conferenceFromHub: true }, "", next);
   }, [conferenceTarget]);
   const closeConference = () => {
@@ -2345,7 +2352,7 @@ export function App() {
         overlordBusy={overlordBusy}
         overlordError={overlordErr}
         onSettings={openSettings}
-        onConference={() => openConference()}
+        onConference={(opts) => openConference(null, activeTeamId, opts)}
         bugSlot={view ? <PhoneBugPill view={view} /> : undefined}
         pairSlot={<PhonePairSheet />}
       />
