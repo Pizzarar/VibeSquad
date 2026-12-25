@@ -41,9 +41,22 @@ export const AUDIT_LANE_FALLBACK_IDS = ["perfection"];
 export function laneKindOf(lane: Pick<LaneDef, "kind" | "bug"> | null | undefined): LaneKind | undefined {
   return lane?.kind === "bug" || lane?.kind === "audit" ? lane.kind : lane?.bug === true ? "bug" : undefined;
 }
+const kindLaneCache = new WeakMap<object, { len: number; bug: unknown; audit: unknown }>();
 function findKindLane<L extends Pick<LaneDef, "id" | "kind" | "bug">>(team: { lanes: L[] } | null | undefined, kind: LaneKind, fallback: string[]): L | null {
-  const lanes = team?.lanes ?? [];
-  return lanes.find((l) => laneKindOf(l) === kind) ?? lanes.find((l) => laneKindOf(l) === undefined && fallback.includes(l.id)) ?? null;
+  const lanes = team?.lanes;
+  if (!lanes) return null;
+  let cached = kindLaneCache.get(lanes);
+  if (!cached || cached.len !== lanes.length) {
+    const scan = (k: LaneKind, fb: string[]) =>
+      lanes.find((l) => laneKindOf(l) === k) ?? lanes.find((l) => laneKindOf(l) === undefined && fb.includes(l.id)) ?? null;
+    cached = {
+      len: lanes.length,
+      bug: scan("bug", BUG_LANE_FALLBACK_IDS),
+      audit: scan("audit", AUDIT_LANE_FALLBACK_IDS),
+    };
+    kindLaneCache.set(lanes, cached);
+  }
+  return (kind === "bug" ? cached.bug : cached.audit) as L | null;
 }
 /** The Squad's standing bug lane (its Buddy is the Bug Runner): kind "bug" (or `bug: true`), else a lane with a fallback id; null when none. Never creates one. */
 export const findBugLane = <L extends Pick<LaneDef, "id" | "kind" | "bug">>(team: { lanes: L[] } | null | undefined): L | null => findKindLane(team, "bug", BUG_LANE_FALLBACK_IDS);
