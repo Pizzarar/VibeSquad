@@ -3526,3 +3526,975 @@ test("idea-3703 centre scroll: user scrolling .shell-v2-cockpit-center outside p
     await srv.close();
   }
 });
+
+test("idea-3706 (1): disabled Cancel right after Build & open explains why for mouse and screen reader without changing card height", { skip, timeout: 120_000 }, async (t) => {
+  let listEnteredResolve;
+  const listEnteredP = new Promise((r) => { listEnteredResolve = r; });
+  let releaseListResolve;
+  const releaseListP = new Promise((r) => { releaseListResolve = r; });
+  let blockList = false;
+
+  const srv = await startDeployPhoneServer({
+    fakeStepDelayMs: 20,
+    wrapHost: (base) => ({
+      ...base,
+      async listDevices() {
+        if (blockList) {
+          blockList = false;
+          listEnteredResolve();
+          await releaseListP;
+        }
+        return base.listDevices();
+      },
+    }),
+  });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+
+        let holdProbe = true;
+        let releaseProbeResolve;
+        const releaseProbeP = new Promise((r) => { releaseProbeResolve = r; });
+        const probeRoute = async (route) => {
+          if (route.request().method() === "GET" && holdProbe) {
+            await releaseProbeP;
+          }
+          await route.continue().catch(() => {});
+        };
+        await page.route("**/__vibesquad/device/*/deploy", probeRoute);
+
+        blockList = true;
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await pane.getByTestId("phone-deploy-progress").waitFor();
+
+        const startingInfo = await page.evaluate(() => {
+          const card = document.querySelector('[data-testid="phone-deploy-card"]');
+          const btn = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+          const descId = btn?.getAttribute("aria-describedby") || "";
+          const descEl = descId ? document.getElementById(descId) : null;
+          const descStyle = descEl ? getComputedStyle(descEl) : null;
+          return {
+            disabled: Boolean(btn?.disabled),
+            title: btn?.getAttribute("title") || "",
+            descId,
+            descText: descEl?.textContent?.trim() || "",
+            descPosition: descStyle?.position || "",
+            cardHeight: card ? Math.round(card.getBoundingClientRect().height) : 0,
+            rowHeight: btn?.closest(".pp-deploy-row") ? Math.round(btn.closest(".pp-deploy-row").getBoundingClientRect().height) : 0,
+          };
+        });
+
+        assert.equal(startingInfo.disabled, true, "Cancel must be disabled before job arrives");
+        assert.ok(startingInfo.title.length > 0, `disabled Cancel must have a title tooltip: ${JSON.stringify(startingInfo)}`);
+        assert.ok(startingInfo.descId.length > 0 && startingInfo.descText.length > 0, `disabled Cancel must have aria-describedby text: ${JSON.stringify(startingInfo)}`);
+        assert.equal(startingInfo.title, startingInfo.descText, "title and aria-describedby reason should match");
+        assert.equal(startingInfo.descPosition, "absolute", `reason element must not add layout height: ${JSON.stringify(startingInfo)}`);
+        assert.doesNotMatch(startingInfo.title, /once the phone is ready/i, "reason must stay truthful while status still says Getting the phone ready");
+
+        await listEnteredP;
+        holdProbe = false;
+        releaseProbeResolve();
+
+        await page.waitForFunction(() => {
+          const btn = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+          return Boolean(btn && !btn.disabled);
+        }, null, { timeout: 5_000 });
+
+        const enabledInfo = await page.evaluate(() => {
+          const card = document.querySelector('[data-testid="phone-deploy-card"]');
+          const btn = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+          return {
+            disabled: Boolean(btn?.disabled),
+            title: btn?.getAttribute("title"),
+            descId: btn?.getAttribute("aria-describedby"),
+            cardHeight: card ? Math.round(card.getBoundingClientRect().height) : 0,
+          };
+        });
+        assert.equal(enabledInfo.disabled, false);
+        assert.equal(enabledInfo.title, null, "enabled Cancel must clear disabled title");
+        assert.equal(enabledInfo.descId, null, "enabled Cancel must clear disabled aria-describedby");
+        assert.ok(Math.abs(enabledInfo.cardHeight - startingInfo.cardHeight) <= 1, `card height must not change: ${startingInfo.cardHeight} -> ${enabledInfo.cardHeight}`);
+
+        await page.unroute("**/__vibesquad/device/*/deploy", probeRoute);
+        releaseListResolve();
+        await page.close();
+      },
+    );
+  } finally {
+    releaseListResolve();
+    await srv.close();
+  }
+});
+
+test("idea-3706 (2): after Cancel, live region stays quiet when focus moves to result heading and announces when focus does not move there", { skip, timeout: 120_000 }, async (t) => {
+  let buildEnteredResolve;
+  let buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+  let releaseBuildResolve;
+  let releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+  let blockBuild = false;
+
+  const srv = await startDeployPhoneServer({
+    fakeStepDelayMs: 20,
+    builder: async ({ outDir, target, signal }) => {
+      if (blockBuild) {
+        blockBuild = false;
+        buildEnteredResolve();
+        await Promise.race([
+          releaseBuildP,
+          new Promise((_, rej) => {
+            if (signal?.aborted) rej(new Error("aborted"));
+            else signal?.addEventListener("abort", () => rej(new Error("aborted")), { once: true });
+          }),
+        ]);
+      }
+      const apk = path.join(outDir, `VibeSquad-preview-${target}.apk`);
+      fs.writeFileSync(apk, "fake-apk-3706-2");
+      return apk;
+    },
+  });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+
+        const startLiveCapture = () =>
+          page.evaluate(() => {
+            window.__liveObs3706?.disconnect();
+            window.__liveLog3706 = [];
+            const live = document.querySelector('[data-testid="phone-deploy-live"]');
+            if (!live) return;
+            const obs = new MutationObserver(() => {
+              const txt = (live.textContent || "").trim();
+              if (txt && window.__liveLog3706.at(-1) !== txt) {
+                window.__liveLog3706.push(txt);
+              }
+            });
+            obs.observe(live, { childList: true, characterData: true, subtree: true });
+            window.__liveObs3706 = obs;
+          });
+
+        const readLiveCapture = () =>
+          page.evaluate(() => {
+            window.__liveObs3706?.disconnect();
+            const live = document.querySelector('[data-testid="phone-deploy-live"]');
+            return {
+              currentText: (live?.textContent || "").trim(),
+              log: [...(window.__liveLog3706 || [])],
+              activeTestId: document.activeElement?.getAttribute?.("data-testid") ?? null,
+            };
+          });
+
+        // A. Normal cancel: focus moves to error title -> live region must stay quiet for that cancelled result.
+        buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+        releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+        blockBuild = true;
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await buildEnteredP;
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await startLiveCapture();
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "cancelled",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const capA = await readLiveCapture();
+        assert.equal(capA.activeTestId, "phone-deploy-error-title", `expected focus on result heading: ${JSON.stringify(capA)}`);
+        assert.equal(
+          capA.log.some((t) => /cancelled/i.test(t)),
+          false,
+          `live region must stay quiet when focus moves to heading: ${JSON.stringify(capA)}`,
+        );
+        assert.equal(capA.currentText, "", `live region should be empty for quieted cancelled result: ${JSON.stringify(capA)}`);
+        releaseBuildResolve();
+
+        // B. Slow cancel where user moves focus to phone screen -> live region MUST still announce cancelled result.
+        buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+        releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+        blockBuild = true;
+        let cancelInFlightResolve;
+        const cancelInFlightP = new Promise((r) => { cancelInFlightResolve = r; });
+        let releaseCancelResolve;
+        const releaseCancelP = new Promise((r) => { releaseCancelResolve = r; });
+        const holdCancelRoute = async (route) => {
+          if (route.request().method() === "POST") {
+            const resp = await route.fetch();
+            const body = await resp.text();
+            cancelInFlightResolve();
+            await releaseCancelP;
+            await route.fulfill({ status: resp.status(), contentType: "application/json", body }).catch(() => {});
+            return;
+          }
+          await route.continue().catch(() => {});
+        };
+        await page.route("**/__vibesquad/device/*/deploy/cancel", holdCancelRoute);
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await buildEnteredP;
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await startLiveCapture();
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await cancelInFlightP;
+        await pane.getByTestId("phone-screen-frame").focus();
+        releaseCancelResolve();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "cancelled",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const capB = await readLiveCapture();
+        assert.equal(capB.activeTestId, "phone-screen-frame");
+        assert.equal(
+          capB.log.some((t) => /cancelled/i.test(t)),
+          true,
+          `live region must announce when focus did not move to heading: ${JSON.stringify(capB)}`,
+        );
+        await page.unroute("**/__vibesquad/device/*/deploy/cancel", holdCancelRoute);
+        releaseBuildResolve();
+
+        // C. Cancel returns NO_ACTIVE_DEPLOY with phase=done (focus goes to branch input, not heading) -> live region MUST announce.
+        buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+        releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+        blockBuild = true;
+        const doneRaceRoute = async (route) => {
+          if (route.request().method() === "POST") {
+            const reqBody = route.request().postDataJSON();
+            await route.fulfill({
+              status: 409,
+              contentType: "application/json",
+              body: JSON.stringify({
+                code: "NO_ACTIVE_DEPLOY",
+                error: "already finished",
+                job: {
+                  jobId: reqBody.jobId,
+                  deviceId: "dev_fakeemulator01",
+                  ref: "master",
+                  sha: "1234567890abcdef1234567890abcdef12345678",
+                  phase: "done",
+                  reusedApk: false,
+                  startedAt: new Date(Date.now() - 2000).toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  finishedAt: new Date().toISOString(),
+                  code: null,
+                  error: null,
+                },
+              }),
+            });
+            return;
+          }
+          await route.continue().catch(() => {});
+        };
+        await page.route("**/__vibesquad/device/*/deploy/cancel", doneRaceRoute);
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await buildEnteredP;
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await startLiveCapture();
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const capC = await readLiveCapture();
+        assert.equal(capC.activeTestId, "phone-deploy-branch-input", `expected focus on branch input for done result: ${JSON.stringify(capC)}`);
+        assert.equal(
+          capC.log.some((t) => /opened master/i.test(t)),
+          true,
+          `live region must announce done when focus fell back to branch input: ${JSON.stringify(capC)}`,
+        );
+        await page.unroute("**/__vibesquad/device/*/deploy/cancel", doneRaceRoute);
+        releaseBuildResolve();
+        await page.close();
+      },
+    );
+  } finally {
+    releaseBuildResolve();
+    await srv.close();
+  }
+});
+
+test("idea-3706 (3): single keyboard/scrollbar scroll after layout change counts as user scroll, while scroll anchoring still does not", { skip, timeout: 120_000 }, async (t) => {
+  let buildEnteredResolve;
+  let buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+  let releaseBuildResolve;
+  let releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+  let blockBuild = false;
+
+  const shaA = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+  const shaB = execFileSync("git", ["rev-parse", "HEAD~1"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+  const srv = await startDeployPhoneServer({
+    fakeStepDelayMs: 20,
+    builder: async ({ outDir, target }) => {
+      if (blockBuild) {
+        blockBuild = false;
+        buildEnteredResolve();
+        await releaseBuildP;
+      }
+      const apk = path.join(outDir, `VibeSquad-preview-${target}.apk`);
+      fs.writeFileSync(apk, "fake-apk-3706-3");
+      return apk;
+    },
+  });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+        await page.setViewportSize({ width: 900, height: 500 });
+        await page.waitForFunction(() => window.innerWidth === 900 && window.innerHeight === 500, null, { timeout: 5_000 });
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+        const waitScrollSettled = () =>
+          page.evaluate(
+            () =>
+              new Promise((resolve) => {
+                const pos = () => {
+                  const p = document.querySelector('[data-testid="phone-panel"]');
+                  const c = document.querySelector(".shell-v2-cockpit-center");
+                  return `${p ? Math.round(p.scrollTop) : 0}:${c ? Math.round(c.scrollTop) : 0}`;
+                };
+                let last = pos();
+                let sawChange = false;
+                let stable = 0;
+                let frames = 0;
+                const start = performance.now();
+                const tick = () => {
+                  frames++;
+                  const cur = pos();
+                  if (cur !== last) {
+                    sawChange = true;
+                    last = cur;
+                    stable = 0;
+                  } else if (frames >= 3) {
+                    stable++;
+                  }
+                  if ((sawChange && stable >= 5) || (!sawChange && stable >= 12) || performance.now() - start > 2000) {
+                    resolve();
+                    return;
+                  }
+                  requestAnimationFrame(tick);
+                };
+                requestAnimationFrame(tick);
+              }),
+          );
+
+        // A. Layout change without a scroll event -> single scrollbar/keyboard scroll must count as user scroll.
+        buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+        releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+        blockBuild = true;
+        await pane.getByTestId("phone-deploy-branch-input").fill(shaA);
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await buildEnteredP;
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await waitScrollSettled();
+        // Grow content below the card so panel.scrollHeight increases with no scroll event.
+        await page.evaluate(
+          () =>
+            new Promise((resolve) => {
+              const panel = document.querySelector('[data-testid="phone-panel"]');
+              const beforeSH = panel.scrollHeight;
+              const spacer = document.createElement("div");
+              spacer.id = "pp-test-layout-grow-3706";
+              spacer.style.height = "120px";
+              panel.appendChild(spacer);
+              // Wait for layout + ResizeObserver cycle.
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => {
+                  resolve({ beforeSH, afterSH: panel.scrollHeight });
+                }),
+              );
+            }),
+        );
+        // Perform a single scroll (like one scrollbar drag / keyboard key) with no wheel event.
+        const scrolledTo = await page.evaluate(
+          () =>
+            new Promise((resolve) => {
+              const panel = document.querySelector('[data-testid="phone-panel"]');
+              const onScroll = () => {
+                panel.removeEventListener("scroll", onScroll);
+                resolve(Math.round(panel.scrollTop));
+              };
+              panel.addEventListener("scroll", onScroll, { passive: true });
+              panel.scrollTop = 0;
+            }),
+        );
+        assert.equal(scrolledTo, 0);
+        // Wait past the programmatic scroll window in case any auto-scroll guard was still active?
+        // No: we already waited for scroll settling above and verify finish does not yank scrollTop back.
+        releaseBuildResolve();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+          null,
+          { timeout: 10_000 },
+        );
+        await waitScrollSettled();
+        const afterFinishA = await page.evaluate(() => {
+          const panel = document.querySelector('[data-testid="phone-panel"]');
+          document.getElementById("pp-test-layout-grow-3706")?.remove();
+          return panel ? Math.round(panel.scrollTop) : -1;
+        });
+        assert.equal(
+          afterFinishA,
+          0,
+          `single scroll after layout change must suppress finish auto-scroll: expected 0, got ${afterFinishA}`,
+        );
+
+        // B. Real browser scroll anchoring above the viewport must NOT count as a user scroll.
+        buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+        releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+        blockBuild = true;
+        await page.evaluate(() => {
+          const panel = document.querySelector('[data-testid="phone-panel"]');
+          const center = document.querySelector(".shell-v2-cockpit-center");
+          if (center) center.scrollTop = 0;
+          if (panel) panel.scrollTop = 0;
+        });
+        await pane.getByTestId("phone-deploy-branch-input").fill(shaB);
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await buildEnteredP;
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await waitScrollSettled();
+        const anchorCheck = await page.evaluate(
+          () =>
+            new Promise((resolve) => {
+              const panel = document.querySelector('[data-testid="phone-panel"]');
+              const beforeST = panel.scrollTop;
+              let sawScroll = false;
+              const onScroll = () => {
+                sawScroll = true;
+              };
+              panel.addEventListener("scroll", onScroll, { passive: true });
+              const first = panel.firstElementChild;
+              if (first) {
+                const spacer = document.createElement("div");
+                spacer.id = "pp-test-anchor-spacer-3706";
+                spacer.style.height = "140px";
+                panel.insertBefore(spacer, first);
+              }
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => {
+                  panel.removeEventListener("scroll", onScroll);
+                  resolve({ beforeST: Math.round(beforeST), afterST: Math.round(panel.scrollTop), sawScroll });
+                }),
+              );
+            }),
+        );
+        assert.ok(
+          anchorCheck.beforeST > 0 && anchorCheck.afterST > anchorCheck.beforeST && anchorCheck.sawScroll,
+          `expected real browser scroll anchoring event: ${JSON.stringify(anchorCheck)}`,
+        );
+        releaseBuildResolve();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+          null,
+          { timeout: 10_000 },
+        );
+        await waitScrollSettled();
+        const afterFinishB = await page.evaluate(() => {
+          const panel = document.querySelector('[data-testid="phone-panel"]');
+          const done = document.querySelector('[data-testid="phone-deploy-done"]');
+          const pr = panel.getBoundingClientRect();
+          const dr = done.getBoundingClientRect();
+          document.getElementById("pp-test-anchor-spacer-3706")?.remove();
+          return {
+            doneTop: Math.round(dr.top),
+            doneBottom: Math.round(dr.bottom),
+            panelTop: Math.round(pr.top),
+            panelBottom: Math.round(pr.bottom),
+            topVisible: dr.top >= pr.top - 1 && dr.top <= pr.bottom - 12,
+          };
+        });
+        assert.equal(
+          afterFinishB.topVisible,
+          true,
+          `scroll anchoring must NOT prevent finish auto-scroll: ${JSON.stringify(afterFinishB)}`,
+        );
+        await page.close();
+      },
+    );
+  } finally {
+    releaseBuildResolve();
+    await srv.close();
+  }
+});
+
+test("idea-3706 (4): after a refused start (409 peer busy with no job), a same-branch build found later still scrolls into view", { skip, timeout: 120_000 }, async (t) => {
+  const srv = await startDeployPhoneServer({ fakeStepDelayMs: 20 });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+        await page.setViewportSize({ width: 601, height: 844 });
+        await page.waitForFunction(() => window.innerWidth === 601 && window.innerHeight === 844, null, { timeout: 5_000 });
+        await page.evaluate(() => {
+          const body = document.querySelector(".pp-body");
+          if (body) body.scrollTop = 0;
+        });
+        let returnLaterJob = false;
+        let holdPostResolve;
+        const holdPostP = new Promise((r) => { holdPostResolve = r; });
+        let postEnteredResolve;
+        const postEnteredP = new Promise((r) => { postEnteredResolve = r; });
+
+        const deployRoute = async (route) => {
+          if (route.request().method() === "POST") {
+            postEnteredResolve();
+            await holdPostP;
+            await route.fulfill({
+              status: 409,
+              contentType: "application/json",
+              body: JSON.stringify({
+                code: "DEPLOY_BUSY",
+                otherServer: true,
+                job: null,
+                error: "Another VibeSquad server is using this phone.",
+              }),
+            });
+            return;
+          }
+          if (returnLaterJob) {
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                busy: false,
+                otherServer: false,
+                job: {
+                  jobId: "dep_foundlater01",
+                  deviceId: "dev_fakeemulator01",
+                  ref: "master",
+                  sha: "1234567890abcdef1234567890abcdef12345678",
+                  phase: "building",
+                  reusedApk: false,
+                  startedAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  finishedAt: null,
+                  code: null,
+                  error: null,
+                },
+              }),
+            });
+            return;
+          }
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ busy: true, otherServer: true, job: null }),
+          });
+        };
+        await page.route("**/__vibesquad/device/*/deploy", deployRoute);
+        await page.route("**/__vibesquad/device/*/deploy/dep_foundlater01", (route) =>
+          route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              job: {
+                jobId: "dep_foundlater01",
+                deviceId: "dev_fakeemulator01",
+                ref: "master",
+                sha: "1234567890abcdef1234567890abcdef12345678",
+                phase: "building",
+                reusedApk: false,
+                startedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                finishedAt: null,
+                code: null,
+                error: null,
+              },
+            }),
+          }),
+        );
+
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await postEnteredP;
+        // Let the optimistic starting auto-scroll complete (2+ rAFs) before POST refuses.
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r)))));
+        holdPostResolve();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "busy-other-server",
+          null,
+          { timeout: 5_000 },
+        );
+
+        // Return to the top of .pp-body while scroll tracking is inactive.
+        await page.evaluate(() => {
+          const body = document.querySelector(".pp-body");
+          if (body) body.scrollTop = 0;
+        });
+
+        // Now let the next poll discover a real running build on the same branch.
+        returnLaterJob = true;
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await page.evaluate(() =>
+          new Promise((resolve) => {
+            const body = document.querySelector(".pp-body");
+            let last = body ? Math.round(body.scrollTop) : 0;
+            let stable = 0;
+            let frames = 0;
+            const start = performance.now();
+            const tick = () => {
+              frames++;
+              const cur = body ? Math.round(body.scrollTop) : 0;
+              if (cur !== last) {
+                last = cur;
+                stable = 0;
+              } else if (frames >= 3) {
+                stable++;
+              }
+              if (stable >= 8 || performance.now() - start > 1500) {
+                resolve();
+                return;
+              }
+              requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+          }),
+        );
+
+        const vis = await page.evaluate(() => {
+          const body = document.querySelector(".pp-body");
+          const prog = document.querySelector('[data-testid="phone-deploy-progress"]');
+          const br = body.getBoundingClientRect();
+          const pr = prog.getBoundingClientRect();
+          return {
+            bodyST: Math.round(body.scrollTop),
+            bodyTop: Math.round(br.top),
+            bodyBottom: Math.round(br.bottom),
+            progTop: Math.round(pr.top),
+            progBottom: Math.round(pr.bottom),
+            inView: pr.top >= br.top - 1 && pr.bottom <= br.bottom + 1,
+          };
+        });
+        assert.equal(
+          vis.inView,
+          true,
+          `same-branch build found later after refused start must scroll into view: ${JSON.stringify(vis)}`,
+        );
+        await page.close();
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test("idea-3706 (5): cancel reply that leaves job active drops pending focus move so later unrelated finish does not steal focus from body", { skip, timeout: 120_000 }, async (t) => {
+  let buildEnteredResolve;
+  const buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+  let releaseBuildResolve;
+  const releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+  let blockBuild = true;
+
+  const srv = await startDeployPhoneServer({
+    fakeStepDelayMs: 20,
+    builder: async ({ outDir, target }) => {
+      if (blockBuild) {
+        blockBuild = false;
+        buildEnteredResolve();
+        await releaseBuildP;
+      }
+      throw new Error("unrelated build failure");
+    },
+  });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+
+        // Cancel returns 200 OK while job stays active (phase: "installing" so polling continues on base too).
+        let cancelReplied = false;
+        const activeCancelRoute = async (route) => {
+          if (route.request().method() === "POST") {
+            const reqBody = route.request().postDataJSON();
+            cancelReplied = true;
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                job: {
+                  jobId: reqBody.jobId,
+                  deviceId: "dev_fakeemulator01",
+                  ref: "master",
+                  sha: "1234567890abcdef1234567890abcdef12345678",
+                  phase: "installing",
+                  reusedApk: false,
+                  startedAt: new Date(Date.now() - 1000).toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  finishedAt: null,
+                  code: null,
+                  error: null,
+                },
+              }),
+            });
+            return;
+          }
+          await route.continue().catch(() => {});
+        };
+        await page.route("**/__vibesquad/device/*/deploy/cancel", activeCancelRoute);
+
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await buildEnteredP;
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await page.waitForFunction(
+          () => {
+            const btn = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+            return Boolean(btn && !btn.disabled && btn.textContent?.trim() === "Cancel");
+          },
+          null,
+          { timeout: 5_000 },
+        );
+        assert.equal(cancelReplied, true);
+
+        // Focus rests on body when the build later fails for an unrelated reason.
+        await page.evaluate(() => {
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        });
+        const isBodyBefore = await page.evaluate(() => document.activeElement === document.body);
+        assert.equal(isBodyBefore, true);
+
+        await page.unroute("**/__vibesquad/device/*/deploy/cancel", activeCancelRoute);
+        releaseBuildResolve();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "failed",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+        const focusAfter = await page.evaluate(() => ({
+          isBody: document.activeElement === document.body,
+          testId: document.activeElement?.getAttribute?.("data-testid") ?? null,
+        }));
+        assert.equal(
+          focusAfter.isBody,
+          true,
+          `later unrelated finish must not steal focus after cancel left job active: ${JSON.stringify(focusAfter)}`,
+        );
+        await page.close();
+      },
+    );
+  } finally {
+    releaseBuildResolve();
+    await srv.close();
+  }
+});
+
+test("RESULT_UNKNOWN: card shows warn tone, plain unknown-result wording, top summary, and screen-reader text without claiming failed/succeeded/cancelled", { skip, timeout: 120_000 }, async (t) => {
+  const srv = await startDeployPhoneServer({ fakeStepDelayMs: 20 });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: [
+            ...SHELL_ROUTES,
+            ["**/__vibesquad/device/*/deploy", (route) =>
+              route.request().method() === "GET"
+                ? route.fulfill({
+                    status: 200,
+                    contentType: "application/json",
+                    body: JSON.stringify({
+                      busy: false,
+                      otherServer: false,
+                      job: {
+                        jobId: "dep_unknown01",
+                        deviceId: "dev_fakeemulator01",
+                        ref: "master",
+                        sha: "1234567890abcdef1234567890abcdef12345678",
+                        phase: "failed",
+                        reusedApk: false,
+                        startedAt: new Date(Date.now() - 3000).toISOString(),
+                        updatedAt: new Date().toISOString(),
+                        finishedAt: new Date().toISOString(),
+                        code: "RESULT_UNKNOWN",
+                        error: "could not save final job record",
+                      },
+                    }),
+                  })
+                : route.continue()],
+          ],
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+        await pane.getByTestId("phone-deploy-error").waitFor();
+
+        const view = await page.evaluate(() => {
+          const box = document.querySelector('[data-testid="phone-deploy-error"]');
+          const title = document.querySelector('[data-testid="phone-deploy-error-title"]');
+          const next = document.querySelector('[data-testid="phone-deploy-error-next"]');
+          const top = document.querySelector('[data-testid="phone-deploy-top-status"]');
+          const live = document.querySelector('[data-testid="phone-deploy-live"]');
+          return {
+            boxClass: box?.className ?? "",
+            title: title?.textContent?.trim() ?? "",
+            next: next?.textContent?.trim() ?? "",
+            topText: top?.textContent?.trim() ?? "",
+            topTone: top?.getAttribute("data-tone") ?? "",
+            live: live?.textContent?.trim() ?? "",
+          };
+        });
+
+        assert.ok(view.boxClass.includes("pp-deploy-box-warn"), `expected warn box class, got ${view.boxClass}`);
+        assert.equal(view.boxClass.includes("pp-deploy-box-err"), false, `must not use error box class, got ${view.boxClass}`);
+        assert.equal(view.title, "Build ended, result unknown");
+        assert.equal(view.next, "Its result could not be saved. Check the phone, or build again.");
+        assert.ok(view.topText.includes("Build ended, result unknown."), `unexpected top status: ${view.topText}`);
+        assert.equal(view.live, "Build ended, result unknown. Its result could not be saved. Check the phone, or build again.");
+        assert.doesNotMatch(
+          `${view.title} ${view.next} ${view.topText} ${view.live}`,
+          /\b(failed|succeeded|success|cancelled|canceled)\b/i,
+        );
+        await page.close();
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});

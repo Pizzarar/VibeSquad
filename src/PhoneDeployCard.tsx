@@ -61,6 +61,20 @@ export function getActivePhoneScroller(el: HTMLElement | null): HTMLElement | nu
 const PHONE_PICTURE_SELECTOR = ".pp-canvas, .pp-device-frame";
 const PRIMARY_RESULT_BTN_SELECTOR =
   '[data-testid="phone-deploy-cancel-btn"], [data-testid="phone-deploy-copy-missing-btn"], [data-testid="phone-deploy-details-btn"]';
+const CANCEL_REASON_ID = "pp-deploy-cancel-reason";
+const CANCEL_STARTING_REASON = "You can cancel once the server starts this build";
+
+function deployLiveResultKey(
+  job: DeployJob | null,
+  requestError: DeployErrorView | null,
+  otherServerBusy: boolean,
+  isStarting: boolean,
+): string | null {
+  if (otherServerBusy || isStarting) return null;
+  if (requestError) return `err:${requestError.title}:${requestError.nextStep}`;
+  if (!job || isActiveDeployPhase(job.phase)) return null;
+  return `job:${job.jobId}:${job.phase}:${job.code ?? ""}`;
+}
 
 function isOnPhonePicture(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest(PHONE_PICTURE_SELECTOR) !== null;
@@ -291,6 +305,7 @@ export function PhoneDeployCard(props: {
   const [cancelling, setCancelling] = useState<boolean>(false);
   const [showDetails, setShowDetails] = useState<boolean>(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [quietAnnouncementKey, setQuietAnnouncementKey] = useState<string | null>(null);
   const [isVisible, setIsVisible] = useState<boolean>(() =>
     typeof document !== "undefined" ? !document.hidden : true,
   );
@@ -333,6 +348,12 @@ export function PhoneDeployCard(props: {
       window.clearTimeout(initRetryTimerRef.current);
       initRetryTimerRef.current = null;
     }
+  }, []);
+
+  const clearPendingCancelFocus = useCallback(() => {
+    pendingCancelFocusRef.current = null;
+    cancelRestoreFocusRef.current = null;
+    setQuietAnnouncementKey(null);
   }, []);
 
   // Track page visibility so polling pauses when hidden and resumes on return.
@@ -467,6 +488,7 @@ export function PhoneDeployCard(props: {
         if (jobRef.current && !isActiveDeployPhase(jobRef.current.phase)) {
           prePeerJobRef.current = jobRef.current;
         }
+        clearPendingCancelFocus();
         setOtherServerBusy(true);
         setJob(parsed.job && parsed.job.deviceId === targetDeviceId ? parsed.job : null);
         setRequestError(null);
@@ -477,6 +499,19 @@ export function PhoneDeployCard(props: {
       prePeerJobRef.current = null;
       setOtherServerBusy(false);
       setOtherServerBusyNotice(null);
+      if (parsed.job && isActiveDeployPhase(parsed.job.phase)) {
+        clearPendingCancelFocus();
+      } else if (
+        parsed.job &&
+        (parsed.job.phase === "failed" || parsed.job.phase === "cancelled") &&
+        pendingCancelFocusRef.current === targetDeviceId &&
+        cancelRestoreFocusRef.current?.active !== false
+      ) {
+        const cur = document.activeElement;
+        if (!cur || cur === document.body || cur === document.documentElement || cur === cancelRestoreFocusRef.current?.btn) {
+          setQuietAnnouncementKey(deployLiveResultKey(parsed.job, null, false, false));
+        }
+      }
       setJob(parsed.job);
       if (parsed.job) {
         if (!opts.preserveErrorOnEmpty || parsed.busy || isActiveDeployPhase(parsed.job.phase)) {
@@ -491,7 +526,7 @@ export function PhoneDeployCard(props: {
     } finally {
       if (pollAbortRef.current === ctl) pollAbortRef.current = null;
     }
-  }, [clearInitRetryTimer]);
+  }, [clearInitRetryTimer, clearPendingCancelFocus]);
 
   // On mount and device change: drop stale state, stop old polls, and pick up any running/latest job.
   useEffect(() => {
@@ -511,8 +546,7 @@ export function PhoneDeployCard(props: {
     programmaticCenterScrollUntilRef.current = 0;
     cancelFocusCleanupRef.current?.();
     cancelFocusCleanupRef.current = null;
-    cancelRestoreFocusRef.current = null;
-    pendingCancelFocusRef.current = null;
+    clearPendingCancelFocus();
     prePeerJobRef.current = null;
     setSubmitting(false);
     setPendingRef(null);
@@ -527,11 +561,12 @@ export function PhoneDeployCard(props: {
     setPollConnectionLost(false);
     setShowDetails(false);
     setCopyState("idle");
+    setQuietAnnouncementKey(null);
 
     if (isValidDeviceId(deviceId)) {
       void fetchLatestForDevice(deviceId, seq);
     }
-  }, [deviceId, fetchLatestForDevice, clearInitRetryTimer]);
+  }, [deviceId, fetchLatestForDevice, clearInitRetryTimer, clearPendingCancelFocus]);
 
   const pollingActive =
     shouldPollDeploy({
@@ -972,9 +1007,56 @@ export function PhoneDeployCard(props: {
     const prevScrollHeights = new Map<HTMLElement, number>();
     const prevClientHeights = new Map<HTMLElement, number>();
     const scrollHandlers = new Map<HTMLElement, () => void>();
-    for (const el of targets) {
+    const syncSizes = (el: HTMLElement) => {
       prevScrollHeights.set(el, el.scrollHeight);
       prevClientHeights.set(el, el.clientHeight);
+    };
+    const syncAllSizes = () => {
+      for (const el of targets) syncSizes(el);
+    };
+    let disposed = false;
+    const observed = new Set<Element>();
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            if (!disposed) syncAllSizes();
+          })
+        : null;
+    const observeEl = (node: Element | null) => {
+      if (!ro || !node || observed.has(node)) return;
+      observed.add(node);
+      ro.observe(node);
+    };
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver((records) => {
+            let sawRemoval = false;
+            for (const rec of records) {
+              for (const added of rec.addedNodes) {
+                if (added instanceof Element) observeEl(added);
+              }
+              for (const removed of rec.removedNodes) {
+                if (removed instanceof Element && observed.delete(removed)) {
+                  ro?.unobserve(removed);
+                }
+                if (removed instanceof Element) sawRemoval = true;
+              }
+            }
+            if (sawRemoval) {
+              window.requestAnimationFrame(() => {
+                window.requestAnimationFrame(() => {
+                  if (!disposed) syncAllSizes();
+                });
+              });
+            }
+          })
+        : null;
+    observeEl(card);
+    for (const el of targets) {
+      syncSizes(el);
+      observeEl(el);
+      for (const child of el.children) observeEl(child);
+      mo?.observe(el, { childList: true });
       const onScroll = () => {
         const until =
           el === center ? programmaticCenterScrollUntilRef.current : programmaticScrollUntilRef.current;
@@ -998,6 +1080,9 @@ export function PhoneDeployCard(props: {
       el.addEventListener("scroll", onScroll, { passive: true });
     }
     return () => {
+      disposed = true;
+      ro?.disconnect();
+      mo?.disconnect();
       for (const el of targets) {
         const onScroll = scrollHandlers.get(el);
         el.removeEventListener("wheel", onWheel);
@@ -1192,6 +1277,7 @@ export function PhoneDeployCard(props: {
     setPollConnectionLost(false);
     setShowDetails(false);
     setCopyState("idle");
+    setQuietAnnouncementKey(null);
 
     const targetDeviceId = deviceId;
     const seq = ++requestSeqRef.current;
@@ -1252,6 +1338,8 @@ export function PhoneDeployCard(props: {
           return;
         }
         // L1: A 202 with an unreadable or mismatched job must show an error and re-check GET /deploy.
+        startedLocallyRef.current = false;
+        startScrollCompletedRef.current = false;
         setOtherServerBusy(false);
         setOtherServerBusyNotice(null);
         setRequestError(
@@ -1279,6 +1367,8 @@ export function PhoneDeployCard(props: {
             setJob(busyJob);
             setBusyConflictRef(busyJob.ref !== ref ? ref : null);
           } else {
+            startedLocallyRef.current = false;
+            startScrollCompletedRef.current = false;
             if (prevTerminalJob) {
               prePeerJobRef.current = prevTerminalJob;
             }
@@ -1298,11 +1388,15 @@ export function PhoneDeployCard(props: {
           setRequestError(null);
           setNowMs(Date.now());
         } else {
+          startedLocallyRef.current = false;
+          startScrollCompletedRef.current = false;
           void fetchLatestForDevice(targetDeviceId, seq);
         }
         return;
       }
 
+      startedLocallyRef.current = false;
+      startScrollCompletedRef.current = false;
       setJob(null);
       setOtherServerBusy(false);
       setOtherServerBusyNotice(null);
@@ -1325,6 +1419,8 @@ export function PhoneDeployCard(props: {
           currentSeq: requestSeqRef.current,
         })
       ) {
+        startedLocallyRef.current = false;
+        startScrollCompletedRef.current = false;
         setJob(null);
         setOtherServerBusy(false);
         setOtherServerBusyNotice(null);
@@ -1367,6 +1463,7 @@ export function PhoneDeployCard(props: {
     const restoreState = { active: shouldTrackFocus, deviceId: targetDeviceId, btn: cancelBtn };
     cancelRestoreFocusRef.current = restoreState;
     pendingCancelFocusRef.current = null;
+    setQuietAnnouncementKey(null);
     const onFocusIn = (ev: FocusEvent) => {
       if (ev.target !== restoreState.btn) {
         restoreState.active = false;
@@ -1388,14 +1485,20 @@ export function PhoneDeployCard(props: {
     };
     cancelFocusCleanupRef.current = cleanupFocusListeners;
 
-    const armPostCancelFocus = () => {
+    const armPostCancelFocus = (nextJob: DeployJob | null) => {
       const cur = document.activeElement;
       const focusStillUnclaimed =
         !cur || cur === document.body || cur === document.documentElement || cur === restoreState.btn;
       if (restoreState.active && focusStillUnclaimed) {
         pendingCancelFocusRef.current = targetDeviceId;
+        if (nextJob && (nextJob.phase === "failed" || nextJob.phase === "cancelled")) {
+          setQuietAnnouncementKey(deployLiveResultKey(nextJob, null, false, false));
+        } else {
+          setQuietAnnouncementKey(null);
+        }
       } else {
         pendingCancelFocusRef.current = null;
+        setQuietAnnouncementKey(null);
       }
     };
 
@@ -1440,17 +1543,23 @@ export function PhoneDeployCard(props: {
       const errText = typeof resp.body?.error === "string" ? resp.body.error : null;
       const returnedJob = parseDeployJob(resp.body?.job);
       if (resp.ok) {
-        armPostCancelFocus();
         setBusyConflictRef(null);
         setCancelError(null);
         setPollConnectionLost(false);
         setOtherServerBusy(false);
         setOtherServerBusyNotice(null);
         if (returnedJob && returnedJob.deviceId === targetDeviceId && returnedJob.jobId === requestedJobId) {
+          if (!isActiveDeployPhase(returnedJob.phase) && !returnedJob.busy) {
+            armPostCancelFocus(returnedJob);
+          } else {
+            clearPendingCancelFocus();
+            setPollRestartTick((t) => t + 1);
+          }
           setJob(returnedJob);
           setRequestError(null);
           setNowMs(Date.now());
         } else {
+          armPostCancelFocus(null);
           void fetchLatestForDevice(targetDeviceId, seq, { preserveErrorOnEmpty: true });
         }
         return;
@@ -1459,7 +1568,7 @@ export function PhoneDeployCard(props: {
       // H1: Never report a 409 NO_ACTIVE_DEPLOY (or DEPLOY_BUSY) cancel as success.
       const isPeer = resp.body?.otherServer === true || returnedJob?.otherServer === true;
       if (isPeer) {
-        pendingCancelFocusRef.current = null;
+        clearPendingCancelFocus();
         setOtherServerBusy(true);
         setOtherServerBusyNotice(sanitizePlainText(errText, 200) || null);
         if (returnedJob && returnedJob.deviceId === targetDeviceId) {
@@ -1479,7 +1588,7 @@ export function PhoneDeployCard(props: {
 
       // 409 JOB_MISMATCH: a newer build is now running and was not cancelled. Adopt it and explain plainly.
       if (resp.status === 409 && code === "JOB_MISMATCH") {
-        pendingCancelFocusRef.current = null;
+        clearPendingCancelFocus();
         setOtherServerBusy(false);
         setOtherServerBusyNotice(null);
         setBusyConflictRef(null);
@@ -1512,7 +1621,7 @@ export function PhoneDeployCard(props: {
         !returnedJob.busy
       ) {
         // Truthfully, this exact job already reached a terminal state before cancel arrived.
-        armPostCancelFocus();
+        armPostCancelFocus(returnedJob);
         setBusyConflictRef(null);
         setCancelError(null);
         setPollConnectionLost(false);
@@ -1524,7 +1633,7 @@ export function PhoneDeployCard(props: {
         return;
       }
 
-      pendingCancelFocusRef.current = null;
+      clearPendingCancelFocus();
       setCancelError(
         describeCancelFailure({
           code,
@@ -1536,7 +1645,7 @@ export function PhoneDeployCard(props: {
       setPollRestartTick((t) => t + 1);
     } catch {
       if (!mountedRef.current || ctl.signal.aborted) return;
-      pendingCancelFocusRef.current = null;
+      clearPendingCancelFocus();
       setCancelError(describeCancelFailure({ code: "HOST_ERROR", error: "Cancel request failed." }));
       setPollRestartTick((t) => t + 1);
     } finally {
@@ -1573,23 +1682,30 @@ export function PhoneDeployCard(props: {
     const targetDeviceId = pendingCancelFocusRef.current;
     if (!targetDeviceId || jobIsActive || otherServerBusy || isStarting) return;
     if (targetDeviceId !== deviceIdRef.current) {
-      pendingCancelFocusRef.current = null;
-      cancelRestoreFocusRef.current = null;
+      clearPendingCancelFocus();
       return;
     }
     const restore = cancelRestoreFocusRef.current;
     pendingCancelFocusRef.current = null;
     cancelRestoreFocusRef.current = null;
-    if (restore && !restore.active) return;
+    if (restore && !restore.active) {
+      setQuietAnnouncementKey(null);
+      return;
+    }
     const active = document.activeElement;
     if (active && active !== document.body && active !== document.documentElement && active.isConnected) {
+      setQuietAnnouncementKey(null);
       return;
     }
     const fallbackInput = branchInputRef.current && !branchInputRef.current.disabled ? branchInputRef.current : null;
     const focusTarget = errorTitleRef.current ?? fallbackInput;
     focusTarget?.focus({ preventScroll: true });
-  }, [job?.jobId, job?.phase, requestError, otherServerBusy, jobIsActive, isStarting, deviceId]);
+    if (!errorTitleRef.current || document.activeElement !== errorTitleRef.current) {
+      setQuietAnnouncementKey(null);
+    }
+  }, [job?.jobId, job?.phase, requestError, otherServerBusy, jobIsActive, isStarting, deviceId, clearPendingCancelFocus]);
 
+  const liveResultKey = deployLiveResultKey(job, requestError, otherServerBusy, isStarting);
   const announcement = useMemo(
     () =>
       otherServerBusy
@@ -1598,8 +1714,10 @@ export function PhoneDeployCard(props: {
           : "Another VibeSquad server is using this phone right now."
         : isStarting && pendingRef
           ? `${describeDeployPhase("queued")} (${pendingRef})`
-          : buildDeployStatusAnnouncement(job, requestError ?? (jobIsActive ? cancelError : null)),
-    [otherServerBusy, job, jobIsActive, isStarting, pendingRef, requestError, cancelError],
+          : liveResultKey !== null && quietAnnouncementKey === liveResultKey
+            ? ""
+            : buildDeployStatusAnnouncement(job, requestError ?? (jobIsActive ? cancelError : null)),
+    [otherServerBusy, job, jobIsActive, isStarting, pendingRef, requestError, cancelError, liveResultKey, quietAnnouncementKey],
   );
 
   const isBusyOtherBranch = Boolean(busyConflictRef && job && jobIsActive && job.ref !== busyConflictRef);
@@ -1643,6 +1761,7 @@ export function PhoneDeployCard(props: {
           : "idle";
   const formDisabled = !isValidDeviceId(deviceId) || submitting || jobIsActive || otherServerBusy;
   const showProgress = otherServerBusy || (job !== null && jobIsActive) || isStarting;
+  const cancelDisabledReason = !otherServerBusy && !job && !cancelling ? CANCEL_STARTING_REASON : undefined;
 
   return (
     <section
@@ -1780,16 +1899,25 @@ export function PhoneDeployCard(props: {
                   Cancel on other server
                 </button>
               ) : (
-                <button
-                  type="button"
-                  className="pp-btn pp-btn-danger pp-btn-sm pp-deploy-action-btn"
-                  data-testid="phone-deploy-cancel-btn"
-                  disabled={cancelling || !job}
-                  aria-disabled={cancelling || !job ? "true" : undefined}
-                  onClick={() => void handleCancel()}
-                >
-                  {cancelling ? "Cancelling…" : isBusyOtherBranch ? "Cancel that build" : "Cancel"}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-danger pp-btn-sm pp-deploy-action-btn"
+                    data-testid="phone-deploy-cancel-btn"
+                    disabled={cancelling || !job}
+                    aria-disabled={cancelling || !job ? "true" : undefined}
+                    title={cancelDisabledReason}
+                    aria-describedby={cancelDisabledReason ? CANCEL_REASON_ID : undefined}
+                    onClick={() => void handleCancel()}
+                  >
+                    {cancelling ? "Cancelling…" : isBusyOtherBranch ? "Cancel that build" : "Cancel"}
+                  </button>
+                  {cancelDisabledReason && (
+                    <span id={CANCEL_REASON_ID} className="pp-sr-only">
+                      {cancelDisabledReason}
+                    </span>
+                  )}
+                </>
               )}
             </div>
             {(job?.ref || (isStarting ? pendingRef : null)) && (
