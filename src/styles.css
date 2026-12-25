@@ -7581,3 +7581,35 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
     font: 600 11px/16px var(--sans);
   }
 }
+
+/* Keep the phone transcript at or above its 40% readable floor at 320x844 with safe-area insets
+   without shrinking any 44px tap target or modifying Composer.tsx / PhoneMockChatFrame.tsx. */
+@media (max-width: 600px) {
+  html[data-vibe="boring"] body .phone-cockpit .phone-bar {
+    padding: calc(4px + var(--phone-safe-top, 0px)) 8px 4px;
+  }
+  html[data-vibe="boring"] body .phone-cockpit .phone-buddy-head {
+    padding: 4px 8px;
+  }
+  html[data-vibe="boring"] body .phone-cockpit .phone-provider-bar {
+    padding: 2px 8px;
+  }
+  html[data-vibe="boring"] body .phone-cockpit .composer {
+    padding: 6px 10px;
+  }
+  html[data-vibe="boring"] body .phone-cockpit .composer-row.boring-composer-row {
+    padding: 6px 8px;
+    gap: 4px;
+  }
+  html[data-vibe="boring"] body .phone-cockpit .composer-row.boring-composer-row > textarea {
+    min-height: 44px;
+    padding: 2px 0;
+  }
+  html[data-vibe="boring"] body .phone-cockpit .boring-composer-bar {
+    gap: 4px 6px;
+    padding-top: 4px;
+  }
+  html[data-vibe="boring"] body .phone-cockpit .boring-composer-cfg {
+    gap: 4px 6px;
+  }
+}
