@@ -344,15 +344,20 @@ test("send to a closed losing lead redirects to the live winner; a lone closed l
     const mk = (id, over = {}) => ({ id, title: id, cwd: REPO_ROOT, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" }, ...over });
     const loser = mk("rn-lost", { status: "closed", resumable: true, createdAt: "2026-11-01T00:00:00.000Z" });
     const winner = mk("rn-live", { createdAt: "2026-11-02T00:00:00.000Z" });
+    const sender = mk("worker-9", { labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } });
 
-    const { dispose } = pluginHarness([loser, winner], home);
+    const { dispose } = pluginHarness([loser, winner, sender], home);
     const r = await dispose.sendAgentPrompt({ agentId: "rn-lost", senderAgentId: "worker-9", prompt: "Report" });
     assert.equal(r.redirected, true);
     assert.equal(r.agentId, "rn-live");
+    await assert.rejects(
+      () => dispose.sendAgentPrompt({ agentId: "rn-lost", senderAgentId: "worker-unknown", prompt: "Report" }),
+      (err) => err?.status === 403 && /may not redirect input to/.test(String(err?.message ?? "")),
+    );
     dispose();
 
     // lone closed resumable lead: no successor -> no redirect (the runner resumes it)
-    const { dispose: d2 } = pluginHarness([loser], home);
+    const { dispose: d2 } = pluginHarness([loser, sender], home);
     const lone = await d2.sendAgentPrompt({ agentId: "rn-lost", senderAgentId: "worker-9", prompt: "Report" });
     assert.equal(lone, undefined, "a lone closed resumable lead is not redirected (resume in place)");
     d2();

@@ -120,19 +120,35 @@ test('a parked Director is resumed by its Painter\'s send across park cycles and
     }
     assert.deepEqual(starts.slice(-3), ['sess-dir', 'sess-dir', 'sess-dir'], 'every round resumed the same session');
 
-    // The incident state: the done-report close archived the parked Director. Its Painter is not its parent, lead or the
-    // Overlord, so the send surfaces the runner's refusal to unarchive the Director.
+    // The incident state: the done-report close archived the parked Director. Under H3 (97e4b11a2),
+    // direct unarchive stays caller-scoped (403 for its Painter), a manually archived Director is
+    // never revived by send, and a same-lane send to an auto-archived (vs.auto-archived=1) Director
+    // gates on scoped('input') before performing the server-side unarchive.
     runner.park(director.id);
-    await backend.updateAgent(director.id, { labels: { 'vs.auto-archived': '1' } });
     await backend.archiveAgent(director.id);
-    await assert.rejects(() => backend.sendAgentPrompt(director.id, 'gallery r4', asPainter), {
-      status: 403,
-      message: `${painter.id} may not unarchive ${director.id}`,
-    });
     assert.equal(await onRoster(), false, 'archived: off the roster');
     assert.ok((await backend.fetchAgent(director.id)).agent.archivedAt, 'archivedAt is what status must report (tools.mjs snapshot)');
     assert.equal((await backend.fetchAgent(director.id)).agent.labels['vs.parent'], lead.id);
-    // Its parent lead may unarchive it: the same send from the lead revives it (the gate, not the runner, refused the Painter).
+    await assert.rejects(() => backend.unarchiveAgent(director.id, asPainter), {
+      status: 403,
+      message: `${painter.id} may not unarchive ${director.id}`,
+    });
+    await assert.rejects(() => backend.sendAgentPrompt(director.id, 'gallery manual', asPainter), /not running/);
+    assert.equal(await onRoster(), false, 'manual archive stays off the roster');
+    // With vs.auto-archived=1, direct unarchive is still 403 for the Painter, while its allowed send revives it.
+    await backend.updateAgent(director.id, { labels: { 'vs.auto-archived': '1' } });
+    await assert.rejects(() => backend.unarchiveAgent(director.id, asPainter), {
+      status: 403,
+      message: `${painter.id} may not unarchive ${director.id}`,
+    });
+    await backend.sendAgentPrompt(director.id, 'gallery r4', asPainter);
+    await backend.waitForFinish(director.id, 2000);
+    await settle();
+    assert.equal((await backend.getAgentTimeline(director.id)).at(-1).item.text, 'echo:gallery r4');
+    // Its parent lead may unarchive it directly.
+    runner.park(director.id);
+    await backend.archiveAgent(director.id);
+    await backend.unarchiveAgent(director.id, { caller: { id: lead.id, token: runner.tokensById.get(lead.id) } });
     await backend.sendAgentPrompt(director.id, 'lead nudge', { senderId: lead.id, caller: { id: lead.id, token: runner.tokensById.get(lead.id) } });
     await backend.waitForFinish(director.id, 2000);
     assert.equal((await backend.getAgentTimeline(director.id)).at(-1).item.text, 'echo:lead nudge');
