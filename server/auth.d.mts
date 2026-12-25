@@ -37,11 +37,17 @@ export function getAuthStatus(rootDir?: string): {
   desktopSetupHttpUrl: string | null;
 };
 export function openssl(args: string[], cwd?: string): string;
-export function ensureTls(cfg?: {
-  meshnetIp?: string | null;
-  meshnetHost?: string;
-  lanIp?: string | null;
-}): {
+export function ensureTls(
+  cfg?: {
+    meshnetIp?: string | null;
+    meshnetHost?: string;
+    lanIp?: string | null;
+  },
+  opts?: {
+    opensslFn?: (args: string[], cwd?: string) => string;
+    renameFn?: (oldPath: string, newPath: string) => void;
+  },
+): {
   key: Buffer;
   cert: Buffer;
   ca: Buffer;
@@ -54,24 +60,30 @@ export interface TlsInfo {
   fingerprint: { full: string | null; short: string | null };
   validTo: string | null;
   metaStatus: string;
-  stored: { host: string; ip: string; lanIp: string; v: number } | null;
+  stored: { host: string; ip: string; lanIp: string; v: number; ambiguous?: boolean } | null;
   constraints: { dns: string[]; ips: string[] } | null;
   live: { host: string; ip: string; lanIp: string };
   drift: string[];
   leaf: { exists: boolean; san: string | null };
 }
-export function inspectTls(cfg?: {
-  meshnetIp?: string | null;
-  meshnetHost?: string;
-  lanIp?: string | null;
-}): TlsInfo;
-export function renewTls(
+export function inspectTls(
   cfg?: {
     meshnetIp?: string | null;
     meshnetHost?: string;
     lanIp?: string | null;
   },
   opts?: { opensslFn?: (args: string[], cwd?: string) => string },
+): TlsInfo;
+export function renewTls(
+  cfg?: {
+    meshnetIp?: string | null;
+    meshnetHost?: string;
+    lanIp?: string | null;
+  },
+  opts?: {
+    opensslFn?: (args: string[], cwd?: string) => string;
+    renameFn?: (oldPath: string, newPath: string) => void;
+  },
 ): TlsInfo;
 export function getTls(): { key: Buffer; cert: Buffer; ca: Buffer };
 export function caCrtPem(): Buffer | null;

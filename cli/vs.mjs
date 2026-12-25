@@ -3401,7 +3401,7 @@ async function commandTls(flags) {
     const before = auth.inspectTls();
     const { host, ip, lanIp } = before.live;
     if (!ip && !lanIp) {
-      throw new Error("refusing to renew TLS CA: no Meshnet or LAN IP detected right now");
+      throw new Error("Cannot replace the phone security certificate right now: no Meshnet or home-network address was detected. Connect to Meshnet or Wi-Fi and try again.");
     }
     const fmt = (v) => (v ? String(v) : "-");
     process.stderr.write(

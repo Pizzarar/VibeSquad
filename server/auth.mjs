@@ -1,6 +1,6 @@
 import { createHash, createHmac, createPrivateKey, createPublicKey, randomBytes, randomInt, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
@@ -357,7 +357,14 @@ export function lockDownVibesquadHome({ home = vibesquadHome(), platform = proce
 
 const CA_VERSION = 4;
 const TLS_SWAP_FILES = ["ca.key", "ca.crt", "server.key", "server.crt", "ca.srl", "ca.cnf", "leaf.cnf", "meta.json"];
+const TLS_LOCK_OPTS = { timeoutMs: 15_000, checkProcessStart: true, keepProvenLive: true };
 const warnedCaDrift = new Set();
+
+function unreadableTlsError(dir, code) {
+  return new Error(
+    `Could not read your existing phone security certificate or key (${code}). Existing files were kept so paired phones stay connected. Check file permissions on ${dir} and try again.`,
+  );
+}
 
 function validateTlsConfig(cfg = netConfig()) {
   const { meshnetIp = detectMeshnetIp(), meshnetHost = DEFAULT_MESHNET_HOST, lanIp = detectLanIp() } = cfg ?? {};
@@ -365,7 +372,7 @@ function validateTlsConfig(cfg = netConfig()) {
   const okMeshIp = meshnetIp && IPV4_RE.test(meshnetIp) ? meshnetIp : "";
   const okLanIp = lanIp && IPV4_RE.test(lanIp) ? lanIp : "";
   if ((meshnetHost && !okHost) || (meshnetIp && !okMeshIp) || (lanIp && !okLanIp)) {
-    throw new Error("refusing to generate TLS certificates: meshnetHost/meshnetIp/lanIp contain invalid characters");
+    throw new Error("Cannot create phone security certificates: the configured host name or IP address contains unexpected characters.");
   }
   return { okHost, okMeshIp, okLanIp };
 }
@@ -374,21 +381,143 @@ function caHasWideConstraints(caText) {
   return caText.includes("10.0.0.0") || caText.includes("172.16.0.0");
 }
 
-function loadUsableCa(crtFile, keyFile, opensslFn = openssl) {
-  if (!existsSync(crtFile) || !existsSync(keyFile)) return null;
+/**
+ * Checks a certificate + private key pair using node:crypto only (never invokes openssl).
+ * Returns { status: "missing" | "unreadable" | "invalid" | "ok", ... }.
+ */
+function checkCertKeyPair(crtFile, keyFile) {
+  let crtPem;
+  let keyPem;
   try {
-    const crtPem = readFileSync(crtFile);
-    const keyPem = readFileSync(keyFile);
+    crtPem = readFileSync(crtFile);
+  } catch (err) {
+    if (err?.code === "ENOENT") return { status: "missing" };
+    return { status: "unreadable", error: err, code: err?.code || "read error" };
+  }
+  try {
+    keyPem = readFileSync(keyFile);
+  } catch (err) {
+    if (err?.code === "ENOENT") return { status: "missing" };
+    return { status: "unreadable", error: err, code: err?.code || "read error" };
+  }
+  try {
     const cert = new X509Certificate(crtPem);
     const priv = createPrivateKey(keyPem);
     const pubFromKey = createPublicKey(priv).export({ type: "spki", format: "der" });
     const pubFromCert = cert.publicKey.export({ type: "spki", format: "der" });
-    if (!pubFromKey.equals(pubFromCert)) return null;
-    const caText = opensslFn(["x509", "-in", crtFile, "-noout", "-text"]);
-    return { cert, caText };
+    if (!pubFromKey.equals(pubFromCert)) return { status: "invalid", reason: "key-mismatch" };
+    return { status: "ok", cert };
   } catch {
-    return null;
+    return { status: "invalid", reason: "parse-error" };
   }
+}
+
+function readCaText(crtFile, opensslFn = openssl) {
+  try {
+    return { ok: true, text: opensslFn(["x509", "-in", crtFile, "-noout", "-text"]), error: null };
+  } catch (err) {
+    return { ok: false, text: "", error: err };
+  }
+}
+
+function checkCompleteUsableSet(targetDir) {
+  const ca = checkCertKeyPair(join(targetDir, "ca.crt"), join(targetDir, "ca.key"));
+  if (ca.status === "unreadable") return { complete: false, unreadable: ca };
+  const leaf = checkCertKeyPair(join(targetDir, "server.crt"), join(targetDir, "server.key"));
+  if (leaf.status === "unreadable") return { complete: false, unreadable: leaf };
+  return { complete: ca.status === "ok" && leaf.status === "ok", unreadable: null };
+}
+
+function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync) {
+  const tmpPath = `${dstPath}.restore-tmp`;
+  try {
+    copyFileSync(srcPath, tmpPath);
+    if (process.platform !== "win32" && dstPath.endsWith(".key")) chmodSync(tmpPath, 0o600);
+    // On Windows, renaming over an existing file can fail; remove only after the copy succeeded.
+    if (process.platform === "win32" && existsSync(dstPath)) rmSync(dstPath, { force: true });
+    renameFn(tmpPath, dstPath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {}
+    throw err;
+  }
+}
+
+function listLeftoverDirs(dir) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return { backups: [], stages: [] };
+  }
+  const backups = [];
+  const stages = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const full = join(dir, entry.name);
+    if (entry.name.startsWith(".backup-")) {
+      let mtimeMs = 0;
+      try {
+        mtimeMs = statSync(full).mtimeMs;
+      } catch {}
+      backups.push({ name: entry.name, path: full, mtimeMs });
+    } else if (entry.name.startsWith(".renew-")) {
+      stages.push({ name: entry.name, path: full });
+    }
+  }
+  backups.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return { backups, stages };
+}
+
+/**
+ * Recovers from an interrupted staged swap. Must be called while holding the TLS file lock so another live process's
+ * staging or backup dir is never mistaken for a leftover.
+ * Never deletes any backup or staging dir while the live set isn't complete and usable.
+ */
+function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
+  const { backups, stages } = listLeftoverDirs(dir);
+  if (backups.length === 0 && stages.length === 0) return false;
+
+  const live = checkCompleteUsableSet(dir);
+  if (live.unreadable) throw unreadableTlsError(dir, live.unreadable.code);
+
+  let restored = false;
+  if (!live.complete) {
+    for (const backup of backups) {
+      const candidate = checkCompleteUsableSet(backup.path);
+      if (!candidate.complete) continue;
+      for (const name of TLS_SWAP_FILES) {
+        const src = join(backup.path, name);
+        if (!existsSync(src)) continue;
+        try {
+          copyFileIntoPlace(src, join(dir, name), renameFn);
+        } catch (err) {
+          throw new Error(
+            `Found a previous phone security certificate saved in ${backup.path}, but could not restore it automatically (${err?.code || err?.message || "error"}). Do not delete that folder.`,
+            { cause: err },
+          );
+        }
+      }
+      restored = checkCompleteUsableSet(dir).complete;
+      if (restored) {
+        tlsCache = undefined;
+        console.warn("[vibesquad] Restored your previous phone security certificate after an interrupted update.");
+        break;
+      }
+    }
+  }
+
+  const finalLive = checkCompleteUsableSet(dir);
+  if (finalLive.unreadable) throw unreadableTlsError(dir, finalLive.unreadable.code);
+  if (finalLive.complete) {
+    for (const d of [...backups, ...stages]) {
+      try {
+        rmSync(d.path, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+  return restored;
 }
 
 function parseCaConstraints(caText) {
@@ -414,20 +543,66 @@ function parseCaConstraints(caText) {
   return { dns, ips };
 }
 
-function rebuildMetaCaFromCert(caText) {
+function rebuildMetaCaFromCert(caText, live = null) {
   const parsed = parseCaConstraints(caText);
   if (!parsed) return null;
   const hosts = parsed.dns.filter((h) => h !== "localhost");
   if (hosts.length > 1) return null;
+  const host = hosts[0] ?? "";
   const nonLoopbackIps = parsed.ips.filter((ip) => ip !== "127.0.0.1");
+  if (nonLoopbackIps.length > 2) return null;
   const meshIps = nonLoopbackIps.filter(inCgnat);
-  const lanIps = nonLoopbackIps.filter((ip) => !inCgnat(ip));
-  if (meshIps.length > 1 || lanIps.length > 1) return null;
+  const otherIps = nonLoopbackIps.filter((ip) => !inCgnat(ip));
+  if (meshIps.length > 1) return null;
+  if (meshIps.length === 1) {
+    return {
+      host,
+      ip: meshIps[0],
+      lanIp: otherIps[0] ?? "",
+      v: CA_VERSION,
+    };
+  }
+  if (otherIps.length === 0) {
+    return { host, ip: "", lanIp: "", v: CA_VERSION };
+  }
+  if (otherIps.length === 1) {
+    const only = otherIps[0];
+    if (live?.okMeshIp === only || !isPrivateLanIpv4(only)) {
+      return { host, ip: only, lanIp: "", v: CA_VERSION };
+    }
+    // Single RFC-1918 IP with no CGNAT address and missing/corrupt meta.json: it may be a non-CGNAT VIBESQUAD_MESHNET_IP
+    // or a home-network IP. Keep the CA rather than risk rotating a pinned phone CA.
+    return {
+      host,
+      ip: "",
+      lanIp: only,
+      v: CA_VERSION,
+      ...(host ? {} : { ambiguous: true }),
+    };
+  }
+  // Two non-CGNAT IPs: one is likely a non-CGNAT VIBESQUAD_MESHNET_IP and one is the LAN IP.
+  if (live?.okMeshIp && otherIps.includes(live.okMeshIp)) {
+    return {
+      host,
+      ip: live.okMeshIp,
+      lanIp: otherIps.find((ip) => ip !== live.okMeshIp) ?? "",
+      v: CA_VERSION,
+    };
+  }
+  if (live?.okLanIp && otherIps.includes(live.okLanIp)) {
+    return {
+      host,
+      ip: otherIps.find((ip) => ip !== live.okLanIp) ?? "",
+      lanIp: live.okLanIp,
+      v: CA_VERSION,
+    };
+  }
   return {
-    host: hosts[0] ?? "",
-    ip: meshIps[0] ?? "",
-    lanIp: lanIps[0] ?? "",
+    host,
+    ip: otherIps[0],
+    lanIp: otherIps[1],
     v: CA_VERSION,
+    ...(host ? {} : { ambiguous: true }),
   };
 }
 
@@ -443,12 +618,20 @@ function isMetaCaShapeOk(ca) {
   );
 }
 
+function describeAddresses({ host, ip, lanIp }) {
+  const parts = [];
+  if (ip) parts.push(ip);
+  if (host) parts.push(host);
+  if (lanIp && !parts.length) parts.push(lanIp);
+  return parts.length ? parts.join(" / ") : "none";
+}
+
 function warnCaDriftOnce(dir, stored, live, reason) {
-  const key = `${dir}|${stored.host}|${stored.ip}|${live.host}|${live.ip}|${reason}`;
+  const key = `${dir}|${stored.host}|${stored.ip}|${stored.lanIp}|${live.host}|${live.ip}|${live.lanIp}|${reason}`;
   if (warnedCaDrift.has(key)) return;
   warnedCaDrift.add(key);
   console.warn(
-    `[vibesquad] TLS CA kept (not rotated): ${reason} (stored host=${stored.host || "-"} ip=${stored.ip || "-"}, live host=${live.host || "-"} ip=${live.ip || "-"}). Paired phones stay pinned to this CA. If this PC moved to a new Meshnet address, run: vs tls renew`,
+    `[vibesquad] Phone security certificate was kept so paired phones stay connected (${reason}: saved ${describeAddresses(stored)}, detected ${describeAddresses(live)}). If this PC permanently moved to a new Meshnet address, run: vs tls renew`,
   );
 }
 
@@ -542,129 +725,238 @@ function writeLeafFiles(dir, { okHost, okMeshIp, okLanIp }, opensslFn = openssl)
 }
 
 /**
+ * Builds a complete CA + leaf + meta.json inside a staging dir, verifies everything with node:crypto + openssl,
+ * then swaps into `dir` with a backup dir. Caller must already hold the TLS file lock.
+ */
+function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn = renameSync } = {}) {
+  const stageDir = mkdtempSync(join(dir, ".renew-"));
+  let backupDir = null;
+  let backedUp = [];
+  let keepBackup = false;
+  try {
+    lockDown(stageDir);
+    writeCaFiles(stageDir, { okHost: wantCa.host, okMeshIp: wantCa.ip, okLanIp: wantCa.lanIp }, opensslFn);
+    writeLeafFiles(stageDir, { okHost: wantLeaf.host, okMeshIp: wantLeaf.ip, okLanIp: wantLeaf.lanIp }, opensslFn);
+    writeFileSync(join(stageDir, "meta.json"), JSON.stringify({ ca: wantCa, leaf: wantLeaf }));
+    rmSync(join(stageDir, "server.csr"), { force: true });
+
+    const stagedCa = checkCertKeyPair(join(stageDir, "ca.crt"), join(stageDir, "ca.key"));
+    const stagedText = stagedCa.status === "ok" ? readCaText(join(stageDir, "ca.crt"), opensslFn) : null;
+    const stagedLeaf = checkCertKeyPair(join(stageDir, "server.crt"), join(stageDir, "server.key"));
+    if (stagedCa.status !== "ok" || !stagedText?.ok || stagedLeaf.status !== "ok") {
+      throw new Error("The new phone security certificate failed its safety check, so your existing certificate was kept untouched.");
+    }
+
+    backupDir = mkdtempSync(join(dir, ".backup-"));
+    lockDown(backupDir);
+    const toSwap = TLS_SWAP_FILES.filter((n) => existsSync(join(stageDir, n)));
+    const installed = [];
+    try {
+      for (const name of toSwap) {
+        const livePath = join(dir, name);
+        if (existsSync(livePath)) {
+          renameFn(livePath, join(backupDir, name));
+          backedUp.push(name);
+        }
+      }
+      for (const name of toSwap) {
+        renameFn(join(stageDir, name), join(dir, name));
+        installed.push(name);
+      }
+    } catch (swapErr) {
+      let rollbackFailed = false;
+      for (const name of [...installed].reverse()) {
+        try {
+          rmSync(join(dir, name), { force: true });
+        } catch {
+          rollbackFailed = true;
+        }
+      }
+      for (const name of [...backedUp].reverse()) {
+        try {
+          copyFileIntoPlace(join(backupDir, name), join(dir, name), renameFn);
+        } catch {
+          rollbackFailed = true;
+        }
+      }
+      if (rollbackFailed) {
+        keepBackup = true;
+        throw new Error(
+          `Could not finish updating your phone security certificate, and restoring the previous files also failed. Your previous certificate files are still saved in ${backupDir} — do not delete that folder. VibeSquad will try to restore them the next time it starts.`,
+          { cause: swapErr },
+        );
+      }
+      throw swapErr;
+    }
+
+    if (backedUp.length > 0 && !checkCompleteUsableSet(dir).complete) {
+      keepBackup = true;
+    }
+    lockDown(dir);
+    tlsCache = undefined;
+  } finally {
+    try {
+      rmSync(stageDir, { recursive: true, force: true });
+    } catch {}
+    if (backupDir && !keepBackup && (backedUp.length === 0 || checkCompleteUsableSet(dir).complete)) {
+      try {
+        rmSync(backupDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
+/**
  * Creates (or reuses) ~/.vibesquad/tls/{ca,server}.{key,crt}.
  * A usable Meshnet CA is never rotated automatically: missing addresses keep the CA and leaf, and a changed Meshnet
  * host/IP keeps them with a warning pointing to `vs tls renew`. A LAN-only CA still rotates when a different LAN IP is
  * detected or when Meshnet appears for the first time (idea-69, idea-3775).
  */
-export function ensureTls(cfg = netConfig()) {
+export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync } = {}) {
   const { okHost, okMeshIp, okLanIp } = validateTlsConfig(cfg);
   const dir = tlsDir();
   lockDownVibesquadHome();
   mkdirSync(dir, { recursive: true });
-  lockDown(dir);
-  const f = (n) => join(dir, n);
-  const metaFile = f("meta.json");
-  const metaRead = readJsonFileWithBom(metaFile, { fallback: null, label: "tls/meta.json" });
-  let meta = metaRead.ok && metaRead.value && typeof metaRead.value === "object" && !Array.isArray(metaRead.value) ? metaRead.value : null;
+  return withFileLockSync(
+    join(dir, ".tls"),
+    () => {
+      lockDown(dir);
+      recoverTlsLeftovers(dir, { renameFn });
 
-  const usableCa = loadUsableCa(f("ca.crt"), f("ca.key"));
-  const wantCa = { host: okHost, ip: okMeshIp, lanIp: okLanIp, v: CA_VERSION };
+      const f = (n) => join(dir, n);
+      const metaFile = f("meta.json");
+      const metaRead = readJsonFileWithBom(metaFile, { fallback: null, label: "tls/meta.json" });
+      let meta = metaRead.ok && metaRead.value && typeof metaRead.value === "object" && !Array.isArray(metaRead.value) ? metaRead.value : null;
 
-  let keepCa = false;
-  let metaRebuilt = false;
-  let meshnetChanged = false;
-  let rotateReason = "";
+      const caPair = checkCertKeyPair(f("ca.crt"), f("ca.key"));
+      if (caPair.status === "unreadable") throw unreadableTlsError(dir, caPair.code);
+      const caTextRes = caPair.status === "ok" ? readCaText(f("ca.crt"), opensslFn) : null;
+      const wantCa = { host: okHost, ip: okMeshIp, lanIp: okLanIp, v: CA_VERSION };
 
-  if (usableCa && !caHasWideConstraints(usableCa.caText)) {
-    if (!meta || !isMetaCaShapeOk(meta.ca)) {
-      const rebuilt = rebuildMetaCaFromCert(usableCa.caText);
-      if (!rebuilt) {
-        throw new Error(
-          "TLS meta.json is missing or corrupt and the existing CA's name constraints cannot be rebuilt safely; keeping existing CA files. Run `vs tls show` or `vs tls renew`.",
-        );
-      }
-      meta = { ca: rebuilt, leaf: null };
-      metaRebuilt = true;
-    }
-    if (meta.ca.v === CA_VERSION) {
-      const stored = meta.ca;
-      const hasStoredMeshnet = Boolean(stored.ip || stored.host);
-      const hasLiveMeshnet = Boolean(okMeshIp || okHost);
-      if (hasStoredMeshnet) {
-        // idea-3775: phones pin this CA, so a usable Meshnet CA is kept whether live addresses vanish or change.
-        keepCa = true;
-        const ipChanged = Boolean(okMeshIp && okMeshIp !== stored.ip);
-        const hostChanged = Boolean(okHost && okHost !== stored.host);
-        if (ipChanged || hostChanged) {
-          meshnetChanged = true;
-          const parts = [];
-          if (ipChanged) parts.push("Meshnet IP changed");
-          if (hostChanged) parts.push("Meshnet host changed");
-          warnCaDriftOnce(dir, stored, { host: okHost, ip: okMeshIp }, parts.join(" and "));
+      let keepCa = false;
+      let metaRebuilt = false;
+      let meshnetChanged = false;
+      let rotateReason = "";
+
+      if (caPair.status === "ok") {
+        if (!caTextRes.ok && (!meta || !isMetaCaShapeOk(meta.ca))) {
+          throw new Error(
+            "Could not inspect your existing phone security certificate because openssl failed to run, and its saved settings (meta.json) are missing or damaged. Existing files were kept so paired phones stay connected. Make sure openssl is installed and working, then try again.",
+          );
         }
-      } else if (hasLiveMeshnet) {
-        // First-time Meshnet setup on a LAN-only host rotates so the CA covers Meshnet.
-        keepCa = false;
-        rotateReason = "first-time Meshnet address detected";
-      } else if (!okLanIp) {
-        // LAN-only CA with no live LAN IP detected: keep the CA.
-        keepCa = true;
-      } else {
-        // LAN-only CA rotates only when a different live LAN IP is present.
-        keepCa = okLanIp === stored.lanIp;
-        if (!keepCa) rotateReason = `home-network IP changed (${stored.lanIp || "-"} -> ${okLanIp})`;
+        const hasWide = caTextRes.ok && caHasWideConstraints(caTextRes.text);
+        if (!hasWide) {
+          if (!meta || !isMetaCaShapeOk(meta.ca)) {
+            const rebuilt = rebuildMetaCaFromCert(caTextRes.text, { okHost, okMeshIp, okLanIp });
+            if (!rebuilt) {
+              throw new Error(
+                "Could not read the saved settings for your phone security certificate (meta.json), and the certificate's allowed addresses couldn't be determined safely. Existing files were kept so paired phones stay connected. Run `vs tls show` to inspect or `vs tls renew` to replace it (phones will need to pair again).",
+              );
+            }
+            meta = { ca: rebuilt, leaf: null };
+            metaRebuilt = true;
+          }
+          if (meta.ca.v === CA_VERSION) {
+            const stored = meta.ca;
+            const hasStoredMeshnet = Boolean(stored.ip || stored.host);
+            const hasLiveMeshnet = Boolean(okMeshIp || okHost);
+            if (stored.ambiguous) {
+              // Rebuilt from a certificate whose address role couldn't be proven: prefer keeping the CA.
+              keepCa = true;
+              const liveIp = okMeshIp || okLanIp;
+              const savedIps = [stored.ip, stored.lanIp].filter(Boolean);
+              if ((okMeshIp && !savedIps.includes(okMeshIp)) || (okLanIp && !savedIps.includes(okLanIp)) || (okHost && okHost !== stored.host)) {
+                meshnetChanged = true;
+                warnCaDriftOnce(dir, stored, { host: okHost, ip: okMeshIp, lanIp: okLanIp }, liveIp ? "this PC's network address changed" : "this PC's address name changed");
+              }
+            } else if (hasStoredMeshnet) {
+              // idea-3775: phones pin this CA, so a usable Meshnet CA is kept whether live addresses vanish or change.
+              keepCa = true;
+              const ipChanged = Boolean(okMeshIp && okMeshIp !== stored.ip);
+              const hostChanged = Boolean(okHost && okHost !== stored.host);
+              if (ipChanged || hostChanged) {
+                meshnetChanged = true;
+                const reason = ipChanged && hostChanged
+                  ? "this PC's Meshnet IP and address name changed"
+                  : ipChanged
+                    ? "this PC's Meshnet IP changed"
+                    : "this PC's Meshnet address name changed";
+                warnCaDriftOnce(dir, stored, { host: okHost, ip: okMeshIp, lanIp: "" }, reason);
+              }
+            } else if (hasLiveMeshnet) {
+              // First-time Meshnet setup on a LAN-only host rotates so the CA covers Meshnet.
+              keepCa = false;
+              rotateReason = "first-time Meshnet address detected";
+            } else if (!okLanIp) {
+              // LAN-only CA with no live LAN IP detected: keep the CA.
+              keepCa = true;
+            } else {
+              // LAN-only CA rotates only when a different live LAN IP is present.
+              keepCa = okLanIp === stored.lanIp;
+              if (!keepCa) rotateReason = `home-network IP changed (${stored.lanIp || "-"} -> ${okLanIp})`;
+            }
+          }
+        }
       }
-    }
-  }
 
-  let metaDirty = !keepCa || metaRebuilt;
-  if (!keepCa) {
-    for (const old of ["ca.key", "ca.crt", "server.key", "server.crt", "server.csr", "ca.srl"]) {
-      try {
-        rmSync(f(old), { force: true });
-      } catch {}
-    }
-    writeCaFiles(dir, { okHost, okMeshIp, okLanIp });
-    meta = { ca: wantCa, leaf: null };
-    if (rotateReason) {
-      console.warn(`[vibesquad] TLS CA replaced (${rotateReason}); phones paired before need to pair again (vs pair).`);
-    }
-  }
+      let metaDirty = metaRebuilt;
+      if (!keepCa) {
+        const wantLeaf = { host: okHost, ip: okMeshIp, lanIp: okLanIp };
+        buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn });
+        meta = { ca: wantCa, leaf: wantLeaf };
+        metaDirty = false;
+        if (rotateReason) {
+          console.warn(`[vibesquad] TLS CA replaced (${rotateReason}); phones paired before need to pair again (vs pair).`);
+        }
+      } else {
+        const leafPair = checkCertKeyPair(f("server.crt"), f("server.key"));
+        if (leafPair.status === "unreadable") throw unreadableTlsError(dir, leafPair.code);
+        const leafExists = leafPair.status === "ok";
+        if (!(meshnetChanged && leafExists)) {
+          const caMeta = meta.ca;
+          const hasCaMeshnet = Boolean(caMeta.ip || caMeta.host);
+          // RFC 5280: every leaf SAN must be permitted by the active CA's /32 nameConstraints. Kept Meshnet CAs keep
+          // covering their stored Meshnet host/IP and include the LAN IP only when it matches meta.ca.lanIp.
+          const effectiveLeafHost = caMeta.host;
+          const effectiveLeafMeshIp = caMeta.ip;
+          const effectiveLeafLanIp = caMeta.ambiguous
+            ? (caMeta.lanIp && (!okLanIp || okLanIp === caMeta.lanIp || !caMeta.ip) ? caMeta.lanIp : "")
+            : hasCaMeshnet
+              ? okLanIp && okLanIp === caMeta.lanIp ? okLanIp : ""
+              : okLanIp
+                ? okLanIp === caMeta.lanIp ? okLanIp : ""
+                : caMeta.lanIp;
+          const leafSan = leafExists ? (leafPair.cert.subjectAltName ?? "") : "";
+          const leafHasLanIp =
+            !effectiveLeafLanIp ||
+            leafSan.split(",").map((s) => s.trim()).includes(`IP Address:${effectiveLeafLanIp}`);
+          const wantLeaf = { host: effectiveLeafHost, ip: effectiveLeafMeshIp, lanIp: effectiveLeafLanIp };
+          const leafOk =
+            leafExists &&
+            leafHasLanIp &&
+            meta.leaf?.host === wantLeaf.host &&
+            meta.leaf?.ip === wantLeaf.ip &&
+            meta.leaf?.lanIp === wantLeaf.lanIp;
 
-  const leafExists = existsSync(f("server.crt")) && existsSync(f("server.key"));
-  if (!(meshnetChanged && leafExists)) {
-    const caMeta = meta.ca;
-    const hasCaMeshnet = Boolean(caMeta.ip || caMeta.host);
-    // RFC 5280: every leaf SAN must be permitted by the active CA's /32 nameConstraints. Kept Meshnet CAs keep covering
-    // their stored Meshnet host/IP and include the LAN IP only when it matches meta.ca.lanIp.
-    const effectiveLeafHost = caMeta.host;
-    const effectiveLeafMeshIp = caMeta.ip;
-    const effectiveLeafLanIp = hasCaMeshnet
-      ? okLanIp && okLanIp === caMeta.lanIp ? okLanIp : ""
-      : okLanIp
-        ? okLanIp === caMeta.lanIp ? okLanIp : ""
-        : caMeta.lanIp;
-    let leafText = "";
-    if (leafExists) {
-      try {
-        leafText = openssl(["x509", "-in", f("server.crt"), "-noout", "-text"]);
-      } catch {}
-    }
-    const leafHasLanIp = !effectiveLeafLanIp || leafText.includes(effectiveLeafLanIp);
-    const wantLeaf = { host: effectiveLeafHost, ip: effectiveLeafMeshIp, lanIp: effectiveLeafLanIp };
-    const leafOk =
-      leafExists &&
-      leafHasLanIp &&
-      meta.leaf?.host === wantLeaf.host &&
-      meta.leaf?.ip === wantLeaf.ip &&
-      meta.leaf?.lanIp === wantLeaf.lanIp;
+          if (!leafOk) {
+            writeLeafFiles(dir, { okHost: effectiveLeafHost, okMeshIp: effectiveLeafMeshIp, okLanIp: effectiveLeafLanIp }, opensslFn);
+            meta.leaf = wantLeaf;
+            metaDirty = true;
+          }
+        }
+      }
 
-    if (!leafOk) {
-      writeLeafFiles(dir, { okHost: effectiveLeafHost, okMeshIp: effectiveLeafMeshIp, okLanIp: effectiveLeafLanIp });
-      meta.leaf = wantLeaf;
-      metaDirty = true;
-    }
-  }
-
-  if (metaDirty) writeFileSync(metaFile, JSON.stringify(meta));
-  lockDown(dir);
-  tlsCache = { key: readFileSync(f("server.key")), cert: readFileSync(f("server.crt")), ca: readFileSync(f("ca.crt")) };
-  return tlsCache;
+      if (metaDirty) writeFileSync(metaFile, JSON.stringify(meta));
+      lockDown(dir);
+      tlsCache = { key: readFileSync(f("server.key")), cert: readFileSync(f("server.crt")), ca: readFileSync(f("ca.crt")) };
+      return tlsCache;
+    },
+    TLS_LOCK_OPTS,
+  );
 }
 
 /** Read-only status of ~/.vibesquad/tls (never creates, modifies, or deletes files, never returns key material). */
-export function inspectTls(cfg = netConfig()) {
+export function inspectTls(cfg = netConfig(), { opensslFn = openssl } = {}) {
   const dir = tlsDir();
   const caFile = join(dir, "ca.crt");
   const keyFile = join(dir, "ca.key");
@@ -688,15 +980,15 @@ export function inspectTls(cfg = netConfig()) {
       leaf: { exists: existsSync(leafFile), san: null },
     };
   }
-  const usableCa = loadUsableCa(caFile, keyFile);
-  let cert = usableCa?.cert ?? null;
-  let caText = usableCa?.caText ?? "";
+  const caPair = checkCertKeyPair(caFile, keyFile);
+  let cert = caPair.status === "ok" ? caPair.cert : null;
   if (!cert) {
     try {
       cert = new X509Certificate(readFileSync(caFile));
-      caText = openssl(["x509", "-in", caFile, "-noout", "-text"]);
     } catch {}
   }
+  const caTextRes = cert ? readCaText(caFile, opensslFn) : { ok: false, text: "" };
+  const caText = caTextRes.ok ? caTextRes.text : "";
   const fingerprint = cert
     ? (() => {
         const hex = sha256Hex(cert.raw).toUpperCase();
@@ -712,10 +1004,12 @@ export function inspectTls(cfg = netConfig()) {
     metaStatus === "ok"
       ? { host: metaObj.ca.host, ip: metaObj.ca.ip, lanIp: metaObj.ca.lanIp, v: metaObj.ca.v }
       : caText
-        ? rebuildMetaCaFromCert(caText)
+        ? rebuildMetaCaFromCert(caText, { okHost: liveHost, okMeshIp: liveIp, okLanIp: liveLanIp })
         : null;
   const drift = [];
-  if (!usableCa) drift.push("ca-unusable");
+  if (caPair.status === "unreadable") drift.push("ca-unreadable");
+  else if (caPair.status !== "ok") drift.push("ca-unusable");
+  else if (!caTextRes.ok) drift.push("openssl-unavailable");
   if (caText && caHasWideConstraints(caText)) drift.push("wide-constraints");
   if (metaStatus === "missing") drift.push("meta-missing");
   if (metaStatus === "corrupt") drift.push("meta-corrupt");
@@ -738,7 +1032,7 @@ export function inspectTls(cfg = netConfig()) {
     dir,
     caFile,
     exists: true,
-    usable: Boolean(usableCa),
+    usable: caPair.status === "ok",
     fingerprint,
     validTo: cert?.validTo ?? null,
     metaStatus,
@@ -754,77 +1048,26 @@ export function inspectTls(cfg = netConfig()) {
  * Explicit CA renewal (`vs tls renew`). Builds the entire new CA + leaf in a staging dir inside tlsDir() and verifies
  * them before swapping into place, with backup rollback on swap failure. Refuses when no Meshnet or LAN IP is detected.
  */
-export function renewTls(cfg = netConfig(), { opensslFn = openssl } = {}) {
+export function renewTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync } = {}) {
   const { okHost, okMeshIp, okLanIp } = validateTlsConfig(cfg);
   if (!okMeshIp && !okLanIp) {
-    throw new Error("refusing to renew TLS CA: no Meshnet or LAN IP detected right now");
+    throw new Error("Cannot replace the phone security certificate right now: no Meshnet or home-network address was detected. Connect to Meshnet or Wi-Fi and try again.");
   }
   const dir = tlsDir();
   lockDownVibesquadHome();
   mkdirSync(dir, { recursive: true });
-  lockDown(dir);
-
-  const wantCa = { host: okHost, ip: okMeshIp, lanIp: okLanIp, v: CA_VERSION };
-  const wantLeaf = { host: okHost, ip: okMeshIp, lanIp: okLanIp };
-  const stageDir = mkdtempSync(join(dir, ".renew-"));
-  let backupDir = null;
-  try {
-    lockDown(stageDir);
-    writeCaFiles(stageDir, { okHost, okMeshIp, okLanIp }, opensslFn);
-    writeLeafFiles(stageDir, { okHost, okMeshIp, okLanIp }, opensslFn);
-    writeFileSync(join(stageDir, "meta.json"), JSON.stringify({ ca: wantCa, leaf: wantLeaf }));
-    rmSync(join(stageDir, "server.csr"), { force: true });
-
-    const stagedCa = loadUsableCa(join(stageDir, "ca.crt"), join(stageDir, "ca.key"), opensslFn);
-    if (!stagedCa) throw new Error("staged CA failed verification");
-    new X509Certificate(readFileSync(join(stageDir, "server.crt")));
-    createPrivateKey(readFileSync(join(stageDir, "server.key")));
-
-    backupDir = mkdtempSync(join(dir, ".backup-"));
-    lockDown(backupDir);
-    const toSwap = TLS_SWAP_FILES.filter((n) => existsSync(join(stageDir, n)));
-    const backedUp = [];
-    const installed = [];
-    try {
-      for (const name of toSwap) {
-        const livePath = join(dir, name);
-        if (existsSync(livePath)) {
-          renameSync(livePath, join(backupDir, name));
-          backedUp.push(name);
-        }
-      }
-      for (const name of toSwap) {
-        renameSync(join(stageDir, name), join(dir, name));
-        installed.push(name);
-      }
-    } catch (swapErr) {
-      for (const name of installed) {
-        try {
-          rmSync(join(dir, name), { force: true });
-        } catch {}
-      }
-      for (const name of backedUp) {
-        try {
-          renameSync(join(backupDir, name), join(dir, name));
-        } catch {}
-      }
-      throw swapErr;
-    }
-    rmSync(backupDir, { recursive: true, force: true });
-    backupDir = null;
-    lockDown(dir);
-    tlsCache = undefined;
-    return inspectTls(cfg);
-  } finally {
-    try {
-      rmSync(stageDir, { recursive: true, force: true });
-    } catch {}
-    if (backupDir) {
-      try {
-        rmSync(backupDir, { recursive: true, force: true });
-      } catch {}
-    }
-  }
+  withFileLockSync(
+    join(dir, ".tls"),
+    () => {
+      lockDown(dir);
+      recoverTlsLeftovers(dir, { renameFn });
+      const wantCa = { host: okHost, ip: okMeshIp, lanIp: okLanIp, v: CA_VERSION };
+      const wantLeaf = { host: okHost, ip: okMeshIp, lanIp: okLanIp };
+      buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn });
+    },
+    TLS_LOCK_OPTS,
+  );
+  return inspectTls(cfg, { opensslFn });
 }
 
 let tlsCache;
