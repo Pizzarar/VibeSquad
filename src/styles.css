@@ -3814,19 +3814,23 @@ html, body, #root { overflow-x: hidden; }
   font: inherit; text-align: left; cursor: pointer;
 }
 .pin-toast-btn:focus-visible, .pin-toast-close:focus-visible { outline: 2px solid var(--cyan); outline-offset: -2px; }
-.pin-toast-msg { font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
+.pin-toast-msg {
+  font-weight: 700; line-height: 1.25; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
 .pin-toast-detail {
   font-size: 12px; line-height: 1.3; color: var(--muted, var(--text-2));
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   overflow-wrap: anywhere;
 }
 .pin-toast-close {
-  flex: none; min-width: 44px; min-height: 44px; border: 0; border-left: 1px solid var(--line);
+  flex: none; align-self: center; display: inline-flex; align-items: center; justify-content: center;
+  min-width: 44px; height: 44px; min-height: 44px; border: 0; border-left: 1px solid var(--line);
   background: transparent; color: var(--muted, var(--text-2)); font: inherit; font-size: 18px; line-height: 1; cursor: pointer;
 }
 @media (max-width: 600px) {
   .pin-toast {
-    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    bottom: var(--phone-toast-bottom, calc(64px + env(safe-area-inset-bottom, 0px)));
     max-width: calc(100vw - 24px);
     box-sizing: border-box;
   }

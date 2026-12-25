@@ -350,6 +350,78 @@ for (const vp of VIEWPORTS) {
         await page.getByTestId("pin-toast-action").tap();
         await page.getByTestId("phone-worker-head").waitFor({ timeout: 5_000 });
         assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
+
+        // Switch to Overlord Chat ("Steer Overlord" composer) and raise a long-title alert toast.
+        await page.locator("#shell-v2-phone-tab-chat").tap();
+        const chatComposer = page.locator(".shell-v2-phone-chat-content .composer");
+        await chatComposer.waitFor({ timeout: 5_000 });
+        const longToastAgents = structuredClone(nextWithReply);
+        longToastAgents[2].title = "alpha · ui · extremely long worker title that definitely wraps past two full lines on a narrow phone viewport";
+        longToastAgents[2].labels = {
+          ...longToastAgents[2].labels,
+          "needs-you": "pick",
+          "needs-you-reason": "Choose between a compact sticky bar, an inline card, or a collapsible banner for the status summary on mobile screens",
+        };
+        fixture.emit({ kind: "roster", agents: longToastAgents });
+        await toast.waitFor({ timeout: 5_000 });
+
+        const chatGeom = await page.evaluate(() => {
+          const tEl = document.querySelector('[data-testid="pin-toast"]');
+          const cEl = document.querySelector(".shell-v2-phone-chat-content .composer");
+          const taEl = document.querySelector(".shell-v2-phone-chat-content .composer textarea");
+          const msgEl = document.querySelector(".pin-toast-msg");
+          const closeEl = document.querySelector('[data-testid="pin-toast-dismiss"]');
+          const t = tEl.getBoundingClientRect();
+          const c = cEl.getBoundingClientRect();
+          const ta = taEl.getBoundingClientRect();
+          const cl = closeEl.getBoundingClientRect();
+          const ms = getComputedStyle(msgEl);
+          const mr = msgEl.getBoundingClientRect();
+          const lh = parseFloat(ms.lineHeight);
+          return {
+            toastTop: Math.round(t.top),
+            toastBottom: Math.round(t.bottom),
+            toastHeight: Math.round(t.height),
+            composerTop: Math.round(c.top),
+            composerBottom: Math.round(c.bottom),
+            textareaTop: Math.round(ta.top),
+            textareaBottom: Math.round(ta.bottom),
+            closeH: Math.round(cl.height),
+            closeW: Math.round(cl.width),
+            closeTop: Math.round(cl.top),
+            closeBottom: Math.round(cl.bottom),
+            fitsWidth: t.left >= 0 && t.right <= window.innerWidth + 1,
+            msgDisplay: ms.display,
+            msgClamp: ms.webkitLineClamp,
+            msgOverflow: ms.overflow,
+            msgH: Math.round(mr.height),
+            msgMaxH: Math.ceil(lh * 2 + 2),
+            msgScrollH: msgEl.scrollHeight,
+            msgClientH: msgEl.clientHeight,
+            toastBottomVar: document.documentElement.style.getPropertyValue("--phone-toast-bottom"),
+          };
+        });
+        console.log(`[${vp.width}x${vp.height}] chat toast/composer:`, JSON.stringify(chatGeom));
+        assert.ok(chatGeom.toastTop >= 0, `toast clipped at top: ${JSON.stringify(chatGeom)}`);
+        assert.ok(chatGeom.toastBottom <= chatGeom.composerTop, `toast overlaps composer: ${JSON.stringify(chatGeom)}`);
+        assert.ok(chatGeom.toastBottom <= chatGeom.textareaTop, `toast overlaps textarea: ${JSON.stringify(chatGeom)}`);
+        assert.equal(chatGeom.fitsWidth, true, `chat toast overflows viewport width: ${JSON.stringify(chatGeom)}`);
+        assert.ok(["-webkit-box", "flow-root"].includes(chatGeom.msgDisplay), `title missing line-clamp box display: ${JSON.stringify(chatGeom)}`);
+        assert.equal(chatGeom.msgClamp, "2", `title not clamped to 2 lines: ${JSON.stringify(chatGeom)}`);
+        assert.equal(chatGeom.msgOverflow, "hidden", `title overflow not hidden: ${JSON.stringify(chatGeom)}`);
+        assert.ok(chatGeom.msgH <= chatGeom.msgMaxH, `title height exceeds 2 lines: ${JSON.stringify(chatGeom)}`);
+        assert.ok(chatGeom.msgScrollH > chatGeom.msgClientH, `long title did not actually clamp: ${JSON.stringify(chatGeom)}`);
+        assert.ok(chatGeom.closeW >= 44 && chatGeom.closeH >= 44 && chatGeom.closeH <= 46, `close button should be capped at ~44px and >=44px target: ${JSON.stringify(chatGeom)}`);
+
+        // Switching off Chat clears the lift so the toast returns right above the tab bar.
+        await page.locator("#shell-v2-phone-tab-home").tap();
+        await page.waitForFunction(() => !document.documentElement.style.getPropertyValue("--phone-toast-bottom"), null, { timeout: 5_000 });
+        const homeGeom = await page.evaluate(() => {
+          const t = document.querySelector('[data-testid="pin-toast"]').getBoundingClientRect();
+          const tabs = document.querySelector(".shell-v2-phone-tabs").getBoundingClientRect();
+          return { toastBottom: Math.round(t.bottom), tabsTop: Math.round(tabs.top), gap: Math.round(tabs.top - t.bottom) };
+        });
+        assert.ok(homeGeom.toastBottom <= homeGeom.tabsTop + 1 && homeGeom.gap <= 20, `toast did not return above tabs on Home: ${JSON.stringify(homeGeom)}`);
       } finally {
         await ctxDenied.close();
       }
