@@ -66,12 +66,12 @@ Pending final frozen commit.
 | --- | --- | --- | --- |
 | TBD | Tier A / delta | TBD | TBD |
 | TBD | Artifact re-audit | TBD | TBD |
-| TBD | P1 packaged review | waived by owner for 0.5 (12-25, ~9:15 AM ET via Overlord); automated checks still run | TBD |
+| TBD | P1 packaged review | Waived by owner for 0.5 (owner 'yes' in chat 12-25 after 9:15 AM ET, relayed by the Overlord); automated checks still run. | TBD |
 
 ## Findings
 - Draft only; no audit run yet.
 - Critical: none yet. High: none yet.
-- P1 packaged review: waived by owner for 0.5 (12-25, ~9:15 AM ET via Overlord); automated checks still run.
+- P1 packaged review: Waived by owner for 0.5 (owner 'yes' in chat 12-25 after 9:15 AM ET, relayed by the Overlord); automated checks still run.
 - B9: all 15 added `CREDITS.md` "Thanks to" lines are included in Release notes and confirmed by Desk Buddy to stay as credits.
 
 ## Known issues
