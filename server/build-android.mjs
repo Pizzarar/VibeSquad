@@ -4,7 +4,9 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpat
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { inflateRawSync } from "node:zlib";
 import { findBuiltApk } from "./android-apk-paths.mjs";
+import { hostPathHits, hostPathPrefixes, rustRemapChildEnv } from "./rust-path-remap.mjs";
 import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 import { resolveSecret } from "./secrets.mjs";
 
@@ -482,9 +484,511 @@ export function findDebugApk(rootDir) {
   return best ? best.p : null;
 }
 
+/** Case-insensitive env lookup on win32, exact elsewhere. Returns the matching key or null. */
+function findEnvKey(env, name, win) {
+  if (Object.hasOwn(env, name)) return name;
+  if (!win) return null;
+  const upper = name.toUpperCase();
+  return Object.keys(env).find((k) => k.toUpperCase() === upper) ?? null;
+}
+
+/**
+ * Linker args injected by cargo-mobile2 v0.22.5 (`src/android/target.rs:197-220`, `generate_cargo_config`) and
+ * written into `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` by tauri-cli v2.12.4 (`crates/tauri-cli/src/mobile/android/mod.rs:1127-1146`,
+ * `configure_cargo`, called from `android/build.rs:192`).
+ */
+export const ANDROID_CARGO_MOBILE_LINK_ARGS = Object.freeze([
+  "-Clink-arg=-landroid",
+  "-Clink-arg=-llog",
+  "-Clink-arg=-lOpenSLES",
+]);
+
+function hasRustcLinkArg(flags, flag) {
+  const splitForm = flag.slice(2); // "link-arg=-l..."
+  for (let i = 0; i < flags.length; i++) {
+    if (flags[i] === flag) return true;
+    if (flags[i] === "-C" && flags[i + 1] === splitForm) return true;
+  }
+  return false;
+}
+
+/**
+ * Ensures `--remap-path-prefix` flags reach rustc for `targetTriple` during `tauri android build`.
+ *
+ * Why `CARGO_ENCODED_RUSTFLAGS`:
+ *   - tauri-cli v2.12.4 `configure_cargo` (`crates/tauri-cli/src/mobile/android/mod.rs:1127-1146`, called from
+ *     `android/build.rs:192`) unconditionally overwrites `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` (`cargo-mobile2` v0.22.5
+ *     `src/env.rs:57-59`) with `generate_cargo_config`'s link args (`src/android/target.rs:214-218`:
+ *     `-Clink-arg=-landroid`, `-Clink-arg=-llog`, `-Clink-arg=-lOpenSLES`).
+ *   - Cargo picks rustflags from one source (first match wins):
+ *     CARGO_ENCODED_RUSTFLAGS > RUSTFLAGS > CARGO_TARGET_<TRIPLE>_RUSTFLAGS > target.<triple>.rustflags > build.rustflags.
+ *     So neither `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` (overwritten) nor `build.rustflags`/`target.<triple>.rustflags`
+ *     (loses to `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, and `tauri android build` doesn't forward cargo `--config` args)
+ *     can deliver the remap without leaking the username in argv.
+ *   - Therefore, when `prefixes` is non-empty, this delivers flags via `CARGO_ENCODED_RUSTFLAGS`. Because that beats
+ *     `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, on the path where neither `CARGO_ENCODED_RUSTFLAGS` nor `RUSTFLAGS` was
+ *     already set, we prepend any missing `ANDROID_CARGO_MOBILE_LINK_ARGS` plus any existing
+ *     `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` flags first so cargo-mobile2's link args are preserved.
+ * Returned `flags` contain the username and must never be logged.
+ */
+export function androidRustRemapChildEnv(env, prefixes, { targetTriple = ANDROID_TARGETS.aarch64, platform = process.platform } = {}) {
+  if (!prefixes?.length) return rustRemapChildEnv(env, prefixes, { platform });
+  const win = platform === "win32";
+  const encodedKey = findEnvKey(env, "CARGO_ENCODED_RUSTFLAGS", win);
+  const plainKey = findEnvKey(env, "RUSTFLAGS", win);
+  if (encodedKey || plainKey) return rustRemapChildEnv(env, prefixes, { platform });
+  const seeded = { ...env };
+  const targetVar = `CARGO_TARGET_${String(targetTriple).toUpperCase().replace(/-/g, "_")}_RUSTFLAGS`;
+  const targetKey = findEnvKey(seeded, targetVar, win);
+  const targetFlags = targetKey ? String(seeded[targetKey] ?? "").split(/\s+/).filter(Boolean) : [];
+  if (targetKey) {
+    const upper = targetVar.toUpperCase();
+    for (const k of Object.keys(seeded)) if (k === targetVar || (win && k.toUpperCase() === upper)) delete seeded[k];
+  }
+  const missingLinkArgs = ANDROID_CARGO_MOBILE_LINK_ARGS.filter((flag) => !hasRustcLinkArg(targetFlags, flag));
+  const existing = [...missingLinkArgs, ...targetFlags];
+  seeded.CARGO_ENCODED_RUSTFLAGS = existing.join("\x1f");
+  return rustRemapChildEnv(seeded, prefixes, { platform });
+}
+
+/**
+ * Minimal bounds-checked ELF32/ELF64 `DT_NEEDED` parser (reads `SHT_DYNAMIC` + linked `SHT_STRTAB`).
+ * Returns `{ ok: true, needed: string[] }` or `{ ok: false, reason: string }` so callers can fail-soft when unreadable.
+ */
+export function parseElfNeeded(buf) {
+  const data = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (data.length < 52) return { ok: false, reason: "file too small for ELF header" };
+  if (data[0] !== 0x7f || data[1] !== 0x45 || data[2] !== 0x4c || data[3] !== 0x46) {
+    return { ok: false, reason: "missing ELF magic" };
+  }
+  const eiClass = data[4]; // 1 = ELF32, 2 = ELF64
+  const eiData = data[5]; // 1 = LE, 2 = BE
+  if (eiClass !== 1 && eiClass !== 2) return { ok: false, reason: `unsupported ELF class ${eiClass}` };
+  if (eiData !== 1 && eiData !== 2) return { ok: false, reason: `unsupported ELF endianness ${eiData}` };
+  const is64 = eiClass === 2;
+  const le = eiData === 1;
+  if (is64 && data.length < 64) return { ok: false, reason: "file too small for ELF64 header" };
+
+  const u16 = (off) => (le ? data.readUInt16LE(off) : data.readUInt16BE(off));
+  const u32 = (off) => (le ? data.readUInt32LE(off) : data.readUInt32BE(off));
+  const u64 = (off) => (le ? data.readBigUInt64LE(off) : data.readBigUInt64BE(off));
+  const toSafe = (v) => {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n >= 0 ? n : -1;
+  };
+
+  const shOff = is64 ? toSafe(u64(40)) : u32(32);
+  const shEntSize = u16(is64 ? 58 : 46);
+  const shNum = u16(is64 ? 60 : 48);
+  const minShEnt = is64 ? 64 : 40;
+  if (shOff <= 0 || shNum === 0) return { ok: false, reason: "no section headers" };
+  if (shEntSize < minShEnt || shOff + shNum * shEntSize > data.length) {
+    return { ok: false, reason: "section header table out of bounds" };
+  }
+
+  const readSh = (idx) => {
+    const o = shOff + idx * shEntSize;
+    return is64
+      ? { type: u32(o + 4), offset: toSafe(u64(o + 24)), size: toSafe(u64(o + 32)), link: u32(o + 40), entSize: toSafe(u64(o + 56)) }
+      : { type: u32(o + 4), offset: u32(o + 16), size: u32(o + 20), link: u32(o + 24), entSize: u32(o + 36) };
+  };
+
+  let dynSh = null;
+  for (let i = 0; i < shNum; i++) {
+    const sh = readSh(i);
+    if (sh.type === 6) { // SHT_DYNAMIC
+      dynSh = sh;
+      break;
+    }
+  }
+  if (!dynSh) return { ok: false, reason: "missing SHT_DYNAMIC section" };
+  if (dynSh.offset < 0 || dynSh.size < 0 || dynSh.offset + dynSh.size > data.length) {
+    return { ok: false, reason: "dynamic section out of bounds" };
+  }
+  if (dynSh.link >= shNum) return { ok: false, reason: "dynamic string table index out of bounds" };
+  const strSh = readSh(dynSh.link);
+  if (strSh.type !== 3) return { ok: false, reason: "dynamic sh_link is not SHT_STRTAB" };
+  if (strSh.offset < 0 || strSh.size < 0 || strSh.offset + strSh.size > data.length) {
+    return { ok: false, reason: "dynamic string table out of bounds" };
+  }
+
+  const minDynEnt = is64 ? 16 : 8;
+  const dynEnt = dynSh.entSize === 0 ? minDynEnt : dynSh.entSize;
+  if (dynEnt < minDynEnt) return { ok: false, reason: `invalid dynamic entry size ${dynEnt}` };
+
+  const dynEnd = dynSh.offset + dynSh.size;
+  const strEnd = strSh.offset + strSh.size;
+  const needed = [];
+  for (let off = dynSh.offset; off + dynEnt <= dynEnd; off += dynEnt) {
+    const tag = is64 ? u64(off) : BigInt(u32(off));
+    if (tag === 0n) break; // DT_NULL
+    if (tag !== 1n) continue; // DT_NEEDED
+    const val = is64 ? toSafe(u64(off + 8)) : u32(off + 4);
+    if (val < 0 || strSh.offset + val >= strEnd) return { ok: false, reason: "DT_NEEDED offset out of bounds" };
+    const start = strSh.offset + val;
+    const nul = data.indexOf(0, start);
+    if (nul === -1 || nul >= strEnd) return { ok: false, reason: "unterminated DT_NEEDED string" };
+    needed.push(data.subarray(start, nul).toString("utf8"));
+  }
+  return { ok: true, needed };
+}
+
+/** Required Android system libraries expected in `libvibesquad_desktop_lib.so` `DT_NEEDED`. */
+export const REQUIRED_ANDROID_NEEDED_LIBS = Object.freeze(["libandroid.so", "liblog.so"]);
+
+/**
+ * Verifies a built Android `.so` lists `required` libraries in its ELF `DT_NEEDED` entries.
+ * Fails closed if the ELF parses and any required library is missing; fails soft to a warning if unreadable.
+ */
+export function checkAndroidSoNeeded({
+  soPath,
+  buf,
+  required = REQUIRED_ANDROID_NEEDED_LIBS,
+  label = "libvibesquad_desktop_lib.so",
+  log = console.log,
+  warn = console.warn,
+} = {}) {
+  let bytes = buf;
+  if (!bytes) {
+    if (!soPath || !existsSync(soPath)) {
+      const warning = `${label} not found`;
+      warn(`[build:android] NEEDED guard skipped (${warning})`);
+      return { checked: false, needed: null, warning };
+    }
+    try {
+      bytes = readFileSync(soPath);
+    } catch (err) {
+      const warning = `could not read ${label}: ${err.message}`;
+      warn(`[build:android] NEEDED guard skipped (${warning})`);
+      return { checked: false, needed: null, warning };
+    }
+  }
+  const parsed = parseElfNeeded(bytes);
+  if (!parsed.ok) {
+    warn(`[build:android] NEEDED guard skipped (cannot parse ELF for ${label}: ${parsed.reason})`);
+    return { checked: false, needed: null, warning: parsed.reason };
+  }
+  const missing = required.filter((lib) => !parsed.needed.includes(lib));
+  if (missing.length) {
+    throw new Error(
+      `build-android: built ${label} is missing required DT_NEEDED libraries: ${missing.join(", ")} ` +
+        `(found: ${parsed.needed.join(", ") || "none"})`,
+    );
+  }
+  log(`[build:android] NEEDED guard: OK (${parsed.needed.join(", ")})`);
+  return { checked: true, needed: parsed.needed };
+}
+
+/**
+ * Runs `checkAndroidSoNeeded` against the built disk `.so` (preferred) or the matching `.so` inside `apkPath`.
+ */
+export function assertAndroidSoNeeded({
+  rootDir,
+  targetTriple = ANDROID_TARGETS.aarch64,
+  env = process.env,
+  profile = "release",
+  platform = process.platform,
+  apkPath,
+  required = REQUIRED_ANDROID_NEEDED_LIBS,
+  log = console.log,
+  warn = console.warn,
+} = {}) {
+  const diskSo = builtSoCandidates(rootDir, targetTriple, env, { profile, platform }).find((p) => existsSync(p));
+  if (diskSo) {
+    return checkAndroidSoNeeded({ soPath: diskSo, required, label: "libvibesquad_desktop_lib.so", log, warn });
+  }
+  if (apkPath && existsSync(apkPath)) {
+    const soEntries = readZipSoEntries(readFileSync(apkPath));
+    const main = soEntries.find((e) => /(?:^|\/)libvibesquad_desktop_lib\.so$/i.test(e.name)) || soEntries[0];
+    if (main) {
+      return checkAndroidSoNeeded({ buf: main.data, required, label: main.name, log, warn });
+    }
+  }
+  warn("[build:android] NEEDED guard skipped (no built .so found)");
+  return { checked: false, needed: null, warning: "no built .so found" };
+}
+
+/**
+ * Adds `-Dorg.gradle.daemon=false` to `GRADLE_OPTS` (case-insensitive key on win32) while preserving any existing
+ * options and replacing any prior `-Dorg.gradle.daemon=...` setting, so Gradle never leaves a daemon behind.
+ */
+export function withNoGradleDaemon(env = {}, { platform = process.platform } = {}) {
+  const win = platform === "win32";
+  const out = { ...env };
+  const key = findEnvKey(out, "GRADLE_OPTS", win);
+  const existing = key ? String(out[key] ?? "").trim() : "";
+  if (key && key !== "GRADLE_OPTS") delete out[key];
+  const tokens = existing ? existing.split(/\s+/).filter((t) => t && !/^-Dorg\.gradle\.daemon=/i.test(t)) : [];
+  tokens.push("-Dorg.gradle.daemon=false");
+  out.GRADLE_OPTS = tokens.join(" ");
+  return out;
+}
+
+/**
+ * Extracts entries from an APK (ZIP) buffer using Node's built-in zlib.
+ * Fails closed on malformed, encrypted, ZIP64, or unsupported-compression archives.
+ */
+export function readZipEntries(buf, { filter = () => true } = {}) {
+  const zip = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (zip.length < 22) throw new Error("build-android: APK is not a valid zip (too small to inspect entries)");
+  const minOffset = Math.max(0, zip.length - 22 - 0xffff);
+  let eocd = -1;
+  for (let i = zip.length - 22; i >= minOffset; i--) {
+    if (zip.readUInt32LE(i) !== 0x06054b50) continue;
+    const commentLen = zip.readUInt16LE(i + 20);
+    if (i + 22 + commentLen === zip.length) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd === -1) throw new Error("build-android: APK is not a valid zip (missing end-of-central-directory)");
+  const cdCount = zip.readUInt16LE(eocd + 10);
+  const cdSize = zip.readUInt32LE(eocd + 12);
+  const cdOffset = zip.readUInt32LE(eocd + 16);
+  if (cdCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error("build-android: APK uses ZIP64, cannot inspect entries safely");
+  }
+  if (cdOffset + cdSize > eocd) throw new Error("build-android: APK central directory is out of bounds");
+  const entries = [];
+  let pos = cdOffset;
+  for (let i = 0; i < cdCount; i++) {
+    if (pos + 46 > eocd || zip.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error("build-android: APK central directory entry is malformed");
+    }
+    const flags = zip.readUInt16LE(pos + 8);
+    const method = zip.readUInt16LE(pos + 10);
+    const compSize = zip.readUInt32LE(pos + 20);
+    const uncompSize = zip.readUInt32LE(pos + 24);
+    const nameLen = zip.readUInt16LE(pos + 28);
+    const extraLen = zip.readUInt16LE(pos + 30);
+    const commentLen = zip.readUInt16LE(pos + 32);
+    const localOffset = zip.readUInt32LE(pos + 42);
+    const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+    if (nextPos > eocd) throw new Error("build-android: APK central directory entry exceeds bounds");
+    const name = zip.subarray(pos + 46, pos + 46 + nameLen).toString("utf8").replace(/\\/g, "/");
+    pos = nextPos;
+    if (!filter(name)) continue;
+    if (flags & 0x0001) throw new Error("build-android: APK zip entry is encrypted");
+    if (localOffset + 30 > cdOffset || zip.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error("build-android: APK local file header is malformed");
+    }
+    const localNameLen = zip.readUInt16LE(localOffset + 26);
+    const localExtraLen = zip.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compSize > cdOffset) throw new Error("build-android: APK zip entry exceeds bounds");
+    const comp = zip.subarray(dataStart, dataStart + compSize);
+    let data;
+    if (method === 0) {
+      data = comp;
+    } else if (method === 8) {
+      try {
+        data = inflateRawSync(comp);
+      } catch {
+        throw new Error("build-android: APK zip entry could not be inflated");
+      }
+    } else {
+      throw new Error(`build-android: APK zip entry uses unsupported compression method ${method}`);
+    }
+    if (data.length !== uncompSize) throw new Error("build-android: APK zip entry size mismatch");
+    entries.push({ name, data });
+  }
+  return entries;
+}
+
+/**
+ * Extracts all `lib/**\/*.so` entries from an APK (ZIP) buffer using Node's built-in zlib.
+ * Fails closed on malformed, encrypted, ZIP64, or unsupported-compression archives.
+ */
+export function readZipSoEntries(buf) {
+  return readZipEntries(buf, { filter: (name) => /^lib\/.+\.so$/i.test(name) });
+}
+
+function listSoFilesRecursive(dir) {
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    let st;
+    try { st = statSync(full); } catch { continue; }
+    if (st.isDirectory()) out.push(...listSoFilesRecursive(full));
+    else if (st.isFile() && entry.toLowerCase().endsWith(".so")) out.push(full);
+  }
+  return out;
+}
+
+function builtSoCandidates(rootDir, targetTriple, env = process.env, { profile = "release", platform = process.platform } = {}) {
+  const candidates = [join(rootDir, "src-tauri", "target", targetTriple, profile, "libvibesquad_desktop_lib.so")];
+  const win = platform === "win32";
+  const targetDirKey = findEnvKey(env, "CARGO_TARGET_DIR", win);
+  const customTarget = targetDirKey ? String(env[targetDirKey] ?? "").trim() : "";
+  if (customTarget) {
+    const resolved = isAbsolute(customTarget) ? customTarget : resolve(rootDir, "src-tauri", customTarget);
+    candidates.unshift(join(resolved, targetTriple, profile, "libvibesquad_desktop_lib.so"));
+  }
+  return [...new Set(candidates)];
+}
+
+/**
+ * Fail-closed privacy scan of the built `.so` files (Cargo target output + every `jniLibs/**\/*.so`, incl. the
+ * Windows symlink-fallback copy), every `lib/**\/*.so` entry inside the built APK zip, and the raw APK bytes.
+ * Throws with hit counts by prefix role only — never prints paths or usernames.
+ */
+export function scanAndroidHostPaths({
+  rootDir,
+  apkPath,
+  prefixes,
+  env = process.env,
+  targetTriple = ANDROID_TARGETS.aarch64,
+  profile = "release",
+  platform = process.platform,
+  log = console.log,
+} = {}) {
+  if (!prefixes?.length) {
+    throw new Error("build-android: cannot run host-path scan with no host path prefixes");
+  }
+  const seenFiles = new Set();
+  const hits = {};
+  let scannedSoCount = 0;
+  const record = (buf) => {
+    for (const [role, count] of Object.entries(hostPathHits(buf, prefixes))) {
+      hits[role] = (hits[role] ?? 0) + count;
+    }
+  };
+  const scanFile = (filePath) => {
+    if (!existsSync(filePath)) return;
+    let key = filePath;
+    try { key = realpathSync(filePath); } catch {}
+    if (seenFiles.has(key)) return;
+    seenFiles.add(key);
+    record(readFileSync(filePath));
+    scannedSoCount++;
+  };
+  for (const candidate of builtSoCandidates(rootDir, targetTriple, env, { profile, platform })) {
+    scanFile(candidate);
+  }
+  const jniLibsDir = join(rootDir, "src-tauri", "gen", "android", "app", "src", "main", "jniLibs");
+  for (const soFile of listSoFilesRecursive(jniLibsDir)) {
+    scanFile(soFile);
+  }
+  const apkBuf = readFileSync(apkPath);
+  const apkEntries = readZipEntries(apkBuf);
+  let apkSoCount = 0;
+  for (const entry of apkEntries) {
+    if (/^lib\/.+\.so$/i.test(entry.name)) {
+      apkSoCount++;
+      scannedSoCount++;
+    }
+    record(entry.data);
+  }
+  record(apkBuf);
+  if (scannedSoCount === 0) {
+    throw new Error("build-android: no .so native libraries found for the host-path scan (refusing to sign/stage unscanned APK)");
+  }
+  if (Object.keys(hits).length) {
+    throw new Error(
+      `build-android: built Android artifacts still contain host paths (hits by prefix: ${JSON.stringify(hits)}); ` +
+        "either the --remap-path-prefix flags did not reach rustc (check whether tauri android build / Gradle forwarded CARGO_ENCODED_RUSTFLAGS, or a target.*.rustflags config overrode it) " +
+        "or a crate embeds a path remapping cannot rewrite (env!(\"CARGO_MANIFEST_DIR\") / OUT_DIR as a string).",
+    );
+  }
+  log(`[build:android] host-path scan: 0 hits (${scannedSoCount} .so, ${apkEntries.length} apk entries + apk bytes)`);
+  return { scannedSoCount, apkSoCount, entryCount: apkEntries.length, hits: {} };
+}
+
+/**
+ * Parses standalone `--scan-only <path.apk|.so>` CLI args (with optional `--home <dir>` and `--platform <win32|linux|darwin>`).
+ * Returns null when `--scan-only` is not present.
+ */
+export function parseScanOnlyArgs(argv = []) {
+  const hasFlag = (name) => argv.some((a) => a === name || a.startsWith(`${name}=`));
+  if (!hasFlag("--scan-only")) return null;
+  const conflict = ["--preview", "--debug", "--sideload", "--unsigned", "--pin-first", "--target", "--out"].find(hasFlag);
+  if (conflict) throw new Error(`--scan-only cannot be combined with ${conflict}`);
+  const readVal = (name) => {
+    const i = argv.findIndex((a) => a === name || a.startsWith(`${name}=`));
+    if (i === -1) return undefined;
+    if (argv[i].startsWith(`${name}=`)) {
+      const v = argv[i].slice(name.length + 1);
+      if (!v) throw new Error(`${name} needs a value`);
+      return v;
+    }
+    const v = argv[i + 1];
+    if (v === undefined || v.startsWith("--")) throw new Error(`${name} needs a value`);
+    return v;
+  };
+  const scanOnly = readVal("--scan-only");
+  const home = readVal("--home");
+  const platform = readVal("--platform");
+  if (platform !== undefined && !["win32", "linux", "darwin"].includes(platform)) {
+    throw new Error(`--platform must be win32, linux, or darwin (got ${platform})`);
+  }
+  return { scanOnly, ...(home !== undefined ? { home } : {}), ...(platform !== undefined ? { platform } : {}) };
+}
+
+/**
+ * Standalone fail-closed privacy scan for a single `.apk` or `.so` file.
+ * Scans UTF-8 + UTF-16LE (both alignments), case-insensitive, both slash styles via `hostPathHits`.
+ * For `.apk`, scans every extracted zip entry (requiring at least one `lib/**\/*.so`) plus the raw APK bytes.
+ * Never prints host paths, usernames, or flags — only hit counts by prefix role.
+ */
+export function scanArtifactFile(filePath, {
+  prefixes,
+  env = process.env,
+  home = homedir(),
+  repoRoots,
+  platform = process.platform,
+  rootDir = resolve(import.meta.dirname, ".."),
+  log = console.log,
+} = {}) {
+  if (!filePath || !existsSync(filePath)) {
+    throw new Error("build-android: --scan-only target file not found");
+  }
+  const lower = String(filePath).toLowerCase();
+  const isApk = lower.endsWith(".apk");
+  const isSo = lower.endsWith(".so");
+  if (!isApk && !isSo) {
+    throw new Error("build-android: --scan-only expects a .apk or .so file");
+  }
+  const resolvedRoots = repoRoots ?? (platform === process.platform ? [rootDir, (() => { try { return realpathSync(rootDir); } catch { return rootDir; } })()] : []);
+  const effectiveEnv = platform === process.platform ? env : {};
+  const scanPrefixes = prefixes ?? hostPathPrefixes({ env: effectiveEnv, home, repoRoots: [...new Set(resolvedRoots)], platform });
+  if (!scanPrefixes.length) {
+    throw new Error("build-android: cannot run --scan-only with no host path prefixes");
+  }
+  const hits = {};
+  const record = (buf) => {
+    for (const [role, count] of Object.entries(hostPathHits(buf, scanPrefixes))) {
+      hits[role] = (hits[role] ?? 0) + count;
+    }
+  };
+  const buf = readFileSync(filePath);
+  let scannedSoCount = 0;
+  let entryCount = 0;
+  if (isApk) {
+    const entries = readZipEntries(buf);
+    entryCount = entries.length;
+    for (const entry of entries) {
+      if (/^lib\/.+\.so$/i.test(entry.name)) scannedSoCount++;
+      record(entry.data);
+    }
+    record(buf);
+    if (scannedSoCount === 0) {
+      throw new Error("build-android: no lib/**/*.so entries found in APK (refusing to pass unscanned APK)");
+    }
+  } else {
+    record(buf);
+    scannedSoCount = 1;
+  }
+  if (Object.keys(hits).length) {
+    throw new Error(`build-android: host paths found in artifact (hits by prefix: ${JSON.stringify(hits)})`);
+  }
+  log(`[build:android] scan-only: 0 hits (${isApk ? `${scannedSoCount} .so, ${entryCount} apk entries + apk bytes` : "1 .so"})`);
+  return { kind: isApk ? "apk" : "so", scannedSoCount, entryCount, hits: {} };
+}
+
 /**
  * Builds the Android APK: remote frontend → `tauri android init` (if needed) → deep-link intent-filter
- * → `tauri android build --apk` → sign (if unsigned) → copy to `dist-desktop/VibeSquad.apk`.
+ * → `tauri android build --apk` → host-path scan → sign (if unsigned) → copy to `dist-desktop/VibeSquad.apk`.
  */
 export function buildAndroidApk({
   rootDir = resolve(import.meta.dirname, ".."),
@@ -499,6 +1003,7 @@ export function buildAndroidApk({
   outDir = undefined,
   scratchRoot = undefined,
   platform = process.platform,
+  home = homedir(),
   debugKeystorePath = DEBUG_KEYSTORE_PATH,
 } = {}) {
   // --debug is an alias of --sideload: a compact (stripped arm64) release build signed with the Android debug keystore.
@@ -512,6 +1017,11 @@ export function buildAndroidApk({
     { rootDir, tauriCliJs, scratchRoot },
   );
   const androidEnv = resolveAndroidEnv(env);
+  const gradleEnv = withNoGradleDaemon(androidEnv, { platform });
+  const repoRoots = [rootDir];
+  try { repoRoots.push(realpathSync(rootDir)); } catch {}
+  const remapPrefixes = hostPathPrefixes({ env: androidEnv, home, repoRoots: [...new Set(repoRoots)], platform });
+  const remapRoles = [...new Set(remapPrefixes.map((p) => p.role))].join(", ");
   const run = (cmd, args, opts = {}) => exec(cmd, args, { cwd: rootDir, env: androidEnv, stdio: "inherit", ...opts });
   const runNode = (args, opts = {}) => exec(process.execPath, args, { cwd: rootDir, env: androidEnv, stdio: "inherit", ...opts });
 
@@ -549,18 +1059,23 @@ export function buildAndroidApk({
     plan.steps.forEach((step, i) => {
       console.log(`[build:android] preview ${i + 1}/${plan.steps.length} Building debug APK (${step.abi})...`);
       for (const f of existsSync(apkRoot) ? readdirSync(apkRoot) : []) rmSync(join(apkRoot, f, "debug"), { recursive: true, force: true });
+      const remap = androidRustRemapChildEnv(gradleEnv, remapPrefixes, { targetTriple: ANDROID_TARGETS[step.abi], platform });
+      console.log(`[build:android] remapping ${remapPrefixes.length} host path prefixes (${remapRoles}) via ${remap.via}`);
       try {
-        runNode(step.args.slice(0));
+        runNode([...step.args, ...remap.cargoArgs], { env: remap.env });
       } catch (err) {
         const fb = previewFallback(step.abi, rootDir);
         if (platform !== "win32" || !existsSync(fb.builtSo)) throw err;
         console.log(`[build:android] Windows symlink fallback: copying libvibesquad_desktop_lib.so into jniLibs and running Gradle (debug, ${step.abi})...`);
         mkdirSync(fb.jniDir, { recursive: true });
         copyFileSync(fb.builtSo, join(fb.jniDir, "libvibesquad_desktop_lib.so"));
-        run("cmd.exe", ["/d", "/s", "/c", `.\\gradlew.bat ${fb.task}`], { cwd: genAndroidDir });
+        run("cmd.exe", ["/d", "/s", "/c", `.\\gradlew.bat --no-daemon ${fb.task}`], { cwd: genAndroidDir, env: gradleEnv });
       }
       const built = findDebugApk(rootDir);
       if (!built) throw new Error(`No built debug APK found under ${apkRoot} for ${step.abi}`);
+      const stepTargetTriple = ANDROID_TARGETS[step.abi];
+      scanAndroidHostPaths({ rootDir, apkPath: built, prefixes: remapPrefixes, env: androidEnv, targetTriple: stepTargetTriple, profile: "debug", platform });
+      assertAndroidSoNeeded({ rootDir, targetTriple: stepTargetTriple, env: androidEnv, profile: "debug", platform, apkPath: built });
       const dest = plan.outputs[i];
       assertPreviewOutDir(plan.outDir, { scratchRoot });
       copyFileSync(built, dest);
@@ -571,25 +1086,32 @@ export function buildAndroidApk({
   }
 
   // Step 4: build the release APK.
+  // Privacy (SPEC.md / Rel22 audit): remap host paths out of the Rust .so via CARGO_ENCODED_RUSTFLAGS on this child only.
+  // The flags themselves contain the username, so only count/roles/via are logged.
   console.log(`[build:android] 3/6 Building release APK (tauri android build --apk)...`);
-  const builtSo = join(rootDir, "src-tauri", "target", "aarch64-linux-android", "release", "libvibesquad_desktop_lib.so");
+  const targetTriple = ANDROID_TARGETS.aarch64;
+  const remap = androidRustRemapChildEnv(gradleEnv, remapPrefixes, { targetTriple, platform });
+  console.log(`[build:android] remapping ${remapPrefixes.length} host path prefixes (${remapRoles}) via ${remap.via}`);
   try {
-    runNode(plan.steps[0].args);
+    runNode([...plan.steps[0].args, ...remap.cargoArgs], { env: remap.env });
   } catch (err) {
-    if (process.platform !== "win32" || !existsSync(builtSo)) throw err;
+    const builtSo = builtSoCandidates(rootDir, targetTriple, androidEnv, { platform }).find((p) => existsSync(p));
+    if (process.platform !== "win32" || !builtSo) throw err;
     console.log(`[build:android] Windows symlink fallback: copying libvibesquad_desktop_lib.so into jniLibs/arm64-v8a and running Gradle (release)...`);
     const jniDir = join(genAndroidDir, "app", "src", "main", "jniLibs", "arm64-v8a");
     mkdirSync(jniDir, { recursive: true });
     copyFileSync(builtSo, join(jniDir, "libvibesquad_desktop_lib.so"));
     const task = "assembleArm64Release -x rustBuildArm64Release";
-    run("cmd.exe", ["/d", "/s", "/c", `.\\gradlew.bat ${task}`], { cwd: genAndroidDir });
+    run("cmd.exe", ["/d", "/s", "/c", `.\\gradlew.bat --no-daemon ${task}`], { cwd: genAndroidDir, env: gradleEnv });
   }
 
-  // Step 5: locate the built APK (prefer universal, then aarch64).
+  // Step 5: locate the built APK (prefer universal, then aarch64) and fail closed on any host path leak before signing/staging.
   console.log("[build:android] 4/6 Locating built APK...");
   const apkOutDir = join(rootDir, "src-tauri", "gen", "android", "app", "build", "outputs", "apk");
   const apk = findBuiltApk(rootDir);
   if (!apk) throw new Error(`No built APK found under ${apkOutDir}`);
+  scanAndroidHostPaths({ rootDir, apkPath: apk, prefixes: remapPrefixes, env: androidEnv, targetTriple, platform });
+  assertAndroidSoNeeded({ rootDir, targetTriple, env: androidEnv, profile: "release", platform, apkPath: apk });
 
   // Step 6: sign (if unsigned) and stage into dist-desktop/VibeSquad.apk.
   const distDesktopDir = join(rootDir, "dist-desktop");
@@ -637,6 +1159,16 @@ export function buildAndroidApk({
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename);
 if (isMain) {
-  const o = parseBuildArgs(process.argv.slice(2));
-  buildAndroidApk({ pinFirst: o.pinFirst, sideload: o.sideload, unsigned: o.unsigned, preview: o.preview, target: o.target, outDir: o.out });
+  const scanOnly = parseScanOnlyArgs(process.argv.slice(2));
+  if (scanOnly) {
+    try {
+      scanArtifactFile(scanOnly.scanOnly, { home: scanOnly.home, platform: scanOnly.platform });
+    } catch (err) {
+      console.error(err.message);
+      process.exit(1);
+    }
+  } else {
+    const o = parseBuildArgs(process.argv.slice(2));
+    buildAndroidApk({ pinFirst: o.pinFirst, sideload: o.sideload, unsigned: o.unsigned, preview: o.preview, target: o.target, outDir: o.out });
+  }
 }

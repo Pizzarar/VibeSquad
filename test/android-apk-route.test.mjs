@@ -243,16 +243,47 @@ describe("wiring (source inspection)", () => {
     assert.match(src, /"VibeSquad\.apk"/);
   });
 
+  /** Minimal valid STORED zip containing a clean lib/arm64-v8a/libvibesquad_desktop_lib.so so the host-path scan passes. */
+  function makeTestApk(files = [{ name: "lib/arm64-v8a/libvibesquad_desktop_lib.so", data: Buffer.from("clean-so") }]) {
+    const locals = [];
+    const centrals = [];
+    let offset = 0;
+    for (const f of files) {
+      const name = Buffer.from(f.name, "utf8");
+      const data = Buffer.isBuffer(f.data) ? f.data : Buffer.from(f.data);
+      const lfh = Buffer.alloc(30);
+      lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4);
+      lfh.writeUInt32LE(data.length, 18); lfh.writeUInt32LE(data.length, 22);
+      lfh.writeUInt16LE(name.length, 26);
+      locals.push(lfh, name, data);
+      const cdh = Buffer.alloc(46);
+      cdh.writeUInt32LE(0x02014b50, 0); cdh.writeUInt16LE(20, 4); cdh.writeUInt16LE(20, 6);
+      cdh.writeUInt32LE(data.length, 20); cdh.writeUInt32LE(data.length, 24);
+      cdh.writeUInt16LE(name.length, 28); cdh.writeUInt32LE(offset, 42);
+      centrals.push(cdh, name);
+      offset += lfh.length + name.length + data.length;
+    }
+    const cdBuf = Buffer.concat(centrals);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, cdBuf, eocd]);
+  }
   function stageApkRoot(name) {
     const root = mkdtempSync(join(tmpdir(), "vs-apk-"));
     const sdk = join(root, "sdk");
     mkdirSync(join(sdk, "build-tools", "1.0.0"), { recursive: true });
     const apkDir = join(root, "src-tauri", "gen", "android", "app", "build", "outputs", "apk", "universal", "release");
     mkdirSync(apkDir, { recursive: true });
-    writeFileSync(join(apkDir, name), "apk-bytes");
+    const bytes = makeTestApk();
+    writeFileSync(join(apkDir, name), bytes);
+    const soDir = join(root, "src-tauri", "target", "aarch64-linux-android", "release");
+    mkdirSync(soDir, { recursive: true });
+    writeFileSync(join(soDir, "libvibesquad_desktop_lib.so"), "clean-so");
     mkdirSync(join(root, "dist-desktop"), { recursive: true });
     writeFileSync(join(root, "dist-desktop", "android-build.json"), "{}");
-    return { root, sdk };
+    return { root, sdk, bytes };
   }
   const quiet = (fn) => {
     const origLog = console.log;
@@ -264,10 +295,10 @@ describe("wiring (source inspection)", () => {
   test("buildAndroidApk: --debug/--sideload conflict with --unsigned; --unsigned stages raw and drops android-build.json", () => {
     assert.throws(() => buildAndroidApk({ debug: true, unsigned: true }), /cannot be combined/);
     assert.throws(() => buildAndroidApk({ sideload: true, unsigned: true }), /cannot be combined/);
-    const { root, sdk } = stageApkRoot("app-universal-test.apk");
+    const { root, sdk, bytes } = stageApkRoot("app-universal-test.apk");
     const calls = [];
     quiet(() => buildAndroidApk({ rootDir: root, env: { ...process.env, ANDROID_HOME: sdk }, exec: (cmd, args) => { calls.push([cmd, ...args]); }, unsigned: true }));
-    assert.equal(readFileSync(join(root, "dist-desktop", "VibeSquad.apk"), "utf8"), "apk-bytes");
+    assert.deepEqual(readFileSync(join(root, "dist-desktop", "VibeSquad.apk")), bytes);
     assert.equal(existsSync(join(root, "dist-desktop", "android-build.json")), false);
     assert.equal(calls.some((c) => c.includes("sign") || c.includes("verify")), false);
   });
@@ -575,26 +606,57 @@ describe("APK sha256 sidecar / runtime sync (B2, B11)", () => {
     assert.equal(readFileSync(`${file}.sha256`, "utf8").trim(), APK_SHA);
   });
 
+  function makeMinimalApk(files = [{ name: "lib/arm64-v8a/libvibesquad_desktop_lib.so", data: Buffer.from("clean-so") }]) {
+    const locals = [];
+    const centrals = [];
+    let offset = 0;
+    for (const f of files) {
+      const name = Buffer.from(f.name, "utf8");
+      const data = Buffer.isBuffer(f.data) ? f.data : Buffer.from(f.data);
+      const lfh = Buffer.alloc(30);
+      lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4);
+      lfh.writeUInt32LE(data.length, 18); lfh.writeUInt32LE(data.length, 22);
+      lfh.writeUInt16LE(name.length, 26);
+      locals.push(lfh, name, data);
+      const cdh = Buffer.alloc(46);
+      cdh.writeUInt32LE(0x02014b50, 0); cdh.writeUInt16LE(20, 4); cdh.writeUInt16LE(20, 6);
+      cdh.writeUInt32LE(data.length, 20); cdh.writeUInt32LE(data.length, 24);
+      cdh.writeUInt16LE(name.length, 28); cdh.writeUInt32LE(offset, 42);
+      centrals.push(cdh, name);
+      offset += lfh.length + name.length + data.length;
+    }
+    const cdBuf = Buffer.concat(centrals);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, cdBuf, eocd]);
+  }
+
   test("buildAndroidApk stages the sidecar and removes a stale one when staging fails", () => {
     const sidecarCase = (name) => {
       const root = mkdtempSync(join(tmpdir(), "vs-apk-"));
       const sdk = join(root, "sdk");
       mkdirSync(join(sdk, "build-tools", "1.0.0"), { recursive: true });
+      const bytes = makeMinimalApk();
       if (name) {
         const apkDir = join(root, "src-tauri", "gen", "android", "app", "build", "outputs", "apk", "universal", "release");
         mkdirSync(apkDir, { recursive: true });
-        writeFileSync(join(apkDir, name), "apk-bytes");
+        writeFileSync(join(apkDir, name), bytes);
+        const soDir = join(root, "src-tauri", "target", "aarch64-linux-android", "release");
+        mkdirSync(soDir, { recursive: true });
+        writeFileSync(join(soDir, "libvibesquad_desktop_lib.so"), "clean-so");
       }
       mkdirSync(join(root, "dist-desktop"), { recursive: true });
       writeFileSync(join(root, "dist-desktop", "VibeSquad.apk.sha256"), "stale");
-      return { root, sdk };
+      return { root, sdk, bytes };
     };
     const log = console.log;
     console.log = () => {};
     try {
       const ok = sidecarCase("app-universal-test.apk");
       buildAndroidApk({ rootDir: ok.root, env: { ...process.env, ANDROID_HOME: ok.sdk }, exec: () => {}, unsigned: true });
-      assert.equal(readFileSync(join(ok.root, "dist-desktop", "VibeSquad.apk.sha256"), "utf8").trim(), createHash("sha256").update("apk-bytes").digest("hex"));
+      assert.equal(readFileSync(join(ok.root, "dist-desktop", "VibeSquad.apk.sha256"), "utf8").trim(), createHash("sha256").update(ok.bytes).digest("hex"));
       const bad = sidecarCase(null);
       assert.throws(() => buildAndroidApk({ rootDir: bad.root, env: { ...process.env, ANDROID_HOME: bad.sdk }, exec: () => {}, unsigned: true }));
     } finally {
@@ -655,7 +717,10 @@ describe("APK sha256 sidecar / runtime sync (B2, B11)", () => {
     mkdirSync(join(sdk, "build-tools", "1.0.0"), { recursive: true });
     const apkDir = join(root, "src-tauri", "gen", "android", "app", "build", "outputs", "apk", "universal", "release");
     mkdirSync(apkDir, { recursive: true });
-    writeFileSync(join(apkDir, "app-signed.apk"), "apk-bytes");
+    writeFileSync(join(apkDir, "app-signed.apk"), makeMinimalApk());
+    const soDir = join(root, "src-tauri", "target", "aarch64-linux-android", "release");
+    mkdirSync(soDir, { recursive: true });
+    writeFileSync(join(soDir, "libvibesquad_desktop_lib.so"), "clean-so");
     const log = console.log;
     console.log = () => {};
     try {
