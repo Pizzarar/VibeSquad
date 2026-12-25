@@ -95,6 +95,60 @@ class MalformedEncounterAdapter extends VSPlaytestAdapter:
 	func get_encounters() -> Variant: return records
 
 
+## Overrides only the pre-0.2.0 methods with their exact old signatures.
+class OldStyleAdapter extends VSPlaytestAdapter:
+	var described: Array = []
+	func get_info() -> Dictionary: return {"name": "old", "version": "1"}
+	func get_state() -> Dictionary: return {"ok": true}
+	func get_seed() -> String: return "old-seed"
+	func get_build_hash() -> String: return "abc1234"
+	func describe_node(node: Node) -> String:
+		described.append(str(node.name))
+		return "old:" + str(node.name)
+	func get_cheats() -> Array[Dictionary]: return [{"id": "c", "label": "C"}]
+	func run_cheat(id: String, args: Array) -> Variant: return {"id": id, "args": args}
+	func apply_review_seed(value: String) -> bool: return value == "old-seed"
+	func get_encounters() -> Variant: return []
+
+
+class ClickPointAdapter extends VSPlaytestAdapter:
+	var calls: Array = []
+	func describe_node(node: Node) -> String:
+		calls.append({"method": "describe_node", "name": str(node.name)})
+		return "no-point:" + str(node.name)
+	func describe_node_at(node: Node, point: Vector2) -> String:
+		calls.append({"method": "describe_node_at", "name": str(node.name), "point": point})
+		return "at:%s@%s,%s" % [node.name, point.x, point.y]
+
+
+class ViewTestAdapter extends VSPlaytestAdapter:
+	signal gate_opened
+	var events: Array = []
+	var open_result: Variant = true
+	var async_mode := false
+	var wait_for_gate := false
+	var seed_result := true
+	var cheat_result: Variant = {"ok": true}
+	var current_seed := ""
+	func get_seed() -> String: return current_seed
+	func open_review_view(view: String) -> bool:
+		events.append("open:" + view)
+		if async_mode:
+			var tree := Engine.get_main_loop() as SceneTree
+			await tree.process_frame
+		elif wait_for_gate:
+			await gate_opened
+		return open_result
+	func apply_review_seed(value: String) -> bool:
+		events.append("seed:" + value)
+		if seed_result:
+			current_seed = value
+		return seed_result
+	func run_cheat(id: String, args: Array) -> Variant:
+		events.append("cheat:%s:%s" % [id, str(args)])
+		return cheat_result
+
+
 func _initialize() -> void:
 	await _test_adapter_defaults()
 	_test_encounter_validation()
@@ -128,6 +182,8 @@ func _initialize() -> void:
 	await _test_hotkeys()
 	await _test_sample_coins_label()
 	await _test_review()
+	await _test_click_point_and_old_adapter()
+	await _test_review_views()
 	print("---- vs_playtest tests: %d passed, %d failed" % [_pass, _fail])
 	quit(_fail)
 
@@ -176,10 +232,20 @@ func _test_encounter_validation() -> void:
 		{"id": "no-scene", "label": "Missing scene", "reach": {}},
 		{"id": "blank-scene", "label": "Blank scene", "reach": {"scene": "   "}},
 		{"id": "numeric-scene", "label": "Numeric scene", "reach": {"scene": 123}},
+		{"id": "blank-view", "label": "Blank view", "reach": {"view": "   "}},
+		{"id": "empty-view", "label": "Empty view", "reach": {"view": ""}},
+		{"id": "numeric-view", "label": "Numeric view", "reach": {"view": 123}},
+		{"id": "both-scene-view", "label": "Both", "reach": {"scene": "res://sample/main.tscn", "view": "hub"}},
+		{"id": "scene-blank-view", "label": "Both with blank view", "reach": {"scene": "res://sample/main.tscn", "view": ""}},
+		{"id": "scene-null-view", "label": "Both with null view", "reach": {"scene": "res://sample/main.tscn", "view": null}},
+		{"id": "view-null-scene", "label": "Both with null scene", "reach": {"view": "hub", "scene": null}},
 		valid,
 	]
 	var clean := Payload.clean_encounters(records)
 	check(clean.size() == 1 and clean[0]["id"] == "test_1-ok", "encounters: invalid records dropped")
+	var view_valid := {"id": "view_1-ok", "label": "View Test", "reach": {"view": "hideout", "seed": "s1"}}
+	var view_clean := Payload.clean_encounters([view_valid, {"id": "both-v", "label": "Both", "reach": {"scene": "res://a.tscn", "view": "b"}}])
+	check(view_clean.size() == 1 and view_clean[0]["id"] == "view_1-ok" and view_clean[0]["reach"]["view"] == "hideout", "encounters: valid view record kept and both rejected")
 	if clean.size() == 1:
 		check(clean[0]["reach"]["cheat"]["args"] == ["A/B"] and clean[0]["fixtures"]["pos"] == {"x": "inf", "y": 2.0}, "encounters: nested values are JSON-safe")
 	check(valid["fixtures"]["pos"] is Vector2, "encounters: sanitizer preserves adapter's input")
@@ -322,8 +388,8 @@ func _test_autoload_disabled_and_forwarding() -> void:
 		check(on.encounters() == [], "autoload: ignores adapter returning %s encounters" % type_string(typeof(records_value)))
 	on.register_adapter(SampleAdapter.new())
 	var encounters: Array[Dictionary] = on.encounters()
-	check(encounters.size() == 2, "sample encounters: two review checkpoints")
-	if encounters.size() == 2:
+	check(encounters.size() == 3, "sample encounters: three review checkpoints")
+	if encounters.size() == 3:
 		check(encounters[0] == {
 			"id": "coin-hud-zero",
 			"label": "Coin counter · initial state",
@@ -338,6 +404,13 @@ func _test_autoload_disabled_and_forwarding() -> void:
 			"fixtures": {"coins": 10},
 			"covers": ["node:/root/Main/Coins", "dial-room:coin-reward-step"],
 		}, "sample encounters: ten-coin record")
+		check(encounters[2] == {
+			"id": "coin-view-five",
+			"label": "Coin counter · in-shell view (+5)",
+			"reach": {"view": "coins", "cheat": {"id": "add_coins", "args": [5]}, "seed": "sample-seed-42"},
+			"fixtures": {"coins": 5},
+			"covers": ["node:/root/Main/Coins"],
+		}, "sample encounters: in-shell view record")
 	var got: Array = []
 	on.report_sent.connect(func(id: String) -> void: got.append(id))
 	on.report_sent.emit("idea-1")
@@ -1767,7 +1840,7 @@ func _test_review() -> void:
 	on._input(_key_event(KEY_F4))
 	check(dock.visible and dock.tabs.current_tab == 0 and "buildHash=" in mock.calls[0].path, "review: F4 opens Chat and resolves build")
 	on._input(_key_event(KEY_TAB))
-	check(dock.tabs.current_tab == 1 and review._list.item_count == 2 and review._index == 1, "review: Tab opens saved encounter")
+	check(dock.tabs.current_tab == 1 and review._list.item_count == 3 and review._index == 1, "review: Tab opens saved encounter")
 	check(review._links.get_child_count() == 1 and review._links.get_child(0).text == "dial-room:coin-reward-step", "review: only library text shown")
 	on._input(_key_event(KEY_UP))
 	check(review._index == 0, "review: Up")
@@ -1786,7 +1859,14 @@ func _test_review() -> void:
 	await process_frame
 	await process_frame
 	check(current_scene != null and current_scene.get_node("Coins").text == "Coins: 0", "review: Space resets sample")
+	var shell_before_id: int = current_scene.get_instance_id()
 	on._input(_key_event(KEY_DOWN))
+	on._input(_key_event(KEY_DOWN))
+	on._input(_key_event(KEY_ENTER))
+	await process_frame
+	await process_frame
+	check(current_scene != null and current_scene.get_instance_id() == shell_before_id and current_scene.get_node("Coins").text == "Coins: 5", "review: view encounter updates coins without replacing scene")
+	on._input(_key_event(KEY_UP))
 	for i in 3:
 		var kind: String = ["keep", "prefer", "protect"][i]
 		mock.queue.append({"ok": true, "data": {"judgment": {"judgmentId": "jdg_sample%d" % i}}})
@@ -1827,6 +1907,210 @@ func _test_review() -> void:
 	await process_frame
 	if existing != null:
 		existing.name = "VSPlaytest"
+	for team in ["sample", "other"]:
+		DirAccess.remove_absolute(dir.path_join("state_%s.json" % team))
+	DirAccess.remove_absolute(dir)
+
+
+func _test_click_point_and_old_adapter() -> void:
+	var dir := _tmp_dir("click_point")
+	var on: Node = AutoloadScript.new()
+	on.dock_state_store = DockState.new(dir)
+	on.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
+	root.add_child(on)
+	await process_frame
+	on.set_team_id("sample")
+	on.grab_fn = func() -> Image: return null
+	var mock := MockTransport.new()
+	on._client = ReportClient.new(mock)
+
+	# 1. Click point passed through exactly to describe_node_at and matches telemetry.clickedPoint
+	var click_adapter := ClickPointAdapter.new()
+	on.register_adapter(click_adapter)
+	var target := _add_control(root, Vector2(10, 10), Vector2(200, 200))
+	target.name = "MultiCanvas"
+	var pt := Vector2(73.25, 114.5)
+	mock.queue = [{"ok": true, "status": 200, "data": {"ok": true, "cardId": "idea-901"}, "error": ""}]
+	on.start_capture()
+	await process_frame
+	on._overlay.pick_done.emit(true, pt)
+	for i in 3:
+		await process_frame
+	on._overlay.note_done.emit(true, "clicked tile")
+	await process_frame
+	await process_frame
+	check(click_adapter.calls.size() == 1 and click_adapter.calls[0]["method"] == "describe_node_at" and click_adapter.calls[0]["point"] == pt, "click-point: describe_node_at receives exact root-viewport Vector2")
+	var tel1: Dictionary = mock.calls[0]["body"]["telemetry"] if mock.calls.size() >= 1 else {}
+	check(tel1.get("clickedPoint") == {"x": pt.x, "y": pt.y} and tel1.get("cursorNode") == "at:MultiCanvas@73.25,114.5", "click-point: clickedPoint and cursorNode match")
+
+	# 2. Direct no-point path calls describe_node, not describe_node_at
+	click_adapter.calls.clear()
+	var desc_no_pt: String = on._describe_node(target, null)
+	check(desc_no_pt == "no-point:MultiCanvas" and click_adapter.calls.size() == 1 and click_adapter.calls[0]["method"] == "describe_node", "click-point: no-point calls describe_node")
+
+	# 3. Enter without pointing (Vector2(-1, -1)) omits clickedPoint/cursorNode and skips adapter
+	click_adapter.calls.clear()
+	mock.queue = [{"ok": true, "status": 200, "data": {"ok": true, "cardId": "idea-902"}, "error": ""}]
+	on.start_capture()
+	await process_frame
+	on._overlay.pick_done.emit(true, Vector2(-1, -1))
+	for i in 3:
+		await process_frame
+	on._overlay.note_done.emit(true, "no point note")
+	await process_frame
+	await process_frame
+	check(click_adapter.calls.is_empty(), "click-point: Enter without pointing does not call describe_node_at/describe_node")
+	var tel2: Dictionary = mock.calls[1]["body"]["telemetry"] if mock.calls.size() >= 2 else {}
+	check(not tel2.has("clickedPoint") and not tel2.has("cursorNode"), "click-point: Enter without pointing omits clickedPoint and cursorNode")
+
+	# 4. Old-style adapter overrides only old signatures: works unmodified for both click point and view fallback
+	var old_adapter := OldStyleAdapter.new()
+	on.register_adapter(old_adapter)
+	check(old_adapter.describe_node_at(target, pt) == "old:MultiCanvas" and old_adapter.described == ["MultiCanvas"], "old-adapter: default describe_node_at delegates to describe_node")
+	mock.queue = [{"ok": true, "status": 200, "data": {"ok": true, "cardId": "idea-903"}, "error": ""}]
+	on.start_capture()
+	await process_frame
+	on._overlay.pick_done.emit(true, pt)
+	for i in 3:
+		await process_frame
+	on._overlay.note_done.emit(true, "old adapter click")
+	await process_frame
+	await process_frame
+	var tel3: Dictionary = mock.calls[2]["body"]["telemetry"] if mock.calls.size() >= 3 else {}
+	check(tel3.get("cursorNode") == "old:MultiCanvas", "old-adapter: capture flow gets old describe_node result")
+	var old_view_msg: String = await on._jump({"view": "settings"}, on._team_generation)
+	check(old_view_msg == "This game could not open that screen.", "old-adapter: default open_review_view returns false with plain message")
+
+	target.free()
+	on.queue_free()
+	await process_frame
+	DirAccess.remove_absolute(dir.path_join("state_sample.json"))
+	DirAccess.remove_absolute(dir)
+
+
+func _test_review_views() -> void:
+	var dir := _tmp_dir("review_views")
+	var on: Node = AutoloadScript.new()
+	on.dock_state_store = DockState.new(dir)
+	on.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
+	root.add_child(on)
+	await process_frame
+	on.set_team_id("sample")
+	var shell := Node.new()
+	shell.name = "ShellScene"
+	root.add_child(shell)
+	current_scene = shell
+	var shell_id := shell.get_instance_id()
+
+	# 1. Invalid reach shapes rejected in _jump directly
+	var a := ViewTestAdapter.new()
+	on.register_adapter(a)
+	for bad_reach: Dictionary in [
+		{},
+		{"scene": "res://sample/main.tscn", "view": "hub"},
+		{"view": ""},
+		{"view": "   "},
+		{"view": 42},
+	]:
+		var bad_msg: String = await on._jump(bad_reach, on._team_generation)
+		check(bad_msg == "Invalid encounter setup.", "view-jump: rejects %s" % str(bad_reach))
+	check(a.events.is_empty(), "view-jump: invalid reach never calls adapter")
+
+	# 2. Sync view succeeds, keeps current_scene exact same instance, runs seed then cheat
+	a.events.clear()
+	a.open_result = true
+	a.seed_result = true
+	a.cheat_result = {"ok": true}
+	var msg_ok: String = await on._jump({"view": "inventory", "seed": "seed-9", "cheat": {"id": "fill", "args": [3]}}, on._team_generation)
+	check(msg_ok == "Encounter ready." and current_scene == shell and current_scene.get_instance_id() == shell_id, "view-jump: sync view ready with same scene instance")
+	check(a.events == ["open:inventory", "seed:seed-9", "cheat:fill:[3]"], "view-jump: order is open -> seed -> cheat (%s)" % str(a.events))
+
+	# 3. View refused returns plain message and skips seed/cheat
+	a.events.clear()
+	a.open_result = false
+	var msg_refused: String = await on._jump({"view": "locked", "seed": "s", "cheat": {"id": "x"}}, on._team_generation)
+	check(msg_refused == "This game could not open that screen." and a.events == ["open:locked"], "view-jump: refused view skips seed/cheat")
+
+	# 4. Async coroutine view waits and runs seed + cheat
+	a.events.clear()
+	a.open_result = true
+	a.async_mode = true
+	var msg_async: String = await on._jump({"view": "market", "seed": "s2", "cheat": {"id": "stock", "args": []}}, on._team_generation)
+	a.async_mode = false
+	check(msg_async == "Encounter ready." and current_scene == shell and a.events == ["open:market", "seed:s2", "cheat:stock:[]"], "view-jump: async coroutine view works")
+
+	# 5. Seed failure and cheat error
+	a.events.clear()
+	a.seed_result = false
+	var msg_seed_fail: String = await on._jump({"view": "market", "seed": "bad", "cheat": {"id": "stock"}}, on._team_generation)
+	check(msg_seed_fail == "Could not apply encounter seed." and a.events == ["open:market", "seed:bad"], "view-jump: seed failure stops before cheat")
+	a.seed_result = true
+	a.events.clear()
+	a.cheat_result = {"error": "boom"}
+	var msg_cheat_fail: String = await on._jump({"view": "market", "cheat": {"id": "stock"}}, on._team_generation)
+	check(msg_cheat_fail == "Cheat failed: boom", "view-jump: cheat error reported")
+	a.cheat_result = {"ok": true}
+
+	# 6. Adapter swapped while waiting
+	var waiter1 := ViewTestAdapter.new()
+	waiter1.wait_for_gate = true
+	on.register_adapter(waiter1)
+	on._review_action("jump", {"id": "v1", "label": "V1", "reach": {"view": "hang", "seed": "s", "cheat": {"id": "c"}}})
+	await process_frame
+	check(on._review_busy == true, "view-jump: _review_busy held while waiting")
+	on.register_adapter(ViewTestAdapter.new())
+	waiter1.gate_opened.emit()
+	await process_frame
+	await process_frame
+	check(not on._review_busy and on._dock.review._receipt.text == "Encounter changed during jump.", "view-jump: adapter swap aborts and releases _review_busy")
+	check(waiter1.events == ["open:hang"], "view-jump: adapter swap skips seed/cheat")
+
+	# 7. Adapter cleared (null) while waiting
+	var waiter2 := ViewTestAdapter.new()
+	waiter2.wait_for_gate = true
+	on.register_adapter(waiter2)
+	on._review_action("jump", {"id": "v2", "label": "V2", "reach": {"view": "hang2"}})
+	await process_frame
+	on.register_adapter(null)
+	waiter2.gate_opened.emit()
+	await process_frame
+	await process_frame
+	check(not on._review_busy and on._dock.review._receipt.text == "Encounter changed during jump.", "view-jump: adapter cleared aborts and releases _review_busy")
+
+	# 8. Team changed while waiting
+	var waiter3 := ViewTestAdapter.new()
+	waiter3.wait_for_gate = true
+	on.register_adapter(waiter3)
+	on._review_action("jump", {"id": "v3", "label": "V3", "reach": {"view": "hang3", "seed": "s"}})
+	await process_frame
+	on.set_team_id("other")
+	waiter3.gate_opened.emit()
+	await process_frame
+	await process_frame
+	check(not on._review_busy and waiter3.events == ["open:hang3"], "view-jump: team change aborts, skips seed, releases _review_busy")
+
+	# 9. current_scene replaced while waiting (and freed)
+	var waiter4 := ViewTestAdapter.new()
+	waiter4.wait_for_gate = true
+	on.register_adapter(waiter4)
+	var replacement := Node.new()
+	replacement.name = "Replacement"
+	root.add_child(replacement)
+	on._review_action("jump", {"id": "v4", "label": "V4", "reach": {"view": "hang4", "seed": "s"}})
+	await process_frame
+	current_scene = replacement
+	shell.free()
+	waiter4.gate_opened.emit()
+	await process_frame
+	await process_frame
+	check(not on._review_busy and on._dock.review._receipt.text == "Encounter changed during jump." and waiter4.events == ["open:hang4"], "view-jump: replaced/freed current_scene aborts cleanly")
+
+	# Cleanup
+	if is_instance_valid(replacement):
+		current_scene = null
+		replacement.queue_free()
+	on.queue_free()
+	await process_frame
 	for team in ["sample", "other"]:
 		DirAccess.remove_absolute(dir.path_join("state_%s.json" % team))
 	DirAccess.remove_absolute(dir)
