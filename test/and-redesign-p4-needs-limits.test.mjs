@@ -1,0 +1,320 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { createServer } from "node:http";
+import path from "node:path";
+import test from "node:test";
+import QRCode from "qrcode";
+import { browserSkipReason, closeServer, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { buildLimitEntries, summarizeLimits } from "../src/usageLimitsLogic.ts";
+import { providerBoxes } from "../src/usageHelpers.ts";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+const CUSTOM_DIST = process.env.VS_TEST_DIST ? path.resolve(process.env.VS_TEST_DIST) : null;
+const MIME = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".woff": "font/woff", ".svg": "image/svg+xml" };
+async function serveDir(distDir) {
+  const server = createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+    let filePath = path.join(distDir, pathname === "/" ? "index.html" : pathname);
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) filePath = path.join(distDir, "index.html");
+    res.setHeader("content-type", MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream");
+    fs.createReadStream(filePath).on("error", () => { res.statusCode = 404; res.end("Not found"); }).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { server, baseUrl: `http://127.0.0.1:${server.address().port}`, close: () => closeServer(server) };
+}
+
+const NOW = Date.parse("2026-12-25T13:30:00Z");
+
+const lim = (provider, window, usedPct, resetsAt, checkedAt, extra = {}) => ({
+  provider, window, usedPct, resetsAt, checkedAt, ...extra,
+});
+const provRow = (id, label, limits, status = "ok", statusDetail = "") => ({
+  id, label, family: id, custom: false, status, statusDetail,
+  limits, credits: [], subCaps: [], agents: { live: 0, byRole: {} },
+  spendTodayUsd: 0, spend7dUsd: 0, spendUsd: 0, units: 0,
+  costPerUnit: null, firstTryPassRate: null,
+  reviews: { given: 0, received: 0 },
+  failovers: { in: 0, out: 0, allCapped: 0, windowDays: 7 },
+  readyTime: null,
+});
+
+test("usageLimitsLogic: true getUsageLimits() shape shows fresh bars", () => {
+  const checkedAt = new Date(NOW - 60_000).toISOString();
+  const payload = {
+    costsPending: true,
+    creditThresholdUsd: 10,
+    providers: [
+      provRow("claude", "Claude", [
+        lim("claude", "5h", 95, new Date(NOW + 3540_000).toISOString(), checkedAt, { burnPctPerHour: 22 }),
+        lim("claude", "weekly", 82, new Date(NOW + 3 * 86400_000).toISOString(), checkedAt),
+      ]),
+      provRow("codex", "Codex", [
+        lim("codex", "5h", 48, new Date(NOW + 7200_000).toISOString(), checkedAt),
+      ]),
+    ],
+  };
+  const entries = buildLimitEntries(providerBoxes(payload.providers, NOW), NOW);
+  assert.equal(entries.length, 3);
+  assert.ok(entries.every((e) => e.hasFreshData && !e.staleReading));
+  assert.equal(entries[0].providerLabel, "Claude");
+  assert.equal(entries[0].leftText, "5% left");
+  const summary = summarizeLimits(entries, NOW);
+  assert.equal(summary.headline, "Claude runs out first");
+});
+
+test("usageLimitsLogic: stale readings preserve last known percentages and age", () => {
+  const old = new Date(NOW - 7 * 3600_000).toISOString();
+  const pastReset = new Date(NOW - 3600_000).toISOString();
+  const rows = [
+    provRow("claude", "Claude", [
+      lim("claude", "5h", 95, pastReset, old),
+      lim("claude", "weekly", 82, pastReset, old),
+    ], "stale", "no limit reading in the last 5h"),
+    provRow("codex", "Codex", [
+      lim("codex", "5h", 48, pastReset, old),
+    ], "stale", "no limit reading in the last 5h"),
+  ];
+  const entries = buildLimitEntries(providerBoxes(rows, NOW), NOW);
+  assert.equal(entries.length, 3);
+  assert.ok(entries.every((e) => !e.hasFreshData && e.staleReading === true));
+  const claude5h = entries.find((e) => e.providerId === "claude" && e.windowLabel === "5-hour");
+  assert.ok(claude5h);
+  assert.equal(claude5h.leftPct, 5);
+  assert.equal(claude5h.leftText, "5% left");
+  assert.equal(claude5h.ageText, "7h ago");
+  assert.match(claude5h.note, /7h ago/);
+
+  const summary = summarizeLimits(entries, NOW);
+  assert.equal(summary.headline, "Limit readings are old");
+  assert.match(summary.detail, /Claude 5-hour was 5% left \(7h ago\)/);
+});
+
+test("usageLimitsLogic: truly empty readings still report no fresh limit data yet", () => {
+  const entries = buildLimitEntries(providerBoxes([provRow("claude", "Claude", [])], NOW), NOW);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].hasFreshData, false);
+  assert.equal(entries[0].staleReading, undefined);
+  assert.equal(summarizeLimits(entries, NOW).headline, "No fresh limit data yet");
+});
+
+const REGISTRY = {
+  folders: [],
+  teams: [
+    { id: "alpha", name: "Alpha Game", color: "#8b5cf6", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "bugs", name: "Bugs", code: "bug", kind: "bug", bug: true }, { id: "ui", name: "Interface", code: "ui" }] },
+    { id: "beta", name: "VibeSquad", color: "#3b82f6", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "bugs", name: "Bugs", code: "bug", kind: "bug", bug: true }, { id: "android", name: "Android", code: "and" }] },
+  ],
+};
+
+function makeFixtures(now) {
+  const agents = [
+    { id: "lead-alpha", title: "Alpha Overlord", status: "running", provider: "claude", model: "claude-opus-4-6", cwd: "/ws/alpha", updatedAt: new Date(now - 20_000).toISOString(), labels: { team: "alpha", lane: "hub", role: "lead", profile: "claude-opus" } },
+    { id: "worker-alpha-2", title: "alpha · ui · menu fix", status: "idle", provider: "codex", cwd: "/ws/alpha", updatedAt: new Date(now - 180_000).toISOString(), labels: { team: "alpha", lane: "ui", role: "worker", "needs-you": "pick", "needs-you-reason": "Which layout?" } },
+    { id: "lead-beta", title: "VibeSquad Overlord", status: "idle", provider: "claude", model: "claude-opus-4-6", cwd: "/ws/beta", updatedAt: new Date(now - 300_000).toISOString(), labels: { team: "beta", lane: "hub", role: "lead", profile: "claude-opus" } },
+  ];
+  const decisions = [
+    { id: "ny-00000000000000001001", kind: "pick", source: "log", ask: "Which Android bottom tab should show Timeline?", decides: "Sets whether Timeline gets its own bottom tab or lives inside Home.", lean: "Dedicated Timeline tab", alts: ["Inside Home", "Inside Projects"], squad: "alpha", lane: "ui", ts: now - 120_000, structured: true, asker: { id: "lead-alpha", title: "Alpha Overlord" } },
+    { id: "ny-00000000000000001002", kind: "yesno", source: "log", ask: "Keep the old look reachable in Settings?", decides: "Controls whether the rollback switch stays visible.", lean: "Yes, keep it", squad: "beta", lane: "android", ts: now - 60_000, structured: true, asker: { id: "lead-beta", title: "VibeSquad Overlord" } },
+  ];
+  const freshAt = new Date(now - 60_000).toISOString();
+  const staleAt = new Date(now - 7 * 3600_000).toISOString();
+  const freshLimits = {
+    costsPending: true,
+    creditThresholdUsd: 10,
+    providers: [
+      provRow("claude", "Claude", [
+        lim("claude", "5h", 95, new Date(now + 3540_000).toISOString(), freshAt),
+        lim("claude", "weekly", 82, new Date(now + 3 * 86400_000).toISOString(), freshAt),
+      ]),
+      provRow("codex", "Codex", [
+        lim("codex", "5h", 48, new Date(now + 7200_000).toISOString(), freshAt),
+      ]),
+    ],
+  };
+  const staleLimits = {
+    costsPending: true,
+    creditThresholdUsd: 10,
+    providers: [
+      provRow("claude", "Claude", [
+        lim("claude", "5h", 95, new Date(now - 3600_000).toISOString(), staleAt),
+        lim("claude", "weekly", 82, new Date(now - 3600_000).toISOString(), staleAt),
+      ], "stale", "no limit reading in the last 5h"),
+      provRow("codex", "Codex", [
+        lim("codex", "5h", 48, new Date(now - 3600_000).toISOString(), staleAt),
+      ], "stale", "no limit reading in the last 5h"),
+    ],
+  };
+  return { agents, decisions, freshLimits, staleLimits };
+}
+
+async function mountRoutes(page, { agents, decisions, limitsPayload, postedAnswers, now, qrSvg }) {
+  const pairUrl = "https://100.64.0.10:4180/pair?code=123456";
+  const browserLink = "https://relay.example.test/pair?code=123456&host=pc";
+  await page.route("**/api/teams", (r) => r.fulfill({ json: REGISTRY }));
+  await page.route("**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner", hostLabel: "Fixture PC", headless: false, relay: { running: true, connected: true } } }));
+  await page.route("**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } }));
+  await page.route("**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } }));
+  await page.route("**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } }));
+  await page.route("**/__vibesquad/providers/usage-limits*", (r) => r.fulfill({ json: limitsPayload }));
+  await page.route("**/__vibesquad/providers/usage*", (r) => r.fulfill({ json: { ok: true, limits: limitsPayload.providers.flatMap((p) => p.limits), providers: limitsPayload.providers, creditThresholdUsd: 10, lanes: [], byRole: [], quotaAlerts: [{ provider: "claude", window: "5h", usedPct: 95, resetsAt: new Date(now + 3540_000).toISOString() }] } }));
+  await page.route("**/__vibesquad/providers/quota-alerts*", (r) => r.fulfill({ json: { quotaAlerts: [{ provider: "claude", window: "5h", usedPct: 95, resetsAt: new Date(now + 3540_000).toISOString() }], tripwireAlerts: [] } }));
+  await page.route("**/__vibesquad/decisions/answer", async (r) => {
+    const body = r.request().postDataJSON();
+    postedAnswers.push(body);
+    return r.fulfill({ json: { ok: true, results: (body.answers || []).map((a) => ({ id: a.id, status: "delivered", choice: a.choice, summary: a.choice })) } });
+  });
+  await page.route("**/__vibesquad/decisions*", (r) => r.fulfill({ json: { ok: true, items: decisions, count: decisions.length, agentsOk: true } }));
+  await page.route("**/__vibesquad/proposals/**", (r) => r.fulfill({ json: { ok: true, items: [], stages: {} } }));
+  await page.route("**/__vibesquad/scheduler/**", (r) => r.fulfill({ json: { ok: true, projects: {}, work: [] } }));
+  await page.route("**/__vibesquad/devices*", (r) => r.fulfill({ json: { ok: true, devices: [{ id: "dev-1", name: "Pixel 8", role: "owner", pairedAt: new Date(now - 86400_000).toISOString(), lastSeenAt: new Date(now - 30_000).toISOString() }] } }));
+  await page.route("**/__vibesquad/pair/pending", (r) => r.fulfill({ json: { ok: true, pending: [] } }));
+  await page.route("**/__vibesquad/pair/start", (r) => r.fulfill({ json: { code: "123456", pairUrl, pairIpUrl: pairUrl, qrSvg, qrSvgIp: qrSvg, expiresAt: now + 300_000, requiresApproval: true, relay: { link: browserLink, browserLink } } }));
+  await page.route(/\/__vibesquad\/(log|inbox|storybook|settings|return|timeline-promises)/, (r) => r.fulfill({ json: { ok: true, cards: [], settings: {}, projects: [], promises: [] } }));
+  await page.route(/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } }));
+  void agents;
+}
+
+test("phone browser: Needs you undo (real taps + late-timer undo), queue layout, window buttons, limits, and pairing layout", { skip, timeout: 120_000 }, async () => {
+  const now = Date.now();
+  const { agents, decisions, freshLimits, staleLimits } = makeFixtures(now);
+  const qrSvg = await QRCode.toString("https://100.64.0.10:4180/pair?code=123456", { type: "svg", margin: 1, width: 220 });
+  const esStub = `window.EventSource = class { constructor(){this.readyState=1;setTimeout(()=>{this.onopen?.();this.onmessage?.({data:JSON.stringify({kind:"connected"})});this.onmessage?.({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})});},20);} close(){this.readyState=2;} };`;
+  const initStorage = `localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.team","alpha");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark","app.vibe":"boring"}));${esStub}`;
+
+  const sessionOpts = {
+    chromium: pw.chromium,
+    exe,
+    ...(CUSTOM_DIST ? { ensure: async () => {}, serve: () => serveDir(CUSTOM_DIST) } : {}),
+  };
+  await withBrowserSession(sessionOpts, async ({ browser, baseUrl }) => {
+    for (const vp of [{ width: 390, height: 844 }, { width: 360, height: 640 }]) {
+      const postedAnswers = [];
+      const ctx = await browser.newContext({ viewport: vp, hasTouch: true, isMobile: true, colorScheme: "dark" });
+      try {
+        await ctx.addInitScript(initStorage);
+        const page = await ctx.newPage();
+        await mountRoutes(page, { agents, decisions, limitsPayload: freshLimits, postedAnswers, now, qrSvg });
+        await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+        await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+        await page.locator("#shell-v2-phone-tab-needs").tap();
+        await page.getByTestId("decide-mock-queue").waitFor({ timeout: 10_000 });
+
+        // Fix 2 & 3: queue not covered by question card, fake window buttons hidden
+        const initial = await page.evaluate(() => {
+          const queue = document.querySelector(".bdd-mock-queue");
+          const waitingEl = [...document.querySelectorAll(".bdd-mock-q-group")].find((el) => el.textContent?.includes("Agents waiting"));
+          const waitingItem = waitingEl?.querySelector("button, .bdd-mock-q-row");
+          const focusEl = document.querySelector(".bdd-mock-focus");
+          const winBtns = document.querySelector(".bdd-mock-ramp .mock-win-btns");
+          const wRect = waitingItem?.getBoundingClientRect();
+          const fRect = focusEl?.getBoundingClientRect();
+          return {
+            queueMaxHeight: queue ? getComputedStyle(queue).maxHeight : null,
+            waitingCovered: Boolean(wRect && fRect && wRect.bottom > fRect.top + 1),
+            winBtnsVisible: winBtns ? getComputedStyle(winBtns).display !== "none" && winBtns.getBoundingClientRect().width > 0 : false,
+          };
+        });
+        assert.equal(initial.queueMaxHeight, "none", `${vp.width}x${vp.height} queue max-height`);
+        assert.equal(initial.waitingCovered, false, `${vp.width}x${vp.height} Agents waiting covered by focus card`);
+        assert.equal(initial.winBtnsVisible, false, `${vp.width}x${vp.height} fake window buttons visible`);
+
+        // Fix 1a: Undo labels unmistakably separate "Undo all 2" from single question Undo
+        await page.getByRole("button", { name: /Go with all/i }).tap();
+        await page.getByTestId("boring-decision-undo-btn").waitFor({ timeout: 5_000 });
+        const barUndoLabel = (await page.getByTestId("boring-decision-undo-btn").innerText()).trim();
+        const cardUndoLabel = (await page.getByTestId("decide-mock-undo-ny-00000000000000001001").innerText()).trim();
+        assert.equal(barUndoLabel, "Undo all 2", "main Undo must say Undo all 2");
+        assert.match(cardUndoLabel, /Undo: Which Android/, "single Undo must name its question");
+
+        // Fix 1b: Tapping main "Undo all 2" just before the 5s timer ends sends NOTHING
+        await page.waitForTimeout(4_650);
+        await page.getByTestId("boring-decision-undo-btn").tap();
+        await page.waitForTimeout(1_200);
+        assert.equal(postedAnswers.length, 0, "Undo all right before timer end must send nothing");
+
+        // Fix 1c: Tapping single-question Undo only cancels that question and sends the other
+        await page.getByRole("button", { name: /Go with all/i }).tap();
+        await page.getByTestId("decide-mock-undo-ny-00000000000000001001").waitFor({ timeout: 5_000 });
+        await page.getByTestId("decide-mock-undo-ny-00000000000000001001").tap();
+        await page.waitForTimeout(5_600);
+        assert.equal(postedAnswers.length, 1, "remaining answer should be sent once");
+        assert.deepEqual(
+          postedAnswers[0].answers.map((a) => a.id),
+          ["ny-00000000000000001002"],
+          "undone question ny-1001 must never be POSTed",
+        );
+
+        // Fix 4 (fresh true shape): bars render with 5% left
+        await page.getByTestId("phone-more").tap();
+        await page.getByTestId("phone-usage-btn").tap();
+        await page.getByTestId("usage-mock-limits").waitFor({ timeout: 10_000 });
+        const freshCheck = await page.evaluate(() => ({
+          bars: document.querySelectorAll(".usage-mock-segbar").length,
+          text: document.querySelector('[data-testid="phone-usage-view"]')?.innerText || "",
+        }));
+        assert.equal(freshCheck.bars, 3);
+        assert.ok(freshCheck.text.includes("5% left"));
+        assert.ok(!freshCheck.text.includes("No fresh limit data yet"));
+
+        // Fix 5 (pairing sheet layout): role buttons unclipped, links visible (not crushed to 0px)
+        await page.getByTestId("phone-usage-back").tap();
+        await page.getByTestId("phone-more").tap();
+        await page.getByTestId("phone-pair-open").tap();
+        await page.getByTestId("phone-pair-mint").scrollIntoViewIfNeeded();
+        await page.getByTestId("phone-pair-mint").tap();
+        await page.getByTestId("phone-pair-code-card").waitFor({ timeout: 5_000 });
+        const pairCheck = await page.evaluate(() => {
+          const sheet = document.querySelector('[data-testid="phone-pair-sheet"]');
+          const sRect = sheet.getBoundingClientRect();
+          const tester = document.querySelector('[data-testid="phone-pair-role-tester"]').getBoundingClientRect();
+          const card = document.querySelector('[data-testid="phone-pair-code-card"]').getBoundingClientRect();
+          const link = document.querySelector('[data-testid="phone-pair-link"]').getBoundingClientRect();
+          const bLink = document.querySelector('[data-testid="phone-pair-browser-link"]').getBoundingClientRect();
+          return {
+            testerClipped: tester.right > sRect.right + 1,
+            cardClipped: card.right > sRect.right + 1,
+            linkWidth: Math.round(link.width),
+            browserLinkWidth: Math.round(bLink.width),
+            sheetOverflow: sheet.scrollWidth > sheet.clientWidth + 1,
+          };
+        });
+        assert.equal(pairCheck.testerClipped, false, `${vp.width}x${vp.height} role button clipped`);
+        assert.equal(pairCheck.cardClipped, false, `${vp.width}x${vp.height} code card clipped`);
+        assert.ok(pairCheck.linkWidth >= 100, `${vp.width}x${vp.height} linkWidth=${pairCheck.linkWidth}`);
+        assert.ok(pairCheck.browserLinkWidth >= 100, `${vp.width}x${vp.height} browserLinkWidth=${pairCheck.browserLinkWidth}`);
+        assert.equal(pairCheck.sheetOverflow, false, `${vp.width}x${vp.height} pair sheet horizontal overflow`);
+      } finally {
+        await ctx.close();
+      }
+
+      // Fix 4 (stale readings): last known numbers + bars + age shown
+      const ctxStale = await browser.newContext({ viewport: vp, hasTouch: true, isMobile: true, colorScheme: "dark" });
+      try {
+        await ctxStale.addInitScript(initStorage);
+        const page = await ctxStale.newPage();
+        await mountRoutes(page, { agents, decisions: [], limitsPayload: staleLimits, postedAnswers: [], now, qrSvg });
+        await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+        await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+        await page.getByTestId("phone-more").tap();
+        await page.getByTestId("phone-usage-btn").tap();
+        await page.getByTestId("usage-mock-limits").waitFor({ timeout: 10_000 });
+        const staleCheck = await page.evaluate(() => ({
+          bars: document.querySelectorAll(".usage-mock-segbar").length,
+          staleRows: document.querySelectorAll(".usage-mock-limit-row.is-stale").length,
+          headline: document.querySelector(".usage-mock-banner-title")?.textContent?.trim() ?? "",
+          text: document.querySelector('[data-testid="phone-usage-view"]')?.innerText || "",
+        }));
+        assert.equal(staleCheck.bars, 3);
+        assert.equal(staleCheck.staleRows, 3);
+        assert.equal(staleCheck.headline, "Limit readings are old");
+        assert.ok(staleCheck.text.includes("5% left"));
+        assert.match(staleCheck.text, /7h(?:\s+\d+m)? ago/);
+        assert.ok(!staleCheck.text.includes("No fresh limit data yet"));
+      } finally {
+        await ctxStale.close();
+      }
+    }
+  });
+});
