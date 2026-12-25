@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { usePhoneBackLayer } from "./phoneBack";
 import { addSavedRule, agentCwd, loadRuleFiles, removeSavedRule, type RuleFile } from "./paseoPermissions";
 import { DEFAULT_SETTINGS_FILE, RULE_LISTS, SETTINGS_FILES, splitRule, validateRule, type RuleList, type SettingsFile } from "./paseoPermissionsLogic";
 
@@ -16,6 +17,7 @@ export function AllowRulesModal({ agentId, onClose }: { agentId: string; onClose
   const [target, setTarget] = useState<SettingsFile>(DEFAULT_SETTINGS_FILE);
   const mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; }, []);
+  usePhoneBackLayer(true, onClose);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);

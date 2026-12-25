@@ -1,4 +1,5 @@
 import { useId, useRef, useState, type PointerEvent, type ReactNode, type Ref } from "react";
+import { usePhoneBackLayer } from "./phoneBack";
 import { shouldConfirmSlide, slideProgress } from "./phoneActionConfirmationLogic";
 
 const HANDLE_WIDTH = 44;
@@ -16,6 +17,14 @@ export function PhoneActionConfirmation({ title, label, children, disabled, onCo
   const track = useRef<HTMLDivElement>(null);
   const drag = useRef<{ id: number; start: number; travel: number } | null>(null);
   const [offset, setOffset] = useState(0);
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
+  usePhoneBackLayer(true, () => {
+    if (disabledRef.current) return false;
+    onCancelRef.current();
+  });
 
   const start = (event: PointerEvent<HTMLSpanElement>) => {
     if (disabled || drag.current || !event.isPrimary || event.button !== 0 || !track.current) return;

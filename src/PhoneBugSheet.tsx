@@ -3,6 +3,7 @@
 // the user draw on any attached screenshot/photo, and delivers the annotated image to the Squad's bug lane.
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useBugPill } from "./BugButton";
+import { usePhoneBackLayer } from "./phoneBack";
 import type { TeamView } from "./teams";
 import {
   PHONE_BUG_DRAW_COLORS,
@@ -67,6 +68,12 @@ function BugDrawDialog({
   const [loaded, setLoaded] = useState<LoadedBugImage | null>(null);
   const [loadErr, setLoadErr] = useState("");
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  savingRef.current = saving;
+  usePhoneBackLayer(true, () => {
+    if (savingRef.current) return false;
+    onCancel();
+  });
   const [stageSize, setStageSize] = useState<BugSize>({ width: 0, height: 0 });
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -368,6 +375,14 @@ export function PhoneBugSheet({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  busyRef.current = busy;
+  const capturingRef = useRef(false);
+  capturingRef.current = capturing;
+  usePhoneBackLayer(true, () => {
+    if (busyRef.current || capturingRef.current) return false;
+    onClose();
+  });
   const [err, setErr] = useState("");
   const area = useRef<HTMLTextAreaElement>(null);
   const shotsRef = useRef<BugShot[]>([]);

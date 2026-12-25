@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { usePhoneBackLayer } from "./phoneBack";
 import { useSkin } from "./useSkin";
 
 export type SecretInputResult = {
@@ -38,6 +39,9 @@ export function SecretInputPopover({ onInsert, onClose }: SecretInputPopoverProp
     setError(null);
     onClose();
   };
+  const handleCloseRef = useRef(handleClose);
+  handleCloseRef.current = handleClose;
+  usePhoneBackLayer(true, () => handleCloseRef.current());
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {

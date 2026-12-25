@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { usePhoneBackLayer } from "./phoneBack";
 import { setPref, usePref } from "./prefs";
 import { Modal } from "./TeamActions";
 
@@ -195,6 +196,7 @@ export function FirstLaunchVibePicker() {
     }
     setOpen(false);
   }, []);
+  usePhoneBackLayer(open, close);
   useEffect(() => {
     if (!open) return;
     const k = (e: KeyboardEvent) => e.key === "Escape" && close();

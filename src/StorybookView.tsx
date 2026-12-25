@@ -38,6 +38,7 @@ import { StudioWorkspace } from "./storybook/StudioWorkspace";
 import { storybookProjectFromSearch, storybookUrlWithProject } from "./storybook/studioGraphModel";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import { useSkin } from "./useSkin";
+import { navigateFromPhoneLayers, usePhoneBackLayer, withoutPhoneLayers } from "./phoneBack";
 import { opensWhen, placesOf, playerKnows, questReadingOrder, routeTo } from "./storybookPlaythrough";
 import "./storybook.css";
 
@@ -60,7 +61,7 @@ export function takeStorybookReplace(): boolean {
   replaceUntil = 0;
   return r;
 }
-export function openStorybook(projectId: string, name?: string): void {
+export function openStorybook(projectId: string, name?: string, opts?: { replace?: boolean }): void {
   const switching = Boolean(getDarkroomTarget() || getBlueprintTarget());
   const owned = !switching || Boolean(history.state?.dr || history.state?.bp);
   if (switching) {
@@ -71,7 +72,11 @@ export function openStorybook(projectId: string, name?: string): void {
   }
   target = { projectId, name: name || projectId };
   if (switching) history.replaceState(owned ? { sb: projectId } : null, "", withSb(projectId));
-  else history.pushState({ sb: projectId }, "", withSb(projectId));
+  else if (opts?.replace === true) {
+    const base = history.state && typeof history.state === "object" ? { ...history.state } : {};
+    delete base.__vsPhoneLayers;
+    history.replaceState({ ...base, sb: projectId }, "", withSb(projectId));
+  } else history.pushState({ sb: projectId }, "", withSb(projectId));
   pushed = owned;
   popped = false;
   stripOnPop = false;
@@ -264,7 +269,7 @@ async function call(url: string, init?: RequestInit): Promise<{ status: number; 
 type CardState = { entity: SbEntity; anchor: DOMRect } | null;
 const coarse = (): boolean => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
 
-function useCard(idx: EntityIndex, onGo?: (e: SbEntity) => void) {
+function useCard(idx: EntityIndex, onGo?: (e: SbEntity, replace?: boolean) => void) {
   const [card, setCard] = useState<CardState>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clear = () => { if (timer.current) { clearTimeout(timer.current); timer.current = null; } };
@@ -292,11 +297,12 @@ function useCard(idx: EntityIndex, onGo?: (e: SbEntity) => void) {
   return { show, hide, cancel, quiet, node };
 }
 
-function CardPopover({ entity, anchor, idx, onClose, onGo }: { entity: SbEntity; anchor: DOMRect; idx: EntityIndex; onClose: () => void; onGo?: (e: SbEntity) => void }) {
+function CardPopover({ entity, anchor, idx, onClose, onGo }: { entity: SbEntity; anchor: DOMRect; idx: EntityIndex; onClose: () => void; onGo?: (e: SbEntity, replace?: boolean) => void }) {
   const pop = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const c = useMemo(() => entityCard(entity, idx), [entity, idx]);
   const canNav = Boolean(onGo && entityNavTarget(entity));
+  usePhoneBackLayer(true, onClose);
   useLayoutEffect(() => {
     const p = pop.current;
     if (!p) return;
@@ -331,7 +337,7 @@ function CardPopover({ entity, anchor, idx, onClose, onGo }: { entity: SbEntity;
       </div>
       {(canNav || coarse()) && (
         <div className="ref-popover-foot">
-          {canNav && <button type="button" className="btn ghost small sb-btn" data-testid="sb-card-open-sheet" onClick={() => { onClose(); onGo?.(entity); }}>Open sheet →</button>}
+          {canNav && <button type="button" className="btn ghost small sb-btn" data-testid="sb-card-open-sheet" onClick={() => { navigateFromPhoneLayers((replace) => { onClose(); onGo?.(entity, replace); }); }}>Open sheet →</button>}
           {coarse() && <button type="button" className="btn ghost small sb-btn" onClick={onClose}>Close</button>}
         </div>
       )}
@@ -1948,7 +1954,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
 
   const pushNav = useCallback((
     patch: { tab?: Tab; sel?: Partial<Record<Tab, string | null>>; questMode?: QuestMode; scope?: FindingScope; checks?: string[] | null; view?: SbStationView },
-    opts?: { restoreTabScroll?: boolean; skipScroll?: boolean },
+    opts?: { restoreTabScroll?: boolean; skipScroll?: boolean; replaceCurrent?: boolean },
   ) => {
     const cur: SbNavState = inStation ? { ...navRef.current, view: navRef.current.view ?? "map" } : navRef.current;
     const curScroll = rootRef.current?.scrollTop ?? 0;
@@ -1959,14 +1965,19 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     const next = nextSbNav(cur, { ...patch, scrollTop: destScroll, ...(inStation ? { view: patch.view ?? "tabs" } : {}) });
     if (isSameSbNav(cur, next)) return;
     if (typeof history !== "undefined") {
-      const curState = history.state && typeof history.state === "object" ? history.state : {};
-      const left = { ...cur, scrollTop: curScroll };
-      if (inStation) {
-        history.replaceState({ ...curState, sbStation: projectId, sbNav: left }, "");
-        history.pushState({ sbStation: projectId, sbNav: next }, "");
+      if (opts?.replaceCurrent) {
+        if (inStation) history.replaceState({ sbStation: projectId, sbNav: next }, "");
+        else history.replaceState({ sb: projectId, sbNav: next }, "", withSb(projectId));
       } else {
-        history.replaceState({ ...curState, sb: projectId, sbNav: left }, "", withSb(projectId));
-        history.pushState({ sb: projectId, sbNav: next }, "", withSb(projectId));
+        const curState = withoutPhoneLayers(history.state) ?? {};
+        const left = { ...cur, scrollTop: curScroll };
+        if (inStation) {
+          history.replaceState({ ...curState, sbStation: projectId, sbNav: left }, "");
+          history.pushState({ sbStation: projectId, sbNav: next }, "");
+        } else {
+          history.replaceState({ ...curState, sb: projectId, sbNav: left }, "", withSb(projectId));
+          history.pushState({ sb: projectId, sbNav: next }, "", withSb(projectId));
+        }
       }
     }
     applyNav(next, opts?.skipScroll ? null : destScroll);
@@ -2109,8 +2120,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const problems = useMemo(() => problemCount(items), [items]);
   const pick = useCallback((t: Tab) => (s: string) => pushNav({ tab: t, sel: { [t]: s } }), [pushNav]);
   const changeQuestMode = useCallback((m: QuestMode) => pushNav({ tab: "quests", questMode: m }), [pushNav]);
-  const goToRef = useRef<(e: SbEntity) => void>(() => {});
-  const card = useCard(idx, (e) => goToRef.current(e));
+  const goToRef = useRef<(e: SbEntity, replace?: boolean) => void>(() => {});
+  const card = useCard(idx, (e, replace) => goToRef.current(e, replace));
   const reviewRows = useMemo(() => (snap ? buildReviewRows(snap.entities, idx, items) : []), [snap, idx, items]);
   const suggestionsSummary = useMemo(
     () => matchSuggestions(suggestionsPayload, reviewRows, idx, marks.lines, marks.stateOf),
@@ -2205,17 +2216,17 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   }, [card, pushNav]);
 
   // Entity chip / popover / finding -> its sheet in the right tab (or Review row for lines).
-  const goTo = useCallback((e: SbEntity) => {
+  const goTo = useCallback((e: SbEntity, replaceCurrent = false) => {
     card.quiet();
     card.hide();
     const nav = entityNavTarget(e);
     if (nav) {
       if (nav.tab === "review") {
         setTextFocus({ id: entityKey(e.kind, e.id), n: Date.now() });
-        pushNav({ tab: "review" }, { skipScroll: true });
+        pushNav({ tab: "review" }, { skipScroll: true, replaceCurrent });
         return;
       }
-      pushNav({ tab: nav.tab, ...(nav.sel ? { sel: { [nav.tab]: nav.sel } } : {}) }, { skipScroll: Boolean(nav.jump) });
+      pushNav({ tab: nav.tab, ...(nav.sel ? { sel: { [nav.tab]: nav.sel } } : {}) }, { skipScroll: Boolean(nav.jump), replaceCurrent });
       if (nav.jump) setJump(nav.jump);
       return;
     }
@@ -2250,17 +2261,24 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const [guideFlash, setGuideFlash] = useState<{ testId: string; fallback?: string; highlight?: boolean; n: number } | null>(null);
   const onGuideShowMe = useCallback((step: GuideStep) => {
     const t = step.target;
-    if (finalMock) setMockView("tabs");
-    if (t.tab === "review") setPreset({ only: t.presetOnly ?? null, n: Date.now() });
-    if (t.findingScope) setActiveProblems(new Set());
-    pushNav({
+    const patch = {
       tab: t.tab,
       ...(t.findingScope ? { scope: t.findingScope, checks: null } : {}),
       ...(t.questMode ? { questMode: t.questMode } : {}),
-    }, { skipScroll: Boolean(t.scrollTestId) });
-    closeGuide();
-    if (t.scrollTestId) setGuideFlash({ testId: t.scrollTestId, fallback: t.fallbackScrollTestId, highlight: t.highlight, n: Date.now() });
-  }, [closeGuide, pushNav, finalMock]);
+    };
+    const cur: SbNavState = inStation ? { ...navRef.current, view: navRef.current.view ?? "map" } : navRef.current;
+    const next = nextSbNav(cur, { ...patch, ...(inStation ? { view: "tabs" } : {}) });
+    const run = (replaceCurrent: boolean) => {
+      if (finalMock) setMockView("tabs");
+      if (t.tab === "review") setPreset({ only: t.presetOnly ?? null, n: Date.now() });
+      if (t.findingScope) setActiveProblems(new Set());
+      pushNav(patch, { skipScroll: Boolean(t.scrollTestId), replaceCurrent });
+      closeGuide();
+      if (t.scrollTestId) setGuideFlash({ testId: t.scrollTestId, fallback: t.fallbackScrollTestId, highlight: t.highlight, n: Date.now() });
+    };
+    if (isSameSbNav(cur, next)) run(false);
+    else navigateFromPhoneLayers(run);
+  }, [closeGuide, pushNav, finalMock, inStation]);
 
   useEffect(() => {
     if (!guideFlash) return;
@@ -2284,6 +2302,10 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   // toolbar (portaled outside it) carry data-owns-escape, so the station strip's own Esc leaves the key to us; after that it closes the station.
   const ownsEscape = inStation && (viewsOpen || mockView === "tabs");
   const viewsBtnRef = useRef<HTMLButtonElement>(null);
+  usePhoneBackLayer(viewsOpen, () => {
+    setViewsOpen(false);
+    viewsBtnRef.current?.focus();
+  });
   useEffect(() => {
     // The strip goes by where focus is, and a picked menu item, Back, or a disabled Refresh button drops focus to the page.
     if (ownsEscape && (!document.activeElement || document.activeElement === document.body)) rootRef.current?.focus({ preventScroll: true });
@@ -2451,9 +2473,18 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       else setMockView("map");
     };
     const openClassicTab = (t: Tab) => {
-      setViewsOpen(false);
-      setMockView("tabs");
-      pushNav({ tab: t }, { restoreTabScroll: true });
+      const cur: SbNavState = inStation ? { ...navRef.current, view: navRef.current.view ?? "map" } : navRef.current;
+      const next = nextSbNav(cur, { tab: t, ...(inStation ? { view: "tabs" } : {}) });
+      if (isSameSbNav(cur, next)) {
+        setViewsOpen(false);
+        setMockView("tabs");
+        return;
+      }
+      navigateFromPhoneLayers((replace) => {
+        setViewsOpen(false);
+        setMockView("tabs");
+        pushNav({ tab: t }, { restoreTabScroll: true, replaceCurrent: replace });
+      });
     };
     const openReviewFromMap = (e: SbEntity) => {
       setMockView("tabs");
@@ -2479,7 +2510,16 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             <button ref={viewsBtnRef} type="button" className="mock-t" data-testid="sb-mock-views-btn" aria-expanded={viewsOpen} onClick={() => setViewsOpen(o => !o)}>Views ▾</button>
             {viewsOpen && (
               <div className="sb-mock-views-menu" role="menu" aria-label="Storybook views" data-testid="sb-mock-views-menu">
-                <button type="button" role="menuitem" className="mock-t" aria-current={mockView === "map" ? "true" : undefined} onClick={() => { setViewsOpen(false); showMap(); }}>Story map</button>
+                <button type="button" role="menuitem" className="mock-t" aria-current={mockView === "map" ? "true" : undefined} onClick={() => {
+                  if (!inStation) { setViewsOpen(false); showMap(); return; }
+                  const cur: SbNavState = { ...navRef.current, view: navRef.current.view ?? "map" };
+                  const next = nextSbNav(cur, { view: "map" });
+                  if (isSameSbNav(cur, next)) { setViewsOpen(false); return; }
+                  navigateFromPhoneLayers((replace) => {
+                    setViewsOpen(false);
+                    pushNav({ view: "map" }, { replaceCurrent: replace });
+                  });
+                }}>Story map</button>
                 {TABS.filter(t => t.built).map(({ id: t, label }) => (
                   <button key={t} type="button" role="menuitem" className="mock-t" data-testid={`sb-mock-view-${t}`} aria-current={mockView === "tabs" && tab === t ? "true" : undefined} onClick={() => openClassicTab(t)}>
                     {label}{t === "problems" ? ` (${problems})` : ""}

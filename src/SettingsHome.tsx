@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { usePhoneBackLayer } from "./phoneBack";
 import {
   onShellStorage, PLAIN_EVENT, readPlain, readShell, revertConfirmText, revertLabel, revertNote, revertProjectToClassic,
   revertState, SHELL_EVENT, writePlain, writeShell,
@@ -71,6 +72,12 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
   const [msg, setMsg] = useState("");
   const [askClose, setAskClose] = useState(false);
   const [savingClose, setSavingClose] = useState(false);
+  const savingCloseRef = useRef(false);
+  savingCloseRef.current = savingClose;
+  usePhoneBackLayer(askClose, () => {
+    if (savingCloseRef.current) return false;
+    setAskClose(false);
+  });
   const fileRef = useRef<HTMLInputElement>(null);
   const paneRef = useRef<HTMLDivElement>(null);
   const doneRef = useRef<HTMLButtonElement>(null);
@@ -87,13 +94,14 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
     if (!jumpingRef.current && paneRef.current) paneRef.current.scrollTop = 0;
   }, [section]);
 
-  const requestClose = () => {
-    if (savingClose) return;
+  const requestClose = (): boolean => {
+    if (savingClose) return false;
     if (teamEditorRef.current?.isDirty()) {
       setAskClose(true);
-      return;
+      return false;
     }
     props.onClose();
+    return true;
   };
 
   const discardAndClose = () => {
@@ -171,6 +179,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
     <Modal
       title="Settings"
       onClose={requestClose}
+      onBack={requestClose}
       wide
       className="settings-home"
       footer={

@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { usePhoneBackLayer } from "./phoneBack";
 import { createPortal } from "react-dom";
 import { closeContextMenuWithin, type CtxItem } from "./CommandPalette";
 import { conference } from "./conferenceRoomClient";
@@ -244,6 +245,10 @@ export function ChatFileDialogHost(): ReactNode {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const isOpen = !!att;
+  usePhoneBackLayer(isOpen, () => {
+    if (busyFlag) return false;
+    closeDialog();
+  });
   useLayoutEffect(() => {
     const d = dialogRef.current;
     if (isOpen && d && !d.open) d.showModal();

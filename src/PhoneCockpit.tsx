@@ -44,6 +44,7 @@ import type { Pin } from "./pins";
 import { overlordProfile, skyZonesFor } from "./skyZonesLogic";
 import { openStorybook, useStorybookMissing } from "./StorybookView";
 import { openPhoneUsage } from "./phoneUsageStore";
+import { armPhoneLayerReplace, navigateFromPhoneLayers, usePhoneBackLayer, withoutPhoneLayers } from "./phoneBack";
 import { CrunchToggle } from "./CrunchToggle";
 import { PhoneUsageView } from "./PhoneUsageView";
 import { orderViews } from "./projectOrder";
@@ -59,6 +60,8 @@ import { countToTry, ShellV2PhoneHome, ShellV2PhoneTabs, ShellV2PhoneTry, type S
 import { fetchReturnDigest } from "./returnDigest";
 import { onShellStorage, readShell, SHELL_EVENT, writeShell } from "./shellV2Logic";
 import { writeSkin } from "./skin";
+import { useSkin } from "./useSkin";
+import { PhoneMockChatFrame } from "./PhoneMockChatFrame";
 
 const subscribeShell = (notify: () => void) => {
   const onStorage = (event: StorageEvent) => { onShellStorage(event); notify(); };
@@ -95,7 +98,7 @@ type Props = {
   navGen?: number;
   /** Top-right 🐞 Log Bug pill. E3 passes PhoneBugSheet's trigger here. */
   bugSlot?: ReactNode;
-  onConference?: () => void;
+  onConference?: (opts?: { replace?: boolean }) => void;
   /** `⋯` drawer slot for "Pair Another Device / Paired Devices". E4b fills it. */
   pairSlot?: ReactNode;
   onSuccessor: OpenSuccessor;
@@ -387,6 +390,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   workerFromDecideRef.current = workerFromDecide;
   const [menu, setMenu] = useState(false);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
+  usePhoneBackLayer(menu, () => {
+    setMenu(false);
+    moreBtnRef.current?.focus();
+  });
   useEffect(() => {
     if (!menu) return;
     const onKey = (e: KeyboardEvent) => {
@@ -415,6 +422,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     return () => ro.disconnect();
   }, []);
   const [squadMenu, setSquadMenu] = useState(false);
+  usePhoneBackLayer(squadMenu, () => setSquadMenu(false));
   const profilesState = useProfiles();
   const [preferredProfile, setPreferredProfile] = useState(() => getLastBrainstormProfile(""));
   const [stagedDefault, setStagedDefault] = useState<string | null>(null);
@@ -915,13 +923,28 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     }
   };
 
+  const skinOn = useSkin();
+  const mockPhoneChat = shellV2 && skinOn;
+  const [phoneTrafficSlot, setPhoneTrafficSlot] = useState<HTMLElement | null>(null);
+  const phonePrompts = mockPhoneChat ? (
+    <div className="shell-v2-right-prompts" role="group" aria-label="Chat prompts">
+      <span className="shell-v2-right-traffic-slot" ref={setPhoneTrafficSlot} />
+    </div>
+  ) : undefined;
+  // In the new look, keep the last chat surface mounted while browsing Needs you / Try / Projects
+  // so timeline DOM, scroll position, and draft survive tab switches without re-fetching.
+  const lastChatSurfaceRef = useRef<Exclude<PhoneSurface, "decide">>("overlord");
+  if (shown !== "decide") lastChatSurfaceRef.current = shown;
+  const chatShown = mockPhoneChat && shown === "decide" ? lastChatSurfaceRef.current : shown;
   let body: ReactNode;
+  let bodyAgentId: string | undefined;
   if (teamsLoadError && (activeTab === "Chat" || (shellV2 && workerAgentId))) {
     body = <Empty what={TEAMS_ERROR_TEXT} action="Retry projects" busy={retryingTeams} busyLabel="Retrying…" ariaDisabled onAction={onRetryTeams ? handleRetryTeams : undefined} />;
   } else if (shellV2 && workerAgentId) {
     const m = waitingForTeams ? null : workerMatch?.member;
+    bodyAgentId = m?.agent.id;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions compactOverlordChat={mockPhoneChat} compactTarget={mockPhoneChat ? (cleanTitle(m.agent.title) || "Worker") : undefined} composerPrompts={phonePrompts} onClose={closeWorker} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : waitingForTeams || waitingForRoster || workerFallbackView || stationFallback ? (
       <Empty what="Loading…" action="" />
     ) : (
@@ -931,37 +954,41 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         action=""
       />
     );
-  } else if (shown === "overlord") {
+  } else if (chatShown === "overlord") {
     const m = zones.overlord.member;
+    bodyAgentId = m?.agent.id;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions compactOverlordChat={mockPhoneChat} composerPrompts={phonePrompts} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what={view ? `${view.team.name || view.team.id} has no Overlord running.` : "No Overlord is running."}
         error={view && !overlordBusy && overlordError?.squadId === view.team.id ? `Could not start the Overlord: ${overlordError.message}` : undefined}
         hint={view && !canStartOverlord ? "No AI provider is ready to run one. Check Settings." : undefined}
         action="Start Overlord" busy={overlordBusy} onAction={view && canStartOverlord ? () => onSpinUpOverlord(view) : undefined} />
     );
-  } else if (shown === "riffbot") {
+  } else if (chatShown === "riffbot") {
     const m = zones.riffbot.member;
+    bodyAgentId = m?.agent.id;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat openCouncil={openCouncil} onCouncilOpened={clearOpenCouncil} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat compactOverlordChat={mockPhoneChat} compactTarget={mockPhoneChat ? "RiffBot" : undefined} composerPrompts={phonePrompts} openCouncil={openCouncil} onCouncilOpened={clearOpenCouncil} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what="RiffBot isn't running yet." action="Start RiffBot" onAction={zones.hub && defaultProv ? () => onSpinUp(zones.hub!, brainstormProfile(zones.hub!.lane.id)) : undefined} />
     );
-  } else if (shown === "bugs") {
+  } else if (chatShown === "bugs") {
     const m = bugs.member;
+    bodyAgentId = m?.agent.id;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat compactOverlordChat={mockPhoneChat} compactTarget={mockPhoneChat ? "Bugs" : undefined} composerPrompts={phonePrompts} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : bugs.pin ? (
       <Empty what="Bugs isn't running yet." action="Start Bugs" onAction={defaultProv ? () => onSpinUp(bugs.pin!, brainstormProfile(bugs.pin!.lane.id)) : undefined} />
     ) : (
       <Empty what="No Bugs lane in this Squad yet." action="" />
     );
-  } else if (shown === "decide") {
+  } else if (chatShown === "decide") {
     body = null;  // mounted below in a stable host so the proposal feed and badge survive tab switches
   } else {
+    bodyAgentId = buddy?.agent.id;
     body = buddy ? (
-      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly phoneChat onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(buddy.agent.id, profile, draft)} />
+      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly phoneChat compactOverlordChat={mockPhoneChat} compactTarget={mockPhoneChat ? (cleanTitle(buddy.agent.title) || `@${buddyLane}`) : undefined} composerPrompts={phonePrompts} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(buddy.agent.id, profile, draft)} />
     ) : (
       <Empty what={`@${buddyLane} Buddy isn't running.`} action="" />
     );
@@ -1021,10 +1048,26 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               aria-selected={v.team.id === view?.team.id}
               className={`phone-squad-opt ${v.team.id === view?.team.id ? "on" : ""}`}
               onClick={() => {
-                if (v.team.id !== view?.team.id) setFinishedWorkerNote(null);
-                if (workerAgentId && v.team.id !== view?.team.id) pick(shown); // an open worker chat would pull the pill back to its own squad
-                onSquad(v.team.id);
-                setSquadMenu(false);
+                const switching = v.team.id !== view?.team.id;
+                if (!switching) {
+                  setSquadMenu(false);
+                  return;
+                }
+                navigateFromPhoneLayers((replace) => {
+                  setFinishedWorkerNote(null);
+                  if (workerAgentId) pick(shown); // an open worker chat would pull the pill back to its own squad
+                  if (replace) {
+                    const nextState = withoutPhoneLayers(history.state);
+                    if (nextState && workerAgentId) {
+                      delete nextState.phoneWorkerPushed;
+                      delete nextState.phoneWorkerFromDecide;
+                    }
+                    history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
+                    armPhoneLayerReplace();
+                  }
+                  onSquad(v.team.id);
+                  setSquadMenu(false);
+                });
               }}
             >
               {v.team.name}
@@ -1064,8 +1107,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               className="btn ghost phone-storybook-btn"
               data-testid="phone-storybook-btn"
               onClick={() => {
-                setMenu(false);
-                openStorybook(view.team.id, view.team.name);
+                navigateFromPhoneLayers((replace) => {
+                  setMenu(false);
+                  openStorybook(view.team.id, view.team.name, { replace });
+                });
               }}
             >
               <span className="phone-storybook-label">Open Storybook · </span>
@@ -1082,13 +1127,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             className="btn ghost phone-usage-btn"
             data-testid="phone-usage-btn"
             onClick={() => {
-              setMenu(false);
-              openPhoneUsage();
+              navigateFromPhoneLayers((replace) => {
+                setMenu(false);
+                openPhoneUsage({ replace });
+              });
             }}
           >
             Usage · quota &amp; stats
           </button>
-          {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => { setMenu(false); onConference(); }}>Conference</button>}
+          {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => navigateFromPhoneLayers((replace) => { setMenu(false); onConference({ replace }); })}>Conference</button>}
           {shellV2 && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot")}>RiffBot</button>}
           {shellV2 && zones.riffbot.member && bustRoleForAgent(zones.riffbot.member.agent) === "riffbot" && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-ask-second-model-btn" onClick={() => { pick("riffbot"); setOpenCouncil(true); }}>Ask a second model</button>}
           {vibe === "boring" && <button type="button" className="btn ghost phone-usage-btn" onClick={() => {
@@ -1227,6 +1274,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             title="Switch provider"
             className="phone-provider-dialog"
             onClose={() => { if (!switchInFlight.current) setProviderPicker(null); }}
+            onBack={() => { if (switchInFlight.current) return false; setProviderPicker(null); }}
             footer={hasDestination && (
               <button type="button" className="btn hot" data-testid="phone-apply-provider" disabled={switching || !stagedTarget?.profile} onClick={() => void onSwitchActiveProvider()}>
                 {switching ? "Restarting…" : "Restart"}
@@ -1294,7 +1342,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                   teamIds={teamIds} nameOf={teamName} />
               </div>
             )}
-            {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
+            {shellV2 && (
+              <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>
+                {mockPhoneChat && bodyAgentId ? (
+                  <PhoneMockChatFrame active={activeTab === "Chat"} chatKey={bodyAgentId} trafficSlot={phoneTrafficSlot}>
+                    {body}
+                  </PhoneMockChatFrame>
+                ) : body}
+              </div>
+            )}
             {!shellV2 && shown !== "decide" && body}
           </PhoneProposalApprovalContext.Provider>
           {shellV2 && activeTab === "Try" && (
