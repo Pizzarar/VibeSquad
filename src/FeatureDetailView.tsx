@@ -31,7 +31,7 @@ import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./Shel
 import "./featureDetail.css";
 
 export { buildFeatureDetailModel, FEATURE_STAGES } from "./featureDetailLogic.ts";
-export type { FeatureDetailModel, FeaturePlanPicture, FeatureStageId, FeatureStageTone, FeatureTimelineEvent, FeatureWorkerItem, PlanPictureEdge, PlanPicturePiece, PlanPieceBucket, PlanPieceState } from "./featureDetailLogic.ts";
+export type { FeatureDetailModel, FeaturePlanPicture, FeatureStageId, FeatureStageTone, FeatureTimelineEvent, FeatureWorkerItem, PlanPictureEdge, PlanPictureLegendItem, PlanPicturePiece, PlanPieceBucket, PlanPieceState } from "./featureDetailLogic.ts";
 
 function mascotSrcFor(role: FeatureAgentBadge["role"], light: boolean): string {
   const theme = light ? "light" : "dark";
@@ -121,15 +121,18 @@ type MeasuredEdge = { from: number; to: number; d: string; arrow: string; skip: 
 
 function PlanPicture({
   picture,
-  selectedIndex,
+  selectedKey,
   targetIds,
   onSelectPiece,
 }: {
   picture: FeaturePlanPicture;
-  selectedIndex: number | null;
+  selectedKey: string | null;
   targetIds: readonly string[];
-  onSelectPiece: (index: number) => void;
+  onSelectPiece: (pieceKey: string) => void;
 }) {
+  const selectedIndex = selectedKey !== null
+    ? picture.pieces.find(p => p.key === selectedKey)?.index ?? null
+    : null;
   const canvasRef = useRef<HTMLDivElement>(null);
   const nodeRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
   const [svgSize, setSvgSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -262,13 +265,6 @@ function PlanPicture({
     return from && to && to.layer - from.layer > 1;
   });
 
-  const legendItems = [
-    picture.counts.done > 0 && { bucket: "done", symbol: "✓", text: `${picture.counts.done} done` },
-    picture.counts.working > 0 && { bucket: "working", symbol: "▸", text: `${picture.counts.working} working` },
-    picture.counts.waiting > 0 && { bucket: "waiting", symbol: "!", text: `${picture.counts.waiting} needs attention` },
-    picture.counts.todo > 0 && { bucket: "todo", symbol: "○", text: `${picture.counts.todo} to come` },
-  ].filter((x): x is { bucket: string; symbol: string; text: string } => !!x);
-
   return (
     <div
       className="fd-plan-picture"
@@ -277,10 +273,10 @@ function PlanPicture({
       data-piece-count={picture.pieces.length}
     >
       <div className="fd-plan-legend" aria-label="Piece summary">
-        {legendItems.map(item => (
-          <span key={item.bucket} className="fd-plan-legend-item" data-bucket={item.bucket}>
+        {picture.legend.map(item => (
+          <span key={item.state} className="fd-plan-legend-item" data-bucket={item.bucket} data-state={item.state}>
             <span className="fd-plan-legend-sym" aria-hidden="true">{item.symbol}</span>
-            <span>{item.text}</span>
+            <span>{item.count} {item.label}</span>
           </span>
         ))}
         {!picture.hasLinks && <span className="fd-plan-legend-note">In order</span>}
@@ -328,7 +324,7 @@ function PlanPicture({
               >
                 {layerIds.map(idx => {
                   const piece = picture.pieces[idx];
-                  const isSelected = selectedIndex === piece.index;
+                  const isSelected = selectedKey === piece.key;
                   const targetId = targetIds[piece.index];
                   const afterText = piece.dependsOn.length > 0 ? `After ${piece.dependsOn.map(i => i + 1).join(", ")}` : null;
                   return (
@@ -349,7 +345,7 @@ function PlanPicture({
                       aria-controls={targetId}
                       title={piece.title}
                       aria-label={`Piece ${piece.index + 1} of ${picture.pieces.length}: ${piece.title}. ${piece.stateLabel}.${afterText ? ` ${afterText}.` : ""} Jump to its line in the plan.`}
-                      onClick={() => onSelectPiece(piece.index)}
+                      onClick={() => onSelectPiece(piece.key)}
                     >
                       <span className="fd-plan-node-top">
                         <span className="fd-plan-node-num">{piece.index + 1}</span>
@@ -424,42 +420,47 @@ export function FeatureDetailView({
   const doneWhen = planState.plan?.doneWhen ?? [];
   const planPicture = model.planPicture;
   const hasPlanPicture = planPicture.pieces.length >= 2;
-  const [selectedPiece, setSelectedPiece] = useState<{ key: string; index: number } | null>(null);
-  const activePieceIndex = selectedPiece?.key === featureKey && hasPlanPicture && selectedPiece.index < planPicture.pieces.length
-    ? selectedPiece.index
+  const [selectedPiece, setSelectedPiece] = useState<{ featureKey: string; pieceKey: string } | null>(null);
+  const activePiece = hasPlanPicture && selectedPiece?.featureKey === featureKey
+    ? planPicture.pieces.find(p => p.key === selectedPiece.pieceKey) ?? null
     : null;
+  const activePieceKey = activePiece?.key ?? null;
 
-  // Map each piece to an existing recorded plan line when identical, otherwise to its own line below the picture.
+  useEffect(() => {
+    if (!selectedPiece) return;
+    if (
+      selectedPiece.featureKey !== featureKey
+      || !hasPlanPicture
+      || !planPicture.pieces.some(p => p.key === selectedPiece.pieceKey)
+    ) {
+      setSelectedPiece(null);
+    }
+  }, [selectedPiece, featureKey, hasPlanPicture, planPicture.pieces]);
+
+  // Keep intro lines that don't duplicate a piece title; list every piece below in order with no gaps.
   const planLineMap = useMemo(() => {
     const introLines = recordedPlan.length > 0
-      ? recordedPlan
+      ? recordedPlan.filter(line => !planPicture.pieces.some(p => sameText(line, p.title)))
       : (model.planText && !planPicture.pieces.some(p => sameText(p.title, model.planText!)) ? [model.planText] : []);
-    const targetIds: string[] = [];
-    const introOwner = new Map<number, number>();
-    const extraPieces: number[] = [];
-    for (const piece of planPicture.pieces) {
-      const matchIdx = introLines.findIndex(line => sameText(line, piece.title));
-      if (matchIdx >= 0 && !introOwner.has(matchIdx)) {
-        introOwner.set(matchIdx, piece.index);
-        targetIds.push(`fd-plan-intro-${matchIdx}`);
-      } else {
-        targetIds.push(`fd-plan-line-${piece.index}`);
-        extraPieces.push(piece.index);
-      }
-    }
-    return { introLines, introOwner, targetIds, extraPieces };
+    const targetIds = planPicture.pieces.map(piece => `fd-plan-line-${piece.index}`);
+    return { introLines, targetIds };
   }, [recordedPlan, model.planText, planPicture.pieces]);
 
-  const jumpToPiece = useCallback((index: number) => {
-    setSelectedPiece({ key: featureKey, index });
-    const targetId = planLineMap.targetIds[index];
+  const jumpToPiece = useCallback((pieceKey: string) => {
+    const piece = planPicture.pieces.find(p => p.key === pieceKey);
+    if (!piece) {
+      setSelectedPiece(null);
+      return;
+    }
+    setSelectedPiece({ featureKey, pieceKey: piece.key });
+    const targetId = planLineMap.targetIds[piece.index];
     if (!targetId) return;
     const el = document.getElementById(targetId);
     if (!el) return;
     const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
     el.focus({ preventScroll: true });
-  }, [featureKey, planLineMap.targetIds]);
+  }, [featureKey, planPicture.pieces, planLineMap.targetIds]);
 
   const control = useMemo(
     () => (scheduler.error ? null : parkControl(scheduler.status, project, model.workIds)),
@@ -544,55 +545,40 @@ export function FeatureDetailView({
       </div>
       {hasPlanPicture ? (
         <>
-          {planLineMap.introLines.map((line, i) => {
-            const linkedIdx = planLineMap.introOwner.get(i);
-            const highlighted = linkedIdx !== undefined && activePieceIndex === linkedIdx;
-            return (
-              <p
-                key={i}
-                id={`fd-plan-intro-${i}`}
-                className="fd-prose fd-plan-intro"
-                data-highlighted={highlighted ? "true" : undefined}
-                tabIndex={linkedIdx !== undefined ? -1 : undefined}
-              >
-                {line}
-              </p>
-            );
-          })}
+          {planLineMap.introLines.map((line, i) => (
+            <p key={i} className="fd-prose fd-plan-intro">{line}</p>
+          ))}
           <PlanPicture
             picture={planPicture}
-            selectedIndex={activePieceIndex}
+            selectedKey={activePieceKey}
             targetIds={planLineMap.targetIds}
             onSelectPiece={jumpToPiece}
           />
-          {planLineMap.extraPieces.length > 0 && (
-            <ol className="fd-plan-lines" data-testid="fd-plan-lines">
-              {planLineMap.extraPieces.map(pieceIdx => {
-                const piece = planPicture.pieces[pieceIdx];
-                const highlighted = activePieceIndex === piece.index;
-                return (
-                  <li
-                    key={piece.key}
-                    id={`fd-plan-line-${piece.index}`}
-                    className="fd-plan-line"
-                    data-testid={`fd-plan-line-${piece.index}`}
-                    data-piece-key={piece.key}
-                    data-bucket={piece.bucket}
-                    data-highlighted={highlighted ? "true" : undefined}
-                    tabIndex={-1}
-                  >
-                    <span className="fd-plan-line-num">{piece.index + 1}.</span>
-                    <span className="fd-plan-line-body">
-                      <span className="fd-plan-line-title">{piece.title}</span>
-                      <span className="fd-plan-line-state">
-                        <span aria-hidden="true">{piece.symbol}</span> {piece.stateLabel}
-                      </span>
+          <ol className="fd-plan-lines" data-testid="fd-plan-lines">
+            {planPicture.pieces.map(piece => {
+              const highlighted = activePieceKey === piece.key;
+              return (
+                <li
+                  key={piece.key}
+                  id={`fd-plan-line-${piece.index}`}
+                  className="fd-plan-line"
+                  data-testid={`fd-plan-line-${piece.index}`}
+                  data-piece-key={piece.key}
+                  data-bucket={piece.bucket}
+                  data-highlighted={highlighted ? "true" : undefined}
+                  tabIndex={-1}
+                >
+                  <span className="fd-plan-line-num">{piece.index + 1}.</span>
+                  <span className="fd-plan-line-body">
+                    <span className="fd-plan-line-title">{piece.title}</span>
+                    <span className="fd-plan-line-state">
+                      <span aria-hidden="true">{piece.symbol}</span> {piece.stateLabel}
                     </span>
-                  </li>
-                );
-              })}
-            </ol>
-          )}
+                  </span>
+                </li>
+              );
+            })}
+          </ol>
         </>
       ) : (
         <>

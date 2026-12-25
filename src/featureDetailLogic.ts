@@ -78,12 +78,21 @@ export type PlanPicturePiece = {
 
 export type PlanPictureEdge = { from: number; to: number };
 
+export type PlanPictureLegendItem = {
+  state: PlanPieceState;
+  bucket: PlanPieceBucket;
+  symbol: string;
+  label: string;
+  count: number;
+};
+
 export type FeaturePlanPicture = {
   pieces: PlanPicturePiece[];
   edges: PlanPictureEdge[];
   layers: number[][];
   hasLinks: boolean;
   counts: { done: number; working: number; waiting: number; todo: number };
+  legend: PlanPictureLegendItem[];
 };
 
 export type FeatureDetailModel = {
@@ -414,7 +423,20 @@ const EMPTY_PLAN_PICTURE: FeaturePlanPicture = {
   layers: [],
   hasLinks: false,
   counts: { done: 0, working: 0, waiting: 0, todo: 0 },
+  legend: [],
 };
+
+const PLAN_PIECE_STATE_ORDER: readonly PlanPieceState[] = [
+  "live",
+  "done",
+  "checking",
+  "building",
+  "needs-you",
+  "stuck",
+  "no-code",
+  "idle",
+  "todo",
+];
 
 const PIECE_STATE_META: Record<PieceState, { state: PlanPieceState; bucket: PlanPieceBucket; stateLabel: string; symbol: string }> = {
   live: { state: "live", bucket: "done", stateLabel: "Live", symbol: "●" },
@@ -724,11 +746,24 @@ function buildPlanPicture(input: {
   const layers: number[][] = Array.from({ length: layerCount }, () => []);
 
   const counts = { done: 0, working: 0, waiting: 0, todo: 0 };
+  const legendByState = new Map<PlanPieceState, PlanPictureLegendItem>();
   const pieces: PlanPicturePiece[] = topoOrder.map((oldIdx, index) => {
     const entry = entries[oldIdx];
     const layer = layerOf[index];
     layers[layer].push(index);
     counts[entry.meta.bucket] += 1;
+    const existing = legendByState.get(entry.meta.state);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      legendByState.set(entry.meta.state, {
+        state: entry.meta.state,
+        bucket: entry.meta.bucket,
+        symbol: entry.meta.symbol,
+        label: entry.meta.stateLabel,
+        count: 1,
+      });
+    }
     return {
       index,
       key: entry.key,
@@ -742,7 +777,11 @@ function buildPlanPicture(input: {
     };
   });
 
-  return { pieces, edges, layers, hasLinks, counts };
+  const legend = PLAN_PIECE_STATE_ORDER
+    .map(state => legendByState.get(state))
+    .filter((item): item is PlanPictureLegendItem => !!item);
+
+  return { pieces, edges, layers, hasLinks, counts, legend };
 }
 
 /**

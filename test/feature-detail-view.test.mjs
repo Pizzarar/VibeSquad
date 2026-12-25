@@ -1422,9 +1422,143 @@ test("planPicture: honest on 1 piece, real DAG links and states on 5 pieces, no 
   assert.deepEqual(twenty.edges, []);
   // 7 done, 1 review (working), 2 active with no live workers (honestly idle -> todo), 1 blocked (waiting), 9 queued (todo)
   assert.deepEqual(twenty.counts, { done: 7, working: 1, waiting: 1, todo: 11 });
+  assert.deepEqual(
+    twenty.legend.map(item => [item.state, item.label, item.count]),
+    [
+      ["done", "Done", 7],
+      ["checking", "Checking", 1],
+      ["stuck", "Stuck", 1],
+      ["idle", "Idle", 2],
+      ["todo", "To come", 9],
+    ],
+  );
+  assert.equal(twenty.legend.reduce((sum, item) => sum + item.count, 0), twenty.pieces.length);
 });
 
-async function openFeaturePicturePage(t, openPage, baseUrl, { fixture, status, proposal, targetKey, viewport, theme = "dark" }) {
+function makeAllNineStatesScenario() {
+  const { fixture, baseWork } = makePlanPictureFixture();
+  const promise = {
+    project: "vibesquad",
+    lane: "ui",
+    proposalId: "prop-nine",
+    title: "All nine states feature",
+    workIds: ["n-live", "n-done", "n-check", "n-build", "n-you", "n-stuck", "n-idle-1", "n-idle-2", ...Array.from({ length: 8 }, (_, i) => `n-todo-${i + 1}`)],
+  };
+  const agents = [
+    ...fixture.agents,
+    {
+      cwd: "/workspace/project",
+      id: "rn-nine-build",
+      provider: "claude",
+      title: "Ui4 · Building piece",
+      status: "running",
+      updatedAt: iso(DEMO_NOW - MIN),
+      lastActivityAt: iso(DEMO_NOW - MIN),
+      labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", unit: "n-build", "vs.promise-ref": "prop-nine" },
+    },
+    {
+      cwd: "/workspace/project",
+      id: "rn-nine-you",
+      provider: "claude",
+      title: "Ui5 · Waiting on answer",
+      status: "idle",
+      updatedAt: iso(DEMO_NOW - MIN),
+      lastActivityAt: iso(DEMO_NOW - MIN),
+      labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", unit: "n-you", "vs.promise-ref": "prop-nine" },
+    },
+  ];
+  const baseView = makeTeamView({ ...fixture, agents });
+  const enrich = m => {
+    if (m.agent.id === "rn-nine-build") return { ...m, kind: "worker", agentType: "work" };
+    if (m.agent.id === "rn-nine-you") return { ...m, kind: "worker", agentType: "work", attention: { tone: "wait", reason: "Needs your answer" } };
+    return m;
+  };
+  const view = {
+    ...baseView,
+    members: baseView.members.map(enrich),
+    lanes: baseView.lanes.map(l => ({ ...l, members: l.members.map(enrich) })),
+  };
+  const liveSha = "1234567890abcdef1234567890abcdef12345678";
+  const work = [
+    { ...baseWork, workId: "n-live", state: "done", promiseRef: "prop-nine", nextAction: "Live piece", createdAt: iso(DEMO_NOW - 200 * MIN), publish: { state: "published", sha: liveSha, finishedAt: iso(DEMO_NOW - 10 * MIN) } },
+    { ...baseWork, workId: "n-done", state: "done", promiseRef: "prop-nine", nextAction: "Done piece", createdAt: iso(DEMO_NOW - 190 * MIN) },
+    { ...baseWork, workId: "n-check", state: "review", promiseRef: "prop-nine", nextAction: "Checking piece", createdAt: iso(DEMO_NOW - 180 * MIN) },
+    { ...baseWork, workId: "n-build", state: "active", promiseRef: "prop-nine", nextAction: "Building piece", createdAt: iso(DEMO_NOW - 170 * MIN), dispatch: { status: "running", attempts: [{ agentId: "rn-nine-build", outcome: "started", ts: iso(DEMO_NOW - 10 * MIN), family: "claude" }] } },
+    { ...baseWork, workId: "n-you", state: "held", heldAt: iso(DEMO_NOW - 10 * MIN), promiseRef: "prop-nine", nextAction: "Needs you piece", createdAt: iso(DEMO_NOW - 160 * MIN) },
+    { ...baseWork, workId: "n-stuck", state: "blocked", promiseRef: "prop-nine", nextAction: "Stuck piece", createdAt: iso(DEMO_NOW - 150 * MIN) },
+    { ...baseWork, workId: "n-idle-1", state: "active", promiseRef: "prop-nine", nextAction: "Idle piece 1", createdAt: iso(DEMO_NOW - 140 * MIN) },
+    { ...baseWork, workId: "n-idle-2", state: "active", promiseRef: "prop-nine", nextAction: "Idle piece 2", createdAt: iso(DEMO_NOW - 135 * MIN) },
+    ...Array.from({ length: 8 }, (_, i) => ({
+      ...baseWork,
+      workId: `n-todo-${i + 1}`,
+      state: "queued",
+      promiseRef: "prop-nine",
+      nextAction: `To come piece ${i + 1}`,
+      createdAt: iso(DEMO_NOW - (120 - i * 5) * MIN),
+    })),
+  ];
+  const status = {
+    projects: { vibesquad: { waveNumber: 4 } },
+    work,
+    laneNext: {},
+    laneFeatureUnits: {
+      "vibesquad/ui": [
+        { id: "n-nocode", goal: "No code piece", status: "done", feature: "All nine states feature", codeState: "missing" },
+      ],
+    },
+    promises: [promise],
+    history: {
+      runningVersionState: "checked",
+      workRunning: { "n-live": true },
+      units: [
+        { unit: "n-live", workId: "n-live", promiseId: "prop-nine", feature: "All nine states feature", landedAt: DEMO_NOW - 10 * MIN, landedSha: liveSha },
+      ],
+      total: 1,
+    },
+  };
+  return { fixture: { ...fixture, agents }, status, view };
+}
+
+test("planPicture legend: matches exact card labels and counts for a mix of all nine states", () => {
+  const { status, view } = makeAllNineStatesScenario();
+  const picture = buildFeatureDetailModel({
+    featureKey: "work:n-live",
+    projectId: "vibesquad",
+    status,
+    pending: [],
+    view,
+    now: DEMO_NOW,
+    live: true,
+  }).planPicture;
+
+  assert.equal(picture.pieces.length, 17);
+  const byLabel = new Map();
+  for (const p of picture.pieces) byLabel.set(p.stateLabel, (byLabel.get(p.stateLabel) ?? 0) + 1);
+  assert.ok(Array.isArray(picture.legend), "legend must be present on planPicture");
+  assert.equal(picture.legend.length, 9, "all nine distinct states should appear");
+  assert.deepEqual(
+    picture.legend.map(item => [item.label, item.count]),
+    [
+      ["Live", 1],
+      ["Done", 1],
+      ["Checking", 1],
+      ["Building", 1],
+      ["Needs you", 1],
+      ["Stuck", 1],
+      ["No code", 1],
+      ["Idle", 2],
+      ["To come", 8],
+    ],
+  );
+  for (const item of picture.legend) {
+    assert.equal(item.count, byLabel.get(item.label), `legend count for "${item.label}" must match card count`);
+    const sample = picture.pieces.find(p => p.stateLabel === item.label);
+    assert.equal(item.symbol, sample.symbol, `legend symbol for "${item.label}" must match card symbol`);
+  }
+  assert.equal(picture.legend.reduce((sum, item) => sum + item.count, 0), picture.pieces.length);
+});
+
+async function openFeaturePicturePage(t, openPage, baseUrl, { fixture, status, getStatus, proposal, targetKey, viewport, theme = "dark" }) {
   return openPage({
     contextOptions: { viewport, colorScheme: theme, reducedMotion: "reduce" },
     initScript: `
@@ -1459,7 +1593,7 @@ async function openFeaturePicturePage(t, openPage, baseUrl, { fixture, status, p
       ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
       ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
       ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
-      [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({ json: { ok: true, ...status } })],
+      [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({ json: { ok: true, ...(getStatus ? getStatus() : status) } })],
       [/\/__vibesquad\/bugs\/hits(?:\?|$)/, r => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
       [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
       [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
@@ -1469,6 +1603,43 @@ async function openFeaturePicturePage(t, openPage, baseUrl, { fixture, status, p
     ],
     url: baseUrl + "/?team=vibesquad&focus=1&agent=" + encodeURIComponent(`feature:${targetKey}`),
   });
+}
+
+async function assertLegendMatchesCards(page, label) {
+  const data = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll(".fd-plan-node .fd-plan-node-state")].map(el => {
+      const spans = el.querySelectorAll("span");
+      return { symbol: (spans[0]?.textContent || "").trim(), label: (spans[1]?.textContent || "").trim() };
+    });
+    const legend = [...document.querySelectorAll(".fd-plan-legend-item")].map(el => {
+      const spans = el.querySelectorAll("span");
+      const raw = (spans[1]?.textContent || "").trim();
+      const m = /^(\d+)\s+(.+)$/.exec(raw);
+      return { symbol: (spans[0]?.textContent || "").trim(), count: m ? Number(m[1]) : NaN, label: m ? m[2] : raw, raw };
+    });
+    return { cards, legend };
+  });
+  const cardCounts = new Map();
+  for (const c of data.cards) {
+    cardCounts.set(c.label, (cardCounts.get(c.label) ?? 0) + 1);
+  }
+  const legendCounts = new Map();
+  let total = 0;
+  for (const item of data.legend) {
+    assert.ok(Number.isInteger(item.count) && item.count > 0, `${label}: invalid legend entry "${item.raw}"`);
+    assert.ok(!legendCounts.has(item.label), `${label}: duplicate legend label "${item.label}"`);
+    legendCounts.set(item.label, item.count);
+    total += item.count;
+    const sample = data.cards.find(c => c.label === item.label);
+    assert.ok(sample, `${label}: legend label "${item.label}" does not match any card word`);
+    assert.equal(item.symbol, sample.symbol, `${label}: legend symbol for "${item.label}" must match card symbol`);
+  }
+  assert.deepEqual(
+    [...legendCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])),
+    [...cardCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])),
+    `${label}: legend counts must match card words exactly`,
+  );
+  assert.equal(total, data.cards.length, `${label}: legend total must equal card count`);
 }
 
 async function assertNoSidewaysScroll(page, label) {
@@ -1715,8 +1886,9 @@ test("Feature page plan picture browser: too-few (1 piece), linked 5-piece click
       promise: { kind: "deliver", direction: "Show the real pieces in order and connect only recorded links.\nDraw state tiles with words and icons.", spendingLimit: { maxUsd: 5 } },
     };
     {
+      let liveStatus = status5;
       const { page } = await openFeaturePicturePage(t, openPage, baseUrl, {
-        fixture: fixture5, status: status5, proposal: prop5, targetKey: "work:p-1", viewport: { width: 1440, height: 900 }, theme: "dark",
+        fixture: fixture5, getStatus: () => liveStatus, proposal: prop5, targetKey: "work:p-1", viewport: { width: 1440, height: 900 }, theme: "dark",
       });
       page.on("pageerror", err => errors.push(err.message));
       const detail = page.getByTestId("feature-detail");
@@ -1729,6 +1901,15 @@ test("Feature page plan picture browser: too-few (1 piece), linked 5-piece click
       assert.equal(await pic.getAttribute("data-has-links"), "true");
       assert.equal(await pic.locator(".fd-plan-edge").count(), 6, "only real in-feature links should draw");
       assert.equal(await pic.getByTestId("fd-plan-node-2").getAttribute("data-state"), "building", "live worker on p-3 shows Building");
+      await assertLegendMatchesCards(page, "5-piece 1440 dark");
+
+      // m1: all 5 pieces listed in order with no gaps, and no intro line repeats a piece title
+      const lineNums = await detail.locator(".fd-plan-line-num").allInnerTexts();
+      assert.deepEqual(lineNums.map(s => s.trim()), ["1.", "2.", "3.", "4.", "5."]);
+      const introTexts = await detail.locator(".fd-plan-intro").allInnerTexts();
+      assert.deepEqual(introTexts.map(s => s.trim()), ["Show the real pieces in order and connect only recorded links."]);
+      const lineTitles = await detail.locator(".fd-plan-line-title").allInnerTexts();
+      assert.equal([...introTexts, ...lineTitles].filter(s => s.trim().replace(/\.$/, "") === "Draw state tiles with words and icons").length, 1);
 
       // Click piece 4 (index 3) -> highlights its own line below the picture and its touching edges
       await pic.getByTestId("fd-plan-node-3").click();
@@ -1739,11 +1920,11 @@ test("Feature page plan picture browser: too-few (1 piece), linked 5-piece click
       assert.equal(activeId, "fd-plan-line-3", "focus moves to the matching line in the plan");
       assert.equal(await pic.locator('.fd-plan-edge[data-active="true"]').count(), 3, "piece 4 has 2 incoming + 1 outgoing real links");
 
-      // Click piece 2 (index 1) whose title matches an existing proposal intro line -> jumps to #fd-plan-intro-1
+      // Click piece 2 (index 1) whose title matches a proposal line -> jumps to #fd-plan-line-1 (no gap, no duplicate)
       await pic.getByTestId("fd-plan-node-1").click();
       await page.waitForTimeout(150);
-      assert.equal(await page.evaluate(() => document.activeElement?.id || ""), "fd-plan-intro-1");
-      assert.equal(await page.locator("#fd-plan-intro-1").getAttribute("data-highlighted"), "true");
+      assert.equal(await page.evaluate(() => document.activeElement?.id || ""), "fd-plan-line-1");
+      assert.equal(await detail.getByTestId("fd-plan-line-1").getAttribute("data-highlighted"), "true");
 
       // Select piece 4 for clean dark/light screenshot
       await pic.getByTestId("fd-plan-node-3").click();
@@ -1760,6 +1941,53 @@ test("Feature page plan picture browser: too-few (1 piece), linked 5-piece click
 
       await checkPhoneCssSnapshot(page.context(), page, { baseUrl, label: "5-piece 390 dark", theme: "dark", savePath: SHOTS ? path.join(SHOTS, "plan-5pieces-390-dark.png") : "" });
       await checkPhoneCssSnapshot(page.context(), page, { baseUrl, label: "5-piece 390 light", theme: "light", savePath: SHOTS ? path.join(SHOTS, "plan-5pieces-390-light.png") : "" });
+
+      // m2: highlight tracks piece.key across live insert before it, and clears when that piece is gone
+      const p3Key = await pic.getByTestId("fd-plan-node-2").getAttribute("data-piece-key");
+      assert.ok(p3Key, "piece 3 should expose data-piece-key");
+      await pic.getByTestId("fd-plan-node-2").click();
+      await page.waitForTimeout(100);
+      assert.equal(await pic.locator(`.fd-plan-node[data-piece-key="${p3Key}"]`).getAttribute("data-selected"), "true");
+
+      const insertedWork = [
+        work5[0],
+        { ...baseWork, state: "done", workId: "p-0", nextAction: "New piece inserted before p-3", promiseRef: "prop-pic", createdAt: iso(DEMO_NOW - 115 * MIN) },
+        ...work5.slice(1),
+      ];
+      liveStatus = {
+        ...status5,
+        work: insertedWork,
+        promises: [{ ...promise, workIds: insertedWork.map(w => w.workId) }],
+      };
+      await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+      await page.waitForFunction(() => document.querySelector('[data-testid="fd-plan-picture"]')?.getAttribute("data-piece-count") === "6");
+      await page.waitForTimeout(100);
+      assert.equal(await pic.locator(`.fd-plan-node[data-piece-key="${p3Key}"]`).getAttribute("data-selected"), "true", "highlight must stay on the same piece key after an insert before it");
+      assert.equal(await detail.locator(`.fd-plan-line[data-piece-key="${p3Key}"]`).getAttribute("data-highlighted"), "true");
+      assert.equal(await pic.getByTestId("fd-plan-node-2").getAttribute("data-selected"), null, "old index must not inherit selection");
+
+      // Now select p-0 (no live worker behind it), remove it, and verify the selection clears and stays cleared if it returns.
+      const p0Node = pic.locator('.fd-plan-node[data-piece-key$="#p-0"]');
+      await p0Node.click();
+      await page.waitForTimeout(100);
+      assert.equal(await p0Node.getAttribute("data-selected"), "true");
+
+      liveStatus = status5;
+      await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+      await page.waitForFunction(() => document.querySelector('[data-testid="fd-plan-picture"]')?.getAttribute("data-piece-count") === "5");
+      await page.waitForTimeout(100);
+      assert.equal(await pic.locator('.fd-plan-node[data-selected="true"]').count(), 0, "selection must clear when the piece is removed");
+      assert.equal(await detail.locator('.fd-plan-line[data-highlighted="true"]').count(), 0);
+
+      liveStatus = {
+        ...status5,
+        work: insertedWork,
+        promises: [{ ...promise, workIds: insertedWork.map(w => w.workId) }],
+      };
+      await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+      await page.waitForFunction(() => document.querySelector('[data-testid="fd-plan-picture"]')?.getAttribute("data-piece-count") === "6");
+      await page.waitForTimeout(100);
+      assert.equal(await pic.locator('.fd-plan-node[data-selected="true"]').count(), 0, "cleared selection must stay cleared if the piece returns");
       await page.close();
     }
 
@@ -1793,6 +2021,7 @@ test("Feature page plan picture browser: too-few (1 piece), linked 5-piece click
       assert.equal(await pic.getAttribute("data-piece-count"), "20");
       assert.equal(await pic.getAttribute("data-has-links"), "false");
       assert.equal(await pic.locator(".fd-plan-edge").count(), 0, "no links exist so zero edges should draw");
+      await assertLegendMatchesCards(page, "20-piece 1440 dark");
 
       await pic.getByTestId("fd-plan-node-18").click();
       await page.waitForTimeout(200);
@@ -1811,6 +2040,32 @@ test("Feature page plan picture browser: too-few (1 piece), linked 5-piece click
 
       await checkPhoneCssSnapshot(page.context(), page, { baseUrl, label: "20-piece 390 dark", theme: "dark", savePath: SHOTS ? path.join(SHOTS, "plan-20pieces-390-dark.png") : "" });
       await checkPhoneCssSnapshot(page.context(), page, { baseUrl, label: "20-piece 390 light", theme: "light", savePath: SHOTS ? path.join(SHOTS, "plan-20pieces-390-light.png") : "" });
+      await page.close();
+    }
+
+    // 4) Mix of all nine states — every legend entry uses the exact card word/symbol and sums to the card count
+    {
+      const nine = makeAllNineStatesScenario();
+      const { page } = await openFeaturePicturePage(t, openPage, baseUrl, {
+        fixture: nine.fixture, status: nine.status, proposal: null, targetKey: "work:n-live", viewport: { width: 1440, height: 900 }, theme: "dark",
+      });
+      page.on("pageerror", err => errors.push(err.message));
+      const detail = page.getByTestId("feature-detail");
+      const pic = detail.getByTestId("fd-plan-picture");
+      await pic.waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(250);
+      assert.equal(await pic.getAttribute("data-piece-count"), "17");
+      await assertLegendMatchesCards(page, "9-state 1440 dark");
+      const legendTexts = await pic.locator(".fd-plan-legend-item").allInnerTexts();
+      assert.deepEqual(
+        legendTexts.map(s => s.replace(/\s+/g, " ").trim()),
+        ["● 1 Live", "✓ 1 Done", "◐ 1 Checking", "▸ 1 Building", "? 1 Needs you", "! 1 Stuck", "! 1 No code", "‖ 2 Idle", "○ 8 To come"],
+      );
+      await assertPlanPictureContrast(page, "9-state 1440 dark");
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      await page.waitForTimeout(200);
+      await assertPlanPictureContrast(page, "9-state 1440 light");
       await page.close();
     }
 
