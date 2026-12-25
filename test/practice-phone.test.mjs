@@ -785,3 +785,153 @@ test("L1: getDeployStatus throwing refuses Stop as DEPLOY_BUSY without becoming 
   assert.deepEqual(results, []);
   assert.equal(host.ownedEmulators.size, 0);
 });
+
+test("L2: unregistered unconfirmed ssh launch exposes canStop, retries without emu kill, and clears to idle when gone", async () => {
+  const host = createFakeDeviceHost({ devices: [] });
+  host.kind = "ssh";
+  let emuKillCount = 0;
+  let gone = false;
+  host.bootEmulator = async () => {
+    const e = Object.assign(new Error("timeout before registration"), {
+      code: "BOOT_TIMEOUT",
+      ownedEmulatorId: "dev_unreglaunch01",
+      unconfirmed: true,
+      unregistered: true,
+    });
+    throw e;
+  };
+  host.stopEmulator = async (id) => {
+    host.calls.stopEmulator++;
+    assert.equal(id, "dev_unreglaunch01");
+    // Real SshDeviceHost never sends emu kill for unregistered launches; simulate exit-evidence check only
+    if (!gone) throw Object.assign(new Error("still present or not yet settled"), { code: "EMU_STOP_FAILED" });
+  };
+  // Ensure deploy manager throwing on unknown unregistered handle does NOT block Stop with DEPLOY_BUSY
+  const deployManager = {
+    rememberDeviceKey() {},
+    getDeployStatus() { throw new Error("UNKNOWN_DEVICE"); },
+    getDeploy() { return null; },
+    async closeAll() {},
+  };
+  const { port } = await start({ host, routes: { practiceAvd: "vs_pixel_x86_64", deployManager } });
+  const startRes = await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  assert.equal(startRes.status, 202);
+  let st = null;
+  for (let i = 0; i < 40; i++) {
+    st = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+    if (st.body.state === "stop_failed") break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(st.body.state, "stop_failed");
+  assert.equal(st.body.unconfirmed, true);
+  assert.equal(st.body.canStart, false);
+  assert.equal(st.body.canStop, true, "unregistered unconfirmed state must allow Stop retry");
+  assert.equal(st.body.deviceId, "dev_unreglaunch01");
+  assert.match(st.body.error, /close it on that PC/i);
+
+  const stop1 = await http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  assert.deepEqual([stop1.status, stop1.body.code], [503, "EMU_STOP_FAILED"]);
+  assert.equal(stop1.body.canStop, true);
+  assert.equal(stop1.body.canStart, false);
+  assert.match(stop1.body.error, /close it on that PC/i);
+  assert.equal(emuKillCount, 0);
+
+  gone = true;
+  const stop2 = await http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  assert.equal(stop2.status, 200);
+  assert.equal(stop2.body.state, "idle");
+  assert.equal(stop2.body.unconfirmed, false);
+  assert.equal(stop2.body.canStart, true);
+  assert.equal(stop2.body.canStop, false);
+  assert.equal(emuKillCount, 0);
+});
+
+test("L3: closeAll() runs deploy/streams/emulator stop in parallel under one deadline, stops emulator before host.shutdown(), and finishes inside cap", async () => {
+  const { DEVICE_SHUTDOWN_TIMEOUT_MS } = await import("../server/device-routes.mjs");
+  assert.equal(DEVICE_SHUTDOWN_TIMEOUT_MS, 10_000);
+
+  const events = [];
+  const t0Ref = { t: 0 };
+  const mark = (name, extra = {}) => events.push({ name, at: Date.now() - t0Ref.t, ...extra });
+
+  const host = createFakeDeviceHost({ devices: [] });
+  let shutdownOpts = null;
+  let stopTimer = null;
+  let shutdownTimer = null;
+  let deployTimer = null;
+  host.stopEmulator = async (id, opts = {}) => {
+    mark("emu-stop-start", { timeoutMs: opts.timeoutMs });
+    await new Promise((r) => setTimeout(r, 250));
+    mark("emu-stop-done");
+    host.ownedEmulators.delete(id);
+  };
+  host.shutdown = async (opts = {}) => {
+    shutdownOpts = opts;
+    mark("host-shutdown-start", { timeoutMs: opts.timeoutMs });
+    await new Promise((r) => { shutdownTimer = setTimeout(r, 5000); shutdownTimer.unref?.(); });
+    mark("host-shutdown-done");
+    return { stopped: true };
+  };
+  const deployManager = {
+    rememberDeviceKey() {},
+    getDeployStatus() { return { busy: false, job: null }; },
+    getDeploy() { return null; },
+    async closeAll() {
+      mark("deploy-close-start");
+      await new Promise((r) => { deployTimer = setTimeout(r, 5000); deployTimer.unref?.(); });
+      mark("deploy-close-done");
+    },
+  };
+  const capMs = 2000;
+  const { port, routes } = await start({ host, routes: { deployManager, shutdownTimeoutMs: capMs } });
+  await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  for (let i = 0; i < 40; i++) {
+    const r = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+    if (r.body.state === "running") break;
+    await new Promise((res) => setTimeout(res, 20));
+  }
+
+  // Slow stream teardown on another device runs in parallel too
+  const otherDev = { id: "dev_otherstream001", serial: "dev_otherstream001", state: "device", kind: "phone" };
+  host.setDevices([...await host.listDevices(), otherDev]);
+  const origAcquire = host.acquireStreamLease.bind(host);
+  host.acquireStreamLease = (id, opts) => {
+    const lease = origAcquire(id, opts);
+    if (id !== otherDev.id) return lease;
+    return Object.freeze({
+      ...lease,
+      stop: async () => {
+        mark("stream-stop-start");
+        await new Promise((r) => { stopTimer = setTimeout(r, 5000); stopTimer.unref?.(); });
+        mark("stream-stop-done");
+        return { state: "closed" };
+      },
+    });
+  };
+  const tok = await http(port, "POST", `${DEVICE_PREFIX}${otherDev.id}/session`, LOCAL);
+  assert.equal(tok.status, 200);
+  const ws = await wsConnect(port, `${DEVICE_PREFIX}${otherDev.id}/stream`, { protocols: [WS_PROTOCOL, `vs-token.${tok.body.token}`], headers: LOCAL });
+  assert.equal(ws.status, 101);
+  await ws.next((m) => m.t === "config");
+
+  t0Ref.t = Date.now();
+  const results = await routes.closeAll();
+  const elapsed = Date.now() - t0Ref.t;
+  ws.close();
+  if (stopTimer) clearTimeout(stopTimer);
+  if (shutdownTimer) clearTimeout(shutdownTimer);
+  if (deployTimer) clearTimeout(deployTimer);
+
+  assert.ok(elapsed <= capMs + 400, `closeAll must finish inside cap=${capMs}ms, took ${elapsed}ms`);
+  const emuStart = events.find((e) => e.name === "emu-stop-start");
+  const emuDone = events.find((e) => e.name === "emu-stop-done");
+  const deployStart = events.find((e) => e.name === "deploy-close-start");
+  const streamStart = events.find((e) => e.name === "stream-stop-start");
+  const hostStart = events.find((e) => e.name === "host-shutdown-start");
+  assert.ok(emuStart && emuDone && deployStart && streamStart && hostStart, `missing events: ${JSON.stringify(events)}`);
+  assert.ok(emuStart.at < 200, `emulator stop must start immediately in parallel with deploy, started at ${emuStart.at}ms`);
+  assert.ok(streamStart.at < 200, `stream stop must start immediately in parallel, started at ${streamStart.at}ms`);
+  assert.ok(emuDone.at <= hostStart.at, `emulator stop (${emuDone.at}ms) must finish before host.shutdown() (${hostStart.at}ms)`);
+  assert.ok(Number.isFinite(shutdownOpts?.timeoutMs) && shutdownOpts.timeoutMs <= capMs, `host.shutdown must receive remaining budget, got ${JSON.stringify(shutdownOpts)}`);
+  assert.ok(results.some((r) => r.ok === false), `unconfirmed/timed-out shutdown steps must be reported, got ${JSON.stringify(results)}`);
+});
