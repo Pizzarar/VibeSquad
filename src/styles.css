@@ -7144,7 +7144,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   font-size: inherit;
 }
 .tl-gap-fill-btn:hover:not(:disabled) { border-color: var(--accent, var(--line)); }
-.tl-gap-fill-btn:disabled { opacity: 0.6; cursor: default; }
+.tl-gap-fill-btn:disabled { color: var(--muted); border-style: dashed; background: var(--bg); cursor: default; }
 .tl-gap-err { color: var(--pink-t); }
 .usage-kind-filter {
   display: flex;
