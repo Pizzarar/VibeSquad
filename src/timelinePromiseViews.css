@@ -22,7 +22,10 @@
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
+  width: 100%;
   height: 100%;
+  container-type: inline-size;
+  container-name: pv-win;
   box-sizing: border-box;
   font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   color: var(--pv-text);
@@ -176,15 +179,23 @@ html[data-theme="light"] .pv-win {
 }
 
 .pv-state-error {
-  color: var(--hot-pink, var(--tl-coral, #ff68a8));
+  color: var(--pink-t, var(--tl-coral, #ff68a8));
 }
 
 .pv-retry-btn {
-  padding: 4px 14px;
-  border: 1px solid var(--pv-line);
+  padding: 6px 16px;
+  border: 1.5px solid var(--pv-line);
   background: var(--pv-panel-hi);
   color: var(--pv-text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
   cursor: pointer;
+}
+
+.pv-retry-btn:hover {
+  border-color: var(--pv-text);
+  background: var(--pv-bg);
 }
 
 .pv-main {
@@ -567,6 +578,17 @@ html[data-theme="light"] .pv-win {
   box-shadow: 0 10px 28px rgba(7, 4, 15, 0.55);
 }
 
+/* Dim and dismiss on tap when the floating drawer is wide enough to cover card titles. */
+@container pv-win (max-width: 960px) {
+  .pv-map-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 11;
+    background: rgba(7, 4, 15, 0.56);
+  }
+}
+
 /* ================= DONUT VIEW ================= */
 .pv-donut-wrap {
   display: flex;
@@ -626,6 +648,8 @@ html[data-theme="light"] .pv-win {
 
 .pv-donut-box {
   position: relative;
+  container-type: inline-size;
+  container-name: pv-donut;
   width: min(100%, 660px, calc(100vh * 0.72));
   aspect-ratio: 700 / 500;
   flex: none;
@@ -634,10 +658,6 @@ html[data-theme="light"] .pv-win {
 .pv-donut-box[data-list-labels="true"] {
   width: min(100%, 360px, calc(100vh * 0.56));
   aspect-ratio: 1 / 1;
-}
-
-.pv-donut-box[data-list-labels="true"] .pv-donut-center .pv-kpi-big {
-  font-size: clamp(18px, 1.9vw, 28px);
 }
 
 .pv-donut-svg {
@@ -701,12 +721,34 @@ html[data-theme="light"] .pv-win {
   flex-direction: column;
   align-items: center;
   text-align: center;
-  gap: 4px;
+  gap: clamp(1px, 0.5cqw, 4px);
+  max-width: 24%;
   pointer-events: none;
 }
 
+html[data-skin="final-mock"] .pv-donut-center .pv-kpi-big,
 .pv-donut-center .pv-kpi-big {
-  font-size: clamp(22px, 3vw, 38px);
+  font-size: clamp(12px, 4.6cqw, 36px);
+  letter-spacing: 0.04em;
+  line-height: 1;
+}
+
+.pv-donut-center .pv-kpi-sub {
+  font-size: clamp(8.5px, 2cqw, 13px);
+  line-height: 1.15;
+}
+
+.pv-donut-box[data-list-labels="true"] .pv-donut-center {
+  max-width: 44%;
+}
+
+html[data-skin="final-mock"] .pv-donut-box[data-list-labels="true"] .pv-donut-center .pv-kpi-big,
+.pv-donut-box[data-list-labels="true"] .pv-donut-center .pv-kpi-big {
+  font-size: clamp(14px, 8cqw, 30px);
+}
+
+.pv-donut-box[data-list-labels="true"] .pv-donut-center .pv-kpi-sub {
+  font-size: clamp(9px, 3.2cqw, 13px);
 }
 
 .pv-donut-labels {
@@ -943,9 +985,10 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
 .pv-still-open-missing {
   min-width: 0;
   color: var(--pv-open);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* Shared part detail card (Donut right panel + Map drawer) */
@@ -1126,7 +1169,7 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
 }
 
 /* ================= PHONE / NARROW RESPONSIVE ================= */
-@container (max-width: 740px) {
+@container pv-win (max-width: 740px) {
   .pv-subbar {
     flex-wrap: wrap;
     padding: 4px 8px;
@@ -1240,22 +1283,11 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-donut-box[data-list-labels="true"] .pv-donut-center {
-    top: calc(min(100vw - 40px, 340px) / 2);
+    top: 50cqw;
   }
 
   .pv-donut-center {
-    top: calc(min(100vw - 40px, 340px) * (500 / 700) / 2);
-  }
-
-  .pv-win .pv-donut-center .pv-kpi-big.mock-px-kpi,
-  .pv-donut-center .pv-kpi-big {
-    font-size: 15px !important;
-    line-height: 1;
-  }
-
-  .pv-donut-center .pv-kpi-sub {
-    font-size: 9px;
-    line-height: 1.15;
+    top: calc(100cqw * (500 / 700) / 2);
   }
 
   .pv-donut-labels {
@@ -1458,7 +1490,7 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   margin-inline-start: 4px;
 }
 
-/* U2: Generous sizing, 13-14px+ text, top-aligned on wide desktops (2560x1440 & 3840x2160) */
+/* U2: Generous sizing on wide desktops; keep 15 map parts fitting at 1920x1080. */
 @media (min-width: 1920px) {
   .pv-win {
     font-size: 14px;
@@ -1490,14 +1522,14 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-map-scroll {
-    padding: 20px 32px 16px;
+    padding: 12px 24px 12px;
   }
 
   .pv-map-canvas {
-    grid-template-columns: clamp(260px, 19%, 380px) minmax(0, 1fr);
-    column-gap: clamp(40px, 4%, 76px);
-    align-items: start;
-    min-height: auto;
+    grid-template-columns: clamp(230px, 19%, 340px) minmax(0, 1fr);
+    column-gap: clamp(34px, 3.8%, 68px);
+    align-items: center;
+    min-height: 100%;
   }
 
   .pv-promise-card {
@@ -1514,18 +1546,18 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-map-groups-col {
-    justify-content: flex-start;
-    gap: 18px;
+    justify-content: center;
+    gap: 10px;
   }
 
   .pv-group-row {
-    grid-template-columns: clamp(190px, 18%, 270px) minmax(0, 1fr);
-    column-gap: clamp(36px, 4%, 68px);
+    grid-template-columns: clamp(180px, 18%, 260px) minmax(0, 1fr);
+    column-gap: clamp(32px, 4%, 64px);
   }
 
   .pv-group-box {
-    padding: 12px 14px;
-    gap: 4px;
+    padding: 10px 14px;
+    gap: 3px;
   }
 
   .pv-group-title {
@@ -1537,18 +1569,18 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-group-parts-col {
-    gap: 6px;
+    gap: 3px;
   }
 
   .pv-thumb-sm {
-    width: 96px;
-    height: 48px;
+    width: 72px;
+    height: 36px;
   }
 
   .pv-part-card {
-    width: clamp(300px, 42%, 440px);
-    padding: 4px 10px 4px 4px;
-    gap: 12px;
+    width: clamp(270px, 40%, 400px);
+    padding: 2px 8px 2px 2px;
+    gap: 10px;
   }
 
   .pv-part-name {
@@ -1560,8 +1592,8 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-worker-sprite-sm {
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
   }
 
   .pv-sq {
@@ -1660,7 +1692,56 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 }
 
-@media (min-width: 3000px) {
+/* Expand vertical map spacing only when viewport height can comfortably fit 15 parts. */
+@media (min-width: 1920px) and (min-height: 1200px) {
+  .pv-map-scroll {
+    padding: 20px 32px 16px;
+  }
+
+  .pv-map-canvas {
+    grid-template-columns: clamp(260px, 19%, 380px) minmax(0, 1fr);
+    column-gap: clamp(40px, 4%, 76px);
+    align-items: start;
+    min-height: auto;
+  }
+
+  .pv-map-groups-col {
+    justify-content: flex-start;
+    gap: 18px;
+  }
+
+  .pv-group-row {
+    grid-template-columns: clamp(190px, 18%, 270px) minmax(0, 1fr);
+    column-gap: clamp(36px, 4%, 68px);
+  }
+
+  .pv-group-box {
+    padding: 12px 14px;
+    gap: 4px;
+  }
+
+  .pv-group-parts-col {
+    gap: 6px;
+  }
+
+  .pv-thumb-sm {
+    width: 96px;
+    height: 48px;
+  }
+
+  .pv-part-card {
+    width: clamp(300px, 42%, 440px);
+    padding: 4px 10px 4px 4px;
+    gap: 12px;
+  }
+
+  .pv-worker-sprite-sm {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+@media (min-width: 3000px) and (min-height: 1500px) {
   .pv-win {
     font-size: 15px;
   }

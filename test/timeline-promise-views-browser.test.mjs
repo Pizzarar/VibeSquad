@@ -42,6 +42,25 @@ async function serveDistWithWebp() {
   };
 }
 
+function loadRealUiPromisePayload() {
+  const raw = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "docs", "promises", "vibesquad-ui.json"), "utf8"),
+  );
+  return {
+    promises: [
+      {
+        ...raw,
+        updatedAt: "2026-12-24T20:00:00Z",
+        parts: raw.parts.map((p) => ({
+          ...p,
+          ready: p.pieces.length > 0 && p.pieces.every((pc) => pc.done),
+          working: p.id === "timeline" ? [{ agentId: "hub-ui", title: "Hub UI builder" }] : [],
+        })),
+      },
+    ],
+  };
+}
+
 export function makeDemoPromisesPayload() {
   const img = (id) => `/ui/promise/${id}.webp`;
   const part = (id, title, groupId, pieces, ready, working = []) => ({
@@ -690,5 +709,211 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       await page.getByTestId("pv-switch").waitFor({ state: "visible", timeout: 20_000 });
       await context.close();
     }
+  });
+});
+
+test("Real vibesquad-ui promise fits all desktop/narrow viewports and passes screen checks (items 1-3, 5)", { skip, timeout: 120_000 }, async (t) => {
+  const realPayload = loadRealUiPromisePayload();
+  const desktopViewports = [
+    { width: 1440, height: 900 },
+    { width: 1920, height: 1080 },
+    { width: 2560, height: 1440 },
+    { width: 3200, height: 1800 },
+  ];
+  const allViewports = [
+    ...desktopViewports,
+    { width: 900, height: 900 },
+    { width: 640, height: 900 },
+  ];
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+    const failures = [];
+    const check = (cond, msg) => {
+      if (!cond) failures.push(msg);
+    };
+
+    for (const theme of ["dark", "light"]) {
+      for (const vp of allViewports) {
+        const isDesktop = vp.width >= 1440;
+        const { page, context } = await openPage({
+          contextOptions: { viewport: vp, colorScheme: theme },
+          initScript: makeInitScript(`
+            localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
+            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+          `),
+          routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
+          url,
+        });
+        await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+
+        // Item 1: Map shows all 15 parts with no scroll on desktop viewports.
+        const mapCheck = await page.evaluate(() => {
+          const sc = document.querySelector(".pv-map-scroll");
+          const scRect = sc?.getBoundingClientRect();
+          const btns = [...document.querySelectorAll("[data-pv-part-btn]")];
+          const cutOff = !scRect
+            ? ["no-scroll-el"]
+            : btns
+                .filter((el) => {
+                  const r = el.getBoundingClientRect();
+                  return r.top < scRect.top - 2 || r.bottom > scRect.bottom + 2 || r.right > scRect.right + 2;
+                })
+                .map((el) => el.getAttribute("data-pv-part-btn"));
+          return {
+            partsCount: btns.length,
+            overflowY: sc ? sc.scrollHeight - sc.clientHeight : 999,
+            overflowX: sc ? sc.scrollWidth - sc.clientWidth : 999,
+            cutOff,
+          };
+        });
+        check(mapCheck.partsCount === 15, `Expected 15 parts at ${vp.width}x${vp.height} ${theme}, got ${mapCheck.partsCount}`);
+        if (isDesktop) {
+          check(
+            mapCheck.overflowY <= 2,
+            `Item 1: Map overflowY=${mapCheck.overflowY}px at ${vp.width}x${vp.height} ${theme} (cutOff=${mapCheck.cutOff.join(",")})`,
+          );
+          check(
+            mapCheck.overflowX <= 2,
+            `Item 1: Map overflowX=${mapCheck.overflowX}px at ${vp.width}x${vp.height} ${theme}`,
+          );
+          check(
+            mapCheck.cutOff.length === 0,
+            `Item 1: Map clipped parts at ${vp.width}x${vp.height} ${theme}: ${mapCheck.cutOff.join(", ")}`,
+          );
+        }
+
+        // Item 5: At 900x900, if the drawer overlaps card titles it must render a clickable dimmed backdrop.
+        if (vp.width === 900 && vp.height === 900) {
+          await page.getByTestId("pv-map-part-timeline").click();
+          await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+          const drawerCheck = await page.evaluate(() => {
+            const drawer = document.querySelector(".pv-map-drawer");
+            const backdrop = document.querySelector(".pv-map-backdrop");
+            const dRect = drawer?.getBoundingClientRect();
+            const cards = [...document.querySelectorAll(".pv-part-card")];
+            const overlapped = !dRect
+              ? []
+              : cards
+                  .filter((el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.right > dRect.left + 1 && r.left < dRect.right - 1 && r.bottom > dRect.top + 1 && r.top < dRect.bottom - 1;
+                  })
+                  .map((el) => el.getAttribute("data-pv-part-card"));
+            const bdStyle = backdrop ? getComputedStyle(backdrop) : null;
+            const bdRect = backdrop?.getBoundingClientRect();
+            return {
+              overlapped,
+              backdropVisible:
+                Boolean(bdStyle && bdRect) &&
+                bdStyle.display !== "none" &&
+                bdStyle.visibility !== "hidden" &&
+                bdRect.width > 100 &&
+                bdRect.height > 100 &&
+                bdStyle.backgroundColor !== "rgba(0, 0, 0, 0)",
+            };
+          });
+          if (drawerCheck.overlapped.length > 0) {
+            check(
+              drawerCheck.backdropVisible,
+              `Item 5: Map drawer covers ${drawerCheck.overlapped.join(",")} at ${vp.width}x${vp.height} ${theme} without a visible backdrop`,
+            );
+            if (drawerCheck.backdropVisible) {
+              await page.getByTestId("pv-map-backdrop").click({ position: { x: 20, y: 20 } });
+              await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+            } else {
+              await page.getByTestId("pv-detail-close").click();
+              await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+            }
+          } else {
+            await page.getByTestId("pv-detail-close").click();
+            await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+          }
+        }
+
+        // Switch to Donut and check items 2 & 3.
+        await page.getByTestId("pv-switch-donut").click();
+        await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+
+        const donutCheck = await page.evaluate(() => {
+          const wrap = document.querySelector(".pv-donut-wrap");
+          const detailCol = document.querySelector(".pv-donut-detail-col");
+          const svg = document.querySelector(".pv-donut-svg");
+          const center = document.querySelector(".pv-donut-center");
+          const kpiBig = center?.querySelector(".pv-kpi-big");
+          const svgRect = svg?.getBoundingClientRect();
+          const kpiRect = kpiBig?.getBoundingClientRect();
+          const centerRect = center?.getBoundingClientRect();
+          const scale = svgRect ? svgRect.width / 700 : 1;
+          const cx = svgRect ? svgRect.left + svgRect.width / 2 : 0;
+          const cy = svgRect ? svgRect.top + svgRect.height / 2 : 0;
+          const innerR = 94 * scale;
+          const maxCornerDist = (rect) => {
+            if (!rect) return 9999;
+            const corners = [
+              [rect.left, rect.top],
+              [rect.right, rect.top],
+              [rect.left, rect.bottom],
+              [rect.right, rect.bottom],
+            ];
+            return Math.max(...corners.map(([x, y]) => Math.hypot(x - cx, y - cy)));
+          };
+          const missingEls = [...document.querySelectorAll(".pv-still-open-missing")];
+          const truncatedStillOpen = missingEls
+            .map((el) => {
+              const cs = getComputedStyle(el);
+              return {
+                text: el.textContent ?? "",
+                scrollW: el.scrollWidth,
+                clientW: el.clientWidth,
+                whiteSpace: cs.whiteSpace,
+                textOverflow: cs.textOverflow,
+              };
+            })
+            .filter((item) => item.whiteSpace === "nowrap" || item.textOverflow === "ellipsis" || item.scrollW > item.clientW + 1);
+          return {
+            innerR,
+            kpiCornerDist: maxCornerDist(kpiRect),
+            centerCornerDist: maxCornerDist(centerRect),
+            kpiText: kpiBig?.textContent ?? "",
+            wrapOverflowY: wrap ? wrap.scrollHeight - wrap.clientHeight : 999,
+            detailOverflowY: detailCol ? detailCol.scrollHeight - detailCol.clientHeight : 999,
+            truncatedStillOpen,
+            missingCount: missingEls.length,
+          };
+        });
+
+        // Item 2: Donut center text fits strictly inside the inner ring.
+        check(
+          donutCheck.kpiCornerDist <= donutCheck.innerR - 1,
+          `Item 2: Donut center KPI (${donutCheck.kpiText}) overlaps ring at ${vp.width}x${vp.height} ${theme}: cornerDist=${donutCheck.kpiCornerDist.toFixed(1)} > innerR=${donutCheck.innerR.toFixed(1)}`,
+        );
+        check(
+          donutCheck.centerCornerDist <= donutCheck.innerR - 1,
+          `Item 2: Donut center block overlaps ring at ${vp.width}x${vp.height} ${theme}: cornerDist=${donutCheck.centerCornerDist.toFixed(1)} > innerR=${donutCheck.innerR.toFixed(1)}`,
+        );
+
+        // Item 3: Still open missing text wraps with no ellipsis/clipping, and fits without scrolling on 900x900 and desktop.
+        check(donutCheck.missingCount > 0, `Expected open parts in real vibesquad-ui.json at ${vp.width}x${vp.height} ${theme}`);
+        check(
+          donutCheck.truncatedStillOpen.length === 0,
+          `Item 3: Donut Still open clipped/nowrap at ${vp.width}x${vp.height} ${theme}: ${JSON.stringify(donutCheck.truncatedStillOpen)}`,
+        );
+        if (vp.width >= 900) {
+          check(
+            donutCheck.wrapOverflowY <= 2,
+            `Item 3: Donut wrap overflowY=${donutCheck.wrapOverflowY}px at ${vp.width}x${vp.height} ${theme}`,
+          );
+          check(
+            donutCheck.detailOverflowY <= 2,
+            `Item 3: Donut detail col overflowY=${donutCheck.detailOverflowY}px at ${vp.width}x${vp.height} ${theme}`,
+          );
+        }
+
+        await context.close();
+      }
+    }
+
+    assert.deepEqual(failures, [], `Screen checks failed:\n${failures.join("\n")}`);
   });
 });
