@@ -63,6 +63,7 @@ import { useWorkingMembers } from "./WorkingBar";
 import { BoringWorkingNow, boringChatVars } from "./BoringWorkingNow";
 import { RightDock } from "./RightDock";
 import { BoringContextPanel, useContextPanel } from "./BoringContextPanel";
+import { usePhoneBackLayer } from "./phoneBack";
 
 export { localImageSrc } from "./Timeline";
 export type { Entry } from "./Timeline";
@@ -303,6 +304,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     setToolsOpen(false);
     toolsButton.current?.focus();
   };
+  usePhoneBackLayer(Boolean(compactOverlordChat && toolsOpen), closeTools);
   useEffect(() => {
     if (!compactOverlordChat || !toolsOpen) return;
     const onKey = (e: KeyboardEvent) => {
