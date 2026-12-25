@@ -27,7 +27,7 @@ function baseRoutes(getPayload) {
   ];
 }
 
-for (const vp of [{ width: 360, height: 640 }, { width: 390, height: 844 }]) {
+for (const vp of [{ width: 320, height: 640 }, { width: 360, height: 640 }, { width: 390, height: 844 }]) {
   const tag = `${vp.width}x${vp.height}`;
 
   test(`phone ${tag}: early warnings show no top row, badge on ⋯ and Usage item, open full Usage list`, { skip, timeout: 120_000 }, async (t) => {
@@ -53,6 +53,13 @@ for (const vp of [{ width: 360, height: 640 }, { width: 390, height: 844 }]) {
       await badge.waitFor();
       assert.equal(await page.getByTestId("phone-quota-strip").count(), 0, "no permanent top row for early warnings");
       assert.equal(await badge.innerText(), "⚠3");
+      const badgeMetrics = await badge.evaluate((el) => {
+        const fs = parseFloat(getComputedStyle(el).fontSize);
+        const r = el.getBoundingClientRect();
+        return { fontSize: fs, left: r.left, right: r.right, top: r.top, bottom: r.bottom, vw: window.innerWidth };
+      });
+      assert.ok(badgeMetrics.fontSize >= 11, `expected phone-more-warn-badge font-size >= 11px, got ${badgeMetrics.fontSize}`);
+      assert.ok(badgeMetrics.right <= vp.width, `expected phone-more-warn-badge right (${badgeMetrics.right}) <= viewport width (${vp.width})`);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       assert.equal(overflow, 0, `no horizontal overflow at ${tag}`);
 
@@ -61,6 +68,13 @@ for (const vp of [{ width: 360, height: 640 }, { width: 390, height: 844 }]) {
       const usageBtn = page.getByTestId("phone-usage-btn");
       const usageBadge = page.getByTestId("phone-usage-warn-badge");
       assert.equal(await usageBadge.innerText(), "⚠ 3");
+      const usageBadgeMetrics = await usageBadge.evaluate((el) => {
+        const fs = parseFloat(getComputedStyle(el).fontSize);
+        const r = el.getBoundingClientRect();
+        return { fontSize: fs, right: r.right };
+      });
+      assert.ok(usageBadgeMetrics.fontSize >= 11, `expected phone-usage-warn-badge font-size >= 11px, got ${usageBadgeMetrics.fontSize}`);
+      assert.ok(usageBadgeMetrics.right <= vp.width, `expected phone-usage-warn-badge right (${usageBadgeMetrics.right}) <= viewport width (${vp.width})`);
       await usageBtn.tap();
 
       const usage = page.getByTestId("phone-usage-view");

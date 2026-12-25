@@ -6012,7 +6012,7 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
   border: 1px solid var(--st-attn, var(--amber));
   background: var(--st-attn-bg, transparent);
   color: var(--st-attn, var(--amber));
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
@@ -6584,20 +6584,20 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 }
 .phone-more-warn-badge {
   position: absolute;
-  top: -3px;
-  right: -3px;
+  top: -5px;
+  right: -5px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
-  height: 18px;
+  min-width: 20px;
+  height: 20px;
   padding: 0 4px;
   box-sizing: border-box;
   border-radius: 999px;
   border: 1px solid var(--st-attn, var(--amber));
   background: var(--panel, #120d22);
   color: var(--st-attn, var(--amber));
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 800;
   line-height: 1;
   font-variant-numeric: tabular-nums;
