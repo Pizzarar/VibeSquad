@@ -2151,6 +2151,228 @@ describe("idea-3775 round 7: keep the pinned CA when ca.key is missing or damage
       assert.equal(opensslVerify().status, 0, `${kind} verify passes after renew`);
     }
   });
+
+  function snapshotTlsTree(d = join(home, "tls")) {
+    const out = {};
+    const walk = (dir, rel = "") => {
+      for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!rel && e.name.endsWith(".lock")) continue;
+        const p = join(dir, e.name);
+        const key = rel ? `${rel}/${e.name}` : e.name;
+        if (e.isDirectory()) {
+          out[`${key}/`] = null;
+          walk(p, key);
+        } else {
+          out[key] = readFileSync(p);
+        }
+      }
+    };
+    walk(d);
+    return out;
+  }
+
+  function assertTreeUnchanged(before, after, label) {
+    assert.deepEqual(Object.keys(after), Object.keys(before), `${label}: entries changed`);
+    for (const key of Object.keys(before)) {
+      if (before[key] === null) assert.equal(after[key], null, `${label}: ${key} changed`);
+      else assert.ok(after[key].equals(before[key]), `${label}: ${key} changed`);
+    }
+  }
+
+  function writeForeignStage(stageName = ".renew-foreign", cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }) {
+    const other = mkdtempSync(join(home, "foreign-stage-src-"));
+    try {
+      writeFileSync(join(other, "teams.json"), JSON.stringify({ teams: [] }));
+      assert.equal(runEnsureChild(cfg, 1, other).status, 0);
+      const stageDir = join(home, "tls", stageName);
+      mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+      for (const n of SWAP_FILES) {
+        if (existsSync(join(other, "tls", n))) copyFileSync(join(other, "tls", n), join(stageDir, n));
+      }
+      return createHash("sha256").update(new X509Certificate(readFileSync(join(other, "tls", "ca.crt"))).raw).digest("hex");
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  }
+
+  for (const kind of ["missing", "empty", "garbage", "mismatch"]) {
+    test(`damaged ca.key (${kind}) with valid leaf and complete foreign .renew-* stage keeps live CA and leaves stage`, () => {
+      const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+      auth.ensureTls(cfg);
+      const fp0 = caSha256();
+      const fpForeign = writeForeignStage(".renew-foreign", cfg);
+      assert.notEqual(fpForeign, fp0);
+      damageCaKey(kind);
+      const before = snapshotTlsTree();
+
+      const r = runEnsureChild(cfg, 2);
+      assert.equal(r.status, 0, `${kind} failed: ${r.stderr}`);
+      assert.equal(caSha256(), fp0, `${kind}: live CA must not be replaced by foreign stage`);
+      assertTreeUnchanged(before, snapshotTlsTree(), `${kind}`);
+      const keyWarns = r.stderr.split("\n").filter((l) => /ca\.key/i.test(l) && /vs tls renew/i.test(l));
+      assert.equal(keyWarns.length, 1, `${kind}: expected 1 damaged-key warning, got ${JSON.stringify(r.stderr)}`);
+      assert.equal(/Finished setting up/i.test(r.stderr), false, `${kind}: must not log Finished setting up`);
+      assert.equal(/certificate replaced/i.test(r.stderr), false, `${kind}: must not log replacement`);
+      assert.equal(existsSync(join(home, "tls", ".renew-foreign")), true, `${kind}: foreign stage left on disk`);
+    });
+  }
+
+  for (const kind of ["missing", "empty", "garbage", "mismatch"]) {
+    test(`damaged ca.key (${kind}) with unusable leaf and complete foreign .renew-* stage refuses and leaves all files unchanged`, () => {
+      const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+      auth.ensureTls(cfg);
+      writeForeignStage(".renew-foreign", cfg);
+      writeFileSync(tls("server.crt"), "not a leaf cert");
+      damageCaKey(kind);
+      const before = snapshotTlsTree();
+
+      const r = runEnsureChild(cfg, 1);
+      assert.notEqual(r.status, 0, `${kind}: expected plain refusal`);
+      assert.match(r.stderr, /ca\.key/i, `${kind}: mentions ca.key`);
+      assert.match(r.stderr, /kept/i, `${kind}: says files were kept`);
+      assert.match(r.stderr, /restore.*backup/i, `${kind}: offers backup restore`);
+      assert.match(r.stderr, /vs tls renew/i, `${kind}: offers vs tls renew`);
+      assert.match(r.stderr, /pair again/i, `${kind}: warns phones must pair again`);
+      assert.equal(/Finished setting up/i.test(r.stderr), false, `${kind}: must not log Finished setting up`);
+      assertTreeUnchanged(before, snapshotTlsTree(), `${kind}`);
+      assert.equal(existsSync(join(home, "tls", ".renew-foreign")), true, `${kind}: foreign stage left on disk`);
+    });
+  }
+
+  test("same CA in .renew-* stage with ca.crt already moved and ca.key missing still completes", () => {
+    const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+    const srcHome = mkdtempSync(join(home, "same-ca-src-"));
+    try {
+      writeFileSync(join(srcHome, "teams.json"), JSON.stringify({ teams: [] }));
+      assert.equal(runEnsureChild(cfg, 1, srcHome).status, 0);
+      const expectedFp = createHash("sha256").update(new X509Certificate(readFileSync(join(srcHome, "tls", "ca.crt"))).raw).digest("hex");
+      const stageDir = join(home, "tls", ".renew-same");
+      mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+      for (const n of SWAP_FILES) {
+        if (!existsSync(join(srcHome, "tls", n))) continue;
+        if (n === "ca.crt") copyFileSync(join(srcHome, "tls", n), join(home, "tls", n));
+        else copyFileSync(join(srcHome, "tls", n), join(stageDir, n));
+      }
+      assert.equal(existsSync(tls("ca.key")), false);
+
+      const r = runEnsureChild(cfg, 1);
+      assert.equal(r.status, 0, `same-CA stage failed: ${r.stderr}`);
+      assert.equal(caSha256(), expectedFp, "completed same CA");
+      assert.equal(opensslVerify().status, 0, "openssl verify passes");
+      assert.equal(/Finished setting up/i.test(r.stderr), true, `expected Finished setting up log, got ${JSON.stringify(r.stderr)}`);
+      assert.equal(/certificate replaced/i.test(r.stderr), false, "no replacement line");
+      assert.deepEqual(
+        readdirSync(join(home, "tls")).filter((n) => n.startsWith(".renew-") || n.startsWith(".backup-") || n.endsWith(".restore-tmp")),
+        [],
+        "staging dir cleaned once complete",
+      );
+    } finally {
+      rmSync(srcHome, { recursive: true, force: true });
+    }
+  });
+
+  test("renewTls started from damaged ca.key killed before and after every rename never refuses and never mixes CAs", () => {
+    const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+    const renewKillScript = [
+      `import { renameSync } from "node:fs";`,
+      `const [cfgJson, phase, killAtStr] = process.argv.slice(1);`,
+      `const killAt = Number(killAtStr);`,
+      `const auth = await import(${JSON.stringify(AUTH_URL)});`,
+      `auth.setNetInterfacesForTest({ lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, netmask: "255.0.0.0", mac: "00:00:00:00:00:00" }] });`,
+      `let n = 0;`,
+      `const renameFn = (a, b) => {`,
+      `  const idx = n + 1;`,
+      `  if (phase === "before" && idx === killAt) process.kill(process.pid, "SIGKILL");`,
+      `  renameSync(a, b);`,
+      `  n = idx;`,
+      `  if (phase === "after" && n === killAt) process.kill(process.pid, "SIGKILL");`,
+      `};`,
+      `auth.renewTls(JSON.parse(cfgJson), { renameFn });`,
+      `process.stdout.write(String(n));`,
+    ].join("\n");
+
+    const verifyScript = [
+      `const auth = await import(${JSON.stringify(AUTH_URL)});`,
+      `auth.setNetInterfacesForTest({ lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, netmask: "255.0.0.0", mac: "00:00:00:00:00:00" }] });`,
+      `const cfg = ${JSON.stringify(cfg)};`,
+      `auth.ensureTls(cfg);`,
+    ].join("\n");
+
+    for (const kind of ["missing", "empty", "garbage", "mismatch"]) {
+      const calHome = mkdtempSync(join(home, `cal-renew-dmg-${kind}-`));
+      writeFileSync(join(calHome, "teams.json"), JSON.stringify({ teams: [] }));
+      assert.equal(runEnsureChild(cfg, 1, calHome).status, 0);
+      const calDmg = () => {
+        const p = join(calHome, "tls", "ca.key");
+        if (kind === "empty") writeFileSync(p, "", { mode: 0o600 });
+        else if (kind === "garbage") writeFileSync(p, "not a private key\n", { mode: 0o600 });
+        else if (kind === "missing") rmSync(p);
+        else {
+          auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", p]);
+        }
+      };
+      calDmg();
+      const cal = spawnSync(process.execPath, ["--input-type=module", "-e", renewKillScript, JSON.stringify(cfg), "none", "0"], {
+        env: { ...process.env, VIBESQUAD_HOME: calHome },
+        encoding: "utf8",
+      });
+      assert.equal(cal.status, 0, `${kind} calibrate: ${cal.stderr}`);
+      const totalRenames = Number(cal.stdout.trim());
+      assert.ok(totalRenames >= 8, `${kind}: expected >= 8 renames, got ${totalRenames}`);
+      rmSync(calHome, { recursive: true, force: true });
+
+      for (let i = 1; i <= totalRenames; i++) {
+        for (const phase of ["before", "after"]) {
+          const h = mkdtempSync(join(home, `renew-dmg-${kind}-${phase}-${i}-`));
+          writeFileSync(join(h, "teams.json"), JSON.stringify({ teams: [] }));
+          assert.equal(runEnsureChild(cfg, 1, h).status, 0);
+          const oldCa = readFileSync(join(h, "tls", "ca.crt"));
+          const oldLeaf = readFileSync(join(h, "tls", "server.crt"));
+          const oldLeafKey = readFileSync(join(h, "tls", "server.key"));
+          const oldFp = createHash("sha256").update(new X509Certificate(oldCa).raw).digest("hex");
+          const kp = join(h, "tls", "ca.key");
+          if (kind === "empty") writeFileSync(kp, "", { mode: 0o600 });
+          else if (kind === "garbage") writeFileSync(kp, "not a private key\n", { mode: 0o600 });
+          else if (kind === "missing") rmSync(kp);
+          else auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", kp]);
+
+          const r1 = spawnSync(process.execPath, ["--input-type=module", "-e", renewKillScript, JSON.stringify(cfg), phase, String(i)], {
+            env: { ...process.env, VIBESQUAD_HOME: h },
+            encoding: "utf8",
+          });
+          assert.equal(r1.signal, "SIGKILL", `${kind} ${phase}@${i}: expected SIGKILL`);
+
+          const r2 = spawnSync(process.execPath, ["--input-type=module", "-e", verifyScript], {
+            env: { ...process.env, VIBESQUAD_HOME: h },
+            encoding: "utf8",
+          });
+          assert.equal(r2.status, 0, `${kind} ${phase}@${i} r2 refused/failed: ${r2.stderr}`);
+
+          const newFp = createHash("sha256").update(new X509Certificate(readFileSync(join(h, "tls", "ca.crt"))).raw).digest("hex");
+          assert.equal(opensslVerify(join(h, "tls", "ca.crt"), join(h, "tls", "server.crt")).status, 0, `${kind} ${phase}@${i}: verify failed`);
+          if (newFp === oldFp) {
+            // Kept the old CA completely intact (never mixed with the staged new CA/leaf).
+            assert.ok(readFileSync(join(h, "tls", "ca.crt")).equals(oldCa), `${kind} ${phase}@${i}: old ca.crt mutated`);
+            assert.ok(readFileSync(join(h, "tls", "server.crt")).equals(oldLeaf), `${kind} ${phase}@${i}: old server.crt mixed`);
+            assert.ok(readFileSync(join(h, "tls", "server.key")).equals(oldLeafKey), `${kind} ${phase}@${i}: old server.key mixed`);
+          } else {
+            // Replaced with the complete new CA+key+leaf set (no leftover backup/stage after follow-up start).
+            const r3 = spawnSync(process.execPath, ["--input-type=module", "-e", verifyScript], {
+              env: { ...process.env, VIBESQUAD_HOME: h },
+              encoding: "utf8",
+            });
+            assert.equal(r3.status, 0, `${kind} ${phase}@${i} r3 failed: ${r3.stderr}`);
+            assert.deepEqual(
+              readdirSync(join(h, "tls")).filter((n) => n.startsWith(".renew-") || n.startsWith(".backup-") || n.endsWith(".restore-tmp")),
+              [],
+              `${kind} ${phase}@${i}: unexpected leftovers on new CA`,
+            );
+          }
+          rmSync(h, { recursive: true, force: true });
+        }
+      }
+    }
+  });
 });
 
 describe("LAN-only host (no Meshnet IP): a LAN-IP change still rotates", () => {

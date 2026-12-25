@@ -741,7 +741,10 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
     }
     // If no usable backup restored the previous CA, finish an interrupted first setup or swap from a leftover
     // staging folder when live files overlaid with that folder form a complete, matching CA + server set.
+    // When live ca.crt still parses, only accept a staging folder whose overlaid CA is that same certificate (idea-3775).
     if (!restored) {
+      const liveCaCert = readCaCert(join(dir, "ca.crt"), dir);
+      const liveCaFp = liveCaCert ? sha256Hex(liveCaCert.raw) : null;
       for (const stage of readableStages) {
         const hasStageCaPart = stage.files.has("ca.crt") || stage.files.has("ca.key");
         if (!hasStageCaPart) continue;
@@ -749,6 +752,7 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
         const candidateCa = checkCertKeyPair(overlayPath("ca.crt"), overlayPath("ca.key"));
         if (candidateCa.status === "unreadable") throw unreadableTlsError(stage.path, candidateCa.code);
         if (candidateCa.status !== "ok") continue;
+        if (liveCaFp && sha256Hex(candidateCa.cert.raw) !== liveCaFp) continue;
         const candidateLeaf = checkCertKeyPair(overlayPath("server.crt"), overlayPath("server.key"));
         if (candidateLeaf.status === "unreadable") throw unreadableTlsError(stage.path, candidateLeaf.code);
         if (candidateLeaf.status !== "ok") continue;
