@@ -483,3 +483,64 @@ test("a layout instruction reads as plain words in the version list", async () =
   assert.equal(m.shortNote("x".repeat(300)).length, 142);
   assert.ok(m.buildRequestText({ screenName: "Usage", version: 2, note: text, artifactId: "ma_1" }).split("\n").length <= 5, "the build request does not carry the whole box list");
 });
+
+test("build reviews and afterBuild captures persist, validate, isolate projects, and draft undo safely", () => {
+  const m = L;
+  const mem = new Map();
+  const store = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v), removeItem: (k) => mem.delete(k) };
+
+  // afterBuild is optional on LiveCapture and only kept when true
+  const baseCap = { artifactId: "ma_1", name: "Usage", at: "2026-12-23T01:00:00.000Z", regions: [], viewport: { width: 1440, height: 900 } };
+  assert.equal(m.saveLiveCapture("vibesquad", "usage", baseCap, store), true);
+  assert.equal("afterBuild" in m.loadLiveCaptures("vibesquad", store).usage, false);
+  const builtCap = { ...baseCap, artifactId: "ma_2", afterBuild: true };
+  assert.equal(m.saveLiveCapture("vibesquad", "usage", builtCap, store), true);
+  assert.equal(m.loadLiveCaptures("vibesquad", store).usage.afterBuild, true);
+
+  // build review round trip (accepted and undo-requested)
+  const accepted = { status: "accepted", version: 3, at: "2026-12-25T06:00:00.000Z", builtArtifactId: "ma_2" };
+  assert.equal(m.saveBuildReview("vibesquad", "ma_1", accepted, store), true);
+  assert.deepEqual(m.loadBuildReviews("vibesquad", store), { ma_1: accepted });
+  assert.deepEqual(m.loadBuildReviews("other", store), {}, "per-project isolation");
+
+  const undo = { status: "undo-requested", version: 3, at: "2026-12-25T06:05:00.000Z", builtArtifactId: "ma_2" };
+  assert.equal(m.saveBuildReview("vibesquad", "ma_1", undo, store), true);
+  assert.deepEqual(m.loadBuildReviews("vibesquad", store), { ma_1: undo });
+
+  // invalid inputs refused
+  assert.equal(m.saveBuildReview("vibesquad", "../bad", accepted, store), false);
+  assert.equal(m.saveBuildReview("vibesquad", "ma_1", { ...accepted, version: 0 }, store), false);
+  assert.equal(m.saveBuildReview("vibesquad", "ma_1", { ...accepted, at: "not-a-date" }, store), false);
+  assert.equal(m.saveBuildReview("vibesquad", "ma_1", { ...accepted, builtArtifactId: "../bad" }, store), false);
+  assert.equal(m.saveBuildReview("vibesquad", "ma_1", { ...accepted, status: "done" }, store), false);
+  assert.equal(m.saveBuildReview("vibesquad", "ma_1", accepted, { ...store, setItem() { throw new Error("full"); } }), false);
+
+  // null clears one entry
+  assert.equal(m.saveBuildReview("vibesquad", "ma_1", null, store), true);
+  assert.deepEqual(m.loadBuildReviews("vibesquad", store), {});
+
+  // damaged storage entries are dropped without throwing
+  const reviewKey = [...mem.keys()].find((k) => k.includes("buildReview"));
+  mem.set(reviewKey, JSON.stringify({
+    v: 1,
+    reviews: {
+      ma_good: accepted,
+      "../bad": accepted,
+      ma_badstatus: { ...accepted, status: "merged" },
+      ma_badver: { ...accepted, version: -1 },
+      ma_baddate: { ...accepted, at: "nope" },
+      ma_badbuilt: { ...accepted, builtArtifactId: "../x" },
+    },
+  }));
+  assert.deepEqual(Object.keys(m.loadBuildReviews("vibesquad", store)), ["ma_good"]);
+  mem.set(reviewKey, "{not json");
+  assert.deepEqual(m.loadBuildReviews("vibesquad", store), {});
+
+  // undo request text is plain, names screen/version/mock, and stays compact
+  const req = m.undoRequestText({ screenName: "Usage", screenId: "usage", version: 3, note: "Bigger numbers", file: "/data/mock-artifacts/ma_1/v3.html", artifactId: "ma_1" });
+  assert.match(req, /Undo the build for Usage, version 3/);
+  assert.match(req, /Screen: usage/);
+  assert.match(req, /\/data\/mock-artifacts\/ma_1\/v3\.html/);
+  assert.match(req, /do not delete anything without asking/i);
+  assert.ok(req.split("\n").length <= 5);
+});

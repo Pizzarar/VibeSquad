@@ -263,7 +263,22 @@ html[data-skin="final-mock"] .wfl-make { display: flex; flex-direction: column; 
 html[data-skin="final-mock"] .wfl-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px 20px; }
 html[data-skin="final-mock"] .wfl-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 html[data-skin="final-mock"] .wfl-card[data-picked] .wfl-pic { box-shadow: 0 0 0 3px var(--emerald); }
+html[data-skin="final-mock"] .wfl-card[data-review="accepted"] .wfl-pic { box-shadow: 0 0 0 3px var(--emerald); }
+html[data-skin="final-mock"] .wfl-card[data-review="undo-requested"] .wfl-pic { box-shadow: 0 0 0 3px var(--amber); }
 html[data-skin="final-mock"] .wfl-shot { object-fit: cover; object-position: top left; }
+html[data-skin="final-mock"] .wfl-review { padding: 12px 14px; background: var(--bg-future); border-left: 4px solid var(--line); }
+html[data-skin="final-mock"] .wfl-review[data-review="accepted"] { border-left-color: var(--emerald); }
+html[data-skin="final-mock"] .wfl-review[data-review="undo-requested"] { border-left-color: var(--amber); }
+html[data-skin="final-mock"] .wfl-review-status { flex: 1 1 220px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; font-size: 14px; color: var(--mock-body); }
+html[data-skin="final-mock"] .wfl-review-confirm { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px 14px; min-width: 0; }
+html[data-skin="final-mock"] .wfl-review-confirm > .wfl-line { flex: 1 1 220px; min-width: 0; color: var(--text); }
+html[data-skin="final-mock"] .wfl-review-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex: none; }
+html[data-skin="final-mock"] .wfl-review-chip { display: inline-flex; align-items: center; padding: 2px 8px; border: 1px solid var(--line); background: var(--bg); font-size: 12px; font-weight: 700; line-height: 18px; white-space: nowrap; }
+html[data-skin="final-mock"] .wfl-review-chip.is-accepted { border-color: var(--emerald); color: var(--emerald); }
+html[data-skin="final-mock"] .wfl-review-chip.is-undo { border-color: var(--amber); color: var(--amber); }
+html[data-skin="final-mock"][data-theme="light"] .wfl-review-chip.is-accepted { border-color: var(--mint-t); color: var(--mint-t); }
+html[data-skin="final-mock"][data-theme="light"] .wfl-review-chip.is-undo { border-color: var(--amber-t); color: var(--amber-t); }
+html[data-skin="final-mock"] .wfl-review-empty { padding: 2px 0; }
 
 @container wfl (max-width: 860px) {
   html[data-skin="final-mock"] :is(.wfl-riff, .wfl-start) { display: flex; flex-direction: column; }

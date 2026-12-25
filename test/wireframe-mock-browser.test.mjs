@@ -563,3 +563,130 @@ test("Wireframe final-mock: a mock that finishes late does not take a screen ope
     assert.equal(await body.getAttribute("data-screen"), "new-screen-2");
   });
 });
+
+test("Wireframe final-mock: Accept or undo after a screen is built (confirm, cancel, reload, nothing-built)", { skip, timeout: 150_000 }, async (t) => {
+  if (SHOTS_DIR) mkdirSync(SHOTS_DIR, { recursive: true });
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 140_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const startUsageImplement = async (opts, label) => {
+      const api = makeApi();
+      api.state.screens = false;
+      const { page } = await openPage({ label, ...contextFor(api, opts) });
+      const pageErrors = [];
+      page.on("pageerror", (e) => pageErrors.push(e.message));
+      await openWireframe(page, baseUrl);
+      await page.getByTestId("wfl-live-usage").click();
+      await page.getByTestId("wfl-riff").filter({ visible: true }).waitFor({ timeout: 25_000 });
+      await page.getByTestId("wfl-to-make").click();
+      await page.getByTestId("wfl-pick-1").click();
+      await page.getByTestId("wfl-to-implement").click();
+      await page.getByTestId("wfl-implement").filter({ visible: true }).waitFor();
+      return { page, api, pageErrors };
+    };
+
+    // 1. Dark desktop (1440x900): nothing-built state -> recapture -> Undo cancel -> Undo confirm -> reload -> Accept -> reload.
+    const dark = await startUsageImplement({ width: 1440, height: 900, theme: "dark" }, "wf-accept-dark");
+    assert.equal(await dark.page.getByTestId("wfl-review").count(), 0, "no Accept/Undo buttons before a built result");
+    assert.equal(await dark.page.getByTestId("wfl-accept").count(), 0);
+    assert.equal(await dark.page.getByTestId("wfl-undo").count(), 0);
+    assert.match(await dark.page.getByTestId("wfl-review-empty").innerText(), /No built result yet\./);
+    assert.deepEqual(await lowContrast(dark.page), []);
+    await shot(dark.page, "implement-nothing-built-dark-1440x900");
+
+    // Capture a built result via the existing recapture button
+    await dark.page.getByTestId("wfl-recapture").click();
+    await dark.page.waitForFunction(() => !document.querySelector(".wfl-capturing") && Boolean(document.querySelector('[data-testid="wfl-review"]')), null, { timeout: 25_000 });
+    assert.match(await dark.page.getByTestId("wfl-built-card").innerText(), /Built result/);
+    assert.match(await dark.page.getByTestId("wfl-implement").innerText(), /Your pick, version 1/);
+    assert.equal(await dark.page.getByTestId("wfl-accept").isDisabled(), false);
+    assert.equal(await dark.page.getByTestId("wfl-undo").isDisabled(), false);
+    assert.deepEqual(await lowContrast(dark.page), []);
+    await shot(dark.page, "implement-built-ready-dark-1440x900");
+
+    // Undo cancel: asks in plain words, Cancel changes nothing and drafts nothing
+    await dark.page.getByTestId("wfl-undo").click();
+    await dark.page.getByTestId("wfl-undo-confirm").waitFor();
+    assert.match(await dark.page.getByTestId("wfl-undo-confirm").innerText(), /Ask an agent to put Usage back/);
+    assert.deepEqual(await lowContrast(dark.page), []);
+    await shot(dark.page, "implement-undo-confirm-dark-1440x900");
+    await dark.page.getByTestId("wfl-undo-cancel").click();
+    assert.equal(await dark.page.getByTestId("wfl-undo-confirm").count(), 0);
+    assert.equal(await composer(dark.page).inputValue(), "");
+    assert.equal(await dark.page.getByTestId("wfl-review-chip").count(), 0);
+    assert.deepEqual(dark.api.state.prompts, [], "cancel sends nothing");
+
+    // Undo confirm: drafts via One Chat path, never calls prompt API, says asked for (not done), survives reload
+    await dark.page.getByTestId("wfl-undo").click();
+    await dark.page.getByTestId("wfl-undo-send").click();
+    await dark.page.getByTestId("wfl-review-chip").filter({ hasText: "Undo requested" }).waitFor();
+    assert.match(await dark.page.getByTestId("wfl-review-status").innerText(), /Undo was asked for.*not undone yet/i);
+    const undoDraft = await composer(dark.page).inputValue();
+    assert.match(undoDraft, /Undo the build for Usage, version 1/);
+    assert.deepEqual(dark.api.state.prompts, [], "undo never sends directly behind the owner's back");
+    assert.deepEqual(await lowContrast(dark.page), []);
+    await shot(dark.page, "implement-undo-requested-dark-1440x900");
+
+    await dark.page.reload({ waitUntil: "domcontentloaded" });
+    await openWireframe(dark.page, baseUrl);
+    await dark.page.getByTestId("wfl-review-chip").filter({ hasText: "Undo requested" }).waitFor();
+    assert.match(await dark.page.getByTestId("wfl-review-status").innerText(), /Undo was asked for.*not done yet/i);
+
+    // Accept: records state, survives reload
+    await dark.page.getByTestId("wfl-accept").click();
+    await dark.page.getByTestId("wfl-review-chip").filter({ hasText: "Accepted" }).waitFor();
+    assert.equal(await dark.page.getByTestId("wfl-accept").getAttribute("aria-pressed"), "true");
+    assert.equal(await dark.page.getByTestId("wfl-accept").isDisabled(), true);
+    assert.match(await dark.page.getByTestId("wfl-review-status").innerText(), /Accepted version 1/);
+    assert.deepEqual(await lowContrast(dark.page), []);
+    await shot(dark.page, "implement-accepted-dark-1440x900");
+
+    await dark.page.reload({ waitUntil: "domcontentloaded" });
+    await openWireframe(dark.page, baseUrl);
+    await dark.page.getByTestId("wfl-review-chip").filter({ hasText: "Accepted" }).waitFor();
+    assert.equal(await dark.page.getByTestId("wfl-accept").isDisabled(), true);
+    assert.deepEqual(dark.pageErrors, []);
+
+    // 2. Light desktop (1440x900): built ready, undo confirm, and accepted states + contrast check
+    const light = await startUsageImplement({ width: 1440, height: 900, theme: "light" }, "wf-accept-light");
+    await light.page.getByTestId("wfl-recapture").click();
+    await light.page.waitForFunction(() => !document.querySelector(".wfl-capturing") && Boolean(document.querySelector('[data-testid="wfl-review"]')), null, { timeout: 25_000 });
+    assert.deepEqual(await lowContrast(light.page), []);
+    await shot(light.page, "implement-built-ready-light-1440x900");
+    await light.page.getByTestId("wfl-undo").click();
+    await light.page.getByTestId("wfl-undo-confirm").waitFor();
+    assert.deepEqual(await lowContrast(light.page), []);
+    await light.page.getByTestId("wfl-undo-cancel").click();
+    await light.page.getByTestId("wfl-accept").click();
+    await light.page.getByTestId("wfl-review-chip").filter({ hasText: "Accepted" }).waitFor();
+    assert.deepEqual(await lowContrast(light.page), []);
+    await shot(light.page, "implement-accepted-light-1440x900");
+    assert.deepEqual(light.pageErrors, []);
+
+    // 3. Narrowest desktop width where Wireframe mounts (601x844), dark and light: nothing overflows horizontally
+    for (const theme of ["dark", "light"]) {
+      const narrow = await startUsageImplement({ width: 601, height: 844, theme }, `wf-accept-601-${theme}`);
+      await narrow.page.getByTestId("wfl-recapture").click();
+      await narrow.page.waitForFunction(() => !document.querySelector(".wfl-capturing") && Boolean(document.querySelector('[data-testid="wfl-review"]')), null, { timeout: 25_000 });
+      await narrow.page.getByTestId("wfl-accept").click();
+      await narrow.page.getByTestId("wfl-review-chip").filter({ hasText: "Accepted" }).waitFor();
+      const over = await narrow.page.getByTestId("wfl-review").evaluate((el) => {
+        const right = el.closest('[data-testid="wireframe-unified"]').getBoundingClientRect().right;
+        return [...el.querySelectorAll("button, span")].filter((n) => n.checkVisibility() && n.getBoundingClientRect().right > right + 1).map((n) => n.textContent.trim());
+      });
+      assert.deepEqual(over, [], `review controls fit at 601px (${theme})`);
+      assert.deepEqual(await lowContrast(narrow.page), []);
+      await shot(narrow.page, `implement-accepted-${theme}-601x844`);
+      assert.deepEqual(narrow.pageErrors, []);
+    }
+
+    // 4. Phone viewport (390x844), dark and light: App mounts PhoneCockpit (no Wireframe route at <= 600px). Capture for visual verification.
+    if (SHOTS_DIR) {
+      for (const theme of ["dark", "light"]) {
+        const phoneApi = makeApi();
+        const phone = await openPage({ label: `wf-phone-${theme}`, ...contextFor(phoneApi, { width: 390, height: 844, theme }) });
+        await phone.page.goto(`${baseUrl}/?demo=1&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
+        await phone.page.waitForTimeout(1000);
+        await shot(phone.page, `app-phone-${theme}-390x844`);
+      }
+    }
+  });
+});

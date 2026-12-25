@@ -940,6 +940,77 @@ export function buildRequestText(o: { screenName: string; screenId?: string; ver
   ].join("\n");
 }
 
+/** What Undo drafts in the One Chat: asks an agent to put the built screen back. Never runs git or edits files itself. */
+export function undoRequestText(o: { screenName: string; screenId?: string; version: number; note?: string | null; file?: string; artifactId: string }): string {
+  return [
+    `Undo the build for ${o.screenName}, version ${o.version}, and put the screen back as it was before.`,
+    ...(o.note ? [`Change that was built: ${shortNote(o.note).replace(/[“”]/g, '"')}`] : []),
+    ...(o.screenId ? [`Screen: ${o.screenId}`] : []),
+    `Mock: ${o.file ?? `${o.artifactId} v${o.version}`}`,
+    "Put it back on a safe branch, do not delete anything without asking, and show me the screen when it is back.",
+  ].join("\n");
+}
+
+export type BuildReviewStatus = "accepted" | "undo-requested";
+export type BuildReview = { status: BuildReviewStatus; version: number; at: string; builtArtifactId?: string };
+const buildReviewStorageKey = (project: string) => `vibesquad.wireframe.buildReview.v1:${project}`;
+
+/** The owner's decision (accepted or undo requested) per mock artifact after a built result is captured. */
+export function loadBuildReviews(project: string, store: Store | null = defaultStore()): Record<string, BuildReview> {
+  if (!store || !project) return {};
+  try {
+    const raw = store.getItem(buildReviewStorageKey(project));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isObj(parsed) || parsed.v !== 1 || !isObj(parsed.reviews)) return {};
+    const out: Record<string, BuildReview> = {};
+    for (const [artifactId, r] of Object.entries(parsed.reviews)) {
+      if (!MOCK_ARTIFACT_ID_RE.test(artifactId) || !isObj(r)) continue;
+      if (r.status !== "accepted" && r.status !== "undo-requested") continue;
+      if (!Number.isInteger(r.version) || (r.version as number) < 1) continue;
+      if (typeof r.at !== "string" || Number.isNaN(Date.parse(r.at))) continue;
+      if (r.builtArtifactId !== undefined && (typeof r.builtArtifactId !== "string" || !MOCK_ARTIFACT_ID_RE.test(r.builtArtifactId))) continue;
+      const builtArtifactId = r.builtArtifactId as string | undefined;
+      out[artifactId] = {
+        status: r.status,
+        version: r.version as number,
+        at: r.at,
+        ...(builtArtifactId ? { builtArtifactId } : null),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Save (or with null, clear) the owner's build review for one artifact. False = not saved. */
+export function saveBuildReview(project: string, artifactId: string, review: BuildReview | null, store: Store | null = defaultStore()): boolean {
+  if (!store || !project || !MOCK_ARTIFACT_ID_RE.test(artifactId)) return false;
+  if (review !== null) {
+    if (review.status !== "accepted" && review.status !== "undo-requested") return false;
+    if (!Number.isInteger(review.version) || review.version < 1) return false;
+    if (typeof review.at !== "string" || Number.isNaN(Date.parse(review.at))) return false;
+    if (review.builtArtifactId !== undefined && !MOCK_ARTIFACT_ID_RE.test(review.builtArtifactId)) return false;
+  }
+  try {
+    const reviews = loadBuildReviews(project, store);
+    if (review === null) delete reviews[artifactId];
+    else {
+      reviews[artifactId] = {
+        status: review.status,
+        version: review.version,
+        at: review.at,
+        ...(review.builtArtifactId ? { builtArtifactId: review.builtArtifactId } : null),
+      };
+    }
+    store.setItem(buildReviewStorageKey(project), JSON.stringify({ v: 1, reviews }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const seededStorageKey = (project: string) => `vibesquad.wireframe.seeded.v1:${project}`;
 
 export function loadSeededScreens(project: string, store: Store | null = defaultStore()): Record<string, true> {
@@ -977,7 +1048,7 @@ export function markScreenSeeded(project: string, screenId: string, store: Store
 }
 
 // ---- Pictures taken of the running app, and where the owner left off ----
-export type LiveCapture = { artifactId: string; name: string; at: string; regions: { id: string; title: string; kind: string; x: number; y: number; w: number; h: number }[]; viewport: { width: number; height: number } };
+export type LiveCapture = { artifactId: string; name: string; at: string; regions: { id: string; title: string; kind: string; x: number; y: number; w: number; h: number }[]; viewport: { width: number; height: number }; afterBuild?: boolean };
 const captureKey = (project: string) => `vibesquad.wireframe.captures.v1:${project}`;
 const isRegion = (r: unknown): r is LiveCapture["regions"][number] => isObj(r) && typeof r.id === "string" && typeof r.title === "string" && typeof r.kind === "string" && ["x", "y", "w", "h"].every((k) => Number.isFinite(r[k]));
 /** Newest picture of each screen, by screen id. Broken entries are left out. */
@@ -993,6 +1064,7 @@ export function loadLiveCaptures(project: string, store: Store | null = defaultS
         artifactId: c.artifactId, name: typeof c.name === "string" ? c.name : id, at: c.at,
         regions: Array.isArray(c.regions) ? c.regions.filter(isRegion).slice(0, 40) : [],
         viewport: { width: Number(v.width) > 0 ? Number(v.width) : 1440, height: Number(v.height) > 0 ? Number(v.height) : 900 },
+        ...(c.afterBuild === true ? { afterBuild: true } : null),
       };
     }
     return out;
