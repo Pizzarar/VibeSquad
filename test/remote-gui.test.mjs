@@ -482,4 +482,30 @@ describe("remote --gui flow", () => {
       assert.ok(a.slice(0, dd).every((x) => !/spec\.json|gui-wrapper|shot\.png/.test(x)));
     }
   });
+
+  test("idea-3760: scp failure surfaces trimmed stderr after stripStderrNoise and maskOutputSecrets", async () => {
+    const noisy = "  #< CLIXML\n<Objs Version=\"1.1.0.1\"><S S=\"progress\">noise</S></Objs>scp: stat gui-wrapper.ps1: No such file; ghp_0123456789abcdefghijklmnopqrstuvwxyz  \n";
+    const hPre = harness({ answers: { scp: { code: 255, stderr: noisy } } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hPre.deps), 1);
+    assert.match(hPre.stderr.text, /scp exit 255\): scp: stat gui-wrapper\.ps1: No such file/);
+    assert.doesNotMatch(hPre.stderr.text, /CLIXML|<Objs/);
+    assert.doesNotMatch(hPre.stderr.text, /ghp_0123456789abcdefghijklmnopqrstuvwxyz/);
+
+    const hPost = harness({
+      answers: {
+        scp: (n) => (n === 2 ? { code: 1, stderr: "  Permission denied with Bearer sk-ant-secretvalue1234567890  \n" } : { code: 0 }),
+      },
+    });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hPost.deps), 1);
+    assert.match(hPost.stderr.text, /scp exit 1\): Permission denied/);
+    assert.doesNotMatch(hPost.stderr.text, /sk-ant-secretvalue1234567890/);
+
+    const hShot = harness({
+      answers: {
+        scp: (n) => (n === 3 ? { code: 1, stderr: "  scp: shot.png: No such file or directory  \n" } : { code: 0 }),
+      },
+    });
+    assert.equal(await runRemote(gui("--screenshot", "1", "--", "notepad.exe"), hShot.deps), 0);
+    assert.match(hShot.stderr.text, /could not copy the screenshot back \(scp exit 1\): scp: shot\.png: No such file or directory/);
+  });
 });

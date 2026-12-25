@@ -234,6 +234,10 @@ function defaultRegisterSignals(handler) {
 }
 
 const vsHome = (env) => env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
+const formatScpStderr = (raw) => {
+  const detail = capTail(maskOutputSecrets(stripStderrNoise(String(raw ?? ""))), 1000).text.trim();
+  return detail ? `: ${detail}` : "";
+};
 
 /**
  * Runs one `vs remote <host> --gui` call. Returns the exit code. deps.guiApi.post(action, body) talks to
@@ -426,7 +430,7 @@ export async function runRemoteGui(
     state.staged = true;
     const preStage = await runScp([wrapperPath, remoteDir], { spawnFn, env });
     if (preStage.exitCode !== 0) {
-      say(`could not copy the wrapper to ${hostCfg.name} (scp exit ${preStage.exitCode})`);
+      say(`could not copy the wrapper to ${hostCfg.name} (scp exit ${preStage.exitCode})${formatScpStderr(preStage.stderr)}`);
       return 1;
     }
     if (state.aborted) return 130;
@@ -526,7 +530,7 @@ export async function runRemoteGui(
         }
         const up = await runScp([wrapperPath, specPath, remoteDir], { spawnFn, env });
         if (up.exitCode !== 0) {
-          say(`could not copy the wrapper and spec to ${hostCfg.name} (scp exit ${up.exitCode})`);
+          say(`could not copy the wrapper and spec to ${hostCfg.name} (scp exit ${up.exitCode})${formatScpStderr(up.stderr)}`);
           return 1;
         }
       }
@@ -575,7 +579,7 @@ export async function runRemoteGui(
             const png = path.join(localDir, "shot.png");
             const down = await runScp([`${remoteDir}shot.png`, png], { spawnFn, env });
             if (down.exitCode === 0) stdout.write(`screenshot: ${png}\n`);
-            else say(`could not copy the screenshot back (scp exit ${down.exitCode})`);
+            else say(`could not copy the screenshot back (scp exit ${down.exitCode})${formatScpStderr(down.stderr)}`);
           } else {
             say(`no screenshot (${maskOutputSecrets(String(d.shotError ?? "not taken")).slice(0, 200)})`);
           }
