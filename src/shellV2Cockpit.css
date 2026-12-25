@@ -300,6 +300,7 @@ html[data-skin="final-mock"] .phone-home-kpi-num {
 .phone-home-kpi[data-tone="pink"] { color: var(--pink-t, var(--st-err, #ff68a8)); }
 .phone-home-kpi[data-tone="amber"] { color: var(--amber-t, var(--st-attn, #ffc46c)); }
 .phone-home-kpi[data-tone="mint"] { color: var(--mint-t, var(--st-run, #79dfa8)); }
+.phone-home-kpi[data-unknown] { color: var(--st-attn, var(--amber-t, #d9a21b)); }
 
 .phone-home-section {
   display: flex;

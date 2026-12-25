@@ -8,7 +8,7 @@ import { railInitials } from "./shellV2RailInitials";
 import { buildKeepRef, keepTry, opensHere } from "./shellV2TryMonitorLogic";
 import { skyZonesFor } from "./skyZonesLogic";
 import type { TeamView } from "./teams";
-import { UnknownNote, useRunnerLink } from "./WorkingSignal";
+import { UnknownNote, useLiveness } from "./WorkingSignal";
 import "./shellV2Cockpit.css";
 
 const PHONE_TABS = ["Home", "Chat", "Try", "Needs"] as const;
@@ -162,7 +162,7 @@ export function countToTry(digest: ReturnDigest | null | undefined): number | nu
 }
 
 export function ShellV2PhoneHome({
-  views, current, counts, needsTotal, decisions, teamsLoaded = true, teamsError = false, onRetryTeams,
+  views, current, counts, needsTotal, decisions, schedulerFresh = false, teamsLoaded = true, teamsError = false, onRetryTeams,
   onOpenProject, onOpenNeeds, onOpenTryItem, onOpenTryTab, onTryCountChange, now,
 }: {
   views: TeamView[];
@@ -170,6 +170,7 @@ export function ShellV2PhoneHome({
   counts: ReadonlyMap<string, number>;
   needsTotal: number | null;
   decisions: DecisionItem[];
+  schedulerFresh?: boolean;
   teamsLoaded?: boolean;
   teamsError?: boolean;
   onRetryTeams?: () => void;
@@ -180,7 +181,7 @@ export function ShellV2PhoneHome({
   onTryCountChange?: (count: number | null) => void;
   now?: number;
 }) {
-  const link = useRunnerLink();
+  const live = useLiveness(schedulerFresh);
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [error, setError] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -228,7 +229,7 @@ export function ShellV2PhoneHome({
     if (digest) onTryCountChange?.(toTryCount);
   }, [digest, toTryCount, onTryCountChange]);
   const tryKpiNum = !digest ? "—" : partialFailure ? (toTryCount > 0 ? `${toTryCount}+` : "—") : String(toTryCount);
-  const tryKpiLabel = !digest ? (error ? "status unknown" : "waiting for you to try") : partialFailure ? "waiting for you to try (partial)" : "waiting for you to try";
+  const tryKpiLabel = !digest ? (error ? "couldn't load" : "waiting for you to try") : partialFailure ? "waiting for you to try (partial)" : "waiting for you to try";
   const tryHeaderCount = partialFailure ? (tryRows.length > 0 ? `${tryRows.length}+` : "—") : String(tryRows.length);
   const agentsWorking = views.reduce((sum, v) => sum + (v.running > 0 ? v.running : 0), 0);
   const shownTry = showAllTry ? tryRows : tryRows.slice(0, HOME_TRY_VISIBLE);
@@ -244,10 +245,10 @@ export function ShellV2PhoneHome({
         <span className="phone-home-kpi-num">{tryKpiNum}</span>
         <span className="phone-home-kpi-label">{tryKpiLabel}</span>
       </button>
-      <div className="phone-home-kpi" data-tone="mint" data-testid="phone-home-kpi-working">
-        <span className="phone-home-kpi-num">{link === "up" ? agentsWorking : "—"}</span>
+      <div className="phone-home-kpi" data-tone={live.known ? "mint" : undefined} data-unknown={!live.known || undefined} data-testid="phone-home-kpi-working">
+        <span className="phone-home-kpi-num">{live.known ? agentsWorking : "—"}</span>
         <span className="phone-home-kpi-label">
-          {link === "up" ? (agentsWorking === 1 ? "agent working" : "agents working") : "status unknown"}
+          {live.known ? (agentsWorking === 1 ? "agent working" : "agents working") : <UnknownNote text="status unknown" />}
         </span>
       </div>
     </div>
@@ -380,11 +381,11 @@ export function ShellV2PhoneHome({
               <div className="phone-home-card-body">
                 <h3 className="phone-home-project-name">{name}</h3>
                 <p className="phone-home-card-meta">
-                  <span data-state={link === "up" ? (running > 0 ? "running" : "idle") : "unknown"}>
-                    {link === "up" ? `${running} running` : <UnknownNote text={`status unknown${running > 0 ? ` · last known ${running} running` : ""}`} />}
+                  <span data-state={live.known ? (running > 0 ? "running" : "idle") : "unknown"}>
+                    {live.known ? `${running} running` : <UnknownNote text={`status unknown${running > 0 ? ` · last known ${running} running` : ""}`} />}
                   </span>
                   {" · "}
-                  <span data-state={projNeeds > 0 ? "attn" : "idle"}>{projNeeds} need you</span>
+                  <span data-state={projNeeds > 0 ? "attn" : "idle"} data-testid="phone-home-project-needs">{projNeeds} need you</span>
                 </p>
               </div>
               {isCurrent

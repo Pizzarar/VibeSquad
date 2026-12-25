@@ -8,7 +8,7 @@ const source = readFileSync(new URL("../src/ShellV2PhoneTabs.tsx", import.meta.u
 const { code } = transformSync("ShellV2PhoneTabs.tsx", source, { lang: "tsx", jsx: { runtime: "automatic" } });
 const moduleCode = code.replace('import "./shellV2Cockpit.css";', "").replace(/from "([^"]+)"/g, (_, specifier) => {
   // Stub UI/browser-only dependencies not under test in this static tab-bar check.
-  if (specifier === "./WorkingSignal") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const UnknownNote = ({ text }) => text; export const useRunnerLink = () => 'up';"))}`;
+  if (specifier === "./WorkingSignal") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const UnknownNote = ({ text }) => text; export const useLiveness = (fresh) => ({ known: Boolean(fresh), schedulerKnown: Boolean(fresh), link: 'up', note: '' });"))}`;
   if (specifier === "./BoringDecisionDesk") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const AskText = ({ text }) => text;"))}`;
   if (specifier === "./paseo") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const prepareMessage = () => async () => {};"))}`;
   if (specifier === "./homePortfolio") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const formatWaitingDuration = () => ''; export const homeTryLabel = (i) => i.label;"))}`;
