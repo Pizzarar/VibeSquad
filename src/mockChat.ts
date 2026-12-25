@@ -5,8 +5,9 @@ import { isFailedTool, isRunningTool, isWorkEntry, type ToolEntry } from "./tool
 
 /** `trafficSlot` is the place in the composer's prompt row where the transcript puts its "Agent traffic N" button.
  *  `active` is false when the chat stays mounted while hidden (phone tab switch), so dictation stops right away.
- *  `shortPicker` shows only the model name on narrow phone rows while keeping provider + thinking in aria-label/title. */
-export type MockChat = { trafficSlot: HTMLElement | null; active?: boolean; shortPicker?: boolean };
+ *  `shortPicker` shows only the model name on narrow phone rows while keeping provider + thinking in aria-label/title.
+ *  `keepDecisionApply` keeps the real ProposalApplyCard inside vs:decision cards (phone chats need Apply in place; desktop Overlord keeps Decide links only). */
+export type MockChat = { trafficSlot: HTMLElement | null; active?: boolean; shortPicker?: boolean; keepDecisionApply?: boolean };
 export const MockChatContext = createContext<MockChat | null>(null);
 
 /** "5 tools, 1 failed, 2 still running". A tool left open by a turn that already ended is not called running. */

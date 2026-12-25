@@ -788,7 +788,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
             const legacyAnswered = d.kind === "answer" && after >= 0 &&
               entries?.some((entry, index) => index > after && entry.item?.type === "user_message" &&
                 (entry.sourceAgentId ?? agentId) === (citing?.sourceAgentId ?? agentId));
-            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id, sourceRef }} variant="inline" answered={decisionStates?.get(chatAskDismissKey(id, sourceRef)) ?? legacyAnswered} applyCard={!mock && ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
+            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id, sourceRef }} variant="inline" answered={decisionStates?.get(chatAskDismissKey(id, sourceRef)) ?? legacyAnswered} applyCard={(!mock || Boolean(mock.keepDecisionApply)) && ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
           }
         }
         if (lang.startsWith("vs:send-to") || /^\s*vs:send-to\s+[A-Za-z0-9_-]+/m.test(tok.code)) {

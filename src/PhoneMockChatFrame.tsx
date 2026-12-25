@@ -21,7 +21,7 @@ export function PhoneMockChatFrame({
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const spotRef = useRef<{ key: string; spot: ChatScrollSpot }>({ key: chatKey, spot: null });
-  const mockChat = useMemo(() => ({ trafficSlot, active, shortPicker: true }), [trafficSlot, active]);
+  const mockChat = useMemo(() => ({ trafficSlot, active, shortPicker: true, keepDecisionApply: true }), [trafficSlot, active]);
 
   // Track scroll position continuously while Chat is visible so switching to another tab
   // (which hides this subtree with display:none) never loses the reader's place.

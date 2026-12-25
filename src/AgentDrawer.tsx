@@ -237,7 +237,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const conversationKey = handoffChain ? handoffMountKey(handoffOpts?.currentAgent) : agent.id;
   const { entries, error, hasMore, loadingMore, loadMore, loaded, fillGap, fillingGap, gapError } = useHandoffTimeline(agent.id, agent.status, active, predecessorId, switchLabel, handoffOpts);
   const hubPin = pinDecisions && labels.role === "lead" ? findPinForAgent(agent.id) : null;
-  const stickyDecisions = pinDecisions && (Boolean(compactOverlordChat) ||
+  const stickyDecisions = pinDecisions && ((Boolean(compactOverlordChat) && !phoneChat) ||
     Boolean(hubPin && isHubPin(hubPin) && hubPin.lead?.agent.id === agent.id));
   const pinnedDecision = usePinnedDecision(agent.id, entries, pinDecisions && !stickyDecisions);
   const chatDecisions = useChatDecisions(agent.id, entries, true);
