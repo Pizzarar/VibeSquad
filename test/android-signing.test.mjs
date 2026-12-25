@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { checkCertPin, parseSignerSha256, signAndVerifyApk, verifyApkCert } from "../server/build-android.mjs";
+import { checkCertPin, DEFAULT_PIN_PATH, parseSignerSha256, signAndVerifyApk, verifyApkCert } from "../server/build-android.mjs";
 import { parseKeytoolSha256, rotateAndroidKeystore } from "../scripts/rotate-android-keystore.mjs";
 
 const SECRET = "s3cr3t-Pa55-xyz"; // gitleaks:allow fake keystore password fixture
@@ -114,6 +114,15 @@ describe("build-android cert pin", () => {
   test("default pin is the repo file src-tauri/android-cert.sha256", () => {
     const src = readFileSync(new URL("../server/build-android.mjs", import.meta.url), "utf8");
     assert.match(src, /"src-tauri", "android-cert\.sha256"/);
+  });
+  test("committed pin file is well formed, accepts its fingerprint without --pin-first, and rejects another", () => {
+    const raw = readFileSync(DEFAULT_PIN_PATH, "utf8");
+    assert.match(raw, /^[0-9a-f]{64}\n$/);
+    const pinned = raw.trim();
+    assert.equal(checkCertPin(pinned, { pinPath: DEFAULT_PIN_PATH, log: () => {} }).created, false);
+    const other = pinned === FP ? FP2 : FP;
+    assert.throws(() => checkCertPin(other, { pinPath: DEFAULT_PIN_PATH, log: () => {} }), /mismatch/);
+    assert.equal(readFileSync(DEFAULT_PIN_PATH, "utf8"), raw);
   });
   test("verifyApkCert (pre-signed path) checks the pin and strips VS_KS_PASS from env", () => {
     const pinPath = join(tmp(), "pin");
