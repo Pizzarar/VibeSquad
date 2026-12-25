@@ -498,12 +498,12 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   min-width: 44px;
   height: 44px;
   min-height: 44px;
-  padding: 0 13px 2px 11px;
+  padding: 0 12px;
   border: 0;
   border-radius: 0;
   border-image: none;
   background: none;
-  color: var(--mock-ink-btn);
+  color: var(--on-cyan-fill);
   font-size: 13px;
   font-weight: 700;
   line-height: 1;
@@ -513,11 +513,10 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   content: "";
   position: absolute;
   inset: 6px 0;
-  border-style: solid;
-  border-width: 0;
+  border: 0;
   border-radius: 0;
-  border-image: var(--mock-b1-img) 8 fill / 8px repeat;
-  image-rendering: pixelated;
+  border-image: none;
+  background: var(--cyan-fill);
   z-index: -1;
   pointer-events: none;
 }
@@ -525,20 +524,24 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   opacity: 1;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:hover:not(:disabled)::before {
-  border-image-source: var(--mock-b1-hover-img);
+  filter: brightness(1.08);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:focus-visible::before {
+  outline: 2px solid var(--violet);
+  outline-offset: 0;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:active:not(:disabled) {
   transform: translate(1px, 1px);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:active:not(:disabled)::before {
-  border-image-source: var(--mock-b1-active-img);
+  filter: brightness(0.94);
 }
 html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send {
   color: var(--on-cyan-fill);
 }
 html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send::before {
   border-image: none;
-  border: 1px solid var(--cyan-fill);
+  border: 0;
   background: var(--cyan-fill);
 }
 
@@ -548,7 +551,7 @@ html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit 
     padding-inline: 8px;
   }
   html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send {
-    padding-inline: 10px 12px;
+    padding-inline: 8px;
   }
 }
 

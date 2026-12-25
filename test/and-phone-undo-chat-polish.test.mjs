@@ -154,12 +154,29 @@ test("phone chat polish (idea-3743): spacing, accessible names, failed-send doub
           assert.ok(stopToSendNow >= 7.5, `${width}px: Stop to Send now gap too tight (${stopToSendNow.toFixed(1)}px)`);
           assert.ok(sendNowToQueue >= 7.5, `${width}px: Send now to Queue gap too tight (${sendNowToQueue.toFixed(1)}px)`);
           assert.ok(Math.abs(stopBox.y - sendNowBox.y) < 2 && Math.abs(sendNowBox.y - queueBox.y) < 2, `${width}px: busy buttons must share one row`);
+          assert.ok(Math.abs(stopBox.height - 44) < 1 && Math.abs(sendNowBox.height - 44) < 1 && Math.abs(queueBox.height - 44) < 1, `${width}px: busy buttons must all be 44px tall`);
+
+          // Visual fill (::before) of Queue must match Stop and Send now (no border-image shrink).
+          const visuals = await page.evaluate(() => {
+            const read = (sel) => {
+              const el = document.querySelector(`.phone-mock-chat ${sel}`);
+              if (!el) return null;
+              const cs = getComputedStyle(el, "::before");
+              return { top: cs.top, bottom: cs.bottom, height: cs.height, borderImageSource: cs.borderImageSource, borderWidth: cs.borderWidth };
+            };
+            return { stop: read(".composer-stop-btn"), sendNow: read(".composer-interrupt-btn"), queue: read(".btn.shell-v2-chat-send") };
+          });
+          assert.equal(visuals.queue.top, visuals.stop.top, `${width}px: Queue visual top matches Stop`);
+          assert.equal(visuals.queue.bottom, visuals.stop.bottom, `${width}px: Queue visual bottom matches Stop`);
+          assert.equal(visuals.queue.height, visuals.sendNow.height, `${width}px: Queue visual height matches Send now`);
+          assert.equal(visuals.queue.borderImageSource, "none", `${width}px: Queue must not shrink via border-image`);
+
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
           assert.ok(overflow <= 1, `${width}px: horizontal overflow ${overflow}px`);
 
           if (width === 390 && SHOTS_DIR) {
             mkdirSync(SHOTS_DIR, { recursive: true });
-            await frame.locator(".composer").screenshot({ path: path.join(SHOTS_DIR, "composer-390.png") });
+            await frame.locator(".composer").screenshot({ path: path.join(SHOTS_DIR, "busy-composer-390.png") });
           }
           await page.close();
         }
@@ -198,10 +215,16 @@ test("phone chat polish (idea-3743): spacing, accessible names, failed-send doub
         await failed.waitFor({ timeout: 5_000 });
         assert.equal(await frame.getByTestId("send-error").count(), 0, "no duplicate send-error banner");
 
-        // Draft is empty, staged image is cleared, and Send is disabled so Retry + Send cannot double-send.
+        // Draft is empty, staged image is cleared, placeholder hints Retry, and Send is disabled so Retry + Send cannot double-send.
         assert.equal(await ta.inputValue(), "", "failed phone send must not restore draft alongside Retry bubble");
+        assert.equal(await ta.getAttribute("placeholder"), "Message is in Retry above", "composer must hint that the failed message is in Retry above");
         assert.equal(await frame.locator(".composer-thumb").count(), 0, "failed phone send must clear staged image alongside Retry bubble");
         assert.equal(await sendBtn.isDisabled(), true, "Send button must be disabled when Retry bubble holds the message");
+
+        if (SHOTS_DIR) {
+          mkdirSync(SHOTS_DIR, { recursive: true });
+          await page.screenshot({ path: path.join(SHOTS_DIR, "failed-send-390.png") });
+        }
 
         const retryBtn = failed.getByRole("button", { name: "Retry", exact: true });
         const dismissBtn = failed.getByRole("button", { name: "Dismiss", exact: true });
@@ -221,7 +244,76 @@ test("phone chat polish (idea-3743): spacing, accessible names, failed-send doub
         assert.equal(inputPosts[1]?.clientMsgId, firstId, "Retry must reuse original clientMsgId");
         assert.equal(inputPosts[1]?.text, "Unique failed message");
         assert.ok(Array.isArray(inputPosts[1]?.images) && inputPosts[1].images.length === 1, "Retry must preserve image payload");
+        assert.notEqual(await ta.getAttribute("placeholder"), "Message is in Retry above", "placeholder hint must clear after Retry");
         await page.close();
+      });
+
+      await t.test("demo failed-send fixture (?demo=1&idle=1&demoFailSend=1): fails once then succeeds on Retry or clears on Dismiss", async () => {
+        const inputPosts = [];
+        const { page } = await openPage(makeOptions({
+          agents: [makeAgent("idle")],
+          onRequest: (req, url) => {
+            if (req.method() === "POST" && url.pathname.endsWith("/input")) {
+              inputPosts.push(url.pathname);
+              return { status: 500, json: { ok: false, error: "should not hit network in demo" } };
+            }
+            return null;
+          },
+        }));
+        await page.goto(`${baseUrl}/?team=vibesquad&demo=1&idle=1&demoFailSend=1`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
+        const frame = page.getByTestId("phone-mock-chat");
+        await frame.waitFor();
+
+        const ta = frame.locator("textarea");
+        const sendBtn = frame.locator(".shell-v2-chat-send");
+        await ta.fill("Demo fail once message");
+        await sendBtn.tap();
+
+        const failed = frame.getByTestId("tl-pending-failed");
+        await failed.waitFor({ timeout: 5_000 });
+        assert.equal(await frame.getByTestId("send-error").count(), 0, "demo failed bubble must suppress duplicate send-error banner");
+        assert.equal(await ta.inputValue(), "", "demo failed send must keep draft in Retry bubble");
+        assert.equal(await ta.getAttribute("placeholder"), "Message is in Retry above");
+        assert.equal(await sendBtn.isDisabled(), true);
+        assert.equal(inputPosts.length, 0, "demo failed send must not hit /input");
+
+        if (SHOTS_DIR) {
+          mkdirSync(SHOTS_DIR, { recursive: true });
+          await page.screenshot({ path: path.join(SHOTS_DIR, "demo-failed-390.png") });
+        }
+
+        // Retry succeeds in demo mode and removes the bubble without leaving Sending… stuck.
+        await failed.getByRole("button", { name: "Retry", exact: true }).tap();
+        await page.waitForTimeout(150);
+        assert.equal(await frame.getByTestId("tl-pending-failed").count(), 0);
+        assert.equal(await frame.getByTestId("tl-pending-pending").count(), 0);
+        assert.equal(await ta.getAttribute("placeholder"), "Steer Overlord");
+        assert.equal(inputPosts.length, 0, "demo Retry must not hit /input");
+
+        // Dismiss path also clears the failed bubble and placeholder hint.
+        await ta.fill("Demo dismiss message");
+        await sendBtn.tap();
+        await failed.waitFor({ timeout: 5_000 });
+        assert.equal(await ta.getAttribute("placeholder"), "Message is in Retry above");
+        await failed.getByRole("button", { name: "Dismiss", exact: true }).tap();
+        await page.waitForTimeout(100);
+        assert.equal(await frame.getByTestId("tl-pending-failed").count(), 0);
+        assert.equal(await ta.getAttribute("placeholder"), "Steer Overlord");
+        await page.close();
+
+        // Plain ?demo=1 (without demoFailSend) keeps no-op send behavior.
+        const plain = await openPage(makeOptions({ agents: [makeAgent("idle")] }));
+        await plain.page.goto(`${baseUrl}/?team=vibesquad&demo=1&idle=1`);
+        await plain.page.locator("#shell-v2-phone-tab-chat").tap();
+        const plainFrame = plain.page.getByTestId("phone-mock-chat");
+        await plainFrame.waitFor();
+        await plainFrame.locator("textarea").fill("Plain demo message");
+        await plainFrame.locator(".shell-v2-chat-send").tap();
+        await plain.page.waitForTimeout(150);
+        assert.equal(await plainFrame.getByTestId("tl-pending-failed").count(), 0);
+        assert.equal(await plainFrame.getByTestId("send-error").count(), 0);
+        await plain.page.close();
       });
 
       await t.test("dictation: interimResults enabled on phone, interim words flushed on tab switch and onend, late results ignored", async () => {

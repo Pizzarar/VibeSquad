@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, useContext } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, useContext } from "react";
 import { MockChatContext } from "./mockChat";
 import { appendSaid, useDictation } from "./useDictation";
 import type { PaseoAgent } from "./agentTypes";
 import { stopAgent, usePaseo } from "./paseo";
 import { vsListDirectory } from "./vsFiles";
 import { DEMO } from "./demoFlag";
+import { getPending, subscribePending } from "./pendingSend";
 import { workspaceIdForAgent } from "./workspaceLogic";
 import { addCtxSource, ctxGroupsFor, gitMenuItems, isCtxItem, laneMenuItems, useCtxSources, type CtxMenuItem } from "./contextSources";
 import { getTeams, isHubLaneId, useTeams } from "./teams";
@@ -272,6 +273,7 @@ export function Composer({
   const { agents, workspaces } = usePaseo();
   useTeams();
   const mock = useContext(MockChatContext);
+  const allPending = useSyncExternalStore(subscribePending, getPending);
   const draftNow = useRef(draft);
   draftNow.current = draft;
   const activeChat = mock?.active ?? true;
@@ -564,6 +566,9 @@ export function Composer({
   const queueWait = describeQueueWait(agent, queuedItems, { targetName });
   const sendTitle = composerSendTitle(agent, queuedItems, { targetName });
   const draftEmpty = !draft.trim() && !imgs.images.length && !atts.items.length && !ctx.items.length;
+  const hasFailedPhoneSend = Boolean(
+    phoneChat && compactOverlordChat && draftEmpty && !armed && allPending.some((p) => p.agentId === agent.id && p.state === "failed"),
+  );
   const interruptTitle = `Interrupt current turn and send (${sendKey === "ctrl-enter" ? "Ctrl+Shift+Enter" : "Ctrl+Enter"})`;
   const stop = () => stopAgent(agent.id).catch((e) => atts.setNotice(`Couldn't stop: ${e instanceof Error ? e.message : String(e)}`));
   // One Chat puts them before the model so Send always shares the model's line; the classic row keeps them after Send.
@@ -867,7 +872,7 @@ export function Composer({
           aria-keyshortcuts={compactOverlordChat ? (sendKey === "ctrl-enter" ? "Control+Enter Control+Shift+Enter" : "Enter Control+Enter") : undefined}
           placeholder={
             armed ? armed.placeholder : compactOverlordChat
-              ? `Steer ${compactTarget ?? "Overlord"}`
+              ? (hasFailedPhoneSend ? "Message is in Retry above" : `Steer ${compactTarget ?? "Overlord"}`)
               : phoneChat
                 ? `Message ${phoneTargetName(agent)}…`
                 : `Message ${composerTargetName(agent)}… (${sendKey === "ctrl-enter" ? "Ctrl+Enter to send, Ctrl+Shift+Enter to interrupt" : "Enter to send, Ctrl+Enter to interrupt"})`

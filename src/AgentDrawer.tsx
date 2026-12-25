@@ -17,7 +17,7 @@ import { getPaseoState, removeLocalAgent, sendMessage, updateAgent, upsertLocalA
 import { getPending } from "./pendingSend";
 import { runnerSpawn } from "./runnerBridge";
 import { vsListDirectory } from "./vsFiles";
-import { DEMO } from "./demoFlag";
+import { DEMO, isDemoFailSend } from "./demoFlag";
 import { getDraft, setDraft as setDraftByKey, useDraft } from "./drafts";
 import { isRemote } from "./remoteSession";
 import { createSendLock, guardedSend, restoredDraft } from "./sendGuard";
@@ -736,7 +736,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
 
     const switching = stagedSwitch && normalizeProviderId(stagedSwitch.provider) !== normalizeProviderId(agent.provider);
     const openHandoff = switching && !isBs && kindOf(agent) === "lead" ? onSuccessor : undefined;
-    const phoneBubbleOwner = Boolean(phoneChat && compactOverlordChat && !DEMO);
+    const phoneBubbleOwner = Boolean(phoneChat && compactOverlordChat && (!DEMO || isDemoFailSend()));
     const existingPendingIds = phoneBubbleOwner ? new Set(getPending().map((p) => p.id)) : null;
     let pendingBubble = false;
     const hasFailedBubble = () => Boolean(
