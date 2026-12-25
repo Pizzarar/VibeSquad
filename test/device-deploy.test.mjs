@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
-import { tryCreateLock } from "../runner/lock.mjs";
+import { readLock, tryCreateLock } from "../runner/lock.mjs";
 import {
   ANDROID_ACTIVITY,
   ANDROID_PACKAGE,
@@ -2417,5 +2417,509 @@ test("idea-3687: live legacy device-dev_*.lock refuses deploy as busy without de
     for (const c of children) {
       await waitExit(c);
     }
+  }
+});
+
+// ---- idea-3696 & idea-3698 regression tests ----
+
+function makeGate() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test("idea-3696: reserving job is visible via GET /deploy and GET by id, cancels cleanly, allows immediate restart while gate is closed, and unwind leaves newer job intact", async () => {
+  const repo = makeGitRepo("repo-3696-reserve-cancel");
+  const { home, scratchRoot } = makeSandbox("sb-3696-reserve-cancel");
+  let buildCalls = 0;
+  let installCalls = 0;
+  let shellCalls = 0;
+
+  const listEntered = makeGate();
+  const listGate = makeGate();
+  let blockList = true;
+
+  const build2Entered = makeGate();
+  const build2Gate = makeGate();
+
+  const rawSerial = "SER-3696-SECRET";
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: rawSerial, state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async listDevices() {
+      if (blockList) {
+        blockList = false;
+        listEntered.resolve();
+        await listGate.promise;
+      }
+      return [{ id: ID, serial: rawSerial, state: "device", kind: "emulator" }];
+    },
+    async install(...args) {
+      installCalls++;
+      return baseHost.install(...args);
+    },
+    async shell(...args) {
+      shellCalls++;
+      return baseHost.shell(...args);
+    },
+  };
+
+  repo.g("branch", "feature-next");
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        buildCalls++;
+        build2Entered.resolve();
+        await build2Gate.promise;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3696-reserve-cancel", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const start1P = api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  let start2P;
+  try {
+    await listEntered.promise;
+
+    // 1. Discover jobId strictly from GET /deploy (never from the lock file)
+    const statusDuring = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(statusDuring.status, 200);
+    assert.equal(statusDuring.body.busy, true);
+    assert.equal(statusDuring.body.otherServer, undefined);
+    const job1 = statusDuring.body.job;
+    assert.ok(job1?.jobId, `expected reserving job on GET /deploy, got ${JSON.stringify(statusDuring.body)}`);
+    assert.equal(job1.ref, "main");
+    assert.equal(job1.target, null);
+    assert.ok(job1.startedAt);
+    assert.equal(job1.phase, "queued");
+    const statusText = JSON.stringify(statusDuring.body);
+    assert.equal(statusText.includes(rawSerial), false, "raw serial must not leak");
+    assert.equal(statusText.includes(devKey), false, "deviceKey must not leak");
+    assert.equal(statusText.includes(home), false, "home path must not leak");
+
+    // GET by that jobId returns the same reserving job
+    const byIdDuring = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${job1.jobId}`, { headers: LOCAL });
+    assert.equal(byIdDuring.status, 200);
+    assert.equal(byIdDuring.body.job?.jobId, job1.jobId);
+    assert.equal(byIdDuring.body.job?.phase, "queued");
+    assert.equal(byIdDuring.body.job?.ref, "main");
+    assert.equal(JSON.stringify(byIdDuring.body).includes(devKey), false);
+    assert.equal(JSON.stringify(byIdDuring.body).includes(rawSerial), false);
+
+    // 2. Wrong jobId -> 409 JOB_MISMATCH, reservation and lock untouched
+    const wrong = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: "dep_staleold01" },
+    });
+    assert.equal(wrong.status, 409);
+    assert.equal(wrong.body.code, "JOB_MISMATCH");
+    assert.equal(wrong.body.job?.jobId, job1.jobId);
+    assert.equal(readLock(lockPath)?.jobId, job1.jobId);
+
+    // 3. Matching jobId -> 200 with cancelled job
+    const cancel1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1.jobId },
+    });
+    assert.equal(cancel1.status, 200);
+    assert.equal(cancel1.body.job?.jobId, job1.jobId);
+    assert.equal(cancel1.body.job?.phase, "cancelled");
+    assert.equal(cancel1.body.job?.code, "CANCELLED");
+    assert.equal(existsSync(lockPath), false, "slot lock must be released immediately after reserving cancel");
+
+    // Repeat cancel while idle matches finished-job behavior: 409 NO_ACTIVE_DEPLOY with cancelled job
+    const repeatIdle = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1.jobId },
+    });
+    assert.equal(repeatIdle.status, 409);
+    assert.equal(repeatIdle.body.code, "NO_ACTIVE_DEPLOY");
+    assert.equal(repeatIdle.body.job?.jobId, job1.jobId);
+    assert.equal(repeatIdle.body.job?.phase, "cancelled");
+
+    // 4. Start a NEW build immediately while the first listDevices gate is still CLOSED
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "feature-next" } });
+    assert.equal(start2.status, 202, `expected immediate restart to succeed, got ${start2.status} ${JSON.stringify(start2.body)}`);
+    const job2 = start2.body.job;
+    assert.notEqual(job2.jobId, job1.jobId);
+    await build2Entered.promise;
+
+    // Repeat cancel of job1 while job2 is live returns 409 JOB_MISMATCH pointing at job2
+    const repeatDuringJob2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1.jobId },
+    });
+    assert.equal(repeatDuringJob2.status, 409);
+    assert.equal(repeatDuringJob2.body.code, "JOB_MISMATCH");
+    assert.equal(repeatDuringJob2.body.job?.jobId, job2.jobId);
+
+    const lockBeforeUnwind = readLock(lockPath);
+    assert.equal(lockBeforeUnwind?.jobId, job2.jobId);
+    const rec2BeforeUnwind = JSON.parse(readFileSync(deployStateFile("repo-3696-reserve-cancel", job2.jobId, home), "utf8"));
+
+    // Now open the first listDevices gate
+    listGate.resolve();
+    const start1Res = await start1P;
+    assert.equal(start1Res.status, 409, `original start must answer 409 CANCELLED, got ${start1Res.status} ${JSON.stringify(start1Res.body)}`);
+    assert.equal(start1Res.body.code, "CANCELLED");
+
+    // Newer job's lock file, token, and record must be completely untouched
+    const lockAfterUnwind = readLock(lockPath);
+    assert.equal(lockAfterUnwind?.jobId, job2.jobId);
+    assert.equal(lockAfterUnwind?.token, lockBeforeUnwind.token);
+    const rec2AfterUnwind = JSON.parse(readFileSync(deployStateFile("repo-3696-reserve-cancel", job2.jobId, home), "utf8"));
+    assert.equal(rec2AfterUnwind.jobId, rec2BeforeUnwind.jobId);
+    assert.equal(rec2AfterUnwind.phase, rec2BeforeUnwind.phase);
+    const statusAfterUnwind = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(statusAfterUnwind.body.job?.jobId, job2.jobId);
+    assert.equal(statusAfterUnwind.body.job?.phase, "building");
+
+    // Finish deploy 2
+    build2Gate.resolve();
+    start2P = routes.deploy.waitForDeploy(ID);
+    const done2 = await start2P;
+    assert.equal(done2.jobId, job2.jobId);
+    assert.equal(done2.phase, "done");
+    assert.equal(buildCalls, 1);
+    assert.equal(installCalls, 1);
+    assert.equal(shellCalls, 1);
+  } finally {
+    listGate.resolve();
+    build2Gate.resolve();
+    await Promise.allSettled([start1P, start2P].filter(Boolean));
+  }
+});
+
+test("idea-3696: listDevices throwing after cancel while reserving answers 409 CANCELLED and leaves newer job intact", async () => {
+  const repo = makeGitRepo("repo-3696-throw-after-cancel");
+  const { home, scratchRoot } = makeSandbox("sb-3696-throw-after-cancel");
+  let buildCalls = 0;
+  let installCalls = 0;
+  const listEntered = makeGate();
+  const listGate = makeGate();
+  const build2Entered = makeGate();
+  const build2Gate = makeGate();
+  let blockList = true;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: ID, state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async listDevices() {
+      if (blockList) {
+        blockList = false;
+        listEntered.resolve();
+        await listGate.promise;
+      }
+      return [{ id: ID, serial: ID, state: "device", kind: "emulator" }];
+    },
+    async install(...args) {
+      installCalls++;
+      return baseHost.install(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        buildCalls++;
+        build2Entered.resolve();
+        await build2Gate.promise;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const lockPath = join(deployStateDir("repo-3696-throw-after-cancel", home), `device-${devKey}.lock`);
+
+  const start1P = api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  try {
+    await listEntered.promise;
+    const status1 = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    const job1Id = status1.body.job?.jobId;
+    assert.ok(job1Id, "expected reserving jobId from GET /deploy");
+
+    const cancel1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1Id },
+    });
+    assert.equal(cancel1.status, 200);
+    assert.equal(cancel1.body.job?.phase, "cancelled");
+
+    const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(start2.status, 202);
+    const job2Id = start2.body.job.jobId;
+    await build2Entered.promise;
+    const lock2Before = readLock(lockPath);
+    assert.equal(lock2Before?.jobId, job2Id);
+
+    // Reject listDevices AFTER the cancel
+    listGate.reject(new Error("adb crashed after cancel"));
+    const start1Res = await start1P;
+    assert.equal(start1Res.status, 409, `expected 409 CANCELLED, got ${start1Res.status} ${JSON.stringify(start1Res.body)}`);
+    assert.equal(start1Res.body.code, "CANCELLED");
+
+    const lock2After = readLock(lockPath);
+    assert.equal(lock2After?.jobId, job2Id);
+    assert.equal(lock2After?.token, lock2Before.token);
+
+    build2Gate.resolve();
+    const done2 = await routes.deploy.waitForDeploy(ID);
+    assert.equal(done2.jobId, job2Id);
+    assert.equal(done2.phase, "done");
+    assert.equal(buildCalls, 1);
+    assert.equal(installCalls, 1);
+  } finally {
+    listGate.resolve();
+    build2Gate.resolve();
+    await Promise.allSettled([start1P]);
+  }
+});
+
+test("idea-3696: two manager instances on same phone stay serialized through reserving cancel and late unwind", async () => {
+  const repo = makeGitRepo("repo-3696-two-managers");
+  const { home, scratchRoot } = makeSandbox("sb-3696-two-managers");
+  let installCalls = 0;
+  let buildCalls = 0;
+
+  const listEntered = makeGate();
+  const listGate = makeGate();
+  const build2Entered = makeGate();
+  const build2Gate = makeGate();
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: "SER-3696-TWO", state: "device", kind: "emulator" }],
+  });
+  const gatedHostA = {
+    ...baseHost,
+    async listDevices() {
+      listEntered.resolve();
+      await listGate.promise;
+      return [{ id: ID, serial: "SER-3696-TWO", state: "device", kind: "emulator" }];
+    },
+    async install(...args) {
+      installCalls++;
+      return baseHost.install(...args);
+    },
+  };
+  const hostB = {
+    ...baseHost,
+    async install(...args) {
+      installCalls++;
+      return baseHost.install(...args);
+    },
+  };
+
+  const mgrA = createDeviceDeployManager({
+    repoRoot: repo.dir,
+    home,
+    scratchRoot,
+    builder: async ({ outDir, target, sha }) => {
+      buildCalls++;
+      const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+      writeFileSync(p, `APK:${sha}`);
+      return p;
+    },
+  });
+  const mgrB = createDeviceDeployManager({
+    repoRoot: repo.dir,
+    home,
+    scratchRoot,
+    builder: async ({ outDir, target, sha }) => {
+      buildCalls++;
+      build2Entered.resolve();
+      await build2Gate.promise;
+      const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+      writeFileSync(p, `APK:${sha}`);
+      return p;
+    },
+  });
+
+  mgrA.rememberDeviceKey(ID, gatedHostA);
+  mgrB.rememberDeviceKey(ID, hostB);
+  const devKey = baseHost.deviceKey(ID);
+  const lockPath = join(deployStateDir("repo-3696-two-managers", home), `device-${devKey}.lock`);
+
+  const startAP = mgrA.startDeploy({ host: gatedHostA, deviceId: ID, ref: "main" });
+  startAP.catch(() => {});
+  try {
+    await listEntered.promise;
+    const statusA = mgrA.getDeployStatus(ID, { host: gatedHostA });
+    assert.ok(statusA.job?.jobId, "mgrA must expose reserving job via getDeployStatus");
+
+    // Second manager is strictly blocked while mgrA holds the reservation lock
+    await assert.rejects(
+      () => mgrB.startDeploy({ host: hostB, deviceId: ID, ref: "main" }),
+      (e) => e instanceof DeployError && e.status === 409 && e.code === "DEPLOY_BUSY",
+    );
+
+    // Cancel on mgrA releases the lock immediately
+    const cancelledA = await mgrA.cancelDeploy(ID, statusA.job.jobId, { host: gatedHostA });
+    assert.equal(cancelledA.phase, "cancelled");
+    assert.equal(existsSync(lockPath), false);
+
+    // mgrB starts immediately while mgrA's listDevices gate is still closed
+    const jobB = await mgrB.startDeploy({ host: hostB, deviceId: ID, ref: "main" });
+    await build2Entered.promise;
+    const lockB = readLock(lockPath);
+    assert.equal(lockB?.jobId, jobB.jobId);
+
+    // Unwind mgrA -> rejects 409 CANCELLED and never deletes mgrB's lock or record
+    listGate.resolve();
+    await assert.rejects(
+      () => startAP,
+      (e) => e instanceof DeployError && e.status === 409 && e.code === "CANCELLED",
+    );
+    const lockBAfter = readLock(lockPath);
+    assert.equal(lockBAfter?.jobId, jobB.jobId);
+    assert.equal(lockBAfter?.token, lockB.token);
+    const recB = JSON.parse(readFileSync(deployStateFile("repo-3696-two-managers", jobB.jobId, home), "utf8"));
+    assert.equal(recB.jobId, jobB.jobId);
+    assert.equal(recB.phase, "building");
+
+    build2Gate.resolve();
+    const doneB = await mgrB.waitForDeploy(ID);
+    assert.equal(doneB.jobId, jobB.jobId);
+    assert.equal(doneB.phase, "done");
+    assert.equal(buildCalls, 1);
+    assert.equal(installCalls, 1);
+  } finally {
+    listGate.resolve();
+    build2Gate.resolve();
+    await Promise.allSettled([startAP]);
+  }
+});
+
+test("idea-3698: empty device-dev_*.lock stops blocking after 1s grace without deletion; legacy lock leaks no ref, deviceId, or jobId on cancel or GET-by-id", async () => {
+  const repo = makeGitRepo("repo-3698-legacy");
+  const { home, scratchRoot } = makeSandbox("sb-3698-legacy");
+  const { routes, port, host } = await startServer({
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, host);
+  const stateDir = deployStateDir("repo-3698-legacy", home);
+  mkdirSync(stateDir, { recursive: true });
+
+  // 1. Empty device-dev_*.lock blocks while fresh, stops blocking after its 1s grace, and remains on disk
+  const emptyLegacyPath = join(stateDir, "device-dev_emptygrace01.lock");
+  writeFileSync(emptyLegacyPath, "");
+  const busyFresh = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  assert.equal(busyFresh.status, 409);
+  assert.equal(busyFresh.body.code, "DEPLOY_BUSY");
+  assert.equal(busyFresh.body.otherServer, true);
+
+  const pastGrace = (Date.now() - 1500) / 1000;
+  utimesSync(emptyLegacyPath, pastGrace, pastGrace);
+  const okAfterGrace = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  assert.equal(okAfterGrace.status, 202);
+  assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+  assert.equal(existsSync(emptyLegacyPath), true, "aged empty legacy lock must remain on disk");
+
+  // 2. Live legacy lock + legacy disk record leak no ref, deviceId, or jobId on cancel or GET-by-id
+  const livePeer = spawnSleeper();
+  const waitExit = (child) => (child.exitCode !== null || child.signalCode !== null
+    ? Promise.resolve()
+    : new Promise((r) => child.once("exit", () => r())));
+  try {
+    const sentinelRef = "legacy-secret-ref-3698";
+    const sentinelDevId = "dev_legacysentinel1";
+    const sentinelJobId = "dep_legacysentinel1";
+    const legacyLockPath = join(stateDir, `device-${sentinelDevId}.lock`);
+    writeFileSync(legacyLockPath, JSON.stringify({
+      pid: livePeer.pid,
+      startedAt: Date.now(),
+      token: "legacy-tok-3698",
+      processStart: processStart(livePeer.pid),
+      jobId: sentinelJobId,
+      deviceId: sentinelDevId,
+    }));
+    writeFileSync(join(stateDir, `${sentinelJobId}.json`), JSON.stringify({
+      jobId: sentinelJobId,
+      deviceId: sentinelDevId,
+      project: "repo-3698-legacy",
+      ref: sentinelRef,
+      slug: sentinelRef,
+      sha: repo.sha,
+      target: "x86_64",
+      phase: "building",
+      reusedApk: false,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      finishedAt: null,
+      code: null,
+      error: null,
+      serverPid: livePeer.pid,
+      serverProcessStart: processStart(livePeer.pid),
+    }));
+
+    const cancelResp = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: sentinelJobId },
+    });
+    assert.equal(cancelResp.status, 409);
+    assert.equal(cancelResp.body.code, "DEPLOY_BUSY");
+    assert.equal(cancelResp.body.otherServer, true);
+    const cancelText = JSON.stringify(cancelResp.body);
+    assert.equal(cancelText.includes(sentinelRef), false, "cancel must not leak legacy ref");
+    assert.equal(cancelText.includes(sentinelDevId), false, "cancel must not leak legacy deviceId");
+    assert.equal(cancelText.includes(sentinelJobId), false, "cancel must not leak legacy jobId");
+
+    const getByIdResp = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${sentinelJobId}`, { headers: LOCAL });
+    assert.equal(getByIdResp.status, 404);
+    assert.equal(getByIdResp.body.code, "NOT_FOUND");
+    const getByIdText = JSON.stringify(getByIdResp.body);
+    assert.equal(getByIdText.includes(sentinelRef), false, "GET-by-id must not leak legacy ref");
+    assert.equal(getByIdText.includes(sentinelDevId), false, "GET-by-id must not leak legacy deviceId");
+    assert.equal(getByIdText.includes(sentinelJobId), false, "GET-by-id must not leak legacy jobId");
+
+    const getQueryResp = await api(port, "GET", `/__vibesquad/device/${ID}/deploy?jobId=${sentinelJobId}`, { headers: LOCAL });
+    assert.equal(getQueryResp.status, 404);
+    assert.equal(getQueryResp.body.code, "NOT_FOUND");
+    const getQueryText = JSON.stringify(getQueryResp.body);
+    assert.equal(getQueryText.includes(sentinelRef), false, "GET ?jobId must not leak legacy ref");
+    assert.equal(getQueryText.includes(sentinelDevId), false, "GET ?jobId must not leak legacy deviceId");
+    assert.equal(getQueryText.includes(sentinelJobId), false, "GET ?jobId must not leak legacy jobId");
+  } finally {
+    try { livePeer.kill("SIGKILL"); } catch {}
+    await waitExit(livePeer);
   }
 });

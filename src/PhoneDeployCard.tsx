@@ -830,6 +830,88 @@ export function PhoneDeployCard(props: {
     return () => window.clearInterval(id);
   }, [pollingActive]);
 
+  // If POST /deploy stays pending while the server is still reserving the phone (e.g. slow listDevices),
+  // probe GET /deploy so the pane shows the reserving job and a working Cancel button.
+  useEffect(() => {
+    if (!submitting || (job && isActiveDeployPhase(job.phase)) || otherServerBusy || !isVisible || !isValidDeviceId(deviceId)) {
+      return;
+    }
+    const targetDeviceId = deviceId;
+    const seq = requestSeqRef.current;
+    let cancelled = false;
+    let timerId: number | null = null;
+    let probeCtl: AbortController | null = null;
+
+    const schedule = (delayMs: number) => {
+      if (cancelled || !mountedRef.current) return;
+      timerId = window.setTimeout(() => void probeOnce(), delayMs);
+    };
+
+    const probeOnce = async () => {
+      if (
+        cancelled ||
+        !mountedRef.current ||
+        !submittingRef.current ||
+        (jobRef.current && isActiveDeployPhase(jobRef.current.phase)) ||
+        deviceIdRef.current !== targetDeviceId ||
+        requestSeqRef.current !== seq
+      ) {
+        return;
+      }
+      const ctl = new AbortController();
+      probeCtl = ctl;
+      try {
+        const resp = await fetchJson(
+          `${DEVICE_API_PREFIX}/${encodeURIComponent(targetDeviceId)}/deploy`,
+          { method: "GET", signal: ctl.signal },
+        );
+        if (cancelled || !mountedRef.current || ctl.signal.aborted) return;
+        if (!submittingRef.current || (jobRef.current && isActiveDeployPhase(jobRef.current.phase))) return;
+        if (
+          !shouldAcceptDeployResponse({
+            responseDeviceId: targetDeviceId,
+            currentDeviceId: deviceIdRef.current,
+            requestSeq: seq,
+            currentSeq: requestSeqRef.current,
+          })
+        ) {
+          return;
+        }
+        if (resp.ok) {
+          const parsed = parseDeployStatusResponse(resp.body);
+          if (
+            parsed?.job &&
+            !parsed.otherServer &&
+            isActiveDeployPhase(parsed.job.phase) &&
+            shouldAcceptDeployResponse({
+              responseDeviceId: targetDeviceId,
+              currentDeviceId: deviceIdRef.current,
+              requestSeq: seq,
+              currentSeq: requestSeqRef.current,
+              job: parsed.job,
+            })
+          ) {
+            setJob(parsed.job);
+            setNowMs(Date.now());
+            return;
+          }
+        }
+      } catch {
+        // Ignore transient probe errors; the pending POST /deploy remains authoritative.
+      } finally {
+        if (probeCtl === ctl) probeCtl = null;
+      }
+      schedule(500);
+    };
+
+    schedule(200);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      probeCtl?.abort();
+    };
+  }, [submitting, job, otherServerBusy, isVisible, deviceId]);
+
   const jobIsActive = job !== null && isActiveDeployPhase(job.phase);
 
   // Track user-initiated scrolls on the active scroller while a job is running so we never yank them back on completion.
@@ -1056,7 +1138,19 @@ export function PhoneDeployCard(props: {
         ) {
           setOtherServerBusy(false);
           setOtherServerBusyNotice(null);
-          setJob(parsed.job);
+          const startedJob = parsed.job;
+          setJob((prev) => {
+            if (
+              prev &&
+              prev.jobId === startedJob.jobId &&
+              isActiveDeployPhase(prev.phase) &&
+              prev.phase !== "queued" &&
+              startedJob.phase === "queued"
+            ) {
+              return prev;
+            }
+            return startedJob;
+          });
           setBusyConflictRef(null);
           setRequestError(null);
           setNowMs(Date.now());
@@ -1143,9 +1237,11 @@ export function PhoneDeployCard(props: {
         setRequestError(describeDeployFailure({ code: "HOST_ERROR", error: "Could not reach the VibeSquad server." }));
       }
     } finally {
-      if (actionAbortRef.current === ctl) actionAbortRef.current = null;
-      submittingRef.current = false;
-      if (mountedRef.current) setSubmitting(false);
+      if (actionAbortRef.current === ctl) {
+        actionAbortRef.current = null;
+        submittingRef.current = false;
+        if (mountedRef.current) setSubmitting(false);
+      }
     }
   };
 
@@ -1164,11 +1260,15 @@ export function PhoneDeployCard(props: {
     setCancelError(null);
     const targetDeviceId = deviceId;
     const requestedJobId = job.jobId;
-    // Invalidate any in-flight poll started before Cancel so a late response cannot flash back to building.
+    // Invalidate any in-flight poll or reserving start started before Cancel so a late response cannot flash back or show a second error.
     const seq = ++requestSeqRef.current;
     clearInitRetryTimer();
     pollAbortRef.current?.abort();
     actionAbortRef.current?.abort();
+    if (submittingRef.current) {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
     const ctl = new AbortController();
     actionAbortRef.current = ctl;
 
@@ -1288,9 +1388,11 @@ export function PhoneDeployCard(props: {
       setCancelError(describeCancelFailure({ code: "HOST_ERROR", error: "Cancel request failed." }));
       setPollRestartTick((t) => t + 1);
     } finally {
-      if (actionAbortRef.current === ctl) actionAbortRef.current = null;
-      cancellingRef.current = false;
-      if (mountedRef.current) setCancelling(false);
+      if (actionAbortRef.current === ctl) {
+        actionAbortRef.current = null;
+        cancellingRef.current = false;
+        if (mountedRef.current) setCancelling(false);
+      }
     }
   };
 
