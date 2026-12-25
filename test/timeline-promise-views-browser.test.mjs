@@ -2014,3 +2014,217 @@ test("Map becomes interactive again after drawer closes, resizes, or switches vi
     await context.close();
   });
 });
+
+test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts fit or scroll cleanly at 1280x620", { skip, timeout: 120_000 }, async (t) => {
+  const realPayload = loadRealUiPromisePayload();
+
+  const waitForSettle = (page) =>
+    page.evaluate(
+      () => new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 220)),
+    );
+
+  const inspectMapAndConnectors = (page) =>
+    page.evaluate(() => {
+      const sc = document.querySelector(".pv-map-scroll");
+      const canvas = document.querySelector(".pv-map-canvas");
+      const svg = document.querySelector(".pv-map-lines");
+      const promiseCard = document.querySelector("[data-pv-promise-card]");
+      if (!sc || !canvas || !svg || !promiseCard) {
+        return { error: "missing map elements" };
+      }
+      const cRect = canvas.getBoundingClientRect();
+      const sRect = svg.getBoundingClientRect();
+      const scRect = sc.getBoundingClientRect();
+      const rel = (el) => {
+        const r = el.getBoundingClientRect();
+        return {
+          left: r.left - cRect.left,
+          right: r.right - cRect.left,
+          top: r.top - cRect.top,
+          bottom: r.bottom - cRect.top,
+          cy: r.top - cRect.top + r.height / 2,
+        };
+      };
+      const parseOrthogonal = (d) => {
+        const m = /^M\s+([-\d.]+)\s+([-\d.]+)\s+H\s+([-\d.]+)\s+V\s+([-\d.]+)\s+H\s+([-\d.]+)$/.exec(d.trim());
+        if (!m) return null;
+        return { x0: Number(m[1]), y0: Number(m[2]), midX: Number(m[3]), y1: Number(m[4]), x1: Number(m[5]) };
+      };
+
+      const pBox = rel(promiseCard);
+      const expected = [];
+      const groupSections = [...canvas.querySelectorAll(".pv-group-row")];
+      for (const sec of groupSections) {
+        const gEl = sec.querySelector("[data-pv-group-box]");
+        if (!gEl) continue;
+        const gid = gEl.getAttribute("data-pv-group-box") ?? "";
+        const gBox = rel(gEl);
+        expected.push({ label: `p->${gid}`, x0: pBox.right, y0: pBox.cy, x1: gBox.left, y1: gBox.cy });
+        for (const ptEl of sec.querySelectorAll("[data-pv-part-card]")) {
+          const pid = ptEl.getAttribute("data-pv-part-card") ?? "";
+          const ptBox = rel(ptEl);
+          expected.push({ label: `g:${gid}->${pid}`, x0: gBox.right, y0: gBox.cy, x1: ptBox.left, y1: ptBox.cy });
+        }
+      }
+
+      const pathEls = [...svg.querySelectorAll("path")];
+      const connectorMismatches = [];
+      if (pathEls.length !== expected.length) {
+        connectorMismatches.push(`path count ${pathEls.length} !== expected ${expected.length}`);
+      } else {
+        for (let i = 0; i < expected.length; i += 1) {
+          const parsed = parseOrthogonal(pathEls[i].getAttribute("d") ?? "");
+          const exp = expected[i];
+          if (!parsed) {
+            connectorMismatches.push(`${exp.label}: unparseable path d=${pathEls[i].getAttribute("d")}`);
+            continue;
+          }
+          const dx0 = Math.abs(parsed.x0 - exp.x0);
+          const dy0 = Math.abs(parsed.y0 - exp.y0);
+          const dx1 = Math.abs(parsed.x1 - exp.x1);
+          const dy1 = Math.abs(parsed.y1 - exp.y1);
+          if (dx0 > 2 || dy0 > 2 || dx1 > 2 || dy1 > 2) {
+            connectorMismatches.push(
+              `${exp.label}: delta=(${dx0.toFixed(1)},${dy0.toFixed(1)})->(${dx1.toFixed(1)},${dy1.toFixed(1)})`,
+            );
+          }
+        }
+      }
+
+      const partCards = [...canvas.querySelectorAll("[data-pv-part-card]")].map((el) => ({
+        id: el.getAttribute("data-pv-part-card") ?? "",
+        rect: el.getBoundingClientRect(),
+      }));
+      const overlaps = [];
+      for (let i = 0; i < partCards.length; i += 1) {
+        for (let j = i + 1; j < partCards.length; j += 1) {
+          const a = partCards[i].rect;
+          const b = partCards[j].rect;
+          if (a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5) {
+            overlaps.push(`${partCards[i].id}<->${partCards[j].id}`);
+          }
+        }
+      }
+
+      const smallFonts = [];
+      for (const sel of [".pv-eyebrow", ".pv-kpi-sub", ".pv-promise-card-detail", ".pv-group-title", ".pv-group-status", ".pv-part-name", ".pv-part-status"]) {
+        for (const el of canvas.querySelectorAll(sel)) {
+          const fs = parseFloat(getComputedStyle(el).fontSize);
+          if (fs < 11) smallFonts.push(`${sel}:${fs}px`);
+        }
+      }
+
+      const cutOff = partCards
+        .filter(({ rect }) => rect.top < scRect.top - 1 || rect.bottom > scRect.bottom + 1 || rect.left < scRect.left - 1 || rect.right > scRect.right + 1)
+        .map(({ id }) => id);
+
+      return {
+        client: [sc.clientWidth, sc.clientHeight],
+        scroll: [sc.scrollWidth, sc.scrollHeight],
+        overflowX: sc.scrollWidth - sc.clientWidth,
+        overflowY: sc.scrollHeight - sc.clientHeight,
+        svgAttr: [Number(svg.getAttribute("width") ?? 0), Number(svg.getAttribute("height") ?? 0)],
+        svgOriginDelta: [Math.abs(sRect.left - cRect.left), Math.abs(sRect.top - cRect.top)],
+        partsCount: partCards.length,
+        pathCount: pathEls.length,
+        connectorMismatches,
+        overlaps,
+        smallFonts,
+        cutOff,
+      };
+    });
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+
+    // (a) + (c): Shrink from 2560x1300 to 1440x900 and from 1440x900 to 1100x700
+    for (const seq of [
+      { from: { width: 2560, height: 1300 }, to: { width: 1440, height: 900 } },
+      { from: { width: 1440, height: 900 }, to: { width: 1100, height: 700 } },
+    ]) {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: seq.from, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+      const before = await inspectMapAndConnectors(page);
+      assert.equal(before.error, undefined, before.error);
+
+      await page.setViewportSize(seq.to);
+      await waitForSettle(page);
+      const after = await inspectMapAndConnectors(page);
+      assert.equal(after.error, undefined, after.error);
+
+      const label = `${seq.from.width}x${seq.from.height} -> ${seq.to.width}x${seq.to.height}`;
+      assert.ok(after.overflowX <= 1, `${label}: overflowX=${after.overflowX}px (scroll=${after.scroll[0]}, client=${after.client[0]}, svg=${after.svgAttr[0]})`);
+      assert.ok(after.overflowY <= 1, `${label}: overflowY=${after.overflowY}px (scroll=${after.scroll[1]}, client=${after.client[1]}, svg=${after.svgAttr[1]})`);
+      assert.ok(after.svgAttr[0] < before.svgAttr[0], `${label}: svg width did not shrink (${before.svgAttr[0]} -> ${after.svgAttr[0]})`);
+      assert.ok(after.svgAttr[1] < before.svgAttr[1], `${label}: svg height did not shrink (${before.svgAttr[1]} -> ${after.svgAttr[1]})`);
+      assert.ok(after.svgOriginDelta[0] <= 1 && after.svgOriginDelta[1] <= 1, `${label}: svg origin shifted ${JSON.stringify(after.svgOriginDelta)}`);
+      assert.deepEqual(after.connectorMismatches, [], `${label}: connector mismatches: ${after.connectorMismatches.join("; ")}`);
+      assert.deepEqual(after.overlaps, [], `${label}: overlapping part cards: ${after.overlaps.join(", ")}`);
+      assert.deepEqual(after.cutOff, [], `${label}: cut off part cards: ${after.cutOff.join(", ")}`);
+      await context.close();
+    }
+
+    // (b) Fresh 1280x620 with 15 parts (single promise): all 15 parts fit without scrolling or clipping
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+      const metrics = await inspectMapAndConnectors(page);
+      assert.equal(metrics.error, undefined, metrics.error);
+      assert.equal(metrics.partsCount, 15, `Expected 15 parts at 1280x620, got ${metrics.partsCount}`);
+      assert.ok(metrics.overflowX <= 1, `1280x620: overflowX=${metrics.overflowX}px`);
+      assert.ok(metrics.overflowY <= 1, `1280x620: overflowY=${metrics.overflowY}px (scroll=${metrics.scroll[1]}, client=${metrics.client[1]}, cutOff=${metrics.cutOff.join(",")})`);
+      assert.deepEqual(metrics.cutOff, [], `1280x620: clipped parts: ${metrics.cutOff.join(", ")}`);
+      assert.deepEqual(metrics.overlaps, [], `1280x620: overlapping parts: ${metrics.overlaps.join(", ")}`);
+      assert.deepEqual(metrics.smallFonts, [], `1280x620: fonts below 11px: ${metrics.smallFonts.join(", ")}`);
+      assert.deepEqual(metrics.connectorMismatches, [], `1280x620: connector mismatches: ${metrics.connectorMismatches.join("; ")}`);
+      await context.close();
+    }
+
+    // (b2) Fresh 1280x620 with Other promises bar shown: if it must scroll, every row is reachable inside .pv-map-scroll
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: makeDemoPromisesPayload() })),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+      const count = await page.locator("[data-pv-part-card]").count();
+      assert.equal(count, 15);
+      const overflowX = await page.evaluate(() => {
+        const sc = document.querySelector(".pv-map-scroll");
+        return sc ? sc.scrollWidth - sc.clientWidth : 999;
+      });
+      assert.ok(overflowX <= 1, `1280x620 with Other promises: overflowX=${overflowX}px`);
+
+      const unreachable = [];
+      for (let i = 0; i < count; i += 1) {
+        const card = page.locator("[data-pv-part-card]").nth(i);
+        await card.scrollIntoViewIfNeeded();
+        const ok = await card.evaluate((el) => {
+          const sc = document.querySelector(".pv-map-scroll");
+          if (!sc) return false;
+          const sr = sc.getBoundingClientRect();
+          const r = el.getBoundingClientRect();
+          return r.top >= sr.top - 1 && r.bottom <= sr.bottom + 1 && r.left >= sr.left - 1 && r.right <= sr.right + 1;
+        });
+        if (!ok) unreachable.push(await card.getAttribute("data-pv-part-card"));
+      }
+      assert.deepEqual(unreachable, [], `1280x620 with Other promises: unreachable parts: ${unreachable.join(", ")}`);
+      await context.close();
+    }
+  });
+});
