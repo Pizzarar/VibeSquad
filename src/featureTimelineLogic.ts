@@ -111,10 +111,27 @@ const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const low = (v: string) => v.toLowerCase();
 const sameStr = (a?: string | null, b?: string | null) => typeof a === "string" && typeof b === "string" && low(a) === low(b);
 
+const titleKeyCache = new Map<string, string>();
 /** Feature names that differ only in case, spacing, punctuation or an article are the same feature. */
-export const titleKey = (name: string) => low(name).replace(/\b(?:the|an?)\b/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
+export const titleKey = (name: string) => {
+  const hit = titleKeyCache.get(name);
+  if (hit !== undefined) return hit;
+  const out = low(name).replace(/\b(?:the|an?)\b/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
+  if (titleKeyCache.size >= 4096) titleKeyCache.clear();
+  titleKeyCache.set(name, out);
+  return out;
+};
 
-const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+/** Fast equivalent of /^[0-9a-f]{7,40}$/i without RegExp dispatch overhead. */
+export function isHexSha(s: string): boolean {
+  const n = s.length;
+  if (n < 7 || n > 40) return false;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70))) return false;
+  }
+  return true;
+}
 
 /** Shared identity helpers (used for row grouping, fallback keys, landing times, dependencies, and history). */
 export function parseRevision(v: unknown): number | null {
@@ -130,20 +147,24 @@ export function shasMatch(a: string, b: string): boolean {
   const lb = low(clean(b));
   if (!la || !lb) return false;
   if (la === lb) return true;
-  return HEX_SHA_RE.test(la) && HEX_SHA_RE.test(lb) && (la.startsWith(lb) || lb.startsWith(la));
+  return isHexSha(la) && isHexSha(lb) && (la.startsWith(lb) || lb.startsWith(la));
 }
 export function shaSetHas(set: ReadonlySet<string>, sha: string): boolean {
+  if (set.size === 0) return false;
   const ls = low(clean(sha));
   if (!ls) return false;
   if (set.has(ls)) return true;
-  if (!HEX_SHA_RE.test(ls)) return false;
+  if (!isHexSha(ls)) return false;
   for (const s of set) {
-    if (shasMatch(s, ls)) return true;
+    const norm = low(clean(s));
+    if (norm && (norm === ls || (isHexSha(norm) && (norm.startsWith(ls) || ls.startsWith(norm))))) return true;
   }
   return false;
 }
 export function shaSetsOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  for (const sha of a) if (shaSetHas(b, sha)) return true;
+  if (a.size === 0 || b.size === 0) return false;
+  const [small, big] = a.size <= b.size ? [a, b] : [b, a];
+  for (const sha of small) if (shaSetHas(big, sha)) return true;
   return false;
 }
 export function shaSetsConflict(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -181,9 +202,11 @@ export type RecordedIdentity = {
  * Different SHAs or different revisions for the same promise never merge.
  */
 export function sameRecordedIdentity(a: RecordedIdentity, b: RecordedIdentity): boolean {
-  if (shaSetsConflict(a.shas, b.shas)) return false;
+  if (a.shas.size > 0 && b.shas.size > 0) {
+    if (!shaSetsOverlap(a.shas, b.shas)) return false;
+    return !promiseRevisionMapsConflict(a.promiseRevs, b.promiseRevs);
+  }
   if (promiseRevisionMapsConflict(a.promiseRevs, b.promiseRevs)) return false;
-  if (shaSetsOverlap(a.shas, b.shas)) return true;
   for (const id of a.workIds) if (b.workIds.has(id)) return true;
   for (const id of a.runIds) if (b.runIds.has(id)) return true;
   if (a.rawUnitIds && b.rawUnitIds) {
@@ -216,11 +239,17 @@ function unshowable(text: string): boolean {
 const RECORD_ID = String.raw`(?:(?:prop|idea|work|rn|pv)[-_][0-9a-z]*\d[0-9a-z]*(?:\s+rev\s?\d+)?|(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{8,40})`;
 const ID_IN_PARENS = new RegExp(String.raw`\s*\([^()]*\b${RECORD_ID}\b[^()]*\)`, "gi");
 const BARE_ID = new RegExp(String.raw`\s*\b${RECORD_ID}\b`, "gi");
+const ownerTextCache = new Map<string, string>();
 /** Text for the owner: record ids ("prop-09954ade rev3", "idea-1302", a commit) and a trailing source path dropped. The text itself when nothing else is left. */
 export function ownerText(raw: unknown): string {
   const text = clean(raw);
+  const hit = ownerTextCache.get(text);
+  if (hit !== undefined) return hit;
   const out = text.replace(/:\s+(?:src|server|test|docs|cli)\/\S+$/i, "").replace(ID_IN_PARENS, "").replace(BARE_ID, "").replace(/\s+/g, " ").trim();
-  return /[a-z]{3}/i.test(out) ? out : text;
+  const result = /[a-z]{3}/i.test(out) ? out : text;
+  if (ownerTextCache.size >= 4096) ownerTextCache.clear();
+  ownerTextCache.set(text, result);
+  return result;
 }
 /** "close-shared-draft" -> "Close shared draft"; free text passes through. Returns "" when the text is not fit to show. */
 export function featureName(raw: unknown): string {
@@ -1034,33 +1063,110 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     return true;
   });
 
-  // A crashed or idle agent nobody archived must not keep merged work on the page. A row is finished only when every unit and work item it
-  // covers has a recorded landing later than the last activity of all agents and runs in it. That includes units whose agents were archived:
-  // history is their only trace. Anything unrecorded or later keeps the row.
+  // Pre-index historyUnits and roster once so landing checks are O(1) lookups instead of repeated full scans.
   const historyUnits = (Array.isArray(history?.units) ? history.units : []).filter(Boolean);
   const everyone = [...new Map([...(view?.lanes ?? []).flatMap(l => l.members), ...(view?.members ?? [])].map(m => [m.agent.id, m])).values()];
   type Landing = { at: number; sha: string };
+  type HistMeta = {
+    raw: (typeof historyUnits)[number];
+    unit: string;
+    workId: string;
+    promiseId: string;
+    rev: number | null;
+    sha: string;
+    feat: string;
+    featNameKey: string;
+    agentId: string;
+    runId: string;
+    attemptId: string;
+  };
+  const pushMap = <K, V>(map: Map<K, V[]>, key: K, val: V) => {
+    let arr = map.get(key);
+    if (!arr) map.set(key, (arr = []));
+    arr.push(val);
+  };
+  const histByUnit = new Map<string, HistMeta[]>();
+  const histByWorkId = new Map<string, HistMeta[]>();
+  const histByRunOrAgent = new Map<string, HistMeta[]>();
+  const histByPromiseId = new Map<string, HistMeta[]>();
+  const histByShaExact = new Map<string, HistMeta[]>();
+  const histBySha7 = new Map<string, HistMeta[]>();
+  const histByFeat = new Map<string, HistMeta[]>();
+  const histByFeatTitle = new Map<string, HistMeta[]>();
+  const histByFeatNameKey = new Map<string, HistMeta[]>();
+  const histMeta: HistMeta[] = historyUnits.map(raw => {
+    const unit = low(clean(raw.unit));
+    const workId = low(clean(raw.workId));
+    const promiseId = low(clean(raw.promiseId));
+    const rev = parseRev(raw.revision);
+    const sha = low(clean(raw.landedSha));
+    const feat = featureKeyOf(raw.feature);
+    const featNameKey = titleKey(featureName(raw.feature));
+    const agentId = low(clean(raw.agentId));
+    const runId = low(clean(raw.runId));
+    const attemptId = low(clean(raw.attemptId));
+    const m: HistMeta = { raw, unit, workId, promiseId, rev, sha, feat, featNameKey, agentId, runId, attemptId };
+    if (unit) pushMap(histByUnit, unit, m);
+    if (workId) pushMap(histByWorkId, workId, m);
+    if (promiseId) pushMap(histByPromiseId, promiseId, m);
+    if (sha) {
+      pushMap(histByShaExact, sha, m);
+      if (isHexSha(sha)) pushMap(histBySha7, sha.slice(0, 7), m);
+    }
+    if (feat) {
+      pushMap(histByFeat, feat, m);
+      const tk = titleKey(clean(raw.feature));
+      if (tk) pushMap(histByFeatTitle, tk, m);
+      const ftk = titleKey(feat);
+      if (ftk && ftk !== tk) pushMap(histByFeatTitle, ftk, m);
+    }
+    if (featNameKey) pushMap(histByFeatNameKey, featNameKey, m);
+    if (agentId) pushMap(histByRunOrAgent, agentId, m);
+    if (runId) pushMap(histByRunOrAgent, runId, m);
+    if (attemptId) pushMap(histByRunOrAgent, attemptId, m);
+    return m;
+  });
   const unitOf = (u: (typeof historyUnits)[number]) => low(clean(u.unit));
   const featureOfUnit = (u: (typeof historyUnits)[number]) => featureKeyOf(u.feature);
+  const everyoneByUnit = new Map<string, typeof everyone>();
+  const everyoneNoWtByAgent = new Map<string, typeof everyone>();
+  for (const m of everyone) {
+    const wt = wtOf(m);
+    if (wt?.unit) pushMap(everyoneByUnit, wt.unit, m);
+    else pushMap(everyoneNoWtByAgent, low(m.agent.id), m);
+  }
   /** The unit's newest landing, or null when there is none or anything happened in the unit after it. With `workIds`, records and agents
    *  of other work in a reused worktree are left out: their merge and their activity say nothing about this work. */
   const landingOfUnit = (unit: string, workIds?: ReadonlySet<string>, sameInstantOk = false): Landing | null => {
     if (units.has(unit)) return null; // Still listed as open or blocked in its lane's plan.
-    const mine = (id: unknown) => { const k = low(clean(id)); return !workIds?.size || !k || workIds.has(k); };
-    const recs = historyUnits.filter(u => unitOf(u) === unit && mine(u.workId));
-    const hit = recs.filter(u => Number.isFinite(u.landedAt) && u.landedAt! <= now).sort((a, b) => b.landedAt! - a.landedAt!)[0];
-    if (!hit || recs.some(u => typeof u.builtAt === "number" && u.builtAt > hit.landedAt!)) return null;
-    const last = [
-      ...recs.flatMap(u => [u.writerStartAt, u.lastEventAt]).filter((t): t is number => typeof t === "number"),
-      ...everyone.filter(m => wtOf(m)?.unit === unit && mine(labelsOf(m.agent)["vs.work-id"])).flatMap(signsOf),
-    ];
-    return last.every(t => t < hit.landedAt! || (sameInstantOk && t === hit.landedAt)) ? { at: hit.landedAt!, sha: low(clean(hit.landedSha)) } : null;
+    const mine = (k: string) => !workIds?.size || !k || workIds.has(k);
+    const recs = (histByUnit.get(unit) ?? []).filter(u => mine(u.workId));
+    let hit: (typeof historyUnits)[number] | null = null;
+    for (const u of recs) {
+      if (Number.isFinite(u.raw.landedAt) && u.raw.landedAt! <= now && (!hit || u.raw.landedAt! > hit.landedAt!)) hit = u.raw;
+    }
+    if (!hit || recs.some(u => typeof u.raw.builtAt === "number" && u.raw.builtAt > hit!.landedAt!)) return null;
+    const hitAt = hit.landedAt!;
+    for (const u of recs) {
+      if (typeof u.raw.writerStartAt === "number" && !(u.raw.writerStartAt < hitAt || (sameInstantOk && u.raw.writerStartAt === hitAt))) return null;
+      if (typeof u.raw.lastEventAt === "number" && !(u.raw.lastEventAt < hitAt || (sameInstantOk && u.raw.lastEventAt === hitAt))) return null;
+    }
+    for (const m of everyoneByUnit.get(unit) ?? []) {
+      if (!mine(low(clean(labelsOf(m.agent)["vs.work-id"])))) continue;
+      for (const t of signsOf(m)) {
+        if (!(t < hitAt || (sameInstantOk && t === hitAt))) return null;
+      }
+    }
+    return { at: hitAt, sha: low(clean(hit.landedSha)) };
   };
   /** A review or check copy with nothing to land, whose agent has stopped: it holds no feature open. */
   const holdsNothing = (unit: string): boolean => {
-    const recs = historyUnits.filter(u => unitOf(u) === unit);
-    return !units.has(unit) && recs.length > 0 && recs.every(u => u.nothingToLand === true)
-      && !everyone.some(m => wtOf(m)?.unit === unit && m.kind === "worker" && (m.agent.status === "running" || m.agent.status === "initializing"));
+    const recs = histByUnit.get(unit) ?? [];
+    if (units.has(unit) || !recs.length || !recs.every(u => u.raw.nothingToLand === true)) return false;
+    for (const m of everyoneByUnit.get(unit) ?? []) {
+      if (m.kind === "worker" && (m.agent.status === "running" || m.agent.status === "initializing")) return false;
+    }
+    return true;
   };
   /** One landing per unit of the work item (named by work id, or by the attempt that ran it), or null when any is missing. */
   const landingsOfWork = (w: SchedulerWork): Landing[] | null => {
@@ -1069,17 +1175,23 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     for (const r of [w, ...(w.dispatch?.attempts ?? [])] as { agentId?: unknown; runId?: unknown; attemptId?: unknown; id?: unknown }[]) {
       for (const v of [r?.agentId, r?.runId, r?.attemptId, r?.id]) if (clean(v)) runs.add(low(clean(v)));
     }
-    const names = new Set(historyUnits.filter(u => {
-      const uw = low(clean(u.workId));
-      return uw ? uw === id : unitOf(u) === id || [u.agentId, u.runId, u.attemptId].some(v => runs.has(low(clean(v))));
-    }).map(unitOf).filter(unit => !holdsNothing(unit)));
-    const landings = [...names].map(unit => landingOfUnit(unit, new Set([id])));
+    const cands = new Set<HistMeta>();
+    for (const m of histByWorkId.get(id) ?? []) cands.add(m);
+    for (const m of histByUnit.get(id) ?? []) if (!m.workId) cands.add(m);
+    for (const r of runs) for (const m of histByRunOrAgent.get(r) ?? []) if (!m.workId) cands.add(m);
+    const names = new Set<string>();
+    for (const m of cands) {
+      if (!holdsNothing(m.unit)) names.add(m.unit);
+    }
+    const idSet = new Set([id]);
+    const landings = [...names].map(unit => landingOfUnit(unit, idSet));
     if (!landings.length || !landings.every((l): l is Landing => l !== null)) return null;
     // The record and any attempt outside a worktree belong to no single unit: they only have to be older than the last landing.
     const newest = Math.max(...landings.map(l => l.at));
     const signs = [w.updatedAt, w.retired?.ts, w.heldAt, w.parkedAt, w.resumedAt, w.publish?.startedAt, w.publish?.finishedAt,
       ...(w.checkpoints ?? []).map(c => c?.ts), ...(w.dispatch?.attempts ?? []).map(a => a?.ts)].map(ms).filter(Number.isFinite);
-    const loose = everyone.filter(m => !wtOf(m) && runs.has(low(m.agent.id))).flatMap(signsOf);
+    const loose: number[] = [];
+    for (const r of runs) for (const m of everyoneNoWtByAgent.get(r) ?? []) loose.push(...signsOf(m));
     return [...signs, ...loose].every(t => t < newest) ? landings : null;
   };
   const landingOfRow = (r: FeatureRow): LandedRow | null => {
@@ -1110,14 +1222,29 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       else if (rowPromises.length) loose.push(...signsOf(m));
       else if (!attemptIds.has(m.agent.id)) return null; // Work outside a recorded unit: cannot tell.
     }
-    if (feat) for (const u of historyUnits) if (featureOfUnit(u) === feat || (titleKey(feat) && titleKey(clean(u.feature)) === titleKey(feat))) rowUnits.add(unitOf(u));
+    if (feat) {
+      for (const u of histByFeat.get(feat) ?? []) rowUnits.add(u.unit);
+      const featTk = titleKey(feat);
+      if (featTk) for (const u of histByFeatTitle.get(featTk) ?? []) rowUnits.add(u.unit);
+    }
     // The merge time comes from history: a promise's own landedAt is stamped late, so a promise history knows nothing about stays open.
     for (const p of rowPromises) {
       const id = low(clean(p.proposalId)), rev = parseRev(p.revision), sha = low(clean(p.landedSha));
-      const own = historyUnits.filter(u => (sha && clean(u.landedSha) && shaSetHas(new Set([sha]), low(clean(u.landedSha))))
-        || (low(clean(u.promiseId)) === id && (hasMultipleRevs(id) ? parseRev(u.revision) === rev : parseRev(u.revision) === null || rev === null || parseRev(u.revision) === rev)));
-      if (!own.length) return null;
-      for (const u of own) rowUnits.add(unitOf(u));
+      const ownUnits = new Set<string>();
+      if (sha) {
+        for (const u of histByShaExact.get(sha) ?? []) ownUnits.add(u.unit);
+        if (isHexSha(sha)) {
+          for (const u of histBySha7.get(sha.slice(0, 7)) ?? []) {
+            if (u.sha && shasMatch(sha, u.sha)) ownUnits.add(u.unit);
+          }
+        }
+      }
+      const multi = hasMultipleRevs(id);
+      for (const u of histByPromiseId.get(id) ?? []) {
+        if (multi ? u.rev === rev : u.rev === null || rev === null || u.rev === rev) ownUnits.add(u.unit);
+      }
+      if (!ownUnits.size) return null;
+      for (const u of ownUnits) rowUnits.add(u);
     }
     if (!rowUnits.size && !rowWorks.length) return null;
     const rowWorkIds = new Set(rowWorks.map(w => low(w.workId)));
@@ -1138,8 +1265,28 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   /** Any landing recorded for a worktree on the row, or for the feature the row or its worktrees belong to. */
   const hasLanding = (r: FeatureRow): boolean => {
     const own = new Set(r.agentIds.map(id => { const m = rosterById.get(id); return m ? wtOf(m)?.unit ?? "" : ""; }).filter(Boolean));
-    const feats = new Set([r.key.startsWith("feat:") ? r.key.slice(5) : "", ...historyUnits.filter(u => own.has(unitOf(u))).map(featureOfUnit)].map(titleKey).filter(Boolean));
-    return historyUnits.some(u => typeof u.landedAt === "number" && u.landedAt <= now && (own.has(unitOf(u)) || feats.has(titleKey(featureOfUnit(u)))));
+    for (const unit of own) {
+      for (const u of histByUnit.get(unit) ?? []) {
+        if (typeof u.raw.landedAt === "number" && u.raw.landedAt <= now) return true;
+      }
+    }
+    const feats = new Set<string>();
+    if (r.key.startsWith("feat:")) {
+      const tk = titleKey(r.key.slice(5));
+      if (tk) feats.add(tk);
+    }
+    for (const unit of own) {
+      for (const u of histByUnit.get(unit) ?? []) {
+        const tk = titleKey(featureOfUnit(u.raw));
+        if (tk) feats.add(tk);
+      }
+    }
+    for (const f of feats) {
+      for (const u of histByFeatTitle.get(f) ?? []) {
+        if (typeof u.raw.landedAt === "number" && u.raw.landedAt <= now) return true;
+      }
+    }
+    return false;
   };
   // A row made only of agents that crashed long ago leaves the page, unless its work landed, in whole (a finished row) or in part.
   const activeRows = openRows.filter(r => !leftoverKeys.has(r.key) || landedKeys.has(r.key) || hasLanding(r));
@@ -1239,9 +1386,11 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     const donePromises = projectPromises.filter(p => p.state === "landed");
     const donePromiseIds = new Set(donePromises.map(p => low(clean(p.proposalId))));
     const doneShas = new Set([...donePromises.map(p => p.landedSha), ...work.filter(w => doneWorkIds.has(low(w.workId))).map(w => w.publish?.sha)].map(v => low(clean(v))).filter(Boolean));
-    const seeds = historyUnits.filter(u => titleKey(featureName(u.feature)) && ((typeof u.landedAt === "number" && u.landedAt <= now) || isBuilt(u)) && activityOf(u) >= since
-      && !doneWorkIds.has(low(clean(u.workId))) && !donePromiseIds.has(low(clean(u.promiseId))) && !(clean(u.landedSha) && shaSetHas(doneShas, low(clean(u.landedSha)))))
-      .sort((a, b) => activityOf(b) - activityOf(a));
+    const seedsByUnit = new Map<string, HistMeta[]>();
+    const seeds = histMeta.filter(m => m.featNameKey && ((typeof m.raw.landedAt === "number" && m.raw.landedAt <= now) || isBuilt(m.raw)) && activityOf(m.raw) >= since
+      && !doneWorkIds.has(m.workId) && !donePromiseIds.has(m.promiseId) && !(m.sha && shaSetHas(doneShas, m.sha)))
+      .sort((a, b) => activityOf(b.raw) - activityOf(a.raw));
+    for (const s of seeds) pushMap(seedsByUnit, s.unit, s);
     const activeOpen = activeRows.filter(r => !landedKeys.has(r.key));
     const shownNames = new Set([projectId, clean(view?.team.name), ...activeOpen.map(r => r.name), ...activeOpen.filter(r => r.key.startsWith("feat:")).map(r => r.key.slice(5))].map(titleKey));
     const donePromiseNames = new Set(donePromises.map(p => titleKey(featureName(p.title))));
@@ -1250,22 +1399,25 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     ]));
     for (const c of [...comingOut, ...approvedOut]) if (c.source === "laneNext") rowUnitsShown.add(low(c.key.split(":").slice(2).join(":")));
     for (const seed of seeds) {
-      const key = titleKey(featureName(seed.feature));
+      const key = seed.featNameKey;
       if (partlyLanded.has(key)) continue;
-      const names = new Set([...seeds.filter(u => unitOf(u) === unitOf(seed)).map(u => titleKey(featureName(u.feature))), key]);
-      const covered = new Set(historyUnits.filter(u => unitOf(u) === unitOf(seed) || names.has(titleKey(featureName(u.feature)))).map(unitOf));
+      const names = new Set([...(seedsByUnit.get(seed.unit) ?? []).map(u => u.featNameKey), key]);
+      const covered = new Set<string>();
+      for (const u of histByUnit.get(seed.unit) ?? []) covered.add(u.unit);
+      for (const n of names) for (const u of histByFeatNameKey.get(n) ?? []) covered.add(u.unit);
       const open = [...covered].filter(unit => !holdsNothing(unit) && !landingOfUnit(unit, undefined, true)); // No agent row is being closed here, so a tie is not activity after the landing.
       if (!open.length) continue;
       names.forEach(n => partlyLanded.add(n));
-      const rowKey = `feat:${featureOfUnit(seed)}`;
-      const builtUnits = historyUnits.filter(u => open.includes(unitOf(u)) && isBuilt(u));
+      const rowKey = `feat:${featureOfUnit(seed.raw)}`;
+      const builtUnits: (typeof historyUnits)[number][] = [];
+      for (const unit of open) for (const u of histByUnit.get(unit) ?? []) if (isBuilt(u.raw)) builtUnits.push(u.raw);
       const starts = builtUnits.map(u => u.writerStartAt).filter((t): t is number => typeof t === "number" && t <= now);
       const built = builtUnits.length ? { startedAt: starts.length ? Math.min(...starts) : null, lastAt: Math.max(...builtUnits.map(activityOf)) } : null;
       const onPage = quiet.find(r => r.state === "idle" && (r.key === rowKey || names.has(titleKey(r.name))));
       if (built && onPage) Object.assign(onPage, { built, reason: BUILT_REASON });
       if ([...names].some(n => shownNames.has(n) || (!built && donePromiseNames.has(n))) || landedKeys.has(rowKey) || open.every(unit => rowUnitsShown.has(unit))) continue;
       quiet.push({
-        key: rowKey, name: featureName(seed.feature), nameSource: "job", state: "idle", next: null, reason: built ? BUILT_REASON : IDLE_PROMISE_REASON, reasonCode: null, ask: null, tool: null,
+        key: rowKey, name: featureName(seed.raw.feature), nameSource: "job", state: "idle", next: null, reason: built ? BUILT_REASON : IDLE_PROMISE_REASON, reasonCode: null, ask: null, tool: null,
         agentIds: [], laneIds: [], dismissAgent: null, errors: [], onlyErrors: false, stopped: false, ...(built ? { built } : {}),
       });
     }
