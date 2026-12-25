@@ -56,7 +56,8 @@ import { HandoffModal } from "./HandoffModal";
 import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
-import { countToTry, ShellV2PhoneHome, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
+import { countToTry, ShellV2PhoneHome, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab, type TryBadgeCount } from "./ShellV2PhoneTabs";
+import { PhoneTimeline } from "./ShellV2Timeline";
 import { fetchReturnDigest } from "./returnDigest";
 import { onShellStorage, readShell, SHELL_EVENT, writeShell } from "./shellV2Logic";
 import { writeSkin } from "./skin";
@@ -267,7 +268,7 @@ const PHONE_TAB_SESSION_KEY = "vs.phone.shellTab";
 function readSavedPhoneTab(): ShellV2PhoneTab | null {
   try {
     const value = sessionStorage.getItem(PHONE_TAB_SESSION_KEY);
-    return value === "Home" || value === "Chat" || value === "Try" || value === "Needs" ? value : null;
+    return value === "Home" || value === "Chat" || value === "Timeline" || value === "Try" || value === "Needs" ? value : null;
   } catch {
     return null;
   }
@@ -277,7 +278,7 @@ function writeSavedPhoneTab(tab: ShellV2PhoneTab): void {
   try { sessionStorage.setItem(PHONE_TAB_SESSION_KEY, tab); } catch { /* ignore storage errors */ }
 }
 
-function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Try" | null; decide: boolean } {
+function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Timeline" | "Try" | null; decide: boolean } {
   if (!shellV2) return { utility: null, decide: false };
   if (typeof location !== "undefined") {
     const params = new URLSearchParams(location.search);
@@ -288,6 +289,7 @@ function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Try" | nul
   const saved = readSavedPhoneTab();
   if (saved === "Needs") return { utility: null, decide: true };
   if (saved === "Chat") return { utility: null, decide: false };
+  if (saved === "Timeline") return { utility: "Timeline", decide: false };
   if (saved === "Try") return { utility: "Try", decide: false };
   return { utility: "Home", decide: false };
 }
@@ -305,7 +307,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [vibe] = usePref("app.vibe");
   const savedShell = useSyncExternalStore(subscribeShell, readShell, () => "v2" as const);
   const shellV2 = vibe === "boring" && savedShell === "v2";
-  const [utilityTab, setUtilityTab] = useState<"Home" | "Try" | null>(() => initialPhoneLocation(shellV2).utility);
+  const [utilityTab, setUtilityTab] = useState<"Home" | "Timeline" | "Try" | null>(() => initialPhoneLocation(shellV2).utility);
   const [pendingTryItem, setPendingTryItem] = useState<{ projectId: string; key: string } | null>(null);
   const attention = useCockpitAttention(views, shellV2, folders);
   const decideScope = useDecisionScope(views, folders, null);
@@ -325,18 +327,31 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   }, [shellV2]);
   useEffect(() => {
     const onOpenDecide = () => {
-      if (typeof history !== "undefined" && typeof location !== "undefined") {
-        const params = new URLSearchParams(location.search);
-        if (params.has("agent")) {
-          params.delete("team");
-          params.delete("agent");
-          params.set("view", "decisions");
-          const qs = params.toString();
-          history.pushState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+      const go = () => {
+        if (typeof history !== "undefined" && typeof location !== "undefined") {
+          const params = new URLSearchParams(location.search);
+          if (params.has("agent")) {
+            params.delete("team");
+            params.delete("agent");
+            params.set("view", "decisions");
+            const qs = params.toString();
+            const base = withoutPhoneLayers(history.state);
+            history.pushState(base, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+          }
         }
+        setAttentionAgentId(undefined);
+        pick("decide");
+      };
+      // Never unmount PhoneTimeline in the same commit as another screen's pushState while a sheet is open.
+      if (typeof window !== "undefined" && typeof history !== "undefined" && history.state?.__vsPvPartSheet && activeTabRef.current === "Timeline") {
+        window.addEventListener("popstate", () => {
+          if (history.state?.__vsPvPartSheet) return;
+          go();
+        }, { once: true });
+        history.back();
+        return;
       }
-      setAttentionAgentId(undefined);
-      pick("decide");
+      go();
     };
     window.addEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
     return () => window.removeEventListener(OPEN_DECIDE_EVENT, onOpenDecide);
@@ -649,24 +664,37 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   }, [workerMatch, view?.team.id, onSquad]);
 
   const openWorker = (agentId: string, teamId: string, fromDecide = false) => {
-    setUtilityTab(null);
-    setMenu(false);
-    setSquadMenu(false);
-    setFinishedWorkerNote(null);
-    setWorkerFromDecide(fromDecide);
-    setWorkerAgentId(agentId);
-    setWorkerTeamParam(teamId);
-    setBoringShownAgent(agentId);
-    if (typeof history !== "undefined" && typeof location !== "undefined") {
-      const params = new URLSearchParams(location.search);
-      params.set("team", teamId);
-      params.set("agent", agentId);
-      params.delete("view");
-      const next = `${location.pathname}?${params.toString()}${location.hash}`;
-      history.pushState({ phoneWorkerPushed: true, ...(fromDecide ? { phoneWorkerFromDecide: true } : {}) }, "", next);
+    const go = () => {
+      setUtilityTab(null);
+      setMenu(false);
+      setSquadMenu(false);
+      setFinishedWorkerNote(null);
+      setWorkerFromDecide(fromDecide);
+      setWorkerAgentId(agentId);
+      setWorkerTeamParam(teamId);
+      setBoringShownAgent(agentId);
+      if (typeof history !== "undefined" && typeof location !== "undefined") {
+        const params = new URLSearchParams(location.search);
+        params.set("team", teamId);
+        params.set("agent", agentId);
+        params.delete("view");
+        const next = `${location.pathname}?${params.toString()}${location.hash}`;
+        const base = withoutPhoneLayers(history.state) ?? {};
+        history.pushState({ ...base, phoneWorkerPushed: true, ...(fromDecide ? { phoneWorkerFromDecide: true } : {}) }, "", next);
+      }
+      if (view?.team.id !== teamId) onSquad(teamId);
+      setSurface((cur) => (cur === "decide" ? "overlord" : cur));
+    };
+    // Never unmount PhoneTimeline in the same commit as another screen's pushState while a sheet is open.
+    if (typeof window !== "undefined" && typeof history !== "undefined" && history.state?.__vsPvPartSheet && activeTabRef.current === "Timeline") {
+      window.addEventListener("popstate", () => {
+        if (history.state?.__vsPvPartSheet) return;
+        go();
+      }, { once: true });
+      history.back();
+      return;
     }
-    if (view?.team.id !== teamId) onSquad(teamId);
-    setSurface((cur) => (cur === "decide" ? "overlord" : cur));
+    go();
   };
 
   const closingWorker = useRef(false);
@@ -735,7 +763,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (workerAgentId && shellV2 ? "Chat" : shown === "decide" ? "Needs" : "Chat");
   activeTabRef.current = activeTab;
-  const [tryCount, setTryCount] = useState<number | null>(null);
+  const [tryCount, setTryCount] = useState<TryBadgeCount>(null);
   useEffect(() => {
     if (!shellV2 || activeTab === "Home" || activeTab === "Try" || tryCount !== null) return;
     const controller = new AbortController();
@@ -1353,6 +1381,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             )}
             {!shellV2 && shown !== "decide" && body}
           </PhoneProposalApprovalContext.Provider>
+          {shellV2 && activeTab === "Timeline" && (
+            <div className="shell-v2-phone-timeline-content" data-testid="phone-timeline-panel">
+              <PhoneTimeline
+                project={view?.team.id}
+                projectName={view?.team.name || view?.team.id || ""}
+                onAskOverlord={() => pick("overlord")}
+              />
+            </div>
+          )}
           {shellV2 && activeTab === "Try" && (
             <ShellV2PhoneTry
               key={view?.team.id}
