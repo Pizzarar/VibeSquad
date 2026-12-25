@@ -148,7 +148,10 @@ test("P6 pair window: 3-step phone flow, closed browser cert section, unchanged 
     await openPairModal(page);
     await page.getByTestId("pair-phone-card").waitFor();
 
-    // 1. Plain no-certificate wording + 3 numbered steps in exact order (DOM + visual Y).
+    // 1. Plain title, compact 1-line summary, plain no-certificate wording, and 3 numbered steps visible without scrolling at 1440x900.
+    assert.equal((await page.locator(".pair-modal-dialog .modal-head > span").innerText()).trim(), "Pair a device");
+    assert.match(await page.getByTestId("pair-summary-text").innerText(), /NordVPN Meshnet.*Owner \(full access\)/i);
+    assert.equal(await page.getByTestId("pair-options-panel").count(), 0, "network/role options folded by default");
     assert.match(await page.getByTestId("pair-no-cert-note").innerText(), /needs no security certificate/i);
     const stepOrder = await page.getByTestId("pair-phone-steps").locator(":scope > li").evaluateAll((els) =>
       els.map((el) => ({
@@ -167,29 +170,63 @@ test("P6 pair window: 3-step phone flow, closed browser cert section, unchanged 
     );
     assert.ok(stepOrder[0].top < stepOrder[1].top && stepOrder[1].top < stepOrder[2].top, "steps stack top-to-bottom");
 
-    // 2. Download link, SHA-256, QR SVG, and pairing URL are unchanged (Meshnet IP default, idea-69).
+    // Visibility without scrolling at 1440x900: all 3 steps, pairing QR, and security code.
+    const checkFold = async (label, { needSteps = true, needQr = true, needSec = true } = {}) => {
+      const bodyBox = await page.locator(".pair-modal-dialog .modal-body").boundingBox();
+      const vis = await page.evaluate((bottom) => {
+        const inside = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return { found: false, ok: false };
+          const r = el.getBoundingClientRect();
+          return { found: true, top: Math.round(r.top), bottom: Math.round(r.bottom), ok: r.top >= 0 && r.bottom <= bottom + 2 };
+        };
+        return {
+          install: inside('[data-testid="pair-step-install"] .pair-phone-step-title'),
+          scan: inside('[data-testid="pair-step-scan"] .pair-phone-step-title'),
+          pair: inside('[data-testid="pair-step-pair"] .pair-phone-step-title'),
+          qr: inside(".pair-phone-qr"),
+          sec: inside('[data-testid="pair-security-code"]'),
+        };
+      }, bodyBox.y + bodyBox.height);
+      if (needSteps) {
+        assert.ok(vis.install.ok, `${label} step 1 visible: ${JSON.stringify(vis.install)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+        assert.ok(vis.scan.ok, `${label} step 2 visible: ${JSON.stringify(vis.scan)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+        assert.ok(vis.pair.ok, `${label} step 3 visible: ${JSON.stringify(vis.pair)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+      } else {
+        assert.ok(vis.install.ok, `${label} step 1 visible: ${JSON.stringify(vis.install)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+      }
+      if (needQr) assert.ok(vis.qr.ok, `${label} pairing QR visible: ${JSON.stringify(vis.qr)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+      if (needSec) assert.ok(vis.sec.ok, `${label} security code visible: ${JSON.stringify(vis.sec)} vs ${Math.round(bodyBox.y + bodyBox.height)}`);
+    };
+    await checkFold("local-1440");
+
+    // 2. Download link, SHA-256 fingerprint, QR SVG, label, and pairing URL are intact (Meshnet IP default, idea-69).
     const apkLink = page.getByTestId("download-android-apk");
     assert.equal(await apkLink.getAttribute("href"), `https://${MESH_IP}:4180/VibeSquad.apk`);
     assert.equal(await apkLink.getAttribute("download"), "VibeSquad.apk");
+    assert.match(await page.getByTestId("android-apk-sha256").innerText(), /file fingerprint:/i);
     assert.match(await page.getByTestId("android-apk-sha256").innerText(), new RegExp(APK_SHA_SHORT));
+    assert.match(await page.getByTestId("pair-qr-label").innerText(), /Scan inside the VibeSquad app/i);
     assert.equal(await page.locator('[data-fixture-qr="ip"]').count(), 1);
     assert.equal(await page.getByTestId("active-pair-url").getAttribute("href"), `https://${MESH_IP}:4180/pair?code=${FAKE_CODE}&fp=${FULL_FP}`);
 
-    // 3. Security code visible immediately (short form), full hex folded by default, expands in 1 click.
+    // 3. Security code visible right beside the pairing QR (short form), full hex folded by default, expands in 1 click.
     assert.match(await page.getByTestId("pair-security-code").innerText(), new RegExp(SHORT_FP));
     assert.equal(await page.getByTestId("pair-security-code").getByText(FULL_FP).count(), 0);
-    await page.getByTestId("pair-security-code").getByRole("button", { name: "Show full code" }).click();
+    await page.getByTestId("pair-security-code").getByRole("button", { name: "Show full security code" }).click();
     assert.equal(await page.getByTestId("pair-security-code").getByText(FULL_FP).count(), 1);
-    await page.getByTestId("pair-security-code").getByRole("button", { name: "Hide full code" }).click();
+    await page.getByTestId("pair-security-code").getByRole("button", { name: "Hide full security code" }).click();
     await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
 
-    // 4. "Use a browser instead" is closed by default.
+    // 4. "Use a browser instead" and "Windows Desktop App" are both closed by default.
     const details = page.getByTestId("pair-browser-details");
     assert.equal(await details.evaluate((el) => el.open), false, "browser section closed by default");
     assert.equal((await page.getByTestId("pair-browser-toggle").innerText()).trim(), "Use a browser instead");
     assert.equal(await page.getByTestId("ca-http-link").isVisible(), false, "CA link hidden while closed");
+    const desktopDetails = page.getByTestId("desktop-pair-hero");
+    assert.equal(await desktopDetails.evaluate((el) => el.open), false, "desktop section closed by default");
 
-    // Capture screenshots at 1440 and 1024 (with no horizontal overflow).
+    // Capture screenshots at 1440, 1085x700, and 1024 (with no horizontal overflow).
     const checkOverflow = async (label) => {
       const m = await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => ({
         sw: el.scrollWidth,
@@ -218,6 +255,11 @@ test("P6 pair window: 3-step phone flow, closed browser cert section, unchanged 
     await page.getByTestId("pair-browser-toggle").click();
     assert.equal(await details.evaluate((el) => el.open), false);
     await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
+
+    // 1085x700: step 1 and pairing QR visible without scrolling.
+    await page.setViewportSize({ width: 1085, height: 700 });
+    await checkFold("local-1085x700", { needSteps: false, needQr: true, needSec: false });
+    await checkOverflow("final-mock-1085x700");
 
     // 1024x768
     await page.setViewportSize({ width: 1024, height: 768 });
@@ -275,6 +317,15 @@ test("P6 pair window: 390px readability check using built dist CSS and real Pair
       assert.ok(overflow.sw <= overflow.cw + 1, `final-mock-390 overflow: scrollWidth=${overflow.sw} > clientWidth=${overflow.cw}`);
       const docOverflow = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
       assert.ok(docOverflow.sw <= docOverflow.cw + 1, `final-mock-390 page overflow: ${docOverflow.sw} > ${docOverflow.cw}`);
+      // Title "Pair a device" stays on one line at 390px.
+      const titleMetrics = await page.locator(".pair-modal-dialog .modal-head > span").evaluate((el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return { rects: range.getClientRects().length, sw: el.scrollWidth, cw: el.clientWidth, text: el.textContent?.trim() };
+      });
+      assert.equal(titleMetrics.text, "Pair a device");
+      assert.equal(titleMetrics.rects, 1, `title wrapped onto ${titleMetrics.rects} lines`);
+      assert.ok(titleMetrics.sw <= titleMetrics.cw + 1, `title clipped: ${titleMetrics.sw} > ${titleMetrics.cw}`);
       assert.equal(await page.getByTestId("pair-browser-details").evaluate((el) => el.open), false);
       await page.getByTestId("pair-browser-toggle").click();
       assert.equal(await page.getByTestId("pair-browser-details").evaluate((el) => el.open), true);
@@ -287,7 +338,7 @@ test("P6 pair window: 390px readability check using built dist CSS and real Pair
   }
 });
 
-test("P6 pair window: missing APK says so plainly without a dead link, and old look still works", { skip }, async (t) => {
+test("P6 pair window: no-app state shows one message, browser button opens & scrolls, I already have the app reveals QR + security code", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/",
@@ -301,7 +352,24 @@ test("P6 pair window: missing APK says so plainly without a dead link, and old l
     await page.getByTestId("android-apk-missing").waitFor();
     assert.equal(await page.getByTestId("download-android-apk").count(), 0);
     assert.equal(await page.getByTestId("android-apk-card").count(), 0);
-    assert.match(await page.getByTestId("android-apk-missing").innerText(), /No Android app build is available yet/i);
+    assert.equal(await page.getByTestId("android-github-unavailable").count(), 0, "no repeated second message");
+    assert.match(await page.getByTestId("android-apk-missing").innerText(), /The phone app isn't published yet\. Use a browser for now\./);
+    assert.equal(await page.locator(".pair-phone-qr").count(), 0, "QR hidden until user says they have the app");
+    assert.match(await page.getByTestId("pair-step-scan").innerText(), /after you install the app/i);
+    assert.match(await page.getByTestId("pair-step-pair").innerText(), /after you install the app/i);
+
+    // Clicking "Use a browser instead" inside Step 1 opens the browser section.
+    await page.getByTestId("pair-no-app-browser-btn").click();
+    assert.equal(await page.getByTestId("pair-browser-details").evaluate((el) => el.open), true);
+    assert.equal(await page.getByTestId("ca-http-link").isVisible(), true);
+    await page.getByTestId("pair-browser-toggle").click();
+    await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
+
+    // Clicking "I already have the app" reveals the QR with the security code beside it.
+    await page.getByTestId("pair-have-app-btn").click();
+    await page.locator(".pair-phone-qr").waitFor();
+    assert.equal(await page.locator(".pair-phone-qr-meta [data-testid='pair-security-code']").count(), 1);
+    assert.match(await page.getByTestId("pair-security-code").innerText(), new RegExp(SHORT_FP));
     await shot(page.locator(".pair-modal-dialog"), "final-mock-1440-missing-apk");
 
     // Old look check (classic skin).
@@ -324,7 +392,7 @@ test("P6 pair window: missing APK says so plainly without a dead link, and old l
   });
 });
 
-test("P6 pair window: GitHub release available shows separate download QR + release sha256 + closed local fallback", { skip }, async (t) => {
+test("P6 pair window: GitHub release available shows separate smaller download QR + bold labels + release sha256 + closed local fallback", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/",
@@ -354,13 +422,37 @@ test("P6 pair window: GitHub release available shows separate download QR + rele
     assert.match(await page.getByTestId("android-github-sha256").innerText(), new RegExp(GH_APK_SHA_SHORT));
     assert.doesNotMatch(await page.getByTestId("android-github-sha256").innerText(), new RegExp(APK_SHA_SHORT));
 
-    // Download QR is clearly labeled and distinct from the pairing QR.
-    assert.match(await page.getByTestId("android-github-qr-caption").innerText(), /Download app only \(not pairing\)/i);
+    // Download QR is clearly labeled, smaller than the pairing QR, and no "(not pairing)" caption remains.
+    assert.match(await page.getByTestId("android-github-qr-label").innerText(), /Scan with your phone camera to get the app/i);
+    assert.match(await page.getByTestId("pair-qr-label").innerText(), /Scan inside the VibeSquad app/i);
+    assert.doesNotMatch(await page.locator(".pair-modal-dialog").innerText(), /not pairing/i);
+    const dlBox = await page.getByTestId("android-github-qr").boundingBox();
+    const pairBox = await page.locator(".pair-phone-qr").boundingBox();
+    assert.ok(dlBox.width < pairBox.width && dlBox.height < pairBox.height, `download QR (${dlBox.width}x${dlBox.height}) smaller than pairing QR (${pairBox.width}x${pairBox.height})`);
     assert.equal(await page.getByTestId("android-github-qr").locator('[data-fixture-qr="gh-dl"]').count(), 1);
     assert.equal(await page.locator('.pair-phone-qr [data-fixture-qr="ip"]').count(), 1);
 
-    // Android "Allow from this source" step is visible.
-    assert.match(await page.getByTestId("pair-unknown-sources").innerText(), /Allow from this source/i);
+    // Visibility without scrolling at 1440x900: all 3 steps, pairing QR, and security code.
+    const bodyBox = await page.locator(".pair-modal-dialog .modal-body").boundingBox();
+    const vis = await page.evaluate((bottom) => {
+      const ok = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.top >= 0 && r.bottom <= bottom + 2;
+      };
+      return {
+        install: ok('[data-testid="pair-step-install"] .pair-phone-step-title'),
+        scan: ok('[data-testid="pair-step-scan"] .pair-phone-step-title'),
+        pair: ok('[data-testid="pair-step-pair"] .pair-phone-step-title'),
+        qr: ok(".pair-phone-qr"),
+        sec: ok('[data-testid="pair-security-code"]'),
+      };
+    }, bodyBox.y + bodyBox.height);
+    assert.deepEqual(vis, { install: true, scan: true, pair: true, qr: true, sec: true });
+
+    // Android "Allow from this source" list is visible directly inside the GitHub card.
+    assert.match(await page.getByTestId("android-github-release").getByTestId("pair-unknown-sources").innerText(), /Allow from this source/i);
 
     // Local copy is folded behind the GitHub release and opens cleanly on click.
     const localFallback = page.getByTestId("android-local-fallback");

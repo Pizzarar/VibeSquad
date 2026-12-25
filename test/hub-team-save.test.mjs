@@ -407,23 +407,24 @@ test("Must-fix 3, 4, 5 & Minor: Pair modal badge contrast, plain wording, no 700
         await page.locator(".pair-modal-dialog").waitFor();
 
         // Plain wording across Owner view.
+        await page.getByTestId("desktop-pair-toggle").click();
         const dialogText = await page.locator(".pair-modal-dialog").innerText();
         assert.doesNotMatch(dialogText, /\bRevoke\b/i, `${tag} no visible Revoke`);
         assert.doesNotMatch(dialogText, /One-file NSIS|built-in Root CA/i, `${tag} plain installer description`);
-        assert.doesNotMatch(dialogText, /APK SHA-256|Installer SHA-256/i, `${tag} plain file check code`);
+        assert.doesNotMatch(dialogText, /APK SHA-256|Installer SHA-256/i, `${tag} plain file fingerprint`);
         assert.doesNotMatch(dialogText, /SECURITY FINGERPRINT/i, `${tag} plain security code`);
-        assert.doesNotMatch(dialogText, /\bFull hex\b/i, `${tag} plain Show full code`);
+        assert.doesNotMatch(dialogText, /\bFull hex\b/i, `${tag} plain Show full fingerprint`);
         assert.match(dialogText, /installer file/i, `${tag} mentions installer file`);
-        assert.match(dialogText, /APK file check code:/i, `${tag} APK file check code`);
-        assert.match(dialogText, /Installer file check code:/i, `${tag} Installer file check code`);
+        assert.match(dialogText, /APK file fingerprint:/i, `${tag} APK file fingerprint`);
+        assert.match(dialogText, /Installer file fingerprint:/i, `${tag} Installer file fingerprint`);
         assert.match(dialogText, /SECURITY CODE/i, `${tag} SECURITY CODE`);
-        assert.match(dialogText, /Show full code/, `${tag} Show full code`);
+        assert.match(dialogText, /Show full security code/, `${tag} Show full security code`);
 
         // Security code folded by default.
         assert.equal(await page.locator(".pair-modal-dialog").getByText(FULL_FP).count(), 0, "full code folded by default");
-        await page.locator(".pair-modal-dialog").getByRole("button", { name: "Show full code" }).click();
+        await page.locator(".pair-modal-dialog").getByRole("button", { name: "Show full security code" }).click();
         assert.equal(await page.locator(".pair-modal-dialog").getByText(FULL_FP).count(), 1, "full code expands on click");
-        assert.equal(await page.locator(".pair-modal-dialog").getByRole("button", { name: "Hide full code" }).count(), 1, "button updates to Hide full code");
+        assert.equal(await page.locator(".pair-modal-dialog").getByRole("button", { name: "Hide full security code" }).count(), 1, "button updates to Hide full security code");
 
         // Badge contrast in both themes (THIS DEVICE, TESTER · alpha, PLAYTEST).
         const badges = page.locator(".pair-modal-dialog .badge");
@@ -447,6 +448,7 @@ test("Must-fix 3, 4, 5 & Minor: Pair modal badge contrast, plain wording, no 700
         await shot(page.locator(".pair-modal-dialog"), `${tag}-pair-modal-owner`);
 
         // Role-scoped cards: Playtest hides Android APK; Alpha Tester hides Desktop App & Root CA.
+        await page.getByTestId("pair-options-toggle").click();
         await page.getByTestId("pair-role-playtest").click();
         await page.getByTestId("playtest-panel").waitFor();
         assert.equal(await page.getByTestId("android-apk-card").count(), 0, "Playtest hides Android APK");
