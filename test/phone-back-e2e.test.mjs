@@ -237,6 +237,7 @@ test("phone Back closes ⋯ menu, squad picker, Settings, Diagnostics, and provi
       },
     });
     try {
+      await page.locator("#shell-v2-phone-tab-chat").tap();
       await page.getByTestId("composer-more-btn").tap();
       await page.getByTestId("composer-more-menu").waitFor();
       await page.getByTestId("drawer-switch-provider-btn").tap();
@@ -504,6 +505,7 @@ test("phone Back handles waiver confirmation, secret input, ref popover, and tea
     try {
       // Fake secret fixture (0.5 B1 gitleaks gate).
       const secretVal = "vs-test-secret-never-persist-987654"; // gitleaks:allow
+      await page.locator("#shell-v2-phone-tab-chat").tap();
       await page.getByTestId("composer-more-btn").tap();
       await page.getByTestId("composer-more-menu").waitFor();
       await page.getByTestId("composer-secret-btn").tap();
@@ -541,6 +543,7 @@ test("phone Back handles waiver confirmation, secret input, ref popover, and tea
   {
     const { context, page, appUrl, errors } = await openPhone();
     try {
+      await page.locator("#shell-v2-phone-tab-chat").tap();
       const refLink = page.getByTestId("tl-ref-link").first();
       await refLink.scrollIntoViewIfNeeded();
       await refLink.tap();
@@ -595,6 +598,7 @@ test("phone Back handles waiver confirmation, secret input, ref popover, and tea
       },
     });
     try {
+      await page.locator("#shell-v2-phone-tab-chat").tap();
       await page.getByTestId("composer-more-btn").tap();
       await page.getByTestId("composer-more-menu").waitFor();
       await page.getByTestId("drawer-switch-provider-btn").tap();
@@ -786,6 +790,7 @@ test("phone Back handles rapid open/close and Forward after Back without trappin
     await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
 
     // Rapid open/close cycles on ComposerMore -> Secret Input popover.
+    await page.locator("#shell-v2-phone-tab-chat").tap();
     for (let i = 0; i < 4; i++) {
       await page.getByTestId("composer-more-btn").tap();
       await page.getByTestId("composer-more-menu").waitFor();
@@ -957,6 +962,7 @@ test("phone Back handles new phone chat layers in Overlord and worker chats (Com
   ]) {
     const { context, page, appUrl, errors } = await openPhone(chat.query, { initScript, setupRoutes });
     try {
+      if (chat.name === "Overlord") await page.locator("#shell-v2-phone-tab-chat").tap();
       await page.locator(".phone-mock-chat .tl-assistant").first().waitFor();
       await seedDraftAndPhoto(page, chat.draft);
 

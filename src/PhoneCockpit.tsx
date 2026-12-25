@@ -8,7 +8,8 @@ import { OPEN_DECIDE_EVENT } from "./decideLink";
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
@@ -55,7 +56,8 @@ import { HandoffModal } from "./HandoffModal";
 import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
-import { ShellV2PhoneProjects, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
+import { countToTry, ShellV2PhoneHome, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
+import { fetchReturnDigest } from "./returnDigest";
 import { onShellStorage, readShell, SHELL_EVENT, writeShell } from "./shellV2Logic";
 import { writeSkin } from "./skin";
 import { useSkin } from "./useSkin";
@@ -260,6 +262,35 @@ function useHostStatus(open: boolean): HostStatus | null {
 }
 
 const NO_FOLDERS: FolderDef[] = [];
+const PHONE_TAB_SESSION_KEY = "vs.phone.shellTab";
+
+function readSavedPhoneTab(): ShellV2PhoneTab | null {
+  try {
+    const value = sessionStorage.getItem(PHONE_TAB_SESSION_KEY);
+    return value === "Home" || value === "Chat" || value === "Try" || value === "Needs" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedPhoneTab(tab: ShellV2PhoneTab): void {
+  try { sessionStorage.setItem(PHONE_TAB_SESSION_KEY, tab); } catch { /* ignore storage errors */ }
+}
+
+function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Try" | null; decide: boolean } {
+  if (!shellV2) return { utility: null, decide: false };
+  if (typeof location !== "undefined") {
+    const params = new URLSearchParams(location.search);
+    if (params.get("agent")?.trim()) return { utility: null, decide: false };
+    if (params.get("view") === "decisions" || params.get("focus") === "needs-you") return { utility: null, decide: true };
+    if (params.get("focus") === "usage") return { utility: null, decide: false };
+  }
+  const saved = readSavedPhoneTab();
+  if (saved === "Needs") return { utility: null, decide: true };
+  if (saved === "Chat") return { utility: null, decide: false };
+  if (saved === "Try") return { utility: "Try", decide: false };
+  return { utility: "Home", decide: false };
+}
 
 export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, teamsError = false, onRetryTeams, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, navGen = 0, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, overlordError, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
@@ -274,11 +305,13 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [vibe] = usePref("app.vibe");
   const savedShell = useSyncExternalStore(subscribeShell, readShell, () => "v2" as const);
   const shellV2 = vibe === "boring" && savedShell === "v2";
-  const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
+  const [utilityTab, setUtilityTab] = useState<"Home" | "Try" | null>(() => initialPhoneLocation(shellV2).utility);
+  const [pendingTryItem, setPendingTryItem] = useState<{ projectId: string; key: string } | null>(null);
   const attention = useCockpitAttention(views, shellV2, folders);
   const decideScope = useDecisionScope(views, folders, null);
   const pick = useCallback((s: PhoneSurface) => {
     setUtilityTab(null);
+    setPendingTryItem(null);
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
@@ -288,7 +321,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setSurface(s);
     setMenu(false);
     setSquadMenu(false);
-  }, []);
+    if (shellV2) writeSavedPhoneTab(s === "decide" ? "Needs" : "Chat");
+  }, [shellV2]);
   useEffect(() => {
     const onOpenDecide = () => {
       if (typeof history !== "undefined" && typeof location !== "undefined") {
@@ -310,7 +344,30 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [attentionAgentId, setAttentionAgentId] = useState<string>();
   const attentionAgent = view?.members.find(({ agent }) => agent.id === attentionAgentId)?.agent;
   const [undoHost, setUndoHost] = useState<HTMLDivElement | null>(null);
-  const [surface, setSurface] = useState<PhoneSurface>(() => (shellV2 ? "overlord" : defaultSurface(needsYou)));
+  const needsPanelRef = useRef<HTMLDivElement>(null);
+  const proposalBusyCountRef = useRef(0);
+  const [proposalBusy, setProposalBusy] = useState(false);
+  const [decisionUndo, setDecisionUndo] = useState<{ text: string; head: string; answer: string; join: string; ask: string; multi: boolean; canUndo: boolean } | null>(null);
+  const [parkedApprovalError, setParkedApprovalError] = useState<{ label: string; error: string } | null>(null);
+  const activeTabRef = useRef<ShellV2PhoneTab>("Home");
+  const onProposalBusyChange = useCallback((active: boolean) => {
+    proposalBusyCountRef.current = Math.max(0, proposalBusyCountRef.current + (active ? 1 : -1));
+    setProposalBusy(proposalBusyCountRef.current > 0);
+  }, []);
+  const onProposalSendError = useCallback((label: string, error: string) => {
+    if (activeTabRef.current !== "Needs") setParkedApprovalError({ label, error });
+  }, []);
+  const phoneApprovalValue = useMemo(() => (shellV2 ? {
+    undoHost,
+    renderConfirm: (label: string, onApply: () => void, onCancel: () => void) => <PhoneActionConfirmation title={`Approve ${label}`} label="Confirm approval"
+      disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
+    onBusyChange: onProposalBusyChange,
+    onSendError: onProposalSendError,
+  } : null), [shellV2, undoHost, onProposalBusyChange, onProposalSendError]);
+  const [surface, setSurface] = useState<PhoneSurface>(() => {
+    if (shellV2) return initialPhoneLocation(true).decide ? "decide" : "overlord";
+    return defaultSurface(needsYou);
+  });
   const prevShellV2 = useRef(shellV2);
   useEffect(() => {
     if (shellV2 && !prevShellV2.current && (surface === "riffbot" || surface === "bugs")) {
@@ -492,8 +549,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
 
   const stationRoute = shellV2 ? resolveTabKind(workerAgentId) : null;
   const stationId = stationRoute?.kind === "station" ? (stationRoute.stationId?.toLowerCase() ?? null) : null;
-  const stationTarget: "Try" | "Projects" | "Decide" | null =
-    stationId === "try" ? "Try" : stationId === "projects" ? "Projects" : stationId === "decide" ? "Decide" : null;
+  const stationTarget: "Try" | "Home" | "Decide" | null =
+    stationId === "try" ? "Try" : (stationId === "projects" || stationId === "home") ? "Home" : stationId === "decide" ? "Decide" : null;
   const requestedTeamView = useMemo(() => {
     if (!workerTeamParam) return null;
     return views.find((v) => v.team.id.toLowerCase() === workerTeamParam.toLowerCase()) ?? null;
@@ -541,14 +598,17 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
     setFinishedWorkerNote(null);
-    if (stationFallback.target === "Try" || stationFallback.target === "Projects") {
+    if (stationFallback.target === "Try" || stationFallback.target === "Home") {
       setUtilityTab(stationFallback.target);
+      writeSavedPhoneTab(stationFallback.target);
     } else if (stationFallback.target === "Decide") {
       setUtilityTab(null);
       setSurface("decide");
+      writeSavedPhoneTab("Needs");
     } else {
       setUtilityTab(null);
       setSurface("overlord");
+      writeSavedPhoneTab("Chat");
     }
   }, [stationFallback, view?.team.id, onSquad]);
 
@@ -674,7 +734,63 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const controllerLane = view?.team.lanes?.find(lane => lane.id === controllerLaneId && !lane.dynamic);
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (workerAgentId && shellV2 ? "Chat" : shown === "decide" ? "Needs" : "Chat");
+  activeTabRef.current = activeTab;
+  const [tryCount, setTryCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (!shellV2 || activeTab === "Home" || activeTab === "Try" || tryCount !== null) return;
+    const controller = new AbortController();
+    fetchReturnDigest({ portfolio: true, signal: controller.signal }).then(digest => {
+      if (controller.signal.aborted) return;
+      const count = countToTry(digest);
+      if (count !== null) setTryCount(count);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [shellV2, activeTab, tryCount]);
   const tabKey = activeTab.toLowerCase();
+  const needsHidden = activeTab !== "Needs";
+  const keepNeedsMounted = shellV2 && (!needsHidden || proposalBusy || Boolean(decisionUndo));
+  useEffect(() => {
+    if (!needsHidden) {
+      setParkedApprovalError(null);
+      return;
+    }
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    if (typeof HTMLElement !== "undefined" && active instanceof HTMLElement && needsPanelRef.current?.contains(active)) {
+      active.blur();
+    }
+  }, [needsHidden]);
+  useEffect(() => {
+    if (!keepNeedsMounted) {
+      setDecisionUndo(null);
+      return;
+    }
+    const root = needsPanelRef.current;
+    if (!root) return;
+    const sync = () => {
+      const undoEl = root.querySelector('[data-testid="boring-decision-undo-msg"]');
+      const sendEl = undoEl ? null : root.querySelector('[data-testid="boring-decision-sending-msg"]');
+      const next = undoEl
+        ? {
+            text: undoEl.textContent?.trim() || "Sending answer…",
+            head: undoEl.getAttribute("data-undo-head") ?? "",
+            answer: undoEl.getAttribute("data-undo-answer") ?? "",
+            join: undoEl.getAttribute("data-undo-join") ?? "",
+            ask: undoEl.getAttribute("data-undo-ask") ?? "",
+            multi: undoEl.getAttribute("data-undo-multi") === "1",
+            canUndo: true,
+          }
+        : sendEl
+          ? { text: sendEl.textContent?.trim() || "Sending…", head: "", answer: "", join: "", ask: "", multi: false, canUndo: false }
+          : null;
+      setDecisionUndo(prev => (
+        prev?.text === next?.text && prev?.head === next?.head && prev?.canUndo === next?.canUndo ? prev : next
+      ));
+    };
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(root, { childList: true, subtree: true, characterData: true });
+    return () => obs.disconnect();
+  }, [keepNeedsMounted]);
   // Move focus to a labelled target if Retry succeeded and removed the focused Retry button.
   useEffect(() => {
     if (!retryFocusPendingRef.current || retryInFlight.current || typeof document === "undefined") return;
@@ -799,7 +915,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       setWorkerFromDecide(false);
       setFinishedWorkerNote(null);
       setBoringShownAgent(null);
-      setUtilityTab(next as "Try" | "Projects");
+      setPendingTryItem(null);
+      setUtilityTab(next);
+      writeSavedPhoneTab(next);
       setMenu(false);
       setSquadMenu(false);
     }
@@ -1182,16 +1300,19 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         )}
         <div className="phone-chat" id={shellV2 ? "shell-v2-phone-panel" : undefined} role={shellV2 ? "tabpanel" : undefined}
           aria-labelledby={shellV2 ? `shell-v2-phone-tab-${tabKey}` : undefined}>
-          <PhoneProposalApprovalContext.Provider value={shellV2 ? {
-            undoHost,
-            renderConfirm: (label, onApply, onCancel) => <PhoneActionConfirmation title={`Approve ${label}`} label="Confirm approval"
-              disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
-          } : null}>
-            {shellV2 ? (activeTab === "Needs" && (
-              <div key="decide" style={{ display: "flex", flexDirection: "column", padding: "10px 10px calc(10px + env(safe-area-inset-bottom, 0px))", boxSizing: "border-box" }}>
+          <PhoneProposalApprovalContext.Provider value={phoneApprovalValue}>
+            {shellV2 ? (keepNeedsMounted && (
+              <div
+                key="decide"
+                ref={needsPanelRef}
+                className="shell-v2-phone-needs-panel"
+                hidden={needsHidden}
+                aria-hidden={needsHidden || undefined}
+                inert={needsHidden || undefined}
+              >
                 {!attention.canDecide
                   ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
-                  : <BoringDecisionDesk views={views} folders={folders} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"}
+                  : <BoringDecisionDesk views={views} folders={folders} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"} parked={needsHidden} onParkedSendSettled={() => setDecisionUndo(null)}
                       doneSlot={<BoringInbox views={awakeViews} rows={phoneAllAttentionRows} now={attention.now} onOpen={(row) => openWorker(row.item.id, row.teamId, true)} refreshKey={doneLogRev} showEveryRow doneOnly />}
                       onLogChanged={() => setDoneLogRev((n) => n + 1)}
                       waitingInChat={phoneWaitingInChat}
@@ -1232,16 +1353,111 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             )}
             {!shellV2 && shown !== "decide" && body}
           </PhoneProposalApprovalContext.Provider>
-          {shellV2 && activeTab === "Try" && <ShellV2PhoneTry key={view?.team.id} project={view?.team.id} />}
-          {shellV2 && activeTab === "Projects" && <ShellV2PhoneProjects views={orderViews(views)} current={view?.team.id} counts={attention.counts}
-            onOpen={id => { onSquad(id); pick("overlord"); }} />}
+          {shellV2 && activeTab === "Try" && (
+            <ShellV2PhoneTry
+              key={view?.team.id}
+              project={view?.team.id}
+              projectView={view}
+              initialItemKey={pendingTryItem && view?.team.id && pendingTryItem.projectId.toLowerCase() === view.team.id.toLowerCase() ? pendingTryItem.key : null}
+              initialItemProject={pendingTryItem?.projectId ?? null}
+              onTryCountChange={setTryCount}
+              onConsumeInitialItem={(consumedProject, consumedKey) => {
+                setPendingTryItem(cur => (
+                  cur && cur.projectId.toLowerCase() === consumedProject.toLowerCase() && cur.key === consumedKey
+                    ? null
+                    : cur
+                ));
+              }}
+            />
+          )}
+          {shellV2 && activeTab === "Home" && (
+            <ShellV2PhoneHome
+              views={orderViews(views)}
+              current={view?.team.id}
+              counts={attention.counts}
+              needsTotal={attention.total}
+              decisions={allOpenDecisions}
+              teamsLoaded={teamsLoaded}
+              teamsError={teamsLoadError}
+              onRetryTeams={onRetryTeams ? handleRetryTeams : undefined}
+              onTryCountChange={setTryCount}
+              now={attention.now}
+              onOpenProject={id => { onSquad(id); pick("overlord"); }}
+              onOpenNeeds={projectId => { if (projectId) onSquad(projectId); pick("decide"); }}
+              onOpenTryItem={(projectId, itemKey) => {
+                onSquad(projectId);
+                setPendingTryItem({ projectId, key: itemKey });
+                setWorkerAgentId(null);
+                setWorkerFromDecide(false);
+                setFinishedWorkerNote(null);
+                setBoringShownAgent(null);
+                setUtilityTab("Try");
+                writeSavedPhoneTab("Try");
+                setMenu(false);
+                setSquadMenu(false);
+              }}
+              onOpenTryTab={() => {
+                setPendingTryItem(null);
+                setWorkerAgentId(null);
+                setWorkerFromDecide(false);
+                setFinishedWorkerNote(null);
+                setBoringShownAgent(null);
+                setUtilityTab("Try");
+                writeSavedPhoneTab("Try");
+                setMenu(false);
+                setSquadMenu(false);
+              }}
+            />
+          )}
         </div>
       </div>
       {/* idea-3424: answer notices (sent after Decide closed, no longer open), in flow above the bottom tabs */}
       <AnswerNoticeDock />
+      {shellV2 && undoHost && needsHidden && decisionUndo && createPortal(
+        <div
+          className="shell-v2-phone-undo"
+          data-kind="decision"
+          data-testid="phone-parked-decision-undo"
+          style={{ "--shell-v2-undo-duration": "5000ms" } as CSSProperties}
+        >
+          <p role="status" data-testid="phone-parked-decision-undo-msg" className={decisionUndo.head ? "shell-v2-phone-undo-parts" : undefined}>
+            {decisionUndo.head ? (
+              <>
+                <span className="shell-v2-phone-undo-head">{decisionUndo.head}</span>
+                {(decisionUndo.answer || decisionUndo.ask) && (
+                  <span className="shell-v2-phone-undo-sub">
+                    {decisionUndo.multi ? <span className="shell-v2-phone-undo-fix">First: </span> : null}
+                    {decisionUndo.answer && <span className="shell-v2-phone-undo-ans">{decisionUndo.answer}</span>}
+                    {!decisionUndo.multi && decisionUndo.join && <span className="shell-v2-phone-undo-fix">{decisionUndo.join}</span>}
+                    {decisionUndo.ask && <span className="shell-v2-phone-undo-ask">{decisionUndo.ask}</span>}
+                  </span>
+                )}
+              </>
+            ) : decisionUndo.text}
+          </p>
+          {decisionUndo.canUndo && (
+            <button
+              type="button"
+              className="btn warn proposal-apply-undo"
+              data-testid="phone-parked-decision-undo-btn"
+              onClick={() => needsPanelRef.current?.querySelector<HTMLButtonElement>('[data-testid="boring-decision-undo-btn"]')?.click()}
+            >
+              Undo
+            </button>
+          )}
+        </div>,
+        undoHost,
+      )}
+      {shellV2 && undoHost && needsHidden && parkedApprovalError && createPortal(
+        <div className="shell-v2-phone-undo" data-tone="error" role="alert" data-testid="phone-parked-approval-error">
+          <p>Could not approve {parkedApprovalError.label}: {parkedApprovalError.error}</p>
+          <button type="button" className="btn ghost" onClick={() => setParkedApprovalError(null)}>Dismiss</button>
+        </div>,
+        undoHost,
+      )}
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} needsCount={attention.total} />
+        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} needsCount={attention.total} tryCount={tryCount} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}

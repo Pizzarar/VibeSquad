@@ -52,7 +52,7 @@ test("P1 phone defaults: fresh phone opens in new look with simple bottom tabs, 
     assert.equal(await page.locator(".shell-v2-phone-chat-tabs").count(), 0);
     const tabs = await cockpit.getByRole("tablist", { name: "Cockpit", exact: true }).getByRole("tab")
       .evaluateAll(els => els.map(el => el.firstChild.textContent));
-    assert.deepEqual(tabs, ["Chat", "Try", "Needs you", "Projects"]);
+    assert.deepEqual(tabs, ["Home", "Chat", "Try", "Needs you"]);
   });
 });
 

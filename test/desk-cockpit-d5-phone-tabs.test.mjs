@@ -7,31 +7,40 @@ import { transformSync } from "rolldown/utils";
 const source = readFileSync(new URL("../src/ShellV2PhoneTabs.tsx", import.meta.url), "utf8");
 const { code } = transformSync("ShellV2PhoneTabs.tsx", source, { lang: "tsx", jsx: { runtime: "automatic" } });
 const moduleCode = code.replace('import "./shellV2Cockpit.css";', "").replace(/from "([^"]+)"/g, (_, specifier) => {
-  // ./WorkingSignal is stubbed: the liveness hooks are not under test here (desk99 added it to ShellV2PhoneTabs).
-  // LOAD-ONLY: the link is pinned 'up'. Never reuse this stub for unknown/liveness checks (see desk-unknown-gate-browser.test.mjs).
+  // Stub UI/browser-only dependencies not under test in this static tab-bar check.
   if (specifier === "./WorkingSignal") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const UnknownNote = ({ text }) => text; export const useRunnerLink = () => 'up';"))}`;
+  if (specifier === "./BoringDecisionDesk") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const AskText = ({ text }) => text;"))}`;
+  if (specifier === "./paseo") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const prepareMessage = () => async () => {};"))}`;
+  if (specifier === "./homePortfolio") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const formatWaitingDuration = () => ''; export const homeTryLabel = (i) => i.label;"))}`;
+  if (specifier === "./shellV2RailInitials") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const railInitials = (n) => n.slice(0, 2).toUpperCase();"))}`;
+  if (specifier === "./skyZonesLogic") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const skyZonesFor = () => ({ overlord: { member: null } });"))}`;
+  if (specifier === "./pixel") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const inkFor = () => '#000';"))}`;
+  if (specifier === "./shellV2TryMonitorLogic") return `from ${JSON.stringify("data:text/javascript," + encodeURIComponent("export const buildKeepRef = (id) => `version:${id}`; export const keepTry = async () => {}; export const opensHere = () => true;"))}`;
   const path = specifier === "./returnDigest" ? new URL("../src/returnDigest.ts", import.meta.url).href : import.meta.resolve(specifier);
   return `from ${JSON.stringify(path)}`;
 });
 const { ShellV2PhoneTabs } = await import(`data:text/javascript,${encodeURIComponent(moduleCode)}`);
 
-test("phone tabs: Chat, Try, one Needs you entry with its count, Projects; no Decide or Direction", () => {
+test("phone tabs: Home, Chat, Try, one Needs you entry with its count; no Decide, Direction, or Projects", () => {
   const props = { active: "Needs", onPick: () => {}, needsCount: 3 };
   const html = renderToStaticMarkup(ShellV2PhoneTabs(props));
   const tabs = [...html.matchAll(/id="shell-v2-phone-tab-(\w+)"[^>]+aria-selected="(true|false)"/g)];
-  assert.deepEqual(tabs.map(([, id, selected]) => [id, selected]), [["chat", "false"], ["try", "false"], ["needs", "true"], ["projects", "false"]]);
+  assert.deepEqual(tabs.map(([, id, selected]) => [id, selected]), [["home", "false"], ["chat", "false"], ["try", "false"], ["needs", "true"]]);
   assert.match(html, /Needs you<span class="shell-v2-decide-count">3<\/span>/);
-  assert.doesNotMatch(html, /Decide|Direction/);
-  assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0 })), /shell-v2-decide-count|Decide|Direction/);
+  assert.doesNotMatch(html, /Decide|Direction|Projects/);
+  assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0 })), /shell-v2-decide-count|Decide|Direction|Projects/);
+  assert.match(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: 3 })), /Try<span class="shell-v2-decide-count">3<\/span>/);
+  assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: 0 })), /shell-v2-decide-count/);
+  assert.doesNotMatch(renderToStaticMarkup(ShellV2PhoneTabs({ ...props, needsCount: 0, tryCount: null })), /shell-v2-decide-count/);
 });
 
 test("phone tab navigation wraps and focuses the same tab it activates", () => {
   const actions = [];
-  const { props } = ShellV2PhoneTabs({ active: "Chat", onPick: tab => actions.push(tab), needsCount: 0 });
+  const { props } = ShellV2PhoneTabs({ active: "Home", onPick: tab => actions.push(tab), needsCount: 0 });
   const currentTarget = { querySelectorAll: () => Array.from({ length: 4 }, (_, index) => ({ focus: () => actions.push(index) })) };
   const preventDefault = () => actions.push("handled");
   props.onKeyDown({ key: "Tab", currentTarget, preventDefault });
   assert.deepEqual(actions, []);
   props.onKeyDown({ key: "ArrowLeft", currentTarget, preventDefault });
-  assert.deepEqual(actions, ["handled", "Projects", 3]);
+  assert.deepEqual(actions, ["handled", "Needs", 3]);
 });

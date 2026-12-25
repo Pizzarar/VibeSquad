@@ -1,18 +1,33 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
-import { fetchReturnDigest, type ReturnProject } from "./returnDigest";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { AskText, type DecisionItem } from "./BoringDecisionDesk";
+import { formatWaitingDuration, homeTryLabel } from "./homePortfolio";
+import { prepareMessage } from "./paseo";
+import { inkFor } from "./pixel";
+import { fetchReturnDigest, type ReturnDigest, type ReturnPlayable, type ReturnProject } from "./returnDigest";
+import { railInitials } from "./shellV2RailInitials";
+import { buildKeepRef, keepTry, opensHere } from "./shellV2TryMonitorLogic";
+import { skyZonesFor } from "./skyZonesLogic";
 import type { TeamView } from "./teams";
 import { UnknownNote, useRunnerLink } from "./WorkingSignal";
 import "./shellV2Cockpit.css";
 
-const PHONE_TABS = ["Chat", "Try", "Needs", "Projects"] as const;
+const PHONE_TABS = ["Home", "Chat", "Try", "Needs"] as const;
 export type ShellV2PhoneTab = typeof PHONE_TABS[number];
 // Owner 12-22 rule: asks have one entry point, "Needs you". No Decide or Direction tab on the phone.
-const TAB_LABEL: Record<ShellV2PhoneTab | "Direction", string> = { Chat: "Chat", Try: "Try", Needs: "Needs you", Projects: "Projects", Direction: "Needs you" };
+// Timeline is developed on another branch; CSS flex layout leaves room for a 5th tab at 360px.
+const TAB_LABEL: Record<ShellV2PhoneTab | "Direction", string> = {
+  Home: "Home",
+  Chat: "Chat",
+  Try: "Try",
+  Needs: "Needs you",
+  Direction: "Needs you",
+};
 
-export function ShellV2PhoneTabs({ active, onPick, needsCount }: {
+export function ShellV2PhoneTabs({ active, onPick, needsCount, tryCount }: {
   active: ShellV2PhoneTab;
   onPick: (tab: ShellV2PhoneTab) => void;
   needsCount: number | null;
+  tryCount?: number | null;
 }) {
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     const index = Math.max(0, PHONE_TABS.indexOf(active));
@@ -29,56 +44,774 @@ export function ShellV2PhoneTabs({ active, onPick, needsCount }: {
     {PHONE_TABS.map(tab => <button key={tab} type="button" role="tab" id={`shell-v2-phone-tab-${tab.toLowerCase()}`}
       aria-controls="shell-v2-phone-panel" aria-selected={tab === active} tabIndex={tab === active ? 0 : -1}
       onClick={() => onPick(tab)}>
-      {TAB_LABEL[tab]}{tab === "Needs" && (needsCount === null || needsCount > 0) && <span className="shell-v2-decide-count">{needsCount === null ? "—" : needsCount}</span>}
+      {TAB_LABEL[tab]}
+      {tab === "Try" && typeof tryCount === "number" && tryCount > 0 && <span className="shell-v2-decide-count">{tryCount}</span>}
+      {tab === "Needs" && (needsCount === null || needsCount > 0) && <span className="shell-v2-decide-count">{needsCount === null ? "—" : needsCount}</span>}
     </button>)}
   </nav>;
 }
 
-export function ShellV2PhoneProjects({ views, current, counts, onOpen }: {
-  views: TeamView[]; counts: ReadonlyMap<string, number>; current: string | undefined; onOpen: (id: string) => void;
+const HOME_DECIDE_VISIBLE = 3;
+const HOME_TRY_VISIBLE = 5;
+
+function tryItemKey(item: ReturnPlayable): string {
+  return item.kind === "version" ? item.versionId : item.href ?? item.label;
+}
+
+function isVersionBuild(item: ReturnPlayable): item is Extract<ReturnPlayable, { kind: "version" }> {
+  return item.kind === "version" && /^pv_[a-z0-9_-]{6,32}$/.test(item.versionId);
+}
+
+function isItemKept(item: ReturnPlayable, keptKeys: ReadonlySet<string>): boolean {
+  if (keptKeys.has(tryItemKey(item))) return true;
+  if (item.kind !== "version") return false;
+  const keepRef = buildKeepRef(item.versionId);
+  return (item.verdicts ?? []).some(v => v.kind === "keep" && v.status === "active" && (!v.objectRef || v.objectRef === keepRef));
+}
+
+function tryItemKindLabel(item: ReturnPlayable): string {
+  if (item.kind === "version") return "Saved build";
+  if (item.kind === "storybook") return "Screen gallery";
+  return "Playable preview";
+}
+
+const TRY_KEPT_PREFIX = "vs.phone.tryKept.";
+
+function keptStorageKey(projectId: string): string {
+  return `${TRY_KEPT_PREFIX}${projectId.toLowerCase()}`;
+}
+
+function readKeptTryKeys(projectId: string): Set<string> {
+  if (!projectId) return new Set();
+  try {
+    const raw = sessionStorage.getItem(keptStorageKey(projectId));
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item): item is string => typeof item === "string"));
+  } catch {
+    return new Set();
+  }
+}
+
+function writeKeptTryKeys(projectId: string, keys: ReadonlySet<string>): void {
+  if (!projectId) return;
+  try {
+    sessionStorage.setItem(keptStorageKey(projectId), JSON.stringify([...keys]));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function safeTryHref(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (trimmed.startsWith("/")) {
+    if (trimmed.length >= 2 && (trimmed[1] === "/" || trimmed[1] === "\\")) return null;
+    return trimmed;
+  }
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+function playableTryItems(items: readonly ReturnPlayable[] | null | undefined): ReturnPlayable[] {
+  if (!Array.isArray(items)) return [];
+  return items.filter(item => Boolean(safeTryHref(item.href)));
+}
+
+function plainTryError(cause: unknown, fallback: string): string {
+  const raw = cause instanceof Error ? cause.message.trim() : "";
+  if (!raw || /failed to fetch|networkerror|load failed|fetch failed/i.test(raw)) {
+    return fallback;
+  }
+  return raw;
+}
+
+function canOpenHere(href: string): boolean {
+  if (href.startsWith("/")) return true;
+  if (typeof window === "undefined") return true;
+  try { return opensHere(href, window.location.hostname); } catch { return true; }
+}
+
+function formatFeedbackText(action: "good" | "back", item: ReturnPlayable, label: string, note?: string): string {
+  const ref = isVersionBuild(item) ? item.versionId : (item.href ?? "");
+  const suffix = ref ? ` (${ref})` : "";
+  if (action === "good") return `Try feedback — It's good: ${label}${suffix}`;
+  const cleanNote = (note ?? "").trim();
+  return `Try feedback — Send it back: ${label}${suffix}${cleanNote ? `\nNote: ${cleanNote}` : ""}`;
+}
+
+export function countToTry(digest: ReturnDigest | null | undefined): number | null {
+  if (!digest || !Array.isArray(digest.projects)) return null;
+  let count = 0;
+  for (const proj of digest.projects) {
+    if (!Array.isArray(proj.playable)) continue;
+    const keptForProj = readKeptTryKeys(proj.projectId);
+    for (const item of playableTryItems(proj.playable)) {
+      if (!isItemKept(item, keptForProj)) count++;
+    }
+  }
+  return count;
+}
+
+export function ShellV2PhoneHome({
+  views, current, counts, needsTotal, decisions, teamsLoaded = true, teamsError = false, onRetryTeams,
+  onOpenProject, onOpenNeeds, onOpenTryItem, onOpenTryTab, onTryCountChange, now,
+}: {
+  views: TeamView[];
+  current: string | undefined;
+  counts: ReadonlyMap<string, number>;
+  needsTotal: number | null;
+  decisions: DecisionItem[];
+  teamsLoaded?: boolean;
+  teamsError?: boolean;
+  onRetryTeams?: () => void;
+  onOpenProject: (id: string) => void;
+  onOpenNeeds: (projectId?: string) => void;
+  onOpenTryItem: (projectId: string, itemKey: string) => void;
+  onOpenTryTab: () => void;
+  onTryCountChange?: (count: number | null) => void;
+  now?: number;
 }) {
   const link = useRunnerLink();
-  return <section className="shell-v2-phone-cards" aria-label="Projects">
-    {views.length === 0 && <p>No projects yet.</p>}
-    {views.map(({ team, running, needsYou }) => <article className="shell-v2-phone-card" key={team.id}>
-      <div><h2>{team.name || team.id}</h2><p>{link === "up" ? `${running} running` : <UnknownNote text={`status unknown${running > 0 ? ` · last known ${running} running` : ""}`} />} · {counts.get(team.id.toLowerCase()) ?? needsYou} need you</p></div>
-      {current === team.id ? <span>Open now</span> :
-        <button type="button" className="btn" aria-label={`Open ${team.name || team.id}`} onClick={() => onOpen(team.id)}>Open</button>}
-    </article>)}
+  const [digest, setDigest] = useState<ReturnDigest | null>(null);
+  const [error, setError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [showAllTry, setShowAllTry] = useState(false);
+  const clock = now ?? Date.now();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setError(false);
+    fetchReturnDigest({ portfolio: true, signal: controller.signal }).then(result => {
+      if (controller.signal.aborted) return;
+      if (!Array.isArray(result?.projects)) throw new Error("Invalid portfolio digest");
+      setDigest(result);
+    }).catch(() => {
+      if (!controller.signal.aborted) setError(true);
+    });
+    return () => controller.abort();
+  }, [attempt]);
+
+  const sortedDecisions = useMemo(() => [...decisions].sort((a, b) => a.ts - b.ts), [decisions]);
+  const tryRows = useMemo(() => {
+    if (!digest) return [];
+    const rows: { key: string; projectId: string; projectName: string; item: ReturnPlayable; label: string; kept: boolean }[] = [];
+    for (const proj of digest.projects) {
+      if (!Array.isArray(proj.playable)) continue;
+      const keptForProj = readKeptTryKeys(proj.projectId);
+      for (const item of playableTryItems(proj.playable)) {
+        rows.push({
+          key: `${proj.projectId}:${tryItemKey(item)}`,
+          projectId: proj.projectId,
+          projectName: proj.name || proj.projectId,
+          item,
+          label: homeTryLabel(item),
+          kept: isItemKept(item, keptForProj),
+        });
+      }
+    }
+    return rows;
+  }, [digest]);
+
+  const partialFailure = Boolean(digest?.registryFault)
+    || Boolean(digest && digest.projects.some(proj => !Array.isArray(proj.playable)));
+  const toTryCount = tryRows.filter(row => !row.kept).length;
+  useEffect(() => {
+    if (digest) onTryCountChange?.(toTryCount);
+  }, [digest, toTryCount, onTryCountChange]);
+  const tryKpiNum = !digest ? "—" : partialFailure ? (toTryCount > 0 ? `${toTryCount}+` : "—") : String(toTryCount);
+  const tryKpiLabel = !digest ? (error ? "status unknown" : "waiting for you to try") : partialFailure ? "waiting for you to try (partial)" : "waiting for you to try";
+  const tryHeaderCount = partialFailure ? (tryRows.length > 0 ? `${tryRows.length}+` : "—") : String(tryRows.length);
+  const agentsWorking = views.reduce((sum, v) => sum + (v.running > 0 ? v.running : 0), 0);
+  const shownTry = showAllTry ? tryRows : tryRows.slice(0, HOME_TRY_VISIBLE);
+  const moreTry = tryRows.length - HOME_TRY_VISIBLE;
+
+  return <section className="phone-home" aria-label="Home" data-testid="phone-home">
+    <div className="phone-home-kpi-strip" role="region" aria-label="Studio status">
+      <button type="button" className="phone-home-kpi" data-tone="pink" data-testid="phone-home-kpi-decide" onClick={() => onOpenNeeds()}>
+        <span className="phone-home-kpi-num">{needsTotal === null ? "—" : needsTotal}</span>
+        <span className="phone-home-kpi-label">to decide</span>
+      </button>
+      <button type="button" className="phone-home-kpi" data-tone="amber" data-testid="phone-home-kpi-try" onClick={onOpenTryTab}>
+        <span className="phone-home-kpi-num">{tryKpiNum}</span>
+        <span className="phone-home-kpi-label">{tryKpiLabel}</span>
+      </button>
+      <div className="phone-home-kpi" data-tone="mint" data-testid="phone-home-kpi-working">
+        <span className="phone-home-kpi-num">{link === "up" ? agentsWorking : "—"}</span>
+        <span className="phone-home-kpi-label">
+          {link === "up" ? (agentsWorking === 1 ? "agent working" : "agents working") : "status unknown"}
+        </span>
+      </div>
+    </div>
+
+    <section className="phone-home-section" aria-labelledby="phone-home-needs-title" data-testid="phone-home-needs">
+      <div className="phone-home-head">
+        <h2 id="phone-home-needs-title" className="mock-px">Needs you</h2>
+        <span className="mock-rule" aria-hidden="true" />
+        {(needsTotal === null || needsTotal > 0) && <span className="mock-chip">{needsTotal === null ? "—" : needsTotal}</span>}
+      </div>
+      {needsTotal === null ? (
+        <p className="phone-home-muted" role="status">Checking what needs you…</p>
+      ) : sortedDecisions.length > 0 ? (
+        <>
+          <div className="phone-home-list">
+            {sortedDecisions.slice(0, HOME_DECIDE_VISIBLE).map(item => {
+              const wait = formatWaitingDuration(item.ts, clock);
+              const waiting = wait === "just now" ? "just now" : wait ? `waiting ${wait}` : null;
+              const projName = item.squadName ?? views.find(v => v.team.id.toLowerCase() === item.squad.toLowerCase())?.team.name ?? item.squad;
+              return <button key={item.id} type="button" className="phone-home-card phone-home-need-card"
+                onClick={() => onOpenNeeds(item.squad)}>
+                <div className="phone-home-card-body">
+                  <span className="phone-home-card-title"><AskText text={item.ask} /></span>
+                  <span className="phone-home-card-meta">
+                    {[projName, waiting].filter(Boolean).join(" · ")}
+                  </span>
+                  {item.decides?.trim() && <span className="phone-home-card-desc"><AskText text={item.decides.trim()} /></span>}
+                </div>
+                <span className="phone-home-card-cta mock-b1" aria-hidden="true">Review</span>
+              </button>;
+            })}
+          </div>
+          {(needsTotal > Math.min(sortedDecisions.length, HOME_DECIDE_VISIBLE)) && (
+            <button type="button" className="mock-b2 phone-home-more-btn" onClick={() => onOpenNeeds()}>
+              See all {needsTotal} in Needs you
+            </button>
+          )}
+        </>
+      ) : needsTotal > 0 ? (
+        <div className="phone-home-card">
+          <div className="phone-home-card-body">
+            <span className="phone-home-card-title">
+              {needsTotal} {needsTotal === 1 ? "item waits" : "items wait"} for your answer
+            </span>
+            <span className="phone-home-card-meta">Open Needs you to review and answer.</span>
+          </div>
+          <button type="button" className="mock-b1" onClick={() => onOpenNeeds()}>Open</button>
+        </div>
+      ) : (
+        <p className="phone-home-muted">Nothing needs you right now.</p>
+      )}
+    </section>
+
+    <section className="phone-home-section" aria-labelledby="phone-home-try-title" data-testid="phone-home-try">
+      <div className="phone-home-head">
+        <h2 id="phone-home-try-title" className="mock-px">Ready to try</h2>
+        <span className="mock-rule" aria-hidden="true" />
+        {digest && (tryRows.length > 0 || partialFailure) && <span className="phone-home-count-pill">{tryHeaderCount}</span>}
+      </div>
+      {error && (
+        <div className="phone-home-alert" role="alert">
+          <span>{digest ? "Could not refresh playable results. Showing the last list." : "Could not load playable results."}</span>
+          <button type="button" className="mock-b2" onClick={() => setAttempt(n => n + 1)}>Retry</button>
+        </div>
+      )}
+      {partialFailure && (
+        <div className="phone-home-alert" role="alert">
+          <span>{digest?.registryFault?.title || "Some project results are unavailable."}</span>
+          {!error && <button type="button" className="mock-b2" onClick={() => setAttempt(n => n + 1)}>Retry</button>}
+        </div>
+      )}
+      {!digest && !error ? (
+        <p className="phone-home-muted" role="status">Loading playable results…</p>
+      ) : tryRows.length === 0 && !error && !partialFailure ? (
+        <p className="phone-home-muted">Nothing ready to try yet.</p>
+      ) : tryRows.length > 0 && (
+        <>
+          <div className="phone-home-list">
+            {shownTry.map(row => (
+              <article key={row.key} className="phone-home-card phone-home-try-card">
+                <div className="phone-home-card-body">
+                  <span className="phone-home-card-title">{row.label}</span>
+                  <span className="phone-home-card-meta">
+                    <span className="phone-home-proj-tag">{row.projectName}</span>
+                    {row.item.noteCount ? <span className="phone-home-count-pill">{row.item.noteCount} {row.item.noteCount === 1 ? "note" : "notes"}</span> : null}
+                    {row.kept && <span className="phone-try-kept-pill">Kept</span>}
+                  </span>
+                </div>
+                <button type="button" className="mock-b2" aria-label={`Try ${row.label} in ${row.projectName}`}
+                  onClick={() => onOpenTryItem(row.projectId, tryItemKey(row.item))}>Try it</button>
+              </article>
+            ))}
+          </div>
+          {moreTry > 0 && (
+            <button type="button" className="mock-b2 phone-home-more-btn" aria-expanded={showAllTry}
+              onClick={() => setShowAllTry(v => !v)}>
+              {showAllTry ? "Show fewer" : `Show ${moreTry} more`}
+            </button>
+          )}
+        </>
+      )}
+    </section>
+
+    <section className="phone-home-section" aria-labelledby="phone-home-projects-title" data-testid="phone-home-projects">
+      <div className="phone-home-head">
+        <h2 id="phone-home-projects-title" className="mock-px">Projects</h2>
+        <span className="mock-rule" aria-hidden="true" />
+      </div>
+      {!teamsLoaded && teamsError ? (
+        <div className="phone-home-alert" role="alert">
+          <span>Could not load projects.</span>
+          {onRetryTeams && <button type="button" className="mock-b2" onClick={onRetryTeams}>Retry</button>}
+        </div>
+      ) : !teamsLoaded ? (
+        <p className="phone-home-muted" role="status">Loading projects…</p>
+      ) : views.length === 0 ? (
+        <p className="phone-home-muted">No projects yet.</p>
+      ) : (
+        <div className="phone-home-list">
+          {views.map(({ team, running, needsYou }) => {
+            const name = team.name || team.id;
+            const projNeeds = counts.get(team.id.toLowerCase()) ?? needsYou;
+            const tileBg = team.color || "var(--panel-hi)";
+            const tileInk = team.color ? inkFor(team.color) : "var(--text)";
+            const isCurrent = current === team.id;
+            return <article key={team.id} className="phone-home-card phone-home-project-card" data-current={isCurrent || undefined}>
+              <div className="phone-home-tile" style={{ background: tileBg, color: tileInk }} aria-hidden="true">
+                {railInitials(name)}
+              </div>
+              <div className="phone-home-card-body">
+                <h3 className="phone-home-project-name">{name}</h3>
+                <p className="phone-home-card-meta">
+                  <span data-state={link === "up" ? (running > 0 ? "running" : "idle") : "unknown"}>
+                    {link === "up" ? `${running} running` : <UnknownNote text={`status unknown${running > 0 ? ` · last known ${running} running` : ""}`} />}
+                  </span>
+                  {" · "}
+                  <span data-state={projNeeds > 0 ? "attn" : "idle"}>{projNeeds} need you</span>
+                </p>
+              </div>
+              {isCurrent
+                ? <button type="button" className="mock-b2" aria-label={`Open ${name} chat`} onClick={() => onOpenProject(team.id)}>Open chat</button>
+                : <button type="button" className="mock-b2" aria-label={`Open ${name}`} onClick={() => onOpenProject(team.id)}>Open</button>}
+            </article>;
+          })}
+        </div>
+      )}
+    </section>
   </section>;
 }
 
-export function ShellV2PhoneTry({ project }: { project: string | undefined }) {
-  const [result, setResult] = useState<{ project: string; value: ReturnProject | null; error?: boolean }>();
+type PendingVerdict = { key: string; kind: "good" | "back" };
+type ItemFeedback = { text: string; tone: "ok" | "error" };
+
+export function ShellV2PhoneTry({
+  project, projectView, initialItemKey, initialItemProject, onConsumeInitialItem, onTryCountChange,
+}: {
+  project: string | undefined;
+  projectView?: TeamView;
+  initialItemKey?: string | null;
+  initialItemProject?: string | null;
+  onConsumeInitialItem?: (project: string, key: string) => void;
+  onTryCountChange?: (count: number | null) => void;
+}) {
+  const [result, setResult] = useState<{ project: string; value: ReturnProject | null; fault?: string; error?: boolean }>();
   const [attempt, setAttempt] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [openKey, setOpenKey] = useState<string | null>(null);
+  const [pending, setPending] = useState<PendingVerdict | null>(null);
+  const [note, setNote] = useState("");
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [keptKeys, setKeptKeys] = useState<Set<string>>(() => (project ? readKeptTryKeys(project) : new Set()));
+  const [feedback, setFeedback] = useState<Record<string, ItemFeedback>>({});
+  const inFlight = useRef(false);
+  const closingViewer = useRef(false);
+  const preparedSends = useRef<Map<string, () => Promise<void>>>(new Map());
+  const lastDigestRef = useRef<ReturnDigest | null>(null);
+  const listRef = useRef<HTMLElement>(null);
+  const savedScrollRef = useRef(0);
+  const lastOpenedKeyRef = useRef<string | null>(null);
+  const lastOpenedIndexRef = useRef(-1);
+  const wasViewerOpenRef = useRef(false);
   const shown = result?.project === project ? result : undefined;
+
+  useEffect(() => {
+    setKeptKeys(project ? readKeptTryKeys(project) : new Set());
+  }, [project]);
 
   useEffect(() => {
     if (!project) return;
     const controller = new AbortController();
+    setRefreshing(true);
     fetchReturnDigest({ project, portfolio: true, signal: controller.signal }).then(digest => {
+      if (controller.signal.aborted) return;
+      if (!Array.isArray(digest?.projects)) throw new Error("Invalid return digest");
+      lastDigestRef.current = digest;
+      onTryCountChange?.(countToTry(digest));
       const value = digest.projects.find(item => item.projectId.toLowerCase() === project.toLowerCase()) ?? null;
-      if (!controller.signal.aborted) setResult({ project, value });
+      const fault = digest.registryFault ? (digest.registryFault.title || "Some project results are unavailable.") : undefined;
+      setResult({ project, value, fault, error: false });
     }).catch(() => {
-      if (!controller.signal.aborted) setResult({ project, value: null, error: true });
+      if (controller.signal.aborted) return;
+      setResult(prev => (
+        prev?.project === project
+          ? { ...prev, error: true }
+          : { project, value: null, error: true }
+      ));
+    }).finally(() => {
+      if (!controller.signal.aborted) setRefreshing(false);
     });
     return () => controller.abort();
-  }, [project, attempt]);
+  }, [project, attempt, onTryCountChange]);
 
-  if (!project) return <p className="shell-v2-phone-cards">Select a project to see its playable results.</p>;
-  const playable = shown?.value?.playable.filter(item => item.href) ?? [];
-  return <section className="shell-v2-phone-cards" aria-label="Playable results">
-    <div className="shell-v2-phone-card">
-      <h2>Playable results</h2>
-      <button type="button" className="btn" disabled={!shown} onClick={() => { setResult(undefined); setAttempt(value => value + 1); }}>
-        {shown?.error ? "Retry" : "Refresh"}
-      </button>
-    </div>
-    {!shown ? <p role="status">Loading playable results…</p> : shown.error ? <p role="alert">Playable results are unavailable. Tap Retry to try again.</p> :
-      playable.length === 0 ? <p>No playable results yet.</p> : <ul>
-        {playable.map(item => <li key={item.kind === "version" ? item.versionId : item.href}>
-          <a href={item.href!} target="_blank" rel="noopener noreferrer">{item.label}</a>
-        </li>)}
-      </ul>}
-  </section>;
+  const playable = useMemo(() => playableTryItems(shown?.value?.playable), [shown]);
+  const projectName = shown?.value?.name || projectView?.team.name || project || "";
+  const openIndex = openKey ? playable.findIndex(item => tryItemKey(item) === openKey) : -1;
+  const openItem = openIndex >= 0 ? playable[openIndex] : null;
+  const viewerOpen = Boolean(openItem && openItem.href);
+  if (openIndex >= 0) lastOpenedIndexRef.current = openIndex;
+
+  useLayoutEffect(() => {
+    if (wasViewerOpenRef.current && !viewerOpen) {
+      const list = listRef.current;
+      if (list) {
+        list.scrollTop = savedScrollRef.current;
+        const cards = Array.from(list.querySelectorAll<HTMLElement>("[data-try-key]"));
+        const targetKey = lastOpenedKeyRef.current;
+        const exactCard = targetKey ? cards.find(el => el.getAttribute("data-try-key") === targetKey) : undefined;
+        const fallbackCard = !exactCard && cards.length > 0
+          ? cards[Math.min(Math.max(0, lastOpenedIndexRef.current), cards.length - 1)]
+          : undefined;
+        const targetBtn = (exactCard ?? fallbackCard)?.querySelector<HTMLElement>("[data-try-open]")
+          ?? list.querySelector<HTMLButtonElement>("button:not(:disabled)")
+          ?? list;
+        targetBtn.focus({ preventScroll: true });
+      }
+      lastOpenedKeyRef.current = null;
+    }
+    wasViewerOpenRef.current = viewerOpen;
+  }, [viewerOpen]);
+
+  useEffect(() => {
+    const onPop = () => {
+      closingViewer.current = false;
+      const viewerKey = typeof history !== "undefined" ? history.state?.phoneTryViewer : null;
+      if (!inFlight.current) {
+        setPending(null);
+        setNote("");
+      }
+      setOpenKey(typeof viewerKey === "string" && viewerKey ? viewerKey : null);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  // Leaving the Try tab (or switching projects) while the viewer is open must pop its history entry so Back never lands on a dead entry.
+  useEffect(() => () => {
+    if (typeof window !== "undefined" && typeof history !== "undefined" && !closingViewer.current && history.state?.phoneTryViewer) {
+      history.back();
+    }
+  }, []);
+
+  function openViewer(key: string) {
+    clearPending();
+    if (!viewerOpen) savedScrollRef.current = listRef.current?.scrollTop ?? 0;
+    lastOpenedKeyRef.current = key;
+    const idx = playable.findIndex(item => tryItemKey(item) === key);
+    if (idx >= 0) lastOpenedIndexRef.current = idx;
+    if (typeof window !== "undefined" && typeof history !== "undefined") {
+      const base = history.state && typeof history.state === "object" ? history.state : {};
+      if (base.phoneTryViewer !== key) {
+        history.pushState({ ...base, phoneTryViewer: key }, "", location.href);
+      }
+    }
+    setOpenKey(key);
+  }
+
+  function closeViewer() {
+    clearPending();
+    if (typeof window !== "undefined" && typeof history !== "undefined" && history.state?.phoneTryViewer) {
+      if (closingViewer.current) return;
+      closingViewer.current = true;
+      window.addEventListener("popstate", () => { closingViewer.current = false; }, { once: true });
+      history.back();
+      return;
+    }
+    setOpenKey(null);
+  }
+
+  useEffect(() => {
+    if (!project || !initialItemKey || !shown || shown.error) return;
+    const targetProject = initialItemProject ?? project;
+    if (targetProject.toLowerCase() !== project.toLowerCase()) return;
+    if (shown.project.toLowerCase() !== targetProject.toLowerCase()) return;
+    const match = playable.find(item => tryItemKey(item) === initialItemKey);
+    if (match && safeTryHref(match.href)) {
+      openViewer(initialItemKey);
+    }
+    onConsumeInitialItem?.(targetProject, initialItemKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project, initialItemKey, initialItemProject, shown, playable, onConsumeInitialItem]);
+
+  function refresh() {
+    setRefreshing(true);
+    setAttempt(value => value + 1);
+  }
+
+  function clearPending() {
+    if (inFlight.current) return;
+    setPending(null);
+    setNote("");
+  }
+
+  function startVerdict(item: ReturnPlayable, kind: "good" | "back") {
+    if (inFlight.current) return;
+    const key = tryItemKey(item);
+    setFeedback(prev => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setPending({ key, kind });
+    if (kind === "back") setNote("");
+  }
+
+  async function confirmGood(item: ReturnPlayable) {
+    if (!project || inFlight.current) return;
+    const key = tryItemKey(item);
+    const label = homeTryLabel(item);
+    inFlight.current = true;
+    setBusyKey(key);
+    try {
+      if (isVersionBuild(item)) {
+        await keepTry(project, item.versionId, buildKeepRef(item.versionId));
+      } else {
+        const coord = projectView ? skyZonesFor(projectView).overlord.member?.agent : null;
+        if (!coord) throw new Error("No Overlord chat is available for this project.");
+        const sendKey = `good:${project}:${key}`;
+        let send = preparedSends.current.get(sendKey);
+        if (!send) {
+          send = prepareMessage(coord.id, formatFeedbackText("good", item, label));
+          preparedSends.current.set(sendKey, send);
+        }
+        await send();
+        preparedSends.current.delete(sendKey);
+      }
+      setKeptKeys(prev => {
+        const next = new Set(prev);
+        next.add(key);
+        writeKeptTryKeys(project, next);
+        return next;
+      });
+      if (lastDigestRef.current) onTryCountChange?.(countToTry(lastDigestRef.current));
+      setPending(null);
+      setFeedback(prev => ({
+        ...prev,
+        [key]: { text: isVersionBuild(item) ? "Marked good." : "Sent \"It's good\" to Overlord.", tone: "ok" },
+      }));
+    } catch (cause) {
+      setFeedback(prev => ({
+        ...prev,
+        [key]: { text: plainTryError(cause, "Couldn't save that. Check your connection and try again."), tone: "error" },
+      }));
+    } finally {
+      inFlight.current = false;
+      setBusyKey(null);
+    }
+  }
+
+  async function confirmSendBack(item: ReturnPlayable) {
+    if (!project || inFlight.current) return;
+    const trimmed = note.trim();
+    if (!trimmed) return;
+    const key = tryItemKey(item);
+    const label = homeTryLabel(item);
+    const coord = projectView ? skyZonesFor(projectView).overlord.member?.agent : null;
+    if (!coord) {
+      setFeedback(prev => ({
+        ...prev,
+        [key]: { text: "No Overlord chat is available for this project.", tone: "error" },
+      }));
+      return;
+    }
+    inFlight.current = true;
+    setBusyKey(key);
+    try {
+      const sendKey = `back:${project}:${key}:${trimmed}`;
+      let send = preparedSends.current.get(sendKey);
+      if (!send) {
+        send = prepareMessage(coord.id, formatFeedbackText("back", item, label, trimmed));
+        preparedSends.current.set(sendKey, send);
+      }
+      await send();
+      preparedSends.current.delete(sendKey);
+      setPending(null);
+      setNote("");
+      setFeedback(prev => ({
+        ...prev,
+        [key]: { text: "Sent back to Overlord.", tone: "ok" },
+      }));
+    } catch (cause) {
+      setFeedback(prev => ({
+        ...prev,
+        [key]: { text: plainTryError(cause, "Couldn't send feedback. Check your connection and try again."), tone: "error" },
+      }));
+    } finally {
+      inFlight.current = false;
+      setBusyKey(null);
+    }
+  }
+
+  function renderVerdictControls(item: ReturnPlayable, scope: "list" | "viewer") {
+    const key = tryItemKey(item);
+    const label = homeTryLabel(item);
+    const kept = isItemKept(item, keptKeys);
+    const itemPending = pending?.key === key ? pending : null;
+    const busy = busyKey === key;
+    const itemFeedback = feedback[key];
+    const noteId = scope === "viewer" ? `phone-try-viewer-note-${key}` : `phone-try-note-${key}`;
+
+    return <div className="phone-try-verdict-wrap">
+      {itemPending?.kind === "good" && (
+        <div className="phone-try-confirm" role="group" aria-label={`Confirm marking ${label} good`}>
+          <p>Mark “{label}” as good?</p>
+          <div className="phone-try-confirm-actions">
+            <button type="button" className="mock-b1" disabled={busy} onClick={() => void confirmGood(item)}>
+              {busy ? "Saving…" : "Yes, it's good"}
+            </button>
+            <button type="button" className="mock-b2" disabled={busy} onClick={clearPending}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {itemPending?.kind === "back" && (
+        <div className="phone-try-confirm" role="group" aria-label={`Send ${label} back with a note`}>
+          <label className="phone-try-note-label" htmlFor={noteId}>What needs fixing?</label>
+          <textarea
+            id={noteId}
+            className="phone-try-note-input"
+            rows={2}
+            maxLength={1000}
+            value={note}
+            disabled={busy}
+            placeholder="Write a short note for Overlord…"
+            onChange={event => setNote(event.target.value)}
+          />
+          <div className="phone-try-confirm-actions">
+            <button type="button" className="mock-b1" disabled={busy || !note.trim()} onClick={() => void confirmSendBack(item)}>
+              {busy ? "Sending…" : "Confirm send back"}
+            </button>
+            <button type="button" className="mock-b2" disabled={busy} onClick={clearPending}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {!itemPending && (
+        <div className="phone-try-verdict-actions">
+          {kept
+            ? <span className="phone-try-kept-pill" data-testid="phone-try-kept">Kept</span>
+            : <button type="button" className="mock-b2" disabled={busyKey !== null} onClick={() => startVerdict(item, "good")}>It's good</button>}
+          <button type="button" className="mock-b2" disabled={busyKey !== null} onClick={() => startVerdict(item, "back")}>Send it back</button>
+        </div>
+      )}
+      {itemFeedback && (
+        <p className="phone-try-feedback" data-tone={itemFeedback.tone} role={itemFeedback.tone === "error" ? "alert" : "status"}>
+          {itemFeedback.text}
+        </p>
+      )}
+    </div>;
+  }
+
+  if (!project) return <p className="shell-v2-phone-cards phone-home-muted">Select a project to see its playable results.</p>;
+
+  const openLabel = openItem ? homeTryLabel(openItem) : "";
+  const openSafeHref = openItem?.href ? safeTryHref(openItem.href) : null;
+  const openLocalOk = openSafeHref ? canOpenHere(openSafeHref) : false;
+
+  return <>
+    <section
+      ref={listRef}
+      className="phone-try"
+      aria-label="Playable results"
+      data-testid="phone-try"
+      tabIndex={-1}
+      hidden={viewerOpen}
+      aria-hidden={viewerOpen || undefined}
+      inert={viewerOpen || undefined}
+    >
+      <div className="phone-home-head">
+        <h2 className="mock-px">Playable results</h2>
+        <span className="mock-rule" aria-hidden="true" />
+        {!shown?.error && !shown?.fault && (
+          <button type="button" className="mock-b2" disabled={!shown || refreshing} onClick={refresh}>
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+        )}
+      </div>
+      {shown && !shown.error && (playable.length > 0 || shown.fault) && (
+        <p className="phone-try-scope" data-testid="phone-try-count">
+          {shown.fault ? (playable.length > 0 ? `${playable.length}+` : "—") : playable.length} for {projectName}
+        </p>
+      )}
+      {shown?.fault && (
+        <div className="phone-home-alert" role="alert">
+          <span>{shown.fault}</span>
+          {!shown.error && <button type="button" className="mock-b2" disabled={refreshing} onClick={refresh}>Retry</button>}
+        </div>
+      )}
+      {shown?.error && (
+        <div className="phone-home-alert" role="alert">
+          <span>{playable.length > 0 ? "Could not refresh playable results. Showing the last list." : "Playable results are unavailable. Tap Retry to try again."}</span>
+          <button type="button" className="mock-b2" disabled={refreshing} onClick={refresh}>Retry</button>
+        </div>
+      )}
+      {!shown ? (
+        <p className="phone-home-muted" role="status">Loading playable results…</p>
+      ) : playable.length === 0 && !shown.error ? (
+        <p className="phone-home-muted">No playable results yet.</p>
+      ) : playable.length > 0 && (
+        <div className="phone-try-list">
+          {playable.map(item => {
+            const key = tryItemKey(item);
+            const label = homeTryLabel(item);
+            return <article key={key} className="phone-try-card" data-testid="phone-try-card" data-try-key={key}>
+              <div className="phone-try-card-top">
+                <div className="phone-home-card-body">
+                  <h3 className="phone-try-card-title">{label}</h3>
+                  <div className="phone-home-card-meta">
+                    <span className="phone-home-proj-tag">{tryItemKindLabel(item)}</span>
+                    {item.noteCount ? <span className="phone-home-count-pill">{item.noteCount} {item.noteCount === 1 ? "note" : "notes"}</span> : null}
+                  </div>
+                </div>
+                <button type="button" className="mock-b1" data-try-open="" aria-label={`Try ${label}`}
+                  onClick={() => openViewer(key)}>Try it</button>
+              </div>
+              {renderVerdictControls(item, "list")}
+            </article>;
+          })}
+        </div>
+      )}
+    </section>
+    {viewerOpen && openItem && (
+      <section className="phone-try-viewer" aria-label={`Trying ${openLabel}`} data-testid="phone-try-viewer">
+        <header className="phone-try-viewer-bar">
+          <button type="button" className="mock-b2 phone-try-viewer-back" aria-label="Back to Try" onClick={closeViewer}>← Back</button>
+          <h2 className="phone-try-viewer-title">{openLabel}</h2>
+          {openSafeHref && (
+            <a className="mock-t phone-try-viewer-ext" href={openSafeHref} target="_blank" rel="noopener noreferrer" aria-label={`Open ${openLabel} externally`}>Open ↗</a>
+          )}
+        </header>
+        <div className="phone-try-stage">
+          {!openSafeHref
+            ? <div className="phone-try-elsewhere" role="alert">
+                <p>This link can't be opened here.</p>
+              </div>
+            : openLocalOk
+              ? <iframe src={openSafeHref} title={openLabel} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer" />
+              : <div className="phone-try-elsewhere" role="status">
+                  <p>This build opens only on the computer that runs VibeSquad.</p>
+                  <a className="mock-b2" href={openSafeHref} target="_blank" rel="noopener noreferrer">Open link</a>
+                </div>}
+        </div>
+        <div className="phone-try-viewer-footer">
+          {renderVerdictControls(openItem, "viewer")}
+        </div>
+      </section>
+    )}
+  </>;
 }
