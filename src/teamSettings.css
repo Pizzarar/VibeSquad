@@ -144,6 +144,22 @@
   background: color-mix(in srgb, var(--cyan, #4fd6cf) 7%, var(--panel));
 }
 
+.pair-lan-unavailable-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pair-lan-unavailable-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
 .pair-option-seg button.is-unavailable,
 .pair-option-seg button:disabled {
   opacity: 1;
@@ -183,6 +199,16 @@
 
 .pair-summary-toggle {
   flex: none;
+}
+
+.pair-qr-invalid {
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  text-align: center;
+  box-sizing: border-box;
+  background: var(--well);
+  border: 1px dashed var(--line);
 }
 
 .pair-options-panel {
@@ -725,6 +751,81 @@ html[data-skin="final-mock"] .pair-phone-step::before {
 
 html[data-skin="final-mock"] .pair-browser-details {
   background: color-mix(in srgb, var(--panel) 88%, var(--navy));
+}
+
+html[data-skin="final-mock"] .pair-options-panel .pair-option-box {
+  background: var(--well);
+  border: 1px solid var(--line);
+  border-image: none;
+  box-shadow: none;
+  padding: 10px 12px;
+}
+
+html[data-skin="final-mock"] .pair-modal .seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-image: none;
+  border-radius: 6px;
+  box-shadow: none;
+}
+
+html[data-skin="final-mock"] .pair-modal .seg button {
+  border: 1px solid transparent;
+  border-image: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 12px;
+  line-height: 1.3;
+  padding: 6px 10px;
+  min-height: 30px;
+  letter-spacing: 0;
+  text-shadow: none;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+html[data-skin="final-mock"] .pair-modal .seg button:hover:not(.on):not(:disabled):not(.is-unavailable) {
+  background: var(--panel-hi);
+  color: var(--text);
+  border-color: var(--line);
+  border-image: none;
+}
+
+html[data-skin="final-mock"] .pair-modal .seg button.is-unavailable,
+html[data-skin="final-mock"] .pair-modal .seg button:disabled {
+  opacity: 1;
+  color: var(--muted);
+  background: var(--navy);
+  border-color: var(--line);
+  cursor: not-allowed;
+  text-decoration: line-through;
+}
+
+html[data-skin="final-mock"] .pair-modal .seg button:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 1px;
+}
+
+:root[data-skin="final-mock"]:root .pair-modal .seg button.on {
+  background: var(--cyan-fill, var(--cyan));
+  color: var(--on-cyan-fill, var(--on-pastel, #07040f)) !important;
+  border-color: var(--cyan);
+  border-image: none;
+  text-shadow: none;
+  box-shadow: none;
+  font-weight: 700;
+}
+
+html[data-skin="final-mock"] .pair-phone-step-box[tabindex="-1"]:focus-visible,
+html[data-skin="final-mock"] .pair-phone-step-box[tabindex="-1"]:focus {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
 }
 
 @media (max-width: 480px) {

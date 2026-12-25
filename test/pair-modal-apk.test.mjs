@@ -131,7 +131,7 @@ describe("PairDeviceModal rendered APK download & gating", () => {
     assert.doesNotMatch(html, /file check code/);
   });
 
-  test("no-app state shows one message, browser button, after-install labels, and folds QR behind I already have the app", () => {
+  test("no-app state shows one message, browser button, drops after-install labels, and folds QR behind I already have the app", () => {
     const html = renderModal(basePair({ androidApkAvailable: false }));
     assert.doesNotMatch(html, /data-testid="download-android-apk"/);
     assert.doesNotMatch(html, /data-testid="android-apk-card"/);
@@ -139,7 +139,7 @@ describe("PairDeviceModal rendered APK download & gating", () => {
     assert.match(html, /The phone app isn(?:'|&#x27;)t published yet\. Use a browser for now\./);
     assert.doesNotMatch(html, /data-testid="android-github-unavailable"/);
     assert.match(html, /data-testid="pair-no-app-browser-btn"[^>]*>Use a browser instead</);
-    assert.equal((html.match(/after you install the app/g) ?? []).length, 2);
+    assert.doesNotMatch(html, /after you install the app/i);
     assert.match(html, /data-testid="pair-have-app-btn"[^>]*>I already have the app</);
     assert.doesNotMatch(html, /data-testid="pair-qr-box"/);
   });
@@ -172,8 +172,33 @@ describe("PairDeviceModal rendered APK download & gating", () => {
     assert.doesNotMatch(html, /data-testid="download-android-apk"/);
     assert.doesNotMatch(html, /data-testid="active-pair-url"/);
     assert.doesNotMatch(html, /https?:\/\/:4180/);
+    assert.match(html, /data-testid="pair-lan-unavailable"/);
+    assert.doesNotMatch(html, /data-testid="pair-no-network"/);
+    assert.match(html, /data-testid="pair-lan-unavailable-retry"[^>]*>Retry</);
     assert.match(html, /No network available/);
-    assert.match(html, /No LAN or Meshnet address detected\./);
+    assert.match(html, /id="pair-lan-unavailable-text"[^>]*>No LAN or Meshnet address detected\./);
+  });
+
+  test("security: unsafe pairing and relay QR SVGs are blocked by isSafeQrSvg before rendering", () => {
+    const evilSvg = "<svg onload='alert(1)'><script>alert(1)</script></svg>";
+    const html = renderModal(
+      basePair({
+        qrSvg: evilSvg,
+        qrSvgIp: evilSvg,
+        lanQrSvg: evilSvg,
+        relay: {
+          endpoint: "wss://relay.example/ws",
+          hostId: "host123",
+          connected: true,
+          link: "vibesquad://pair#hostId=host123&pub=abc&relay=wss%3A%2F%2Frelay.example%2Fws&code=123456",
+          qrSvg: evilSvg,
+        },
+      }),
+    );
+    assert.doesNotMatch(html, /<script>/i);
+    assert.doesNotMatch(html, /onload=/i);
+    assert.match(html, /data-testid="pair-qr-invalid"/);
+    assert.match(html, /data-testid="relay-qr-invalid"/);
   });
 });
 
@@ -420,13 +445,14 @@ describe("P1 (pto v1.2b): Playtest (Godot addon) compact panel", () => {
     assert.doesNotMatch(renderModal(basePair(), "bug-tester"), /data-testid="pair-server-addresses"/);
   });
 
-  test("Alpha Tester (bug-tester) render keeps QR and hides Desktop App, Root CA, and playtest panels", () => {
+  test("Alpha Tester (bug-tester) render keeps QR + short security code and hides Desktop App, Root CA, and playtest panels", () => {
     const html = renderModal(basePair(), "bug-tester");
     assert.doesNotMatch(html, /data-testid="playtest-panel"/);
     assert.doesNotMatch(html, /TRUST THIS COMPUTER FIRST|INSTALL ROOT CA/);
     assert.doesNotMatch(html, /Download \/ca\.crt|Download security certificate/);
     assert.doesNotMatch(html, /data-testid="desktop-pair-hero"/);
     assert.match(html, /Scan inside the VibeSquad app|<svg/);
+    assert.match(html, /data-testid="pair-security-code"[^>]*>.*?aaaa:aaaa/s);
   });
 
   test("playtest mode hides the Android APK card", () => {
@@ -488,6 +514,16 @@ describe("GitHub release APK download (Step 1 primary + local fallback)", () => 
     assert.equal(isCleanPinnedGithubApkUrl(`${GH_URL}?code=123456`), false);
     assert.equal(isCleanPinnedGithubApkUrl(`${GH_URL}#frag`), false);
     assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/v1/../v2/VibeSquad.apk"), false);
+    assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/v1/./VibeSquad.apk"), false);
+    assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/%252e/VibeSquad.apk"), false);
+    assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/%252e%252e/VibeSquad.apk"), false);
+    assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/v1%252e0/VibeSquad.apk"), false);
+    assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/%2e%2e/VibeSquad.apk"), false);
+    assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/.%2e/VibeSquad.apk"), false);
+    assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/v1%2fbeta/VibeSquad.apk"), false);
+    assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/v1%252fbeta/VibeSquad.apk"), false);
+    assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/v1%5cbeta/VibeSquad.apk"), false);
+    assert.equal(isCleanPinnedGithubApkUrl("https://github.com/Pizzarar/VibeSquad/releases/download/%zz/VibeSquad.apk"), false);
     assert.equal(isCleanPinnedGithubApkUrl("http://github.com/Pizzarar/VibeSquad/releases/download/beta/VibeSquad.apk"), false);
     assert.equal(validGithubRelease({ ...validRel, url: "https://github.com/evil/repo/releases/download/v1/VibeSquad.apk" }), null);
   });

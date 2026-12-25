@@ -357,19 +357,29 @@ test("P6 pair window: no-app state shows one message, browser button opens & scr
     assert.equal(await page.getByTestId("android-github-unavailable").count(), 0, "no repeated second message");
     assert.match(await page.getByTestId("android-apk-missing").innerText(), /The phone app isn't published yet\. Use a browser for now\./);
     assert.equal(await page.locator(".pair-phone-qr").count(), 0, "QR hidden until user says they have the app");
-    assert.match(await page.getByTestId("pair-step-scan").innerText(), /after you install the app/i);
-    assert.match(await page.getByTestId("pair-step-pair").innerText(), /after you install the app/i);
+    assert.doesNotMatch(await page.getByTestId("pair-step-scan").innerText(), /after you install the app/i);
+    assert.doesNotMatch(await page.getByTestId("pair-step-pair").innerText(), /after you install the app/i);
 
-    // Clicking "Use a browser instead" inside Step 1 opens the browser section.
+    // Clicking "Use a browser instead" inside Step 1 opens the browser section and moves focus to its toggle.
     await page.getByTestId("pair-no-app-browser-btn").click();
     assert.equal(await page.getByTestId("pair-browser-details").evaluate((el) => el.open), true);
     assert.equal(await page.getByTestId("ca-http-link").isVisible(), true);
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+      "pair-browser-toggle",
+      "focus moved to browser section toggle",
+    );
     await page.getByTestId("pair-browser-toggle").click();
     await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
 
-    // Clicking "I already have the app" reveals the QR with the security code beside it.
+    // Clicking "I already have the app" reveals the QR with the security code beside it and moves focus to the QR box.
     await page.getByTestId("pair-have-app-btn").click();
     await page.locator(".pair-phone-qr").waitFor();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+      "pair-qr-box",
+      "focus moved to revealed QR box",
+    );
     assert.equal(await page.locator(".pair-phone-qr-meta [data-testid='pair-security-code']").count(), 1);
     assert.match(await page.getByTestId("pair-security-code").innerText(), new RegExp(SHORT_FP));
     await shot(page.locator(".pair-modal-dialog"), "final-mock-1440-missing-apk");
@@ -466,5 +476,162 @@ test("P6 pair window: GitHub release available shows separate smaller download Q
     assert.equal(await localFallback.evaluate((el) => el.open), true);
     assert.equal(await page.getByTestId("download-android-apk").getAttribute("href"), `https://${MESH_IP}:4180/VibeSquad.apk`);
     assert.match(await page.getByTestId("android-apk-sha256").innerText(), new RegExp(APK_SHA_SHORT));
+  });
+});
+
+test("P6 pair window follow-ups: role switch POSTs new role, tester QR shows security code, restyled Change panel .seg, no-network retry", { skip }, async (t) => {
+  const startPosts = [];
+  let deviceGets = 0;
+  let noNetwork = false;
+  const routes = fixtureRoutes({ apkAvailable: true }).map(([pat, fn]) => {
+    if (pat === "**/__vibesquad/devices") {
+      return [
+        pat,
+        (r) => {
+          deviceGets++;
+          if (noNetwork) {
+            return r.fulfill({
+              json: {
+                ok: true,
+                devices: sampleDevices(),
+                caFingerprint: { full: FULL_FP, short: SHORT_FP },
+                meshnetHost: "",
+                meshnetIp: null,
+                lanIp: null,
+                port: 4180,
+                caHttpUrl: null,
+                lanCaUrl: null,
+                androidApkAvailable: false,
+                androidApkHttpUrl: null,
+                lanAndroidApkUrl: null,
+              },
+            });
+          }
+          return fn(r);
+        },
+      ];
+    }
+    if (pat === "**/__vibesquad/pair/start") {
+      return [
+        pat,
+        async (r) => {
+          const body = r.request().postDataJSON() ?? null;
+          startPosts.push(body);
+          if (noNetwork) {
+            return r.fulfill({
+              json: {
+                ...samplePair({ apkAvailable: false }),
+                lanIp: null,
+                lanPairUrl: null,
+                lanQrSvg: null,
+                meshnetHost: "",
+                meshnetIp: "",
+                pairUrl: "https://:4180/pair?code=123456",
+                pairIpUrl: "https://:4180/pair?code=123456",
+              },
+            });
+          }
+          return r.fulfill({ json: samplePair({ apkAvailable: true }) });
+        },
+      ];
+    }
+    return [pat, fn];
+  });
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: skinInit("final-mock", "dark"),
+      routeHandlers: routes,
+      defaultTimeout: 10_000,
+    });
+
+    await openPairModal(page);
+    await page.getByTestId("pair-phone-card").waitFor();
+    assert.deepEqual(startPosts[0], { role: "owner" }, "initial mount POSTs owner role");
+
+    // Open Change panel and check restyled .seg in final-mock (no legacy u3 9-slice border-image).
+    await page.getByTestId("pair-options-toggle").click();
+    await page.getByTestId("pair-options-panel").waitFor();
+    const segStyle = await page.locator(".pair-options-panel .seg").first().evaluate((el) => {
+      const s = getComputedStyle(el);
+      const onBtn = el.querySelector("button.on");
+      const bs = onBtn ? getComputedStyle(onBtn) : null;
+      return {
+        segBorderImage: s.borderImageSource,
+        btnBorderImage: bs?.borderImageSource ?? null,
+        btnBg: bs?.backgroundColor ?? null,
+      };
+    });
+    assert.equal(segStyle.segBorderImage, "none", "Change panel .seg drops legacy 9-slice border-image");
+    assert.equal(segStyle.btnBorderImage, "none", "Change panel .seg button.on drops legacy 9-slice border-image");
+
+    await shot(page, "pair-390-change-panel");
+
+    // Role change -> Playtest POSTs owner-playtest.
+    const beforePlaytest = startPosts.length;
+    const playtestResp = page.waitForResponse((res) => res.url().includes("/__vibesquad/pair/start") && res.request().method() === "POST");
+    await page.getByTestId("pair-role-playtest").click();
+    await playtestResp;
+    await page.getByTestId("playtest-panel").waitFor();
+    assert.equal(startPosts.length, beforePlaytest + 1);
+    assert.deepEqual(startPosts.at(-1), { role: "owner-playtest", allowedTeams: null });
+
+    // Role change -> Alpha Tester clears stale pair, waits for squad + click, then POSTs bug-tester + allowedTeams.
+    const beforeTester = startPosts.length;
+    await page.getByTestId("pair-role-tester").click();
+    await page.getByTestId("pair-tester-squads").waitFor();
+    assert.equal(startPosts.length, beforeTester, "tester role does not auto-mint");
+    const alphaBox = page.getByTestId("pair-tester-squad-alpha");
+    if (!(await alphaBox.isChecked())) await alphaBox.check();
+    const testerResp = page.waitForResponse((res) => res.url().includes("/__vibesquad/pair/start") && res.request().method() === "POST");
+    await page.getByTestId("pair-generate").click();
+    await testerResp;
+    await page.locator(".pair-phone-qr").waitFor();
+    assert.equal(startPosts.length, beforeTester + 1);
+    assert.deepEqual(startPosts.at(-1), { role: "bug-tester", allowedTeams: ["alpha"] });
+    assert.equal(await page.locator(".pair-phone-qr-meta [data-testid='pair-security-code']").count(), 1);
+    assert.match(await page.getByTestId("pair-security-code").innerText(), new RegExp(SHORT_FP));
+
+    // Role change -> back to Owner POSTs owner.
+    const beforeOwner = startPosts.length;
+    const ownerResp = page.waitForResponse((res) => res.url().includes("/__vibesquad/pair/start") && res.request().method() === "POST");
+    await page.getByTestId("pair-role-owner").click();
+    await ownerResp;
+    await page.locator(".pair-phone-qr").waitFor();
+    assert.equal(startPosts.length, beforeOwner + 1);
+    assert.deepEqual(startPosts.at(-1), { role: "owner" });
+  });
+
+  // No-network state on a fresh open: one clear banner with Retry that re-checks devices and mints again.
+  noNetwork = true;
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: skinInit("final-mock", "dark"),
+      routeHandlers: routes,
+      defaultTimeout: 10_000,
+    });
+
+    await openPairModal(page);
+    await page.getByTestId("pair-lan-unavailable").waitFor();
+    assert.equal(await page.getByTestId("pair-no-network").count(), 0, "no second pair-no-network banner");
+    assert.match(await page.getByTestId("pair-lan-unavailable-text").innerText(), /No LAN or Meshnet address detected\./);
+    const fullText = await page.locator(".pair-modal-dialog").innerText();
+    assert.equal((fullText.match(/No LAN or Meshnet address detected\./g) ?? []).length, 1);
+
+    const beforeRetryGets = deviceGets;
+    const beforeRetryPosts = startPosts.length;
+    noNetwork = false;
+    const retryDevices = page.waitForResponse((res) => res.url().includes("/__vibesquad/devices"));
+    const retryStart = page.waitForResponse((res) => res.url().includes("/__vibesquad/pair/start"));
+    await page.getByTestId("pair-lan-unavailable-retry").click();
+    await Promise.all([retryDevices, retryStart]);
+    await page.locator(".pair-phone-qr").waitFor();
+    assert.equal(await page.getByTestId("pair-lan-unavailable").count(), 0);
+    assert.ok(deviceGets > beforeRetryGets, "Retry re-fetched devices");
+    assert.ok(startPosts.length > beforeRetryPosts, "Retry re-minted pairing code");
   });
 });

@@ -386,8 +386,24 @@ export const PINNED_RELEASE_REPO = "Pizzarar/VibeSquad";
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
 const SAFE_SVG_TAGS = new Set(["svg", "path", "rect", "g", "title", "desc"]);
 
+function hasUnsafeEncodedSegment(value: string): boolean {
+  let cur = value;
+  for (let i = 0; i < 6; i++) {
+    if (/\.\.|%2e|%25/i.test(cur)) return true;
+    let next: string;
+    try {
+      next = decodeURIComponent(cur);
+    } catch {
+      return true;
+    }
+    if (next === cur) return false;
+    cur = next;
+  }
+  return true;
+}
+
 export function isCleanPinnedGithubApkUrl(rawUrl: string): boolean {
-  if (!rawUrl || /\s/.test(rawUrl) || rawUrl.includes("..") || /%2e%2e/i.test(rawUrl)) return false;
+  if (!rawUrl || /\s/.test(rawUrl) || rawUrl.includes("/./") || hasUnsafeEncodedSegment(rawUrl)) return false;
   let u: URL;
   try {
     u = new URL(rawUrl);
@@ -401,6 +417,23 @@ export function isCleanPinnedGithubApkUrl(rawUrl: string): boolean {
   if (!u.pathname.endsWith("/VibeSquad.apk")) return false;
   const tagPart = u.pathname.slice(prefix.length, -"/VibeSquad.apk".length);
   if (!tagPart || tagPart.includes("/") || tagPart.includes("..")) return false;
+  let decodedTag: string;
+  try {
+    decodedTag = decodeURIComponent(tagPart);
+  } catch {
+    return false;
+  }
+  if (
+    !decodedTag ||
+    decodedTag === "." ||
+    decodedTag === ".." ||
+    decodedTag.includes("/") ||
+    decodedTag.includes("\\") ||
+    decodedTag.includes("..") ||
+    /[\s\x00-\x1f]/.test(decodedTag)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -536,6 +569,8 @@ export function PairDeviceModal({
   const [showWinHelp, setShowWinHelp] = useState(false);
   const [showAndroidHelp, setShowAndroidHelp] = useState(false);
   const browserDetailsRef = useRef<HTMLDetailsElement | null>(null);
+  const qrBoxRef = useRef<HTMLDivElement | null>(null);
+  const focusQrRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [revokeErr, setRevokeErr] = useState("");
@@ -933,20 +968,35 @@ export function PairDeviceModal({
   const summaryAttention = pairChecked && ((!hasAnyNetwork && !hasRelayOffer && !lanCertBlocked) || (Boolean(err) && !nothingUsable) || !isOwnerRole || testerBlocked);
   const optionsOpen = showOptions || testerBlocked;
   const showPairingQrBlock = hasAnyApkDownload || showQrWithoutApp;
+  const showNoNetworkBanner = pairChecked && !hasAnyNetwork && !lanCertBlocked && !hasRelayOffer;
+  const showLanBanner = lanCertBlocked || showNoNetworkBanner;
   const lanUnavailable = lanCertBlocked || !lanIp;
   const meshnetUnavailable = !hasMeshnet;
   const showFooterErr = Boolean(err) && !nothingUsable && !relayOnlyLanBlocked;
+
+  useEffect(() => {
+    if (showQrWithoutApp && focusQrRef.current) {
+      focusQrRef.current = false;
+      qrBoxRef.current?.focus({ preventScroll: true });
+    }
+  }, [showQrWithoutApp]);
 
   const openBrowserSection = () => {
     const el = browserDetailsRef.current;
     if (!el) return;
     el.open = true;
     el.scrollIntoView({ behavior: "smooth", block: "start" });
+    const summary = el.querySelector("summary");
+    if (summary instanceof HTMLElement) summary.focus({ preventScroll: true });
+    else el.focus({ preventScroll: true });
   };
 
   const psCmd = `Invoke-WebRequest ${caUrl} -OutFile $env:TEMP\\vs-ca.crt; Import-Certificate -FilePath $env:TEMP\\vs-ca.crt -CertStoreLocation Cert:\\CurrentUser\\Root`;
 
-  const securityCodeNode = isOwnerRole ? (
+  const safeActiveQrSvg = activeQrSvg && isSafeQrSvg(activeQrSvg) ? activeQrSvg : "";
+  const safeRelayQrSvg = pair?.relay?.qrSvg && isSafeQrSvg(pair.relay.qrSvg) ? pair.relay.qrSvg : "";
+
+  const securityCodeNode = (
     <div className="pair-fp-row" data-testid="pair-security-code">
       <span className="field-label">SECURITY CODE</span>
       <code className="pair-code-accent">{fp?.short ?? "generating…"}</code>
@@ -959,7 +1009,7 @@ export function PairDeviceModal({
         <code className="small pair-fp-full">{renderGroupedFingerprint(fp.full)}</code>
       )}
     </div>
-  ) : null;
+  );
 
   return (
     <Modal
@@ -1004,19 +1054,41 @@ export function PairDeviceModal({
           </button>
         </div>
 
-        {lanCertBlocked && (
+        {showLanBanner && (
           <div
-            className={`preview pair-lan-unavailable${lanBannerNeutral ? " is-info" : ""}`}
+            className={`preview pair-lan-unavailable${lanCertBlocked && lanBannerNeutral ? " is-info" : ""}`}
             role="status"
             data-testid="pair-lan-unavailable"
           >
-            <div className="field-label">
-              {hasMeshnet || hasRelayOffer
-                ? "HOME WI-FI UNAVAILABLE"
-                : "PHONE PAIRING UNAVAILABLE"}
-            </div>
-            <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
-              {lanCertMessage}
+            <div className="pair-lan-unavailable-row">
+              <div className="pair-lan-unavailable-copy">
+                <div className="field-label">
+                  {lanCertBlocked
+                    ? hasMeshnet || hasRelayOffer
+                      ? "HOME WI-FI UNAVAILABLE"
+                      : "PHONE PAIRING UNAVAILABLE"
+                    : "NO NETWORK AVAILABLE"}
+                </div>
+                <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
+                  {lanCertBlocked
+                    ? lanCertMessage
+                    : "No LAN or Meshnet address detected. Connect to Wi-Fi or NordVPN Meshnet, then try again."}
+                </div>
+              </div>
+              {!hasAnyNetwork && (
+                <button
+                  type="button"
+                  className="btn ok small"
+                  data-testid="pair-lan-unavailable-retry"
+                  disabled={busy}
+                  onClick={() => {
+                    void loadDevices();
+                    if (!testerBlocked) mintCurrent();
+                  }}
+                >
+                  {busy ? "Checking…" : "Retry"}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1326,10 +1398,7 @@ export function PairDeviceModal({
               </li>
 
               <li className="pair-phone-step" data-testid="pair-step-scan">
-                <div className="pair-phone-step-title">
-                  Scan the code in the app
-                  {!hasAnyApkDownload && <span className="muted pair-step-after"> — after you install the app</span>}
-                </div>
+                <div className="pair-phone-step-title">Scan the code in the app</div>
 
                 {!showPairingQrBlock ? (
                   <div className="pair-have-app-row">
@@ -1337,23 +1406,32 @@ export function PairDeviceModal({
                       type="button"
                       className="btn ghost small"
                       data-testid="pair-have-app-btn"
-                      onClick={() => setShowQrWithoutApp(true)}
+                      onClick={() => {
+                        focusQrRef.current = true;
+                        setShowQrWithoutApp(true);
+                      }}
                     >
                       I already have the app
                     </button>
                   </div>
                 ) : (
-                  <div className="pair-phone-step-box" data-testid="pair-qr-box">
+                  <div className="pair-phone-step-box" data-testid="pair-qr-box" ref={qrBoxRef} tabIndex={-1}>
                     <div className="pair-qr-label pair-qr-label-pair" data-testid="pair-qr-label">
                       Scan inside the VibeSquad app
                     </div>
 
                     {pair && remainingSec > 0 && activePairUrl ? (
                       <div className="pair-phone-qr-row">
-                        <div
-                          className="pair-phone-qr"
-                          dangerouslySetInnerHTML={{ __html: activeQrSvg }}
-                        />
+                        {safeActiveQrSvg ? (
+                          <div
+                            className="pair-phone-qr"
+                            dangerouslySetInnerHTML={{ __html: safeActiveQrSvg }}
+                          />
+                        ) : (
+                          <div className="pair-phone-qr pair-qr-invalid" role="alert" data-testid="pair-qr-invalid">
+                            <span className="muted small">QR unavailable — use the pairing link.</span>
+                          </div>
+                        )}
                         <div className="pair-phone-qr-meta">
                           <div className="small">
                             Expires in{" "}
@@ -1407,10 +1485,7 @@ export function PairDeviceModal({
               </li>
 
               <li className="pair-phone-step" data-testid="pair-step-pair">
-                <div className="pair-phone-step-title">
-                  Tap Pair
-                  {!hasAnyApkDownload && <span className="muted pair-step-after"> — after you install the app</span>}
-                </div>
+                <div className="pair-phone-step-title">Tap Pair</div>
                 <div className="muted small">Tap Pair on your phone to finish connecting.</div>
               </li>
             </ol>
@@ -1427,7 +1502,13 @@ export function PairDeviceModal({
               </div>
               <div className="pair-relay-row">
                 <div className="pair-relay-qr-wrap">
-                  <div className="pair-relay-qr" dangerouslySetInnerHTML={{ __html: pair.relay.qrSvg }} />
+                  {safeRelayQrSvg ? (
+                    <div className="pair-relay-qr" dangerouslySetInnerHTML={{ __html: safeRelayQrSvg }} />
+                  ) : (
+                    <div className="pair-relay-qr pair-qr-invalid" role="alert" data-testid="relay-qr-invalid">
+                      <span className="muted small">QR unavailable — use the link.</span>
+                    </div>
+                  )}
                   <span className="muted small" data-testid="relay-qr-caption">
                     Scan with the VibeSquad app
                   </span>
