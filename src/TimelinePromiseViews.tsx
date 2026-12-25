@@ -384,6 +384,7 @@ export function PromiseMapView({
   const wrapRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
   const [canvasEl, setCanvasEl] = useState<HTMLDivElement | null>(null);
   const lastTriggerRef = useRef<string | null>(null);
   const wasOpenRef = useRef(false);
@@ -442,6 +443,56 @@ export function PromiseMapView({
     document.addEventListener("keydown", onDocKeyDown);
     return () => document.removeEventListener("keydown", onDocKeyDown);
   }, [detailOpen, onCloseDetail]);
+
+  // Trap Tab focus inside the drawer while its backdrop covers the map behind it.
+  useEffect(() => {
+    if (!detailOpen) return;
+    const isBackdropActive = () => {
+      const bd = backdropRef.current;
+      return Boolean(bd && getComputedStyle(bd).display !== "none");
+    };
+    const getFocusable = () => {
+      const drawer = drawerRef.current;
+      if (!drawer) return [];
+      return Array.from(
+        drawer.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => {
+        const cs = getComputedStyle(el);
+        return cs.display !== "none" && cs.visibility !== "hidden" && el.getClientRects().length > 0;
+      });
+    };
+    const onTabKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Tab" || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (!isBackdropActive()) return;
+      const drawer = drawerRef.current;
+      if (!drawer) return;
+      const items = getFocusable();
+      if (!items.length) {
+        e.preventDefault();
+        drawer.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      if (!drawer.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+      }
+      if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onTabKeyDown, true);
+    return () => document.removeEventListener("keydown", onTabKeyDown, true);
+  }, [detailOpen]);
 
   return (
     <div
@@ -548,6 +599,7 @@ export function PromiseMapView({
       {selectedPart && (
         <>
           <div
+            ref={backdropRef}
             className="pv-map-backdrop"
             data-testid="pv-map-backdrop"
             aria-hidden="true"
