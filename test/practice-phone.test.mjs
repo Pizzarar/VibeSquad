@@ -577,3 +577,210 @@ test("phonePaneLogic practice helpers", () => {
   assert.equal(formatEndedReason("EMULATOR_STOPPING"), "The practice phone is stopping.");
   assert.equal(shouldAutoReconnect({ stationClosed: false, userDisconnected: false, endedReason: "EMULATOR_STOPPING", attempt: 0 }), false);
 });
+
+test("H1: shutdown during start aborts the in-flight boot and finishes before host.shutdown()", async () => {
+  const order = [];
+  const host = createFakeDeviceHost({ devices: [], delays: { boot: 5000 } });
+  const origBoot = host.bootEmulator.bind(host);
+  const origShutdown = host.shutdown.bind(host);
+  let sawAbort = false;
+  host.bootEmulator = (avd, opts = {}) => {
+    order.push("boot-start");
+    opts.signal?.addEventListener("abort", () => { sawAbort = true; order.push("boot-abort"); }, { once: true });
+    return origBoot(avd, opts);
+  };
+  host.shutdown = async (...args) => { order.push("host-shutdown"); return origShutdown(...args); };
+
+  const { port, routes } = await start({ host, routes: { practiceShutdownStopTimeoutMs: 1000 } });
+  const st = await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  assert.equal(st.status, 202);
+  assert.equal(st.body.state, "starting");
+  for (let i = 0; i < 40 && host.calls.bootEmulator < 1; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(host.calls.bootEmulator, 1);
+
+  const t0 = Date.now();
+  const results = await routes.closeAll();
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 2000, `closeAll should abort boot quickly, took ${elapsed}ms`);
+  assert.equal(sawAbort, true, "closeAll must abort the in-flight bootEmulator signal");
+  assert.deepEqual(results, []);
+  assert.equal(host.ownedEmulators.size, 0);
+  assert.deepEqual(order, ["boot-start", "boot-abort", "host-shutdown"]);
+  const afterSt = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+  assert.equal(afterSt.body.state, "idle");
+  assert.equal(afterSt.body.deviceId, null);
+});
+
+test("H2: boot finishing after shutdown with failing stopEmulator keeps ownership, stop_failed, unconfirmed, and reports in closeAll", async () => {
+  const host = createFakeDeviceHost({ devices: [] });
+  let resolveBoot = null;
+  host.bootEmulator = () => new Promise((res) => { resolveBoot = res; });
+  host.stopEmulator = async () => {
+    host.calls.stopEmulator++;
+    throw Object.assign(new Error("remote stop not confirmed"), { code: "EMU_STOP_FAILED" });
+  };
+
+  const { port, routes } = await start({ host, routes: { practiceShutdownStopTimeoutMs: 1500 } });
+  const st = await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  assert.equal(st.status, 202);
+  for (let i = 0; i < 40 && !resolveBoot; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(resolveBoot);
+
+  const closing = routes.closeAll();
+  await new Promise((r) => setTimeout(r, 30));
+  host.ownedEmulators.add("dev_lateemu00001");
+  resolveBoot({ id: "dev_lateemu00001" });
+
+  const results = await closing;
+  assert.ok(results.some((r) => r.id === "dev_lateemu00001" && r.ok === false && r.error?.code === "EMU_STOP_FAILED"),
+    `closeAll must report failed stop for late boot, got ${JSON.stringify(results)}`);
+  const afterSt = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+  assert.equal(afterSt.body.state, "stop_failed");
+  assert.equal(afterSt.body.unconfirmed, true);
+  assert.equal(afterSt.body.deviceId, "dev_lateemu00001");
+  assert.equal(afterSt.body.canStop, true);
+  assert.notEqual(afterSt.body.lastEvent, "stopped");
+});
+
+test("H2b: boot failing with ownedEmulatorId after shutdown whose stopEmulator fails keeps ownership and reports in closeAll", async () => {
+  const host = createFakeDeviceHost({ devices: [] });
+  let rejectBoot = null;
+  host.bootEmulator = () => new Promise((_res, rej) => { rejectBoot = rej; });
+  host.stopEmulator = async () => {
+    host.calls.stopEmulator++;
+    throw Object.assign(new Error("stop failed"), { code: "EMU_STOP_FAILED" });
+  };
+
+  const { port, routes } = await start({ host, routes: { practiceShutdownStopTimeoutMs: 1500 } });
+  const st = await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  assert.equal(st.status, 202);
+  for (let i = 0; i < 40 && !rejectBoot; i++) await new Promise((r) => setTimeout(r, 10));
+  const closing = routes.closeAll();
+  await new Promise((r) => setTimeout(r, 30));
+  const err = Object.assign(new Error("timeout"), { code: "BOOT_TIMEOUT", ownedEmulatorId: "dev_leaked000001" });
+  rejectBoot(err);
+
+  const results = await closing;
+  assert.ok(results.some((r) => r.id === "dev_leaked000001" && r.ok === false),
+    `closeAll must report leaked boot emulator stop failure, got ${JSON.stringify(results)}`);
+  const afterSt = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+  assert.equal(afterSt.body.state, "stop_failed");
+  assert.equal(afterSt.body.unconfirmed, true);
+  assert.equal(afterSt.body.deviceId, "dev_leaked000001");
+  assert.equal(afterSt.body.canStop, true);
+});
+
+test("H3: stuck-lease shutdown retries lease stop within budget, stops owned emulator anyway, and reports unconfirmed teardown", async () => {
+  const host = createFakeDeviceHost({ devices: [] });
+  const { port, routes } = await start({ host, routes: { practiceShutdownStopTimeoutMs: 1000 } });
+  await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  let deviceId = null;
+  for (let i = 0; i < 40; i++) {
+    const r = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+    if (r.body.state === "running") { deviceId = r.body.deviceId; break; }
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  assert.ok(deviceId);
+
+  const tok = await http(port, "POST", `${DEVICE_PREFIX}${deviceId}/session`, LOCAL);
+  assert.equal(tok.status, 200);
+  const ws = await wsConnect(port, `${DEVICE_PREFIX}${deviceId}/stream`, { protocols: [WS_PROTOCOL, `vs-token.${tok.body.token}`], headers: LOCAL });
+  assert.equal(ws.status, 101);
+  await ws.next((m) => m.t === "config");
+
+  host.fail.stop = 99;
+  const retryBefore = host.calls.retryLeaseStop;
+  const results = await routes.closeAll();
+  ws.close();
+  assert.ok(host.calls.retryLeaseStop > retryBefore, "closeAll must retry stuck lease stop");
+  assert.equal(host.calls.stopEmulator, 1, "closeAll must still stop owned emulator even if lease stays stuck");
+  assert.equal(host.ownedEmulators.size, 0, "owned emulator must not be orphaned");
+  assert.ok(results.some((r) => r.id === deviceId && r.ok === false),
+    `closeAll must report unconfirmed teardown, got ${JSON.stringify(results)}`);
+});
+
+test("H2/H1b: unconfirmed stop at shutdown and unconfirmed unregistered ssh boot abort report failure in closeAll", async () => {
+  const host = createFakeDeviceHost({ devices: [] });
+  const { port, routes } = await start({ host, routes: { practiceShutdownStopTimeoutMs: 1000 } });
+  await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  let deviceId = null;
+  for (let i = 0; i < 40; i++) {
+    const r = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+    if (r.body.state === "running") { deviceId = r.body.deviceId; break; }
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  assert.ok(deviceId);
+  host.practice.stopFail = 1;
+  const results = await routes.closeAll();
+  assert.ok(results.some((r) => r.id === deviceId && r.ok === false && r.error?.code === "EMU_STOP_FAILED"),
+    `expected unconfirmed stop failure in closeAll, got ${JSON.stringify(results)}`);
+  const st = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+  assert.equal(st.body.state, "stop_failed");
+  assert.equal(st.body.unconfirmed, true);
+  assert.equal(st.body.canStop, true);
+
+  // Unregistered ssh abort (no ownedEmulatorId, unconfirmed: true)
+  const sshHost = createFakeDeviceHost({ devices: [] });
+  sshHost.kind = "ssh";
+  sshHost.bootEmulator = (_avd, opts = {}) => new Promise((_res, rej) => {
+    opts.signal?.addEventListener("abort", () => {
+      const e = Object.assign(new Error("remote abort unconfirmed"), { code: "ABORTED", unconfirmed: true });
+      rej(e);
+    }, { once: true });
+  });
+  const s2 = await start({ host: sshHost, routes: { practiceAvd: "vs_pixel_x86_64", practiceShutdownStopTimeoutMs: 1000 } });
+  const start2 = await http(s2.port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  assert.equal(start2.status, 202);
+  const res2 = await s2.routes.closeAll();
+  assert.ok(res2.some((r) => r.ok === false), `expected unconfirmed abort in closeAll, got ${JSON.stringify(res2)}`);
+  const st2 = await http(s2.port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+  assert.equal(st2.body.state, "stop_failed");
+  assert.equal(st2.body.unconfirmed, true);
+  assert.equal(st2.body.canStart, false);
+});
+
+test("L1: getDeployStatus throwing refuses Stop as DEPLOY_BUSY without becoming a permanent dead end", async () => {
+  const host = createFakeDeviceHost({ devices: [] });
+  let throwNext = true;
+  const deployManager = {
+    rememberDeviceKey() {},
+    getDeployStatus() {
+      if (throwNext) throw new Error("corrupt deploy state");
+      return { busy: false, job: null };
+    },
+    getDeploy() { return null; },
+    async closeAll() {},
+  };
+  const { port, routes } = await start({ host, routes: { deployManager } });
+  await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  let deviceId = null;
+  for (let i = 0; i < 40; i++) {
+    const r = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+    if (r.body.state === "running") { deviceId = r.body.deviceId; break; }
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  assert.ok(deviceId);
+
+  const stop1 = await http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  assert.deepEqual([stop1.status, stop1.body.code], [409, "DEPLOY_BUSY"]);
+  assert.equal(stop1.body.canStop, true, "Stop must stay retryable when getDeployStatus throws");
+  assert.equal(host.calls.stopEmulator, 0);
+
+  throwNext = false;
+  const stop2 = await http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  assert.equal(stop2.status, 200);
+  assert.equal(stop2.body.state, "idle");
+  assert.equal(host.calls.stopEmulator, 1);
+
+  // Even if getDeployStatus always throws, shutdown still stops the emulator.
+  throwNext = true;
+  await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  for (let i = 0; i < 40; i++) {
+    const r = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+    if (r.body.state === "running") break;
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  const results = await routes.closeAll();
+  assert.deepEqual(results, []);
+  assert.equal(host.ownedEmulators.size, 0);
+});

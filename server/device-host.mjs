@@ -306,6 +306,12 @@ const EMU_EXIT_POLL_MS = 500, EMU_EXIT_BUDGET_MS = 10_000; // after `emu kill` e
 const STOP_POLL_MS = 300, STOP_STABLE = 3, STOP_BUDGET_MS = 14_000; // failed-start / shutdown: port + launch must stay empty this long
 const FORWARD_SETTLE_MS = 300; // a forward whose answer we never saw may still land; re-check after this long
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleepAbortable = (ms, signal) => new Promise((r) => {
+  if (signal?.aborted || ms <= 0) return r();
+  const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); r(); }, ms);
+  const onAbort = () => { clearTimeout(t); r(); };
+  signal?.addEventListener("abort", onAbort, { once: true });
+});
 const EMU_PORT_MIN = 5554, EMU_PORT_MAX = 5680; // even console ports; adb serial is emulator-<port>
 const FORWARD_PORT_MIN = 20000, FORWARD_PORT_MAX = 60000;
 const DEVICE_SPEC_RE = /^localabstract:[A-Za-z0-9_.-]+$/;
@@ -615,10 +621,12 @@ class BaseHost {
     const until = Date.now() + Math.max(1, Math.min(this.#emuExitBudget, budgetMs));
     let absent = 0;
     for (;;) {
+      const rem = Math.max(1, Math.min(10_000, until - Date.now()));
       try {
-        const r = await this.#t.run(adb, ["-P", String(this.#serverPort), "devices"], { timeoutMs: 10_000 });
+        const r = await this.#t.run(adb, ["-P", String(this.#serverPort), "devices"], { timeoutMs: rem });
+        const rem2 = Math.max(1, Math.min(10_000, until - Date.now()));
         const gone = r.code === 0 && !r.stdout.split(/\r?\n/).some((l) => l.trim().split(/\s+/)[0] === serial)
-          && (await this.#t.listeners(cport, { timeoutMs: 10_000 })).length === 0; // exit evidence from the device host itself
+          && (await this.#t.listeners(cport, { timeoutMs: rem2 })).length === 0; // exit evidence from the device host itself
         if (gone) { if (++absent >= 2) return true; }
         else absent = 0;
       } catch { absent = 0; }
@@ -631,7 +639,7 @@ class BaseHost {
     let r = null, cause = "";
     try {
       // A poisoned host must not start/ensure a server: talk straight to whatever is on our port.
-      const adb = (await this.#t.sdkPaths({ timeoutMs: 15_000 })).adb;
+      const adb = (await this.#t.sdkPaths({ timeoutMs: Math.max(1, Math.min(15_000, timeoutMs)) })).adb;
       if (this.#stopping > 0) throw new DeviceHostError("HOST_SHUTTING_DOWN", "a shutdown is pending");
       if (this.poisoned) r = await this.#t.run(adb, ["-P", String(this.#serverPort), "-s", serial, "emu", "kill"], { timeoutMs });
       else r = await this.#adb(["-s", serial, "emu", "kill"], { timeoutMs });
@@ -656,9 +664,9 @@ class BaseHost {
 
   async sdkPaths() { this.#guard(); return this.#t.sdkPaths({}); }
 
-  async listDevices({ timeoutMs } = {}) {
+  async listDevices({ timeoutMs, signal = null } = {}) {
     this.#guard();
-    const r = await this.#adb(["devices"], { timeoutMs });
+    const r = await this.#adb(["devices"], { timeoutMs, signal });
     if (r.code !== 0) throw new DeviceHostError("ADB_FAILED", `adb devices failed: ${this.#redact(r.stderr).trim() || r.code}`);
     const out = [], seen = new Set();
     for (const line of r.stdout.split(/\r?\n/)) {
@@ -798,53 +806,68 @@ class BaseHost {
     this.#state.chain = run.catch(() => {});
     return run;
   }
-  async #boot(avdName, { timeoutMs = DEFAULT_BOOT_TIMEOUT_MS, pollMs = 1000, gpu = "swiftshader_indirect" } = {}) {
+  async #boot(avdName, { timeoutMs = DEFAULT_BOOT_TIMEOUT_MS, pollMs = 1000, gpu = "swiftshader_indirect", signal = null, cleanupTimeoutMs = 5_000, cleanupExitBudgetMs = this.#emuExitBudget } = {}) {
     if (typeof avdName !== "string" || !AVD_RE.test(avdName)) throw new DeviceHostError("BAD_AVD", "unsafe AVD name");
     if (!["swiftshader_indirect", "host", "auto", "angle_indirect"].includes(gpu)) throw new DeviceHostError("BAD_ARGS", "unsupported gpu mode");
     const deadline = Date.now() + timeoutMs;
     const left = () => deadline - Date.now();
     const slice = (cap = 10_000) => Math.max(1, Math.min(cap, left()));
     const timeout = () => new DeviceHostError("BOOT_TIMEOUT", `emulator ${avdName} did not finish booting within ${timeoutMs}ms`);
+    const abortErr = () => new DeviceHostError("ABORTED", `emulator ${avdName} boot aborted`);
+    const checkAbort = () => { if (signal?.aborted) throw abortErr(); };
     let port = null, child = null, id = null, registered = false;
     const serialFor = () => `emulator-${port}`;
     try {
       // Everything, SDK probe and first listing included, runs under the boot deadline.
+      checkAbort();
       if (left() <= 0) throw timeout();
       const { emulator } = await this.#t.sdkPaths({ timeoutMs: slice(20_000) });
+      checkAbort();
       if (!emulator) throw new DeviceHostError("SDK_NOT_INSTALLED", "Android SDK emulator is not installed");
       this.#fence();
       await this.#ensureServer((await this.#t.sdkPaths({ timeoutMs: slice(20_000) })).adb, slice()); // start-server + bind probe, under the deadline
-      await this.listDevices({ timeoutMs: slice() }); // refreshes the serial map
+      checkAbort();
+      await this.listDevices({ timeoutMs: slice(), signal }); // refreshes the serial map
+      checkAbort();
       const taken = new Set([...this.#bySerial.keys()].map((x) => Number(/^emulator-(\d+)$/.exec(x)?.[1])).filter(Boolean));
       for (let p = EMU_PORT_MIN; p <= EMU_PORT_MAX && port === null; p += 2) {
         if (!this.#state.ports.has(p) && !taken.has(p) && (await this.#t.portFree(p))) port = p;
       }
+      checkAbort();
       if (port === null) throw new DeviceHostError("NO_FREE_PORT", "no free emulator console port");
       this.#state.ports.add(port);
       if (left() <= 0) throw timeout(); // re-check after the (possibly slow) port probe, before spawning anything
+      checkAbort();
       // Fixed -port makes the serial deterministic; -no-snapshot-save avoids shared-snapshot writes.
       child = this.#t.spawn(emulator, ["-avd", avdName, "-port", String(port), "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot-save", "-gpu", gpu]);
       while (true) {
+        checkAbort();
         if (left() <= 0) throw timeout();
         if (!alive(child)) throw new DeviceHostError("EMULATOR_EXITED", `emulator exited (${child.exitCode ?? child.signalCode}) before boot`);
         try {
           if (!id) {
-            const fresh = (await this.listDevices({ timeoutMs: slice() })).find((d) => this.#byId.get(d.id) === serialFor() && d.state === "device");
+            const fresh = (await this.listDevices({ timeoutMs: slice(), signal })).find((d) => this.#byId.get(d.id) === serialFor() && d.state === "device");
             if (fresh && alive(child)) { id = fresh.id; registered = true; this.#children.set(id, child); }
           }
+          checkAbort();
           if (id) {
-            const r = await this.#adb(["-s", serialFor(), "shell", "getprop", "sys.boot_completed"], { timeoutMs: slice() });
+            const r = await this.#adb(["-s", serialFor(), "shell", "getprop", "sys.boot_completed"], { timeoutMs: slice(), signal });
+            checkAbort();
             if (left() <= 0) throw timeout(); // a result that lands after the deadline is a timeout
             if (r.code === 0 && r.stdout.trim() === "1") return { id };
           }
         } catch (e) {
+          if (e?.code === "ABORTED" || signal?.aborted) throw abortErr();
           if (e?.code !== "ETIMEDOUT" || left() <= 0) throw e; // a poll cut by its own 10s cap just retries; the deadline is checked above
         }
-        await sleep(Math.max(0, Math.min(pollMs, left())));
+        await sleepAbortable(Math.max(0, Math.min(pollMs, left())), signal);
       }
     } catch (e) {
-      // Cleanup may run past the deadline by at most its own bounded steps (killTree is sync; emu kill <= 5s, plus the bounded exit poll).
+      // Cleanup may run past the deadline by at most its own bounded steps (killTree is sync; emu kill <= cleanupTimeoutMs, plus the bounded exit poll).
+      const stopTimeout = Math.max(1, Math.min(5_000, Number.isFinite(cleanupTimeoutMs) && cleanupTimeoutMs > 0 ? Math.floor(cleanupTimeoutMs) : 5_000));
+      const stopBudget = Math.max(1, Math.min(this.#emuExitBudget, Number.isFinite(cleanupExitBudgetMs) && cleanupExitBudgetMs > 0 ? Math.floor(cleanupExitBudgetMs) : this.#emuExitBudget));
       let keepOwnership = false;
+      let killChild = Boolean(child);
       if (child) {
         const stillOurs = alive(child);
         // Local: killing our own child process is the stop. Over ssh the local child is only the ssh client, so ask the remote
@@ -853,22 +876,35 @@ class BaseHost {
         if (this.#t.remote && registered) {
           // Our ssh client already exited: that proves nothing about the remote emulator. Never ask a port that may now be someone else's
           // to exit, but never release it either until the device host shows the console port gone.
-          const stop = stillOurs ? await this.#remoteStop(serialFor(), 5000)
-            : (await this.#emuGone((await this.#t.sdkPaths({ timeoutMs: 15_000 }).catch(() => ({}))).adb, serialFor())) ? { ok: true } : { ok: false, cause: "the ssh client exited and the emulator's console port is still present (or cannot be checked) on the device host" };
+          const stop = stillOurs ? await this.#remoteStop(serialFor(), stopTimeout, stopBudget)
+            : (await this.#emuGone((await this.#t.sdkPaths({ timeoutMs: stopTimeout }).catch(() => ({}))).adb, serialFor(), stopBudget)) ? { ok: true } : { ok: false, cause: "the ssh client exited and the emulator's console port is still present (or cannot be checked) on the device host" };
           if (!stop.ok) {
             keepOwnership = true;
+            killChild = false;
             this.#poisoned = true; this.#unconfirmedEmus.add(id);
             console.error(`[device-host] POISONED ${this.targetKey}: boot failed and the remote emulator stop is unconfirmed (${stop.cause}); stop it on the device host, then call verifyRecovery()`);
-            if (e && typeof e === "object") e.ownedEmulatorId = id; // stopEmulator(id) can retry
+            if (e && typeof e === "object") { e.ownedEmulatorId = id; e.unconfirmed = true; } // stopEmulator(id) can retry
           }
+        } else if (this.#t.remote && !registered && signal?.aborted) {
+          // Over ssh, before the emulator has registered, killing the ssh client does NOT prove the remote emulator is gone.
+          // Do not send emu kill (we never saw our emulator register on that port); keep the port reserved, poison the host, and mark unconfirmed.
+          keepOwnership = true;
+          this.#poisoned = true;
+          console.error(`[device-host] POISONED ${this.targetKey}: boot aborted over ssh before emulator registered on ${serialFor()}; killing the ssh client does not prove the remote emulator is gone, verify on the device host then call verifyRecovery()`);
+          if (e && typeof e === "object") e.unconfirmed = true;
         }
-        if (!keepOwnership) killTree(child.pid, { sync: true }); // only OUR child handle
+        if (killChild) killTree(child.pid, { sync: true }); // only OUR child handle
       }
       if (!keepOwnership) {
         if (id) this.#children.delete(id);
         if (port !== null) this.#state.ports.delete(port);
       }
-      if (e instanceof DeviceHostError && e.code === "ETIMEDOUT") { const t = timeout(); if (e.ownedEmulatorId) t.ownedEmulatorId = e.ownedEmulatorId; throw t; } // any inner timeout is a boot timeout (keeps the owned id)
+      if (e instanceof DeviceHostError && e.code === "ETIMEDOUT") {
+        const t = timeout();
+        if (e.ownedEmulatorId) t.ownedEmulatorId = e.ownedEmulatorId;
+        if (e.unconfirmed) t.unconfirmed = true;
+        throw t;
+      } // any inner timeout is a boot timeout (keeps the owned id)
       throw e;
     }
   }

@@ -1261,3 +1261,110 @@ test("P5a2 L2: ssh install passes AbortSignal to scp, kills scp on abort, cleans
   const [d2] = await h2.listDevices();
   assert.deepEqual(await h2.install(d2.id, apk), { ok: true, stageCleanup: "ok" });
 });
+
+test("H1: aborting local bootEmulator leaves no child process and frees the console port", async () => {
+  resetDeviceHostRegistry();
+  const { root } = fakeSdk("boot-abort-local", { bootAfter: 999 });
+  const h = hostFor(root);
+  const ac = new AbortController();
+  const bootP = h.bootEmulator("vs_pixel_x86_64", { timeoutMs: 30_000, pollMs: 100, signal: ac.signal });
+
+  let pidFile = null;
+  const startDeadline = Date.now() + 5000;
+  while (!pidFile && Date.now() < startDeadline) {
+    pidFile = readdirSync(root).find((f) => /^emu-\d+\.pid$/.test(f)) ?? null;
+    if (!pidFile) await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(pidFile, "emulator process must have started");
+  const port = Number(/^emu-(\d+)\.pid$/.exec(pidFile)[1]);
+  const epid = Number(readFileSync(join(root, pidFile), "utf8").trim());
+  assert.equal(alive(epid), true);
+
+  const t0 = Date.now();
+  ac.abort();
+  await assert.rejects(bootP, { code: "ABORTED" });
+  assert.ok(Date.now() - t0 < 5000, "abort must settle promptly");
+
+  const killDeadline = Date.now() + 3000;
+  while (alive(epid) && Date.now() < killDeadline) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(alive(epid), false, "aborted local emulator child must be killed");
+
+  // Port must be freed so a subsequent boot can reuse it
+  rmSync(join(root, pidFile), { force: true });
+  const ac2 = new AbortController();
+  const bootP2 = h.bootEmulator("vs_pixel_x86_64", { timeoutMs: 30_000, pollMs: 100, signal: ac2.signal });
+  let pidFile2 = null;
+  const d2 = Date.now() + 5000;
+  while (!pidFile2 && Date.now() < d2) {
+    pidFile2 = readdirSync(root).find((f) => /^emu-\d+\.pid$/.test(f)) ?? null;
+    if (!pidFile2) await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(pidFile2, "second boot must start after abort freed the port");
+  const port2 = Number(/^emu-(\d+)\.pid$/.exec(pidFile2)[1]);
+  assert.equal(port2, port, "console port must be freed and reusable after abort");
+  ac2.abort();
+  await assert.rejects(bootP2, { code: "ABORTED" });
+});
+
+test("H1: aborting ssh bootEmulator before registering is unconfirmed, poisons host, sends no emu kill", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("boot-abort-ssh-unreg");
+  f.flag("devhide"); // never registers in adb devices
+  f.flag("bootstuck");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+  const ac = new AbortController();
+  try {
+    const bootP = h.bootEmulator("vs_x", { timeoutMs: 30_000, pollMs: 100, signal: ac.signal });
+    const d = Date.now() + 5000;
+    while (!existsSync(join(f.dir, "emuup")) && Date.now() < d) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(existsSync(join(f.dir, "emuup")), true, "remote emulator ssh launch started");
+
+    const t0 = Date.now();
+    ac.abort();
+    const err = await bootP.then(() => null, (e) => e);
+    assert.ok(Date.now() - t0 < 5000, "abort must settle promptly");
+    assert.equal(err?.code, "ABORTED");
+    assert.equal(err?.unconfirmed, true, "unregistered ssh abort must be marked unconfirmed");
+    assert.equal(h.poisoned, true, "host must be poisoned when remote emulator exit is unproven");
+    assert.ok(!f.calls().some((c) => c.emu), "must not send emu kill to a port that never registered");
+    assert.ok(errs.some((e) => /before emulator registered|unconfirmed/.test(e)));
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+});
+
+test("stopEmulator honours timeoutMs and exitBudgetMs (including slow adb devices calls)", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("stop-budget");
+  f.flag("emustuck"); // emulator stays listed after emu kill
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 15_000 });
+  const { id } = await h.bootEmulator("vs_x", { timeoutMs: 15_000, pollMs: 50 });
+
+  const t0 = Date.now();
+  await assert.rejects(h.stopEmulator(id, { timeoutMs: 400, exitBudgetMs: 500 }), { code: "EMU_STOP_FAILED" });
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 4000, `stopEmulator should honour exitBudgetMs=500, took ${elapsed}ms`);
+
+  // Slow adb devices call during #emuGone must also be capped by remaining exitBudgetMs
+  const slowDir = join(tmp, "stop-budget-slow");
+  mkdirSync(slowDir, { recursive: true });
+  const slowBin = join(slowDir, "fakessh");
+  script(slowBin, `const fs=require("fs"); const d=${JSON.stringify(slowDir)}; const c=process.argv.slice(-1)[0]; const sc=Buffer.from(c.split(" ").pop(),"base64").toString("utf16le");
+const srv=d+"/server", log=d+"/calls.log";
+if(sc.includes("Get-NetTCPConnection")){ const port=(sc.match(/LocalPort (\\d+)/)||[])[1]; if(port==="5137"&&fs.existsSync(srv)) process.stdout.write("127.0.0.1\\n"); else if(/^55\\d\\d$/.test(port)&&fs.existsSync(d+"/emuup")) process.stdout.write("127.0.0.1\\n"); process.exit(0); }
+if(sc.includes("Win32_Process -Filter")){ if(fs.existsSync(srv)) process.stdout.write("999\\n"); process.exit(0); }
+const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString());
+if(sc.includes("Invoke-CimMethod")){ fs.writeFileSync(srv,"1"); process.exit(0); }
+const a=j.args[0]==="-P"?j.args.slice(2):j.args;
+if(j.exe.endsWith("emulator.exe")){ fs.writeFileSync(d+"/emuup","1"); setInterval(()=>{},1000); return; }
+if(a[0]==="-s"&&a[2]==="shell"&&a[3]==="getprop"){ process.stdout.write("1\\n"); process.exit(0); }
+if(a[0]==="-s"&&a[2]==="emu"){ fs.writeFileSync(d+"/slowdev","1"); process.stdout.write("OK\\n"); process.exit(0); }
+if(a[0]==="devices"){ if(fs.existsSync(d+"/slowdev")){ setTimeout(()=>{ process.stdout.write("List of devices attached\\nemulator-5554\\tdevice\\n"); process.exit(0); }, 8000); return; } process.stdout.write("List of devices attached\\n"+(fs.existsSync(d+"/emuup")?"emulator-5554\\tdevice\\n":"")); process.exit(0); }
+process.exit(0);`);
+  resetDeviceHostRegistry();
+  const h2 = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: slowBin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 15_000 });
+  const b2 = await h2.bootEmulator("vs_x", { timeoutMs: 15_000, pollMs: 50 });
+  const t1 = Date.now();
+  await assert.rejects(h2.stopEmulator(b2.id, { timeoutMs: 500, exitBudgetMs: 600 }), { code: "EMU_STOP_FAILED" });
+  const elapsed2 = Date.now() - t1;
+  assert.ok(elapsed2 < 3500, `stopEmulator #emuGone must clamp adb devices timeout to exitBudgetMs=600, took ${elapsed2}ms`);
+});

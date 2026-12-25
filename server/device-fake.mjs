@@ -366,10 +366,11 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
       if (typeof avdName !== "string" || !/^[A-Za-z0-9_.-]+$/.test(avdName) || avdName.startsWith("-")) {
         throw new FakeHostError("BAD_AVD", "unsafe AVD name");
       }
-      await wait(delays.boot ?? 0);
+      await waitAbortable(delays.boot ?? 0, opts.signal);
       if (practice.bootError) {
         const spec = practice.bootError;
         const err = new FakeHostError(spec.code ?? "BOOT_FAILED", spec.message ?? "fake boot error");
+        if (spec.unconfirmed) err.unconfirmed = true;
         if (spec.ownedEmulatorId) {
           const id = spec.ownedEmulatorId;
           ownedEmulators.add(id);
@@ -386,9 +387,9 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
       events.emit("emulator-booted", { deviceId: id, avdName });
       return { id };
     },
-    async stopEmulator(id) {
+    async stopEmulator(id, opts = {}) {
       calls.stopEmulator++;
-      stopCalls.push({ id, at: Date.now() });
+      stopCalls.push({ id, opts, at: Date.now() });
       if (!ownedEmulators.has(id)) throw new FakeHostError("NOT_OURS", "this host did not boot that emulator");
       await wait(delays.emuStop ?? 0);
       if (practice.stopFail > 0) {

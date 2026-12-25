@@ -273,7 +273,9 @@ export function createDeviceRoutes({
     ownedHost: null,
     startedAt: null,
     bootPromise: null,
+    bootAbort: null,
     stopPromise: null,
+    shutdownFailure: null,
     error: null,
     errorCode: null,
     unconfirmed: false,
@@ -390,17 +392,49 @@ export function createDeviceRoutes({
 
   function runPracticeBoot(targetHost, avd) {
     const startSeq = practice.shutdownSeq;
+    const abort = new AbortController();
+    practice.bootAbort = abort;
+    const recordLateStopFailure = (id, err, context, hasOwned = true) => {
+      const code = sanitizeErrorCode(err?.code, "EMU_STOP_FAILED");
+      const msg = plainPracticeError(code, context, { hasOwned });
+      practice.ownedId = id;
+      practice.ownedHost = targetHost;
+      practice.state = "stop_failed";
+      practice.startedAt = null;
+      practice.unconfirmed = true;
+      practice.errorCode = code;
+      practice.error = msg;
+      practice.lastEvent = null;
+      practice.shutdownFailure = { id: id ?? "practice", error: Object.assign(new Error(msg), { code }) };
+    };
     const p = (async () => {
       try {
-        const res = await targetHost.bootEmulator(avd, practiceBootOpts);
+        const res = await targetHost.bootEmulator(avd, {
+          ...practiceBootOpts,
+          signal: abort.signal,
+          cleanupTimeoutMs: practiceShutdownStopTimeoutMs,
+          cleanupExitBudgetMs: practiceShutdownStopTimeoutMs,
+        });
         const id = typeof res?.id === "string" && ID_RE.test(res.id) ? res.id : null;
         if (!id) throw new Error("boot returned no valid device id");
-        if (practice.closing || practice.shutdownSeq !== startSeq) {
-          try { await targetHost.stopEmulator?.(id, { timeoutMs: practiceShutdownStopTimeoutMs, exitBudgetMs: practiceShutdownStopTimeoutMs }); } catch { /* logged by caller if needed */ }
+        if (practice.closing || practice.shutdownSeq !== startSeq || abort.signal.aborted) {
+          if (typeof targetHost.stopEmulator !== "function") {
+            recordLateStopFailure(id, { code: "UNSUPPORTED" }, "stop");
+            return;
+          }
+          try {
+            await targetHost.stopEmulator(id, { timeoutMs: practiceShutdownStopTimeoutMs, exitBudgetMs: practiceShutdownStopTimeoutMs });
+          } catch (stopErr) {
+            recordLateStopFailure(id, stopErr, "stop");
+            return;
+          }
           practice.ownedId = null;
           practice.ownedHost = null;
           practice.state = "idle";
           practice.startedAt = null;
+          practice.error = null;
+          practice.errorCode = null;
+          practice.unconfirmed = false;
           practice.lastEvent = "stopped";
           return;
         }
@@ -415,9 +449,29 @@ export function createDeviceRoutes({
         practice.lastEvent = null;
       } catch (e) {
         const leakedId = typeof e?.ownedEmulatorId === "string" && ID_RE.test(e.ownedEmulatorId) ? e.ownedEmulatorId : null;
+        const unconfirmed = Boolean(e?.unconfirmed || leakedId);
+        const isShutdown = practice.closing || practice.shutdownSeq !== startSeq || abort.signal.aborted;
         const code = sanitizeErrorCode(e?.code, leakedId ? "EMU_STOP_FAILED" : "BOOT_FAILED");
-        if ((practice.closing || practice.shutdownSeq !== startSeq) && leakedId) {
-          try { await targetHost.stopEmulator?.(leakedId, { timeoutMs: practiceShutdownStopTimeoutMs, exitBudgetMs: practiceShutdownStopTimeoutMs }); } catch { /* leave unconfirmed below */ }
+        if (isShutdown && leakedId) {
+          if (typeof targetHost.stopEmulator !== "function") {
+            recordLateStopFailure(leakedId, { code: "UNSUPPORTED" }, "start");
+            return;
+          }
+          try {
+            await targetHost.stopEmulator(leakedId, { timeoutMs: practiceShutdownStopTimeoutMs, exitBudgetMs: practiceShutdownStopTimeoutMs });
+          } catch (stopErr) {
+            recordLateStopFailure(leakedId, stopErr, "start");
+            return;
+          }
+          practice.ownedId = null;
+          practice.ownedHost = null;
+          practice.state = "idle";
+          practice.startedAt = null;
+          practice.error = null;
+          practice.errorCode = null;
+          practice.unconfirmed = false;
+          practice.lastEvent = "stopped";
+          return;
         }
         if (leakedId) {
           practice.ownedId = leakedId;
@@ -427,6 +481,28 @@ export function createDeviceRoutes({
           practice.unconfirmed = true;
           practice.errorCode = code;
           practice.error = plainPracticeError(code, "start", { hasOwned: true });
+        } else if (unconfirmed) {
+          const msg = plainPracticeError("EMU_STOP_FAILED", "stop");
+          practice.ownedId = null;
+          practice.ownedHost = targetHost;
+          practice.state = "stop_failed";
+          practice.startedAt = null;
+          practice.unconfirmed = true;
+          practice.errorCode = code;
+          practice.error = msg;
+          practice.lastEvent = null;
+          if (isShutdown) {
+            practice.shutdownFailure = { id: "practice", error: Object.assign(new Error(msg), { code }) };
+          }
+        } else if (isShutdown && e?.code === "ABORTED") {
+          practice.ownedId = null;
+          practice.ownedHost = null;
+          practice.state = "idle";
+          practice.startedAt = null;
+          practice.error = null;
+          practice.errorCode = null;
+          practice.unconfirmed = false;
+          practice.lastEvent = "stopped";
         } else {
           practice.ownedId = null;
           practice.ownedHost = null;
@@ -438,6 +514,7 @@ export function createDeviceRoutes({
         }
       } finally {
         if (practice.bootPromise === p) practice.bootPromise = null;
+        if (practice.bootAbort === abort) practice.bootAbort = null;
       }
     })();
     practice.bootPromise = p;
@@ -499,6 +576,16 @@ export function createDeviceRoutes({
     return sendJson(res, 202, { ...practiceStatus(h.kind), joined: false });
   }
 
+  const waitBounded = (promise, ms) => new Promise((resolve) => {
+    let settled = false;
+    const t = setTimeout(() => { if (!settled) { settled = true; resolve({ timedOut: true }); } }, Math.max(1, ms));
+    t.unref?.();
+    Promise.resolve(promise).then(
+      (value) => { if (!settled) { settled = true; clearTimeout(t); resolve({ timedOut: false, ok: true, value }); } },
+      (error) => { if (!settled) { settled = true; clearTimeout(t); resolve({ timedOut: false, ok: false, error }); } },
+    );
+  });
+
   async function executePracticeStop({ onShutdown = false } = {}) {
     if (practice.state === "stopping" && practice.stopPromise) return practice.stopPromise;
     if (practice.state === "starting") {
@@ -511,7 +598,20 @@ export function createDeviceRoutes({
     }
     if (!onShutdown) {
       let deployBusy = false;
-      try { deployBusy = Boolean(deploy.getDeployStatus?.(targetId, { host: targetHost })?.busy); } catch { deployBusy = false; }
+      let deployCheckFailed = false;
+      try { deployBusy = Boolean(deploy.getDeployStatus?.(targetId, { host: targetHost })?.busy); }
+      catch (e) {
+        deployCheckFailed = true;
+        console.warn(`[device-routes] getDeployStatus failed for ${targetId}: ${String(e?.message ?? e)}`);
+      }
+      if (deployCheckFailed) {
+        return {
+          status: 409,
+          ok: false,
+          code: "DEPLOY_BUSY",
+          error: "Couldn't check if a phone build is running, so Stop paused for safety. Wait a moment and press Stop again.",
+        };
+      }
       if (deployBusy) {
         return { status: 409, ok: false, code: "DEPLOY_BUSY", error: plainPracticeError("DEPLOY_BUSY", "stop") };
       }
@@ -526,19 +626,31 @@ export function createDeviceRoutes({
     const p = (async () => {
       try {
         for (const [tok, entry] of tokens) if (entry.deviceId === targetId) tokens.delete(tok);
+        let teardownUnconfirmed = false;
         const activeSession = sessions.get(targetId);
         if (activeSession) {
           const ended = await activeSession.end("EMULATOR_STOPPING");
           if (!ended.ok) {
-            practice.state = "stop_failed";
-            practice.unconfirmed = true;
-            practice.errorCode = "TEARDOWN_FAILED";
-            practice.error = plainPracticeError("TEARDOWN_FAILED", "stop");
-            return { status: 503, ok: false, code: "TEARDOWN_FAILED", error: practice.error };
+            if (!onShutdown) {
+              practice.state = "stop_failed";
+              practice.unconfirmed = true;
+              practice.errorCode = "TEARDOWN_FAILED";
+              practice.error = plainPracticeError("TEARDOWN_FAILED", "stop");
+              return { status: 503, ok: false, code: "TEARDOWN_FAILED", error: practice.error };
+            }
+            teardownUnconfirmed = true;
           }
         }
         const ls = targetHost.leaseState?.(targetId) ?? "none";
-        if (ls === "stopping" && typeof targetHost.retryLeaseStop === "function") {
+        if (onShutdown) {
+          if ((ls === "stopping" || ls === "stuck") && typeof targetHost.retryLeaseStop === "function") {
+            const leaseBudget = Math.min(2_000, Math.max(250, Math.floor(practiceShutdownStopTimeoutMs / 2)));
+            const retryRes = await waitBounded(Promise.resolve().then(() => targetHost.retryLeaseStop(targetId)), leaseBudget);
+            if (retryRes.timedOut || !retryRes.ok) teardownUnconfirmed = true;
+          } else if (ls === "stuck") {
+            teardownUnconfirmed = true;
+          }
+        } else if (ls === "stopping" && typeof targetHost.retryLeaseStop === "function") {
           try { await targetHost.retryLeaseStop(targetId); } catch {
             practice.state = "stop_failed";
             practice.unconfirmed = true;
@@ -553,6 +665,7 @@ export function createDeviceRoutes({
           practice.error = plainPracticeError("TEARDOWN_FAILED", "stop");
           return { status: 503, ok: false, code: "TEARDOWN_FAILED", error: practice.error };
         }
+        // On shutdown we stop the owned emulator even if the stream lease stayed stuck, otherwise it is orphaned.
         await targetHost.stopEmulator(
           targetId,
           onShutdown ? { timeoutMs: practiceShutdownStopTimeoutMs, exitBudgetMs: practiceShutdownStopTimeoutMs } : undefined,
@@ -566,6 +679,9 @@ export function createDeviceRoutes({
         practice.unconfirmed = false;
         practice.seenMissing = false;
         practice.lastEvent = "stopped";
+        if (teardownUnconfirmed) {
+          return { status: 503, ok: false, code: "TEARDOWN_FAILED", error: plainPracticeError("TEARDOWN_FAILED", "stop") };
+        }
         return { status: 200, ok: true };
       } catch (e) {
         const code = sanitizeErrorCode(e?.code, "EMU_STOP_FAILED");
@@ -1002,18 +1118,43 @@ export function createDeviceRoutes({
   const closeAll = async () => {
     practice.closing = true;
     practice.shutdownSeq++;
+    practice.shutdownFailure = null;
     try {
       tokens.clear();
       await deploy.closeAll().catch(() => {});
       const results = await Promise.all([...sessions.values()].map((s) => s.end("SERVER_CLOSING").then((r) => ({ id: s.id, ...r }))));
-      if (practice.ownedId && practice.ownedHost) {
-        const ls = practice.ownedHost.leaseState?.(practice.ownedId) ?? "none";
-        if (ls !== "stuck") {
-          const stopped = await executePracticeStop({ onShutdown: true });
-          if (!stopped.ok) {
-            const err = Object.assign(new Error(stopped.error ?? "emulator stop unconfirmed"), { code: stopped.code ?? "EMU_STOP_FAILED" });
-            results.push({ id: practice.ownedId, ok: false, error: err });
+      const recordResult = (id, error) => {
+        const existing = results.find((x) => x.id === id);
+        if (existing) { existing.ok = false; existing.error = error; }
+        else results.push({ id, ok: false, error });
+      };
+      let reportedPracticeId = null;
+      if (practice.bootPromise || practice.bootAbort) {
+        const bp = practice.bootPromise;
+        practice.bootAbort?.abort();
+        if (bp) {
+          const waited = await waitBounded(bp, practiceShutdownStopTimeoutMs);
+          if (waited.timedOut) {
+            const id = practice.ownedId ?? "practice";
+            const err = Object.assign(new Error("The practice phone boot did not finish stopping before shutdown timeout."), { code: "EMU_STOP_FAILED" });
+            practice.state = "stop_failed";
+            practice.unconfirmed = true;
+            practice.errorCode = "EMU_STOP_FAILED";
+            practice.error = err.message;
+            recordResult(id, err);
+            reportedPracticeId = id;
+          } else if (practice.shutdownFailure) {
+            recordResult(practice.shutdownFailure.id, practice.shutdownFailure.error);
+            reportedPracticeId = practice.shutdownFailure.id;
           }
+        }
+      }
+      if (practice.ownedId && practice.ownedHost && practice.ownedId !== reportedPracticeId) {
+        const practiceId = practice.ownedId;
+        const stopped = await executePracticeStop({ onShutdown: true });
+        if (!stopped.ok) {
+          const err = Object.assign(new Error(stopped.error ?? "emulator stop unconfirmed"), { code: stopped.code ?? "EMU_STOP_FAILED" });
+          recordResult(practiceId, err);
         }
       }
       for (const h of [...usedHosts]) {
@@ -1021,10 +1162,7 @@ export function createDeviceRoutes({
         try { await h.shutdown(); } catch (e) {
           const stuck = Array.isArray(e?.stuck) ? e.stuck : null;
           if (!stuck) { results.push({ id: `host:${h.targetKey ?? h.kind ?? "device"}`, ok: false, error: e }); continue; }
-          for (const id of stuck) {
-            const r = results.find((x) => x.id === id);
-            if (r) { r.ok = false; r.error = e; } else results.push({ id, ok: false, error: e });
-          }
+          for (const id of stuck) recordResult(id, e);
         }
       }
       return results;
