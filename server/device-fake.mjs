@@ -371,10 +371,11 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
         const spec = practice.bootError;
         const err = new FakeHostError(spec.code ?? "BOOT_FAILED", spec.message ?? "fake boot error");
         if (spec.unconfirmed) err.unconfirmed = true;
+        if (spec.unregistered) err.unregistered = true;
         if (spec.ownedEmulatorId) {
           const id = spec.ownedEmulatorId;
           ownedEmulators.add(id);
-          if (!liveDevices.some((d) => d.id === id)) {
+          if (!spec.unregistered && !liveDevices.some((d) => d.id === id)) {
             liveDevices.push({ id, serial: id, state: "device", kind: "emulator" });
           }
           err.ownedEmulatorId = id;

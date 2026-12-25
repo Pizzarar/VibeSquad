@@ -723,12 +723,17 @@ test("H2/H1b: unconfirmed stop at shutdown and unconfirmed unregistered ssh boot
   assert.equal(st.body.unconfirmed, true);
   assert.equal(st.body.canStop, true);
 
-  // Unregistered ssh abort (no ownedEmulatorId, unconfirmed: true)
+  // Unregistered ssh abort (ownedEmulatorId + unconfirmed + unregistered, matching real SshDeviceHost)
   const sshHost = createFakeDeviceHost({ devices: [] });
   sshHost.kind = "ssh";
   sshHost.bootEmulator = (_avd, opts = {}) => new Promise((_res, rej) => {
     opts.signal?.addEventListener("abort", () => {
-      const e = Object.assign(new Error("remote abort unconfirmed"), { code: "ABORTED", unconfirmed: true });
+      const e = Object.assign(new Error("remote abort unconfirmed"), {
+        code: "ABORTED",
+        ownedEmulatorId: "dev_unregabort01",
+        unconfirmed: true,
+        unregistered: true,
+      });
       rej(e);
     }, { once: true });
   });
@@ -736,11 +741,13 @@ test("H2/H1b: unconfirmed stop at shutdown and unconfirmed unregistered ssh boot
   const start2 = await http(s2.port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
   assert.equal(start2.status, 202);
   const res2 = await s2.routes.closeAll();
-  assert.ok(res2.some((r) => r.ok === false), `expected unconfirmed abort in closeAll, got ${JSON.stringify(res2)}`);
+  assert.ok(res2.some((r) => r.id === "dev_unregabort01" && r.ok === false), `expected unconfirmed abort in closeAll, got ${JSON.stringify(res2)}`);
   const st2 = await http(s2.port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
   assert.equal(st2.body.state, "stop_failed");
   assert.equal(st2.body.unconfirmed, true);
   assert.equal(st2.body.canStart, false);
+  assert.equal(st2.body.canStop, true);
+  assert.equal(st2.body.deviceId, "dev_unregabort01");
 });
 
 test("L1: getDeployStatus throwing refuses Stop as DEPLOY_BUSY without becoming a permanent dead end", async () => {
@@ -977,4 +984,239 @@ test("fake device host keeps caller serial for deviceKey across init, setDevices
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("stop vs deploy race: deploy refused while stopping, re-check refuses stop and restores state, other devices unaffected (idea-3720)", async () => {
+  const otherDev = { id: "dev_otherdev0001", serial: "dev_otherdev0001", state: "device", kind: "phone" };
+  const host = createFakeDeviceHost({ devices: [otherDev] });
+  const startDeployCalls = [];
+  let deployBusy = false;
+  let releaseLeaseStop = null;
+  let onLeaseStopEntered = null;
+  let flipBusyOnLeaseStop = false;
+
+  let practiceId = null;
+  const deployManager = {
+    rememberDeviceKey() {},
+    getDeployStatus(id) {
+      return { busy: id === practiceId ? deployBusy : false, job: null };
+    },
+    getDeploy() { return null; },
+    async startDeploy({ deviceId }) {
+      startDeployCalls.push(deviceId);
+      return { jobId: "dep_testjob01", deviceId, phase: "queued" };
+    },
+    async closeAll() {},
+  };
+
+  const origAcquire = host.acquireStreamLease.bind(host);
+  host.acquireStreamLease = (id, opts) => {
+    const lease = origAcquire(id, opts);
+    if (id !== practiceId) return lease;
+    return Object.freeze({
+      ...lease,
+      stop: async (reason) => {
+        onLeaseStopEntered?.();
+        if (releaseLeaseStop) {
+          await new Promise((resolve) => { releaseLeaseStop.wait = resolve; });
+        }
+        if (flipBusyOnLeaseStop) deployBusy = true;
+        return lease.stop(reason);
+      },
+    });
+  };
+
+  const { port } = await start({ host, routes: { deployManager } });
+  await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  for (let i = 0; i < 40; i++) {
+    const r = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+    if (r.body.state === "running") { practiceId = r.body.deviceId; break; }
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  assert.ok(practiceId);
+
+  const openStream = async () => {
+    const tok = await http(port, "POST", `${DEVICE_PREFIX}${practiceId}/session`, LOCAL);
+    assert.equal(tok.status, 200);
+    const ws = await wsConnect(port, `${DEVICE_PREFIX}${practiceId}/stream`, { protocols: [WS_PROTOCOL, `vs-token.${tok.body.token}`], headers: LOCAL });
+    assert.equal(ws.status, 101);
+    await ws.next((m) => m.t === "config");
+    return ws;
+  };
+
+  // Order A: Stop starts first (enters stopping, blocks in lease.stop); deploy to practice phone is refused, other device succeeds.
+  const wsA = await openStream();
+  releaseLeaseStop = { wait: null };
+  let enteredA;
+  const enteredAPromise = new Promise((r) => { enteredA = r; });
+  onLeaseStopEntered = enteredA;
+  const stopAP = http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  await enteredAPromise;
+
+  const midState = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+  assert.equal(midState.body.state, "stopping");
+
+  const deployPractice = await http(port, "POST", `${DEVICE_PREFIX}${practiceId}/deploy`, LOCAL, { ref: "master" });
+  assert.deepEqual([deployPractice.status, deployPractice.body.code], [409, "EMULATOR_STOPPING"]);
+  assert.deepEqual(startDeployCalls, [], "deploy to stopping practice phone must not call startDeploy");
+
+  const deployOther = await http(port, "POST", `${DEVICE_PREFIX}${otherDev.id}/deploy`, LOCAL, { ref: "master" });
+  assert.equal(deployOther.status, 202, "deploy to another device must be unaffected");
+  assert.deepEqual(startDeployCalls, [otherDev.id]);
+
+  releaseLeaseStop.wait();
+  const stopARes = await stopAP;
+  wsA.close();
+  assert.equal(stopARes.status, 200);
+  assert.equal(stopARes.body.state, "idle");
+  assert.equal(host.calls.stopEmulator, 1);
+
+  // Order B: Deploy becomes busy during async teardown after stopping is set; Stop re-checks, refuses, and preserves prior stop_failed state.
+  releaseLeaseStop = null;
+  onLeaseStopEntered = null;
+  await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+  practiceId = null;
+  for (let i = 0; i < 40; i++) {
+    const r = await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL);
+    if (r.body.state === "running") { practiceId = r.body.deviceId; break; }
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  assert.ok(practiceId);
+  host.practice.stopFail = 1;
+  const failedOnce = await http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  assert.equal(failedOnce.status, 503);
+  assert.equal(failedOnce.body.state, "stop_failed");
+  assert.equal(failedOnce.body.unconfirmed, true);
+  assert.equal(failedOnce.body.errorCode, "EMU_STOP_FAILED");
+  const stopCallsBefore = host.calls.stopEmulator;
+
+  const wsB = await openStream();
+  flipBusyOnLeaseStop = true;
+  const stopBRes = await http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  wsB.close();
+  assert.deepEqual([stopBRes.status, stopBRes.body.code], [409, "DEPLOY_BUSY"]);
+  assert.equal(host.calls.stopEmulator, stopCallsBefore, "re-check must prevent stopEmulator when deploy became busy");
+  assert.equal(stopBRes.body.state, "stop_failed", "refused Stop must restore prior state");
+  assert.equal(stopBRes.body.unconfirmed, true, "refused Stop must restore unconfirmed");
+  assert.equal(stopBRes.body.errorCode, "EMU_STOP_FAILED", "refused Stop must restore errorCode");
+  assert.equal(stopBRes.body.canStop, true);
+
+  deployBusy = false;
+  flipBusyOnLeaseStop = false;
+  const stopClean = await http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  assert.equal(stopClean.status, 200);
+  assert.equal(stopClean.body.state, "idle");
+});
+
+test("closeAll orders late boot cleanup before host.shutdown() within single deadline (idea-3720)", async () => {
+  // Case A: late boot cleanup finishes after emuDeadline (900ms) but before deadline (1200ms).
+  {
+    const marks = [];
+    const t0 = { v: 0 };
+    const mark = (name, extra = {}) => marks.push({ name, at: Date.now() - t0.v, ...extra });
+    const host = createFakeDeviceHost({ devices: [] });
+    host.bootEmulator = (_avd, opts = {}) => new Promise((_res, rej) => {
+      opts.signal?.addEventListener("abort", () => {
+        mark("late-cleanup-start");
+        setTimeout(() => {
+          mark("late-cleanup-done");
+          rej(Object.assign(new Error("late cleanup finished"), { code: "ABORTED" }));
+        }, 1000);
+      }, { once: true });
+    });
+    host.shutdown = async (opts = {}) => {
+      mark("host-shutdown-start", { timeoutMs: opts.timeoutMs });
+      return { stopped: true };
+    };
+    const capMs = 1200;
+    const { port, routes } = await start({ host, routes: { shutdownTimeoutMs: capMs } });
+    const started = await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+    assert.equal(started.status, 202);
+    t0.v = Date.now();
+    await routes.closeAll();
+    const elapsed = Date.now() - t0.v;
+    const cleanupDone = marks.find((m) => m.name === "late-cleanup-done");
+    const shutdownStart = marks.find((m) => m.name === "host-shutdown-start");
+    assert.ok(cleanupDone && shutdownStart, `missing marks: ${JSON.stringify(marks)}`);
+    assert.ok(cleanupDone.at <= shutdownStart.at, `host.shutdown() (${shutdownStart.at}ms) must not start before late boot cleanup (${cleanupDone.at}ms)`);
+    assert.ok(elapsed <= capMs + 300, `closeAll must stay inside single deadline ${capMs}ms, took ${elapsed}ms`);
+  }
+
+  // Case B: late boot cleanup hangs past deadline -> host.shutdown() is skipped and deadline is not lengthened.
+  {
+    let hostShutdownCalled = false;
+    let hangTimer = null;
+    const host = createFakeDeviceHost({ devices: [] });
+    host.bootEmulator = (_avd, opts = {}) => new Promise((_res, rej) => {
+      opts.signal?.addEventListener("abort", () => {
+        hangTimer = setTimeout(() => rej(Object.assign(new Error("hung"), { code: "ABORTED" })), 5000);
+        hangTimer.unref?.();
+      }, { once: true });
+    });
+    host.shutdown = async () => { hostShutdownCalled = true; return { stopped: true }; };
+    const capMs = 600;
+    const { port, routes } = await start({ host, routes: { shutdownTimeoutMs: capMs } });
+    const started = await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {});
+    assert.equal(started.status, 202);
+    const t0 = Date.now();
+    const results = await routes.closeAll();
+    const elapsed = Date.now() - t0;
+    if (hangTimer) clearTimeout(hangTimer);
+    assert.equal(hostShutdownCalled, false, "host.shutdown() must not start while late boot cleanup is still running");
+    assert.ok(elapsed <= capMs + 300, `closeAll must not lengthen deadline ${capMs}ms, took ${elapsed}ms`);
+    assert.ok(results.some((r) => String(r.id).startsWith("host:") && r.ok === false && r.error?.code === "SHUTDOWN_UNCONFIRMED"),
+      `expected SHUTDOWN_UNCONFIRMED for skipped host shutdown, got ${JSON.stringify(results)}`);
+  }
+});
+
+test("sendDeployError hides raw non-DeployError messages with paths and keeps DeployError messages (idea-3704)", async () => {
+  const { DeployError } = await import("../server/device-deploy.mjs");
+  const dev = { id: "dev_deperr0001", serial: "dev_deperr0001", state: "device", kind: "phone" };
+  const host = createFakeDeviceHost({ devices: [dev] });
+  let nextErr = Object.assign(new Error("ENOENT: open /home/secret/keystore.jks"), { code: "ENOENT" });
+  const deployManager = {
+    rememberDeviceKey() {},
+    getDeployStatus() { return { busy: false, job: null }; },
+    getDeploy() { return null; },
+    async startDeploy() { throw nextErr; },
+    async closeAll() {},
+  };
+  const errs = [];
+  const origErr = console.error;
+  console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const { port } = await start({ host, routes: { deployManager } });
+    const r1 = await http(port, "POST", `${DEVICE_PREFIX}${dev.id}/deploy`, LOCAL, { ref: "master" });
+    assert.equal(r1.status, 500);
+    assert.equal(r1.body.code, "ENOENT");
+    assert.equal(r1.body.error, "deploy error");
+    assert.doesNotMatch(r1.raw, /\/home\/secret|keystore\.jks/i);
+    assert.ok(errs.some((e) => e.includes("/home/secret/keystore.jks")), "server must log raw error detail");
+
+    nextErr = new DeployError("BAD_REF", "bad ref details", { status: 400 });
+    const r2 = await http(port, "POST", `${DEVICE_PREFIX}${dev.id}/deploy`, LOCAL, { ref: "master" });
+    assert.equal(r2.status, 400);
+    assert.equal(r2.body.code, "BAD_REF");
+    assert.equal(r2.body.error, "bad ref details");
+  } finally {
+    console.error = origErr;
+  }
+});
+
+test("device-fake copies unregistered on bootError without adding to liveDevices (idea-3721)", async () => {
+  const host = createFakeDeviceHost({ devices: [] });
+  host.practice.bootError = {
+    code: "BOOT_TIMEOUT",
+    message: "timeout before registration",
+    ownedEmulatorId: "dev_fakeunreg01",
+    unconfirmed: true,
+    unregistered: true,
+  };
+  const err = await host.bootEmulator("vs_pixel_x86_64").then(() => null, (e) => e);
+  assert.equal(err?.code, "BOOT_TIMEOUT");
+  assert.equal(err?.ownedEmulatorId, "dev_fakeunreg01");
+  assert.equal(err?.unconfirmed, true);
+  assert.equal(err?.unregistered, true);
+  assert.equal(host.ownedEmulators.has("dev_fakeunreg01"), true);
+  assert.equal((await host.listDevices()).some((d) => d.id === "dev_fakeunreg01"), false);
 });

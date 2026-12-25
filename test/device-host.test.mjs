@@ -1340,6 +1340,43 @@ test("H1: aborting ssh bootEmulator before registering is unconfirmed, poisons h
     assert.equal(h.poisoned, true, "host must be poisoned when remote emulator exit is unproven");
     assert.ok(!f.calls().some((c) => c.emu), "must not send emu kill to a port that never registered");
     assert.ok(errs.some((e) => /before emulator registered|unconfirmed/.test(e)));
+    assert.ok(errs.some((e) => err?.ownedEmulatorId && e.includes(err.ownedEmulatorId)), "unregistered ssh failure log must use opaque launch id");
+    assert.ok(!errs.some((e) => /emulator-\d+/.test(e)), "unregistered ssh failure log must not expose raw emulator serial");
+  } finally { f.killSpawned(); console.error = orig; resetDeviceHostRegistry(); }
+});
+
+test("first default stopEmulator after failed ssh start waits out settle window and succeeds when gone (idea-3721)", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("first-stop-unreg-gone");
+  f.flag("devhide");
+  f.flag("sshexit");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  // unregisteredSettleMs (1400ms) > emuExitBudgetMs (800ms), mirroring production 15s > 10s
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 800, unregisteredSettleMs: 1400 });
+  try {
+    const err = await h.bootEmulator("vs_x", { timeoutMs: 5000, pollMs: 50 }).then(() => null, (e) => e);
+    assert.equal(err?.unregistered, true);
+    assert.equal(h.poisoned, true);
+    // Remote emulator is gone immediately after spawn
+    rmSync(join(f.dir, "emuup"), { force: true });
+    // Default stopEmulator call (no explicit timeout/exitBudget/deadline) must wait out settle and succeed on FIRST try
+    await h.stopEmulator(err.ownedEmulatorId);
+    assert.equal(h.poisoned, false);
+    assert.ok(!f.calls().some((c) => c.emu), "must never send emu kill for unregistered launch");
+
+    // Same setup, but phone is STILL running -> first Stop must fail closed and keep poison
+    resetDeviceHostRegistry();
+    const g = detachedSsh("first-stop-unreg-still-up");
+    g.flag("devhide");
+    g.flag("sshexit");
+    const hg = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: g.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 600, unregisteredSettleMs: 900 });
+    try {
+      const err2 = await hg.bootEmulator("vs_x", { timeoutMs: 5000, pollMs: 50 }).then(() => null, (e) => e);
+      assert.equal(err2?.unregistered, true);
+      await assert.rejects(hg.stopEmulator(err2.ownedEmulatorId), { code: "EMU_STOP_FAILED" });
+      assert.equal(hg.poisoned, true, "must stay poisoned when phone is not confirmed gone");
+      assert.ok(!g.calls().some((c) => c.emu), "must never send emu kill for unregistered launch");
+    } finally { g.killSpawned(); }
   } finally { f.killSpawned(); console.error = orig; resetDeviceHostRegistry(); }
 });
 

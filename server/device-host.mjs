@@ -956,7 +956,7 @@ class BaseHost {
           const launchId = `dev_${randomBytes(9).toString("base64url")}`;
           this.#unconfirmedLaunches.set(launchId, { port, serial: serialFor(), spawnedAt });
           keepOwnership = true;
-          console.error(`[device-host] POISONED ${this.targetKey}: boot ended (${e?.code ?? "ERROR"}) over ssh before emulator registered on ${serialFor()}; killing the ssh client does not prove the remote emulator is gone, verify on the device host then retry stopEmulator or call verifyRecovery()`);
+          console.error(`[device-host] POISONED ${this.targetKey}: boot ended (${e?.code ?? "ERROR"}) over ssh before emulator registered (${launchId}); killing the ssh client does not prove the remote emulator is gone, verify on the device host then retry stopEmulator or call verifyRecovery()`);
           if (e && typeof e === "object") { e.ownedEmulatorId = launchId; e.unconfirmed = true; e.unregistered = true; }
         }
         if (killChild) killTree(child.pid, { sync: true }); // only OUR child handle
@@ -975,21 +975,30 @@ class BaseHost {
       throw e;
     }
   }
-  async stopEmulator(id, { timeoutMs = 15_000, exitBudgetMs = this.#emuExitBudget, deadlineMs = null } = {}) {
+  async stopEmulator(id, { timeoutMs = undefined, exitBudgetMs = undefined, deadlineMs = null } = {}) {
     // No poison guard: cleaning up an emulator (or checking an unregistered launch) WE started must stay reachable after the host is poisoned.
+    const hasExplicitBudget = deadlineMs !== null || exitBudgetMs !== undefined || timeoutMs !== undefined;
     const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(15_000, Math.floor(timeoutMs)) : 15_000;
     const safeExitBudget = Number.isFinite(exitBudgetMs) && exitBudgetMs > 0 ? Math.min(this.#emuExitBudget, Math.floor(exitBudgetMs)) : this.#emuExitBudget;
     const leftDeadline = (cap) => (deadlineMs !== null && Number.isFinite(deadlineMs) ? Math.max(0, Math.min(cap, deadlineMs - Date.now())) : cap);
     if (this.#unconfirmedLaunches.has(id)) {
       const launch = this.#unconfirmedLaunches.get(id);
-      const budgetDeadline = deadlineMs !== null && Number.isFinite(deadlineMs)
-        ? Math.min(deadlineMs, Date.now() + safeExitBudget)
-        : Date.now() + safeExitBudget;
       const settleAt = launch.spawnedAt + this.#unregisteredSettleMs;
-      if (settleAt > budgetDeadline) {
-        throw new DeviceHostError("EMU_STOP_FAILED", "the practice phone launch may still be starting on the device host; close it there if it opened, wait a moment, and retry");
+      let budgetDeadline;
+      if (hasExplicitBudget) {
+        budgetDeadline = deadlineMs !== null && Number.isFinite(deadlineMs)
+          ? Math.min(deadlineMs, Date.now() + safeExitBudget)
+          : Date.now() + safeExitBudget;
+        if (settleAt > budgetDeadline) {
+          throw new DeviceHostError("EMU_STOP_FAILED", "the practice phone launch may still be starting on the device host; close it there if it opened, wait a moment, and retry");
+        }
+        if (Date.now() < settleAt) await sleep(settleAt - Date.now());
+      } else {
+        // Default user Stop: wait out the remaining settle window since spawn, then give #emuGone its exit budget,
+        // so the first Stop after a failed ssh start succeeds when the phone really is gone.
+        if (Date.now() < settleAt) await sleep(settleAt - Date.now());
+        budgetDeadline = Date.now() + safeExitBudget;
       }
-      if (Date.now() < settleAt) await sleep(settleAt - Date.now());
       let adb;
       try {
         adb = (await this.#t.sdkPaths({ timeoutMs: Math.max(1, Math.min(safeTimeout, budgetDeadline - Date.now())) })).adb;
