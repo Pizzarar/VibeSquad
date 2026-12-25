@@ -626,7 +626,11 @@ export function createDeviceRoutes({
     if (!targetId || !targetHost) {
       return { status: 409, ok: false, code: "NOT_OURS", error: plainPracticeError("NOT_OURS", "stop") };
     }
-    if (!onShutdown && !targetUnregistered) {
+    if (typeof targetHost.stopEmulator !== "function") {
+      return { status: 503, ok: false, code: "UNSUPPORTED", error: "This server cannot stop the practice phone." };
+    }
+    const checkDeployBusy = () => {
+      if (onShutdown || targetUnregistered) return null;
       let deployBusy = false;
       let deployCheckFailed = false;
       try { deployBusy = Boolean(deploy.getDeployStatus?.(targetId, { host: targetHost })?.busy); }
@@ -645,24 +649,41 @@ export function createDeviceRoutes({
       if (deployBusy) {
         return { status: 409, ok: false, code: "DEPLOY_BUSY", error: plainPracticeError("DEPLOY_BUSY", "stop") };
       }
-    }
-    if (typeof targetHost.stopEmulator !== "function") {
-      return { status: 503, ok: false, code: "UNSUPPORTED", error: "This server cannot stop the practice phone." };
-    }
+      return null;
+    };
+    const prev = {
+      state: practice.state,
+      error: practice.error,
+      errorCode: practice.errorCode,
+      unconfirmed: practice.unconfirmed,
+    };
+    const restorePrev = () => {
+      practice.state = prev.state;
+      practice.error = prev.error;
+      practice.errorCode = prev.errorCode;
+      practice.unconfirmed = prev.unconfirmed;
+    };
     practice.state = "stopping";
     practice.error = null;
     practice.errorCode = null;
     practice.unconfirmed = false;
+    const initialBusy = checkDeployBusy();
+    if (initialBusy) {
+      restorePrev();
+      return initialBusy;
+    }
     const p = (async () => {
       try {
         for (const [tok, entry] of tokens) if (entry.deviceId === targetId) tokens.delete(tok);
         let teardownUnconfirmed = false;
+        let ranAsyncTeardown = false;
         if (!targetUnregistered) {
           const leaseBudget = onShutdown
             ? Math.min(1_500, Math.max(100, Math.floor((deadlineMs !== null ? Math.max(0, deadlineMs - Date.now()) : (practiceShutdownStopTimeoutMs ?? PRACTICE_SHUTDOWN_STOP_TIMEOUT_MS)) * 0.25)))
             : null;
           const activeSession = sessions.get(targetId);
           if (activeSession) {
+            ranAsyncTeardown = true;
             const ended = onShutdown
               ? await waitBounded(activeSession.end("EMULATOR_STOPPING"), leaseBudget)
               : { timedOut: false, ok: true, value: await activeSession.end("EMULATOR_STOPPING") };
@@ -680,6 +701,7 @@ export function createDeviceRoutes({
           const ls = targetHost.leaseState?.(targetId) ?? "none";
           if (onShutdown) {
             if ((ls === "stopping" || ls === "stuck") && typeof targetHost.retryLeaseStop === "function") {
+              ranAsyncTeardown = true;
               const remLease = deadlineMs !== null ? Math.max(1, Math.min(leaseBudget, Math.floor(Math.max(0, deadlineMs - Date.now()) * 0.25))) : leaseBudget;
               const retryRes = await waitBounded(Promise.resolve().then(() => targetHost.retryLeaseStop(targetId)), remLease);
               if (retryRes.timedOut || !retryRes.ok) teardownUnconfirmed = true;
@@ -687,6 +709,7 @@ export function createDeviceRoutes({
               teardownUnconfirmed = true;
             }
           } else if (ls === "stopping" && typeof targetHost.retryLeaseStop === "function") {
+            ranAsyncTeardown = true;
             try { await targetHost.retryLeaseStop(targetId); } catch {
               practice.state = "stop_failed";
               practice.unconfirmed = true;
@@ -700,6 +723,13 @@ export function createDeviceRoutes({
             practice.errorCode = "TEARDOWN_FAILED";
             practice.error = plainPracticeError("TEARDOWN_FAILED", "stop");
             return { status: 503, ok: false, code: "TEARDOWN_FAILED", error: practice.error };
+          }
+        }
+        if (ranAsyncTeardown) {
+          const recheckBusy = checkDeployBusy();
+          if (recheckBusy) {
+            restorePrev();
+            return recheckBusy;
           }
         }
         const stopOpts = onShutdown
@@ -797,11 +827,16 @@ export function createDeviceRoutes({
   }
 
   function sendDeployError(res, e, { closeSocket = false, req = null } = {}) {
-    const status = e instanceof DeployError ? e.status : 500;
-    const body = { error: String(e?.message ?? "deploy error"), code: e?.code ?? "DEPLOY_ERROR" };
-    if (e?.missing) body.missing = e.missing;
-    if (e?.job) body.job = e.job;
-    if (e?.otherServer) body.otherServer = true;
+    const isDeployErr = e instanceof DeployError;
+    const status = isDeployErr ? e.status : 500;
+    const code = isDeployErr ? (e?.code ?? "DEPLOY_ERROR") : sanitizeErrorCode(e?.code, "DEPLOY_ERROR");
+    if (!isDeployErr) {
+      console.error(`[device-routes] deploy error (${code}): ${String(e?.message ?? e)}`);
+    }
+    const body = { error: isDeployErr ? String(e?.message ?? "deploy error") : "deploy error", code };
+    if (isDeployErr && e?.missing) body.missing = e.missing;
+    if (isDeployErr && e?.job) body.job = e.job;
+    if (isDeployErr && e?.otherServer) body.otherServer = true;
     return sendJson(res, status, body, { closeSocket, req });
   }
 
@@ -812,6 +847,9 @@ export function createDeviceRoutes({
     } catch (e) {
       const closeSocket = e?.status === 413 || e?.status === 408;
       return sendDeployError(res, e, { closeSocket, req });
+    }
+    if (practice.ownedId === id && practice.state === "stopping") {
+      return sendJson(res, 409, { error: "the practice phone is stopping", code: "EMULATOR_STOPPING" });
     }
     let h;
     try { h = host(); } catch (e) { return sendJson(res, 503, { error: "device host unavailable", code: e?.code ?? "HOST_ERROR" }); }
@@ -1192,6 +1230,7 @@ export function createDeviceRoutes({
         })
       );
 
+      const practiceHostAtStart = practice.ownedHost;
       const practiceP = (async () => {
         let reportedPracticeId = null;
         if (practice.bootPromise || practice.bootAbort) {
@@ -1214,7 +1253,7 @@ export function createDeviceRoutes({
             }
           }
         }
-        if (practice.ownedId && practice.ownedHost && practice.ownedId !== reportedPracticeId) {
+        if (!practice.bootPromise && practice.ownedId && practice.ownedHost && practice.ownedId !== reportedPracticeId) {
           const practiceId = practice.ownedId;
           const stopped = await executePracticeStop({ onShutdown: true, deadlineMs: emuDeadline });
           if (!stopped.ok) {
@@ -1247,11 +1286,30 @@ export function createDeviceRoutes({
       }
 
       // Phase 2: host.shutdown() gets the remaining budget, in parallel across used hosts.
+      // Never start host.shutdown() on the practice host while a late boot cleanup or stop is still running.
       const hosts = [...usedHosts].filter((h) => typeof h?.shutdown === "function");
       if (hosts.length) {
-        const hostBudget = remaining();
+        const pendingPracticeHost = practiceHostAtStart ?? practice.ownedHost;
         await Promise.all(hosts.map(async (h) => {
           const key = `host:${h.targetKey ?? h.kind ?? "device"}`;
+          if (h === pendingPracticeHost) {
+            while (practice.bootPromise || practice.stopPromise || practiceWait.timedOut) {
+              const pending = [practiceWait.timedOut ? practiceP : null, practice.bootPromise, practice.stopPromise].filter(Boolean);
+              if (!pending.length) break;
+              const remBefore = remaining();
+              if (remBefore <= 0) {
+                recordResult(key, Object.assign(new Error("practice phone cleanup still running at shutdown timeout; host.shutdown() skipped"), { code: "SHUTDOWN_UNCONFIRMED" }));
+                return;
+              }
+              const pw = await waitBounded(Promise.allSettled(pending), Math.max(1, remBefore));
+              if (pw.timedOut) {
+                recordResult(key, Object.assign(new Error("practice phone cleanup still running at shutdown timeout; host.shutdown() skipped"), { code: "SHUTDOWN_UNCONFIRMED" }));
+                return;
+              }
+              if (practiceWait.timedOut && !practice.bootPromise && !practice.stopPromise) break;
+            }
+          }
+          const hostBudget = remaining();
           if (hostBudget <= 0) {
             recordResult(key, Object.assign(new Error("no shutdown time remaining for host.shutdown()"), { code: "SHUTDOWN_UNCONFIRMED" }));
             return;
