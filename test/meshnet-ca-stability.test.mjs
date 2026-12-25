@@ -1492,6 +1492,48 @@ describe("idea-3775 round 4: unreadable backups, crash-safe replace log, missing
     assert.equal(caSha256(), fpA, "without live server.crt, falls back to newest folder mtime");
     assert.equal(opensslVerify().status, 0);
   });
+
+  test("L4: leaf signed by another CA rebuilds only the server certificate, never the CA", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const leafAKey = readFileSync(tls("server.key"));
+    const leafACrt = readFileSync(tls("server.crt"));
+
+    auth.renewTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const caB = caBytes();
+    const fpB = caSha256();
+    const metaB = meta();
+
+    // Plant foreign-issuer leaf A alongside CA B with matching meta.leaf.
+    writeFileSync(tls("server.key"), leafAKey, { mode: 0o600 });
+    writeFileSync(tls("server.crt"), leafACrt);
+    writeFileSync(tls("meta.json"), JSON.stringify(metaB));
+    assert.notEqual(opensslVerify().status, 0, "sanity: foreign leaf does not verify against CA B");
+
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warns.push(a.join(" "));
+    try {
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.ok(caBytes().equals(caB), "CA B bytes must be untouched");
+    assert.equal(caSha256(), fpB, "CA B fingerprint must be untouched");
+    assert.equal(warns.filter((w) => /certificate replaced/i.test(w)).length, 0, "no CA replacement logged");
+    assert.equal(opensslVerify().status, 0, "rebuilt leaf verifies against live CA B");
+
+    // Also verify when meshnetChanged is true: foreign leaf is still rebuilt without touching the CA.
+    writeFileSync(tls("server.key"), leafAKey, { mode: 0o600 });
+    writeFileSync(tls("server.crt"), leafACrt);
+    console.warn = () => {};
+    try {
+      auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.ok(caBytes().equals(caB), "CA B bytes untouched even when meshnetChanged");
+    assert.equal(opensslVerify().status, 0, "rebuilt leaf verifies against live CA B even when meshnetChanged");
+  });
 });
 
 describe("LAN-only host (no Meshnet IP): a LAN-IP change still rotates", () => {

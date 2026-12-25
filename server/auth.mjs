@@ -876,7 +876,7 @@ function writeLeafFiles(dir, { okHost, okMeshIp, okLanIp }, opensslFn = openssl,
  * Builds and verifies a new server certificate and key inside a staging dir before moving them into `dir`.
  * Never modifies `ca.crt` or `ca.key`, so a failure or kill cannot leave a half-written leaf or damage the CA.
  */
-function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = renameSync } = {}) {
+function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = renameSync, caCert = null } = {}) {
   const stageDir = mkdtempSync(join(dir, ".renew-"));
   try {
     lockDown(stageDir);
@@ -886,7 +886,7 @@ function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = rena
     writeLeafFiles(stageDir, addrs, opensslFn, { caDir: dir });
     rmSync(join(stageDir, "server.csr"), { force: true });
     const stagedLeaf = checkCertKeyPair(join(stageDir, "server.crt"), join(stageDir, "server.key"));
-    if (stagedLeaf.status !== "ok") {
+    if (stagedLeaf.status !== "ok" || (caCert && !certSignedByCa(stagedLeaf.cert, caCert))) {
       throw new Error("The new server certificate failed its safety check, so your existing certificate files were kept untouched.");
     }
     for (const name of ["leaf.cnf", "ca.srl", "server.key", "server.crt"]) {
@@ -1117,7 +1117,8 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
         const leafPair = checkCertKeyPair(f("server.crt"), f("server.key"));
         if (leafPair.status === "unreadable") throw unreadableTlsError(dir, leafPair.code);
         const leafExists = leafPair.status === "ok";
-        if (!(meshnetChanged && leafExists)) {
+        const leafSignedByCa = leafExists && certSignedByCa(leafPair.cert, caPair.cert);
+        if (!(meshnetChanged && leafSignedByCa)) {
           const caMeta = meta.ca;
           const hasCaMeshnet = Boolean(caMeta.ip || caMeta.host);
           // RFC 5280: every leaf SAN must be permitted by the active CA's /32 nameConstraints. Kept Meshnet CAs keep
@@ -1137,7 +1138,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
             leafSan.split(",").map((s) => s.trim()).includes(`IP Address:${effectiveLeafLanIp}`);
           const wantLeaf = { host: effectiveLeafHost, ip: effectiveLeafMeshIp, lanIp: effectiveLeafLanIp };
           const leafOk =
-            leafExists &&
+            leafSignedByCa &&
             leafHasLanIp &&
             meta.leaf?.host === wantLeaf.host &&
             meta.leaf?.ip === wantLeaf.ip &&
@@ -1147,7 +1148,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
             writeLeafFilesStaged(
               dir,
               { okHost: effectiveLeafHost, okMeshIp: effectiveLeafMeshIp, okLanIp: effectiveLeafLanIp },
-              { opensslFn, renameFn },
+              { opensslFn, renameFn, caCert: caPair.cert },
             );
             meta.leaf = wantLeaf;
             metaDirty = true;
