@@ -359,15 +359,30 @@ function Resolve-GameRepoUrl {
         }
     }
     $label = if (-not [string]::IsNullOrWhiteSpace($GameName)) { $GameName } else { $GameId }
+    $missingMsg = "Missing Git repository address for $label (gameRepos.$GameId in $SettingsPath is not set, and there is no existing clone). Paste an address such as https://github.com/your-name/your-game.git or git@github.com:your-name/your-game.git (saved to $SettingsPath under gameRepos.$GameId)."
     if ($null -eq $PromptFunc) {
         $PromptFunc = {
             Write-Host ""
-            Write-Host "First-time setup: enter the Git repository address for $label." -ForegroundColor Cyan
-            Write-Host "Example: https://github.com/your-org/your-game.git or git@github.com:your-org/your-game.git"
-            return (Read-Host "Game repo address")
+            Write-Host $missingMsg -ForegroundColor Cyan
+            try {
+                return (Read-Host "Game repo address")
+            } catch {
+                return ""
+            }
         }
     }
-    $entered = [string](& $PromptFunc)
+    $entered = ""
+    try {
+        $entered = [string](& $PromptFunc)
+    } catch {
+        if ($_.Exception -is [System.Management.Automation.PSInvalidOperationException] -or $_.Exception -is [System.InvalidOperationException]) {
+            throw $missingMsg
+        }
+        throw
+    }
+    if ([string]::IsNullOrWhiteSpace($entered)) {
+        throw $missingMsg
+    }
     $clean = Assert-SafeRepoUrl -Url $entered
     Set-ObjProp -Obj $savedRepos -Name $GameId -Value $clean
     Save-LocalSettings -Path $SettingsPath -Settings $Settings

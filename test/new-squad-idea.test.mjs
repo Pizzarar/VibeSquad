@@ -318,22 +318,22 @@ test("idea-343 githubSpecFromInput mirror matches the modal source", () => {
 
 test("idea-343 the client spec check agrees with the server's parseGithubRepoSpec (trimmed input)", () => {
   const cases = [
-    "IdleMinds-Dev/SportsBallBattles", "o/r.git", "https://github.com/o/r", "https://github.com/o/r.git/", "https://www.github.com/o/r",
-    "-x/r", "../r", "o/r/x", "https://gitlab.com/o/r", "https://u@github.com/o/r", "o\\r", "o /r", "git@github.com:o/r", "o/.git", "SportsBallBattles", "",
+    "ExampleOrg-Dev/PixelPaddleLeague", "o/r.git", "https://github.com/o/r", "https://github.com/o/r.git/", "https://www.github.com/o/r",
+    "-x/r", "../r", "o/r/x", "https://gitlab.com/o/r", "https://u@github.com/o/r", "o\\r", "o /r", "git@github.com:o/r", "o/.git", "PixelPaddleLeague", "",
   ];
   for (const c of cases) assert.equal(githubSpecFromInput(c), parseGithubRepoSpec(c.trim()), c);
   assert.equal(githubSpecFromInput("  o/r  "), "o/r"); // pasted with whitespace: the modal trims before sending
 });
 
 test("idea-343 picking a repo auto-fills the Squad name from the repo name", () => {
-  assert.equal(deriveSquadNameFromPath("SportsBallBattles").name, "SportsBallBattles");
+  assert.equal(deriveSquadNameFromPath("PixelPaddleLeague").name, "PixelPaddleLeague");
   assert.equal(deriveSquadNameFromPath("my-cool-app").name, "My Cool App");
   assert.equal(deriveSquadNameFromPath(githubSpecFromInput("https://github.com/o/game_engine.git").split("/")[1]).name, "Game Engine");
 });
 
 test("idea-343 a cloned path registers by folder name plus the absolute clone path", () => {
-  const t = realBuildNewSquadTeamDef({ id: "team-sbb", name: "SportsBallBattles", folderPath: "C:\\Users\\you\\projects\\SportsBallBattles", existingTeams: [] });
-  assert.deepEqual(t.paths, ["SportsBallBattles", "C:\\Users\\you\\projects\\SportsBallBattles"]);
+  const t = realBuildNewSquadTeamDef({ id: "team-sbb", name: "PixelPaddleLeague", folderPath: "C:\\Users\\you\\projects\\PixelPaddleLeague", existingTeams: [] });
+  assert.deepEqual(t.paths, ["PixelPaddleLeague", "C:\\Users\\you\\projects\\PixelPaddleLeague"]);
 });
 
 test("idea-2452 the clone hint matches the server join on POSIX and Windows", () => {

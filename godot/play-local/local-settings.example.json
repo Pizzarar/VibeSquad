@@ -3,6 +3,8 @@
   "godotPaths": {},
   "godotApprovals": {},
   "gameBranches": {},
-  "gameRepos": {},
+  "gameRepos": {
+    "my-game": "https://github.com/your-name/your-game.git"
+  },
   "teamIds": {}
 }

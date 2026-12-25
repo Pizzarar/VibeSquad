@@ -212,6 +212,61 @@ Run-Test "Resolve-GameRepoUrl prompts once, validates, saves gameRepos.<id>, and
     }
 }
 
+Run-Test "Resolve-GameRepoUrl stops with plain message when missing and empty or non-interactive" {
+    $tmp = New-TempDir
+    try {
+        $sp = Join-Path $tmp "local-settings.json"
+        $entry = [PSCustomObject]@{ id = "efi"; name = "Escape From Idle"; repoUrl = ""; godotVersion = "4.8-dev7" }
+        $s1 = Load-LocalSettings -Path $sp
+
+        $emptyMsg = ""
+        try {
+            Resolve-GameRepoUrl -GameId "efi" -GameName "Escape From Idle" -GameEntry $entry -Settings $s1 -SettingsPath $sp -PromptFunc { return "   " } | Out-Null
+        } catch {
+            $emptyMsg = $_.Exception.Message
+        }
+        Assert-True ($emptyMsg -like "*gameRepos.efi*") "Empty answer must name gameRepos.efi, got: $emptyMsg"
+        Assert-True ($emptyMsg -like "*$sp*") "Empty answer must name settings file, got: $emptyMsg"
+        Assert-True ($emptyMsg -like "*https://github.com/your-name/your-game.git*") "Empty answer must include example URL, got: $emptyMsg"
+        Assert-True (-not (Test-Path -LiteralPath $sp)) "Empty answer must not save settings"
+
+        $nonIntMsg = ""
+        try {
+            Resolve-GameRepoUrl -GameId "efi" -GameName "Escape From Idle" -GameEntry $entry -Settings $s1 -SettingsPath $sp -PromptFunc {
+                throw (New-Object System.Management.Automation.PSInvalidOperationException("PowerShell is in NonInteractive mode."))
+            } | Out-Null
+        } catch {
+            $nonIntMsg = $_.Exception.Message
+        }
+        Assert-Equal $nonIntMsg $emptyMsg "Non-interactive prompt must stop with the same plain message"
+
+        # End-to-end launcher invocation with -NonInteractive and missing gameRepos.efi
+        $cfgPath = Join-Path $tmp "games.json"
+        [System.IO.File]::WriteAllText($cfgPath, '{"defaultGame":"efi","games":{"efi":{"id":"efi","name":"EFI Test","repoUrl":"","defaultBranch":"main","godotVersion":"4.8-dev7"}}}')
+        [System.IO.File]::WriteAllText($sp, '{"serverUrl":"https://example.test:4180"}')
+        $psExe = if ($env:OS -eq "Windows_NT") { (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source } else { (Get-Command pwsh).Source }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $psExe
+        $psi.Arguments = "-NoProfile -NonInteractive -File `"$launcherPath`" -RootDir `"$tmp`" -ConfigPath `"$cfgPath`" -SettingsPath `"$sp`" -NoPause -SkipLaunch"
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $out = $proc.StandardOutput.ReadToEnd()
+        $err = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+        Assert-Equal $proc.ExitCode 1 "Missing address should exit 1"
+        $combined = "$out`n$err"
+        Assert-True ($combined -like "*gameRepos.efi*") "Expected gameRepos.efi in output: $combined"
+        Assert-True ($combined -like "*$sp*") "Expected settings path in output: $combined"
+        Assert-True ($combined -like "*https://github.com/your-name/your-game.git*") "Expected example URL in output: $combined"
+        Assert-True ($combined -notlike "*NonInteractive mode*") "Must not leak PowerShell NonInteractive error: $combined"
+        Assert-True ($combined -notlike "*PSInvalidOperationException*") "Must not leak PowerShell exception type: $combined"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Run-Test "Resolve-GameRepoUrl migrates origin from existing launcher clone without prompting or re-cloning" {
     $gitCmd = Get-Command -Name "git" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $gitCmd) { return }
@@ -600,6 +655,7 @@ Run-Test "Format-GitErrorMessage explains auth, access, and missing branch in on
 }
 
 Run-Test "Get-BlockingDirtyEntries allows untracked .uid/.import and blocks real edits" {
+    Assert-Equal @(Get-BlockingDirtyEntries -PorcelainZ "").Count 0
     $z = ("?? icon.svg.import", "?? scripts/main.gd.uid", "?? newdir/a.import") -join [char]0
     $z += [char]0
     Assert-Equal @(Get-BlockingDirtyEntries -PorcelainZ $z).Count 0
@@ -608,6 +664,55 @@ Run-Test "Get-BlockingDirtyEntries allows untracked .uid/.import and blocks real
     $zMixed += [char]0
     $blocked = @(Get-BlockingDirtyEntries -PorcelainZ $zMixed)
     Assert-Equal $blocked.Count 5 "Expected 5 blocking entries, got: $($blocked -join '; ')"
+}
+
+Run-Test "Sync-GameCheckout relaunches cleanly on unchanged clone and after remote moves" {
+    $gitCmd = Get-Command -Name "git" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $gitCmd) { return }
+    $git = $gitCmd.Source
+    $tmp = New-TempDir
+    try {
+        $originBare = Join-Path $tmp "origin.git"
+        $seedRepo = Join-Path $tmp "seed"
+        $logDir = Join-Path $tmp "logs"
+        $launcherRepo = Join-Path (Join-Path (Join-Path $tmp "games") "clean") "repo"
+
+        $null = Invoke-GitCapture -GitExe $git -GitArgs @("init", "--bare", "-b", "main", $originBare)
+        $null = Invoke-GitCapture -GitExe $git -GitArgs @("clone", $originBare, $seedRepo)
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("config", "user.email", "test@example.test")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("config", "user.name", "Test")
+        [System.IO.File]::WriteAllText((Join-Path $seedRepo "project.godot"), "config_version=5`n")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("add", ".")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("commit", "-m", "v1")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("push", "-u", "origin", "main")
+        $originUrl = New-FileUrl -Path $originBare
+
+        # 1. First launch clones the repo
+        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo -LogDir $logDir
+        $sentinelPath = Join-Path (Join-Path $launcherRepo ".git") "same-clone"
+        [System.IO.File]::WriteAllText($sentinelPath, "ok")
+        Assert-True (Test-Path -LiteralPath (Join-Path $launcherRepo "project.godot")) "First launch cloned repo"
+
+        # Verify git status --porcelain -uall -z is genuinely empty
+        $st = Invoke-GitCapture -GitExe $git -WorkingDirectory $launcherRepo -GitArgs @("status", "--porcelain", "-uall", "-z")
+        Assert-Equal $st.StdOut "" "Fresh clone status must be empty"
+
+        # 2. Second launch on unchanged clean clone succeeds without re-cloning
+        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo -LogDir $logDir
+        Assert-True (Test-Path -LiteralPath $sentinelPath) "Second launch must reuse existing clone"
+
+        # 3. Third launch after remote moves fast-forwards cleanly
+        [System.IO.File]::WriteAllText((Join-Path $seedRepo "moved.txt"), "v2")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("add", ".")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("commit", "-m", "v2")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("push", "origin", "main")
+
+        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo -LogDir $logDir
+        Assert-True (Test-Path -LiteralPath (Join-Path $launcherRepo "moved.txt")) "Third launch must pull remote update"
+        Assert-True (Test-Path -LiteralPath $sentinelPath) "Third launch must reuse existing clone"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Run-Test "Sync-GameCheckout writes marker, checks origin, refuses junctions/unmarked folders, allows .uid/.import, logs errors" {
