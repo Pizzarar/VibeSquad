@@ -126,7 +126,7 @@ Draft release notes for VibeSquad v0.5.0 (Windows installer and Android APK, pen
 - **Desktop, terminals, and reliability:** Idle terminals no longer drop at 120 seconds, terminal streams resume seamlessly after disconnects, per-lane Crunch toggles, safe remote host config via `~/.vibesquad/remote-hosts.json`, browser relay hardening, deterministic third-party license output, and stronger Windows/Linux build and privacy checks.
 
 ### Known limitations
-Windows codex/agy/opencode workers have no mid-turn command gate (no R6 sleep/poll refusal, no drain-time bg-shell refusal); git/mkdir PATH shim no-op on win32 (runner/git-guard.mjs:774). Still applies: runner turn-end checks, self-refusing guarded tools (release-gate, sign-windows, .githooks, push-guard), Claude drain-hook (Claude only).
+On Windows, Codex, Antigravity and OpenCode workers aren't stopped mid-turn by VibeSquad's command safety checks yet, so some guard rails only apply on Linux and macOS.
 
 ### Credits
 - Implemented phone pane device host — Thanks to scrcpy by Genymobile (Romain Vimont)
