@@ -789,3 +789,8 @@ export function shouldShowPracticeStop(
 export function describePracticeNotSetUp(_status: PracticePhoneStatus): string {
   return "The practice phone isn't set up on this server yet. Ask the coordinator in chat to set it up.";
 }
+
+/** Normalizes server error text so "Press Stop ..." matches the "Stop practice phone" button label. */
+export function formatPracticeError(message: string): string {
+  return message.replace(/\b([Pp])ress Stop(?=\s+to\s+(?:try again|clear it)\b)/g, "$1ress Stop practice phone");
+}

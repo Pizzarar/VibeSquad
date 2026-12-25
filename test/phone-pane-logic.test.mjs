@@ -13,6 +13,7 @@ import {
   FLAG_KEYFRAME,
   formatDeviceLabel,
   formatEndedReason,
+  formatPracticeError,
   formatServerError,
   isValidDeviceId,
   mapClientPointToNormalized,
@@ -316,4 +317,23 @@ test("U-m1 & U-m5: plain no-device guidance and no raw error/ended codes in visi
   assert.equal(formatServerError("SOME_CODE", "SOME_CODE: something broke"), "something broke");
   assert.equal(formatEndedReason("STOPPED").includes("STOPPED"), false);
   assert.equal(formatEndedReason("SDK_NOT_INSTALLED"), SDK_MISSING_MESSAGE);
+});
+
+test("formatPracticeError aligns Press Stop prompts with Stop practice phone button label", () => {
+  assert.equal(
+    formatPracticeError("The practice phone couldn't be confirmed stopped yet. Press Stop to try again."),
+    "The practice phone couldn't be confirmed stopped yet. Press Stop practice phone to try again.",
+  );
+  assert.equal(
+    formatPracticeError("Reset the stream or press Stop to try again."),
+    "Reset the stream or press Stop practice phone to try again.",
+  );
+  assert.equal(
+    formatPracticeError("The practice phone went offline. Press Stop to clear it before starting a new one."),
+    "The practice phone went offline. Press Stop practice phone to clear it before starting a new one.",
+  );
+  assert.equal(
+    formatPracticeError("The practice phone couldn't be confirmed stopped yet. Press Stop practice phone to try again."),
+    "The practice phone couldn't be confirmed stopped yet. Press Stop practice phone to try again.",
+  );
 });

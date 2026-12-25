@@ -1012,19 +1012,46 @@ export function PhoneDeployCard(props: {
     const onTouchEnd = () => {
       touchStartedOnPicture = false;
     };
+    const isPointerOnScrollbar = (el: HTMLElement, ev: PointerEvent): boolean => {
+      if (ev.target !== el) return false;
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      const bLeft = parseFloat(style.borderLeftWidth) || 0;
+      const bRight = parseFloat(style.borderRightWidth) || 0;
+      const bTop = parseFloat(style.borderTopWidth) || 0;
+      const bBottom = parseFloat(style.borderBottomWidth) || 0;
+      const innerRight = rect.left + el.clientLeft + el.clientWidth;
+      const innerBottom = rect.top + el.clientTop + el.clientHeight;
+      const vBar = el.offsetWidth - bLeft - bRight - el.clientWidth;
+      const hBar = el.offsetHeight - bTop - bBottom - el.clientHeight;
+      if (vBar > 1 && el.scrollHeight > el.clientHeight + 1) {
+        if (style.direction === "rtl") {
+          if (ev.clientX >= rect.left + bLeft && ev.clientX < rect.left + el.clientLeft) return true;
+        } else if (ev.clientX >= innerRight && ev.clientX <= rect.right - bRight) {
+          return true;
+        }
+      }
+      if (hBar > 1 && el.scrollWidth > el.clientWidth + 1) {
+        if (ev.clientY >= innerBottom && ev.clientY <= rect.bottom - bBottom) return true;
+      }
+      return false;
+    };
     const onPointerDown = (ev: PointerEvent) => {
-      // Clicking/dragging a scrollbar track or thumb on the scroller itself counts as a user scroll gesture.
-      if (targets.includes(ev.target as HTMLElement)) {
+      // Only a pointerdown on the scrollbar track/thumb counts as a user scroll gesture, not padding or empty space.
+      const el = ev.currentTarget instanceof HTMLElement ? ev.currentTarget : null;
+      if (el && isPointerOnScrollbar(el, ev)) {
         lastUserScrollGestureAtRef.current = Date.now();
       }
     };
+    const keyScope = center ?? body ?? panel;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (!SCROLL_KEYS.has(ev.key) || ev.ctrlKey || ev.metaKey || ev.altKey) return;
       const t = ev.target instanceof Element ? ev.target : null;
-      if (t && t.closest('input, textarea, select, [contenteditable="true"], [data-testid="phone-screen-frame"]')) {
+      if (!t || !keyScope || !keyScope.contains(t)) return;
+      if (t.closest('input, textarea, select, [contenteditable="true"], [data-testid="phone-screen-frame"]')) {
         return;
       }
-      if (ev.key === " " && t && t.closest('button, a[href], [role="button"], summary')) {
+      if (ev.key === " " && t.closest('button, a[href], [role="button"], summary')) {
         return;
       }
       lastUserScrollGestureAtRef.current = Date.now();

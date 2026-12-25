@@ -144,12 +144,13 @@
   flex: none;
 }
 
+.pp-practice-header-start,
 .pp-practice-header-stop {
   white-space: nowrap;
 }
 
-.pp-bar-actions .pp-btn + .pp-practice-header-stop {
-  margin-left: 10px;
+.pp-bar-actions button.pp-btn + .pp-practice-header-stop {
+  margin-left: 14px;
 }
 
 .pp-header-chip {
@@ -1212,6 +1213,10 @@
     min-height: 44px;
   }
 
+  .pp-bar-actions button.pp-btn + .pp-practice-header-stop {
+    margin-left: 6px;
+  }
+
   .pp-bar-actions .pp-btn-spacer {
     display: none;
   }
@@ -1405,7 +1410,8 @@
 @media (max-height: 520px) {
   .pp-bar {
     gap: 6px;
-    padding: 4px 8px;
+    min-height: 36px;
+    padding: 2px 8px;
   }
 
   .pp-select {
