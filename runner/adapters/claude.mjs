@@ -105,8 +105,12 @@ export function playwrightSpec(home = os.homedir(), { env = process.env, findExe
 // "ready" for a prompt-less resume is: spawned and still alive after this settle window. A missing binary, a refused
 // --resume or a crash at boot exits first and rejects it; a CLI that hangs while alive is not detectable without a prompt.
 export const CLAUDE_READY_SETTLE_MS = 1000;
+// Matches COMPACT_TIMEOUT_MS in server/compact-step.mjs (keep in sync; runner/ stays independent of server/).
+// Bounds how long a /compact turn stays open waiting for compact_boundary after a leftover result or silent swallow.
+export const CLAUDE_COMPACT_TIMEOUT_MS = 240_000;
+const COMPACT_CMD_RE = /^\s*\/compact(?=\s|$)/i;
 
-export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true, mcpPath = mcpServerPath(), promptsDir = path.join(os.tmpdir(), 'vibesquad-runner-prompts'), readySettleMs = CLAUDE_READY_SETTLE_MS, drainFile = null, home = os.homedir() } = {}) {
+export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true, mcpPath = mcpServerPath(), promptsDir = path.join(os.tmpdir(), 'vibesquad-runner-prompts'), readySettleMs = CLAUDE_READY_SETTLE_MS, compactTimeoutMs = CLAUDE_COMPACT_TIMEOUT_MS, drainFile = null, home = os.homedir() } = {}) {
   const promptFile = (id) => path.join(promptsDir, `${String(id ?? 'agent').replace(/[^\w.-]/g, '_')}.md`);
   const mcpFile = (id) => path.join(promptsDir, `${String(id ?? 'agent').replace(/[^\w.-]/g, '_')}.mcp.json`);
   return {
@@ -168,6 +172,27 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       let pending = 0; // open turns written to stdin whose `result` has not arrived yet
       let interrupted = false; // an interrupt was issued: the next send opens its own turn (it does not merge)
       let stopped = false; // set by kill(): a result that lands after we were stopped must not log a follow-up turn
+      let compact = null; // null | { sawBoundary: boolean, timer: Timeout } while an explicit /compact awaits its boundary + result
+      const clearCompact = () => {
+        if (!compact) return;
+        clearTimeout(compact.timer);
+        compact = null;
+      };
+      const startCompactHold = () => {
+        clearCompact();
+        const state = { sawBoundary: false, timer: null };
+        state.timer = setTimeout(() => {
+          if (compact !== state || stopped) return;
+          compact = null;
+          pending = Math.max(0, pending - 1);
+          interrupted = false;
+          emit('turn_done', { stopReason: 'compact_timeout' });
+          emit('status', { status: 'idle' });
+          if (pending > 0 && !stopped) emit('status', { status: 'running' });
+        }, compactTimeoutMs);
+        state.timer.unref?.();
+        compact = state;
+      };
       child.stdin.on('error', () => {}); // EPIPE from a write racing child exit: the 'exit' handler already reports it
       const stdin = (o) => child.stdin.write(JSON.stringify(o) + '\n');
       lineReader(child.stdout, (line) => {
@@ -186,6 +211,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         else if (m.type === 'system' && m.subtype === 'compact_boundary') {
           // K0 probe 11-08: a `/compact <focus>` user turn emits this with compact_metadata {trigger, pre_tokens, post_tokens, ...}.
           // No assistant usage follows until the next real turn, so post_tokens is the "after" and also resets the context meter now.
+          if (compact) compact.sawBoundary = true;
           const c = m.compact_metadata ?? {};
           const num = (v) => (Number.isFinite(v) ? v : undefined);
           emit('compacted', { before: num(c.pre_tokens), after: num(c.post_tokens), trigger: c.trigger, durationMs: num(c.duration_ms) });
@@ -213,10 +239,21 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             if (b.type === 'tool_result') emit('tool', { phase: 'result', id: b.tool_use_id, isError: !!b.is_error });
           }
         } else if (m.type === 'result') {
+          const isError = m.is_error || String(m.subtype ?? '').startsWith('error');
+          // A message steered into a prior turn can run as its own turn after /compact is sent, emitting a
+          // non-error `result` before the CLI compacts (rn-84a14479329b, rn-138a276b6966). Keep /compact's turn
+          // open (pending=1, status=running, slashTurn=true) until compact_boundary + its result, an explicit
+          // error result, cancel, exit, or compactTimeoutMs. Emit turn_done without idle so compactSpendFromLog
+          // and compactSummaryFromLog reset their baselines without arming the runner's 3s park timer.
+          if (compact && !compact.sawBoundary && !isError && !interrupted && pending === 1) {
+            emit('turn_done', { stopReason: m.stop_reason ?? m.subtype, costUsd: m.total_cost_usd });
+            return;
+          }
+          if (compact && (pending === 1 || interrupted)) clearCompact();
           pending = Math.max(0, pending - 1);
           interrupted = false; // an interrupt flag lasts only until the turn it interrupts produces its result
           // A failed turn must read as an error (push "Agent Error", UI status), not a normal completion.
-          if (m.is_error || String(m.subtype ?? '').startsWith('error')) {
+          if (isError) {
             emit('error', { message: (typeof m.result === 'string' && m.result) || m.subtype || 'turn failed', ...(m.subtype ? { subtype: String(m.subtype) } : {}) }); // subtype: server providerFaultOf tells a task failure from a provider one
           }
           emit('turn_done', { stopReason: m.stop_reason ?? m.subtype, costUsd: m.total_cost_usd });
@@ -225,8 +262,8 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         }
       });
       lineReader(child.stderr, (line) => emit('stderr', { line }));
-      child.on('error', (err) => onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }));
-      child.on('exit', (code, signal) => onExit({ code, signal }));
+      child.on('error', (err) => { clearCompact(); onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }); });
+      child.on('exit', (code, signal) => { clearCompact(); onExit({ code, signal }); });
       let settled = false;
       const ready = new Promise((resolve, reject) => {
         const timer = setTimeout(() => { settled = true; resolve(); }, readySettleMs);
@@ -250,6 +287,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             pending++;
             interrupted = false;
           }
+          if (typeof text === 'string' && COMPACT_CMD_RE.test(text)) startCompactHold();
           emit('status', { status: 'running' });
           // stream-json accepts Anthropic content blocks: images go as base64 sources ahead of the text.
           const content = images.length
@@ -265,7 +303,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             stdin({ type: 'control_request', request_id: `int-${Date.now()}`, request: { subtype: 'interrupt' } });
           }
         },
-        kill() { stopped = true; killTree(child); },
+        kill() { stopped = true; clearCompact(); killTree(child); },
       };
     },
   };

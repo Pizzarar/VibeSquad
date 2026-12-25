@@ -153,7 +153,8 @@ const busyForCompact = (agent) => !isIdleForCompact(agent) || !!agent?.queued;
  *    status NOW decides (busy or queued -> skipped, the next idle re-evaluates).
  *  - C2 (converted): a turn end before a queued /compact's own turn started (a park read as a turn end) -> failed
  *    reason=ended-before-start, not waited through.
- *  - C3/C4 (converted): /compact merged into another input or a pending steer ends its turn without a boundary -> failed
+ *  - C3/C4 (converted): /compact merged into another input or a pending steer ends its turn without a boundary -> wait up to the
+ *    turn deadline for a late-finishing prior steer's boundary (rn-84a14479329b; hard-cap still polls), then fail closed with
  *    reason=no-boundary, no re-send.
  *  - C5 slow (kept): compactions of 126-136s: timeout 240s from turn start (queue time has its own budget).
  */
@@ -210,11 +211,14 @@ export function createCompactor({
    */
   async function awaitCompact(w, queued, id, hardCap) {
     let started = !queued; // a direct delivery opened a turn at send time
+    let sawStarted = false; // avoids treating a direct delivery's own turn_started as a foreign turn
     let deadline = Date.now() + (started ? timeoutMs : queueTimeoutMs);
+    let sawNoBoundary = false;
+    let foreignTurn = false;
     const poll = Number.isFinite(hardCap);
     for (;;) {
       const left = deadline - Date.now();
-      if (left <= 0) return started ? "turn-timeout" : "queue-timeout";
+      if (left <= 0) return sawNoBoundary ? "no-boundary" : started ? "turn-timeout" : "queue-timeout";
       const s = await w.next(started && poll ? Math.min(left, idlePollMs) : left);
       if (s === "compacted") return "compacted";
       if (s === "cancelled") return "turn-failed";
@@ -226,12 +230,21 @@ export function createCompactor({
         continue;
       }
       if (s === "started") {
-        if (!started) { started = true; deadline = Date.now() + timeoutMs; }
+        if (!started) { started = true; sawStarted = true; deadline = Date.now() + timeoutMs; }
+        else if (sawStarted || sawNoBoundary) foreignTurn = true;
+        else sawStarted = true;
         continue;
       }
       // C2-shaped (was waited through): a turn end before the queued /compact's own turn started fails closed.
       if (!started) return "ended-before-start";
-      return s === "failed" ? "turn-failed" : "no-boundary";
+      if (s === "failed" && !sawNoBoundary && !foreignTurn) return "turn-failed";
+      // A completed turn end without a boundary can belong to an earlier leftover steer that finished after
+      // /compact was sent (rn-84a14479329b: 1.2s reply, then real compaction 40s later). Because Claude's
+      // stream-json result has no input correlation id, wait up to the turn deadline (hard-cap still polls)
+      // before failing closed as no-boundary with one send only. Once a turn ended without a boundary or a
+      // foreign turn started, a later failed/cancelled turn_ended may belong to that foreign turn (M1), so keep
+      // waiting within the same bound.
+      sawNoBoundary = true;
     }
   }
 

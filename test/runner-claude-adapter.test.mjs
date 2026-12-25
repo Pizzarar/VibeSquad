@@ -243,3 +243,177 @@ test('a turn the CLI opens on its own (background task finished) reads running -
   await flush();
   assert.equal(statuses().at(-1), 'idle');
 });
+
+test('H1/M1 incident replay: leftover steer result after /compact keeps runner running past park grace, queues follow-up, finishes ok with accurate cost, then parks', async (t) => {
+  const { Runner } = await import('../runner/runner.mjs');
+  const { reduceTurn } = await import('../server/backend/runner-backend.mjs');
+  const { createCompactor } = await import('../server/compact-step.mjs');
+  const root = mkdtempSync(path.join(os.tmpdir(), 'vs-claude-compact-h1-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let child;
+  const userInputs = [];
+  const spawnImpl = () => {
+    child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killed = false;
+    child.kill = () => { child.killed = true; child.emit('exit', null, 'SIGTERM'); };
+    child.stdin.on('data', (d) => {
+      for (const l of String(d).split('\n').filter(Boolean)) {
+        try { const m = JSON.parse(l); if (m.type === 'user') userInputs.push(m.message.content); } catch { /* ignore */ }
+      }
+    });
+    return child;
+  };
+  const out = (o) => child.stdout.write(JSON.stringify(o) + '\n');
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const adapter = createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: false, promptsDir: path.join(root, 'prompts'), compactTimeoutMs: 400 });
+  const runner = new Runner({ dir: path.join(root, 'runner'), adapters: { claude: adapter }, parkGraceMs: 40, bgProbe: null });
+  t.after(() => runner.shutdown());
+
+  // Wire runner events into createCompactor using the real reduceTurn state machine.
+  const listeners = new Set();
+  const turnState = {};
+  let agentLabels = {};
+  let usedTokens = 160_089;
+  runner.subscribe((agentId, ev) => {
+    if (ev.type === 'compacted') {
+      if (Number.isFinite(ev.after)) usedTokens = ev.after;
+      for (const l of listeners) l({ kind: 'timeline', agentId, seq: ev.seq, type: 'compacted' });
+    }
+    const tr = reduceTurn(turnState, ev);
+    if (tr) for (const l of listeners) l({ ...tr, agentId });
+  });
+  const id = runner.create({ provider: 'claude', cwd: os.tmpdir(), prompt: 'initial turn' });
+  out({ type: 'system', subtype: 'init', session_id: 'sess-h1', model: 'm' });
+  out({ type: 'result', subtype: 'success', stop_reason: 'end_turn', total_cost_usd: 2.677 });
+  await wait(15);
+  assert.equal(runner.status(id).status, 'idle');
+
+  const lines = [];
+  const shim = {
+    subscribeEvents(l) { listeners.add(l); return () => listeners.delete(l); },
+    async updateAgent(aid, { labels }) { agentLabels = { ...agentLabels, ...labels }; runner.updateMeta(aid, { labels: agentLabels }); },
+    async sendAgentPrompt(aid, text, opts) { return { ok: true, ...runner.send(aid, text, opts) }; },
+    async fetchAgent(aid) { return { agent: { id: aid, provider: 'claude', status: runner.status(aid).status, queued: !!runner.queuePosition(aid)?.queued, labels: agentLabels, lastUsage: { contextWindowUsedTokens: usedTokens } } }; },
+  };
+  const compactor = createCompactor({ runner: shim, timeoutMs: 400, settleMs: 60, idlePollMs: 20, readEvents: (aid) => runner.timeline(aid), log: (e) => lines.push(e.text) });
+  const runPromise = compactor.run(
+    { id, provider: 'claude', status: 'idle', labels: agentLabels, lastUsage: { contextWindowUsedTokens: usedTokens } },
+    { focus: 'keep the plan', cap: 150_000, kind: 'lead', armed: true, labels: { 'vs.compact-stage': '150000', 'vs.compact-count': '1' } },
+  );
+  await wait(15);
+
+  // Incident seq 325-328: leftover steered turn emits output + end_turn result with NO boundary.
+  out({ type: 'assistant', message: { content: [{ type: 'text', text: 'The corrected times match.' }] } });
+  out({ type: 'result', subtype: 'success', stop_reason: 'end_turn', total_cost_usd: 2.714 });
+
+  // Wait > 3x parkGraceMs (40ms) with NO further input.
+  await wait(120);
+  assert.equal(child.killed, false, 'CLI must NOT be killed/parked during silent /compact');
+  assert.equal(runner.timeline(id).some((e) => e.type === 'parked'), false, 'agent must NOT be parked while /compact is pending');
+  assert.equal(runner.status(id).status, 'running', 'agent must honestly stay running while /compact is pending');
+
+  // M1: a message arriving during the wait queues behind /compact rather than opening a new turn.
+  const qRes = runner.send(id, 'follow-up after compact');
+  assert.equal(qRes.queued, true, 'follow-up must queue behind the open /compact turn');
+  assert.equal(userInputs.some((t) => t === 'follow-up after compact'), false, 'queued follow-up must not be written to stdin yet');
+
+  // Incident seq 336-339: real compact_boundary lands, then /compact result.
+  out({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 160_089, post_tokens: 10_820, duration_ms: 40_359 } });
+  out({ type: 'result', subtype: 'success', total_cost_usd: 2.869 });
+
+  const res = await runPromise;
+  assert.equal(res.outcome, 'ok', lines.join('\n'));
+  assert.equal(res.after, 10_820);
+  assert.equal(res.attempts, 1);
+  assert.equal(res.costUsd, 0.155, 'leftover turn_done resets cost baseline for /compact');
+  assert.doesNotMatch(lines[0], /falling through to handoff/);
+
+  // Queued follow-up runs as its own turn once /compact finishes.
+  await wait(20);
+  assert.equal(userInputs.some((t) => t === 'follow-up after compact'), true, 'queued follow-up runs after /compact finishes');
+  out({ type: 'result', subtype: 'success', stop_reason: 'end_turn', total_cost_usd: 2.9 });
+  await wait(15);
+  assert.equal(runner.status(id).status, 'idle');
+  // Now park grace runs and parks cleanly.
+  await wait(90);
+  assert.equal(runner.status(id).status, 'parked');
+});
+
+test('swallowed /compact (no compact_boundary) ends idle and parkable after compactTimeoutMs', async (t) => {
+  const { Runner } = await import('../runner/runner.mjs');
+  const root = mkdtempSync(path.join(os.tmpdir(), 'vs-claude-compact-swallow-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let child;
+  const spawnImpl = () => {
+    child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killed = false;
+    child.kill = () => { child.killed = true; child.emit('exit', null, 'SIGTERM'); };
+    return child;
+  };
+  const out = (o) => child.stdout.write(JSON.stringify(o) + '\n');
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const adapter = createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: false, promptsDir: path.join(root, 'prompts'), compactTimeoutMs: 120 });
+  const runner = new Runner({ dir: path.join(root, 'runner'), adapters: { claude: adapter }, parkGraceMs: 40, bgProbe: null });
+  t.after(() => runner.shutdown());
+
+  const id = runner.create({ provider: 'claude', cwd: os.tmpdir(), prompt: '/compact' });
+  out({ type: 'system', subtype: 'init', session_id: 'sess-sw', model: 'm' });
+  // Swallowed: emits a normal result with no compact_boundary.
+  out({ type: 'result', subtype: 'success', stop_reason: 'end_turn', total_cost_usd: 1.0 });
+  await wait(60);
+  assert.equal(runner.status(id).status, 'running', 'held open before compactTimeoutMs');
+  assert.equal(child.killed, false);
+
+  await wait(90); // past 120ms bound
+  assert.equal(runner.status(id).status, 'idle', 'releases to idle at compactTimeoutMs');
+  await wait(80); // past 40ms parkGraceMs
+  assert.equal(runner.status(id).status, 'parked', 'parks cleanly after the bound');
+  assert.equal(child.killed, true);
+});
+
+test('explicit /compact error result and cancel() end promptly without waiting for compactTimeoutMs', async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'vs-claude-compact-err-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const mkProc = () => {
+    let child;
+    const events = [];
+    const spawnImpl = () => {
+      child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {};
+      return child;
+    };
+    const h = createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: false, promptsDir: path.join(root, 'prompts'), compactTimeoutMs: 2_000 })
+      .start({ id: 'rn-ce', cwd: os.tmpdir(), env: {}, emit: (type, data) => events.push({ type, ...data }), onExit() {} });
+    return { h, events, out: (o) => child.stdout.write(JSON.stringify(o) + '\n') };
+  };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // Error result ends promptly.
+  const e1 = mkProc();
+  e1.h.send('/compact');
+  e1.out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'compact failed' });
+  await wait(30);
+  assert.equal(e1.events.filter((e) => e.type === 'error').length, 1);
+  assert.equal(e1.events.filter((e) => e.type === 'status').at(-1).status, 'idle');
+  assert.equal(e1.h.steerable(), false);
+  e1.h.kill();
+
+  // Explicit cancel ends promptly.
+  const e2 = mkProc();
+  e2.h.send('/compact');
+  e2.h.cancel();
+  e2.out({ type: 'result', subtype: 'success', stop_reason: 'cancelled' });
+  await wait(30);
+  assert.equal(e2.events.filter((e) => e.type === 'status').at(-1).status, 'idle');
+  assert.equal(e2.h.steerable(), false);
+  e2.h.kill();
+});
