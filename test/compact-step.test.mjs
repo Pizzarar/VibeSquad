@@ -808,3 +808,89 @@ test("N3: compactSummaryFromLog reads compacted.summary, falls back to /compact 
     null,
   );
 });
+
+// Replay of rn-84a14479329b seq 312-339: a leftover steered message finishes its own turn right after /compact is sent
+// (no boundary yet), an unrelated wake starts a turn, and then the real /compact boundary lands.
+test("late leftover turn_ended before /compact boundary waits for the real compaction: outcome ok, one send, no handoff", async () => {
+  const a = { ...K("rn-late-steer"), usedTokens: 160_089 };
+  const pending = new Set();
+  let pendingAfterLateEnd = null;
+  const { c, sends, lines } = scripted(a, {
+    onSend: (_n, later) => {
+      // 325-328: leftover steer from 315 finishes without a boundary while /compact is still outstanding.
+      later(10, ENDED);
+      setTimeout(() => { pendingAfterLateEnd = pending.has(a.id); }, 20);
+      // 331-332: unrelated wake opens a turn before the real compaction lands.
+      later(30, STARTED);
+      // 336-339: real compaction boundary lands, meter drops, /compact turn finishes.
+      setTimeout(() => { a.usedTokens = 10_820; }, 55);
+      later(60, COMPACTED);
+      later(65, ENDED);
+      return { ok: true, queued: false };
+    },
+    events: () => [
+      ev("input", { text: "time correction" }),
+      ev("input", { text: "/compact keep the plan" }),
+      ev("turn_done", { costUsd: 2.71 }),
+      ev("compacted", { before: 160_089, after: 10_820 }),
+      ev("usage", { contextTokens: 10_820, inputTokens: 10_820, outputTokens: 0 }),
+      ev("turn_done", { costUsd: 2.87 }),
+    ],
+    opts: { timeoutMs: 200, pending },
+  });
+  const res = await c.run(a, { focus: "keep the plan", cap: 150_000, kind: "lead", armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+  assert.equal(res.outcome, "ok", lines.join("\n"));
+  assert.equal(res.after, 10_820);
+  assert.equal(res.attempts, 1);
+  assert.equal(sends.length, 1);
+  assert.equal(pendingAfterLateEnd, true, "compactPending stays set while waiting for the real boundary");
+  assert.equal(pending.has(a.id), false);
+  assert.match(lines[0], /outcome=ok before=160089 after=10820 .* attempts=1$/);
+  assert.doesNotMatch(lines[0], /falling through to handoff/);
+});
+
+test("swallowed /compact (turn_ended with no boundary and no late compacted) still fails closed after the bound, one send only", async () => {
+  const a = K("rn-swallowed");
+  const { c, sends, lines } = scripted(a, {
+    onSend: (_n, later) => {
+      later(10, ENDED);
+      return { ok: true, queued: false };
+    },
+    events: DIRECT_LOG,
+    opts: { timeoutMs: 120 },
+  });
+  const t0 = Date.now();
+  const res = await c.run(a, { focus: "x", cap: 200_000, kind: "lead", armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+  const elapsed = Date.now() - t0;
+  assert.equal(res.outcome, "failed", lines.join("\n"));
+  assert.equal(res.reason, "no-boundary");
+  assert.equal(res.attempts, 1);
+  assert.equal(sends.length, 1);
+  assert.ok(elapsed >= 100 && elapsed < 300, `bounded wait expected ~120ms, got ${elapsed}ms`);
+  assert.match(lines[0], /outcome=failed .* reason=no-boundary attempts=1 -> falling through to handoff$/);
+});
+
+test("hard cap reached during the extra wait after a no-boundary turn_ended stops immediately with reason=hard-cap", async () => {
+  const a = K("rn-late-hardcap");
+  let sawEnded = false;
+  const { c, sends, lines } = scripted(a, {
+    onSend: (_n, later) => {
+      later(10, ENDED);
+      setTimeout(() => { sawEnded = true; }, 12);
+      later(250, COMPACTED);
+      return { ok: true, queued: false };
+    },
+    fresh: (n) => (n === 1 ? { status: "idle" } : { status: "idle", usedTokens: sawEnded ? 305_000 : 160_000 }),
+    events: DIRECT_LOG,
+    opts: { timeoutMs: 300, idlePollMs: 10 },
+  });
+  const t0 = Date.now();
+  const res = await c.run(a, { focus: "x", cap: 200_000, hardCap: 300_000, kind: "lead", armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+  const elapsed = Date.now() - t0;
+  assert.equal(res.outcome, "failed", lines.join("\n"));
+  assert.equal(res.reason, "hard-cap");
+  assert.equal(res.rawUsed, 305_000);
+  assert.equal(res.uncounted, undefined);
+  assert.equal(sends.length, 1);
+  assert.ok(elapsed < 150, `hard-cap poll should stop before the 300ms bound, got ${elapsed}ms`);
+});
