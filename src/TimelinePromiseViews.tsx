@@ -1,6 +1,7 @@
 // Timeline Promise views: Map and Donut (built from the owner's mock-2-map.png and mock-3-donut.png).
 // Pure rendering over the GET /__vibesquad/timeline-promises contract; logic lives in timelinePromiseLogic.ts.
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -59,15 +60,18 @@ function workerSpriteSrc(light: boolean): string {
 export function PromiseViewSwitch({
   mode,
   onChange,
+  modes = ["map", "donut", "timeline"],
 }: {
   mode: TimelinePromiseViewMode;
   onChange: (next: TimelinePromiseViewMode) => void;
+  modes?: readonly TimelinePromiseViewMode[];
 }) {
-  const items: { id: TimelinePromiseViewMode; label: string }[] = [
+  const allItems: { id: TimelinePromiseViewMode; label: string }[] = [
     { id: "map", label: "Map" },
     { id: "donut", label: "Donut" },
     { id: "timeline", label: "Timeline" },
   ];
+  const items = allItems.filter((item) => modes.includes(item.id));
   return (
     <div className="pv-switch" role="group" aria-label="Timeline view mode" data-testid="pv-switch">
       {items.map((item) => (
@@ -358,15 +362,18 @@ function MapConnectors({
       if (!alive || !canvas.isConnected) return;
       const rootRect = canvas.getBoundingClientRect();
       if (rootRect.width <= 0 || rootRect.height <= 0) return;
+      // Compensate when an ancestor applies a CSS scale transform (phone pan/zoom Map).
+      const sx = canvas.offsetWidth > 0 && Math.abs(rootRect.width - canvas.offsetWidth) > 1 ? rootRect.width / canvas.offsetWidth : 1;
+      const sy = canvas.offsetHeight > 0 && Math.abs(rootRect.height - canvas.offsetHeight) > 1 ? rootRect.height / canvas.offsetHeight : 1;
 
       const rel = (el: Element) => {
         const r = el.getBoundingClientRect();
         return {
-          left: r.left - rootRect.left,
-          right: r.right - rootRect.left,
-          top: r.top - rootRect.top,
-          bottom: r.bottom - rootRect.top,
-          cy: r.top - rootRect.top + r.height / 2,
+          left: (r.left - rootRect.left) / sx,
+          right: (r.right - rootRect.left) / sx,
+          top: (r.top - rootRect.top) / sy,
+          bottom: (r.bottom - rootRect.top) / sy,
+          cy: (r.top - rootRect.top + r.height / 2) / sy,
         };
       };
 
@@ -498,6 +505,656 @@ function OtherPromisesBar({
   );
 }
 
+function SegmentedProgressBar({ part }: { part: PromisePart }) {
+  if (!part.pieces.length) return null;
+  return (
+    <span className="pv-segbar" aria-hidden="true">
+      {part.pieces.map((piece) => (
+        <i key={piece.id} className="pv-seg" data-done={piece.done || undefined} title={piece.text} />
+      ))}
+    </span>
+  );
+}
+
+const PAN_ZOOM_PAD = 10;
+const DRAG_THRESHOLD_PX = 8;
+const MIN_ZOOM_FLOOR = 0.2;
+const MAX_ZOOM_DEFAULT = 2.5;
+const ZOOM_STEP = 1.35;
+const PAN_KEY_STEP = 60;
+
+type MapTransform = { x: number; y: number; scale: number };
+type MapZoomReadout = { pct: number; atMin: boolean; atMax: boolean; atFit: boolean };
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === "undefined" || !window.matchMedia) return false;
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+function clampNum(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function clampMapTranslate(
+  x: number,
+  y: number,
+  scale: number,
+  vw: number,
+  vh: number,
+  cw: number,
+  ch: number,
+  fitScale: number,
+): { x: number; y: number } {
+  if (vw <= 0 || vh <= 0 || cw <= 0 || ch <= 0) return { x, y };
+  const sw = cw * scale;
+  const sh = ch * scale;
+  const isFit = scale <= fitScale * 1.01;
+  const padX = Math.min(48, vw * 0.12);
+  const padY = Math.min(48, vh * 0.12);
+
+  let nx: number;
+  if (sw <= vw && isFit) {
+    nx = (vw - sw) / 2;
+  } else {
+    nx = clampNum(x, Math.min(0, vw - sw) - padX, Math.max(0, vw - sw) + padX);
+  }
+
+  let ny: number;
+  if (sh <= vh && isFit) {
+    ny = (vh - sh) / 2;
+  } else {
+    ny = clampNum(y, Math.min(0, vh - sh) - padY, Math.max(0, vh - sh) + padY);
+  }
+
+  return { x: nx, y: ny };
+}
+
+function useMapPanZoom({
+  enabled,
+  viewportRef,
+  layerRef,
+  canvasEl,
+  resetKey,
+}: {
+  enabled: boolean;
+  viewportRef: RefObject<HTMLDivElement | null>;
+  layerRef: RefObject<HTMLDivElement | null>;
+  canvasEl: HTMLDivElement | null;
+  resetKey: string;
+}) {
+  const txRef = useRef<MapTransform>({ x: 0, y: 0, scale: 1 });
+  const boundsRef = useRef({ vw: 0, vh: 0, cw: 0, ch: 0, fitScale: 1, minScale: 0.25, maxScale: MAX_ZOOM_DEFAULT });
+  const hasInteractedRef = useRef(false);
+  const [readout, setReadout] = useState<MapZoomReadout>({ pct: 100, atMin: true, atMax: false, atFit: true });
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const gestureRef = useRef<{
+    startSingle: { x: number; y: number } | null;
+    lastSingle: { x: number; y: number } | null;
+    lastPinch: { midX: number; midY: number; dist: number } | null;
+    pinchIds: [number, number] | null;
+    hasDragged: boolean;
+    capturedId: number | null;
+    suppressClick: boolean;
+    suppressTimer: number | null;
+    readoutTimer: number | null;
+  }>({
+    startSingle: null,
+    lastSingle: null,
+    lastPinch: null,
+    pinchIds: null,
+    hasDragged: false,
+    capturedId: null,
+    suppressClick: false,
+    suppressTimer: null,
+    readoutTimer: null,
+  });
+
+  const syncReadout = () => {
+    const { scale } = txRef.current;
+    const { fitScale, minScale, maxScale } = boundsRef.current;
+    const next: MapZoomReadout = {
+      pct: Math.round(scale * 100),
+      atMin: scale <= minScale + 0.005,
+      atMax: scale >= maxScale - 0.005,
+      atFit: Math.abs(scale - fitScale) <= 0.015,
+    };
+    setReadout((prev) =>
+      prev.pct === next.pct && prev.atMin === next.atMin && prev.atMax === next.atMax && prev.atFit === next.atFit
+        ? prev
+        : next,
+    );
+  };
+
+  const scheduleReadout = () => {
+    const g = gestureRef.current;
+    if (g.readoutTimer !== null) return;
+    g.readoutTimer = window.setTimeout(() => {
+      g.readoutTimer = null;
+      syncReadout();
+    }, 120);
+  };
+
+  const applyTransform = (animate = false) => {
+    const layer = layerRef.current;
+    const vp = viewportRef.current;
+    const { x, y, scale } = txRef.current;
+    if (layer) {
+      layer.style.transition = animate && !prefersReducedMotion() ? "transform 180ms ease-out" : "none";
+      layer.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
+    }
+    if (vp) {
+      vp.dataset.zoomScale = scale.toFixed(4);
+      vp.dataset.zoomX = x.toFixed(2);
+      vp.dataset.zoomY = y.toFixed(2);
+    }
+  };
+
+  const measureAndComputeFit = () => {
+    const vp = viewportRef.current;
+    const canvas = canvasEl;
+    if (!vp || !canvas) return null;
+    const vw = vp.clientWidth;
+    const vh = vp.clientHeight;
+    const cw = canvas.offsetWidth;
+    const ch = canvas.offsetHeight;
+    if (vw <= 0 || vh <= 0 || cw <= 0 || ch <= 0) return null;
+    const fitW = Math.max(1, vw - PAN_ZOOM_PAD * 2) / cw;
+    const fitH = Math.max(1, vh - PAN_ZOOM_PAD * 2) / ch;
+    const fitScale = Math.max(MIN_ZOOM_FLOOR, Math.min(1, Math.min(fitW, fitH)));
+    const minScale = fitScale;
+    const maxScale = Math.max(MAX_ZOOM_DEFAULT, fitScale * 6);
+    boundsRef.current = { vw, vh, cw, ch, fitScale, minScale, maxScale };
+    return boundsRef.current;
+  };
+
+  const fitToView = (animate = false) => {
+    const b = measureAndComputeFit();
+    if (!b) return;
+    hasInteractedRef.current = true;
+    const { vw, vh, cw, ch, fitScale } = b;
+    const x = (vw - cw * fitScale) / 2;
+    const y = (vh - ch * fitScale) / 2;
+    txRef.current = { x, y, scale: fitScale };
+    applyTransform(animate);
+    syncReadout();
+  };
+
+  const focusInitialReadableView = (animate = false) => {
+    const b = measureAndComputeFit();
+    const canvas = canvasEl;
+    if (!b || !canvas) return;
+    const { vw, vh, cw, ch, fitScale, minScale, maxScale } = b;
+    // Part names are 12.5px at scale 1.0, so 1.0 keeps text >= 12px on screen.
+    const initialScale = clampNum(1, minScale, maxScale);
+
+    const canvasRect = canvas.getBoundingClientRect();
+    const sx = canvas.offsetWidth > 0 && canvasRect.width > 0 ? canvasRect.width / canvas.offsetWidth : 1;
+    const sy = canvas.offsetHeight > 0 && canvasRect.height > 0 ? canvasRect.height / canvas.offsetHeight : 1;
+
+    const workingCard =
+      canvas.querySelector<HTMLElement>('[data-pv-part-btn][data-working="true"] [data-pv-part-card]') ??
+      canvas.querySelector<HTMLElement>('[data-pv-part-btn][data-working="true"]');
+    const target = workingCard ?? canvas.querySelector<HTMLElement>("[data-pv-promise-card]");
+
+    let rawX = PAN_ZOOM_PAD;
+    let rawY = PAN_ZOOM_PAD;
+    if (target) {
+      const tr = target.getBoundingClientRect();
+      const tLeft = (tr.left - canvasRect.left) / sx;
+      const tTop = (tr.top - canvasRect.top) / sy;
+      const tH = tr.height / sy;
+      const leftMargin = workingCard ? Math.min(36, Math.max(12, vw * 0.08)) : 12;
+      rawX = leftMargin - tLeft * initialScale;
+      rawY = vh / 2 - (tTop + tH / 2) * initialScale;
+    }
+
+    const clamped = clampMapTranslate(rawX, rawY, initialScale, vw, vh, cw, ch, fitScale);
+    // When the full canvas height fits at readable scale, prefer leaving room above bottom zoom controls.
+    const y = ch * initialScale <= vh ? Math.min(clamped.y, Math.max(PAN_ZOOM_PAD, (vh - ch * initialScale) / 2)) : clamped.y;
+    txRef.current = { x: clamped.x, y, scale: initialScale };
+    applyTransform(animate);
+    syncReadout();
+  };
+
+  const zoomAt = (fx: number, fy: number, targetScale: number, animate = false) => {
+    const b = boundsRef.current;
+    if (b.vw <= 0 || b.cw <= 0) return;
+    hasInteractedRef.current = true;
+    const prev = txRef.current;
+    const nextScale = clampNum(targetScale, b.minScale, b.maxScale);
+    const cx = (fx - prev.x) / prev.scale;
+    const cy = (fy - prev.y) / prev.scale;
+    const clamped = clampMapTranslate(
+      fx - cx * nextScale,
+      fy - cy * nextScale,
+      nextScale,
+      b.vw,
+      b.vh,
+      b.cw,
+      b.ch,
+      b.fitScale,
+    );
+    txRef.current = { x: clamped.x, y: clamped.y, scale: nextScale };
+    applyTransform(animate);
+    syncReadout();
+  };
+
+  const zoomBy = (factor: number) => {
+    const b = boundsRef.current;
+    zoomAt(b.vw / 2, b.vh / 2, txRef.current.scale * factor, true);
+  };
+
+  const panBy = (dx: number, dy: number) => {
+    const b = boundsRef.current;
+    hasInteractedRef.current = true;
+    const prev = txRef.current;
+    const clamped = clampMapTranslate(prev.x + dx, prev.y + dy, prev.scale, b.vw, b.vh, b.cw, b.ch, b.fitScale);
+    txRef.current = { ...prev, x: clamped.x, y: clamped.y };
+    applyTransform(false);
+    syncReadout();
+  };
+
+  // Open at a readable scale on work in progress (or promise start) on enable / promise change.
+  useLayoutEffect(() => {
+    if (!enabled || !canvasEl) return;
+    hasInteractedRef.current = false;
+    focusInitialReadableView(false);
+    const raf = window.requestAnimationFrame(() => {
+      if (!hasInteractedRef.current) focusInitialReadableView(false);
+    });
+    return () => window.cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, canvasEl, resetKey]);
+
+  // Refit or re-clamp on resize / orientation change.
+  useLayoutEffect(() => {
+    if (!enabled || !canvasEl) return;
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const handleResize = () => {
+      if (!hasInteractedRef.current) {
+        focusInitialReadableView(false);
+        return;
+      }
+      const prevFit = boundsRef.current.fitScale;
+      const wasAtFit = Math.abs(txRef.current.scale - prevFit) <= 0.02;
+      const b = measureAndComputeFit();
+      if (!b) return;
+      if (wasAtFit) {
+        txRef.current = {
+          x: (b.vw - b.cw * b.fitScale) / 2,
+          y: (b.vh - b.ch * b.fitScale) / 2,
+          scale: b.fitScale,
+        };
+      } else {
+        const nextScale = clampNum(txRef.current.scale, b.minScale, b.maxScale);
+        const clamped = clampMapTranslate(
+          txRef.current.x,
+          txRef.current.y,
+          nextScale,
+          b.vw,
+          b.vh,
+          b.cw,
+          b.ch,
+          b.fitScale,
+        );
+        txRef.current = { x: clamped.x, y: clamped.y, scale: nextScale };
+      }
+      applyTransform(false);
+      syncReadout();
+    };
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(handleResize) : null;
+    ro?.observe(vp);
+    ro?.observe(canvasEl);
+    window.addEventListener("orientationchange", handleResize);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("orientationchange", handleResize);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, canvasEl]);
+
+  // Cleanup timers on unmount.
+  useEffect(() => {
+    const g = gestureRef.current;
+    return () => {
+      if (g.suppressTimer !== null) window.clearTimeout(g.suppressTimer);
+      if (g.readoutTimer !== null) window.clearTimeout(g.readoutTimer);
+    };
+  }, []);
+
+  // Direct DOM pointer/wheel listeners so moves never trigger React reconciliation.
+  useEffect(() => {
+    if (!enabled) return;
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const pointers = pointersRef.current;
+    const g = gestureRef.current;
+
+    const toLocal = (clientX: number, clientY: number) => {
+      const r = vp.getBoundingClientRect();
+      return { x: clientX - r.left, y: clientY - r.top };
+    };
+
+    const getPinch = () => {
+      const ids = g.pinchIds;
+      if (!ids) return null;
+      const a = pointers.get(ids[0]);
+      const b = pointers.get(ids[1]);
+      if (!a || !b) return null;
+      return {
+        midX: (a.x + b.x) / 2,
+        midY: (a.y + b.y) / 2,
+        dist: Math.hypot(b.x - a.x, b.y - a.y),
+      };
+    };
+
+    const releaseCap = (pointerId: number) => {
+      if (g.capturedId === pointerId) {
+        try { vp.releasePointerCapture(pointerId); } catch {}
+        g.capturedId = null;
+      }
+    };
+
+    const clearMapSelection = () => {
+      const sel = window.getSelection?.();
+      if (!sel || sel.isCollapsed) return;
+      const anchorInVp = sel.anchorNode ? vp.contains(sel.anchorNode) : false;
+      const focusInVp = sel.focusNode ? vp.contains(sel.focusNode) : false;
+      if (anchorInVp || focusInVp) sel.removeAllRanges();
+    };
+
+    const scheduleSuppressClear = () => {
+      if (g.suppressTimer !== null) window.clearTimeout(g.suppressTimer);
+      g.suppressTimer = window.setTimeout(() => {
+        g.suppressTimer = null;
+        g.suppressClick = false;
+      }, 350);
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.target instanceof Element && e.target.closest("[data-pv-map-controls]")) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+
+      clearMapSelection();
+
+      if (g.suppressTimer !== null) {
+        window.clearTimeout(g.suppressTimer);
+        g.suppressTimer = null;
+      }
+      if (pointers.size === 0) {
+        g.hasDragged = false;
+        g.suppressClick = false;
+        // Refresh bounds cheaply at gesture start if missing.
+        if (boundsRef.current.cw <= 0) measureAndComputeFit();
+      }
+
+      const pt = toLocal(e.clientX, e.clientY);
+      pointers.set(e.pointerId, pt);
+
+      if (g.pinchIds) {
+        // Pinch already locked to two pointer IDs; ignore additional fingers.
+        g.hasDragged = true;
+        g.suppressClick = true;
+        return;
+      }
+
+      if (pointers.size === 1) {
+        g.startSingle = pt;
+        g.lastSingle = pt;
+        g.lastPinch = null;
+      } else if (pointers.size === 2) {
+        // Second finger arriving mid-drag switches seamlessly to pinch and cancels tap.
+        const [idA, idB] = Array.from(pointers.keys());
+        g.pinchIds = [idA, idB];
+        g.hasDragged = true;
+        g.suppressClick = true;
+        g.lastSingle = null;
+        g.lastPinch = getPinch();
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!pointers.has(e.pointerId)) return;
+      const pt = toLocal(e.clientX, e.clientY);
+      pointers.set(e.pointerId, pt);
+
+      if (g.pinchIds) {
+        if (e.pointerId !== g.pinchIds[0] && e.pointerId !== g.pinchIds[1]) {
+          e.preventDefault();
+          return;
+        }
+        const nextPinch = getPinch();
+        const prevPinch = g.lastPinch;
+        if (nextPinch && prevPinch && prevPinch.dist > 1 && nextPinch.dist > 1) {
+          const b = boundsRef.current;
+          const prev = txRef.current;
+          const nextScale = clampNum(prev.scale * (nextPinch.dist / prevPinch.dist), b.minScale, b.maxScale);
+          const cx = (prevPinch.midX - prev.x) / prev.scale;
+          const cy = (prevPinch.midY - prev.y) / prev.scale;
+          const clamped = clampMapTranslate(
+            nextPinch.midX - cx * nextScale,
+            nextPinch.midY - cy * nextScale,
+            nextScale,
+            b.vw,
+            b.vh,
+            b.cw,
+            b.ch,
+            b.fitScale,
+          );
+          txRef.current = { x: clamped.x, y: clamped.y, scale: nextScale };
+          hasInteractedRef.current = true;
+          applyTransform(false);
+        }
+        g.lastPinch = nextPinch;
+        g.hasDragged = true;
+        g.suppressClick = true;
+        clearMapSelection();
+        e.preventDefault();
+        return;
+      }
+
+      if (pointers.size >= 2) {
+        // Pinch pair broke while extra fingers remain: wait until <= 1 finger is down.
+        e.preventDefault();
+        return;
+      }
+
+      // Single finger pan.
+      if (!g.lastSingle) {
+        g.lastSingle = pt;
+        return;
+      }
+      if (!g.hasDragged && g.startSingle) {
+        if (Math.hypot(pt.x - g.startSingle.x, pt.y - g.startSingle.y) < DRAG_THRESHOLD_PX) {
+          return;
+        }
+        g.hasDragged = true;
+        g.suppressClick = true;
+        try {
+          vp.setPointerCapture(e.pointerId);
+          g.capturedId = e.pointerId;
+        } catch {}
+      }
+
+      const dx = pt.x - g.lastSingle.x;
+      const dy = pt.y - g.lastSingle.y;
+      const b = boundsRef.current;
+      const prev = txRef.current;
+      const clamped = clampMapTranslate(
+        prev.x + dx,
+        prev.y + dy,
+        prev.scale,
+        b.vw,
+        b.vh,
+        b.cw,
+        b.ch,
+        b.fitScale,
+      );
+      txRef.current = { x: clamped.x, y: clamped.y, scale: prev.scale };
+      hasInteractedRef.current = true;
+      g.lastSingle = pt;
+      clearMapSelection();
+      applyTransform(false);
+      e.preventDefault();
+    };
+
+    const endPointer = (e: PointerEvent, cancelled: boolean) => {
+      if (!pointers.has(e.pointerId)) return;
+      pointers.delete(e.pointerId);
+      releaseCap(e.pointerId);
+
+      if (cancelled) {
+        g.hasDragged = true;
+        g.suppressClick = true;
+      }
+
+      const wasPinchPointer =
+        g.pinchIds !== null && (e.pointerId === g.pinchIds[0] || e.pointerId === g.pinchIds[1]);
+      if (pointers.size >= 2) {
+        if (wasPinchPointer) {
+          // One of the locked pinch fingers lifted while >= 2 remain: stop pinching instead of jumping to a new pair.
+          g.pinchIds = null;
+          g.lastPinch = null;
+          g.startSingle = null;
+          g.lastSingle = null;
+        }
+      } else if (pointers.size === 1) {
+        // One finger lifted during pinch: re-anchor remaining pointer without jump or tap.
+        const [remaining] = Array.from(pointers.values());
+        g.pinchIds = null;
+        g.lastPinch = null;
+        g.startSingle = remaining;
+        g.lastSingle = remaining;
+        g.hasDragged = true;
+        g.suppressClick = true;
+      } else {
+        g.pinchIds = null;
+        g.startSingle = null;
+        g.lastSingle = null;
+        g.lastPinch = null;
+        if (g.hasDragged) {
+          scheduleSuppressClear();
+        }
+        syncReadout();
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => endPointer(e, false);
+    const onPointerCancel = (e: PointerEvent) => endPointer(e, true);
+
+    const onClickCapture = (e: MouseEvent) => {
+      if (e.target instanceof Element && e.target.closest("[data-pv-map-controls]")) return;
+      clearMapSelection();
+      if (g.suppressClick) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (g.suppressTimer !== null) {
+          window.clearTimeout(g.suppressTimer);
+          g.suppressTimer = null;
+        }
+        g.suppressClick = false;
+      }
+    };
+
+    const onWindowBlur = () => {
+      if (g.capturedId !== null) releaseCap(g.capturedId);
+      pointers.clear();
+      g.pinchIds = null;
+      g.startSingle = null;
+      g.lastSingle = null;
+      g.lastPinch = null;
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.target instanceof Element && e.target.closest("[data-pv-map-controls]")) return;
+      const b = boundsRef.current;
+      if (b.vw <= 0 || b.cw <= 0) return;
+      e.preventDefault();
+      const pt = toLocal(e.clientX, e.clientY);
+      const factor = Math.exp(-e.deltaY * 0.002);
+      const prev = txRef.current;
+      const nextScale = clampNum(prev.scale * factor, b.minScale, b.maxScale);
+      const cx = (pt.x - prev.x) / prev.scale;
+      const cy = (pt.y - prev.y) / prev.scale;
+      const clamped = clampMapTranslate(
+        pt.x - cx * nextScale,
+        pt.y - cy * nextScale,
+        nextScale,
+        b.vw,
+        b.vh,
+        b.cw,
+        b.ch,
+        b.fitScale,
+      );
+      txRef.current = { x: clamped.x, y: clamped.y, scale: nextScale };
+      hasInteractedRef.current = true;
+      applyTransform(false);
+      scheduleReadout();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof Element && e.target.closest("input, textarea, select, [data-pv-map-controls]")) return;
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        zoomBy(ZOOM_STEP);
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        zoomBy(1 / ZOOM_STEP);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        fitToView(true);
+      } else if (e.target === vp) {
+        if (e.key === "ArrowLeft") { e.preventDefault(); panBy(PAN_KEY_STEP, 0); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); panBy(-PAN_KEY_STEP, 0); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); panBy(0, PAN_KEY_STEP); }
+        else if (e.key === "ArrowDown") { e.preventDefault(); panBy(0, -PAN_KEY_STEP); }
+      }
+    };
+
+    vp.addEventListener("pointerdown", onPointerDown);
+    vp.addEventListener("pointermove", onPointerMove);
+    vp.addEventListener("pointerup", onPointerUp);
+    vp.addEventListener("pointercancel", onPointerCancel);
+    vp.addEventListener("click", onClickCapture, true);
+    vp.addEventListener("wheel", onWheel, { passive: false });
+    vp.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      vp.removeEventListener("pointerdown", onPointerDown);
+      vp.removeEventListener("pointermove", onPointerMove);
+      vp.removeEventListener("pointerup", onPointerUp);
+      vp.removeEventListener("pointercancel", onPointerCancel);
+      vp.removeEventListener("click", onClickCapture, true);
+      vp.removeEventListener("wheel", onWheel);
+      vp.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onWindowBlur);
+      if (g.capturedId !== null) releaseCap(g.capturedId);
+      pointers.clear();
+      g.pinchIds = null;
+      g.startSingle = null;
+      g.lastSingle = null;
+      g.lastPinch = null;
+      if (g.suppressTimer !== null) {
+        window.clearTimeout(g.suppressTimer);
+        g.suppressTimer = null;
+      }
+      if (g.readoutTimer !== null) {
+        window.clearTimeout(g.readoutTimer);
+        g.readoutTimer = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, canvasEl]);
+
+  return {
+    readout,
+    zoomIn: () => zoomBy(ZOOM_STEP),
+    zoomOut: () => zoomBy(1 / ZOOM_STEP),
+    resetFit: () => fitToView(true),
+  };
+}
+
 export function PromiseMapView({
   promise,
   light,
@@ -506,6 +1163,7 @@ export function PromiseMapView({
   detailOpen,
   onOpenPart,
   onCloseDetail,
+  phone = false,
 }: {
   promise: TimelinePromise;
   light: boolean;
@@ -514,9 +1172,11 @@ export function PromiseMapView({
   detailOpen: boolean;
   onOpenPart: (partId: string) => void;
   onCloseDetail: () => void;
+  phone?: boolean;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const layerRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
@@ -532,12 +1192,21 @@ export function PromiseMapView({
       ? `${selectedPart.id}:${selectedPart.pieces.length}:${selectedPart.working.length}:${selectedPart.lastChange?.commit ?? ""}:${workingUnavailable}`
       : "closed",
   );
+  const panZoom = useMapPanZoom({
+    enabled: phone,
+    viewportRef: scrollRef,
+    layerRef,
+    canvasEl,
+    resetKey: promise.id,
+  });
 
   const restoreFocus = () => {
     const id = lastTriggerRef.current;
     if (id) {
       window.requestAnimationFrame(() => {
-        wrapRef.current?.querySelector<HTMLButtonElement>(`[data-pv-part-btn="${CSS.escape(id)}"]`)?.focus();
+        wrapRef.current
+          ?.querySelector<HTMLButtonElement>(`[data-pv-part-btn="${CSS.escape(id)}"]`)
+          ?.focus(phone ? { preventScroll: true } : undefined);
       });
     }
   };
@@ -568,11 +1237,11 @@ export function PromiseMapView({
 
   // L1: Escape closes the map drawer wherever focus is in the Timeline, without closing the station.
   useEffect(() => {
-    if (!detailOpen) return;
+    if (!selectedPart) return;
     const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
-      const stationRoot = wrapRef.current?.closest(".shell-v2-timeline");
+      const stationRoot = wrapRef.current?.closest(phone ? ".pv-win" : ".shell-v2-timeline");
       const target = e.target;
       const insideTimeline =
         target instanceof Node && stationRoot
@@ -587,7 +1256,7 @@ export function PromiseMapView({
     };
     document.addEventListener("keydown", onDocKeyDown);
     return () => document.removeEventListener("keydown", onDocKeyDown);
-  }, [detailOpen, onCloseDetail]);
+  }, [selectedPart, onCloseDetail, phone]);
 
   // Keep the covered map behind the backdrop inert so Tab from either side cannot enter it.
   useLayoutEffect(() => {
@@ -616,7 +1285,7 @@ export function PromiseMapView({
   // Trap Tab focus inside the drawer only when focus is inside the covered area
   // (or was lost to body while the drawer is the covering layer).
   useEffect(() => {
-    if (!detailOpen) return;
+    if (!selectedPart) return;
     const getActiveBackdrop = () => {
       const bd = backdropRef.current;
       return bd && getComputedStyle(bd).display !== "none" ? bd : null;
@@ -674,119 +1343,171 @@ export function PromiseMapView({
     };
     document.addEventListener("keydown", onTabKeyDown, true);
     return () => document.removeEventListener("keydown", onTabKeyDown, true);
-  }, [detailOpen]);
+  }, [selectedPart]);
+
+  const mapCanvas = (
+    <div className="pv-map-canvas" ref={setCanvasEl}>
+      <MapConnectors
+        canvasEl={canvasEl}
+        promise={promise}
+        groups={groups}
+        revision={`${promise.id}:${promise.updatedAt}:${promise.parts.length}:${phone ? "p" : "d"}`}
+      />
+
+      <div className="pv-map-promise-col">
+        <div className="pv-promise-card" data-pv-promise-card>
+          <span className="pv-eyebrow">The promise</span>
+          <h1 className="pv-promise-card-title">{promise.title}</h1>
+          {promise.detail && <p className="pv-promise-card-detail">{promise.detail}</p>}
+          <div className="pv-promise-kpi" data-testid="pv-promise-count">
+            <span className="mock-px-kpi pv-kpi-big">{ready} of {total}</span>
+            <span className="pv-kpi-sub">parts ready to check</span>
+          </div>
+        </div>
+      </div>
+
+      <div className="pv-map-groups-col">
+        {groups.map((g) => (
+          <section key={g.id} className="pv-group-row" aria-label={g.title}>
+            <div className="pv-group-box-col">
+              <div
+                className="pv-group-box"
+                data-pv-group-box={g.id}
+                data-ready={g.allReady || undefined}
+                data-testid={`pv-group-${g.id}`}
+              >
+                <strong className="pv-group-title">{g.title}</strong>
+                <span className="pv-group-status" data-ready={g.allReady || undefined}>
+                  {g.statusText}
+                </span>
+              </div>
+            </div>
+            <div className="pv-group-parts-col">
+              {g.parts.map((part) => {
+                const isSelected = detailOpen && selectedPartId === part.id;
+                const missingText = missingPiecesText(part);
+                const working = !workingUnavailable && part.working.length > 0;
+                const workerTitle = workerNamesText(part);
+                return (
+                  <button
+                    key={part.id}
+                    type="button"
+                    className="pv-part-row"
+                    data-pv-part-btn={part.id}
+                    data-testid={`pv-map-part-${part.id}`}
+                    data-ready={part.ready || undefined}
+                    data-working={working || undefined}
+                    data-working-unknown={workingUnavailable || undefined}
+                    aria-pressed={isSelected}
+                    aria-label={partAccessibleLabel(part, workingUnavailable)}
+                    onClick={() => {
+                      lastTriggerRef.current = part.id;
+                      onOpenPart(part.id);
+                    }}
+                  >
+                    <span
+                      className="pv-part-card"
+                      data-pv-part-card={part.id}
+                      data-ready={part.ready || undefined}
+                      data-working={working || undefined}
+                      data-working-unknown={workingUnavailable || undefined}
+                      data-selected={isSelected || undefined}
+                    >
+                      <PartThumbnail part={part} size="sm" light={light} workingUnavailable={workingUnavailable} />
+                      <span className="pv-part-name" title={part.title}>{part.title}</span>
+                      {working && (
+                        <span className="pv-map-worker-mark" title={workerTitle}>
+                          <img
+                            className="pv-worker-sprite pv-worker-sprite-sm"
+                            src={workerSpriteSrc(light)}
+                            alt={workerTitle}
+                            title={workerTitle}
+                            width={28}
+                            height={28}
+                            data-testid={`pv-map-worker-${part.id}`}
+                          />
+                          {part.working.length > 1 && (
+                            <span className="pv-worker-count" aria-hidden="true">
+                              {part.working.length}
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </span>
+                    <span className="pv-part-meta">
+                      <PieceSquares part={part} />
+                      <span className="pv-part-status" data-ready={part.ready || undefined} title={missingText}>
+                        {missingText}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        ))}
+      </div>
+    </div>
+  );
 
   return (
     <div
       className="pv-map-wrap"
       ref={wrapRef}
       data-testid="pv-map-view"
-      data-owns-escape={detailOpen ? "detail" : undefined}
+      data-phone={phone || undefined}
+      data-owns-escape={selectedPart ? "detail" : undefined}
     >
-      <div className="pv-map-scroll" ref={scrollRef}>
-        <div className="pv-map-canvas" ref={setCanvasEl}>
-          <MapConnectors
-            canvasEl={canvasEl}
-            promise={promise}
-            groups={groups}
-            revision={`${promise.id}:${promise.updatedAt}:${promise.parts.length}`}
-          />
-
-          <div className="pv-map-promise-col">
-            <div className="pv-promise-card" data-pv-promise-card>
-              <span className="pv-eyebrow">The promise</span>
-              <h1 className="pv-promise-card-title">{promise.title}</h1>
-              {promise.detail && <p className="pv-promise-card-detail">{promise.detail}</p>}
-              <div className="pv-promise-kpi" data-testid="pv-promise-count">
-                <span className="mock-px-kpi pv-kpi-big">{ready} of {total}</span>
-                <span className="pv-kpi-sub">parts ready to check</span>
-              </div>
-            </div>
+      <div
+        className={phone ? "pv-map-scroll pv-map-viewport" : "pv-map-scroll"}
+        ref={scrollRef}
+        tabIndex={phone ? 0 : undefined}
+        aria-label={phone ? "Promise map. Drag to pan, pinch to zoom, arrow keys to move, plus and minus to zoom, zero for full view." : undefined}
+        data-testid={phone ? "pv-map-viewport" : undefined}
+      >
+        {phone ? (
+          <div className="pv-map-panzoom-layer" ref={layerRef} data-testid="pv-map-panzoom-layer">
+            {mapCanvas}
           </div>
-
-          <div className="pv-map-groups-col">
-            {groups.map((g) => (
-              <section key={g.id} className="pv-group-row" aria-label={g.title}>
-                <div className="pv-group-box-col">
-                  <div
-                    className="pv-group-box"
-                    data-pv-group-box={g.id}
-                    data-ready={g.allReady || undefined}
-                    data-testid={`pv-group-${g.id}`}
-                  >
-                    <strong className="pv-group-title">{g.title}</strong>
-                    <span className="pv-group-status" data-ready={g.allReady || undefined}>
-                      {g.statusText}
-                    </span>
-                  </div>
-                </div>
-                <div className="pv-group-parts-col">
-                  {g.parts.map((part) => {
-                    const isSelected = detailOpen && selectedPartId === part.id;
-                    const missingText = missingPiecesText(part);
-                    const working = !workingUnavailable && part.working.length > 0;
-                    const workerTitle = workerNamesText(part);
-                    return (
-                      <button
-                        key={part.id}
-                        type="button"
-                        className="pv-part-row"
-                        data-pv-part-btn={part.id}
-                        data-testid={`pv-map-part-${part.id}`}
-                        data-ready={part.ready || undefined}
-                        data-working={working || undefined}
-                        data-working-unknown={workingUnavailable || undefined}
-                        aria-pressed={isSelected}
-                        aria-label={partAccessibleLabel(part, workingUnavailable)}
-                        onClick={() => {
-                          lastTriggerRef.current = part.id;
-                          onOpenPart(part.id);
-                        }}
-                      >
-                        <span
-                          className="pv-part-card"
-                          data-pv-part-card={part.id}
-                          data-ready={part.ready || undefined}
-                          data-working={working || undefined}
-                          data-working-unknown={workingUnavailable || undefined}
-                          data-selected={isSelected || undefined}
-                        >
-                          <PartThumbnail part={part} size="sm" light={light} workingUnavailable={workingUnavailable} />
-                          <span className="pv-part-name" title={part.title}>{part.title}</span>
-                          {working && (
-                            <span className="pv-map-worker-mark" title={workerTitle}>
-                              <img
-                                className="pv-worker-sprite pv-worker-sprite-sm"
-                                src={workerSpriteSrc(light)}
-                                alt={workerTitle}
-                                title={workerTitle}
-                                width={28}
-                                height={28}
-                                data-testid={`pv-map-worker-${part.id}`}
-                              />
-                              {part.working.length > 1 && (
-                                <span className="pv-worker-count" aria-hidden="true">
-                                  {part.working.length}
-                                </span>
-                              )}
-                            </span>
-                          )}
-                        </span>
-                        <span className="pv-part-meta">
-                          <PieceSquares part={part} />
-                          <span className="pv-part-status" data-ready={part.ready || undefined} title={missingText}>
-                            {missingText}
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </section>
-            ))}
-          </div>
-        </div>
+        ) : (
+          mapCanvas
+        )}
       </div>
+
+      {phone && (
+        <div className="pv-map-controls" data-pv-map-controls role="group" aria-label="Map zoom controls" data-testid="pv-map-controls">
+          <button
+            type="button"
+            className="pv-map-ctrl-btn"
+            data-testid="pv-map-zoom-out"
+            aria-label="Zoom out"
+            disabled={panZoom.readout.atMin}
+            onClick={panZoom.zoomOut}
+          >
+            −
+          </button>
+          <button
+            type="button"
+            className="pv-map-ctrl-btn pv-map-ctrl-fit"
+            data-testid="pv-map-fit"
+            aria-label={panZoom.readout.atFit ? "Full view (showing whole map)" : `Full view (currently ${panZoom.readout.pct}%)`}
+            aria-pressed={panZoom.readout.atFit}
+            onClick={panZoom.resetFit}
+          >
+            Full view
+          </button>
+          <button
+            type="button"
+            className="pv-map-ctrl-btn"
+            data-testid="pv-map-zoom-in"
+            aria-label="Zoom in"
+            disabled={panZoom.readout.atMax}
+            onClick={panZoom.zoomIn}
+          >
+            +
+          </button>
+        </div>
+      )}
 
       {selectedPart && (
         <>
@@ -835,17 +1556,33 @@ export function PromiseDonutView({
   workingUnavailable = false,
   selectedPartId,
   onSelectPart,
+  phone = false,
+  detailOpen = false,
+  onOpenPart,
+  onCloseDetail,
+  otherPromises,
+  onPickPromise,
 }: {
   promise: TimelinePromise;
   light: boolean;
   workingUnavailable?: boolean;
   selectedPartId: string | null;
   onSelectPart: (partId: string) => void;
+  phone?: boolean;
+  detailOpen?: boolean;
+  onOpenPart?: (partId: string) => void;
+  onCloseDetail?: () => void;
+  otherPromises?: readonly TimelinePromise[];
+  onPickPromise?: (id: string) => void;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const detailRef = useRef<HTMLElement | null>(null);
+  const sheetRef = useRef<HTMLElement | null>(null);
+  const sheetCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lastTriggerRef = useRef<string | null>(null);
+  const wasSheetOpenRef = useRef(false);
   const { ready, total } = countReadyParts(promise.parts);
-  const useListLabels = donutUsesListLabels(promise.parts.length);
+  const useListLabels = phone || donutUsesListLabels(promise.parts.length);
   const slices = useMemo(
     () =>
       buildDonutSlices(promise.parts, {
@@ -859,20 +1596,81 @@ export function PromiseDonutView({
     [promise.parts],
   );
   const openParts = useMemo(() => promise.parts.filter((p) => !p.ready), [promise.parts]);
-  const selectedPart =
-    (selectedPartId ? promise.parts.find((p) => p.id === selectedPartId) : null) ??
-    promise.parts[0] ??
-    null;
+  const exactSelectedPart = selectedPartId
+    ? promise.parts.find((p) => p.id === selectedPartId) ?? null
+    : null;
+  const selectedPart = exactSelectedPart ?? promise.parts[0] ?? null;
   const donutDetailScrollMore = useScrollMore(
     detailRef,
     `${selectedPart?.id ?? ""}:${selectedPart?.pieces.length ?? 0}:${selectedPart?.working.length ?? 0}:${selectedPart?.lastChange?.commit ?? ""}:${openParts.length}:${workingUnavailable}`,
   );
+  const sheetPart = phone && detailOpen ? exactSelectedPart : null;
+  const sheetScrollMore = useScrollMore(
+    sheetRef,
+    sheetPart
+      ? `${sheetPart.id}:${sheetPart.pieces.length}:${sheetPart.working.length}:${sheetPart.lastChange?.commit ?? ""}:${workingUnavailable}`
+      : "closed",
+  );
 
   const spriteSize = promise.parts.length > 24 ? 22 : 40;
 
-  // U4: On phone/narrow stacked layout, tapping a part brings its detail into view.
-  const handlePickPart = (partId: string) => {
+  const restoreDonutFocus = () => {
+    const id = lastTriggerRef.current;
+    if (id) {
+      window.requestAnimationFrame(() => {
+        wrapRef.current?.querySelector<HTMLButtonElement>(`[data-pv-donut-trigger="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+      });
+    }
+  };
+
+  const handleCloseSheet = () => {
+    onCloseDetail?.();
+    restoreDonutFocus();
+  };
+
+  useEffect(() => {
+    const isOpen = Boolean(sheetPart);
+    if (isOpen && !wasSheetOpenRef.current) {
+      window.requestAnimationFrame(() => {
+        if (sheetCloseBtnRef.current) sheetCloseBtnRef.current.focus();
+        else sheetRef.current?.focus();
+      });
+    }
+    wasSheetOpenRef.current = isOpen;
+  }, [sheetPart]);
+
+  useEffect(() => {
+    if (!sheetPart) return;
+    const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+      onCloseDetail?.();
+      restoreDonutFocus();
+    };
+    document.addEventListener("keydown", onDocKeyDown);
+    return () => document.removeEventListener("keydown", onDocKeyDown);
+  }, [sheetPart, onCloseDetail]);
+
+  // Keep background scroll region inert while phone detail sheet covers it.
+  useLayoutEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    el.inert = Boolean(sheetPart);
+    return () => { el.inert = false; };
+  }, [sheetPart]);
+
+  // U4: On phone/narrow stacked layout, tapping a part opens the detail sheet (in phone mode) or brings detail into view.
+  const handlePickPart = (partId: string, openSheet = false) => {
+    lastTriggerRef.current = partId;
+    if (phone && openSheet && onOpenPart) {
+      onOpenPart(partId);
+      return;
+    }
     onSelectPart(partId);
+    if (phone) return;
     const isNarrow =
       (typeof window !== "undefined" && window.matchMedia?.("(max-width: 740px)").matches) ||
       (wrapRef.current?.clientWidth ?? 9999) <= 740;
@@ -888,6 +1686,196 @@ export function PromiseDonutView({
       });
     }
   };
+
+  if (phone) {
+    const selDone = selectedPart ? countDonePieces(selectedPart.pieces) : { done: 0, total: 0 };
+    const selWorking = selectedPart && !workingUnavailable && selectedPart.working.length > 0;
+    return (
+      <div className="pv-phone-donut-shell" data-testid="pv-donut-view" data-label-layout="list">
+        <div className="pv-donut-wrap pv-phone-donut-scroll" ref={wrapRef} data-testid="pv-phone-donut-scroll">
+          <div className="pv-donut-header">
+            <span className="pv-eyebrow">The promise</span>
+            <h1 className="pv-donut-title">{promise.title}</h1>
+          </div>
+
+          <div className="pv-donut-stage">
+            <div className="pv-donut-box pv-phone-donut-box" data-list-labels="true">
+              <svg
+                className="pv-donut-svg"
+                viewBox={`${DONUT_CX - 180} ${DONUT_CY - 180} 360 360`}
+                role="presentation"
+              >
+                {slices.map((s) => {
+                  const isSelected = selectedPart?.id === s.part.id;
+                  const working = !workingUnavailable && s.part.working.length > 0;
+                  const workerTitle = workerNamesText(s.part);
+                  return (
+                    <g
+                      key={s.part.id}
+                      className="pv-slice"
+                      data-testid={`pv-donut-slice-${s.part.id}`}
+                      data-ready={s.part.ready || undefined}
+                      data-selected={isSelected || undefined}
+                      data-working={working || undefined}
+                      data-working-unknown={workingUnavailable || undefined}
+                      onClick={() => handlePickPart(s.part.id, true)}
+                    >
+                      <title>{s.part.ready ? `${s.part.title} — Ready to check` : `${s.part.title} — ${missingPiecesText(s.part)}`}</title>
+                      <path className="pv-slice-track" d={s.outerPath} />
+                      {s.fillPath && <path className="pv-slice-fill" d={s.fillPath} />}
+                      <path className="pv-slice-edge" d={s.outerPath} />
+                      {working && (
+                        <image
+                          className="pv-slice-sprite"
+                          href={workerSpriteSrc(light)}
+                          x={s.spriteX - spriteSize / 2}
+                          y={s.spriteY - spriteSize / 2 - 2}
+                          width={spriteSize}
+                          height={spriteSize}
+                          aria-label={workerTitle}
+                          data-testid={`pv-donut-worker-${s.part.id}`}
+                        >
+                          <title>{workerTitle}</title>
+                        </image>
+                      )}
+                    </g>
+                  );
+                })}
+              </svg>
+              <div className="pv-donut-center" data-testid="pv-donut-center" aria-live="polite">
+                <span className="mock-px-kpi pv-kpi-big">{ready} of {total}</span>
+                <span className="pv-kpi-sub">parts ready<br />to check</span>
+              </div>
+            </div>
+          </div>
+
+          {selectedPart ? (
+            <section
+              className="pv-phone-preview-card"
+              data-ready={selectedPart.ready || undefined}
+              data-working={selWorking || undefined}
+              aria-label={`Preview of ${selectedPart.title}`}
+              data-testid="pv-phone-preview-card"
+            >
+              <div className="pv-phone-preview-head">
+                <div className="pv-phone-preview-meta">
+                  <h2 className="mock-px pv-phone-preview-title">{selectedPart.title}</h2>
+                  <p className="pv-phone-preview-status" data-ready={selectedPart.ready || undefined}>
+                    {selectedPart.ready
+                      ? "Ready to check"
+                      : selDone.total > 0
+                        ? `${selDone.done} of ${selDone.total} pieces done`
+                        : "Not ready yet"}
+                    {selWorking && (
+                      <span className="pv-phone-preview-worker">
+                        {" · "}
+                        <img
+                          className="pv-worker-sprite pv-worker-sprite-inline"
+                          src={workerSpriteSrc(light)}
+                          alt=""
+                          width={16}
+                          height={16}
+                        />
+                        {" "}
+                        {selectedPart.working.map((w) => w.title).join(", ")}
+                      </span>
+                    )}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="pv-phone-open-btn"
+                  data-pv-donut-trigger={selectedPart.id}
+                  data-testid="pv-phone-open-pieces"
+                  onClick={() => handlePickPart(selectedPart.id, true)}
+                >
+                  Pieces
+                </button>
+              </div>
+              <SegmentedProgressBar part={selectedPart} />
+              <div className="pv-detail-media pv-phone-preview-media" data-ready={selectedPart.ready || undefined}>
+                <PartThumbnail part={selectedPart} size="lg" light={light} workingUnavailable={workingUnavailable} />
+              </div>
+            </section>
+          ) : (
+            <p className="pv-detail-empty">No parts listed for this promise.</p>
+          )}
+
+          {slices.length > 0 && (
+            <nav className="pv-phone-parts-grid" aria-label={`Parts of ${promise.title}`} data-testid="pv-donut-part-list">
+              <div className="pv-phone-parts-head">
+                <span>All parts ({slices.length})</span>
+                {openParts.length > 0 && <span className="pv-phone-open-count">{openParts.length} open</span>}
+              </div>
+              <div className="pv-phone-parts-cards">
+                {slices.map((s) => {
+                  const isSelected = selectedPart?.id === s.part.id;
+                  const working = !workingUnavailable && s.part.working.length > 0;
+                  const { done, total: pieceTotal } = countDonePieces(s.part.pieces);
+                  return (
+                    <button
+                      key={s.part.id}
+                      type="button"
+                      className="pv-phone-part-chip"
+                      data-pv-donut-trigger={s.part.id}
+                      data-testid={`pv-donut-label-${s.part.id}`}
+                      data-ready={s.part.ready || undefined}
+                      data-working={working || undefined}
+                      data-selected={isSelected || undefined}
+                      aria-pressed={isSelected}
+                      aria-label={partAccessibleLabel(s.part, workingUnavailable)}
+                      onClick={() => handlePickPart(s.part.id, true)}
+                    >
+                      <span className="pv-phone-chip-top">
+                        <span className="pv-state-glyph" aria-hidden="true">{s.part.ready ? "✓" : "○"}</span>
+                        {working && <span className="pv-work-dot" aria-hidden="true" />}
+                        <span className="pv-phone-chip-name">{s.part.title}</span>
+                        {pieceTotal > 0 && <span className="pv-phone-chip-ratio">{done}/{pieceTotal}</span>}
+                      </span>
+                      <SegmentedProgressBar part={s.part} />
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
+          )}
+
+          {otherPromises && otherPromises.length > 0 && onPickPromise && (
+            <OtherPromisesBar promises={otherPromises} onPick={onPickPromise} />
+          )}
+        </div>
+
+        {sheetPart && (
+          <>
+            <div
+              className="pv-map-backdrop pv-phone-sheet-backdrop"
+              data-testid="pv-donut-backdrop"
+              aria-hidden="true"
+              onClick={handleCloseSheet}
+            />
+            <aside
+              ref={sheetRef}
+              tabIndex={-1}
+              className="pv-map-drawer pv-phone-sheet"
+              role="region"
+              aria-labelledby="pv-donut-detail-heading"
+              data-testid="pv-donut-drawer"
+            >
+              <PromisePartDetail
+                part={sheetPart}
+                light={light}
+                workingUnavailable={workingUnavailable}
+                onClose={handleCloseSheet}
+                headingId="pv-donut-detail-heading"
+                closeButtonRef={sheetCloseBtnRef}
+              />
+              {sheetScrollMore && <ScrollCue testId="pv-donut-drawer-more" />}
+            </aside>
+          </>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -1086,6 +2074,9 @@ export function PromiseDonutView({
   );
 }
 
+const PV_SHEET_HISTORY_KEY = "__vsPvPartSheet";
+let pvSheetHistorySeq = 0;
+
 export function TimelinePromiseView({
   promises,
   mode,
@@ -1098,18 +2089,20 @@ export function TimelinePromiseView({
   gitStatus = null,
   updatedAtMs = null,
   onRetry,
+  phone = false,
 }: {
   promises: readonly TimelinePromise[];
   mode: "map" | "donut";
   onModeChange: (next: TimelinePromiseViewMode) => void;
   projectName: string;
-  onAskOverlord: () => void;
+  onAskOverlord?: () => void;
   loading: boolean;
   error: string | null;
   workingUnavailable?: boolean;
   gitStatus?: PromiseGitStatus | null;
   updatedAtMs?: number | null;
   onRetry: () => void;
+  phone?: boolean;
 }) {
   const light = useThemeLight();
   const [activePromiseId, setActivePromiseId] = useState<string | null>(() => promises[0]?.id ?? null);
@@ -1121,6 +2114,7 @@ export function TimelinePromiseView({
     defaultSelectedPartId(activePromise),
   );
   const [mapDetailOpen, setMapDetailOpen] = useState(false);
+  const [donutDetailOpen, setDonutDetailOpen] = useState(false);
 
   // Sync active promise when list changes or first loads.
   useEffect(() => {
@@ -1128,6 +2122,7 @@ export function TimelinePromiseView({
       setActivePromiseId(null);
       setSelectedPartId(null);
       setMapDetailOpen(false);
+      setDonutDetailOpen(false);
       return;
     }
     if (!activePromiseId || !promises.some((p) => p.id === activePromiseId)) {
@@ -1135,21 +2130,105 @@ export function TimelinePromiseView({
       setActivePromiseId(next.id);
       setSelectedPartId(defaultSelectedPartId(next));
       setMapDetailOpen(false);
+      setDonutDetailOpen(false);
     }
   }, [promises, activePromiseId]);
 
-  // Close the Map drawer when leaving Map so returning from Donut shows an interactive map.
+  // Close the Map/Donut detail sheet when switching modes.
   useEffect(() => {
     if (mode !== "map") setMapDetailOpen(false);
+    if (mode !== "donut") setDonutDetailOpen(false);
   }, [mode]);
 
-  // Keep selectedPartId valid when activePromise parts update.
+  // Keep selectedPartId valid when activePromise parts update; close open sheets when their part disappears.
   useEffect(() => {
     if (!activePromise) return;
     if (!selectedPartId || !activePromise.parts.some((p) => p.id === selectedPartId)) {
       setSelectedPartId(defaultSelectedPartId(activePromise));
+      setMapDetailOpen(false);
+      setDonutDetailOpen(false);
     }
   }, [activePromise, selectedPartId]);
+
+  const selectedPartPresent = Boolean(
+    activePromise && selectedPartId && activePromise.parts.some((p) => p.id === selectedPartId),
+  );
+  const effectiveMapDetailOpen = mapDetailOpen && selectedPartPresent;
+  const effectiveDonutDetailOpen = donutDetailOpen && selectedPartPresent;
+  const phoneSheetOpen =
+    phone &&
+    Boolean(activePromise) &&
+    ((mode === "map" && effectiveMapDetailOpen) || (mode === "donut" && effectiveDonutDetailOpen));
+
+  const pushedSheetTokenRef = useRef<string | null>(null);
+  const pendingSheetBackRef = useRef(false);
+  const latestPhoneSheetOpenRef = useRef(phoneSheetOpen);
+  latestPhoneSheetOpenRef.current = phoneSheetOpen;
+
+  const pushSheetHistory = useCallback(() => {
+    if (typeof window === "undefined" || pushedSheetTokenRef.current || pendingSheetBackRef.current) return;
+    pvSheetHistorySeq += 1;
+    const token = `pv-${Date.now()}-${pvSheetHistorySeq}`;
+    const baseState = window.history.state && typeof window.history.state === "object" ? window.history.state : {};
+    try {
+      window.history.pushState({ ...baseState, [PV_SHEET_HISTORY_KEY]: token }, "", window.location.href);
+      pushedSheetTokenRef.current = token;
+    } catch {
+      pushedSheetTokenRef.current = null;
+    }
+  }, []);
+
+  const unwindSheetHistory = useCallback(() => {
+    const token = pushedSheetTokenRef.current;
+    if (!token) return;
+    pushedSheetTokenRef.current = null;
+    if (typeof window === "undefined") return;
+    const st = window.history.state;
+    if (st && typeof st === "object" && (st as Record<string, unknown>)[PV_SHEET_HISTORY_KEY] === token) {
+      pendingSheetBackRef.current = true;
+      window.history.back();
+    }
+  }, []);
+
+  // Android system Back closes an open phone part sheet without leaving the Timeline.
+  useEffect(() => {
+    if (!phone) return;
+    const onPopState = () => {
+      if (pendingSheetBackRef.current) {
+        pendingSheetBackRef.current = false;
+        if (latestPhoneSheetOpenRef.current && !pushedSheetTokenRef.current) {
+          pushSheetHistory();
+        }
+        return;
+      }
+      const token = pushedSheetTokenRef.current;
+      if (!token) return;
+      const st = window.history.state;
+      const stillOnSheetEntry =
+        Boolean(st && typeof st === "object" && (st as Record<string, unknown>)[PV_SHEET_HISTORY_KEY] === token);
+      if (!stillOnSheetEntry) {
+        pushedSheetTokenRef.current = null;
+        setMapDetailOpen(false);
+        setDonutDetailOpen(false);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      pendingSheetBackRef.current = false;
+      unwindSheetHistory();
+    };
+  }, [phone, pushSheetHistory, unwindSheetHistory]);
+
+  // Keep phone history balanced when a sheet opens or closes via button, Escape, mode switch, or refresh.
+  useEffect(() => {
+    if (!phone) return;
+    if (phoneSheetOpen) {
+      pushSheetHistory();
+    } else {
+      unwindSheetHistory();
+    }
+  }, [phone, phoneSheetOpen, pushSheetHistory, unwindSheetHistory]);
 
   const handlePickPromise = (id: string) => {
     const next = promises.find((p) => p.id === id);
@@ -1157,6 +2236,7 @@ export function TimelinePromiseView({
     setActivePromiseId(next.id);
     setSelectedPartId(defaultSelectedPartId(next));
     setMapDetailOpen(false);
+    setDonutDetailOpen(false);
   };
 
   const others = activePromise ? otherPromisesOf(promises, activePromise.id) : [];
@@ -1183,7 +2263,140 @@ export function TimelinePromiseView({
   const refreshNarrowText = updatedLabel ? `Older data · ${updatedLabel}` : "Older data";
   const refreshFullText = `Could not load fresh data — showing older data${updatedLabel ? ` from ${updatedLabel}` : ""}.`;
   const refreshTitle = `Could not load fresh data — showing older data${updatedFullLabel ? ` from ${updatedFullLabel}` : updatedLabel ? ` from ${updatedLabel}` : ""}.`;
-  const ownsMapEscape = Boolean(activePromise) && mode === "map" && mapDetailOpen;
+  const ownsMapEscape = Boolean(activePromise) && mode === "map" && effectiveMapDetailOpen;
+  const ownsDonutEscape = Boolean(activePromise) && phone && mode === "donut" && effectiveDonutDetailOpen;
+
+  if (phone) {
+    return (
+      <section
+        className="pv-win pv-phone"
+        data-testid="promise-view"
+        data-mode={mode}
+        data-phone="true"
+        data-owns-escape={ownsMapEscape || ownsDonutEscape ? "detail" : undefined}
+        aria-label="Timeline promises"
+      >
+        <div className="pv-phone-bar">
+          <PromiseViewSwitch mode={mode} onChange={onModeChange} modes={["map", "donut"]} />
+          {promises.length > 1 && activePromise ? (
+            <label className="pv-phone-promise-picker">
+              <span className="pv-sr-only">Choose promise</span>
+              <select
+                className="pv-phone-promise-select"
+                data-testid="pv-phone-promise-select"
+                aria-label="Choose promise"
+                value={activePromise.id}
+                onChange={(e) => handlePickPromise(e.target.value)}
+              >
+                {promises.map((p) => {
+                  const { ready, total } = countReadyParts(p.parts);
+                  return (
+                    <option key={p.id} value={p.id}>
+                      {p.title} ({ready} of {total})
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+          ) : (
+            onAskOverlord && (
+              <button type="button" className="pv-phone-ask-btn" onClick={onAskOverlord}>
+                Ask Overlord
+              </button>
+            )
+          )}
+        </div>
+
+        {(refreshFailed || workingUnavailable || changesStale) && (
+          <div className="pv-phone-notices">
+            {workingUnavailable && (
+              <span className="pv-workers-unavailable" data-testid="pv-workers-unavailable" role="status">
+                Could not load who is working
+              </span>
+            )}
+            {refreshFailed ? (
+              <div className="pv-refresh-notice pv-phone-refresh-notice" role="alert" data-testid="pv-refresh-error" data-stale="true">
+                <span className="pv-refresh-notice-text">{refreshNarrowText}</span>
+                <button type="button" className="pv-phone-inline-retry" onClick={onRetry}>
+                  Retry
+                </button>
+              </div>
+            ) : changesStale ? (
+              <span className="pv-updated-at pv-changes-as-of" data-testid="pv-changes-as-of" data-stale="true" role="status">
+                {changesAsOfText}
+              </span>
+            ) : null}
+          </div>
+        )}
+
+        {error && !activePromise && (
+          <div className="pv-state-box pv-state-error" role="alert" data-testid="pv-error">
+            <p>{error}</p>
+            <button type="button" className="pv-retry-btn" onClick={onRetry}>
+              Retry
+            </button>
+          </div>
+        )}
+
+        {!error && loading && !activePromise && (
+          <div className="pv-state-box" role="status" data-testid="pv-loading">
+            <p>Loading timeline…</p>
+          </div>
+        )}
+
+        {!error && !loading && !activePromise && (
+          <div className="pv-state-box" role="status" data-testid="pv-empty">
+            <p>No promises yet for this project.</p>
+            <p className="pv-state-hint">Promises show up here once a plan is added.</p>
+            <button type="button" className="pv-retry-btn" onClick={onRetry}>
+              Refresh
+            </button>
+          </div>
+        )}
+
+        {activePromise && (
+          <div className="pv-phone-stage">
+            {mode === "map" ? (
+              <PromiseMapView
+                promise={activePromise}
+                light={light}
+                workingUnavailable={workingUnavailable}
+                selectedPartId={selectedPartId}
+                detailOpen={effectiveMapDetailOpen}
+                phone
+                onOpenPart={(id) => {
+                  if (effectiveMapDetailOpen && selectedPartId === id) {
+                    setMapDetailOpen(false);
+                  } else {
+                    setSelectedPartId(id);
+                    setMapDetailOpen(true);
+                  }
+                }}
+                onCloseDetail={() => setMapDetailOpen(false)}
+              />
+            ) : (
+              <PromiseDonutView
+                promise={activePromise}
+                light={light}
+                workingUnavailable={workingUnavailable}
+                selectedPartId={selectedPartId}
+                phone
+                detailOpen={effectiveDonutDetailOpen}
+                onSelectPart={(id) => setSelectedPartId(id)}
+                onOpenPart={(id) => {
+                  setSelectedPartId(id);
+                  setDonutDetailOpen(true);
+                }}
+                onCloseDetail={() => setDonutDetailOpen(false)}
+                otherPromises={others}
+                onPickPromise={handlePickPromise}
+              />
+            )}
+          </div>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section
@@ -1286,9 +2499,9 @@ export function TimelinePromiseView({
                 light={light}
                 workingUnavailable={workingUnavailable}
                 selectedPartId={selectedPartId}
-                detailOpen={mapDetailOpen}
+                detailOpen={effectiveMapDetailOpen}
                 onOpenPart={(id) => {
-                  if (mapDetailOpen && selectedPartId === id) {
+                  if (effectiveMapDetailOpen && selectedPartId === id) {
                     setMapDetailOpen(false);
                   } else {
                     setSelectedPartId(id);
