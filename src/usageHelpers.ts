@@ -1155,9 +1155,113 @@ export function laneRoleRows(l: LeadLongTurns | undefined, squad: string | null)
 }
 
 /** usa-48: quota alert banner. Active alerts come from usage payload `quotaAlerts` (usa-47). */
-export type QuotaAlert = { provider: string; window: string; usedPct: number; resetsAt: string | null; firedAt?: string };
+export type QuotaAlert = {
+  provider: string;
+  window: string;
+  usedPct: number;
+  resetsAt: string | null;
+  firedAt?: string;
+  level?: string;
+  status?: string;
+  blocked?: boolean;
+  capped?: boolean;
+};
+export type TripwireAlert = {
+  key: string;
+  kind: string;
+  text: string;
+  firedAt?: string;
+  provider?: string;
+  window?: string;
+  resetsAt?: string | null;
+  level?: string;
+  status?: string;
+  blocked?: boolean;
+  capped?: boolean;
+};
+export type QuotaAlertLevel = "warning" | "stopped";
 export const QUOTA_DISMISS_KEY = "vs.quotaAlert.dismissed";
+export const PHONE_QUOTA_DISMISS_KEY = "vs.phoneQuotaAlert.dismissed";
+export const PHONE_QUOTA_DISMISS_TTL_MS = 24 * 60 * 60_000;
+export type PhoneQuotaDismissals = Record<string, number>;
 export const quotaAlertKey = (a: Pick<QuotaAlert, "provider" | "window" | "resetsAt">): string => `${a.provider}|${a.window}|${a.resetsAt ?? ""}`;
+const isStoppedToken = (v: unknown): boolean => {
+  const s = typeof v === "string" ? v.toLowerCase() : "";
+  return s === "blocked" || s === "capped" || s === "stopped";
+};
+/** Level for phone UI/dismissal: `stopped` only when work hit a hard cap/block; everything else is a non-blocking `warning`. */
+export function quotaAlertLevel(a: Pick<QuotaAlert, "usedPct" | "level" | "status" | "blocked" | "capped">): QuotaAlertLevel {
+  if (a.blocked === true || a.capped === true || isStoppedToken(a.level) || isStoppedToken(a.status)) return "stopped";
+  return a.usedPct >= 100 ? "stopped" : "warning";
+}
+export function tripwireAlertLevel(w: Pick<TripwireAlert, "kind" | "level" | "status" | "blocked" | "capped">): QuotaAlertLevel {
+  if (w.blocked === true || w.capped === true || isStoppedToken(w.level) || isStoppedToken(w.status) || isStoppedToken(w.kind)) return "stopped";
+  return "warning";
+}
+/** Phone dismiss key: provider/window/level only (no %, rate, or timestamp), so percentage updates don't bring a dismissed alert back, while warning -> stopped or a new provider does. */
+export function phoneQuotaDismissKey(a: Pick<QuotaAlert, "provider" | "window" | "usedPct" | "level" | "status" | "blocked" | "capped">): string {
+  return `${a.provider}|${a.window}|${quotaAlertLevel(a)}`;
+}
+/** Phone dismiss key for tripwires: burn keys drop resetsAt/numbers -> provider|window|level; wow keys drop week -> wow|metric|level. */
+export function phoneTripwireDismissKey(w: TripwireAlert): string {
+  const level = tripwireAlertLevel(w);
+  if (typeof w.provider === "string" && w.provider && typeof w.window === "string" && w.window) {
+    return `${w.provider}|${w.window}|${level}`;
+  }
+  const parts = w.key.split("|");
+  if (w.kind === "burn" && parts.length >= 4 && parts[0] && parts[1]) {
+    return `${parts[0]}|${parts[1]}|${level}`;
+  }
+  if (w.kind === "wow" && parts.length >= 3 && parts[0] === "wow" && parts[2]) {
+    return `wow|${parts[2]}|${level}`;
+  }
+  const stable = w.key.replace(/\d+(?:\.\d+)?%?(?:\/hr)?/g, "").replace(/\s+/g, " ").trim();
+  return `trip|${w.kind}|${stable}|${level}`;
+}
+/** Extract resetsAt from a tripwire alert or its `provider|window|resetsAt|burn` server key. */
+export function tripwireResetsAt(w: Pick<TripwireAlert, "kind" | "key" | "resetsAt">): string | null {
+  if (typeof w.resetsAt === "string" && w.resetsAt) return w.resetsAt;
+  if (w.kind === "burn") {
+    const parts = w.key.split("|");
+    if (parts.length >= 4 && parts[2] && Number.isFinite(Date.parse(parts[2]))) return parts[2];
+  }
+  return null;
+}
+/** Phone dismissal expiry: until window reset when known & future, otherwise 24h. */
+export function phoneDismissExpiry(resetsAt: string | null | undefined, now: number): number {
+  const t = resetsAt ? Date.parse(resetsAt) : NaN;
+  return Number.isFinite(t) && t > now ? t : now + PHONE_QUOTA_DISMISS_TTL_MS;
+}
+/** Drop expired or malformed phone dismissal entries. */
+export function prunePhoneDismissed(map: unknown, now: number): PhoneQuotaDismissals {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return {};
+  const out: PhoneQuotaDismissals = {};
+  for (const [k, v] of Object.entries(map as Record<string, unknown>)) {
+    if (typeof k === "string" && typeof v === "number" && Number.isFinite(v) && v > now) out[k] = v;
+  }
+  return out;
+}
+/** Active alerts on the phone minus phone-dismissed (keyed on provider|window|level) minus expired/malformed. */
+export function visiblePhoneQuotaAlerts(alerts: unknown, dismissed: PhoneQuotaDismissals, now: number): QuotaAlert[] {
+  return visibleQuotaAlerts(alerts, [], now).filter((a) => {
+    const exp = dismissed[phoneQuotaDismissKey(a)];
+    return !(typeof exp === "number" && exp > now);
+  });
+}
+/** Active tripwire alerts on the phone minus phone-dismissed minus expired/malformed. */
+export function visiblePhoneTripwireAlerts(tripwires: unknown, dismissed: PhoneQuotaDismissals, now: number): TripwireAlert[] {
+  if (!Array.isArray(tripwires)) return [];
+  return tripwires.filter((w): w is TripwireAlert => {
+    if (!w || typeof w.key !== "string" || typeof w.text !== "string") return false;
+    const resetsAt = tripwireResetsAt(w);
+    if (resetsAt) {
+      const t = Date.parse(resetsAt);
+      if (Number.isFinite(t) && t <= now) return false;
+    }
+    const exp = dismissed[phoneTripwireDismissKey(w)];
+    return !(typeof exp === "number" && exp > now);
+  });
+}
 /** Active alerts minus dismissed minus expired (resetsAt passed even if the payload is stale). Malformed rows are dropped. */
 export function visibleQuotaAlerts(alerts: unknown, dismissed: readonly string[], now: number): QuotaAlert[] {
   if (!Array.isArray(alerts)) return [];

@@ -6038,6 +6038,20 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 
 /* usa-57: phone Usage view (<=600px): full-screen, one-column limit cards, tables scroll inside their own box, no page-level sideways scroll */
 .phone-usage-btn { min-height: 44px; width: 100%; }
+.phone-usage-btn.has-quota-warn { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.phone-usage-warn-badge {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--st-attn, var(--amber));
+  background: var(--st-attn-bg, transparent);
+  color: var(--st-attn, var(--amber));
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+html[data-skin="final-mock"] .phone-usage-warn-badge { border-radius: 2px; }
 .phone-crunch-btn { min-height: 44px; width: 100%; display: flex; align-items: center; justify-content: flex-start; gap: 0; }
 .phone-crunch-btn .phone-crunch-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .phone-crunch-btn .phone-crunch-label { flex: 0 0 auto; white-space: pre; }
@@ -6592,6 +6606,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-health-word.warn { color: var(--amber); }
 .phone-health-word.bad { color: var(--hot-pink); }
 .phone-more {
+  position: relative;
   min-width: 44px;
   min-height: 44px;
   border: 1px solid var(--line);
@@ -6601,6 +6616,28 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   font-size: 22px;
   line-height: 1;
 }
+.phone-more-warn-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  border: 1px solid var(--st-attn, var(--amber));
+  background: var(--panel, #120d22);
+  color: var(--st-attn, var(--amber));
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
 .phone-bug-slot { display: inline-flex; align-items: center; }
 .phone-squad-menu, .phone-drawer {
   position: absolute;

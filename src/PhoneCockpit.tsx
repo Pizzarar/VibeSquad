@@ -23,6 +23,7 @@ import { setPref, usePref } from "./prefs";
 import { setBoringLandedGen, setBoringShownAgent } from "./pinFocus";
 import { resolveTabKind } from "./panes";
 import { isAndroidUserAgent } from "./remoteSession";
+import { usePhoneQuotaWarnings } from "./phoneQuotaStore";
 import {
   defaultSurface,
   effectiveSurface,
@@ -404,6 +405,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const workerFromDecideRef = useRef(false);
   workerFromDecideRef.current = workerFromDecide;
   const [menu, setMenu] = useState(false);
+  const quotaWarningCount = usePhoneQuotaWarnings();
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   usePhoneBackLayer(menu, () => {
     setMenu(false);
@@ -1114,8 +1116,21 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           setSquadMenu(false);
           onSettings();
         }}>Settings</button>}
-        <button ref={moreBtnRef} type="button" className={`phone-more${menu ? " is-open" : ""}`} data-testid="phone-more" aria-label="More" aria-expanded={menu} onClick={() => setMenu((v) => !v)}>
+        <button
+          ref={moreBtnRef}
+          type="button"
+          className={`phone-more${menu ? " is-open" : ""}${quotaWarningCount > 0 ? " has-quota-warn" : ""}`}
+          data-testid="phone-more"
+          aria-label={quotaWarningCount > 0 ? `More (${quotaWarningCount} usage warning${quotaWarningCount === 1 ? "" : "s"})` : "More"}
+          aria-expanded={menu}
+          onClick={() => setMenu((v) => !v)}
+        >
           ⋯
+          {quotaWarningCount > 0 && (
+            <span className="phone-more-warn-badge" data-testid="phone-more-warn-badge" aria-hidden="true">
+              ⚠{quotaWarningCount}
+            </span>
+          )}
         </button>
       </header>
       {squadMenu && (
@@ -1204,7 +1219,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           {view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="phone" />}
           <button
             type="button"
-            className="btn ghost phone-usage-btn"
+            className={`btn ghost phone-usage-btn${quotaWarningCount > 0 ? " has-quota-warn" : ""}`}
             data-testid="phone-usage-btn"
             onClick={() => {
               navigateFromPhoneLayers((replace) => {
@@ -1213,7 +1228,12 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               });
             }}
           >
-            Usage · quota &amp; stats
+            <span>Usage · quota &amp; stats</span>
+            {quotaWarningCount > 0 && (
+              <span className="phone-usage-warn-badge" data-testid="phone-usage-warn-badge">
+                ⚠ {quotaWarningCount}
+              </span>
+            )}
           </button>
           {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => navigateFromPhoneLayers((replace) => { setMenu(false); onConference({ replace }); })}>Conference</button>}
           {shellV2 && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot")}>RiffBot</button>}

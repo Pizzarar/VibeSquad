@@ -539,7 +539,21 @@ test("leadLongTurnRows: waiting row (4 rows) and older server without waiting re
   assert.deepEqual([old[1].key, old[1].turns, old[1].costUsd, old[1].pct], ["waiting", 0, 0, 0]);
 });
 
-import { pruneDismissed, quotaAlertKey, quotaAlertText, visibleQuotaAlerts } from "../src/usageHelpers.ts";
+import {
+  pruneDismissed,
+  quotaAlertKey,
+  quotaAlertText,
+  visibleQuotaAlerts,
+  quotaAlertLevel,
+  tripwireAlertLevel,
+  phoneQuotaDismissKey,
+  phoneTripwireDismissKey,
+  phoneDismissExpiry,
+  prunePhoneDismissed,
+  visiblePhoneQuotaAlerts,
+  visiblePhoneTripwireAlerts,
+  PHONE_QUOTA_DISMISS_TTL_MS,
+} from "../src/usageHelpers.ts";
 test("quota alerts: selector drops dismissed, expired, malformed", () => {
   const now = Date.parse("2026-11-23T12:00:00Z");
   const a = { provider: "claude", window: "weekly", usedPct: 98, resetsAt: "2026-11-26T00:00:00Z" };
@@ -550,6 +564,44 @@ test("quota alerts: selector drops dismissed, expired, malformed", () => {
   assert.deepEqual(visibleQuotaAlerts(undefined, [], now), []);
   // new resetsAt = new window, dismissal does not carry over
   assert.equal(visibleQuotaAlerts([{ ...a, resetsAt: "2026-12-03T00:00:00Z" }], [quotaAlertKey(a)], now).length, 1);
+});
+test("phone quota alerts: keys ignore %, escalate warning -> stopped, expire at reset or 24h", () => {
+  const now = Date.parse("2026-11-23T12:00:00Z");
+  const resetsAt = "2026-11-24T00:00:00Z";
+  const warn = { provider: "claude", window: "5h", usedPct: 95, resetsAt };
+  const warnHigher = { provider: "claude", window: "5h", usedPct: 99, resetsAt: "2026-11-24T00:05:00Z" };
+  const stopped = { provider: "claude", window: "5h", usedPct: 100, resetsAt };
+  const blocked = { provider: "codex", window: "weekly", usedPct: 98, resetsAt: null, level: "blocked" };
+
+  assert.equal(quotaAlertLevel(warn), "warning");
+  assert.equal(quotaAlertLevel(stopped), "stopped");
+  assert.equal(quotaAlertLevel(blocked), "stopped");
+  assert.equal(phoneQuotaDismissKey(warn), "claude|5h|warning");
+  assert.equal(phoneQuotaDismissKey(warnHigher), "claude|5h|warning");
+  assert.equal(phoneQuotaDismissKey(stopped), "claude|5h|stopped");
+  assert.equal(phoneQuotaDismissKey(blocked), "codex|weekly|stopped");
+
+  const dismissed = { [phoneQuotaDismissKey(warn)]: phoneDismissExpiry(resetsAt, now) };
+  assert.equal(dismissed["claude|5h|warning"], Date.parse(resetsAt));
+  assert.equal(phoneDismissExpiry(null, now), now + PHONE_QUOTA_DISMISS_TTL_MS);
+  // % change keeps warning dismissed; escalation to stopped or new provider shows again
+  assert.deepEqual(visiblePhoneQuotaAlerts([warnHigher], dismissed, now), []);
+  assert.deepEqual(visiblePhoneQuotaAlerts([stopped], dismissed, now), [stopped]);
+  assert.deepEqual(visiblePhoneQuotaAlerts([blocked], dismissed, now), [blocked]);
+  // expired entry is pruned
+  assert.deepEqual(prunePhoneDismissed({ "claude|5h|warning": now - 1, "codex|weekly|stopped": now + 1000, bad: "x" }, now), { "codex|weekly|stopped": now + 1000 });
+
+  const burn1 = { key: `gemini|weekly|${resetsAt}|burn`, kind: "burn", text: "Gemini weekly burning fast: 7.7%/hr avg · 45% used" };
+  const burn2 = { key: `gemini|weekly|2026-11-25T00:00:00Z|burn`, kind: "burn", text: "Gemini weekly burning fast: 9.4%/hr avg · 62% used" };
+  const wow1 = { key: "wow|2026-W48|tokensPerUnit", kind: "wow", text: "Week over week: tokens per merged unit +49%" };
+  assert.equal(tripwireAlertLevel(burn1), "warning");
+  assert.equal(phoneTripwireDismissKey(burn1), "gemini|weekly|warning");
+  assert.equal(phoneTripwireDismissKey(burn2), "gemini|weekly|warning");
+  assert.equal(phoneTripwireDismissKey(wow1), "wow|tokensPerUnit|warning");
+  const tripDismissed = { [phoneTripwireDismissKey(burn1)]: phoneDismissExpiry(resetsAt, now) };
+  assert.deepEqual(visiblePhoneTripwireAlerts([burn2, wow1], tripDismissed, now), [wow1]);
+  // warning dismissed on gemini|weekly still allows stopped escalation on gemini|weekly
+  assert.equal(visiblePhoneQuotaAlerts([{ provider: "gemini", window: "weekly", usedPct: 100, resetsAt }], tripDismissed, now).length, 1);
 });
 test("quota alerts: text + prune", () => {
   const now = Date.parse("2026-11-23T12:00:00Z");
