@@ -31,6 +31,7 @@ Before proposing a workflow, check here; if covered, say "already covered by X".
 | Catch up on Squad state | "catch me up" | `cli/vs.mjs:503` (`vs log --since-me`) | @bug |
 | Handoff packet | "write a handoff" | `cli/vs.mjs:504` (`vs handoff --judgment-file <file>` or `--judgment -`; leads never hand-edit ~/.vibesquad files) | @bug |
 | Lane spec / tasks | "update the spec", "show tasks" | `cli/vs.mjs:510,511,512` (`vs spec`, `vs task list`) | @bug |
+| Timeline promises | "map promise parts", "tick promise piece", "why isn't timeline live" | `vs promise list \| import \| part \| piece \| piece-add` (`cli/vs.mjs`); `GET /__vibesquad/timeline-promises?team=<id>` (`server/timeline-promises.mjs`); [docs/promises/README.md](promises/README.md) | @hub |
 | Merge pins / lanes | "fold perfection-2 into perfection" | `cli/vs.mjs:509` (`vs pin merge`) | @hub |
 | Bugs chip (standing Bug lane) | "bugs chip" | docs/PLAN_PROJECT_CHIPS_WORKFLOWS.md:5-11 (Workflows chip dropped 11-09) | @ui |
 | Overlord spin-up | "spin up overlord" | docs/PLAN_OVERLORD_ROLE.md:26; docs/PLAN_HUB_SPINUP_1108.md:1 | @hub |

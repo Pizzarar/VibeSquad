@@ -43,7 +43,7 @@ import { prepareQuietHoursExemption } from "./quiet-hours.mjs";
 import { withKeepBuildingTeam, foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsRegistry, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateLeadTurnHandoff, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
-import { TIMELINE_PROMISES_PATH, isValidTeamId, listTimelinePromises } from "./timeline-promises.mjs";
+import { TIMELINE_PROMISES_PATH, isValidTeamId, listTimelinePromisesWithGit } from "./timeline-promises.mjs";
 import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
@@ -2540,7 +2540,13 @@ async function handleTimelinePromises(req, res, caller, rootDir, opts) {
   try {
     const backend = opts.backend ?? sharedRunnerBackend();
     const agents = await backend.listAgents().catch(() => []);
-    const promises = listTimelinePromises(team, { homeDir: opts.homeDir, agents });
+    const promises = await listTimelinePromisesWithGit(team, {
+      homeDir: opts.homeDir,
+      agents,
+      repoDir: opts.repoDir ?? rootDir,
+      ...(opts.gitFn ? { gitFn: opts.gitFn } : {}),
+      ...(opts.gitCache ? { gitCache: opts.gitCache } : {}),
+    });
     return sendFor(req, res, 200, { promises }, rootDir);
   } catch (error) {
     if (error?.code === "TIMELINE_PROMISES_CORRUPT") {

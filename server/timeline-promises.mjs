@@ -4,25 +4,51 @@
 // Contract (GET /__vibesquad/timeline-promises?team=<teamId>):
 //   { promises: Promise[] }
 //   Promise = { id, title, detail, order, groups: [{ id, title }], parts: Part[], updatedAt }
-//   Part    = { id, title, groupId, image: string|null, pieces: [{ id, text, done }], ready: boolean, working: [{ agentId, title }] }
+//   Part    = { id, title, groupId, image: string|null, features?: string[], paths?: string[],
+//               pieces: [{ id, text, done, evidence?: { kind: "merge"|"manual", commit?: string, at: string } }],
+//               ready: boolean, working: [{ agentId, title }],
+//               lastChange?: { at: string, commit: string, title: string } }
 //
-// `ready` and `working` are derived at read time and never stored on disk.
+// `ready`, `working`, and `lastChange` are derived at read time and never stored on disk.
+// Merge trailers (`Promise-Piece: <promiseId>/<partId>/<pieceId>`) on origin/master are applied at read time
+// without writing the store.
 // A corrupt store file throws TIMELINE_PROMISES_CORRUPT (status 500), never an empty list, and is never overwritten.
 
 import { lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { writeFileAtomic } from "./brief-write.mjs";
+import { normalizeFeatureText, resolveCanonicalFeature } from "./feature-aliases.mjs";
 import { withFileLockSync } from "./file-lock.mjs";
+import { gitExecOffLoop } from "./git-spawn.mjs";
 import { isLiveAgent } from "./identity.mjs";
 import { RUNNING } from "./restart-request.mjs";
+import { readRefSha } from "./stale-runtime.mjs";
 
 export const TIMELINE_PROMISES_PATH = "/__vibesquad/timeline-promises";
 export const TIMELINE_PROMISES_DIR = "timeline-promises";
+export const PROMISE_PIECE_TRAILER = "Promise-Piece";
+const GIT_ERROR_RETRY_MS = 30_000;
+const GIT_TIMEOUT_MS = 10_000;
+const GIT_MAX_BUFFER = 16 * 1024 * 1024;
 
 const TEAM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const SAFE_IMAGE_RE = /^\/ui\/promise\/[A-Za-z0-9._-]+$/;
+const SHA_RE = /^[0-9a-f]{7,64}$/i;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const DRIVE_PREFIX_RE = /^[a-z]:/i;
+const EVIDENCE_KINDS = new Set(["merge", "manual"]);
+
+const sharedGitCache = new Map();
+
+export function createTimelinePromisesGitCache() {
+  return new Map();
+}
+
+export function resetTimelinePromisesGitCache() {
+  sharedGitCache.clear();
+}
 
 function fail(code, message, status = 400) {
   return Object.assign(new Error(message), { code, status });
@@ -86,8 +112,87 @@ function normalizeImage(value, field, code, status) {
   return trimmed;
 }
 
+function normalizeFeatures(value, field, code = "INVALID_PROMISE", status = 400) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw fail(code, `${field} must be an array of non-empty strings`, status);
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < value.length; i++) {
+    const raw = value[i];
+    if (typeof raw !== "string" || !raw.trim()) {
+      throw fail(code, `${field}[${i}] must be a non-empty string`, status);
+    }
+    const trimmed = raw.trim();
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function normalizePaths(value, field, code = "INVALID_PROMISE", status = 400) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw fail(code, `${field} must be an array of relative path prefixes`, status);
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < value.length; i++) {
+    const raw = value[i];
+    if (typeof raw !== "string" || !raw.trim()) {
+      throw fail(code, `${field}[${i}] must be a non-empty relative path prefix`, status);
+    }
+    let normalized = raw.trim().replace(/\\/g, "/");
+    while (normalized.startsWith("./")) normalized = normalized.slice(2);
+    if (!normalized || normalized.startsWith("/") || DRIVE_PREFIX_RE.test(normalized) || normalized.includes("\0")) {
+      throw fail(code, `${field}[${i}] must be a relative repo path prefix`, status);
+    }
+    if (normalized.split("/").includes("..")) {
+      throw fail(code, `${field}[${i}] must not contain ".."`, status);
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function normalizeEvidence(value, field, code = "INVALID_PROMISE", status = 400) {
+  if (value === undefined || value === null) return null;
+  if (!isPlainObject(value)) throw fail(code, `${field} must be an object`, status);
+  const kind = typeof value.kind === "string" ? value.kind.trim() : "";
+  if (!EVIDENCE_KINDS.has(kind)) {
+    throw fail(code, `${field}.kind must be "merge" or "manual"`, status);
+  }
+  if (typeof value.at !== "string" || !value.at.trim() || !Number.isFinite(Date.parse(value.at.trim()))) {
+    throw fail(code, `${field}.at must be a valid timestamp string`, status);
+  }
+  const evidence = { kind, at: value.at.trim() };
+  if (value.commit !== undefined && value.commit !== null) {
+    if (typeof value.commit !== "string" || !SHA_RE.test(value.commit.trim())) {
+      throw fail(code, `${field}.commit must be a git commit SHA`, status);
+    }
+    evidence.commit = value.commit.trim().toLowerCase();
+  }
+  return evidence;
+}
+
+function pathSetKey(paths) {
+  if (!Array.isArray(paths) || !paths.length) return "";
+  return [...new Set(paths)].sort().join("\0");
+}
+
+function featureMatchKey(teamId, raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const canon = resolveCanonicalFeature(teamId, trimmed);
+  return normalizeFeatureText(canon ?? trimmed);
+}
+
 /**
- * Validate and normalize one stored promise. Strips derived fields (`ready`, `working`) so they are never persisted.
+ * Validate and normalize one stored promise. Strips derived fields (`ready`, `working`, `lastChange`) so they are never persisted.
  * When `allowStoredUpdatedAt` is true (reading from disk), preserves the stored `updatedAt` string.
  */
 export function validatePromiseRecord(raw, { code = "INVALID_PROMISE", status = 400, updatedAt = null, allowStoredUpdatedAt = false } = {}) {
@@ -127,6 +232,8 @@ export function validatePromiseRecord(raw, { code = "INVALID_PROMISE", status = 
     const groupId = requireNonEmptyString(p.groupId, `promise.parts[${pi}].groupId`, code, status);
     if (!groupIds.has(groupId)) throw fail(code, `promise.parts[${pi}].groupId "${groupId}" does not match any group`, status);
     const image = normalizeImage(p.image, `promise.parts[${pi}].image`, code, status);
+    const features = normalizeFeatures(p.features, `promise.parts[${pi}].features`, code, status);
+    const paths = normalizePaths(p.paths, `promise.parts[${pi}].paths`, code, status);
     if (!Array.isArray(p.pieces)) throw fail(code, `promise.parts[${pi}].pieces must be an array`, status);
     const pieceIds = new Set();
     const pieces = p.pieces.map((pc, pci) => {
@@ -137,9 +244,18 @@ export function validatePromiseRecord(raw, { code = "INVALID_PROMISE", status = 
       pieceIds.add(pcid);
       const text = requireNonEmptyString(pc.text, `promise.parts[${pi}].pieces[${pci}].text`, code, status);
       if (typeof pc.done !== "boolean") throw fail(code, `promise.parts[${pi}].pieces[${pci}].done must be a boolean`, status);
-      return { id: pcid, text, done: pc.done };
+      const evidence = normalizeEvidence(pc.evidence, `promise.parts[${pi}].pieces[${pci}].evidence`, code, status);
+      return { id: pcid, text, done: pc.done, ...(evidence ? { evidence } : {}) };
     });
-    return { id: pid, title: ptitle, groupId, image, pieces };
+    return {
+      id: pid,
+      title: ptitle,
+      groupId,
+      image,
+      ...(features.length ? { features } : {}),
+      ...(paths.length ? { paths } : {}),
+      pieces,
+    };
   });
 
   let storedUpdatedAt = updatedAt ?? new Date().toISOString();
@@ -192,12 +308,14 @@ export function readTimelinePromisesStore(teamId, opts = {}) {
 }
 
 /**
- * Index live running agents in `teamId` by their exact `labels.part` (`"<promiseId>/<partId>"`).
+ * Index live running agents in `teamId` by their exact `labels.part` (`"<promiseId>/<partId>"`)
+ * and, only when `labels.part` is absent/empty, by their resolved `labels.feature` key.
  * Scans the roster once per call; never guesses from titles.
  */
-export function buildWorkingAgentsByPart(agents, teamId) {
+export function buildWorkingAgentsIndex(agents, teamId) {
   const byPart = new Map();
-  if (!Array.isArray(agents) || !agents.length) return byPart;
+  const byFeature = new Map();
+  if (!Array.isArray(agents) || !agents.length) return { byPart, byFeature };
   const wantTeam = String(teamId ?? "").trim().toLowerCase();
   for (const a of agents) {
     if (!a || !isLiveAgent(a)) continue;
@@ -205,21 +323,37 @@ export function buildWorkingAgentsByPart(agents, teamId) {
     if (!RUNNING.has(status)) continue;
     const labels = a.labels ?? {};
     if (String(labels.team ?? "").trim().toLowerCase() !== wantTeam) continue;
-    if (typeof labels.part !== "string") continue;
-    const partKey = labels.part.trim();
-    if (!partKey) continue;
     const entry = {
       agentId: String(a.id),
       title: String(a.title || a.name || a.id),
     };
-    let list = byPart.get(partKey);
+    const partKey = typeof labels.part === "string" ? labels.part.trim() : "";
+    if (partKey) {
+      let list = byPart.get(partKey);
+      if (!list) {
+        list = [];
+        byPart.set(partKey, list);
+      }
+      list.push(entry);
+      continue;
+    }
+    const featKey = featureMatchKey(teamId, labels.feature);
+    if (!featKey) continue;
+    let list = byFeature.get(featKey);
     if (!list) {
       list = [];
-      byPart.set(partKey, list);
+      byFeature.set(featKey, list);
     }
     list.push(entry);
   }
-  return byPart;
+  return { byPart, byFeature };
+}
+
+/**
+ * Backward-compatible index returning `Map<partKey, Array<{ agentId, title }>>` for exact `labels.part` matches.
+ */
+export function buildWorkingAgentsByPart(agents, teamId) {
+  return buildWorkingAgentsIndex(agents, teamId).byPart;
 }
 
 /**
@@ -227,10 +361,211 @@ export function buildWorkingAgentsByPart(agents, teamId) {
  * Never guesses from titles. No match returns [].
  */
 export function computePartWorking(agents, teamId, promiseId, partId) {
-  return buildWorkingAgentsByPart(agents, teamId).get(`${promiseId}/${partId}`) ?? [];
+  return buildWorkingAgentsIndex(agents, teamId).byPart.get(`${promiseId}/${partId}`) ?? [];
 }
 
-export function projectTimelinePromise(stored, teamId, agents = [], workingByPart = buildWorkingAgentsByPart(agents, teamId)) {
+function workingForPart(promiseId, part, teamId, workingIndex) {
+  const byPart = workingIndex instanceof Map ? workingIndex : workingIndex?.byPart;
+  const byFeature = workingIndex instanceof Map ? null : workingIndex?.byFeature;
+  const result = [];
+  const seenIds = new Set();
+  const exact = byPart?.get(`${promiseId}/${part.id}`);
+  if (exact) {
+    for (const w of exact) {
+      if (seenIds.has(w.agentId)) continue;
+      seenIds.add(w.agentId);
+      result.push({ ...w });
+    }
+  }
+  if (byFeature && Array.isArray(part.features) && part.features.length) {
+    for (const feat of part.features) {
+      const key = featureMatchKey(teamId, feat);
+      if (!key) continue;
+      const matches = byFeature.get(key);
+      if (!matches) continue;
+      for (const w of matches) {
+        if (seenIds.has(w.agentId)) continue;
+        seenIds.add(w.agentId);
+        result.push({ ...w });
+      }
+    }
+  }
+  return result;
+}
+
+async function defaultGit(repoDir, args) {
+  const r = await gitExecOffLoop(repoDir, args, GIT_TIMEOUT_MS, { maxBuffer: GIT_MAX_BUFFER });
+  return r.ok ? r.out : null;
+}
+
+function parsePieceRefStrict(raw) {
+  const parts = String(raw ?? "").trim().split("/");
+  if (parts.length !== 3 || parts.some((p) => !isValidPromiseItemId(p))) return null;
+  return parts.join("/");
+}
+
+/**
+ * Parse `git log --first-parent --merges --format=%x1e%H%x1f%cI%x1f%(trailers:key=Promise-Piece,valueonly,separator=%x2C,unfold)%x1f`
+ * output (newest commit first) into Map<"<promiseId>/<partId>/<pieceId>", { commit, at }>.
+ * Keeps the newest merge commit for each piece id. Malformed tokens are ignored.
+ */
+export function parsePromisePieceTrailers(stdout) {
+  const ticks = new Map();
+  if (typeof stdout !== "string" || !stdout) return ticks;
+  for (const chunk of stdout.split("\x1e")) {
+    if (!chunk) continue;
+    const [rawSha = "", rawAt = "", rawTrailers = ""] = chunk.split("\x1f");
+    const commit = rawSha.trim().toLowerCase();
+    const at = rawAt.trim();
+    if (!FULL_SHA_RE.test(commit) || !at || !Number.isFinite(Date.parse(at))) continue;
+    if (!rawTrailers.trim()) continue;
+    for (const token of rawTrailers.split(/[\s,]+/)) {
+      const ref = parsePieceRefStrict(token);
+      if (!ref || ticks.has(ref)) continue;
+      ticks.set(ref, { commit, at });
+    }
+  }
+  return ticks;
+}
+
+function parseLastChangeOutput(stdout) {
+  if (typeof stdout !== "string") return null;
+  const line = stdout.split(/\r?\n/).find((l) => l.length > 0);
+  if (!line) return null;
+  const sep1 = line.indexOf("\0");
+  if (sep1 < 0) return null;
+  const sep2 = line.indexOf("\0", sep1 + 1);
+  if (sep2 < 0) return null;
+  const commit = line.slice(0, sep1).trim().toLowerCase();
+  const at = line.slice(sep1 + 1, sep2).trim();
+  const title = line.slice(sep2 + 1).trim();
+  if (!FULL_SHA_RE.test(commit) || !at || !Number.isFinite(Date.parse(at))) return null;
+  return { at, commit, title };
+}
+
+/**
+ * Load cached `lastChange` and `Promise-Piece` merge trailer info from local `origin/master` (no network fetch).
+ * Cache is keyed by the spawn-free `readRefSha(repoDir, "refs/remotes/origin/master")`.
+ * On any git failure, omits `lastChange` / merge ticks and keeps answering.
+ */
+export async function loadPromiseGitInfo(repoDir, promises, { gitFn = defaultGit, gitCache = sharedGitCache, now = () => Date.now() } = {}) {
+  const empty = { lastChangeByPathKey: new Map(), mergeTicks: new Map() };
+  if (!repoDir || typeof repoDir !== "string") return empty;
+  const masterSha = readRefSha(repoDir, "refs/remotes/origin/master");
+  if (!masterSha) return empty;
+
+  const repoKey = path.resolve(repoDir);
+  const currentTime = now();
+  let entry = gitCache.get(repoKey);
+  if (!entry || entry.masterSha !== masterSha) {
+    entry = {
+      masterSha,
+      mergeTicks: null,
+      mergeTicksRetryAfter: 0,
+      lastChangeByPaths: new Map(),
+    };
+    gitCache.set(repoKey, entry);
+  }
+
+  if (entry.mergeTicks === null && currentTime >= entry.mergeTicksRetryAfter) {
+    try {
+      const out = await gitFn(repoDir, [
+        "log", "--first-parent", "--merges",
+        `--format=%x1e%H%x1f%cI%x1f%(trailers:key=${PROMISE_PIECE_TRAILER},valueonly,separator=%x2C,unfold)%x1f`,
+        masterSha,
+      ]);
+      if (typeof out === "string") {
+        entry.mergeTicks = parsePromisePieceTrailers(out);
+        entry.mergeTicksRetryAfter = 0;
+      } else {
+        entry.mergeTicksRetryAfter = currentTime + GIT_ERROR_RETRY_MS;
+      }
+    } catch {
+      entry.mergeTicksRetryAfter = currentTime + GIT_ERROR_RETRY_MS;
+    }
+  }
+
+  const lastChangeByPathKey = new Map();
+  const seenKeys = new Set();
+  const needed = [];
+  for (const promise of promises ?? []) {
+    for (const part of promise?.parts ?? []) {
+      if (!Array.isArray(part.paths) || !part.paths.length) continue;
+      const key = pathSetKey(part.paths);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const sortedPaths = key.split("\0");
+      needed.push({ key, paths: sortedPaths });
+    }
+  }
+
+  await Promise.all(needed.map(async ({ key, paths }) => {
+    const cached = entry.lastChangeByPaths.get(key);
+    if (cached && (!cached.retryAfter || currentTime < cached.retryAfter)) {
+      if (cached.value) lastChangeByPathKey.set(key, cached.value);
+      return;
+    }
+    try {
+      const out = await gitFn(repoDir, [
+        "log", "--first-parent", "-n", "1",
+        "--format=%H%x00%cI%x00%s",
+        masterSha, "--", ...paths,
+      ]);
+      if (typeof out === "string") {
+        const parsed = parseLastChangeOutput(out);
+        entry.lastChangeByPaths.set(key, { value: parsed, retryAfter: 0 });
+        if (parsed) lastChangeByPathKey.set(key, parsed);
+      } else {
+        entry.lastChangeByPaths.set(key, { value: null, retryAfter: currentTime + GIT_ERROR_RETRY_MS });
+      }
+    } catch {
+      entry.lastChangeByPaths.set(key, { value: null, retryAfter: currentTime + GIT_ERROR_RETRY_MS });
+    }
+  }));
+
+  return {
+    lastChangeByPathKey,
+    mergeTicks: entry.mergeTicks ?? new Map(),
+  };
+}
+
+function applyPieceEvidence(piece, mergeTick) {
+  const base = { id: piece.id, text: piece.text, done: piece.done };
+  const storedEv = piece.evidence ? { ...piece.evidence } : null;
+  if (!mergeTick) {
+    return storedEv ? { ...base, evidence: storedEv } : base;
+  }
+  const mergeMs = Date.parse(mergeTick.at);
+  if (storedEv?.kind === "manual") {
+    const manualMs = Date.parse(storedEv.at);
+    if (Number.isFinite(mergeMs) && Number.isFinite(manualMs) && mergeMs > manualMs) {
+      return { id: piece.id, text: piece.text, done: true, evidence: { kind: "merge", commit: mergeTick.commit, at: mergeTick.at } };
+    }
+    return { ...base, evidence: storedEv };
+  }
+  if (storedEv?.kind === "merge") {
+    const prevMs = Date.parse(storedEv.at);
+    if (Number.isFinite(prevMs) && Number.isFinite(mergeMs) && prevMs > mergeMs) {
+      return { id: piece.id, text: piece.text, done: true, evidence: storedEv };
+    }
+  }
+  return {
+    id: piece.id,
+    text: piece.text,
+    done: true,
+    evidence: { kind: "merge", commit: mergeTick.commit, at: mergeTick.at },
+  };
+}
+
+export function projectTimelinePromise(
+  stored,
+  teamId,
+  agents = [],
+  workingIndex = buildWorkingAgentsIndex(agents, teamId),
+  gitInfo = null,
+) {
+  const mergeTicks = gitInfo?.mergeTicks ?? null;
+  const lastChangeByPathKey = gitInfo?.lastChangeByPathKey ?? null;
   return {
     id: stored.id,
     title: stored.title,
@@ -238,30 +573,89 @@ export function projectTimelinePromise(stored, teamId, agents = [], workingByPar
     order: stored.order,
     groups: stored.groups.map((g) => ({ id: g.id, title: g.title })),
     parts: stored.parts.map((p) => {
-      const pieces = p.pieces.map((pc) => ({ id: pc.id, text: pc.text, done: pc.done }));
-      const working = workingByPart.get(`${stored.id}/${p.id}`);
+      const pieces = p.pieces.map((pc) => {
+        const mergeTick = mergeTicks?.get(`${stored.id}/${p.id}/${pc.id}`) ?? null;
+        return applyPieceEvidence(pc, mergeTick);
+      });
+      const working = workingForPart(stored.id, p, teamId, workingIndex);
+      const lastChange = p.paths?.length && lastChangeByPathKey
+        ? lastChangeByPathKey.get(pathSetKey(p.paths)) ?? null
+        : null;
       return {
         id: p.id,
         title: p.title,
         groupId: p.groupId,
         image: p.image,
+        ...(p.features?.length ? { features: [...p.features] } : {}),
+        ...(p.paths?.length ? { paths: [...p.paths] } : {}),
         pieces,
         ready: pieces.length > 0 && pieces.every((pc) => pc.done === true),
-        working: working ? working.map((w) => ({ ...w })) : [],
+        working,
+        ...(lastChange ? { lastChange: { ...lastChange } } : {}),
       };
     }),
     updatedAt: stored.updatedAt,
   };
 }
 
-export function listTimelinePromises(teamId, { agents = [], ...opts } = {}) {
+export function listTimelinePromises(teamId, { agents = [], gitInfo = null, ...opts } = {}) {
   const { promises } = readTimelinePromisesStore(teamId, opts);
-  const workingByPart = buildWorkingAgentsByPart(agents, teamId);
-  const sorted = promises
+  const workingIndex = buildWorkingAgentsIndex(agents, teamId);
+  return promises
     .map((p, idx) => ({ p, idx }))
     .sort((a, b) => (a.p.order - b.p.order) || (a.idx - b.idx))
-    .map(({ p }) => projectTimelinePromise(p, teamId, agents, workingByPart));
-  return sorted;
+    .map(({ p }) => projectTimelinePromise(p, teamId, agents, workingIndex, gitInfo));
+}
+
+export async function listTimelinePromisesWithGit(teamId, { agents = [], repoDir = null, gitFn, gitCache, now, ...opts } = {}) {
+  const { promises } = readTimelinePromisesStore(teamId, opts);
+  const gitInfo = repoDir
+    ? await loadPromiseGitInfo(repoDir, promises, {
+      ...(gitFn ? { gitFn } : {}),
+      ...(gitCache ? { gitCache } : {}),
+      ...(now ? { now } : {}),
+    })
+    : null;
+  const workingIndex = buildWorkingAgentsIndex(agents, teamId);
+  return promises
+    .map((p, idx) => ({ p, idx }))
+    .sort((a, b) => (a.p.order - b.p.order) || (a.idx - b.idx))
+    .map(({ p }) => projectTimelinePromise(p, teamId, agents, workingIndex, gitInfo));
+}
+
+/**
+ * Non-throwing validation of a spawn's `labels.part` value against a team's promise store.
+ * Missing/corrupt stores and unknown/malformed ids return `{ ok: false, warning }` so spawning is never blocked.
+ */
+export function checkTimelinePromisePartLabel(teamId, partLabel, opts = {}) {
+  const trimmed = typeof partLabel === "string" ? partLabel.trim() : "";
+  if (!trimmed) return { ok: true };
+  const cleanTeam = typeof teamId === "string" ? teamId.trim() : "";
+  const listCmd = cleanTeam ? `vs promise list --team ${cleanTeam}` : "vs promise list --team <team>";
+  if (!isValidTeamId(cleanTeam)) {
+    return { ok: false, warning: `Unknown labels.part "${trimmed}" (invalid or missing team id). Run \`${listCmd}\` to see valid ids.` };
+  }
+  let store;
+  try {
+    store = readTimelinePromisesStore(cleanTeam, opts);
+  } catch (e) {
+    return { ok: false, warning: `Could not verify labels.part "${trimmed}" (promise store unreadable: ${e?.code ?? e?.message ?? e}). Run \`${listCmd}\` to see valid ids.` };
+  }
+  if (!store.promises.length) {
+    return { ok: false, warning: `Unknown labels.part "${trimmed}" (no timeline promises found for team "${cleanTeam}"). Run \`${listCmd}\` to see valid ids.` };
+  }
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0 || trimmed.indexOf("/", slash + 1) >= 0) {
+    return { ok: false, warning: `Unknown labels.part "${trimmed}" (expected "<promiseId>/<partId>"). Run \`${listCmd}\` to see valid ids.` };
+  }
+  const promiseId = trimmed.slice(0, slash);
+  const partId = trimmed.slice(slash + 1);
+  const promise = store.promises.find((p) => p.id === promiseId);
+  const part = promise?.parts.find((pt) => pt.id === partId);
+  if (!part) {
+    return { ok: false, warning: `Unknown labels.part "${trimmed}" (no matching part for team "${cleanTeam}"). Run \`${listCmd}\` to see valid ids.` };
+  }
+  return { ok: true };
 }
 
 function mutateStore(teamId, opts, fn) {
@@ -339,19 +733,31 @@ function mergePromiseRecords(existing, incoming) {
     for (const pc of p.pieces) {
       const prevPiece = prevPiecesById.get(pc.id);
       const carriedDone = prevPiece ? prevPiece.done : Boolean(movedDoneByPieceId.get(pc.id));
-      pieces.push({ id: pc.id, text: pc.text, done: Boolean(carriedDone || pc.done) });
+      const nextDone = Boolean(carriedDone || pc.done);
+      const evidence = pc.evidence ?? (carriedDone && prevPiece?.evidence ? { ...prevPiece.evidence } : null);
+      pieces.push({ id: pc.id, text: pc.text, done: nextDone, ...(evidence ? { evidence } : {}) });
       seenPieceIds.add(pc.id);
     }
     if (prevPart) {
       for (const pc of prevPart.pieces) {
         if (!seenPieceIds.has(pc.id) && !movedPieceKeys.has(`${prevPart.id}\0${pc.id}`)) {
-          pieces.push({ id: pc.id, text: pc.text, done: pc.done });
+          pieces.push({ id: pc.id, text: pc.text, done: pc.done, ...(pc.evidence ? { evidence: { ...pc.evidence } } : {}) });
           seenPieceIds.add(pc.id);
           keptPieces++;
         }
       }
     }
-    parts.push({ id: p.id, title: p.title, groupId: p.groupId, image: p.image, pieces });
+    const features = p.features?.length ? [...p.features] : (prevPart?.features?.length ? [...prevPart.features] : []);
+    const paths = p.paths?.length ? [...p.paths] : (prevPart?.paths?.length ? [...prevPart.paths] : []);
+    parts.push({
+      id: p.id,
+      title: p.title,
+      groupId: p.groupId,
+      image: p.image,
+      ...(features.length ? { features } : {}),
+      ...(paths.length ? { paths } : {}),
+      pieces,
+    });
   }
 
   for (const ep of existing.parts) {
@@ -360,12 +766,20 @@ function mergePromiseRecords(existing, incoming) {
       const seenPieceIds = new Set();
       for (const pc of ep.pieces) {
         if (!seenPieceIds.has(pc.id) && !movedPieceKeys.has(`${ep.id}\0${pc.id}`)) {
-          pieces.push({ id: pc.id, text: pc.text, done: pc.done });
+          pieces.push({ id: pc.id, text: pc.text, done: pc.done, ...(pc.evidence ? { evidence: { ...pc.evidence } } : {}) });
           seenPieceIds.add(pc.id);
           keptPieces++;
         }
       }
-      parts.push({ id: ep.id, title: ep.title, groupId: ep.groupId, image: ep.image, pieces });
+      parts.push({
+        id: ep.id,
+        title: ep.title,
+        groupId: ep.groupId,
+        image: ep.image,
+        ...(ep.features?.length ? { features: [...ep.features] } : {}),
+        ...(ep.paths?.length ? { paths: [...ep.paths] } : {}),
+        pieces,
+      });
       seenPartIds.add(ep.id);
     }
   }
@@ -410,6 +824,39 @@ export function parsePromiseRef(raw, expectedParts) {
   return parts;
 }
 
+export function setTimelinePromisePartLinks(teamId, promiseId, partId, { features, paths } = {}, { now = () => new Date().toISOString(), ...opts } = {}) {
+  if (features === undefined && paths === undefined) {
+    throw fail("INVALID_PART_LINKS", "at least one of features or paths must be provided", 400);
+  }
+  const nextFeatures = features !== undefined ? normalizeFeatures(features, "part.features") : undefined;
+  const nextPaths = paths !== undefined ? normalizePaths(paths, "part.paths") : undefined;
+  return mutateStore(teamId, opts, (doc) => {
+    const promises = doc.promises.slice();
+    const pi = promises.findIndex((p) => p.id === promiseId);
+    if (pi < 0) throw fail("PROMISE_NOT_FOUND", `promise "${promiseId}" not found for team "${teamId}"`, 404);
+    const promise = promises[pi];
+    const parti = promise.parts.findIndex((p) => p.id === partId);
+    if (parti < 0) throw fail("PART_NOT_FOUND", `part "${partId}" not found in promise "${promiseId}"`, 404);
+    const part = promise.parts[parti];
+    const resolvedFeatures = nextFeatures !== undefined ? nextFeatures : (part.features ?? []);
+    const resolvedPaths = nextPaths !== undefined ? nextPaths : (part.paths ?? []);
+    const updatedPart = {
+      id: part.id,
+      title: part.title,
+      groupId: part.groupId,
+      image: part.image,
+      ...(resolvedFeatures.length ? { features: resolvedFeatures } : {}),
+      ...(resolvedPaths.length ? { paths: resolvedPaths } : {}),
+      pieces: part.pieces,
+    };
+    const updatedParts = promise.parts.slice();
+    updatedParts[parti] = updatedPart;
+    const updatedPromise = { ...promise, parts: updatedParts, updatedAt: now() };
+    promises[pi] = updatedPromise;
+    return { promises, result: { promise: updatedPromise, part: updatedPart } };
+  });
+}
+
 export function setTimelinePromisePiece(teamId, promiseId, partId, pieceId, done, { now = () => new Date().toISOString(), ...opts } = {}) {
   if (typeof done !== "boolean") throw fail("INVALID_PIECE_STATE", "done must be a boolean", 400);
   return mutateStore(teamId, opts, (doc) => {
@@ -422,12 +869,13 @@ export function setTimelinePromisePiece(teamId, promiseId, partId, pieceId, done
     const part = promise.parts[parti];
     const pci = part.pieces.findIndex((pc) => pc.id === pieceId);
     if (pci < 0) throw fail("PIECE_NOT_FOUND", `piece "${pieceId}" not found in "${promiseId}/${partId}"`, 404);
-    const updatedPiece = { ...part.pieces[pci], done };
+    const ts = now();
+    const updatedPiece = { ...part.pieces[pci], done, evidence: { kind: "manual", at: ts } };
     const updatedPieces = part.pieces.slice();
     updatedPieces[pci] = updatedPiece;
     const updatedParts = promise.parts.slice();
     updatedParts[parti] = { ...part, pieces: updatedPieces };
-    const updatedPromise = { ...promise, parts: updatedParts, updatedAt: now() };
+    const updatedPromise = { ...promise, parts: updatedParts, updatedAt: ts };
     promises[pi] = updatedPromise;
     return { promises, result: { promise: updatedPromise, part: updatedParts[parti], piece: updatedPiece } };
   });

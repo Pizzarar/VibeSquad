@@ -51,8 +51,9 @@ import {
   addTimelinePromisePiece,
   importTimelinePromise,
   isValidTeamId,
-  listTimelinePromises,
+  listTimelinePromisesWithGit,
   parsePromiseRef,
+  setTimelinePromisePartLinks,
   setTimelinePromisePiece,
   timelinePromisesHome,
 } from "../server/timeline-promises.mjs";
@@ -346,6 +347,8 @@ export function parseArgs(argv) {
     "files",
     "doneCheck",
     "feature",
+    "features",
+    "paths",
     "branch",
     "commit",
     "projectsDir",
@@ -798,11 +801,13 @@ Usage:
   vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
     --feature: the feature this unit is a piece of. Units with the same title share one Timeline row. --feature "" clears it.
     vs task @<lane> list|add|set ... is short for --lane <lane>.
-  vs promise list [--team <team>] [--json]
+  vs promise list [--team <team>] [--repo <dir>] [--json]
   vs promise import <file.json> [--replace] [--team <team>] [--json]
+  vs promise part <promiseId>/<partId> [--features "<a>,<b>"] [--paths "<p>,<q>"] [--team <team>] [--json]
   vs promise piece <promiseId>/<partId>/<pieceId> --done|--open [--team <team>] [--json]
   vs promise piece-add <promiseId>/<partId> "<text>" [--team <team>] [--json]
     Lead/Overlord/owner only. Stores Timeline promises separately from proposal promises (vs proposal promise).
+    Merge trailer Promise-Piece: <promiseId>/<partId>/<pieceId> on origin/master ticks pieces with merge evidence.
   vs pref list [--team <team>] [--scope effective|studio|project] [--json]
   vs pref show <key> [--team <team>] [--json]
   vs pref set <key> --category <cat> --value <val> [--mode auto|ask-first|require-owner] [--scope project|studio] [--team <team>] [--json]
@@ -3444,8 +3449,9 @@ function commandTask(flags) {
 }
 
 const PROMISE_USAGE = [
-  "usage: vs promise list [--team <team>] [--json]",
+  "usage: vs promise list [--team <team>] [--repo <dir>] [--json]",
   "       vs promise import <file.json> [--replace] [--team <team>] [--json]",
+  '       vs promise part <promiseId>/<partId> [--features "<a>,<b>"] [--paths "<p>,<q>"] [--team <team>] [--json]',
   "       vs promise piece <promiseId>/<partId>/<pieceId> --done|--open [--team <team>] [--json]",
   '       vs promise piece-add <promiseId>/<partId> "<text>" [--team <team>] [--json]',
 ].join("\n");
@@ -3499,6 +3505,12 @@ export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = 
   return { owner: false, id, role, team: callerTeam, lane: who.lane ?? "" };
 }
 
+function formatPromiseEvidence(evidence) {
+  if (!evidence) return "";
+  const commit = evidence.commit ? ` ${evidence.commit.slice(0, 9)}` : "";
+  return ` (${evidence.kind}${commit} ${evidence.at})`;
+}
+
 function formatPromiseList(promises) {
   if (!promises.length) return "(no promises)\n";
   const lines = [];
@@ -3509,17 +3521,34 @@ function formatPromiseList(promises) {
       const doneCount = part.pieces.filter((pc) => pc.done).length;
       const badge = part.ready ? "[ready]" : `[open ${doneCount}/${part.pieces.length}]`;
       lines.push(`  - ${part.id} ${badge} ${part.title}`);
+      if (part.features?.length) lines.push(`      features: ${part.features.join(", ")}`);
+      if (part.paths?.length) lines.push(`      paths: ${part.paths.join(", ")}`);
+      if (part.lastChange) {
+        const shortSha = part.lastChange.commit.slice(0, 9);
+        lines.push(`      last: ${shortSha} ${part.lastChange.at} ${part.lastChange.title}`);
+      }
+      if (part.working?.length) {
+        lines.push(`      working: ${part.working.map((w) => `${w.title} (${w.agentId})`).join(", ")}`);
+      }
       for (const pc of part.pieces) {
-        lines.push(`      ${pc.done ? "[x]" : "[ ]"} ${pc.id}: ${pc.text}`);
+        lines.push(`      ${pc.done ? "[x]" : "[ ]"} ${pc.id}: ${pc.text}${formatPromiseEvidence(pc.evidence)}`);
       }
     }
   }
   return lines.join("\n") + "\n";
 }
 
-export async function commandPromise(flags, { env = process.env, teams = TEAM_DEFS, homeDir, out = (s) => process.stdout.write(s), ...gateOpts } = {}) {
+function parseCsvFlag(raw) {
+  if (raw === undefined) return undefined;
+  return String(raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export async function commandPromise(flags, { env = process.env, teams = TEAM_DEFS, homeDir, agents, repoDir, gitFn, gitCache, out = (s) => process.stdout.write(s), ...gateOpts } = {}) {
   const sub = String(flags._[0] ?? "list").toLowerCase();
-  if (!["list", "ls", "import", "piece", "piece-add"].includes(sub)) {
+  if (!["list", "ls", "import", "part", "piece", "piece-add"].includes(sub)) {
     throw new Error(`unknown promise subcommand "${sub}".\n${PROMISE_USAGE}`);
   }
   if (flags.team !== undefined && !String(flags.team).trim()) {
@@ -3536,12 +3565,49 @@ export async function commandPromise(flags, { env = process.env, teams = TEAM_DE
   const storeOpts = { homeDir: homeDir ?? timelinePromisesHome({ env }) };
 
   if (sub === "list" || sub === "ls") {
-    const promises = listTimelinePromises(teamId, storeOpts);
+    let liveAgents = agents;
+    if (liveAgents === undefined) {
+      try {
+        liveAgents = listAgentsViaRunner(env);
+      } catch {
+        liveAgents = [];
+      }
+    }
+    const targetRepo = repoDir !== undefined ? repoDir : (flags.repo ? path.resolve(flags.repo) : process.cwd());
+    const promises = await listTimelinePromisesWithGit(teamId, {
+      ...storeOpts,
+      agents: liveAgents,
+      repoDir: targetRepo,
+      ...(gitFn ? { gitFn } : {}),
+      ...(gitCache ? { gitCache } : {}),
+    });
     if (flags.json) {
       out(JSON.stringify({ promises }, null, 2) + "\n");
       return 0;
     }
     out(formatPromiseList(promises));
+    return 0;
+  }
+
+  if (sub === "part") {
+    const ref = String(flags._[1] ?? "").trim();
+    if (!ref || flags._.length > 2) {
+      throw new Error('usage: vs promise part <promiseId>/<partId> [--features "<a>,<b>"] [--paths "<p>,<q>"] [--team <team>] [--json]');
+    }
+    const features = parseCsvFlag(flags.features);
+    const paths = parseCsvFlag(flags.paths);
+    if (features === undefined && paths === undefined) {
+      throw new Error("vs promise part requires --features and/or --paths");
+    }
+    const [promiseId, partId] = parsePromiseRef(ref, 2);
+    const res = setTimelinePromisePartLinks(teamId, promiseId, partId, { features, paths }, storeOpts);
+    if (flags.json) {
+      out(JSON.stringify(res, null, 2) + "\n");
+      return 0;
+    }
+    const fText = res.part.features?.length ? res.part.features.join(", ") : "(none)";
+    const pText = res.part.paths?.length ? res.part.paths.join(", ") : "(none)";
+    out(`${promiseId}/${partId} -> features: ${fText}; paths: ${pText}\n`);
     return 0;
   }
 

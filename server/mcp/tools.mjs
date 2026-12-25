@@ -32,6 +32,7 @@ import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnRe
 import { ART_DUET, ART_PAINTERS, isLiveDuetMember, normalizeDuetJob } from "../art-duet.mjs";
 import { MAX_ART_SPRITES, renderArtGallery } from "../art-gallery.mjs";
 import { resolveCanonicalFeature } from "../feature-aliases.mjs";
+import { checkTimelinePromisePartLabel } from "../timeline-promises.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields } from "../needs-you-fields.mjs";
 
 export const MAX_LAST_MESSAGE = 2000;
@@ -553,6 +554,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const profiles = profileName ? await ctx.loadProfiles() : [];
   const profileRole = await requestedSpawnRole(profileName, profiles);
   const asLead = requestedRole === LEAD_ROLE || profileRole === LEAD_ROLE;
+  let partWarning = "";
   if (asLead) {
     const callerRole = clean(ctx.identity.role).toLowerCase();
     if (callerRole !== "brainstorm" && callerRole !== LEAD_ROLE) throw new Error(`cannot spawn a lead: caller role is "${callerRole || "none"}", only a brainstorm (Buddy) or the Squad's hub lead may`);
@@ -595,6 +597,11 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     if (typeof labels.feature === "string" && labels.feature.trim()) {
       const canonFeature = resolveCanonicalFeature(clean(labels.team), labels.feature);
       if (canonFeature) labels.feature = canonFeature;
+    }
+    if (typeof labels.part === "string" && labels.part.trim()) {
+      labels.part = labels.part.trim();
+      const partCheck = checkTimelinePromisePartLabel(clean(labels.team), labels.part, { homeDir: homeOf(ctx.env) });
+      if (!partCheck.ok) partWarning = partCheck.warning;
     }
   }
   let spawn = {};
@@ -851,6 +858,7 @@ ${NON_CLAUDE_LEAD_CAP_RULES}` : initialPrompt,
   );
   const agent = agentOf(created);
   const result = { id: agent?.id ?? created?.agentId ?? created?.id, title: agent?.title || title };
+  if (partWarning) result.warning = partWarning;
   // R2 (PLAN_PER_ROLES_LADDER_1125): `Role · model · reason`, read back from the created agent (the runner returns it after
   // the spawn hook ran), so the result names what actually runs: the agent's model, else the hook's `vs.model`. The reason is
   // the hook's `why=` on `vs.route`. Only when the hook did not run (no `why=`) does this tool fall back to its own pre-hook
@@ -1527,6 +1535,10 @@ const SPAWN_LABELS = obj({
   [ALLOW_MAIN_CHECKOUT_LABEL]: {
     ...S,
     description: 'Set to "1" to permit a writer spawn in the shared main checkout for work that requires no git writes.',
+  },
+  part: {
+    ...S,
+    description: 'Optional Timeline promise part link ("<promiseId>/<partId>"). Unknown ids still spawn and return a warning.',
   },
 });
 const KIND_PARAM = { type: "string", description: "Work kind; sets labels.kind (an explicit labels.kind wins). docs | audit | spike | pre-check are interruptible: they may still run on a pool past its soft quota line." };
