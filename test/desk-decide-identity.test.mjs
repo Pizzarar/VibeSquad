@@ -277,7 +277,9 @@ test("H7: sendAskMessage, retryAskSend, and Timeline retrySend share one clientM
       export const isRunnerDefinitelyRejected = (err) => Boolean(err?.definitelyRejected);
       export const runnerArchive = async () => ({ archivedAt: "" });
       export const runnerCancel = async () => {};
+      export const runnerFetchAgent = async () => null;
       export const runnerListArchived = async () => [];
+      export const runnerQueryArchived = async () => ({ agents: [], total: 0, hasMore: false });
       export const runnerSend = (...args) => globalThis.__h7RunnerSend(...args);
       export const runnerSpawn = async () => ({});
       export const runnerUpdate = async () => {};
@@ -469,7 +471,7 @@ test("A (hub141): rejected vs uncertain failed chat ask — edited retry gets ne
     stub("attentionItems.mjs", "export const applyLabelsOptimistic = async () => {};");
     stub("attentionLocal.mjs", "export const clearUnreadLocal = () => {}; export const dismissLocal = () => {}; export const markUnreadLocal = () => {}; export const subscribeAttentionLocal = () => () => {};");
     stub("spawn-env.mjs", "export const runnerSpawnRequest = (r) => r;");
-    stub("runnerBridge.mjs", "export const isRunnerId = (id) => String(id).startsWith('rn-'); export const isRunnerDefinitelyRejected = (err) => Boolean(err?.definitelyRejected); export const runnerArchive = async () => ({ archivedAt: '' }); export const runnerCancel = async () => {}; export const runnerListArchived = async () => []; export const runnerSend = (...a) => globalThis.__item3RunnerSend(...a); export const runnerSpawn = async () => ({}); export const runnerUpdate = async () => {}; export const runnerStatusLoaded = Promise.resolve(); export const startRunnerBridge = () => {}; export const onRunnerStatusChange = () => {}; export const noteLocalUpsert = () => {}; export const noteLocalRemove = () => {}; export const setOptimisticConfig = () => {}; export const clearOptimisticConfig = () => {};");
+    stub("runnerBridge.mjs", "export const isRunnerId = (id) => String(id).startsWith('rn-'); export const isRunnerDefinitelyRejected = (err) => Boolean(err?.definitelyRejected); export const runnerArchive = async () => ({ archivedAt: '' }); export const runnerCancel = async () => {}; export const runnerFetchAgent = async () => null; export const runnerListArchived = async () => []; export const runnerQueryArchived = async () => ({ agents: [], total: 0, hasMore: false }); export const runnerSend = (...a) => globalThis.__item3RunnerSend(...a); export const runnerSpawn = async () => ({}); export const runnerUpdate = async () => {}; export const runnerStatusLoaded = Promise.resolve(); export const startRunnerBridge = () => {}; export const onRunnerStatusChange = () => {}; export const noteLocalUpsert = () => {}; export const noteLocalRemove = () => {}; export const setOptimisticConfig = () => {}; export const clearOptimisticConfig = () => {};");
     stub("teams.mjs", "export const refreshTeams = async () => {}; export const retiredLeadTitle = () => '';");
     stub("antigravity.mjs", "export const normalizeProviderUsage = (x) => x; export const runnerUsageToQuota = (x) => x;");
     stub("paseoProviders.mjs", "export const loadRunnerUsage = async () => [];");

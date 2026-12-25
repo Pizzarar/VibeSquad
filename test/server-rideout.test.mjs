@@ -62,7 +62,10 @@ test("useDraft persists composer drafts per agent in localStorage", () => {
 test("popstate applies Squads Home both ways and the saved pin never beats ?view=squads", () => {
   const app = src("src/App.tsx");
   assert.match(app, /act === "squads-home"\) enterSquadsHome\(\);\s+else exitSquadsHome\(\)/);
-  assert.match(src("src/pinFocus.ts"), /state\.home && state\.squadsHome\) return;[^\n]*\n\s+const saved(?:Focus)? = loadSavedFocus/);
+  const pf = src("src/pinFocus.ts");
+  const guardIdx = pf.indexOf("if (state.home && state.squadsHome) { restored = true; return; }");
+  const loadIdx = pf.indexOf("const savedFocus = loadSavedFocus");
+  assert.ok(guardIdx > 0 && loadIdx > guardIdx, "squadsHome guard returns before loadSavedFocus");
 });
 
 test("popAction: Back from a chat returns to the squad page; view=squads goes to Squads Home", async () => {

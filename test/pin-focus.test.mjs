@@ -33,7 +33,8 @@ function stubFor(specifier) {
   if (specifier === "./paseo") {
     return [
       "export const DEMO = false;",
-      "export const getPaseoState = () => ({ conn: 'connected', agents: new Map() });",
+      "export const ensureArchivedAgent = async () => null;",
+      "export const getPaseoState = () => ({ conn: 'connected', agents: new Map(), archivedAgents: new Map() });",
       "export const subscribePaseo = () => () => {};",
       "export const archiveAgent = async () => {};",
       "export const archiveWorkspace = async () => {};",
