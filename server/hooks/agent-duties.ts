@@ -7239,27 +7239,57 @@ ${detail}` : text, refs: [d.setId] };
               .timeline?.refetch?.({ direction: "tail", limit: 10 })
               .catch(() => null);
             let lastUser: any = null;
+            let lastUserEntry: any = null;
             for (const entry of page?.entries ?? []) {
               const item = entry?.item ?? entry;
               if ((item?.type === "user_message" || item?.role === "user") && item?.text?.trim()) {
                 lastUser = item;
+                lastUserEntry = entry;
               }
             }
+            if (!lastUser) return;
             // Only another agent's send is a misroute: the user typing, plugin wakeups and handoff
             // prompts to a retiring lead stay with it.
+            // Prefer the runner's structured item.senderId over the body envelope text; if both are
+            // present and disagree, ignore the envelope id/title and use item.senderId with raw text.
+            const runnerSenderId = typeof lastUser.senderId === "string" ? lastUser.senderId.trim() : "";
             const msg = parseAgentMessageEnvelope(lastUser?.text);
-            if (!msg || msg.senderId === agent.id) return;
-            const key = `${agent.id}:${msg.messageId || lastUser.messageId || msg.body}`;
+            let effectiveSenderId = "";
+            let from = "";
+            let body = "";
+            let msgKey = "";
+            if (runnerSenderId) {
+              const envelopeAgrees = Boolean(msg && msg.senderId === runnerSenderId);
+              if (msg && !envelopeAgrees) {
+                log(`turn_started redirect: item.senderId (${runnerSenderId}) disagrees with envelope sender (${msg.senderId}) on ${agent.id}; ignoring envelope sender`);
+              }
+              effectiveSenderId = runnerSenderId;
+              from = envelopeAgrees && msg!.senderTitle ? `${msg!.senderTitle} (${runnerSenderId})` : runnerSenderId;
+              body = envelopeAgrees ? msg!.body : String(lastUser.text);
+              msgKey =
+                (envelopeAgrees ? msg!.messageId : "") ||
+                lastUser.messageId ||
+                (lastUserEntry?.seqStart !== undefined ? `seq:${lastUserEntry.seqStart}` : "") ||
+                body;
+            } else {
+              if (lastUser.owner === true || lastUser.serverPing === true) return;
+              if (!msg) return;
+              effectiveSenderId = msg.senderId;
+              from = msg.senderTitle ? `${msg.senderTitle} (${msg.senderId})` : msg.senderId;
+              body = msg.body;
+              msgKey = msg.messageId || lastUser.messageId || body;
+            }
+            if (!effectiveSenderId || effectiveSenderId === agent.id) return;
+            const key = `${agent.id}:${msgKey}`;
             if (forwardedFromRetired.has(key)) return;
             forwardedFromRetired.add(key);
-            const from = msg.senderTitle ? `${msg.senderTitle} (${msg.senderId})` : msg.senderId;
-            const prompt = `Forwarded by VibeSquad: ${from} sent this to retired ${extractLeadShortName(me)} (${me.id}).\n\n${msg.body}`;
+            const prompt = `Forwarded by VibeSquad: ${from} sent this to retired ${extractLeadShortName(me)} (${me.id}).\n\n${body}`;
             // Not awaited: a send can block for up to 60 s and the hook RPC times out first.
-            void handleSendAgentPrompt({ agentId: agent.id, senderAgentId: msg.senderId, prompt }, { paseo }).catch(
+            void handleSendAgentPrompt({ agentId: agent.id, senderAgentId: effectiveSenderId, prompt }, { paseo }).catch(
               (e: any) => {
                 log(`turn_started redirect failed: ${e}`);
                 if (/ is retired and no live /.test(String(e?.message ?? ""))) {
-                  paseo.agents.ref(msg.senderId).send(String(e.message), { serverPing: true }).catch(() => {});
+                  paseo.agents.ref(effectiveSenderId).send(String(e.message), { serverPing: true }).catch(() => {});
                 }
               },
             );
@@ -7783,8 +7813,12 @@ ${detail}` : text, refs: [d.setId] };
             const askers = new Set<string>(items.map((it: any) => String(it?.askerId ?? "")).filter(Boolean));
             cache.set(key, askers);
             return askers;
-          } catch (err) {
-            log(`worker sweep open-asks read failed for ${team}: ${err}`);
+          } catch (err: any) {
+            if (err?.code === "OPEN_ASK_CATCHING_UP") {
+              log(`worker sweep open-asks catching up for ${team}: ${err.message}`);
+            } else {
+              log(`worker sweep open-asks read failed for ${team}: ${err}`);
+            }
             cache.set(key, null);
             return null;
           }
