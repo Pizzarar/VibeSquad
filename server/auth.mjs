@@ -564,6 +564,7 @@ export function ensureTls(cfg = netConfig()) {
   let keepCa = false;
   let metaRebuilt = false;
   let meshnetChanged = false;
+  let rotateReason = "";
 
   if (usableCa && !caHasWideConstraints(usableCa.caText)) {
     if (!meta || !isMetaCaShapeOk(meta.ca)) {
@@ -595,12 +596,14 @@ export function ensureTls(cfg = netConfig()) {
       } else if (hasLiveMeshnet) {
         // First-time Meshnet setup on a LAN-only host rotates so the CA covers Meshnet.
         keepCa = false;
+        rotateReason = "first-time Meshnet address detected";
       } else if (!okLanIp) {
         // LAN-only CA with no live LAN IP detected: keep the CA.
         keepCa = true;
       } else {
         // LAN-only CA rotates only when a different live LAN IP is present.
         keepCa = okLanIp === stored.lanIp;
+        if (!keepCa) rotateReason = `home-network IP changed (${stored.lanIp || "-"} -> ${okLanIp})`;
       }
     }
   }
@@ -614,6 +617,9 @@ export function ensureTls(cfg = netConfig()) {
     }
     writeCaFiles(dir, { okHost, okMeshIp, okLanIp });
     meta = { ca: wantCa, leaf: null };
+    if (rotateReason) {
+      console.warn(`[vibesquad] TLS CA replaced (${rotateReason}); phones paired before need to pair again (vs pair).`);
+    }
   }
 
   const leafExists = existsSync(f("server.crt")) && existsSync(f("server.key"));

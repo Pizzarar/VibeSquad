@@ -306,26 +306,48 @@ describe("idea-3775: keep the pinned main CA when addresses disappear, change, o
   });
 
   test("case 3: LAN-only CA keeps the CA when live LAN IP is missing", () => {
-    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
-    const ca0 = caBytes();
-    const fp0 = caSha256();
-    const meta0 = meta();
-    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: null });
-    assert.ok(caBytes().equals(ca0), "LAN-only CA unchanged when LAN IP is missing");
-    assert.equal(caSha256(), fp0);
-    assert.deepEqual(meta().ca, meta0.ca);
-    assert.equal(opensslVerify().status, 0);
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warns.push(a.join(" "));
+    try {
+      auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
+      assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning on first-ever CA");
+      const ca0 = caBytes();
+      const fp0 = caSha256();
+      const meta0 = meta();
+      auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: null });
+      assert.ok(caBytes().equals(ca0), "LAN-only CA unchanged when LAN IP is missing");
+      assert.equal(caSha256(), fp0);
+      assert.deepEqual(meta().ca, meta0.ca);
+      assert.equal(opensslVerify().status, 0);
+      assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning when CA is kept");
+    } finally {
+      console.warn = origWarn;
+    }
   });
 
   test("case 4: LAN-only CA rotates when a Meshnet address appears for the first time", () => {
-    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
-    const fp0 = caSha256();
-    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
-    assert.notEqual(caSha256(), fp0, "first-time Meshnet rotates LAN-only CA");
-    assert.deepEqual(meta().ca, { host: MESH_HOST, ip: MESH_IP, lanIp: LAN_A, v: 4 });
-    assert.match(leafSan(), new RegExp(`IP Address:${esc(MESH_IP)}`));
-    assert.match(leafSan(), new RegExp(`DNS:${esc(MESH_HOST)}`));
-    assert.equal(opensslVerify().status, 0);
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warns.push(a.join(" "));
+    try {
+      auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
+      assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning on first-ever CA");
+      const fp0 = caSha256();
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      assert.notEqual(caSha256(), fp0, "first-time Meshnet rotates LAN-only CA");
+      assert.deepEqual(meta().ca, { host: MESH_HOST, ip: MESH_IP, lanIp: LAN_A, v: 4 });
+      assert.match(leafSan(), new RegExp(`IP Address:${esc(MESH_IP)}`));
+      assert.match(leafSan(), new RegExp(`DNS:${esc(MESH_HOST)}`));
+      assert.equal(opensslVerify().status, 0);
+      const replaced = warns.filter((w) => /TLS CA replaced/i.test(w));
+      assert.equal(replaced.length, 1, "one plain line logged on first-time Meshnet CA replacement");
+      assert.match(replaced[0], /first-time Meshnet/i);
+      assert.match(replaced[0], /pair again/i);
+      assertNoKeyMaterial(replaced[0]);
+    } finally {
+      console.warn = origWarn;
+    }
   });
 
   test("case 5: old CA version and wide 10.0.0.0 constraints still rotate", () => {
@@ -537,19 +559,34 @@ describe("idea-3775: keep the pinned main CA when addresses disappear, change, o
 });
 
 describe("LAN-only host (no Meshnet IP): a LAN-IP change still rotates", () => {
-  test("CA rotates to the new /32 LAN IP and openssl verify passes", () => {
-    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
-    const fp0 = caSha256();
-    assertExactSlash32([LAN_A]);
-    assert.equal(opensslVerify().status, 0);
-    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_B });
-    assert.notEqual(caSha256(), fp0, "LAN-only host rotates on LAN-IP change");
-    assertExactSlash32([LAN_B]);
-    assert.equal(meta().ca.lanIp, LAN_B);
-    const v = opensslVerify();
-    assert.equal(v.status, 0, v.out);
-    assert.match(leafSan(), new RegExp(`IP Address:${esc(LAN_B)}`));
-    assert.doesNotMatch(leafSan(), new RegExp(esc(LAN_A)));
+  test("CA rotates to the new /32 LAN IP, logs one plain line, and openssl verify passes", () => {
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warns.push(a.join(" "));
+    try {
+      auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
+      assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning on first-ever CA");
+      const fp0 = caSha256();
+      assertExactSlash32([LAN_A]);
+      assert.equal(opensslVerify().status, 0);
+      auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
+      assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning when CA is kept");
+      auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_B });
+      assert.notEqual(caSha256(), fp0, "LAN-only host rotates on LAN-IP change");
+      assertExactSlash32([LAN_B]);
+      assert.equal(meta().ca.lanIp, LAN_B);
+      const v = opensslVerify();
+      assert.equal(v.status, 0, v.out);
+      assert.match(leafSan(), new RegExp(`IP Address:${esc(LAN_B)}`));
+      assert.doesNotMatch(leafSan(), new RegExp(esc(LAN_A)));
+      const replaced = warns.filter((w) => /TLS CA replaced/i.test(w));
+      assert.equal(replaced.length, 1, "one plain line logged on LAN-only IP change");
+      assert.match(replaced[0], /home-network IP changed/i);
+      assert.match(replaced[0], /pair again/i);
+      assert.doesNotMatch(replaced[0], /PRIVATE KEY|BEGIN EC|-----BEGIN/);
+    } finally {
+      console.warn = origWarn;
+    }
   });
 });
 
