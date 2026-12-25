@@ -6755,26 +6755,36 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   display: flex;
   flex-direction: column;
   gap: 10px;
-  width: min(calc(100vw - 36px), 340px);
+  width: min(calc(100vw - 38px), 340px);
+  max-width: 100%;
+  box-sizing: border-box;
   max-height: calc(70vh - var(--phone-safe-top, 0px));
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
+.phone-pair-sheet .seg { display: flex; flex-direction: column; width: 100%; box-sizing: border-box; }
+.phone-pair-sheet .seg button { width: 100%; white-space: normal; text-align: left; line-height: 1.3; min-height: 44px; padding: 8px 12px; box-sizing: border-box; }
 .phone-pair-mint { min-height: 44px; width: 100%; }
 .phone-pair-code-card {
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding: 10px;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--navy);
 }
 .phone-pair-code { font-size: 32px; font-weight: 800; letter-spacing: 4px; text-align: center; color: var(--cyan-t); }
-.phone-pair-qr { display: flex; justify-content: center; background: #fff; border-radius: 8px; padding: 6px; }
-.phone-pair-qr svg { width: min(220px, 60vw); height: auto; }
-.phone-pair-link-row { display: flex; align-items: center; gap: 6px; }
-.phone-pair-link { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; user-select: all; -webkit-user-select: all; }
+.phone-pair-qr { display: flex; justify-content: center; background: #fff; border-radius: 8px; padding: 8px; }
+.phone-pair-qr svg { width: min(220px, 60vw); max-width: 100%; height: auto; display: block; }
+.phone-pair-link-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.phone-pair-link { flex: 1 1 180px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; user-select: all; -webkit-user-select: all; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.phone-pair-slot .phone-pair-link-row .btn { width: auto; flex: 0 0 auto; min-height: 36px; padding: 0 12px; }
 .phone-pair-link-label { font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
 .phone-pair-copy-fail { color: var(--coral-t); font-size: 11px; }
 .phone-pair-pending { display: flex; flex-direction: column; gap: 6px; }
