@@ -152,9 +152,9 @@ const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 const SHOTS = process.env.UPDATE_SHOTS === "1" ? path.join(REPO_ROOT, "docs", "shots", "desk-oc-f6") : null;
 
-async function openFiles(openPage, baseUrl, { fold, theme = "dark", width = 1440, height = 900, skin = "off" }) {
+async function openFiles(openPage, baseUrl, { fold, theme = "dark", width = 1440, height = 900, skin = "off", agent = "demo-lead-vs" }) {
   const { page } = await openPage({
-    url: baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs",
+    url: baseUrl + `/?demo=1&riff=1&team=vibesquad&agent=${agent}`,
     contextOptions: { viewport: { width, height }, colorScheme: theme },
     initScript: `for (const [k, v] of Object.entries(${JSON.stringify({ "vs.skin": skin, "vs.vibePicked": "1", "vs.shell": "v2", "vs.context-panel.tab": "Files", ...(fold ? {} : { "vs.onechat.fold.f6": "0" }) })})) localStorage.setItem(k, v)`,
     routeHandlers: [["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, localAccess: "owner" } })]],
@@ -254,7 +254,8 @@ for (const [width, height] of [[1920, 1080]]) {
 
 test("narrow new look: Ctrl+K brings the chat in front of the page, also the second time on the same lines", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
-    const page = await openFiles(openPage, baseUrl, { fold: true, skin: "final-mock", width: 1000 });
+    // In the new look (idea-3616 / c770f3751), Overlord links focus One Chat directly; a worker opens the page drawer with Files.
+    const page = await openFiles(openPage, baseUrl, { fold: true, skin: "final-mock", width: 1000, agent: "demo-impl-1" });
     const flip = page.getByTestId("shell-v2-chat-switch");
     const box = page.locator("#shell-v2-overlord-chat .composer textarea");
     const slotSelected = () => page.waitForFunction((slot) => {

@@ -430,6 +430,17 @@ test("misroute-old metric: turn_ended logs relay-old and turn_started agent-mess
         ord: "1",
       },
     };
+    const worker = {
+      id: "worker-9",
+      title: "Worker 9",
+      cwd: REPO_ROOT,
+      status: "idle",
+      labels: {
+        team: "vibesquad",
+        lane: "vibesquad",
+        role: "worker",
+      },
+    };
     const handlers = new Map();
     const server = {
       before: () => () => {},
@@ -438,11 +449,12 @@ test("misroute-old metric: turn_ended logs relay-old and turn_started agent-mess
         return () => {};
       },
     };
+    const byId = new Map([retiredLead, liveLead, worker].map((a) => [a.id, a]));
     const paseo = {
       agents: {
         ref: (id) => ({
           refresh: async () => ({
-            agent: id === retiredLead.id ? retiredLead : id === liveLead.id ? liveLead : null,
+            agent: byId.get(id) ?? null,
           }),
           timeline: {
             refetch: async () => ({
@@ -459,7 +471,7 @@ test("misroute-old metric: turn_ended logs relay-old and turn_started agent-mess
           send: async () => {},
           archive: async () => {},
         }),
-        list: async () => ({ entries: [{ agent: retiredLead }, { agent: liveLead }] }),
+        list: async () => ({ entries: [{ agent: retiredLead }, { agent: liveLead }, { agent: worker }] }),
       },
     };
 

@@ -175,9 +175,12 @@ test("r4 M4 behavioral: spinUpPin(..., 'right') keeps split when agent lands in 
       export const openAgentInTab = (id, side) => { g.callsLog.push(["openAgentInTab", id, side]); if (side === "right") { g.panes.split = true; g.panes.rightActiveId = id; g.panes.activePane = "right"; } else g.panes.leftActiveId = id; for (const f of g.panesSubs) f(); };
       export const closeTab = () => {};
     `);
+    w("demoFlag.mjs", `export const DEMO = false;`);
+    w("runnerBridge.mjs", `export const isRunnerId = (id) => String(id ?? "").startsWith("rn-");`);
     w("paseo.mjs", `
       const g = globalThis.__b17pf;
-      export const getPaseoState = () => ({ rosterLoaded: true, agents: new Map() });
+      export const ensureArchivedAgent = async () => null;
+      export const getPaseoState = () => ({ rosterLoaded: true, agents: new Map(), archivedAgents: new Map() });
       export const subscribePaseo = (l) => (g.paseoSubs.add(l), () => g.paseoSubs.delete(l));
     `);
     w("pins.mjs", `

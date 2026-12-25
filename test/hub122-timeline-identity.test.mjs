@@ -29,6 +29,8 @@ async function loadShellTimeline() {
     "./TimelineBoardView": moduleUrl("export const TimelineBoardView = () => null;"),
     "./FeatureTimelineView": moduleUrl("export const FeatureTimelineView = () => null;"),
     "./FeatureGantt": moduleUrl("export const FeatureGantt = () => null;"),
+    "./TimelinePromiseViews": moduleUrl("export const PromiseViewSwitch = () => null, TimelinePromisePlaceholder = () => null, TimelinePromiseView = () => null;"),
+    "./timelinePromiseLogic": new URL("../src/timelinePromiseLogic.ts", import.meta.url).href,
     "./featureTimelineLogic": new URL("../src/featureTimelineLogic.ts", import.meta.url).href,
     "./featureTimelineTiming": new URL("../src/featureTimelineTiming.ts", import.meta.url).href,
     "./IdeaInbox": moduleUrl("export const useInboxCards = () => [];"),

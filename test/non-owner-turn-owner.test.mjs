@@ -382,6 +382,11 @@ test("idea-3048: retired-lead redirect of agent-to-agent vs send preserves non-o
   });
 
   try {
+    const sender = await backend.createAgent({
+      config: { provider: "antigravity-cli", cwd, title: "Worker99" },
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker" },
+    });
+    await until(async () => (await backend.getAgent(sender.id)).labels.team, 6000, "sender labelled");
     const oldLead = await backend.createAgent({
       config: { provider: "antigravity-cli", cwd, title: "Bug1" },
       labels: { team: "vibesquad", lane: "bug-chaser", role: "lead" },
@@ -393,21 +398,21 @@ test("idea-3048: retired-lead redirect of agent-to-agent vs send preserves non-o
     });
     await until(async () => /^former/.test((await backend.getAgent(oldLead.id)).labels.role ?? ""), 8000, "old lead retired");
 
-    const res = await backend.sendAgentPrompt(oldLead.id, "redirected agent ping", { senderId: "rn-worker99" });
+    const res = await backend.sendAgentPrompt(oldLead.id, "redirected agent ping", { senderId: sender.id });
     assert.equal(res?.redirectedTo, newLead.id);
 
     const row = await until(async () => {
       const { entries } = await backend.fetchAgentTimeline(newLead.id);
       return entries.find((e) => e.item.type === "user_message" && e.item.text === "redirected agent ping");
     }, 6000, "redirected message on newLead");
-    assert.equal(row.turnOwner, "rn-worker99");
-    assert.equal(row.item.senderId, "rn-worker99");
+    assert.equal(row.turnOwner, sender.id);
+    assert.equal(row.item.senderId, sender.id);
 
     const reply = await until(async () => {
       const { entries } = await backend.fetchAgentTimeline(newLead.id);
       return entries.find((e) => e.item.type === "assistant_message" && e.item.text.includes("redirected agent ping"));
     }, 6000, "redirected reply on newLead");
-    assert.equal(reply.turnOwner, "rn-worker99");
+    assert.equal(reply.turnOwner, sender.id);
   } finally {
     await lifecycle?.stop?.();
     await stopRunnerLifecycle();
