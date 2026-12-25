@@ -393,7 +393,7 @@ function useTimelineScheduler(projectId: string, includeProjectParam: boolean) {
   return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
 }
 
-function useTimelinePromises(projectId: string) {
+export function useTimelinePromises(projectId: string) {
   type State =
     | { kind: "loading"; slow: boolean }
     | { kind: "absent" }
@@ -832,6 +832,69 @@ export function resolveTimelineDecideTarget(
   if (target.workId) return matchWork(target.workId);
   if (key.startsWith("work:")) return matchWork(key.slice(5));
   return undefined;
+}
+
+/** Phone tab Timeline wrapper: reuses TimelinePromiseView + useTimelinePromises inside PhoneCockpit (or any bounded flex parent). */
+export function PhoneTimeline({
+  project,
+  projectName = "",
+  onAskOverlord,
+}: {
+  project: string | undefined;
+  projectName?: string;
+  onAskOverlord?: () => void;
+}) {
+  const projectId = project ?? "";
+  const feed = useTimelinePromises(projectId);
+  const [savedMode, setSavedMode] = useState<TimelinePromiseViewMode>(() => {
+    const mode = readPromiseViewMode(localStorageOrNull());
+    return mode === "donut" ? "donut" : "map";
+  });
+  const mode: "map" | "donut" = savedMode === "donut" ? "donut" : "map";
+  const handleModeChange = (next: TimelinePromiseViewMode) => {
+    const phoneNext: "map" | "donut" = next === "donut" ? "donut" : "map";
+    setSavedMode(phoneNext);
+    writePromiseViewMode(localStorageOrNull(), phoneNext);
+  };
+
+  if (!projectId) {
+    return (
+      <section className="pv-win pv-phone" data-testid="promise-view" data-phone="true" aria-label="Timeline promises">
+        <div className="pv-state-box" role="status" data-testid="pv-empty">
+          <p>Pick a project to see its Timeline.</p>
+        </div>
+      </section>
+    );
+  }
+
+  const promises = feed.state.kind === "ok" ? feed.state.promises : [];
+  const loading = feed.state.kind === "loading";
+  const error = feed.state.kind === "error"
+    ? feed.state.message
+    : feed.state.kind === "ok"
+      ? feed.state.refreshError
+      : null;
+  const workingUnavailable = feed.state.kind === "ok" ? feed.state.workingUnavailable : false;
+  const gitStatus = feed.state.kind === "ok" ? feed.state.gitStatus : null;
+  const updatedAtMs = feed.state.kind === "ok" ? feed.state.lastUpdatedAt : null;
+
+  return (
+    <TimelinePromiseView
+      key={projectId}
+      phone
+      promises={promises}
+      mode={mode}
+      onModeChange={handleModeChange}
+      projectName={projectName}
+      onAskOverlord={onAskOverlord}
+      loading={loading}
+      error={error}
+      workingUnavailable={workingUnavailable}
+      gitStatus={gitStatus}
+      updatedAtMs={updatedAtMs}
+      onRetry={feed.refresh}
+    />
+  );
 }
 
 export function ShellV2Timeline({ project }: { project: string }) {
