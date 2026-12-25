@@ -2437,6 +2437,54 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
             };
           });
 
+        const waitScrollSettled = (page) =>
+          page.evaluate(
+            () =>
+              new Promise((resolve) => {
+                const pos = () => {
+                  const p = document.querySelector('[data-testid="phone-panel"]');
+                  const c = document.querySelector(".shell-v2-cockpit-center");
+                  return `${p ? Math.round(p.scrollTop) : 0}:${c ? Math.round(c.scrollTop) : 0}`;
+                };
+                let last = pos();
+                let sawChange = false;
+                let stable = 0;
+                let frames = 0;
+                const start = performance.now();
+                const tick = () => {
+                  frames++;
+                  const cur = pos();
+                  if (cur !== last) {
+                    sawChange = true;
+                    last = cur;
+                    stable = 0;
+                  } else if (frames >= 3) {
+                    stable++;
+                  }
+                  if ((sawChange && stable >= 5) || (!sawChange && stable >= 12) || performance.now() - start > 2000) {
+                    resolve();
+                    return;
+                  }
+                  requestAnimationFrame(tick);
+                };
+                requestAnimationFrame(tick);
+              }),
+          );
+
+        const waitFrames = (page, count = 2) =>
+          page.evaluate(
+            (n) =>
+              new Promise((resolve) => {
+                let left = n;
+                const step = () => {
+                  if (--left <= 0) resolve();
+                  else requestAnimationFrame(step);
+                };
+                requestAnimationFrame(step);
+              }),
+            count,
+          );
+
         const sizes = [
           { width: 1085, height: 520 },
           { width: 900, height: 500 },
@@ -2460,13 +2508,18 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
           for (const vp of sizes) {
             const label = `${theme} ${vp.width}x${vp.height}`;
             await page.setViewportSize(vp);
+            await page.waitForFunction(
+              ({ width, height }) => window.innerWidth === width && window.innerHeight === height,
+              vp,
+              { timeout: 5_000 },
+            );
             await page.evaluate(() => {
               const c = document.querySelector(".shell-v2-cockpit-center");
               const p = document.querySelector('[data-testid="phone-panel"]');
               if (c) c.scrollTop = 0;
               if (p) p.scrollTop = 0;
             });
-            await page.waitForTimeout(150);
+            await waitFrames(page, 2);
 
             // Failed build auto-scroll: Details button, cue, and >=100px visible scroller area clear of dock and heading.
             await pane.getByTestId("phone-deploy-branch-input").fill("fake/fail-building");
@@ -2476,7 +2529,7 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
               null,
               { timeout: 10_000 },
             );
-            await page.waitForTimeout(750);
+            await waitScrollSettled(page);
 
             const failM = await measureShortWindow(page);
             assert.ok(failM.visScH >= 100, `${label} failed: expected visible scroller >= 100px after dock clip, got ${JSON.stringify(failM)}`);
@@ -2495,9 +2548,9 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
             await page.mouse.move(panelBox.x + panelBox.width / 2, panelBox.y + panelBox.height / 2);
             for (let i = 0; i < 12; i++) {
               await page.mouse.wheel(0, 120);
-              await page.waitForTimeout(25);
+              await waitFrames(page, 1);
             }
-            await page.waitForTimeout(120);
+            await waitScrollSettled(page);
             const endM = await measureShortWindow(page);
             assert.ok(endM.panelST >= endM.panelSH - endM.panelCH - 2, `${label}: wheel must reach end of panel: ${JSON.stringify(endM)}`);
             assert.equal(endM.hasCue, false, `${label}: cue must hide when scrolled to end: ${JSON.stringify(endM)}`);
@@ -2516,7 +2569,7 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
               null,
               { timeout: 10_000 },
             );
-            await page.waitForTimeout(750);
+            await waitScrollSettled(page);
 
             const doneM = await measureShortWindow(page);
             assert.ok(doneM.visScH >= 100, `${label} done: expected visible scroller >= 100px after dock clip, got ${JSON.stringify(doneM)}`);
@@ -2525,6 +2578,15 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
             assert.equal(doneM.cueOverHead, false, `${label} done: cue overlaps heading: ${JSON.stringify(doneM)}`);
             assert.equal(doneM.resTopVisible, true, `${label} done: top of result box must be visible: ${JSON.stringify(doneM)}`);
             assert.equal(doneM.firstLineVisible, true, `${label} done: first line of result box must be visible: ${JSON.stringify(doneM)}`);
+
+            // idea-3703: cockpit centre scroll-padding-top clears top-row focus ring when phone pane is shown at 900x500.
+            if (theme === "dark" && vp.width === 900 && vp.height === 500) {
+              const centerPad = await page.evaluate(() => {
+                const c = document.querySelector(".shell-v2-cockpit-center");
+                return c ? parseFloat(getComputedStyle(c).scrollPaddingTop) : 0;
+              });
+              assert.ok(centerPad >= 4, `${label}: expected .shell-v2-cockpit-center scroll-padding-top >= 4px while phone pane shown, got ${centerPad}`);
+            }
 
             // Tab and Shift+Tab keep every enabled control in phone-panel clear of the heading, cue, and dock (check dark theme for all 3 sizes).
             if (theme === "dark") {
@@ -2567,7 +2629,7 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
               const fwd = [];
               for (let i = 0; i < total + 2; i++) {
                 await page.keyboard.press("Tab");
-                await page.waitForTimeout(25);
+                await waitFrames(page, 2);
                 const id = await checkActive("Tab");
                 if (!id) break;
                 fwd.push(id);
@@ -2576,7 +2638,7 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
               const bwd = [];
               for (let i = 0; i < total + 2; i++) {
                 await page.keyboard.press("Shift+Tab");
-                await page.waitForTimeout(25);
+                await waitFrames(page, 2);
                 const id = await checkActive("Shift+Tab");
                 if (!id) break;
                 bwd.push(id);
@@ -2588,7 +2650,8 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
           // Minor finding 3: when nothing can scroll (panel content fits inside >=100px panel), cue is not shown.
           if (theme === "dark") {
             await page.setViewportSize({ width: 1085, height: 480 });
-            await page.waitForTimeout(120);
+            await page.waitForFunction(() => window.innerWidth === 1085 && window.innerHeight === 480, null, { timeout: 5_000 });
+            await waitFrames(page, 2);
             const noScroll = await page.evaluate(async () => {
               const panel = document.querySelector('[data-testid="phone-panel"]');
               const cards = [...panel.children];
@@ -2596,7 +2659,19 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
               cards.forEach((c) => {
                 c.style.display = "none";
               });
-              await new Promise((res) => setTimeout(res, 80));
+              // Wait for ResizeObserver and React to settle after collapsing panel content.
+              await new Promise((resolve) => {
+                const start = performance.now();
+                const tick = () => {
+                  const cue = document.querySelector('[data-testid="phone-panel-scroll-cue"]');
+                  if ((!cue && panel.scrollHeight <= panel.clientHeight + 1) || performance.now() - start > 1000) {
+                    resolve();
+                    return;
+                  }
+                  requestAnimationFrame(tick);
+                };
+                requestAnimationFrame(() => requestAnimationFrame(tick));
+              });
               const out = {
                 ch: panel.clientHeight,
                 sh: panel.scrollHeight,
@@ -2612,6 +2687,7 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
 
             // idea-3699: dynamic scroll-padding-top follows wrapped/enlarged sticky heading height at 390px pane width.
             await page.setViewportSize({ width: 601, height: 844 });
+            await page.waitForFunction(() => window.innerWidth === 601 && window.innerHeight === 844, null, { timeout: 5_000 });
             await page.evaluate(() => {
               const el = document.querySelector('[data-testid="phone-pane"]');
               if (el) {
@@ -2619,14 +2695,26 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
                 el.style.maxWidth = "390px";
               }
             });
-            await page.waitForTimeout(120);
+            await waitFrames(page, 2);
             const dynPad = await page.evaluate(async () => {
               const head = document.querySelector('[data-testid="phone-deploy-card"] > .pp-card-head');
               const body = document.querySelector(".pp-body");
               const span = head?.querySelector("span");
               const origText = span?.textContent ?? "";
               if (span) span.textContent = "Try a branch with an extra long wrapped heading title";
-              await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(res, 80))));
+              await new Promise((resolve) => {
+                const start = performance.now();
+                const tick = () => {
+                  const headH = head ? head.getBoundingClientRect().height : 0;
+                  const padTop = body ? parseFloat(getComputedStyle(body).scrollPaddingTop) : 0;
+                  if ((headH > 40 && padTop >= headH) || performance.now() - start > 1000) {
+                    resolve();
+                    return;
+                  }
+                  requestAnimationFrame(tick);
+                };
+                requestAnimationFrame(() => requestAnimationFrame(tick));
+              });
               const headH = head ? head.getBoundingClientRect().height : 0;
               const padTop = body ? parseFloat(getComputedStyle(body).scrollPaddingTop) : 0;
               if (span) span.textContent = origText;
@@ -2644,18 +2732,27 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
               }
             });
             await page.setViewportSize({ width: 1440, height: 900 });
+            await page.waitForFunction(() => window.innerWidth === 1440 && window.innerHeight === 900, null, { timeout: 5_000 });
             await page.locator("#station-tab-timeline").click();
-            await page.waitForTimeout(200);
+            await page.waitForFunction(
+              () => document.querySelector('[aria-labelledby="station-tab-timeline"]')?.hidden === false,
+              null,
+              { timeout: 5_000 },
+            );
             await page.setViewportSize({ width: 1085, height: 520 });
-            await page.waitForTimeout(200);
+            await page.waitForFunction(() => window.innerWidth === 1085 && window.innerHeight === 520, null, { timeout: 5_000 });
+            await waitFrames(page, 2);
             const tl = await page.evaluate(() => {
               const panel = [...document.querySelectorAll(".shell-v2-station-panel")].find((el) => !el.hidden);
+              const c = document.querySelector(".shell-v2-cockpit-center");
               return {
                 minH: panel ? getComputedStyle(panel).minHeight : null,
                 h: panel ? Math.round(panel.getBoundingClientRect().height) : 0,
+                centerPad: c ? getComputedStyle(c).scrollPaddingTop : null,
               };
             });
             assert.equal(tl.minH, "286px", `Timeline station panel min-height must stay 55dvh (286px at 520px): ${JSON.stringify(tl)}`);
+            assert.ok(tl.centerPad === "auto" || tl.centerPad === "0px", `idea-3703: centre scroll-padding-top must not apply when phone pane is hidden: ${JSON.stringify(tl)}`);
           }
 
           await page.close();
@@ -2731,21 +2828,38 @@ test("idea-3696: pane shows reserving job with working Cancel, allows immediate 
         const holdFirstPostP = new Promise((r) => { holdFirstPostResolve = r; });
         let firstPostObservedResolve;
         const firstPostObservedP = new Promise((r) => { firstPostObservedResolve = r; });
+        let firstPostFulfilledResolve;
+        const firstPostFulfilledP = new Promise((r) => { firstPostFulfilledResolve = r; });
+        let firstPostReq = null;
+        let firstPostSettledResolve;
+        const firstPostSettledP = new Promise((r) => { firstPostSettledResolve = r; });
+        const onPostSettled = (req) => {
+          if (firstPostReq && req === firstPostReq) {
+            firstPostSettledResolve();
+          }
+        };
+        page.on("requestfinished", onPostSettled);
+        page.on("requestfailed", onPostSettled);
         const postRoute = async (route) => {
           if (route.request().method() === "POST") {
             postCount++;
             if (postCount === 1) {
+              firstPostReq = route.request();
               // Forward the real request so the server reserves and blocks in listDevices,
               // then hold the HTTP reply so we can deliver a late 409 CANCELLED after job 2 starts.
               const resp = await route.fetch();
               const bodyText = await resp.text();
               firstPostObservedResolve();
               await holdFirstPostP;
-              await route.fulfill({
-                status: resp.status(),
-                contentType: "application/json",
-                body: bodyText,
-              }).catch(() => {});
+              try {
+                await route.fulfill({
+                  status: resp.status(),
+                  contentType: "application/json",
+                  body: bodyText,
+                }).catch(() => {});
+              } finally {
+                firstPostFulfilledResolve();
+              }
               return;
             }
           }
@@ -2760,6 +2874,14 @@ test("idea-3696: pane shows reserving job with working Cancel, allows immediate 
 
         // Pane discovers the reserving job and shows an enabled Cancel button.
         await pane.getByTestId("phone-deploy-progress").waitFor({ timeout: 5_000 });
+        await page.waitForFunction(
+          () => {
+            const btn = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+            return Boolean(btn && !btn.disabled);
+          },
+          null,
+          { timeout: 5_000 },
+        );
         assert.equal(await pane.getByTestId("phone-deploy-card").getAttribute("data-deploy-state"), "queued");
         const cancelBtn = pane.getByTestId("phone-deploy-cancel-btn");
         assert.equal(await cancelBtn.isDisabled(), false, "Cancel button must be enabled while reserving");
@@ -2783,23 +2905,624 @@ test("idea-3696: pane shows reserving job with working Cancel, allows immediate 
           { timeout: 10_000 },
         );
 
-        // Release first listDevices gate and let its late 409 CANCELLED response arrive.
+        // Release first listDevices gate and wait until its late HTTP response is delivered/settled and rendered.
         releaseListResolve();
         await firstPostObservedP;
         holdFirstPostResolve();
-        await page.waitForTimeout(200);
+        await firstPostFulfilledP;
+        await firstPostSettledP;
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
         // Newer finished job must remain shown with no second error.
         assert.equal(await pane.getByTestId("phone-deploy-card").getAttribute("data-deploy-state"), "done");
         assert.equal(await pane.getByTestId("phone-deploy-error").count(), 0);
         assert.equal(buildCalls, 1, `expected only 1 build, saw ${buildCalls}`);
         assert.equal(installCalls, 1, `expected only 1 install, saw ${installCalls}`);
+        page.off("requestfinished", onPostSettled);
+        page.off("requestfailed", onPostSettled);
         await page.unroute("**/__vibesquad/device/*/deploy", postRoute);
         await page.close();
       },
     );
   } finally {
     releaseListResolve();
+    await srv.close();
+  }
+});
+
+test("idea-3703 starting: clears previous result at once, shows reserving progress without height jump, disables/hides Cancel until job known, announces once, and keeps refused errors", { skip, timeout: 120_000 }, async (t) => {
+  let listEnteredResolve;
+  let listEnteredP = new Promise((r) => { listEnteredResolve = r; });
+  let releaseListResolve;
+  let releaseListP = new Promise((r) => { releaseListResolve = r; });
+  let blockList = false;
+
+  const srv = await startDeployPhoneServer({
+    fakeStepDelayMs: 20,
+    wrapHost: (base) => ({
+      ...base,
+      async listDevices() {
+        if (blockList) {
+          blockList = false;
+          listEnteredResolve();
+          await releaseListP;
+        }
+        return base.listDevices();
+      },
+    }),
+  });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+
+        // First produce a failed result box so we verify it clears immediately on the next start.
+        await pane.getByTestId("phone-deploy-branch-input").fill("fake/fail-building");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "failed",
+          null,
+          { timeout: 10_000 },
+        );
+        const beforeBox = await pane.getByTestId("phone-deploy-card").boundingBox();
+        assert.ok(beforeBox, "card box before start must exist");
+
+        // Observe live-region text changes.
+        await page.evaluate(() => {
+          const live = document.querySelector('[data-testid="phone-deploy-live"]');
+          window.__liveChanges3703 = [];
+          if (!live) return;
+          const record = () => {
+            const text = (live.textContent || "").trim();
+            if (window.__liveChanges3703.at(-1) !== text) {
+              window.__liveChanges3703.push(text);
+            }
+          };
+          const obs = new MutationObserver(record);
+          obs.observe(live, { childList: true, characterData: true, subtree: true });
+          window.__liveObs3703 = obs;
+        });
+
+        // Hold GET /deploy probe so we can inspect the exact moment right after clicking Build & open before job is known.
+        let holdProbe = true;
+        let releaseProbeResolve;
+        const releaseProbeP = new Promise((r) => { releaseProbeResolve = r; });
+        const probeRoute = async (route) => {
+          if (route.request().method() === "GET" && holdProbe) {
+            await releaseProbeP;
+          }
+          await route.continue().catch(() => {});
+        };
+        await page.route("**/__vibesquad/device/*/deploy", probeRoute);
+
+        listEnteredP = new Promise((r) => { listEnteredResolve = r; });
+        releaseListP = new Promise((r) => { releaseListResolve = r; });
+        blockList = true;
+
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+        // Immediate frame assertions before GET /deploy reveals the reserving job.
+        const immediate = await page.evaluate(() => {
+          const card = document.querySelector('[data-testid="phone-deploy-card"]');
+          const err = document.querySelector('[data-testid="phone-deploy-error"]');
+          const prog = document.querySelector('[data-testid="phone-deploy-progress"]');
+          const status = document.querySelector('[data-testid="phone-deploy-status"]');
+          const cancel = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+          const live = document.querySelector('[data-testid="phone-deploy-live"]');
+          return {
+            height: card ? Math.round(card.getBoundingClientRect().height) : 0,
+            hasError: Boolean(err),
+            hasProgress: Boolean(prog),
+            statusText: status?.textContent?.trim() ?? "",
+            cancelPresent: Boolean(cancel),
+            cancelDisabled: cancel ? cancel.disabled : true,
+            liveText: live?.textContent?.trim() ?? "",
+            changes: [...(window.__liveChanges3703 || [])],
+          };
+        });
+
+        assert.equal(immediate.hasError, false, "previous failed box must disappear immediately on Build & open");
+        assert.equal(immediate.hasProgress, true, "reserving progress box must appear immediately on Build & open");
+        assert.equal(immediate.statusText, "Getting the phone ready…", `unexpected immediate status: ${immediate.statusText}`);
+        assert.equal(immediate.cancelDisabled, true, "Cancel must be absent or disabled until job is known");
+        assert.ok(immediate.liveText.includes("Getting the phone ready…"), `unexpected live announcement: ${immediate.liveText}`);
+
+        // Wait until the server actually entered listDevices, then release GET /deploy so the reserving job arrives.
+        await listEnteredP;
+        holdProbe = false;
+        releaseProbeResolve();
+
+        await page.waitForFunction(
+          () => {
+            const btn = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+            return Boolean(btn && !btn.disabled);
+          },
+          null,
+          { timeout: 5_000 },
+        );
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+        const afterJob = await page.evaluate(() => {
+          const card = document.querySelector('[data-testid="phone-deploy-card"]');
+          const status = document.querySelector('[data-testid="phone-deploy-status"]');
+          const live = document.querySelector('[data-testid="phone-deploy-live"]');
+          window.__liveObs3703?.disconnect();
+          return {
+            height: card ? Math.round(card.getBoundingClientRect().height) : 0,
+            statusText: status?.textContent?.trim() ?? "",
+            liveText: live?.textContent?.trim() ?? "",
+            changes: [...(window.__liveChanges3703 || [])],
+          };
+        });
+
+        assert.equal(afterJob.statusText, "Getting the phone ready…", `unexpected reserving status: ${afterJob.statusText}`);
+        assert.ok(
+          Math.abs(afterJob.height - immediate.height) <= 2,
+          `card height must not jump when reserving job arrives: before=${Math.round(beforeBox.height)}, during=${immediate.height}, after=${afterJob.height}`,
+        );
+        assert.equal(
+          afterJob.changes.length,
+          immediate.changes.length,
+          `expected screen-reader announcement once across starting -> queued, got ${JSON.stringify(afterJob.changes)}`,
+        );
+
+        await page.unroute("**/__vibesquad/device/*/deploy", probeRoute);
+
+        // Cancel the reserving job so we can test a refused start right after.
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "cancelled",
+          null,
+          { timeout: 10_000 },
+        );
+        releaseListResolve();
+
+        // Refused start still surfaces the server error clearly.
+        const refuseRoute = async (route) => {
+          if (route.request().method() === "POST") {
+            await route.fulfill({
+              status: 400,
+              contentType: "application/json",
+              body: JSON.stringify({ code: "BAD_REF", error: "unknown branch nope" }),
+            });
+            return;
+          }
+          await route.continue().catch(() => {});
+        };
+        await page.route("**/__vibesquad/device/*/deploy", refuseRoute);
+        await pane.getByTestId("phone-deploy-branch-input").fill("no-such-branch");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-error-title"]')?.textContent === "Branch not found",
+          null,
+          { timeout: 5_000 },
+        );
+        await page.unroute("**/__vibesquad/device/*/deploy", refuseRoute);
+        await page.close();
+      },
+    );
+  } finally {
+    releaseListResolve();
+    await srv.close();
+  }
+});
+
+test("idea-3703 cancel focus: keyboard reserving cancel and mouse running cancel keep focus in card and in view; slow cancel does not steal focus", { skip, timeout: 120_000 }, async (t) => {
+  let listEnteredResolve;
+  let listEnteredP = new Promise((r) => { listEnteredResolve = r; });
+  let releaseListResolve;
+  let releaseListP = new Promise((r) => { releaseListResolve = r; });
+  let blockList = false;
+
+  let buildEnteredResolve;
+  let buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+  let releaseBuildResolve;
+  let releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+  let blockBuild = false;
+
+  const srv = await startDeployPhoneServer({
+    fakeStepDelayMs: 20,
+    wrapHost: (base) => ({
+      ...base,
+      async listDevices() {
+        if (blockList) {
+          blockList = false;
+          listEnteredResolve();
+          await releaseListP;
+        }
+        return base.listDevices();
+      },
+    }),
+    builder: async ({ outDir, target, signal }) => {
+      if (blockBuild) {
+        blockBuild = false;
+        buildEnteredResolve();
+        await Promise.race([
+          releaseBuildP,
+          new Promise((_, rej) => {
+            if (signal?.aborted) rej(new Error("aborted"));
+            else signal?.addEventListener("abort", () => rej(new Error("aborted")), { once: true });
+          }),
+        ]);
+      }
+      const apk = path.join(outDir, `VibeSquad-preview-${target}.apk`);
+      fs.writeFileSync(apk, "fake-apk-3703");
+      return apk;
+    },
+  });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+
+        const readFocus = () =>
+          page.evaluate(() => {
+            const active = document.activeElement;
+            const card = document.querySelector('[data-testid="phone-deploy-card"]');
+            const panel = document.querySelector('[data-testid="phone-panel"]');
+            const ar = active?.getBoundingClientRect();
+            const pr = panel?.getBoundingClientRect();
+            return {
+              isBody: !active || active === document.body || active === document.documentElement,
+              inCard: Boolean(active && card && card.contains(active)),
+              testId: active?.getAttribute?.("data-testid") ?? null,
+              tag: active?.tagName ?? null,
+              inView: Boolean(ar && pr && ar.top >= pr.top - 1 && ar.bottom <= pr.bottom + 1),
+            };
+          });
+
+        // A. Cancel while reserving via keyboard Enter.
+        listEnteredP = new Promise((r) => { listEnteredResolve = r; });
+        releaseListP = new Promise((r) => { releaseListResolve = r; });
+        blockList = true;
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await listEnteredP;
+        await page.waitForFunction(() => {
+          const b = document.querySelector('[data-testid="phone-deploy-cancel-btn"]');
+          return Boolean(b && !b.disabled);
+        }, null, { timeout: 5_000 });
+        await pane.getByTestId("phone-deploy-cancel-btn").focus();
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "cancelled",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const focusA = await readFocus();
+        assert.equal(focusA.isBody, false, `reserving keyboard cancel dropped focus to body: ${JSON.stringify(focusA)}`);
+        assert.equal(focusA.inCard, true, `reserving keyboard cancel focus must stay in card: ${JSON.stringify(focusA)}`);
+        assert.ok(
+          focusA.testId === "phone-deploy-branch-input" || focusA.testId === "phone-deploy-error-title",
+          `expected branch input or result heading focused, got ${JSON.stringify(focusA)}`,
+        );
+        assert.equal(focusA.inView, true, `focused element must stay visible in panel: ${JSON.stringify(focusA)}`);
+        releaseListResolve();
+
+        // B. Cancel running build via mouse click.
+        buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+        releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+        blockBuild = true;
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await buildEnteredP;
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "cancelled",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const focusB = await readFocus();
+        assert.equal(focusB.isBody, false, `running mouse cancel dropped focus to body: ${JSON.stringify(focusB)}`);
+        assert.equal(focusB.inCard, true, `running mouse cancel focus must stay in card: ${JSON.stringify(focusB)}`);
+        assert.ok(
+          focusB.testId === "phone-deploy-branch-input" || focusB.testId === "phone-deploy-error-title",
+          `expected branch input or result heading focused, got ${JSON.stringify(focusB)}`,
+        );
+        releaseBuildResolve();
+
+        // C. Slow cancel where user moves focus elsewhere before reply arrives -> do not steal focus.
+        buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+        releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+        blockBuild = true;
+        let cancelInFlightResolve;
+        const cancelInFlightP = new Promise((r) => { cancelInFlightResolve = r; });
+        let releaseCancelResolve;
+        const releaseCancelP = new Promise((r) => { releaseCancelResolve = r; });
+        const holdCancelRoute = async (route) => {
+          if (route.request().method() === "POST") {
+            const resp = await route.fetch();
+            const body = await resp.text();
+            cancelInFlightResolve();
+            await releaseCancelP;
+            await route.fulfill({ status: resp.status(), contentType: "application/json", body }).catch(() => {});
+            return;
+          }
+          await route.continue().catch(() => {});
+        };
+        await page.route("**/__vibesquad/device/*/deploy/cancel", holdCancelRoute);
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await buildEnteredP;
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await pane.getByTestId("phone-deploy-cancel-btn").click();
+        await cancelInFlightP;
+        await pane.getByTestId("phone-screen-frame").focus();
+        releaseCancelResolve();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "cancelled",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const focusC = await readFocus();
+        assert.equal(focusC.testId, "phone-screen-frame", `slow cancel must not steal focus back from user: ${JSON.stringify(focusC)}`);
+        await page.unroute("**/__vibesquad/device/*/deploy/cancel", holdCancelRoute);
+        releaseBuildResolve();
+        await page.close();
+      },
+    );
+  } finally {
+    releaseListResolve();
+    releaseBuildResolve();
+    await srv.close();
+  }
+});
+
+test("idea-3703 centre scroll: user scrolling .shell-v2-cockpit-center outside pane prevents finish auto-scroll; code's own centre scroll does not", { skip, timeout: 120_000 }, async (t) => {
+  let buildEnteredResolve;
+  let buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+  let releaseBuildResolve;
+  let releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+  let blockBuild = false;
+
+  const shaA = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+  const shaB = execFileSync("git", ["rev-parse", "HEAD~1"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+  const srv = await startDeployPhoneServer({
+    fakeStepDelayMs: 20,
+    builder: async ({ outDir, target }) => {
+      if (blockBuild) {
+        blockBuild = false;
+        buildEnteredResolve();
+        await releaseBuildP;
+      }
+      const apk = path.join(outDir, `VibeSquad-preview-${target}.apk`);
+      fs.writeFileSync(apk, "fake-apk-3703-scroll");
+      return apk;
+    },
+  });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+        await page.setViewportSize({ width: 900, height: 500 });
+        await page.waitForFunction(() => window.innerWidth === 900 && window.innerHeight === 500, null, { timeout: 5_000 });
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+        const waitScrollSettled = () =>
+          page.evaluate(
+            () =>
+              new Promise((resolve) => {
+                const pos = () => {
+                  const p = document.querySelector('[data-testid="phone-panel"]');
+                  const c = document.querySelector(".shell-v2-cockpit-center");
+                  return `${p ? Math.round(p.scrollTop) : 0}:${c ? Math.round(c.scrollTop) : 0}`;
+                };
+                let last = pos();
+                let sawChange = false;
+                let stable = 0;
+                let frames = 0;
+                const start = performance.now();
+                const tick = () => {
+                  frames++;
+                  const cur = pos();
+                  if (cur !== last) {
+                    sawChange = true;
+                    last = cur;
+                    stable = 0;
+                  } else if (frames >= 3) {
+                    stable++;
+                  }
+                  if ((sawChange && stable >= 5) || (!sawChange && stable >= 12) || performance.now() - start > 2000) {
+                    resolve();
+                    return;
+                  }
+                  requestAnimationFrame(tick);
+                };
+                requestAnimationFrame(tick);
+              }),
+          );
+
+        const canCenterScroll = await page.evaluate(() => {
+          const c = document.querySelector(".shell-v2-cockpit-center");
+          return Boolean(c && c.scrollHeight > c.clientHeight + 1);
+        });
+        assert.equal(canCenterScroll, true, "expected .shell-v2-cockpit-center to be scrollable at 900x500");
+
+        // A. Code's own centre scroll must NOT suppress finish auto-scroll.
+        buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+        releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+        blockBuild = true;
+        await page.evaluate(() => {
+          const c = document.querySelector(".shell-v2-cockpit-center");
+          const p = document.querySelector('[data-testid="phone-panel"]');
+          if (c) c.scrollTop = 0;
+          if (p) p.scrollTop = 0;
+        });
+        await pane.getByTestId("phone-deploy-branch-input").fill(shaA);
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await Promise.race([
+          buildEnteredP,
+          page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "failed",
+            null,
+            { timeout: 10_000 },
+          ).then(async () => {
+            throw new Error(`Case A failed before builder: ${await pane.getByTestId("phone-deploy-error-title").innerText()} / ${await pane.getByTestId("phone-deploy-error-next").innerText()}`);
+          }),
+        ]);
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await waitScrollSettled();
+        releaseBuildResolve();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+          null,
+          { timeout: 10_000 },
+        );
+        await waitScrollSettled();
+        const autoFinish = await page.evaluate(() => {
+          const c = document.querySelector(".shell-v2-cockpit-center");
+          const p = document.querySelector('[data-testid="phone-panel"]');
+          const d = document.querySelector(".shell-v2-right-stack");
+          const done = document.querySelector('[data-testid="phone-deploy-done"]');
+          const cr = c.getBoundingClientRect();
+          const pr = p.getBoundingClientRect();
+          const dr = d?.getBoundingClientRect();
+          const rr = done.getBoundingClientRect();
+          const visTop = Math.max(pr.top, cr.top);
+          const visBottom = Math.min(pr.bottom, cr.bottom, dr ? dr.top : innerHeight);
+          return {
+            centerST: Math.round(c.scrollTop),
+            panelST: Math.round(p.scrollTop),
+            doneTop: Math.round(rr.top),
+            visTop: Math.round(visTop),
+            visBottom: Math.round(visBottom),
+            topVisible: rr.top >= visTop - 1 && rr.top <= visBottom - 12,
+          };
+        });
+        assert.equal(autoFinish.topVisible, true, `finish auto-scroll must still show done result when user did not scroll: ${JSON.stringify(autoFinish)}`);
+
+        // B. User scrolling .shell-v2-cockpit-center outside the pane MUST suppress finish auto-scroll.
+        buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+        releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+        blockBuild = true;
+        await page.evaluate(() => {
+          const c = document.querySelector(".shell-v2-cockpit-center");
+          const p = document.querySelector('[data-testid="phone-panel"]');
+          if (c) c.scrollTop = 0;
+          if (p) p.scrollTop = 0;
+        });
+        await pane.getByTestId("phone-deploy-branch-input").fill(shaB);
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await Promise.race([
+          buildEnteredP,
+          page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "failed",
+            null,
+            { timeout: 10_000 },
+          ).then(async () => {
+            throw new Error(`Case B failed before builder: ${await pane.getByTestId("phone-deploy-error-title").innerText()} / ${await pane.getByTestId("phone-deploy-error-next").innerText()}`);
+          }),
+        ]);
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
+          null,
+          { timeout: 5_000 },
+        );
+        await waitScrollSettled();
+        const userScrollTop = await page.evaluate(() => {
+          const c = document.querySelector(".shell-v2-cockpit-center");
+          if (!c) return 0;
+          // Dispatch user wheel directly on .shell-v2-cockpit-center (outside .pp-root) and move centre to top.
+          c.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
+          c.scrollTop = 0;
+          return Math.round(c.scrollTop);
+        });
+        releaseBuildResolve();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+          null,
+          { timeout: 10_000 },
+        );
+        await waitScrollSettled();
+        const afterUserScroll = await page.evaluate(() => {
+          const c = document.querySelector(".shell-v2-cockpit-center");
+          return { centerST: c ? Math.round(c.scrollTop) : -1 };
+        });
+        assert.equal(
+          afterUserScroll.centerST,
+          userScrollTop,
+          `finish must not move .shell-v2-cockpit-center after user scrolled it outside the pane: before=${userScrollTop}, after=${afterUserScroll.centerST}`,
+        );
+        await page.close();
+      },
+    );
+  } finally {
+    releaseBuildResolve();
     await srv.close();
   }
 });

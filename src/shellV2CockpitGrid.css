@@ -529,7 +529,9 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
 
 @media (max-width: 1090px) and (min-height: 480px) and (max-height: 620px) {
   /* Keep a usable phone-pane height inside short stacked windows while keeping the cockpit dock pinned below.
-     The cockpit centre scrolls vertically so the pane and its scroll cue can be brought fully clear of the dock. */
+     The cockpit centre scrolls vertically so the pane and its scroll cue can be brought fully clear of the dock.
+     scroll-padding-top keeps the top row's 2px outline + 2px offset focus ring unclipped when scrolled. */
+  .shell-v2-cockpit-grid:not([data-build]) > .shell-v2-cockpit-center:has(> .shell-v2-station-panel:not([hidden]) .pp-root) { scroll-padding-top: 6px; }
   .shell-v2-cockpit-grid:not([data-build]) > .shell-v2-cockpit-center > .shell-v2-station-panel:has(.pp-root) { min-height: 18rem; }
 }
 

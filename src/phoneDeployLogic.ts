@@ -442,7 +442,7 @@ export function describeDeployPhase(
   if (opts.otherBranch) {
     switch (phase) {
       case "queued":
-        return "Another build is waiting…";
+        return "Another build is getting the phone ready…";
       case "preparing":
         return "Another build is getting ready…";
       case "building":
@@ -457,7 +457,7 @@ export function describeDeployPhase(
   }
   switch (phase) {
     case "queued":
-      return "Waiting to start…";
+      return "Getting the phone ready…";
     case "preparing":
       return "Getting branch ready…";
     case "building":

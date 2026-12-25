@@ -296,6 +296,8 @@ test("shouldPollDeploy and shouldAcceptDeployResponse gate polling and ignore st
 });
 
 test("otherBranch phase copy, top summary, cancel failure, and reconcile classifier", () => {
+  assert.equal(describeDeployPhase("queued"), "Getting the phone ready…");
+  assert.equal(describeDeployPhase("queued", { otherBranch: true }), "Another build is getting the phone ready…");
   assert.equal(describeDeployPhase("building", { otherBranch: true }), "Another build is running…");
   assert.equal(describeDeployPhase("preparing", { otherBranch: true }), "Another build is getting ready…");
 
