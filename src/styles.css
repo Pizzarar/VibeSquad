@@ -6723,22 +6723,30 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   align-items: center;
   gap: 8px;
   min-height: 44px;
-  padding: 0 12px;
+  padding: 6px 12px;
   border: 1px solid transparent;
   border-radius: 10px;
   background: transparent;
   color: var(--text);
   font: inherit;
+  line-height: 1.2;
   text-align: left;
 }
 .phone-squad-opt-name {
+  flex: 1 1 auto;
   min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .phone-squad-opt.on { border-color: var(--violet); background: var(--violet-dim); }
+.phone-squad-opt .phone-badge { flex-shrink: 0; }
 .phone-squad-move {
+  display: grid;
+  place-items: center;
   flex: none;
   min-width: 44px;
   min-height: 44px;
@@ -6750,6 +6758,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   font: inherit;
   font-size: 1rem;
   line-height: 1;
+  text-align: center;
 }
 .phone-squad-move:disabled { opacity: 0.35; }
 .phone-lanes { display: flex; flex-direction: column; gap: 4px; max-height: 50vh; overflow-y: auto; }

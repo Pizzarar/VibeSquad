@@ -473,6 +473,26 @@ test("phone project menu: folders match PC, asleep closed by default with needs 
       assert.equal(await page.getByTestId("phone-squad-move-up-cw-b").isDisabled(), false);
       assert.equal(await page.getByTestId("phone-squad-move-down-cw-b").isDisabled(), true);
 
+      // Move glyph centering: ↑/↓ text node center within 2px of button center
+      const glyphDeltas = await page.evaluate(() => {
+        return [...document.querySelectorAll(".phone-squad-move")].map((btn) => {
+          const b = btn.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(btn.firstChild);
+          const g = range.getBoundingClientRect();
+          return {
+            testId: btn.getAttribute("data-testid"),
+            dx: Math.abs((g.left + g.right) / 2 - (b.left + b.right) / 2),
+            dy: Math.abs((g.top + g.bottom) / 2 - (b.top + b.bottom) / 2),
+          };
+        });
+      });
+      assert.ok(glyphDeltas.length > 0, "expected visible Move buttons");
+      for (const d of glyphDeltas) {
+        assert.ok(d.dx <= 2, `${d.testId}: glyph X offset ${d.dx.toFixed(2)}px > 2px`);
+        assert.ok(d.dy <= 2, `${d.testId}: glyph Y offset ${d.dy.toFixed(2)}px > 2px`);
+      }
+
       // Capture 390x844 screenshot when requested (one open folder + one asleep closed folder)
       if (process.env.VS_TEST_SHOT_PATH) {
         await page.screenshot({ path: process.env.VS_TEST_SHOT_PATH, fullPage: false });
@@ -517,6 +537,75 @@ test("phone project menu: folders match PC, asleep closed by default with needs 
       assert.deepEqual(await groupIds(page, '[data-testid="phone-squad-folder-items-client-work"]'), ["cw-a", "cw-b"]);
     } finally {
       await ctx.close();
+    }
+
+    // 320x640: long project name wraps to 2 lines with badge + two Move buttons, buttons stay centered & aligned
+    const narrow = makeFolderFixture(now);
+    const longTeam = narrow.teams.find((t) => t.id === "cw-b");
+    longTeam.name = "Northstar Mobile Companion App";
+    const narrowState = { folders: structuredClone(narrow.folders), teams: structuredClone(narrow.teams), revision: "rev-1", seq: 1, puts: [] };
+    const narrowEsStub = `window.EventSource = class { constructor(){this.readyState=1;setTimeout(()=>{this.onopen?.();this.onmessage?.({data:JSON.stringify({kind:"connected"})});this.onmessage?.({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(narrow.agents)}})});},20);} close(){this.readyState=2;} };`;
+    const narrowInit = `localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.team","proj-main");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark","app.vibe":"boring"}));${narrowEsStub}`;
+    const ctx320 = await browser.newContext({ viewport: { width: 320, height: 640 }, hasTouch: true, isMobile: true, colorScheme: "dark" });
+    try {
+      await ctx320.addInitScript(narrowInit);
+      const page = await ctx320.newPage();
+      await mountSharedRoutes(page, narrowState, { agents: narrow.agents, decisions: narrow.decisions, now });
+      await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+      await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+      await page.locator("#shell-v2-phone-tab-chat").tap();
+      await page.getByTestId("phone-squad-pill").tap();
+      await page.getByTestId("phone-squad-menu").waitFor({ timeout: 10_000 });
+      await page.getByTestId("phone-squad-folder-needs-client-work").waitFor({ timeout: 10_000 });
+
+      const metrics = await page.evaluate(() => {
+        const list = document.querySelector('[data-testid="phone-squad-list"]');
+        const row = document.querySelector('[data-testid="phone-squad-row-cw-b"]');
+        const nameEl = row.querySelector(".phone-squad-opt-name");
+        const range = document.createRange();
+        range.selectNodeContents(nameEl);
+        const lineTops = new Set([...range.getClientRects()].filter((r) => r.width > 1 && r.height > 1).map((r) => Math.round(r.top / 4)));
+        const rowRect = row.getBoundingClientRect();
+        const moveMetrics = [...row.querySelectorAll(".phone-squad-move")].map((btn) => {
+          const b = btn.getBoundingClientRect();
+          const gr = document.createRange();
+          gr.selectNodeContents(btn.firstChild);
+          const g = gr.getBoundingClientRect();
+          return {
+            w: b.width,
+            h: b.height,
+            rowAlignDy: Math.abs((b.top + b.bottom) / 2 - (rowRect.top + rowRect.bottom) / 2),
+            dx: Math.abs((g.left + g.right) / 2 - (b.left + b.right) / 2),
+            dy: Math.abs((g.top + g.bottom) / 2 - (b.top + b.bottom) / 2),
+          };
+        });
+        const badge = row.querySelector(".phone-badge").getBoundingClientRect();
+        return {
+          lines: lineTops.size,
+          lineClamp: getComputedStyle(nameEl).webkitLineClamp,
+          rowH: rowRect.height,
+          badgeW: badge.width,
+          overflowX: list.scrollWidth - list.clientWidth,
+          moveMetrics,
+        };
+      });
+      assert.equal(metrics.lineClamp, "2", `expected line-clamp 2, got ${metrics.lineClamp}`);
+      assert.equal(metrics.lines, 2, `expected long name to wrap onto 2 lines at 320px, got ${metrics.lines}`);
+      assert.ok(metrics.rowH >= 43.5, `row height ${metrics.rowH}px < 44px`);
+      assert.ok(metrics.badgeW >= 18, `badge squeezed to ${metrics.badgeW}px`);
+      assert.ok(metrics.overflowX <= 1, `horizontal overflow ${metrics.overflowX}px at 320px`);
+      for (const m of metrics.moveMetrics) {
+        assert.ok(m.w >= 43.5 && m.h >= 43.5, `Move button ${m.w}x${m.h} < 44x44`);
+        assert.ok(m.rowAlignDy <= 2, `Move button row vertical alignment offset ${m.rowAlignDy.toFixed(2)}px > 2px`);
+        assert.ok(m.dx <= 2 && m.dy <= 2, `Move glyph offset (${m.dx.toFixed(2)}, ${m.dy.toFixed(2)}) > 2px`);
+      }
+
+      if (process.env.VS_TEST_SHOT_320_PATH) {
+        await page.getByTestId("phone-squad-row-cw-b").scrollIntoViewIfNeeded();
+        await page.screenshot({ path: process.env.VS_TEST_SHOT_320_PATH, fullPage: false });
+      }
+    } finally {
+      await ctx320.close();
     }
   });
 });
