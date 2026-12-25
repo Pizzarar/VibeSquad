@@ -728,6 +728,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
 
     const switching = stagedSwitch && normalizeProviderId(stagedSwitch.provider) !== normalizeProviderId(agent.provider);
     const openHandoff = switching && !isBs && kindOf(agent) === "lead" ? onSuccessor : undefined;
+    let pendingBubble = false;
     await guardedSend({
       lock: sendLock.current,
       clear: () => {
@@ -749,6 +750,8 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       },
       onError: (e) => {
         if (agentGenRef.current === opGen && mountedRef.current) {
+          // On the new-look phone chat, sendMessage already shows the failed bubble inline with Retry & Dismiss.
+          if (phoneChat && compactOverlordChat && pendingBubble) return;
           setSendError(`Send failed: ${e instanceof Error ? e.message : String(e)}`);
           return;
         }
@@ -844,10 +847,13 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
         }
 
         if (imgs.images.length) {
-          await sendMessage(sendTargetId, text, await blobsToPaseoImages(imgs.images), { activeTurnBehavior: behavior });
+          const payload = await blobsToPaseoImages(imgs.images);
+          pendingBubble = true;
+          await sendMessage(sendTargetId, text, payload, { activeTurnBehavior: behavior });
           rememberSent(sendTargetId, text, imgs.images);
           if (agentGenRef.current === opGen) imgs.clear();
         } else {
+          pendingBubble = true;
           await sendMessage(sendTargetId, text, undefined, { activeTurnBehavior: behavior });
         }
         if (dismissPinnedAfterSend && pinnedAnswer && !isDecisionDismissed(pinnedCanonicalId, [], { sourceRef: pinnedAnswer.sourceRef })) {

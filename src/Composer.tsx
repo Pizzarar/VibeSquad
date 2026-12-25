@@ -274,7 +274,7 @@ export function Composer({
   const mock = useContext(MockChatContext);
   const draftNow = useRef(draft);
   draftNow.current = draft;
-  const dictation = useDictation(said => { setDraft(appendSaid(draftNow.current, said)); taRef.current?.focus(); }, atts.setNotice);
+  const dictation = useDictation(said => { setDraft(appendSaid(draftNow.current, said)); taRef.current?.focus(); }, atts.setNotice, mock?.active ?? true);
   const foldOn = compactOverlordChat && oneChatFoldOn("f0");
   const armedNow = useOneChatArmed();
   const armedTo = compactOverlordChat && armedNow.recipient && armedNow.recipient !== agent.id ? agents.get(armedNow.recipient) : undefined;
@@ -564,7 +564,7 @@ export function Composer({
         data-testid="composer-stop-btn"
         onClick={stop}
       >
-        ■
+        ■{phoneChat && compactOverlordChat && <span className="composer-stop-label">Stop</span>}
       </button>
       <button
         type="button"
@@ -579,7 +579,7 @@ export function Composer({
           <>
             {/* Normal mode hides .emoji-glyph, so the icon-only button draws its own bolt. */}
             <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M9.5 1 3 9h4l-1 6 7-8.5H8.6z" /></svg>
-            <span className="composer-interrupt-label">Interrupt &amp; send</span>
+            <span className="composer-interrupt-label">{phoneChat ? "Send now" : "Interrupt & send"}</span>
           </>
         ) : <><span className="emoji-glyph">⚡ </span>Interrupt &amp; send</>}
       </button>

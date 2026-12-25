@@ -2,7 +2,7 @@
 // Portaled to <body>, fixed + viewport-clamped (PLAN_RAIL_MENU_CLIP M1, same placement as the pin ⋯ menu).
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, useContext } from "react";
 import { createPortal } from "react-dom";
-import { MockChatContext, mockPickerLabel } from "./mockChat";
+import { MockChatContext, mockPhonePickerLabel, mockPickerLabel } from "./mockChat";
 import { placePinMenuZoomed, rootZoom } from "./pinMenuPlace";
 
 export type ComposerMoreItem = {
@@ -115,7 +115,7 @@ export function ComposerMore({ items, compact, config }: { items: ComposerMoreIt
         data-testid="composer-more-btn"
         onClick={() => (open ? close() : setOpen(true))}
       >
-        {config && mock ? <><span className="shell-v2-chat-config-model">{mockPickerLabel(config)}</span><span aria-hidden="true">▾</span></> : config ? (
+        {config && mock ? <><span className="shell-v2-chat-config-model">{mock.shortPicker ? mockPhonePickerLabel(config) : mockPickerLabel(config)}</span><span aria-hidden="true">▾</span></> : config ? (
           <>
             {config.provider && <span className="shell-v2-chat-config-provider" data-staged={config.staged || undefined}>{config.provider}</span>}
             <span className="shell-v2-chat-config-model">{config.model}</span>

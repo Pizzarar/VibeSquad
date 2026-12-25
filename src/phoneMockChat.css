@@ -204,19 +204,40 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   align-items: center;
   gap: 8px;
   min-width: 0;
-  margin-block-end: 4px;
+  margin-block: -6px -4px;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-status > .btn {
+  position: relative;
+  isolation: isolate;
   flex: none;
-  min-height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  height: 44px;
   margin-inline-start: auto;
   padding: 0 8px;
   border: 0;
   border-radius: 0;
-  background: var(--panel-hi);
+  background: none;
   color: var(--mock-body);
   font-size: 12px;
   font-weight: 600;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-status > .btn::before {
+  content: "";
+  position: absolute;
+  inset: 9px 0;
+  background: var(--panel-hi);
+  z-index: -1;
+  pointer-events: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-status > .btn:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-status > .btn:is(:hover, :focus-visible, [aria-expanded="true"])::before {
+  background: var(--violet);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-status > .btn::after {
   content: "▸" / "";
@@ -241,8 +262,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
 /* ── Compact composer well (matches desktop's single tidy box) ─────────────── */
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat > .drawer > .composer {
   flex: none;
-  gap: 4px;
-  padding: 4px 8px 6px;
+  gap: 2px;
+  padding: 2px 8px 4px;
   border-top: 0;
   background: transparent;
 }
@@ -252,7 +273,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 4px;
+  gap: 0 2px;
   box-sizing: border-box;
   border-style: solid;
   border-width: 0;
@@ -260,7 +281,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   border-image: var(--mock-well-img) 16 / 16px repeat;
   image-rendering: pixelated;
   background: var(--bg);
-  padding: 8px 10px;
+  padding: 6px 8px 2px;
 }
 html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .composer-row {
   border-image: none;
@@ -269,6 +290,7 @@ html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit 
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > textarea {
+  order: 0;
   flex: 1 0 100%;
   min-width: 0;
   min-height: 36px;
@@ -276,7 +298,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   max-height: 134px;
   box-sizing: border-box;
   margin: 0;
-  padding: 2px 0 4px;
+  padding: 2px 2px 0;
   resize: none;
   border: 0;
   border-radius: 0;
@@ -291,41 +313,101 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   color: var(--muted);
 }
 
-html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn) {
+/* 44px touch targets with compact 32px visible chrome (background-clip / ::before). */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .boring-composer-icon {
+  order: 1;
+  display: inline-flex;
+  flex: 0 0 44px;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 6px;
+  border: 0;
+  border-radius: 0;
+  background: var(--panel-hi);
+  background-clip: content-box;
+  color: var(--mock-body);
+  font-size: 13px;
+}
+
+html[data-vibe="boring"][data-skin="final-mock"]:root:root .phone-cockpit .phone-mock-chat .composer-row > :is(.composer-stop-btn, .composer-interrupt-btn) {
+  position: relative;
+  isolation: isolate;
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 5px;
+  box-sizing: border-box;
   width: auto;
-  min-width: 32px;
-  height: 32px;
-  min-height: 32px;
-  padding: 0 7px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0 10px;
   border: 0;
   border-radius: 0;
-  background: var(--panel-hi);
+  background: none;
   color: var(--mock-body);
   font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  text-shadow: none;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn):disabled {
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > :is(.composer-stop-btn, .composer-interrupt-btn)::before {
+  content: "";
+  position: absolute;
+  inset: 6px 0;
+  background: var(--panel-hi);
+  z-index: -1;
+  pointer-events: none;
+}
+html[data-vibe="boring"][data-skin="final-mock"]:root:root .phone-cockpit .phone-mock-chat .composer-row > .composer-interrupt-btn:not(:disabled) {
+  background: none;
+  color: var(--on-amber);
+  font-weight: 700;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .composer-interrupt-btn:not(:disabled)::before {
+  background: var(--amber);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > :is(.composer-stop-btn, .composer-interrupt-btn):disabled {
   color: var(--muted);
-  opacity: 0.6;
+  opacity: 0.78;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row .composer-interrupt-label {
-  display: none;
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .composer-stop-btn:is(:hover, :focus-visible):not(:disabled) {
+  color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .composer-stop-btn:is(:hover, :focus-visible):not(:disabled)::before {
+  background: var(--violet);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .composer-stop-btn {
+  order: 4;
+  margin-inline-start: auto;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .composer-interrupt-btn {
+  order: 5;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row :is(.composer-stop-label, .composer-interrupt-label) {
+  display: inline;
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .shell-v2-chat-config-toggle {
+  order: 2;
   display: flex;
   flex: 1 1 56px;
   align-items: center;
   gap: 4px;
-  min-width: 0;
+  box-sizing: border-box;
+  min-width: 44px;
   max-width: max-content;
-  min-height: 32px;
+  height: 44px;
+  min-height: 44px;
   margin-inline: 0 auto;
-  padding: 0 6px;
+  padding: 0 4px;
   border: 0;
   border-radius: 0;
   background: none;
@@ -345,18 +427,33 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   flex: 0 1 auto;
 }
 
+/* Busy: Attach · model · Mic fill Row 2 so Stop · Send now · Queue sit cleanly on Row 3 at 320/360/390. */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row:has(> .composer-stop-btn) > .shell-v2-chat-config-toggle {
+  flex: 1 0 calc(100% - 92px);
+  max-width: none;
+  margin-inline: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row:has(> .composer-stop-btn):not(:has(> .shell-v2-chat-dictate)) > .shell-v2-chat-config-toggle {
+  flex: 1 0 calc(100% - 46px);
+}
+
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .shell-v2-chat-dictate {
+  order: 3;
   display: inline-flex;
-  flex: none;
+  flex: 0 0 44px;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-width: 32px;
-  min-height: 32px;
-  padding: 0 6px;
+  box-sizing: border-box;
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 6px;
   border: 0;
   border-radius: 0;
   background: none;
+  background-clip: content-box;
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
@@ -370,60 +467,83 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .shell-v2-chat-dictate:is(:hover, :focus-visible, [aria-pressed="true"]) {
   background: var(--violet);
+  background-clip: content-box;
   color: var(--mock-ink);
 }
 
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send {
+  order: 6;
+  position: relative;
+  isolation: isolate;
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
   margin-left: 0;
-  height: 32px;
-  min-height: 32px;
-  padding: 0 14px 3px 12px;
-  border-style: solid;
-  border-width: 0;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0 13px 2px 11px;
+  border: 0;
   border-radius: 0;
-  border-image: var(--mock-b1-img) 8 fill / 8px repeat;
-  image-rendering: pixelated;
+  border-image: none;
   background: none;
   color: var(--mock-ink-btn);
   font-size: 13px;
   font-weight: 700;
   line-height: 1;
+  white-space: nowrap;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send::before {
+  content: "";
+  position: absolute;
+  inset: 6px 0;
+  border-style: solid;
+  border-width: 0;
+  border-radius: 0;
+  border-image: var(--mock-b1-img) 8 fill / 8px repeat;
+  image-rendering: pixelated;
+  z-index: -1;
+  pointer-events: none;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:disabled {
   opacity: 1;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:hover:not(:disabled) {
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:hover:not(:disabled)::before {
   border-image-source: var(--mock-b1-hover-img);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:active:not(:disabled) {
-  border-image-source: var(--mock-b1-active-img);
   transform: translate(1px, 1px);
 }
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send:active:not(:disabled)::before {
+  border-image-source: var(--mock-b1-active-img);
+}
 html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send {
+  color: var(--on-cyan-fill);
+}
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send::before {
   border-image: none;
   border: 1px solid var(--cyan-fill);
   background: var(--cyan-fill);
-  color: var(--on-cyan-fill);
 }
 
-/* Narrow phone widths (360px): keep all busy controls, model picker and Queue on one tidy row. */
-@container phone-chat-row (max-width: 340px) {
-  html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > :is(.boring-composer-icon, .composer-stop-btn, .composer-interrupt-btn, .shell-v2-chat-dictate) {
-    min-width: 28px;
-    padding-inline: 5px;
+/* Narrow phone widths (320px): slightly tighter button horizontal padding so Stop · Send now · Queue breathe cleanly. */
+@container phone-chat-row (max-width: 320px) {
+  html[data-vibe="boring"][data-skin="final-mock"]:root:root .phone-cockpit .phone-mock-chat .composer-row > :is(.composer-stop-btn, .composer-interrupt-btn) {
+    padding-inline: 8px;
   }
   html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .btn.shell-v2-chat-send {
     padding-inline: 10px 12px;
   }
 }
 
-/* Photo thumbnails sit compactly above the well. */
+/* Photo thumbnails sit compactly above the well with non-overlapping 44px remove targets. */
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumbs {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  padding: 4px 2px 4px;
+  gap: 18px;
+  padding: 14px 18px 6px 2px;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumb {
   position: relative;
@@ -445,12 +565,52 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumb > .thumb-x,
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumb > .composer-thumb-remove {
   position: absolute;
-  top: -8px;
-  right: -8px;
-  width: 24px;
-  height: 24px;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  top: -18px;
+  right: -18px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
+  border: 0;
+  background: transparent;
+  color: #fff;
+  font-size: 16px;
   line-height: 1;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumb > .thumb-x::before,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-thumb > .composer-thumb-remove::before {
+  content: "";
+  position: absolute;
+  inset: 10px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--border-strong);
+  z-index: -1;
+  pointer-events: none;
+}
+
+/* Inline failed send bubble: clear Retry and Dismiss actions on one tidy wrapping row. */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user-failed [role="alert"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 6px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user-failed [role="alert"] > button {
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 /* Dictation / attach notices stay readable above the box without covering the messages. */

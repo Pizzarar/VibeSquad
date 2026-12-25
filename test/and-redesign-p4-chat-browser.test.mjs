@@ -96,18 +96,19 @@ function makeOptions({
   viewport = { width: 390, height: 844 },
   skin = "final-mock",
   shell = "v2",
+  theme = "dark",
   speech = FAKE_SPEECH,
   onRequest = () => null,
 } = {}) {
   return {
     url: null,
-    contextOptions: { viewport, hasTouch: true, isMobile: true, colorScheme: "dark", userAgent: ANDROID_UA },
+    contextOptions: { viewport, hasTouch: true, isMobile: true, colorScheme: theme, userAgent: ANDROID_UA },
     initScript: `
       localStorage.setItem("vs.vibePicked", "1");
       localStorage.setItem("vs.firstRunDone", "1");
       localStorage.setItem("vs.skin", ${JSON.stringify(skin)});
       localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
-      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "dark", "app.vibe": "boring" }));
+      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": ${JSON.stringify(theme)}, "app.vibe": "boring" }));
       ${speech}
       window.EventSource = class {
         constructor() { setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} }); }, 15); }
@@ -150,8 +151,8 @@ test("p4-chat skip guard: browser must be available (a SKIP is not a pass)", () 
 
 test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    await t.test("faces/names/times, compact box growing to cap, all old controls reachable, no overflow", async () => {
-      for (const [width, height] of [[390, 844], [360, 640]]) {
+    await t.test("faces/names/times, compact box growing to cap, 44px targets, short model label, all old controls reachable, no overflow", async () => {
+      for (const [width, height] of [[390, 844], [360, 640], [320, 640]]) {
         const { page } = await openPage(makeOptions({ viewport: { width, height } }));
         await page.goto(`${baseUrl}/?team=vibesquad`);
         const frame = page.getByTestId("phone-mock-chat");
@@ -176,9 +177,30 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
         // Compact composer height when empty (much smaller than old ~250px)
         const composer = frame.locator(".composer");
         const emptyBox = await composer.boundingBox();
-        assert.ok(emptyBox && emptyBox.height <= 140, `empty composer height ${emptyBox?.height}px should be <= 140px`);
+        assert.ok(emptyBox && emptyBox.height <= 140, `${width}x${height} empty composer height ${emptyBox?.height}px should be <= 140px`);
         const wellEmpty = await frame.locator(".composer-row").boundingBox();
-        assert.ok(wellEmpty && wellEmpty.height <= 105, `empty composer well height ${wellEmpty?.height}px should be <= 105px`);
+        assert.ok(wellEmpty && wellEmpty.height <= 105, `${width}x${height} empty composer well height ${wellEmpty?.height}px should be <= 105px`);
+
+        // 44px hit areas on idle controls
+        for (const [name, loc] of [
+          ["Attach", frame.getByTestId("boring-composer-attach-btn")],
+          ["Mic", frame.getByTestId("one-chat-dictate")],
+          ["Model", frame.getByTestId("composer-more-btn")],
+          ["Send", frame.locator(".shell-v2-chat-send")],
+          ["Tools", frame.getByTestId("one-chat-tools-btn")],
+        ]) {
+          const box = await loc.boundingBox();
+          assert.ok(box && box.width >= 43.5 && box.height >= 43.5, `${width}x${height} ${name} hit area too small: ${JSON.stringify(box)}`);
+        }
+
+        // Short model picker label fits cleanly while aria-label keeps provider + model
+        const modelBtn = frame.getByTestId("composer-more-btn");
+        const modelText = (await modelBtn.locator(".shell-v2-chat-config-model").innerText()).trim();
+        assert.equal(modelText, "gemini-4-neon", `${width}x${height} expected short model name, got ${JSON.stringify(modelText)}`);
+        const modelAria = await modelBtn.getAttribute("aria-label");
+        assert.match(modelAria || "", /Provider: Gemini.*Model: gemini-4-neon/i);
+        const modelClipped = await modelBtn.locator(".shell-v2-chat-config-model").evaluate(el => el.scrollWidth > el.clientWidth + 1);
+        assert.equal(modelClipped, false, `${width}x${height} model label should not truncate`);
 
         // Growing with long text up to a cap
         const ta = frame.locator("textarea");
@@ -225,6 +247,8 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
 
         await frame.locator('input[type="file"]').setInputFiles({ name: "camera.png", mimeType: "image/png", buffer: TINY_PNG });
         await frame.locator(".composer-thumb").waitFor();
+        const removeBtnBox = await frame.locator(".composer-thumb-remove").boundingBox();
+        assert.ok(removeBtnBox && removeBtnBox.width >= 43.5 && removeBtnBox.height >= 43.5, `photo remove hit area too small: ${JSON.stringify(removeBtnBox)}`);
         await frame.locator(".composer-thumb-remove").tap();
         assert.equal(await frame.locator(".composer-thumb").count(), 0);
 
@@ -240,36 +264,73 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
         await page.close();
       }
 
-      // Busy: Queue label, Stop button, Interrupt & send button
+      // Busy: Queue label, Stop and Send now visible labels + 44px hit areas at 320, 360, 390
       calls.length = 0;
-      {
-        const { page } = await openPage(makeOptions({ agents: [makeAgent("running")], onRequest }));
+      for (const [width, height] of [[320, 640], [360, 640], [390, 844]]) {
+        const { page } = await openPage(makeOptions({ agents: [makeAgent("running")], viewport: { width, height }, onRequest }));
         await page.goto(`${baseUrl}/?team=vibesquad`);
         const frame = page.getByTestId("phone-mock-chat");
         await frame.waitFor();
 
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+        assert.ok(overflow <= 1, `${width}x${height} busy: horizontal overflow ${overflow}px`);
+
         const sendBtn = frame.locator(".shell-v2-chat-send");
-        assert.equal(await sendBtn.innerText(), "Queue");
-        await frame.locator("textarea").fill("Queued thought");
-        await sendBtn.tap();
-        await frame.getByTestId("composer-queued-banner").waitFor({ timeout: 5000 });
-        assert.equal(calls.filter(c => c.path.endsWith(`/agents/${OVERLORD}/input`)).length, 0, "busy send queues locally instead of interrupting");
+        const stopBtn = frame.getByTestId("composer-stop-btn");
+        const interruptBtn = frame.getByTestId("composer-interrupt-btn");
+        assert.equal((await sendBtn.innerText()).trim(), "Queue");
+        assert.match((await stopBtn.innerText()).trim(), /Stop/);
+        assert.match((await interruptBtn.innerText()).trim(), /Send now/);
+        for (const [name, loc] of [["Stop", stopBtn], ["Send now", interruptBtn], ["Queue", sendBtn], ["Attach", frame.getByTestId("boring-composer-attach-btn")], ["Mic", frame.getByTestId("one-chat-dictate")]]) {
+          const box = await loc.boundingBox();
+          assert.ok(box && box.width >= 43.5 && box.height >= 43.5, `${width}x${height} busy ${name} hit area too small: ${JSON.stringify(box)}`);
+          assert.ok(box.x >= 0 && box.x + box.width <= width + 1, `${width}x${height} busy ${name} clipped horizontally: ${JSON.stringify(box)}`);
+        }
 
-        await frame.locator("textarea").fill("Urgent steer");
-        await frame.getByTestId("composer-interrupt-btn").tap();
-        await page.waitForTimeout(200);
-        const interruptCall = calls.find(c => c.path.endsWith(`/agents/${OVERLORD}/input`) && (c.body || "").includes("interrupt"));
-        assert.ok(interruptCall, `expected interrupt input POST, got ${JSON.stringify(calls)}`);
-        assert.match(interruptCall.body || "", /Urgent steer/);
+        if (width === 390) {
+          await frame.locator("textarea").fill("Queued thought");
+          await sendBtn.tap();
+          await frame.getByTestId("composer-queued-banner").waitFor({ timeout: 5000 });
+          assert.equal(calls.filter(c => c.path.endsWith(`/agents/${OVERLORD}/input`)).length, 0, "busy send queues locally instead of interrupting");
 
-        await frame.getByTestId("composer-stop-btn").tap();
-        await page.waitForTimeout(200);
-        assert.ok(calls.some(c => c.path.endsWith(`/agents/${OVERLORD}/cancel`)), `expected cancel POST, got ${JSON.stringify(calls)}`);
+          await frame.locator("textarea").fill("Urgent steer");
+          await interruptBtn.tap();
+          await page.waitForTimeout(200);
+          const interruptCall = calls.find(c => c.path.endsWith(`/agents/${OVERLORD}/input`) && (c.body || "").includes("interrupt"));
+          assert.ok(interruptCall, `expected interrupt input POST, got ${JSON.stringify(calls)}`);
+          assert.match(interruptCall.body || "", /Urgent steer/);
+
+          await stopBtn.tap();
+          await page.waitForTimeout(200);
+          assert.ok(calls.some(c => c.path.endsWith(`/agents/${OVERLORD}/cancel`)), `expected cancel POST, got ${JSON.stringify(calls)}`);
+        }
+        await page.close();
+      }
+
+      // Failed send: inline bubble with Retry & Dismiss only (no duplicate send-error bar above box)
+      {
+        const { page } = await openPage(makeOptions({
+          agents: [makeAgent("idle")],
+          onRequest: (req, url) => req.method() === "POST" && url.pathname.endsWith("/input")
+            ? { status: 502, json: { ok: false, error: "agent unreachable" } }
+            : null,
+        }));
+        await page.goto(`${baseUrl}/?team=vibesquad`);
+        const frame = page.getByTestId("phone-mock-chat");
+        await frame.waitFor();
+        await frame.locator("textarea").fill("This one will fail");
+        await frame.locator(".shell-v2-chat-send").tap();
+        const failed = frame.getByTestId("tl-pending-failed");
+        await failed.waitFor({ timeout: 5000 });
+        assert.match(await failed.innerText(), /agent unreachable/);
+        assert.equal(await failed.getByRole("button", { name: "Retry" }).count(), 1);
+        assert.equal(await failed.getByRole("button", { name: "Dismiss" }).count(), 1);
+        assert.equal(await frame.getByTestId("send-error").count(), 0, "phone must not show duplicate send-error bar");
         await page.close();
       }
     });
 
-    await t.test("dictate stubbed, refused permission, and hidden when unavailable", async () => {
+    await t.test("dictate stubbed, stops on tab switch and page hidden (late result ignored), refused permission, and hidden when unavailable", async () => {
       {
         const { page } = await openPage(makeOptions({ speech: FAKE_SPEECH }));
         await page.goto(`${baseUrl}/?team=vibesquad`);
@@ -284,6 +345,41 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
           r.onresult?.({ results: [[{ transcript: "hello by voice" }]] });
           r.stop();
         });
+        await page.waitForTimeout(80);
+        assert.equal(await frame.locator("textarea").inputValue(), "hello by voice");
+        assert.equal(await mic.getAttribute("aria-pressed"), "false");
+
+        // Start listening, switch tab -> recognizer stopped, already-dictated text stays, late result ignored.
+        await mic.tap();
+        assert.equal(await mic.getAttribute("aria-pressed"), "true");
+        assert.equal(await page.evaluate(() => window.__recognizers.length), 2);
+        await page.getByRole("tab", { name: /^Needs you/ }).tap();
+        await page.waitForTimeout(80);
+        const tabStopState = await page.evaluate(() => {
+          const r = window.__recognizers[1];
+          r.onresult?.({ results: [[{ transcript: "should not appear" }]] });
+          return { stopped: r.stopped };
+        });
+        assert.ok(tabStopState.stopped >= 1, "recognizer must stop when leaving the Chat tab");
+        await page.getByRole("tab", { name: /^Chat/ }).tap();
+        await page.waitForTimeout(80);
+        assert.equal(await frame.locator("textarea").inputValue(), "hello by voice");
+        assert.equal(await mic.getAttribute("aria-pressed"), "false");
+
+        // Start listening, hide page (visibilitychange) -> recognizer stopped, late result ignored.
+        await mic.tap();
+        assert.equal(await mic.getAttribute("aria-pressed"), "true");
+        assert.equal(await page.evaluate(() => window.__recognizers.length), 3);
+        const visStopState = await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+          document.dispatchEvent(new Event("visibilitychange"));
+          const r = window.__recognizers[2];
+          r.onresult?.({ results: [[{ transcript: "late after hide" }]] });
+          Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+          document.dispatchEvent(new Event("visibilitychange"));
+          return { stopped: r.stopped };
+        });
+        assert.ok(visStopState.stopped >= 1, "recognizer must stop when page becomes hidden");
         await page.waitForTimeout(80);
         assert.equal(await frame.locator("textarea").inputValue(), "hello by voice");
         assert.equal(await mic.getAttribute("aria-pressed"), "false");
