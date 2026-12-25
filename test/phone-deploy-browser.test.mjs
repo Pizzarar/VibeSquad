@@ -4411,3 +4411,90 @@ test("idea-3706 (5): cancel reply that leaves job active drops pending focus mov
     await srv.close();
   }
 });
+
+test("RESULT_UNKNOWN: card shows warn tone, plain unknown-result wording, top summary, and screen-reader text without claiming failed/succeeded/cancelled", { skip, timeout: 120_000 }, async (t) => {
+  const srv = await startDeployPhoneServer({ fakeStepDelayMs: 20 });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: [
+            ...SHELL_ROUTES,
+            ["**/__vibesquad/device/*/deploy", (route) =>
+              route.request().method() === "GET"
+                ? route.fulfill({
+                    status: 200,
+                    contentType: "application/json",
+                    body: JSON.stringify({
+                      busy: false,
+                      otherServer: false,
+                      job: {
+                        jobId: "dep_unknown01",
+                        deviceId: "dev_fakeemulator01",
+                        ref: "master",
+                        sha: "1234567890abcdef1234567890abcdef12345678",
+                        phase: "failed",
+                        reusedApk: false,
+                        startedAt: new Date(Date.now() - 3000).toISOString(),
+                        updatedAt: new Date().toISOString(),
+                        finishedAt: new Date().toISOString(),
+                        code: "RESULT_UNKNOWN",
+                        error: "could not save final job record",
+                      },
+                    }),
+                  })
+                : route.continue()],
+          ],
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+        await pane.getByTestId("phone-deploy-error").waitFor();
+
+        const view = await page.evaluate(() => {
+          const box = document.querySelector('[data-testid="phone-deploy-error"]');
+          const title = document.querySelector('[data-testid="phone-deploy-error-title"]');
+          const next = document.querySelector('[data-testid="phone-deploy-error-next"]');
+          const top = document.querySelector('[data-testid="phone-deploy-top-status"]');
+          const live = document.querySelector('[data-testid="phone-deploy-live"]');
+          return {
+            boxClass: box?.className ?? "",
+            title: title?.textContent?.trim() ?? "",
+            next: next?.textContent?.trim() ?? "",
+            topText: top?.textContent?.trim() ?? "",
+            topTone: top?.getAttribute("data-tone") ?? "",
+            live: live?.textContent?.trim() ?? "",
+          };
+        });
+
+        assert.ok(view.boxClass.includes("pp-deploy-box-warn"), `expected warn box class, got ${view.boxClass}`);
+        assert.equal(view.boxClass.includes("pp-deploy-box-err"), false, `must not use error box class, got ${view.boxClass}`);
+        assert.equal(view.title, "Build ended, result unknown");
+        assert.equal(view.next, "Its result could not be saved. Check the phone, or build again.");
+        assert.ok(view.topText.includes("Build ended, result unknown."), `unexpected top status: ${view.topText}`);
+        assert.equal(view.live, "Build ended, result unknown. Its result could not be saved. Check the phone, or build again.");
+        assert.doesNotMatch(
+          `${view.title} ${view.next} ${view.topText} ${view.live}`,
+          /\b(failed|succeeded|success|cancelled|canceled)\b/i,
+        );
+        await page.close();
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});
