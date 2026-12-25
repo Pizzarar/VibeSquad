@@ -1,18 +1,18 @@
 # Release record: VibeSquad v0.5.0 (stable, draft)
 
-> **Status: DRAFT — UNPUBLISHED.** No tag created, no release published, no final freeze commit yet. Prepared from `origin/master` at `8ceeeac52`; final commit, builds, hashes, audits, and approval are pending.
+> **Status: DRAFT — UNPUBLISHED.** No tag created, no release published, no final freeze commit yet. Prepared from `origin/master` at `7b470f7ba`; final commit, builds, hashes, audits, and approval are pending.
 
 | Field | Value |
 | --- | --- |
 | Status | draft (unpublished) |
 | Version | 0.5.0 |
 | Channel | stable |
-| Frozen commit | TBD (draft prepared against `origin/master` `8ceeeac52`) |
-| Release commits | TBD (current version strings at `8ceeeac52` are `0.4.1-beta.1` in `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/tauri.android.conf.json`) |
+| Frozen commit | TBD (draft prepared against `origin/master` `7b470f7ba`) |
+| Release commits | `dc9a55f92` (version strings bumped to `0.5.0` in `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/tauri.android.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`); `196fc9aec` (gitleaks test-fixture allowlist) |
 | Requester | Release Desk |
 | Approval | TBD (owner go pending) |
 | Release URL | TBD (unpublished; no tag) |
-| Range | `v0.4.0..8ceeeac52` (`v0.4.0` = `fa4fa8cf`): 4816 commits, 816 first-parent merges (1290 total merges), 3862 files changed |
+| Range | `v0.4.0..7b470f7ba` (`v0.4.0` = `fa4fa8cf0`): 4859 commits, 825 first-parent merges (1299 total merges), 3868 files changed |
 
 Target artifacts: Windows installer (minisign updater-signed; Authenticode waiver carried over with `NO-AUTHENTICODE` marker) and Android APK (release-key signed, or desktop-only fallback if Android signing is deferred). `latest.json` will carry `windows-x86_64` and `android-aarch64` when the APK ships.
 
@@ -31,7 +31,7 @@ Pending final frozen commit.
 - Windows desktop build + minisign updater sign: TBD
 - Privacy host-path scan (UTF-8 + UTF-16LE, 0 hits): TBD
 - Android APK build + release keystore sign (`apksigner verify --print-certs` + cert SHA-256 pin): TBD
-- Licenses file baseline at `8ceeeac52`: `public/THIRD-PARTY-LICENSES.txt` sha256 `28e943820ccc5d9243bb8af196f6f233cbe9c659f2d089142fd54bbe6604b518` (regenerate/verify at freeze)
+- Licenses file baseline at `7b470f7ba`: `public/THIRD-PARTY-LICENSES.txt` sha256 `28e943820ccc5d9243bb8af196f6f233cbe9c659f2d089142fd54bbe6604b518` (regenerate/verify at freeze)
 
 ## Artifacts (SHA-256)
 | File | SHA-256 | Bytes |
@@ -100,17 +100,24 @@ Draft release notes for VibeSquad v0.5.0 (Windows installer and Android APK, pen
 ### One Chat
 - One unified conversation brings your inbox ideas, handoff prompts, riff chips, brief updates, files-tab inline edits, permission replies, and decision answers together in one place with inline reply chips and receipts.
 - Decision Desk folds into a single Needs-you surface with inline answers, Undo, chunked sending, sent/not-confirmed/closed notices, and saved drafts that survive leaving the page.
+- Sent messages no longer stay stuck as "Sending" after a handoff or restart.
 - Owner asks are picked up automatically as commitments, with deduping so resent messages do not create duplicates.
 - Your Overlord chat stays one continuous conversation across handoffs, restarts, and provider switches, keeping your place and returning cleanly to your draft, while agent-to-agent noise folds out of the way.
 
 ### The phone app (Android redesign)
-- Phones now open directly in the new look with simple tabs and a single Overlord chat.
+- The Android APK ships with 0.5.0 if the release key is ready; otherwise 0.5.0 is desktop-only and the APK follows.
+- Phones now open directly in the new look with simple tabs, a single Overlord chat, a cleaner phone menu with approval confirmations (plus RiffBot and Ask a second model access where available), and Look controls placed first in Settings.
+- Pairing a phone is now a three-step flow (install, scan, Pair) with separate QR codes for the app download and pairing, while advanced options and browser-certificate fallback stay tucked away.
+- Phone **Needs you** and **Limits** improvements: clearer single-item vs. undo-all labels, a capped Undo picker, larger touch targets, hidden desktop-only window buttons, and last-known usage limits shown with their age when readings are stale.
 - Capture a screenshot of the phone screen and draw on it directly inside a bug report to point out exactly what needs fixing.
 - Slide-to-confirm with a before/after diff sheet on phone Decide protects risky actions like sweep deletes, waiver grants, and shared-main catch-ups.
-- Improved layouts across short and narrow screens, plus a cleaner Settings entry and one-line quota warnings.
+- Tighter phone padding, softer quota warnings, and improved layouts across short and narrow screens.
+- **[PLACEHOLDER — pending merge]:** phone chat update and Android Back fix (leaving the page when the phone menu is open).
 
 ### Other changes since v0.4.0
-- **Phone screen pane and try-on-phone:** Stream a real or practice Android device into a VibeSquad pane with single-owner stream leases, start and stop the practice phone from VibeSquad, and build/deploy any branch to a phone with cancel support and clear busy/unknown states.
+- **Release and version:** Bumped VibeSquad to `0.5.0` across desktop, Android, and Rust packages.
+- **Phone screen pane, SDK, and try-on-phone:** Stream a real or practice Android device into a VibeSquad pane with single-owner stream leases, start and stop the practice phone from VibeSquad, and build/deploy any branch to a phone with cancel support and clear busy/unknown states. The Android SDK now defaults to the managed cache folder (`~/.vibesquad/cache/android-sdk`) with legacy fallback, and Android builds work on Linux hosts too.
+- **Play-local cleanup:** Removed a private game address from tracked config and clarified the message shown when a repository URL is missing.
 - **Darkroom:** New workspace to search generated art, ask for missing art, compare takes on a contact sheet, cut between stages, and preview audio in an audio dock.
 - **Storybook Studio (V3):** Schema-validated narrative format with a CLI, live watch, interactive graph navigation and layout, path simulator, flag ledger, and a Godot StoryDB addon.
 - **Wireframe, Blueprint, Gallery, and Conference:** Start wireframes from real screens with Mock, Boxes, and Diff views; browse your app map in Blueprint; pick per-role looks and compare project art in Gallery; and paste or drop images in Conference rooms with guest seats and clearer unavailable-model handling.
