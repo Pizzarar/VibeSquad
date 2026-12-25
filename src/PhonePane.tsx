@@ -1219,9 +1219,38 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     bodyEl?.addEventListener("scroll", update, { passive: true });
     window.addEventListener("resize", update);
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
-    if (panelEl) ro?.observe(panelEl);
-    if (bodyEl) ro?.observe(bodyEl);
-    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(update) : null;
+    const observed = new Set<Element>();
+    const observeEl = (node: Element | null) => {
+      if (!ro || !node || observed.has(node)) return;
+      observed.add(node);
+      ro.observe(node);
+    };
+    observeEl(panelEl);
+    observeEl(bodyEl);
+    if (panelEl) {
+      for (const child of panelEl.children) observeEl(child);
+    }
+    if (bodyEl) {
+      for (const child of bodyEl.children) observeEl(child);
+    }
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver((records) => {
+            for (const rec of records) {
+              for (const added of rec.addedNodes) {
+                if (added instanceof Element && added.parentElement === panelEl) {
+                  observeEl(added);
+                }
+              }
+              for (const removed of rec.removedNodes) {
+                if (removed instanceof Element && observed.delete(removed)) {
+                  ro?.unobserve(removed);
+                }
+              }
+            }
+            update();
+          })
+        : null;
     if (panelEl) mo?.observe(panelEl, { childList: true, subtree: true, attributes: true });
     return () => {
       panelEl?.removeEventListener("scroll", update);
@@ -1254,6 +1283,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     window.addEventListener("resize", update);
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
     ro?.observe(ovEl);
+    for (const child of ovEl.children) ro?.observe(child);
     return () => {
       ovEl.removeEventListener("scroll", update);
       window.removeEventListener("resize", update);
@@ -1289,15 +1319,29 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     };
 
     if (intent.kind === "start") {
-      if ((showPracticeStopInHeader || showPracticeStopInOverlay) && !practiceStarting && !practiceStopping) {
+      if (showPracticeStopInHeader && !practiceStarting && !practiceStopping) {
         if (focusEl(practiceStopBtnRef.current)) clearFocusIntent();
         return;
       }
-      if (practiceBusyAction === null && !practiceStarting && showPracticeStart && (practice?.state === "failed" || practiceActionError)) {
+      if (showPracticeStopInOverlay && !practiceStarting && !practiceStopping && practice?.state !== "running") {
+        if (focusEl(practiceStopBtnRef.current)) clearFocusIntent();
+        return;
+      }
+      if (practiceBusyAction === null && !practiceStarting && practice?.state === "failed") {
+        if (showPracticeStart) focusEl(practiceStartBtnRef.current);
+        clearFocusIntent();
+        return;
+      }
+      if (practiceBusyAction === null && !practiceStarting && showPracticeStart && practiceActionError) {
         if (focusEl(practiceStartBtnRef.current)) clearFocusIntent();
         return;
       }
-      if (practiceStarting && !isStreaming && overlayTitleRef.current && cur !== overlayTitleRef.current) {
+      if (
+        (practiceStarting || (practice?.state === "running" && !showPracticeStopInHeader)) &&
+        !isStreaming &&
+        overlayTitleRef.current &&
+        cur !== overlayTitleRef.current
+      ) {
         overlayTitleRef.current.focus({ preventScroll: true });
       }
       return;
@@ -1320,6 +1364,13 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
 
     if (intent.kind === "connect") {
       if (isStreaming && focusEl(disconnectBtnRef.current)) {
+        clearFocusIntent();
+        return;
+      }
+      if (
+        practiceBusyAction === null &&
+        (phase === "stuck" || phase === "tools_missing" || phase === "no_device" || phase === "auth_refused" || phase === "unsupported")
+      ) {
         clearFocusIntent();
       }
       return;
@@ -1508,7 +1559,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               onBlur={() => setScreenFocused(false)}
               onKeyDown={onScreenKeyDown}
               style={
-                videoSize
+                isStreaming && videoSize
                   ? ({
                       aspectRatio: `${videoSize.width} / ${videoSize.height}`,
                       "--pp-ar": String(videoSize.width / videoSize.height),
