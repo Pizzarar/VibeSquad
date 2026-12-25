@@ -533,17 +533,18 @@ function LimitsSection({ limits, now }: { limits: LimitEntry[]; now: number }) {
           {limits.map((entry) => (
             <li
               key={entry.key}
-              className={`usage-mock-limit-row is-${entry.tone}`}
+              className={`usage-mock-limit-row is-${entry.tone}${entry.staleReading ? " is-stale" : ""}`}
               data-testid="usage-mock-limit-row"
               data-provider={entry.providerId}
               data-has-data={entry.hasFreshData ? "true" : "false"}
+              data-stale={entry.staleReading ? "true" : undefined}
             >
               <div className="usage-mock-limit-head">
                 <div className="usage-mock-limit-name">
                   <strong>{entry.providerLabel}</strong>
                   {entry.windowLabel && <span className="usage-mock-limit-win">{entry.windowLabel}</span>}
                 </div>
-                {entry.hasFreshData ? (
+                {entry.hasFreshData || entry.staleReading ? (
                   <span className={`mock-px usage-mock-limit-pct is-${entry.tone}`}>{entry.leftText}</span>
                 ) : (
                   <span className="usage-mock-limit-nodata" data-testid="usage-mock-nodata">No limit data</span>
@@ -551,17 +552,18 @@ function LimitsSection({ limits, now }: { limits: LimitEntry[]; now: number }) {
               </div>
               {entry.credit ? (
                 <div className="usage-mock-limit-sub">{entry.resetText}</div>
-              ) : entry.hasFreshData ? (
+              ) : entry.hasFreshData || entry.staleReading ? (
                 <>
                   <SegmentedBar
                     usedPct={100 - entry.leftPct}
                     tone={entry.tone === "none" ? "ok" : entry.tone}
                     label={`${entry.providerLabel} ${entry.windowLabel}`}
-                    valueText={`${usedText(entry.leftPct)}, ${entry.leftText}`}
+                    valueText={`${usedText(entry.leftPct)}, ${entry.leftText}${entry.staleReading && entry.ageText ? ` (${entry.ageText})` : ""}`}
                   />
                   <div className="usage-mock-limit-sub">
-                    {usedText(entry.leftPct)} · {entry.resetText}
-                    {entry.runsOutAtMs !== null ? <strong> · Runs out {whenEt(entry.runsOutAtMs, now)} at this pace</strong> : null}
+                    {entry.staleReading
+                      ? `${usedText(entry.leftPct)} · ${entry.note}${entry.resetText ? ` · ${entry.resetText}` : ""}`
+                      : <>{usedText(entry.leftPct)} · {entry.resetText}{entry.runsOutAtMs !== null ? <strong> · Runs out {whenEt(entry.runsOutAtMs, now)} at this pace</strong> : null}</>}
                   </div>
                   {entry.blockedNote ? <div className="usage-mock-limit-sub">{entry.blockedNote}</div> : null}
                 </>
@@ -684,7 +686,8 @@ export function UsageMockView({
 
   const limits = useMemo(() => buildLimitEntries(boxes, now), [boxes, now]);
   const summary = useMemo(() => summarizeLimits(limits, now), [limits, now]);
-  const noDataCount = limits.filter((l) => !l.hasFreshData).length;
+  const noDataCount = limits.filter((l) => !l.hasFreshData && !l.staleReading).length;
+  const staleCount = limits.filter((l) => l.staleReading).length;
 
   const featureCosts = useMemo(
     () => buildFeatureCostRows(status, currentProjectId, views, now),
@@ -718,7 +721,11 @@ export function UsageMockView({
 
   const toolbarNote = refreshError
     ? "Could not refresh, showing the last reading"
-    : noDataCount > 0 ? `${noDataCount} ${noDataCount === 1 ? "lacks" : "lack"} limit data` : `As of ${clockEt(now)}`;
+    : noDataCount > 0
+      ? `${noDataCount} ${noDataCount === 1 ? "lacks" : "lack"} limit data`
+      : staleCount > 0
+        ? `Last known readings (${staleCount} old)`
+        : `As of ${clockEt(now)}`;
 
   const useFinished = finished !== null && (period === "week" || featureCosts.rows.length === 0);
   const known = (data.squads ?? []).map((id) => ({ id, view: views.find((v) => v.team.id.toLowerCase() === id.toLowerCase()) }));

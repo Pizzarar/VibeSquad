@@ -35,6 +35,14 @@ export function resetText(resetsAtMs: number | null, now: number): string {
   return diff < 12 * HOUR ? `Resets in ${spanText(diff)} (${clockEt(resetsAtMs)})` : `Resets ${whenEt(resetsAtMs, now)}`;
 }
 
+function ageText(checkedAtMs: number | null, now: number): string {
+  if (checkedAtMs === null) return "age unknown";
+  const diff = Math.max(0, now - checkedAtMs);
+  if (diff < 60_000) return "just now";
+  if (diff < 48 * HOUR) return `${spanText(diff)} ago`;
+  return `${Math.round(diff / (24 * HOUR))}d ago`;
+}
+
 export type LimitTone = "low" | "warn" | "ok" | "none";
 export type LimitEntry = {
   key: string;
@@ -42,6 +50,12 @@ export type LimitEntry = {
   providerLabel: string;
   windowLabel: string;
   hasFreshData: boolean;
+  /** True when showing the last known reading from stale data rather than a fresh reading. */
+  staleReading?: boolean;
+  /** When the reading was last checked (ms since epoch), when reported. */
+  checkedAtMs?: number | null;
+  /** Human-readable age of the last reading (e.g. "7h ago"), set for stale readings. */
+  ageText?: string;
   /** A prepaid balance: it has no window, so no bar and no reset. */
   credit: boolean;
   leftPct: number;
@@ -116,15 +130,55 @@ export function buildLimitEntries(boxes: readonly ProviderBox[], now: number): L
       shown += rows.length;
     }
     if (shown === 0) {
-      const hadReading = box.bars.length > 0 || box.row.limits.some((l) => boxLimitStale(l, now));
-      groups.push([{
-        key: `${box.id}|nodata`, providerId: box.id, providerLabel: box.label, windowLabel: "", hasFreshData: false, credit: false,
-        leftPct: 0, leftText: "No limit data", capped: false, resetsAtMs: null, resetText: "", runsOutAtMs: null, blockedNote: "",
-        note: box.why || (hadReading ? "Last reading is stale" : "Waiting for a fresh reading"), tone: "none",
-      }]);
+      const staleRows: LimitEntry[] = [];
+      const seenStale = new Set<string>();
+      for (const src of sources) {
+        const bars = src.bars.filter((b) => b.kind === "limit" && b.stale && !seenStale.has(b.key));
+        for (const bar of bars) {
+          seenStale.add(bar.key);
+          const limit = limits.find((l) => `${l.provider}|${l.window}` === bar.key);
+          const reset = limit?.resetsAt ? Date.parse(limit.resetsAt) : NaN;
+          const resetsAtMs = Number.isFinite(reset) ? reset : null;
+          const checked = limit?.checkedAt ? Date.parse(limit.checkedAt) : NaN;
+          const checkedAtMs = Number.isFinite(checked) ? checked : null;
+          const age = ageText(checkedAtMs, now);
+          const leftPct = Math.max(0, Math.min(100, bar.leftPct));
+          staleRows.push({
+            key: `${box.id}|${src.label}|stale|${bar.key}`,
+            providerId: box.id,
+            providerLabel: src.label,
+            windowLabel: windowName(bar.window),
+            hasFreshData: false,
+            staleReading: true,
+            checkedAtMs,
+            ageText: age,
+            credit: false,
+            leftPct,
+            leftText: bar.leftText,
+            capped: bar.capped,
+            resetsAtMs,
+            resetText: resetText(resetsAtMs, now),
+            runsOutAtMs: null,
+            blockedNote: "",
+            note: `Last known · read ${age}`,
+            tone: tone(leftPct, bar.capped),
+          });
+        }
+      }
+      if (staleRows.length > 0) {
+        staleRows.sort((a, b) => a.leftPct - b.leftPct);
+        groups.push(staleRows);
+      } else {
+        const hadReading = box.bars.length > 0 || box.row.limits.some((l) => boxLimitStale(l, now));
+        groups.push([{
+          key: `${box.id}|nodata`, providerId: box.id, providerLabel: box.label, windowLabel: "", hasFreshData: false, credit: false,
+          leftPct: 0, leftText: "No limit data", capped: false, resetsAtMs: null, resetText: "", runsOutAtMs: null, blockedNote: "",
+          note: box.why || (hadReading ? "Last reading is stale" : "Waiting for a fresh reading"), tone: "none",
+        }]);
+      }
     }
   }
-  const rank = (g: LimitEntry[]) => (!g[0].hasFreshData ? 2 : g[0].credit ? 1 : 0);
+  const rank = (g: LimitEntry[]) => (g[0].staleReading ? 1.5 : !g[0].hasFreshData ? 2 : g[0].credit ? 1 : 0);
   return groups
     .sort((a, b) => rank(a) - rank(b) || a[0].leftPct - b[0].leftPct || a[0].providerLabel.localeCompare(b[0].providerLabel))
     .flat();
@@ -167,7 +221,21 @@ export function summarizeLimits(entries: readonly LimitEntry[], now: number): Li
 
   const first = [...usable].sort((a, b) => (a.runsOutAtMs ?? Infinity) - (b.runsOutAtMs ?? Infinity) || a.leftPct - b.leftPct)[0];
   if (!first) {
-    if (!used.length) return { tone: "none", headline: "No fresh limit data yet", detail: "No provider has reported a fresh limit reading yet.", tip: "", about: null };
+    if (!used.length) {
+      const staleRows = entries.filter((e) => e.staleReading);
+      if (staleRows.length > 0) {
+        const worst = [...staleRows].sort((a, b) => a.leftPct - b.leftPct)[0];
+        const age = worst.ageText ? ` (${worst.ageText})` : "";
+        return {
+          tone: "warn",
+          headline: "Limit readings are old",
+          detail: `Showing last known numbers. ${worst.providerLabel} ${worst.windowLabel} was ${worst.leftText}${age}.`,
+          tip: "",
+          about: null,
+        };
+      }
+      return { tone: "none", headline: "No fresh limit data yet", detail: "No provider has reported a fresh limit reading yet.", tip: "", about: null };
+    }
     const next = [...used].sort((a, b) => (a.resetsAtMs ?? Infinity) - (b.resetsAtMs ?? Infinity))[0];
     return { tone: "low", headline: used.length === 1 ? `${next.providerLabel} is used up` : "Every plan is used up", detail: `${next.providerLabel}: ${sentence(next.resetText)}`, tip: "", about: next };
   }

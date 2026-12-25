@@ -553,3 +553,11 @@ html[data-skin="final-mock"][data-plain="1"] .usage-mock-shift-btn:disabled {
 html[data-skin="final-mock"] .shell-v2-station-body:has(.usage-mock) {
   padding: 0;
 }
+
+/* Stale last-known readings: keep numbers legible, mute the bar and percentage to mark them old. */
+html[data-skin="final-mock"] .usage-mock-limit-row.is-stale .usage-mock-segbar {
+  opacity: 0.6;
+}
+html[data-skin="final-mock"] .usage-mock-limit-row.is-stale .usage-mock-limit-pct {
+  color: var(--muted);
+}
