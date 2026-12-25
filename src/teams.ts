@@ -1221,9 +1221,22 @@ export const countsAsNeedsYou = (m: Member, peers?: readonly Member[] | number):
 
 export function buildTeamViews(members: Member[]): TeamView[] {
   const all = [...TEAMS, UNASSIGNED];
+  const membersByTeam = new Map<string, Member[]>();
+  const membersByLaneLower = new Map<string, Member[]>();
+  const push = (map: Map<string, Member[]>, key: string, m: Member) => {
+    let arr = map.get(key);
+    if (!arr) map.set(key, (arr = []));
+    arr.push(m);
+  };
+  for (const m of members) {
+    push(membersByTeam, m.team.id, m);
+    const l = labelsOf(m.agent);
+    const lid = (m.laneId ?? l.lane ?? l.lead ?? "_other").toLowerCase();
+    push(membersByLaneLower, lid, m);
+  }
   return all
     .map((team) => {
-      const mine = members.filter((m) => m.team.id === team.id);
+      const mine = membersByTeam.get(team.id) ?? [];
       // Removed lanes (Remove team) are hidden. An agent still labelled with one shows up as a dynamic lane so it can be found.
       const shownLanes = shownLanesOf(team);
       const declaredMatches = (laneId: string) =>
@@ -1255,20 +1268,33 @@ export function buildTeamViews(members: Member[]): TeamView[] {
       ];
       const lanes = laneDefs
         .map((lane) => {
+          const laneIdLower = lane.id.toLowerCase();
+          const aliasLowers = lane.aliases?.map((a) => a.toLowerCase());
           const matchesLane = (m: Member) => {
             const l = labelsOf(m.agent);
             const lid = m.laneId ?? l.lane ?? l.lead ?? "_other";
-            return (
-              lid === lane.id ||
-              lid.toLowerCase() === lane.id.toLowerCase() ||
-              Boolean(lane.aliases?.some((a) => a.toLowerCase() === lid.toLowerCase()))
-            );
+            if (lid === lane.id) return true;
+            const lidLow = lid.toLowerCase();
+            return lidLow === laneIdLower || Boolean(aliasLowers?.includes(lidLow));
           };
           const inLane = mine.filter(matchesLane);
-          const crossTeamInLane =
-            lane.id === "_other"
-              ? []
-              : members.filter((m) => m.team.id !== team.id && !inLane.includes(m) && matchesLane(m));
+          let crossTeamInLane: Member[];
+          if (lane.id === "_other") {
+            crossTeamInLane = [];
+          } else {
+            const inLaneSet = new Set(inLane);
+            const seen = new Set<Member>();
+            crossTeamInLane = [];
+            const keys = aliasLowers?.length ? [laneIdLower, ...aliasLowers] : [laneIdLower];
+            for (const k of keys) {
+              for (const m of membersByLaneLower.get(k) ?? []) {
+                if (m.team.id !== team.id && !inLaneSet.has(m) && !seen.has(m)) {
+                  seen.add(m);
+                  crossTeamInLane.push(m);
+                }
+              }
+            }
+          }
           const allInLane = [...inLane, ...crossTeamInLane];
           const leads = liveSorted(allInLane.filter((m) => m.kind === "lead"));
           const nonTopicBrainstormCands = allInLane.filter((m) => m.kind === "brainstorm" && !isTopicBrainstorm(m));
