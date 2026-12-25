@@ -1095,11 +1095,35 @@ export function createDeviceDeployManager({
     // Reserve per-device slot synchronously (both in-process and cross-process when key is already known) BEFORE any await (H1, M1).
     const jobId = `dep_${randomBytes(8).toString("base64url")}`;
     const ac = new AbortController();
+    const startedAt = nowIso();
+    let rec = {
+      jobId,
+      deviceId,
+      deviceKey: null,
+      project: projectName,
+      ref,
+      slug: previewSlug(ref),
+      sha: "",
+      target: target ?? null,
+      phase: "queued",
+      reusedApk: false,
+      startedAt,
+      updatedAt: startedAt,
+      finishedAt: null,
+      code: null,
+      error: null,
+      serverPid: process.pid,
+      serverProcessStart: ownProcessStart,
+      buildPid: null,
+      buildProcessStart: null,
+      scratch: null,
+      repoRoot,
+    };
     const live = {
       jobId,
       deviceKey: null,
       reserving: true,
-      rec: null,
+      rec,
       abortController: ac,
       cancelRequested: false,
       shutdownRequested: false,
@@ -1111,7 +1135,6 @@ export function createDeviceDeployManager({
     };
     activeByDevice.set(deviceId, live);
 
-    let rec;
     let isFake;
     let isFakeFailRef;
     let resolvedTarget;
@@ -1132,12 +1155,14 @@ export function createDeviceDeployManager({
       }
       activeByDeviceKey.set(key, live);
       live.deviceKey = key;
+      if (live.rec) live.rec.deviceKey = key;
       try {
         releaseDeviceLock = acquireDeviceSlotLock(key, jobId, deviceId);
         live.releaseDeviceLock = releaseDeviceLock;
       } catch (e) {
         if (activeByDeviceKey.get(key) === live) activeByDeviceKey.delete(key);
         live.deviceKey = null;
+        if (live.rec) live.rec.deviceKey = null;
         throw e;
       }
     };
@@ -1152,13 +1177,20 @@ export function createDeviceDeployManager({
       try {
         devices = await host.listDevices();
       } catch {
+        if (ac.signal.aborted || live.cancelRequested || live.shutdownRequested) {
+          throw new DeployError(
+            live.shutdownRequested ? "INTERRUPTED" : "CANCELLED",
+            live.shutdownRequested ? "deploy interrupted by server shutdown" : "deploy cancelled",
+            { status: live.shutdownRequested ? 503 : 409 },
+          );
+        }
         throw new DeployError("HOST_ERROR", "device host unavailable", { status: 503 });
       }
-      if (ac.signal.aborted) {
+      if (ac.signal.aborted || live.cancelRequested || live.shutdownRequested) {
         throw new DeployError(
           live.shutdownRequested ? "INTERRUPTED" : "CANCELLED",
           live.shutdownRequested ? "deploy interrupted by server shutdown" : "deploy cancelled",
-          { status: 503 },
+          { status: live.shutdownRequested ? 503 : 409 },
         );
       }
       const dev = devices.find((d) => d.id === deviceId && d.state === "device");
@@ -1184,30 +1216,11 @@ export function createDeviceDeployManager({
         checkToolchain({ target: resolvedTarget, env });
       }
 
-      const startedAt = nowIso();
-      rec = {
-        jobId,
-        deviceId,
-        deviceKey,
-        project: projectName,
-        ref,
-        slug,
-        sha,
-        target: resolvedTarget,
-        phase: "queued",
-        reusedApk: false,
-        startedAt,
-        updatedAt: startedAt,
-        finishedAt: null,
-        code: null,
-        error: null,
-        serverPid: process.pid,
-        serverProcessStart: ownProcessStart,
-        buildPid: null,
-        buildProcessStart: null,
-        scratch: null,
-        repoRoot,
-      };
+      rec.deviceKey = deviceKey;
+      rec.slug = slug;
+      rec.sha = sha;
+      rec.target = resolvedTarget;
+      rec.updatedAt = nowIso();
       live.rec = rec;
       live.reserving = false;
       saveRec(rec);
@@ -1582,13 +1595,7 @@ export function createDeviceDeployManager({
       throw new DeployError("BAD_JOB_ID", "cancel requires a valid jobId", { status: 400 });
     }
     const live = activeByDevice.get(deviceId);
-    if (!live || live.reserving || live.terminal) {
-      if (live?.reserving && live.jobId !== expectedJobId) {
-        throw new DeployError("JOB_MISMATCH", "a newer deploy is starting for this device and was not cancelled", {
-          status: 409,
-          job: null,
-        });
-      }
+    if (!live || live.terminal) {
       const deviceKey = resolveDeviceKey(deviceId, host);
       const peer = getPeerLockState(deviceKey);
       if (peer) {
@@ -1606,6 +1613,38 @@ export function createDeviceDeployManager({
         status: 409,
         job: getDeploy(deviceId, { host }),
       });
+    }
+    if (live.reserving) {
+      // Synchronous check-and-set: no await between matching jobId, writing the cancelled record, and releasing slot+lock.
+      // Safe because no build, scratch, install, or launch has started while reserving, and startDeploy checks ac.signal.aborted
+      // immediately when listDevices settles (resolve or reject) without touching any newer job's slot, lock, or record.
+      if (live.jobId !== expectedJobId) {
+        throw new DeployError("JOB_MISMATCH", "a newer build is now running for this device and was not cancelled", {
+          status: 409,
+          job: live.rec ? publicView(live.rec, { busy: true, deviceId }) : null,
+        });
+      }
+      live.cancelRequested = true;
+      live.terminal = true;
+      live.rec.phase = "cancelled";
+      live.rec.code = "CANCELLED";
+      live.rec.error = "deploy cancelled";
+      live.rec.finishedAt = nowIso();
+      live.rec.buildPid = null;
+      live.rec.buildProcessStart = null;
+      live.abortController.abort("cancelled");
+      try {
+        if (isValidDeviceKey(live.rec.deviceKey)) {
+          saveRec(live.rec);
+        } else {
+          live.rec.updatedAt = live.rec.finishedAt;
+        }
+      } finally {
+        if (live.deviceKey && activeByDeviceKey.get(live.deviceKey) === live) activeByDeviceKey.delete(live.deviceKey);
+        if (activeByDevice.get(deviceId) === live) activeByDevice.delete(deviceId);
+        try { live.releaseDeviceLock?.(); } catch {}
+      }
+      return publicView(live.rec, { deviceId });
     }
     // Synchronous check-and-set: no await between verifying expectedJobId and setting cancelRequested.
     if (live.rec?.jobId !== expectedJobId) {
@@ -1658,7 +1697,7 @@ export function createDeviceDeployManager({
       clearTimeout(timer);
     }
     for (const live of jobs) {
-      if (live.rec && !live.terminal) {
+      if (live.rec && !live.reserving && !live.terminal) {
         live.terminal = true;
         live.rec.phase = "failed";
         live.rec.code = "INTERRUPTED";
@@ -1674,7 +1713,7 @@ export function createDeviceDeployManager({
         saveRec(live.rec);
       }
     }
-    return jobs.filter((j) => j.rec).map((j) => ({ jobId: j.rec.jobId, deviceId: j.rec.deviceId, phase: j.rec.phase }));
+    return jobs.filter((j) => j.rec && !j.reserving).map((j) => ({ jobId: j.rec.jobId, deviceId: j.rec.deviceId, phase: j.rec.phase }));
   }
 
   /** Wait for an active deploy on deviceId to settle (test helper). */

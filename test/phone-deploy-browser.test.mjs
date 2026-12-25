@@ -30,7 +30,7 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
 };
 
-function startDeployPhoneServer({ devices, fakeStepDelayMs = 60, builder = null, repoRoot = undefined } = {}) {
+function startDeployPhoneServer({ devices, fakeStepDelayMs = 60, builder = null, repoRoot = undefined, wrapHost = null } = {}) {
   const prevHome = process.env.VIBESQUAD_HOME;
   const prevFake = process.env.VS_DEVICE_FAKE;
   const tmpBase = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || path.join(os.homedir(), ".cache", "vs-test-tmp", "unit-and-phone-p5b");
@@ -44,7 +44,7 @@ function startDeployPhoneServer({ devices, fakeStepDelayMs = 60, builder = null,
   const localToken = getLocalToken();
   const cookieValue = createHash("sha256").update(`vs_local-cookie:${localToken}`).digest("hex");
 
-  const host = createFakeDeviceHost({
+  const baseHost = createFakeDeviceHost({
     width: 144,
     height: 256,
     fps: 10,
@@ -52,6 +52,7 @@ function startDeployPhoneServer({ devices, fakeStepDelayMs = 60, builder = null,
     leaseRetryMs: [5, 10],
     ...(devices ? { devices } : {}),
   });
+  const host = wrapHost ? wrapHost(baseHost) : baseHost;
   const deviceRoutes = createDeviceRoutes({
     getHost: () => host,
     deployOpts: {
@@ -2662,6 +2663,143 @@ test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/res
       },
     );
   } finally {
+    await srv.close();
+  }
+});
+
+test("idea-3696: pane shows reserving job with working Cancel, allows immediate restart while gate is closed, and ignores late original start response", { skip, timeout: 120_000 }, async (t) => {
+  let listEnteredResolve;
+  const listEnteredP = new Promise((r) => { listEnteredResolve = r; });
+  let releaseListResolve;
+  const releaseListP = new Promise((r) => { releaseListResolve = r; });
+  let blockList = false;
+  let installCalls = 0;
+  let buildCalls = 0;
+
+  const srv = await startDeployPhoneServer({
+    fakeStepDelayMs: 20,
+    wrapHost: (base) => ({
+      ...base,
+      async listDevices() {
+        if (blockList) {
+          blockList = false;
+          listEnteredResolve();
+          await releaseListP;
+        }
+        return base.listDevices();
+      },
+      async install(...args) {
+        installCalls++;
+        return base.install(...args);
+      },
+    }),
+    builder: async ({ outDir, target }) => {
+      buildCalls++;
+      const apk = path.join(outDir, `VibeSquad-preview-${target}.apk`);
+      fs.writeFileSync(apk, "fake-apk-3696");
+      return apk;
+    },
+  });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+
+        // Pre-seed deviceKey via GET /list (normal pane load does this already).
+        // Start first deploy while listDevices is gated.
+        let postCount = 0;
+        let holdFirstPostResolve;
+        const holdFirstPostP = new Promise((r) => { holdFirstPostResolve = r; });
+        let firstPostObservedResolve;
+        const firstPostObservedP = new Promise((r) => { firstPostObservedResolve = r; });
+        const postRoute = async (route) => {
+          if (route.request().method() === "POST") {
+            postCount++;
+            if (postCount === 1) {
+              // Forward the real request so the server reserves and blocks in listDevices,
+              // then hold the HTTP reply so we can deliver a late 409 CANCELLED after job 2 starts.
+              const resp = await route.fetch();
+              const bodyText = await resp.text();
+              firstPostObservedResolve();
+              await holdFirstPostP;
+              await route.fulfill({
+                status: resp.status(),
+                contentType: "application/json",
+                body: bodyText,
+              }).catch(() => {});
+              return;
+            }
+          }
+          await route.continue();
+        };
+        await page.route("**/__vibesquad/device/*/deploy", postRoute);
+
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        blockList = true;
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await listEnteredP;
+
+        // Pane discovers the reserving job and shows an enabled Cancel button.
+        await pane.getByTestId("phone-deploy-progress").waitFor({ timeout: 5_000 });
+        assert.equal(await pane.getByTestId("phone-deploy-card").getAttribute("data-deploy-state"), "queued");
+        const cancelBtn = pane.getByTestId("phone-deploy-cancel-btn");
+        assert.equal(await cancelBtn.isDisabled(), false, "Cancel button must be enabled while reserving");
+
+        // Cancel during reserving -> pane shows cancelled and immediately allows a new build.
+        await cancelBtn.click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "cancelled",
+          null,
+          { timeout: 10_000 },
+        );
+        assert.equal(await pane.getByTestId("phone-deploy-error-title").innerText(), "Build cancelled");
+        assert.equal(await pane.getByTestId("phone-deploy-start-btn").isDisabled(), false, "Build & open must be enabled right after reserving cancel");
+
+        // Start a second build while the first listDevices gate is still closed.
+        await pane.getByTestId("phone-deploy-branch-input").fill("master");
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+          null,
+          { timeout: 10_000 },
+        );
+
+        // Release first listDevices gate and let its late 409 CANCELLED response arrive.
+        releaseListResolve();
+        await firstPostObservedP;
+        holdFirstPostResolve();
+        await page.waitForTimeout(200);
+
+        // Newer finished job must remain shown with no second error.
+        assert.equal(await pane.getByTestId("phone-deploy-card").getAttribute("data-deploy-state"), "done");
+        assert.equal(await pane.getByTestId("phone-deploy-error").count(), 0);
+        assert.equal(buildCalls, 1, `expected only 1 build, saw ${buildCalls}`);
+        assert.equal(installCalls, 1, `expected only 1 install, saw ${installCalls}`);
+        await page.unroute("**/__vibesquad/device/*/deploy", postRoute);
+        await page.close();
+      },
+    );
+  } finally {
+    releaseListResolve();
     await srv.close();
   }
 });
