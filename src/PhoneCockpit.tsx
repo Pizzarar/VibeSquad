@@ -12,6 +12,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
+import { bustRoleForAgent } from "./boringBusts";
 import type { RunnerConn } from "./daemonOverlay";
 import { normalizeProviderId, providerSwitchOptions, resolveProviderSwitchTarget } from "./DrawerHeader";
 import { getLastBrainstormProfile, setLastBrainstormProfile } from "./pinActions";
@@ -947,7 +948,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           </button>
           {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => { setMenu(false); onConference(); }}>Conference</button>}
           {shellV2 && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot")}>RiffBot</button>}
-          {shellV2 && zones.riffbot.member && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-ask-second-model-btn" onClick={() => { pick("riffbot"); setOpenCouncil(true); }}>Ask a second model</button>}
+          {shellV2 && zones.riffbot.member && bustRoleForAgent(zones.riffbot.member.agent) === "riffbot" && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-ask-second-model-btn" onClick={() => { pick("riffbot"); setOpenCouncil(true); }}>Ask a second model</button>}
           {vibe === "boring" && <button type="button" className="btn ghost phone-usage-btn" onClick={() => {
             const next = shellV2 ? "classic" : "v2";
             writeSkin(next === "v2");
