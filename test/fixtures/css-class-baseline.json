@@ -105,6 +105,7 @@
   ],
   "TimelinePromiseViews.tsx": [
     "pv-group-box-col",
+    "pv-piece-text",
     "pv-placeholder",
     "pv-state-glyph",
     "pv-thumb-ph-grid",
