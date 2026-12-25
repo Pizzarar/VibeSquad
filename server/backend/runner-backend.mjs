@@ -745,7 +745,7 @@ export function reduceTurn(t, e) {
   if (e.type === "input") {
     if (!inTurn) {
       t.errSinceInput = false;
-      t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
+      t.quotaFault = t.quotaExhausted = t.rateLimited = t.contextLimit = undefined;
       t.cancelled = false; t.cancelNote = undefined;
     }
     t.awaiting = true;
@@ -764,7 +764,7 @@ export function reduceTurn(t, e) {
     // turn_started/turn_ended. A turn the restart cut is abandoned here, not reported completed (no digest, no takeover).
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
-    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
+    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; t.quotaFault = t.quotaExhausted = t.rateLimited = t.contextLimit = undefined; }
     return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
@@ -783,7 +783,7 @@ export function reduceTurn(t, e) {
       t.error = undefined;
       t.failedTurn = undefined;
       t.cancelled = false; t.cancelNote = undefined;
-      t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
+      t.quotaFault = t.quotaExhausted = t.rateLimited = t.contextLimit = undefined;
       return wasRunning ? null : { kind: "turn_started" };
     }
     if (inTurn && t.status === "idle") {
@@ -821,6 +821,16 @@ export const BALANCE_CONFIRM_WINDOW_MS = 90 * 60 * 1000;
 /** An `error` event longer than this is turn/assistant prose, not a provider error line (those are one short sentence or a
  *  small JSON body); it never counts as a provider fault. */
 export const PROVIDER_ERROR_MAX_CHARS = 400;
+/** idea-2067: structured model context-limit errors (claude, codex/ACP, opencode/ACP). Matched ONLY on structured `error` events
+ *  (never assistant `output` prose) and never caps any provider. */
+export const CONTEXT_LIMIT_ERROR_RE = /\b(?:prompt is too long|context limit reached|context_length_exceeded|ContextWindowExceeded|Codex ran out of room in the model's context window|model_context_window_exceeded|exceeds (?:the )?(?:model'?s )?context window|maximum context length is \d+ tokens?|input is too long for (?:the )?(?:requested|selected) model)\b|\bContext overflow:/i;
+/** Pure: true when a structured runner `error` event reports the model's context limit was hit. Never matches `output` prose. */
+export function isContextLimitError(e) {
+  if (e?.type !== "error") return false;
+  const msg = String(e.message ?? "").trim();
+  if (!msg || msg.length > PROVIDER_ERROR_MAX_CHARS) return false;
+  return CONTEXT_LIMIT_ERROR_RE.test(msg);
+}
 /** idea-826: a provider CLI missing from the host (true resolve/ENOENT miss, not a gone cwd: runner/spawn.mjs spawnErrorMessage). */
 export const BINARY_CAP_TTL_MS = 10 * 60 * 1000;
 // DeepSeek: "Internal error: Insufficient Balance" (an `error` event, the agent stays parked); OpenAI/Anthropic wordings alike.
@@ -2489,6 +2499,7 @@ export class RunnerBackend {
       if (fault?.kind === "quota" || fault?.kind === "balance") await this.noteQuotaNotice(id, t0, e, fault); // idea-1077 + idea-1101: quota/credit walls across all providers
       else if (fault?.kind === "transient-rate-limit" && t0?.errSinceInput) t0.rateLimited = true;
       else if (fault?.kind === "binary-missing") await this.capOnProviderError(id, e); // idea-826: binary-missing on error
+      else if (t0?.errSinceInput && isContextLimitError(e)) t0.contextLimit = true; // idea-2067: model context limit (no provider cap)
       return;
     }
     this.invalidateRosterCache();
@@ -2552,6 +2563,7 @@ export class RunnerBackend {
     if (failedError && !regionBlocked && !t.cancelled) {
       if (quotaExhausted) Object.assign(failedError, { quota: true, quotaExhausted });
       else if (rateLimited) Object.assign(failedError, { kind: "transient-rate-limit", at: e.ts });
+      else if (t.contextLimit) Object.assign(failedError, { contextLimit: true, at: e.ts });
     }
     if (lifecycle) this.emitEvent({ ...lifecycle, agentId: id, agent: shown });
     // Retain the diagnostic event for subscribers. The lifecycle bridge only
