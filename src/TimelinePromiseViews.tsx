@@ -1,6 +1,7 @@
 // Timeline Promise views: Map and Donut (built from the owner's mock-2-map.png and mock-3-donut.png).
 // Pure rendering over the GET /__vibesquad/timeline-promises contract; logic lives in timelinePromiseLogic.ts.
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -590,6 +591,7 @@ function useMapPanZoom({
     startSingle: { x: number; y: number } | null;
     lastSingle: { x: number; y: number } | null;
     lastPinch: { midX: number; midY: number; dist: number } | null;
+    pinchIds: [number, number] | null;
     hasDragged: boolean;
     capturedId: number | null;
     suppressClick: boolean;
@@ -599,6 +601,7 @@ function useMapPanZoom({
     startSingle: null,
     lastSingle: null,
     lastPinch: null,
+    pinchIds: null,
     hasDragged: false,
     capturedId: null,
     suppressClick: false,
@@ -834,9 +837,11 @@ function useMapPanZoom({
     };
 
     const getPinch = () => {
-      const vals = Array.from(pointers.values());
-      if (vals.length < 2) return null;
-      const [a, b] = vals;
+      const ids = g.pinchIds;
+      if (!ids) return null;
+      const a = pointers.get(ids[0]);
+      const b = pointers.get(ids[1]);
+      if (!a || !b) return null;
       return {
         midX: (a.x + b.x) / 2,
         midY: (a.y + b.y) / 2,
@@ -887,12 +892,21 @@ function useMapPanZoom({
       const pt = toLocal(e.clientX, e.clientY);
       pointers.set(e.pointerId, pt);
 
+      if (g.pinchIds) {
+        // Pinch already locked to two pointer IDs; ignore additional fingers.
+        g.hasDragged = true;
+        g.suppressClick = true;
+        return;
+      }
+
       if (pointers.size === 1) {
         g.startSingle = pt;
         g.lastSingle = pt;
         g.lastPinch = null;
-      } else {
+      } else if (pointers.size === 2) {
         // Second finger arriving mid-drag switches seamlessly to pinch and cancels tap.
+        const [idA, idB] = Array.from(pointers.keys());
+        g.pinchIds = [idA, idB];
         g.hasDragged = true;
         g.suppressClick = true;
         g.lastSingle = null;
@@ -905,7 +919,11 @@ function useMapPanZoom({
       const pt = toLocal(e.clientX, e.clientY);
       pointers.set(e.pointerId, pt);
 
-      if (pointers.size >= 2) {
+      if (g.pinchIds) {
+        if (e.pointerId !== g.pinchIds[0] && e.pointerId !== g.pinchIds[1]) {
+          e.preventDefault();
+          return;
+        }
         const nextPinch = getPinch();
         const prevPinch = g.lastPinch;
         if (nextPinch && prevPinch && prevPinch.dist > 1 && nextPinch.dist > 1) {
@@ -932,6 +950,12 @@ function useMapPanZoom({
         g.hasDragged = true;
         g.suppressClick = true;
         clearMapSelection();
+        e.preventDefault();
+        return;
+      }
+
+      if (pointers.size >= 2) {
+        // Pinch pair broke while extra fingers remain: wait until <= 1 finger is down.
         e.preventDefault();
         return;
       }
@@ -985,18 +1009,27 @@ function useMapPanZoom({
         g.suppressClick = true;
       }
 
+      const wasPinchPointer =
+        g.pinchIds !== null && (e.pointerId === g.pinchIds[0] || e.pointerId === g.pinchIds[1]);
       if (pointers.size >= 2) {
-        g.lastPinch = getPinch();
-        g.lastSingle = null;
+        if (wasPinchPointer) {
+          // One of the locked pinch fingers lifted while >= 2 remain: stop pinching instead of jumping to a new pair.
+          g.pinchIds = null;
+          g.lastPinch = null;
+          g.startSingle = null;
+          g.lastSingle = null;
+        }
       } else if (pointers.size === 1) {
         // One finger lifted during pinch: re-anchor remaining pointer without jump or tap.
         const [remaining] = Array.from(pointers.values());
+        g.pinchIds = null;
         g.lastPinch = null;
         g.startSingle = remaining;
         g.lastSingle = remaining;
         g.hasDragged = true;
         g.suppressClick = true;
       } else {
+        g.pinchIds = null;
         g.startSingle = null;
         g.lastSingle = null;
         g.lastPinch = null;
@@ -1027,6 +1060,7 @@ function useMapPanZoom({
     const onWindowBlur = () => {
       if (g.capturedId !== null) releaseCap(g.capturedId);
       pointers.clear();
+      g.pinchIds = null;
       g.startSingle = null;
       g.lastSingle = null;
       g.lastPinch = null;
@@ -1097,6 +1131,7 @@ function useMapPanZoom({
       window.removeEventListener("blur", onWindowBlur);
       if (g.capturedId !== null) releaseCap(g.capturedId);
       pointers.clear();
+      g.pinchIds = null;
       g.startSingle = null;
       g.lastSingle = null;
       g.lastPinch = null;
@@ -1202,7 +1237,7 @@ export function PromiseMapView({
 
   // L1: Escape closes the map drawer wherever focus is in the Timeline, without closing the station.
   useEffect(() => {
-    if (!detailOpen) return;
+    if (!selectedPart) return;
     const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
@@ -1221,7 +1256,7 @@ export function PromiseMapView({
     };
     document.addEventListener("keydown", onDocKeyDown);
     return () => document.removeEventListener("keydown", onDocKeyDown);
-  }, [detailOpen, onCloseDetail]);
+  }, [selectedPart, onCloseDetail, phone]);
 
   // Keep the covered map behind the backdrop inert so Tab from either side cannot enter it.
   useLayoutEffect(() => {
@@ -1250,7 +1285,7 @@ export function PromiseMapView({
   // Trap Tab focus inside the drawer only when focus is inside the covered area
   // (or was lost to body while the drawer is the covering layer).
   useEffect(() => {
-    if (!detailOpen) return;
+    if (!selectedPart) return;
     const getActiveBackdrop = () => {
       const bd = backdropRef.current;
       return bd && getComputedStyle(bd).display !== "none" ? bd : null;
@@ -1308,7 +1343,7 @@ export function PromiseMapView({
     };
     document.addEventListener("keydown", onTabKeyDown, true);
     return () => document.removeEventListener("keydown", onTabKeyDown, true);
-  }, [detailOpen]);
+  }, [selectedPart]);
 
   const mapCanvas = (
     <div className="pv-map-canvas" ref={setCanvasEl}>
@@ -1421,7 +1456,7 @@ export function PromiseMapView({
       ref={wrapRef}
       data-testid="pv-map-view"
       data-phone={phone || undefined}
-      data-owns-escape={detailOpen ? "detail" : undefined}
+      data-owns-escape={selectedPart ? "detail" : undefined}
     >
       <div
         className={phone ? "pv-map-scroll pv-map-viewport" : "pv-map-scroll"}
@@ -1561,15 +1596,15 @@ export function PromiseDonutView({
     [promise.parts],
   );
   const openParts = useMemo(() => promise.parts.filter((p) => !p.ready), [promise.parts]);
-  const selectedPart =
-    (selectedPartId ? promise.parts.find((p) => p.id === selectedPartId) : null) ??
-    promise.parts[0] ??
-    null;
+  const exactSelectedPart = selectedPartId
+    ? promise.parts.find((p) => p.id === selectedPartId) ?? null
+    : null;
+  const selectedPart = exactSelectedPart ?? promise.parts[0] ?? null;
   const donutDetailScrollMore = useScrollMore(
     detailRef,
     `${selectedPart?.id ?? ""}:${selectedPart?.pieces.length ?? 0}:${selectedPart?.working.length ?? 0}:${selectedPart?.lastChange?.commit ?? ""}:${openParts.length}:${workingUnavailable}`,
   );
-  const sheetPart = phone && detailOpen ? selectedPart : null;
+  const sheetPart = phone && detailOpen ? exactSelectedPart : null;
   const sheetScrollMore = useScrollMore(
     sheetRef,
     sheetPart
@@ -2039,6 +2074,9 @@ export function PromiseDonutView({
   );
 }
 
+const PV_SHEET_HISTORY_KEY = "__vsPvPartSheet";
+let pvSheetHistorySeq = 0;
+
 export function TimelinePromiseView({
   promises,
   mode,
@@ -2102,13 +2140,95 @@ export function TimelinePromiseView({
     if (mode !== "donut") setDonutDetailOpen(false);
   }, [mode]);
 
-  // Keep selectedPartId valid when activePromise parts update.
+  // Keep selectedPartId valid when activePromise parts update; close open sheets when their part disappears.
   useEffect(() => {
     if (!activePromise) return;
     if (!selectedPartId || !activePromise.parts.some((p) => p.id === selectedPartId)) {
       setSelectedPartId(defaultSelectedPartId(activePromise));
+      setMapDetailOpen(false);
+      setDonutDetailOpen(false);
     }
   }, [activePromise, selectedPartId]);
+
+  const selectedPartPresent = Boolean(
+    activePromise && selectedPartId && activePromise.parts.some((p) => p.id === selectedPartId),
+  );
+  const effectiveMapDetailOpen = mapDetailOpen && selectedPartPresent;
+  const effectiveDonutDetailOpen = donutDetailOpen && selectedPartPresent;
+  const phoneSheetOpen =
+    phone &&
+    Boolean(activePromise) &&
+    ((mode === "map" && effectiveMapDetailOpen) || (mode === "donut" && effectiveDonutDetailOpen));
+
+  const pushedSheetTokenRef = useRef<string | null>(null);
+  const pendingSheetBackRef = useRef(false);
+  const latestPhoneSheetOpenRef = useRef(phoneSheetOpen);
+  latestPhoneSheetOpenRef.current = phoneSheetOpen;
+
+  const pushSheetHistory = useCallback(() => {
+    if (typeof window === "undefined" || pushedSheetTokenRef.current || pendingSheetBackRef.current) return;
+    pvSheetHistorySeq += 1;
+    const token = `pv-${Date.now()}-${pvSheetHistorySeq}`;
+    const baseState = window.history.state && typeof window.history.state === "object" ? window.history.state : {};
+    try {
+      window.history.pushState({ ...baseState, [PV_SHEET_HISTORY_KEY]: token }, "", window.location.href);
+      pushedSheetTokenRef.current = token;
+    } catch {
+      pushedSheetTokenRef.current = null;
+    }
+  }, []);
+
+  const unwindSheetHistory = useCallback(() => {
+    const token = pushedSheetTokenRef.current;
+    if (!token) return;
+    pushedSheetTokenRef.current = null;
+    if (typeof window === "undefined") return;
+    const st = window.history.state;
+    if (st && typeof st === "object" && (st as Record<string, unknown>)[PV_SHEET_HISTORY_KEY] === token) {
+      pendingSheetBackRef.current = true;
+      window.history.back();
+    }
+  }, []);
+
+  // Android system Back closes an open phone part sheet without leaving the Timeline.
+  useEffect(() => {
+    if (!phone) return;
+    const onPopState = () => {
+      if (pendingSheetBackRef.current) {
+        pendingSheetBackRef.current = false;
+        if (latestPhoneSheetOpenRef.current && !pushedSheetTokenRef.current) {
+          pushSheetHistory();
+        }
+        return;
+      }
+      const token = pushedSheetTokenRef.current;
+      if (!token) return;
+      const st = window.history.state;
+      const stillOnSheetEntry =
+        Boolean(st && typeof st === "object" && (st as Record<string, unknown>)[PV_SHEET_HISTORY_KEY] === token);
+      if (!stillOnSheetEntry) {
+        pushedSheetTokenRef.current = null;
+        setMapDetailOpen(false);
+        setDonutDetailOpen(false);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      pendingSheetBackRef.current = false;
+      unwindSheetHistory();
+    };
+  }, [phone, pushSheetHistory, unwindSheetHistory]);
+
+  // Keep phone history balanced when a sheet opens or closes via button, Escape, mode switch, or refresh.
+  useEffect(() => {
+    if (!phone) return;
+    if (phoneSheetOpen) {
+      pushSheetHistory();
+    } else {
+      unwindSheetHistory();
+    }
+  }, [phone, phoneSheetOpen, pushSheetHistory, unwindSheetHistory]);
 
   const handlePickPromise = (id: string) => {
     const next = promises.find((p) => p.id === id);
@@ -2143,8 +2263,8 @@ export function TimelinePromiseView({
   const refreshNarrowText = updatedLabel ? `Older data · ${updatedLabel}` : "Older data";
   const refreshFullText = `Could not load fresh data — showing older data${updatedLabel ? ` from ${updatedLabel}` : ""}.`;
   const refreshTitle = `Could not load fresh data — showing older data${updatedFullLabel ? ` from ${updatedFullLabel}` : updatedLabel ? ` from ${updatedLabel}` : ""}.`;
-  const ownsMapEscape = Boolean(activePromise) && mode === "map" && mapDetailOpen;
-  const ownsDonutEscape = Boolean(activePromise) && phone && mode === "donut" && donutDetailOpen;
+  const ownsMapEscape = Boolean(activePromise) && mode === "map" && effectiveMapDetailOpen;
+  const ownsDonutEscape = Boolean(activePromise) && phone && mode === "donut" && effectiveDonutDetailOpen;
 
   if (phone) {
     return (
@@ -2242,10 +2362,10 @@ export function TimelinePromiseView({
                 light={light}
                 workingUnavailable={workingUnavailable}
                 selectedPartId={selectedPartId}
-                detailOpen={mapDetailOpen}
+                detailOpen={effectiveMapDetailOpen}
                 phone
                 onOpenPart={(id) => {
-                  if (mapDetailOpen && selectedPartId === id) {
+                  if (effectiveMapDetailOpen && selectedPartId === id) {
                     setMapDetailOpen(false);
                   } else {
                     setSelectedPartId(id);
@@ -2261,7 +2381,7 @@ export function TimelinePromiseView({
                 workingUnavailable={workingUnavailable}
                 selectedPartId={selectedPartId}
                 phone
-                detailOpen={donutDetailOpen}
+                detailOpen={effectiveDonutDetailOpen}
                 onSelectPart={(id) => setSelectedPartId(id)}
                 onOpenPart={(id) => {
                   setSelectedPartId(id);
@@ -2379,9 +2499,9 @@ export function TimelinePromiseView({
                 light={light}
                 workingUnavailable={workingUnavailable}
                 selectedPartId={selectedPartId}
-                detailOpen={mapDetailOpen}
+                detailOpen={effectiveMapDetailOpen}
                 onOpenPart={(id) => {
-                  if (mapDetailOpen && selectedPartId === id) {
+                  if (effectiveMapDetailOpen && selectedPartId === id) {
                     setMapDetailOpen(false);
                   } else {
                     setSelectedPartId(id);

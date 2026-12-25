@@ -97,13 +97,39 @@ import ${JSON.stringify(path.join(srcDir, "boring.css"))};
 import ${JSON.stringify(path.join(srcDir, "boring-fonts.css"))};
 import ${JSON.stringify(path.join(srcDir, "shellV2MockSkin.css"))};
 import ${JSON.stringify(path.join(srcDir, "shellV2Cockpit.css"))};
-import { PhoneTimeline } from ${JSON.stringify(path.join(srcDir, "ShellV2Timeline.tsx"))};
+import { PhoneTimeline, useTimelinePromises } from ${JSON.stringify(path.join(srcDir, "ShellV2Timeline.tsx"))};
+import { TimelinePromiseView } from ${JSON.stringify(path.join(srcDir, "TimelinePromiseViews.tsx"))};
+
+function DesktopHarness({ project }: { project: string }) {
+  const feed = useTimelinePromises(project);
+  const [mode, setMode] = useState<"map" | "donut">("map");
+  const promises = feed.state.kind === "ok" ? feed.state.promises : [];
+  const loading = feed.state.kind === "loading";
+  const error = feed.state.kind === "error" ? feed.state.message : feed.state.kind === "ok" ? feed.state.refreshError : null;
+  return (
+    <div className="shell-v2-timeline" style={{ width: "100vw", height: "100vh", display: "flex", flexDirection: "column" }}>
+      <TimelinePromiseView
+        promises={promises}
+        mode={mode}
+        onModeChange={(next) => setMode(next === "donut" ? "donut" : "map")}
+        projectName="VibeSquad"
+        loading={loading}
+        error={error}
+        onRetry={feed.refresh}
+      />
+    </div>
+  );
+}
 
 function Harness() {
+  const params = new URLSearchParams(window.location.search);
+  const isDesktop = params.get("desktop") === "1";
   const [project, setProject] = useState<string | undefined>(() => {
-    const p = new URLSearchParams(window.location.search).get("project");
+    const p = params.get("project");
     return p === "none" ? undefined : (p || "vibesquad");
   });
+  const [tab, setTab] = useState<"timeline" | "chat">("timeline");
+  if (isDesktop) return <DesktopHarness project={project || "vibesquad"} />;
   return (
     <div className="phone-cockpit" data-vibe="boring" data-testid="harness-shell">
       <header className="phone-bar" style={{ flex: "0 0 auto", minHeight: 48 }}>
@@ -115,12 +141,16 @@ function Harness() {
       </header>
       <div className="phone-body">
         <div className="phone-chat" id="shell-v2-phone-panel" role="tabpanel" data-testid="harness-panel">
-          <PhoneTimeline project={project} projectName="VibeSquad" onAskOverlord={() => { (window as any).__askedOverlord = true; }} />
+          {tab === "timeline" ? (
+            <PhoneTimeline project={project} projectName="VibeSquad" onAskOverlord={() => { (window as any).__askedOverlord = true; }} />
+          ) : (
+            <div data-testid="harness-chat-placeholder">Chat</div>
+          )}
         </div>
       </div>
       <nav className="shell-v2-phone-tabs" role="tablist" aria-label="Cockpit" data-testid="harness-bottom-tabs">
-        <button type="button" role="tab" aria-selected="false">Chat</button>
-        <button type="button" role="tab" aria-selected="true">Timeline</button>
+        <button type="button" role="tab" aria-selected={tab === "chat"} data-testid="harness-tab-chat" onClick={() => setTab("chat")}>Chat</button>
+        <button type="button" role="tab" aria-selected={tab === "timeline"} data-testid="harness-tab-timeline" onClick={() => setTab("timeline")}>Timeline</button>
         <button type="button" role="tab" aria-selected="false">Needs you</button>
         <button type="button" role="tab" aria-selected="false">Projects</button>
       </nav>
@@ -483,11 +513,17 @@ test("two-finger pinch keeps focal point and handles mid-drag 2nd finger, lift, 
     await page.waitForTimeout(200);
     const vpBox = await page.getByTestId("pv-map-viewport").boundingBox();
 
-    // Off-center focal point pinch starting from readable scale 1.0
-    const focalScreenX = vpBox.x + vpBox.width * 0.62;
-    const focalScreenY = vpBox.y + vpBox.height * 0.44;
+    const flushFrames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    // Off-center focal point pinch with moving midpoint starting from readable scale 1.0
+    const focalScreenX = vpBox.x + vpBox.width * 0.58;
+    const focalScreenY = vpBox.y + vpBox.height * 0.46;
+    const endMidScreenX = focalScreenX - 24;
+    const endMidScreenY = focalScreenY + 18;
     const focalLocalX = focalScreenX - vpBox.x;
     const focalLocalY = focalScreenY - vpBox.y;
+    const endMidLocalX = endMidScreenX - vpBox.x;
+    const endMidLocalY = endMidScreenY - vpBox.y;
     const txBefore = await readTransform(page);
     const cxBefore = (focalLocalX - txBefore.x) / txBefore.scale;
     const cyBefore = (focalLocalY - txBefore.y) / txBefore.scale;
@@ -498,23 +534,98 @@ test("two-finger pinch keeps focal point and handles mid-drag 2nd finger, lift, 
     ]);
     for (let step = 1; step <= 5; step += 1) {
       const half = 30 + step * 10; // 60px -> 160px
+      const mx = focalScreenX + ((endMidScreenX - focalScreenX) * step) / 5;
+      const my = focalScreenY + ((endMidScreenY - focalScreenY) * step) / 5;
       await sendTouch(cdp, "touchMove", [
-        { id: 10, x: focalScreenX - half, y: focalScreenY },
-        { id: 11, x: focalScreenX + half, y: focalScreenY },
+        { id: 10, x: mx - half, y: my },
+        { id: 11, x: mx + half, y: my },
       ]);
     }
-    await sendTouch(cdp, "touchEnd", []);
-    await page.waitForTimeout(80);
-
-    const txAfter = await readTransform(page);
-    assert.ok(txAfter.scale > txBefore.scale * 1.4, `Pinch should zoom in (${txBefore.scale} -> ${txAfter.scale})`);
-    const sxAfter = cxBefore * txAfter.scale + txAfter.x;
-    const syAfter = cyBefore * txAfter.scale + txAfter.y;
+    // Content point under the ending midpoint must match the content point under the starting midpoint.
+    await flushFrames();
+    const txBeforeLift = await readTransform(page);
+    const cxAfter = (endMidLocalX - txBeforeLift.x) / txBeforeLift.scale;
+    const cyAfter = (endMidLocalY - txBeforeLift.y) / txBeforeLift.scale;
     assert.ok(
-      Math.abs(sxAfter - focalLocalX) <= 10 && Math.abs(syAfter - focalLocalY) <= 10,
-      `Pinch focal point drifted: expected (${focalLocalX.toFixed(1)}, ${focalLocalY.toFixed(1)}), got (${sxAfter.toFixed(1)}, ${syAfter.toFixed(1)})`,
+      txBeforeLift.scale > txBefore.scale * 1.4,
+      `Pinch should zoom in (${txBefore.scale} -> ${txBeforeLift.scale})`,
     );
+    assert.ok(
+      Math.abs(cxAfter - cxBefore) <= 2 && Math.abs(cyAfter - cyBefore) <= 2,
+      `Content point under pinch midpoint drifted: expected (${cxBefore.toFixed(2)}, ${cyBefore.toFixed(2)}), got (${cxAfter.toFixed(2)}, ${cyAfter.toFixed(2)}); txBefore=${JSON.stringify(txBefore)} txAfter=${JSON.stringify(txBeforeLift)}`,
+    );
+
+    // Lifting one finger mid-pinch must not jump.
+    await sendTouch(cdp, "touchEnd", [{ id: 10, x: endMidScreenX - 80, y: endMidScreenY }]);
+    await flushFrames();
+    const txAfterLift = await readTransform(page);
+    assert.equal(txAfterLift.x, txBeforeLift.x, "Lifting one finger must not jump X");
+    assert.equal(txAfterLift.y, txBeforeLift.y, "Lifting one finger must not jump Y");
+    assert.equal(txAfterLift.scale, txBeforeLift.scale, "Lifting one finger must not jump scale");
+    await sendTouch(cdp, "touchEnd", [{ id: 11, x: endMidScreenX + 80, y: endMidScreenY }]);
+    await flushFrames();
     assert.equal((await readSelection(page)).isCollapsed, true, "Pinch must not select text");
+
+    // Three-finger pinch: keep initial pair (101, 102), ignore 3rd finger (103), and lifting 101 must not jump to (102, 104).
+    const mx3 = vpBox.x + vpBox.width * 0.5;
+    const my3 = vpBox.y + vpBox.height * 0.5;
+    await sendTouch(cdp, "touchStart", [
+      { id: 101, x: mx3 - 40, y: my3 },
+      { id: 102, x: mx3 + 40, y: my3 },
+    ]);
+    await sendTouch(cdp, "touchMove", [
+      { id: 101, x: mx3 - 55, y: my3 },
+      { id: 102, x: mx3 + 55, y: my3 },
+    ]);
+    await flushFrames();
+    const txPinch2 = await readTransform(page);
+    // Add 3rd finger far away and move it -> transform must stay identical.
+    await sendTouch(cdp, "touchStart", [
+      { id: 101, x: mx3 - 55, y: my3 },
+      { id: 102, x: mx3 + 55, y: my3 },
+      { id: 103, x: mx3 + 120, y: my3 + 140 },
+    ]);
+    await sendTouch(cdp, "touchMove", [
+      { id: 103, x: mx3 + 20, y: my3 + 90 },
+    ]);
+    await flushFrames();
+    const txAfter3rdMove = await readTransform(page);
+    assert.deepEqual(txAfter3rdMove, txPinch2, "Moving a 3rd finger must not affect locked 2-finger pinch");
+    // Lift 3rd finger -> locked pair (101, 102) keeps pinching cleanly.
+    await sendTouch(cdp, "touchEnd", [{ id: 103, x: mx3 + 20, y: my3 + 90 }]);
+    await sendTouch(cdp, "touchMove", [
+      { id: 101, x: mx3 - 45, y: my3 },
+      { id: 102, x: mx3 + 45, y: my3 },
+    ]);
+    await flushFrames();
+    const txAfter3rdLift = await readTransform(page);
+    assert.ok(
+      txAfter3rdLift.scale < txPinch2.scale,
+      `Locked pair should keep pinching after 3rd finger lifts (${JSON.stringify(txPinch2)} -> ${JSON.stringify(txAfter3rdLift)})`,
+    );
+    // Add 3rd finger again, then lift one of the locked pair (101) -> moving 102 & 104 must NOT jump to (102, 104).
+    await sendTouch(cdp, "touchStart", [
+      { id: 101, x: mx3 - 45, y: my3 },
+      { id: 102, x: mx3 + 45, y: my3 },
+      { id: 104, x: mx3 + 120, y: my3 + 150 },
+    ]);
+    await sendTouch(cdp, "touchEnd", [{ id: 101, x: mx3 - 45, y: my3 }]);
+    await sendTouch(cdp, "touchMove", [
+      { id: 102, x: mx3 + 90, y: my3 - 40 },
+      { id: 104, x: mx3 + 150, y: my3 + 190 },
+    ]);
+    await flushFrames();
+    const txAfterLockedLift = await readTransform(page);
+    assert.deepEqual(
+      txAfterLockedLift,
+      txAfter3rdLift,
+      `Lifting one of three fingers jumped pinch to a different pair (${JSON.stringify(txAfter3rdLift)} -> ${JSON.stringify(txAfterLockedLift)})`,
+    );
+    await sendTouch(cdp, "touchEnd", [
+      { id: 102, x: mx3 + 90, y: my3 - 40 },
+      { id: 104, x: mx3 + 150, y: my3 + 190 },
+    ]);
+    await flushFrames();
 
     // Second finger arrives mid-drag, then first finger lifts mid-pinch
     const txCombo0 = await readTransform(page);
@@ -756,5 +867,242 @@ test("loading, empty, and failed-to-load states read plainly with >=44px retry",
     await errPage.getByRole("button", { name: "Retry" }).click();
     await errPage.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 15_000 });
     await errCtx.close();
+  });
+});
+
+test("refresh removing opened part closes sheet and clears flags on Map and Donut", { skip, timeout: 120_000 }, async (t) => {
+  await withHarness(t, async ({ baseUrl, openPage }) => {
+    const uiParts = payload.promises[0].parts;
+    assert.ok(uiParts.length >= 2);
+    const nonFirstPart = uiParts.find((p) => p.id === "wireframe") ?? uiParts[1];
+    assert.notEqual(nonFirstPart.id, uiParts[0].id, "Test needs a part other than parts[0]");
+    const withoutPartPayload = {
+      promises: [
+        {
+          ...payload.promises[0],
+          updatedAt: "2026-12-25T13:05:00Z",
+          parts: uiParts.filter((p) => p.id !== nonFirstPart.id),
+        },
+        payload.promises[1],
+      ],
+    };
+
+    const triggerRefresh = async (page) => {
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    };
+
+    // Map: opening nonFirstPart, removing it on refresh clears flags and must NOT reopen when it returns.
+    let current = payload;
+    const { page: mapPage, context: mapCtx } = await openPage({
+      contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`,
+      routeHandlers: makeRoutes((r) => r.fulfill({ json: current })),
+      url: `${baseUrl}/?project=vibesquad`,
+    });
+    await mapPage.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+    await mapPage.getByTestId(`pv-map-part-${nonFirstPart.id}`).click();
+    await mapPage.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+    assert.equal(await mapPage.getByTestId("promise-view").getAttribute("data-owns-escape"), "detail");
+
+    current = withoutPartPayload;
+    await triggerRefresh(mapPage);
+    await mapPage.getByTestId(`pv-map-part-${nonFirstPart.id}`).waitFor({ state: "detached", timeout: 10_000 });
+    assert.equal(await mapPage.getByTestId("pv-map-drawer").count(), 0, "Map drawer must close when part disappears");
+    assert.equal(await mapPage.getByTestId("promise-view").getAttribute("data-owns-escape"), null, "data-owns-escape must clear when part disappears");
+    assert.equal(await mapPage.getByTestId("pv-map-view").getAttribute("data-owns-escape"), null, "Map data-owns-escape must clear when part disappears");
+
+    current = payload;
+    await triggerRefresh(mapPage);
+    await mapPage.getByTestId(`pv-map-part-${nonFirstPart.id}`).waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await mapPage.getByTestId("pv-map-drawer").count(), 0, "Map drawer must NOT reopen by itself when part returns");
+    assert.equal(await mapPage.getByTestId("promise-view").getAttribute("data-owns-escape"), null, "data-owns-escape must stay cleared when part returns");
+    await mapCtx.close();
+
+    // Donut: opening nonFirstPart, removing it on refresh must close sheet instead of falling back to parts[0].
+    current = payload;
+    const { page: donutPage, context: donutCtx } = await openPage({
+      contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`,
+      routeHandlers: makeRoutes((r) => r.fulfill({ json: current })),
+      url: `${baseUrl}/?project=vibesquad`,
+    });
+    await donutPage.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+    await donutPage.getByTestId(`pv-donut-label-${nonFirstPart.id}`).click();
+    await donutPage.getByTestId("pv-donut-drawer").waitFor({ state: "visible" });
+    assert.match(await donutPage.locator("#pv-donut-detail-heading").innerText(), new RegExp(nonFirstPart.title, "i"));
+
+    current = withoutPartPayload;
+    await triggerRefresh(donutPage);
+    await donutPage.getByTestId(`pv-donut-label-${nonFirstPart.id}`).waitFor({ state: "detached", timeout: 10_000 });
+    assert.equal(await donutPage.getByTestId("pv-donut-drawer").count(), 0, "Donut sheet must close instead of falling back to parts[0]");
+    assert.equal(await donutPage.getByTestId("promise-view").getAttribute("data-owns-escape"), null, "Donut data-owns-escape must clear when part disappears");
+
+    current = payload;
+    await triggerRefresh(donutPage);
+    await donutPage.getByTestId(`pv-donut-label-${nonFirstPart.id}`).waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await donutPage.getByTestId("pv-donut-drawer").count(), 0, "Donut sheet must NOT reopen when part returns");
+    await donutCtx.close();
+  });
+});
+
+test("Android Back closes open sheet and other closes leave no stray history entry; desktop untouched", { skip, timeout: 120_000 }, async (t) => {
+  await withHarness(t, async ({ baseUrl, openPage }) => {
+    const seedSentinels = async (page) => {
+      await page.evaluate(() => {
+        window.history.replaceState({ sentinel: "prior" }, "", window.location.href);
+        window.history.pushState({ sentinel: "base" }, "", window.location.href);
+      });
+    };
+    const assertNoStrayEntry = async (page, label) => {
+      await page.waitForFunction(() => window.history.state?.sentinel === "base", null, { timeout: 5_000 });
+      const stBase = await page.evaluate(() => window.history.state);
+      assert.equal(stBase?.__vsPvPartSheet, undefined, `${label}: sheet marker must be gone after close`);
+      await page.evaluate(() => new Promise((resolve) => {
+        window.addEventListener("popstate", () => resolve(null), { once: true });
+        window.history.back();
+      }));
+      const stPrior = await page.evaluate(() => window.history.state);
+      assert.equal(stPrior?.sentinel, "prior", `${label}: expected single Back to reach prior page, got ${JSON.stringify(stPrior)}`);
+    };
+
+    const openPhone = async (mode) => openPage({
+      contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, ${JSON.stringify(mode)});`,
+      routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
+      url: `${baseUrl}/?project=vibesquad`,
+    });
+
+    // A) Map: system Back closes sheet without leaving Timeline
+    {
+      const { page, context } = await openPhone("map");
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await seedSentinels(page);
+      await page.getByTestId("pv-map-part-timeline").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      assert.ok(await page.evaluate(() => Boolean(window.history.state?.__vsPvPartSheet)), "Opening Map sheet must push a history entry");
+      await page.evaluate(() => window.history.back());
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+      assert.equal(await page.getByTestId("pv-map-view").isVisible(), true, "Back must keep user on Map Timeline");
+      await assertNoStrayEntry(page, "Map Back");
+      await context.close();
+    }
+
+    // B) Donut: system Back closes sheet without leaving Timeline
+    {
+      const { page, context } = await openPhone("donut");
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+      await seedSentinels(page);
+      await page.getByTestId("pv-donut-label-wireframe").click();
+      await page.getByTestId("pv-donut-drawer").waitFor({ state: "visible" });
+      assert.ok(await page.evaluate(() => Boolean(window.history.state?.__vsPvPartSheet)), "Opening Donut sheet must push a history entry");
+      await page.evaluate(() => window.history.back());
+      await page.getByTestId("pv-donut-drawer").waitFor({ state: "hidden" });
+      assert.equal(await page.getByTestId("pv-donut-view").isVisible(), true, "Back must keep user on Donut Timeline");
+      await assertNoStrayEntry(page, "Donut Back");
+      await context.close();
+    }
+
+    // C) Close button leaves no stray entry
+    {
+      const { page, context } = await openPhone("map");
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await seedSentinels(page);
+      await page.getByTestId("pv-map-part-timeline").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      await page.getByTestId("pv-detail-close").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+      await assertNoStrayEntry(page, "Close button");
+      await context.close();
+    }
+
+    // D) Escape leaves no stray entry
+    {
+      const { page, context } = await openPhone("map");
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await seedSentinels(page);
+      await page.getByTestId("pv-map-part-timeline").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      await page.keyboard.press("Escape");
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+      await assertNoStrayEntry(page, "Escape");
+      await context.close();
+    }
+
+    // E) View switch (Map -> Donut) leaves no stray entry
+    {
+      const { page, context } = await openPhone("map");
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await seedSentinels(page);
+      await page.getByTestId("pv-map-part-timeline").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+      await assertNoStrayEntry(page, "View switch");
+      await context.close();
+    }
+
+    // F) Unmount (switch to Chat tab) leaves no stray entry
+    {
+      const { page, context } = await openPhone("map");
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await seedSentinels(page);
+      await page.getByTestId("pv-map-part-timeline").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      await page.getByTestId("harness-tab-chat").click();
+      await page.getByTestId("harness-chat-placeholder").waitFor({ state: "visible" });
+      await assertNoStrayEntry(page, "Unmount");
+      await context.close();
+    }
+
+    // G) Refresh removing opened part leaves no stray entry
+    {
+      let current = payload;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
+        initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`,
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: current })),
+        url: `${baseUrl}/?project=vibesquad`,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await seedSentinels(page);
+      await page.getByTestId("pv-map-part-timeline").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      current = {
+        promises: [
+          { ...payload.promises[0], parts: payload.promises[0].parts.filter((p) => p.id !== "timeline") },
+          payload.promises[1],
+        ],
+      };
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByTestId("pv-map-part-timeline").waitFor({ state: "detached", timeout: 10_000 });
+      await assertNoStrayEntry(page, "Refresh removal");
+      await context.close();
+    }
+
+    // H) Desktop Timeline history must not change
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+        initScript: `localStorage.setItem("vs.skin", "final-mock");`,
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
+        url: `${baseUrl}/?project=vibesquad&desktop=1`,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.evaluate(() => {
+        window.history.replaceState({ sentinel: "desktop-base" }, "", window.location.href);
+      });
+      const before = await page.evaluate(() => ({ len: window.history.length, state: window.history.state }));
+      await page.getByTestId("pv-map-part-timeline").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      const opened = await page.evaluate(() => ({ len: window.history.length, state: window.history.state }));
+      assert.deepEqual(opened, before, "Desktop opening Map drawer must not touch history");
+      await page.getByTestId("pv-detail-close").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+      const closed = await page.evaluate(() => ({ len: window.history.length, state: window.history.state }));
+      assert.deepEqual(closed, before, "Desktop closing Map drawer must not touch history");
+      await context.close();
+    }
   });
 });
