@@ -2235,6 +2235,179 @@ html[data-vibe="boring"] dialog.cfa-dialog .btn.ok:disabled { opacity: 1; backgr
 .tl-md { max-width: 100%; min-width: 0; }
 .tl-table { display: block; max-width: 100%; min-width: 0; overflow-x: auto; border-collapse: collapse; overflow-wrap: normal; word-break: normal; }
 .tl-table th, .tl-table td { overflow-wrap: normal; word-break: normal; white-space: normal; padding: 4px 8px; vertical-align: top; text-align: left; }
+/* Phone chat message actions: header ⋯ button (>=44px touch target, visually small) + bottom sheet. */
+.tl-msg-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  margin: 0 0 4px;
+}
+.tl-msg-menu-btn {
+  flex: none;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: -12px -10px -4px auto;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 18px;
+  line-height: 1;
+  text-shadow: none;
+  letter-spacing: 0;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+button.tl-msg-menu-btn:hover,
+button.tl-msg-menu-btn:active,
+button.tl-msg-menu-btn:focus:not(:focus-visible) {
+  background: transparent;
+  color: var(--text);
+  outline: none;
+  box-shadow: none;
+}
+button.tl-msg-menu-btn:focus-visible {
+  background: transparent;
+  color: var(--text);
+  outline: none !important;
+  box-shadow: none;
+}
+button.tl-msg-menu-btn:focus-visible .tl-msg-menu-glyph {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+.tl-msg-menu-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 20px;
+  border-radius: 4px;
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0;
+  text-shadow: none;
+}
+.phone-msg-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: flex-end;
+  background: rgba(0, 0, 0, 0.48);
+}
+.phone-msg-menu-sheet {
+  width: 100%;
+  max-height: 80dvh;
+  overflow-y: auto;
+  display: grid;
+  gap: 8px;
+  padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  background: var(--panel);
+  color: var(--text);
+  border-top: 1px solid var(--line);
+  border-radius: 12px 12px 0 0;
+  box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.35);
+}
+.phone-msg-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+.phone-msg-menu-meta {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.phone-msg-menu-meta > strong {
+  font-size: 15px;
+  line-height: 1.25;
+  color: var(--text);
+}
+.phone-msg-menu-preview {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.phone-msg-menu-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: -6px -6px -6px 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-hi, var(--bg));
+  color: var(--text);
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+.phone-msg-menu-actions {
+  display: grid;
+  gap: 8px;
+}
+.phone-msg-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-hi, var(--bg));
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.phone-msg-menu-item:active {
+  background: var(--well, var(--bg));
+}
+.phone-msg-menu-item:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+html[data-skin="final-mock"] .phone-msg-menu-sheet,
+html[data-skin="final-mock"] .phone-msg-menu-close,
+html[data-skin="final-mock"] .phone-msg-menu-item {
+  border-radius: 0;
+}
+html[data-skin="final-mock"] .phone-msg-menu-meta > strong {
+  font-family: "DotGothic16", var(--arcade), monospace;
+  letter-spacing: 0.08em;
+  font-weight: 400;
+  text-shadow: 0.5px 0 currentColor;
+}
+html[data-skin="final-mock"] .tl-msg-menu-glyph {
+  border-radius: 0;
+}
+
 .tl-assistant[data-selected="true"], .tl-user[data-selected="true"] { padding-top: 40px; }
 
 /* ---- Unit BF-P3: Topic Brainstorms in the Sidebar & Soft Cap ---------------------- */

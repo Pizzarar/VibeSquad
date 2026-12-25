@@ -73,6 +73,7 @@ import {
   type HandoffAgentLike,
 } from "./oneChatHandoff";
 import { readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
+import { usePhoneBackLayer } from "./phoneBack";
 import "./oneChat.css";
 
 const LiveCommitmentsContext = createContext<readonly OneChatCommitment[]>([]);
@@ -1089,13 +1090,125 @@ function agentTrafficSender({ item }: Entry): string | undefined {
   if (resume === true) return "Runner";
 }
 
-function ChatBubbleMeta({ speaker, timestamp }: { speaker: string; timestamp?: string }) {
+type PhoneMsgMenuRequest = {
+  speaker: string;
+  text: string;
+  onApply?: () => void;
+  onPark?: () => void;
+};
+
+function PhoneMsgMenuSheet({
+  request,
+  onClose,
+}: {
+  request: PhoneMsgMenuRequest | null;
+  onClose: () => void;
+}) {
+  const boring = useBoringTimeline();
+  usePhoneBackLayer(Boolean(request), () => {
+    onClose();
+  });
+  useEffect(() => {
+    if (!request) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [request, onClose]);
+
+  if (!request) return null;
+
+  const preview = request.text.replace(/\s+/g, " ").trim().slice(0, 80);
+  const copy = () => {
+    navigator.clipboard?.writeText(request.text).then(
+      () => showPinToast("Copied"),
+      () => showPinToast("Couldn't copy"),
+    );
+    onClose();
+  };
+  const apply = () => {
+    const fn = request.onApply;
+    onClose();
+    fn?.();
+  };
+  const park = () => {
+    const fn = request.onPark;
+    onClose();
+    fn?.();
+  };
+
+  return createPortal(
+    <div
+      className="phone-msg-menu-scrim"
+      data-testid="tl-msg-menu-scrim"
+      onClick={onClose}
+    >
+      <div
+        className="phone-msg-menu-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Message actions"
+        data-testid="tl-msg-menu-sheet"
+        onClick={(ev) => ev.stopPropagation()}
+      >
+        <div className="phone-msg-menu-head">
+          <div className="phone-msg-menu-meta">
+            <strong>{request.speaker}</strong>
+            {preview && <span className="phone-msg-menu-preview">{preview}</span>}
+          </div>
+          <button
+            type="button"
+            className="phone-msg-menu-close"
+            aria-label="Close"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </div>
+        <div className="phone-msg-menu-actions">
+          <button
+            type="button"
+            className="phone-msg-menu-item"
+            data-testid="tl-msg-menu-copy"
+            onClick={copy}
+          >
+            {boring ? <UtilityIcon kind="copy" /> : "📋"} <span>Copy</span>
+          </button>
+          {request.onApply && (
+            <button
+              type="button"
+              className="phone-msg-menu-item"
+              data-testid="tl-msg-menu-apply"
+              onClick={apply}
+            >
+              <span>Apply to Promise</span>
+            </button>
+          )}
+          {request.onPark && (
+            <button
+              type="button"
+              className="phone-msg-menu-item"
+              data-testid="tl-msg-menu-park"
+              onClick={park}
+            >
+              {boring ? <UtilityIcon kind="park" /> : "📥"} <span>Park in Inbox</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function ChatBubbleMeta({ speaker, timestamp, trailing }: { speaker: string; timestamp?: string; trailing?: ReactNode }) {
   const mock = useContext(MockChatContext);
   const name = useSyncExternalStore(subscribePaseo, () => getPaseoState().agents.get(speaker)?.title || (isRunnerId(speaker) ? "Another agent" : speaker));
   const clock = etClock(timestamp);
   // The zone stays in the tooltip, as in the mock.
-  if (mock) return <div className="shell-v2-chat-meta"><span title={name === speaker ? undefined : speaker}>{name}</span>{clock && <> <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock.replace(/ ET$/, "")}</time></>}</div>;
-  return <div className="shell-v2-chat-meta">{speaker}{clock && <> · <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock}</time></>}</div>;
+  if (mock) return <div className="shell-v2-chat-meta"><span title={name === speaker ? undefined : speaker}>{name}</span>{clock && <> <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock.replace(/ ET$/, "")}</time></>}{trailing}</div>;
+  return <div className="shell-v2-chat-meta">{speaker}{clock && <> · <time dateTime={timestamp} title={etDateTime(timestamp)}>{clock}</time></>}{trailing}</div>;
 }
 
 export function TimelineItem({
@@ -1110,6 +1223,8 @@ export function TimelineItem({
   onSelect,
   latestReasoning = false,
   compactOverlordChat = false,
+  phoneChat = false,
+  onOpenMsgMenu,
   assistantSpeaker,
   blip = null,
   toolOpen = false,
@@ -1129,6 +1244,9 @@ export function TimelineItem({
   /** The most recent thought in the loaded timeline opens by default; a user toggle still wins. */
   latestReasoning?: boolean;
   compactOverlordChat?: boolean;
+  /** Phone chat replaces the floating hover/tap action bar with a header ⋯ button and bottom sheet. */
+  phoneChat?: boolean;
+  onOpenMsgMenu?: (req: PhoneMsgMenuRequest) => void;
   /** Speaker label shown on assistant replies in compact/mock mode (defaults to "Overlord"). */
   assistantSpeaker?: string;
   /** Set when this is a transient error the agent recovered from: renders the "signal interrupted" blip. */
@@ -1156,6 +1274,18 @@ export function TimelineItem({
     );
   }
 
+  const onMsgContextMenu = (ev: React.MouseEvent<HTMLElement>, text: string) => {
+    const fileItems = fileActionItems(agentId, ev.target as Element);
+    if (phoneChat) {
+      // Keep native press-and-hold text selection working over message bodies on phone;
+      // only intercept contextmenu when the target carries file actions (e.g. .tl-file-link).
+      if (fileItems.length === 0) return;
+      openContextMenu(ev, fileItems);
+      return;
+    }
+    openContextMenu(ev, [...messageCtxItems(text, agentId, onParkText, selectionWithin(ev.currentTarget)), ...fileItems]);
+  };
+
   switch (it.type) {
     case "user_message": {
       const clean = stripBootPreamble(typeof it.text === "string" ? it.text : "");
@@ -1164,8 +1294,40 @@ export function TimelineItem({
         : sentImagesFor(agentId, it.text);
       const transfer = decodeChatTransfer(clean);
       const sent = parseSentAttachments(transfer?.body ?? clean);
+      const parkMessage = onParkText && clean.trim() ? () => onParkText(clean) : undefined;
+      const menuBtn = phoneChat && onOpenMsgMenu ? (
+        <button
+          type="button"
+          className="tl-msg-menu-btn"
+          data-testid="tl-msg-menu-btn"
+          aria-label="Message actions"
+          aria-haspopup="dialog"
+          onClick={(ev) => {
+            ev.stopPropagation();
+            onOpenMsgMenu({
+              speaker: compactOverlordChat ? (agentTrafficSender(e) ?? "You") : "You",
+              text: clean,
+              onPark: parkMessage,
+            });
+          }}
+        >
+          <span className="tl-msg-menu-glyph" aria-hidden="true">⋯</span>
+        </button>
+      ) : null;
       return (
-        <div className={`tl tl-user${selected ? " tl-selected" : ""}`} data-vs-msg={msgId} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, [...messageCtxItems(clean, agentId, onParkText, selectionWithin(ev.currentTarget)), ...fileActionItems(agentId, ev.target as Element)])}>
+        <div
+          className={`tl tl-user${!phoneChat && selected ? " tl-selected" : ""}`}
+          data-vs-msg={msgId}
+          data-selected={!phoneChat && selected ? "true" : undefined}
+          onClick={phoneChat ? undefined : (ev) => onMessageClick(ev, onSelect)}
+          onContextMenu={(ev) => onMsgContextMenu(ev, clean)}
+        >
+          {phoneChat && !compactOverlordChat && (
+            <div className="tl-msg-head">
+              <Stamp iso={e.timestamp} />
+              {menuBtn}
+            </div>
+          )}
           {urls.length > 0 && (
             <div className="tl-images">
               {urls.map((u, i) => (
@@ -1175,7 +1337,7 @@ export function TimelineItem({
           )}
           {transfer && <span className="vs-context-transfer"><SourceChatChip {...transfer} /></span>}
           {sent.body}
-          {compactOverlordChat ? <ChatBubbleMeta speaker={agentTrafficSender(e) ?? "You"} timestamp={e.timestamp} /> : <Stamp iso={e.timestamp} />}
+          {compactOverlordChat ? <ChatBubbleMeta speaker={agentTrafficSender(e) ?? "You"} timestamp={e.timestamp} trailing={menuBtn} /> : (!phoneChat && <Stamp iso={e.timestamp} />)}
           {sent.chips.length > 0 && (
             <div className="tl-file-chips">
               {sent.chips.map((c, i) =>
@@ -1189,10 +1351,10 @@ export function TimelineItem({
               )}
             </div>
           )}
-          {selected && <div className="tl-actions">
+          {!phoneChat && selected && <div className="tl-actions">
             <CopyMsgButton text={clean} />
-            {onParkText && clean.trim() && (
-              <button className="tl-park-btn" title="Park message lines in Idea Inbox (0 tokens)" onClick={() => onParkText(clean)}>
+            {parkMessage && (
+              <button className="tl-park-btn" title="Park message lines in Idea Inbox (0 tokens)" onClick={parkMessage}>
                 {boring ? <UtilityIcon kind="park" /> : "📥"} Park in Inbox
               </button>
             )}
@@ -1204,21 +1366,55 @@ export function TimelineItem({
     case "assistant_message": {
       const timestamp = e.timestamp;
       const canApply = !!applyTarget && !!timestamp && typeof it.text === "string" && !!it.text.trim();
+      const applyMessage = canApply ? () => openApplyToPromise({
+        ...applyTarget,
+        sourceRef: formatObjectRef("message", `${e.sourceAgentId ?? agentId}/${timestamp}`),
+        text: it.text,
+      }) : undefined;
+      const parkMessage = onParkText && typeof it.text === "string" && it.text.trim() ? () => onParkText(it.text) : undefined;
+      const menuBtn = phoneChat && onOpenMsgMenu ? (
+        <button
+          type="button"
+          className="tl-msg-menu-btn"
+          data-testid="tl-msg-menu-btn"
+          aria-label="Message actions"
+          aria-haspopup="dialog"
+          onClick={(ev) => {
+            ev.stopPropagation();
+            onOpenMsgMenu({
+              speaker: compactOverlordChat ? (assistantSpeaker || "Overlord") : "Message",
+              text: typeof it.text === "string" ? it.text : "",
+              onApply: applyMessage,
+              onPark: parkMessage,
+            });
+          }}
+        >
+          <span className="tl-msg-menu-glyph" aria-hidden="true">⋯</span>
+        </button>
+      ) : null;
       const structuredAck = extractEntryOneChatAck(e);
       return (
-        <div className={`tl tl-assistant${selected ? " tl-selected" : ""}`} data-vs-msg={msgId} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, [...messageCtxItems(it.text ?? "", agentId, onParkText, selectionWithin(ev.currentTarget)), ...fileActionItems(agentId, ev.target as Element)])}>
+        <div
+          className={`tl tl-assistant${!phoneChat && selected ? " tl-selected" : ""}`}
+          data-vs-msg={msgId}
+          data-selected={!phoneChat && selected ? "true" : undefined}
+          onClick={phoneChat ? undefined : (ev) => onMessageClick(ev, onSelect)}
+          onContextMenu={(ev) => onMsgContextMenu(ev, it.text ?? "")}
+        >
+          {phoneChat && !compactOverlordChat && (
+            <div className="tl-msg-head">
+              <Stamp iso={e.timestamp} />
+              {menuBtn}
+            </div>
+          )}
           {typeof it.text === "string" ? <MarkdownRenderer text={it.text} agentId={agentId} messageLegacyId={sendToLegacyId(agentId, e)} entries={entries} citing={e} hasMore={hasMore} /> : it.text}
           {structuredAck && <OneChatAckCard ack={structuredAck} onOpenTry={() => openAgent("station:try")} />}
-          {compactOverlordChat ? <ChatBubbleMeta speaker={assistantSpeaker || "Overlord"} timestamp={e.timestamp} /> : <Stamp iso={e.timestamp} />}
-          {(selected || canApply) && <div className={canApply ? "tl-actions promise-actions" : "tl-actions"}>
-            {canApply && <button type="button" className="promise-action" onClick={() => openApplyToPromise({
-              ...applyTarget,
-              sourceRef: formatObjectRef("message", `${e.sourceAgentId ?? agentId}/${timestamp}`),
-              text: it.text,
-            })}>Apply to Promise</button>}
+          {compactOverlordChat ? <ChatBubbleMeta speaker={assistantSpeaker || "Overlord"} timestamp={e.timestamp} trailing={menuBtn} /> : (!phoneChat && <Stamp iso={e.timestamp} />)}
+          {!phoneChat && (selected || canApply) && <div className={canApply ? "tl-actions promise-actions" : "tl-actions"}>
+            {canApply && <button type="button" className="promise-action" onClick={applyMessage}>Apply to Promise</button>}
             {selected && <CopyMsgButton text={it.text ?? ""} />}
-            {selected && onParkText && typeof it.text === "string" && it.text.trim() && (
-              <button className="tl-park-btn" title="Park message lines in Idea Inbox (0 tokens)" onClick={() => onParkText(it.text)}>
+            {selected && parkMessage && (
+              <button className="tl-park-btn" title="Park message lines in Idea Inbox (0 tokens)" onClick={parkMessage}>
                 {boring ? <UtilityIcon kind="park" /> : "📥"} Park in Inbox
               </button>
             )}
@@ -2695,6 +2891,8 @@ function ToolRunRow({
   onRewound,
   latestReasoningEntry,
   compactOverlordChat,
+  phoneChat,
+  onOpenMsgMenu,
   assistantSpeaker,
   blips,
   selectedEntryKey,
@@ -2713,6 +2911,8 @@ function ToolRunRow({
   onRewound?: (e: Entry) => void;
   latestReasoningEntry?: Entry;
   compactOverlordChat?: boolean;
+  phoneChat?: boolean;
+  onOpenMsgMenu?: (req: PhoneMsgMenuRequest) => void;
   assistantSpeaker?: string;
   blips: ReturnType<typeof recoveredBlips>;
   selectedEntryKey: string | null;
@@ -2798,10 +2998,12 @@ function ToolRunRow({
                   latestReasoning={entry === latestReasoningEntry}
                   toolOpen={openTools.has(entry)}
                   compactOverlordChat={compactOverlordChat}
+                  phoneChat={phoneChat}
+                  onOpenMsgMenu={onOpenMsgMenu}
                   assistantSpeaker={assistantSpeaker}
                   blip={blips.get(entry) ?? null}
-                  selected={selectedEntryKey === key}
-                  onSelect={() => onSelectEntryKey(key)}
+                  selected={!phoneChat && selectedEntryKey === key}
+                  onSelect={phoneChat ? undefined : () => onSelectEntryKey(key)}
                 />
               </TimelineErrorBoundary>
             </Fragment>
@@ -2839,6 +3041,8 @@ type TimelineProps = {
   conversationKey?: string;
   backstageEnabled?: boolean;
   compactOverlordChat?: boolean;
+  /** Phone chat replaces the floating message action bar with a header ⋯ button and bottom sheet. */
+  phoneChat?: boolean;
   /** Speaker label shown on assistant replies in compact/mock mode (defaults to "Overlord"). */
   assistantSpeaker?: string;
   entries: Entry[];
@@ -2892,9 +3096,14 @@ export function Timeline({
   guestAsks,
   backstageEnabled = false,
   compactOverlordChat = false,
+  phoneChat = false,
   assistantSpeaker,
 }: TimelineProps) {
   const scopeKey = conversationKey || agentId;
+  const [msgMenu, setMsgMenu] = useState<PhoneMsgMenuRequest | null>(null);
+  useEffect(() => {
+    setMsgMenu(null);
+  }, [scopeKey]);
   const timelineRef = useRef<HTMLDivElement>(null);
   const colRef = useRef<HTMLDivElement>(null);
   usePaneGuard(colRef); // file-action menus/dialogs die with this pane, including CSS-hidden split drawers
@@ -3321,6 +3530,8 @@ export function Timeline({
         onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
         latestReasoningEntry={compactOverlordChat ? undefined : entries[latestReasoningIndex(entries)]}
         compactOverlordChat={compactOverlordChat}
+        phoneChat={phoneChat}
+        onOpenMsgMenu={phoneChat ? setMsgMenu : undefined}
         assistantSpeaker={assistantSpeaker}
         blips={blips}
         selectedEntryKey={selectedEntryKey}
@@ -3348,14 +3559,16 @@ export function Timeline({
             onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
             latestReasoning={!compactOverlordChat && e.entry === entries[latestReasoningIndex(entries)]}
             compactOverlordChat={compactOverlordChat}
+            phoneChat={phoneChat}
+            onOpenMsgMenu={phoneChat ? setMsgMenu : undefined}
             assistantSpeaker={assistantSpeaker}
             blip={blips.get(e.entry) ?? null}
             toolOpen={openTools.has(e.entry)}
             onFillGap={handleFillGap}
             fillingGap={fillingGap}
             gapError={gapError}
-            selected={selectedEntryKey === rowKey}
-            onSelect={() => setSelectedEntryKey((k) => (k === rowKey ? null : rowKey))}
+            selected={!phoneChat && selectedEntryKey === rowKey}
+            onSelect={phoneChat ? undefined : () => setSelectedEntryKey((k) => (k === rowKey ? null : rowKey))}
           />
         </TimelineErrorBoundary>
       </Fragment>
@@ -3551,6 +3764,7 @@ export function Timeline({
       {!compactOverlordChat && jumpBottom}
       </div>
       {compactOverlordChat && jumpBottom}
+      {phoneChat && <PhoneMsgMenuSheet request={msgMenu} onClose={() => setMsgMenu(null)} />}
     </div>
     </LiveCommitmentsContext.Provider>
   );
