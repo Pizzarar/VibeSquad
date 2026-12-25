@@ -63,10 +63,11 @@ function Set-ObjProp {
 
 function New-EmptySettings {
     return [PSCustomObject]@{
-        serverUrl    = ""
-        godotPaths   = [PSCustomObject]@{}
-        gameBranches = [PSCustomObject]@{}
-        teamIds      = [PSCustomObject]@{}
+        serverUrl      = ""
+        godotPaths     = [PSCustomObject]@{}
+        godotApprovals = [PSCustomObject]@{}
+        gameBranches   = [PSCustomObject]@{}
+        teamIds        = [PSCustomObject]@{}
     }
 }
 
@@ -139,6 +140,9 @@ function Load-LocalSettings {
     $obj = Read-JsonFile -Path $Path -Label "Local settings"
     if ($null -eq (Get-ObjProp -Obj $obj -Name "godotPaths")) {
         Set-ObjProp -Obj $obj -Name "godotPaths" -Value ([PSCustomObject]@{})
+    }
+    if ($null -eq (Get-ObjProp -Obj $obj -Name "godotApprovals")) {
+        Set-ObjProp -Obj $obj -Name "godotApprovals" -Value ([PSCustomObject]@{})
     }
     if ($null -eq (Get-ObjProp -Obj $obj -Name "gameBranches")) {
         Set-ObjProp -Obj $obj -Name "gameBranches" -Value ([PSCustomObject]@{})
@@ -261,8 +265,8 @@ function Test-GodotVersionMatch {
         Godot releases use a hyphen (4.8-dev7), while --version prints a dot (4.8.dev7.official.xxx).
     #>
     param(
-        [Parameter(Mandatory = $true)][string]$VersionOutput,
-        [Parameter(Mandatory = $true)][string]$RequiredVersion
+        [Parameter(Mandatory = $false)][AllowEmptyString()][string]$VersionOutput = "",
+        [Parameter(Mandatory = $false)][AllowEmptyString()][string]$RequiredVersion = ""
     )
     if ([string]::IsNullOrWhiteSpace($VersionOutput) -or [string]::IsNullOrWhiteSpace($RequiredVersion)) {
         return $false
@@ -273,15 +277,83 @@ function Test-GodotVersionMatch {
     return ($firstLine -match "^$escaped(\.|$)")
 }
 
-function Get-GodotVersionOutput {
-    param([Parameter(Mandatory = $true)][string]$ExePath)
-    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return "" }
+function Test-IsPathInsideDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Dir
+    )
+    if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($Dir)) { return $false }
     try {
-        $out = & $ExePath --version 2>$null
-        if ($LASTEXITCODE -ne 0) { return "" }
-        return (($out | Out-String).Trim())
+        $sep = [System.IO.Path]::DirectorySeparatorChar
+        $altSep = [System.IO.Path]::AltDirectorySeparatorChar
+        $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd($sep, $altSep)
+        $fullDir = [System.IO.Path]::GetFullPath($Dir).TrimEnd($sep, $altSep)
+        $cmp = if ($env:OS -eq "Windows_NT") { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+        if ($fullPath.Equals($fullDir, $cmp)) { return $true }
+        return $fullPath.StartsWith($fullDir + $sep, $cmp)
+    } catch {
+        return $false
+    }
+}
+
+function Get-ApprovalKey {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if ($env:OS -eq "Windows_NT") { return $full.ToLowerInvariant() }
+    return $full
+}
+
+function Test-IsReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        return ([bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint))
+    } catch {
+        return $false
+    }
+}
+
+function Get-GodotVersionOutput {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExePath,
+        [string[]]$ConsoleCandidates = @(),
+        [int]$TimeoutSec = 15
+    )
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return "" }
+    $probeExe = Resolve-GodotConsoleExe -GuiExePath $ExePath -ConsoleCandidates $ConsoleCandidates
+    $proc = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $probeExe
+        $psi.Arguments = "--version"
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        [void]$proc.Start()
+        try { $null = $proc.Handle } catch { }
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $finished = $proc.WaitForExit($TimeoutSec * 1000)
+        if (-not $finished) {
+            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+            return ""
+        }
+        $proc.WaitForExit()
+        $out = $stdoutTask.GetAwaiter().GetResult()
+        $null = $stderrTask.GetAwaiter().GetResult()
+        if ($null -ne $proc.ExitCode -and $proc.ExitCode -ne 0) { return "" }
+        return ($out.Trim())
     } catch {
         return ""
+    } finally {
+        if ($null -ne $proc -and -not $proc.HasExited) {
+            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+        }
     }
 }
 
@@ -295,9 +367,12 @@ function Get-GodotCandidates {
     )
     $ver = [string](Get-ObjProp -Obj $GameEntry -Name "godotVersion")
     $list = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     $addIf = {
         param([string]$p)
-        if (-not [string]::IsNullOrWhiteSpace($p) -and -not $list.Contains($p)) {
+        if ([string]::IsNullOrWhiteSpace($p)) { return }
+        $key = try { Get-ApprovalKey -Path $p } catch { $p }
+        if ($seen.Add($key)) {
             [void]$list.Add($p)
         }
     }
@@ -309,12 +384,13 @@ function Get-GodotCandidates {
     $savedPaths = Get-ObjProp -Obj $Settings -Name "godotPaths"
     & $addIf ([string](Get-ObjProp -Obj $savedPaths -Name $ver -Default ""))
 
-    # 3. Portable copy inside this launcher's own engines\<version>\ folder
+    # 3. Portable copy inside this launcher's own engines\<version>\ (or engines\) folder
     $exeNames = @(Get-ObjProp -Obj $GameEntry -Name "godotExeCandidates" -Default @())
     if ($exeNames.Count -eq 0) {
         $exeNames = @("Godot_v${ver}_win64.exe", "Godot_v${ver}_mono_win64.exe")
     }
-    $localEngineDir = Join-Path (Join-Path $RootDir "engines") $ver
+    $enginesRoot = Join-Path $RootDir "engines"
+    $localEngineDir = Join-Path $enginesRoot $ver
     if (Test-Path -LiteralPath $localEngineDir -PathType Container) {
         foreach ($name in $exeNames) {
             & $addIf (Join-Path $localEngineDir $name)
@@ -325,6 +401,20 @@ function Get-GodotCandidates {
             foreach ($name in $exeNames) {
                 & $addIf (Join-Path $sd.FullName $name)
             }
+        }
+        # Fallback: any Godot*.exe (excluding *_console.exe) inside engines\<version>\ up to depth 2
+        $fallbackExes = Get-ChildItem -LiteralPath $localEngineDir -Filter "*.exe" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "Godot*" -and $_.Name -notmatch '_console\.exe$' }
+        foreach ($fe in $fallbackExes) { & $addIf $fe.FullName }
+        foreach ($sd in $subDirs) {
+            $subExes = Get-ChildItem -LiteralPath $sd.FullName -Filter "*.exe" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like "Godot*" -and $_.Name -notmatch '_console\.exe$' }
+            foreach ($fe in $subExes) { & $addIf $fe.FullName }
+        }
+    }
+    if (Test-Path -LiteralPath $enginesRoot -PathType Container) {
+        foreach ($name in $exeNames) {
+            & $addIf (Join-Path $enginesRoot $name)
         }
     }
 
@@ -359,6 +449,7 @@ function Get-GodotCandidates {
             "C:\Dev\Engines",
             $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Programs\Godot" }),
             $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE "Godot" }),
+            $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE "Documents\Dev\Engines" }),
             $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE "Downloads" }),
             "C:\Program Files\Godot"
         )) {
@@ -388,18 +479,76 @@ function Find-MatchingGodot {
         [Parameter(Mandatory = $true)][string]$RootDir,
         [string]$ExplicitPath = "",
         [string[]]$ExtraSearchDirs = @(),
-        [scriptblock]$VersionProbe = $null
+        [scriptblock]$VersionProbe = $null,
+        [string]$SettingsPath = "",
+        [scriptblock]$ConfirmExternalFunc = $null
     )
+    $consoleCandidates = @(Get-ObjProp -Obj $GameEntry -Name "godotConsoleCandidates" -Default @())
     if ($null -eq $VersionProbe) {
-        $VersionProbe = { param($p) Get-GodotVersionOutput -ExePath $p }
+        $VersionProbe = { param($p) Get-GodotVersionOutput -ExePath $p -ConsoleCandidates $consoleCandidates }
     }
     $ver = [string](Get-ObjProp -Obj $GameEntry -Name "godotVersion")
+    $enginesDir = Join-Path $RootDir "engines"
+    $savedPaths = Get-ObjProp -Obj $Settings -Name "godotPaths"
+    $savedForVer = [string](Get-ObjProp -Obj $savedPaths -Name $ver -Default "")
+    $approvals = Get-ObjProp -Obj $Settings -Name "godotApprovals"
+    if ($null -eq $approvals) {
+        $approvals = [PSCustomObject]@{}
+        Set-ObjProp -Obj $Settings -Name "godotApprovals" -Value $approvals
+    }
+    $savedKey = if (-not [string]::IsNullOrWhiteSpace($savedForVer)) { Get-ApprovalKey -Path $savedForVer } else { "" }
+    $explicitKey = if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) { Get-ApprovalKey -Path $ExplicitPath } else { "" }
+
     $candidates = Get-GodotCandidates -GameEntry $GameEntry -Settings $Settings -RootDir $RootDir -ExplicitPath $ExplicitPath -ExtraSearchDirs $ExtraSearchDirs
     foreach ($cand in $candidates) {
         if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
         $out = [string](& $VersionProbe $cand)
-        if (Test-GodotVersionMatch -VersionOutput $out -RequiredVersion $ver) {
+        if ([string]::IsNullOrWhiteSpace($out)) { continue }
+        if (-not (Test-GodotVersionMatch -VersionOutput $out -RequiredVersion $ver)) { continue }
+
+        $candKey = Get-ApprovalKey -Path $cand
+        $isExplicit = ($explicitKey -ne "" -and $candKey -eq $explicitKey)
+        $isSaved = ($savedKey -ne "" -and $candKey -eq $savedKey)
+        $isManagedEngine = Test-IsPathInsideDir -Path $cand -Dir $enginesDir
+        $decision = [string](Get-ObjProp -Obj $approvals -Name $candKey -Default "")
+
+        if ($isExplicit -or $isManagedEngine -or $isSaved -or $decision -eq "allow") {
             return $cand
+        }
+        if ($decision -eq "deny") {
+            continue
+        }
+
+        # Found outside engines\ and not yet decided: ask once and remember the answer.
+        if ($null -eq $ConfirmExternalFunc) {
+            $ConfirmExternalFunc = {
+                param($p, $v)
+                Write-Host ""
+                Write-Host "Found Godot outside engines\: $p" -ForegroundColor Yellow
+                if (-not [string]::IsNullOrWhiteSpace($v)) {
+                    Write-Host "Detected version: $v"
+                }
+                Write-Host "Press Y to use this Godot and remember it, or any other key to skip it and remember: " -NoNewline
+                $key = [Console]::ReadKey($true)
+                Write-Host $key.KeyChar
+                return ($key.Key -eq [ConsoleKey]::Y)
+            }
+        }
+        $verLine = ($out -split "(`r`n|`n|`r)")[0].Trim()
+        $useIt = [bool](& $ConfirmExternalFunc $cand $verLine)
+        if ($useIt) {
+            Set-ObjProp -Obj $approvals -Name $candKey -Value "allow"
+            Set-ObjProp -Obj $savedPaths -Name $ver -Value $cand
+            if (-not [string]::IsNullOrWhiteSpace($SettingsPath)) {
+                Save-LocalSettings -Path $SettingsPath -Settings $Settings
+            }
+            return $cand
+        } else {
+            Set-ObjProp -Obj $approvals -Name $candKey -Value "deny"
+            if (-not [string]::IsNullOrWhiteSpace($SettingsPath)) {
+                Save-LocalSettings -Path $SettingsPath -Settings $Settings
+            }
+            continue
         }
     }
     return ""
@@ -408,9 +557,13 @@ function Find-MatchingGodot {
 function Resolve-GodotConsoleExe {
     <#
     .SYNOPSIS
-        For headless --import, prefer the matching *_console.exe sibling if present so output shows in terminal.
+        For --version probing and headless --import, prefer the matching *_console.exe sibling if present
+        so output is captured reliably and shows in the terminal on Windows PowerShell 5.1.
     #>
-    param([Parameter(Mandatory = $true)][string]$GuiExePath)
+    param(
+        [Parameter(Mandatory = $true)][string]$GuiExePath,
+        [string[]]$ConsoleCandidates = @()
+    )
     if ($GuiExePath -match '_console\.exe$') { return $GuiExePath }
     if ($GuiExePath -match '\.exe$') {
         $consolePath = $GuiExePath -replace '\.exe$', '_console.exe'
@@ -418,7 +571,80 @@ function Resolve-GodotConsoleExe {
             return $consolePath
         }
     }
+    if ($ConsoleCandidates.Count -gt 0) {
+        $dir = Split-Path -Parent $GuiExePath
+        if (-not [string]::IsNullOrEmpty($dir)) {
+            foreach ($name in $ConsoleCandidates) {
+                $cand = Join-Path $dir $name
+                if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                    return $cand
+                }
+            }
+        }
+    }
     return $GuiExePath
+}
+
+function Format-ByteSize {
+    param([long]$Bytes)
+    if ($Bytes -lt 1024) { return "$Bytes B" }
+    if ($Bytes -lt 1MB) { return ("{0:N1} KB" -f ($Bytes / 1KB)) }
+    if ($Bytes -lt 1GB) { return ("{0:N1} MB" -f ($Bytes / 1MB)) }
+    return ("{0:N2} GB" -f ($Bytes / 1GB))
+}
+
+function Get-RemoteFileSize {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [int]$TimeoutMs = 10000
+    )
+    try {
+        $req = [System.Net.WebRequest]::Create($Url)
+        $req.Method = "HEAD"
+        $req.Timeout = $TimeoutMs
+        $resp = $req.GetResponse()
+        try {
+            if ($resp.ContentLength -gt 0) {
+                return [long]$resp.ContentLength
+            }
+        } finally {
+            $resp.Close()
+        }
+    } catch { }
+    return [long]0
+}
+
+function Invoke-QuietDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [string]$Label = "",
+        [long]$SizeBytes = -1,
+        [scriptblock]$RequestFunc = $null
+    )
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+    } catch { }
+    if ($SizeBytes -lt 0 -and $null -eq $RequestFunc) {
+        $SizeBytes = Get-RemoteFileSize -Url $Url
+    }
+    $what = if (-not [string]::IsNullOrWhiteSpace($Label)) { $Label } else { $Url }
+    if ($SizeBytes -gt 0) {
+        Write-Host "Downloading $what ($(Format-ByteSize -Bytes $SizeBytes))..." -ForegroundColor Cyan
+    } else {
+        Write-Host "Downloading $what..." -ForegroundColor Cyan
+    }
+    $oldProgress = $ProgressPreference
+    try {
+        $ProgressPreference = "SilentlyContinue"
+        if ($null -ne $RequestFunc) {
+            & $RequestFunc $Url $OutFile
+        } else {
+            Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+        }
+    } finally {
+        $ProgressPreference = $oldProgress
+    }
 }
 
 function Assert-Sha512Match {
@@ -484,7 +710,7 @@ function Install-PortableGodot {
     }
     $approved = [bool](& $ConfirmFunc)
     if (-not $approved) {
-        throw "Download cancelled. Install Godot $ver manually or save its path in local-settings.json under godotPaths."
+        throw (New-Object System.OperationCanceledException("Download cancelled. Nothing was downloaded. Install Godot $ver manually or save its path in local-settings.json under godotPaths."))
     }
 
     New-Item -ItemType Directory -Path $dlDir -Force | Out-Null
@@ -492,11 +718,7 @@ function Install-PortableGodot {
         if ($null -eq $DownloadFunc) {
             $DownloadFunc = {
                 param($u, $out)
-                try {
-                    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-                } catch { }
-                Write-Host "Downloading $u ..." -ForegroundColor Cyan
-                Invoke-WebRequest -Uri $u -OutFile $out -UseBasicParsing
+                Invoke-QuietDownload -Url $u -OutFile $out -Label "Godot $ver ($flavor)"
             }
         }
         & $DownloadFunc $url $zipPath
@@ -569,23 +791,62 @@ function Format-GitErrorMessage {
     return "Git failed while updating $RepoUrl (branch '$Branch'): $snippet"
 }
 
+function Write-GitErrorLog {
+    param(
+        [Parameter(Mandatory = $true)][string]$LogDir,
+        [Parameter(Mandatory = $true)][string[]]$GitArgs,
+        [string]$WorkingDirectory = "",
+        [int]$ExitCode = -1,
+        [string]$StdOut = "",
+        [string]$StdErr = ""
+    )
+    if (-not (Test-Path -LiteralPath $LogDir)) {
+        New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    }
+    $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss-fff")
+    $logPath = Join-Path $LogDir "git-error-$stamp.log"
+    $lines = @(
+        "Timestamp (UTC): $((Get-Date).ToUniversalTime().ToString('o'))",
+        "WorkingDirectory: $WorkingDirectory",
+        "Command: git $($GitArgs -join ' ')",
+        "ExitCode: $ExitCode",
+        "",
+        "--- STDOUT ---",
+        $StdOut,
+        "",
+        "--- STDERR ---",
+        $StdErr
+    )
+    [System.IO.File]::WriteAllText($logPath, ($lines -join [Environment]::NewLine) + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+    return $logPath
+}
+
 function Invoke-GitCapture {
     param(
         [Parameter(Mandatory = $true)][string]$GitExe,
         [Parameter(Mandatory = $true)][string[]]$GitArgs,
-        [string]$WorkingDirectory = ""
+        [string]$WorkingDirectory = "",
+        [switch]$NoLongPaths,
+        [switch]$StreamProgress,
+        [scriptblock]$ProgressWriter = $null
     )
+    $effectiveArgs = if ($NoLongPaths) { $GitArgs } else { @("-c", "core.longpaths=true") + $GitArgs }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $GitExe
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    # Prevent hanging on console username/password prompts while still allowing
+    # Git Credential Manager's own GUI sign-in window to open.
+    $psi.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0"
     if (-not [string]::IsNullOrEmpty($WorkingDirectory)) {
         $psi.WorkingDirectory = $WorkingDirectory
     }
     # Quote each argument safely for both Windows PowerShell 5.1 and PowerShell 7+
-    $quoted = $GitArgs | ForEach-Object {
+    $quoted = $effectiveArgs | ForEach-Object {
         $a = [string]$_
         if ($a -match '[\s"]') {
             '"' + ($a -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
@@ -599,14 +860,235 @@ function Invoke-GitCapture {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     [void]$proc.Start()
-    $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
-    $proc.WaitForExit()
+    try { $null = $proc.Handle } catch { }
+
+    $stdout = ""
+    $stderr = ""
+    if ($StreamProgress) {
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $errBuilder = New-Object System.Text.StringBuilder
+        $lineBuf = New-Object System.Text.StringBuilder
+        $buf = New-Object char[] 4096
+        $lastPrinted = ""
+        $lastPhase = ""
+        $lastPrintAt = [DateTime]::UtcNow.AddSeconds(-10)
+        $emitProgress = {
+            param([string]$Text, [bool]$IsNewline)
+            $seg = $Text.Trim()
+            if ($seg.Length -eq 0 -or $seg -eq $lastPrinted) { return }
+            $phase = ($seg -split ':')[0].Trim()
+            $now = [DateTime]::UtcNow
+            $shouldPrint = $IsNewline -or ($phase -ne $lastPhase) -or ($seg -match '\b100%\b|\bdone\b') -or (($now - $lastPrintAt).TotalMilliseconds -ge 1000)
+            if ($shouldPrint) {
+                $lastPrinted = $seg
+                $lastPhase = $phase
+                $lastPrintAt = $now
+                if ($null -ne $ProgressWriter) {
+                    & $ProgressWriter $seg
+                } else {
+                    Write-Host "  $seg" -ForegroundColor DarkGray
+                }
+            }
+        }
+        while (($n = $proc.StandardError.Read($buf, 0, $buf.Length)) -gt 0) {
+            [void]$errBuilder.Append($buf, 0, $n)
+            for ($i = 0; $i -lt $n; $i++) {
+                $ch = $buf[$i]
+                if ($ch -eq "`r" -or $ch -eq "`n") {
+                    $txt = $lineBuf.ToString()
+                    [void]$lineBuf.Clear()
+                    & $emitProgress $txt ($ch -eq "`n")
+                } else {
+                    [void]$lineBuf.Append($ch)
+                }
+            }
+        }
+        if ($lineBuf.Length -gt 0) {
+            & $emitProgress $lineBuf.ToString() $true
+        }
+        $proc.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $errBuilder.ToString()
+    } else {
+        # Drain stdout and stderr concurrently to avoid pipe buffer deadlocks.
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+    }
     return [PSCustomObject]@{
         ExitCode = $proc.ExitCode
         StdOut   = $stdout
         StdErr   = $stderr
+        Args     = $effectiveArgs
     }
+}
+
+function Normalize-RepoUrl {
+    param([Parameter(Mandatory = $true)][string]$Url)
+    $u = $Url.Trim()
+    if ($u -match '^file://(.*)$') {
+        $rest = $Matches[1].Replace("\", "/").TrimEnd("/")
+        if ($rest -match '^//([A-Za-z]:/.*)$') { $rest = "/" + $Matches[1] }
+        elseif ($rest -notmatch '^/') { $rest = "/" + $rest }
+        $u = "file://" + $rest
+        if ($env:OS -eq "Windows_NT") { return $u.ToLowerInvariant() }
+        return $u
+    }
+    if ($u -match '^(https?)://([^/]+)(/.*)?$') {
+        $scheme = $Matches[1].ToLowerInvariant()
+        $authority = $Matches[2].ToLowerInvariant()
+        $path = [string]$Matches[3]
+        $path = $path.TrimEnd("/")
+        if ($path.EndsWith(".git", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $path = $path.Substring(0, $path.Length - 4)
+        }
+        return "${scheme}://${authority}${path}"
+    }
+    return $u.TrimEnd("/")
+}
+
+function Write-LauncherRepoMarker {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoDir,
+        [Parameter(Mandatory = $true)][string]$RepoUrl
+    )
+    $gitDir = Join-Path $RepoDir ".git"
+    $markerPath = Join-Path $gitDir "vs-play-local.marker"
+    $lines = @(
+        "managed-by=godot/play-local",
+        "repo-url=$RepoUrl"
+    )
+    [System.IO.File]::WriteAllText($markerPath, ($lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Test-LauncherRepoMarker {
+    param([Parameter(Mandatory = $true)][string]$RepoDir)
+    $markerPath = Join-Path (Join-Path $RepoDir ".git") "vs-play-local.marker"
+    if (Test-IsReparsePoint -Path $markerPath) { return $false }
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return $false }
+    $lines = @(Get-Content -LiteralPath $markerPath -Encoding UTF8)
+    return ($lines -contains "managed-by=godot/play-local")
+}
+
+function Get-BlockingDirtyEntries {
+    param([Parameter(Mandatory = $true)][string]$PorcelainZ)
+    $blocking = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrEmpty($PorcelainZ)) { return $blocking.ToArray() }
+    $parts = $PorcelainZ.Split([char]0)
+    $i = 0
+    while ($i -lt $parts.Length) {
+        $entry = $parts[$i]
+        $i++
+        if ($entry.Length -lt 4) { continue }
+        $status = $entry.Substring(0, 2)
+        $path = $entry.Substring(3)
+        # Rename/copy entries emit an extra NUL-terminated original path right after.
+        if ($status[0] -eq 'R' -or $status[0] -eq 'C' -or $status[1] -eq 'R' -or $status[1] -eq 'C') {
+            $i++
+        }
+        # Untracked .uid / .import files generated by Godot import must not block updates.
+        if ($status -eq "??" -and $path -match '\.(uid|import)$') {
+            continue
+        }
+        [void]$blocking.Add("$status $path")
+    }
+    return $blocking.ToArray()
+}
+
+function Get-PlaytestAddonVersion {
+    param([Parameter(Mandatory = $true)][string]$RepoDir)
+    $cfgPath = Join-Path (Join-Path (Join-Path $RepoDir "addons") "vs_playtest") "plugin.cfg"
+    if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) {
+        return $null
+    }
+    $lines = @(Get-Content -LiteralPath $cfgPath -Encoding UTF8)
+    $inPlugin = $false
+    foreach ($raw in $lines) {
+        $line = $raw.Trim()
+        if ($line -match '^\[([^\]]+)\]$') {
+            $inPlugin = ($Matches[1].Trim().ToLowerInvariant() -eq "plugin")
+            continue
+        }
+        if ($inPlugin -and $line -match '^version\s*=\s*"?([^"\r\n#;]+)"?\s*$') {
+            return $Matches[1].Trim()
+        }
+    }
+    return ""
+}
+
+function Compare-PlaytestVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$Actual,
+        [Parameter(Mandatory = $true)][string]$Expected
+    )
+    $pat = '^(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$'
+    if ($Actual.Trim() -notmatch $pat) { return $null }
+    $aMaj = [int]$Matches[1]; $aMin = [int]$Matches[2]
+    $aPat = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+    $aPre = [string]$Matches[4]
+
+    if ($Expected.Trim() -notmatch $pat) { return $null }
+    $eMaj = [int]$Matches[1]; $eMin = [int]$Matches[2]
+    $ePat = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+    $ePre = [string]$Matches[4]
+
+    if ($aMaj -ne $eMaj) { return [Math]::Sign($aMaj - $eMaj) }
+    if ($aMin -ne $eMin) { return [Math]::Sign($aMin - $eMin) }
+    if ($aPat -ne $ePat) { return [Math]::Sign($aPat - $ePat) }
+    if ($aPre -eq $ePre) { return 0 }
+    if ([string]::IsNullOrEmpty($aPre)) { return 1 }
+    if ([string]::IsNullOrEmpty($ePre)) { return -1 }
+
+    $aIds = $aPre.Split('.')
+    $eIds = $ePre.Split('.')
+    $count = [Math]::Min($aIds.Count, $eIds.Count)
+    for ($i = 0; $i -lt $count; $i++) {
+        $ai = $aIds[$i]; $ei = $eIds[$i]
+        $aNum = 0; $eNum = 0
+        $aIsNum = [int]::TryParse($ai, [ref]$aNum)
+        $eIsNum = [int]::TryParse($ei, [ref]$eNum)
+        if ($aIsNum -and $eIsNum) {
+            if ($aNum -ne $eNum) { return [Math]::Sign($aNum - $eNum) }
+        } elseif ($aIsNum) {
+            return -1
+        } elseif ($eIsNum) {
+            return 1
+        } else {
+            $c = [string]::Compare($ai, $ei, [System.StringComparison]::Ordinal)
+            if ($c -ne 0) { return [Math]::Sign($c) }
+        }
+    }
+    return [Math]::Sign($aIds.Count - $eIds.Count)
+}
+
+function Assert-PlaytestAddonReady {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoDir,
+        [Parameter(Mandatory = $true)][string]$Branch,
+        [string]$ExpectedVersion = "",
+        [string]$DefaultBranch = ""
+    )
+    $ver = Get-PlaytestAddonVersion -RepoDir $RepoDir
+    if ($null -eq $ver) {
+        $hint = if (-not [string]::IsNullOrWhiteSpace($DefaultBranch)) { " (default branch with playtest: '$DefaultBranch')" } else { "" }
+        throw "Branch '$Branch' is missing addons/vs_playtest/plugin.cfg. Choose a branch that includes the VS Playtest addon$hint."
+    }
+    if ([string]::IsNullOrWhiteSpace($ver)) {
+        throw "Branch '$Branch' has addons/vs_playtest/plugin.cfg, but no version number was found in its [plugin] section."
+    }
+    Write-Host "VS Playtest tool version: v$ver (branch '$Branch')" -ForegroundColor Cyan
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) {
+        $cmp = Compare-PlaytestVersion -Actual $ver -Expected $ExpectedVersion
+        if ($null -eq $cmp) {
+            throw "Branch '$Branch' has VS Playtest version '$ver', which could not be compared with expected version '$ExpectedVersion'."
+        }
+        if ($cmp -lt 0) {
+            throw "Branch '$Branch' has VS Playtest v$ver, which is older than the expected v$ExpectedVersion. Update branch '$Branch' or pick a newer branch before launching."
+        }
+    }
+    return $ver
 }
 
 function Resolve-GitExe {
@@ -622,7 +1104,9 @@ function Sync-GameCheckout {
         [Parameter(Mandatory = $true)][string]$GitExe,
         [Parameter(Mandatory = $true)][string]$RepoUrl,
         [Parameter(Mandatory = $true)][string]$Branch,
-        [Parameter(Mandatory = $true)][string]$RepoDir
+        [Parameter(Mandatory = $true)][string]$RepoDir,
+        [string]$LogDir = "",
+        [scriptblock]$ProgressWriter = $null
     )
     if (-not (Test-BranchName -Name $Branch)) {
         throw "Invalid branch name '$Branch'."
@@ -630,10 +1114,26 @@ function Sync-GameCheckout {
     if (-not ($RepoUrl -match '^(https://|git@|file://)')) {
         throw "Refusing unsupported repo URL '$RepoUrl' (expected https://, git@, or file://)."
     }
+    if ([string]::IsNullOrWhiteSpace($LogDir)) {
+        $LogDir = Join-Path (Split-Path -Parent $RepoDir) "logs"
+    }
 
     $parent = Split-Path -Parent $RepoDir
+    if (Test-IsReparsePoint -Path $parent) {
+        throw "Refusing to use $RepoDir because parent folder $parent is a junction or symlink."
+    }
+    if (Test-IsReparsePoint -Path $RepoDir) {
+        throw "Refusing to use $RepoDir because it is a junction or symlink."
+    }
     if (-not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+
+    $throwGitFailure = {
+        param($Result, [string]$WorkDir)
+        $logPath = Write-GitErrorLog -LogDir $LogDir -GitArgs $Result.Args -WorkingDirectory $WorkDir -ExitCode $Result.ExitCode -StdOut $Result.StdOut -StdErr $Result.StdErr
+        $msg = Format-GitErrorMessage -RepoUrl $RepoUrl -Branch $Branch -Stderr $Result.StdErr
+        throw "$msg Full error log: $logPath"
     }
 
     $gitDir = Join-Path $RepoDir ".git"
@@ -641,46 +1141,70 @@ function Sync-GameCheckout {
         if ((Test-Path -LiteralPath $RepoDir) -and @(Get-ChildItem -LiteralPath $RepoDir -Force -ErrorAction SilentlyContinue).Count -gt 0) {
             throw "Launcher folder $RepoDir already exists and is not a git clone. Move or rename it so the launcher does not touch your files."
         }
+        $existedBefore = Test-Path -LiteralPath $RepoDir
         Write-Host "Cloning $RepoUrl (branch '$Branch') into launcher folder $RepoDir ..." -ForegroundColor Cyan
-        $clone = Invoke-GitCapture -GitExe $GitExe -GitArgs @("clone", "--branch", $Branch, "--single-branch", "--", $RepoUrl, $RepoDir)
+        $clone = Invoke-GitCapture -GitExe $GitExe -GitArgs @("clone", "--progress", "--branch", $Branch, "--single-branch", "--", $RepoUrl, $RepoDir) -StreamProgress -ProgressWriter $ProgressWriter
         if ($clone.ExitCode -ne 0) {
-            if (Test-Path -LiteralPath $RepoDir) {
+            if (-not $existedBefore -and (Test-Path -LiteralPath $RepoDir) -and -not (Test-IsReparsePoint -Path $RepoDir)) {
                 Remove-Item -LiteralPath $RepoDir -Recurse -Force -ErrorAction SilentlyContinue
             }
-            throw (Format-GitErrorMessage -RepoUrl $RepoUrl -Branch $Branch -Stderr $clone.StdErr)
+            & $throwGitFailure $clone $parent
         }
+        Write-LauncherRepoMarker -RepoDir $RepoDir -RepoUrl $RepoUrl
         return
     }
 
-    # Existing launcher-owned clone: never reset, clean, or overwrite local edits.
-    $dirty = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("status", "--porcelain")
-    if ($dirty.ExitCode -ne 0) {
-        throw (Format-GitErrorMessage -RepoUrl $RepoUrl -Branch $Branch -Stderr $dirty.StdErr)
+    # Existing folder: verify it is a standalone launcher-owned clone whose origin matches repoUrl.
+    if (Test-IsReparsePoint -Path $gitDir) {
+        throw "Refusing to use $RepoDir because its .git entry is a junction or symlink."
     }
-    if (-not [string]::IsNullOrWhiteSpace($dirty.StdOut)) {
-        throw "The launcher's own copy at $RepoDir has uncommitted changes. Clean or move those changes yourself and run this launcher again (the launcher never resets or wipes files)."
+    if (-not (Test-Path -LiteralPath $gitDir -PathType Container)) {
+        throw "Refusing to use $RepoDir because its .git is not a standalone repository directory."
+    }
+    if (-not (Test-LauncherRepoMarker -RepoDir $RepoDir)) {
+        throw "Refusing to use $RepoDir because it was not created by godot/play-local (missing marker). Move or rename it so the launcher does not touch your files."
+    }
+    $origin = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("remote", "get-url", "origin")
+    if ($origin.ExitCode -ne 0) {
+        & $throwGitFailure $origin $RepoDir
+    }
+    $actualOrigin = $origin.StdOut.Trim()
+    if ((Normalize-RepoUrl -Url $actualOrigin) -ne (Normalize-RepoUrl -Url $RepoUrl)) {
+        throw "Refusing to use $RepoDir because its origin ('$actualOrigin') does not match expected '$RepoUrl'."
+    }
+
+    # Never reset, clean, or overwrite local edits. Untracked .uid/.import files are allowed.
+    $dirty = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("status", "--porcelain", "-uall", "-z")
+    if ($dirty.ExitCode -ne 0) {
+        & $throwGitFailure $dirty $RepoDir
+    }
+    $blocking = @(Get-BlockingDirtyEntries -PorcelainZ $dirty.StdOut)
+    if ($blocking.Count -gt 0) {
+        $preview = ($blocking | Select-Object -First 5) -join ", "
+        throw "The launcher's own copy at $RepoDir has uncommitted changes ($preview). Clean or move those changes yourself and run this launcher again (the launcher never resets or wipes files)."
     }
 
     Write-Host "Updating launcher copy on branch '$Branch'..." -ForegroundColor Cyan
-    $fetch = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("fetch", "origin", "refs/heads/${Branch}:refs/remotes/origin/${Branch}")
+    $fetch = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("fetch", "--progress", "origin", "refs/heads/${Branch}:refs/remotes/origin/${Branch}") -StreamProgress -ProgressWriter $ProgressWriter
     if ($fetch.ExitCode -ne 0) {
-        throw (Format-GitErrorMessage -RepoUrl $RepoUrl -Branch $Branch -Stderr $fetch.StdErr)
+        & $throwGitFailure $fetch $RepoDir
     }
 
     $hasLocal = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("show-ref", "--verify", "--quiet", "refs/heads/$Branch")
     if ($hasLocal.ExitCode -eq 0) {
         $sw = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("checkout", $Branch, "--")
         if ($sw.ExitCode -ne 0) {
-            throw (Format-GitErrorMessage -RepoUrl $RepoUrl -Branch $Branch -Stderr $sw.StdErr)
+            & $throwGitFailure $sw $RepoDir
         }
         $ff = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("merge", "--ff-only", "refs/remotes/origin/$Branch")
         if ($ff.ExitCode -ne 0) {
-            throw "Branch '$Branch' in $RepoDir has diverged from origin/$Branch. The launcher will not force-reset it; delete $RepoDir if you want a fresh copy."
+            $logPath = Write-GitErrorLog -LogDir $LogDir -GitArgs $ff.Args -WorkingDirectory $RepoDir -ExitCode $ff.ExitCode -StdOut $ff.StdOut -StdErr $ff.StdErr
+            throw "Branch '$Branch' in $RepoDir has diverged from origin/$Branch. The launcher will not force-reset it; delete $RepoDir if you want a fresh copy. Full error log: $logPath"
         }
     } else {
         $co = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("checkout", "-b", $Branch, "--no-track", "refs/remotes/origin/$Branch")
         if ($co.ExitCode -ne 0) {
-            throw (Format-GitErrorMessage -RepoUrl $RepoUrl -Branch $Branch -Stderr $co.StdErr)
+            & $throwGitFailure $co $RepoDir
         }
     }
 }
@@ -732,27 +1256,43 @@ function Write-PlaytestOverride {
     }
 }
 
+function Wait-KeyPressToClose {
+    Write-Host ""
+    Write-Host "Press any key to close..." -NoNewline
+    try {
+        [void][Console]::ReadKey($true)
+        Write-Host ""
+    } catch {
+        Write-Host ""
+        [void](Read-Host)
+    }
+}
+
 function Invoke-GodotImportIfNeeded {
     param(
         [Parameter(Mandatory = $true)][string]$GodotExe,
         [Parameter(Mandatory = $true)][string]$RepoDir,
-        [int]$TimeoutSec = 600
+        [int]$TimeoutSec = 600,
+        [string[]]$ConsoleCandidates = @()
     )
     $uidCache = Join-Path (Join-Path $RepoDir ".godot") "uid_cache.bin"
     if (Test-Path -LiteralPath $uidCache -PathType Leaf) {
         return $false
     }
-    $importExe = Resolve-GodotConsoleExe -GuiExePath $GodotExe
+    $importExe = Resolve-GodotConsoleExe -GuiExePath $GodotExe -ConsoleCandidates $ConsoleCandidates
     Write-Host "First run: importing game assets (this can take a minute or two)..." -ForegroundColor Cyan
     $proc = $null
     try {
         $argStr = "--headless --path `"$RepoDir`" --editor --import"
         $proc = Start-Process -FilePath $importExe -ArgumentList $argStr -NoNewWindow -PassThru
+        # Read Handle right after Start-Process so ExitCode is populated on Windows PowerShell 5.1.
+        try { $null = $proc.Handle } catch { }
         $finished = $proc.WaitForExit($TimeoutSec * 1000)
         if (-not $finished) {
             try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
             throw "Godot asset import timed out after $TimeoutSec seconds. Run the launcher again or inspect the game folder."
         }
+        $proc.WaitForExit()
         if ($proc.ExitCode -ne 0) {
             throw "Godot asset import failed with exit code $($proc.ExitCode)."
         }
@@ -781,6 +1321,8 @@ function Start-GodotGameWindow {
     $proc = $null
     try {
         $proc = Start-Process -FilePath $GodotExe -ArgumentList $argList -WorkingDirectory $RepoDir -PassThru
+        # Read Handle right after Start-Process so ExitCode is populated on Windows PowerShell 5.1.
+        try { $null = $proc.Handle } catch { }
         $proc.WaitForExit()
         if ($proc.ExitCode -ne 0) {
             throw "Game exited with code $($proc.ExitCode)."
@@ -809,6 +1351,7 @@ function Invoke-PlayLocal {
     if ([string]::IsNullOrWhiteSpace($RootDir)) { $RootDir = $PSScriptRoot }
     if ([string]::IsNullOrWhiteSpace($ConfigPath)) { $ConfigPath = Join-Path $RootDir "games.json" }
     if ([string]::IsNullOrWhiteSpace($SettingsPath)) { $SettingsPath = Join-Path $RootDir "local-settings.json" }
+    $logDir = Join-Path $RootDir "logs"
 
     $cfg = Load-GamesConfig -Path $ConfigPath
     $entry = Resolve-GameEntry -Config $cfg -GameId $Game
@@ -818,6 +1361,9 @@ function Invoke-PlayLocal {
     }
     $gameName = [string](Get-ObjProp -Obj $entry -Name "name" -Default $gameId)
     $repoUrl = [string](Get-ObjProp -Obj $entry -Name "repoUrl")
+    $defaultBranch = [string](Get-ObjProp -Obj $entry -Name "defaultBranch" -Default "main")
+    $minPlaytestVer = [string](Get-ObjProp -Obj $entry -Name "minPlaytestVersion" -Default "")
+    $consoleCandidates = @(Get-ObjProp -Obj $entry -Name "godotConsoleCandidates" -Default @())
     $settings = Load-LocalSettings -Path $SettingsPath
 
     $chosenBranch = $Branch.Trim()
@@ -826,7 +1372,7 @@ function Invoke-PlayLocal {
         $chosenBranch = [string](Get-ObjProp -Obj $savedBranches -Name $gameId -Default "")
     }
     if ([string]::IsNullOrEmpty($chosenBranch)) {
-        $chosenBranch = [string](Get-ObjProp -Obj $entry -Name "defaultBranch" -Default "main")
+        $chosenBranch = $defaultBranch
     }
     if (-not (Test-BranchName -Name $chosenBranch)) {
         throw "Invalid branch name '$chosenBranch'."
@@ -837,7 +1383,7 @@ function Invoke-PlayLocal {
     $resolvedUrl = Resolve-ServerUrl -Settings $settings -SettingsPath $SettingsPath -Override $ServerUrl
     $gitExe = Resolve-GitExe
 
-    $godotExe = Find-MatchingGodot -GameEntry $entry -Settings $settings -RootDir $RootDir -ExplicitPath $GodotPath
+    $godotExe = Find-MatchingGodot -GameEntry $entry -Settings $settings -RootDir $RootDir -ExplicitPath $GodotPath -SettingsPath $SettingsPath
     if ([string]::IsNullOrEmpty($godotExe)) {
         $godotExe = Install-PortableGodot -GameEntry $entry -RootDir $RootDir
     } else {
@@ -845,7 +1391,9 @@ function Invoke-PlayLocal {
     }
 
     $repoDir = Join-Path (Join-Path $RootDir "games") (Join-Path $gameId "repo")
-    Sync-GameCheckout -GitExe $gitExe -RepoUrl $repoUrl -Branch $chosenBranch -RepoDir $repoDir
+    Sync-GameCheckout -GitExe $gitExe -RepoUrl $repoUrl -Branch $chosenBranch -RepoDir $repoDir -LogDir $logDir
+
+    $null = Assert-PlaytestAddonReady -RepoDir $repoDir -Branch $chosenBranch -ExpectedVersion $minPlaytestVer -DefaultBranch $defaultBranch
 
     $savedTeams = Get-ObjProp -Obj $settings -Name "teamIds"
     $teamId = [string](Get-ObjProp -Obj $savedTeams -Name $gameId -Default "")
@@ -854,7 +1402,7 @@ function Invoke-PlayLocal {
     }
     Write-PlaytestOverride -RepoDir $repoDir -ServerUrl $resolvedUrl -TeamId $teamId
 
-    $null = Invoke-GodotImportIfNeeded -GodotExe $godotExe -RepoDir $repoDir -TimeoutSec $ImportTimeoutSec
+    $null = Invoke-GodotImportIfNeeded -GodotExe $godotExe -RepoDir $repoDir -TimeoutSec $ImportTimeoutSec -ConsoleCandidates $consoleCandidates
     if (-not $SkipLaunch) {
         $windowSize = [string](Get-ObjProp -Obj $entry -Name "windowSize" -Default "1280x720")
         Start-GodotGameWindow -GodotExe $godotExe -RepoDir $repoDir -WindowSize $windowSize
@@ -878,12 +1426,18 @@ if ($MyInvocation.InvocationName -ne ".") {
             -SkipLaunch:$SkipLaunch
         exit 0
     } catch {
+        if ($_.Exception -is [System.OperationCanceledException]) {
+            Write-Host ""
+            Write-Host $_.Exception.Message -ForegroundColor Yellow
+            if (-not $NoPause) {
+                Wait-KeyPressToClose
+            }
+            exit 0
+        }
         Write-Host ""
         Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
         if (-not $NoPause) {
-            Write-Host ""
-            Write-Host "Press Enter to close..."
-            [void](Read-Host)
+            Wait-KeyPressToClose
         }
         exit 1
     }

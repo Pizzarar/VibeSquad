@@ -26,11 +26,12 @@ No code in this doc. Everything starts from the owner's PC and connects outwards
 1. **Desktop app (`src-tauri/src/main.rs`)**: add `POST /__desktop/play-local` (and `GET /__desktop/play-local/status` + `POST /__desktop/play-local/stop`).
    - Accept only `{ gameId, branch }` (strict regexes matching `godot/play-local/play-local.ps1`; no path, args, URL, or shell flags).
    - Resolve `gameId` against a **local-only allowlist** (`games.json` shipped with the launcher / `%USERPROFILE%\.vibesquad\play-local.json`), never from the request body.
-   - Spawn `play-local.ps1` directly via `std::process::Command` with fixed argv (`-Game`, `-Branch`, `-ServerUrl`, `-NoPause`), no `cmd /c` shell, and track one child handle so Stop closes it cleanly.
+   - Load `play-local.ps1` **exclusively from the installed app's read-only resource directory** (shipped and updated with the desktop app) — **never** from the cloned game copy, repo checkout, or any writable path.
+   - Spawn that installed `play-local.ps1` directly via `std::process::Command` with fixed argv (`-Game`, `-Branch`, `-ServerUrl`, `-NoPause`), no `cmd /c` shell, and track one child handle so Stop closes it cleanly.
    - Pre-fill `ServerUrl` from `cfg.server_host` when remote (the PC is already paired to it), while keeping `vs_playtest` pairing separate with the least-privilege `owner-playtest` role.
-   - Gate first launch, new game clones, and Godot downloads behind a native prompt (or tray toggle) so a compromised remote page cannot silently trigger downloads or disk writes.
+   - **Require a native confirmation on every launch showing the exact game, branch, and commit SHA** — **or** allow skipping the prompt only for branches on a locally stored **owner-pinned branch list** (never writable by the remote web page). New game clones and Godot downloads also require native confirmation so a compromised remote page cannot silently run unreviewed code, download binaries, or write to disk.
 2. **Web UI**: add a "Play on this PC" button on version/branch cards (alongside `vs version preview` badges). Detect desktop availability via existing `GET /__desktop/status` (same pattern as `src/notifications.tsx:60`). When unavailable (browser/phone), hide or explain it needs the Windows app.
-3. **Reuse**: keep `godot/play-local/` as the single implementation of Godot discovery/checksum/clone/`override.cfg`/launch; reuse `vs version list`/`preview` metadata for `{ gameId, branch, sha }`, existing `/__desktop/*` cookie auth, and existing `owner-playtest` pairing.
+3. **Reuse**: bundle `godot/play-local/` inside the installed desktop app as the single implementation of Godot discovery/checksum/clone/`override.cfg`/launch (never executing a script from the game copy or a writable folder); reuse `vs version list`/`preview` metadata for `{ gameId, branch, sha }`, existing `/__desktop/*` cookie auth, and existing `owner-playtest` pairing.
 
 ### New app release?
 - **Yes.** `/__desktop/play-local` is compiled Rust in `src-tauri/src/main.rs`, so it requires a new Windows desktop release (via Release Desk, delivered through `tauri-plugin-updater`). No new Tauri plugin or `capabilities/default.json` permission is needed.
@@ -60,6 +61,6 @@ Off by default. The game's PC always dials out over TLS pinned to the forge's ex
 
 ## Suggested sequence
 1. Owner tries `godot/play-local/play-local.cmd` manually on the Windows PC first (validates Godot, git, `override.cfg`, and `owner-playtest` pairing).
-2. Add `/__desktop/play-local` + "Play on this PC" button (small desktop release via Release Desk; security review on allowlist + prompt).
+2. Add `/__desktop/play-local` + "Play on this PC" button (small desktop release via Release Desk; security review on allowlist, installed-app script path, and per-launch branch+commit confirmation / owner-pinned branch list).
 3. Design & build Option 3 outbound WSS live-control lease (Tier A security review before enabling).
 4. Re-evaluate whether Option 2 ("Dev Script Mode") is even needed after Option 3 sees real use.

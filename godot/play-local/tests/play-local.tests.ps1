@@ -1,8 +1,10 @@
-# Runs with plain pwsh (no Pester required). Tests parsing, helpers, and end-to-end logic with fake git/godot.
+# Runs with plain pwsh or Windows PowerShell 5.1 (no Pester required).
+# Tests parsing, helpers, and end-to-end logic with fake git/godot.
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $PSScriptRoot
 $launcherPath = Join-Path $scriptDir "play-local.ps1"
+$cmdPath = Join-Path $scriptDir "play-local.cmd"
 $gamesJsonPath = Join-Path $scriptDir "games.json"
 
 $script:passed = 0
@@ -57,15 +59,36 @@ function New-TempDir {
 }
 
 function Write-FakeExe {
-    param([string]$Path, [string]$Body)
+    param([string]$Path, [string]$Body, [string]$WinBody = "")
     if ($env:OS -eq "Windows_NT") {
-        $cmdPath = "$Path.cmd"
-        [System.IO.File]::WriteAllText($cmdPath, "@echo off`r`n$Body`r`n", (New-Object System.Text.UTF8Encoding($false)))
-        return $cmdPath
+        $outPath = if ($Path -match '\.cmd$') { $Path } else { "$Path.cmd" }
+        $b = if ($WinBody) { $WinBody } else { $Body }
+        [System.IO.File]::WriteAllText($outPath, "@echo off`r`n$b`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        return $outPath
     } else {
         [System.IO.File]::WriteAllText($Path, "#!/usr/bin/env bash`n$Body`n", (New-Object System.Text.UTF8Encoding($false)))
         & chmod +x $Path
         return $Path
+    }
+}
+
+function New-FileUrl {
+    param([string]$Path)
+    $u = "file://" + ($Path.Replace("\", "/"))
+    if ($u -notmatch '^file:///') {
+        $u = "file:///" + ($Path.Replace("\", "/").TrimStart("/"))
+    }
+    return $u
+}
+
+function New-TestJunctionOrSymlink {
+    param([string]$LinkPath, [string]$TargetPath)
+    if ($env:OS -eq "Windows_NT") {
+        $null = & cmd.exe /c "mklink /J `"$LinkPath`" `"$TargetPath`"" 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "Failed to create junction $LinkPath -> $TargetPath" }
+    } else {
+        $null = & ln -s "$TargetPath" "$LinkPath"
+        if ($LASTEXITCODE -ne 0) { throw "Failed to create symlink $LinkPath -> $TargetPath" }
     }
 }
 
@@ -79,12 +102,14 @@ Run-Test "play-local.ps1 parses with zero errors" {
 # Dot-source helpers
 . $launcherPath
 
-# 2. games.json schema & EFI first entry
-Run-Test "games.json loads with efi default and pinned 128-hex SHA-512" {
+# 2. games.json schema & EFI first entry (M1)
+Run-Test "games.json loads with efi-playtest-refresh defaultBranch, minPlaytestVersion, and pinned SHA-512" {
     $cfg = Load-GamesConfig -Path $gamesJsonPath
     Assert-Equal $cfg.defaultGame "efi"
     $entry = Resolve-GameEntry -Config $cfg -GameId ""
     Assert-Equal $entry.id "efi"
+    Assert-Equal $entry.defaultBranch "efi-playtest-refresh"
+    Assert-Equal $entry.minPlaytestVersion "0.1.0"
     Assert-Equal $entry.godotVersion "4.8-dev7"
     Assert-True ($entry.godotDownloadUrl.StartsWith("https://")) "Download URL must be https"
     Assert-True ($entry.godotSha512 -match '^[0-9a-f]{128}$') "SHA-512 must be 128 lowercase hex"
@@ -128,6 +153,7 @@ Run-Test "Resolve-ServerUrl asks once, saves, and skips prompt next time" {
 # 5. Branch name & window size validation
 Run-Test "Test-BranchName and Test-WindowSize accept valid and reject dangerous values" {
     Assert-True (Test-BranchName "main")
+    Assert-True (Test-BranchName "efi-playtest-refresh")
     Assert-True (Test-BranchName "feat/playtest-1.2_a")
     Assert-True (-not (Test-BranchName "--upload-pack=evil"))
     Assert-True (-not (Test-BranchName "a..b"))
@@ -137,48 +163,158 @@ Run-Test "Test-BranchName and Test-WindowSize accept valid and reject dangerous 
     Assert-True (-not (Test-WindowSize "1280x720;calc"))
 }
 
-# 6. Godot version matching & discovery
+# 6. Godot version matching, console probe (M2), and engines\ recognition (M2)
 Run-Test "Test-GodotVersionMatch matches hyphenated config to dot output" {
     Assert-True (Test-GodotVersionMatch "4.8.dev7.official.123456" "4.8-dev7")
     Assert-True (Test-GodotVersionMatch "4.8.dev7.mono.official.123456" "4.8-dev7")
     Assert-True (-not (Test-GodotVersionMatch "4.8.dev10.official.123456" "4.8-dev7"))
     Assert-True (-not (Test-GodotVersionMatch "4.7.2.stable.official.123456" "4.8-dev7"))
+    Assert-True (-not (Test-GodotVersionMatch "" "4.8-dev7"))
 }
 
-Run-Test "Find-MatchingGodot skips wrong version and finds matching engine" {
+Run-Test "Resolve-GodotConsoleExe and Get-GodotVersionOutput probe console exe beside GUI exe" {
     $tmp = New-TempDir
     try {
-        $dir = Join-Path $tmp "engines"
-        $verDir = Join-Path $dir "4.8-dev7"
-        New-Item -ItemType Directory -Path $verDir -Force | Out-Null
-        $wrong = Join-Path $tmp "wrong.exe"
-        $good = Join-Path $verDir "Godot_v4.8-dev7_win64.exe"
-        [System.IO.File]::WriteAllText($wrong, "fake")
-        [System.IO.File]::WriteAllText($good, "fake")
-        $entry = [PSCustomObject]@{ godotVersion = "4.8-dev7"; godotExeCandidates = @("Godot_v4.8-dev7_win64.exe") }
-        $settings = New-EmptySettings
-        $found = Find-MatchingGodot -GameEntry $entry -Settings $settings -RootDir $tmp -ExplicitPath $wrong -VersionProbe {
-            param($p)
-            if ($p -eq $wrong) { return "4.7.2.stable.official.abc" }
-            if ($p -eq $good) { return "4.8.dev7.official.xyz" }
-            return ""
+        $guiExe = Join-Path $tmp "Godot_v4.8-dev7_win64.exe"
+        $consoleExe = Join-Path $tmp "Godot_v4.8-dev7_win64_console.exe"
+        [System.IO.File]::WriteAllText($guiExe, "not-a-real-gui-exe")
+        [System.IO.File]::WriteAllText($consoleExe, "fake-console")
+        Assert-Equal (Resolve-GodotConsoleExe -GuiExePath $guiExe) $consoleExe
+        Assert-Equal (Resolve-GodotConsoleExe -GuiExePath $consoleExe) $consoleExe
+
+        # Fake console script checks that Get-GodotVersionOutput prefers console exe over GUI exe.
+        $probeDir = Join-Path $tmp "probe"
+        New-Item -ItemType Directory -Path $probeDir -Force | Out-Null
+        if ($env:OS -eq "Windows_NT") {
+            # On Windows use a .cmd helper to verify Get-GodotVersionOutput runs it cleanly.
+            $fakeConsole = Write-FakeExe -Path (Join-Path $probeDir "fake_godot") -WinBody 'if "%1"=="--version" (echo 4.8.dev7.official.test& exit /b 0) else (exit /b 1)'
+            $verOut = Get-GodotVersionOutput -ExePath $fakeConsole
+            Assert-Equal $verOut "4.8.dev7.official.test"
+        } else {
+            # On Unix test both Resolve-GodotConsoleExe and Process-based probe.
+            $fakeProbe = Write-FakeExe -Path (Join-Path $probeDir "fake_godot") -Body 'if [ "$1" = "--version" ]; then echo "4.8.dev7.official.test"; exit 0; fi; exit 1'
+            $verOut = Get-GodotVersionOutput -ExePath $fakeProbe
+            Assert-Equal $verOut "4.8.dev7.official.test"
         }
-        Assert-Equal $found $good
+        # Confirm source calls Resolve-GodotConsoleExe inside Get-GodotVersionOutput
+        $fnText = (Get-Command Get-GodotVersionOutput).ScriptBlock.ToString()
+        Assert-True ($fnText -like "*Resolve-GodotConsoleExe*") "Get-GodotVersionOutput must call Resolve-GodotConsoleExe"
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-# 7. Portable Godot download: cancel, checksum mismatch cleanup, checksum match unpack
-Run-Test "Install-PortableGodot requires key confirmation and deletes mismatched download" {
+Run-Test "Find-MatchingGodot recognises engine already in engines\ (standard or nested/custom name) without prompting" {
+    $tmp = New-TempDir
+    try {
+        $verDir = Join-Path (Join-Path $tmp "engines") "4.8-dev7"
+        $nestedDir = Join-Path $verDir "custom-extract"
+        New-Item -ItemType Directory -Path $nestedDir -Force | Out-Null
+        $wrong = Join-Path $tmp "wrong.exe"
+        $nested = Join-Path $nestedDir "Godot_v4.8-dev7_custom.exe"
+        $nestedConsole = Join-Path $nestedDir "Godot_v4.8-dev7_custom_console.exe"
+        [System.IO.File]::WriteAllText($wrong, "fake")
+        [System.IO.File]::WriteAllText($nested, "fake")
+        [System.IO.File]::WriteAllText($nestedConsole, "fake")
+        $entry = [PSCustomObject]@{ godotVersion = "4.8-dev7"; godotExeCandidates = @("Godot_v4.8-dev7_win64.exe") }
+        $settings = New-EmptySettings
+        $script:extAsked = 0
+        $found = Find-MatchingGodot -GameEntry $entry -Settings $settings -RootDir $tmp -ExplicitPath $wrong -VersionProbe {
+            param($p)
+            if ($p -eq $wrong) { return "4.7.2.stable.official.abc" }
+            if ($p -eq $nested) { return "4.8.dev7.official.xyz" }
+            return ""
+        } -ConfirmExternalFunc { param($p, $v) $script:extAsked++; return $true }
+        Assert-Equal $found $nested
+        Assert-Equal $script:extAsked 0 "Engine inside engines\ must never prompt"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 7. External Godot ask-once & remember answer (L4)
+Run-Test "Find-MatchingGodot asks once for Godot outside engines\ and remembers yes and no" {
+    $tmp = New-TempDir
+    try {
+        $extDir = Join-Path $tmp "external"
+        New-Item -ItemType Directory -Path $extDir -Force | Out-Null
+        $ext1 = Join-Path $extDir "Godot_v4.8-dev7_win64.exe"
+        [System.IO.File]::WriteAllText($ext1, "fake")
+        $sp = Join-Path $tmp "local-settings.json"
+        $entry = [PSCustomObject]@{ godotVersion = "4.8-dev7"; godotExeCandidates = @("Godot_v4.8-dev7_win64.exe") }
+
+        # Case A: user declines -> remembered, returns "", does not ask again
+        $sDeny = Load-LocalSettings -Path $sp
+        $script:asked = 0
+        $r1 = Find-MatchingGodot -GameEntry $entry -Settings $sDeny -RootDir $tmp -ExtraSearchDirs @($extDir) -SettingsPath $sp -VersionProbe {
+            param($p) if ($p -eq $ext1) { return "4.8.dev7.official.ext" } return ""
+        } -ConfirmExternalFunc { param($p, $v) $script:asked++; return $false }
+        Assert-Equal $r1 ""
+        Assert-Equal $script:asked 1 "Should ask once for external Godot"
+
+        $sDeny2 = Load-LocalSettings -Path $sp
+        $r2 = Find-MatchingGodot -GameEntry $entry -Settings $sDeny2 -RootDir $tmp -ExtraSearchDirs @($extDir) -SettingsPath $sp -VersionProbe {
+            param($p) if ($p -eq $ext1) { return "4.8.dev7.official.ext" } return ""
+        } -ConfirmExternalFunc { param($p, $v) $script:asked++; return $true }
+        Assert-Equal $r2 "" "Declined external Godot must stay skipped"
+        Assert-Equal $script:asked 1 "Must remember decline and not re-prompt"
+
+        # Case B: fresh settings, user accepts -> remembered, returns path, does not ask again
+        Remove-Item -LiteralPath $sp -Force
+        $sAllow = Load-LocalSettings -Path $sp
+        $script:asked = 0
+        $r3 = Find-MatchingGodot -GameEntry $entry -Settings $sAllow -RootDir $tmp -ExtraSearchDirs @($extDir) -SettingsPath $sp -VersionProbe {
+            param($p) if ($p -eq $ext1) { return "4.8.dev7.official.ext" } return ""
+        } -ConfirmExternalFunc { param($p, $v) $script:asked++; return $true }
+        Assert-Equal $r3 $ext1
+        Assert-Equal $script:asked 1
+
+        $sAllow2 = Load-LocalSettings -Path $sp
+        $r4 = Find-MatchingGodot -GameEntry $entry -Settings $sAllow2 -RootDir $tmp -ExtraSearchDirs @($extDir) -SettingsPath $sp -VersionProbe {
+            param($p) if ($p -eq $ext1) { return "4.8.dev7.official.ext" } return ""
+        } -ConfirmExternalFunc { param($p, $v) $script:asked++; return $false }
+        Assert-Equal $r4 $ext1 "Accepted external Godot must be reused"
+        Assert-Equal $script:asked 1 "Must remember approval and not re-prompt"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 8. Quiet download silences ProgressPreference and formats size (M3)
+Run-Test "Invoke-QuietDownload silences ProgressPreference, restores it, and formats byte sizes" {
+    Assert-Equal (Format-ByteSize -Bytes 512) "512 B"
+    Assert-Equal (Format-ByteSize -Bytes 2048) "2.0 KB"
+    Assert-Equal (Format-ByteSize -Bytes (5 * 1024 * 1024)) "5.0 MB"
+    $oldPref = $ProgressPreference
+    $ProgressPreference = "Continue"
+    $script:seenPref = ""
+    try {
+        Invoke-QuietDownload -Url "https://example.test/file.zip" -OutFile "unused" -Label "Godot test" -SizeBytes (62 * 1024 * 1024) -RequestFunc {
+            param($u, $o)
+            $script:seenPref = $ProgressPreference
+        }
+        Assert-Equal $script:seenPref "SilentlyContinue" "Download must silence progress bar"
+        Assert-Equal $ProgressPreference "Continue" "ProgressPreference must be restored after download"
+    } finally {
+        $ProgressPreference = $oldPref
+    }
+}
+
+# 9. Portable Godot download: cancel is OperationCanceledException (L3), mismatch cleanup, valid unpack
+Run-Test "Install-PortableGodot cancels cleanly, deletes mismatched download, and unpacks valid zip" {
     $tmp = New-TempDir
     try {
         $fakeZipSrc = Join-Path $tmp "src"
         $fakeZip = Join-Path $tmp "fake.zip"
         New-Item -ItemType Directory -Path $fakeZipSrc -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $fakeZipSrc "Godot_v4.8-dev7_win64.exe"), "fake-godot-binary")
+        $oldPref = $ProgressPreference
         $ProgressPreference = "SilentlyContinue"
-        Compress-Archive -Path (Join-Path $fakeZipSrc "*") -DestinationPath $fakeZip -Force
+        try {
+            Compress-Archive -Path (Join-Path $fakeZipSrc "*") -DestinationPath $fakeZip -Force
+        } finally {
+            $ProgressPreference = $oldPref
+        }
         $goodHash = (Get-FileHash -LiteralPath $fakeZip -Algorithm SHA512).Hash.ToLowerInvariant()
         $badHash = "0" * 128
 
@@ -192,9 +328,14 @@ Run-Test "Install-PortableGodot requires key confirmation and deletes mismatched
             godotExeCandidates = @("Godot_v4.8-dev7_win64.exe")
         }
         $script:dlCalled = 0
-        Assert-Throws {
-            Install-PortableGodot -GameEntry $entryCancel -RootDir $tmp -ConfirmFunc { return $false } -DownloadFunc { param($u, $o) $script:dlCalled++ }
-        } "Download cancelled"
+        $cancelEx = $null
+        try {
+            Install-PortableGodot -GameEntry $entryCancel -RootDir $tmp -ConfirmFunc { return $false } -DownloadFunc { param($u, $o) $script:dlCalled++ } | Out-Null
+        } catch {
+            $cancelEx = $_.Exception
+        }
+        Assert-True ($null -ne $cancelEx) "Declined download must throw OperationCanceledException"
+        Assert-True ($cancelEx -is [System.OperationCanceledException]) "Expected OperationCanceledException, got $($cancelEx.GetType().FullName)"
         Assert-Equal $script:dlCalled 0 "Must not download without confirmation"
 
         $entryBad = $entryCancel.PSObject.Copy()
@@ -214,7 +355,101 @@ Run-Test "Install-PortableGodot requires key confirmation and deletes mismatched
     }
 }
 
-# 8. Git sync with real local bare repo (clone, update, dirty refusal, auth error formatting)
+# 10. L3: Single pause check (play-local.cmd has no second pause after calling ps1)
+Run-Test "play-local.cmd does not pause a second time after play-local.ps1 exits" {
+    $cmdText = Get-Content -LiteralPath $cmdPath -Raw
+    $afterPsCall = $cmdText.Substring($cmdText.IndexOf('set "EXIT_CODE='))
+    Assert-True ($afterPsCall -notmatch '(?mi)^\s*pause\b') "play-local.cmd must not run a second pause after play-local.ps1"
+    $psText = Get-Content -LiteralPath $launcherPath -Raw
+    Assert-True ($psText -match 'OperationCanceledException[\s\S]{0,300}exit 0') "Declined download must exit 0 cleanly"
+}
+
+# 11. M1: addons/vs_playtest/plugin.cfg presence and version checks
+Run-Test "Assert-PlaytestAddonReady validates presence, prints version, and rejects older versions" {
+    $tmp = New-TempDir
+    try {
+        # Missing plugin.cfg
+        Assert-Throws {
+            Assert-PlaytestAddonReady -RepoDir $tmp -Branch "main" -ExpectedVersion "0.1.0" -DefaultBranch "efi-playtest-refresh"
+        } "missing addons/vs_playtest/plugin.cfg"
+
+        $addonDir = Join-Path (Join-Path $tmp "addons") "vs_playtest"
+        New-Item -ItemType Directory -Path $addonDir -Force | Out-Null
+        $cfgFile = Join-Path $addonDir "plugin.cfg"
+
+        # Missing version field
+        [System.IO.File]::WriteAllText($cfgFile, "[plugin]`nname=`"VS Playtest`"`n")
+        Assert-Throws {
+            Assert-PlaytestAddonReady -RepoDir $tmp -Branch "main" -ExpectedVersion "0.1.0"
+        } "no version number"
+
+        # Older version
+        [System.IO.File]::WriteAllText($cfgFile, "[plugin]`nname=`"VS Playtest`"`nversion=`"0.0.9`"`n")
+        Assert-Throws {
+            Assert-PlaytestAddonReady -RepoDir $tmp -Branch "efi-playtest-refresh" -ExpectedVersion "0.1.0"
+        } "older than the expected v0.1.0"
+
+        # Exact version
+        [System.IO.File]::WriteAllText($cfgFile, "[plugin]`nname=`"VS Playtest`"`nversion=`"0.1.0`"`n")
+        $v1 = Assert-PlaytestAddonReady -RepoDir $tmp -Branch "efi-playtest-refresh" -ExpectedVersion "0.1.0"
+        Assert-Equal $v1 "0.1.0"
+
+        # Newer version
+        [System.IO.File]::WriteAllText($cfgFile, "[plugin]`nname=`"VS Playtest`"`nversion=`"0.2.0`"`n")
+        $v2 = Assert-PlaytestAddonReady -RepoDir $tmp -Branch "efi-playtest-refresh" -ExpectedVersion "0.1.0"
+        Assert-Equal $v2 "0.2.0"
+
+        # SemVer prerelease comparison
+        Assert-Equal (Compare-PlaytestVersion -Actual "0.1.0-beta1" -Expected "0.1.0") -1
+        Assert-Equal (Compare-PlaytestVersion -Actual "0.1.0" -Expected "0.1.0-beta1") 1
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 12. M4 + L2: Invoke-GitCapture longpaths, GIT_TERMINAL_PROMPT=0, deadlock-free large I/O, progress stream
+Run-Test "Invoke-GitCapture passes core.longpaths, sets GIT_TERMINAL_PROMPT=0, avoids deadlock, and streams progress" {
+    $tmp = New-TempDir
+    try {
+        # Check environment & args via fake executable
+        $shBody = 'echo "TERM_PROMPT=$GIT_TERMINAL_PROMPT GCM=$GCM_INTERACTIVE ARGS=$*"'
+        $winBody = 'echo TERM_PROMPT=%GIT_TERMINAL_PROMPT% GCM=%GCM_INTERACTIVE% ARGS=%*'
+        $fakeEnv = Write-FakeExe -Path (Join-Path $tmp "fake-git-env") -Body $shBody -WinBody $winBody
+        $resEnv = Invoke-GitCapture -GitExe $fakeEnv -GitArgs @("status")
+        Assert-Equal $resEnv.ExitCode 0
+        Assert-True ($resEnv.StdOut -like "*TERM_PROMPT=0*") "GIT_TERMINAL_PROMPT must be 0: $($resEnv.StdOut)"
+        Assert-True ($resEnv.StdOut -like "*core.longpaths=true*") "core.longpaths=true must be passed: $($resEnv.StdOut)"
+        Assert-True ($resEnv.StdOut -notlike "*GCM=never*") "Must not disable Git Credential Manager"
+
+        # Deadlock test: emit >120KB to stdout AND >120KB to stderr concurrently
+        $psExe = if ($env:OS -eq "Windows_NT") { (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source } else { (Get-Command pwsh).Source }
+        $spamScript = Join-Path $tmp "spam.ps1"
+        [System.IO.File]::WriteAllText($spamScript, @'
+$chunk = "O" * 1024
+$echunk = "E" * 1024
+for ($i = 0; $i -lt 120; $i++) {
+    [Console]::Out.WriteLine($chunk)
+    [Console]::Error.WriteLine($echunk)
+}
+[Console]::Error.Write("Receiving objects: 100% (10/10), done.`r`n")
+'@)
+        $resSpam = Invoke-GitCapture -GitExe $psExe -NoLongPaths -GitArgs @("-NoProfile", "-File", $spamScript)
+        Assert-Equal $resSpam.ExitCode 0
+        Assert-True ($resSpam.StdOut.Length -ge 120000) "Stdout truncated: $($resSpam.StdOut.Length)"
+        Assert-True ($resSpam.StdErr.Length -ge 120000) "Stderr truncated: $($resSpam.StdErr.Length)"
+
+        $progressLines = New-Object System.Collections.Generic.List[string]
+        $resStream = Invoke-GitCapture -GitExe $psExe -NoLongPaths -StreamProgress -ProgressWriter { param($l) [void]$progressLines.Add($l) } -GitArgs @("-NoProfile", "-File", $spamScript)
+        Assert-Equal $resStream.ExitCode 0
+        Assert-True ($resStream.StdOut.Length -ge 120000) "Streamed stdout truncated"
+        Assert-True ($progressLines.Count -gt 0) "ProgressWriter should receive progress lines"
+        Assert-True (($progressLines -join "`n") -like "*Receiving objects: 100%*") "Expected final progress line"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 13. Git error formatting, marker, origin match, junction refusal, .uid/.import allowance, error log (M4, L5)
 Run-Test "Format-GitErrorMessage explains auth and missing branch in one plain sentence" {
     $auth = Format-GitErrorMessage -RepoUrl "https://github.com/org/repo.git" -Branch "main" -Stderr "fatal: Authentication failed for 'https://github.com/org/repo.git'"
     Assert-True ($auth -like "*Sign in to GitHub*") "Got: $auth"
@@ -222,18 +457,32 @@ Run-Test "Format-GitErrorMessage explains auth and missing branch in one plain s
     Assert-True ($missing -like "*Branch 'nope' was not found*") "Got: $missing"
 }
 
-Run-Test "Sync-GameCheckout clones, updates, refuses dirty copy, and never touches sibling repo" {
+Run-Test "Get-BlockingDirtyEntries allows untracked .uid/.import and blocks real edits" {
+    $z = ("?? icon.svg.import", "?? scripts/main.gd.uid", "?? newdir/a.import") -join [char]0
+    $z += [char]0
+    Assert-Equal @(Get-BlockingDirtyEntries -PorcelainZ $z).Count 0
+
+    $zMixed = ("?? ok.uid", " M tracked.import", "?? notes.txt", "A  staged.uid", "?? foo.import.bak", "R  new.txt", "old.txt") -join [char]0
+    $zMixed += [char]0
+    $blocked = @(Get-BlockingDirtyEntries -PorcelainZ $zMixed)
+    Assert-Equal $blocked.Count 5 "Expected 5 blocking entries, got: $($blocked -join '; ')"
+}
+
+Run-Test "Sync-GameCheckout writes marker, checks origin, refuses junctions/unmarked folders, allows .uid/.import, logs errors" {
     $gitCmd = Get-Command -Name "git" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $gitCmd) { return }
     $git = $gitCmd.Source
     $tmp = New-TempDir
     try {
         $originBare = Join-Path $tmp "origin.git"
+        $otherBare = Join-Path $tmp "other.git"
         $seedRepo = Join-Path $tmp "seed"
         $siblingRepo = Join-Path $tmp "owner-existing"
+        $logDir = Join-Path $tmp "logs"
         $launcherRepo = Join-Path (Join-Path (Join-Path $tmp "games") "demo") "repo"
 
         $null = Invoke-GitCapture -GitExe $git -GitArgs @("init", "--bare", "-b", "main", $originBare)
+        $null = Invoke-GitCapture -GitExe $git -GitArgs @("init", "--bare", "-b", "main", $otherBare)
         $null = Invoke-GitCapture -GitExe $git -GitArgs @("clone", $originBare, $seedRepo)
         $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("config", "user.email", "test@example.test")
         $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("config", "user.name", "Test")
@@ -246,32 +495,67 @@ Run-Test "Sync-GameCheckout clones, updates, refuses dirty copy, and never touch
         $null = Invoke-GitCapture -GitExe $git -GitArgs @("clone", $originBare, $siblingRepo)
         [System.IO.File]::WriteAllText((Join-Path $siblingRepo "owner-work.txt"), "keep-me")
 
-        # First clone
-        $originUrl = "file://" + ($originBare.Replace("\", "/"))
-        if ($originUrl -notmatch '^file:///') { $originUrl = "file:///" + ($originBare.Replace("\", "/").TrimStart("/")) }
-        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo
-        Assert-True (Test-Path -LiteralPath (Join-Path $launcherRepo "project.godot")) "Launcher repo cloned"
+        $originUrl = New-FileUrl -Path $originBare
+        $otherUrl = New-FileUrl -Path $otherBare
 
-        # New commit on origin; update fast-forwards launcher copy
+        # Missing branch logs full error file and reports its path (M4)
+        Assert-Throws {
+            Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "does-not-exist" -RepoDir $launcherRepo -LogDir $logDir
+        } "Full error log:"
+        $logs = @(Get-ChildItem -LiteralPath $logDir -Filter "git-error-*.log" -File)
+        Assert-True ($logs.Count -ge 1) "Expected a git error log file in $logDir"
+
+        # First clone writes marker (L5)
+        $cloneProgress = New-Object System.Collections.Generic.List[string]
+        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo -LogDir $logDir -ProgressWriter { param($l) [void]$cloneProgress.Add($l) }
+        Assert-True (Test-Path -LiteralPath (Join-Path $launcherRepo "project.godot")) "Launcher repo cloned"
+        Assert-True (Test-LauncherRepoMarker -RepoDir $launcherRepo) "Marker must be written on clone"
+
+        # Untracked .uid and .import files (incl. in new dir) must NOT block later updates (L5)
+        [System.IO.File]::WriteAllText((Join-Path $launcherRepo "icon.svg.import"), "[remap]`n")
+        $genDir = Join-Path $launcherRepo "generated"
+        New-Item -ItemType Directory -Path $genDir -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $genDir "foo.gd.uid"), "uid://abc`n")
+
         [System.IO.File]::WriteAllText((Join-Path $seedRepo "update.txt"), "v2")
         $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("add", ".")
         $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("commit", "-m", "v2")
         $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("push", "origin", "main")
-        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo
-        Assert-True (Test-Path -LiteralPath (Join-Path $launcherRepo "update.txt")) "Launcher repo updated"
+        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo -LogDir $logDir
+        Assert-True (Test-Path -LiteralPath (Join-Path $launcherRepo "update.txt")) "Launcher repo updated despite .uid/.import files"
 
-        # override.cfg + .git/info/exclude keeps git status clean
+        # Mismatched origin must be refused (L5)
+        Assert-Throws {
+            Sync-GameCheckout -GitExe $git -RepoUrl $otherUrl -Branch "main" -RepoDir $launcherRepo -LogDir $logDir
+        } "origin"
+
+        # Unmarked clone must be refused (L5)
+        $unmarkedDir = Join-Path (Join-Path (Join-Path $tmp "games") "unmarked") "repo"
+        $null = Invoke-GitCapture -GitExe $git -GitArgs @("clone", $originUrl, $unmarkedDir)
+        Assert-Throws {
+            Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $unmarkedDir -LogDir $logDir
+        } "missing marker"
+
+        # Junction/symlink at repo path must be refused (L5)
+        $linkRepo = Join-Path (Join-Path (Join-Path $tmp "games") "linked") "repo"
+        New-Item -ItemType Directory -Path (Split-Path -Parent $linkRepo) -Force | Out-Null
+        New-TestJunctionOrSymlink -LinkPath $linkRepo -TargetPath $siblingRepo
+        Assert-Throws {
+            Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $linkRepo -LogDir $logDir
+        } "junction or symlink"
+
+        # override.cfg + .git/info/exclude keeps git status clean (blocking check stays 0)
         Write-PlaytestOverride -RepoDir $launcherRepo -ServerUrl "https://example.test:4180" -TeamId "team-demo"
         $ov = Get-Content -LiteralPath (Join-Path $launcherRepo "override.cfg") -Raw
         Assert-True ($ov -like '*server_url="https://example.test:4180"*') "override.cfg missing server_url"
         Assert-True ($ov -like '*team_id="team-demo"*') "override.cfg missing team_id"
-        $st = Invoke-GitCapture -GitExe $git -WorkingDirectory $launcherRepo -GitArgs @("status", "--porcelain")
-        Assert-Equal $st.StdOut.Trim() "" "override.cfg should be excluded from git status"
+        $st = Invoke-GitCapture -GitExe $git -WorkingDirectory $launcherRepo -GitArgs @("status", "--porcelain", "-uall", "-z")
+        Assert-Equal @(Get-BlockingDirtyEntries -PorcelainZ $st.StdOut).Count 0 "override.cfg + .uid/.import must not block"
 
-        # Dirty launcher copy refuses update without resetting
+        # Real dirty file refuses update without resetting (L5)
         [System.IO.File]::WriteAllText((Join-Path $launcherRepo "dirty.txt"), "mine")
         Assert-Throws {
-            Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo
+            Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo -LogDir $logDir
         } "uncommitted changes"
         Assert-True (Test-Path -LiteralPath (Join-Path $launcherRepo "dirty.txt")) "Must not delete dirty file"
         Remove-Item -LiteralPath (Join-Path $launcherRepo "dirty.txt") -Force
@@ -282,7 +566,7 @@ Run-Test "Sync-GameCheckout clones, updates, refuses dirty copy, and never touch
         $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("add", ".")
         $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("commit", "-m", "feat")
         $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("push", "-u", "origin", "feat/demo")
-        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "feat/demo" -RepoDir $launcherRepo
+        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "feat/demo" -RepoDir $launcherRepo -LogDir $logDir
         Assert-True (Test-Path -LiteralPath (Join-Path $launcherRepo "feat.txt")) "Switched to feat/demo"
 
         # Refuse overwriting unmanaged override.cfg
@@ -299,15 +583,16 @@ Run-Test "Sync-GameCheckout clones, updates, refuses dirty copy, and never touch
     }
 }
 
-# 9. End-to-end with fake godot (first-run import, skip import on second run, launch)
-Run-Test "Invoke-GodotImportIfNeeded imports once and skips once uid_cache.bin exists" {
+# 14. L1: Process Handle / ExitCode handling with fake godot (import + game window)
+Run-Test "Invoke-GodotImportIfNeeded imports once, skips once uid_cache.bin exists, and captures ExitCode" {
     $tmp = New-TempDir
     try {
         $repo = Join-Path $tmp "repo"
         $log = Join-Path $tmp "godot.log"
         New-Item -ItemType Directory -Path $repo -Force | Out-Null
-        $body = "echo `"`$@`" >> `"$log`"`nif [ `"`$1`" = `"--version`" ]; then echo `"4.8.dev7.official.fake`"; exit 0; fi`nmkdir -p `"$repo/.godot`"`ntouch `"$repo/.godot/uid_cache.bin`"`nexit 0"
-        $fakeGodot = Write-FakeExe -Path (Join-Path $tmp "fake-godot") -Body $body
+        $shBody = "echo `"`$@`" >> `"$log`"`nif [ `"`$1`" = `"--version`" ]; then echo `"4.8.dev7.official.fake`"; exit 0; fi`nmkdir -p `"$repo/.godot`"`ntouch `"$repo/.godot/uid_cache.bin`"`nexit 0"
+        $winBody = "echo %* >> `"$log`"`nif `"%1`"==`"--version`" (echo 4.8.dev7.official.fake& exit /b 0)`nmkdir `"$repo\.godot`" 2>nul`necho. > `"$repo\.godot\uid_cache.bin`"`nexit /b 0"
+        $fakeGodot = Write-FakeExe -Path (Join-Path $tmp "fake-godot") -Body $shBody -WinBody $winBody
         $ran1 = Invoke-GodotImportIfNeeded -GodotExe $fakeGodot -RepoDir $repo -TimeoutSec 30
         Assert-True $ran1 "First run must import"
         Assert-True (Test-Path -LiteralPath (Join-Path $repo ".godot/uid_cache.bin")) "uid_cache.bin created"
@@ -315,6 +600,21 @@ Run-Test "Invoke-GodotImportIfNeeded imports once and skips once uid_cache.bin e
         Assert-True (-not $ran2) "Second run must skip import"
         $lines = @(Get-Content -LiteralPath $log)
         Assert-Equal $lines.Count 1 "Fake godot should only have run once for import"
+
+        # Non-zero exit code must throw with the real numeric code (not null)
+        $repoFail = Join-Path $tmp "repo-fail"
+        New-Item -ItemType Directory -Path $repoFail -Force | Out-Null
+        $fakeFail = Write-FakeExe -Path (Join-Path $tmp "fake-fail") -Body "exit 7" -WinBody "exit /b 7"
+        Assert-Throws {
+            Invoke-GodotImportIfNeeded -GodotExe $fakeFail -RepoDir $repoFail -TimeoutSec 30
+        } "exit code 7"
+
+        # Start-GodotGameWindow also captures real exit code 0 and non-zero
+        $fakeOk = Write-FakeExe -Path (Join-Path $tmp "fake-ok") -Body "exit 0" -WinBody "exit /b 0"
+        Start-GodotGameWindow -GodotExe $fakeOk -RepoDir $repo -WindowSize "1280x720"
+        Assert-Throws {
+            Start-GodotGameWindow -GodotExe $fakeFail -RepoDir $repo -WindowSize "1280x720"
+        } "code 7"
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
