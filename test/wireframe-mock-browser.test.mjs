@@ -583,24 +583,35 @@ test("Wireframe final-mock: Accept or undo after a screen is built (confirm, can
       return { page, api, pageErrors };
     };
 
-    // 1. Dark desktop (1440x900): nothing-built state -> recapture -> Undo cancel -> Undo confirm -> reload -> Accept -> reload.
+    // 1. Dark desktop (1440x900): ask-first -> take-picture -> screen-now -> Undo cancel -> Undo confirm -> reload -> Accept -> reload.
     const dark = await startUsageImplement({ width: 1440, height: 900, theme: "dark" }, "wf-accept-dark");
-    assert.equal(await dark.page.getByTestId("wfl-review").count(), 0, "no Accept/Undo buttons before a built result");
+    assert.equal(await dark.page.getByTestId("wfl-review").count(), 0, "no Accept/Undo buttons before asking to build");
     assert.equal(await dark.page.getByTestId("wfl-accept").count(), 0);
     assert.equal(await dark.page.getByTestId("wfl-undo").count(), 0);
-    assert.match(await dark.page.getByTestId("wfl-review-empty").innerText(), /No built result yet\./);
+    assert.match(await dark.page.getByTestId("wfl-review-empty").innerText(), /Ask to build version 1 first\./);
     assert.deepEqual(await lowContrast(dark.page), []);
-    await shot(dark.page, "implement-nothing-built-dark-1440x900");
+    await shot(dark.page, "implement-ask-first-dark-1440x900");
 
-    // Capture a built result via the existing recapture button
+    // Ask to build v1 (drafts request and saves build request timestamp), before taking a new picture
+    await dark.page.getByTestId("wfl-build").click();
+    await dark.page.getByText("The build request is in the chat box.", { exact: false }).waitFor();
+    assert.equal(await dark.page.getByTestId("wfl-review").count(), 0, "still no review strip until a picture is taken after asking");
+    assert.match(await dark.page.getByTestId("wfl-review-empty").innerText(), /Take a new picture after the build\./);
+    assert.deepEqual(await lowContrast(dark.page), []);
+    await shot(dark.page, "implement-take-picture-dark-1440x900");
+
+    // Take a new picture after asking to build v1 -> review strip appears with honest wording
     await dark.page.getByTestId("wfl-recapture").click();
     await dark.page.waitForFunction(() => !document.querySelector(".wfl-capturing") && Boolean(document.querySelector('[data-testid="wfl-review"]')), null, { timeout: 25_000 });
-    assert.match(await dark.page.getByTestId("wfl-built-card").innerText(), /Built result/);
+    assert.match(await dark.page.getByTestId("wfl-built-card").innerText(), /Screen now/);
+    assert.match(await dark.page.getByTestId("wfl-built-card").innerText(), /Picture taken .+, after you asked to build version 1/);
+    assert.match(await dark.page.getByTestId("wfl-review-status").innerText(), /Does this match what you wanted\?/);
+    assert.doesNotMatch(await dark.page.getByTestId("wfl-implement").innerText(), /Built result/);
     assert.match(await dark.page.getByTestId("wfl-implement").innerText(), /Your pick, version 1/);
     assert.equal(await dark.page.getByTestId("wfl-accept").isDisabled(), false);
     assert.equal(await dark.page.getByTestId("wfl-undo").isDisabled(), false);
     assert.deepEqual(await lowContrast(dark.page), []);
-    await shot(dark.page, "implement-built-ready-dark-1440x900");
+    await shot(dark.page, "implement-screen-now-dark-1440x900");
 
     // Undo cancel: asks in plain words, Cancel changes nothing and drafts nothing
     await dark.page.getByTestId("wfl-undo").click();
@@ -610,7 +621,7 @@ test("Wireframe final-mock: Accept or undo after a screen is built (confirm, can
     await shot(dark.page, "implement-undo-confirm-dark-1440x900");
     await dark.page.getByTestId("wfl-undo-cancel").click();
     assert.equal(await dark.page.getByTestId("wfl-undo-confirm").count(), 0);
-    assert.equal(await composer(dark.page).inputValue(), "");
+    assert.doesNotMatch(await composer(dark.page).inputValue(), /Undo the build/);
     assert.equal(await dark.page.getByTestId("wfl-review-chip").count(), 0);
     assert.deepEqual(dark.api.state.prompts, [], "cancel sends nothing");
 
@@ -645,12 +656,20 @@ test("Wireframe final-mock: Accept or undo after a screen is built (confirm, can
     assert.equal(await dark.page.getByTestId("wfl-accept").isDisabled(), true);
     assert.deepEqual(dark.pageErrors, []);
 
-    // 2. Light desktop (1440x900): built ready, undo confirm, and accepted states + contrast check
+    // 2. Light desktop (1440x900): all three states (ask-first, take-picture, screen-now) + undo confirm + accepted + contrast check
     const light = await startUsageImplement({ width: 1440, height: 900, theme: "light" }, "wf-accept-light");
+    assert.match(await light.page.getByTestId("wfl-review-empty").innerText(), /Ask to build version 1 first\./);
+    assert.deepEqual(await lowContrast(light.page), []);
+    await shot(light.page, "implement-ask-first-light-1440x900");
+    await light.page.getByTestId("wfl-build").click();
+    await light.page.getByText("The build request is in the chat box.", { exact: false }).waitFor();
+    assert.match(await light.page.getByTestId("wfl-review-empty").innerText(), /Take a new picture after the build\./);
+    assert.deepEqual(await lowContrast(light.page), []);
+    await shot(light.page, "implement-take-picture-light-1440x900");
     await light.page.getByTestId("wfl-recapture").click();
     await light.page.waitForFunction(() => !document.querySelector(".wfl-capturing") && Boolean(document.querySelector('[data-testid="wfl-review"]')), null, { timeout: 25_000 });
     assert.deepEqual(await lowContrast(light.page), []);
-    await shot(light.page, "implement-built-ready-light-1440x900");
+    await shot(light.page, "implement-screen-now-light-1440x900");
     await light.page.getByTestId("wfl-undo").click();
     await light.page.getByTestId("wfl-undo-confirm").waitFor();
     assert.deepEqual(await lowContrast(light.page), []);
@@ -664,6 +683,12 @@ test("Wireframe final-mock: Accept or undo after a screen is built (confirm, can
     // 3. Narrowest desktop width where Wireframe mounts (601x844), dark and light: nothing overflows horizontally
     for (const theme of ["dark", "light"]) {
       const narrow = await startUsageImplement({ width: 601, height: 844, theme }, `wf-accept-601-${theme}`);
+      await narrow.page.getByTestId("wfl-build").click();
+      // On a narrow window, drafting in chat brings the chat forward; wait for the draft then return to the page.
+      await narrow.page.waitForFunction(() => document.querySelector('[data-testid="wfl-build-status"]')?.textContent?.includes("The build request is in the chat box."));
+      const backBtn = narrow.page.getByRole("button", { name: "Back to page" });
+      if (await backBtn.count() && await backBtn.first().isVisible()) await backBtn.first().click();
+      await narrow.page.getByTestId("wfl-recapture").filter({ visible: true }).waitFor();
       await narrow.page.getByTestId("wfl-recapture").click();
       await narrow.page.waitForFunction(() => !document.querySelector(".wfl-capturing") && Boolean(document.querySelector('[data-testid="wfl-review"]')), null, { timeout: 25_000 });
       await narrow.page.getByTestId("wfl-accept").click();
@@ -688,5 +713,99 @@ test("Wireframe final-mock: Accept or undo after a screen is built (confirm, can
         await shot(phone.page, `app-phone-${theme}-390x844`);
       }
     }
+  });
+});
+
+test("Wireframe final-mock: review strip requires a build request for the picked version and warns if undo cannot be remembered", { skip, timeout: 150_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 140_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const api = makeApi();
+    api.state.screens = false;
+    const { page } = await openPage({ label: "wf-m1-cases", ...contextFor(api, { width: 1440, height: 900, theme: "dark" }) });
+    const pageErrors = [];
+    page.on("pageerror", (e) => pageErrors.push(e.message));
+    await openWireframe(page, baseUrl);
+    await page.getByTestId("wfl-live-usage").click();
+    await page.getByTestId("wfl-riff").filter({ visible: true }).waitFor({ timeout: 25_000 });
+    // Create version 2 so we can switch between v1 and v2
+    await page.getByTestId("mock-riff-arm").click();
+    await page.getByText("Riffing on Usage, version 1").first().waitFor();
+    await composer(page).fill("Bigger title");
+    await composer(page).press("Enter");
+    await page.getByTestId("wfl-version-2").waitFor();
+
+    // False case 1: pick v1, never ask to build, press Take a new picture -> no review strip, no Accept
+    await page.getByTestId("wfl-to-make").click();
+    await page.getByTestId("wfl-pick-1").click();
+    await page.getByTestId("wfl-to-implement").click();
+    await page.getByTestId("wfl-implement").filter({ visible: true }).waitFor();
+    await page.getByTestId("wfl-recapture").click();
+    await page.waitForFunction(() => !document.querySelector(".wfl-capturing") && document.querySelector('[data-testid="wfl-recapture"]')?.disabled === false, null, { timeout: 25_000 });
+    assert.equal(await page.getByTestId("wfl-review").count(), 0, "no review strip without a build request");
+    assert.equal(await page.getByTestId("wfl-accept").count(), 0, "Accept is not live without a build request");
+    assert.equal(await page.getByTestId("wfl-built-card").count(), 0);
+    assert.match(await page.getByTestId("wfl-implement").innerText(), /\bToday\b/);
+    assert.doesNotMatch(await page.getByTestId("wfl-implement").innerText(), /Built result|Screen now/);
+    assert.match(await page.getByTestId("wfl-review-empty").innerText(), /Ask to build version 1 first\./);
+
+    // Ask to build v1 -> still no review strip because the earlier picture predates the request
+    await page.getByTestId("wfl-build").click();
+    await page.getByText("The build request is in the chat box.", { exact: false }).waitFor();
+    assert.equal(await page.getByTestId("wfl-review").count(), 0, "old picture taken before asking does not enable review");
+    assert.match(await page.getByTestId("wfl-review-empty").innerText(), /Take a new picture after the build\./);
+
+    // Take a picture after asking to build v1 -> review strip is live with honest wording
+    await page.getByTestId("wfl-recapture").click();
+    await page.waitForFunction(() => !document.querySelector(".wfl-capturing") && Boolean(document.querySelector('[data-testid="wfl-review"]')), null, { timeout: 25_000 });
+    assert.match(await page.getByTestId("wfl-built-card").innerText(), /Screen now/);
+    assert.match(await page.getByTestId("wfl-built-card").innerText(), /Picture taken .+, after you asked to build version 1/);
+    assert.match(await page.getByTestId("wfl-review-status").innerText(), /Does this match what you wanted\?/);
+    assert.equal(await page.getByTestId("wfl-accept").isDisabled(), false);
+
+    // Ask for v1, take a picture, then pick v2 -> v1's picture does NOT apply to v2
+    await page.getByTestId("wf-step-make").click();
+    await page.getByTestId("wfl-pick-2").click();
+    await page.getByTestId("wfl-to-implement").click();
+    await page.getByTestId("wfl-implement").filter({ visible: true }).waitFor();
+    assert.equal(await page.getByTestId("wfl-review").count(), 0, "v1 picture must not open review strip for v2");
+    assert.equal(await page.getByTestId("wfl-accept").count(), 0);
+    assert.match(await page.getByTestId("wfl-implement").innerText(), /\bToday\b/);
+    assert.doesNotMatch(await page.getByTestId("wfl-implement").innerText(), /Built result|Screen now/);
+    assert.match(await page.getByTestId("wfl-review-empty").innerText(), /Ask to build version 2 first\./);
+
+    // False case 2: build v1, picture, accept v1, then pick v2 -> still no review strip for v2
+    await page.getByTestId("wf-step-make").click();
+    await page.getByTestId("wfl-pick-1").click();
+    await page.getByTestId("wfl-to-implement").click();
+    await page.getByTestId("wfl-accept").click();
+    await page.getByTestId("wfl-review-chip").filter({ hasText: "Accepted" }).waitFor();
+    await page.getByTestId("wf-step-make").click();
+    await page.getByTestId("wfl-pick-2").click();
+    await page.getByTestId("wfl-to-implement").click();
+    assert.equal(await page.getByTestId("wfl-review").count(), 0, "accepted v1 picture must not open review strip for v2");
+    assert.equal(await page.getByTestId("wfl-accept").count(), 0);
+    assert.match(await page.getByTestId("wfl-review-empty").innerText(), /Ask to build version 2 first\./);
+
+    // Undo record save failure after chat text was drafted: still says written in chat box AND could not be remembered
+    await page.getByTestId("wf-step-make").click();
+    await page.getByTestId("wfl-pick-1").click();
+    await page.getByTestId("wfl-to-implement").click();
+    await page.getByTestId("wfl-undo").waitFor();
+    await page.evaluate(() => {
+      const orig = Storage.prototype.setItem;
+      globalThis.__restoreSetItem = () => { Storage.prototype.setItem = orig; };
+      Storage.prototype.setItem = function (k, v) {
+        if (String(k).includes("buildReview")) throw new Error("quota exceeded");
+        return orig.call(this, k, v);
+      };
+    });
+    await page.getByTestId("wfl-undo").click();
+    await page.getByTestId("wfl-undo-send").click();
+    await page.getByTestId("mock-error").waitFor();
+    assert.equal(await page.getByTestId("wfl-undo-confirm").count(), 0, "confirm dialog closes after draft was written");
+    assert.match(await page.getByTestId("wfl-review-status").innerText(), /Undo was written in the chat box/i);
+    assert.match(await page.getByTestId("mock-error").innerText(), /written in the chat box.*could not be remembered/i);
+    assert.match(await composer(page).inputValue(), /Undo the build for Usage, version 1/);
+    await page.evaluate(() => globalThis.__restoreSetItem?.());
+    assert.deepEqual(pageErrors, []);
   });
 });

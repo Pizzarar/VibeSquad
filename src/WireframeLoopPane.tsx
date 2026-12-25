@@ -11,7 +11,7 @@ import { openOneChat } from "./openOneChat";
 import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import type { LoopStep } from "./stations/wireframeRoute";
 import { APP_PROJECT, captureLiveScreen, liveScreens, type LiveScreen } from "./wireframeLiveCapture";
-import { buildRequestText, loadBuildReviews, loadChosenVersions, loadLiveCaptures, saveBuildReview, saveChosenVersion, shortNote, undoRequestText } from "./wireframeStationLogic";
+import { buildRequestText, captureAfterBuildRequest, loadBuildRequests, loadBuildReviews, loadChosenVersions, loadLiveCaptures, saveBuildRequest, saveBuildReview, saveChosenVersion, shortNote, undoRequestText } from "./wireframeStationLogic";
 
 export type WireframeLoopPaneProps = MockArtifactPaneProps & {
   project: string;
@@ -136,6 +136,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
   const [words, setWords] = useState("");
   const [scaleMode, setScaleMode] = useState<"fit" | "actual">("fit");
   const [chosenMap, setChosenMap] = useState(() => loadChosenVersions(project));
+  const [requestMap, setRequestMap] = useState(() => loadBuildRequests(project));
   const [reviewMap, setReviewMap] = useState(() => loadBuildReviews(project));
   const [localError, setLocalError] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
@@ -161,7 +162,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
     riff.keepRiffing();
   }, [busy, current?.version, at, active]);
   useEffect(() => { setLocalError(null); setDrafted(null); setUndoDrafted(null); setConfirmingUndo(false); }, [at, currentArtifactId]);
-  useEffect(() => { setReviewMap(loadBuildReviews(project)); setChosenMap(loadChosenVersions(project)); }, [project]);
+  useEffect(() => { setReviewMap(loadBuildReviews(project)); setRequestMap(loadBuildRequests(project)); setChosenMap(loadChosenVersions(project)); }, [project]);
   // A new step starts at its top, not at the last step's scroll position.
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -182,6 +183,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
   };
 
   const chosen = currentArtifactId ? versions.find((v) => v.version === chosenMap[currentArtifactId]) ?? null : null;
+  useEffect(() => { setUndoDrafted(null); setConfirmingUndo(false); }, [chosen?.version]);
   const newest = [...versions].sort((a, b) => b.version - a.version);
 
   const choose = (version: number) => {
@@ -212,7 +214,14 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
     if (!chosen || !currentArtifactId || asking) return;
     setDrafted(null);
     const text = buildRequestText({ screenName: name, screenId, version: chosen.version, note: chosen.note, file: chosen.file, artifactId: currentArtifactId });
-    if (await draftInChat(text)) setDrafted("The build request is in the chat box. Read it, then press Send.");
+    if (!(await draftInChat(text))) return;
+    if (!saveBuildRequest(project, currentArtifactId, { version: chosen.version, at: new Date().toISOString() })) {
+      setDrafted("The build request is in the chat box. Read it, then press Send.");
+      setLocalError("The build request is in the chat box, but it could not be remembered in this browser.");
+      return;
+    }
+    setRequestMap(loadBuildRequests(project));
+    setDrafted("The build request is in the chat box. Read it, then press Send.");
   };
 
   const acceptBuilt = (builtArtifactId: string) => {
@@ -233,7 +242,9 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
     const text = undoRequestText({ screenName: name, screenId, version: chosen.version, note: chosen.note, file: chosen.file, artifactId: currentArtifactId });
     if (!(await draftInChat(text))) return;
     if (!saveBuildReview(project, currentArtifactId, { status: "undo-requested", version: chosen.version, at: new Date().toISOString(), builtArtifactId })) {
-      setLocalError("The undo request is in the chat box, but this choice could not be saved in this browser.");
+      setConfirmingUndo(false);
+      setUndoDrafted("Undo was written in the chat box. Read it and press Send — the screen is not undone yet.");
+      setLocalError("The undo request was written in the chat box, but it could not be remembered in this browser.");
       return;
     }
     setConfirmingUndo(false);
@@ -375,26 +386,46 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
         </div>
       );
     }
-    const hasBuilt = Boolean(live && live.afterBuild && live.artifactId !== currentArtifactId);
+    const buildRequest = requestMap[currentArtifactId];
+    const askedForChosen = Boolean(buildRequest && buildRequest.version === chosen.version);
+    const hasReview = captureAfterBuildRequest(live, buildRequest, currentArtifactId, chosen.version);
     const savedReview = reviewMap[currentArtifactId];
-    const review = hasBuilt && live && savedReview && savedReview.version === chosen.version && savedReview.builtArtifactId === live.artifactId
+    const review = hasReview && live && savedReview && savedReview.version === chosen.version && savedReview.builtArtifactId === live.artifactId
       ? savedReview
       : null;
-    const reviewText = review?.status === "accepted"
-      ? `Accepted version ${chosen.version}, ${formatCapturedAt(review.at)}.`
-      : review?.status === "undo-requested"
-        ? (undoDrafted ?? `Undo was asked for (version ${chosen.version}, ${formatCapturedAt(review.at)}). It is not done yet.`)
-        : "Does this built screen match what you wanted?";
+    const reviewText = undoDrafted
+      ? undoDrafted
+      : review?.status === "accepted"
+        ? `Accepted version ${chosen.version}, ${formatCapturedAt(review.at)}.`
+        : review?.status === "undo-requested"
+          ? `Undo was asked for (version ${chosen.version}, ${formatCapturedAt(review.at)}). It is not done yet.`
+          : "Does this match what you wanted?";
     const isAccepted = review?.status === "accepted";
     const reviewChipClass = isAccepted ? "wfl-review-chip is-accepted" : "wfl-review-chip is-undo";
     const acceptButtonClass = isAccepted ? "mock-b2" : "mock-b1";
+    const missingReviewText = !askedForChosen
+      ? `Ask to build version ${chosen.version} first.`
+      : page
+        ? "Take a new picture after the build."
+        : `No picture taken after you asked to build version ${chosen.version}.`;
     return (
       <div ref={root} className="wfl wfl-make" data-testid="wfl-implement">
-        <ul className="wfl-pair" aria-label={hasBuilt ? "Built result and your pick" : "Before and after"}>
-          <li className="wfl-card" data-testid={hasBuilt ? "wfl-built-card" : undefined} data-review={review?.status || undefined}>
+        <ul className="wfl-pair" aria-label={hasReview ? "Screen now and your pick" : "Before and after"}>
+          <li className="wfl-card" data-testid={hasReview ? "wfl-built-card" : undefined} data-review={review?.status || undefined}>
             {live ? <VersionPicture project={project} artifactId={live.artifactId} version={{ version: 1, createdBy: "snapshot" }} /> : today ? <img className="wfl-pic wfl-shot" src={today.pngUrl} alt={`${name} as it looks today`} /> : <div className="wfl-pic"><span className="wfl-pic-note">No picture of this screen has been captured.</span></div>}
             <div className="wfl-row">
-              <span className="wfl-cap"><b>{hasBuilt ? "Built result" : "Today"}</b><span>{live ? `Picture taken ${formatCapturedAt(live.at)}` : today ? `Captured ${formatCapturedAt(today.capturedAt)}` : ""}</span></span>
+              <span className="wfl-cap">
+                <b>{hasReview ? "Screen now" : "Today"}</b>
+                <span>
+                  {hasReview && live
+                    ? `Picture taken ${formatCapturedAt(live.at)}, after you asked to build version ${chosen.version}`
+                    : live
+                      ? `Picture taken ${formatCapturedAt(live.at)}`
+                      : today
+                        ? `Captured ${formatCapturedAt(today.capturedAt)}`
+                        : ""}
+                </span>
+              </span>
               {page ? <button type="button" className="mock-b2" data-testid="wfl-recapture" disabled={taking} onClick={() => void takePicture(page, false)}>Take a new picture</button> : null}
             </div>
           </li>
@@ -403,8 +434,8 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
             <span className="wfl-cap"><b>{`Your pick, version ${chosen.version}`}</b><span>{captionOf(chosen)}</span></span>
           </li>
         </ul>
-        {hasBuilt && live ? (
-          <section className="wfl-review" aria-label="Built result review" data-testid="wfl-review" data-review={review?.status || undefined}>
+        {hasReview && live ? (
+          <section className="wfl-review" aria-label="Review screen now" data-testid="wfl-review" data-review={review?.status || undefined}>
             {confirmingUndo ? (
               <div className="wfl-review-confirm" role="group" aria-label="Confirm undo" data-testid="wfl-undo-confirm">
                 <span className="wfl-line">{`Ask an agent to put ${name} back as it was before version ${chosen.version}? Nothing changes until the agent does it.`}</span>
@@ -438,9 +469,7 @@ export default function WireframeLoopPane(props: WireframeLoopPaneProps) {
             )}
           </section>
         ) : (
-          <p className="wfl-quiet wfl-review-empty" data-testid="wfl-review-empty">
-            {page ? "No built result yet. Take a new picture after the build to accept or undo it." : "No built result yet."}
-          </p>
+          <p className="wfl-quiet wfl-review-empty" data-testid="wfl-review-empty">{missingReviewText}</p>
         )}
         <div className="wfl-row">
           <span className="wfl-line" role="status" data-testid="wfl-build-status">{drafted ?? "This writes the build request in chat. Nothing is sent until you press Send."}</span>

@@ -484,18 +484,18 @@ test("a layout instruction reads as plain words in the version list", async () =
   assert.ok(m.buildRequestText({ screenName: "Usage", version: 2, note: text, artifactId: "ma_1" }).split("\n").length <= 5, "the build request does not carry the whole box list");
 });
 
-test("build reviews and afterBuild captures persist, validate, isolate projects, and draft undo safely", () => {
+test("build reviews persist, validate, isolate projects, and draft undo safely", () => {
   const m = L;
   const mem = new Map();
   const store = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v), removeItem: (k) => mem.delete(k) };
 
-  // afterBuild is optional on LiveCapture and only kept when true
+  // afterBuild flag is ignored/removed on LiveCapture
   const baseCap = { artifactId: "ma_1", name: "Usage", at: "2026-12-23T01:00:00.000Z", regions: [], viewport: { width: 1440, height: 900 } };
   assert.equal(m.saveLiveCapture("vibesquad", "usage", baseCap, store), true);
   assert.equal("afterBuild" in m.loadLiveCaptures("vibesquad", store).usage, false);
-  const builtCap = { ...baseCap, artifactId: "ma_2", afterBuild: true };
-  assert.equal(m.saveLiveCapture("vibesquad", "usage", builtCap, store), true);
-  assert.equal(m.loadLiveCaptures("vibesquad", store).usage.afterBuild, true);
+  const rawCapKey = [...mem.keys()].find((k) => k.includes("captures"));
+  mem.set(rawCapKey, JSON.stringify({ usage: { ...baseCap, artifactId: "ma_2", afterBuild: true } }));
+  assert.equal("afterBuild" in m.loadLiveCaptures("vibesquad", store).usage, false);
 
   // build review round trip (accepted and undo-requested)
   const accepted = { status: "accepted", version: 3, at: "2026-12-25T06:00:00.000Z", builtArtifactId: "ma_2" };
@@ -543,4 +543,59 @@ test("build reviews and afterBuild captures persist, validate, isolate projects,
   assert.match(req, /\/data\/mock-artifacts\/ma_1\/v3\.html/);
   assert.match(req, /do not delete anything without asking/i);
   assert.ok(req.split("\n").length <= 5);
+});
+
+test("build requests persist, validate, isolate projects, and gate captureAfterBuildRequest", () => {
+  const m = L;
+  const mem = new Map();
+  const store = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v), removeItem: (k) => mem.delete(k) };
+  const reqV1 = { version: 1, at: "2026-12-25T06:00:00.000Z" };
+
+  assert.equal(m.saveBuildRequest("vibesquad", "ma_1", reqV1, store), true);
+  assert.deepEqual(m.loadBuildRequests("vibesquad", store), { ma_1: reqV1 });
+  assert.deepEqual(m.loadBuildRequests("other", store), {}, "per-project isolation");
+
+  // invalid inputs refused
+  assert.equal(m.saveBuildRequest("vibesquad", "../bad", reqV1, store), false);
+  assert.equal(m.saveBuildRequest("vibesquad", "ma_1", { version: 0, at: reqV1.at }, store), false);
+  assert.equal(m.saveBuildRequest("vibesquad", "ma_1", { version: 1.5, at: reqV1.at }, store), false);
+  assert.equal(m.saveBuildRequest("vibesquad", "ma_1", { version: 1, at: "not-a-date" }, store), false);
+  assert.equal(m.saveBuildRequest("vibesquad", "ma_1", reqV1, { ...store, setItem() { throw new Error("full"); } }), false);
+
+  // null clears one entry
+  assert.equal(m.saveBuildRequest("vibesquad", "ma_1", null, store), true);
+  assert.deepEqual(m.loadBuildRequests("vibesquad", store), {});
+
+  // damaged storage entries are dropped without throwing
+  const reqKey = [...mem.keys()].find((k) => k.includes("buildRequest"));
+  mem.set(reqKey, JSON.stringify({
+    v: 1,
+    requests: {
+      ma_good: reqV1,
+      "../bad": reqV1,
+      ma_badver: { version: 0, at: reqV1.at },
+      ma_baddate: { version: 1, at: "nope" },
+    },
+  }));
+  assert.deepEqual(Object.keys(m.loadBuildRequests("vibesquad", store)), ["ma_good"]);
+  mem.set(reqKey, "{not json");
+  assert.deepEqual(m.loadBuildRequests("vibesquad", store), {});
+
+  const beforeCap = { artifactId: "ma_2", at: "2026-12-25T05:59:59.000Z" };
+  const sameTimeCap = { artifactId: "ma_2", at: "2026-12-25T06:00:00.000Z" };
+  const afterCap = { artifactId: "ma_2", at: "2026-12-25T06:00:01.000Z" };
+  const selfCap = { artifactId: "ma_1", at: "2026-12-25T06:00:01.000Z" };
+
+  // false case 1: picture taken with no build request
+  assert.equal(m.captureAfterBuildRequest(afterCap, undefined, "ma_1", 1), false);
+  // false case 2: asked to build v1, picture taken after v1, now looking at v2
+  assert.equal(m.captureAfterBuildRequest(afterCap, reqV1, "ma_1", 2), false);
+  // picture before or equal to request time, or same artifact as mock
+  assert.equal(m.captureAfterBuildRequest(beforeCap, reqV1, "ma_1", 1), false);
+  assert.equal(m.captureAfterBuildRequest(sameTimeCap, reqV1, "ma_1", 1), false);
+  assert.equal(m.captureAfterBuildRequest(selfCap, reqV1, "ma_1", 1), false);
+  assert.equal(m.captureAfterBuildRequest(undefined, reqV1, "ma_1", 1), false);
+  assert.equal(m.captureAfterBuildRequest(afterCap, reqV1, null, 1), false);
+  // valid: picture strictly after build request for current artifact and version
+  assert.equal(m.captureAfterBuildRequest(afterCap, reqV1, "ma_1", 1), true);
 });

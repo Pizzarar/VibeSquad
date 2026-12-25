@@ -951,6 +951,63 @@ export function undoRequestText(o: { screenName: string; screenId?: string; vers
   ].join("\n");
 }
 
+export type BuildRequest = { version: number; at: string };
+const buildRequestStorageKey = (project: string) => `vibesquad.wireframe.buildRequest.v1:${project}`;
+
+/** The last time the owner drafted a build request for a mock artifact version (browser clock). */
+export function loadBuildRequests(project: string, store: Store | null = defaultStore()): Record<string, BuildRequest> {
+  if (!store || !project) return {};
+  try {
+    const raw = store.getItem(buildRequestStorageKey(project));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isObj(parsed) || parsed.v !== 1 || !isObj(parsed.requests)) return {};
+    const out: Record<string, BuildRequest> = {};
+    for (const [artifactId, r] of Object.entries(parsed.requests)) {
+      if (!MOCK_ARTIFACT_ID_RE.test(artifactId) || !isObj(r)) continue;
+      if (!Number.isInteger(r.version) || (r.version as number) < 1) continue;
+      if (typeof r.at !== "string" || Number.isNaN(Date.parse(r.at))) continue;
+      out[artifactId] = { version: r.version as number, at: r.at };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Save (or with null, clear) the latest build request for one mock artifact. False = not saved. */
+export function saveBuildRequest(project: string, artifactId: string, request: BuildRequest | null, store: Store | null = defaultStore()): boolean {
+  if (!store || !project || !MOCK_ARTIFACT_ID_RE.test(artifactId)) return false;
+  if (request !== null) {
+    if (!Number.isInteger(request.version) || request.version < 1) return false;
+    if (typeof request.at !== "string" || Number.isNaN(Date.parse(request.at))) return false;
+  }
+  try {
+    const requests = loadBuildRequests(project, store);
+    if (request === null) delete requests[artifactId];
+    else requests[artifactId] = { version: request.version, at: request.at };
+    store.setItem(buildRequestStorageKey(project), JSON.stringify({ v: 1, requests }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True only when `capture` was taken strictly after a build request for `currentArtifactId` at `chosenVersion`. Both `at` values use the browser clock (`Date`). */
+export function captureAfterBuildRequest(
+  capture: Pick<LiveCapture, "artifactId" | "at"> | undefined,
+  request: BuildRequest | undefined,
+  currentArtifactId: string | null,
+  chosenVersion: number,
+): boolean {
+  if (!capture || !request || !currentArtifactId) return false;
+  if (capture.artifactId === currentArtifactId) return false;
+  if (request.version !== chosenVersion) return false;
+  const captureMs = Date.parse(capture.at);
+  const requestMs = Date.parse(request.at);
+  return Number.isFinite(captureMs) && Number.isFinite(requestMs) && captureMs > requestMs;
+}
+
 export type BuildReviewStatus = "accepted" | "undo-requested";
 export type BuildReview = { status: BuildReviewStatus; version: number; at: string; builtArtifactId?: string };
 const buildReviewStorageKey = (project: string) => `vibesquad.wireframe.buildReview.v1:${project}`;
@@ -1048,7 +1105,7 @@ export function markScreenSeeded(project: string, screenId: string, store: Store
 }
 
 // ---- Pictures taken of the running app, and where the owner left off ----
-export type LiveCapture = { artifactId: string; name: string; at: string; regions: { id: string; title: string; kind: string; x: number; y: number; w: number; h: number }[]; viewport: { width: number; height: number }; afterBuild?: boolean };
+export type LiveCapture = { artifactId: string; name: string; at: string; regions: { id: string; title: string; kind: string; x: number; y: number; w: number; h: number }[]; viewport: { width: number; height: number } };
 const captureKey = (project: string) => `vibesquad.wireframe.captures.v1:${project}`;
 const isRegion = (r: unknown): r is LiveCapture["regions"][number] => isObj(r) && typeof r.id === "string" && typeof r.title === "string" && typeof r.kind === "string" && ["x", "y", "w", "h"].every((k) => Number.isFinite(r[k]));
 /** Newest picture of each screen, by screen id. Broken entries are left out. */
@@ -1064,7 +1121,6 @@ export function loadLiveCaptures(project: string, store: Store | null = defaultS
         artifactId: c.artifactId, name: typeof c.name === "string" ? c.name : id, at: c.at,
         regions: Array.isArray(c.regions) ? c.regions.filter(isRegion).slice(0, 40) : [],
         viewport: { width: Number(v.width) > 0 ? Number(v.width) : 1440, height: Number(v.height) > 0 ? Number(v.height) : 900 },
-        ...(c.afterBuild === true ? { afterBuild: true } : null),
       };
     }
     return out;

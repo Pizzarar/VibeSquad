@@ -57,7 +57,7 @@ export async function captureLiveScreen(project: string, screen: LiveScreen, sta
     if (screen.id === "decide") openDecideAt(); else showStation(screen.id);
     const shot = await snapshotScreen(await settled(screen.id));
     const made = await createMock(project, shot.html, `${screen.name} as it looks today`);
-    saveLiveCapture(project, screen.id, { artifactId: made.artifactId, name: screen.name, at: new Date().toISOString(), regions: shot.regions, viewport: shot.viewport, ...(!start ? { afterBuild: true } : null) });
+    saveLiveCapture(project, screen.id, { artifactId: made.artifactId, name: screen.name, at: new Date().toISOString(), regions: shot.regions, viewport: shot.viewport });
     if (start) {
       linkScreenMock(project, screen.id, made.artifactId);
       saveLastOpen(project, { screenId: screen.id, view: "mock", step: "riff" });
