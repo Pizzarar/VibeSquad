@@ -235,7 +235,7 @@ func _review_action(action: String, encounter: Dictionary) -> void:
 		_review_busy = true
 		var message := await _jump(encounter["reach"], generation)
 		_review_busy = false
-		if generation == _team_generation:
+		if generation == _team_generation and is_instance_valid(_dock) and is_instance_valid(_dock.review):
 			_dock.review.show_result(message)
 		return
 	if _team_id.is_empty():
@@ -277,20 +277,52 @@ func _review_action(action: String, encounter: Dictionary) -> void:
 
 
 func _jump(reach: Dictionary, generation: int) -> String:
-	var scene: String = reach["scene"]
 	var command: Variant = reach.get("cheat", {})
 	var run_seed: Variant = reach.get("seed", "")
 	if not run_seed is String or not command is Dictionary or not command.get("args", []) is Array:
 		return "Invalid encounter setup."
 	if not command.is_empty() and (not command.get("id") is String or command["id"].is_empty()):
 		return "Invalid encounter cheat."
+	var has_scene: bool = reach.has("scene")
+	var has_view: bool = reach.has("view")
+	if has_scene == has_view:
+		return "Invalid encounter setup."
+	var tree := get_tree()
+	if has_view:
+		var view: Variant = reach.get("view")
+		if not view is String or view.strip_edges().is_empty():
+			return "Invalid encounter setup."
+		var adapter := _adapter
+		if adapter == null or not is_instance_valid(adapter):
+			return "Encounter changed during jump."
+		var start_scene: Node = tree.current_scene
+		var start_scene_id: int = start_scene.get_instance_id() if is_instance_valid(start_scene) else 0
+		var opened_raw: Variant = await adapter.open_review_view(view)
+		if generation != _team_generation or _adapter == null or _adapter != adapter or not is_instance_valid(tree):
+			return "Encounter changed during jump."
+		var now_scene: Node = tree.current_scene
+		var now_scene_id: int = now_scene.get_instance_id() if is_instance_valid(now_scene) else 0
+		if now_scene_id != start_scene_id:
+			return "Encounter changed during jump."
+		if not (opened_raw is bool and opened_raw):
+			return "This game could not open that screen."
+		if run_seed != "" and not _adapter.apply_review_seed(run_seed):
+			return "Could not apply encounter seed."
+		if not command.is_empty():
+			var result: Variant = cheat(command["id"], command.get("args", []))
+			if result is Dictionary and result.has("error"):
+				return "Cheat failed: " + str(result["error"])
+		return "Encounter ready."
+	var scene_raw: Variant = reach.get("scene")
+	if not scene_raw is String or scene_raw.strip_edges().is_empty():
+		return "Invalid encounter setup."
+	var scene: String = scene_raw
 	if not scene.begins_with("res://") or not ResourceLoader.exists(scene, "PackedScene"):
 		return "Encounter scene unavailable."
-	var tree := get_tree()
 	if tree.change_scene_to_file(scene) != OK:
 		return "Could not open encounter scene."
 	await tree.scene_changed
-	if generation != _team_generation or _adapter == null or tree.current_scene == null or tree.current_scene.scene_file_path != scene:
+	if generation != _team_generation or _adapter == null or not is_instance_valid(tree) or not is_instance_valid(tree.current_scene) or tree.current_scene.scene_file_path != scene:
 		return "Encounter changed during jump."
 	if run_seed != "" and not _adapter.apply_review_seed(run_seed):
 		return "Could not apply encounter seed."
@@ -363,7 +395,7 @@ func _capture_flow() -> void:
 	# Snapshot everything at click time: the game keeps running while the owner types the note.
 	var node: Node = Picker.pick(get_tree(), point) if has_point else null
 	_remember_node(node)
-	var tel := Payload.clean_telemetry(_telemetry(_describe_node(node), where))
+	var tel := Payload.clean_telemetry(_telemetry(_describe_node(node, where), where))
 	# clean screenshot: hide our UI for two frames
 	_overlay.visible = false
 	_layer.hide()
@@ -480,11 +512,14 @@ func _grab() -> Image:
 
 
 ## The node description, "" for a null/freed node. Called at click time.
-func _describe_node(node: Object) -> String:
+## When `point` is a Vector2, calls describe_node_at(node, point); otherwise calls describe_node(node).
+func _describe_node(node: Object, point: Variant = null) -> String:
 	if node == null or not is_instance_valid(node) or not (node is Node):
 		return ""
 	var n := node as Node
 	if _adapter != null:
+		if point is Vector2:
+			return _adapter.describe_node_at(n, point as Vector2)
 		return _adapter.describe_node(n)
 	return str(n.get_path()) if n.is_inside_tree() else str(n.name)
 

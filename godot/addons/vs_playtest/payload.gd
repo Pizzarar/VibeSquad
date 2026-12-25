@@ -85,9 +85,18 @@ static func clean_encounters(records: Variant) -> Array[Dictionary]:
 			continue
 		if not label is String or label.strip_edges().is_empty() or not reach is Dictionary:
 			continue
-		var scene: Variant = reach.get("scene")
-		if not scene is String or scene.strip_edges().is_empty():
+		var has_scene: bool = reach.has("scene")
+		var has_view: bool = reach.has("view")
+		if has_scene == has_view:
 			continue
+		if has_scene:
+			var scene: Variant = reach.get("scene")
+			if not scene is String or scene.strip_edges().is_empty():
+				continue
+		else:
+			var view: Variant = reach.get("view")
+			if not view is String or view.strip_edges().is_empty():
+				continue
 		out.append(json_safe(record))
 	return out
 
