@@ -184,6 +184,7 @@ func _initialize() -> void:
 	await _test_review()
 	await _test_click_point_and_old_adapter()
 	await _test_review_views()
+	await _test_review_jump_timeout()
 	print("---- vs_playtest tests: %d passed, %d failed" % [_pass, _fail])
 	quit(_fail)
 
@@ -2113,4 +2114,174 @@ func _test_review_views() -> void:
 	await process_frame
 	for team in ["sample", "other"]:
 		DirAccess.remove_absolute(dir.path_join("state_%s.json" % team))
+	DirAccess.remove_absolute(dir)
+
+
+class _WaitFlag extends RefCounted:
+	var expired := false
+	func mark() -> void:
+		expired = true
+
+
+func _wait_until_or_limit(pred: Callable, limit_sec: float) -> bool:
+	var flag := _WaitFlag.new()
+	var timer := create_timer(limit_sec, true, false, true)
+	timer.timeout.connect(flag.mark, CONNECT_ONE_SHOT)
+	while not pred.call() and not flag.expired:
+		await process_frame
+	if is_instance_valid(timer) and timer.timeout.is_connected(flag.mark):
+		timer.timeout.disconnect(flag.mark)
+	return bool(pred.call())
+
+
+func _test_review_jump_timeout() -> void:
+	var dir := _tmp_dir("review_jump_timeout")
+	var on: Node = AutoloadScript.new()
+	on.dock_state_store = DockState.new(dir)
+	on.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
+	root.add_child(on)
+	await process_frame
+	on.set_team_id("sample")
+	check(AutoloadScript.REVIEW_JUMP_TIMEOUT_SEC == 10.0 and on.review_jump_timeout_sec == 10.0, "review-timeout: default limit is 10s real time")
+	on.review_jump_timeout_sec = 0.15
+
+	var shell := Node.new()
+	shell.name = "TimeoutShell"
+	root.add_child(shell)
+	current_scene = shell
+
+	# 1. View that never returns unlocks and shows the plain message
+	var hang_view := ViewTestAdapter.new()
+	hang_view.wait_for_gate = true
+	on.register_adapter(hang_view)
+	on._review_action("jump", {"id": "t1", "label": "T1", "reach": {"view": "never", "seed": "s1", "cheat": {"id": "c1"}}})
+	await process_frame
+	check(on._review_busy == true, "review-timeout: view locks while waiting")
+	var view_done: bool = await _wait_until_or_limit(func() -> bool: return not on._review_busy, 0.6)
+	check(view_done and not on._review_busy and on._dock.review._receipt.text == "That screen did not finish opening. Try again." and hang_view.events == ["open:never"], "review-timeout: hung view unlocks, shows message, skips seed/cheat")
+
+	# 2. Scene change that never arrives unlocks and shows the plain message; late scene_changed does nothing
+	var scene_adapter := ViewTestAdapter.new()
+	on.register_adapter(scene_adapter)
+	on.change_scene_fn = func(_path: String) -> Error: return OK
+	on._review_action("jump", {"id": "t2", "label": "T2", "reach": {"scene": "res://sample/main.tscn", "seed": "s2", "cheat": {"id": "c2"}}})
+	await process_frame
+	check(on._review_busy == true, "review-timeout: scene locks while waiting")
+	var scene_done: bool = await _wait_until_or_limit(func() -> bool: return not on._review_busy, 0.6)
+	check(scene_done and not on._review_busy and on._dock.review._receipt.text == "That screen did not finish opening. Try again." and scene_adapter.events.is_empty(), "review-timeout: hung scene unlocks, shows message, skips seed/cheat")
+	scene_changed.emit()
+	await process_frame
+	await process_frame
+	check(not on._review_busy and on._dock.review._receipt.text == "That screen did not finish opening. Try again." and scene_adapter.events.is_empty(), "review-timeout: late scene_changed has no effect")
+	on.change_scene_fn = Callable()
+
+	# 3. Late view return after timeout has no effect, including while a second jump is in progress
+	var late_view := ViewTestAdapter.new()
+	late_view.wait_for_gate = true
+	on.register_adapter(late_view)
+	on._review_action("jump", {"id": "t3", "label": "T3", "reach": {"view": "late1", "seed": "bad-seed", "cheat": {"id": "bad-cheat"}}})
+	var late_timeout: bool = await _wait_until_or_limit(func() -> bool: return not on._review_busy, 0.6)
+	check(late_timeout and late_view.events == ["open:late1"], "review-timeout: first jump times out before late return")
+	var second_view := ViewTestAdapter.new()
+	second_view.wait_for_gate = true
+	on.register_adapter(second_view)
+	on._review_action("jump", {"id": "t4", "label": "T4", "reach": {"view": "second", "seed": "good-seed", "cheat": {"id": "good-cheat"}}})
+	await process_frame
+	var second_locked: bool = on._review_busy
+	late_view.gate_opened.emit()
+	await process_frame
+	await process_frame
+	check(late_timeout and second_locked and on._review_busy and late_view.events == ["open:late1"] and second_view.events == ["open:second"] and on._dock.review._receipt.text == "That screen did not finish opening. Try again.", "review-timeout: late return during second jump has no effect")
+	second_view.gate_opened.emit()
+	var second_done: bool = await _wait_until_or_limit(func() -> bool: return not on._review_busy, 0.6)
+	check(second_done and not on._review_busy and on._dock.review._receipt.text == "Encounter ready." and second_view.events == ["open:second", "seed:good-seed", "cheat:good-cheat:[]"] and late_view.events == ["open:late1"], "review-timeout: second jump finishes cleanly after late first return")
+
+	# 4. A good jump (view and scene) works straight after a timeout
+	var hang_again := ViewTestAdapter.new()
+	hang_again.wait_for_gate = true
+	on.register_adapter(hang_again)
+	on._review_action("jump", {"id": "t5", "label": "T5", "reach": {"view": "never2"}})
+	var t5_done: bool = await _wait_until_or_limit(func() -> bool: return not on._review_busy, 0.6)
+	var good_view := ViewTestAdapter.new()
+	on.register_adapter(good_view)
+	on._review_action("jump", {"id": "t6", "label": "T6", "reach": {"view": "ok-after", "seed": "s6", "cheat": {"id": "c6"}}})
+	var t6_done: bool = await _wait_until_or_limit(func() -> bool: return not on._review_busy, 0.6)
+	check(t5_done and t6_done and on._dock.review._receipt.text == "Encounter ready." and good_view.events == ["open:ok-after", "seed:s6", "cheat:c6:[]"], "review-timeout: good view jump works straight after timeout")
+
+	on.change_scene_fn = func(_path: String) -> Error: return OK
+	on._review_action("jump", {"id": "t7", "label": "T7", "reach": {"scene": "res://sample/main.tscn"}})
+	var t7_done: bool = await _wait_until_or_limit(func() -> bool: return not on._review_busy, 0.6)
+	on.change_scene_fn = Callable()
+	on._review_action("jump", {"id": "t8", "label": "T8", "reach": {"scene": "res://sample/main.tscn", "seed": "s8"}})
+	var t8_done: bool = await _wait_until_or_limit(func() -> bool: return not on._review_busy, 0.8)
+	check(t7_done and t8_done and on._dock.review._receipt.text == "Encounter ready." and is_instance_valid(current_scene) and current_scene.scene_file_path == "res://sample/main.tscn" and good_view.events.has("seed:s8"), "review-timeout: good scene jump works straight after timeout")
+
+	# 5. Paused tree and time_scale == 0 still time out in real time (both view and scene)
+	var prev_paused := paused
+	var prev_scale := Engine.time_scale
+	paused = true
+	Engine.time_scale = 0.0
+	var paused_view := ViewTestAdapter.new()
+	paused_view.wait_for_gate = true
+	on.register_adapter(paused_view)
+	on._review_action("jump", {"id": "t9", "label": "T9", "reach": {"view": "paused-view", "seed": "s9"}})
+	var paused_view_done: bool = await _wait_until_or_limit(func() -> bool: return not on._review_busy, 0.8)
+	check(paused_view_done and not on._review_busy and on._dock.review._receipt.text == "That screen did not finish opening. Try again." and paused_view.events == ["open:paused-view"], "review-timeout: paused tree and time_scale=0 still unlock hung view")
+
+	on.change_scene_fn = func(_path: String) -> Error: return OK
+	on._review_action("jump", {"id": "t10", "label": "T10", "reach": {"scene": "res://sample/main.tscn", "seed": "s10"}})
+	var paused_scene_done: bool = await _wait_until_or_limit(func() -> bool: return not on._review_busy, 0.8)
+	on.change_scene_fn = Callable()
+	paused = prev_paused
+	Engine.time_scale = prev_scale
+	check(paused_scene_done and not on._review_busy and on._dock.review._receipt.text == "That screen did not finish opening. Try again." and paused_view.events == ["open:paused-view"], "review-timeout: paused tree and time_scale=0 still unlock hung scene")
+
+	# 6. Freed dock or addon node during a hung jump produces no errors on timeout or late return
+	var on2: Node = AutoloadScript.new()
+	on2.dock_state_store = DockState.new(dir)
+	on2.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
+	on2.review_jump_timeout_sec = 0.15
+	root.add_child(on2)
+	await process_frame
+	var free_view1 := ViewTestAdapter.new()
+	free_view1.wait_for_gate = true
+	on2.register_adapter(free_view1)
+	on2._review_action("jump", {"id": "t11", "label": "T11", "reach": {"view": "freed-dock", "seed": "s11"}})
+	await process_frame
+	on2._dock.free()
+	var freed_dock_done: bool = await _wait_until_or_limit(func() -> bool: return not on2._review_busy, 0.6)
+	free_view1.gate_opened.emit()
+	await process_frame
+	check(freed_dock_done and free_view1.events == ["open:freed-dock"], "review-timeout: freed dock during hung jump unlocks cleanly")
+	on2.queue_free()
+	await process_frame
+
+	var on3: Node = AutoloadScript.new()
+	on3.dock_state_store = DockState.new(dir)
+	on3.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
+	on3.review_jump_timeout_sec = 0.15
+	root.add_child(on3)
+	await process_frame
+	var free_view2 := ViewTestAdapter.new()
+	free_view2.wait_for_gate = true
+	on3.register_adapter(free_view2)
+	on3._review_action("jump", {"id": "t12", "label": "T12", "reach": {"view": "freed-addon", "seed": "s12"}})
+	await process_frame
+	on3.free()
+	await create_timer(0.25, true, false, true).timeout
+	free_view2.gate_opened.emit()
+	await process_frame
+	check(free_view2.events == ["open:freed-addon"], "review-timeout: freed addon during hung jump ignores late return")
+
+	# Release still-waiting gates so coroutines finish cleanly before quitting
+	hang_view.gate_opened.emit()
+	hang_again.gate_opened.emit()
+	paused_view.gate_opened.emit()
+	await process_frame
+	if is_instance_valid(current_scene):
+		current_scene.queue_free()
+		current_scene = null
+	on.queue_free()
+	await process_frame
+	DirAccess.remove_absolute(dir.path_join("state_sample.json"))
 	DirAccess.remove_absolute(dir)
