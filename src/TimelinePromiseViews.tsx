@@ -9,6 +9,7 @@ import {
   type CSSProperties,
   type RefObject,
 } from "react";
+import { ImageLightbox } from "./ImageLightbox";
 import {
   buildDonutSlices,
   countDonePieces,
@@ -99,19 +100,51 @@ function PartThumbnail({
 }) {
   const src = safePartImageUrl(part.image);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const openBtnRef = useRef<HTMLButtonElement | null>(null);
   const showImg = !!src && failedSrc !== src;
   const working = !workingUnavailable && part.working.length > 0;
   const workerTitle = workerNamesText(part);
+
+  useEffect(() => {
+    setLightboxOpen(false);
+  }, [src, part.id]);
+
   return (
     <span className={`pv-thumb pv-thumb-${size}`} data-missing={!showImg || undefined}>
       {showImg ? (
-        <img
-          src={src!}
-          alt=""
-          loading="eager"
-          decoding="async"
-          onError={() => setFailedSrc(src)}
-        />
+        size === "lg" ? (
+          <button
+            ref={openBtnRef}
+            type="button"
+            className="pv-thumb-open"
+            data-testid="pv-preview-open"
+            aria-label={`View full-size preview of ${part.title}`}
+            title="Click to view full size"
+            onClick={() => setLightboxOpen(true)}
+          >
+            <img
+              src={src!}
+              alt={`${part.title} preview`}
+              loading="eager"
+              decoding="async"
+              onError={() => setFailedSrc(src)}
+            />
+            <span className="pv-thumb-zoom-hint" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <path d="M8.5 2H12v3.5M12 2L8 6M5.5 12H2V8.5M2 12l4-4" />
+              </svg>
+            </span>
+          </button>
+        ) : (
+          <img
+            src={src!}
+            alt=""
+            loading="eager"
+            decoding="async"
+            onError={() => setFailedSrc(src)}
+          />
+        )
       ) : (
         <span className="pv-thumb-placeholder" aria-hidden="true">
           <span className="pv-thumb-ph-grid" />
@@ -129,6 +162,15 @@ function PartThumbnail({
           width={48}
           height={48}
           data-testid="pv-worker-sprite"
+        />
+      )}
+      {lightboxOpen && showImg && src && (
+        <ImageLightbox
+          src={src}
+          alt={`${part.title} full-size preview`}
+          title={part.title}
+          onClose={() => setLightboxOpen(false)}
+          returnFocusRef={openBtnRef}
         />
       )}
     </span>
