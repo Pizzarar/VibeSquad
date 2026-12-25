@@ -555,8 +555,8 @@
   scroll-padding-top: var(--pp-scroll-focus-pad);
 }
 
-.pp-panel :is(button, input, select),
-.pp-guide-with-deploy :is(button, input, select) {
+.pp-panel :is(button, input, select, textarea, a[href], [tabindex="0"]),
+.pp-guide-with-deploy :is(button, input, select, textarea, a[href], [tabindex="0"]) {
   scroll-margin-bottom: var(--pp-scroll-cue-margin);
 }
 
@@ -596,8 +596,9 @@
 }
 
 .pp-guide-with-deploy {
+  flex: 1 1 0;
   gap: 8px;
-  height: 100%;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding-right: 2px;
@@ -1082,6 +1083,7 @@
   }
 
   .pp-guide-with-deploy {
+    flex: none;
     overflow: visible;
     height: auto;
   }
@@ -1210,6 +1212,10 @@
     min-height: 44px;
   }
 
+  .pp-bar-actions .pp-btn-spacer {
+    display: none;
+  }
+
   .pp-deploy-top-btn {
     order: 3;
     margin-left: auto;
@@ -1251,6 +1257,7 @@
   }
 
   .pp-guide-with-deploy {
+    flex: none;
     overflow: visible;
     height: auto;
   }
@@ -1396,8 +1403,33 @@
 }
 
 @media (max-height: 520px) {
+  .pp-bar {
+    gap: 6px;
+    padding: 4px 8px;
+  }
+
+  .pp-select {
+    flex: 0 1 115px;
+    min-width: 84px;
+  }
+
+  .pp-bar-actions {
+    flex: 1 1 auto;
+  }
+
+  .pp-bar-actions .pp-btn-spacer {
+    display: none;
+  }
+
   .pp-header-chip {
     display: inline-flex;
+    padding: 0 6px;
+  }
+}
+
+@media (max-height: 460px) {
+  .pp-root {
+    --pp-scroll-cue-margin: 6px;
   }
 }
 
