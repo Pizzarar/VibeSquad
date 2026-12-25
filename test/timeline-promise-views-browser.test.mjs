@@ -1876,3 +1876,141 @@ test("Error state Retry is visible, has >= 4.5:1 text contrast, and recovers aft
     }
   });
 });
+
+test("Map becomes interactive again after drawer closes, resizes, or switches view, and stays inert across data refresh", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+    let payload = makeDemoPromisesPayload();
+    let fetchCount = 0;
+
+    const getMapInert = (page) =>
+      page.evaluate(() => {
+        const sc = document.querySelector(".pv-map-scroll");
+        return sc
+          ? { found: true, inert: Boolean(sc.inert), attr: sc.hasAttribute("inert") }
+          : { found: false, inert: false, attr: false };
+      });
+
+    const waitForInert = (page, expected, label) =>
+      page.waitForFunction(
+        (exp) => {
+          const sc = document.querySelector(".pv-map-scroll");
+          return Boolean(sc) && Boolean(sc.inert) === exp && sc.hasAttribute("inert") === exp;
+        },
+        expected,
+        { timeout: 10_000 },
+      ).catch(async () => {
+        const state = await getMapInert(page);
+        assert.fail(`${label}: expected .pv-map-scroll inert=${expected}, got ${JSON.stringify(state)}`);
+      });
+
+    const clickMapPartToOpen = async (page, partId, expectedTitle, label) => {
+      const state = await getMapInert(page);
+      assert.equal(state.found, true, `${label}: .pv-map-scroll missing`);
+      assert.equal(state.inert, false, `${label}: .pv-map-scroll is still inert`);
+      assert.equal(state.attr, false, `${label}: .pv-map-scroll still has inert attribute`);
+      const btn = page.getByTestId(`pv-map-part-${partId}`);
+      await btn.scrollIntoViewIfNeeded();
+      await btn.click();
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible", timeout: 10_000 });
+      assert.match(await page.locator("#pv-map-detail-heading").innerText(), new RegExp(expectedTitle));
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-detail-close");
+      await waitForInert(page, true, `${label} (after reopening ${partId})`);
+    };
+
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 900, height: 900 }, colorScheme: "dark" },
+      initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+      routeHandlers: makeRoutes((r) => {
+        fetchCount += 1;
+        return r.fulfill({ json: payload });
+      }),
+      url,
+    });
+
+    await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+    const drawer = page.getByTestId("pv-map-drawer");
+    const backdrop = page.getByTestId("pv-map-backdrop");
+
+    // Open drawer at 900px and confirm the covered map is inert.
+    assert.deepEqual(await getMapInert(page), { found: true, inert: false, attr: false });
+    await page.getByTestId("pv-map-part-timeline").click();
+    await drawer.waitFor({ state: "visible" });
+    await backdrop.waitFor({ state: "visible" });
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-detail-close");
+    await waitForInert(page, true, "initial open at 900px");
+
+    // Data refresh while drawer is open leaves the map inert and focus where it was.
+    const countBeforeRefresh = fetchCount;
+    await page.evaluate(() => {
+      window.__prevFocusedEl = document.activeElement;
+    });
+    const refreshed = makeDemoPromisesPayload();
+    refreshed.promises[0].updatedAt = "2026-12-24T21:00:00Z";
+    refreshed.promises[0].parts = refreshed.promises[0].parts.map((p) =>
+      p.id === "timeline"
+        ? { ...p, pieces: [...p.pieces, { id: "timeline-p-refresh", text: "Refreshed piece check", done: false }] }
+        : p,
+    );
+    payload = refreshed;
+    await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+    await drawer.getByText("Refreshed piece check").waitFor({ state: "visible", timeout: 10_000 });
+    assert.ok(fetchCount > countBeforeRefresh, "Expected a new timeline-promises fetch on refresh");
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await waitForInert(page, true, "after data refresh while open");
+    const focusAfterRefresh = await page.evaluate(() => ({
+      sameNode: document.activeElement === window.__prevFocusedEl,
+      testId: document.activeElement?.getAttribute("data-testid") ?? null,
+    }));
+    assert.equal(focusAfterRefresh.sameNode, true, `Focus element changed on refresh: ${JSON.stringify(focusAfterRefresh)}`);
+    assert.equal(focusAfterRefresh.testId, "pv-detail-close", "Focus left close button on refresh");
+
+    // Case 1: close with Escape -> map not inert, real mouse click opens a map part.
+    await page.keyboard.press("Escape");
+    await drawer.waitFor({ state: "hidden" });
+    await waitForInert(page, false, "after Escape");
+    await clickMapPartToOpen(page, "wireframe", "Wireframe", "after Escape");
+
+    // Case 2: close by clicking the backdrop -> map not inert, real mouse click opens a map part.
+    const bdPoint = await page.evaluate(() => {
+      const bd = document.querySelector(".pv-map-backdrop");
+      const d = document.querySelector(".pv-map-drawer");
+      if (!bd || !d) return null;
+      const bdRect = bd.getBoundingClientRect();
+      const dRect = d.getBoundingClientRect();
+      const x = Math.round(bdRect.left + Math.min(24, Math.max(4, (dRect.left - bdRect.left) / 2)));
+      const y = Math.round(bdRect.top + 40);
+      const hit = document.elementFromPoint(x, y);
+      return { x, y, hitsBackdrop: hit === bd };
+    });
+    assert.ok(bdPoint && bdPoint.hitsBackdrop, `Expected clickable backdrop point, got ${JSON.stringify(bdPoint)}`);
+    await page.mouse.click(bdPoint.x, bdPoint.y);
+    await drawer.waitFor({ state: "hidden" });
+    await waitForInert(page, false, "after backdrop click");
+    await clickMapPartToOpen(page, "home", "Home", "after backdrop click");
+
+    // Case 3: resize to 1500px with drawer open, back to 900px (inert again), then close -> map not inert, click opens a part.
+    await page.setViewportSize({ width: 1500, height: 900 });
+    await waitForInert(page, false, "resized to 1500px with drawer open");
+    assert.equal(await drawer.isVisible(), true, "Drawer should remain open at 1500px");
+    await page.setViewportSize({ width: 900, height: 900 });
+    await waitForInert(page, true, "resized back to 900px with drawer open");
+    assert.equal(await drawer.isVisible(), true, "Drawer should remain open back at 900px");
+    await page.getByTestId("pv-detail-close").click();
+    await drawer.waitFor({ state: "hidden" });
+    await waitForInert(page, false, "after resize cycle and close");
+    await clickMapPartToOpen(page, "decide", "Decide", "after resize cycle and close");
+
+    // Case 4: switch to Donut and back to Map -> map not inert, real mouse click opens a map part.
+    await page.getByTestId("pv-switch-donut").click();
+    await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+    await page.getByTestId("pv-switch-map").click();
+    await page.getByTestId("pv-map-view").waitFor({ state: "visible" });
+    await waitForInert(page, false, "after switching to Donut and back to Map");
+    assert.equal(await drawer.count(), 0, "Expected Map drawer to be closed after switching to Donut and back to Map");
+    await clickMapPartToOpen(page, "blueprint", "Blueprint", "after switching to Donut and back to Map");
+
+    await context.close();
+  });
+});

@@ -962,6 +962,11 @@ export function TimelinePromiseView({
     }
   }, [promises, activePromiseId]);
 
+  // Close the Map drawer when leaving Map so returning from Donut shows an interactive map.
+  useEffect(() => {
+    if (mode !== "map") setMapDetailOpen(false);
+  }, [mode]);
+
   // Keep selectedPartId valid when activePromise parts update.
   useEffect(() => {
     if (!activePromise) return;
