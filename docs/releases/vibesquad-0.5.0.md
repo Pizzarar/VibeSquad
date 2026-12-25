@@ -49,7 +49,7 @@ Pending final frozen commit and built artifacts.
 
 | # | Check | Result | Evidence |
 | --- | --- | --- | --- |
-| B1 | secrets in diff + tree | TBD | Run `gitleaks detect --config <repo>/.gitleaks.toml` |
+| B1 | secrets in diff + tree | TBD | Two passes: (1) git-log mode (`v0.4.0..freeze`) with `--config .gitleaks.toml`; (2) dir mode over a `git-archive` extract (`--no-git`) with `--config .gitleaks.toml` |
 | B2 | secrets/personal data in artifacts | TBD | Whole-payload scan (NSIS + APK, UTF-8 + UTF-16LE, `--config <repo>/.gitleaks.toml`) |
 | B3 | telemetry / PII | TBD | Outbound host diff check |
 | B4 | network exposure | TBD | Bind defaults and route/upgrade auth check |
@@ -57,7 +57,7 @@ Pending final frozen commit and built artifacts.
 | B6 | permissions/capabilities | TBD | Tauri capabilities, CSP, and Android manifest diff |
 | B7 | update + signing integrity | TBD | Updater pubkey, minisign verify, `latest.json`, APK cert pin |
 | B8 | provenance | TBD | Clean tree, tag matches commit, version strings match |
-| B9 | credits and licenses | TBD | 15/15 new `CREDITS.md` "Thanks to" lines + 4 dependency lines included below; owner review of possible vibe-only refs noted in Findings |
+| B9 | credits and licenses | TBD | 15/15 new `CREDITS.md` "Thanks to" lines + 4 dependency lines included below (confirmed by Desk Buddy; all stay as credits) |
 
 ## Reviews
 Pending final frozen commit.
@@ -66,12 +66,13 @@ Pending final frozen commit.
 | --- | --- | --- | --- |
 | TBD | Tier A / delta | TBD | TBD |
 | TBD | Artifact re-audit | TBD | TBD |
-| TBD | P1 packaged review | TBD (owner waive-or-local-account decision pending) | TBD |
+| TBD | P1 packaged review | waived by owner for 0.5 (12-25, ~9:15 AM ET via Overlord); automated checks still run | TBD |
 
 ## Findings
 - Draft only; no audit run yet.
 - Critical: none yet. High: none yet.
-- B9 note for owner/auditor: all 15 added `CREDITS.md` "Thanks to" lines are included in Release notes per the release plan; confirm before publish whether `Sony Vegas`, `Hypnospace Outlaw`, and `Discord` should remain or be treated as vibe-only layout references.
+- P1 packaged review: waived by owner for 0.5 (12-25, ~9:15 AM ET via Overlord); automated checks still run.
+- B9: all 15 added `CREDITS.md` "Thanks to" lines are included in Release notes and confirmed by Desk Buddy to stay as credits.
 
 ## Known issues
 - Windows codex/agy/opencode workers have no mid-turn command gate (no R6 sleep/poll refusal, no drain-time bg-shell refusal); git/mkdir PATH shim no-op on win32 (runner/git-guard.mjs:774). Still applies: runner turn-end checks, self-refusing guarded tools (release-gate, sign-windows, .githooks, push-guard), Claude drain-hook (Claude only).
@@ -89,7 +90,7 @@ Draft release notes for VibeSquad v0.5.0 (Windows installer and Android APK, pen
 - A redesigned workspace with a calmer four-column layout, a collapsible left project rail with Discord-style folders and a Sleep folder, a top station strip that swaps the center view in place, and refreshed light and dark themes.
 - Crisp new mascot, chrome, and vignette artwork across the cockpit, plus a plain toggle to dial it back whenever you want.
 - Built-in stations for Release, Playtest, Phone, Dials, Sound, Wireframe, Blueprint, Gallery, Darkroom, Storybook, and Conference, with clearer empty, loading, and read-only states.
-- Faster, smoother navigation across Timeline, Map, and Home with input lag and page-freeze fixes, and readable layouts from laptop screens up to 4K.
+- Faster, smoother navigation across Timeline, Map, and Home with input lag and page-freeze fixes, and readable layouts on wide screens.
 
 ### Timeline (Map and Donut)
 - Timeline now tracks features and promises instead of just lanes, showing a full 14 days of merges with upcoming work on top and finished work folded away.
