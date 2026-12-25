@@ -290,6 +290,8 @@ function restartRequestSummary() {
 export function getAuthStatus(rootDir = DEFAULT_ROOT_DIR) {
   const { port, meshnetIp, meshnetHost, lanIp } = netConfig();
   const distReady = hasDistIndex(rootDir);
+  const lanCert = lanCertCoverage(lanIp, meshnetIp);
+  const lanUsableIp = lanIp && lanCert.covered ? lanIp : null;
   return {
     ok: true,
     hostId: getHostId(),
@@ -301,14 +303,17 @@ export function getAuthStatus(rootDir = DEFAULT_ROOT_DIR) {
     meshnetHost,
     lanIp,
     detectLanIp: lanIp,
+    lanCertCovered: lanCert.covered,
+    lanCertReason: lanCert.reason,
+    lanCertOldIp: lanCert.oldIp,
     distReady,
     caFingerprint: caFingerprint(),
-    lanHttpsUrl: lanIp ? `https://${lanIp}:${port}` : null,
-    lanCaUrl: lanIp ? `http://${lanIp}:${port}/ca.crt` : null,
-    lanDesktopInstallerUrl: installerHttpsUrl(lanIp, port),
+    lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
+    lanCaUrl: lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
+    lanDesktopInstallerUrl: installerHttpsUrl(lanUsableIp, port),
     meshnetHttpsUrl: `https://${meshnetHost}:${port}`,
-    caHttpUrl: meshnetIp ? `http://${meshnetIp}:${port}/ca.crt` : lanIp ? `http://${lanIp}:${port}/ca.crt` : null,
-    desktopSetupHttpUrl: installerHttpsUrl(meshnetIp || lanIp, port),
+    caHttpUrl: meshnetIp ? `http://${meshnetIp}:${port}/ca.crt` : lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
+    desktopSetupHttpUrl: installerHttpsUrl(meshnetIp || lanUsableIp, port),
   };
 }
 
@@ -519,6 +524,84 @@ export function getTls() {
   const cfg = netConfig();
   tlsCache ??= ensureTls(cfg);
   return tlsCache;
+}
+
+/** Test seam: forget the in-memory served TLS cert cache so disk fixtures are re-read. */
+export function resetTlsCacheForTest() {
+  tlsCache = undefined;
+}
+
+function readServerCertPem() {
+  try {
+    const file = join(tlsDir(), "server.crt");
+    return existsSync(file) ? readFileSync(file) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Informational hint for the previous LAN IP only; never used to decide certificate coverage. */
+function readOldLanIpHint(lanIp, meshnetIp, leafIps = []) {
+  const usable = (ip) => typeof ip === "string" && IPV4_RE.test(ip) && ip !== lanIp && ip !== meshnetIp && ip !== "127.0.0.1";
+  const fromLeaf = leafIps.find(usable);
+  if (fromLeaf) return fromLeaf;
+  try {
+    const metaFile = join(tlsDir(), "meta.json");
+    if (existsSync(metaFile)) {
+      const meta = readJsonFileWithBom(metaFile, { fallback: {}, label: "tls/meta.json" }).value ?? {};
+      const fromMeta = meta?.ca?.lanIp;
+      if (usable(fromMeta)) return fromMeta;
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Checks whether the leaf certificate actually being served covers `lanIp`, derived from the certificate's own IP SANs
+ * (never meta.json alone). Fails closed when the certificate is missing, unreadable, or lacks `lanIp`.
+ */
+export function lanCertCoverage(lanIp, meshnetIp = null, { certPem } = {}) {
+  const ip = typeof lanIp === "string" ? lanIp.trim() : "";
+  if (!ip) return { covered: false, reason: null, oldIp: null };
+  const useMesh = meshnetIp ? ", so use Meshnet" : "";
+  if (!IPV4_RE.test(ip)) {
+    return {
+      covered: false,
+      reason: `The certificate phones trust doesn't cover this PC's home network address (${ip})${useMesh}.`,
+      oldIp: null,
+    };
+  }
+  const pem = certPem !== undefined ? certPem : (tlsCache?.cert ?? readServerCertPem());
+  if (!pem) {
+    return {
+      covered: false,
+      reason: `The certificate phones trust could not be checked for this PC's home network address (${ip})${useMesh}.`,
+      oldIp: null,
+    };
+  }
+  const leafIps = [];
+  try {
+    const x509 = new X509Certificate(pem);
+    const san = x509.subjectAltName ?? "";
+    for (const part of san.split(",")) {
+      const m = /^\s*IP Address:\s*(\S+)\s*$/i.exec(part);
+      if (m && IPV4_RE.test(m[1])) leafIps.push(m[1]);
+    }
+    if (x509.checkIP(ip) === ip) {
+      return { covered: true, reason: null, oldIp: null };
+    }
+  } catch {
+    return {
+      covered: false,
+      reason: `The certificate phones trust could not be checked for this PC's home network address (${ip})${useMesh}.`,
+      oldIp: null,
+    };
+  }
+  const oldIp = readOldLanIpHint(ip, meshnetIp, leafIps);
+  const reason = oldIp
+    ? `This PC's home network address changed from ${oldIp} to ${ip}. The certificate phones trust doesn't cover the new one${useMesh}.`
+    : `The certificate phones trust doesn't cover this PC's home network address (${ip})${useMesh}.`;
+  return { covered: false, reason, oldIp };
 }
 
 // Read-only: never creates the CA. Unauthenticated GETs (/ca.crt, auth/status, devices) reach this, so CA creation
@@ -1642,16 +1725,28 @@ export async function handlePairStart(req, res, readBody) {
     return sendJson(res, 503, { error: "no LAN or Meshnet IP detected (check Wi-Fi/Ethernet or NordVPN Meshnet)" });
   }
   const effectiveMeshnetIp = meshnetIp || DEFAULT_MESHNET_IP;
-  getTls();
+  const tls = getTls();
+  const lanCert = lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
+  const lanUsableIp = lanIp && lanCert.covered ? lanIp : null;
+  if (!effectiveMeshnetIp && !lanUsableIp) {
+    const why = lanCert.reason || "No home network or Meshnet address was detected (check Wi-Fi/Ethernet or NordVPN Meshnet).";
+    return sendJson(res, 503, {
+      error: `Phone pairing isn't available right now. ${why}`,
+      lanIp,
+      lanCertCovered: false,
+      lanCertReason: lanCert.reason,
+      lanCertOldIp: lanCert.oldIp,
+    });
+  }
   const code = createPairCode(CODE_TTL_MS, minter?.id ?? null, scope);
   const expiresAt = codes.get(code).expiresAt;
   // `fp` (CA SHA-256, hex) lets the Android app pin this PC's VS CA at pairing (see src-tauri/android/VsTrust.kt).
   const fpQuery = pairFpQuery();
   // idea-69: pair by the Meshnet IP first (its CA survives LAN-IP changes), never by host name; LAN IP only as fallback.
-  const pairHost = effectiveMeshnetIp || lanIp;
+  const pairHost = effectiveMeshnetIp || lanUsableIp;
   const pairUrl = `https://${pairHost}:${port}/pair?code=${code}${fpQuery}`;
-  const pairIpUrl = `https://${effectiveMeshnetIp || lanIp}:${port}/pair?code=${code}${fpQuery}`;
-  const lanPairUrl = lanIp ? `https://${lanIp}:${port}/pair?code=${code}${fpQuery}` : null;
+  const pairIpUrl = `https://${effectiveMeshnetIp || lanUsableIp}:${port}/pair?code=${code}${fpQuery}`;
+  const lanPairUrl = lanUsableIp ? `https://${lanUsableIp}:${port}/pair?code=${code}${fpQuery}` : null;
   // E5 §7 item 8: the same one-time code also redeems inside the E2EE relay channel, so the dialog can show a relay
   // link/QR whenever the relay is running (the fragment carries the code; the server never sees it in a URL).
   const relayOffer = relayPairingFor(code);
@@ -1661,10 +1756,13 @@ export async function handlePairStart(req, res, readBody) {
     pairUrl,
     pairIpUrl,
     lanIp,
-    lanHttpsUrl: lanIp ? `https://${lanIp}:${port}` : null,
-    lanCaUrl: lanIp ? `http://${lanIp}:${port}/ca.crt` : null,
-    lanDesktopInstallerUrl: installerHttpsUrl(lanIp, port),
-    lanAndroidApkUrl: apkHttpsUrl(lanIp, port),
+    lanCertCovered: lanCert.covered,
+    lanCertReason: lanCert.reason,
+    lanCertOldIp: lanCert.oldIp,
+    lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
+    lanCaUrl: lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
+    lanDesktopInstallerUrl: installerHttpsUrl(lanUsableIp, port),
+    lanAndroidApkUrl: apkHttpsUrl(lanUsableIp, port),
     lanPairUrl,
     lanQrSvg: lanPairUrl ? await qrSvg(lanPairUrl) : null,
     caHttpUrl: `http://${effectiveMeshnetIp}:${port}/ca.crt`,
@@ -1955,20 +2053,25 @@ export function handleDevices(req, res) {
   if (!ownerProof(req)) return sendJson(res, 403, { error: READ_ONLY_ERROR, readOnly: true }); // paired cookie or loopback token, never an agent
   const current = authenticate(req)?.id;
   const { port, meshnetIp, meshnetHost, lanIp } = netConfig();
+  const lanCert = lanCertCoverage(lanIp, meshnetIp);
+  const lanUsableIp = lanIp && lanCert.covered ? lanIp : null;
   sendJson(res, 200, {
     devices: list.map((d) => publicDevice(d, current)),
     caFingerprint: caFingerprint(),
     meshnetHost,
     meshnetIp,
     lanIp,
+    lanCertCovered: lanCert.covered,
+    lanCertReason: lanCert.reason,
+    lanCertOldIp: lanCert.oldIp,
     port,
     caHttpUrl: meshnetIp ? `http://${meshnetIp}:${port}/ca.crt` : null,
     desktopSetupHttpUrl: installerHttpsUrl(meshnetIp, port),
     androidApkHttpUrl: apkHttpsUrl(meshnetIp, port),
-    lanHttpsUrl: lanIp ? `https://${lanIp}:${port}` : null,
-    lanCaUrl: lanIp ? `http://${lanIp}:${port}/ca.crt` : null,
-    lanDesktopInstallerUrl: installerHttpsUrl(lanIp, port),
-    lanAndroidApkUrl: apkHttpsUrl(lanIp, port),
+    lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
+    lanCaUrl: lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
+    lanDesktopInstallerUrl: installerHttpsUrl(lanUsableIp, port),
+    lanAndroidApkUrl: apkHttpsUrl(lanUsableIp, port),
     androidApkAvailable: isAndroidApkBuilt(),
     ...artifactShaFields(downloadArtifactSha256s()), // sync: cached/sidecar hash now, else null + a background hash
   });

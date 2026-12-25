@@ -121,7 +121,7 @@ import { readRawBody, refuseBody } from "./request-body.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
 import { handleChatGrantAsk } from "./chat-grant.mjs";
-import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
+import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, lanCertCoverage, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
 import {
   appendVsLogEntry,
   authorizeBuddyRestartRequest,
@@ -3848,8 +3848,9 @@ export function handleDesktopUpdateJson(req, res, rootDir = REPO_ROOT) {
     return res.end();
   }
   const { port, meshnetIp, lanIp } = netConfig();
+  const lanUsableIp = lanIp && lanCertCoverage(lanIp, meshnetIp).covered ? lanIp : null;
   const reqHost = String(req.headers.host || "").split(":")[0];
-  const ip = reqHost && (reqHost === lanIp || reqHost === meshnetIp) ? reqHost : lanIp || meshnetIp || "127.0.0.1";
+  const ip = reqHost && (reqHost === lanUsableIp || reqHost === meshnetIp) ? reqHost : lanUsableIp || meshnetIp || "127.0.0.1";
   const version = readDesktopVersion(rootDir);
   const file = resolveDesktopInstallerPath(rootDir);
   const exists = existsSync(file);
