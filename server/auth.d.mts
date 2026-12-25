@@ -88,6 +88,7 @@ export function renewTls(
   },
 ): TlsInfo;
 export function getTls(): { key: Buffer; cert: Buffer; ca: Buffer };
+export function setLanTlsRefused(err: unknown): void;
 export function resetTlsCacheForTest(): void;
 export function lanCertCoverage(
   lanIp: string | null | undefined,

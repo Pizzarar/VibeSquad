@@ -1479,9 +1479,28 @@ const TLS_UNAVAILABLE_REASON = "HTTPS pairing isn't available on this PC right n
 
 let tlsCache;
 let tlsRefusedError = null;
+let tlsListenerRefusedError = null;
+
+function isTlsListenerRefused() {
+  return tlsListenerRefusedError !== null;
+}
 
 function isTlsRefused() {
-  return tlsRefusedError !== null;
+  return tlsListenerRefusedError !== null || tlsRefusedError !== null;
+}
+
+/**
+ * Called by server/serve.mjs applyLanListeners to record whether listener TLS setup failed or succeeded.
+ * A refusal recorded here stays in force until listener setup succeeds (getTls/ensureTls succeeding elsewhere
+ * must not clear it and cause links to be offered with no HTTPS listener running).
+ */
+export function setLanTlsRefused(err) {
+  if (err) {
+    tlsListenerRefusedError = err instanceof Error ? err : new Error(String(err));
+  } else {
+    tlsListenerRefusedError = null;
+    tlsRefusedError = null;
+  }
 }
 
 function safeCaFingerprint() {
@@ -1510,6 +1529,7 @@ export function getTls() {
 export function resetTlsCacheForTest() {
   tlsCache = undefined;
   tlsRefusedError = null;
+  tlsListenerRefusedError = null;
 }
 
 function readServerCertPem() {
@@ -1543,7 +1563,28 @@ function readStoredCaMode({ lanIp = "", meshnetHost = "", tlsRefused = false } =
       }
       return "unknown";
     }
-    if (tlsRefused) return "unknown";
+    if (tlsRefused) {
+      // Read-only check: when listener setup failed earlier but the files on disk are now a valid signed set,
+      // tell the owner to restart VibeSquad without claiming phones must pair again.
+      if (tlsListenerRefusedError !== null) {
+        try {
+          const caCert = readCaCert(crtFile, dir);
+          const leafPair = checkCertKeyPair(join(dir, "server.crt"), join(dir, "server.key"));
+          if (
+            caCert &&
+            leafPair.status === "ok" &&
+            isCertWithinValidity(caCert) &&
+            isCertWithinValidity(leafPair.cert) &&
+            certSignedByCa(leafPair.cert, caCert)
+          ) {
+            return "listener-down-files-ok";
+          }
+        } catch {
+          // Unreadable cert/leaf: stay conservative ("unknown").
+        }
+      }
+      return "unknown";
+    }
 
     const metaFile = join(dir, "meta.json");
     if (!existsSync(metaFile)) return "unknown";
@@ -1573,6 +1614,7 @@ function resolveLanCertAction({ covered, meshnetIp, lanIp = "", meshnetHost = ""
   if (!tlsRefused && (covered || meshnetIp)) return null;
   const mode = readStoredCaMode({ lanIp, meshnetHost, tlsRefused });
   if (mode === "ca-key-problem") return "ca-key-problem";
+  if (mode === "listener-down-files-ok") return "restart-listener";
   if (mode === "meshnet") return "turn-on-meshnet";
   if (mode === "lan-only-rotates") return "restart";
   return "unverified";
@@ -1598,6 +1640,11 @@ function buildLanCertNextStep({
     return hasRelay
       ? "Home Wi-Fi pairing isn't available right now. Restore ca.key from a backup, or run `vs tls renew` on this PC (phones will need to pair again). Use the relay link below for now."
       : "Home Wi-Fi pairing isn't available right now. Restore ca.key from a backup, or run `vs tls renew` on this PC (phones will need to pair again).";
+  }
+  if (action === "restart-listener") {
+    return hasRelay
+      ? "Restart VibeSquad on this PC to start direct pairing again. Use the relay link below for now."
+      : "Restart VibeSquad on this PC to start direct pairing again, then reopen this window.";
   }
   if (action === "turn-on-meshnet") {
     return hasRelay
@@ -2815,12 +2862,14 @@ export async function handlePairStart(req, res, readBody) {
   }
   const effectiveMeshnetIp = meshnetIp || DEFAULT_MESHNET_IP;
   let tls = null;
-  let tlsRefused = false;
-  try {
-    tls = getTls();
-  } catch (err) {
-    tlsRefused = true;
-    console.warn(`[vibesquad] TLS setup refused for pair/start: ${err?.message || "error"}`);
+  let tlsRefused = isTlsListenerRefused();
+  if (!tlsRefused) {
+    try {
+      tls = getTls();
+    } catch (err) {
+      tlsRefused = true;
+      console.warn(`[vibesquad] TLS setup refused for pair/start: ${err?.message || "error"}`);
+    }
   }
   const lanCert = tlsRefused
     ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
