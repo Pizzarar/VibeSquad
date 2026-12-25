@@ -34,6 +34,10 @@ const HTTP_TIMEOUT_MS = 10_000;
 // start scrolling once an edge comes within 4px of the dock/top edge, and land 6px clear so focus rings/borders stay unclipped.
 const CENTER_SCROLL_EDGE_TRIGGER_PX = 4;
 const CENTER_SCROLL_CLEARANCE_PX = 6;
+// Extra breathing room below the sticky card heading so focus rings stay clear when scrolled into view.
+const STICKY_HEAD_SCROLL_BUFFER_PX = 4;
+const USER_SCROLL_GESTURE_WINDOW_MS = 500;
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
 
 /** Finds the element that actually scrolls the phone pane controls (.pp-panel on wide, .pp-body on <= 680px). */
 export function getActivePhoneScroller(el: HTMLElement | null): HTMLElement | null {
@@ -323,6 +327,7 @@ export function PhoneDeployCard(props: {
   const startScrollCompletedRef = useRef<boolean>(false);
   const lastScrolledOutcomeKeyRef = useRef<string | null>(null);
   const userScrolledSinceStartRef = useRef<boolean>(false);
+  const lastUserScrollGestureAtRef = useRef<number>(0);
   const programmaticScrollUntilRef = useRef<number>(0);
   const programmaticCenterScrollUntilRef = useRef<number>(0);
   const cancelRestoreFocusRef = useRef<{ active: boolean; deviceId: string; btn: HTMLElement | null } | null>(null);
@@ -544,6 +549,7 @@ export function PhoneDeployCard(props: {
     startScrollCompletedRef.current = false;
     lastScrolledOutcomeKeyRef.current = null;
     userScrolledSinceStartRef.current = false;
+    lastUserScrollGestureAtRef.current = 0;
     programmaticScrollUntilRef.current = 0;
     programmaticCenterScrollUntilRef.current = 0;
     cancelFocusCleanupRef.current?.();
@@ -1006,6 +1012,20 @@ export function PhoneDeployCard(props: {
     const onTouchEnd = () => {
       touchStartedOnPicture = false;
     };
+    const onPointerDown = (ev: PointerEvent) => {
+      // Clicking/dragging a scrollbar track or thumb on the scroller itself counts as a user scroll gesture.
+      if (targets.includes(ev.target as HTMLElement)) {
+        lastUserScrollGestureAtRef.current = Date.now();
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (!SCROLL_KEYS.has(ev.key) || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const t = ev.target instanceof Element ? ev.target : null;
+      if (t && t.closest('input, textarea, select, [contenteditable="true"], [data-testid="phone-screen-frame"]')) {
+        return;
+      }
+      lastUserScrollGestureAtRef.current = Date.now();
+    };
     const prevScrollHeights = new Map<HTMLElement, number>();
     const prevClientHeights = new Map<HTMLElement, number>();
     const scrollHandlers = new Map<HTMLElement, () => void>();
@@ -1068,7 +1088,8 @@ export function PhoneDeployCard(props: {
         const prevCh = prevClientHeights.get(el) ?? ch;
         prevScrollHeights.set(el, sh);
         prevClientHeights.set(el, ch);
-        if (Date.now() <= until) return;
+        const recentUserGesture = Date.now() - lastUserScrollGestureAtRef.current <= USER_SCROLL_GESTURE_WINDOW_MS;
+        if (Date.now() <= until && !recentUserGesture) return;
         // Browser scroll-anchoring or container resize fires scroll when scrollHeight/clientHeight changes without user input.
         if (sh !== prevSh || ch !== prevCh) return;
         userScrolledSinceStartRef.current = true;
@@ -1079,12 +1100,15 @@ export function PhoneDeployCard(props: {
       el.addEventListener("touchmove", onTouchMove, { passive: true });
       el.addEventListener("touchend", onTouchEnd, { passive: true });
       el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+      el.addEventListener("pointerdown", onPointerDown, { passive: true });
       el.addEventListener("scroll", onScroll, { passive: true });
     }
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
       disposed = true;
       ro?.disconnect();
       mo?.disconnect();
+      document.removeEventListener("keydown", onKeyDown, true);
       for (const el of targets) {
         const onScroll = scrollHandlers.get(el);
         el.removeEventListener("wheel", onWheel);
@@ -1092,6 +1116,7 @@ export function PhoneDeployCard(props: {
         el.removeEventListener("touchmove", onTouchMove);
         el.removeEventListener("touchend", onTouchEnd);
         el.removeEventListener("touchcancel", onTouchEnd);
+        el.removeEventListener("pointerdown", onPointerDown);
         if (onScroll) el.removeEventListener("scroll", onScroll);
       }
     };
@@ -1147,7 +1172,7 @@ export function PhoneDeployCard(props: {
     const syncHeadHeight = () => {
       const h = head.getBoundingClientRect().height;
       if (h > 0) {
-        body.style.setProperty("--pp-deploy-head-h", `${Math.ceil(h + 4)}px`);
+        body.style.setProperty("--pp-deploy-head-h", `${Math.ceil(h + STICKY_HEAD_SCROLL_BUFFER_PX)}px`);
       }
     };
     syncHeadHeight();
@@ -1927,12 +1952,12 @@ export function PhoneDeployCard(props: {
               )}
             </div>
             {(job?.ref || (isStarting ? pendingRef : null) || cancelDisabledReason) && (
-              <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: "2px 8px", minWidth: 0 }}>
                 <div
                   className="pp-deploy-branch-meta"
                   data-testid="phone-deploy-job-branch"
                   title={job?.ref || pendingRef || undefined}
-                  style={{ minWidth: 0, flex: "1 1 auto" }}
+                  style={{ minWidth: 0, maxWidth: "100%", flex: "1 1 auto" }}
                 >
                   {job?.ref || pendingRef}
                 </div>
@@ -1943,10 +1968,12 @@ export function PhoneDeployCard(props: {
                     data-testid="phone-deploy-cancel-reason"
                     style={{
                       flex: "0 0 auto",
+                      maxWidth: "100%",
+                      marginLeft: "auto",
                       fontSize: 11.5,
                       lineHeight: "16px",
                       color: "var(--pp-tx2)",
-                      whiteSpace: "nowrap",
+                      whiteSpace: "normal",
                     }}
                   >
                     {cancelDisabledReason}

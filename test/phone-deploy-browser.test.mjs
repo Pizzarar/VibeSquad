@@ -2115,8 +2115,27 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
           { label: "900x420", vp: { width: 900, height: 420 }, paneW: null },
         ];
 
+        const waitFramesLocal = (count = 2) =>
+          page.evaluate(
+            (n) =>
+              new Promise((resolve) => {
+                let left = n;
+                const step = () => {
+                  if (--left <= 0) resolve();
+                  else requestAnimationFrame(step);
+                };
+                requestAnimationFrame(step);
+              }),
+            count,
+          );
+
         for (const { label, vp, paneW } of viewports) {
           await page.setViewportSize(vp);
+          await page.waitForFunction(
+            ({ width, height }) => window.innerWidth === width && window.innerHeight === height,
+            vp,
+            { timeout: 5_000 },
+          );
           await page.evaluate((w) => {
             const el = document.querySelector('[data-testid="phone-pane"]');
             if (!el) return;
@@ -2127,7 +2146,7 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
             if (body) body.scrollTop = 0;
             if (panel) panel.scrollTop = 0;
           }, paneW);
-          await page.waitForTimeout(120);
+          await waitFramesLocal(2);
 
           const checkFocusedVisible = async (direction) => {
             const step = await page.evaluate(() => {
@@ -2200,7 +2219,7 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
           const forwardSeen = [];
           for (let i = 0; i < totalControls + 2; i++) {
             await page.keyboard.press("Tab");
-            await page.waitForTimeout(25);
+            await waitFramesLocal(2);
             const id = await checkFocusedVisible("Tab");
             if (!id) break;
             forwardSeen.push(id);
@@ -2222,13 +2241,13 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
             );
             controls[controls.length - 1]?.focus();
           });
-          await page.waitForTimeout(40);
+          await waitFramesLocal(2);
           const backwardSeen = [];
           const lastCheck = await checkFocusedVisible("Shift+Tab");
           if (lastCheck) backwardSeen.push(lastCheck);
           for (let i = 0; i < totalControls + 2; i++) {
             await page.keyboard.press("Shift+Tab");
-            await page.waitForTimeout(25);
+            await waitFramesLocal(2);
             const id = await checkFocusedVisible("Shift+Tab");
             if (!id) break;
             backwardSeen.push(id);
@@ -2245,7 +2264,9 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
           }
         });
         await page.setViewportSize({ width: 1085, height: 520 });
-        await page.waitForTimeout(150);
+        await page.waitForFunction(() => window.innerWidth === 1085 && window.innerHeight === 520, null, { timeout: 5_000 });
+        await page.waitForFunction(() => Boolean(document.querySelector('[data-testid="phone-panel-scroll-cue"]')), null, { timeout: 5_000 });
+        await waitFramesLocal(2);
 
         const assertCueVisibleAt1085 = async (stateLabel) => {
           const res = await page.evaluate(() => {
@@ -2297,7 +2318,16 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
           null,
           { timeout: 10_000 },
         );
-        await page.waitForTimeout(200);
+        await page.waitForFunction(
+          () => {
+            const p = document.querySelector('[data-testid="phone-panel"]');
+            const c = document.querySelector('[data-testid="phone-panel-scroll-cue"]');
+            return Boolean(p && c && p.scrollHeight - p.clientHeight - p.scrollTop > 8);
+          },
+          null,
+          { timeout: 5_000 },
+        );
+        await waitFramesLocal(2);
         await assertCueVisibleAt1085("done");
 
         // 3. Optional light & dark screenshots at 390x844, 900x420, and 1085x520.
@@ -2312,6 +2342,11 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
             await page.evaluate((th) => document.documentElement.setAttribute("data-theme", th), theme);
             for (const spec of shotSpecs) {
               await page.setViewportSize(spec.vp);
+              await page.waitForFunction(
+                ({ width, height }) => window.innerWidth === width && window.innerHeight === height,
+                spec.vp,
+                { timeout: 5_000 },
+              );
               await page.evaluate((w) => {
                 const el = document.querySelector('[data-testid="phone-pane"]');
                 if (!el) return;
@@ -2322,7 +2357,7 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
                 if (body) body.scrollTop = 0;
                 if (panel) panel.scrollTop = 0;
               }, spec.paneW);
-              await page.waitForTimeout(150);
+              await waitFramesLocal(2);
               if (spec.tag === "390x844") {
                 // Focus the branch input via Shift+Tab from below so the pinned heading + focus clearance show clearly.
                 await page.evaluate(() => {
@@ -2335,7 +2370,12 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
                 });
                 await page.keyboard.press("Shift+Tab");
                 await pane.getByTestId("phone-deploy-start-btn").focus();
-                await page.waitForTimeout(100);
+                await page.waitForFunction(
+                  () => document.activeElement?.getAttribute("data-testid") === "phone-deploy-start-btn",
+                  null,
+                  { timeout: 5_000 },
+                );
+                await waitFramesLocal(2);
               }
               await page.screenshot({
                 path: path.join(shotDir, `phone-scroll-${spec.tag}-${theme}.png`),
@@ -3924,7 +3964,7 @@ test("idea-3706 (2): after Cancel, live region stays quiet when focus moves to r
         );
         await page.unroute("**/__vibesquad/device/*/deploy/cancel", doneRaceRoute);
         releaseBuildResolve();
-        // Wait for Case C's server-side job (never actually cancelled because doneRaceRoute intercepted) to finish.
+        // Wait for Case C's server-side job (which doneRaceRoute forwarded to cancel via route.fetch()) to finish.
         await page.evaluate(async () => {
           for (let i = 0; i < 100; i++) {
             const res = await fetch("/__vibesquad/device/dev_fakeemulator01/deploy", { credentials: "same-origin", cache: "no-store" });
