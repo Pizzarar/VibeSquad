@@ -70,6 +70,34 @@ test("vs.shell defaults to classic on desktop, v2 on phones, saves explicit clas
   storage.set(SHELL_KEY, "v2");
   assert.equal(readShell(), "v2");
 
+  // Phone with saved vs.skin="off" and no saved vs.shell falls back to "classic"; explicit vs.shell="v2" still wins.
+  storage.clear();
+  storage.set("vs.skin", "off");
+  assert.equal(readShell(), "classic");
+  storage.set(SHELL_KEY, "v2");
+  assert.equal(readShell(), "v2");
+  storage.delete(SHELL_KEY);
+  storage.set("vs.skin", "final-mock");
+  assert.equal(readShell(), "v2");
+  storage.clear();
+  assert.equal(readShell(), "v2");
+
+  // Desktop stays "classic" when vs.shell is unset regardless of vs.skin, and honors explicit vs.shell="v2".
+  Object.defineProperty(globalThis, "window", { configurable: true, writable: true, value: { innerWidth: 1440, dispatchEvent: event => calls.events.push(event.type) } });
+  Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: { userAgent: "Mozilla/5.0 (X11; Linux x86_64)" } });
+  storage.clear();
+  assert.equal(readShell(), "classic");
+  storage.set("vs.skin", "off");
+  assert.equal(readShell(), "classic");
+  storage.set("vs.skin", "final-mock");
+  assert.equal(readShell(), "classic");
+  storage.set(SHELL_KEY, "v2");
+  assert.equal(readShell(), "v2");
+
+  // Restore phone viewport for the blocked-storage check below.
+  Object.defineProperty(globalThis, "window", { configurable: true, writable: true, value: { innerWidth: 390, dispatchEvent: event => calls.events.push(event.type) } });
+  Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: { userAgent: "Mozilla/5.0 (Linux; Android 15)" } });
+
   // Unreadable / throwing storage counts as unset (v2 on phone) and in-tab writes still work until another tab writes.
   const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", {

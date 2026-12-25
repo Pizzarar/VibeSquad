@@ -162,7 +162,7 @@ export async function triggerBrainstormRestart(opts: {
 }
 
 /** `chatOnly` (sky-gods zones): messages + composer only. The right dock (Changes/Files/Terminal) is never rendered, never read from or written to the shared `vs.right-dock.open` key, and `vs:open-right-dock` is ignored. */
-type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; phoneChat?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; compactTarget?: string; composerPrompts?: ReactNode; decisionFocus?: { id: string }; /** The host lists this chat's open decisions elsewhere (the cockpit rail's Needs you): no Decisions block in the chat. */ decisionsInRail?: boolean; onChatDecisions?: (agentId: string, decisions: ChatDecisionState[]) => void };
+type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; phoneChat?: boolean; pinDecisions?: boolean; noContextPanel?: boolean; compactOverlordChat?: boolean; compactTarget?: string; composerPrompts?: ReactNode; decisionFocus?: { id: string }; /** The host lists this chat's open decisions elsewhere (the cockpit rail's Needs you): no Decisions block in the chat. */ decisionsInRail?: boolean; onChatDecisions?: (agentId: string, decisions: ChatDecisionState[]) => void; openCouncil?: boolean; onCouncilOpened?: () => void };
 
 /** Provider switches staged but not yet sent, per agent id (survives AgentDrawer unmount/remount). */
 export const stagedSwitchByAgent = new Map<string, ProviderSwitchTarget>();
@@ -192,7 +192,7 @@ function moveStillHeldImages(fromId: string, toId: string, sentImages: DraftImag
   for (const i of toMove) removeImage(fromKey, i.id);
 }
 
-export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, phoneChat = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, compactTarget, composerPrompts, decisionFocus, decisionsInRail = false, onChatDecisions }: DrawerProps) {
+export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccessor, active = true, chatOnly = false, phoneChat = false, pinDecisions = false, noContextPanel = false, compactOverlordChat, compactTarget, composerPrompts, decisionFocus, decisionsInRail = false, onChatDecisions, openCouncil = false, onCouncilOpened }: DrawerProps) {
   useTeams();
   const labels = (agent.labels ?? {}) as Record<string, string>;
   const prov = providerSpec(agent.provider);
@@ -276,6 +276,11 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   // Conference B2: only the Squad's RiffBot (hub lane brainstorm) can ask a guest model; the server re-checks.
   const isRiffBot = bustRoleForAgent(agent) === "riffbot";
   const [councilOpen, setCouncilOpen] = useState(false);
+  useEffect(() => {
+    if (!isRiffBot || !openCouncil || !loaded) return;
+    setCouncilOpen(true);
+    onCouncilOpened?.();
+  }, [isRiffBot, openCouncil, loaded, onCouncilOpened]);
   const guestAsks = useCouncilAsks(agent.id, isRiffBot);
   const [dockOpen, setDockOpen] = useState(() => !chatOnly && localStorage.getItem("vs.right-dock.open") === "true");
 

@@ -231,10 +231,14 @@ test("Phone One Chat Shift+Tab sends only one mode-change request", { skip: unav
     await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-overlord`);
     await page.getByTestId("phone-cockpit").waitFor({ timeout: 10_000 });
     const chatTab = page.locator("#shell-v2-phone-tab-chat");
-    if (await chatTab.count()) await chatTab.click();
-    const overlordTab = page.getByRole("tab", { name: "Overlord" });
-    await overlordTab.waitFor({ timeout: 10_000 });
-    await overlordTab.click();
+    if (await chatTab.count()) {
+      await chatTab.click();
+    } else {
+      const overlordTab = page.getByRole("tab", { name: "Overlord" });
+      await overlordTab.waitFor({ timeout: 10_000 });
+      await overlordTab.click();
+    }
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
 
     await page.getByTestId("boring-composer-attach-btn").waitFor({ timeout: 10_000 });
     await page.keyboard.press("Shift+Tab");
