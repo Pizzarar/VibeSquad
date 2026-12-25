@@ -25,6 +25,7 @@ import {
   formatDeviceLabel,
   formatEndedReason,
   formatPracticeElapsed,
+  formatPracticeError,
   formatServerError,
   isValidDeviceId,
   mapClientPointToNormalized,
@@ -56,6 +57,8 @@ import "./phone-pane.css";
 
 const HTTP_TIMEOUT_MS = 10_000;
 const PING_INTERVAL_MS = 20_000;
+const PANEL_SCROLL_CUE_THRESHOLD_PX = 8;
+const OVERLAY_SCROLL_CUE_THRESHOLD_PX = 4;
 
 async function deviceFetch(
   path: string,
@@ -152,7 +155,28 @@ function guidanceForPhase(phase: PanePhase): { title: string; lead?: string; ste
   }
 }
 
+function useShortWindow(maxHeightPx = 520): boolean {
+  const [matches, setMatches] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    return window.matchMedia(`(max-height: ${maxHeightPx}px)`).matches;
+  });
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia(`(max-height: ${maxHeightPx}px)`);
+    const update = () => setMatches(mql.matches);
+    update();
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", update);
+      return () => mql.removeEventListener("change", update);
+    }
+    mql.addListener(update);
+    return () => mql.removeListener(update);
+  }, [maxHeightPx]);
+  return matches;
+}
+
 export function PhonePane(props: { project?: string; screenId?: string; artifactId?: string }) {
+  const isShortWindow = useShortWindow(520);
   const codecsSupport = useMemo(
     () =>
       checkWebCodecsSupport({
@@ -183,7 +207,11 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [reconnectAttempt, setReconnectAttempt] = useState<number>(0);
   const [scrollCueMode, setScrollCueMode] = useState<"none" | "panel" | "body">("none");
+  const [guideScrollable, setGuideScrollable] = useState<boolean>(false);
+  const [bodyScrollable, setBodyScrollable] = useState<boolean>(false);
   const [overlayHasMore, setOverlayHasMore] = useState<boolean>(false);
+  const [overlayScrollable, setOverlayScrollable] = useState<boolean>(false);
+  const [hasContentBelow, setHasContentBelow] = useState<boolean>(false);
   const [deploySummary, setDeploySummary] = useState<DeployTopSummary | null>(null);
   const [deployScrollTick, setDeployScrollTick] = useState<number>(0);
   const [practice, setPractice] = useState<PracticePhoneStatus | null>(null);
@@ -197,9 +225,20 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const screenRef = useRef<HTMLDivElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const overlayTitleRef = useRef<HTMLParagraphElement | null>(null);
+  const practiceStartBtnRef = useRef<HTMLButtonElement | null>(null);
+  const practiceStopBtnRef = useRef<HTMLButtonElement | null>(null);
+  const connectBtnRef = useRef<HTMLButtonElement | null>(null);
+  const disconnectBtnRef = useRef<HTMLButtonElement | null>(null);
   const leaveFocusRef = useRef<HTMLButtonElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
+  const practiceFocusIntentRef = useRef<{
+    kind: "start" | "stop" | "connect" | "disconnect";
+    active: boolean;
+    pressedEl: HTMLElement | null;
+  } | null>(null);
+  const practiceFocusCleanupRef = useRef<(() => void) | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
@@ -712,8 +751,51 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     }
   }, [codecsSupport.supported, connectToDevice, fetchPracticeStatus, hasActiveStream, selectedId]);
 
+  const clearFocusIntent = useCallback(() => {
+    practiceFocusCleanupRef.current?.();
+    practiceFocusCleanupRef.current = null;
+    practiceFocusIntentRef.current = null;
+  }, []);
+
+  const beginFocusIntent = useCallback((
+    kind: "start" | "stop" | "connect" | "disconnect",
+    pressedEl: HTMLElement | null,
+  ) => {
+    clearFocusIntent();
+    const activeEl = document.activeElement;
+    const eligible =
+      !activeEl ||
+      activeEl === document.body ||
+      activeEl === document.documentElement ||
+      activeEl === pressedEl;
+    if (!eligible) return;
+    const intent = { kind, active: true, pressedEl };
+    practiceFocusIntentRef.current = intent;
+    const onFocusIn = (ev: FocusEvent) => {
+      if (ev.target !== intent.pressedEl && ev.target !== overlayTitleRef.current) {
+        intent.active = false;
+      }
+    };
+    const onPointerDown = (ev: PointerEvent) => {
+      if (!(ev.target instanceof Node) || !intent.pressedEl?.contains(ev.target)) {
+        intent.active = false;
+      }
+    };
+    document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    const cleanup = () => {
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      if (practiceFocusCleanupRef.current === cleanup) {
+        practiceFocusCleanupRef.current = null;
+      }
+    };
+    practiceFocusCleanupRef.current = cleanup;
+  }, [clearFocusIntent]);
+
   const handleStartPractice = useCallback(async () => {
     if (practiceBusyAction) return;
+    beginFocusIntent("start", practiceStartBtnRef.current);
     setPracticeBusyAction("start");
     setPracticeActionError(null);
     setErrorNotice(null);
@@ -733,10 +815,11 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     } finally {
       if (!unmountedRef.current) setPracticeBusyAction(null);
     }
-  }, [applyPracticeStatus, practiceBusyAction]);
+  }, [applyPracticeStatus, beginFocusIntent, practiceBusyAction]);
 
   const handleStopPractice = useCallback(async () => {
     if (practiceBusyAction) return;
+    beginFocusIntent("stop", practiceStopBtnRef.current);
     setPracticeBusyAction("stop");
     if (practiceStoppingBaselineRef.current === null) {
       practiceStoppingBaselineRef.current = Date.now();
@@ -758,16 +841,16 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
         void loadDevices({ autoConnect: false });
         return;
       }
-      const msg = sanitizePlainText(resp.body?.error, 240) || "The practice phone couldn't be confirmed stopped yet. Press Stop to try again.";
+      const msg = sanitizePlainText(resp.body?.error, 240) || "The practice phone couldn't be confirmed stopped yet. Press Stop practice phone to try again.";
       setPracticeActionError(msg);
     } catch {
       if (!unmountedRef.current) {
-        setPracticeActionError("Couldn't reach the server to stop the practice phone. Press Stop to try again.");
+        setPracticeActionError("Couldn't reach the server to stop the practice phone. Press Stop practice phone to try again.");
       }
     } finally {
       if (!unmountedRef.current) setPracticeBusyAction(null);
     }
-  }, [applyPracticeStatus, closeActiveConnection, loadDevices, practiceBusyAction]);
+  }, [applyPracticeStatus, beginFocusIntent, closeActiveConnection, loadDevices, practiceBusyAction]);
 
   // Poll /practice while starting or stopping, and auto-connect once ready without a reload.
   useEffect(() => {
@@ -834,6 +917,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     return () => {
       unmountedRef.current = true;
       connectSeqRef.current++;
+      clearFocusIntent();
       closeActiveConnection(true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -854,6 +938,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   }, [releaseAllPointers]);
 
   const handleDisconnect = useCallback(() => {
+    beginFocusIntent("disconnect", disconnectBtnRef.current);
     userDisconnectedRef.current = true;
     connectSeqRef.current++;
     closeActiveConnection(true);
@@ -862,7 +947,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     setControllerState({ held: false, you: false });
     setPhase("ended");
     setStatusMessage("Press Connect to start streaming again.");
-  }, [closeActiveConnection]);
+  }, [beginFocusIntent, closeActiveConnection]);
 
   const handleReset = useCallback(async () => {
     if (!isValidDeviceId(selectedId) || resetting) return;
@@ -1051,6 +1136,10 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const isLandscape = videoSize !== null && videoSize.width > videoSize.height;
   const onlineDevices = devices.filter((d) => d.state === "device");
   const activeDevice = devices.find((d) => d.id === selectedId) ?? null;
+  const selectedOnlineDevice = onlineDevices.find((d) => d.id === selectedId) ?? null;
+  const selectedDeviceLabel = selectedOnlineDevice
+    ? formatDeviceLabel(selectedOnlineDevice, streamName)
+    : "No online device";
   const practiceElapsedMs = practice?.state === "starting" && practiceBaselineRef.current
     ? practiceBaselineRef.current.elapsedMs + Math.max(0, practiceClockMs - practiceBaselineRef.current.at)
     : (practice?.elapsedMs ?? 0);
@@ -1060,22 +1149,29 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     ? Math.max(0, practiceClockMs - practiceStoppingBaselineRef.current)
     : 0;
   const showPracticeStart = shouldShowPracticeStart(practice, onlineDevices.length, phase);
-  const showPracticeStopInOverlay =
+  const canRenderPracticeStart = showPracticeStart && !practiceStarting && !practiceStopping;
+  const showPracticeStartInHeader = isShortWindow && canRenderPracticeStart;
+  const showPracticeStartInOverlay = !isShortWindow && canRenderPracticeStart;
+  const overlayNeedsStop =
     !isStreaming &&
     practice !== null &&
     ((practice.state === "stop_failed" && practice.canStop) ||
       ((practice.canStop || practice.state === "stopping") && !isValidDeviceId(selectedId)));
+  const showPracticeStopInOverlay = !isShortWindow && overlayNeedsStop;
   const showPracticeStopInHeader =
-    !showPracticeStopInOverlay &&
-    shouldShowPracticeStop(practice, selectedId) &&
-    isValidDeviceId(selectedId);
+    (isShortWindow && overlayNeedsStop) ||
+    (!overlayNeedsStop && shouldShowPracticeStop(practice, selectedId) && isValidDeviceId(selectedId));
+  const headerStopLabel = overlayNeedsStop
+    ? (practiceStopping ? "Stopping…" : "Stop practice phone")
+    : (practiceStopping ? "Stopping…" : "Stop phone");
   const showPracticeCard =
     shouldShowPracticeStop(practice, selectedId) && isValidDeviceId(selectedId);
-  const practiceOverlayError =
+  const rawPracticeOverlayError =
     practiceActionError ||
     (practice && (practice.state === "failed" || practice.state === "stop_failed" || practice.lastEvent === "exited")
       ? practice.error
       : null);
+  const practiceOverlayError = rawPracticeOverlayError ? formatPracticeError(rawPracticeOverlayError) : null;
   const practiceNotSetUp = phase === "no_device" && practice !== null && !practice.configured;
 
   let overlayTitle = pill.text;
@@ -1119,21 +1215,33 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     const bodyEl = bodyRef.current;
     if (!panelEl && !bodyEl) {
       setScrollCueMode("none");
+      setGuideScrollable(false);
+      setBodyScrollable(false);
       return;
     }
+    const isScrollableY = (el: HTMLElement | null): el is HTMLElement => {
+      if (!el || el.clientHeight <= 0) return false;
+      const ov = window.getComputedStyle(el).overflowY;
+      return ov === "auto" || ov === "scroll";
+    };
     const update = () => {
-      let scroller = getActivePhoneScroller(panelEl ?? bodyEl);
-      if (panelEl && !isStreaming) {
-        const ps = window.getComputedStyle(panelEl);
-        if ((ps.overflowY === "auto" || ps.overflowY === "scroll") && panelEl.clientHeight > 0) {
-          scroller = panelEl;
-        }
+      let scroller: HTMLElement | null = getActivePhoneScroller(panelEl ?? bodyEl);
+      if (panelEl && !isStreaming && isScrollableY(panelEl)) {
+        scroller = panelEl;
+      }
+      if (!isScrollableY(scroller)) {
+        scroller = null;
       }
       if (!scroller) {
         setScrollCueMode("none");
+        setGuideScrollable(false);
+        setBodyScrollable(false);
         return;
       }
-      const hasMore = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 8;
+      const overflows = scroller.scrollHeight - scroller.clientHeight > 1;
+      setGuideScrollable(!isStreaming && scroller === panelEl && overflows);
+      setBodyScrollable(!isStreaming && scroller === bodyEl && overflows);
+      const hasMore = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > PANEL_SCROLL_CUE_THRESHOLD_PX;
       if (!hasMore) {
         setScrollCueMode("none");
       } else {
@@ -1145,9 +1253,38 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     bodyEl?.addEventListener("scroll", update, { passive: true });
     window.addEventListener("resize", update);
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
-    if (panelEl) ro?.observe(panelEl);
-    if (bodyEl) ro?.observe(bodyEl);
-    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(update) : null;
+    const observed = new Set<Element>();
+    const observeEl = (node: Element | null) => {
+      if (!ro || !node || observed.has(node)) return;
+      observed.add(node);
+      ro.observe(node);
+    };
+    observeEl(panelEl);
+    observeEl(bodyEl);
+    if (panelEl) {
+      for (const child of panelEl.children) observeEl(child);
+    }
+    if (bodyEl) {
+      for (const child of bodyEl.children) observeEl(child);
+    }
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver((records) => {
+            for (const rec of records) {
+              for (const added of rec.addedNodes) {
+                if (added instanceof Element && added.parentElement === panelEl) {
+                  observeEl(added);
+                }
+              }
+              for (const removed of rec.removedNodes) {
+                if (removed instanceof Element && observed.delete(removed)) {
+                  ro?.unobserve(removed);
+                }
+              }
+            }
+            update();
+          })
+        : null;
     if (panelEl) mo?.observe(panelEl, { childList: true, subtree: true, attributes: true });
     return () => {
       panelEl?.removeEventListener("scroll", update);
@@ -1156,33 +1293,250 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
       ro?.disconnect();
       mo?.disconnect();
     };
-  }, [isStreaming, canControl, selectedId, phase]);
+  }, [isStreaming, canControl, selectedId, phase, practice?.state, showPracticeCard]);
 
   // Track whether the non-live state overlay overflows so short windows always show a scroll cue until the bottom is reached.
   useEffect(() => {
     if (isStreaming) {
       setOverlayHasMore(false);
+      setOverlayScrollable(false);
       return;
     }
     const ovEl = overlayRef.current;
     if (!ovEl) {
       setOverlayHasMore(false);
+      setOverlayScrollable(false);
       return;
     }
     const update = () => {
-      setOverlayHasMore(ovEl.scrollHeight - ovEl.clientHeight - ovEl.scrollTop > 4);
+      setOverlayScrollable(ovEl.scrollHeight - ovEl.clientHeight > 1);
+      setOverlayHasMore(ovEl.scrollHeight - ovEl.clientHeight - ovEl.scrollTop > OVERLAY_SCROLL_CUE_THRESHOLD_PX);
     };
     update();
     ovEl.addEventListener("scroll", update, { passive: true });
     window.addEventListener("resize", update);
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
     ro?.observe(ovEl);
+    for (const child of ovEl.children) ro?.observe(child);
     return () => {
       ovEl.removeEventListener("scroll", update);
       window.removeEventListener("resize", update);
       ro?.disconnect();
     };
-  }, [isStreaming, phase, statusMessage]);
+  }, [isStreaming, phase, statusMessage, practice?.state, overlayLiveMessage]);
+
+  // Track whether anything below the header bar is genuinely out of view (clipped by container/viewport or scrollable overflow).
+  useEffect(() => {
+    const bodyEl = bodyRef.current;
+    const panelEl = panelRef.current;
+    const ovEl = overlayRef.current;
+    const centerEl = bodyEl?.closest(".shell-v2-cockpit-center") as HTMLElement | null;
+    if (!bodyEl) {
+      setHasContentBelow(false);
+      return;
+    }
+    const update = () => {
+      if (scrollCueMode !== "none" || (!isStreaming && overlayHasMore)) {
+        setHasContentBelow(true);
+        return;
+      }
+      let clipBottom = window.innerHeight;
+      let cur: HTMLElement | null = bodyEl.parentElement;
+      while (cur) {
+        const ov = window.getComputedStyle(cur).overflowY;
+        if (ov === "hidden" || ov === "clip" || ov === "auto" || ov === "scroll") {
+          clipBottom = Math.min(clipBottom, cur.getBoundingClientRect().bottom);
+        }
+        cur = cur.parentElement;
+      }
+      const bodyRect = bodyEl.getBoundingClientRect();
+      const bodyOverflowBelow = bodyEl.scrollHeight - bodyEl.clientHeight - bodyEl.scrollTop > PANEL_SCROLL_CUE_THRESHOLD_PX;
+      const bodyClippedBelow = bodyEl.scrollHeight > 4 && bodyRect.bottom > clipBottom + 4;
+      const overlayClippedBelow = Boolean(!isStreaming && ovEl && ovEl.scrollHeight > 4 && ovEl.getBoundingClientRect().bottom > clipBottom + 4);
+      setHasContentBelow(bodyOverflowBelow || bodyClippedBelow || overlayClippedBelow);
+    };
+    update();
+    window.addEventListener("resize", update);
+    bodyEl.addEventListener("scroll", update, { passive: true });
+    panelEl?.addEventListener("scroll", update, { passive: true });
+    ovEl?.addEventListener("scroll", update, { passive: true });
+    centerEl?.addEventListener("scroll", update, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+    ro?.observe(bodyEl);
+    if (panelEl) ro?.observe(panelEl);
+    if (ovEl) ro?.observe(ovEl);
+    if (centerEl) ro?.observe(centerEl);
+    return () => {
+      window.removeEventListener("resize", update);
+      bodyEl.removeEventListener("scroll", update);
+      panelEl?.removeEventListener("scroll", update);
+      ovEl?.removeEventListener("scroll", update);
+      centerEl?.removeEventListener("scroll", update);
+      ro?.disconnect();
+    };
+  }, [isShortWindow, isStreaming, phase, selectedId, practice?.state, scrollCueMode, overlayHasMore, deploySummary, statusMessage, overlayLiveMessage]);
+
+  // Keep focus on the replacement control after Start/Stop/Connect/Disconnect unless the user moved focus elsewhere.
+  // End the intent immediately whenever its action settles in any state that isn't its in-flight progress or success.
+  useEffect(() => {
+    const intent = practiceFocusIntentRef.current;
+    if (!intent) return;
+    if (!intent.active) {
+      clearFocusIntent();
+      return;
+    }
+    const cur = document.activeElement;
+    const focusUnclaimed =
+      !cur ||
+      cur === document.body ||
+      cur === document.documentElement ||
+      !cur.isConnected ||
+      cur === intent.pressedEl ||
+      cur === overlayTitleRef.current;
+    if (!focusUnclaimed) {
+      clearFocusIntent();
+      return;
+    }
+
+    const focusEl = (el: HTMLElement | null) => {
+      if (!el || el.hasAttribute("disabled")) return false;
+      el.focus({ preventScroll: true });
+      return document.activeElement === el;
+    };
+
+    if (intent.kind === "start") {
+      if (isStreaming && showPracticeStopInHeader && !practiceStarting && !practiceStopping) {
+        focusEl(practiceStopBtnRef.current);
+        clearFocusIntent();
+        return;
+      }
+      const inFlight =
+        practiceBusyAction === "start" ||
+        practiceStarting ||
+        (practice?.state === "running" && (phase === "loading" || phase === "connecting"));
+      if (inFlight) {
+        if (
+          (practiceStarting || practice?.state === "running") &&
+          !isStreaming &&
+          overlayTitleRef.current &&
+          cur !== overlayTitleRef.current
+        ) {
+          overlayTitleRef.current.focus({ preventScroll: true });
+        }
+        return;
+      }
+      // Settled without streaming: hand focus to the visible retry/start button if one exists, then end intent.
+      if (overlayNeedsStop && (showPracticeStopInOverlay || showPracticeStopInHeader)) {
+        focusEl(practiceStopBtnRef.current);
+      } else if (showPracticeStartInHeader || showPracticeStartInOverlay) {
+        focusEl(practiceStartBtnRef.current);
+      }
+      clearFocusIntent();
+      return;
+    }
+
+    if (intent.kind === "stop") {
+      if (showPracticeStart && !practiceStopping && !practiceStarting) {
+        focusEl(practiceStartBtnRef.current);
+        clearFocusIntent();
+        return;
+      }
+      const inFlight =
+        practiceBusyAction === "stop" ||
+        practiceStopping ||
+        (practice?.state === "idle" && phase === "loading");
+      if (inFlight) {
+        if (practiceStopping && !isStreaming && overlayTitleRef.current && cur !== overlayTitleRef.current) {
+          overlayTitleRef.current.focus({ preventScroll: true });
+        }
+        return;
+      }
+      // Settled without returning to idle start: hand focus to visible retry Stop if present, then end intent.
+      if (overlayNeedsStop && (showPracticeStopInOverlay || showPracticeStopInHeader)) {
+        focusEl(practiceStopBtnRef.current);
+      }
+      clearFocusIntent();
+      return;
+    }
+
+    if (intent.kind === "connect") {
+      if (isStreaming) {
+        focusEl(disconnectBtnRef.current);
+        clearFocusIntent();
+        return;
+      }
+      if (phase !== "connecting") {
+        clearFocusIntent();
+      }
+      return;
+    }
+
+    if (intent.kind === "disconnect") {
+      if (phase === "ended") {
+        focusEl(connectBtnRef.current);
+      }
+      clearFocusIntent();
+    }
+  }, [
+    clearFocusIntent,
+    isStreaming,
+    overlayNeedsStop,
+    phase,
+    practice?.state,
+    practiceActionError,
+    practiceBusyAction,
+    practiceStarting,
+    practiceStopping,
+    showPracticeStart,
+    showPracticeStartInHeader,
+    showPracticeStartInOverlay,
+    showPracticeStopInHeader,
+    showPracticeStopInOverlay,
+  ]);
+
+  // One-line header status chip for short windows (e.g. 900x420) where controls or details sit below the fold.
+  const headerStatusChip: { text: string; tone: "idle" | "warn" | "err"; title?: string } | null = (() => {
+    if (practiceStarting) {
+      return { text: `Starting phone (${formatPracticeElapsed(practiceElapsedMs)})`, tone: "idle" };
+    }
+    if (practiceStopping) {
+      return { text: `Stopping phone (${formatPracticeElapsed(practiceStoppingElapsedMs)})`, tone: "warn" };
+    }
+    if (practice?.state === "stop_failed" && practice?.lastEvent === "exited") {
+      return {
+        text: "Exited · stop failed",
+        tone: "err",
+        title: practiceOverlayError || undefined,
+      };
+    }
+    if (practice?.state === "stop_failed") {
+      return {
+        text: hasContentBelow ? "Stop failed · below" : "Stop failed",
+        tone: "err",
+        title: practiceOverlayError || undefined,
+      };
+    }
+    if (practice?.lastEvent === "exited" && phase === "no_device") {
+      return {
+        text: hasContentBelow ? "Phone exited · below" : "Phone exited",
+        tone: "warn",
+        title: practiceOverlayError || undefined,
+      };
+    }
+    if (!hasContentBelow) {
+      return null;
+    }
+    if (isStreaming && !deploySummary) {
+      return { text: "Controls below ↓", tone: "idle" };
+    }
+    if (!isStreaming && isValidDeviceId(selectedId)) {
+      return { text: "More below ↓", tone: "idle" };
+    }
+    if (!isStreaming) {
+      return { text: "Details below ↓", tone: "idle" };
+    }
+    return null;
+  })();
 
   const controllerLabel = !isStreaming
     ? "Not connected"
@@ -1206,6 +1560,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
           id="pp-device-select"
           className="pp-select"
           data-testid="phone-device-select"
+          title={selectedDeviceLabel}
           value={selectedId}
           disabled={phase === "unsupported" || phase === "loading" || onlineDevices.length === 0}
           onChange={(e) => handleSelectDevice(e.target.value)}
@@ -1232,6 +1587,15 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
         )}
 
         <div className="pp-bar-actions">
+          {headerStatusChip && (
+            <span
+              className={`pp-header-chip is-${headerStatusChip.tone}`}
+              data-testid="phone-header-status-chip"
+              title={headerStatusChip.title}
+            >
+              {headerStatusChip.text}
+            </span>
+          )}
           {isStreaming && deploySummary && (
             <button
               type="button"
@@ -1247,6 +1611,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
           )}
           {isStreaming || phase === "connecting" || phase === "reconnecting" ? (
             <button
+              ref={disconnectBtnRef}
               type="button"
               className="pp-btn"
               data-testid="phone-disconnect-btn"
@@ -1259,16 +1624,29 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               Disconnect
             </span>
           )}
+          {showPracticeStartInHeader && (
+            <button
+              ref={practiceStartBtnRef}
+              type="button"
+              className="pp-btn pp-btn-primary pp-practice-btn pp-practice-header-start"
+              data-testid="phone-practice-start-btn"
+              disabled={practiceBusyAction === "start"}
+              onClick={() => void handleStartPractice()}
+            >
+              {practiceBusyAction === "start" ? "Starting…" : "Start practice phone"}
+            </button>
+          )}
           {showPracticeStopInHeader && (
             <button
+              ref={practiceStopBtnRef}
               type="button"
               className="pp-btn pp-btn-danger pp-practice-header-stop"
               data-testid="phone-practice-stop-btn"
-              aria-label={practiceStopping ? "Stopping practice phone" : "Stop practice phone"}
+              aria-label={overlayNeedsStop ? undefined : (practiceStopping ? "Stopping phone" : "Stop phone")}
               disabled={practiceStopping}
               onClick={() => void handleStopPractice()}
             >
-              {practiceStopping ? "Stopping…" : "Stop"}
+              {headerStopLabel}
             </button>
           )}
           <button
@@ -1293,7 +1671,11 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
         </div>
       )}
 
-      <div ref={bodyRef} className="pp-body">
+      <div
+        ref={bodyRef}
+        className="pp-body"
+        tabIndex={!isStreaming && bodyScrollable ? 0 : undefined}
+      >
         <div className={`pp-stage${isStreaming ? " is-live" : ""}`} data-testid="phone-stage">
           <div className="pp-frame-wrap">
             <div
@@ -1308,7 +1690,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               onBlur={() => setScreenFocused(false)}
               onKeyDown={onScreenKeyDown}
               style={
-                videoSize
+                isStreaming && videoSize
                   ? ({
                       aspectRatio: `${videoSize.width} / ${videoSize.height}`,
                       "--pp-ar": String(videoSize.width / videoSize.height),
@@ -1330,9 +1712,19 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               />
 
               {!isStreaming && (
-                <div ref={overlayRef} className="pp-overlay" data-testid="phone-state-overlay">
+                <div
+                  ref={overlayRef}
+                  className="pp-overlay"
+                  data-testid="phone-state-overlay"
+                  tabIndex={overlayScrollable ? 0 : undefined}
+                >
                   <div className="pp-overlay-copy">
-                    <p className="pp-overlay-title" data-testid="phone-overlay-title">
+                    <p
+                      ref={overlayTitleRef}
+                      tabIndex={-1}
+                      className="pp-overlay-title"
+                      data-testid="phone-overlay-title"
+                    >
                       {overlayTitle}
                     </p>
                     <p className="pp-overlay-msg" data-testid="phone-overlay-msg">
@@ -1370,16 +1762,21 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                   )}
                   {(phase === "ended" || phase === "ready") && isValidDeviceId(selectedId) && !practiceStopping && practice?.state !== "stop_failed" && (
                     <button
+                      ref={connectBtnRef}
                       type="button"
                       className="pp-btn pp-btn-primary"
                       data-testid="phone-connect-btn"
-                      onClick={() => void connectToDevice(selectedId, 0)}
+                      onClick={() => {
+                        beginFocusIntent("connect", connectBtnRef.current);
+                        void connectToDevice(selectedId, 0);
+                      }}
                     >
                       Connect
                     </button>
                   )}
-                  {showPracticeStart && !practiceStarting && !practiceStopping && (
+                  {showPracticeStartInOverlay && (
                     <button
+                      ref={practiceStartBtnRef}
                       type="button"
                       className="pp-btn pp-btn-primary pp-practice-btn"
                       data-testid="phone-practice-start-btn"
@@ -1391,6 +1788,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                   )}
                   {showPracticeStopInOverlay && (
                     <button
+                      ref={practiceStopBtnRef}
                       type="button"
                       className="pp-btn pp-btn-danger pp-practice-btn"
                       data-testid="phone-practice-stop-btn"
@@ -1445,6 +1843,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               className={isStreaming ? "pp-panel" : "pp-guide pp-guide-with-deploy"}
               data-testid={isStreaming ? "phone-panel" : "phone-guide-panel"}
               aria-label={isStreaming ? "Phone controls" : "Phone setup guidance"}
+              tabIndex={!isStreaming && guideScrollable ? 0 : undefined}
             >
               <PhoneDeployCard
                 deviceId={selectedId}
@@ -1475,7 +1874,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
                   {!showPracticeStopInOverlay && (practiceActionError || (practice?.state === "stop_failed" && practice.error)) && (
                     <div className="pp-card-body">
                       <p className="pp-deploy-cancel-err" role="alert" data-testid="phone-practice-error">
-                        {practiceActionError || practice?.error}
+                        {formatPracticeError(practiceActionError || practice?.error || "")}
                       </p>
                     </div>
                   )}

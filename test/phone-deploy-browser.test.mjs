@@ -2115,8 +2115,27 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
           { label: "900x420", vp: { width: 900, height: 420 }, paneW: null },
         ];
 
+        const waitFramesLocal = (count = 2) =>
+          page.evaluate(
+            (n) =>
+              new Promise((resolve) => {
+                let left = n;
+                const step = () => {
+                  if (--left <= 0) resolve();
+                  else requestAnimationFrame(step);
+                };
+                requestAnimationFrame(step);
+              }),
+            count,
+          );
+
         for (const { label, vp, paneW } of viewports) {
           await page.setViewportSize(vp);
+          await page.waitForFunction(
+            ({ width, height }) => window.innerWidth === width && window.innerHeight === height,
+            vp,
+            { timeout: 5_000 },
+          );
           await page.evaluate((w) => {
             const el = document.querySelector('[data-testid="phone-pane"]');
             if (!el) return;
@@ -2127,7 +2146,7 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
             if (body) body.scrollTop = 0;
             if (panel) panel.scrollTop = 0;
           }, paneW);
-          await page.waitForTimeout(120);
+          await waitFramesLocal(2);
 
           const checkFocusedVisible = async (direction) => {
             const step = await page.evaluate(() => {
@@ -2200,7 +2219,7 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
           const forwardSeen = [];
           for (let i = 0; i < totalControls + 2; i++) {
             await page.keyboard.press("Tab");
-            await page.waitForTimeout(25);
+            await waitFramesLocal(2);
             const id = await checkFocusedVisible("Tab");
             if (!id) break;
             forwardSeen.push(id);
@@ -2222,13 +2241,13 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
             );
             controls[controls.length - 1]?.focus();
           });
-          await page.waitForTimeout(40);
+          await waitFramesLocal(2);
           const backwardSeen = [];
           const lastCheck = await checkFocusedVisible("Shift+Tab");
           if (lastCheck) backwardSeen.push(lastCheck);
           for (let i = 0; i < totalControls + 2; i++) {
             await page.keyboard.press("Shift+Tab");
-            await page.waitForTimeout(25);
+            await waitFramesLocal(2);
             const id = await checkFocusedVisible("Shift+Tab");
             if (!id) break;
             backwardSeen.push(id);
@@ -2245,7 +2264,9 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
           }
         });
         await page.setViewportSize({ width: 1085, height: 520 });
-        await page.waitForTimeout(150);
+        await page.waitForFunction(() => window.innerWidth === 1085 && window.innerHeight === 520, null, { timeout: 5_000 });
+        await page.waitForFunction(() => Boolean(document.querySelector('[data-testid="phone-panel-scroll-cue"]')), null, { timeout: 5_000 });
+        await waitFramesLocal(2);
 
         const assertCueVisibleAt1085 = async (stateLabel) => {
           const res = await page.evaluate(() => {
@@ -2297,7 +2318,16 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
           null,
           { timeout: 10_000 },
         );
-        await page.waitForTimeout(200);
+        await page.waitForFunction(
+          () => {
+            const p = document.querySelector('[data-testid="phone-panel"]');
+            const c = document.querySelector('[data-testid="phone-panel-scroll-cue"]');
+            return Boolean(p && c && p.scrollHeight - p.clientHeight - p.scrollTop > 8);
+          },
+          null,
+          { timeout: 5_000 },
+        );
+        await waitFramesLocal(2);
         await assertCueVisibleAt1085("done");
 
         // 3. Optional light & dark screenshots at 390x844, 900x420, and 1085x520.
@@ -2312,6 +2342,11 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
             await page.evaluate((th) => document.documentElement.setAttribute("data-theme", th), theme);
             for (const spec of shotSpecs) {
               await page.setViewportSize(spec.vp);
+              await page.waitForFunction(
+                ({ width, height }) => window.innerWidth === width && window.innerHeight === height,
+                spec.vp,
+                { timeout: 5_000 },
+              );
               await page.evaluate((w) => {
                 const el = document.querySelector('[data-testid="phone-pane"]');
                 if (!el) return;
@@ -2322,7 +2357,7 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
                 if (body) body.scrollTop = 0;
                 if (panel) panel.scrollTop = 0;
               }, spec.paneW);
-              await page.waitForTimeout(150);
+              await waitFramesLocal(2);
               if (spec.tag === "390x844") {
                 // Focus the branch input via Shift+Tab from below so the pinned heading + focus clearance show clearly.
                 await page.evaluate(() => {
@@ -2335,7 +2370,12 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
                 });
                 await page.keyboard.press("Shift+Tab");
                 await pane.getByTestId("phone-deploy-start-btn").focus();
-                await page.waitForTimeout(100);
+                await page.waitForFunction(
+                  () => document.activeElement?.getAttribute("data-testid") === "phone-deploy-start-btn",
+                  null,
+                  { timeout: 5_000 },
+                );
+                await waitFramesLocal(2);
               }
               await page.screenshot({
                 path: path.join(shotDir, `phone-scroll-${spec.tag}-${theme}.png`),
@@ -3924,7 +3964,7 @@ test("idea-3706 (2): after Cancel, live region stays quiet when focus moves to r
         );
         await page.unroute("**/__vibesquad/device/*/deploy/cancel", doneRaceRoute);
         releaseBuildResolve();
-        // Wait for Case C's server-side job (never actually cancelled because doneRaceRoute intercepted) to finish.
+        // Wait for Case C's server-side job (which doneRaceRoute forwarded to cancel via route.fetch()) to finish.
         await page.evaluate(async () => {
           for (let i = 0; i < 100; i++) {
             const res = await fetch("/__vibesquad/device/dev_fakeemulator01/deploy", { credentials: "same-origin", cache: "no-store" });
@@ -4647,6 +4687,333 @@ test("RESULT_UNKNOWN: card shows warn tone, plain unknown-result wording, top su
       },
     );
   } finally {
+    await srv.close();
+  }
+});
+
+test("idea-3701/idea-3700/idea-3718: idle panel keyboard scroll (PageDown/Space/End), 1085x640 no body clip, first-arrival More below cue, long branch wrap", { skip, timeout: 120_000 }, async (t) => {
+  const srv = await startDeployPhoneServer({ fakeStepDelayMs: 120 });
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const waitFrames = (page, count = 2) =>
+          page.evaluate(
+            (n) =>
+              new Promise((resolve) => {
+                let left = n;
+                const step = () => {
+                  if (--left <= 0) resolve();
+                  else requestAnimationFrame(step);
+                };
+                requestAnimationFrame(step);
+              }),
+            count,
+          );
+
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+        const pane = await openPhoneStation(page);
+        await pane.getByTestId("phone-deploy-card").waitFor({ state: "visible", timeout: 10_000 });
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+        await page.setViewportSize({ width: 1085, height: 640 });
+        await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640, null, { timeout: 5_000 });
+
+        // Item 2: at 1085x640, .pp-body does not clip the panel bottom.
+        await waitFrames(page, 3);
+        const liveBody = await page.evaluate(() => {
+          const body = document.querySelector(".pp-body");
+          const wrap = document.querySelector(".pp-panel-wrap");
+          const b = body?.getBoundingClientRect();
+          const w = wrap?.getBoundingClientRect();
+          return {
+            bodySH: body?.scrollHeight || 0,
+            bodyCH: body?.clientHeight || 0,
+            bodyBottom: b ? Math.round(b.bottom) : 0,
+            wrapBottom: w ? Math.round(w.bottom) : 0,
+          };
+        });
+        assert.ok(liveBody.bodySH <= liveBody.bodyCH + 1, `1085x640 .pp-body must not overflow internally: ${JSON.stringify(liveBody)}`);
+        assert.ok(liveBody.wrapBottom <= liveBody.bodyBottom + 1, `1085x640 panel must not clip past .pp-body bottom: ${JSON.stringify(liveBody)}`);
+
+        // Item 7: "More below ↓" cue is visible on first arrival (no scroll or resize performed).
+        const cueFirst = await pane.getByTestId("phone-panel-scroll-cue").isVisible();
+        assert.equal(cueFirst, true, "More below cue must be visible on first arrival at 1085x640");
+
+        // Item 1: Disconnect to show idle panel (.pp-guide-with-deploy), confirm keyboard scroll reaches bottom via PageDown, Space, End.
+        await pane.getByTestId("phone-disconnect-btn").click();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "ended", null, { timeout: 5_000 });
+        await page.waitForFunction(() => {
+          const g = document.querySelector('[data-testid="phone-guide-panel"]');
+          return Boolean(g && g.scrollHeight > g.clientHeight + 20 && g.getAttribute("tabindex") === "0");
+        }, null, { timeout: 5_000 });
+        const guideCue = await pane.getByTestId("phone-panel-scroll-cue").isVisible();
+        assert.equal(guideCue, true, "idle overflowing panel must show More below cue on arrival");
+
+        await pane.getByTestId("phone-guide-panel").focus();
+        await page.keyboard.press("PageDown");
+        await page.waitForFunction(() => (document.querySelector('[data-testid="phone-guide-panel"]')?.scrollTop || 0) > 0, null, { timeout: 3_000 });
+        const stAfterPageDown = await page.evaluate(() => document.querySelector('[data-testid="phone-guide-panel"]')?.scrollTop || 0);
+
+        await page.evaluate(() => {
+          const g = document.querySelector('[data-testid="phone-guide-panel"]');
+          if (g) g.scrollTop = 0;
+        });
+        await waitFrames(page, 2);
+        await page.keyboard.press(" ");
+        await page.waitForFunction(() => (document.querySelector('[data-testid="phone-guide-panel"]')?.scrollTop || 0) > 0, null, { timeout: 3_000 });
+        const stAfterSpace = await page.evaluate(() => document.querySelector('[data-testid="phone-guide-panel"]')?.scrollTop || 0);
+
+        await page.keyboard.press("End");
+        await page.waitForFunction(() => {
+          const g = document.querySelector('[data-testid="phone-guide-panel"]');
+          return Boolean(g && Math.abs(g.scrollHeight - g.clientHeight - g.scrollTop) <= 2);
+        }, null, { timeout: 3_000 });
+        assert.ok(stAfterPageDown > 0 && stAfterSpace > 0, `expected PageDown (${stAfterPageDown}) and Space (${stAfterSpace}) to scroll idle panel`);
+
+        // Item 10: long branch name lets "You can cancel in a moment." wrap underneath without horizontal overflow.
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.waitForFunction(() => innerWidth === 1440 && innerHeight === 900);
+        await pane.getByTestId("phone-connect-btn").click();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+        const longBranch = "feature/very-long-branch-name-that-forces-cancel-hint-to-wrap-underneath";
+        let releasePost;
+        let fulfillDone;
+        const postHeld = new Promise((resolve) => { releasePost = resolve; });
+        const postSettled = new Promise((resolve) => { fulfillDone = resolve; });
+        const holdPostRoute = async (route) => {
+          if (route.request().method() !== "POST") return route.continue();
+          await postHeld;
+          await route.fulfill({ status: 409, json: { ok: false, code: "BUSY", error: "Busy" } }).catch(() => {});
+          fulfillDone();
+        };
+        await page.route("**/__vibesquad/device/*/deploy", holdPostRoute);
+        await pane.getByTestId("phone-deploy-branch-input").fill(longBranch);
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await pane.getByTestId("phone-deploy-cancel-reason").waitFor({ state: "visible", timeout: 5_000 });
+        await waitFrames(page, 2);
+        const wrap = await page.evaluate(() => {
+          const card = document.querySelector('[data-testid="phone-deploy-card"]');
+          const br = document.querySelector('[data-testid="phone-deploy-job-branch"]');
+          const rs = document.querySelector('[data-testid="phone-deploy-cancel-reason"]');
+          const brR = br?.getBoundingClientRect();
+          const rsR = rs?.getBoundingClientRect();
+          return {
+            reasonText: rs?.textContent || "",
+            cardSw: card?.scrollWidth || 0,
+            cardCw: card?.clientWidth || 0,
+            wrappedBelow: Boolean(brR && rsR && rsR.top >= brR.bottom - 2),
+          };
+        });
+        releasePost();
+        await postSettled;
+        await page.unroute("**/__vibesquad/device/*/deploy", holdPostRoute);
+        assert.match(wrap.reasonText, /You can cancel in a moment\./);
+        assert.equal(wrap.wrappedBelow, true, `expected cancel hint to wrap under long branch: ${JSON.stringify(wrap)}`);
+        assert.ok(wrap.cardSw <= wrap.cardCw + 1, `deploy card overflowed horizontally: ${JSON.stringify(wrap)}`);
+        await page.close();
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test("scroll tracking ignores scroll keys outside cockpit centre and pointerdown on padding/empty space, while honoring scrollbar pointerdown", { skip, timeout: 120_000 }, async (t) => {
+  let blockBuild = false;
+  let buildEnteredResolve = null;
+  let releaseBuildResolve = null;
+  let buildEnteredP = Promise.resolve();
+  let releaseBuildP = Promise.resolve();
+  const shas = [
+    execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim(),
+    execFileSync("git", ["rev-parse", "HEAD~1"], { cwd: REPO_ROOT, encoding: "utf8" }).trim(),
+    execFileSync("git", ["rev-parse", "HEAD~2"], { cwd: REPO_ROOT, encoding: "utf8" }).trim(),
+    execFileSync("git", ["rev-parse", "HEAD~3"], { cwd: REPO_ROOT, encoding: "utf8" }).trim(),
+  ];
+  let shaIdx = 0;
+  const srv = await startDeployPhoneServer({
+    fakeStepDelayMs: 20,
+    builder: async ({ outDir, target }) => {
+      if (blockBuild) {
+        blockBuild = false;
+        buildEnteredResolve?.();
+        await releaseBuildP;
+      }
+      const apk = path.join(outDir, `VibeSquad-preview-${target}.apk`);
+      fs.writeFileSync(apk, `fake-apk-scroll-scope-${shaIdx}`);
+      return apk;
+    },
+  });
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark", reducedMotion: "no-preference" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([{ name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" }]);
+        const pane = await openPhoneStation(page);
+        await page.setViewportSize({ width: 900, height: 500 });
+        await page.waitForFunction(() => window.innerWidth === 900 && window.innerHeight === 500, null, { timeout: 5_000 });
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+        const waitScrollSettled = () =>
+          page.evaluate(
+            () =>
+              new Promise((resolve) => {
+                const pos = () => {
+                  const p = document.querySelector('[data-testid="phone-panel"]');
+                  const c = document.querySelector(".shell-v2-cockpit-center");
+                  return `${p ? Math.round(p.scrollTop) : 0}:${c ? Math.round(c.scrollTop) : 0}`;
+                };
+                let last = pos();
+                let sawChange = false;
+                let stable = 0;
+                let frames = 0;
+                const start = performance.now();
+                const tick = () => {
+                  frames++;
+                  const cur = pos();
+                  if (cur !== last) { sawChange = true; last = cur; stable = 0; }
+                  else if (frames >= 3) stable++;
+                  if ((sawChange && stable >= 5) || (!sawChange && stable >= 12) || performance.now() - start > 2000) resolve();
+                  else requestAnimationFrame(tick);
+                };
+                requestAnimationFrame(tick);
+              }),
+          );
+
+        const runCase = async (name) => {
+          await page.evaluate(() => {
+            const p = document.querySelector('[data-testid="phone-panel"]');
+            const c = document.querySelector(".shell-v2-cockpit-center");
+            if (p) p.scrollTop = 0;
+            if (c) c.scrollTop = 0;
+          });
+          // Install an in-page hook that fires on the VERY FIRST programmatic scroll event (0ms into the 600ms guard),
+          // avoiding any Playwright IPC round-trip delay after click().
+          await page.evaluate((actKind) => {
+            const p = document.querySelector('[data-testid="phone-panel"]');
+            window.__caseResult = null;
+            if (!p) return;
+            const onFirstScroll = () => {
+              if (p.scrollTop < 2) return;
+              p.removeEventListener("scroll", onFirstScroll);
+              let meta = { ok: false };
+              if (actKind === "outside-keydown") {
+                const outside = document.createElement("button");
+                outside.id = "pp-test-outside-key-target";
+                outside.textContent = "Outside";
+                document.body.prepend(outside);
+                outside.focus();
+                outside.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+                outside.remove();
+                meta = { ok: true };
+              } else if (actKind === "padding-pointerdown") {
+                const r = p.getBoundingClientRect();
+                p.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: r.left + 8, clientY: r.top + 8 }));
+                meta = { ok: true, x: r.left + 8, y: r.top + 8 };
+              } else if (actKind === "inside-keydown") {
+                p.setAttribute("tabindex", "-1");
+                p.focus();
+                p.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+                meta = { ok: true };
+              } else if (actKind === "scrollbar-pointerdown") {
+                const r = p.getBoundingClientRect();
+                const s = window.getComputedStyle(p);
+                const bRight = parseFloat(s.borderRightWidth) || 0;
+                const x = r.right - bRight - 2;
+                const y = r.top + 24;
+                p.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: x, clientY: y }));
+                meta = { ok: true, x, y };
+              }
+              const stAtTrigger = Math.round(p.scrollTop);
+              p.scrollTo({ top: 0, behavior: "instant" });
+              p.dispatchEvent(new Event("scroll"));
+              window.__caseResult = { triggered: true, stAtTrigger, beforeReleaseTop: Math.round(p.scrollTop), meta };
+            };
+            p.addEventListener("scroll", onFirstScroll, { passive: true });
+          }, name);
+          buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
+          releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
+          blockBuild = true;
+          const sha = shas[shaIdx++ % shas.length];
+          await pane.getByTestId("phone-deploy-branch-input").fill(sha);
+          await pane.getByTestId("phone-deploy-start-btn").click();
+          await buildEnteredP;
+          const hookResult = await page.evaluate(() => window.__caseResult);
+          assert.ok(hookResult?.triggered, `${name}: expected in-page first-scroll hook to trigger during start auto-scroll`);
+          releaseBuildResolve();
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+            null,
+            { timeout: 10_000 },
+          );
+          await waitScrollSettled();
+          const finalTop = await page.evaluate(() => {
+            const p = document.querySelector('[data-testid="phone-panel"]');
+            return p ? Math.round(p.scrollTop) : 0;
+          });
+          return { name, ...hookResult, finalTop };
+        };
+
+        // Control check: verify that resetting inside the 600ms guard with NO gesture allows done auto-scroll!
+        const control = await runCase("none");
+        // Case A: scroll key pressed OUTSIDE .shell-v2-cockpit-center must NOT suppress finish auto-scroll.
+        const caseA = await runCase("outside-keydown");
+        assert.ok(control.finalTop > control.beforeReleaseTop, `CONTROL failed (no gesture): ${JSON.stringify(control)}`);
+        assert.ok(caseA.finalTop > caseA.beforeReleaseTop, `ArrowDown outside cockpit centre must not suppress finish auto-scroll: ${JSON.stringify(caseA)}`);
+
+        // Case B: pointerdown on empty space / padding of .pp-panel (NOT scrollbar) must NOT suppress finish auto-scroll.
+        const caseB = await runCase("padding-pointerdown");
+        assert.ok(caseB.finalTop > caseB.beforeReleaseTop, `pointerdown on padding/empty space must not suppress finish auto-scroll: ${JSON.stringify(caseB)}`);
+
+        // Case C: scroll key pressed INSIDE .shell-v2-cockpit-center (non-input) MUST suppress finish auto-scroll.
+        const caseC = await runCase("inside-keydown");
+        assert.equal(caseC.finalTop, caseC.beforeReleaseTop, `ArrowDown inside cockpit centre must suppress finish auto-scroll: ${JSON.stringify(caseC)}`);
+
+        // Case D: if panel has a classic scrollbar gutter (vBar > 1), pointerdown on scrollbar MUST suppress finish auto-scroll.
+        const hasClassicScrollbar = await page.evaluate(() => {
+          const p = document.querySelector('[data-testid="phone-panel"]');
+          if (!p) return false;
+          const s = window.getComputedStyle(p);
+          const vBar = p.offsetWidth - (parseFloat(s.borderLeftWidth) || 0) - (parseFloat(s.borderRightWidth) || 0) - p.clientWidth;
+          return vBar > 1 && p.scrollHeight > p.clientHeight + 1;
+        });
+        if (hasClassicScrollbar) {
+          const caseD = await runCase("scrollbar-pointerdown");
+          assert.equal(caseD.finalTop, caseD.beforeReleaseTop, `pointerdown on scrollbar must suppress finish auto-scroll: ${JSON.stringify(caseD)}`);
+        }
+        await page.close();
+      },
+    );
+  } finally {
+    releaseBuildResolve?.();
     await srv.close();
   }
 });

@@ -20,6 +20,10 @@
   --pp-sky: #6cc4ff;
   --pp-on: #0e0f1d;
   --pp-stage: #0a0b14;
+  --pp-focus-ring-width: 2px;
+  --pp-focus-ring-offset: 2px;
+  --pp-scroll-focus-pad: 6px;
+  --pp-scroll-cue-margin: 42px;
 
   display: flex;
   flex-direction: column;
@@ -94,8 +98,24 @@
 }
 
 .pp-root :focus-visible {
-  outline: 2px solid var(--pp-sky);
+  outline: var(--pp-focus-ring-width) solid var(--pp-sky);
+  outline-offset: var(--pp-focus-ring-offset);
+}
+
+.pp-overlay-title:focus {
+  outline: none;
+}
+
+.pp-overlay-title:focus-visible {
+  outline: var(--pp-focus-ring-width) solid var(--pp-sky);
   outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.pp-body:focus-visible,
+.pp-guide-with-deploy:focus-visible,
+.pp-overlay:focus-visible {
+  outline-offset: -2px;
 }
 
 .pp-bar {
@@ -124,8 +144,44 @@
   flex: none;
 }
 
+.pp-practice-header-start,
 .pp-practice-header-stop {
   white-space: nowrap;
+}
+
+.pp-bar-actions button.pp-btn + .pp-practice-header-stop {
+  margin-left: 14px;
+}
+
+.pp-header-chip {
+  display: none;
+  align-items: center;
+  height: 24px;
+  max-width: 220px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--pp-line);
+  background: var(--pp-inset);
+  color: var(--pp-tx2);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.pp-header-chip.is-warn {
+  border-color: var(--pp-amber);
+  background: var(--pp-amber-bg);
+  color: var(--pp-amber);
+}
+
+.pp-header-chip.is-err {
+  border-color: var(--pp-coral);
+  background: var(--pp-coral-bg);
+  color: var(--pp-coral);
 }
 
 .pp-practice-elapsed {
@@ -273,6 +329,7 @@
   padding: 10px;
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(240px, 340px);
+  grid-template-rows: minmax(0, 1fr);
   gap: 10px;
   overflow: hidden;
 }
@@ -282,7 +339,7 @@
   border: 1px solid var(--pp-line);
   border-radius: 6px;
   position: relative;
-  min-height: 280px;
+  min-height: 0;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -496,6 +553,12 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scroll-padding-top: var(--pp-scroll-focus-pad);
+}
+
+.pp-panel :is(button, input, select, textarea, a[href], [tabindex="0"]),
+.pp-guide-with-deploy :is(button, input, select, textarea, a[href], [tabindex="0"]) {
+  scroll-margin-bottom: var(--pp-scroll-cue-margin);
 }
 
 .pp-panel-scroll-cue {
@@ -534,12 +597,14 @@
 }
 
 .pp-guide-with-deploy {
+  flex: 1 1 0;
   gap: 8px;
-  height: 100%;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding-right: 2px;
   align-self: stretch;
+  scroll-padding-top: var(--pp-scroll-focus-pad);
 }
 
 .pp-guide-card {
@@ -998,6 +1063,7 @@
 
   .pp-body {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
     grid-auto-rows: max-content;
     align-content: start;
     padding: 8px;
@@ -1012,10 +1078,13 @@
   }
 
   .pp-panel {
+    flex: none;
+    height: auto;
     overflow: visible;
   }
 
   .pp-guide-with-deploy {
+    flex: none;
     overflow: visible;
     height: auto;
   }
@@ -1064,6 +1133,48 @@
     padding: 10px 10px 6px;
   }
 
+  .pp-stage:not(.is-live) {
+    min-height: 0;
+    padding: 8px;
+    justify-content: flex-start;
+    overflow: visible;
+  }
+
+  .pp-stage:not(.is-live) .pp-frame-wrap {
+    overflow: visible;
+    width: 100%;
+    height: auto;
+    flex: none;
+  }
+
+  .pp-stage:not(.is-live) .pp-device-frame {
+    box-sizing: border-box;
+    width: 100%;
+    height: auto;
+    max-width: 100%;
+    max-height: none;
+    min-width: 0;
+    min-height: 0;
+    aspect-ratio: auto;
+    border-width: 2px;
+    border-radius: 12px;
+  }
+
+  .pp-stage:not(.is-live) .pp-canvas {
+    display: none;
+  }
+
+  .pp-stage:not(.is-live) .pp-overlay {
+    position: static;
+    width: 100%;
+    padding: 12px 10px;
+    overflow: visible;
+  }
+
+  .pp-stage:not(.is-live) .pp-focus-slot:empty {
+    height: 0;
+  }
+
   .pp-frame-wrap {
     flex: none;
     container-type: normal;
@@ -1102,6 +1213,14 @@
     min-height: 44px;
   }
 
+  .pp-bar-actions button.pp-btn + .pp-practice-header-stop {
+    margin-left: 6px;
+  }
+
+  .pp-bar-actions .pp-btn-spacer {
+    display: none;
+  }
+
   .pp-deploy-top-btn {
     order: 3;
     margin-left: auto;
@@ -1122,6 +1241,7 @@
 @media (max-width: 600px) {
   .pp-body {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
     grid-auto-rows: max-content;
     align-content: start;
     padding: 8px;
@@ -1136,10 +1256,13 @@
   }
 
   .pp-panel {
+    flex: none;
+    height: auto;
     overflow: visible;
   }
 
   .pp-guide-with-deploy {
+    flex: none;
     overflow: visible;
     height: auto;
   }
@@ -1220,27 +1343,7 @@
   }
 }
 
-@media (max-height: 620px) {
-  .pp-bar {
-    min-height: 36px;
-    padding: 3px 8px;
-  }
-
-  .pp-body {
-    padding: 6px 8px;
-    gap: 8px;
-  }
-
-  .pp-stage {
-    min-height: 0;
-    padding: 6px 10px;
-    gap: 4px;
-  }
-
-  .pp-focus-slot:empty {
-    height: 0;
-  }
-
+@media (max-height: 660px) {
   .pp-stage:not(.is-live) .pp-frame-wrap {
     overflow: visible;
   }
@@ -1264,21 +1367,75 @@
     align-items: center;
     align-content: flex-start;
     justify-content: space-between;
-    gap: 6px 12px;
-    padding: 8px 12px;
+    gap: 4px 8px;
+    padding: 5px 8px;
     text-align: left;
   }
 
   .pp-stage:not(.is-live) .pp-overlay-copy {
-    flex: 1 1 200px;
+    flex: 1 1 180px;
     align-items: flex-start;
-    gap: 2px;
+    gap: 1px;
   }
 
   .pp-stage:not(.is-live) .pp-overlay-msg {
     max-width: none;
-    font-size: 12px;
-    line-height: 1.3;
+    font-size: 11.5px;
+    line-height: 1.25;
+  }
+}
+
+@media (max-height: 620px) {
+  .pp-bar {
+    min-height: 40px;
+    padding: 5px 8px;
+  }
+
+  .pp-body {
+    padding: 6px 8px;
+    gap: 8px;
+  }
+
+  .pp-stage {
+    min-height: 0;
+    padding: 6px 10px;
+    gap: 4px;
+  }
+
+  .pp-focus-slot:empty {
+    height: 0;
+  }
+}
+
+@media (max-height: 520px) {
+  .pp-bar {
+    gap: 6px;
+    min-height: 36px;
+    padding: 2px 8px;
+  }
+
+  .pp-select {
+    flex: 0 1 115px;
+    min-width: 84px;
+  }
+
+  .pp-bar-actions {
+    flex: 1 1 auto;
+  }
+
+  .pp-bar-actions .pp-btn-spacer {
+    display: none;
+  }
+
+  .pp-header-chip {
+    display: inline-flex;
+    padding: 0 6px;
+  }
+}
+
+@media (max-height: 460px) {
+  .pp-root {
+    --pp-scroll-cue-margin: 6px;
   }
 }
 

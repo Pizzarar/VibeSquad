@@ -386,3 +386,553 @@ test("browser: ssh host without practice setting shows plain message with no Sta
     await srvOwner.close();
   }
 });
+
+test("browser: idea-3692/idea-3689 focus handoff, Stop phone gap, stop_failed/exited reachability at 390 & 900x420, header chip", { skip, timeout: 120_000 }, async (t) => {
+  const host = createFakeDeviceHost({ devices: [], delays: { boot: 220, emuStop: 220 } });
+  const srv = await startPhoneServer({ host });
+  try {
+    await withBrowserSession(
+      { signal: t.signal, workTimeoutMs: 110_000, chromium: pw.chromium, exe, serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }) },
+      async ({ openPage }) => {
+        const waitFrames = (page, count = 2) =>
+          page.evaluate(
+            (n) =>
+              new Promise((resolve) => {
+                let left = n;
+                const step = () => {
+                  if (--left <= 0) resolve();
+                  else requestAnimationFrame(step);
+                };
+                requestAnimationFrame(step);
+              }),
+            count,
+          );
+
+        const { page, pane } = await openPhonePane(openPage, srv, { width: 1085, height: 640 });
+        const startBtn = pane.getByTestId("phone-practice-start-btn");
+        await startBtn.waitFor({ state: "visible", timeout: 10_000 });
+
+        // Item 6: at 900x420 idle, header row displays Start practice phone and status chip cleanly, with no duplicate.
+        await page.setViewportSize({ width: 900, height: 420 });
+        await page.waitForFunction(() => innerWidth === 900 && innerHeight === 420);
+        await waitFrames(page, 2);
+        const idleChip = await pane.getByTestId("phone-header-status-chip").innerText();
+        assert.ok(idleChip.trim().length > 0, "expected one-line header status chip at 900x420 idle");
+        assert.equal(await pane.getByTestId("phone-header-status-chip").isVisible(), true);
+        assert.equal(await pane.getByTestId("phone-practice-start-btn").count(), 1, "only one Start practice phone button at 900x420");
+        const idleSelectTitle = await pane.getByTestId("phone-device-select").getAttribute("title");
+        assert.equal(idleSelectTitle, "No online device");
+
+        // Item 3: Start from keyboard -> focus stays off body while starting, then lands on header Stop phone.
+        await page.setViewportSize({ width: 1085, height: 640 });
+        await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640);
+        assert.equal(await pane.getByTestId("phone-practice-start-btn").count(), 1, "only one Start practice phone button at 1085x640");
+        await startBtn.focus();
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => {
+          const t = document.querySelector('[data-testid="phone-overlay-title"]')?.textContent || "";
+          return /starting practice phone/i.test(t);
+        }, null, { timeout: 5_000 });
+        await waitFrames(page, 2);
+        const whileStartingFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || document.activeElement?.tagName);
+        assert.notEqual(whileStartingFocus, "BODY", "focus must not drop to body while starting");
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 12_000 });
+        await waitFrames(page, 2);
+        const afterStartFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid"));
+        assert.equal(afterStartFocus, "phone-practice-stop-btn", "focus should move to Stop phone after Start completes");
+
+        // Item 5 + 6: header Stop is labeled "Stop phone" with ~20px gap from Disconnect, and select has full name title.
+        const stopText = (await pane.getByTestId("phone-practice-stop-btn").innerText()).trim();
+        assert.equal(stopText, "Stop phone");
+        const gap = await page.evaluate(() => {
+          const d = document.querySelector('[data-testid="phone-disconnect-btn"]')?.getBoundingClientRect();
+          const s = document.querySelector('[data-testid="phone-practice-stop-btn"]')?.getBoundingClientRect();
+          return d && s ? Math.round(s.left - d.right) : -1;
+        });
+        assert.ok(gap >= 18 && gap <= 24, `expected ~20px gap between Disconnect and Stop phone, got ${gap}px`);
+        const liveSelectTitle = await pane.getByTestId("phone-device-select").getAttribute("title");
+        assert.ok(liveSelectTitle && liveSelectTitle.length > 0 && liveSelectTitle !== "No online device", `expected full device name title on select, got ${JSON.stringify(liveSelectTitle)}`);
+
+        // Item 6: at 900x420 live, status chip is visible, unclipped, and does not overlap header buttons.
+        await page.setViewportSize({ width: 900, height: 420 });
+        await page.waitForFunction(() => innerWidth === 900 && innerHeight === 420);
+        await waitFrames(page, 3);
+        const barCheck = await page.evaluate(() => {
+          const chip = document.querySelector('[data-testid="phone-header-status-chip"]');
+          const fake = document.querySelector('[data-testid="phone-fake-badge"]');
+          const disc = document.querySelector('[data-testid="phone-disconnect-btn"]');
+          const stop = document.querySelector('[data-testid="phone-practice-stop-btn"]');
+          const ref = document.querySelector('[data-testid="phone-refresh-btn"]');
+          const rects = [fake, chip, disc, stop, ref].filter(Boolean).map((el) => ({
+            id: el.getAttribute("data-testid"),
+            b: el.getBoundingClientRect(),
+            sw: el.scrollWidth,
+            cw: el.clientWidth,
+          }));
+          const overlaps = [];
+          for (let i = 0; i < rects.length; i++) {
+            for (let j = i + 1; j < rects.length; j++) {
+              const a = rects[i].b;
+              const b = rects[j].b;
+              if (a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5) {
+                overlaps.push(`${rects[i].id}<->${rects[j].id}`);
+              }
+            }
+          }
+          return {
+            chipText: chip?.textContent || "",
+            chipSw: chip?.scrollWidth || 0,
+            chipCw: chip?.clientWidth || 0,
+            overlaps,
+          };
+        });
+        assert.equal(barCheck.overlaps.length, 0, `header items overlap at 900x420: ${JSON.stringify(barCheck)}`);
+        assert.ok(barCheck.chipText.trim().length > 0, "expected header chip text at 900x420 live");
+        assert.ok(barCheck.chipSw <= barCheck.chipCw + 1, `header chip clipped at 900x420: ${JSON.stringify(barCheck)}`);
+
+        // Item 3 + 4: stop_failed moves focus to retry Stop, and Stop stays reachable at 390px and 900x420.
+        host.practice.stopFail = 1;
+        await page.setViewportSize({ width: 1085, height: 640 });
+        await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640);
+        await pane.getByTestId("phone-practice-stop-btn").focus();
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => /couldn't be confirmed stopped/i.test(document.querySelector('[data-testid="phone-overlay-msg"]')?.textContent || ""), null, { timeout: 8_000 });
+        await waitFrames(page, 2);
+        const afterStopFailFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid"));
+        assert.equal(afterStopFailFocus, "phone-practice-stop-btn", "focus should move to retry Stop on stop_failed");
+
+        const checkStopReachable = async (label, vp, paneW) => {
+          await page.setViewportSize(vp);
+          await page.waitForFunction(({ width, height }) => innerWidth === width && innerHeight === height, vp);
+          await page.evaluate((w) => {
+            const el = document.querySelector('[data-testid="phone-pane"]');
+            if (!el) return;
+            el.style.width = w || "";
+            el.style.maxWidth = w || "";
+            const body = el.querySelector(".pp-body");
+            if (body) body.scrollTop = 0;
+            const ov = el.querySelector('[data-testid="phone-state-overlay"]');
+            if (ov) ov.scrollTop = 0;
+          }, paneW);
+          await waitFrames(page, 3);
+          const m = await page.evaluate(() => {
+            const bar = document.querySelector(".pp-bar")?.getBoundingClientRect();
+            const body = document.querySelector(".pp-body")?.getBoundingClientRect();
+            const ov = document.querySelector('[data-testid="phone-state-overlay"]')?.getBoundingClientRect();
+            const stopEl = document.querySelector('[data-testid="phone-practice-stop-btn"]');
+            const stop = stopEl?.getBoundingClientRect();
+            const inBar = Boolean(stopEl?.closest(".pp-bar"));
+            const count = document.querySelectorAll('[data-testid="phone-practice-stop-btn"]').length;
+            let hitMatches = false;
+            if (stop && stopEl) {
+              const hit = document.elementFromPoint(stop.left + stop.width / 2, stop.top + stop.height / 2);
+              hitMatches = Boolean(hit && (hit === stopEl || stopEl.contains(hit)));
+            }
+            return { bar, body, ov, stop, inBar, count, hitMatches, vh: window.innerHeight, vw: window.innerWidth, text: stopEl?.textContent?.trim() || "" };
+          });
+          assert.equal(m.count, 1, `${label}: expected exactly one Stop button`);
+          assert.equal(m.text, "Stop practice phone", `${label}: expected Stop practice phone label`);
+          assert.ok(m.stop && m.stop.height >= 30, `${label}: Stop button missing or collapsed ${JSON.stringify(m)}`);
+          if (paneW === "390px") {
+            assert.equal(m.inBar, false, `${label}: at 390x844 Stop belongs in overlay, not header`);
+            assert.ok(m.stop.height >= 44, `${label}: Stop button must stay >=44px tall at 390px`);
+            assert.ok(m.body && m.stop.top >= m.body.top - 1 && m.stop.bottom <= m.body.bottom + 1, `${label}: Stop button cut off in .pp-body ${JSON.stringify(m)}`);
+          } else {
+            assert.equal(m.inBar, true, `${label}: at 900x420 Stop must live in the header bar`);
+            assert.ok(m.stop.left >= 0 && m.stop.top >= 0 && m.stop.right <= m.vw && m.stop.bottom <= m.vh, `${label}: Stop button outside viewport ${JSON.stringify(m)}`);
+            assert.equal(m.hitMatches, true, `${label}: Stop button covered at 900x420 without scrolling ${JSON.stringify(m)}`);
+          }
+        };
+
+        await checkStopReachable("stop_failed 390", { width: 601, height: 844 }, "390px");
+        await checkStopReachable("stop_failed 900x420", { width: 900, height: 420 }, null);
+
+        // Item 5: failed-stop message matches "Stop practice phone" button label.
+        const stopFailMsg = await page.evaluate(() => document.querySelector('[data-testid="phone-overlay-msg"]')?.textContent || "");
+        assert.match(stopFailMsg, /Press Stop practice phone to try again/i, `expected button-matched stop_failed text, got: ${stopFailMsg}`);
+
+        // Retry Stop succeeds -> focus moves to Start practice phone.
+        await page.setViewportSize({ width: 1085, height: 640 });
+        await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640);
+        await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-pane"]');
+          if (el) { el.style.width = ""; el.style.maxWidth = ""; }
+        });
+        await pane.getByTestId("phone-practice-stop-btn").focus();
+        await page.keyboard.press("Enter");
+        await startBtn.waitFor({ state: "visible", timeout: 10_000 });
+        await waitFrames(page, 2);
+        const afterStopFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid"));
+        assert.equal(afterStopFocus, "phone-practice-start-btn", "focus should move to Start practice phone after Stop");
+
+        // Item 3: if the user moves focus elsewhere during Start, focus is NOT stolen.
+        await startBtn.focus();
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => /starting practice phone/i.test(document.querySelector('[data-testid="phone-overlay-title"]')?.textContent || ""), null, { timeout: 5_000 });
+        await page.getByRole("button", { name: "Ask Overlord" }).focus();
+        const movedTargetText = await page.evaluate(() => (document.activeElement?.textContent || "").trim());
+        assert.equal(movedTargetText, "Ask Overlord");
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 12_000 });
+        await waitFrames(page, 2);
+        const userMovedFocus = await page.evaluate(() => ({
+          text: (document.activeElement?.textContent || "").trim(),
+          testId: document.activeElement?.getAttribute("data-testid") || "",
+        }));
+        assert.equal(userMovedFocus.text, "Ask Overlord", `must not steal focus when user moved it to Ask Overlord: ${JSON.stringify(userMovedFocus)}`);
+        assert.notEqual(userMovedFocus.testId, "phone-practice-stop-btn");
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test("browser: idea-3692 exited practice phone keeps Stop reachable at 390 and 900x420", { skip, timeout: 90_000 }, async (t) => {
+  const host = createFakeDeviceHost({ devices: [] });
+  const srv = await startPhoneServer({ host });
+  try {
+    await withBrowserSession(
+      { signal: t.signal, workTimeoutMs: 80_000, chromium: pw.chromium, exe, serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }) },
+      async ({ openPage }) => {
+        const waitFrames = (page, count = 2) =>
+          page.evaluate(
+            (n) =>
+              new Promise((resolve) => {
+                let left = n;
+                const step = () => {
+                  if (--left <= 0) resolve();
+                  else requestAnimationFrame(step);
+                };
+                requestAnimationFrame(step);
+              }),
+            count,
+          );
+
+        const { page, pane } = await openPhonePane(openPage, srv, { width: 1085, height: 640 });
+        await page.route("**/__vibesquad/device/practice", (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          return route.fulfill({
+            json: {
+              ok: true,
+              configured: true,
+              canStart: false,
+              canStop: true,
+              state: "stop_failed",
+              lastEvent: "exited",
+              deviceId: null,
+              error: "The practice phone exited unexpectedly.",
+            },
+          });
+        });
+        await pane.getByTestId("phone-refresh-btn").click();
+        await page.waitForFunction(() => /exited/i.test(document.querySelector('[data-testid="phone-overlay-msg"]')?.textContent || ""), null, { timeout: 5_000 });
+
+        for (const [label, vp, paneW] of [
+          ["exited 390", { width: 601, height: 844 }, "390px"],
+          ["exited 900x420", { width: 900, height: 420 }, null],
+        ]) {
+          await page.setViewportSize(vp);
+          await page.waitForFunction(({ width, height }) => innerWidth === width && innerHeight === height, vp);
+          await page.evaluate((w) => {
+            const el = document.querySelector('[data-testid="phone-pane"]');
+            if (!el) return;
+            el.style.width = w || "";
+            el.style.maxWidth = w || "";
+            const body = el.querySelector(".pp-body");
+            if (body) body.scrollTop = 0;
+            const ov = el.querySelector('[data-testid="phone-state-overlay"]');
+            if (ov) ov.scrollTop = 0;
+          }, paneW);
+          await waitFrames(page, 3);
+          const m = await page.evaluate(() => {
+            const body = document.querySelector(".pp-body")?.getBoundingClientRect();
+            const stopEl = document.querySelector('[data-testid="phone-practice-stop-btn"]');
+            const stop = stopEl?.getBoundingClientRect();
+            const inBar = Boolean(stopEl?.closest(".pp-bar"));
+            const count = document.querySelectorAll('[data-testid="phone-practice-stop-btn"]').length;
+            let hitMatches = false;
+            if (stop && stopEl) {
+              const hit = document.elementFromPoint(stop.left + stop.width / 2, stop.top + stop.height / 2);
+              hitMatches = Boolean(hit && (hit === stopEl || stopEl.contains(hit)));
+            }
+            const chip = document.querySelector('[data-testid="phone-header-status-chip"]');
+            return {
+              body,
+              stop,
+              inBar,
+              count,
+              hitMatches,
+              vw: window.innerWidth,
+              vh: window.innerHeight,
+              text: stopEl?.textContent?.trim() || "",
+              chipText: chip?.textContent?.trim() || "",
+            };
+          });
+          assert.equal(m.count, 1, `${label}: expected exactly one Stop button`);
+          assert.equal(m.text, "Stop practice phone", `${label}: expected Stop practice phone label`);
+          assert.ok(m.stop && m.stop.height >= 30, `${label}: Stop missing ${JSON.stringify(m)}`);
+          if (paneW === "390px") {
+            assert.equal(m.inBar, false, `${label}: at 390x844 Stop belongs in overlay`);
+            assert.ok(m.stop.height >= 44, `${label}: Stop height ${m.stop.height} < 44`);
+            assert.ok(m.body && m.stop.top >= m.body.top - 1 && m.stop.bottom <= m.body.bottom + 1, `${label}: Stop cut off at 390px ${JSON.stringify(m)}`);
+          } else {
+            assert.equal(m.inBar, true, `${label}: at 900x420 Stop must be in header bar`);
+            assert.ok(m.stop.left >= 0 && m.stop.top >= 0 && m.stop.right <= m.vw && m.stop.bottom <= m.vh, `${label}: Stop outside viewport ${JSON.stringify(m)}`);
+            assert.equal(m.hitMatches, true, `${label}: Stop covered at 900x420 without scrolling ${JSON.stringify(m)}`);
+            assert.match(m.chipText, /exited/i, `${label}: header chip must explain what went wrong, got ${JSON.stringify(m.chipText)}`);
+          }
+        }
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test("browser: short-window 900x420 header bar actions work without scrolling (idle, stop_failed, exited), no duplicates, no overlap, chip 'below' accuracy", { skip, timeout: 120_000 }, async (t) => {
+  const host = createFakeDeviceHost({ devices: [], delays: { boot: 150, emuStop: 150 } });
+  const srv = await startPhoneServer({ host });
+  try {
+    await withBrowserSession(
+      { signal: t.signal, workTimeoutMs: 110_000, chromium: pw.chromium, exe, serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }) },
+      async ({ openPage }) => {
+        const waitFrames = (page, count = 3) =>
+          page.evaluate(
+            (n) =>
+              new Promise((resolve) => {
+                let left = n;
+                const step = () => { if (--left <= 0) resolve(); else requestAnimationFrame(step); };
+                requestAnimationFrame(step);
+              }),
+            count,
+          );
+
+        const assertBarClean = async (page, label) => {
+          const info = await page.evaluate(() => {
+            const bar = document.querySelector(".pp-bar");
+            if (!bar) return { error: "no bar" };
+            const barRect = bar.getBoundingClientRect();
+            const items = [...bar.querySelectorAll("select, button, .pp-pill, .pp-header-chip")]
+              .filter((el) => {
+                const s = window.getComputedStyle(el);
+                return s.display !== "none" && s.visibility !== "hidden" && el.getBoundingClientRect().width > 0;
+              });
+            const overlaps = [];
+            for (let i = 0; i < items.length; i++) {
+              for (let j = i + 1; j < items.length; j++) {
+                if (items[i].contains(items[j]) || items[j].contains(items[i])) continue;
+                const a = items[i].getBoundingClientRect();
+                const b = items[j].getBoundingClientRect();
+                if (a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5) {
+                  overlaps.push(`${items[i].getAttribute("data-testid") || items[i].tagName}<->${items[j].getAttribute("data-testid") || items[j].tagName}`);
+                }
+              }
+            }
+            const clipped = items
+              .filter((el) => el.tagName !== "SELECT")
+              .filter((el) => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > barRect.right + 1 || el.getBoundingClientRect().right > window.innerWidth + 1)
+              .map((el) => ({ id: el.getAttribute("data-testid") || el.tagName, sw: el.scrollWidth, cw: el.clientWidth, text: el.textContent?.trim() }));
+            return { overlaps, clipped };
+          });
+          assert.equal(info.error, undefined, `${label}: ${info.error}`);
+          assert.deepEqual(info.overlaps, [], `${label}: header overlap: ${JSON.stringify(info)}`);
+          assert.deepEqual(info.clipped, [], `${label}: header clipped: ${JSON.stringify(info)}`);
+        };
+
+        const assertBtnDirectlyClickable = async (page, testId, expectedLabel, label) => {
+          const info = await page.evaluate((id) => {
+            const matches = [...document.querySelectorAll(`[data-testid="${id}"]`)];
+            const el = matches[0];
+            if (!el) return { count: 0 };
+            const r = el.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return {
+              count: matches.length,
+              inBar: Boolean(el.closest(".pp-bar")),
+              text: (el.textContent || "").trim(),
+              inViewport: r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight,
+              uncovered: Boolean(hit && (hit === el || el.contains(hit))),
+              hitTag: hit?.tagName || "",
+              hitId: hit?.getAttribute("data-testid") || "",
+              rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+              vw: window.innerWidth,
+              vh: window.innerHeight,
+            };
+          }, testId);
+          assert.equal(info.count, 1, `${label}: expected exactly 1 ${testId}, got ${info.count}`);
+          assert.equal(info.inBar, true, `${label}: ${testId} must be in header bar`);
+          assert.equal(info.text, expectedLabel, `${label}: unexpected label ${info.text}`);
+          assert.equal(info.inViewport, true, `${label}: button rect outside viewport: ${JSON.stringify(info)}`);
+          assert.equal(info.uncovered, true, `${label}: button covered at center via elementFromPoint: ${JSON.stringify(info)}`);
+        };
+
+        const { page, pane } = await openPhonePane(openPage, srv, { width: 900, height: 420 });
+        await pane.getByTestId("phone-practice-start-btn").waitFor({ state: "visible", timeout: 10_000 });
+        await waitFrames(page, 3);
+
+        // 1. IDLE at 900x420: Start practice phone is in header, uncovered, no scroll needed, pressing it starts & focuses visible Stop phone.
+        await assertBtnDirectlyClickable(page, "phone-practice-start-btn", "Start practice phone", "idle 900x420");
+        await assertBarClean(page, "idle 900x420");
+        await pane.getByTestId("phone-practice-start-btn").click();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 12_000 });
+        await waitFrames(page, 3);
+        const liveFocus = await page.evaluate(() => {
+          const el = document.activeElement;
+          const r = el?.getBoundingClientRect();
+          return {
+            testId: el?.getAttribute("data-testid") || "",
+            inBar: Boolean(el?.closest(".pp-bar")),
+            inViewport: Boolean(r && r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight),
+          };
+        });
+        assert.equal(liveFocus.testId, "phone-practice-stop-btn", `expected focus on visible Stop phone after header Start: ${JSON.stringify(liveFocus)}`);
+        assert.equal(liveFocus.inBar && liveFocus.inViewport, true, `focused Stop phone must be visible in header bar: ${JSON.stringify(liveFocus)}`);
+        await assertBarClean(page, "live 900x420");
+
+        // 2. STOP_FAILED at 900x420: Stop practice phone is in header, uncovered, no scroll needed; pressing it retries & focuses visible Start practice phone.
+        host.practice.stopFail = 1;
+        await pane.getByTestId("phone-practice-stop-btn").click();
+        await page.waitForFunction(() => /stop failed/i.test(document.querySelector('[data-testid="phone-header-status-chip"]')?.textContent || ""), null, { timeout: 8_000 });
+        await waitFrames(page, 3);
+        await assertBtnDirectlyClickable(page, "phone-practice-stop-btn", "Stop practice phone", "stop_failed 900x420");
+        await assertBarClean(page, "stop_failed 900x420");
+        const stopFailChip = (await pane.getByTestId("phone-header-status-chip").innerText()).trim();
+        assert.match(stopFailChip, /Stop failed/i);
+        const stopFailFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || "");
+        assert.equal(stopFailFocus, "phone-practice-stop-btn", "focus should land on visible header Stop practice phone after stop_failed");
+
+        // Press visible header Stop practice phone to retry -> succeeds and hands focus to visible header Start practice phone.
+        await pane.getByTestId("phone-practice-stop-btn").click();
+        await page.waitForFunction(() => Boolean(document.querySelector('[data-testid="phone-practice-start-btn"]')), null, { timeout: 10_000 });
+        await waitFrames(page, 3);
+        await assertBtnDirectlyClickable(page, "phone-practice-start-btn", "Start practice phone", "post-retry idle 900x420");
+        const postRetryFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || "");
+        assert.equal(postRetryFocus, "phone-practice-start-btn", "focus should land on visible header Start practice phone after retry Stop succeeds");
+
+        // 3. EXITED at 900x420: Stop practice phone is in header, uncovered; pressing it sends POST /practice/stop and hands focus to visible Start practice phone.
+        let stopPosts = 0;
+        let practiceMode = "exited";
+        const routeFn = (route) => {
+          const url = route.request().url();
+          if (route.request().method() === "POST" && url.endsWith("/practice/stop")) {
+            stopPosts++;
+            practiceMode = "idle";
+            return route.fulfill({
+              json: { ok: true, configured: true, canStart: true, canStop: false, state: "idle", lastEvent: "stopped", deviceId: null, error: null },
+            });
+          }
+          if (route.request().method() === "GET" && url.endsWith("/practice")) {
+            if (practiceMode === "exited") {
+              return route.fulfill({
+                json: {
+                  ok: true, configured: true, canStart: false, canStop: true, state: "stop_failed",
+                  lastEvent: "exited", deviceId: null, error: "The practice phone exited unexpectedly.",
+                },
+              });
+            }
+            return route.fulfill({
+              json: { ok: true, configured: true, canStart: true, canStop: false, state: "idle", lastEvent: "stopped", deviceId: null, error: null },
+            });
+          }
+          return route.continue();
+        };
+        await page.route(/\/__vibesquad\/device\/practice(?:\/stop)?(?:\?|$)/, routeFn);
+        await pane.getByTestId("phone-refresh-btn").click();
+        await page.waitForFunction(() => /exited/i.test(document.querySelector('[data-testid="phone-header-status-chip"]')?.textContent || ""), null, { timeout: 5_000 });
+        await waitFrames(page, 3);
+        await assertBtnDirectlyClickable(page, "phone-practice-stop-btn", "Stop practice phone", "exited 900x420");
+        await assertBarClean(page, "exited 900x420");
+        await pane.getByTestId("phone-practice-stop-btn").click();
+        await page.waitForFunction(() => Boolean(document.querySelector('[data-testid="phone-practice-start-btn"]')), null, { timeout: 10_000 });
+        await waitFrames(page, 3);
+        assert.equal(stopPosts, 1, "expected clicking header Stop on exited state to call POST /practice/stop");
+        const postExitFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || "");
+        assert.equal(postExitFocus, "phone-practice-start-btn", "expected focus on visible header Start practice phone after exited Stop");
+        await page.unroute(/\/__vibesquad\/device\/practice(?:\/stop)?(?:\?|$)/, routeFn);
+
+        // 4. Item 4: at 1440x510 (<=520px so chip enabled), if nothing is below and out of view, chip must NOT say "below".
+        await page.setViewportSize({ width: 1440, height: 510 });
+        await page.waitForFunction(() => innerWidth === 1440 && innerHeight === 510);
+        await waitFrames(page, 3);
+        const tallChipInfo = await page.evaluate(() => {
+          const body = document.querySelector(".pp-body");
+          const ov = document.querySelector('[data-testid="phone-state-overlay"]');
+          const center = body?.closest(".shell-v2-cockpit-center");
+          const clipBottom = Math.min(window.innerHeight, center ? center.getBoundingClientRect().bottom : window.innerHeight);
+          const bodyRect = body?.getBoundingClientRect();
+          const ovRect = ov?.getBoundingClientRect();
+          const anythingBelow = Boolean(
+            (body && body.scrollHeight - body.clientHeight > 8) ||
+            (ov && ov.scrollHeight - ov.clientHeight > 4) ||
+            (bodyRect && body && body.scrollHeight > 4 && bodyRect.bottom > clipBottom + 4) ||
+            (ovRect && ov && ov.scrollHeight > 4 && ovRect.bottom > clipBottom + 4),
+          );
+          const chip = document.querySelector('[data-testid="phone-header-status-chip"]');
+          return { anythingBelow, chipText: chip?.textContent?.trim() || "" };
+        });
+        if (!tallChipInfo.anythingBelow) {
+          assert.equal(/below/i.test(tallChipInfo.chipText), false, `chip must not say 'below' when nothing is out of view: ${JSON.stringify(tallChipInfo)}`);
+        }
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test("browser: focus intent ends when Connect settles in reconnecting and never grabs focus later", { skip, timeout: 90_000 }, async (t) => {
+  const host = createFakeDeviceHost({ devices: [{ id: "dev_focusintent01", kind: "emulator", state: "device" }] });
+  const srv = await startPhoneServer({ host });
+  try {
+    await withBrowserSession(
+      { signal: t.signal, workTimeoutMs: 80_000, chromium: pw.chromium, exe, serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }) },
+      async ({ openPage }) => {
+        const waitFrames = (page, count = 2) =>
+          page.evaluate(
+            (n) =>
+              new Promise((resolve) => {
+                let left = n;
+                const step = () => { if (--left <= 0) resolve(); else requestAnimationFrame(step); };
+                requestAnimationFrame(step);
+              }),
+            count,
+          );
+
+        const { page, pane } = await openPhonePane(openPage, srv, { width: 1085, height: 640 });
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+        await pane.getByTestId("phone-disconnect-btn").click();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "ended", null, { timeout: 5_000 });
+
+        // Fail the first Connect attempt with 500 so it enters "reconnecting", then let retry succeed.
+        let sessionAttempts = 0;
+        const sessionRoute = (route) => {
+          if (route.request().method() !== "POST") return route.continue();
+          sessionAttempts++;
+          if (sessionAttempts === 1) {
+            return route.fulfill({ status: 500, json: { ok: false, code: "TEMP_ERROR", error: "Temporary failure" } });
+          }
+          return route.continue();
+        };
+        await page.route("**/__vibesquad/device/*/session", sessionRoute);
+        await pane.getByTestId("phone-connect-btn").focus();
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "reconnecting", null, { timeout: 5_000 });
+        // Ensure focus is on document.body (as happens after Connect button unmounts).
+        await page.evaluate(() => {
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        });
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+        await waitFrames(page, 3);
+        const activeAfterReconnect = await page.evaluate(() => ({
+          tag: document.activeElement?.tagName || "",
+          testId: document.activeElement?.getAttribute("data-testid") || "",
+        }));
+        assert.equal(activeAfterReconnect.tag, "BODY", `stale Connect intent must not grab focus after reconnecting succeeds: ${JSON.stringify(activeAfterReconnect)}`);
+        assert.notEqual(activeAfterReconnect.testId, "phone-disconnect-btn");
+        await page.unroute("**/__vibesquad/device/*/session", sessionRoute);
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});
