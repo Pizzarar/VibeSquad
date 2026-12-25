@@ -1267,7 +1267,7 @@ export const GIT_SHIM_NODE_ENV = 'VS_GIT_GUARD_NODE';
 // A shim that lost its exec bit (a copy that dropped the mode) is skipped by every PATH lookup: git would run unguarded with
 // no error. Restore 0755 once per runner process; a missing file stays a silent miss (the Claude hook still covers Claude).
 const executableOk = new Set();
-const SHIM_COMMANDS = ['git', 'mkdir'];
+const SHIM_COMMANDS = ['git', 'mkdir', 'deps-guard', 'npm', 'pnpm', 'yarn'];
 function ensureExecutable(file) {
   if (executableOk.has(file)) return;
   try { accessSync(file, fsConstants.X_OK); executableOk.add(file); return; } catch { /* not executable or missing */ }

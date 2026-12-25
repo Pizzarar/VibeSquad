@@ -12,6 +12,7 @@
 //   R10     -> the release scripts call releaseRefusal themselves, so no agent path (hook, shim or none) can skip it.
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
+import { depsArgvRefusal } from './deps-guard.mjs';
 import { dirGuardRefusal, dirsCreatedBy, isWorkerAllowedDir } from './dir-guard.mjs';
 import { usesSourceGuard } from './git-guard.mjs';
 import { workerToolRefusal, sourceArgvRefusal, sourceCommandRefusal } from './source-guard.mjs';
@@ -155,8 +156,9 @@ export function acpGateRefusal(command, { env = process.env, cwd = process.cwd()
     ?? (usesSourceGuard({}, env) ? sourceCommandRefusal(command, { cwd, env }) : null);
 }
 
-/** The PATH gate's decision for one expanded command and its argv (R17 or worker R19). */
+/** The PATH gate's decision for one expanded command and its argv (idea-3753 deps, R17, or worker R19). */
 export function argvRuleRefusal(cmd, args, opts) {
+  if (cmd === 'npm' || cmd === 'pnpm' || cmd === 'yarn') return depsArgvRefusal(cmd, args, opts);
   if (opts?.sourceGuard || usesSourceGuard({}, opts?.env)) return sourceArgvRefusal(cmd, args, opts);
   if (cmd === 'mkdir') return mkdirArgvRefusal(args, opts);
   return null;

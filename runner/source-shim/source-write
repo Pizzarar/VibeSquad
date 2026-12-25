@@ -61,6 +61,14 @@ case "$cmd" in
       esac
     done
     [ -n "$inplace" ] || exec "$real" "$@" ;;
+  npm|pnpm|yarn)
+    case "${1:-}" in
+      run|run-script|test|t|tst|ls|list|ll|la|view|info|show|v|version|-v|--version|help|-h|--help|whoami|outdated|why|explain|root|prefix|bin|ping)
+        exec "$real" "$@" ;;
+    esac
+    case "$cmd" in
+      npm|pnpm) [ "$#" -eq 0 ] && exec "$real" "$@" ;;
+    esac ;;
 esac
 NODE_OPTIONS= "${VS_SOURCE_NODE:-node}" "$dir/../cmd-guard-check.mjs" --source-guard "$cmd" "$@" || exit 77
 exec "$real" "$@"
