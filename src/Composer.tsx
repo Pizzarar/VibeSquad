@@ -285,48 +285,15 @@ export function Composer({
     : armedNow.recipient && armedNow.recipient !== agent.id ? { label: `To: ${armedName}`, tone: "neutral", field: `Message ${armedName}`, placeholder: `Message ${armedName}` }
     : null;
   // One Chat grows with its draft up to ~6 lines (F13), then scrolls; an empty draft goes back to one line.
-  const prevDraftLenRef = useRef(0);
-  const lastTaHeightRef = useRef("");
-  const lastTaOverflowRef = useRef("");
   useLayoutEffect(() => {
     const ta = taRef.current;
     if (!ta) return;
-    if (!foldOn) {
-      if (lastTaHeightRef.current) { ta.style.height = ""; lastTaHeightRef.current = ""; }
-      if (lastTaOverflowRef.current) { ta.style.overflowY = ""; lastTaOverflowRef.current = ""; }
-      prevDraftLenRef.current = draft.length;
-      return;
-    } // flag off: no inline sizing
+    if (!foldOn) { ta.style.height = ""; ta.style.overflowY = ""; return; } // flag off: no inline sizing
+    ta.style.height = "auto";
     const cap = 134;
-    const prevLen = prevDraftLenRef.current;
-    prevDraftLenRef.current = draft.length;
-    if (!draft) {
-      // Empty draft: go back to CSS min-height without forcing a scrollHeight layout pass.
-      if (lastTaHeightRef.current) { ta.style.height = ""; lastTaHeightRef.current = ""; }
-      if (lastTaOverflowRef.current !== "hidden") { ta.style.overflowY = "hidden"; lastTaOverflowRef.current = "hidden"; }
-      return;
-    }
-    // Only reset height="auto" when shrinking (or first non-empty write); when growing, scrollHeight already exceeds clientHeight once wrapped.
-    if (draft.length < prevLen || prevLen === 0) {
-      const minH = parseFloat(getComputedStyle(ta).minHeight) || 40;
-      ta.style.height = "auto";
-      const sh = ta.scrollHeight + 2;
-      const nextH = `${Math.min(Math.max(sh, minH), cap)}px`;
-      const nextOverflow = sh > cap ? "auto" : "hidden";
-      if (lastTaHeightRef.current !== nextH) { ta.style.height = nextH; lastTaHeightRef.current = nextH; }
-      else ta.style.height = nextH;
-      if (lastTaOverflowRef.current !== nextOverflow) { ta.style.overflowY = nextOverflow; lastTaOverflowRef.current = nextOverflow; }
-      return;
-    }
-    const sh = ta.scrollHeight + 2;
-    const curPx = parseFloat(lastTaHeightRef.current) || 0;
-    if (sh > curPx) {
-      const minH = curPx || parseFloat(getComputedStyle(ta).minHeight) || 40;
-      const nextH = `${Math.min(Math.max(sh, minH), cap)}px`;
-      const nextOverflow = sh > cap ? "auto" : "hidden";
-      if (lastTaHeightRef.current !== nextH) { ta.style.height = nextH; lastTaHeightRef.current = nextH; }
-      if (lastTaOverflowRef.current !== nextOverflow) { ta.style.overflowY = nextOverflow; lastTaOverflowRef.current = nextOverflow; }
-    }
+    // The stylesheet's floor: 40px, or 32px while a decision is open above One Chat.
+    ta.style.height = `${Math.min(Math.max(ta.scrollHeight + 2, parseFloat(getComputedStyle(ta).minHeight) || 40), cap)}px`;
+    ta.style.overflowY = ta.scrollHeight + 2 > cap ? "auto" : "hidden";
   }, [draft, compactOverlordChat, foldOn]);
   const disarm = () => { setOneChatChip(null); setOneChatRecipient(null); taRef.current?.focus(); };
   const slashMenuRef = useRef<HTMLDivElement>(null);
