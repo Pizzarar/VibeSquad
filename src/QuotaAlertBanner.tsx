@@ -1,6 +1,25 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { isAndroidUserAgent, isPhoneShell } from "./phoneShell";
-import { pruneDismissed, providerLabel, requestOpenUsage, quotaAlertKey, quotaAlertText, QUOTA_DISMISS_KEY, QUOTA_ALERTS_URL, visibleQuotaAlerts, type QuotaAlert } from "./usageHelpers";
+import { dismissPhoneQuotaKey, setPhoneQuotaWarnings, usePhoneQuotaDismissals } from "./phoneQuotaStore";
+import {
+  phoneQuotaDismissKey,
+  phoneTripwireDismissKey,
+  pruneDismissed,
+  providerLabel,
+  quotaAlertKey,
+  quotaAlertLevel,
+  quotaAlertText,
+  requestOpenUsage,
+  tripwireAlertLevel,
+  tripwireResetsAt,
+  visiblePhoneQuotaAlerts,
+  visiblePhoneTripwireAlerts,
+  visibleQuotaAlerts,
+  QUOTA_ALERTS_URL,
+  QUOTA_DISMISS_KEY,
+  type QuotaAlert,
+  type TripwireAlert,
+} from "./usageHelpers";
 import type { MouseEvent, ReactNode } from "react";
 import "./QuotaAlertBanner.css";
 
@@ -48,8 +67,9 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
     if (node) setCompact(Boolean(node.closest('.boring-app[data-shell="v2"][data-cockpit]')));
   }, []);
   const [alerts, setAlerts] = useState<QuotaAlert[]>(testAlerts ?? []);
-  const [tripwires, setTripwires] = useState<{ key: string; kind: string; text: string }[]>([]);
+  const [tripwires, setTripwires] = useState<TripwireAlert[]>([]);
   const [dismissed, setDismissed] = useState<string[]>(readDismissed);
+  const phoneDismissed = usePhoneQuotaDismissals();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (testAlerts) return;
@@ -70,9 +90,19 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
     return () => { live = false; clearInterval(t); };
   }, [testAlerts]);
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 30_000); return () => clearInterval(t); }, []);
-  const shown = visibleQuotaAlerts(alerts, dismissed, now);
-  const shownTrip = tripwires.filter((w) => typeof w?.key === "string" && typeof w?.text === "string" && !dismissed.includes(w.key));
+  const shown = isPhone
+    ? visiblePhoneQuotaAlerts(alerts, phoneDismissed, now)
+    : visibleQuotaAlerts(alerts, dismissed, now);
+  const shownTrip = isPhone
+    ? visiblePhoneTripwireAlerts(tripwires, phoneDismissed, now)
+    : tripwires.filter((w) => typeof w?.key === "string" && typeof w?.text === "string" && !dismissed.includes(w.key));
   const count = shown.length + shownTrip.length;
+  const stoppedQuota = isPhone ? shown.filter((a) => quotaAlertLevel(a) === "stopped") : [];
+  const warningQuota = isPhone ? shown.filter((a) => quotaAlertLevel(a) === "warning") : [];
+  const stoppedTrip = isPhone ? shownTrip.filter((w) => tripwireAlertLevel(w) === "stopped") : [];
+  const warningTrip = isPhone ? shownTrip.filter((w) => tripwireAlertLevel(w) === "warning") : [];
+  const stoppedCount = stoppedQuota.length + stoppedTrip.length;
+  const warningCount = warningQuota.length + warningTrip.length;
   const openUsage = () => {
     panel.current?.hidePopover();
     requestOpenUsage();
@@ -92,12 +122,20 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
       main?.focus();
     }
   };
-  const dismissTrip = (key: string) => {
-    const next = [...dismissed, key];
+  const dismissTrip = (w: TripwireAlert) => {
+    if (isPhone) {
+      dismissPhoneQuotaKey(phoneTripwireDismissKey(w), tripwireResetsAt(w), now);
+      return;
+    }
+    const next = [...dismissed, w.key];
     setDismissed(next);
     try { localStorage.setItem(QUOTA_DISMISS_KEY, JSON.stringify(next)); } catch { /* storage unavailable */ }
   };
   const dismiss = (a: QuotaAlert) => {
+    if (isPhone) {
+      dismissPhoneQuotaKey(phoneQuotaDismissKey(a), a.resetsAt, now);
+      return;
+    }
     const next = pruneDismissed([...dismissed, quotaAlertKey(a)], now);
     setDismissed(next);
     try { localStorage.setItem(QUOTA_DISMISS_KEY, JSON.stringify(next)); } catch { /* storage unavailable */ }
@@ -122,14 +160,25 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
     root.classList.add("phone-cockpit-root");
     return () => root.classList.remove("phone-cockpit-root");
   }, [phoneStripHost]);
+  useEffect(() => {
+    if (!phoneStripHost) return;
+    setPhoneQuotaWarnings(warningCount);
+  }, [phoneStripHost, warningCount]);
+  useEffect(() => {
+    if (!phoneStripHost) return;
+    return () => setPhoneQuotaWarnings(0);
+  }, [phoneStripHost]);
 
-  // On phones outside the Usage overlay (canOpenUsage=true), collapse any warnings into one tappable line.
+  // On phones outside the Usage overlay (canOpenUsage=true): early warnings sit as a ⚠ badge on ⋯ (and inside ⋯ > Usage);
+  // keep a top row only when work has really stopped on a limit (blocked/capped), with a dismissible X (>=44px).
   if (phoneStripHost) {
-    if (count === 0) return <>{children}{readOnlyBanner}</>;
-    const topQuota = [...shown].sort(compareQuotaUrgency)[0];
-    const leadText = topQuota ? phoneCompactQuotaText(topQuota, now) : shownTrip[0].text;
-    const more = count - 1;
-    const fullAria = `${topQuota ? quotaAlertText(topQuota, now) : shownTrip[0].text}${more > 0 ? ` Plus ${more} more warning${more === 1 ? "" : "s"}.` : ""} Tap to open limits and usage.`;
+    if (stoppedCount === 0) return <>{children}{readOnlyBanner}</>;
+    const topQuota = [...stoppedQuota].sort(compareQuotaUrgency)[0];
+    const topTrip = topQuota ? null : stoppedTrip[0];
+    const leadText = topQuota ? phoneCompactQuotaText(topQuota, now) : topTrip!.text;
+    const more = stoppedCount - 1;
+    const fullAria = `${topQuota ? quotaAlertText(topQuota, now) : topTrip!.text}${more > 0 ? ` Plus ${more} more stopped limit${more === 1 ? "" : "s"}.` : ""} Tap to open limits and usage.`;
+    const dismissLabel = topQuota ? `${providerLabel(topQuota.provider)} ${topQuota.window} stopped alert` : `${topTrip!.kind} stopped alert`;
     return (
       <>
         <div
@@ -137,19 +186,30 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
           data-testid="phone-quota-strip"
           data-android={isAndroidUserAgent() ? "true" : undefined}
         >
-          <button
-            type="button"
-            className="phone-quota-trigger"
-            data-testid="phone-quota-trigger"
-            role="alert"
-            aria-label={fullAria}
-            onClick={requestOpenUsage}
-          >
-            <span className="phone-quota-icon" aria-hidden="true">⚠</span>
-            <span className="phone-quota-text">{leadText}</span>
-            {more > 0 && <span className="phone-quota-more" data-testid="phone-quota-more">+{more} more</span>}
-            <span className="phone-quota-chevron" aria-hidden="true">›</span>
-          </button>
+          <div className="phone-quota-row">
+            <button
+              type="button"
+              className="phone-quota-trigger"
+              data-testid="phone-quota-trigger"
+              role="alert"
+              aria-label={fullAria}
+              onClick={requestOpenUsage}
+            >
+              <span className="phone-quota-icon" aria-hidden="true">⚠</span>
+              <span className="phone-quota-text">{leadText}</span>
+              {more > 0 && <span className="phone-quota-more" data-testid="phone-quota-more">+{more} more</span>}
+              <span className="phone-quota-chevron" aria-hidden="true">›</span>
+            </button>
+            <button
+              type="button"
+              className="phone-quota-dismiss"
+              data-testid="phone-quota-dismiss"
+              aria-label={`Dismiss ${dismissLabel}`}
+              onClick={() => { if (topQuota) dismiss(topQuota); else if (topTrip) dismissTrip(topTrip); }}
+            >
+              ✕
+            </button>
+          </div>
         </div>
         {children}
         {readOnlyBanner}
@@ -173,7 +233,7 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
           <span className="quota-alert-text">{w.text}</span>
           <div className="quota-alert-actions">
             {canOpenUsage && <button type="button" className="quota-alert-open" onClick={openUsage}>Open Usage</button>}
-            <button type="button" className="quota-alert-dismiss" aria-label={`Dismiss ${w.kind} alert`} onClick={(event) => { moveFocusAfterDismiss(event); dismissTrip(w.key); }}>✕</button>
+            <button type="button" className="quota-alert-dismiss" aria-label={`Dismiss ${w.kind} alert`} onClick={(event) => { moveFocusAfterDismiss(event); dismissTrip(w); }}>✕</button>
           </div>
         </div>
       ))}

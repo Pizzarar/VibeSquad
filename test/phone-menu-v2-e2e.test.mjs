@@ -156,7 +156,7 @@ test("new phone look at 360x640: menu scrolls and taps open Conference, RiffBot,
 const AND624_SHOTS = process.env.VS_TEST_AND624_SHOTS || "";
 const activeQuotaPayload = () => ({
   quotaAlerts: [
-    { provider: "claude", window: "5h", usedPct: 92, resetsAt: new Date(Date.now() + 2 * 3600_000).toISOString() },
+    { provider: "claude", window: "5h", usedPct: 100, resetsAt: new Date(Date.now() + 2 * 3600_000).toISOString() },
   ],
   tripwireAlerts: [],
 });

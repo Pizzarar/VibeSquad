@@ -98,7 +98,7 @@ test("P1 phone Settings: single Look switch sets both vs.skin and vs.shell and s
   });
 });
 
-test("P1 quota banner at 390x844 (0, 1, 5 warnings) stays one line, opens full Usage list, and keeps tabs in view", { skip }, async (t) => {
+test("P1 quota warnings at 390x844 (0, 1, 5 warnings) stay on ⋯ badge, open full Usage list, and keep tabs in view", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const count of [0, 1, 5]) {
       const { page } = await openPage({
@@ -111,27 +111,20 @@ test("P1 quota banner at 390x844 (0, 1, 5 warnings) stays one line, opens full U
       if (count === 0) {
         await page.waitForTimeout(250);
         assert.equal(await page.getByTestId("phone-quota-strip").count(), 0);
+        assert.equal(await page.getByTestId("phone-more-warn-badge").count(), 0);
       } else {
-        const strip = page.getByTestId("phone-quota-strip");
-        await strip.waitFor();
-        const trigger = page.getByTestId("phone-quota-trigger");
-        const box = await strip.boundingBox();
-        const btnBox = await trigger.boundingBox();
-        assert.ok(box.height <= 48, `count=${count}: strip height ${box.height}px must be <= 48px`);
-        assert.ok(btnBox.height >= 44, `count=${count}: tap target ${btnBox.height}px must be >= 44px`);
-        if (count === 1) {
-          assert.equal(await page.getByTestId("phone-quota-more").count(), 0);
-          assert.match(await trigger.innerText(), /Claude 5h: 5% left · resets \d+[dhm]/);
-        } else {
-          assert.match(await trigger.innerText(), /Claude weekly: 1% left · resets \d+[dhm]/, "most urgent (99% used) leads");
-          assert.equal(await page.getByTestId("phone-quota-more").innerText(), "+4 more");
-        }
+        const badge = page.getByTestId("phone-more-warn-badge");
+        await badge.waitFor();
+        assert.equal(await page.getByTestId("phone-quota-strip").count(), 0, `count=${count}: early warnings do not render a permanent top row`);
+        assert.equal(await badge.innerText(), `⚠${count}`);
         // Bottom tabs stay fully inside 844px viewport
         const tabBox = await page.getByRole("tablist", { name: "Cockpit" }).boundingBox();
         assert.ok(tabBox.y + tabBox.height <= 845, `count=${count}: tabs bottom ${tabBox.y + tabBox.height} > 844`);
 
-        // Tapping opens PhoneUsageView with every warning in full
-        await trigger.tap();
+        // Opening ⋯ > Usage shows every warning in full
+        await page.getByTestId("phone-more").tap();
+        assert.equal(await page.getByTestId("phone-usage-warn-badge").innerText(), `⚠ ${count}`);
+        await page.getByTestId("phone-usage-btn").tap();
         const usage = page.getByTestId("phone-usage-view");
         await usage.waitFor();
         const fullAlerts = usage.locator('[data-testid="quota-alert"], [data-testid="tripwire-alert"]');
@@ -151,23 +144,20 @@ test("P1 phone 360x640 with 5 warnings: zero overflow, tabs visible, tap targets
       contextOptions: { viewport: { width: 360, height: 640 }, hasTouch: true, isMobile: true, colorScheme: "dark", userAgent: ANDROID_UA },
       routeHandlers: routes(5),
     });
-    await page.getByTestId("phone-quota-strip").waitFor();
+    await page.getByTestId("phone-more-warn-badge").waitFor();
     const result = await page.evaluate(() => {
       const tabs = document.querySelector(".shell-v2-phone-tabs").getBoundingClientRect();
-      const quotaText = document.querySelector(".phone-quota-text");
-      const targets = [...document.querySelectorAll(".phone-bar button, .shell-v2-phone-tabs button, .phone-quota-trigger")]
+      const targets = [...document.querySelectorAll(".phone-bar button, .shell-v2-phone-tabs button")]
         .map(el => ({ text: el.textContent?.trim(), h: el.getBoundingClientRect().height, w: el.getBoundingClientRect().width }));
       return {
         overflow: document.documentElement.scrollWidth - window.innerWidth,
         tabsBottom: tabs.bottom,
         targets,
-        quotaTextValue: quotaText?.textContent ?? "",
-        quotaClipped: quotaText ? quotaText.scrollWidth > quotaText.clientWidth + 1 : true,
       };
     });
     assert.equal(result.overflow, 0, "no horizontal overflow at 360x640");
-    assert.match(result.quotaTextValue, /Claude weekly: 1% left · resets \d+[dhm]/);
-    assert.equal(result.quotaClipped, false, `quota text clipped at 360px: "${result.quotaTextValue}"`);
+    assert.equal(await page.getByTestId("phone-quota-strip").count(), 0);
+    assert.equal(await page.getByTestId("phone-more-warn-badge").innerText(), "⚠5");
     assert.ok(result.tabsBottom <= 641, `bottom tabs clipped at ${result.tabsBottom} > 640`);
     for (const target of result.targets) {
       assert.ok(target.h >= 44 && target.w >= 44, `target "${target.text}" too small: ${target.w}x${target.h}`);
