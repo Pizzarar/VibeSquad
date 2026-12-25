@@ -6739,8 +6739,249 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 
 /* ---- E3 phone bug sheet (bottom sheet over a dimmed scrim) ---- */
 .phone-bug-scrim { position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, 0.45); }
+.phone-bug-scrim.is-capturing { opacity: 0; pointer-events: none; visibility: hidden; }
 .phone-bug-sheet { position: fixed; left: 0; right: 0; bottom: 0; max-height: 90%; overflow-y: auto; display: grid; gap: 8px; padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px)); background: var(--panel); border-top: 1px solid var(--line); border-radius: 12px 12px 0 0; }
 .phone-bug-sheet .btn { min-height: 44px; }
+.phone-bug-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.phone-bug-title { margin: 0; font-size: 16px; line-height: 1.25; font-weight: 700; color: var(--text); }
+.phone-bug-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  font-size: 14px;
+  line-height: 1.1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.phone-bug-btn.is-disabled { opacity: 0.45; pointer-events: none; }
+.phone-bug-close { width: 44px; padding: 0; font-size: 22px; }
+.phone-bug-primary {
+  background: var(--cyan-fill, var(--cyan));
+  color: var(--on-cyan-fill, var(--bg));
+  border-color: var(--cyan-fill, var(--cyan));
+  font-weight: 700;
+}
+.phone-bug-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 16px;
+  line-height: 1.4;
+  padding: 10px;
+  background: var(--well, var(--bg));
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  resize: vertical;
+}
+.phone-bug-thumbs { display: flex; gap: 10px; overflow-x: auto; padding: 4px 0; }
+.phone-bug-thumb-wrap { position: relative; flex: none; width: 84px; height: 84px; }
+.phone-bug-thumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--well, var(--bg));
+  overflow: hidden;
+  cursor: pointer;
+}
+.phone-bug-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.phone-bug-thumb-badge {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 2px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+  color: var(--on-cyan-fill, var(--bg));
+  background: color-mix(in srgb, var(--cyan-fill, var(--cyan)) 92%, transparent);
+}
+.phone-bug-thumb-rm {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  cursor: pointer;
+  z-index: 2;
+}
+.phone-bug-thumb-rm::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--panel-hi, var(--panel));
+  border: 1px solid var(--line);
+  z-index: -1;
+}
+.phone-bug-thumb-rm { padding: 2px 8px 0 0; line-height: 22px; }
+.phone-bug-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.phone-bug-meta { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.phone-bug-error { color: var(--hot-pink, #ff68a8); font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
+:root[data-theme="light"] .phone-bug-error { color: #9c123c; }
+.phone-bug-footer { display: flex; gap: 8px; justify-content: flex-end; }
+.phone-bug-footer .phone-bug-btn { flex: 1 1 0; }
+
+/* Full-screen drawing overlay for phone bug screenshots */
+.phone-bug-draw {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  max-height: 100dvh;
+  background: var(--bg);
+  color: var(--text);
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.phone-bug-draw-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  padding: 8px 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.phone-bug-draw-title {
+  font-size: 15px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.phone-bug-draw-bar-actions { display: flex; gap: 6px; flex: none; }
+.phone-bug-draw-stage {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  overflow: hidden;
+  background: var(--well, var(--bg));
+}
+.phone-bug-draw-frame {
+  position: relative;
+  flex: none;
+  box-shadow: 0 0 0 1px var(--line);
+}
+.phone-bug-draw-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+}
+.phone-bug-draw-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: crosshair;
+}
+.phone-bug-draw-foot {
+  display: grid;
+  gap: 8px;
+  flex: none;
+  padding: 10px 12px;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+.phone-bug-colors { display: flex; align-items: center; justify-content: center; gap: 10px; }
+.phone-bug-swatch {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid var(--line);
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.phone-bug-swatch.active {
+  border-color: var(--text);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--cyan);
+}
+.phone-bug-swatch:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.phone-bug-draw-actions { display: flex; gap: 8px; }
+.phone-bug-draw-actions .phone-bug-btn { flex: 1 1 0; }
+
+/* New look (final-mock) tokens and typography for phone bug sheet & draw view */
+html[data-skin="final-mock"] .phone-bug-sheet,
+html[data-skin="final-mock"] .phone-bug-draw-bar,
+html[data-skin="final-mock"] .phone-bug-draw-foot {
+  background: var(--panel);
+  border-color: var(--line);
+  color: var(--text);
+  font-family: var(--mono);
+  border-radius: 0;
+}
+html[data-skin="final-mock"] .phone-bug-title,
+html[data-skin="final-mock"] .phone-bug-draw-title {
+  font-family: "DotGothic16", var(--arcade), monospace;
+  letter-spacing: 0.08em;
+  font-weight: 400;
+  text-shadow: 0.6px 0 currentColor;
+}
+html[data-skin="final-mock"] .phone-bug-textarea,
+html[data-skin="final-mock"] .phone-bug-thumb {
+  background: var(--bg);
+  border-color: var(--line);
+  border-radius: 0;
+  font-family: var(--mono);
+}
+html[data-skin="final-mock"] .phone-bug-btn {
+  background: var(--panel-hi);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  font-family: var(--mono);
+}
+html[data-skin="final-mock"] .phone-bug-btn.phone-bug-primary {
+  background: var(--cyan-fill, var(--cyan));
+  color: var(--on-cyan-fill, var(--mock-ink));
+  border-color: var(--cyan-fill, var(--cyan));
+}
+html[data-skin="final-mock"] .phone-bug-btn:disabled {
+  opacity: 0.45;
+}
+html[data-skin="final-mock"] .phone-bug-btn:focus-visible,
+html[data-skin="final-mock"] .phone-bug-thumb:focus-visible,
+html[data-skin="final-mock"] .phone-bug-thumb-rm:focus-visible,
+html[data-skin="final-mock"] .phone-bug-textarea:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
 
 /* ---- E2 decision card buttons ---- */
 .dc-riff { border-color: var(--violet); font-weight: 600; }
