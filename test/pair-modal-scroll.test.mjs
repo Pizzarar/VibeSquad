@@ -35,7 +35,7 @@ describe("PairDeviceModal scroll", () => {
       return i;
     };
     const apk = at('data-testid="android-apk-card"');
-    const qr = at("SCAN QR TO PAIR");
+    const qr = at("Scan inside the VibeSquad app");
     const ca = at("TRUST THIS COMPUTER FIRST");
     const hero = at('data-testid="desktop-pair-hero"');
     assert.ok(apk < qr && qr < ca && ca < hero);
