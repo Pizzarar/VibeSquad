@@ -247,7 +247,7 @@ describe("phone bug capture", () => {
     assert.ok(strokeWidthForImage({ width: 1400, height: 1000 }, 350) > strokeWidthForImage({ width: 350, height: 250 }, 350));
   });
 
-  test("isSensitiveFieldMeta redacts passwords, OTP, and pairing-code UI while keeping ordinary fields", () => {
+  test("isSensitiveFieldMeta redacts passwords, OTP, contenteditable, and pairing-code UI while keeping ordinary fields", () => {
     assert.equal(isSensitiveFieldMeta({ tagName: "INPUT", type: "password" }), true);
     assert.equal(isSensitiveFieldMeta({ tagName: "INPUT", type: "text", autocomplete: "one-time-code" }), true);
     assert.equal(isSensitiveFieldMeta({ tagName: "INPUT", type: "text", name: "pairingCode" }), true);
@@ -255,6 +255,13 @@ describe("phone bug capture", () => {
     assert.equal(isSensitiveFieldMeta({ tagName: "DIV", testId: "phone-pair-code-card" }), true);
     assert.equal(isSensitiveFieldMeta({ tagName: "DIV", className: "phone-pair-qr" }), true);
     assert.equal(isSensitiveFieldMeta({ tagName: "CODE", testId: "phone-pair-link" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "CODE", testId: "relay-browser-link" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "SPAN", testId: "relay-qr-caption" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", className: "pair-relay-qr" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "P", testId: "relay-confirm", className: "remote-pair-help remote-pair-relay" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", className: "remote-pair-relay" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", contentEditable: true }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", contentEditable: false }), false);
     assert.equal(isSensitiveFieldMeta({ tagName: "DIV", hasRedactAttr: true }), true);
     assert.equal(isSensitiveFieldMeta({ tagName: "TEXTAREA", ariaLabel: "Bug description", placeholder: "What went wrong?" }), false);
     assert.equal(isSensitiveFieldMeta({ tagName: "INPUT", type: "text", name: "search", placeholder: "Filter lanes" }), false);

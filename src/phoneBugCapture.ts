@@ -119,6 +119,7 @@ export type SensitiveFieldMeta = {
   testId?: string;
   className?: string;
   hasRedactAttr?: boolean;
+  contentEditable?: boolean;
 };
 
 const REDACT_TEST_IDS = new Set([
@@ -129,17 +130,29 @@ const REDACT_TEST_IDS = new Set([
   "phone-pair-browser-link",
   "pairing-code-display",
   "relay-pair-link",
+  "relay-browser-link",
+  "relay-qr-caption",
+  "relay-confirm",
   "pair-code",
   "pair-link",
 ]);
 
-const REDACT_CLASSES = ["phone-pair-code-card", "phone-pair-code", "phone-pair-qr", "phone-pair-link", "pair-relay-link"];
+const REDACT_CLASSES = [
+  "phone-pair-code-card",
+  "phone-pair-code",
+  "phone-pair-qr",
+  "phone-pair-link",
+  "pair-relay-link",
+  "pair-relay-qr",
+  "remote-pair-relay",
+];
 const SENSITIVE_FIELD_RE = /password|passcode|pair[-_ ]?code|pair[-_ ]?link|pairing[-_ ]?code|\botp\b|pin[-_ ]?code|secret|auth[-_ ]?code/i;
 const SENSITIVE_AUTOCOMPLETE_RE = /password|one-time-code/i;
 
-/** Pure check for password, OTP, and pairing-code/QR/link elements that must never appear in screenshots. */
+/** Pure check for password, OTP, contenteditable, and pairing-code/QR/link elements that must never appear in screenshots. */
 export function isSensitiveFieldMeta(meta: SensitiveFieldMeta): boolean {
   if (meta.hasRedactAttr) return true;
+  if (meta.contentEditable) return true;
   if (meta.testId && REDACT_TEST_IDS.has(meta.testId)) return true;
   const classes = (meta.className ?? "").split(/\s+/);
   if (classes.some((c) => REDACT_CLASSES.includes(c))) return true;
@@ -155,6 +168,8 @@ export function isSensitiveFieldMeta(meta: SensitiveFieldMeta): boolean {
 
 function isSensitiveCaptureElement(el: Element): boolean {
   const input = el as HTMLInputElement;
+  const ce = el.getAttribute("contenteditable");
+  const contentEditable = ce !== null && ce.toLowerCase() !== "false";
   return isSensitiveFieldMeta({
     tagName: el.tagName,
     type: typeof input.type === "string" ? input.type : undefined,
@@ -166,6 +181,7 @@ function isSensitiveCaptureElement(el: Element): boolean {
     testId: el.getAttribute("data-testid") ?? undefined,
     className: typeof el.className === "string" ? el.className : undefined,
     hasRedactAttr: el.hasAttribute("data-vs-redact") || el.hasAttribute("data-pair-code"),
+    contentEditable,
   });
 }
 
@@ -180,6 +196,7 @@ export async function encodeCanvasWithinLimit(
   canvas: HTMLCanvasElement,
   baseName = "screenshot",
   maxBytes = PHONE_BUG_MAX_BYTES,
+  checkAborted?: () => void,
 ): Promise<File> {
   const attempts: Array<{ mime: string; quality?: number }> = [
     { mime: "image/png" },
@@ -192,6 +209,7 @@ export async function encodeCanvasWithinLimit(
   ];
   let tainted = false;
   for (const { mime, quality } of attempts) {
+    checkAborted?.();
     let blob: Blob | null = null;
     try {
       blob = await new Promise<Blob | null>((resolve, reject) => {
@@ -205,6 +223,7 @@ export async function encodeCanvasWithinLimit(
       if (err instanceof DOMException && err.name === "SecurityError") tainted = true;
       break;
     }
+    checkAborted?.();
     if (blob && blob.size > 0 && blob.size <= maxBytes && PHONE_BUG_MIMES.includes(blob.type || mime)) {
       const actualMime = PHONE_BUG_MIMES.includes(blob.type) ? blob.type : mime;
       return new File([blob], `${baseName}.${extForMime(actualMime)}`, { type: actualMime });
@@ -303,8 +322,15 @@ export async function renderAnnotatedBugImage(
 
 const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "META", "LINK", "TITLE"]);
 const DEFAULT_EXCLUDE_SELECTORS = ['[data-testid="phone-bug-sheet"]', ".phone-bug-scrim", '[data-testid="tester-bug-sheet"]'];
+const CLIP_OVERFLOW = new Set(["hidden", "auto", "scroll", "clip"]);
+const PLAIN_CAPTURE_ERROR = "Couldn't capture the screen. Use Camera or Gallery instead.";
+export const PHONE_BUG_CAPTURE_TIMEOUT_MS = 8000;
+export const PHONE_BUG_CAPTURE_NODE_BUDGET = 2500;
+const CAPTURE_YIELD_INTERVAL_MS = 16;
+const CAPTURE_YIELD_NODES = 64;
 
 type ClipRect = { left: number; top: number; right: number; bottom: number };
+type PaintClips = { flow: ClipRect | null; abs: ClipRect | null; fixed: ClipRect | null };
 
 function intersectClip(a: ClipRect, b: ClipRect): ClipRect | null {
   const left = Math.max(a.left, b.left);
@@ -312,6 +338,34 @@ function intersectClip(a: ClipRect, b: ClipRect): ClipRect | null {
   const right = Math.min(a.right, b.right);
   const bottom = Math.min(a.bottom, b.bottom);
   return right > left && bottom > top ? { left, top, right, bottom } : null;
+}
+
+function intersectAxisClip(
+  clip: ClipRect,
+  rect: DOMRect,
+  clipX: boolean,
+  clipY: boolean,
+  padL = 0,
+  padR = 0,
+): ClipRect | null {
+  const left = clipX ? Math.max(clip.left, rect.left + padL) : clip.left;
+  const right = clipX ? Math.min(clip.right, Math.max(rect.left + padL, rect.right - padR)) : clip.right;
+  const top = clipY ? Math.max(clip.top, rect.top) : clip.top;
+  const bottom = clipY ? Math.min(clip.bottom, rect.bottom) : clip.bottom;
+  return right > left && bottom > top ? { left, top, right, bottom } : null;
+}
+
+function createsFixedContainingBlock(cs: CSSStyleDeclaration): boolean {
+  if (cs.transform && cs.transform !== "none") return true;
+  if (cs.perspective && cs.perspective !== "none") return true;
+  if (cs.filter && cs.filter !== "none") return true;
+  const backdrop = cs.backdropFilter || (cs as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter;
+  if (backdrop && backdrop !== "none") return true;
+  if (cs.contain && /\b(layout|paint|strict|content)\b/.test(cs.contain)) return true;
+  if (cs.willChange && /\b(transform|perspective|filter|backdrop-filter)\b/.test(cs.willChange)) return true;
+  const containerType = (cs as CSSStyleDeclaration & { containerType?: string }).containerType;
+  if (containerType && containerType !== "normal") return true;
+  return false;
 }
 
 function isTransparentColor(color: string): boolean {
@@ -446,7 +500,15 @@ function drawReplacedImage(
   ctx.restore();
 }
 
-async function rasterizeInlineSvg(svg: SVGSVGElement, w: number, h: number, win: Window): Promise<HTMLImageElement | null> {
+async function rasterizeInlineSvg(
+  svg: SVGSVGElement,
+  w: number,
+  h: number,
+  win: Window,
+  isAborted?: () => boolean,
+  remainingMs = 500,
+): Promise<HTMLImageElement | null> {
+  if (isAborted?.() || remainingMs <= 0) return null;
   try {
     const clone = svg.cloneNode(true) as SVGSVGElement;
     clone.querySelectorAll("script, foreignObject").forEach((n) => n.remove());
@@ -464,12 +526,13 @@ async function rasterizeInlineSvg(svg: SVGSVGElement, w: number, h: number, win:
     if (!clone.getAttribute("color") && cs.color) clone.setAttribute("color", cs.color);
     const xml = new XMLSerializer().serializeToString(clone);
     const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
+    const waitMs = Math.min(500, Math.max(1, remainingMs));
     const img = await new Promise<HTMLImageElement | null>((resolve) => {
       const el = new Image();
-      const timer = setTimeout(() => resolve(null), 500);
+      const timer = setTimeout(() => resolve(null), waitMs);
       el.onload = () => {
         clearTimeout(timer);
-        resolve(el);
+        resolve(isAborted?.() ? null : el);
       };
       el.onerror = () => {
         clearTimeout(timer);
@@ -488,6 +551,7 @@ function drawTextLines(ctx: CanvasRenderingContext2D, node: Text, el: Element, c
   if (!raw.trim()) return;
   const range = doc.createRange();
   range.selectNodeContents(node);
+  if (!intersectClip(clip, range.getBoundingClientRect())) return;
   const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
   if (rects.length === 0) return;
 
@@ -661,13 +725,17 @@ function childZIndex(node: Node, win: Window): number {
 
 /**
  * Capture the visible VibeSquad viewport into a PNG/WebP/JPEG File without getDisplayMedia.
- * Skips the bug sheet, redacts password/OTP/pairing-code fields, tolerates cross-origin images
- * without tainting the canvas, and waits briefly for web fonts to finish loading.
+ * Skips the bug sheet, redacts password/OTP/contenteditable/pairing-code fields, tolerates cross-origin images
+ * without tainting the canvas, waits briefly for web fonts, skips offscreen subtrees that cannot paint into
+ * view without spending the node budget, and enforces an overall deadline with a shared abort flag.
  */
 export async function capturePageScreenshot(opts: {
   excludeSelectors?: string[];
   maxDim?: number;
   dpr?: number;
+  timeoutMs?: number;
+  nodeBudget?: number;
+  signal?: AbortSignal;
   doc?: Document;
   win?: Window;
 } = {}): Promise<File> {
@@ -681,24 +749,56 @@ export async function capturePageScreenshot(opts: {
   const maxDim = opts.maxDim ?? PHONE_BUG_MAX_DIM;
   const rawDpr = Math.max(1, opts.dpr ?? win.devicePixelRatio ?? 1);
   const scale = Math.min(rawDpr, maxDim / Math.max(vw, vh));
+  const timeoutMs = Math.max(1, opts.timeoutMs ?? PHONE_BUG_CAPTURE_TIMEOUT_MS);
+  const now = () => (typeof win.performance?.now === "function" ? win.performance.now() : Date.now());
+  const deadline = now() + timeoutMs;
 
-  // Wait briefly for loaded web fonts so canvas text uses them cleanly.
-  if (doc.fonts?.ready) {
-    await Promise.race([
-      doc.fonts.ready.catch(() => undefined),
-      new Promise<void>((r) => setTimeout(r, 400)),
-    ]);
+  const abortState = { aborted: Boolean(opts.signal?.aborted) };
+  let rejectTimeout: ((err: Error) => void) | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    rejectTimeout = reject;
+  });
+  const triggerAbort = (reason: string) => {
+    if (!abortState.aborted) abortState.aborted = true;
+    rejectTimeout?.(new Error(PLAIN_CAPTURE_ERROR, { cause: new Error(reason) }));
+  };
+  const timeoutTimer = setTimeout(() => triggerAbort("Capture timed out"), timeoutMs);
+  const onExternalAbort = () => triggerAbort("Capture aborted");
+  if (opts.signal) {
+    if (opts.signal.aborted) triggerAbort("Capture aborted");
+    else opts.signal.addEventListener("abort", onExternalAbort, { once: true });
   }
+  const isAborted = () => abortState.aborted || now() >= deadline;
+  const checkAborted = () => {
+    if (isAborted()) {
+      abortState.aborted = true;
+      throw new Error(PLAIN_CAPTURE_ERROR, { cause: new Error("Capture timed out") });
+    }
+  };
 
-  const canvas = doc.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(vw * scale));
-  canvas.height = Math.max(1, Math.round(vh * scale));
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    throw new Error("Screenshot isn't available here. Use Camera or Gallery instead.");
-  }
+  const run = async (): Promise<File> => {
+    checkAborted();
 
-  try {
+    // Wait briefly for loaded web fonts so canvas text uses them cleanly.
+    if (doc.fonts?.ready) {
+      const fontWait = Math.min(400, Math.max(0, deadline - now()));
+      if (fontWait > 0) {
+        await Promise.race([
+          doc.fonts.ready.catch(() => undefined),
+          new Promise<void>((r) => setTimeout(r, fontWait)),
+        ]);
+      }
+      checkAborted();
+    }
+
+    const canvas = doc.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(vw * scale));
+    canvas.height = Math.max(1, Math.round(vh * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Screenshot isn't available here. Use Camera or Gallery instead.");
+    }
+
     const rootBg = win.getComputedStyle(doc.body).backgroundColor;
     const htmlBg = win.getComputedStyle(doc.documentElement).backgroundColor;
     ctx.scale(scale, scale);
@@ -715,10 +815,24 @@ export async function capturePageScreenshot(opts: {
     });
     const isDrawSafe = makeTaintChecker(doc);
     const viewportClip: ClipRect = { left: 0, top: 0, right: vw, bottom: vh };
-    let nodeBudget = 2500;
+    let nodeBudget = opts.nodeBudget ?? PHONE_BUG_CAPTURE_NODE_BUDGET;
+    let visitedSinceYield = 0;
+    let nextYieldAt = now() + CAPTURE_YIELD_INTERVAL_MS;
 
-    const walk = async (el: Element, clip: ClipRect, parentOpacity: number): Promise<void> => {
-      if (nodeBudget-- <= 0) return;
+    const maybeYield = async () => {
+      visitedSinceYield++;
+      const t = now();
+      if (t >= deadline || abortState.aborted) checkAborted();
+      if (visitedSinceYield >= CAPTURE_YIELD_NODES || t >= nextYieldAt) {
+        visitedSinceYield = 0;
+        await new Promise<void>((r) => setTimeout(r, 0));
+        checkAborted();
+        nextYieldAt = now() + CAPTURE_YIELD_INTERVAL_MS;
+      }
+    };
+
+    const walk = async (el: Element, clips: PaintClips, parentOpacity: number): Promise<void> => {
+      await maybeYield();
       if (SKIP_TAGS.has(el.tagName)) return;
       if (isExcluded(el)) return;
       const cs = win.getComputedStyle(el);
@@ -727,17 +841,44 @@ export async function capturePageScreenshot(opts: {
       const opacity = parentOpacity * Math.max(0, Math.min(1, Number.isFinite(parsedOpacity) ? parsedOpacity : 1));
       if (opacity <= 0.01) return;
 
+      const pos = cs.position;
+      const myClip = pos === "fixed" ? clips.fixed : pos === "absolute" ? clips.abs : clips.flow;
       const rect = el.getBoundingClientRect();
       const visible = cs.visibility !== "hidden" && cs.visibility !== "collapse";
       const hasBox = rect.width > 0 && rect.height > 0;
-      const boxClip = hasBox ? intersectClip(clip, { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }) : null;
+      const boxClip = hasBox && myClip ? intersectClip(myClip, rect) : null;
 
-      if (visible && hasBox && isSensitiveCaptureElement(el)) {
-        if (boxClip) {
+      const clipsX = CLIP_OVERFLOW.has(cs.overflowX);
+      const clipsY = CLIP_OVERFLOW.has(cs.overflowY);
+      const padClipL = cs.textOverflow === "ellipsis" ? parseFloat(cs.paddingLeft) || 0 : 0;
+      const padClipR = cs.textOverflow === "ellipsis" ? parseFloat(cs.paddingRight) || 0 : 0;
+      const nextFlow = !myClip
+        ? null
+        : (clipsX || clipsY) && hasBox
+          ? intersectAxisClip(myClip, rect, clipsX, clipsY, padClipL, padClipR)
+          : myClip;
+      const trapsFixed = createsFixedContainingBlock(cs);
+      const trapsAbs = trapsFixed || pos !== "static";
+      const nextClips: PaintClips = {
+        flow: nextFlow,
+        abs: trapsAbs ? nextFlow : clips.abs,
+        fixed: trapsFixed ? nextFlow : clips.fixed,
+      };
+
+      const isSensitive = isSensitiveCaptureElement(el);
+      const paintsSelf = visible && hasBox && Boolean(boxClip);
+      if (paintsSelf) {
+        if (--nodeBudget < 0) {
+          throw new Error(PLAIN_CAPTURE_ERROR, { cause: new Error("Capture node budget exceeded") });
+        }
+      }
+
+      if (isSensitive) {
+        if (paintsSelf && myClip) {
           ctx.save();
           ctx.globalAlpha = opacity;
           ctx.beginPath();
-          ctx.rect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top);
+          ctx.rect(myClip.left, myClip.top, myClip.right - myClip.left, myClip.bottom - myClip.top);
           ctx.clip();
           drawRedactedBox(ctx, rect, parseRadius(cs.borderTopLeftRadius, rect.width, rect.height));
           ctx.restore();
@@ -747,24 +888,13 @@ export async function capturePageScreenshot(opts: {
 
       const radius = parseRadius(cs.borderTopLeftRadius, rect.width, rect.height);
       const isReplaced = el.tagName === "IMG" || el.tagName === "CANVAS" || el.tagName === "SVG" || el.tagName === "svg";
-      const clipsChildren = cs.overflowX === "hidden" || cs.overflowX === "auto" || cs.overflowX === "scroll" || cs.overflowX === "clip"
-        || cs.overflowY === "hidden" || cs.overflowY === "auto" || cs.overflowY === "scroll" || cs.overflowY === "clip";
-      const padClipL = cs.textOverflow === "ellipsis" ? parseFloat(cs.paddingLeft) || 0 : 0;
-      const padClipR = cs.textOverflow === "ellipsis" ? parseFloat(cs.paddingRight) || 0 : 0;
-      const childClip = clipsChildren && hasBox
-        ? intersectClip(clip, {
-          left: rect.left + padClipL,
-          top: rect.top,
-          right: Math.max(rect.left + padClipL, rect.right - padClipR),
-          bottom: rect.bottom,
-        })
-        : clip;
+      const isForm = el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
 
-      if (visible && hasBox && boxClip) {
+      if (paintsSelf && myClip) {
         ctx.save();
         ctx.globalAlpha = opacity;
         ctx.beginPath();
-        ctx.rect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top);
+        ctx.rect(myClip.left, myClip.top, myClip.right - myClip.left, myClip.bottom - myClip.top);
         ctx.clip();
         drawElementBox(ctx, cs, rect, radius);
 
@@ -783,41 +913,54 @@ export async function capturePageScreenshot(opts: {
             drawPlaceholderBox(ctx, rect, radius, "Canvas");
           }
         } else if (el.tagName.toLowerCase() === "svg") {
-          const svgImg = await rasterizeInlineSvg(el as SVGSVGElement, rect.width, rect.height, win);
+          const svgImg = await rasterizeInlineSvg(el as SVGSVGElement, rect.width, rect.height, win, isAborted, deadline - now());
+          checkAborted();
           if (svgImg && isDrawSafe(svgImg)) {
             drawReplacedImage(ctx, svgImg, svgImg.naturalWidth || rect.width, svgImg.naturalHeight || rect.height, rect, "contain", radius);
           }
-        } else if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") {
-          drawFormControlText(ctx, el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, cs, rect, clip);
+        } else if (isForm) {
+          drawFormControlText(ctx, el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, cs, rect, myClip);
         }
         ctx.restore();
       }
 
-      if (isReplaced || !childClip) return;
-      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") return;
+      if (isReplaced || isForm) return;
+      // Subtree cannot paint inside any clip (flow, absolute, or fixed): skip without counting children.
+      if (!nextClips.flow && !nextClips.abs && !nextClips.fixed) return;
 
       const children = Array.from(el.childNodes).map((node, index) => ({
         node,
         index,
         z: childZIndex(node, win),
       }));
-      children.sort((a, b) => a.z - b.z || a.index - b.index);
+      if (children.length > 1) children.sort((a, b) => a.z - b.z || a.index - b.index);
       for (const { node } of children) {
         if (node.nodeType === 1) {
-          await walk(node as Element, childClip, opacity);
-        } else if (node.nodeType === 3 && visible) {
+          await walk(node as Element, nextClips, opacity);
+        } else if (node.nodeType === 3 && visible && nextClips.flow) {
+          checkAborted();
           ctx.save();
           ctx.globalAlpha = opacity;
-          drawTextLines(ctx, node as Text, el, cs, childClip, doc);
+          drawTextLines(ctx, node as Text, el, cs, nextClips.flow, doc);
           ctx.restore();
         }
       }
     };
 
-    await walk(doc.body, viewportClip, 1);
-    return await encodeCanvasWithinLimit(canvas, "bug-screenshot", PHONE_BUG_MAX_BYTES);
+    await walk(doc.body, { flow: viewportClip, abs: viewportClip, fixed: viewportClip }, 1);
+    checkAborted();
+    return await encodeCanvasWithinLimit(canvas, "bug-screenshot", PHONE_BUG_MAX_BYTES, checkAborted);
+  };
+
+  try {
+    return await Promise.race([run(), timeoutPromise]);
   } catch (err) {
-    throw new Error("Couldn't capture the screen. Use Camera or Gallery instead.", { cause: err });
+    abortState.aborted = true;
+    if (err instanceof Error && err.message === PLAIN_CAPTURE_ERROR) throw err;
+    throw new Error(PLAIN_CAPTURE_ERROR, { cause: err });
+  } finally {
+    clearTimeout(timeoutTimer);
+    opts.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 

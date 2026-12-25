@@ -6858,10 +6858,10 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-bug-draw-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
   gap: 8px;
   flex: none;
-  padding: 8px 10px;
+  padding: 6px 10px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
@@ -6873,7 +6873,15 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   text-overflow: ellipsis;
   min-width: 0;
 }
-.phone-bug-draw-bar-actions { display: flex; gap: 6px; flex: none; }
+.phone-bug-draw-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.phone-bug-draw-bar-actions { display: flex; gap: 8px; flex: 1 1 100%; }
+.phone-bug-draw-bar-actions .phone-bug-btn { flex: 1 1 0; }
 .phone-bug-draw-stage {
   position: relative;
   flex: 1 1 0;
@@ -6910,11 +6918,11 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   display: grid;
   gap: 8px;
   flex: none;
-  padding: 10px 12px;
+  padding: 8px 10px;
   background: var(--panel);
   border-top: 1px solid var(--line);
 }
-.phone-bug-colors { display: flex; align-items: center; justify-content: center; gap: 10px; }
+.phone-bug-colors { display: flex; align-items: center; justify-content: center; gap: 10px; flex: none; }
 .phone-bug-swatch {
   position: relative;
   width: 44px;
@@ -6933,12 +6941,30 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 }
 .phone-bug-swatch:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
 .phone-bug-draw-actions { display: flex; gap: 8px; }
-.phone-bug-draw-actions .phone-bug-btn { flex: 1 1 0; }
+.phone-bug-draw-actions .phone-bug-btn { flex: 1 1 0; padding: 0 8px; }
+
+/* Tighter bars on compact phone heights (e.g. 360x640) and landscape (844x390) so the picture gets more height. */
+@media (max-height: 700px) {
+  .phone-bug-draw-bar { padding: 4px 8px; }
+  .phone-bug-draw-title { font-size: 13px; line-height: 1.2; }
+  .phone-bug-draw-stage { padding: 4px; }
+  .phone-bug-draw-foot { gap: 4px; padding: 4px 8px; }
+  .phone-bug-draw-tools { gap: 4px 8px; }
+  .phone-bug-colors { gap: 8px; }
+  .phone-bug-draw-bar-actions,
+  .phone-bug-draw-actions { gap: 6px; }
+}
+@media (min-width: 560px) and (max-height: 500px) {
+  .phone-bug-draw-tools { flex-wrap: nowrap; justify-content: space-between; }
+  .phone-bug-draw-bar-actions { flex: none; }
+  .phone-bug-draw-bar-actions .phone-bug-btn { flex: none; min-width: 72px; }
+}
 
 /* New look (final-mock) tokens and typography for phone bug sheet & draw view.
+   Scoped with :not(.tester-bug-sheet) so TesterCockpit keeps its existing look.
    High specificity beats boring.css dashed-pill/ghost button overrides. */
-html[data-skin="final-mock"] .phone-bug-sheet,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet),
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet),
 html[data-skin="final-mock"] .phone-bug-draw-bar,
 html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw-bar,
 html[data-skin="final-mock"] .phone-bug-draw-foot,
@@ -6949,31 +6975,31 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw-foot {
   font-family: var(--mono);
   border-radius: 0;
 }
-html[data-skin="final-mock"] .phone-bug-title,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-title,
 html[data-skin="final-mock"] .phone-bug-draw-title {
   font-family: "DotGothic16", var(--arcade), monospace;
   letter-spacing: 0.08em;
   font-weight: 400;
   text-shadow: 0.6px 0 currentColor;
 }
-html[data-skin="final-mock"] .phone-bug-textarea,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-textarea,
-html[data-skin="final-mock"] .phone-bug-thumb,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-thumb,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb,
 html[data-skin="final-mock"] .phone-bug-swatch,
 html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-swatch,
-html[data-skin="final-mock"] .phone-bug-thumb-x,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-thumb-x {
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb-x,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb-x {
   border-radius: 0;
 }
-html[data-skin="final-mock"] .phone-bug-textarea,
-html[data-skin="final-mock"] .phone-bug-thumb {
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb {
   background: var(--bg);
   border: 1px solid var(--line);
   font-family: var(--mono);
 }
-html[data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn,
 html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn,
 html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn {
   background: var(--panel-hi);
@@ -6985,8 +7011,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-
   font-weight: 600;
   box-shadow: none;
 }
-html[data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn.phone-bug-primary,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn.phone-bug-primary,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn.phone-bug-primary,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn.phone-bug-primary,
 html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn.phone-bug-primary,
 html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn.phone-bug-primary {
   background: var(--cyan-fill, var(--cyan));
@@ -6994,8 +7020,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-
   border-color: var(--line);
   font-weight: 700;
 }
-html[data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn:disabled,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn:disabled,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn:disabled,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn:disabled,
 html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:disabled,
 html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:disabled {
   background: var(--panel);
@@ -7004,11 +7030,11 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-
   border-style: solid;
   opacity: 0.55;
 }
-html[data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn:focus-visible,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn:focus-visible,
 html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:focus-visible,
-html[data-skin="final-mock"] .phone-bug-thumb:focus-visible,
-html[data-skin="final-mock"] .phone-bug-thumb-rm:focus-visible,
-html[data-skin="final-mock"] .phone-bug-textarea:focus-visible {
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb:focus-visible,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb-rm:focus-visible,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea:focus-visible {
   outline: 2px solid var(--cyan);
   outline-offset: -2px;
 }

@@ -246,29 +246,7 @@ function BugDrawDialog({
       data-testid="phone-bug-draw-modal"
     >
       <div className="phone-bug-draw-bar">
-        <span className="phone-bug-draw-title">Draw on picture</span>
-        <div className="phone-bug-draw-bar-actions">
-          <button
-            type="button"
-            className="btn phone-bug-btn"
-            data-testid="phone-bug-draw-undo"
-            aria-label="Undo last stroke"
-            disabled={strokes.length === 0 || saving}
-            onClick={handleUndo}
-          >
-            Undo
-          </button>
-          <button
-            type="button"
-            className="btn phone-bug-btn"
-            data-testid="phone-bug-draw-clear"
-            aria-label="Clear drawing"
-            disabled={strokes.length === 0 || saving}
-            onClick={handleClear}
-          >
-            Clear
-          </button>
-        </div>
+        <span className="phone-bug-draw-title">Draw with your finger</span>
       </div>
 
       <div className="phone-bug-draw-stage" ref={stageRef}>
@@ -305,23 +283,47 @@ function BugDrawDialog({
       </div>
 
       <div className="phone-bug-draw-foot">
-        <div className="phone-bug-colors" role="radiogroup" aria-label="Drawing colour">
-          {PHONE_BUG_DRAW_COLORS.map((c) => {
-            const active = color === c.hex;
-            return (
-              <button
-                key={c.id}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                aria-label={`${c.label} colour`}
-                data-testid={`phone-bug-color-${c.id}`}
-                className={`phone-bug-swatch${active ? " active" : ""}`}
-                style={{ backgroundColor: c.hex }}
-                onClick={() => setColor(c.hex)}
-              />
-            );
-          })}
+        <div className="phone-bug-draw-tools">
+          <div className="phone-bug-colors" role="radiogroup" aria-label="Drawing colour">
+            {PHONE_BUG_DRAW_COLORS.map((c) => {
+              const active = color === c.hex;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  aria-label={`${c.label} colour`}
+                  data-testid={`phone-bug-color-${c.id}`}
+                  className={`phone-bug-swatch${active ? " active" : ""}`}
+                  style={{ backgroundColor: c.hex }}
+                  onClick={() => setColor(c.hex)}
+                />
+              );
+            })}
+          </div>
+          <div className="phone-bug-draw-bar-actions">
+            <button
+              type="button"
+              className="btn phone-bug-btn"
+              data-testid="phone-bug-draw-undo"
+              aria-label="Undo last stroke"
+              disabled={strokes.length === 0 || saving}
+              onClick={handleUndo}
+            >
+              Undo
+            </button>
+            <button
+              type="button"
+              className="btn phone-bug-btn"
+              data-testid="phone-bug-draw-clear"
+              aria-label="Clear drawing"
+              disabled={strokes.length === 0 || saving}
+              onClick={handleClear}
+            >
+              Clear
+            </button>
+          </div>
         </div>
         <div className="phone-bug-draw-actions">
           <button
@@ -331,7 +333,7 @@ function BugDrawDialog({
             disabled={saving}
             onClick={onCancel}
           >
-            Cancel
+            Discard drawing
           </button>
           <button
             type="button"
@@ -369,12 +371,15 @@ export function PhoneBugSheet({
   const [err, setErr] = useState("");
   const area = useRef<HTMLTextAreaElement>(null);
   const shotsRef = useRef<BugShot[]>([]);
+  const captureAbortRef = useRef<AbortController | null>(null);
   shotsRef.current = shots;
   const { supported: canSpeak, listening, toggle: toggleMic } = useDictation((said) => setText((t) => appendSaid(t, said)), setErr);
 
   useEffect(() => {
     area.current?.focus();
     return () => {
+      captureAbortRef.current?.abort();
+      captureAbortRef.current = null;
       for (const s of shotsRef.current) URL.revokeObjectURL(s.previewUrl);
     };
   }, []);
@@ -424,25 +429,32 @@ export function PhoneBugSheet({
     }
     setErr("");
     setCapturing(true);
+    const controller = new AbortController();
+    captureAbortRef.current = controller;
     try {
       await waitFrames(2);
-      const file = await capturePageScreenshot();
+      if (controller.signal.aborted) return;
+      const file = await capturePageScreenshot({ signal: controller.signal });
+      if (controller.signal.aborted) return;
       const shot = makeShot(file);
       setShots((prev) => [...prev, shot].slice(0, PHONE_BUG_MAX_SHOTS));
       setEditingId(shot.id);
     } catch (e) {
-      setErr(String((e as Error)?.message || "Couldn't capture the screen. Use Camera or Gallery instead."));
+      if (!controller.signal.aborted) {
+        setErr(String((e as Error)?.message || "Couldn't capture the screen. Use Camera or Gallery instead."));
+      }
     } finally {
-      setCapturing(false);
+      if (captureAbortRef.current === controller) {
+        captureAbortRef.current = null;
+        setCapturing(false);
+      }
     }
   };
 
   const removeShot = (id: string) => {
-    setShots((prev) => {
-      const target = prev.find((s) => s.id === id);
-      if (target) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((s) => s.id !== id);
-    });
+    const target = shotsRef.current.find((s) => s.id === id);
+    if (target) URL.revokeObjectURL(target.previewUrl);
+    setShots((prev) => prev.filter((s) => s.id !== id));
     setEditingId((cur) => (cur === id ? null : cur));
   };
 
