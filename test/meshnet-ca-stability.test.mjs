@@ -1329,6 +1329,72 @@ describe("idea-3775 round 4: unreadable backups, crash-safe replace log, missing
       chmodSync(join(d, "ca.key"), 0o600);
     }
   });
+
+  test("L1: kill after ca.crt install (before log line) still logs replacement exactly once on recovery", () => {
+    const AUTH_URL = new URL("../server/auth.mjs", import.meta.url).href;
+    for (const killOn of ["ca.crt", "meta.json"]) {
+      const h = mkdtempSync(join(tmpdir(), "vs-mesh-l1-kill-"));
+      try {
+        writeFileSync(join(h, "teams.json"), JSON.stringify({ teams: [] }));
+        const prevHome = process.env.VIBESQUAD_HOME;
+        process.env.VIBESQUAD_HOME = h;
+        let fpOld;
+        try {
+          auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
+          fpOld = createHash("sha256").update(new X509Certificate(readFileSync(join(h, "tls", "ca.crt"))).raw).digest("hex");
+        } finally {
+          process.env.VIBESQUAD_HOME = prevHome;
+        }
+
+        // Child 1: rotate LAN_A -> LAN_B and SIGKILL right after installing `killOn`.
+        const killCode = [
+          `import { renameSync } from "node:fs";`,
+          `import { basename } from "node:path";`,
+          `const auth = await import(${JSON.stringify(AUTH_URL)});`,
+          `auth.setNetInterfacesForTest({ lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, netmask: "255.0.0.0", mac: "00:00:00:00:00:00" }] });`,
+          `auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: ${JSON.stringify(LAN_B)} }, {`,
+          `  renameFn: (from, to) => {`,
+          `    renameSync(from, to);`,
+          `    if (from.includes(".renew-") && basename(to) === ${JSON.stringify(killOn)}) process.kill(process.pid, "SIGKILL");`,
+          `  },`,
+          `});`,
+        ].join("\n");
+        const r1 = spawnSync(process.execPath, ["--input-type=module", "-e", killCode], {
+          env: { ...process.env, VIBESQUAD_HOME: h },
+          encoding: "utf8",
+          windowsHide: true,
+        });
+        assert.equal(r1.signal, "SIGKILL", `killOn=${killOn}: expected SIGKILL, got ${r1.status} ${r1.stderr}`);
+        assert.equal((r1.stderr.match(/certificate replaced/gi) || []).length, 0, `killOn=${killOn}: killed before log`);
+
+        // Child 2 & 3: recover and settle.
+        const runEnsure = () =>
+          spawnSync(
+            process.execPath,
+            [
+              "--input-type=module",
+              "-e",
+              `const auth = await import(${JSON.stringify(AUTH_URL)}); auth.setNetInterfacesForTest({ lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, netmask: "255.0.0.0", mac: "00:00:00:00:00:00" }] }); auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: ${JSON.stringify(LAN_B)} });`,
+            ],
+            { env: { ...process.env, VIBESQUAD_HOME: h }, encoding: "utf8", windowsHide: true },
+          );
+        const r2 = runEnsure();
+        const r3 = runEnsure();
+        assert.equal(r2.status, 0, `killOn=${killOn} r2: ${r2.stderr}`);
+        assert.equal(r3.status, 0, `killOn=${killOn} r3: ${r3.stderr}`);
+        const fpNew = createHash("sha256").update(new X509Certificate(readFileSync(join(h, "tls", "ca.crt"))).raw).digest("hex");
+        assert.notEqual(fpNew, fpOld, `killOn=${killOn}: replacement CA kept`);
+        const allLogs = `${r1.stderr}\n${r2.stderr}\n${r3.stderr}`;
+        const matches = allLogs.match(/\[vibesquad\] Phone security certificate replaced because this PC's home-network address changed/g) || [];
+        assert.equal(matches.length, 1, `killOn=${killOn}: expected exactly 1 replace log, got ${matches.length}:\n${allLogs}`);
+        const savedMeta = JSON.parse(readFileSync(join(h, "tls", "meta.json"), "utf8"));
+        assert.equal(savedMeta.pendingReplaceLog, undefined, `killOn=${killOn}: pendingReplaceLog cleared`);
+        assert.equal(savedMeta.pendingReplaceCaSha256, undefined, `killOn=${killOn}: pendingReplaceCaSha256 cleared`);
+      } finally {
+        rmSync(h, { recursive: true, force: true });
+      }
+    }
+  });
 });
 
 describe("LAN-only host (no Meshnet IP): a LAN-IP change still rotates", () => {

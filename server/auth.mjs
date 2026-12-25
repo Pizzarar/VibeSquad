@@ -509,6 +509,45 @@ function listLeftoverEntries(dir) {
   return { backups, stages, restoreTmps };
 }
 
+function logCaReplaced(reason) {
+  console.warn(
+    `[vibesquad] Phone security certificate replaced because ${reason}. Phones paired before must pair again (vs pair).`,
+  );
+}
+
+function readRawTlsMeta(metaPath, errDir) {
+  let raw;
+  try {
+    raw = readFileSync(metaPath, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return { exists: false, value: null };
+    throw unreadableTlsError(errDir, err?.code || "read error");
+  }
+  try {
+    const val = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    return { exists: true, value: val && typeof val === "object" && !Array.isArray(val) ? val : null };
+  } catch {
+    return { exists: true, value: null };
+  }
+}
+
+function flushPendingReplaceLog(metaPath, errDir, liveCaFp, loggedFps) {
+  const m = readRawTlsMeta(metaPath, errDir);
+  const val = m.value;
+  if (!val || typeof val.pendingReplaceLog !== "string" || !val.pendingReplaceLog) return false;
+  if (val.pendingReplaceCaSha256 && val.pendingReplaceCaSha256 !== liveCaFp) return false;
+  const dedupeKey = val.pendingReplaceCaSha256 || liveCaFp;
+  if (!loggedFps.has(dedupeKey)) {
+    logCaReplaced(val.pendingReplaceLog);
+    loggedFps.add(dedupeKey);
+  }
+  const cleaned = { ...val };
+  delete cleaned.pendingReplaceLog;
+  delete cleaned.pendingReplaceCaSha256;
+  writeFileSync(metaPath, JSON.stringify(cleaned));
+  return true;
+}
+
 /**
  * Recovers from an interrupted staged swap. Must be called while holding the TLS file lock so another live process's
  * staging or backup dir is never mistaken for a leftover.
@@ -518,7 +557,15 @@ function listLeftoverEntries(dir) {
  */
 function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
   const { backups, stages, restoreTmps } = listLeftoverEntries(dir);
-  if (backups.length === 0 && stages.length === 0 && restoreTmps.length === 0) return false;
+  if (backups.length === 0 && stages.length === 0 && restoreTmps.length === 0) {
+    // Even without leftover dirs, flush any pending replacement log if killed between meta.json swap and log line.
+    const liveCa = checkCertKeyPair(join(dir, "ca.crt"), join(dir, "ca.key"));
+    if (liveCa.status === "unreadable") throw unreadableTlsError(dir, liveCa.code);
+    if (liveCa.status === "ok") {
+      flushPendingReplaceLog(join(dir, "meta.json"), dir, sha256Hex(liveCa.cert.raw), new Set());
+    }
+    return false;
+  }
 
   const live = checkLiveCaAndLeaf(dir);
   if (live.unreadable) throw unreadableTlsError(dir, live.unreadable.code);
@@ -565,6 +612,14 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
 
   const finalLive = checkLiveCaAndLeaf(dir);
   if (finalLive.unreadable) throw unreadableTlsError(dir, finalLive.unreadable.code);
+  if (finalLive.ca.status === "ok") {
+    const liveCaFp = sha256Hex(finalLive.ca.cert.raw);
+    const loggedFps = new Set();
+    flushPendingReplaceLog(join(dir, "meta.json"), dir, liveCaFp, loggedFps);
+    for (const stage of stages) {
+      flushPendingReplaceLog(join(stage.path, "meta.json"), stage.path, liveCaFp, loggedFps);
+    }
+  }
   if (finalLive.complete) {
     for (const d of [...readableBackups, ...stages]) {
       try {
@@ -822,7 +877,7 @@ function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = rena
  * Builds a complete CA + leaf + meta.json inside a staging dir, verifies everything with node:crypto + openssl,
  * then swaps into `dir` with a backup dir. Caller must already hold the TLS file lock.
  */
-function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn = renameSync } = {}) {
+function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn = renameSync, rotateReason = "" } = {}) {
   const stageDir = mkdtempSync(join(dir, ".renew-"));
   let backupDir = null;
   let backedUp = [];
@@ -831,7 +886,6 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
     lockDown(stageDir);
     writeCaFiles(stageDir, { okHost: wantCa.host, okMeshIp: wantCa.ip, okLanIp: wantCa.lanIp }, opensslFn);
     writeLeafFiles(stageDir, { okHost: wantLeaf.host, okMeshIp: wantLeaf.ip, okLanIp: wantLeaf.lanIp }, opensslFn);
-    writeFileSync(join(stageDir, "meta.json"), JSON.stringify({ ca: wantCa, leaf: wantLeaf }));
     rmSync(join(stageDir, "server.csr"), { force: true });
 
     const stagedCa = checkCertKeyPair(join(stageDir, "ca.crt"), join(stageDir, "ca.key"));
@@ -840,6 +894,12 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
     if (stagedCa.status !== "ok" || !stagedText?.ok || stagedLeaf.status !== "ok") {
       throw new Error("The new phone security certificate failed its safety check, so your existing certificate was kept untouched.");
     }
+    const stagedMeta = { ca: wantCa, leaf: wantLeaf };
+    if (rotateReason) {
+      stagedMeta.pendingReplaceLog = rotateReason;
+      stagedMeta.pendingReplaceCaSha256 = sha256Hex(stagedCa.cert.raw);
+    }
+    writeFileSync(join(stageDir, "meta.json"), JSON.stringify(stagedMeta));
 
     backupDir = mkdtempSync(join(dir, ".backup-"));
     lockDown(backupDir);
@@ -889,9 +949,11 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
     lockDown(dir);
     tlsCache = undefined;
   } finally {
-    try {
-      rmSync(stageDir, { recursive: true, force: true });
-    } catch {}
+    if (!(keepBackup && rotateReason)) {
+      try {
+        rmSync(stageDir, { recursive: true, force: true });
+      } catch {}
+    }
     if (backupDir && !keepBackup && (backedUp.length === 0 || checkCompleteUsableSet(dir).complete)) {
       try {
         rmSync(backupDir, { recursive: true, force: true });
@@ -1010,13 +1072,12 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
       let metaDirty = metaRebuilt;
       if (!keepCa) {
         const wantLeaf = { host: okHost, ip: okMeshIp, lanIp: okLanIp };
-        buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn });
+        buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn, rotateReason });
         meta = { ca: wantCa, leaf: wantLeaf };
         metaDirty = false;
         if (rotateReason) {
-          console.warn(
-            `[vibesquad] Phone security certificate replaced because ${rotateReason}. Phones paired before must pair again (vs pair).`,
-          );
+          logCaReplaced(rotateReason);
+          writeFileSync(metaFile, JSON.stringify(meta));
         }
       } else {
         const leafPair = checkCertKeyPair(f("server.crt"), f("server.key"));
