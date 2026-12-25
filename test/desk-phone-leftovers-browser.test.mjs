@@ -201,7 +201,8 @@ test("idea-3604c/idea-3612: missing linked worker in known project opens Overlor
     await note.waitFor({ timeout: 10_000 });
     assert.match(await note.innerText(), /That worker has finished\. Showing Overlord\./);
     assert.match(await page.getByTestId("phone-squad-pill").innerText(), /VibeSquad/);
-    assert.equal(await page.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+    assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
     assert.equal(await page.getByTestId("phone-worker-head").count(), 0);
     assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
     const bodyText = await page.locator("body").innerText();
