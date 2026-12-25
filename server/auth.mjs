@@ -1062,6 +1062,9 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
         const hasKey = tlsFileExists(f("ca.key"), dir);
         if (hasCrt && !hasKey) rotateReason = "its private key was missing";
         else if (hasKey && !hasCrt) rotateReason = "its certificate file was missing";
+        else if (metaRead.exists || tlsFileExists(f("server.crt"), dir)) {
+          rotateReason = "its certificate and key were missing";
+        }
       } else if (caPair.status === "invalid") {
         rotateReason =
           caPair.reason === "key-mismatch"

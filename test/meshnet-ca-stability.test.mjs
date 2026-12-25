@@ -1395,6 +1395,49 @@ describe("idea-3775 round 4: unreadable backups, crash-safe replace log, missing
       }
     }
   });
+
+  test("L2: missing ca.crt and ca.key logs replacement when meta.json or server.crt exists, not on first install", () => {
+    const capture = (fn) => {
+      const lines = [];
+      const orig = console.warn;
+      console.warn = (...a) => lines.push(a.join(" "));
+      try {
+        fn();
+      } finally {
+        console.warn = orig;
+      }
+      return lines.filter((l) => /certificate replaced/i.test(l));
+    };
+
+    // Real first install logs nothing
+    assert.equal(capture(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A })).length, 0);
+
+    // Both ca.crt and ca.key missing while meta.json and server.crt exist
+    rmSync(tls("ca.crt"));
+    rmSync(tls("ca.key"));
+    let lines = capture(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }));
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    assert.equal(
+      lines[0],
+      "[vibesquad] Phone security certificate replaced because its certificate and key were missing. Phones paired before must pair again (vs pair).",
+    );
+
+    // Both ca.crt and ca.key missing while only meta.json exists
+    rmSync(tls("ca.crt"));
+    rmSync(tls("ca.key"));
+    rmSync(tls("server.crt"));
+    lines = capture(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }));
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    assert.match(lines[0], /certificate and key were missing/);
+
+    // Both ca.crt and ca.key missing while only server.crt exists
+    rmSync(tls("ca.crt"));
+    rmSync(tls("ca.key"));
+    rmSync(tls("meta.json"));
+    lines = capture(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }));
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    assert.match(lines[0], /certificate and key were missing/);
+  });
 });
 
 describe("LAN-only host (no Meshnet IP): a LAN-IP change still rotates", () => {
