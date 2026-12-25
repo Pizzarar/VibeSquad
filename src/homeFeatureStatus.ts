@@ -32,16 +32,28 @@ export function useHomeProjectStatuses(projectIds: readonly string[]) {
     setByProject(current => pruneByProject(current, allowed));
     const controller = new AbortController();
     const revisions = new Map<string, number>();
-    const loadOne = async (id: string) => {
+    const loadOne = async (id: string): Promise<[string, HomeProjectStatus | null] | null> => {
       const at = (revisions.get(id) ?? 0) + 1;
       revisions.set(id, at);
       const status = await fetch(`${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(id)}`, { cache: "no-store", signal: controller.signal })
         .then(async response => (response.ok ? parseSchedulerStatus(await response.json()) : null))
         .catch(() => null);
-      if (controller.signal.aborted || revisions.get(id) !== at) return;
-      setByProject(current => new Map(current).set(id, status ? { status, error: false } : { status: current.get(id)?.status ?? null, error: true }));
+      if (controller.signal.aborted || revisions.get(id) !== at) return null;
+      return [id, status ? { status, error: false } : null];
     };
-    const load = async () => { await Promise.all(ids.map(loadOne)); };
+    const load = async () => {
+      const results = await Promise.all(ids.map(loadOne));
+      if (controller.signal.aborted) return;
+      const updates = results.filter((entry): entry is [string, HomeProjectStatus | null] => entry !== null);
+      if (!updates.length) return;
+      setByProject(current => {
+        const next = new Map(current);
+        for (const [id, entry] of updates) {
+          next.set(id, entry ?? { status: current.get(id)?.status ?? null, error: true });
+        }
+        return next;
+      });
+    };
     reload.current = () => void load();
     const onReturn = dedupedLoader(load);
     onReturn();
