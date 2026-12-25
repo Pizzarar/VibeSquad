@@ -2067,3 +2067,293 @@ test("H1/M1/M2/L1/L2/L4 repair regressions: two-server busy state + screenshots,
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 });
+
+test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/601/900 and More below cue visible at 1085x520 for done/failed", { skip, timeout: 120_000 }, async (t) => {
+  const srv = await startDeployPhoneServer({ fakeStepDelayMs: 20 });
+  const shotDir = process.env.PHONE_SCROLL_SHOTS_DIR || null;
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+
+        const pane = await openPhoneStation(page);
+        const branchInput = pane.getByTestId("phone-deploy-branch-input");
+        const startBtn = pane.getByTestId("phone-deploy-start-btn");
+
+        // Trigger a failed build so the Details button is present (real Tab target in the deploy card).
+        await branchInput.fill("fake/fail-building");
+        await startBtn.click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "failed",
+          null,
+          { timeout: 10_000 },
+        );
+
+        // 1. Tab forward and Shift+Tab backward through every enabled control inside phone-panel
+        // at 390x844 (390px container inside 601px viewport so PhonePane stays mounted), 601x900, and 900x420.
+        const viewports = [
+          { label: "390x844", vp: { width: 601, height: 844 }, paneW: "390px" },
+          { label: "601x900", vp: { width: 601, height: 900 }, paneW: null },
+          { label: "900x420", vp: { width: 900, height: 420 }, paneW: null },
+        ];
+
+        for (const { label, vp, paneW } of viewports) {
+          await page.setViewportSize(vp);
+          await page.evaluate((w) => {
+            const el = document.querySelector('[data-testid="phone-pane"]');
+            if (!el) return;
+            el.style.width = w || "";
+            el.style.maxWidth = w || "";
+            const body = document.querySelector(".pp-body");
+            const panel = document.querySelector('[data-testid="phone-panel"]');
+            if (body) body.scrollTop = 0;
+            if (panel) panel.scrollTop = 0;
+          }, paneW);
+          await page.waitForTimeout(120);
+
+          const checkFocusedVisible = async (direction) => {
+            const step = await page.evaluate(() => {
+              const active = document.activeElement;
+              const panel = document.querySelector('[data-testid="phone-panel"]');
+              if (!active || !panel || !panel.contains(active)) return { outside: true };
+              const body = document.querySelector(".pp-body");
+              const panelStyle = getComputedStyle(panel);
+              const scroller =
+                (panelStyle.overflowY === "auto" || panelStyle.overflowY === "scroll") && panel.clientHeight > 0
+                  ? panel
+                  : body;
+              const sr = scroller.getBoundingClientRect();
+              const ar = active.getBoundingClientRect();
+              const head = document.querySelector('[data-testid="phone-deploy-card"] > .pp-card-head');
+              const hs = head ? getComputedStyle(head) : null;
+              const hr = head ? head.getBoundingClientRect() : null;
+              const isSticky = Boolean(hs && (hs.position === "sticky" || hs.position === "-webkit-sticky"));
+              const isPinned = Boolean(
+                isSticky &&
+                hr &&
+                hr.top <= sr.top + 1 &&
+                hr.bottom > sr.top &&
+                hr.bottom < sr.bottom,
+              );
+              const overlapsPinnedHead =
+                isPinned &&
+                active !== head &&
+                !head.contains(active) &&
+                ar.left < hr.right - 0.5 &&
+                ar.right > hr.left + 0.5 &&
+                ar.top < hr.bottom - 0.5 &&
+                ar.bottom > hr.top + 0.5;
+              const clippedTop = ar.top < sr.top - 1;
+              const clippedBottom = ar.bottom > sr.bottom + 1;
+              return {
+                outside: false,
+                testId: active.getAttribute("data-testid") || active.tagName,
+                activeTop: Math.round(ar.top * 10) / 10,
+                activeBottom: Math.round(ar.bottom * 10) / 10,
+                scrollerTop: Math.round(sr.top * 10) / 10,
+                scrollerBottom: Math.round(sr.bottom * 10) / 10,
+                headBottom: hr ? Math.round(hr.bottom * 10) / 10 : null,
+                isPinned,
+                overlapsPinnedHead,
+                clippedTop,
+                clippedBottom,
+              };
+            });
+            if (step.outside) return null;
+            assert.equal(
+              step.overlapsPinnedHead,
+              false,
+              `${label} (${direction}): ${step.testId} overlaps pinned heading: ${JSON.stringify(step)}`,
+            );
+            assert.equal(
+              step.clippedTop || step.clippedBottom,
+              false,
+              `${label} (${direction}): ${step.testId} is clipped outside scroller: ${JSON.stringify(step)}`,
+            );
+            return step.testId;
+          };
+
+          // Forward Tab through every control in phone-panel starting from phone-screen-frame.
+          const totalControls = await page.evaluate(() =>
+            document.querySelectorAll('[data-testid="phone-panel"] button:not(:disabled), [data-testid="phone-panel"] input:not(:disabled)').length,
+          );
+          assert.ok(totalControls >= 8, `${label}: expected >= 8 enabled controls, got ${totalControls}`);
+          await pane.getByTestId("phone-screen-frame").focus();
+          const forwardSeen = [];
+          for (let i = 0; i < totalControls + 2; i++) {
+            await page.keyboard.press("Tab");
+            await page.waitForTimeout(25);
+            const id = await checkFocusedVisible("Tab");
+            if (!id) break;
+            forwardSeen.push(id);
+          }
+          assert.equal(forwardSeen.length, totalControls, `${label} (Tab): expected to visit all ${totalControls} controls, saw ${JSON.stringify(forwardSeen)}`);
+
+          // Backward Shift+Tab from the bottom of the panel (where heading is pinned at narrow widths).
+          await page.evaluate(() => {
+            const body = document.querySelector(".pp-body");
+            const panel = document.querySelector('[data-testid="phone-panel"]');
+            const panelStyle = getComputedStyle(panel);
+            const scroller =
+              (panelStyle.overflowY === "auto" || panelStyle.overflowY === "scroll") && panel.clientHeight > 0
+                ? panel
+                : body;
+            if (scroller) scroller.scrollTop = scroller.scrollHeight;
+            const controls = Array.from(
+              document.querySelectorAll('[data-testid="phone-panel"] button:not(:disabled), [data-testid="phone-panel"] input:not(:disabled)'),
+            );
+            controls[controls.length - 1]?.focus();
+          });
+          await page.waitForTimeout(40);
+          const backwardSeen = [];
+          const lastCheck = await checkFocusedVisible("Shift+Tab");
+          if (lastCheck) backwardSeen.push(lastCheck);
+          for (let i = 0; i < totalControls + 2; i++) {
+            await page.keyboard.press("Shift+Tab");
+            await page.waitForTimeout(25);
+            const id = await checkFocusedVisible("Shift+Tab");
+            if (!id) break;
+            backwardSeen.push(id);
+          }
+          assert.equal(backwardSeen.length, totalControls, `${label} (Shift+Tab): expected to visit all ${totalControls} controls, saw ${JSON.stringify(backwardSeen)}`);
+        }
+
+        // 2. Item 3: at 1085x520, "More below" cue is visibly rendered above the shell dock for both failed and done builds.
+        await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-pane"]');
+          if (el) {
+            el.style.width = "";
+            el.style.maxWidth = "";
+          }
+        });
+        await page.setViewportSize({ width: 1085, height: 520 });
+        await page.waitForTimeout(150);
+
+        const assertCueVisibleAt1085 = async (stateLabel) => {
+          const res = await page.evaluate(() => {
+            const panel = document.querySelector('[data-testid="phone-panel"]');
+            const center = document.querySelector(".shell-v2-cockpit-center");
+            const dock = document.querySelector(".shell-v2-right-stack");
+            const cue = document.querySelector('[data-testid="phone-panel-scroll-cue"]');
+            if (!panel || !center || !cue) {
+              return { ok: false, reason: "missing panel/center/cue", hasCue: Boolean(cue) };
+            }
+            const cr = cue.getBoundingClientRect();
+            const ctr = center.getBoundingClientRect();
+            const dr = dock ? dock.getBoundingClientRect() : null;
+            return {
+              ok: true,
+              text: cue.textContent?.trim(),
+              remaining: panel.scrollHeight - panel.clientHeight - panel.scrollTop,
+              cueTop: Math.round(cr.top * 10) / 10,
+              cueBottom: Math.round(cr.bottom * 10) / 10,
+              centerTop: Math.round(ctr.top * 10) / 10,
+              centerBottom: Math.round(ctr.bottom * 10) / 10,
+              dockTop: dr ? Math.round(dr.top * 10) / 10 : null,
+            };
+          });
+          assert.equal(res.ok, true, `1085x520 ${stateLabel}: ${JSON.stringify(res)}`);
+          assert.ok(res.remaining > 8, `1085x520 ${stateLabel}: expected more content below, got ${JSON.stringify(res)}`);
+          assert.equal(res.text, "More below ↓", `1085x520 ${stateLabel}: expected existing cue text`);
+          assert.ok(
+            res.cueTop >= res.centerTop - 1 && res.cueBottom <= res.centerBottom + 1,
+            `1085x520 ${stateLabel}: scroll cue must fit inside cockpit center without clipping: ${JSON.stringify(res)}`,
+          );
+          if (res.dockTop !== null) {
+            assert.ok(
+              res.cueBottom <= res.dockTop + 1,
+              `1085x520 ${stateLabel}: scroll cue must sit above shell dock: ${JSON.stringify(res)}`,
+            );
+          }
+          // Cue hides at scroll end.
+          await assertCueHiddenAtScrollEnd(page, `1085x520 ${stateLabel}`);
+        };
+
+        await assertCueVisibleAt1085("failed");
+
+        // Switch to done build and verify again at 1085x520.
+        await branchInput.fill("master");
+        await startBtn.click();
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+          null,
+          { timeout: 10_000 },
+        );
+        await page.waitForTimeout(200);
+        await assertCueVisibleAt1085("done");
+
+        // 3. Optional light & dark screenshots at 390x844, 900x420, and 1085x520.
+        if (shotDir) {
+          fs.mkdirSync(shotDir, { recursive: true });
+          const shotSpecs = [
+            { tag: "390x844", vp: { width: 601, height: 844 }, paneW: "390px" },
+            { tag: "900x420", vp: { width: 900, height: 420 }, paneW: null },
+            { tag: "1085x520", vp: { width: 1085, height: 520 }, paneW: null },
+          ];
+          for (const theme of ["dark", "light"]) {
+            await page.evaluate((th) => document.documentElement.setAttribute("data-theme", th), theme);
+            for (const spec of shotSpecs) {
+              await page.setViewportSize(spec.vp);
+              await page.evaluate((w) => {
+                const el = document.querySelector('[data-testid="phone-pane"]');
+                if (!el) return;
+                el.style.width = w || "";
+                el.style.maxWidth = w || "";
+                const body = document.querySelector(".pp-body");
+                const panel = document.querySelector('[data-testid="phone-panel"]');
+                if (body) body.scrollTop = 0;
+                if (panel) panel.scrollTop = 0;
+              }, spec.paneW);
+              await page.waitForTimeout(150);
+              if (spec.tag === "390x844") {
+                // Focus the branch input via Shift+Tab from below so the pinned heading + focus clearance show clearly.
+                await page.evaluate(() => {
+                  const body = document.querySelector(".pp-body");
+                  if (body) body.scrollTop = body.scrollHeight;
+                  const controls = Array.from(
+                    document.querySelectorAll('[data-testid="phone-panel"] button:not(:disabled), [data-testid="phone-panel"] input:not(:disabled)'),
+                  );
+                  controls[controls.length - 1]?.focus();
+                });
+                await page.keyboard.press("Shift+Tab");
+                await pane.getByTestId("phone-deploy-start-btn").focus();
+                await page.waitForTimeout(100);
+              }
+              await page.screenshot({
+                path: path.join(shotDir, `phone-scroll-${spec.tag}-${theme}.png`),
+                animations: "disabled",
+              });
+            }
+          }
+          await page.evaluate(() => {
+            document.documentElement.setAttribute("data-theme", "dark");
+            const el = document.querySelector('[data-testid="phone-pane"]');
+            if (el) {
+              el.style.width = "";
+              el.style.maxWidth = "";
+            }
+          });
+        }
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});
