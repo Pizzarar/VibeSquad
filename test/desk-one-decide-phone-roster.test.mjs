@@ -407,8 +407,8 @@ test("idea-3612: station:try, station:projects, and station:decide open their ow
     assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
   });
   await openPhoneWithControlledStream(t, { path: "/?team=alpha&agent=station:projects", agents, registry: TWO_TEAM_REGISTRY }, async (page) => {
-    await page.getByRole("region", { name: "Projects" }).waitFor({ timeout: 5_000 });
-    assert.equal(await page.locator("#shell-v2-phone-tab-projects").getAttribute("aria-selected"), "true");
+    await page.getByRole("region", { name: "Home" }).waitFor({ timeout: 5_000 });
+    assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "true");
     assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
     assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
   });

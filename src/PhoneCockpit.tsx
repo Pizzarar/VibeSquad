@@ -53,7 +53,7 @@ import { HandoffModal } from "./HandoffModal";
 import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
 import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
-import { ShellV2PhoneProjects, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
+import { ShellV2PhoneHome, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
 import { onShellStorage, readShell, SHELL_EVENT, writeShell } from "./shellV2Logic";
 import { writeSkin } from "./skin";
 
@@ -256,6 +256,35 @@ function useHostStatus(open: boolean): HostStatus | null {
 }
 
 const NO_FOLDERS: FolderDef[] = [];
+const PHONE_TAB_SESSION_KEY = "vs.phone.shellTab";
+
+function readSavedPhoneTab(): ShellV2PhoneTab | null {
+  try {
+    const value = sessionStorage.getItem(PHONE_TAB_SESSION_KEY);
+    return value === "Home" || value === "Chat" || value === "Try" || value === "Needs" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedPhoneTab(tab: ShellV2PhoneTab): void {
+  try { sessionStorage.setItem(PHONE_TAB_SESSION_KEY, tab); } catch { /* ignore storage errors */ }
+}
+
+function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Try" | null; decide: boolean } {
+  if (!shellV2) return { utility: null, decide: false };
+  if (typeof location !== "undefined") {
+    const params = new URLSearchParams(location.search);
+    if (params.get("agent")?.trim()) return { utility: null, decide: false };
+    if (params.get("view") === "decisions" || params.get("focus") === "needs-you") return { utility: null, decide: true };
+    if (params.get("focus") === "usage") return { utility: null, decide: false };
+  }
+  const saved = readSavedPhoneTab();
+  if (saved === "Needs") return { utility: null, decide: true };
+  if (saved === "Chat") return { utility: null, decide: false };
+  if (saved === "Try") return { utility: "Try", decide: false };
+  return { utility: "Home", decide: false };
+}
 
 export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, teamsError = false, onRetryTeams, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, navGen = 0, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, overlordError, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
@@ -270,11 +299,13 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [vibe] = usePref("app.vibe");
   const savedShell = useSyncExternalStore(subscribeShell, readShell, () => "v2" as const);
   const shellV2 = vibe === "boring" && savedShell === "v2";
-  const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
+  const [utilityTab, setUtilityTab] = useState<"Home" | "Try" | null>(() => initialPhoneLocation(shellV2).utility);
+  const [pendingTryKey, setPendingTryKey] = useState<string | null>(null);
   const attention = useCockpitAttention(views, shellV2, folders);
   const decideScope = useDecisionScope(views, folders, null);
   const pick = useCallback((s: PhoneSurface) => {
     setUtilityTab(null);
+    setPendingTryKey(null);
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
@@ -283,7 +314,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setSurface(s);
     setMenu(false);
     setSquadMenu(false);
-  }, []);
+    if (shellV2) writeSavedPhoneTab(s === "decide" ? "Needs" : "Chat");
+  }, [shellV2]);
   useEffect(() => {
     const onOpenDecide = () => {
       if (typeof history !== "undefined" && typeof location !== "undefined") {
@@ -305,7 +337,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [attentionAgentId, setAttentionAgentId] = useState<string>();
   const attentionAgent = view?.members.find(({ agent }) => agent.id === attentionAgentId)?.agent;
   const [undoHost, setUndoHost] = useState<HTMLDivElement | null>(null);
-  const [surface, setSurface] = useState<PhoneSurface>(() => (shellV2 ? "overlord" : defaultSurface(needsYou)));
+  const [surface, setSurface] = useState<PhoneSurface>(() => {
+    if (shellV2) return initialPhoneLocation(true).decide ? "decide" : "overlord";
+    return defaultSurface(needsYou);
+  });
   const prevShellV2 = useRef(shellV2);
   useEffect(() => {
     if (shellV2 && !prevShellV2.current && (surface === "riffbot" || surface === "bugs")) {
@@ -468,8 +503,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
 
   const stationRoute = shellV2 ? resolveTabKind(workerAgentId) : null;
   const stationId = stationRoute?.kind === "station" ? (stationRoute.stationId?.toLowerCase() ?? null) : null;
-  const stationTarget: "Try" | "Projects" | "Decide" | null =
-    stationId === "try" ? "Try" : stationId === "projects" ? "Projects" : stationId === "decide" ? "Decide" : null;
+  const stationTarget: "Try" | "Home" | "Decide" | null =
+    stationId === "try" ? "Try" : (stationId === "projects" || stationId === "home") ? "Home" : stationId === "decide" ? "Decide" : null;
   const requestedTeamView = useMemo(() => {
     if (!workerTeamParam) return null;
     return views.find((v) => v.team.id.toLowerCase() === workerTeamParam.toLowerCase()) ?? null;
@@ -517,14 +552,17 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
     setFinishedWorkerNote(null);
-    if (stationFallback.target === "Try" || stationFallback.target === "Projects") {
+    if (stationFallback.target === "Try" || stationFallback.target === "Home") {
       setUtilityTab(stationFallback.target);
+      writeSavedPhoneTab(stationFallback.target);
     } else if (stationFallback.target === "Decide") {
       setUtilityTab(null);
       setSurface("decide");
+      writeSavedPhoneTab("Needs");
     } else {
       setUtilityTab(null);
       setSurface("overlord");
+      writeSavedPhoneTab("Chat");
     }
   }, [stationFallback, view?.team.id, onSquad]);
 
@@ -775,7 +813,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       setWorkerFromDecide(false);
       setFinishedWorkerNote(null);
       setBoringShownAgent(null);
-      setUtilityTab(next as "Try" | "Projects");
+      setPendingTryKey(null);
+      setUtilityTab(next);
+      writeSavedPhoneTab(next);
       setMenu(false);
       setSquadMenu(false);
     }
@@ -1146,9 +1186,53 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
             {!shellV2 && shown !== "decide" && body}
           </PhoneProposalApprovalContext.Provider>
-          {shellV2 && activeTab === "Try" && <ShellV2PhoneTry key={view?.team.id} project={view?.team.id} />}
-          {shellV2 && activeTab === "Projects" && <ShellV2PhoneProjects views={orderViews(views)} current={view?.team.id} counts={attention.counts}
-            onOpen={id => { onSquad(id); pick("overlord"); }} />}
+          {shellV2 && activeTab === "Try" && (
+            <ShellV2PhoneTry
+              key={view?.team.id}
+              project={view?.team.id}
+              projectView={view}
+              initialItemKey={pendingTryKey}
+              onConsumeInitialItem={() => setPendingTryKey(null)}
+            />
+          )}
+          {shellV2 && activeTab === "Home" && (
+            <ShellV2PhoneHome
+              views={orderViews(views)}
+              current={view?.team.id}
+              counts={attention.counts}
+              needsTotal={attention.total}
+              decisions={allOpenDecisions}
+              teamsLoaded={teamsLoaded}
+              teamsError={teamsLoadError}
+              onRetryTeams={onRetryTeams ? handleRetryTeams : undefined}
+              now={attention.now}
+              onOpenProject={id => { onSquad(id); pick("overlord"); }}
+              onOpenNeeds={projectId => { if (projectId) onSquad(projectId); pick("decide"); }}
+              onOpenTryItem={(projectId, itemKey) => {
+                onSquad(projectId);
+                setPendingTryKey(itemKey);
+                setWorkerAgentId(null);
+                setWorkerFromDecide(false);
+                setFinishedWorkerNote(null);
+                setBoringShownAgent(null);
+                setUtilityTab("Try");
+                writeSavedPhoneTab("Try");
+                setMenu(false);
+                setSquadMenu(false);
+              }}
+              onOpenTryTab={() => {
+                setPendingTryKey(null);
+                setWorkerAgentId(null);
+                setWorkerFromDecide(false);
+                setFinishedWorkerNote(null);
+                setBoringShownAgent(null);
+                setUtilityTab("Try");
+                writeSavedPhoneTab("Try");
+                setMenu(false);
+                setSquadMenu(false);
+              }}
+            />
+          )}
         </div>
       </div>
       {/* idea-3424: answer notices (sent after Decide closed, no longer open), in flow above the bottom tabs */}
