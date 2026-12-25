@@ -29,7 +29,7 @@ function phoneCompactQuotaText(a: QuotaAlert, now: number): string {
   const mins = Math.max(0, Math.floor((t - now) / 60_000));
   const d = Math.floor(mins / 1440), h = Math.floor((mins % 1440) / 60), m = mins % 60;
   const rel = d > 0 ? `${d}d` : h > 0 ? `${h}h` : `${m}m`;
-  return `${label}: ${left}% left · ${rel}`;
+  return `${label}: ${left}% left · resets ${rel}`;
 }
 
 /** usa-48: red banner per active quota alert (usage payload `quotaAlerts`). App-level; polls lightly and tolerates failures. */
