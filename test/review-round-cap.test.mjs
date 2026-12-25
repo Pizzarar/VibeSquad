@@ -826,3 +826,39 @@ test("Sol r2 M3: an unpinned Review naming a decoy Squad still spawns and counts
   assert.equal(roundMetrics("unit-grant-decoy").length, 1);
   assert.match(roundMetrics("unit-grant-decoy")[0].text, /fails=2\b/);
 });
+
+test("idea-3722: POST /__vibesquad/vs-log with reviewOverrideAsk true is refused and writes nothing", async t => {
+  const { createServer } = await import("node:http");
+  const { once } = await import("node:events");
+  const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+  const { getLocalToken } = await import("../server/auth.mjs");
+  resetLog();
+  const api = createVibesquadMiddleware(home, {
+    homeDir: home,
+    backend: { listAgents: async () => [hubAgent, leadAgent] },
+  });
+  const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const res = await fetch(`${base}/__vibesquad/vs-log`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-vibesquad-token": getLocalToken(),
+    },
+    body: JSON.stringify({
+      team,
+      lane,
+      type: "needs-you",
+      text: "Allow Review round 3?",
+      reviewOverrideAsk: true,
+    }),
+  });
+  assert.equal(res.status, 400);
+  const body = await res.json();
+  assert.equal(body.ok, false);
+  assert.match(String(body.error), /never need the owner.*spawn the next Review/i);
+  assert.deepEqual(readLogEntries(), []);
+});
