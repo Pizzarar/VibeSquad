@@ -111,7 +111,7 @@ html[data-vibe="boring"] .quota-alert { box-shadow: none; }
   overflow-wrap: anywhere;
 }
 
-#root:has(> .phone-cockpit) {
+#root.phone-cockpit-root {
   display: flex;
   flex-direction: column;
   height: 100dvh;
@@ -119,7 +119,7 @@ html[data-vibe="boring"] .quota-alert { box-shadow: none; }
   overflow: hidden;
 }
 
-#root:has(> .phone-cockpit) > .phone-cockpit {
+#root.phone-cockpit-root > .phone-cockpit {
   flex: 1 1 0;
   min-height: 0;
   height: auto;
@@ -136,7 +136,7 @@ html[data-vibe="boring"] .quota-alert { box-shadow: none; }
   overflow: hidden;
 }
 
-#root:has(> .phone-cockpit[data-android="true"]) > .phone-quota-strip {
+.phone-quota-strip[data-android="true"] {
   padding-top: max(env(safe-area-inset-top, 0px), 28px);
 }
 

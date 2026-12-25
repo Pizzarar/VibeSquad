@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { isAndroidUserAgent, isPhoneShell } from "./phoneShell";
 import { pruneDismissed, providerLabel, requestOpenUsage, quotaAlertKey, quotaAlertText, QUOTA_DISMISS_KEY, QUOTA_ALERTS_URL, visibleQuotaAlerts, type QuotaAlert } from "./usageHelpers";
 import type { MouseEvent, ReactNode } from "react";
@@ -114,8 +114,17 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
     </div>
   );
 
+  const phoneStripHost = isPhone && canOpenUsage && !compact;
+  useLayoutEffect(() => {
+    if (!phoneStripHost) return;
+    const root = document.getElementById("root");
+    if (!root) return;
+    root.classList.add("phone-cockpit-root");
+    return () => root.classList.remove("phone-cockpit-root");
+  }, [phoneStripHost]);
+
   // On phones outside the Usage overlay (canOpenUsage=true), collapse any warnings into one tappable line.
-  if (isPhone && canOpenUsage && !compact) {
+  if (phoneStripHost) {
     if (count === 0) return <>{children}{readOnlyBanner}</>;
     const topQuota = [...shown].sort(compareQuotaUrgency)[0];
     const leadText = topQuota ? phoneCompactQuotaText(topQuota, now) : shownTrip[0].text;
@@ -123,7 +132,11 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
     const fullAria = `${topQuota ? quotaAlertText(topQuota, now) : shownTrip[0].text}${more > 0 ? ` Plus ${more} more warning${more === 1 ? "" : "s"}.` : ""} Tap to open limits and usage.`;
     return (
       <>
-        <div className="phone-quota-strip" data-testid="phone-quota-strip">
+        <div
+          className="phone-quota-strip"
+          data-testid="phone-quota-strip"
+          data-android={isAndroidUserAgent() ? "true" : undefined}
+        >
           <button
             type="button"
             className="phone-quota-trigger"

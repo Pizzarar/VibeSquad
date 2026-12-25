@@ -558,6 +558,7 @@ for (const phone of [false, true]) {
     try {
       await context.addInitScript(({ agent, phone }) => {
         localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
+        if (phone) localStorage.setItem("vs.shell", "classic");
         localStorage.setItem("vs.firstRunDone", "1");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": phone ? "dark" : "light" }));
         window.EventSource = class {
