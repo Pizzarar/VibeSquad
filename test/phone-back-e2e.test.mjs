@@ -1177,7 +1177,252 @@ test("phone Back handles Storybook Views menu, StorybookGuide, and sb-card popov
     }
     assert.equal(page.url(), appUrl, "Back leaves Storybook cleanly to app page");
     await page.goBack();
+    await page.waitForURL("about:blank");
     assert.equal(page.url(), "about:blank", "no dead Back after Storybook overlays");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
+});
+
+test("Storybook Back follow-ups: M1 Open sheet/Show me, M2 overlay close keeps scroll, L2 replaceCurrent saves scroll, L3 clean sb entry", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const longLines = Array.from({ length: 45 }, (_, i) => ({
+    kind: "line",
+    id: `line_${i + 1}`,
+    display: `Dialogue line ${i + 1}: Ada speaks about the gate and the lantern.`,
+    data: { speaker: "Ada", rowClass: "story", text: `Line ${i + 1}: keep walking past the gate until you spot the lantern.`, status: "draft" },
+    links: [{ rel: "spoken_by", kind: "trader", id: "ada" }],
+  }));
+  const sbSnapshot = {
+    schemaVersion: 1,
+    project: "vibesquad",
+    ref: "main",
+    sha: "1234567890abcdef",
+    generatedAt: "2026-12-25T15:00:00.000Z",
+    entities: [
+      { kind: "trader", id: "ada", display: "Ada", data: {}, links: [] },
+      { kind: "trader", id: "bob", display: "Bob", data: {}, links: [] },
+      { kind: "flag", id: "met_ada", display: "Met Ada", data: { status: "open" }, links: [] },
+      {
+        kind: "quest_step",
+        id: "step_1",
+        display: "Meet Ada at the gate",
+        data: { trader: "ada", index: 1 },
+        links: [
+          { rel: "trader", kind: "trader", id: "ada" },
+          { rel: "sets_flag", kind: "flag", id: "met_ada" },
+        ],
+      },
+      {
+        kind: "quest_step",
+        id: "step_2",
+        display: "Visit Bob at the dock",
+        data: { trader: "bob", index: 1 },
+        links: [{ rel: "trader", kind: "trader", id: "bob" }],
+      },
+      ...longLines,
+    ],
+    findings: [
+      {
+        id: "f_step_2",
+        check: "#1",
+        severity: "error",
+        msg: "Check Bob's quest step",
+        entityRef: { kind: "quest_step", id: "step_2" },
+        source: null,
+      },
+    ],
+    warnings: [],
+  };
+  const setupRoutes = async (p) => {
+    await p.route("**/api/storybook/vibesquad*", (r) => {
+      const u = new URL(r.request().url());
+      if (r.request().method() === "HEAD") return r.fulfill({ status: 200 });
+      if (u.pathname.endsWith("/changes")) return r.fulfill({ status: 404, json: { error: "none" } });
+      if (u.pathname.endsWith("/suggestions")) return r.fulfill({ status: 404, json: { error: "none" } });
+      if (u.pathname.endsWith("/marks")) return r.fulfill({ json: { exists: false, marks: [] } });
+      return r.fulfill({ json: sbSnapshot });
+    });
+  };
+
+  // Part A: L3 clean entry, M2 overlay pop keeps scroll, L2 replaceCurrent saves scroll, M1 Show me + Open sheet (different target).
+  const { context, page, appUrl, errors } = await openPhone("?demo=&riff=1&team=vibesquad", { setupRoutes });
+  try {
+    // L3: stale keys on history.state must NOT leak into { sb } when replacing the menu entry.
+    await page.evaluate(() => {
+      history.replaceState({ phoneWorkerPushed: true, phoneTryViewer: "item-1", __vsPvPartSheet: "pv-9" }, "", location.href);
+    });
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-storybook-btn").scrollIntoViewIfNeeded();
+    await page.getByTestId("phone-storybook-btn").tap();
+    await page.getByTestId("storybook-view").waitFor();
+    const sbState = await page.evaluate(() => history.state);
+    assert.deepEqual(sbState, { sb: "vibesquad" }, "L3: openStorybook({ replace: true }) writes a clean { sb } entry");
+
+    const viewsBtn = page.getByTestId("sb-mock-views-btn");
+    const viewsMenu = page.getByTestId("sb-mock-views-menu");
+
+    // Navigate to Review via Views -> How to use -> Show me (different target: map -> review).
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await viewsMenu.getByRole("menuitem", { name: "How to use" }).tap();
+    await page.getByTestId("sb-guide").waitFor();
+    await page.getByTestId("sb-guide-go-mark").tap();
+    await page.getByTestId("sb-guide").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers && history.state?.sbNav?.tab === "review");
+    const reviewUrl = page.url();
+
+    // Expand Ada's Review group so the tab overflows, then scroll down.
+    const grpHead = page.locator(".sb-tgroup-head").first();
+    await grpHead.waitFor();
+    if ((await grpHead.getAttribute("aria-expanded")) !== "true") await grpHead.tap();
+    await page.locator("[data-sb-row]").first().waitFor();
+    const scrolled = await page.evaluate(async () => {
+      const el = document.querySelector(".sb-mock-tabs-scroll") || document.querySelector('[data-testid="storybook-view"]');
+      if (!el) return 0;
+      el.scrollTop = 420;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return el.scrollTop;
+    });
+    assert.ok(scrolled > 100, `expected scrollable Review tab, got scrollTop=${scrolled}`);
+
+    // M2: closing Views menu with its own button must NOT jump scroll back to 0.
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await viewsBtn.tap();
+    await viewsMenu.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    const afterViewsToggle = await page.evaluate(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      return (document.querySelector(".sb-mock-tabs-scroll") || document.querySelector('[data-testid="storybook-view"]'))?.scrollTop ?? 0;
+    });
+    assert.ok(Math.abs(afterViewsToggle - scrolled) <= 2, `M2: Views toggle close kept scroll (${afterViewsToggle} vs ${scrolled})`);
+
+    // M2: closing Views menu with Back must NOT jump scroll back to 0.
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await page.goBack();
+    await viewsMenu.waitFor({ state: "detached" });
+    const afterViewsBack = await page.evaluate(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      return (document.querySelector(".sb-mock-tabs-scroll") || document.querySelector('[data-testid="storybook-view"]'))?.scrollTop ?? 0;
+    });
+    assert.ok(Math.abs(afterViewsBack - scrolled) <= 2, `M2: Views Back kept scroll (${afterViewsBack} vs ${scrolled})`);
+
+    // M2 + M1: open Guide while already on Review and close with ×, then open Guide and tap "Show me" (already there).
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await viewsMenu.getByRole("menuitem", { name: "How to use" }).tap();
+    await page.getByTestId("sb-guide").waitFor();
+    await page.getByTestId("sb-guide-close").tap();
+    await page.getByTestId("sb-guide").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    const afterGuideClose = await page.evaluate(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      return (document.querySelector(".sb-mock-tabs-scroll") || document.querySelector('[data-testid="storybook-view"]'))?.scrollTop ?? 0;
+    });
+    assert.ok(Math.abs(afterGuideClose - scrolled) <= 2, `M2: Guide × close kept scroll (${afterGuideClose} vs ${scrolled})`);
+
+    const depthBeforeShowMe = await page.evaluate(() => history.state?.sbNav?.depth);
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await viewsMenu.getByRole("menuitem", { name: "How to use" }).tap();
+    await page.getByTestId("sb-guide").waitFor();
+    await page.getByTestId("sb-guide-go-mark").tap(); // already on Review
+    await page.getByTestId("sb-guide").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    const afterShowMeSame = await page.evaluate(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      return { scroll: (document.querySelector(".sb-mock-tabs-scroll") || document.querySelector('[data-testid="storybook-view"]'))?.scrollTop ?? 0, depth: history.state?.sbNav?.depth };
+    });
+    assert.equal(afterShowMeSame.depth, depthBeforeShowMe, "M1: Show me (already there) stays on same Review entry");
+    assert.ok(Math.abs(afterShowMeSame.scroll - scrolled) <= 2, `M2: Show me (already there) kept scroll (${afterShowMeSame.scroll} vs ${scrolled})`);
+
+    // L2: navigate from scrolled Review -> Problems via Views menu (replaceCurrent: true), then Back restores Review scroll.
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await page.getByTestId("sb-mock-view-problems").tap();
+    await viewsMenu.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers && history.state?.sbNav?.tab === "problems");
+
+    // M1: Open card -> Open sheet → to a different sheet (Bob's quest_step) replaces card entry cleanly.
+    await page.getByRole("button", { name: "Open card" }).first().tap();
+    await page.getByTestId("sb-card").waitFor();
+    await page.getByTestId("sb-card-open-sheet").tap();
+    await page.getByTestId("sb-card").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers && history.state?.sbNav?.tab === "quests" && history.state?.sbNav?.sel?.quests === "bob");
+
+    // One Back returns to Problems (no dead Back from the card).
+    await page.goBack();
+    await page.waitForFunction(() => history.state?.sbNav?.tab === "problems");
+
+    // L2: one more Back returns to Review at the scroll position we left.
+    await page.goBack();
+    await page.waitForFunction(() => history.state?.sbNav?.tab === "review");
+    const restoredScroll = await page.evaluate(async () => {
+      for (let i = 0; i < 10; i++) await new Promise((r) => requestAnimationFrame(r));
+      return (document.querySelector(".sb-mock-tabs-scroll") || document.querySelector('[data-testid="storybook-view"]'))?.scrollTop ?? 0;
+    });
+    assert.ok(Math.abs(restoredScroll - scrolled) <= 2, `L2: Back after replaceCurrent restored Review scroll (${restoredScroll} vs ${scrolled})`);
+    assert.equal(page.url(), reviewUrl, "Back lands cleanly on Review");
+
+    // One Back steps from Review (depth 1) back to Storybook Home (depth 0), then leaves Storybook to appUrl (no dead Back from Show me).
+    await page.goBack();
+    await page.waitForFunction(() => history.state?.sb === "vibesquad" && (history.state?.sbNav == null || (history.state?.sbNav?.tab === "home" && history.state?.sbNav?.depth === 0)));
+    await page.goBack();
+    assert.equal(page.url(), appUrl, "M1: no dead Back after Show me / Open sheet");
+    await page.goBack();
+    await page.waitForURL("about:blank");
+    assert.equal(page.url(), "about:blank", "no dead Back left anywhere");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+
+  // Part B: M1 exact repro with fine-pointer 360x640 (focus opens CardPopover with "Open sheet →" when already on the target sheet).
+  const fineCtx = await browser.newContext({ viewport: { width: 360, height: 640 }, deviceScaleFactor: 2, colorScheme: "dark" });
+  await fineCtx.addInitScript(`try{
+    localStorage.setItem("vs.skin", "final-mock");
+    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.vibePicked", "1");
+    const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}");
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.theme": "dark", "app.vibe": "boring" }));
+  }catch{}`);
+  const finePage = await fineCtx.newPage();
+  finePage.setDefaultTimeout(15_000);
+  const fineErrors = [];
+  finePage.on("pageerror", (e) => fineErrors.push(e.message));
+  await finePage.route("**/api/teams*", (r) => r.fulfill({ json: { revision: "phone-back", teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "riffbot", name: "RiffBot", hub: true, paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] } }));
+  await finePage.route("**/api/auth/status", (r) => r.fulfill({ json: { ok: true, owner: true, role: "owner", hostLabel: "Test PC" } }));
+  await setupRoutes(finePage);
+  try {
+    await finePage.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad&sb=vibesquad`, { waitUntil: "domcontentloaded" });
+    await finePage.getByTestId("storybook-view").waitFor();
+    const viewsBtn = finePage.getByTestId("sb-mock-views-btn");
+    const viewsMenu = finePage.getByTestId("sb-mock-views-menu");
+
+    // Go to Quests -> Quest web (trader "ada" is selected by default).
+    await viewsBtn.click();
+    await viewsMenu.waitFor();
+    await finePage.getByTestId("sb-mock-view-quests").click();
+    await finePage.getByRole("tab", { name: "Quest web" }).click();
+    await finePage.getByRole("tab", { name: /^Ada\b/ }).click();
+    await finePage.waitForFunction(() => history.state?.sbNav?.tab === "quests" && history.state?.sbNav?.questMode === "web" && history.state?.sbNav?.sel?.quests === "ada");
+    const questDepth = await finePage.evaluate(() => history.state?.sbNav?.depth);
+
+    // Scroll Ada's quest_step chip into view first (so focus-scroll doesn't dismiss the popover), then hover/focus -> CardPopover opens -> click "Open sheet →" (already on Ada's quest sheet).
+    const stepChip = finePage.getByTestId("sb-chip-quest_step-step_1").first();
+    await stepChip.waitFor();
+    await stepChip.scrollIntoViewIfNeeded();
+    await finePage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await stepChip.focus();
+    await finePage.getByTestId("sb-card").waitFor();
+    await finePage.getByTestId("sb-card-open-sheet").click();
+    await finePage.getByTestId("sb-card").waitFor({ state: "detached" });
+    await finePage.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    const afterStepOpen = await finePage.evaluate(() => history.state?.sbNav?.depth);
+    assert.equal(afterStepOpen, questDepth, "M1: Open sheet on already-selected quest_step leaves no orphaned card entry");
+
+    // Next Back MUST step back from the Ada selection immediately (NOT a dead Back).
+    await finePage.goBack();
+    await finePage.waitForFunction((d) => history.state?.sbNav?.depth === d - 1 && history.state?.sbNav?.sel?.quests === null, questDepth);
+    assert.deepEqual(fineErrors, []);
+  } finally { await fineCtx.close(); }
 });

@@ -20,13 +20,8 @@ const withUsage = (on: boolean): string => {
 export function openPhoneUsage(opts?: { replace?: boolean }): void {
   if (open) return;
   open = true;
-  if (opts?.replace === true) {
-    const cur = history.state && typeof history.state === "object" ? { ...history.state } : {};
-    delete cur.__vsPhoneLayers;
-    history.replaceState({ ...cur, usage: 1, usageDepth: 0 }, "", withUsage(true));
-  } else {
-    history.pushState({ usage: 1, usageDepth: 0 }, "", withUsage(true));
-  }
+  if (opts?.replace === true) history.replaceState({ usage: 1, usageDepth: 0 }, "", withUsage(true));
+  else history.pushState({ usage: 1, usageDepth: 0 }, "", withUsage(true));
   pushed = true;
   emit();
 }

@@ -26,8 +26,14 @@ let backTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingNav: ((replace: boolean) => void) | null = null;
 const entries: LayerEntry[] = [];
 const pendingPushes: PendingPush[] = [];
+const handledPopEvents = new WeakSet<Event>();
 
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+/** True when a popstate event was consumed by the phone Back overlay stack or landed on an overlay entry. */
+export function isPhoneBackPop(e: Event): boolean {
+  return handledPopEvents.has(e) || readPhoneLayers(history.state).length > 0;
+}
 
 export function readPhoneLayers(state: unknown): string[] {
   if (!isObj(state)) return [];
@@ -113,8 +119,9 @@ function contiguousTailCount(): number {
   return count;
 }
 
-function onPopState(): void {
+function onPopState(e: PopStateEvent): void {
   if (backInFlight) {
+    handledPopEvents.add(e);
     clearBackInFlight();
     if (queuedBacks > 0) {
       const steps = queuedBacks;
@@ -137,9 +144,11 @@ function onPopState(): void {
   const stateIds = new Set(readPhoneLayers(history.state));
   // Pop missing entries from topmost down; stop when we reach a layer still present on the current entry.
   const keepBack: LayerEntry[] = [];
+  let handled = false;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (stateIds.has(entry.id)) continue;
+    handled = true;
     const res = entry.onBack();
     if (res === false) {
       keepBack.push(entry);
@@ -147,6 +156,7 @@ function onPopState(): void {
       entries.splice(i, 1);
     }
   }
+  if (handled) handledPopEvents.add(e);
   if (keepBack.length > 0) {
     // Restore entries that refused to close (e.g. busy request or dirty confirm dialog), preserving stack order.
     const baseIds = readPhoneLayers(history.state);

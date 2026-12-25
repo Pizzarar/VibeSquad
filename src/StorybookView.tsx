@@ -38,7 +38,7 @@ import { StudioWorkspace } from "./storybook/StudioWorkspace";
 import { storybookProjectFromSearch, storybookUrlWithProject } from "./storybook/studioGraphModel";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import { useSkin } from "./useSkin";
-import { navigateFromPhoneLayers, usePhoneBackLayer, withoutPhoneLayers } from "./phoneBack";
+import { isPhoneBackPop, navigateFromPhoneLayers, usePhoneBackLayer, withoutPhoneLayers } from "./phoneBack";
 import { opensWhen, placesOf, playerKnows, questReadingOrder, routeTo } from "./storybookPlaythrough";
 import "./storybook.css";
 
@@ -72,11 +72,8 @@ export function openStorybook(projectId: string, name?: string, opts?: { replace
   }
   target = { projectId, name: name || projectId };
   if (switching) history.replaceState(owned ? { sb: projectId } : null, "", withSb(projectId));
-  else if (opts?.replace === true) {
-    const base = history.state && typeof history.state === "object" ? { ...history.state } : {};
-    delete base.__vsPhoneLayers;
-    history.replaceState({ ...base, sb: projectId }, "", withSb(projectId));
-  } else history.pushState({ sb: projectId }, "", withSb(projectId));
+  else if (opts?.replace === true) history.replaceState({ sb: projectId }, "", withSb(projectId));
+  else history.pushState({ sb: projectId }, "", withSb(projectId));
   pushed = owned;
   popped = false;
   stripOnPop = false;
@@ -269,7 +266,7 @@ async function call(url: string, init?: RequestInit): Promise<{ status: number; 
 type CardState = { entity: SbEntity; anchor: DOMRect } | null;
 const coarse = (): boolean => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
 
-function useCard(idx: EntityIndex, onGo?: (e: SbEntity, replace?: boolean) => void) {
+function useCard(idx: EntityIndex, onGo?: (e: SbEntity, replace?: boolean, fromCard?: boolean) => void, isSameNav?: (e: SbEntity) => boolean) {
   const [card, setCard] = useState<CardState>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clear = () => { if (timer.current) { clearTimeout(timer.current); timer.current = null; } };
@@ -293,11 +290,11 @@ function useCard(idx: EntityIndex, onGo?: (e: SbEntity, replace?: boolean) => vo
   }, []);
   const cancel = useCallback(() => clear(), []);
   useEffect(() => clear, []);
-  const node = card ? <CardPopover entity={card.entity} anchor={card.anchor} idx={idx} onClose={hide} onGo={onGo} /> : null;
+  const node = card ? <CardPopover entity={card.entity} anchor={card.anchor} idx={idx} onClose={hide} onGo={onGo} isSameNav={isSameNav} /> : null;
   return { show, hide, cancel, quiet, node };
 }
 
-function CardPopover({ entity, anchor, idx, onClose, onGo }: { entity: SbEntity; anchor: DOMRect; idx: EntityIndex; onClose: () => void; onGo?: (e: SbEntity, replace?: boolean) => void }) {
+function CardPopover({ entity, anchor, idx, onClose, onGo, isSameNav }: { entity: SbEntity; anchor: DOMRect; idx: EntityIndex; onClose: () => void; onGo?: (e: SbEntity, replace?: boolean, fromCard?: boolean) => void; isSameNav?: (e: SbEntity) => boolean }) {
   const pop = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const c = useMemo(() => entityCard(entity, idx), [entity, idx]);
@@ -337,7 +334,13 @@ function CardPopover({ entity, anchor, idx, onClose, onGo }: { entity: SbEntity;
       </div>
       {(canNav || coarse()) && (
         <div className="ref-popover-foot">
-          {canNav && <button type="button" className="btn ghost small sb-btn" data-testid="sb-card-open-sheet" onClick={() => { navigateFromPhoneLayers((replace) => { onClose(); onGo?.(entity, replace); }); }}>Open sheet →</button>}
+          {canNav && (
+            <button type="button" className="btn ghost small sb-btn" data-testid="sb-card-open-sheet" onClick={() => {
+              const run = (replace: boolean) => { onClose(); onGo?.(entity, replace, true); };
+              if (isSameNav?.(entity)) run(false);
+              else navigateFromPhoneLayers(run);
+            }}>Open sheet →</button>
+          )}
           {coarse() && <button type="button" className="btn ghost small sb-btn" onClick={onClose}>Close</button>}
         </div>
       )}
@@ -1910,7 +1913,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const [loadTry, setLoadTry] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [checked, setChecked] = useState<string | null>(null);
-  const [jump, setJump] = useState<string | null>(null);
+  const [jump, setJump] = useState<{ key: string; focus: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<Tab>("home");
   const [sel, setSelAll] = useState<Record<Tab, string | null>>(NO_SEL);
@@ -1932,8 +1935,11 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
 
   // V7 minor 2 (idea-1172): real history entries for in-Storybook tab/sheet navigation + scroll restoration.
   const rootRef = useRef<HTMLDivElement>(null);
+  const tabsScrollRef = useRef<HTMLDivElement>(null);
+  const scrollContainer = useCallback(() => (finalMock ? tabsScrollRef.current : rootRef.current), [finalMock]);
   const navRef = useRef<SbNavState>(initialSbNav());
   const tabScrollRef = useRef<Partial<Record<Tab, number>>>({});
+  const leftScrollRef = useRef<Map<number, number>>(new Map());
   const pendingScrollRef = useRef<number | null>(null);
   const [scrollTick, setScrollTick] = useState(0);
 
@@ -1957,18 +1963,23 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     opts?: { restoreTabScroll?: boolean; skipScroll?: boolean; replaceCurrent?: boolean },
   ) => {
     const cur: SbNavState = inStation ? { ...navRef.current, view: navRef.current.view ?? "map" } : navRef.current;
-    const curScroll = rootRef.current?.scrollTop ?? 0;
+    const curScroll = scrollContainer()?.scrollTop ?? 0;
     tabScrollRef.current[cur.tab] = curScroll;
     const destTab = patch.tab ?? cur.tab;
     const destScroll = opts?.restoreTabScroll ? (tabScrollRef.current[destTab] ?? 0) : 0;
     // In the station every move lands on the tabs, unless it asks for the map.
     const next = nextSbNav(cur, { ...patch, scrollTop: destScroll, ...(inStation ? { view: patch.view ?? "tabs" } : {}) });
     if (isSameSbNav(cur, next)) return;
+    for (const d of leftScrollRef.current.keys()) {
+      if (d >= next.depth) leftScrollRef.current.delete(d);
+    }
     if (typeof history !== "undefined") {
       if (opts?.replaceCurrent) {
+        leftScrollRef.current.set(cur.depth, curScroll);
         if (inStation) history.replaceState({ sbStation: projectId, sbNav: next }, "");
         else history.replaceState({ sb: projectId, sbNav: next }, "", withSb(projectId));
       } else {
+        leftScrollRef.current.delete(cur.depth);
         const curState = withoutPhoneLayers(history.state) ?? {};
         const left = { ...cur, scrollTop: curScroll };
         if (inStation) {
@@ -1981,7 +1992,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       }
     }
     applyNav(next, opts?.skipScroll ? null : destScroll);
-  }, [projectId, applyNav, inStation]);
+  }, [projectId, applyNav, inStation, scrollContainer]);
 
   useEffect(() => {
     if (typeof history === "undefined") return;
@@ -1992,16 +2003,28 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const onPop = () => {
+    const applyRestored = (restored: SbNavState) => {
+      const rawSaved = leftScrollRef.current.get(restored.depth);
+      const effective = rawSaved !== undefined ? { ...restored, scrollTop: rawSaved } : restored;
+      if (rawSaved !== undefined && typeof history !== "undefined") {
+        const st = history.state && typeof history.state === "object" ? history.state : {};
+        if (inStation) history.replaceState({ ...st, sbStation: projectId, sbNav: effective }, "");
+        else history.replaceState({ ...st, sb: projectId, sbNav: effective }, "", withSb(projectId));
+        leftScrollRef.current.delete(restored.depth);
+      }
+      applyNav(effective, effective.scrollTop);
+    };
+    const onPop = (e: PopStateEvent) => {
+      if (isPhoneBackPop(e)) return;
       if (inStation) {
         const own = (history.state as { sbStation?: unknown } | null)?.sbStation === projectId ? readSbNav(history.state) : null;
-        if (own) applyNav(own, own.scrollTop); // any other entry is not ours: App and the station strip land it
+        if (own) applyRestored(own); // any other entry is not ours: App and the station strip land it
         return;
       }
       if (urlProject() !== projectId) return;
       const st = history.state as { sb?: unknown } | null;
       const restored = (st?.sb === projectId ? readSbNav(history.state) : null) ?? initialSbNav();
-      applyNav(restored, restored.scrollTop);
+      applyRestored(restored);
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -2016,7 +2039,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     let frames = 0;
     let raf = 0;
     const apply = () => {
-      const el = rootRef.current;
+      const el = scrollContainer();
       if (!el) return;
       el.scrollTop = target;
       if (Math.abs(el.scrollTop - target) <= 1 || target === 0 || ++frames > 30) { if (pendingScrollRef.current === target) pendingScrollRef.current = null; return; }
@@ -2024,7 +2047,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     };
     apply();
     return () => cancelAnimationFrame(raf);
-  }, [scrollTick, tab, questMode, navReady]);
+  }, [scrollTick, tab, questMode, mockView, navReady, scrollContainer]);
 
   const goBackFromSheet = useCallback(() => {
     if (navRef.current.depth > 0 && typeof history !== "undefined") {
@@ -2120,8 +2143,18 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const problems = useMemo(() => problemCount(items), [items]);
   const pick = useCallback((t: Tab) => (s: string) => pushNav({ tab: t, sel: { [t]: s } }), [pushNav]);
   const changeQuestMode = useCallback((m: QuestMode) => pushNav({ tab: "quests", questMode: m }), [pushNav]);
-  const goToRef = useRef<(e: SbEntity, replace?: boolean) => void>(() => {});
-  const card = useCard(idx, (e, replace) => goToRef.current(e, replace));
+  const isSameCardTarget = useCallback((e: SbEntity) => {
+    const nav = entityNavTarget(e);
+    if (!nav) return false;
+    const patch = nav.tab === "review"
+      ? { tab: "review" as Tab }
+      : { tab: nav.tab, ...(nav.sel ? { sel: { [nav.tab]: nav.sel } } : {}) };
+    const cur: SbNavState = inStation ? { ...navRef.current, view: navRef.current.view ?? "map" } : navRef.current;
+    const next = nextSbNav(cur, { ...patch, ...(inStation ? { view: "tabs" } : {}) });
+    return isSameSbNav(cur, next);
+  }, [inStation]);
+  const goToRef = useRef<(e: SbEntity, replace?: boolean, fromCard?: boolean) => void>(() => {});
+  const card = useCard(idx, (e, replace, fromCard) => goToRef.current(e, replace, fromCard), isSameCardTarget);
   const reviewRows = useMemo(() => (snap ? buildReviewRows(snap.entities, idx, items) : []), [snap, idx, items]);
   const suggestionsSummary = useMemo(
     () => matchSuggestions(suggestionsPayload, reviewRows, idx, marks.lines, marks.stateOf),
@@ -2216,7 +2249,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   }, [card, pushNav]);
 
   // Entity chip / popover / finding -> its sheet in the right tab (or Review row for lines).
-  const goTo = useCallback((e: SbEntity, replaceCurrent = false) => {
+  const goTo = useCallback((e: SbEntity, replaceCurrent = false, fromCard = false) => {
     card.quiet();
     card.hide();
     const nav = entityNavTarget(e);
@@ -2227,7 +2260,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         return;
       }
       pushNav({ tab: nav.tab, ...(nav.sel ? { sel: { [nav.tab]: nav.sel } } : {}) }, { skipScroll: Boolean(nav.jump), replaceCurrent });
-      if (nav.jump) setJump(nav.jump);
+      if (nav.jump) setJump({ key: nav.jump, focus: !fromCard });
       return;
     }
     const el = [...document.querySelectorAll("[data-sb-chip]")].find((n) => n.getAttribute("data-sb-chip") === `${e.kind}\u0000${e.id}`);
@@ -2333,11 +2366,11 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   // Finding → quest step: scroll to the step's chip, focus it (which opens its card) and flash it (UX R18 m9).
   useEffect(() => {
     if (!jump || tab !== "quests") return;
-    const el = [...document.querySelectorAll<HTMLElement>(".sb-step [data-sb-chip], .sb-arc-step [data-sb-chip]")].find((n) => n.getAttribute("data-sb-chip") === jump);
+    const el = [...document.querySelectorAll<HTMLElement>(".sb-step [data-sb-chip], .sb-arc-step [data-sb-chip]")].find((n) => n.getAttribute("data-sb-chip") === jump.key);
     setJump(null);
     if (!el) return;
     el.scrollIntoView({ block: "center" });
-    el.focus({ preventScroll: true });
+    if (jump.focus) el.focus({ preventScroll: true });
     el.classList.add("sb-flash");
     setTimeout(() => el.classList.remove("sb-flash"), 1800);
   }, [jump, tab, sel.quests]);
@@ -2608,7 +2641,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         )}
 
         {snap && mockView === "tabs" && (
-          <div className="sb-mock-tabs-scroll">{activeTabContent}</div>
+          <div ref={tabsScrollRef} className="sb-mock-tabs-scroll">{activeTabContent}</div>
         )}
 
         <StorybookGuide open={guideOpen} onClose={closeGuide} onShowMe={onGuideShowMe} />
