@@ -72,7 +72,8 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     await pick("Projects");
     await page.getByText("Open now", { exact: true }).waitFor();
     await pick("Chat");
-    await page.getByRole("tablist", { name: "Chats" }).waitFor();
+    assert.equal(await page.getByRole("tablist", { name: "Chats" }).count(), 0);
+    await page.locator('.phone-cockpit[data-surface="overlord"]').waitFor();
     await pick("Needs you");
     const retry = page.getByRole("button", { name: "Retry", exact: true });
     await retry.waitFor();

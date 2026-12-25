@@ -115,33 +115,33 @@ test("Psycho mode never gets the new look, and leaving it brings the new look ba
   });
 });
 
-test("a phone with nothing saved keeps the old look from the first paint", { skip }, async (t) => {
+test("a phone with nothing saved gets the new look from the first paint", { skip }, async (t) => {
   await session(t, async (open) => {
     const { page } = await open("", 390);
     await page.getByTestId("phone-cockpit").waitFor();
     await page.waitForTimeout(500);
-    assert.deepEqual((await look(page)).skins, [null]);
+    assert.deepEqual((await look(page)).skins, ["final-mock"]);
     assert.deepEqual(await savedOf(page), [null, null]);
   });
 });
 
-test("a phone where the new look was chosen still gets it", { skip }, async (t) => {
+test("a phone where the old look was saved still gets it", { skip }, async (t) => {
   await session(t, async (open) => {
-    const { page } = await open(`localStorage.setItem("vs.skin", "final-mock");`, 390);
+    const { page } = await open(`localStorage.setItem("vs.skin", "off");`, 390);
     await page.getByTestId("phone-cockpit").waitFor();
     await page.waitForTimeout(500);
-    assert.deepEqual((await look(page)).skins, ["final-mock"]);
+    assert.deepEqual((await look(page)).skins, [null]);
   });
 });
 
-test("resizing across the phone width swaps the look with the layout, both ways", { skip }, async (t) => {
+test("resizing across the phone width keeps the new look on both sides", { skip }, async (t) => {
   await session(t, async (open) => {
     const { page } = await open();
     await assertNewLook(page);
     for (let i = 0; i < 2; i++) {
       await page.setViewportSize({ width: 600, height: 900 });
       await page.getByTestId("phone-cockpit").waitFor();
-      assert.equal(await skinOf(page), null);
+      assert.equal(await skinOf(page), "final-mock");
       await page.setViewportSize({ width: 601, height: 900 });
       await page.getByTestId("phone-cockpit").waitFor({ state: "detached" });
       await page.locator(".shell-v2-mock-topbar").waitFor({ state: "attached" });

@@ -116,8 +116,12 @@ test("cockpit quota strip preserves details, actions and focus while Classic kee
     await phoneUsage.waitFor();
     await phoneUsage.getByRole("button", { name: "Close usage" }).click();
     await page.getByTestId("phone-cockpit").waitFor();
-    await page.getByTestId("tripwire-alert").waitFor();
+    await page.getByTestId("phone-quota-strip").waitFor();
+    assert.equal(await page.getByTestId("tripwire-alert").count(), 0);
     assert.equal(await strip.count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 320));
+    await page.getByTestId("phone-quota-trigger").click();
+    await phoneUsage.waitFor();
+    await phoneUsage.getByTestId("tripwire-alert").waitFor();
   });
 });

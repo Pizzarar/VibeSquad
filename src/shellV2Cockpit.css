@@ -103,7 +103,12 @@ html[data-vibe="boring"] .shell-v2-decide-body .boring-decision-bar:has(.boring-
   color: var(--text-1, var(--text));
 }
 .shell-v2-phone-tabs button:focus-visible { outline-offset: -4px; }
-.phone-tabs.shell-v2-phone-chat-tabs { padding-bottom: 0; }
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit :is(.phone-squad-pill, .phone-more, .phone-back-pill) {
+  border-radius: 0;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-card {
+  border-radius: 0;
+}
 .shell-v2-phone-chat-content:not([hidden]) { display: flex; flex-direction: column; min-width: 0; }
 .shell-v2-phone-chat-content > * { flex: 1; min-height: 0; min-width: 0; }
 .shell-v2-phone-approval { flex: 0 0 100%; min-width: 0; }

@@ -1,4 +1,5 @@
 import { UNASSIGNED_TEAM_ID } from "./identity.ts";
+import { isAndroidUserAgent, isPhoneShell } from "./phoneShell.ts";
 import { readSkin } from "./skin.ts";
 import type { WaitingRow } from "./proposalsWaiting";
 
@@ -44,16 +45,33 @@ const announce = (name: string) => {
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") window.dispatchEvent(new Event(name));
 };
 
-export function readShell(): ShellMode {
-  try { return store()?.getItem(SHELL_KEY) === "v2" ? "v2" : "classic"; } catch { return "classic"; }
+let unsavedShell: ShellMode | null = null;
+const isPhoneViewport = () => typeof window !== "undefined" && isPhoneShell(isAndroidUserAgent(), window.innerWidth);
+
+/** Another tab saved a shell choice (or cleared storage, key null): that newer choice replaces one only this tab remembered. */
+export function onShellStorage(event: Pick<StorageEvent, "key">) {
+  if (event.key === SHELL_KEY || event.key === null) unsavedShell = null;
 }
 
-/** Frame toggle only: one localStorage write and a local event. Never a network call. */
+export function readShell(): ShellMode {
+  if (unsavedShell !== null) return unsavedShell;
+  try {
+    const saved = store()?.getItem(SHELL_KEY);
+    if (saved === "v2" || saved === "classic") return saved;
+  } catch { /* unreadable counts as unset */ }
+  return isPhoneViewport() ? "v2" : "classic";
+}
+
+/** Frame toggle only: one localStorage write and a local event. Saves explicit "classic" so it survives reload on phones. Never a network call. */
 export function writeShell(mode: ShellMode) {
   try {
-    if (mode === "v2") store()?.setItem(SHELL_KEY, "v2");
-    else store()?.removeItem(SHELL_KEY);
-  } catch {}
+    const s = store();
+    if (!s) throw new Error("unavailable");
+    s.setItem(SHELL_KEY, mode);
+    unsavedShell = null;
+  } catch {
+    unsavedShell = mode;
+  }
   announce(SHELL_EVENT);
 }
 

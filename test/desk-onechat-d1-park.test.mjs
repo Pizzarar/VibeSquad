@@ -82,7 +82,7 @@ test("both headers dropped the popover box and its state", () => {
 });
 
 test("classic shell (default): empty Park is never dead; it drafts /idea in its own composer", () => {
-  assert.match(src("shellV2Logic.ts"), /getItem\(SHELL_KEY\) === "v2" \? "v2" : "classic"/);
+  assert.match(src("shellV2Logic.ts"), /return isPhoneViewport\(\) \? "v2" : "classic";/);
   const comp = src("Composer.tsx");
   assert.ok(!comp.includes("useFoldReady"), "L7: no cached 400ms poll routes Park");
   assert.match(comp, /if \(isBs && draftIdeaInOneChat\(true\)\) return;\s*setDraft\(IDEA_STUB\);\s*setCaret\(IDEA_STUB\.length\);/);

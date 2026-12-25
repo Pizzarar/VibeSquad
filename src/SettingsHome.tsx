@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
-  PLAIN_EVENT, readPlain, readShell, revertConfirmText, revertLabel, revertNote, revertProjectToClassic,
+  onShellStorage, PLAIN_EVENT, readPlain, readShell, revertConfirmText, revertLabel, revertNote, revertProjectToClassic,
   revertState, SHELL_EVENT, writePlain, writeShell,
 } from "./shellV2Logic";
+import { isAndroidUserAgent, isPhoneShell } from "./phoneShell";
 import { writeSkin } from "./skin";
 import { useSkin, useSkinChoice } from "./useSkin";
 import { getCurrentSquadId } from "./currentSquad";
@@ -242,7 +243,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
             {n.id === "app" && (
               <>
                 <LookToggle />
-                <ShellModeToggle />
+                <DesktopShellModeToggle />
                 <PlainModeToggle />
                 <RevertOneChatSetting />
                 <div data-setting-id="ui-scale">
@@ -589,19 +590,46 @@ function RestartRunnerButton() {
   );
 }
 
+const subscribeIsPhone = (notify: () => void) => {
+  window.addEventListener("resize", notify);
+  return () => window.removeEventListener("resize", notify);
+};
+const readIsPhone = () => typeof window !== "undefined" && isPhoneShell(isAndroidUserAgent(), window.innerWidth);
+const useIsPhone = () => useSyncExternalStore(subscribeIsPhone, readIsPhone, () => false);
+
+const subscribeShell = (notify: () => void) => {
+  const onStorage = (event: StorageEvent) => { onShellStorage(event); notify(); };
+  window.addEventListener(SHELL_EVENT, notify);
+  window.addEventListener("storage", onStorage);
+  window.addEventListener("resize", notify);
+  return () => {
+    window.removeEventListener(SHELL_EVENT, notify);
+    window.removeEventListener("storage", onStorage);
+    window.removeEventListener("resize", notify);
+  };
+};
+
 function LookToggle() {
   const on = useSkinChoice();
+  const isPhone = useIsPhone();
+  const shell = useSyncExternalStore(subscribeShell, readShell, () => "classic" as const);
+  // On phones one Look switch controls both vs.skin and vs.shell so the owner never faces two separate settings.
+  const newLookOn = isPhone ? on && shell === "v2" : on;
+  const pick = (next: boolean) => {
+    writeSkin(next);
+    if (isPhone) writeShell(next ? "v2" : "classic");
+  };
   return (
     <div className="settings-row" data-setting-id="final-mock-skin">
       <div className="settings-row-text">
         <div className="settings-row-label">Look</div>
-        <div className="muted small">Choose the new look or go back to the old one. You can switch at any time. Phones keep the old look unless you choose the new one there. Psycho mode keeps its own look.</div>
+        <div className="muted small">Choose the new look or go back to the old one. You can switch at any time. Psycho mode keeps its own look.</div>
       </div>
       <div className="settings-row-control" data-testid="settings-final-mock-skin-toggle" role="group" aria-label="Look" style={{ display: "flex", gap: 6 }}>
-        <button type="button" className={`btn small ${!on ? "on" : "ghost"}`} aria-pressed={!on} data-testid="settings-final-mock-skin-off" onClick={() => writeSkin(false)}>
+        <button type="button" className={`btn small ${!newLookOn ? "on" : "ghost"}`} aria-pressed={!newLookOn} data-testid="settings-final-mock-skin-off" onClick={() => pick(false)}>
           Old look
         </button>
-        <button type="button" className={`btn small ${on ? "on" : "ghost"}`} aria-pressed={on} data-testid="settings-final-mock-skin-on" onClick={() => writeSkin(true)}>
+        <button type="button" className={`btn small ${newLookOn ? "on" : "ghost"}`} aria-pressed={newLookOn} data-testid="settings-final-mock-skin-on" onClick={() => pick(true)}>
           New look
         </button>
       </div>
@@ -609,20 +637,15 @@ function LookToggle() {
   );
 }
 
+function DesktopShellModeToggle() {
+  const isPhone = useIsPhone();
+  if (isPhone) return null;
+  return <ShellModeToggle />;
+}
+
 function ShellModeToggle() {
   const plain = useSkin();
-  const shell = useSyncExternalStore(
-    (notify) => {
-      window.addEventListener(SHELL_EVENT, notify);
-      window.addEventListener("storage", notify);
-      return () => {
-        window.removeEventListener(SHELL_EVENT, notify);
-        window.removeEventListener("storage", notify);
-      };
-    },
-    readShell,
-    () => "classic" as const,
-  );
+  const shell = useSyncExternalStore(subscribeShell, readShell, () => "classic" as const);
   return (
     <div className="settings-row" data-setting-id="shell-mode">
       <div className="settings-row-text">

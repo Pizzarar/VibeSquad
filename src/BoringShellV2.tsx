@@ -22,7 +22,7 @@ import { usePublishedRailNeeds } from "./shellV2AttentionCounts";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import { AnswerNoticeDock } from "./BoringDecisionDesk";
 import {
-  applyPlain, cockpitTrack, formatUsd, hasRecordedSpend, trackMode, holdTargets, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
+  applyPlain, cockpitTrack, formatUsd, hasRecordedSpend, trackMode, holdTargets, onShellStorage, parseExploringLaneKey, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, SHELL_EVENT, spendSummary, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { featureName } from "./featureTimelineLogic";
@@ -41,11 +41,12 @@ import { ShellV2RightStack } from "./ShellV2RightStack";
 import { CrunchToggle } from "./CrunchToggle";
 
 const subscribeShell = (notify: () => void) => {
+  const onStorage = (event: StorageEvent) => { onShellStorage(event); notify(); };
   window.addEventListener(SHELL_EVENT, notify);
-  window.addEventListener("storage", notify);
+  window.addEventListener("storage", onStorage);
   return () => {
     window.removeEventListener(SHELL_EVENT, notify);
-    window.removeEventListener("storage", notify);
+    window.removeEventListener("storage", onStorage);
   };
 };
 
