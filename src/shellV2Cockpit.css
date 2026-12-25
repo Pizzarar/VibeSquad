@@ -136,6 +136,20 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-card {
 }
 .shell-v2-phone-chat-content:not([hidden]) { display: flex; flex-direction: column; min-width: 0; }
 .shell-v2-phone-chat-content > * { flex: 1; min-height: 0; min-width: 0; }
+.shell-v2-phone-needs-panel:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box;
+}
+.shell-v2-phone-needs-panel[hidden] {
+  display: none;
+}
 .shell-v2-phone-approval { flex: 0 0 100%; min-width: 0; }
 .shell-v2-phone-undo-host {
   position: relative;
@@ -170,7 +184,9 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-card {
   pointer-events: auto;
 }
 .shell-v2-phone-undo p { margin: 0; flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.shell-v2-phone-undo button { min-height: 44px; }
+.shell-v2-phone-undo button { min-height: 44px; flex: none; }
+.shell-v2-phone-undo[data-tone="error"] { border-color: var(--st-err); }
+.shell-v2-phone-undo[data-tone="error"]::after { display: none; }
 .shell-v2-phone-undo::after {
   content: "";
   position: absolute;
@@ -415,6 +431,12 @@ html[data-skin="final-mock"] .phone-home-project-name {
   font-weight: 600;
   color: var(--muted, var(--text-2));
   border: 1px solid var(--line, var(--border));
+}
+.phone-try-scope {
+  margin: -6px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted, var(--text-2));
 }
 .phone-try-kept-pill {
   display: inline-flex;

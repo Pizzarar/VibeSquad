@@ -350,6 +350,9 @@ test("P2 Try cards open on phone with Back to Try, confirm verdicts, prevent dou
     await viewer.getByRole("button", { name: "Back to Try" }).tap();
     const firstCard = page.getByTestId("phone-try-card").first();
     await firstCard.waitFor();
+    assert.doesNotMatch(await firstCard.innerText(), /pv_alpha001/, "no raw version id on Try card");
+    assert.match(await firstCard.innerText(), /Saved build/, "plain words for build kind");
+    assert.match(await page.getByTestId("phone-try-count").innerText(), /2 for Alpha Game/);
     assert.equal(await firstCard.locator("a[target='_blank']").count(), 0, "no plain blue external link on card");
 
     // 1) "It's good" server refusal -> does NOT mark kept, shows alert
@@ -496,6 +499,7 @@ test("P2 empty, failed, and partly failed states on Home and Try read plainly", 
     await f.page.getByRole("alert").filter({ hasText: "Could not load playable results." }).waitFor();
     await f.page.locator("#shell-v2-phone-tab-try").tap();
     await f.page.getByRole("alert").filter({ hasText: "Playable results are unavailable." }).waitFor();
+    assert.equal(await f.page.getByTestId("phone-try").getByRole("button", { name: "Retry" }).count(), 1, "only one Retry button on load failure");
     await f.page.close();
 
     // Partly failed (registry fault)
@@ -548,12 +552,14 @@ test("P2 fix 1: non-build kept state persists across Try remount and appears on 
     await playtestCard.getByTestId("phone-try-kept").waitFor();
     assert.equal(sends.length, 1);
 
-    // Go to Home: Home must show Kept pill and decrement "not kept yet" count to 2
+    // Go to Home: Home must show Kept pill and decrement "waiting for you to try" count to 2
     await page.locator("#shell-v2-phone-tab-home").tap();
     const homeRow = page.getByTestId("phone-home-try").locator(".phone-home-try-card").filter({ hasText: "Menu redesign preview" });
     await homeRow.waitFor();
     await homeRow.getByText("Kept", { exact: true }).waitFor();
     assert.equal(await page.getByTestId("phone-home-kpi-try").locator(".phone-home-kpi-num").innerText(), "2");
+    assert.match(await page.getByTestId("phone-home-kpi-try").innerText(), /waiting for you to try/i);
+    assert.doesNotMatch(await page.getByTestId("phone-home-kpi-try").innerText(), /not kept yet/i);
 
     // Return to Try (remounted): Kept persists and "It's good" button is gone so it cannot be sent twice
     await page.locator("#shell-v2-phone-tab-try").tap();
@@ -643,6 +649,35 @@ test("P2 fix 3: system Back closes viewer without leaving page, Back button leav
   });
 });
 
+test("P2 fix 3b: leaving Try tab with viewer open removes phoneTryViewer history entry", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPhone(openPage, baseUrl, { path: "/?team=alpha" });
+    await page.evaluate(url => {
+      history.replaceState({ sentinel: "prior" }, "", `${url}/__fixture/preview.html`);
+      history.pushState({ sentinel: "app" }, "", `${url}/?team=alpha`);
+    }, baseUrl);
+    await page.reload();
+    await page.getByTestId("phone-home").waitFor();
+
+    await page.locator("#shell-v2-phone-tab-try").tap();
+    const card = page.getByTestId("phone-try-card").first();
+    await card.waitFor();
+    await card.getByRole("button", { name: /Try HUD layout pass/ }).tap();
+    const viewer = page.getByTestId("phone-try-viewer");
+    await viewer.waitFor();
+    assert.equal(await page.evaluate(() => Boolean(history.state?.phoneTryViewer)), true);
+
+    // Leave Try tab while viewer is still open
+    await page.locator("#shell-v2-phone-tab-home").tap();
+    await page.getByTestId("phone-home").waitFor();
+    await page.waitForFunction(() => !history.state?.phoneTryViewer);
+
+    // Next system Back must jump straight to prior entry (no dead viewer entry)
+    await page.goBack();
+    await page.waitForFunction(() => location.pathname === "/__fixture/preview.html");
+  });
+});
+
 test("P2 fix 5: unsafe link schemes are never opened; single-slash paths open sandboxed without allow-same-origin", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const now = new Date().toISOString();
@@ -672,12 +707,13 @@ test("P2 fix 5: unsafe link schemes are never opened; single-slash paths open sa
     assert.equal(await page.getByTestId("phone-home-kpi-try").locator(".phone-home-kpi-num").innerText(), "1");
     assert.equal(await page.getByTestId("phone-home-try").getByText("JS exploit").count(), 0);
 
-    // Try tab shows no "Try it" button and no clickable unsafe links
+    // Try tab uses the same safeTryHref filter as Home: unsafe items are omitted completely
     await page.locator("#shell-v2-phone-tab-try").tap();
     await page.getByTestId("phone-try").waitFor();
-    const badCard = page.getByTestId("phone-try-card").filter({ hasText: "JS exploit" });
-    await badCard.getByText("Unsupported link").waitFor();
-    assert.equal(await badCard.getByRole("button", { name: /Try/ }).count(), 0);
+    await page.getByTestId("phone-try-card").filter({ hasText: "Safe local path" }).waitFor();
+    assert.equal(await page.getByTestId("phone-try-card").count(), 1);
+    assert.equal(await page.getByTestId("phone-try-card").filter({ hasText: "JS exploit" }).count(), 0);
+    assert.equal(await page.getByTestId("phone-try-card").filter({ hasText: "Protocol relative" }).count(), 0);
     assert.equal(await page.locator('a[href^="javascript:"], a[href^="data:"], a[href^="//"], iframe[src^="javascript:"], iframe[src^="data:"], iframe[src^="//"]').count(), 0);
 
     // Safe single-slash path opens in sandboxed iframe WITHOUT allow-same-origin

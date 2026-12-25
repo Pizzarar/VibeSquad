@@ -22,6 +22,10 @@ export type ApplyPhase = "idle" | "waiting" | "sending" | "done" | "error";
 type PhoneApproval = {
   undoHost: HTMLElement | null;
   renderConfirm: (label: string, onApply: () => void, onCancel: () => void) => ReactNode;
+  /** Optional lifecycle signal so a phone host can keep the card mounted while its Undo countdown or request is active. */
+  onBusyChange?: (active: boolean) => void;
+  /** Optional error notice when a backgrounded approval fails while the card is hidden. */
+  onSendError?: (label: string, error: string) => void;
 };
 
 export const PhoneProposalApprovalContext = createContext<PhoneApproval | null>(null);
@@ -240,6 +244,14 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     }
   }, [owner, readOnly, role]);
 
+  const busy = phase === "waiting" || phase === "sending";
+  const onBusyChange = phoneApproval?.onBusyChange;
+  useEffect(() => {
+    if (!onBusyChange || !busy) return;
+    onBusyChange(true);
+    return () => onBusyChange(false);
+  }, [onBusyChange, busy]);
+
   const actionable = !item || (item.authorizationState !== "authorized" && phase !== "done");
   useEffect(() => { onActionable?.(actionable); }, [actionable]);  // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -277,6 +289,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
         }
         if (result.ok) { setPhase("done"); try { await load(); } catch { /* keep the last view */ } return; }
         setPhase("error"); setError(result.error);
+        phoneApproval?.onSendError?.(item.proposal.title || item.proposal.id, result.error);
         try { await load(); } catch { /* keep the last view */ }  // surfaces a stale revision as a diff
       },
     });

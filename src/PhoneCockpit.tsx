@@ -8,7 +8,8 @@ import { OPEN_DECIDE_EVENT } from "./decideLink";
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
@@ -337,6 +338,26 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [attentionAgentId, setAttentionAgentId] = useState<string>();
   const attentionAgent = view?.members.find(({ agent }) => agent.id === attentionAgentId)?.agent;
   const [undoHost, setUndoHost] = useState<HTMLDivElement | null>(null);
+  const needsPanelRef = useRef<HTMLDivElement>(null);
+  const proposalBusyCountRef = useRef(0);
+  const [proposalBusy, setProposalBusy] = useState(false);
+  const [decisionUndo, setDecisionUndo] = useState<{ text: string; canUndo: boolean } | null>(null);
+  const [parkedApprovalError, setParkedApprovalError] = useState<{ label: string; error: string } | null>(null);
+  const activeTabRef = useRef<ShellV2PhoneTab>("Home");
+  const onProposalBusyChange = useCallback((active: boolean) => {
+    proposalBusyCountRef.current = Math.max(0, proposalBusyCountRef.current + (active ? 1 : -1));
+    setProposalBusy(proposalBusyCountRef.current > 0);
+  }, []);
+  const onProposalSendError = useCallback((label: string, error: string) => {
+    if (activeTabRef.current !== "Needs") setParkedApprovalError({ label, error });
+  }, []);
+  const phoneApprovalValue = useMemo(() => (shellV2 ? {
+    undoHost,
+    renderConfirm: (label: string, onApply: () => void, onCancel: () => void) => <PhoneActionConfirmation title={`Approve ${label}`} label="Confirm approval"
+      disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
+    onBusyChange: onProposalBusyChange,
+    onSendError: onProposalSendError,
+  } : null), [shellV2, undoHost, onProposalBusyChange, onProposalSendError]);
   const [surface, setSurface] = useState<PhoneSurface>(() => {
     if (shellV2) return initialPhoneLocation(true).decide ? "decide" : "overlord";
     return defaultSurface(needsYou);
@@ -688,7 +709,44 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const controllerLane = view?.team.lanes?.find(lane => lane.id === controllerLaneId && !lane.dynamic);
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (workerAgentId && shellV2 ? "Chat" : shown === "decide" ? "Needs" : "Chat");
+  activeTabRef.current = activeTab;
   const tabKey = activeTab.toLowerCase();
+  const needsHidden = activeTab !== "Needs";
+  const keepNeedsMounted = shellV2 && (!needsHidden || proposalBusy || Boolean(decisionUndo));
+  useEffect(() => {
+    if (!needsHidden) {
+      setParkedApprovalError(null);
+      return;
+    }
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    if (active instanceof HTMLElement && needsPanelRef.current?.contains(active)) {
+      active.blur();
+    }
+  }, [needsHidden]);
+  useEffect(() => {
+    if (!keepNeedsMounted) {
+      setDecisionUndo(null);
+      return;
+    }
+    const root = needsPanelRef.current;
+    if (!root) return;
+    const sync = () => {
+      const undoEl = root.querySelector('[data-testid="boring-decision-undo-msg"]');
+      const sendEl = undoEl ? null : root.querySelector('[data-testid="boring-decision-sending-msg"]');
+      const next = undoEl
+        ? { text: undoEl.textContent?.trim() || "Sending answer…", canUndo: true }
+        : sendEl
+          ? { text: sendEl.textContent?.trim() || "Sending…", canUndo: false }
+          : null;
+      setDecisionUndo(prev => (
+        prev?.text === next?.text && prev?.canUndo === next?.canUndo ? prev : next
+      ));
+    };
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(root, { childList: true, subtree: true, characterData: true });
+    return () => obs.disconnect();
+  }, [keepNeedsMounted]);
   // Move focus to a labelled target if Retry succeeded and removed the focused Retry button.
   useEffect(() => {
     if (!retryFocusPendingRef.current || retryInFlight.current || typeof document === "undefined") return;
@@ -1144,13 +1202,16 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         )}
         <div className="phone-chat" id={shellV2 ? "shell-v2-phone-panel" : undefined} role={shellV2 ? "tabpanel" : undefined}
           aria-labelledby={shellV2 ? `shell-v2-phone-tab-${tabKey}` : undefined}>
-          <PhoneProposalApprovalContext.Provider value={shellV2 ? {
-            undoHost,
-            renderConfirm: (label, onApply, onCancel) => <PhoneActionConfirmation title={`Approve ${label}`} label="Confirm approval"
-              disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
-          } : null}>
-            {shellV2 ? (activeTab === "Needs" && (
-              <div key="decide" style={{ display: "flex", flexDirection: "column", padding: "10px 10px calc(10px + env(safe-area-inset-bottom, 0px))", boxSizing: "border-box" }}>
+          <PhoneProposalApprovalContext.Provider value={phoneApprovalValue}>
+            {shellV2 ? (keepNeedsMounted && (
+              <div
+                key="decide"
+                ref={needsPanelRef}
+                className="shell-v2-phone-needs-panel"
+                hidden={needsHidden}
+                aria-hidden={needsHidden || undefined}
+                inert={needsHidden || undefined}
+              >
                 {!attention.canDecide
                   ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
                   : <BoringDecisionDesk views={views} folders={folders} scope={decideScope} now={attention.now} slideConfirm={vibe === "boring"}
@@ -1244,6 +1305,34 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       </div>
       {/* idea-3424: answer notices (sent after Decide closed, no longer open), in flow above the bottom tabs */}
       <AnswerNoticeDock />
+      {shellV2 && undoHost && needsHidden && decisionUndo && createPortal(
+        <div
+          className="shell-v2-phone-undo"
+          data-kind="decision"
+          data-testid="phone-parked-decision-undo"
+          style={{ "--shell-v2-undo-duration": "5000ms" } as CSSProperties}
+        >
+          <p role="status" data-testid="phone-parked-decision-undo-msg">{decisionUndo.text}</p>
+          {decisionUndo.canUndo && (
+            <button
+              type="button"
+              className="btn warn proposal-apply-undo"
+              data-testid="phone-parked-decision-undo-btn"
+              onClick={() => needsPanelRef.current?.querySelector<HTMLButtonElement>('[data-testid="boring-decision-undo-btn"]')?.click()}
+            >
+              Undo
+            </button>
+          )}
+        </div>,
+        undoHost,
+      )}
+      {shellV2 && undoHost && needsHidden && parkedApprovalError && createPortal(
+        <div className="shell-v2-phone-undo" data-tone="error" role="alert" data-testid="phone-parked-approval-error">
+          <p>Could not approve {parkedApprovalError.label}: {parkedApprovalError.error}</p>
+          <button type="button" className="btn ghost" onClick={() => setParkedApprovalError(null)}>Dismiss</button>
+        </div>,
+        undoHost,
+      )}
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
         <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} needsCount={attention.total} />
