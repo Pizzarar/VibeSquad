@@ -13,6 +13,7 @@ import { PromiseViewSwitch, TimelinePromisePlaceholder, TimelinePromiseView } fr
 import {
   parseTimelinePromisesResponse,
   PROMISE_REFRESH_MS,
+  PROMISE_VIEW_KEY,
   readPromiseViewMode,
   TIMELINE_PROMISES_PATH,
   writePromiseViewMode,
@@ -834,6 +835,16 @@ export function resolveTimelineDecideTarget(
   return undefined;
 }
 
+function readPhonePromiseViewMode(store: Pick<Storage, "getItem"> | null): "map" | "donut" {
+  try {
+    const raw = store?.getItem(PROMISE_VIEW_KEY);
+    if (raw === "map" || raw === "donut") return raw;
+  } catch {
+    // storage may be unavailable
+  }
+  return typeof window !== "undefined" && window.innerWidth <= 400 ? "donut" : "map";
+}
+
 /** Phone tab Timeline wrapper: reuses TimelinePromiseView + useTimelinePromises inside PhoneCockpit (or any bounded flex parent). */
 export function PhoneTimeline({
   project,
@@ -846,10 +857,9 @@ export function PhoneTimeline({
 }) {
   const projectId = project ?? "";
   const feed = useTimelinePromises(projectId);
-  const [savedMode, setSavedMode] = useState<TimelinePromiseViewMode>(() => {
-    const mode = readPromiseViewMode(localStorageOrNull());
-    return mode === "donut" ? "donut" : "map";
-  });
+  const [savedMode, setSavedMode] = useState<TimelinePromiseViewMode>(() =>
+    readPhonePromiseViewMode(localStorageOrNull()),
+  );
   const mode: "map" | "donut" = savedMode === "donut" ? "donut" : "map";
   const handleModeChange = (next: TimelinePromiseViewMode) => {
     const phoneNext: "map" | "donut" = next === "donut" ? "donut" : "map";

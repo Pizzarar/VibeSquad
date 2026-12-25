@@ -3086,9 +3086,8 @@ html[data-skin="final-mock"] .pv-win[data-phone="true"] .pv-donut-box.pv-phone-d
   line-height: 1.3;
   min-height: 1.3em;
   color: var(--pv-open);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 .pv-phone-preview-status[data-ready="true"] {

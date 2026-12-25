@@ -361,7 +361,7 @@ test("fit at 390x844 and 360x640 with real fonts, no horizontal overflow, >=44px
   });
 });
 
-test("Map opens readable on work in progress and Full view shows whole tree", { skip, timeout: 120_000 }, async (t) => {
+test("Map opens readable on work in progress and keeps text >= 11px without Full view", { skip, timeout: 120_000 }, async (t) => {
   await withHarness(t, async ({ baseUrl, openPage }) => {
     for (const vp of [{ width: 390, height: 844 }, { width: 360, height: 640 }]) {
       const { page, context } = await openPage({
@@ -390,7 +390,7 @@ test("Map opens readable on work in progress and Full view shows whole tree", { 
         }).length;
         const tabs = document.querySelector("[data-testid='harness-bottom-tabs']")?.getBoundingClientRect();
         const ctrlsBox = document.querySelector("[data-testid='pv-map-controls']")?.getBoundingClientRect();
-        const fitBtnText = document.querySelector("[data-testid='pv-map-fit']")?.textContent?.trim() ?? "";
+        const fitBtnCount = document.querySelectorAll("[data-testid='pv-map-fit']").length;
         const linesVisible = getComputedStyle(document.querySelector(".pv-map-lines")).display !== "none";
         return {
           scale,
@@ -398,7 +398,7 @@ test("Map opens readable on work in progress and Full view shows whole tree", { 
           docOverflow,
           smallCtrls,
           ctrlsAboveTabs: Boolean(ctrlsBox && tabs && ctrlsBox.bottom <= tabs.top + 1),
-          fitBtnText,
+          fitBtnCount,
           linesVisible,
           workingCardVisible: Boolean(
             vpRect && cardRect &&
@@ -415,33 +415,29 @@ test("Map opens readable on work in progress and Full view shows whole tree", { 
       assert.ok(initial.docOverflow <= 1, `Horizontal overflow ${initial.docOverflow}px at ${vp.width}x${vp.height}`);
       assert.equal(initial.smallCtrls, 0, "Map zoom controls must be >= 44x44px");
       assert.equal(initial.ctrlsAboveTabs, true, "Map zoom controls must stay above bottom tab bar");
-      assert.equal(initial.fitBtnText, "Full view", `Expected 'Full view' button label, got '${initial.fitBtnText}'`);
+      assert.equal(initial.fitBtnCount, 0, "Full view button should be hidden on phone so text never shrinks unreadable");
       assert.equal(initial.linesVisible, true, "Map connector lines must be visible");
 
       if (SHOTS_OUT) {
         await page.screenshot({ path: path.join(SHOTS_OUT, `phone-map-${vp.width}x${vp.height}.png`) });
       }
 
-      // Full view button fits the entire tree inside the viewport
-      await page.getByTestId("pv-map-fit").click();
+      // Zooming out clamps to a readable floor (text stays >= 11px)
+      await page.getByTestId("pv-map-zoom-out").click();
       await page.waitForTimeout(260);
-      const fit = await page.evaluate(() => {
-        const vpRect = document.querySelector("[data-testid='pv-map-viewport']")?.getBoundingClientRect();
-        const canvasRect = document.querySelector(".pv-map-canvas")?.getBoundingClientRect();
-        const pressed = document.querySelector("[data-testid='pv-map-fit']")?.getAttribute("aria-pressed");
+      const zoomedOut = await page.evaluate(() => {
+        const vpEl = document.querySelector("[data-testid='pv-map-viewport']");
+        const scale = Number(vpEl?.getAttribute("data-zoom-scale") ?? "0");
+        const nameEl = document.querySelector("[data-testid='pv-map-part-timeline'] .pv-part-name");
+        const statusEl = document.querySelector("[data-testid='pv-map-part-timeline'] .pv-part-status");
         return {
-          pressed,
-          fitsX: Boolean(vpRect && canvasRect && canvasRect.left >= vpRect.left - 2 && canvasRect.right <= vpRect.right + 2),
-          fitsY: Boolean(vpRect && canvasRect && canvasRect.top >= vpRect.top - 2 && canvasRect.bottom <= vpRect.bottom + 2),
+          scale,
+          namePx: nameEl ? parseFloat(getComputedStyle(nameEl).fontSize) * scale : 0,
+          statusPx: statusEl ? parseFloat(getComputedStyle(statusEl).fontSize) * scale : 0,
         };
       });
-      assert.equal(fit.pressed, "true", "Full view button should mark aria-pressed=true when showing whole tree");
-      assert.equal(fit.fitsX, true, `Full view clipped horizontally at ${vp.width}x${vp.height}`);
-      assert.equal(fit.fitsY, true, `Full view clipped vertically at ${vp.width}x${vp.height}`);
-
-      if (vp.width === 390 && SHOTS_OUT) {
-        await page.screenshot({ path: path.join(SHOTS_OUT, "phone-map-fullview-390x844.png") });
-      }
+      assert.ok(zoomedOut.namePx >= 11, `Part names must stay >= 11px at min zoom on ${vp.width}x${vp.height}, got ${zoomedOut.namePx.toFixed(1)}px (scale=${zoomedOut.scale})`);
+      assert.ok(zoomedOut.statusPx >= 11, `Part status must stay >= 11px at min zoom on ${vp.width}x${vp.height}, got ${zoomedOut.statusPx.toFixed(1)}px (scale=${zoomedOut.scale})`);
 
       await context.close();
     }
@@ -656,8 +652,6 @@ test("two-finger pinch keeps focal point and handles mid-drag 2nd finger, lift, 
     assert.equal(await page.getByTestId("pv-map-drawer").count(), 0, "touchCancel must not open a part");
 
     // Rotation portrait -> landscape -> portrait
-    await page.getByTestId("pv-map-fit").click();
-    await page.waitForTimeout(220);
     await page.setViewportSize({ width: 844, height: 390 });
     await page.waitForTimeout(220);
     const rotVisible = await page.evaluate(() => {
@@ -846,7 +840,7 @@ test("loading, empty, and failed-to-load states read plainly with >=44px retry",
     await loadPage.getByTestId("pv-loading").waitFor({ state: "visible", timeout: 15_000 });
     assert.match(await loadPage.getByTestId("pv-loading").innerText(), /Loading timeline/i);
     releaseLoad();
-    await loadPage.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 15_000 });
+    await loadPage.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 15_000 });
     await loadCtx.close();
 
     // Failed to load + Retry recovery
@@ -865,7 +859,7 @@ test("loading, empty, and failed-to-load states read plainly with >=44px retry",
     const retryBox = await errPage.getByRole("button", { name: "Retry" }).boundingBox();
     assert.ok(retryBox.height >= 44, "Retry button must be >= 44px tall");
     await errPage.getByRole("button", { name: "Retry" }).click();
-    await errPage.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 15_000 });
+    await errPage.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 15_000 });
     await errCtx.close();
   });
 });

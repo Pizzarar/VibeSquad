@@ -518,7 +518,7 @@ function SegmentedProgressBar({ part }: { part: PromisePart }) {
 
 const PAN_ZOOM_PAD = 10;
 const DRAG_THRESHOLD_PX = 8;
-const MIN_ZOOM_FLOOR = 0.2;
+const MIN_ZOOM_FLOOR = 0.96;
 const MAX_ZOOM_DEFAULT = 2.5;
 const ZOOM_STEP = 1.35;
 const PAN_KEY_STEP = 60;
@@ -1462,7 +1462,7 @@ export function PromiseMapView({
         className={phone ? "pv-map-scroll pv-map-viewport" : "pv-map-scroll"}
         ref={scrollRef}
         tabIndex={phone ? 0 : undefined}
-        aria-label={phone ? "Promise map. Drag to pan, pinch to zoom, arrow keys to move, plus and minus to zoom, zero for full view." : undefined}
+        aria-label={phone ? "Promise map. Drag to pan, pinch to zoom, arrow keys to move, plus and minus to zoom, zero to reset view." : undefined}
         data-testid={phone ? "pv-map-viewport" : undefined}
       >
         {phone ? (
@@ -1485,16 +1485,6 @@ export function PromiseMapView({
             onClick={panZoom.zoomOut}
           >
             −
-          </button>
-          <button
-            type="button"
-            className="pv-map-ctrl-btn pv-map-ctrl-fit"
-            data-testid="pv-map-fit"
-            aria-label={panZoom.readout.atFit ? "Full view (showing whole map)" : `Full view (currently ${panZoom.readout.pct}%)`}
-            aria-pressed={panZoom.readout.atFit}
-            onClick={panZoom.resetFit}
-          >
-            Full view
           </button>
           <button
             type="button"

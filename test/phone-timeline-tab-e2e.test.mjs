@@ -384,3 +384,106 @@ test("idea-3743: Stop/Send now spacing, spoken names, >=44px Retry/Dismiss, no d
     await failed.page.close();
   });
 });
+
+test("Donut is default Timeline view at 390px and 320px, status text is unclipped, pick persists, and Home clears bottom tabs at 320px", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const vp of [{ width: 390, height: 844 }, { width: 320, height: 640 }]) {
+      const { page } = await openRealPhone(openPage, baseUrl, {
+        viewport: vp,
+      });
+      await page.getByTestId("phone-home").waitFor();
+
+      if (vp.width === 320) {
+        // Measure all 5 bottom tabs at 320px (with Try badge visible)
+        const tryBadge = page.locator("#shell-v2-phone-tab-try .shell-v2-decide-count");
+        await tryBadge.waitFor();
+        const tabStats = await page.evaluate(() => {
+          const nav = document.querySelector(".shell-v2-phone-tabs");
+          const navOverflow = nav.scrollWidth - nav.clientWidth;
+          const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
+          const btns = [...nav.querySelectorAll("button")].map((b) => {
+            const r = b.getBoundingClientRect();
+            return {
+              id: b.id,
+              text: b.textContent?.trim(),
+              w: Math.round(r.width * 10) / 10,
+              fontSize: getComputedStyle(b).fontSize,
+              clipped: b.scrollWidth > b.clientWidth + 1,
+            };
+          });
+          return { navOverflow, docOverflow, btns };
+        });
+        console.log("320px tab stats:", JSON.stringify(tabStats));
+        assert.equal(tabStats.docOverflow, 0, `320px doc overflow: ${JSON.stringify(tabStats)}`);
+        assert.equal(tabStats.navOverflow, 0, `320px tab bar overflow: ${JSON.stringify(tabStats)}`);
+        for (const b of tabStats.btns) {
+          assert.equal(b.clipped, false, `320px tab clipped: ${JSON.stringify(b)}`);
+        }
+
+        // Scroll Home to the bottom and verify the last card clears the bottom tab bar
+        const homeClearance = await page.evaluate(() => {
+          const home = document.querySelector(".phone-home");
+          home.scrollTop = home.scrollHeight;
+          const cards = [...home.querySelectorAll(".phone-home-card")];
+          const last = cards[cards.length - 1];
+          const lastRect = last?.getBoundingClientRect();
+          const tabsRect = document.querySelector(".shell-v2-phone-tabs")?.getBoundingClientRect();
+          return {
+            lastBottom: lastRect?.bottom ?? 9999,
+            tabsTop: tabsRect?.top ?? 0,
+            paddingBottom: getComputedStyle(home).paddingBottom,
+          };
+        });
+        assert.ok(
+          homeClearance.lastBottom <= homeClearance.tabsTop + 1,
+          `Last Home card sits behind bottom tabs at 320px: ${JSON.stringify(homeClearance)}`,
+        );
+      }
+
+      // Open Timeline with no saved preference -> Donut is default
+      await page.locator("#shell-v2-phone-tab-timeline").tap();
+      const pv = page.getByTestId("promise-view");
+      await pv.waitFor();
+      assert.equal(await pv.getAttribute("data-mode"), "donut", `width=${vp.width}: Donut should be default`);
+      await pv.getByTestId("pv-donut-view").waitFor();
+
+      // Verify Donut status text is NOT clipped (no nowrap/ellipsis overflow)
+      const statusCheck = await page.evaluate(() => {
+        const el = document.querySelector(".pv-phone-preview-status");
+        if (!el) return { found: false };
+        const cs = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        const card = el.closest(".pv-phone-preview-card")?.getBoundingClientRect();
+        return {
+          found: true,
+          text: el.textContent?.trim(),
+          whiteSpace: cs.whiteSpace,
+          overflowX: el.scrollWidth - el.clientWidth,
+          rightInCard: card ? r.right <= card.right + 1 : true,
+          docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      });
+      assert.equal(statusCheck.found, true, `width=${vp.width}: Donut preview status should exist`);
+      assert.ok(statusCheck.overflowX <= 1, `width=${vp.width}: Donut status text clipped: ${JSON.stringify(statusCheck)}`);
+      assert.equal(statusCheck.rightInCard, true, `width=${vp.width}: Donut status overflows card: ${JSON.stringify(statusCheck)}`);
+      assert.equal(statusCheck.docOverflow, 0, `width=${vp.width}: doc overflow on Donut`);
+
+      // Switch to Map -> one tap away, Full view button hidden, and pick persists across reload
+      await pv.getByTestId("pv-switch-map").tap();
+      assert.equal(await pv.getAttribute("data-mode"), "map");
+      assert.equal(await pv.getByTestId("pv-map-fit").count(), 0, "Full view button hidden on phone");
+      assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.promiseView.v1")), "map");
+
+      await page.reload();
+      await page.getByTestId("phone-cockpit").waitFor();
+      await page.waitForFunction(() => window.__esList?.length > 0);
+      await page.evaluate((a) => window.__emitRoster(a), makeAgents());
+      if (await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected") !== "true") {
+        await page.locator("#shell-v2-phone-tab-timeline").tap();
+      }
+      await page.getByTestId("promise-view").waitFor();
+      assert.equal(await page.getByTestId("promise-view").getAttribute("data-mode"), "map", "Saved Map pick persists");
+      await page.close();
+    }
+  });
+});

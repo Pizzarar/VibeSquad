@@ -344,7 +344,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       };
       // Never unmount PhoneTimeline in the same commit as another screen's pushState while a sheet is open.
       if (typeof window !== "undefined" && typeof history !== "undefined" && history.state?.__vsPvPartSheet && activeTabRef.current === "Timeline") {
-        window.addEventListener("popstate", go, { once: true });
+        window.addEventListener("popstate", () => {
+          if (history.state?.__vsPvPartSheet) return;
+          go();
+        }, { once: true });
         history.back();
         return;
       }
@@ -684,7 +687,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     };
     // Never unmount PhoneTimeline in the same commit as another screen's pushState while a sheet is open.
     if (typeof window !== "undefined" && typeof history !== "undefined" && history.state?.__vsPvPartSheet && activeTabRef.current === "Timeline") {
-      window.addEventListener("popstate", go, { once: true });
+      window.addEventListener("popstate", () => {
+        if (history.state?.__vsPvPartSheet) return;
+        go();
+      }, { once: true });
       history.back();
       return;
     }
