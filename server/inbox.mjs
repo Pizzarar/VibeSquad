@@ -5,6 +5,7 @@ import os from "node:os";
 import { join, resolve } from "node:path";
 import { createAgentClient } from "./brainstorm.mjs";
 import { getBackend } from "./backend/index.mjs";
+import { isAutoArchivedAgent } from "./backend/runner-backend.mjs";
 import { AUDIT_LANE_FALLBACK_IDS, BUG_LANE_FALLBACK_IDS, findLaneInRegistry, isRemovedLane, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { findBugLane, isHubLane } from "./lane-pure.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
@@ -1065,11 +1066,14 @@ export async function sendInboxCard(body = {}, rootDir = REPO_ROOT) {
     const backend = getBackend(client);
     let target = null;
     let targetLane = laneId;
+    let deliveredTo = "";
+    let deliveredTitle = "";
     try {
       if (!injectedClient && typeof backend.connect === "function") await backend.connect();
       const fetched = await backend.fetchAgents();
       const agents = Array.isArray(fetched) ? fetched : (fetched?.entries ?? []);
       const teamId = card.teamId || "";
+      let allAgents = agents;
       if (toOverlord) {
         const team = teams.find((t) => t.id === teamId) ?? teams.find((t) => (t.lanes ?? []).some((l) => l.id === teamId));
         const hub = (team?.lanes ?? []).find((l) => isHubLane(team, l));
@@ -1080,9 +1084,28 @@ export async function sendInboxCard(body = {}, rootDir = REPO_ROOT) {
         target =
           pickLiveAgent(agents, { role: "brainstorm", teamId, laneId, teams }) ||
           pickLiveAgent(agents, { role: "lead", teamId, laneId, teams });
+        if (!target) {
+          // Only wake auto-archived Buddy/lead via the existing sendAgentPrompt revive path; never manually archived agents.
+          const withArchived = await backend.fetchAgents({ filter: { includeArchived: true } }).catch(() => null);
+          allAgents = Array.isArray(withArchived) ? withArchived : (withArchived?.entries ?? agents);
+          const autoArchived = allAgents
+            .map((item) => item?.agent ?? item)
+            .filter((a) => isAutoArchivedAgent(a))
+            .map((a) => ({ ...a, archivedAt: null, archived: false, status: "idle", lost: false }));
+          target =
+            pickLiveAgent(autoArchived, { role: "brainstorm", teamId, laneId, teams }) ||
+            pickLiveAgent(autoArchived, { role: "lead", teamId, laneId, teams });
+        }
         if (!target) throw new Error(`No live Buddy or lead in lane "${laneId}" to receive card #${cardId}`);
       }
-      await backend.sendAgentPrompt(target.id, buildDeliveryText(card, { toOverlord }), { serverPing: true });
+      deliveredTo = target.id;
+      deliveredTitle = target.title || "";
+      const sent = await backend.sendAgentPrompt(target.id, buildDeliveryText(card, { toOverlord }), { serverPing: true });
+      if (sent?.redirectedTo && sent.redirectedTo !== target.id) {
+        deliveredTo = sent.redirectedTo;
+        const winner = allAgents.map((item) => item?.agent ?? item).find((a) => a?.id === deliveredTo);
+        deliveredTitle = winner?.title || "";
+      }
     } finally {
       if (!injectedClient && typeof backend.close === "function") await backend.close().catch(() => {});
     }
@@ -1092,9 +1115,9 @@ export async function sendInboxCard(body = {}, rootDir = REPO_ROOT) {
     const written = await updateInboxCards(baseHome, (current) => {
       const t = current.find((c) => c.id === cardId);
       if (!t) throw new Error(`Inbox card not found: ${cardId}`);
-      t.deliveredTo = target.id;
+      t.deliveredTo = deliveredTo;
       t.deliveredLane = targetLane;
-      t.deliveredToTitle = target.title || "";
+      t.deliveredToTitle = deliveredTitle;
       t.deliveredAt = now;
       t.updatedAt = now;
       updated = t;
@@ -1106,7 +1129,7 @@ export async function sendInboxCard(body = {}, rootDir = REPO_ROOT) {
         console.warn(`[vibesquad] tester thread: could not record delivered card ${updated.id}: ${e?.code || "error"}`),
       );
     }
-    return { ok: true, already: false, card: updated, cards: written, agentId: target.id, lane: targetLane };
+    return { ok: true, already: false, card: updated, cards: written, agentId: deliveredTo, lane: targetLane };
   } finally {
     delivering.delete(cardId);
   }

@@ -27,7 +27,7 @@
 // and `you` log entries stay one per item. A failed bundle leaves all of its items open.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { open, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
@@ -54,6 +54,16 @@ export const DECISIONS_LOOKBACK_MS = 14 * 24 * 3600 * 1000;
 export const DECISIONS_MAX_LINES = 20_000;
 /** Consecutive out-of-window lines (newest first) that end a Squad log read; fewer are skipped as out-of-order strays. */
 export const DECISIONS_OLD_RUN = 200;
+/** Hard cap on bytes read from a single Squad log during one incremental open-ask sweep read. */
+export const DECISIONS_SWEEP_MAX_BYTES = 32 * 1024 * 1024;
+/** Hard cap on buffered bytes for an incomplete line in the incremental open-ask index. */
+const OPEN_ASK_MAX_LINE_BYTES = 1024 * 1024;
+/** Hard cap on retained open-ask index state bytes per Squad before failing closed. */
+const OPEN_ASK_MAX_STATE_BYTES = 16 * 1024 * 1024;
+/** Hard cap on retained ref/close/lane maps per Squad before failing closed. */
+const OPEN_ASK_MAX_REF_ENTRIES = 50_000;
+const OPEN_ASK_CHUNK_BYTES = 64 * 1024;
+const OPEN_ASK_HEAD_BYTES = 512;
 /** Answer POSTs per minute (a runaway client or a stolen session cannot flood every lane with owner turns). */
 export const DECISIONS_POSTS_PER_MIN = 20;
 const SQUAD_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -279,13 +289,14 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
 }
 
 /** Newest-first read of one Squad log, stopping at the lookback cutoff or the line cap. */
-export async function readSquadLog(file, cutoff) {
+export async function readSquadLog(file, cutoff, { maxLines = DECISIONS_MAX_LINES } = {}) {
   const out = [];
   if (!existsSync(file)) return out;
   let n = 0;
   let oldRun = 0;
+  const hasCutoff = Number.isFinite(cutoff);
   for await (const line of linesFromEnd(file)) {
-    if (++n > DECISIONS_MAX_LINES) break;
+    if (++n > maxLines) break;
     let e;
     try {
       e = JSON.parse(line);
@@ -295,7 +306,7 @@ export async function readSquadLog(file, cutoff) {
     // A log is appended roughly in time order, but a stray line can be out of order (a backfill, clock skew, an import).
     // So one old line is skipped, not a stop: only a run of DECISIONS_OLD_RUN consecutive lines older than the cutoff ends
     // the read. Closing `you` entries are always newer than what they close, so this loses nothing in the window.
-    if (!(tsOf(e?.ts) >= cutoff)) {
+    if (hasCutoff && !(tsOf(e?.ts) >= cutoff)) {
       if (++oldRun >= DECISIONS_OLD_RUN) break;
       continue;
     }
@@ -327,15 +338,15 @@ function checkedOwners(owners) {
 }
 
 /** Reads every registry Squad's log and returns the open items. */
-export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds = undefined, maxItems = DECISIONS_MAX_ITEMS, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName), strict = false }) {
-  const cutoff = now - DECISIONS_LOOKBACK_MS;
+export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds = undefined, maxItems = DECISIONS_MAX_ITEMS, lookbackMs = DECISIONS_LOOKBACK_MS, maxLines = DECISIONS_MAX_LINES, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName), strict = false }) {
+  const cutoff = Number.isFinite(lookbackMs) ? now - lookbackMs : -Infinity;
   const squads = [];
   for (const t of selectedTeams ?? []) {
     const id = String(t?.id ?? "");
     if (!SQUAD_ID.test(id)) continue;
     const dir = join(homeDir, "teams", id);
     // The tail reader returns newest first. Preserve append order for audit events with the same timestamp.
-    const entries = (await readSquadLog(join(dir, "log.jsonl"), cutoff)).reverse();
+    const entries = (await readSquadLog(join(dir, "log.jsonl"), cutoff, { maxLines })).reverse();
     let owners;
     try {
       owners = checkedOwners(JSON.parse(await readFile(join(dir, "decision-owners.json"), "utf8")));
@@ -348,7 +359,428 @@ export async function collectOpenDecisions({ teams, selectedTeams = teams, agent
     squads.push({ id, name: String(t.name ?? id), entries, owners });
   }
   pruneClosed(now);
-  return openDecisions({ squads, agents, teams, now, maxItems, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
+  return openDecisions({ squads, agents, teams, now, maxItems, lookbackMs, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
+}
+
+function createEmptyOpenAskState(file = "") {
+  return {
+    file,
+    dev: null,
+    ino: null,
+    offset: 0,
+    headLen: 0,
+    headHash: "",
+    pendingLine: Buffer.alloc(0),
+    skippingLine: false,
+    skippedOversizedLines: 0,
+    needsYou: new Map(), // id -> { entry, tsMs, bytes }
+    needsYouBytes: 0,
+    laneYou: new Map(), // `${type}\0${agent}\0${lane.toLowerCase()}` -> { type, agent, lane, ts, tsMs }
+    youRefs: new Map(), // `${type}\0${agent}\0${refId}` -> { type, agent, refId, ts, tsMs }
+    closes: new Map(),  // `${agent}\0${closeId}` -> { agent, closeId, ts, tsMs }
+    lastBytesRead: 0,
+    bytesBehind: 0,
+    caughtUp: true,
+    overflowed: false,
+    resets: 0,
+  };
+}
+
+function slimNeedsYouEntry(e) {
+  if (!isNeedsYouType(e.type)) return null;
+  if (e.agent === "vibesquad-server" && /^(?:Scratch budget exceeded|Disk low on)\b/.test(String(e.text ?? ""))) return null;
+  if (!norm(e.text)) return null;
+  let action;
+  if (e.kind === "action") {
+    try {
+      action = validateOwnerAction(e.action);
+    } catch {
+      return null;
+    }
+  }
+  return {
+    type: e.type,
+    agent: String(e.agent ?? ""),
+    lane: String(e.lane ?? ""),
+    ts: e.ts,
+    text: String(e.text ?? ""),
+    ...(action ? { kind: "action", action } : {}),
+  };
+}
+
+function approxNeedsYouBytes(e) {
+  return 64 + String(e.agent ?? "").length + String(e.lane ?? "").length + String(e.text ?? "").length + (e.action ? JSON.stringify(e.action).length : 0);
+}
+
+function isConfirmedOwnerYou(agent, { ownerNames = [], agentIds = new Set() } = {}) {
+  const who = String(agent ?? "");
+  if (!who || isRunnerAgentId(who) || agentIds.has(who)) return false;
+  return ownerNames.some((n) => n && n.toLowerCase() === who.toLowerCase());
+}
+
+function pruneMapNotInSet(map, keepIds, keyToId, targetSize) {
+  if (map.size <= targetSize) return;
+  for (const [k, v] of map) {
+    if (map.size <= targetSize) break;
+    if (!keepIds.has(keyToId(v))) map.delete(k);
+  }
+}
+
+function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }) {
+  const ownerClosedIds = new Set();
+  for (const v of state.youRefs.values()) {
+    if (isConfirmedOwnerYou(v.agent, ownerCtx)) ownerClosedIds.add(v.refId);
+  }
+  const ownerLaneTs = new Map();
+  for (const v of state.laneYou.values()) {
+    if (!isConfirmedOwnerYou(v.agent, ownerCtx)) continue;
+    const lk = v.lane.toLowerCase();
+    ownerLaneTs.set(lk, Math.max(ownerLaneTs.get(lk) ?? -Infinity, v.tsMs));
+  }
+  for (const [id, item] of state.needsYou) {
+    const lk = item.entry.lane.toLowerCase();
+    const sc = state.closes.get(`${item.entry.agent}\u0000${id}`);
+    const closed =
+      ownerClosedIds.has(id) ||
+      (ownerLaneTs.get(lk) ?? -Infinity) > item.tsMs ||
+      Boolean(sc && !(sc.tsMs < item.tsMs));
+    if (closed) {
+      state.needsYou.delete(id);
+      state.needsYouBytes = Math.max(0, state.needsYouBytes - item.bytes);
+    }
+  }
+  const openIds = new Set(state.needsYou.keys());
+  pruneMapNotInSet(state.youRefs, openIds, (v) => v.refId, maxRefEntries);
+  pruneMapNotInSet(state.closes, openIds, (v) => v.closeId, maxRefEntries);
+  if (state.laneYou.size > maxRefEntries) {
+    const bestOwnerLane = new Map();
+    for (const [k, v] of state.laneYou) {
+      if (!isConfirmedOwnerYou(v.agent, ownerCtx)) continue;
+      const lk = `${v.type}\u0000${v.lane.toLowerCase()}`;
+      const prev = bestOwnerLane.get(lk);
+      if (!prev || v.tsMs > prev.v.tsMs) bestOwnerLane.set(lk, { k, v });
+      state.laneYou.delete(k);
+    }
+    for (const { k, v } of bestOwnerLane.values()) state.laneYou.set(k, v);
+  }
+  if (
+    state.needsYouBytes > maxStateBytes ||
+    state.youRefs.size > maxRefEntries ||
+    state.closes.size > maxRefEntries ||
+    state.laneYou.size > maxRefEntries
+  ) {
+    state.overflowed = true;
+  }
+}
+
+function ingestOpenAskLine(squadId, state, line) {
+  let e;
+  try {
+    e = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (!e || typeof e !== "object") return;
+  const tsMs = tsOf(e.ts);
+  if (!Number.isFinite(tsMs)) return;
+  if (isNeedsYouType(e.type)) {
+    const slim = slimNeedsYouEntry(e);
+    if (!slim) return;
+    const id = logItemId(squadId, slim);
+    if (state.needsYou.has(id)) return;
+    const bytes = approxNeedsYouBytes(slim);
+    state.needsYou.set(id, { entry: slim, tsMs, bytes });
+    state.needsYouBytes += bytes;
+    return;
+  }
+  if (e.type === "you" || e.type === LEGACY_USER_TYPE) {
+    const refs = decisionRefsOf(e).filter((r) => DECISION_ID_RE.test(r));
+    const agent = String(e.agent ?? "");
+    if (refs.length) {
+      for (const refId of refs) {
+        const k = `${e.type}\u0000${agent}\u0000${refId}`;
+        const prev = state.youRefs.get(k);
+        if (!prev || tsMs > prev.tsMs) state.youRefs.set(k, { type: e.type, agent, refId, ts: e.ts, tsMs });
+      }
+    } else {
+      const lane = String(e.lane ?? "");
+      const k = `${e.type}\u0000${agent}\u0000${lane.toLowerCase()}`;
+      const prev = state.laneYou.get(k);
+      if (!prev || tsMs > prev.tsMs) state.laneYou.set(k, { type: e.type, agent, lane, ts: e.ts, tsMs });
+    }
+    return;
+  }
+  const cids = closesOf(e);
+  if (cids.length) {
+    const agent = String(e.agent ?? "");
+    for (const closeId of cids) {
+      const k = `${agent}\u0000${closeId}`;
+      const prev = state.closes.get(k);
+      if (!prev || tsMs > prev.tsMs) state.closes.set(k, { agent, closeId, ts: e.ts, tsMs });
+    }
+  }
+}
+
+function materializeOpenAskEntries(squadId, state, extraLines = []) {
+  const view = extraLines.length
+    ? {
+        needsYou: new Map(state.needsYou),
+        needsYouBytes: state.needsYouBytes,
+        laneYou: new Map(state.laneYou),
+        youRefs: new Map(state.youRefs),
+        closes: new Map(state.closes),
+      }
+    : state;
+  for (const line of extraLines) ingestOpenAskLine(squadId, view, line);
+  const out = [];
+  for (const v of view.needsYou.values()) out.push(v.entry);
+  for (const v of view.laneYou.values()) out.push({ type: v.type, agent: v.agent, lane: v.lane, ts: v.ts });
+  for (const v of view.youRefs.values()) out.push({ type: v.type, agent: v.agent, lane: "", ts: v.ts, refs: [`${DECISION_REF_PREFIX}${v.refId}`] });
+  for (const v of view.closes.values()) out.push({ type: "decision", agent: v.agent, lane: "", ts: v.ts, closes: [v.closeId] });
+  return out;
+}
+
+async function hashFileHead(fh, len) {
+  if (len <= 0) return "";
+  const buf = Buffer.allocUnsafe(len);
+  let got = 0;
+  while (got < len) {
+    const { bytesRead } = await fh.read(buf, got, len - got, got);
+    if (bytesRead <= 0) break;
+    got += bytesRead;
+  }
+  return createHash("sha256").update(buf.subarray(0, got)).digest("hex");
+}
+
+function openAskError(code, message, extra = {}) {
+  return Object.assign(new Error(message), { code, ...extra });
+}
+
+/**
+ * Incremental per-Squad open-ask index for the background sweep.
+ * Reads at most `maxBytes` per sweep, keeping progress across sweeps until caught up (throwing
+ * OPEN_ASK_CATCHING_UP so callers keep that Squad unverified until caught up), compacts closed
+ * entries to bound memory (failing closed with OPEN_ASK_STATE_OVERFLOW if still over budget),
+ * keeps old open asks of any age, and resets cleanly on log truncation, replacement, or rotation.
+ * Does NOT alter the Decision Desk's 14-day default (DECISIONS_LOOKBACK_MS).
+ */
+export function createOpenAskIndex({
+  maxBytes = DECISIONS_SWEEP_MAX_BYTES,
+  maxLineBytes = OPEN_ASK_MAX_LINE_BYTES,
+  maxStateBytes = OPEN_ASK_MAX_STATE_BYTES,
+  maxRefEntries = OPEN_ASK_MAX_REF_ENTRIES,
+} = {}) {
+  const states = new Map(); // `${homeDir}\0${squadId}` -> state
+
+  async function syncSquadLog(homeDir, id, file, readCap, ownerCtx) {
+    const key = `${homeDir}\u0000${id.toLowerCase()}`;
+    let prev = states.get(key);
+    let fh;
+    try {
+      fh = await open(file, "r");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        const empty = createEmptyOpenAskState(file);
+        if (prev) empty.resets = prev.resets + 1;
+        states.set(key, empty);
+        return [];
+      }
+      throw err;
+    }
+    try {
+      const st = await fh.stat();
+      let reset = !prev || prev.file !== file || prev.dev !== st.dev || prev.ino !== st.ino || st.size < prev.offset;
+      if (!reset && prev.headLen > 0) {
+        const curHead = await hashFileHead(fh, prev.headLen);
+        if (curHead !== prev.headHash) reset = true;
+      }
+      const next = reset
+        ? createEmptyOpenAskState(file)
+        : {
+            ...prev,
+            pendingLine: prev.pendingLine,
+            needsYou: new Map(prev.needsYou),
+            laneYou: new Map(prev.laneYou),
+            youRefs: new Map(prev.youRefs),
+            closes: new Map(prev.closes),
+            lastBytesRead: 0,
+          };
+      if (reset && prev) next.resets = prev.resets + 1;
+      if (next.overflowed) {
+        next.dev = st.dev;
+        next.ino = st.ino;
+        states.set(key, next);
+        throw openAskError("OPEN_ASK_STATE_OVERFLOW", `open-asks index exceeded state budget for ${id}`);
+      }
+
+      const startOffset = reset ? 0 : prev.offset;
+      const hadPriorPending = !reset && prev.pendingLine.length > 0;
+      const readEnd = Math.min(st.size, startOffset + Math.max(1, readCap));
+      const isCatchingUp = readEnd < st.size;
+
+      let pos = startOffset;
+      let lastNewlineOffset = startOffset;
+      let sawNewline = false;
+      let carry = next.skippingLine ? Buffer.alloc(0) : Buffer.from(next.pendingLine);
+      let skipping = next.skippingLine;
+      let bytesReadTotal = 0;
+
+      while (pos < readEnd) {
+        const len = Math.min(OPEN_ASK_CHUNK_BYTES, readEnd - pos);
+        const chunk = Buffer.allocUnsafe(len);
+        let got = 0;
+        while (got < len) {
+          const { bytesRead } = await fh.read(chunk, got, len - got, pos + got);
+          if (bytesRead <= 0) break;
+          got += bytesRead;
+        }
+        if (got <= 0) break;
+        pos += got;
+        bytesReadTotal += got;
+        const buf = carry.length ? Buffer.concat([carry, chunk.subarray(0, got)]) : chunk.subarray(0, got);
+        let start = 0;
+        for (;;) {
+          const nl = buf.indexOf(0x0a, start);
+          if (nl < 0) break;
+          sawNewline = true;
+          if (skipping) {
+            skipping = false;
+          } else {
+            const raw = buf.toString("utf8", start, nl);
+            const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+            if (line) ingestOpenAskLine(id, next, line);
+          }
+          start = nl + 1;
+          lastNewlineOffset = pos - (buf.length - start);
+        }
+        if (skipping) {
+          carry = Buffer.alloc(0);
+        } else {
+          const tail = buf.subarray(start);
+          if (tail.length > maxLineBytes) {
+            carry = Buffer.alloc(0);
+            skipping = true;
+            next.skippedOversizedLines += 1;
+          } else {
+            carry = Buffer.from(tail);
+          }
+        }
+      }
+
+      const provisional = [];
+      if (isCatchingUp) {
+        if (skipping) {
+          next.offset = pos;
+          next.pendingLine = Buffer.alloc(0);
+          next.skippingLine = true;
+        } else if (sawNewline && lastNewlineOffset > startOffset) {
+          next.offset = lastNewlineOffset;
+          next.pendingLine = Buffer.alloc(0);
+          next.skippingLine = false;
+        } else {
+          next.offset = pos;
+          next.pendingLine = carry;
+          next.skippingLine = false;
+        }
+      } else {
+        if (skipping) {
+          next.offset = pos;
+          next.pendingLine = Buffer.alloc(0);
+          next.skippingLine = true;
+        } else if (carry.length > 0) {
+          const raw = carry.toString("utf8");
+          const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+          if (line) provisional.push(line);
+          if (!sawNewline && hadPriorPending) {
+            next.offset = pos;
+            next.pendingLine = carry;
+          } else {
+            next.offset = lastNewlineOffset;
+            next.pendingLine = Buffer.alloc(0);
+          }
+          next.skippingLine = false;
+        } else {
+          next.offset = pos;
+          next.pendingLine = Buffer.alloc(0);
+          next.skippingLine = false;
+        }
+      }
+
+      next.dev = st.dev;
+      next.ino = st.ino;
+      next.lastBytesRead = bytesReadTotal;
+      next.bytesBehind = isCatchingUp ? Math.max(0, st.size - next.offset) : 0;
+      next.caughtUp = !isCatchingUp;
+      compactOpenAskState(next, ownerCtx, { maxStateBytes, maxRefEntries });
+      const wantHeadLen = Math.min(OPEN_ASK_HEAD_BYTES, next.offset);
+      if (reset || next.headLen < wantHeadLen) {
+        next.headLen = wantHeadLen;
+        next.headHash = await hashFileHead(fh, wantHeadLen);
+      }
+      states.set(key, next);
+      if (next.overflowed) {
+        throw openAskError("OPEN_ASK_STATE_OVERFLOW", `open-asks index exceeded state budget for ${id}`);
+      }
+      if (isCatchingUp) {
+        throw openAskError(
+          "OPEN_ASK_CATCHING_UP",
+          `open-asks log catching up for ${id} (${next.offset}/${st.size} bytes, ${next.bytesBehind} behind)`,
+          { offset: next.offset, size: st.size, bytesBehind: next.bytesBehind },
+        );
+      }
+      return materializeOpenAskEntries(id, next, provisional);
+    } finally {
+      await fh.close();
+    }
+  }
+
+  return {
+    /**
+     * @param {{ teams?: any[], selectedTeams?: any[], agents?: any[], now?: number, homeDir?: string, closedIds?: Set<string>, ownerNames?: string[], strict?: boolean, maxBytes?: number }} [opts]
+     */
+    async collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds = undefined, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName), strict = false, maxBytes: overrideMaxBytes } = {}) {
+      const readCap = overrideMaxBytes ?? maxBytes;
+      const agentIds = new Set((agents ?? []).map((a) => a?.id).filter(Boolean));
+      const ownerCtx = { ownerNames, agentIds };
+      const squads = [];
+      for (const t of selectedTeams ?? []) {
+        const id = String(t?.id ?? "");
+        if (!SQUAD_ID.test(id)) continue;
+        const dir = join(homeDir, "teams", id);
+        const entries = await syncSquadLog(homeDir, id, join(dir, "log.jsonl"), readCap, ownerCtx);
+        let owners;
+        try {
+          owners = checkedOwners(JSON.parse(await readFile(join(dir, "decision-owners.json"), "utf8")));
+        } catch (e) {
+          if (e.code !== "ENOENT") {
+            if (strict) throw e;
+            console.warn(`[vibesquad] decisions: ignoring unreadable decision-owners.json for ${id}: ${e.message}`);
+          }
+        }
+        squads.push({ id, name: String(t.name ?? id), entries, owners });
+      }
+      pruneClosed(now);
+      return openDecisions({ squads, agents, teams, now, maxItems: Infinity, lookbackMs: Infinity, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
+    },
+    stats(homeDir, squadId) {
+      const s = states.get(`${homeDir}\u0000${String(squadId ?? "").toLowerCase()}`);
+      if (!s) return null;
+      return {
+        offset: s.offset,
+        lastBytesRead: s.lastBytesRead,
+        bytesBehind: s.bytesBehind,
+        caughtUp: s.caughtUp,
+        overflowed: s.overflowed,
+        resets: s.resets,
+        needsYouCount: s.needsYou.size,
+        laneYouCount: s.laneYou.size,
+        youRefsCount: s.youRefs.size,
+        closesCount: s.closes.size,
+        stateBytes: s.needsYouBytes + (s.laneYou.size + s.youRefs.size + s.closes.size) * 96 + s.pendingLine.length,
+        skippedOversizedLines: s.skippedOversizedLines,
+      };
+    },
+  };
 }
 
 // F4b. Ownership is server state, never a field accepted from the public log.

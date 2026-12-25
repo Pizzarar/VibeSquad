@@ -230,16 +230,25 @@ test('log.jsonl watcher: a team-log [done] entry wakes the rn- lead through the 
 test('send with a senderId to a retired lead is redirected to the live lead (turn_started handling for runner agents)', async () => {
   const b = await boot();
   try {
+    const sender = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker' }));
+    await until(async () => (await b.backend.getAgent(sender.id)).labels.team, 6000, 'sender labelled');
     const oldLead = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'lead' }));
     await until(async () => (await b.backend.getAgent(oldLead.id)).labels.ord, 6000, 'old lead labelled');
     const newLead = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'lead' }));
     // the new lead's agent.created retires the old one
     await until(async () => /^former/.test((await b.backend.getAgent(oldLead.id)).labels.role ?? ''), 8000, 'old lead retired');
     const before = (await inputs(b, newLead.id)).length;
-    await b.backend.sendAgentPrompt(oldLead.id, 'hello old', { senderId: 'rn-sender' });
+    await b.backend.sendAgentPrompt(oldLead.id, 'hello old', { senderId: sender.id });
     await until(async () => (await inputs(b, newLead.id)).length > before, 6000, 'redirect to new lead');
     assert.ok((await inputs(b, newLead.id)).includes('hello old'));
     assert.ok(!(await inputs(b, oldLead.id)).includes('hello old'), 'not delivered to the retired lead');
+    // an unknown sender is refused with 403 and nothing is delivered to either lead
+    await assert.rejects(
+      () => b.backend.sendAgentPrompt(oldLead.id, 'from unknown', { senderId: 'rn-does-not-exist' }),
+      (err) => err?.status === 403 && /may not redirect input to/.test(String(err?.message ?? '')),
+    );
+    assert.ok(!(await inputs(b, newLead.id)).includes('from unknown'), 'unknown sender not delivered to new lead');
+    assert.ok(!(await inputs(b, oldLead.id)).includes('from unknown'), 'unknown sender not delivered to retired lead');
     // a user (no senderId) typing to the retired lead stays with it
     await b.backend.sendAgentPrompt(oldLead.id, 'user says hi');
     assert.ok((await inputs(b, oldLead.id)).includes('user says hi'));

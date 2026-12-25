@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { loadProfiles, profileMcpExtras } from "../profiles.mjs";
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
-import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
+import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
@@ -1694,12 +1694,52 @@ export class RunnerBackend {
     // An agent (opts.senderId) writing to a retired Lead/Buddy is redirected to the live one (plugin handleSendAgentPrompt).
     if (opts.senderId && !opts.skipRedirect) {
       const host = await this.hookHost();
-      const res = host
-        ? await host.before("send_agent_prompt", { agentId: id, senderAgentId: opts.senderId, prompt: text }).catch((err) => {
-            if (/is retired and no live/.test(String(err?.message ?? err))) throw err; // the sender must see "no live lead", not a delivery to the retired one
-          })
-        : undefined;
-      if (res?.redirected) return { redirectedTo: res.targetAgentId ?? res.agentId }; // the sender must learn the message went to the successor
+      if (host) {
+        let allowRedirect = true;
+        let redirectSenderId = opts.senderId;
+        let verified = null;
+        if (opts.caller) {
+          // Verify caller and target scope before invoking the admin-privileged redirect hook so a cross-Squad
+          // or spoofed caller falls through to the runner's scoped('input') check (403) instead of redirecting.
+          redirectSenderId = opts.caller.id;
+          const [verifiedRes, targetRes] = await Promise.all([
+            this.rc.request("GET", "/verify-agent", undefined, { caller: opts.caller }),
+            this.fetchAgent(id).catch(() => null),
+          ]);
+          verified = verifiedRes;
+          const target = targetRes?.agent;
+          const targetMeta = target
+            ? {
+                id: target.id,
+                status: target.status,
+                exit: target.exit,
+                archivedAt: target.archivedAt,
+                meta: {
+                  labels: target.labels ?? {},
+                  team: target.labels?.team,
+                  squad: target.labels?.squad,
+                  lane: target.labels?.lane,
+                  role: target.labels?.role,
+                  profile: target.labels?.profile,
+                },
+              }
+            : null;
+          allowRedirect = Boolean(verified && targetMeta && agentMay(verified, "input", targetMeta));
+        }
+        if (allowRedirect) {
+          const res = await host.before("send_agent_prompt", {
+            agentId: id,
+            senderAgentId: redirectSenderId,
+            prompt: text,
+            ...(verified ? { verifiedCaller: verified } : {}),
+            ...(opts.caller ? { caller: opts.caller } : {}),
+          }).catch((err) => {
+            // Preserve both "no live lead" and scope refusals (403): never fall through to deliver to the original target.
+            if (err?.status === 403 || /is retired and no live/.test(String(err?.message ?? err))) throw err;
+          });
+          if (res?.redirected) return { redirectedTo: res.targetAgentId ?? res.agentId }; // the sender must learn the message went to the successor
+        }
+      }
     }
     const body = { text };
     if (isClientMsgId(opts.clientMsgId)) body.clientMsgId = opts.clientMsgId;
@@ -1738,7 +1778,13 @@ export class RunnerBackend {
         if (locks.get(key) === chain) locks.delete(key);
       }
     };
-    const reviveLeadGuard = async (target) => {
+    const holderRoleOf = (agent) => {
+      const r = String(agent?.labels?.role ?? "").trim().toLowerCase();
+      if (r === "lead") return "lead";
+      if (r === "brainstorm" || r === "buddy") return "brainstorm";
+      return "";
+    };
+    const reviveHolderGuard = async (target, holderRole) => {
       const teams = loadTeamsRegistry();
       const laneOf = (agent) => {
         const idn = resolveAgentIdentity(agent?.labels ?? {}, { cwd: agent?.cwd, teams });
@@ -1747,32 +1793,38 @@ export class RunnerBackend {
         return { team, lane };
       };
       const mine = laneOf(target);
-      const lockKey = `${mine.team}\0${mine.lane}\0lead`;
+      const lockKey = `${mine.team}\0${mine.lane}\0${holderRole}`;
+      const isBuddy = holderRole === "brainstorm";
+      const label = isBuddy ? "Buddy" : "lead";
+      const alreadyLiveCode = isBuddy ? "BUDDY_ALREADY_LIVE" : "LEAD_ALREADY_LIVE";
+      const loserCode = isBuddy ? "BUDDY_REVIVE_LOSER" : "LEAD_REVIVE_LOSER";
       return await withReviveLock(lockKey, async () => {
         const fresh = (await this.fetchAgent(id)).agent;
+        // Target was auto-archived before acquiring the lock; if a concurrent send just unarchived it, retry post().
+        if (!fresh?.archivedAt && isLiveAgent(fresh)) return true;
         if (!isAutoArchivedAgent(fresh)) return false;
         const all = await this.listAgents({ filter: { includeArchived: true } });
-        const isSameLaneLead = (x) => {
-          if (!x || String(x.labels?.role ?? "").trim().toLowerCase() !== "lead") return false;
+        const isSameLaneHolder = (x) => {
+          if (!x || holderRoleOf(x) !== holderRole) return false;
           if (/^\s*\(old\)/i.test(String(x.title ?? ""))) return false;
           const k = laneOf(x);
           return k.team === mine.team && k.lane === mine.lane;
         };
-        const liveSame = all.filter((x) => x.id !== id && isLiveAgent(x) && isSameLaneLead(x));
+        const liveSame = all.filter((x) => x.id !== id && isLiveAgent(x) && isSameLaneHolder(x));
         const liveWinner = resolveLeadWinner(liveSame).winner;
         if (liveWinner) {
-          const err = new Error(`cannot revive ${id}: ${liveWinner.id} is already the live lead for ${mine.team}/${mine.lane}`);
-          err.code = "LEAD_ALREADY_LIVE";
+          const err = new Error(`cannot revive ${id}: ${liveWinner.id} is already the live ${label} for ${mine.team}/${mine.lane}`);
+          err.code = alreadyLiveCode;
           err.winnerId = liveWinner.id;
           throw err;
         }
-        const archivedLeads = all
-          .filter((x) => isAutoArchivedAgent(x) && isSameLaneLead(x))
+        const archivedSame = all
+          .filter((x) => isAutoArchivedAgent(x) && isSameLaneHolder(x))
           .map((x) => ({ ...x, archivedAt: null, archived: false, status: "idle", lost: false }));
-        const autoWinner = resolveLeadWinner(archivedLeads).winner;
+        const autoWinner = resolveLeadWinner(archivedSame).winner;
         if (autoWinner && autoWinner.id !== id) {
-          const err = new Error(`cannot revive ${id}: ${autoWinner.id} is the winning lead for ${mine.team}/${mine.lane}`);
-          err.code = "LEAD_REVIVE_LOSER";
+          const err = new Error(`cannot revive ${id}: ${autoWinner.id} is the winning ${label} for ${mine.team}/${mine.lane}`);
+          err.code = loserCode;
           err.winnerId = autoWinner.id;
           throw err;
         }
@@ -1784,14 +1836,16 @@ export class RunnerBackend {
     const revive = async () => {
       const a = (await this.fetchAgent(id)).agent;
       if (!isAutoArchivedAgent(a)) return false;
-      if (String(a.labels?.role ?? "").trim().toLowerCase() === "lead") {
-        return await reviveLeadGuard(a);
+      const holderRole = holderRoleOf(a);
+      if (holderRole) {
+        return await reviveHolderGuard(a, holderRole);
       }
       await this.unarchiveAgent(id, { caller: null });
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
       return true;
     };
     // The runner's answer ({ ok, queued, ahead? }) goes back: the compact step (K2a) must know whether its /compact is waiting in the queue.
+    const REDIRECT_REVIVE_CODES = new Set(["LEAD_ALREADY_LIVE", "LEAD_REVIVE_LOSER", "BUDDY_ALREADY_LIVE", "BUDDY_REVIVE_LOSER"]);
     try {
       return await post();
     } catch (err) {
@@ -1800,7 +1854,7 @@ export class RunnerBackend {
       try {
         revived = await revive();
       } catch (revErr) {
-        if (revErr?.code === "LEAD_ALREADY_LIVE" && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {
+        if (REDIRECT_REVIVE_CODES.has(revErr?.code) && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {
           const delivered = await this.sendAgentPrompt(revErr.winnerId, text, { ...opts, skipRedirect: true });
           return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo: revErr.winnerId };
         }

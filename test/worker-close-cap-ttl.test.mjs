@@ -271,6 +271,89 @@ test('C: reviving auto-archived leads in one lane reuses resolveLeadWinner and n
   }
 });
 
+test('idea-3683 item 2: owner send redirects LEAD_REVIVE_LOSER to winnerId (reviving winner, keeping loser archived)', async () => {
+  const runner = new Runner({ dir: tmp(), adapters: { claude: parkableAdapter() } });
+  const server = createServer(runner, { token: 't' });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const home = tmp();
+  writeDiscovery(home, { port: server.address().port, token: 't' });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), buildPrefix: async () => '' });
+  const mk = (title, ord) => backend.createAgent({ config: { provider: 'claude', model: 'm', cwd: process.cwd(), title }, initialPrompt: 'x', labels: { team: 'vibesquad', lane: 'loser-redir', role: 'lead', ord }, env: {} });
+  try {
+    const oldLead = await mk('Feat1 · old', '1');
+    const winLead = await mk('★ Feat2 · new', '2');
+    for (const a of [oldLead, winLead]) {
+      await backend.waitForFinish(a.id, 2000);
+      await new Promise((r) => setTimeout(r, 20));
+      runner.park(a.id);
+      await backend.updateAgent(a.id, { labels: { 'vs.auto-archived': '1' } });
+      await backend.archiveAgent(a.id);
+    }
+    // Non-redirecting send directly to the losing auto-archived lead refuses with LEAD_REVIVE_LOSER.
+    await assert.rejects(
+      () => backend.sendAgentPrompt(oldLead.id, 'no-redir', { skipRedirect: true }),
+      (e) => e.code === 'LEAD_REVIVE_LOSER' && e.winnerId === winLead.id,
+    );
+    assert.ok((await backend.fetchAgent(oldLead.id)).agent.archivedAt, 'loser stays archived');
+    assert.ok((await backend.fetchAgent(winLead.id)).agent.archivedAt, 'winner still archived after refused skipRedirect');
+
+    // Owner send directly to the losing auto-archived lead redirects LEAD_REVIVE_LOSER -> winLead, reviving winLead.
+    const redirected = await backend.sendAgentPrompt(oldLead.id, 'owner-to-loser', { owner: true });
+    assert.equal(redirected?.redirectedTo, winLead.id, 'owner send redirects LEAD_REVIVE_LOSER to winnerId');
+    assert.ok((await backend.fetchAgent(oldLead.id)).agent.archivedAt, 'old lead stays archived');
+    assert.equal((await backend.fetchAgent(winLead.id)).agent.archivedAt, null, 'winning lead revived');
+    const winOutputs = (await backend.getAgentTimeline(winLead.id))
+      .filter((e) => e.item?.type === 'assistant_message' && e.item?.text === 'echo:owner-to-loser');
+    assert.equal(winOutputs.length, 1, 'owner message delivered once to winner');
+  } finally {
+    runner.shutdown();
+    server.close(); server.closeAllConnections?.();
+  }
+});
+
+test('idea-3682 item 5: concurrent Buddy revives serialize so two archived Buddies in one lane never both come back', async () => {
+  const runner = new Runner({ dir: tmp(), adapters: { claude: parkableAdapter() } });
+  const server = createServer(runner, { token: 't' });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const home = tmp();
+  writeDiscovery(home, { port: server.address().port, token: 't' });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), buildPrefix: async () => '' });
+  const mk = (title, ord) => backend.createAgent({ config: { provider: 'claude', model: 'm', cwd: process.cwd(), title }, initialPrompt: 'x', labels: { team: 'vibesquad', lane: 'buddy-dup', role: 'brainstorm', ord }, env: {} });
+  try {
+    const oldBuddy = await mk('Buddy · old', '1');
+    const winBuddy = await mk('Buddy · new', '2');
+    for (const a of [oldBuddy, winBuddy]) {
+      await backend.waitForFinish(a.id, 2000);
+      await new Promise((r) => setTimeout(r, 20));
+      runner.park(a.id);
+      await backend.updateAgent(a.id, { labels: { 'vs.auto-archived': '1' } });
+      await backend.archiveAgent(a.id);
+    }
+    // Concurrent non-redirecting sends: exactly one Buddy revives, the loser refuses with BUDDY_REVIVE_LOSER or BUDDY_ALREADY_LIVE.
+    const results = await Promise.allSettled([
+      backend.sendAgentPrompt(oldBuddy.id, 'wake-old', { skipRedirect: true }),
+      backend.sendAgentPrompt(winBuddy.id, 'wake-win', { skipRedirect: true }),
+    ]);
+    assert.equal(results[1].status, 'fulfilled', 'winning Buddy revives');
+    assert.equal(results[0].status, 'rejected', 'losing Buddy must NOT revive');
+    assert.match(String(results[0].reason?.code ?? ''), /^BUDDY_(?:ALREADY_LIVE|REVIVE_LOSER)$/);
+    assert.equal(results[0].reason?.winnerId, winBuddy.id);
+    assert.ok((await backend.fetchAgent(oldBuddy.id)).agent.archivedAt, 'losing Buddy stays archived');
+    assert.equal((await backend.fetchAgent(winBuddy.id)).agent.archivedAt, null, 'winning Buddy is live');
+
+    // Owner send to the losing archived Buddy redirects to the live winner.
+    const redirected = await backend.sendAgentPrompt(oldBuddy.id, 'owner-to-old-buddy', { owner: true });
+    assert.equal(redirected?.redirectedTo, winBuddy.id);
+    assert.ok((await backend.fetchAgent(oldBuddy.id)).agent.archivedAt, 'losing Buddy remains archived');
+    const winOutputs = (await backend.getAgentTimeline(winBuddy.id))
+      .filter((e) => e.item?.type === 'assistant_message' && e.item?.text === 'echo:owner-to-old-buddy');
+    assert.equal(winOutputs.length, 1);
+  } finally {
+    runner.shutdown();
+    server.close(); server.closeAllConnections?.();
+  }
+});
+
 test('cap TTL: numeric-string resetsAt is read as seconds or ms', () => {
   const now = Date.now();
   const sec = (d) => String(Math.floor(now / 1000) + d);
