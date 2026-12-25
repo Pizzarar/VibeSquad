@@ -183,7 +183,7 @@ function ProviderDetail({ onKeyDown, r, status, statusScope, why, subs, now, pro
                   <li key={`${l.provider}|${l.window}`} data-pool={pool ? "true" : undefined}>
                     <b>{WINDOW_LABEL[l.window] ?? l.window}</b>{pool && <span className="small muted"> · pool {l.pool ?? l.provider.split("/").slice(1).join("/")} (own plan pool, does not cap {r.label})</span>}
                     {" "}{100 - Math.round(Math.min(100, l.usedPct))}% left
-                    <span className="small muted"> · {reset ? `resets ${relTime(reset, now)}` : "reset unknown"}{l.burnPctPerHour ? ` · burn ${l.burnPctPerHour}%/h` : ""}{eta !== null ? ` · cap ${relTime(eta, now)}` : ""}{l.checkedAt && boxLimitStale(l, now) ? ` · ${limitSampledText(l.checkedAt, now)}` : ""}</span>
+                    <span className="small muted"> · {reset ? `resets ${relTime(reset, now)}` : "reset unknown"}{l.burnPctPerHour ? ` · burn ${l.burnPctPerHour}%/h` : ""}{eta !== null ? ` · cap ${relTime(eta, now)}` : ""}{boxLimitStale(l, now) ? ` · ${limitSampledText(l.checkedAt, now) || "age unknown"}` : ""}</span>
                   </li>
                 );
               })}

@@ -1276,7 +1276,265 @@ html[data-skin="final-mock"][data-plain="1"] .bdd-mock-section-title {
   }
 }
 
+/* Phone-only undo controls stay hidden on desktop so the desktop layout is unchanged. */
+html[data-skin="final-mock"] .bdd-mock-q-undo-btn,
+html[data-skin="final-mock"] .boring-decision-undo-one-toggle,
+html[data-skin="final-mock"] .boring-decision-undo-one-list {
+  display: none;
+}
+
+html[data-skin="final-mock"] .bdd-mock-q-row.bdd-mock-list-row.is-pending {
+  align-items: flex-start;
+  flex-wrap: nowrap;
+  cursor: default;
+}
+
+html[data-skin="final-mock"] .bdd-mock-q-row.bdd-mock-list-row.is-pending .bdd-mock-row-main {
+  align-items: flex-start;
+}
+
 @media (max-width: 640px) {
+  html[data-skin="final-mock"] .bdd-mock-ramp .mock-win-btns {
+    display: none;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-toolbar {
+    min-height: 44px;
+    padding: 0 6px;
+    gap: 2px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-toolbar-left {
+    gap: 2px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-toolbar-right {
+    display: none;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-toolbar .mock-t,
+  html[data-skin="final-mock"] .bdd-mock-toolbar .bdd-mock-select {
+    height: 44px;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 8px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-toolbar .bdd-mock-select {
+    padding-right: 18px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-split {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-queue {
+    flex: 0 0 auto;
+    max-height: none;
+    overflow-y: visible;
+    padding: 4px 0 6px;
+    gap: 8px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-jumps {
+    top: 0;
+    margin: 0;
+    padding: 0 6px;
+    gap: 2px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-jumps .mock-t {
+    height: 44px;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 8px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-q-heading {
+    padding: 0 10px 2px;
+    font-size: 13px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-q-row,
+  html[data-skin="final-mock"] .bdd-mock-q-row.bdd-mock-list-row.is-pending {
+    min-height: 44px;
+    box-sizing: border-box;
+    padding: 4px 10px;
+    gap: 6px;
+    align-items: center;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-q-row.bdd-mock-list-row.is-pending .bdd-mock-row-main {
+    align-items: center;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-q-title {
+    font-size: 13px;
+    line-height: 1.25;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-q-sub {
+    font-size: 11.5px;
+    line-height: 1.25;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-q-right {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-q-undo-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 0;
+    background: var(--panel);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-q-undo-btn:hover,
+  html[data-skin="final-mock"] .bdd-mock-q-undo-btn:focus-visible {
+    border-color: var(--cyan);
+    background: var(--panel-hi);
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-focus {
+    flex: 0 0 auto;
+    overflow-y: visible;
+    padding: 12px 12px 16px;
+    gap: 14px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-focus-title {
+    font-size: 20px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-lean-box {
+    padding: 12px;
+    gap: 12px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-mascot {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-links {
+    gap: 4px;
+    padding: 0;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-links .mock-t,
+  html[data-skin="final-mock"] .bdd-mock-lean-actions .mock-b1,
+  html[data-skin="final-mock"] .bdd-mock-lean-actions .mock-b2,
+  html[data-skin="final-mock"] .bdd-mock-lean-actions .mock-t,
+  html[data-skin="final-mock"] .bdd-mock-more-btn,
+  html[data-skin="final-mock"] .bdd-mock-q-perm-btn,
+  html[data-skin="final-mock"] .bdd-mock-reply-row .mock-b2,
+  html[data-skin="final-mock"] .bdd-mock-receipt .mock-t,
+  html[data-skin="final-mock"] .bdd-mock-scope-bar .mock-t {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  html[data-skin="final-mock"] .bdd-mock-lean-actions .mock-b2 {
+    max-width: 100%;
+    white-space: normal;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+
+  html[data-skin="final-mock"] .boring-decision-desk.is-mock-decide > .boring-decision-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    padding: 6px 10px;
+  }
+
+  html[data-skin="final-mock"] .boring-decision-desk.is-mock-decide .boring-decision-bar-actions {
+    gap: 6px;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  html[data-skin="final-mock"] .boring-decision-desk.is-mock-decide .boring-decision-undo-btn,
+  html[data-skin="final-mock"] .boring-decision-desk.is-mock-decide .boring-decision-send-btn,
+  html[data-skin="final-mock"] .boring-decision-desk.is-mock-decide .boring-decision-undo-one-toggle {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 10px;
+    flex: 1 1 auto;
+  }
+
+  html[data-skin="final-mock"] .boring-decision-undo-one-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 0;
+    font: 600 13px/18px var(--sans);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  html[data-skin="final-mock"] .boring-decision-undo-one-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    list-style: none;
+    margin: 0 0 2px;
+    padding: 4px 0;
+    max-height: min(30vh, 210px);
+    overflow-y: auto;
+    border-bottom: 1px solid var(--line);
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  html[data-skin="final-mock"] .boring-decision-undo-one-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  html[data-skin="final-mock"] .boring-decision-undo-one-ask {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12.5px;
+    line-height: 1.3;
+    color: var(--text);
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+
+  html[data-skin="final-mock"] .boring-decision-undo-one-item .bdd-mock-q-undo-btn {
+    flex: 0 0 68px;
+    width: 68px;
+    min-width: 68px;
+    padding: 0 8px;
+    box-sizing: border-box;
+  }
+
   html[data-skin="final-mock"] .bdd-mock-answered .boring-done-row.bdd-mock-answered-row,
   html[data-skin="final-mock"] .bdd-mock-finished .boring-done-row.bdd-mock-answered-row {
     flex-wrap: wrap;

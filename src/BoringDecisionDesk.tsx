@@ -1111,6 +1111,16 @@ export function sendingStatusText(progress: { sent: number; total: number } | nu
   return progress && progress.total > ANSWER_CHUNK_SIZE ? `Sending ${progress.sent} of ${progress.total} answers…` : "Sending answers…";
 }
 
+/** Label for the bar's Undo control: makes it unmistakable that Undo cancels the whole waiting batch. */
+export function undoButtonLabel(pendingCount: number): string {
+  return pendingCount > 1 ? `Undo all ${pendingCount}` : "Undo";
+}
+
+/** Label for a single card's Undo control: keeps the button short; callers put the full question in aria-label. */
+export function singleUndoLabel(_ask: string, pendingCount: number, _max = 28): string {
+  return pendingCount <= 1 ? "Undo" : "Undo this";
+}
+
 /** True when the server rejected an answer because the ask is no longer open. */
 function isUnknownOrClosedError(err: string | undefined): boolean {
   return Boolean(err && err.trim().toLowerCase() === "unknown or closed decision id");
@@ -3065,6 +3075,17 @@ export function BoringDecisionDesk({
   const [mockNextKeys, setMockNextKeys] = useState<string[]>([]);
   const [mockProposalKey, setMockProposalKey] = useState<string | null>(null);
   const [mockOlderOpen, setMockOlderOpen] = useState(false);
+  const [mockQuestionsExpanded, setMockQuestionsExpanded] = useState(false);
+  const [undoOneOpen, setUndoOneOpen] = useState(false);
+  const [isPhoneWidth, setIsPhoneWidth] = useState(() => (typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 640px)").matches : false));
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(max-width: 640px)");
+    const onChange = () => setIsPhoneWidth(mql.matches);
+    onChange();
+    mql.addEventListener?.("change", onChange);
+    return () => mql.removeEventListener?.("change", onChange);
+  }, []);
   const [mockReceipt, setMockReceipt] = useState<MockReceipt | null>(null);
   const [permBusyId, setPermBusyId] = useState<string | null>(null);
   const [permErr, setPermErr] = useState<string | null>(null);
@@ -3093,6 +3114,9 @@ export function BoringDecisionDesk({
     if (logRev > 0) onLogChangedRef.current?.();
   }, [logRev]);
   const [pending, setPending] = useState<PendingSend | null>(null);
+  useEffect(() => {
+    if (!pending || pending.batch.length <= 1) setUndoOneOpen(false);
+  }, [pending]);
   const [sending, setSending] = useState(false);
   const [progress, setProgress] = useState<{ sent: number; total: number } | null>(null);
   /** `lines`: a banner with several messages (sent, not sent, already answered) shows one per line, each with its glyph. */
@@ -4869,7 +4893,16 @@ export function BoringDecisionDesk({
                     {sel?.choice === "dismiss" ? `It closes in ${pending.remainingSec}s. The agent is not told.` : `Goes to ${askerName || "the agent that asked"} in ${pending.remainingSec}s.`}
                   </p>
                   <div className="bdd-mock-lean-actions">
-                    <button type="button" className="mock-b2" data-testid={`decide-mock-undo-${item.id}`} onClick={() => undoOne(item.id)}>Undo</button>
+                    <button
+                      type="button"
+                      className="mock-b2"
+                      data-testid={`decide-mock-undo-${item.id}`}
+                      aria-label={`Undo answer to: ${item.ask}`}
+                      title={pending.batch.length > 1 ? `Undo only: ${item.ask}` : undefined}
+                      onClick={() => undoOne(item.id)}
+                    >
+                      {singleUndoLabel(item.ask, pending.batch.length)}
+                    </button>
                   </div>
                 </div>
               </div>
@@ -5727,72 +5760,121 @@ export function BoringDecisionDesk({
                 {mockSortedQuestions.length === 0 && mockSortedOffscreen.length === 0 && (
                   <p className="bdd-mock-q-empty">No open questions right now.</p>
                 )}
-                {mockSortedQuestions.map((row) => {
-                  const selected = resolvedMockKey === row.key;
-                  if (row.kind === "chat") {
-                    const c = row.chat;
-                    const sub = `${mockPlace(views, { squad: c.projectId, squadName: c.projectName, lane: c.laneLabel ?? "" })}, asked in chat`;
+                {(() => {
+                  const PHONE_QUEUE_CAP = 3;
+                  const pendingIds = new Set(pending?.batch.map((b) => b.id) ?? []);
+                  const allRows: Array<
+                    | { kind: "chat"; key: string; row: Extract<(typeof mockSortedQuestions)[number], { kind: "chat" }> }
+                    | { kind: "decision"; key: string; item: DecisionItem }
+                    | { kind: "offscreen"; key: string; item: DecisionItem }
+                  > = [
+                    ...mockSortedQuestions.map((r) => (r.kind === "chat"
+                      ? { kind: "chat" as const, key: r.key, row: r }
+                      : { kind: "decision" as const, key: r.key, item: r.item })),
+                    ...mockSortedOffscreen.map((item) => ({ kind: "offscreen" as const, key: `offscreen:${item.id}`, item })),
+                  ];
+                  const capped = isPhoneWidth && !mockQuestionsExpanded && allRows.length > PHONE_QUEUE_CAP;
+                  const shownRows = capped ? allRows.slice(0, PHONE_QUEUE_CAP) : allRows;
+                  const hiddenCount = allRows.length - shownRows.length;
+                  const renderItemRow = (key: string, item: DecisionItem, sub: string) => {
+                    const selected = resolvedMockKey === key;
+                    if (pendingIds.has(item.id)) {
+                      return (
+                        <div
+                          key={key}
+                          className={`mock-row bdd-mock-q-row bdd-mock-list-row is-pending${selected ? " is-selected" : ""}`}
+                          data-testid={`decide-mock-q-${item.id}`}
+                          aria-current={selected ? "true" : undefined}
+                        >
+                          <button type="button" className="bdd-mock-row-main" onClick={() => setMockFocusKey(key)}>
+                            <span className="bdd-mock-q-body">
+                              <span className="bdd-mock-q-title">
+                                {queueMark(item.id)}
+                                <AskText text={item.ask} />
+                              </span>
+                              <span className="bdd-mock-q-sub">{sub}</span>
+                            </span>
+                          </button>
+                          <div className="bdd-mock-q-right">
+                            <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
+                            <button
+                              type="button"
+                              className="bdd-mock-q-undo-btn"
+                              data-testid={`decide-mock-q-undo-${item.id}`}
+                              aria-label={`Undo answer to: ${item.ask}`}
+                              title={`Undo only: ${item.ask}`}
+                              onClick={() => undoOne(item.id)}
+                            >
+                              ↶ Undo
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
                     return (
                       <button
-                        key={row.key}
+                        key={key}
                         type="button"
                         className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
-                        data-testid={`decide-mock-q-${row.id}`}
+                        data-testid={`decide-mock-q-${item.id}`}
                         aria-current={selected ? "true" : undefined}
-                        onClick={() => setMockFocusKey(row.key)}
+                        onClick={() => setMockFocusKey(key)}
                       >
                         <span className="bdd-mock-q-body">
-                          <span className="bdd-mock-q-title">{c.offer.summary}</span>
+                          <span className="bdd-mock-q-title">
+                            {queueMark(item.id)}
+                            <AskText text={item.ask} />
+                          </span>
                           <span className="bdd-mock-q-sub">{sub}</span>
                         </span>
-                        {row.ts > 0 && <span className="bdd-mock-q-age">{formatMockAge(row.ts, now)}</span>}
+                        <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
                       </button>
                     );
-                  }
-                  const item = row.item;
+                  };
                   return (
-                    <button
-                      key={row.key}
-                      type="button"
-                      className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
-                      data-testid={`decide-mock-q-${item.id}`}
-                      aria-current={selected ? "true" : undefined}
-                      onClick={() => setMockFocusKey(row.key)}
-                    >
-                      <span className="bdd-mock-q-body">
-                        <span className="bdd-mock-q-title">
-                          {queueMark(item.id)}
-                          <AskText text={item.ask} />
-                        </span>
-                        <span className="bdd-mock-q-sub">{mockPlace(views, item)}</span>
-                      </span>
-                      <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
-                    </button>
+                    <>
+                      {shownRows.map((entry) => {
+                        if (entry.kind === "chat") {
+                          const row = entry.row;
+                          const c = row.chat;
+                          const selected = resolvedMockKey === row.key;
+                          const sub = `${mockPlace(views, { squad: c.projectId, squadName: c.projectName, lane: c.laneLabel ?? "" })}, asked in chat`;
+                          return (
+                            <button
+                              key={row.key}
+                              type="button"
+                              className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
+                              data-testid={`decide-mock-q-${row.id}`}
+                              aria-current={selected ? "true" : undefined}
+                              onClick={() => setMockFocusKey(row.key)}
+                            >
+                              <span className="bdd-mock-q-body">
+                                <span className="bdd-mock-q-title">{c.offer.summary}</span>
+                                <span className="bdd-mock-q-sub">{sub}</span>
+                              </span>
+                              {row.ts > 0 && <span className="bdd-mock-q-age">{formatMockAge(row.ts, now)}</span>}
+                            </button>
+                          );
+                        }
+                        if (entry.kind === "offscreen") {
+                          return renderItemRow(entry.key, entry.item, `${mockPlace(views, entry.item)}, something to do yourself`);
+                        }
+                        return renderItemRow(entry.key, entry.item, mockPlace(views, entry.item));
+                      })}
+                      {isPhoneWidth && allRows.length > PHONE_QUEUE_CAP && (
+                        <button
+                          type="button"
+                          className="mock-t bdd-mock-more-btn"
+                          data-testid="decide-mock-q-more"
+                          aria-expanded={mockQuestionsExpanded}
+                          onClick={() => setMockQuestionsExpanded((v) => !v)}
+                        >
+                          {mockQuestionsExpanded ? "Show fewer" : `Show ${hiddenCount} more`}
+                        </button>
+                      )}
+                    </>
                   );
-                })}
-                {mockSortedOffscreen.map((item) => {
-                  const key = `offscreen:${item.id}`;
-                  const selected = resolvedMockKey === key;
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
-                      data-testid={`decide-mock-q-${item.id}`}
-                      aria-current={selected ? "true" : undefined}
-                      onClick={() => setMockFocusKey(key)}
-                    >
-                      <span className="bdd-mock-q-body">
-                        <span className="bdd-mock-q-title">
-                          {queueMark(item.id)}
-                          <AskText text={item.ask} />
-                        </span>
-                        <span className="bdd-mock-q-sub">{`${mockPlace(views, item)}, something to do yourself`}</span>
-                      </span>
-                      <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
-                    </button>
-                  );
-                })}
+                })()}
                 {mockOlder.length > 0 && (
                   <details className="bdd-mock-older" data-testid="decide-mock-older" open={mockOlderOpen} onToggle={(e) => setMockOlderOpen(e.currentTarget.open)}>
                     <summary className="mock-t">{`Older questions, probably settled ${mockOlder.length}`}</summary>
@@ -6373,6 +6455,28 @@ export function BoringDecisionDesk({
       {!moreOnly && <AnswerNoticeList token={surfaceToken} />}
       {/* 4. Sticky batch Send bar with 5s Undo */}
       {!moreOnly && canAnswer && ((useMockLayout ? batch.some((b) => b.id !== mockFeatureItem?.id) : batch.length > 0) || hiddenStaged.total > 0 || pending || sending || banner || (!useMockLayout && lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar" ref={barRef}>
+        {useMockLayout && pending && pending.batch.length > 1 && undoOneOpen && (
+          <ul className="boring-decision-undo-one-list" data-testid="boring-decision-undo-one-list" aria-label="Undo one pending answer">
+            {pending.batch.map((b) => {
+              const q = store.items.find((i) => i.id === b.id);
+              const ask = q?.ask ?? b.id;
+              return (
+                <li key={b.id} className="boring-decision-undo-one-item">
+                  <span className="boring-decision-undo-one-ask">{ask}</span>
+                  <button
+                    type="button"
+                    className="bdd-mock-q-undo-btn"
+                    data-testid={`boring-decision-undo-one-${b.id}`}
+                    aria-label={`Undo answer to: ${ask}`}
+                    onClick={() => undoOne(b.id)}
+                  >
+                    ↶ Undo
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
         <div className="boring-decision-bar-status" data-testid="boring-decision-bar-status" role="status" aria-live="polite" tabIndex={-1}>
           {pending ? (
             <span className="boring-decision-undo-msg" data-testid="boring-decision-undo-msg">
@@ -6443,8 +6547,19 @@ export function BoringDecisionDesk({
           {pending ? (
             <>
               <button type="button" className="boring-decision-undo-btn" data-testid="boring-decision-undo-btn" onClick={cancelPending}>
-                Undo
+                {undoButtonLabel(pending.batch.length)}
               </button>
+              {useMockLayout && pending.batch.length > 1 && (
+                <button
+                  type="button"
+                  className="boring-decision-undo-one-toggle"
+                  data-testid="boring-decision-undo-one-toggle"
+                  aria-expanded={undoOneOpen}
+                  onClick={() => setUndoOneOpen((v) => !v)}
+                >
+                  {undoOneOpen ? "Hide list" : "Undo one ▾"}
+                </button>
+              )}
               <button type="button" className="boring-decision-send-btn" data-testid="boring-decision-send-now-btn" onClick={() => void executeBatch(pending.batch, pending.note)}>
                 Send now
               </button>
