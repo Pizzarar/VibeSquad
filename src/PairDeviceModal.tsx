@@ -946,11 +946,20 @@ export function PairDeviceModal({
     lanCertBlocked ||
     lanCertAction === "ca-key-problem" ||
     lanCertAction === "meshnet-ip-changed" ||
+    lanCertAction === "meshnet-new" ||
+    lanCertAction === "meshnet-uncovered" ||
     lanCertAction === "lan-off" ||
     lanCertAction === "restart-listener";
   const nothingUsable = showCertNotice && !hasAnyNetwork && !hasRelayOffer;
   const relayOnlyLanBlocked = showCertNotice && !hasAnyNetwork && hasRelayOffer;
-  const lanBannerNeutral = hasMeshnet || hasRelayOffer || ((lanCertAction === "meshnet-ip-changed" || lanCertAction === "restart-listener") && Boolean(lanIp));
+  const lanBannerNeutral =
+    hasMeshnet ||
+    hasRelayOffer ||
+    ((lanCertAction === "meshnet-ip-changed" ||
+      lanCertAction === "meshnet-new" ||
+      lanCertAction === "meshnet-uncovered" ||
+      lanCertAction === "restart-listener") &&
+      Boolean(lanIp));
   const lanCertMessage = formatLanCertNotice({
     lanCertAction,
     lanCertNextStep,
@@ -1074,17 +1083,21 @@ export function PairDeviceModal({
                     ? "Phone security key damaged"
                     : lanCertAction === "lan-off"
                       ? "DIRECT PAIRING OFF"
-                      : lanCertAction === "meshnet-ip-changed"
+                      : lanCertAction === "meshnet-new"
                         ? hasAnyNetwork || hasRelayOffer
-                          ? "MESHNET UNAVAILABLE"
+                          ? "MESHNET NOT READY YET"
                           : "PHONE PAIRING UNAVAILABLE"
-                        : lanCertAction === "restart-listener" && !hasMeshnet && Boolean(lanIp)
-                          ? "MESHNET UNAVAILABLE"
-                          : lanCertBlocked
-                            ? hasMeshnet || hasRelayOffer
-                              ? "HOME WI-FI UNAVAILABLE"
-                              : "PHONE PAIRING UNAVAILABLE"
-                            : "NO NETWORK AVAILABLE"}
+                        : lanCertAction === "meshnet-ip-changed" || lanCertAction === "meshnet-uncovered"
+                          ? hasAnyNetwork || hasRelayOffer
+                            ? "MESHNET UNAVAILABLE"
+                            : "PHONE PAIRING UNAVAILABLE"
+                          : lanCertAction === "restart-listener" && !hasMeshnet && Boolean(lanIp)
+                            ? "MESHNET UNAVAILABLE"
+                            : lanCertBlocked
+                              ? hasMeshnet || hasRelayOffer
+                                ? "HOME WI-FI UNAVAILABLE"
+                                : "PHONE PAIRING UNAVAILABLE"
+                              : "NO NETWORK AVAILABLE"}
                 </div>
                 <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
                   {showCertNotice

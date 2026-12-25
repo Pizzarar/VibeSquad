@@ -144,7 +144,7 @@ export function phonePairLinkAndQr(pair: PairLinkFields | null | undefined): { l
   };
 }
 
-export type LanCertAction = "lan-off" | "turn-on-meshnet" | "meshnet-ip-changed" | "restart" | "restart-listener" | "ca-key-problem" | "unverified";
+export type LanCertAction = "lan-off" | "turn-on-meshnet" | "meshnet-ip-changed" | "meshnet-new" | "meshnet-uncovered" | "restart" | "restart-listener" | "ca-key-problem" | "unverified";
 export type LanCertNoticeSurface = "modal" | "phone";
 
 /**
@@ -179,6 +179,8 @@ export function formatLanCertNotice({
     lanCertAction === "lan-off" ||
     lanCertAction === "turn-on-meshnet" ||
     lanCertAction === "meshnet-ip-changed" ||
+    lanCertAction === "meshnet-new" ||
+    lanCertAction === "meshnet-uncovered" ||
     lanCertAction === "restart" ||
     lanCertAction === "restart-listener" ||
     lanCertAction === "ca-key-problem" ||
@@ -197,7 +199,7 @@ export function formatLanCertNotice({
       : `Direct pairing is off. In Settings, turn on Allow other devices (Home LAN / Meshnet).${relay}`;
   }
 
-  if (action === "meshnet-ip-changed") {
+  if (action === "meshnet-ip-changed" || action === "meshnet-new" || action === "meshnet-uncovered") {
     const alt =
       hasLan && hasRelay
         ? " Use Home Wi-Fi or the relay link below for now."
@@ -206,6 +208,19 @@ export function formatLanCertNotice({
           : hasRelay
             ? " Use the relay link below for now."
             : "";
+    if (action === "meshnet-new") {
+      if (surface === "phone") {
+        return hasLan || hasRelay
+          ? `Meshnet pairing starts after VibeSquad is restarted on your PC (phones paired over home Wi-Fi must then pair again). On your PC, restart VibeSquad when ready.${alt}`
+          : `Meshnet pairing starts after VibeSquad is restarted on your PC (phones paired over home Wi-Fi must then pair again). On your PC, restart VibeSquad, then tap ${btn} here.`;
+      }
+      return `Meshnet pairing starts after VibeSquad is restarted on this PC (phones paired over home Wi-Fi must then pair again).${alt}`;
+    }
+    if (action === "meshnet-uncovered") {
+      return surface === "phone"
+        ? `Your PC's certificate doesn't cover its Meshnet address, so the Meshnet link won't work. On your PC, restart VibeSquad; if this message stays, run vs tls renew and restart VibeSquad (phones must pair again).${alt}`
+        : `This PC's certificate doesn't cover its Meshnet address, so the Meshnet link won't work. Restart VibeSquad on this PC; if this message stays, run vs tls renew and restart VibeSquad (phones must pair again).${alt}`;
+    }
     return surface === "phone"
       ? `Your PC's Meshnet address changed, so the Meshnet link won't work. On your PC, run vs tls renew, restart VibeSquad, then pair your phones again (already paired Meshnet and home Wi-Fi phones must pair again).${alt}`
       : `This PC's Meshnet address changed, so the Meshnet link won't work. Run vs tls renew on this PC, restart VibeSquad, then pair your phones again (already paired Meshnet and home Wi-Fi phones must pair again).${alt}`;

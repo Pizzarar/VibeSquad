@@ -1625,8 +1625,10 @@ function readServerCertPem() {
  * - "ca-key-problem": ca.crt still parses, but ca.key is missing, empty, damaged, mismatched, or unreadable (restart changes nothing).
  * - "meshnet": valid stored ca.ip OR ca.host (not ambiguous, healthy matching ca.key); ensureTls() keeps this CA across restarts.
  * - "lan-only-rotates": explicit LAN-only meta (empty ca.ip and ca.host, not ambiguous, current CA version), healthy matching ca.key,
- *   and a different valid live LAN IP — the only case where a restart really replaces the certificate.
- * - "unknown": missing/unreadable/invalid/ambiguous meta, older CA version, same/missing live LAN IP, or TLS setup refused.
+ *   and a different valid live LAN IP — the only case where a restart really replaces a LAN-only certificate without Meshnet.
+ * - "lan-only": explicit LAN-only meta (empty ca.ip and ca.host, not ambiguous, current CA version), healthy matching ca.key,
+ *   with the same or missing live LAN IP; ensureTls() replaces it with a Meshnet CA on the next start if Meshnet appears.
+ * - "unknown": missing/unreadable/invalid/ambiguous meta, older CA version, or TLS setup refused.
  */
 function readStoredCaMode({ lanIp = "", tlsRefused = false } = {}) {
   try {
@@ -1681,7 +1683,7 @@ function readStoredCaMode({ lanIp = "", tlsRefused = false } = {}) {
 
     const okLanIp = typeof lanIp === "string" && IPV4_RE.test(lanIp.trim()) ? lanIp.trim() : "";
     if (okLanIp && okLanIp !== ca.lanIp) return "lan-only-rotates";
-    return "unknown";
+    return "lan-only";
   } catch {
     return "unknown";
   }
@@ -1703,7 +1705,11 @@ function resolveLanCertAction({
   const mode = readStoredCaMode({ lanIp, tlsRefused });
   if (mode === "ca-key-problem") return "ca-key-problem";
   if (mode === "listener-down-files-ok") return "restart-listener";
-  if (meshnetUncovered && !tlsRefused) return "meshnet-ip-changed";
+  if (meshnetUncovered && !tlsRefused) {
+    if (mode === "meshnet") return "meshnet-ip-changed";
+    if (mode === "lan-only" || mode === "lan-only-rotates") return "meshnet-new";
+    return "meshnet-uncovered";
+  }
   if (lanNotListening || meshnetNotListening) return "restart-listener";
   if (mode === "meshnet") return "turn-on-meshnet";
   if (mode === "lan-only-rotates") return "restart";
@@ -1730,7 +1736,7 @@ function buildLanCertNextStep({
     const relay = hasRelay ? " Use the relay link below for now." : "";
     return `Direct pairing is off. In Settings, turn on ${LAN_SETTING_LABEL}.${relay}`;
   }
-  if (action === "meshnet-ip-changed") {
+  if (action === "meshnet-ip-changed" || action === "meshnet-new" || action === "meshnet-uncovered") {
     const alt =
       hasLan && hasRelay
         ? " Use Home Wi-Fi or the relay link below for now."
@@ -1739,6 +1745,12 @@ function buildLanCertNextStep({
           : hasRelay
             ? " Use the relay link below for now."
             : "";
+    if (action === "meshnet-new") {
+      return `Meshnet pairing starts after VibeSquad is restarted on this PC (phones paired over home Wi-Fi must then pair again).${alt}`;
+    }
+    if (action === "meshnet-uncovered") {
+      return `This PC's certificate doesn't cover its Meshnet address, so the Meshnet link won't work. Restart VibeSquad on this PC; if this message stays, run vs tls renew and restart VibeSquad (phones must pair again).${alt}`;
+    }
     return `This PC's Meshnet address changed, so the Meshnet link won't work. Run vs tls renew on this PC, restart VibeSquad, then pair your phones again (already paired Meshnet and home Wi-Fi phones must pair again).${alt}`;
   }
   if (action === "ca-key-problem") {
@@ -1824,7 +1836,7 @@ export function meshnetCertCoverage(meshnetIp, { certPem, includeOldIp = false }
   const oldIp = includeOldIp ? leafIps.find((x) => x !== ip && inCgnat(x)) ?? null : null;
   return {
     covered: false,
-    reason: "This PC's Meshnet address changed, so the Meshnet link won't work.",
+    reason: "The certificate phones trust doesn't cover this PC's Meshnet address.",
     oldIp,
   };
 }

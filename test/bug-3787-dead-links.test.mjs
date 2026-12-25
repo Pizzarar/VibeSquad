@@ -136,6 +136,24 @@ const setupMeshnetChanged = ({ lanIp = "" } = {}) => {
   auth.resetTlsCacheForTest();
 };
 
+const setupFirstMeshnet = ({ liveLanIp = LAN_IP, storedLanIp = LAN_IP } = {}) => {
+  // Initial boot: LAN-only CA (meta.ca.ip and meta.ca.host empty).
+  setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: storedLanIp });
+  auth.getTls();
+  // Meshnet is turned on AFTER startup; running server still has tlsCache from boot.
+  setNetEnv({ meshnetIp: MESH_NEW, meshnetHost: MESH_HOST, lanIp: liveLanIp });
+};
+
+const setupRelay = () => {
+  auth.setRelayStatusProvider(() => ({
+    endpoint: "wss://relay.example/ws",
+    hostId: "c29tZS1yZWxheS1ob3N0LWlkLTEyMzQ1Ng",
+    pub: Buffer.alloc(32, 0x43).toString("base64"),
+    running: true,
+    connected: true,
+  }));
+};
+
 describe("idea-3787: Meshnet IP coverage against served leaf", () => {
   test("when Meshnet IP changed and no LAN IP: pair/start returns 503 with no code minted and true owner guidance", async () => {
     setupMeshnetChanged({ lanIp: "" });
@@ -251,6 +269,264 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
     assert.doesNotMatch(html, /100\.64\.0\.(10|20)/);
     assert.doesNotMatch(html, /`vs tls renew`/);
     assert.equal(formatLanCertNotice({ lanCertAction: "meshnet-ip-changed", hasMeshnet: false, hasRelay: false, surface: "phone" }).includes("this PC"), false);
+  });
+
+  test("first Meshnet with Home Wi-Fi working: returns meshnet-new, neutral notice, heading 'MESHNET NOT READY YET', no 'changed' or 'vs tls renew'", async () => {
+    setupFirstMeshnet({ liveLanIp: LAN_IP, storedLanIp: LAN_IP });
+
+    const r = await callPairStart();
+    assert.equal(r.status, 200);
+    assert.equal(r.body.meshnetIp, null);
+    assert.equal(r.body.meshnetHost, "");
+    assert.equal(r.body.caHttpUrl, null);
+    assert.ok(r.body.lanPairUrl);
+    assert.equal(r.body.lanCertAction, "meshnet-new");
+    const step = r.body.lanCertNextStep ?? "";
+    assert.match(step, /Meshnet pairing starts after VibeSquad is restarted on this PC/i);
+    assert.match(step, /home Wi-Fi must then pair again/i);
+    assert.match(step, /Use Home Wi-Fi for now/i);
+    assert.doesNotMatch(step, /changed/i);
+    assert.doesNotMatch(step, /vs tls renew/i);
+    assert.doesNotMatch(step, /`/);
+    assert.doesNotMatch(step, /100\.64\.0\.(10|20)/);
+
+    const dev = callDevices();
+    assert.equal(dev.status, 200);
+    assert.equal(dev.body.lanCertAction, "meshnet-new");
+
+    const html = renderModal(r.body, "owner", "lan");
+    assert.equal((html.match(/data-testid="pair-lan-unavailable"/g) ?? []).length, 1);
+    assert.match(html, /pair-lan-unavailable is-info/);
+    assert.match(html, /MESHNET NOT READY YET/);
+    assert.doesNotMatch(html, /vs tls renew/i);
+    assert.doesNotMatch(html, /changed/i);
+    assert.doesNotMatch(html, /`/);
+
+    // Unauthenticated status leaks no owner-only advice.
+    const st = auth.getAuthStatus();
+    assert.equal(st.meshnetHttpsUrl, null);
+    assert.equal("lanCertAction" in st, false);
+    assert.equal("lanCertNextStep" in st, false);
+  });
+
+  test("first Meshnet with relay only: returns meshnet-new, neutral notice pointing at relay, heading 'MESHNET NOT READY YET'", async () => {
+    setupFirstMeshnet({ liveLanIp: "", storedLanIp: LAN_IP });
+    setupRelay();
+
+    const r = await callPairStart();
+    assert.equal(r.status, 200);
+    assert.ok(r.body.relay?.link);
+    assert.equal(r.body.meshnetIp, null);
+    assert.equal(r.body.lanCertAction, "meshnet-new");
+    const step = r.body.lanCertNextStep ?? "";
+    assert.match(step, /Meshnet pairing starts after VibeSquad is restarted on this PC/i);
+    assert.match(step, /relay link below for now/i);
+    assert.doesNotMatch(step, /changed/i);
+    assert.doesNotMatch(step, /vs tls renew/i);
+
+    const html = renderModal(r.body, "owner", "meshnet");
+    assert.equal((html.match(/data-testid="pair-lan-unavailable"/g) ?? []).length, 1);
+    assert.match(html, /pair-lan-unavailable is-info/);
+    assert.match(html, /MESHNET NOT READY YET/);
+  });
+
+  test("first Meshnet with nothing working: returns 503 with meshnet-new, no code minted, heading 'PHONE PAIRING UNAVAILABLE'", async () => {
+    setupFirstMeshnet({ liveLanIp: "", storedLanIp: LAN_IP });
+
+    const r = await callPairStart();
+    assert.equal(r.status, 503);
+    assert.equal(r.body.code, undefined, "must not mint a pair code on 503");
+    assert.equal(r.body.lanCertAction, "meshnet-new");
+    const step = r.body.lanCertNextStep ?? "";
+    assert.match(step, /Meshnet pairing starts after VibeSquad is restarted on this PC/i);
+    assert.match(step, /home Wi-Fi must then pair again/i);
+    assert.doesNotMatch(step, /changed/i);
+    assert.doesNotMatch(step, /vs tls renew/i);
+    assert.doesNotMatch(step, /`/);
+
+    const html = renderModal({
+      ...r.body,
+      code: "",
+      pairUrl: null,
+      pairIpUrl: null,
+      meshnetHost: "",
+      meshnetIp: "",
+      caHttpUrl: null,
+      caFingerprint: { full: null, short: null },
+      expiresAt: Date.now() + 300_000,
+      qrSvg: null,
+      qrSvgIp: null,
+    });
+    assert.equal((html.match(/data-testid="pair-lan-unavailable"/g) ?? []).length, 1);
+    assert.doesNotMatch(html, /pair-lan-unavailable is-info/);
+    assert.match(html, /PHONE PAIRING UNAVAILABLE/);
+  });
+
+  test("first Meshnet when stored LAN IP also changed still returns meshnet-new (not meshnet-ip-changed)", async () => {
+    setupFirstMeshnet({ liveLanIp: LAN_NEW, storedLanIp: LAN_IP });
+    const r = await callPairStart();
+    assert.equal(r.status, 503);
+    assert.equal(r.body.code, undefined);
+    assert.equal(r.body.lanCertAction, "meshnet-new");
+    assert.doesNotMatch(r.body.lanCertNextStep ?? "", /changed/i);
+    assert.doesNotMatch(r.body.lanCertNextStep ?? "", /vs tls renew/i);
+  });
+
+  test("ensureTls replaces a LAN-only CA with a Meshnet CA on the next start", () => {
+    setupFirstMeshnet({ liveLanIp: LAN_IP, storedLanIp: LAN_IP });
+    const beforeFp = auth.caFingerprint().full;
+    const beforeMeta = JSON.parse(readFileSync(join(home, "tls", "meta.json"), "utf8"));
+    assert.equal(beforeMeta.ca.ip, "");
+    assert.equal(beforeMeta.ca.host, "");
+    assert.equal(auth.meshnetCertCoverage(MESH_NEW).covered, false);
+
+    // Next start runs ensureTls with the same TLS directory and live Meshnet address.
+    const rotated = auth.ensureTls({ meshnetIp: MESH_NEW, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    const afterFp = auth.caFingerprint().full;
+    const afterMeta = JSON.parse(readFileSync(join(home, "tls", "meta.json"), "utf8"));
+    assert.notEqual(afterFp, beforeFp, "LAN-only CA must be replaced with a new Meshnet CA");
+    assert.equal(afterMeta.ca.ip, MESH_NEW);
+    assert.equal(afterMeta.ca.host, MESH_HOST);
+    assert.equal(afterMeta.ca.lanIp, LAN_IP);
+    assert.equal(auth.meshnetCertCoverage(MESH_NEW, { certPem: rotated.cert }).covered, true);
+    assert.equal(auth.lanCertCoverage(LAN_IP, MESH_NEW, { certPem: rotated.cert }).covered, true);
+
+    // Following start keeps the new Meshnet CA.
+    auth.ensureTls({ meshnetIp: MESH_NEW, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    assert.equal(auth.caFingerprint().full, afterFp);
+  });
+
+  test("unknown mode (missing, unreadable, or ambiguous meta.json): returns meshnet-uncovered, never claims 'changed'", async () => {
+    for (const corrupt of ["missing", "invalid-json", "ambiguous"]) {
+      auth.resetTlsCacheForTest();
+      const subHome = mkdtempSync(join(tmpdir(), "vs-bug-3787-unk-"));
+      process.env.VIBESQUAD_HOME = subHome;
+      try {
+        setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+        auth.getTls();
+        setNetEnv({ meshnetIp: MESH_NEW, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+        const metaFile = join(subHome, "tls", "meta.json");
+        if (corrupt === "missing") rmSync(metaFile, { force: true });
+        else if (corrupt === "invalid-json") writeFileSync(metaFile, "{not valid json", "utf8");
+        else {
+          const meta = JSON.parse(readFileSync(metaFile, "utf8"));
+          meta.ca.ambiguous = true;
+          writeFileSync(metaFile, JSON.stringify(meta), "utf8");
+        }
+
+        const r = await callPairStart();
+        assert.equal(r.status, 200, corrupt);
+        assert.equal(r.body.meshnetIp, null, corrupt);
+        assert.equal(r.body.lanCertAction, "meshnet-uncovered", corrupt);
+        const step = r.body.lanCertNextStep ?? "";
+        assert.doesNotMatch(step, /changed/i, corrupt);
+        assert.match(step, /doesn't cover its Meshnet address/i, corrupt);
+        assert.match(step, /Restart VibeSquad/i, corrupt);
+        assert.match(step, /if this message stays/i, corrupt);
+        assert.match(step, /vs tls renew/i, corrupt);
+        assert.match(step, /phones must pair again/i, corrupt);
+        assert.doesNotMatch(step, /`/, corrupt);
+
+        const html = renderModal(r.body, "owner", "lan");
+        assert.equal((html.match(/data-testid="pair-lan-unavailable"/g) ?? []).length, 1, corrupt);
+        assert.match(html, /pair-lan-unavailable is-info/, corrupt);
+        assert.match(html, /MESHNET UNAVAILABLE/, corrupt);
+
+        // No LAN -> 503 with no code minted.
+        setNetEnv({ meshnetIp: MESH_NEW, meshnetHost: MESH_HOST, lanIp: "" });
+        const r503 = await callPairStart();
+        assert.equal(r503.status, 503, corrupt);
+        assert.equal(r503.body.code, undefined, corrupt);
+        assert.equal(r503.body.lanCertAction, "meshnet-uncovered", corrupt);
+        assert.doesNotMatch(r503.body.lanCertNextStep ?? "", /changed/i, corrupt);
+      } finally {
+        process.env.VIBESQUAD_HOME = home;
+        rmSync(subHome, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("meshnetCertCoverage reason is neutral and does not claim Meshnet address changed", () => {
+    setupFirstMeshnet({ liveLanIp: LAN_IP, storedLanIp: LAN_IP });
+    const cov = auth.meshnetCertCoverage(MESH_NEW);
+    assert.equal(cov.covered, false);
+    assert.match(cov.reason ?? "", /doesn't cover this PC's Meshnet address/i);
+    assert.doesNotMatch(cov.reason ?? "", /changed/i);
+  });
+
+  test("formatLanCertNotice covers both surfaces for meshnet-new and meshnet-uncovered", () => {
+    for (const hasLan of [false, true]) {
+      for (const hasRelay of [false, true]) {
+        for (const surface of ["modal", "phone"]) {
+          const retryLabel = hasRelay ? "New code" : "Pair another device";
+          const mNew = formatLanCertNotice({ lanCertAction: "meshnet-new", hasMeshnet: false, hasLan, hasRelay, surface, retryLabel });
+          assert.doesNotMatch(mNew, /changed/i);
+          assert.doesNotMatch(mNew, /vs tls renew/i);
+          assert.doesNotMatch(mNew, /`/);
+          assert.match(mNew, /home Wi-Fi must then pair again/i);
+          assert.match(mNew, /restart/i);
+          if (hasLan && hasRelay) assert.match(mNew, /Use Home Wi-Fi or the relay link below for now\./);
+          else if (hasLan) assert.match(mNew, /Use Home Wi-Fi for now\./);
+          else if (hasRelay) assert.match(mNew, /Use the relay link below for now\./);
+          if (surface === "phone") {
+            assert.match(mNew, /On your PC,/);
+            assert.doesNotMatch(mNew, /\bthis PC\b/i);
+          }
+
+          const mUnk = formatLanCertNotice({ lanCertAction: "meshnet-uncovered", hasMeshnet: false, hasLan, hasRelay, surface, retryLabel });
+          assert.doesNotMatch(mUnk, /changed/i);
+          assert.doesNotMatch(mUnk, /`/);
+          assert.match(mUnk, /doesn't cover its Meshnet address/i);
+          assert.match(mUnk, /restart VibeSquad/i);
+          assert.match(mUnk, /if this message stays/i);
+          assert.match(mUnk, /vs tls renew/i);
+          assert.match(mUnk, /phones must pair again/i);
+          if (hasLan && hasRelay) assert.match(mUnk, /Use Home Wi-Fi or the relay link below for now\./);
+          else if (hasLan) assert.match(mUnk, /Use Home Wi-Fi for now\./);
+          else if (hasRelay) assert.match(mUnk, /Use the relay link below for now\./);
+          if (surface === "phone") {
+            assert.match(mUnk, /On your PC,/);
+            assert.doesNotMatch(mUnk, /\bthis PC\b/i);
+          }
+        }
+      }
+    }
+  });
+
+  test("ca-key-problem, restart-listener and lan-off stay ahead of meshnet-new and meshnet-uncovered", async () => {
+    // 1. lan-off ahead of meshnet-new.
+    setupFirstMeshnet({ liveLanIp: LAN_IP, storedLanIp: LAN_IP });
+    auth.setLanListeningState({ enabled: false });
+    const lanOffRes = await callPairStart();
+    assert.equal(lanOffRes.status, 503);
+    assert.equal(lanOffRes.body.lanCertAction, "lan-off");
+    assert.equal(lanOffRes.body.code, undefined);
+
+    // 2. ca-key-problem ahead of meshnet-new.
+    auth.setLanListeningState(null);
+    rmSync(join(home, "tls", "ca.key"), { force: true });
+    const badKeyRes = await callPairStart();
+    assert.equal(badKeyRes.status, 200);
+    assert.equal(badKeyRes.body.lanCertAction, "ca-key-problem");
+
+    // 3. restart-listener (listener down, valid files on disk) ahead of meshnet-uncovered.
+    auth.resetTlsCacheForTest();
+    const subHome = mkdtempSync(join(tmpdir(), "vs-bug-3787-prec-"));
+    process.env.VIBESQUAD_HOME = subHome;
+    try {
+      auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+      setNetEnv({ meshnetIp: MESH_NEW, meshnetHost: MESH_HOST, lanIp: "" });
+      rmSync(join(subHome, "tls", "meta.json"), { force: true });
+      auth.resetTlsCacheForTest();
+      auth.setLanTlsRefused(new Error("listener failed"));
+      const refusedRes = await callPairStart();
+      assert.equal(refusedRes.status, 503);
+      assert.equal(refusedRes.body.lanCertAction, "restart-listener");
+      assert.equal(refusedRes.body.code, undefined);
+    } finally {
+      process.env.VIBESQUAD_HOME = home;
+      rmSync(subHome, { recursive: true, force: true });
+    }
   });
 });
 
