@@ -7,7 +7,7 @@
 | Status | draft (unpublished) |
 | Version | 0.5.0 |
 | Channel | stable |
-| Frozen commit | TBD (draft prepared against `origin/master` `7b470f7ba`) |
+| Commit | TBD (draft prepared against `origin/master` `7b470f7ba`) |
 | Release commits | `dc9a55f92` (version strings bumped to `0.5.0` in `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/tauri.android.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`); `196fc9aec` (gitleaks test-fixture allowlist) |
 | Requester | Release Desk |
 | Approval | TBD (owner go pending) |
