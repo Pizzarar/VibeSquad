@@ -120,6 +120,7 @@ function contiguousTailCount(): number {
 }
 
 function onPopState(e: PopStateEvent): void {
+  if (!e.isTrusted) return;
   if (backInFlight) {
     handledPopEvents.add(e);
     clearBackInFlight();
