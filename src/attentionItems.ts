@@ -115,9 +115,19 @@ function cachedLaneMeta(lanes: LaneLike[]) {
       (lanes.find((l) => kindOfLane(l) === kind) ?? lanes.find((l) => kindOfLane(l) === undefined && fallback.includes(l.id)))?.id;
     const byId = new Map<string, LaneLike>();
     for (const l of lanes) {
-      if (l.id) byId.set(l.id.toLowerCase(), l);
+      if (l.id) {
+        const key = l.id.toLowerCase();
+        if (!byId.has(key)) byId.set(key, l);
+      }
       const aliases = (l as { aliases?: string[] }).aliases;
-      if (aliases) for (const a of aliases) if (a) byId.set(a.toLowerCase(), l);
+      if (aliases) {
+        for (const a of aliases) {
+          if (a) {
+            const key = a.toLowerCase();
+            if (!byId.has(key)) byId.set(key, l);
+          }
+        }
+      }
     }
     c = { len: lanes.length, bug: scan("bug", BUG_FALLBACK_IDS), audit: scan("audit", AUDIT_FALLBACK_IDS), byId };
     kindLaneIdCache.set(lanes, c);

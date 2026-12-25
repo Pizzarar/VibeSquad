@@ -749,7 +749,10 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
   const historyUnits = Array.isArray(input.history?.units) ? input.history.units : [];
   const sampleWindowStartMs = now - HISTORY_SAMPLE_WINDOW_MS;
   const rosterByLowerId = new Map<string, PaseoAgent>();
-  for (const [id, agent] of rosterById.entries()) rosterByLowerId.set(low(id), agent);
+  for (const [id, agent] of rosterById.entries()) {
+    const key = low(id);
+    if (!rosterByLowerId.has(key)) rosterByLowerId.set(key, agent);
+  }
 
   type HistTimingMeta = {
     idx: number;

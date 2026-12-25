@@ -32,19 +32,30 @@ export function useHomeProjectStatuses(projectIds: readonly string[]) {
     setByProject(current => pruneByProject(current, allowed));
     const controller = new AbortController();
     const revisions = new Map<string, number>();
-    const loadOne = async (id: string): Promise<[string, HomeProjectStatus | null] | null> => {
-      const at = (revisions.get(id) ?? 0) + 1;
-      revisions.set(id, at);
-      const status = await fetch(`${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(id)}`, { cache: "no-store", signal: controller.signal })
-        .then(async response => (response.ok ? parseSchedulerStatus(await response.json()) : null))
-        .catch(() => null);
-      if (controller.signal.aborted || revisions.get(id) !== at) return null;
-      return [id, status ? { status, error: false } : null];
+    const pending = new Map<string, { at: number; entry: HomeProjectStatus | null }>();
+    let rafId: number | null = null;
+    let timerId: number | null = null;
+    const cancelFlush = () => {
+      if (rafId !== null) {
+        if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
     };
-    const load = async () => {
-      const results = await Promise.all(ids.map(loadOne));
-      if (controller.signal.aborted) return;
-      const updates = results.filter((entry): entry is [string, HomeProjectStatus | null] => entry !== null);
+    const flush = () => {
+      cancelFlush();
+      if (controller.signal.aborted || pending.size === 0) {
+        pending.clear();
+        return;
+      }
+      const updates: [string, HomeProjectStatus | null][] = [];
+      for (const [id, item] of pending) {
+        if (revisions.get(id) === item.at) updates.push([id, item.entry]);
+      }
+      pending.clear();
       if (!updates.length) return;
       setByProject(current => {
         const next = new Map(current);
@@ -54,6 +65,29 @@ export function useHomeProjectStatuses(projectIds: readonly string[]) {
         return next;
       });
     };
+    const scheduleFlush = () => {
+      if (rafId !== null || timerId !== null) return;
+      const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      if (!hidden && typeof window.requestAnimationFrame === "function") {
+        rafId = window.requestAnimationFrame(flush);
+        // Timer fallback so updates still apply when animation frames are throttled (e.g. background/hidden tabs).
+        timerId = window.setTimeout(flush, 50);
+      } else {
+        timerId = window.setTimeout(flush, 16);
+      }
+    };
+    const loadOne = async (id: string) => {
+      const at = (revisions.get(id) ?? 0) + 1;
+      revisions.set(id, at);
+      if (pending.delete(id) && pending.size === 0) cancelFlush();
+      const status = await fetch(`${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(id)}`, { cache: "no-store", signal: controller.signal })
+        .then(async response => (response.ok ? parseSchedulerStatus(await response.json()) : null))
+        .catch(() => null);
+      if (controller.signal.aborted || revisions.get(id) !== at) return;
+      pending.set(id, { at, entry: status ? { status, error: false } : null });
+      scheduleFlush();
+    };
+    const load = async () => { await Promise.all(ids.map(loadOne)); };
     reload.current = () => void load();
     const onReturn = dedupedLoader(load);
     onReturn();
@@ -63,6 +97,8 @@ export function useHomeProjectStatuses(projectIds: readonly string[]) {
     const onChanged = reload.current;
     return () => {
       controller.abort();
+      cancelFlush();
+      pending.clear();
       window.clearInterval(timer);
       stopListening();
       window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged);

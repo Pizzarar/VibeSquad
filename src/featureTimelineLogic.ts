@@ -1106,9 +1106,9 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     const runId = low(clean(raw.runId));
     const attemptId = low(clean(raw.attemptId));
     const m: HistMeta = { raw, unit, workId, promiseId, rev, sha, feat, featNameKey, agentId, runId, attemptId };
-    if (unit) pushMap(histByUnit, unit, m);
+    pushMap(histByUnit, unit, m);
     if (workId) pushMap(histByWorkId, workId, m);
-    if (promiseId) pushMap(histByPromiseId, promiseId, m);
+    pushMap(histByPromiseId, promiseId, m);
     if (sha) {
       pushMap(histByShaExact, sha, m);
       if (isHexSha(sha)) pushMap(histBySha7, sha.slice(0, 7), m);
