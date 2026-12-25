@@ -65,7 +65,7 @@ function isOnPhonePicture(target: EventTarget | null): boolean {
 function measureTopObstruction(
   scroller: HTMLElement,
   heading?: HTMLElement | null,
-): { barOverlap: number; stickyHeadHeight: number; headingIsSticky: boolean } {
+): { barOverlap: number; stickyHeadHeight: number; headingIsSticky: boolean; stickyTop: number; stickyOverlapIfPinned: number } {
   const scrollerRect = scroller.getBoundingClientRect();
   let barOverlap = 0;
   const bar = scroller.closest(".pp-root")?.querySelector(".pp-bar") as HTMLElement | null;
@@ -83,16 +83,32 @@ function measureTopObstruction(
       barOverlap = barRect.bottom - scrollerRect.top;
     }
   }
+  const topEdge = scrollerRect.top + barOverlap;
   let stickyHeadHeight = 0;
   let headingIsSticky = false;
+  let stickyTop = topEdge;
+  let stickyOverlapIfPinned = 0;
   if (heading && scroller.contains(heading)) {
-    const pos = window.getComputedStyle(heading).position;
+    const headStyle = window.getComputedStyle(heading);
+    const pos = headStyle.position;
     if (pos === "sticky" || pos === "-webkit-sticky") {
       headingIsSticky = true;
-      stickyHeadHeight = heading.getBoundingClientRect().height;
+      const headRect = heading.getBoundingClientRect();
+      const paddingTop = Number.parseFloat(window.getComputedStyle(scroller).paddingTop) || 0;
+      const cssTop = Number.parseFloat(headStyle.top);
+      stickyTop = Number.isFinite(cssTop) ? scrollerRect.top + paddingTop + cssTop : topEdge;
+      stickyOverlapIfPinned = Math.max(0, Math.min(headRect.height, stickyTop + headRect.height - topEdge));
+      // Count the sticky heading only when it is actually pinned and covering content at the top of the scroller.
+      if (
+        headRect.top <= Math.max(topEdge, stickyTop) + 1 &&
+        headRect.bottom > topEdge &&
+        headRect.bottom < scrollerRect.bottom
+      ) {
+        stickyHeadHeight = headRect.bottom - topEdge;
+      }
     }
   }
-  return { barOverlap, stickyHeadHeight, headingIsSticky };
+  return { barOverlap, stickyHeadHeight, headingIsSticky, stickyTop, stickyOverlapIfPinned };
 }
 
 function scrollTargetIntoScroller(
@@ -103,7 +119,10 @@ function scrollTargetIntoScroller(
 ): number {
   if (scroller.scrollHeight <= scroller.clientHeight + 1) return 0;
   const scrollerRect = scroller.getBoundingClientRect();
-  const { barOverlap, stickyHeadHeight, headingIsSticky } = measureTopObstruction(scroller, heading);
+  const { barOverlap, stickyHeadHeight, headingIsSticky, stickyTop, stickyOverlapIfPinned } = measureTopObstruction(
+    scroller,
+    heading,
+  );
   const visibleTop = scrollerRect.top + barOverlap + stickyHeadHeight;
   const visibleBottom = scrollerRect.bottom;
   const targetRect = target.getBoundingClientRect();
@@ -139,18 +158,26 @@ function scrollTargetIntoScroller(
   // Either no heading was provided, heading is sticky above the target, or heading + target cannot both fit:
   // result and its main button win.
   if (targetRect.height > maxInner) {
+    let tallVisibleTop = visibleTop;
+    if (headingIsSticky && stickyHeadHeight === 0 && heading && stickyOverlapIfPinned > 0) {
+      const headRect = heading.getBoundingClientRect();
+      const unadjustedTop = scroller.scrollTop + (targetRect.top - visibleTop) - margin;
+      if (headRect.top - (unadjustedTop - scroller.scrollTop) <= stickyTop + 1) {
+        tallVisibleTop = visibleTop + stickyOverlapIfPinned;
+      }
+    }
     const mainBtn = target.querySelector(PRIMARY_RESULT_BTN_SELECTOR) as HTMLElement | null;
     if (mainBtn) {
       const btnRect = mainBtn.getBoundingClientRect();
-      const targetTopScroll = scroller.scrollTop + (targetRect.top - visibleTop) - margin;
-      const btnBottomAtTargetTop = btnRect.bottom - (targetRect.top - visibleTop - margin);
+      const targetTopScroll = scroller.scrollTop + (targetRect.top - tallVisibleTop) - margin;
+      const btnBottomAtTargetTop = btnRect.bottom - (targetRect.top - tallVisibleTop - margin);
       if (btnBottomAtTargetTop <= visibleBottom - margin) {
         nextTop = targetTopScroll;
       } else {
         nextTop = scroller.scrollTop + (btnRect.bottom - visibleBottom) + margin;
       }
     } else {
-      nextTop = scroller.scrollTop + (targetRect.top - visibleTop) - margin;
+      nextTop = scroller.scrollTop + (targetRect.top - tallVisibleTop) - margin;
     }
   } else if (targetRect.bottom > visibleBottom - margin) {
     nextTop = scroller.scrollTop + (targetRect.bottom - visibleBottom) + margin;
@@ -864,6 +891,50 @@ export function PhoneDeployCard(props: {
     if (guardMs > 0) {
       programmaticScrollUntilRef.current = Date.now() + guardMs;
     }
+    // In short stacked windows the outer cockpit centre scrolls so the phone pane and its cue stay clear of the dock.
+    const center = scroller.closest(".shell-v2-cockpit-center") as HTMLElement | null;
+    if (center && center.scrollHeight > center.clientHeight + 1) {
+      const wrap = scroller.closest(".pp-panel-wrap") as HTMLElement | null;
+      const box = wrap && wrap.getBoundingClientRect().height <= center.clientHeight - 4 ? wrap : scroller;
+      const centerRect = center.getBoundingClientRect();
+      const boxRect = box.getBoundingClientRect();
+      let nextCenterTop: number | null = null;
+      if (boxRect.bottom > centerRect.bottom - 4) {
+        nextCenterTop = center.scrollTop + (boxRect.bottom - centerRect.bottom) + 6;
+      } else if (boxRect.top < centerRect.top + 4) {
+        nextCenterTop = center.scrollTop + (boxRect.top - centerRect.top) - 6;
+      }
+      if (nextCenterTop !== null) {
+        const reduced =
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        center.scrollTo({
+          top: Math.max(0, nextCenterTop),
+          behavior: reduced ? "auto" : "smooth",
+        });
+      }
+    }
+  }, []);
+
+  // Keep .pp-body's scroll-padding-top matched to the sticky deploy heading's real height (idea-3699).
+  useEffect(() => {
+    const card = cardRef.current;
+    const head = card?.querySelector(".pp-card-head") as HTMLElement | null;
+    const body = card?.closest(".pp-body") as HTMLElement | null;
+    if (!head || !body) return;
+    const syncHeadHeight = () => {
+      const h = head.getBoundingClientRect().height;
+      if (h > 0) {
+        body.style.setProperty("--pp-deploy-head-h", `${Math.ceil(h + 4)}px`);
+      }
+    };
+    syncHeadHeight();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncHeadHeight) : null;
+    ro?.observe(head);
+    return () => {
+      ro?.disconnect();
+      body.style.removeProperty("--pp-deploy-head-h");
+    };
   }, []);
 
   // When a job starts, bring progress and Cancel into view inside whichever element actually scrolls.
