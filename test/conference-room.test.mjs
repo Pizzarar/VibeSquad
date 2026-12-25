@@ -1052,7 +1052,7 @@ test("without a proven image spec at round start a cli seat gets the marker, not
 });
 
 test("idea-2923 M2: a seat's nonzero exit stores a safe error in the Conference record, never its stderr", async () => {
-  const secret = "fatal: /home/alice/.codex/auth.json refresh_token=sk-live-SECRET123 account acct_42";
+  const secret = "fatal: /home/alice/.codex/auth.json refresh_token=sk-live-SECRET123 account acct_42"; // gitleaks:allow
   const spawnImpl = () => {
     const child = new EventEmitter();
     child.stdout = new EventEmitter();

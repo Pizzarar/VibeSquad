@@ -24,4 +24,18 @@ regexes = [
   '''^sk-live-9876543210$''',
   # test/mask-cmd-held.test.mjs fake Bearer value in a Claude tool-call masking case
   '''^ghp_CLAUDELEAK99$''',
+  # test/device-deploy.test.mjs fake peer lock token (by-id reread edge test)
+  '''^tok-3708-byid-edge$''',
+  # test/device-deploy.test.mjs fake legacy lock token
+  '''^legacy-tok-3698$''',
+  # test/device-deploy.test.mjs fake GitHub PAT in error-tail redaction test
+  '''^ghp_1234567890abcdefghij1234567890abcdef$''',
+  # test/practice-phone.test.mjs & test/device-routes-meshnet.test.mjs RFC 6455 sample Sec-WebSocket-Key
+  '''^dGhlIHNhbXBsZSBub25jZQ==$''',
+  # test/phone-pane-logic.test.mjs fake single-use WebSocket token fixture
+  '''^AbCdEf0123456789_abcdefghijklmno$''',
+  # test/conference-room.test.mjs & test/council-ask.test.mjs fake stderr token for redaction tests
+  '''^sk-live-SECRET123$''',
+  # godot/tests/run_tests.gd fake typed secret fixture for LineEdit focus test
+  '''^my_secret_pw_123$''',
 ]
