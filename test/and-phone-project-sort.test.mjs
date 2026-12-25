@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { browserSkipReason, closeServer, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { applyFolderOp } from "../server/teams-file.mjs";
 import { partitionViews } from "../src/boringFolders.ts";
 import {
   decisionCountsByProject,
@@ -12,6 +13,7 @@ import {
   latestDecisionTsByProject,
   PHONE_PROJECT_SORT_KEY,
   phoneProjectNeedsCount,
+  phoneSleepTargetFolder,
   projectActivityMs,
   sortPhoneViews,
 } from "../src/phoneProjectSort.ts";
@@ -119,18 +121,35 @@ function makeFifteenProjects(now) {
 }
 
 async function mountSharedRoutes(page, state, { agents, decisions, now }) {
+  state.patches ??= [];
   await page.route("**/api/teams", async (r) => {
     const req = r.request();
     if (req.method() === "PUT") {
       const body = req.postDataJSON();
       state.puts.push(body);
       if (body.revision && body.revision !== "unknown" && body.revision !== state.revision) {
-        return r.fulfill({ status: 409, json: { error: "revision mismatch", teams: state.teams, revision: state.revision } });
+        return r.fulfill({ status: 409, json: { error: "revision mismatch", teams: state.teams, folders: state.folders ?? [], revision: state.revision } });
       }
       state.teams = body.teams;
       state.seq += 1;
       state.revision = `rev-${state.seq}`;
-      return r.fulfill({ json: { ok: true, revision: state.revision, teams: state.teams } });
+      return r.fulfill({ json: { ok: true, revision: state.revision, teams: state.teams, folders: state.folders ?? [] } });
+    }
+    if (req.method() === "PATCH") {
+      const body = req.postDataJSON();
+      state.patches.push(body);
+      if (body.revision && body.revision !== "unknown" && body.revision !== state.revision) {
+        return r.fulfill({ status: 409, json: { error: "revision mismatch", teams: state.teams, folders: state.folders ?? [], revision: state.revision } });
+      }
+      const res = applyFolderOp(body, state.teams, state.folders ?? []);
+      if ("status" in res) {
+        return r.fulfill({ status: res.status, json: { error: res.error, teams: state.teams, folders: state.folders ?? [], revision: state.revision } });
+      }
+      state.teams = res.teams;
+      state.folders = res.folders;
+      state.seq += 1;
+      state.revision = `rev-${state.seq}`;
+      return r.fulfill({ json: { ok: true, revision: state.revision, teams: state.teams, folders: state.folders } });
     }
     return r.fulfill({ json: { folders: state.folders ?? [], teams: state.teams, revision: state.revision } });
   });
@@ -606,6 +625,170 @@ test("phone project menu: folders match PC, asleep closed by default with needs 
       }
     } finally {
       await ctx320.close();
+    }
+  });
+});
+
+test("phoneSleepTargetFolder prefers permanent Sleep folder over other asleep folders", () => {
+  assert.equal(
+    phoneSleepTargetFolder([
+      { name: "Client Work", asleep: false },
+      { name: "Archive", asleep: true },
+      { name: "Sleep", asleep: true },
+    ]),
+    "Sleep",
+  );
+  assert.equal(
+    phoneSleepTargetFolder([
+      { name: "Client Work", asleep: false },
+      { name: "Archive", asleep: true },
+    ]),
+    "Archive",
+  );
+  assert.equal(phoneSleepTargetFolder([{ name: "Client Work", asleep: false }]), null);
+});
+
+test("phone project menu: move into folder, back to top level, sleep (closed by default), wake, Back closes picker then menu, PC sees saved change", { skip, timeout: 120_000 }, async () => {
+  const sessionOpts = {
+    chromium: pw.chromium,
+    exe,
+    ...(CUSTOM_DIST ? { ensure: async () => {}, serve: () => serveDir(CUSTOM_DIST) } : {}),
+  };
+  const groupIds = (page, sel) =>
+    page.locator(`${sel} .phone-squad-row`).evaluateAll((els) => els.map((e) => e.getAttribute("data-team-id")));
+
+  await withBrowserSession(sessionOpts, async ({ browser, baseUrl }) => {
+    const now = Date.now();
+    const { folders, teams, agents, decisions } = makeFolderFixture(now);
+    const state = { folders: structuredClone(folders), teams: structuredClone(teams), revision: "rev-1", seq: 1, puts: [], patches: [] };
+    const esStub = `window.EventSource = class { constructor(){this.readyState=1;setTimeout(()=>{this.onopen?.();this.onmessage?.({data:JSON.stringify({kind:"connected"})});this.onmessage?.({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})});},20);} close(){this.readyState=2;} };`;
+    const initStorage = `localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.team","proj-main");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark","app.vibe":"boring"}));${esStub}`;
+
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" });
+    try {
+      await ctx.addInitScript(initStorage);
+      const page = await ctx.newPage();
+      await mountSharedRoutes(page, state, { agents, decisions, now });
+      await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+      await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+      await page.locator("#shell-v2-phone-tab-chat").tap();
+      await page.getByTestId("phone-squad-pill").tap();
+      await page.getByTestId("phone-squad-menu").waitFor({ timeout: 10_000 });
+      await page.getByTestId("phone-squad-move-folder-proj-act-1").waitFor({ timeout: 10_000 });
+
+      // Open Move-to-folder picker for Atlas (proj-act-1)
+      await page.getByTestId("phone-squad-move-folder-proj-act-1").tap();
+      await page.getByTestId("phone-squad-move-picker").waitFor({ timeout: 5_000 });
+
+      // Geometry: picker stays inside menu above bottom tab bar; all option touch targets >= 44px
+      const pickerGeom = await page.evaluate(() => {
+        const menu = document.querySelector('[data-testid="phone-squad-menu"]').getBoundingClientRect();
+        const tabs = document.querySelector(".shell-v2-phone-tabs").getBoundingClientRect();
+        const list = document.querySelector('[data-testid="phone-squad-move-options"]');
+        const btns = [...document.querySelectorAll(".phone-squad-picker-opt, .phone-squad-picker-back")].map((b) => b.getBoundingClientRect());
+        return {
+          menuBottom: menu.bottom,
+          tabsTop: tabs.top,
+          minBtnH: Math.min(...btns.map((r) => r.height)),
+          overscroll: getComputedStyle(list).overscrollBehaviorY || getComputedStyle(list).overscrollBehavior,
+        };
+      });
+      assert.ok(pickerGeom.menuBottom <= pickerGeom.tabsTop + 0.5, `picker bottom (${pickerGeom.menuBottom}) must not cover tabs (${pickerGeom.tabsTop})`);
+      assert.ok(pickerGeom.minBtnH >= 43.5, `picker buttons must be >=44px tall (got ${pickerGeom.minBtnH})`);
+      assert.match(pickerGeom.overscroll, /contain/, "picker list overscroll must be contained");
+
+      // Optional 390x844 screenshot of the open Move-to-folder picker
+      if (process.env.VS_TEST_MOVE_SHOT_PATH) {
+        await page.screenshot({ path: process.env.VS_TEST_MOVE_SHOT_PATH, fullPage: false });
+      }
+
+      // First Back closes the picker and keeps the menu open; second Back closes the menu
+      await page.goBack();
+      await page.getByTestId("phone-squad-move-picker").waitFor({ state: "detached", timeout: 5_000 });
+      assert.equal(await page.getByTestId("phone-squad-menu").count(), 1, "first Back must leave project menu open");
+      await page.goBack();
+      await page.getByTestId("phone-squad-menu").waitFor({ state: "detached", timeout: 5_000 });
+
+      // Re-open menu -> Move Atlas into Client Work via PATCH /api/teams (setTeamFolder)
+      await page.getByTestId("phone-squad-pill").tap();
+      await page.getByTestId("phone-squad-move-folder-proj-act-1").tap();
+      await page.getByTestId("phone-squad-move-picker").waitFor({ timeout: 5_000 });
+      await page.getByTestId("phone-squad-move-dest-client-work").tap();
+      await page.getByTestId("phone-squad-move-picker").waitFor({ state: "detached", timeout: 5_000 });
+      await page.waitForFunction(() => {
+        const items = document.querySelector('[data-testid="phone-squad-folder-items-client-work"]');
+        return Boolean(items?.querySelector('[data-team-id="proj-act-1"]'));
+      });
+      assert.deepEqual(await groupIds(page, '[data-testid="phone-squad-folder-items-client-work"]'), ["proj-act-1", "cw-a", "cw-b"]);
+      assert.equal(state.patches.length, 1);
+      assert.equal(state.patches[0].op, "setTeamFolder");
+      assert.equal(state.patches[0].teamId, "proj-act-1");
+      assert.equal(state.patches[0].folder, "Client Work");
+      assert.equal(state.teams.find((t) => t.id === "proj-act-1")?.folder, "Client Work");
+
+      // Desktop reading the same /api/teams sees Atlas inside Client Work
+      const dCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+      try {
+        await dCtx.addInitScript(`localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.team","proj-main");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark","app.vibe":"boring"}));${esStub}`);
+        const dPage = await dCtx.newPage();
+        await mountSharedRoutes(dPage, state, { agents, decisions, now });
+        await dPage.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+        await dPage.locator("[data-rail-project='proj-act-1']").waitFor({ timeout: 15_000 });
+        const inClientWork = await dPage.evaluate(() => {
+          const btn = document.querySelector("[data-rail-project='proj-act-1']");
+          return btn?.closest(".shell-v2-rail-folder")?.textContent ?? "";
+        });
+        assert.match(inClientWork, /Client Work/, "PC rail must show Atlas inside Client Work folder");
+      } finally {
+        await dCtx.close();
+      }
+
+      // Move Atlas back to Top level
+      await page.getByTestId("phone-squad-move-folder-proj-act-1").tap();
+      await page.getByTestId("phone-squad-move-picker").waitFor({ timeout: 5_000 });
+      assert.equal(await page.getByTestId("phone-squad-move-dest-client-work").getAttribute("aria-selected"), "true");
+      await page.getByTestId("phone-squad-move-dest-top-level").tap();
+      await page.getByTestId("phone-squad-move-picker").waitFor({ state: "detached", timeout: 5_000 });
+      await page.waitForFunction(() => {
+        const active = document.querySelector('[data-testid="phone-squad-group-active"]');
+        return Boolean(active?.querySelector('[data-team-id="proj-act-1"]'));
+      });
+      assert.equal(state.patches.length, 2);
+      assert.equal(state.patches[1].op, "setTeamFolder");
+      assert.equal(state.patches[1].folder, null);
+      assert.equal(state.teams.find((t) => t.id === "proj-act-1")?.folder, undefined);
+
+      // Sleep Atlas -> moves into Sleep folder (NOT Archive), which is closed by default
+      assert.equal(await page.getByTestId("phone-squad-folder-sleep").count(), 0, "empty Sleep folder starts hidden");
+      await page.getByTestId("phone-squad-sleep-toggle-proj-act-1").tap();
+      await page.getByTestId("phone-squad-folder-sleep").waitFor({ timeout: 5_000 });
+      assert.equal(state.patches.length, 3);
+      assert.equal(state.patches[2].op, "setTeamFolder");
+      assert.equal(state.patches[2].folder, "Sleep");
+      assert.equal(state.teams.find((t) => t.id === "proj-act-1")?.folder, "Sleep");
+      assert.equal(await page.getByTestId("phone-squad-folder-sleep").getAttribute("data-asleep"), "true");
+      assert.equal(await page.getByTestId("phone-squad-folder-toggle-sleep").getAttribute("aria-expanded"), "false", "Sleep folder must be closed by default");
+      assert.equal(await page.getByTestId("phone-squad-folder-items-sleep").count(), 0);
+      assert.match(await page.getByTestId("phone-squad-folder-toggle-sleep").textContent(), /Sleep.*1.*Asleep/);
+
+      // Open Sleep folder -> Wake Atlas -> returns to active top-level list, empty Sleep hides again
+      await page.getByTestId("phone-squad-folder-toggle-sleep").tap();
+      assert.equal(await page.getByTestId("phone-squad-folder-toggle-sleep").getAttribute("aria-expanded"), "true");
+      assert.deepEqual(await groupIds(page, '[data-testid="phone-squad-folder-items-sleep"]'), ["proj-act-1"]);
+      assert.equal(await page.getByTestId("phone-squad-sleep-toggle-proj-act-1").getAttribute("data-action"), "wake");
+      await page.getByTestId("phone-squad-sleep-toggle-proj-act-1").tap();
+      await page.waitForFunction(() => {
+        const active = document.querySelector('[data-testid="phone-squad-group-active"]');
+        return Boolean(active?.querySelector('[data-team-id="proj-act-1"]'));
+      });
+      assert.equal(state.patches.length, 4);
+      assert.equal(state.patches[3].op, "setTeamFolder");
+      assert.equal(state.patches[3].folder, null);
+      assert.equal(state.teams.find((t) => t.id === "proj-act-1")?.folder, undefined);
+      assert.equal(await page.getByTestId("phone-squad-folder-sleep").count(), 0, "empty Sleep folder hides again after Wake");
+      assert.equal(await page.getByTestId("phone-squad-sleep-toggle-proj-act-1").getAttribute("data-action"), "sleep");
+    } finally {
+      await ctx.close();
     }
   });
 });

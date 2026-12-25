@@ -128,7 +128,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-tabs .shell-v2-
   min-width: 1.35em;
   padding-inline: 4px;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit :is(.phone-squad-pill, .phone-squad-sort-btn, .phone-squad-opt, .phone-squad-move, .phone-squad-folder-toggle, .phone-squad-folder-count, .phone-squad-folder-tag, .phone-more, .phone-back-pill) {
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit :is(.phone-squad-pill, .phone-squad-sort-btn, .phone-squad-opt, .phone-squad-move, .phone-squad-action-btn, .phone-squad-folder-error, .phone-squad-picker-back, .phone-squad-picker-opt, .phone-squad-folder-toggle, .phone-squad-folder-count, .phone-squad-folder-tag, .phone-more, .phone-back-pill) {
   border-radius: 0;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-card {
