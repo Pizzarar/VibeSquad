@@ -3209,19 +3209,63 @@ test("idea-3702: save failure during a reserving cancel still releases slot, key
     mkdirSync(job1File, { recursive: true });
     assert.equal(statSync(job1File).isDirectory(), true);
 
-    const cancel1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
-      headers: LOCAL,
-      body: { jobId: job1Id },
-    });
-    assert.equal(cancel1.status, 500, `expected raw save error (500), got ${cancel1.status} ${JSON.stringify(cancel1.body)}`);
-    assert.equal(cancel1.body.code, "EISDIR");
+    const errLogs = [];
+    const origConsoleError = console.error;
+    let cancel1;
+    console.error = (...args) => { errLogs.push(args.map(String).join(" ")); };
+    try {
+      cancel1 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+        headers: LOCAL,
+        body: { jobId: job1Id },
+      });
+    } finally {
+      console.error = origConsoleError;
+    }
+
+    // Cancel still succeeds with 200 CANCELLED and leaks no file path or EISDIR in the reply
+    assert.equal(cancel1.status, 200, `expected 200 CANCELLED even when saveRec throws, got ${cancel1.status} ${JSON.stringify(cancel1.body)}`);
+    assert.equal(cancel1.body.job?.jobId, job1Id);
+    assert.equal(cancel1.body.job?.phase, "cancelled");
+    assert.equal(cancel1.body.job?.code, "CANCELLED");
+    const cancelText = JSON.stringify(cancel1.body);
+    assert.equal(cancelText.includes("EISDIR"), false, "cancel reply must not leak EISDIR");
+    assert.equal(cancelText.includes(home), false, "cancel reply must not leak home/file path");
+    assert.equal(cancelText.includes(job1File), false, "cancel reply must not leak state file path");
+    assert.equal(cancelText.includes("SER-3702-SAVEFAIL"), false, "cancel reply must not leak serial");
+
+    // Server logged jobId and error code only (no device id, serial, or path)
+    const saveErrLog = errLogs.find((l) => l.includes(job1Id) && l.includes("EISDIR"));
+    assert.ok(saveErrLog, `expected console.error with jobId and EISDIR, got ${JSON.stringify(errLogs)}`);
+    assert.equal(saveErrLog.includes(ID), false, "server log must not contain raw deviceId");
+    assert.equal(saveErrLog.includes("SER-3702-SAVEFAIL"), false, "server log must not contain serial");
+    assert.equal(saveErrLog.includes(home), false, "server log must not contain home/file path");
 
     // No leftover temp file, lock released, slot released
     assert.deepEqual(readdirSync(stateDir).filter((f) => f.endsWith(".tmp")), [], "atomic write temp file must be cleaned up");
     assert.equal(existsSync(lockPath), false, "lock file must be released even when saveRec throws");
+
+    // GET /deploy and GET by id show the cancelled job from memory before restart, and repeat cancel returns 409 NO_ACTIVE_DEPLOY
     const statusAfterFail = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
     assert.equal(statusAfterFail.status, 200);
     assert.equal(statusAfterFail.body.busy, undefined, "slot must be released even when saveRec throws");
+    assert.equal(statusAfterFail.body.job?.jobId, job1Id);
+    assert.equal(statusAfterFail.body.job?.phase, "cancelled");
+    assert.equal(statusAfterFail.body.job?.code, "CANCELLED");
+
+    const byIdAfterFail = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${job1Id}`, { headers: LOCAL });
+    assert.equal(byIdAfterFail.status, 200);
+    assert.equal(byIdAfterFail.body.job?.jobId, job1Id);
+    assert.equal(byIdAfterFail.body.job?.phase, "cancelled");
+    assert.equal(byIdAfterFail.body.job?.code, "CANCELLED");
+
+    const repeatCancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1Id },
+    });
+    assert.equal(repeatCancel.status, 409);
+    assert.equal(repeatCancel.body.code, "NO_ACTIVE_DEPLOY");
+    assert.equal(repeatCancel.body.job?.jobId, job1Id);
+    assert.equal(repeatCancel.body.job?.phase, "cancelled");
 
     // New start succeeds immediately (proves both activeByDevice and activeByDeviceKey were cleared)
     const start2 = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
