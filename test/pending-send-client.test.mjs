@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import { addPending, dropMatched, failPending, getPending, markDelivered, noteAgentSeq, reconcile, resetPending } from "../src/pendingSend.ts";
+import { maxEntrySeq } from "../src/timelineFilter.ts";
 
 test("a late timeline echo removes a failed optimistic bubble", () => {
   resetPending();
@@ -303,6 +305,58 @@ test("Hub73 incident: exact owner text without chips or clientMsgId is blocked b
   assert.deepEqual(matches.map((m) => m.id), [p1, p2]);
   dropMatched(matches);
   assert.deepEqual(getPending(), []);
+});
+
+test("Timeline noteAgentSeq/noteTimelineOffers effect skips stale predecessor entries until loadedAgentId === agentId", () => {
+  const timelineSrc = readFileSync(new URL("../src/Timeline.tsx", import.meta.url), "utf8");
+  const idx = timelineSrc.indexOf("noteAgentSeq(agentId,");
+  assert.ok(idx >= 0, "could not locate noteAgentSeq(agentId, ...) in src/Timeline.tsx");
+  const start = timelineSrc.lastIndexOf("useEffect(() => {", idx);
+  const end = timelineSrc.indexOf("]);", idx);
+  assert.ok(start >= 0 && end > idx, "could not locate enclosing useEffect");
+  const effectMatch = timelineSrc.slice(start, end + 3).match(/^useEffect\(\(\)\s*=>\s*\{([\s\S]*)\},\s*\[([^\]]+)\]\);$/);
+  assert.ok(effectMatch, "could not parse noteAgentSeq useEffect in src/Timeline.tsx");
+  const [, body, depsRaw] = effectMatch;
+  const deps = depsRaw.split(",").map((d) => d.trim()).filter(Boolean);
+  assert.ok(deps.includes("loadedAgentId"), `expected loadedAgentId in effect deps, got [${deps.join(", ")}]`);
+
+  const runEffect = new Function(
+    "agentId",
+    "loadedAgentId",
+    "entries",
+    "gap",
+    "noteTimelineOffers",
+    "noteAgentSeq",
+    "maxEntrySeq",
+    body,
+  );
+
+  resetPending();
+  const oldLead = "rn-7b87c454809d-effect";
+  const newLead = "rn-acb96018d468-effect";
+  const oldEntries = [{ seqStart: 2836, item: { type: "assistant_message", text: "old lead tail" } }];
+  const newEntries = [{ seqStart: 23, item: { type: "assistant_message", text: "new lead boot" } }];
+  const newOwnerMsg = { seqStart: 36, item: { type: "user_message", owner: true, text: "yeye" }, timestamp: new Date(1798207890698).toISOString() };
+  const offers = [];
+  const spyOffers = (id, list) => offers.push([id, list]);
+
+  // While switching leads (loadedAgentId is still the old lead or null), neither offer nor seq is recorded for the new lead.
+  runEffect(newLead, oldLead, oldEntries, null, spyOffers, noteAgentSeq, maxEntrySeq);
+  runEffect(newLead, null, oldEntries, null, spyOffers, noteAgentSeq, maxEntrySeq);
+  runEffect(newLead, oldLead, [], { entries: oldEntries }, spyOffers, noteAgentSeq, maxEntrySeq);
+  assert.deepEqual(offers, []);
+
+  const beforeLoad = addPending(newLead, "yeye", 1798207890000);
+  assert.equal(getPending()[0].baselineSeq, null, "old lead's seq 2836 must not poison the new lead's baselineSeq");
+  assert.deepEqual(reconcile(getPending(), [newOwnerMsg]).map((m) => m.id), [beforeLoad]);
+
+  // Once loadedAgentId matches agentId, both noteTimelineOffers and noteAgentSeq run for the new lead.
+  resetPending();
+  runEffect(newLead, newLead, newEntries, null, spyOffers, noteAgentSeq, maxEntrySeq);
+  assert.deepEqual(offers, [[newLead, newEntries]]);
+  const afterLoad = addPending(newLead, "yeye", 1798207890000);
+  assert.equal(getPending()[0].baselineSeq, 23);
+  assert.deepEqual(reconcile(getPending(), [newOwnerMsg]).map((m) => m.id), [afterLoad]);
 });
 
 test("clock skew alone does not keep an undelivered exact-text ghost past baselineSeq, while older entries cannot claim it", () => {
