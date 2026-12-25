@@ -348,11 +348,13 @@ for (const theme of ["dark", "light"]) {
             resolveFirstScheduler();
           }],
         ],
-        url: baseUrl + "/?demo=1&riff=1",
+        url: null,
         contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: theme },
         initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 8_000,
       });
+      await page.clock.install();
+      await page.goto(baseUrl + "/?demo=1&riff=1", { waitUntil: "domcontentloaded", timeout: 8_000 });
       await page.locator(".phone-cockpit").first().waitFor();
       await page.getByTestId("phone-home").waitFor({ state: "visible" });
       assert.equal(await page.getByTestId("shell-v2-frame").count(), 0);
@@ -383,8 +385,12 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await page.locator('#shell-v2-phone-tab-chat[aria-selected="true"]').count(), 1);
       schedulerRequests = 0;
       schedulerCalls.length = 0;
-      await page.waitForTimeout(32_000);
+      await page.clock.runFor(31_000);
       assert.equal(schedulerRequests, 0, `expected 0 scheduler requests after leaving Home, got ${JSON.stringify(schedulerCalls)}`);
+      // A window focus event while on Chat must also not trigger a scheduler fetch.
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.clock.runFor(1_000);
+      assert.equal(schedulerRequests, 0, `expected 0 scheduler requests on focus while on Chat, got ${JSON.stringify(schedulerCalls)}`);
     });
   });
 }

@@ -6,12 +6,13 @@ import test from "node:test";
 // idea-3221: source-level guard. A cockpit liveness surface must read roster-derived "running / building / working" values through
 // the one gate in src/workingSignalLogic.ts (liveClaim / liveRunning / liveProjectState / lastKnownText) or the shared <WorkingSignal>.
 // Line-based on purpose: each rule names the exact shape it forbids, and the self-check below proves the rules can fail.
-const FILES = ["ShellV2ProjectRail.tsx", "BoringShellV2.tsx", "ShellV2Timeline.tsx", "TimelineBoardView.tsx", "ShellV2BuildTimelineStrip.tsx", "ShellV2StationFrame.tsx"];
+const FILES = ["ShellV2ProjectRail.tsx", "BoringShellV2.tsx", "ShellV2Timeline.tsx", "TimelineBoardView.tsx", "ShellV2BuildTimelineStrip.tsx", "ShellV2StationFrame.tsx", "ShellV2PhoneTabs.tsx"];
 // ShellV2PromiseTrack.tsx left the list 12-22 (idea-3140): the track column is gone and the file renders no liveness copy; its lane-state
 // helper (liveLaneState) only computes a state word for BoringAde (not a gated surface in this list; card to @bug if it should be).
-const GATE = /\b(liveClaim|liveRunning|liveProjectState|lastKnownText|lastKnownCopy|useRunnerLink)\b|<WorkingSignal\b|<LiveProjectState\b|<StatusUnknownState\b/;
+const GATE = /\b(liveClaim|liveRunning|liveProjectState|lastKnownText|lastKnownCopy|useRunnerLink)\b|\buseLiveness\(|<WorkingSignal\b|<LiveProjectState\b|<StatusUnknownState\b/;
 // Specific tokens only: a bare `gate` / `link` / `live` word is not a runner-link check.
 const LINK_NEAR = /\b(runnerLink|useRunnerLink|isLive|stale|liveClaim|liveRunning|lastKnownText|lastKnownCopy)\b|\bgate\.(known|note)\b|\blink\s*[!=]==|!live\b|\blive\s*[?&]/;
+const LIVENESS_CHECK = /\b(?:live|liveGate|gate)\.known\b/;
 
 export function violations(name, src) {
   const lines = src.split("\n");
@@ -42,6 +43,12 @@ export function violations(name, src) {
     if (/no agent running|nothing running|[Nn]othing building|lanes idle|0 agents building|["'`][^"'`]*(?<![-\w.])quiet\b/.test(code) && !/^\s*(?:\/\/|\*)/.test(line)) {
       const near = lines.slice(Math.max(0, i - 2), i + 3).join("\n");
       if (!LINK_NEAR.test(near)) out.push(`${at}: idle/none-running copy without a runner-link check: ${code.trim()}`);
+    }
+    // 5. Phone Home running/working counts and copy must check the liveness gate on the same line (never render agentsWorking or `${running} running` raw).
+    if (!/^\s*const\s+agentsWorking\s*=/.test(code) && !LIVENESS_CHECK.test(code) && !GATE.test(code)) {
+      if (/\bagentsWorking\b|\bagents?\s+working\b|\$\{running\}\s+running\b/.test(code)) {
+        out.push(`${at}: raw running/working count without a liveness gate check: ${code.trim()}`);
+      }
     }
   });
   return out;
@@ -75,5 +82,21 @@ test("liveness gate self-check: the rules fail on the original bugs", () => {
   const bareGate = violations("gate.tsx", 'const gate = x;\n// gate\n<span title="Nothing building · lanes idle">x</span>\n// the gate here');
   assert.ok(bareGate.some(v => /idle\/none-running copy/.test(v)), "a nearby bare `gate` must not satisfy the link check: " + bareGate.join());
   assert.deepEqual(violations("ok.tsx", 'useRunnerLink();\n<span title={gate.known ? "Nothing building · lanes idle" : x}>x</span>'), []);
+  const rawPhone = violations("phone.tsx", [
+    "const live = useLiveness(schedulerFresh);",
+    "const agentsWorking = views.reduce((s, v) => s + v.running, 0);",
+    "<span>{agentsWorking}</span>",
+    '<span>{agentsWorking === 1 ? "agent working" : "agents working"}</span>',
+    "<span>{`${running} running`}</span>",
+  ].join("\n"));
+  assert.equal(rawPhone.length, 3, rawPhone.join("\n"));
+  assert.ok(rawPhone.every(v => /raw running\/working count/.test(v)), rawPhone.join("\n"));
+  assert.deepEqual(violations("phone-ok.tsx", [
+    "const live = useLiveness(schedulerFresh);",
+    "const agentsWorking = views.reduce((s, v) => s + v.running, 0);",
+    '<span>{live.known ? agentsWorking : "—"}</span>',
+    '<span>{live.known ? (agentsWorking === 1 ? "agent working" : "agents working") : "unknown"}</span>',
+    '<span>{live.known ? `${running} running` : "unknown"}</span>',
+  ].join("\n")), []);
   assert.ok(found.some(v => /never reads the runner-link gate/.test(violations("none.tsx", "const a = 1;").join())));
 });
