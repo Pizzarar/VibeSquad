@@ -528,8 +528,9 @@ html[data-vibe="boring"] .shell-v2-cockpit-grid[data-build="true"] > .shell-v2-r
 }
 
 @media (max-width: 1090px) and (min-height: 480px) and (max-height: 620px) {
-  /* Let the phone pane shrink inside short stacked windows so its scroll cue stays visible above the sticky dock. */
-  .shell-v2-cockpit-grid:not([data-build]) > .shell-v2-cockpit-center > .shell-v2-station-panel:has(.pp-root) { min-height: 0; }
+  /* Keep a usable phone-pane height inside short stacked windows while keeping the cockpit dock pinned below.
+     The cockpit centre scrolls vertically so the pane and its scroll cue can be brought fully clear of the dock. */
+  .shell-v2-cockpit-grid:not([data-build]) > .shell-v2-cockpit-center > .shell-v2-station-panel:has(.pp-root) { min-height: 18rem; }
 }
 
 @media (max-width: 767px) {

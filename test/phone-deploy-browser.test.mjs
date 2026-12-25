@@ -2357,3 +2357,311 @@ test("idea-3688 scrolling leftovers: Tab focus clear of pinned heading at 390/60
     await srv.close();
   }
 });
+
+test("idea-3688 short stacked windows: >=100px visible scroller, cue/Details/result clear of heading and dock, wheel/Tab, idea-3699 dynamic scroll-padding", { skip, timeout: 150_000 }, async (t) => {
+  const srv = await startDeployPhoneServer({ fakeStepDelayMs: 25 });
+
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 140_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const measureShortWindow = (page) =>
+          page.evaluate(() => {
+            const q = (s) => document.querySelector(s);
+            const r = (el) => {
+              if (!el) return null;
+              const b = el.getBoundingClientRect();
+              return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, height: b.height, width: b.width };
+            };
+            const center = q(".shell-v2-cockpit-center");
+            const dock = q(".shell-v2-right-stack");
+            const panel = q('[data-testid="phone-panel"]');
+            const head = q('[data-testid="phone-deploy-card"] > .pp-card-head');
+            const cue = q('[data-testid="phone-panel-scroll-cue"]');
+            const res = q('[data-testid="phone-deploy-done"], [data-testid="phone-deploy-error"]');
+            const detailsBtn = q('[data-testid="phone-deploy-details-btn"]');
+            const statusLine = q('[data-testid="phone-deploy-status"], [data-testid="phone-deploy-error-title"]');
+
+            const ctrR = r(center);
+            const dockR = r(dock);
+            const scR = r(panel);
+            const headR = r(head);
+            const cueR = r(cue);
+            const resR = r(res);
+            const btnR = r(detailsBtn);
+            const stR = r(statusLine);
+
+            const clipTop = Math.max(0, ctrR ? ctrR.top : 0);
+            const clipBottom = Math.min(innerHeight, ctrR ? ctrR.bottom : innerHeight, dockR ? dockR.top : innerHeight);
+            const visScTop = scR ? Math.max(scR.top, clipTop) : 0;
+            const visScBottom = scR ? Math.min(scR.bottom, clipBottom) : 0;
+            const visScH = scR ? Math.max(0, visScBottom - visScTop) : 0;
+            const overlaps = (a, b) =>
+              Boolean(a && b && a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5);
+
+            return {
+              vw: innerWidth,
+              vh: innerHeight,
+              docScrollW: document.documentElement.scrollWidth,
+              panelH: scR ? Math.round(scR.height) : 0,
+              panelCH: panel ? panel.clientHeight : 0,
+              panelSH: panel ? panel.scrollHeight : 0,
+              panelST: panel ? Math.round(panel.scrollTop) : 0,
+              visScTop: Math.round(visScTop),
+              visScBottom: Math.round(visScBottom),
+              visScH: Math.round(visScH),
+              clipTop: Math.round(clipTop),
+              clipBottom: Math.round(clipBottom),
+              centerSW: center ? center.scrollWidth : 0,
+              centerCW: center ? center.clientWidth : 0,
+              panelSW: panel ? panel.scrollWidth : 0,
+              panelCW: panel ? panel.clientWidth : 0,
+              dockTop: dockR ? Math.round(dockR.top) : null,
+              hasCue: Boolean(cue),
+              cueText: cue ? cue.textContent?.trim() : null,
+              cueR: cueR ? { top: Math.round(cueR.top), bottom: Math.round(cueR.bottom) } : null,
+              cueInCenterAndAboveDock: cueR ? cueR.top >= clipTop - 1 && cueR.bottom <= clipBottom + 1 : false,
+              cueOverHead: overlaps(cueR, headR),
+              headR: headR ? { top: Math.round(headR.top), bottom: Math.round(headR.bottom) } : null,
+              btnR: btnR ? { top: Math.round(btnR.top), bottom: Math.round(btnR.bottom) } : null,
+              btnVisible: btnR ? btnR.top >= visScTop - 1 && btnR.bottom <= visScBottom + 1 && !overlaps(btnR, cueR) : false,
+              resTopVisible: resR ? resR.top >= visScTop - 1 && resR.top <= visScBottom - 12 : false,
+              firstLineVisible: stR ? stR.top >= visScTop - 1 && stR.bottom <= visScBottom + 1 && !overlaps(stR, cueR) : false,
+            };
+          });
+
+        const sizes = [
+          { width: 1085, height: 520 },
+          { width: 900, height: 500 },
+          { width: 1085, height: 480 },
+        ];
+
+        for (const theme of ["dark", "light"]) {
+          const { page, context } = await openPage({
+            url: `${baseUrl}/?team=vibesquad&focus=1`,
+            contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
+            initScript: SHELL_INIT.replace('"vs.theme", "dark"', `"vs.theme", "${theme}"`),
+            routeHandlers: SHELL_ROUTES,
+            defaultTimeout: 10_000,
+          });
+          await context.addCookies([
+            { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+          ]);
+          await page.evaluate((th) => document.documentElement.setAttribute("data-theme", th), theme);
+          const pane = await openPhoneStation(page);
+
+          for (const vp of sizes) {
+            const label = `${theme} ${vp.width}x${vp.height}`;
+            await page.setViewportSize(vp);
+            await page.evaluate(() => {
+              const c = document.querySelector(".shell-v2-cockpit-center");
+              const p = document.querySelector('[data-testid="phone-panel"]');
+              if (c) c.scrollTop = 0;
+              if (p) p.scrollTop = 0;
+            });
+            await page.waitForTimeout(150);
+
+            // Failed build auto-scroll: Details button, cue, and >=100px visible scroller area clear of dock and heading.
+            await pane.getByTestId("phone-deploy-branch-input").fill("fake/fail-building");
+            await pane.getByTestId("phone-deploy-start-btn").click();
+            await page.waitForFunction(
+              () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "failed",
+              null,
+              { timeout: 10_000 },
+            );
+            await page.waitForTimeout(750);
+
+            const failM = await measureShortWindow(page);
+            assert.ok(failM.visScH >= 100, `${label} failed: expected visible scroller >= 100px after dock clip, got ${JSON.stringify(failM)}`);
+            assert.equal(failM.hasCue, true, `${label} failed: expected scroll cue`);
+            assert.equal(failM.cueText, "More below ↓", `${label} failed: unexpected cue text`);
+            assert.equal(failM.cueInCenterAndAboveDock, true, `${label} failed: cue must be visible inside centre above dock: ${JSON.stringify(failM)}`);
+            assert.equal(failM.cueOverHead, false, `${label} failed: cue overlaps heading: ${JSON.stringify(failM)}`);
+            assert.equal(failM.btnVisible, true, `${label} failed: Details button must be fully visible clear of heading/cue/dock: ${JSON.stringify(failM)}`);
+            assert.ok(failM.docScrollW <= failM.vw + 1, `${label} failed: horizontal page overflow: ${JSON.stringify(failM)}`);
+            assert.ok(failM.panelSW <= failM.panelCW + 1, `${label} failed: horizontal panel overflow: ${JSON.stringify(failM)}`);
+            assert.ok(failM.centerSW <= failM.centerCW + 1, `${label} failed: horizontal centre overflow: ${JSON.stringify(failM)}`);
+
+            // Wheel scroll reaches the exact end of .pp-panel and hides the cue.
+            const panelBox = await pane.getByTestId("phone-panel").boundingBox();
+            assert.ok(panelBox && panelBox.height >= 100, `${label}: panel box too short: ${JSON.stringify(panelBox)}`);
+            await page.mouse.move(panelBox.x + panelBox.width / 2, panelBox.y + panelBox.height / 2);
+            for (let i = 0; i < 12; i++) {
+              await page.mouse.wheel(0, 120);
+              await page.waitForTimeout(25);
+            }
+            await page.waitForTimeout(120);
+            const endM = await measureShortWindow(page);
+            assert.ok(endM.panelST >= endM.panelSH - endM.panelCH - 2, `${label}: wheel must reach end of panel: ${JSON.stringify(endM)}`);
+            assert.equal(endM.hasCue, false, `${label}: cue must hide when scrolled to end: ${JSON.stringify(endM)}`);
+
+            // Finished build auto-scroll: top of result box and first line visible, >=100px visible scroller.
+            await page.evaluate(() => {
+              const c = document.querySelector(".shell-v2-cockpit-center");
+              const p = document.querySelector('[data-testid="phone-panel"]');
+              if (c) c.scrollTop = 0;
+              if (p) p.scrollTop = 0;
+            });
+            await pane.getByTestId("phone-deploy-branch-input").fill("master");
+            await pane.getByTestId("phone-deploy-start-btn").click();
+            await page.waitForFunction(
+              () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
+              null,
+              { timeout: 10_000 },
+            );
+            await page.waitForTimeout(750);
+
+            const doneM = await measureShortWindow(page);
+            assert.ok(doneM.visScH >= 100, `${label} done: expected visible scroller >= 100px after dock clip, got ${JSON.stringify(doneM)}`);
+            assert.equal(doneM.hasCue, true, `${label} done: expected scroll cue`);
+            assert.equal(doneM.cueInCenterAndAboveDock, true, `${label} done: cue must be visible inside centre above dock: ${JSON.stringify(doneM)}`);
+            assert.equal(doneM.cueOverHead, false, `${label} done: cue overlaps heading: ${JSON.stringify(doneM)}`);
+            assert.equal(doneM.resTopVisible, true, `${label} done: top of result box must be visible: ${JSON.stringify(doneM)}`);
+            assert.equal(doneM.firstLineVisible, true, `${label} done: first line of result box must be visible: ${JSON.stringify(doneM)}`);
+
+            // Tab and Shift+Tab keep every enabled control in phone-panel clear of the heading, cue, and dock (check dark theme for all 3 sizes).
+            if (theme === "dark") {
+              const checkActive = async (dir) => {
+                const st = await page.evaluate(() => {
+                  const active = document.activeElement;
+                  const panel = document.querySelector('[data-testid="phone-panel"]');
+                  if (!active || !panel || !panel.contains(active)) return { outside: true };
+                  const center = document.querySelector(".shell-v2-cockpit-center");
+                  const dock = document.querySelector(".shell-v2-right-stack");
+                  const cue = document.querySelector('[data-testid="phone-panel-scroll-cue"]');
+                  const pr = panel.getBoundingClientRect();
+                  const cr = center ? center.getBoundingClientRect() : pr;
+                  const dr = dock ? dock.getBoundingClientRect() : null;
+                  const ar = active.getBoundingClientRect();
+                  const qr = cue ? cue.getBoundingClientRect() : null;
+                  const visTop = Math.max(pr.top, cr.top);
+                  const visBottom = Math.min(pr.bottom, cr.bottom, dr ? dr.top : innerHeight);
+                  const hitCue = Boolean(qr && ar.bottom > qr.top + 0.5 && ar.top < qr.bottom - 0.5 && ar.right > qr.left + 0.5 && ar.left < qr.right - 0.5);
+                  return {
+                    outside: false,
+                    id: active.getAttribute("data-testid") || active.tagName,
+                    top: Math.round(ar.top),
+                    bottom: Math.round(ar.bottom),
+                    visTop: Math.round(visTop),
+                    visBottom: Math.round(visBottom),
+                    hitCue,
+                  };
+                });
+                if (st.outside) return null;
+                assert.equal(st.hitCue, false, `${label} (${dir}): ${st.id} overlaps scroll cue: ${JSON.stringify(st)}`);
+                assert.ok(st.top >= st.visTop - 1 && st.bottom <= st.visBottom + 1, `${label} (${dir}): ${st.id} clipped outside visible scroller/dock: ${JSON.stringify(st)}`);
+                return st.id;
+              };
+
+              const total = await page.evaluate(() =>
+                document.querySelectorAll('[data-testid="phone-panel"] button:not(:disabled), [data-testid="phone-panel"] input:not(:disabled)').length,
+              );
+              await pane.getByTestId("phone-screen-frame").focus();
+              const fwd = [];
+              for (let i = 0; i < total + 2; i++) {
+                await page.keyboard.press("Tab");
+                await page.waitForTimeout(25);
+                const id = await checkActive("Tab");
+                if (!id) break;
+                fwd.push(id);
+              }
+              assert.equal(fwd.length, total, `${label} (Tab): visited ${fwd.length}/${total}`);
+              const bwd = [];
+              for (let i = 0; i < total + 2; i++) {
+                await page.keyboard.press("Shift+Tab");
+                await page.waitForTimeout(25);
+                const id = await checkActive("Shift+Tab");
+                if (!id) break;
+                bwd.push(id);
+              }
+              assert.equal(bwd.length, total, `${label} (Shift+Tab): visited ${bwd.length}/${total}`);
+            }
+          }
+
+          // Minor finding 3: when nothing can scroll (panel content fits inside >=100px panel), cue is not shown.
+          if (theme === "dark") {
+            await page.setViewportSize({ width: 1085, height: 480 });
+            await page.waitForTimeout(120);
+            const noScroll = await page.evaluate(async () => {
+              const panel = document.querySelector('[data-testid="phone-panel"]');
+              const cards = [...panel.children];
+              const saved = cards.map((c) => c.style.display);
+              cards.forEach((c) => {
+                c.style.display = "none";
+              });
+              await new Promise((res) => setTimeout(res, 80));
+              const out = {
+                ch: panel.clientHeight,
+                sh: panel.scrollHeight,
+                hasCue: Boolean(document.querySelector('[data-testid="phone-panel-scroll-cue"]')),
+              };
+              cards.forEach((c, i) => {
+                c.style.display = saved[i];
+              });
+              return out;
+            });
+            assert.ok(noScroll.ch >= 100, `1085x480 empty panel should still be >=100px, got ${JSON.stringify(noScroll)}`);
+            assert.equal(noScroll.hasCue, false, `1085x480 non-scrolling panel must not show cue: ${JSON.stringify(noScroll)}`);
+
+            // idea-3699: dynamic scroll-padding-top follows wrapped/enlarged sticky heading height at 390px pane width.
+            await page.setViewportSize({ width: 601, height: 844 });
+            await page.evaluate(() => {
+              const el = document.querySelector('[data-testid="phone-pane"]');
+              if (el) {
+                el.style.width = "390px";
+                el.style.maxWidth = "390px";
+              }
+            });
+            await page.waitForTimeout(120);
+            const dynPad = await page.evaluate(async () => {
+              const head = document.querySelector('[data-testid="phone-deploy-card"] > .pp-card-head');
+              const body = document.querySelector(".pp-body");
+              const span = head?.querySelector("span");
+              const origText = span?.textContent ?? "";
+              if (span) span.textContent = "Try a branch with an extra long wrapped heading title";
+              await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(res, 80))));
+              const headH = head ? head.getBoundingClientRect().height : 0;
+              const padTop = body ? parseFloat(getComputedStyle(body).scrollPaddingTop) : 0;
+              if (span) span.textContent = origText;
+              return { headH: Math.round(headH), padTop: Math.round(padTop) };
+            });
+            assert.ok(dynPad.headH > 40, `idea-3699: expected wrapped heading > 40px, got ${JSON.stringify(dynPad)}`);
+            assert.ok(dynPad.padTop >= dynPad.headH, `idea-3699: scroll-padding-top must cover real heading height: ${JSON.stringify(dynPad)}`);
+
+            // Other station panel (Timeline) keeps min-height: 55dvh (286px at 520px tall).
+            await page.evaluate(() => {
+              const el = document.querySelector('[data-testid="phone-pane"]');
+              if (el) {
+                el.style.width = "";
+                el.style.maxWidth = "";
+              }
+            });
+            await page.setViewportSize({ width: 1440, height: 900 });
+            await page.locator("#station-tab-timeline").click();
+            await page.waitForTimeout(200);
+            await page.setViewportSize({ width: 1085, height: 520 });
+            await page.waitForTimeout(200);
+            const tl = await page.evaluate(() => {
+              const panel = [...document.querySelectorAll(".shell-v2-station-panel")].find((el) => !el.hidden);
+              return {
+                minH: panel ? getComputedStyle(panel).minHeight : null,
+                h: panel ? Math.round(panel.getBoundingClientRect().height) : 0,
+              };
+            });
+            assert.equal(tl.minH, "286px", `Timeline station panel min-height must stay 55dvh (286px at 520px): ${JSON.stringify(tl)}`);
+          }
+
+          await page.close();
+        }
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});

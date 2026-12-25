@@ -891,6 +891,50 @@ export function PhoneDeployCard(props: {
     if (guardMs > 0) {
       programmaticScrollUntilRef.current = Date.now() + guardMs;
     }
+    // In short stacked windows the outer cockpit centre scrolls so the phone pane and its cue stay clear of the dock.
+    const center = scroller.closest(".shell-v2-cockpit-center") as HTMLElement | null;
+    if (center && center.scrollHeight > center.clientHeight + 1) {
+      const wrap = scroller.closest(".pp-panel-wrap") as HTMLElement | null;
+      const box = wrap && wrap.getBoundingClientRect().height <= center.clientHeight - 4 ? wrap : scroller;
+      const centerRect = center.getBoundingClientRect();
+      const boxRect = box.getBoundingClientRect();
+      let nextCenterTop: number | null = null;
+      if (boxRect.bottom > centerRect.bottom - 4) {
+        nextCenterTop = center.scrollTop + (boxRect.bottom - centerRect.bottom) + 6;
+      } else if (boxRect.top < centerRect.top + 4) {
+        nextCenterTop = center.scrollTop + (boxRect.top - centerRect.top) - 6;
+      }
+      if (nextCenterTop !== null) {
+        const reduced =
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        center.scrollTo({
+          top: Math.max(0, nextCenterTop),
+          behavior: reduced ? "auto" : "smooth",
+        });
+      }
+    }
+  }, []);
+
+  // Keep .pp-body's scroll-padding-top matched to the sticky deploy heading's real height (idea-3699).
+  useEffect(() => {
+    const card = cardRef.current;
+    const head = card?.querySelector(".pp-card-head") as HTMLElement | null;
+    const body = card?.closest(".pp-body") as HTMLElement | null;
+    if (!head || !body) return;
+    const syncHeadHeight = () => {
+      const h = head.getBoundingClientRect().height;
+      if (h > 0) {
+        body.style.setProperty("--pp-deploy-head-h", `${Math.ceil(h + 4)}px`);
+      }
+    };
+    syncHeadHeight();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncHeadHeight) : null;
+    ro?.observe(head);
+    return () => {
+      ro?.disconnect();
+      body.style.removeProperty("--pp-deploy-head-h");
+    };
   }, []);
 
   // When a job starts, bring progress and Cancel into view inside whichever element actually scrolls.
