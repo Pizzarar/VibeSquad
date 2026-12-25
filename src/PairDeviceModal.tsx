@@ -233,11 +233,34 @@ function ArtifactSha({ label, sha, testId }: { label: string; sha?: Fingerprint 
   );
 }
 
+export type AndroidReleaseInfo = {
+  available: boolean;
+  version?: string;
+  url?: string;
+  sha256?: string;
+  qrSvg?: string;
+  reason?: string;
+};
+
+const GITHUB_APK_URL_RE = /^https:\/\/github\.com\/[^/?#\s]+\/[^/?#\s]+\/releases\/download\/[^?#\s]+\/VibeSquad\.apk$/i;
+const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
+
+function validGithubRelease(rel?: AndroidReleaseInfo | null): { version: string; url: string; sha256: string; qrSvg: string } | null {
+  if (!rel || !rel.available) return null;
+  const url = typeof rel.url === "string" ? rel.url.trim() : "";
+  const sha = typeof rel.sha256 === "string" ? rel.sha256.trim().toLowerCase() : "";
+  const qr = typeof rel.qrSvg === "string" ? rel.qrSvg.trim() : "";
+  const version = typeof rel.version === "string" ? rel.version.trim() : "";
+  if (!version || !GITHUB_APK_URL_RE.test(url) || !HEX_SHA256_RE.test(sha) || !qr.startsWith("<svg")) return null;
+  return { version, url, sha256: sha, qrSvg: qr };
+}
+
 export function PairDeviceModal({
   onClose,
   initialPair = null,
   initialRole = "owner",
   initialNetworkMode,
+  initialRelease,
 }: {
   onClose: () => void;
   initialPair?: PairStartResponse | null;
@@ -245,8 +268,11 @@ export function PairDeviceModal({
   initialRole?: DeviceRole;
   /** Test seam: renders the modal as if the user had tapped Home LAN / Meshnet. Production callers omit it (idea-69 default). */
   initialNetworkMode?: "lan" | "meshnet";
+  /** Test seam: pre-seeds the public GitHub release APK lookup. Production callers omit it (fetched from server). */
+  initialRelease?: AndroidReleaseInfo | null;
 }) {
   const [pair, setPair] = useState<PairStartResponse | null>(initialPair);
+  const [release, setRelease] = useState<AndroidReleaseInfo | null>(initialRelease ?? null);
   const [devices, setDevices] = useState<PairedDevice[]>([]);
   const [meta, setMeta] = useState<{
     caFingerprint: Fingerprint;
@@ -348,6 +374,24 @@ export function PairDeviceModal({
     void loadDevices();
     void startPairing();
   }, [loadDevices, startPairing]);
+
+  useEffect(() => {
+    if (initialRelease !== undefined) return;
+    let live = true;
+    void (async () => {
+      try {
+        const r = await fetch("/__vibesquad/android/release", { cache: "no-store" });
+        if (!r.ok) return;
+        const data = (await r.json()) as AndroidReleaseInfo;
+        if (live) setRelease(data);
+      } catch {
+        // offline or unavailable: fall back cleanly to the local copy
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [initialRelease]);
 
   useEffect(() => {
     let live = true;
@@ -513,6 +557,8 @@ export function PairDeviceModal({
   const fp = pair?.caFingerprint?.short ? pair.caFingerprint : meta?.caFingerprint;
   const installerSha = pair?.desktopInstallerSha256?.short ? pair.desktopInstallerSha256 : meta?.desktopInstallerSha256;
   const apkSha = pair?.androidApkSha256?.short ? pair.androidApkSha256 : meta?.androidApkSha256;
+  const ghRelease = validGithubRelease(release);
+  const hasAnyApkDownload = Boolean(ghRelease || (androidApkAvailable && apkUrl));
 
   const remainingSec = pair ? Math.max(0, Math.floor((pair.expiresAt - now) / 1000)) : 0;
   const mins = Math.floor(remainingSec / 60);
@@ -728,36 +774,109 @@ export function PairDeviceModal({
             <ol className="pair-phone-steps" data-testid="pair-phone-steps">
               <li className="pair-phone-step" data-testid="pair-step-install">
                 <div className="pair-phone-step-title">Install the app</div>
-                {androidApkAvailable && apkUrl ? (
-                  <div className="pair-phone-step-box" data-testid="android-apk-card">
-                    <div className="pair-phone-apk-row">
-                      <div className="pair-phone-apk-copy">
-                        <div className="muted small">
-                          Direct HTTPS link ({isLan ? "Home LAN" : "Meshnet"}): <code>{apkUrl}</code>
-                        </div>
-                        <div className="muted small pair-phone-browser-note">
-                          Your phone&apos;s browser may warn once on the first download because this computer uses its own certificate. Verify the file check code below if unsure.
-                        </div>
-                        <ArtifactSha label="APK" sha={apkSha} testId="android-apk-sha256" />
+                {ghRelease && (
+                  <div className="pair-phone-step-box pair-github-release" data-testid="android-github-release">
+                    <div className="field-label pair-github-kicker">
+                      DOWNLOAD FROM GITHUB RELEASE (NORMAL HTTPS · NO CERTIFICATE WARNING)
+                    </div>
+                    <div className="pair-github-row">
+                      <div className="pair-download-qr-wrap">
+                        <div
+                          className="pair-download-qr"
+                          data-testid="android-github-qr"
+                          dangerouslySetInnerHTML={{ __html: ghRelease.qrSvg }}
+                        />
+                        <span className="pair-download-qr-caption" data-testid="android-github-qr-caption">
+                          Download app only (not pairing)
+                        </span>
                       </div>
-                      <div className="pair-phone-apk-actions">
-                        <a
-                          className="btn ok small"
-                          data-testid="download-android-apk"
-                          href={apkUrl}
-                          download="VibeSquad.apk"
-                        >
-                          ⬇ Download VibeSquad.apk (Android)
-                        </a>
-                        <button type="button" className="btn ghost small" onClick={() => copyText("apk", apkUrl)}>
-                          {copied === "apk" ? "✓ Copied APK URL" : "Copy APK URL"}
-                        </button>
+                      <div className="pair-github-body">
+                        <div className="pair-phone-apk-actions">
+                          <a
+                            className="btn ok small"
+                            data-testid="download-android-github"
+                            href={ghRelease.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            ⬇ Download VibeSquad.apk (v{ghRelease.version})
+                          </a>
+                          <button type="button" className="btn ghost small" onClick={() => copyText("gh-apk", ghRelease.url)}>
+                            {copied === "gh-apk" ? "✓ Copied Download URL" : "Copy Download URL"}
+                          </button>
+                        </div>
+                        <div className="muted small" style={{ wordBreak: "break-all" }}>
+                          Public release link: <code>{ghRelease.url}</code>
+                        </div>
+                        <ArtifactSha
+                          label="Release APK"
+                          sha={{ full: ghRelease.sha256, short: ghRelease.sha256.slice(0, 16) }}
+                          testId="android-github-sha256"
+                        />
                       </div>
                     </div>
                   </div>
-                ) : (
-                  <div className="pair-phone-step-box muted small" data-testid="android-apk-missing">
-                    No Android app build is available yet on this computer. Build one first, then reopen this window to download it.
+                )}
+
+                {(() => {
+                  const localApkNode = androidApkAvailable && apkUrl ? (
+                    <div className="pair-phone-step-box" data-testid="android-apk-card">
+                      <div className="pair-phone-apk-row">
+                        <div className="pair-phone-apk-copy">
+                          <div className="muted small">
+                            Direct HTTPS link ({isLan ? "Home LAN" : "Meshnet"}): <code>{apkUrl}</code>
+                          </div>
+                          <div className="muted small pair-phone-browser-note">
+                            Your phone&apos;s browser may warn once on the first download because this computer uses its own certificate. Verify the file check code below if unsure.
+                          </div>
+                          <ArtifactSha label="APK" sha={apkSha} testId="android-apk-sha256" />
+                        </div>
+                        <div className="pair-phone-apk-actions">
+                          <a
+                            className="btn ok small"
+                            data-testid="download-android-apk"
+                            href={apkUrl}
+                            download="VibeSquad.apk"
+                          >
+                            ⬇ Download VibeSquad.apk (Android)
+                          </a>
+                          <button type="button" className="btn ghost small" onClick={() => copyText("apk", apkUrl)}>
+                            {copied === "apk" ? "✓ Copied APK URL" : "Copy APK URL"}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="pair-phone-step-box muted small" data-testid="android-apk-missing">
+                      No Android app build is available yet on this computer. Build one first, then reopen this window to download it.
+                    </div>
+                  );
+
+                  if (ghRelease) {
+                    return (
+                      <details className="pair-local-apk-details" data-testid="android-local-fallback">
+                        <summary className="pair-local-apk-summary" data-testid="android-local-fallback-toggle">
+                          Use the copy on this computer instead
+                        </summary>
+                        <div className="pair-local-apk-body">{localApkNode}</div>
+                      </details>
+                    );
+                  }
+                  return (
+                    <>
+                      <div className="muted small pair-github-fallback-note" data-testid="android-github-unavailable">
+                        {androidApkAvailable && apkUrl
+                          ? "No public GitHub app release for this version yet — using the copy on this computer."
+                          : "No public GitHub app release or local Android build is available for this version yet."}
+                      </div>
+                      {localApkNode}
+                    </>
+                  );
+                })()}
+
+                {hasAnyApkDownload && (
+                  <div className="muted small pair-unknown-sources" data-testid="pair-unknown-sources">
+                    When Android asks to allow installing unknown apps from this source (your browser or Files app), tap <b>Settings</b> → turn on <b>Allow from this source</b> → go back and tap <b>Install</b>.
                   </div>
                 )}
               </li>

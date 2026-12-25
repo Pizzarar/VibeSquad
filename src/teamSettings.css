@@ -239,6 +239,124 @@
   align-items: center;
 }
 
+.pair-github-release {
+  border-color: var(--emerald, #2e9462);
+}
+
+.pair-github-kicker {
+  color: var(--emerald, #79dfa8);
+  margin-bottom: 8px;
+}
+
+.pair-github-row {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.pair-download-qr-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  width: 132px;
+}
+
+.pair-download-qr {
+  width: 120px;
+  height: 120px;
+  background: #fff;
+  padding: 4px;
+  border: 2px dashed var(--emerald, #2e9462);
+}
+
+.pair-download-qr svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.pair-download-qr-caption {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  text-align: center;
+  line-height: 1.25;
+}
+
+.pair-github-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.pair-github-fallback-note {
+  margin-bottom: 2px;
+}
+
+.pair-local-apk-details {
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 85%, var(--navy));
+}
+
+.pair-local-apk-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  user-select: none;
+}
+
+.pair-local-apk-summary::-webkit-details-marker {
+  display: none;
+}
+
+.pair-local-apk-summary::before {
+  content: "▸";
+  font-size: 11px;
+}
+
+.pair-local-apk-details[open] > .pair-local-apk-summary::before {
+  content: "▾";
+}
+
+.pair-local-apk-summary:hover {
+  color: var(--text);
+}
+
+.pair-local-apk-summary:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+
+.pair-local-apk-body {
+  padding: 0 8px 8px;
+}
+
+.pair-unknown-sources {
+  margin-top: 2px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--line);
+}
+
+:root[data-theme="light"] .pair-github-kicker {
+  color: #1f6b46;
+}
+
+:root[data-theme="light"] .pair-github-release,
+:root[data-theme="light"] .pair-download-qr {
+  border-color: #1f6b46;
+}
+
 .pair-phone-qr-row {
   display: flex;
   gap: 12px;

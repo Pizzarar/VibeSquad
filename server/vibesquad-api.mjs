@@ -32,6 +32,7 @@ import { peekStale, readBuildStamp, refreshStale } from "./stale-runtime.mjs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { findBuiltApk } from "./android-apk-paths.mjs";
+import { fetchGithubAndroidRelease } from "./android-release.mjs";
 import { realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
@@ -3806,6 +3807,20 @@ export async function downloadArtifactSha256sAsync(rootDir = REPO_ROOT, { timeou
   return { desktopInstaller, androidApk };
 }
 
+export async function handleAndroidRelease(req, res, rootDir = REPO_ROOT, opts = {}) {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.statusCode = 405;
+    return res.end();
+  }
+  res.setHeader("cache-control", "no-store, no-cache, must-revalidate");
+  if (req.method === "HEAD") {
+    res.statusCode = 200;
+    return res.end();
+  }
+  const info = await fetchGithubAndroidRelease({ currentVersion: readDesktopVersion(rootDir), ...opts });
+  return sendJson(res, 200, info);
+}
+
 export function handleAndroidApk(req, res, rootDir = REPO_ROOT) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.statusCode = 405;
@@ -4792,6 +4807,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/local-image") return handleLocalImage(req, res);
     if (path === "/VibeSquad-setup.exe" || path === "/__vibesquad/desktop/VibeSquad-setup.exe") {
       return handleDesktopInstaller(req, res, rootDir);
+    }
+    if (path === "/__vibesquad/android/release") {
+      return handleAndroidRelease(req, res, rootDir);
     }
     if (isAndroidApkPath(path)) {
       return handleAndroidApk(req, res, rootDir);

@@ -36,8 +36,8 @@ const modFile = join(dir, "PairDeviceModal.mjs");
 writeFileSync(modFile, transpiled);
 const { PairDeviceModal, resolvePairModalUrls, defaultPairNetworkMode, formatDeviceRoleBadge, pairStartInit } = await import(pathToFileURL(modFile).href);
 
-function renderModal(initialPair, initialRole, initialNetworkMode) {
-  return renderToStaticMarkup(React.createElement(PairDeviceModal, { onClose: () => {}, initialPair, initialRole, initialNetworkMode }));
+function renderModal(initialPair, initialRole, initialNetworkMode, initialRelease) {
+  return renderToStaticMarkup(React.createElement(PairDeviceModal, { onClose: () => {}, initialPair, initialRole, initialNetworkMode, initialRelease }));
 }
 
 const basePair = (overrides = {}) => ({
@@ -412,5 +412,53 @@ describe("P1 (pto v1.2b): Playtest (Godot addon) compact panel", () => {
     const html = renderModal(basePair({ androidApkAvailable: true }), "owner-playtest");
     assert.doesNotMatch(html, /data-testid="android-apk-card"/);
     assert.doesNotMatch(html, /data-testid="download-android-apk"/);
+  });
+});
+
+describe("GitHub release APK download (Step 1 primary + local fallback)", () => {
+  const GH_URL = "https://github.com/Pizzarar/VibeSquad/releases/download/beta/VibeSquad.apk";
+  const GH_SHA = "99".repeat(32);
+  const LOCAL_SHA = "cd".repeat(32);
+  const validRel = {
+    available: true,
+    version: "0.4.1-beta.1",
+    url: GH_URL,
+    sha256: GH_SHA,
+    qrSvg: "<svg id='gh-download-qr'></svg>",
+  };
+
+  test("shows GitHub QR/link/release-sha first with separate caption and folds local copy behind it", () => {
+    const html = renderModal(
+      basePair({ androidApkSha256: { full: LOCAL_SHA, short: "cdcdcdcdcdcdcdcd" } }),
+      "owner",
+      undefined,
+      validRel,
+    );
+    assert.match(html, /data-testid="android-github-release"/);
+    assert.match(html, /data-testid="download-android-github"[^>]*href="https:\/\/github\.com\/Pizzarar\/VibeSquad\/releases\/download\/beta\/VibeSquad\.apk"/);
+    assert.match(html, /id='gh-download-qr'/);
+    assert.match(html, /Download app only \(not pairing\)/);
+    const ghShaDiv = html.match(/<div[^>]*data-testid="android-github-sha256"[^>]*>.*?<\/div>/s)?.[0] ?? "";
+    assert.match(ghShaDiv, /9999999999999999/);
+    assert.doesNotMatch(ghShaDiv, /cdcdcdcd/);
+    assert.match(html, /<details[^>]*data-testid="android-local-fallback"/);
+    assert.doesNotMatch(html, /<details[^>]*data-testid="android-local-fallback"[^>]*\bopen(?:=|\s|>)/);
+    assert.match(html, /Allow from this source/);
+  });
+
+  test("no release or offline falls back cleanly to local copy without any GitHub link", () => {
+    const html = renderModal(basePair(), "owner", undefined, { available: false, reason: "offline" });
+    assert.doesNotMatch(html, /data-testid="android-github-release"/);
+    assert.doesNotMatch(html, /data-testid="download-android-github"/);
+    assert.match(html, /data-testid="android-github-unavailable"/);
+    assert.match(html, /data-testid="android-apk-card"/);
+    assert.match(html, /Allow from this source/);
+  });
+
+  test("rejects GitHub release URLs with query strings or missing sha256", () => {
+    const withQuery = renderModal(basePair(), "owner", undefined, { ...validRel, url: `${GH_URL}?code=123456` });
+    assert.doesNotMatch(withQuery, /data-testid="android-github-release"/);
+    const noSha = renderModal(basePair(), "owner", undefined, { ...validRel, sha256: "" });
+    assert.doesNotMatch(noSha, /data-testid="android-github-release"/);
   });
 });

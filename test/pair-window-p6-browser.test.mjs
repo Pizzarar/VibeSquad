@@ -70,8 +70,13 @@ const samplePair = ({ apkAvailable = true } = {}) => ({
   qrSvgIp: FAKE_QR("ip"),
 });
 
-function fixtureRoutes({ apkAvailable = true } = {}) {
+const GH_APK_URL = "https://github.com/Pizzarar/VibeSquad/releases/download/beta/VibeSquad.apk";
+const GH_APK_SHA = "99".repeat(32);
+const GH_APK_SHA_SHORT = "99".repeat(8);
+
+function fixtureRoutes({ apkAvailable = true, githubRelease = { available: false, reason: "no-release" } } = {}) {
   return [
+    ["**/__vibesquad/android/release", (r) => r.fulfill({ json: githubRelease })],
     ["**/api/teams", (r) => r.fulfill({ json: sampleTeams() })],
     ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, role: "owner", localAccess: "owner" } })],
     ["**/__vibesquad/log", (r) => r.fulfill({ json: [] })],
@@ -316,5 +321,56 @@ test("P6 pair window: missing APK says so plainly without a dead link, and old l
     const m = await oldPage.locator(".pair-modal-dialog .modal-body").evaluate((el) => ({ sw: el.scrollWidth, cw: el.clientWidth }));
     assert.ok(m.sw <= m.cw + 1, `old-look-1440 overflow: ${m.sw} > ${m.cw}`);
     await shot(oldPage.locator(".pair-modal-dialog"), "old-look-1440-closed");
+  });
+});
+
+test("P6 pair window: GitHub release available shows separate download QR + release sha256 + closed local fallback", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: skinInit("final-mock", "dark"),
+      routeHandlers: fixtureRoutes({
+        apkAvailable: true,
+        githubRelease: {
+          available: true,
+          version: "0.4.1-beta.1",
+          url: GH_APK_URL,
+          sha256: GH_APK_SHA,
+          qrSvg: FAKE_QR("gh-dl"),
+        },
+      }),
+      defaultTimeout: 10_000,
+    });
+
+    await openPairModal(page);
+    await page.getByTestId("android-github-release").waitFor();
+
+    // GitHub link is clean (no code/token/host/IP query or fragment) and carries only the release hash.
+    const ghHref = await page.getByTestId("download-android-github").getAttribute("href");
+    assert.equal(ghHref, GH_APK_URL);
+    assert.equal(new URL(ghHref).search, "");
+    assert.equal(new URL(ghHref).hash, "");
+    assert.match(await page.getByTestId("android-github-sha256").innerText(), new RegExp(GH_APK_SHA_SHORT));
+    assert.doesNotMatch(await page.getByTestId("android-github-sha256").innerText(), new RegExp(APK_SHA_SHORT));
+
+    // Download QR is clearly labeled and distinct from the pairing QR.
+    assert.match(await page.getByTestId("android-github-qr-caption").innerText(), /Download app only \(not pairing\)/i);
+    assert.equal(await page.getByTestId("android-github-qr").locator('[data-fixture-qr="gh-dl"]').count(), 1);
+    assert.equal(await page.locator('.pair-phone-qr [data-fixture-qr="ip"]').count(), 1);
+
+    // Android "Allow from this source" step is visible.
+    assert.match(await page.getByTestId("pair-unknown-sources").innerText(), /Allow from this source/i);
+
+    // Local copy is folded behind the GitHub release and opens cleanly on click.
+    const localFallback = page.getByTestId("android-local-fallback");
+    assert.equal(await localFallback.evaluate((el) => el.open), false);
+    await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
+    await shot(page.locator(".pair-modal-dialog"), "final-mock-1440-github-release");
+
+    await page.getByTestId("android-local-fallback-toggle").click();
+    assert.equal(await localFallback.evaluate((el) => el.open), true);
+    assert.equal(await page.getByTestId("download-android-apk").getAttribute("href"), `https://${MESH_IP}:4180/VibeSquad.apk`);
+    assert.match(await page.getByTestId("android-apk-sha256").innerText(), new RegExp(APK_SHA_SHORT));
   });
 });
