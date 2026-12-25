@@ -70,6 +70,8 @@ Autoload: `VSPlaytest` (only in the editor or `vs_playtest` builds; otherwise `V
   - `get_seed() -> String`, goes into `telemetry.seed`
   - `get_build_hash() -> String`; the default is `ProjectSettings application/config/version`
   - `describe_node(node: Node) -> String`; the default is `node.get_path()`, goes into `telemetry.cursorNode`
+  - `describe_node_at(node: Node, point: Vector2) -> String`; called instead of `describe_node` when a capture has a click point. `point` is the same root-viewport position passed to `Picker.pick` and sent as `telemetry.clickedPoint`. Defaults to `describe_node(node)`
+  - `open_review_view(view: String) -> bool`; opens an in-shell review screen named by `reach.view` without changing the current scene (may be a coroutine). Defaults to `false`
   - `get_cheats() -> Array[Dictionary]`, each `{id, label, args?: Array}`
   - `run_cheat(id: String, args: Array) -> Variant`
 - Project settings: `vs_playtest/team_id` (required), `vs_playtest/server_url`, `vs_playtest/adapter_dir`, `vs_playtest/hotkey_dock` (default F4), `vs_playtest/hotkey_bug` (default F3), `vs_playtest/device_token_path`, `vs_playtest/ca_cert_path` (both below).
@@ -100,15 +102,43 @@ func run_cheat(id: String, args: Array) -> Variant:
 
 Register it with the guarded `load()` shown under Game adapter.
 
+Optional click-point override (for Controls that draw multiple things in one node):
+
+```gdscript
+func describe_node_at(node: Node, point: Vector2) -> String:
+	if node is Control and node.has_method("item_at_local"):
+		var local_pt: Vector2 = node.get_global_transform_with_canvas().affine_inverse() * point
+		var item: String = str(node.call("item_at_local", local_pt))
+		if not item.is_empty():
+			return "%s (%s)" % [node.name, item]
+	return describe_node(node)
+```
+
+Optional in-shell review view override (keeps a permanent shell mounted instead of reloading a scene):
+
+```gdscript
+func open_review_view(view: String) -> bool:
+	var tree := Engine.get_main_loop() as SceneTree
+	var shell := tree.current_scene if tree != null else null
+	if shell == null or not shell.has_method("open_section"):
+		return false
+	await shell.open_section(view) # may be synchronous or a coroutine
+	return true
+```
+
 ## Encounters API
 
-Override `get_encounters() -> Array[Dictionary]` to describe repeatable review checkpoints. It defaults to `[]`. In Godot, each record includes a stable `id` matching `^[a-z0-9_-]+$`, a human-readable `label`, and `reach` with a scene path and optional `cheat` (`id` and optional `args` array) and `seed`. Add optional `fixtures` for initial state and `covers` for the list of object or library refs exercised. `VSPlaytest.encounters()` filters invalid headers and returns JSON-safe records.
+Override `get_encounters() -> Array[Dictionary]` to describe repeatable review checkpoints. It defaults to `[]`. In Godot, each record includes a stable `id` matching `^[a-z0-9_-]+$`, a human-readable `label`, and `reach` with either `scene` or `view` (exactly one; both or neither is invalid), plus optional `cheat` (`id` and optional `args` array) and `seed`. Add optional `fixtures` for initial state and `covers` for the list of object or library refs exercised. `VSPlaytest.encounters()` filters invalid headers and returns JSON-safe records.
 
 Non-game workflows use the same record shape through the bridge. Give `reach` a `route` and optional setup `command` and `seed`. Use `fixtures` for input file, database snapshot, or JSON payload refs. Optional `outputs` can hold `screenshot` and `json` artifact refs for comparison.
 
 ### Review a running build
 
-Open **F4 → Review**. Use **↑/↓** or **K/J** to select an encounter. **Enter** or **Space** loads its `res://` scene afresh. Once the scene is ready, the addon calls `apply_review_seed(value: String) -> bool` for a supplied seed, then runs the optional cheat. The default seed hook checks `get_seed()`. Override it to set a mutable seed and return true on success. The pane shows library refs from `covers` as text only.
+Open **F4 → Review**. Use **↑/↓** or **K/J** to select an encounter. **Enter** or **Space** prepares it:
+- For `reach.scene`, the addon loads its `res://` scene afresh and waits for `scene_changed`.
+- For `reach.view`, the addon keeps the current scene mounted and awaits `open_review_view(view: String) -> bool`. Returning `false` shows `"This game could not open that screen."`
+
+Once ready, the addon calls `apply_review_seed(value: String) -> bool` for a supplied seed, then runs the optional cheat. The default seed hook checks `get_seed()`. Override it to set a mutable seed and return true on success. The pane shows library refs from `covers` as text only.
 
 - **1 Keep**, **2 Prefer** and **3 Protect** submit `POST /__vibesquad/judgments` with `{teamId, objectRef: "encounter:<id>", versionId, kind}`. The dock shows `Saved jdg_…` on success. Row marks show the latest action in this running session.
 - **4 Flag** sends a text report with encounter context through `POST /__vibesquad/tester/report` using the current Note/Apply mode. Use F3 for a screenshot.
