@@ -1,13 +1,13 @@
 # Shared `node_modules` wipe repro (`idea-3753`, 12-25)
 
-Incident: on 2026-12-25 at 11:16:55 AM ET the shared `/home/brimblebean/projects/VibeSquad/node_modules` emptied for ~1 minute, then `server/deps-sync.mjs` (`ensureMainNodeModules`) refilled it at 11:17:59 AM ET. About 440 worktrees and `~/.vibesquad/runtime/node_modules` symlink to that folder.
+Incident: on 2026-12-25 at 11:16:55 AM ET the shared `~/projects/VibeSquad/node_modules` emptied for ~1 minute, then `server/deps-sync.mjs` (`ensureMainNodeModules`) refilled it at 11:17:59 AM ET. About 440 worktrees and `~/.vibesquad/runtime/node_modules` symlink to that folder.
 
 ## Environment
 - Node: `v22.23.5`
 - npm: `10.9.9`
 - pnpm: `12.26.0`
 - yarn: not installed on this host
-- Repro root (throwaway fixtures only, never touching the live folder or `~/.vibesquad/runtime`): `/home/brimblebean/.vibesquad/scratch/VibeSquad/bug-3753-npm-ci-repro`
+- Repro root (throwaway fixtures only, never touching the live folder or `~/.vibesquad/runtime`): `~/.vibesquad/scratch/VibeSquad/bug-3753-npm-ci-repro`
 
 Each fixture creates `main/node_modules` with `MARKER.txt` and `fake-existing/package.json`, a `wt` with `package.json` (`local-dep: file:../local-pkg`) plus a matching `package-lock.json`, and `wt/node_modules -> main/node_modules`. Fixtures were rebuilt before each command. `main/node_modules` and the `wt/node_modules` symlink were sampled every 1 ms during `npm ci`.
 
@@ -49,5 +49,5 @@ By contrast, `server/deps-sync.mjs` (`merge` / `replaceEntry`) runs `npm ci` onl
 
 ## N3 — Should `~/.vibesquad/runtime/node_modules` have its own copy?
 
-**Yes (follow-up unit, no code change on this branch).** Today `server/runtime-dir.mjs:24` (`linkNodeModules`, called from `server/sync-runtime.mjs:657`) symlinks `~/.vibesquad/runtime/node_modules` straight to `/home/brimblebean/projects/VibeSquad/node_modules`, and `server/sync-runtime.mjs:1296` does the same for `--tip` build worktrees. Even with the N2 PATH shims in place, the shared folder can still be emptied or mutated by unshimmed callers (owner shell, scripts using `/usr/bin/npm`, `corepack`, or `node .../npm-cli.js`), Windows agents (where the POSIX shims are a no-op), `npm ci --dry-run` / `npm install --dry-run` (which wrote `.package-lock.json` in N1), or lockfile drift across worktrees (`server/sync-runtime.mjs:1300` already warns that another worktree can sync a different lock after releasing the dependency lock). The cost of giving the live runtime its own real `node_modules` is small: the folder is **147 MB** (232 GB free on `/`), and `server/deps-sync.mjs` (`ensureMainNodeModules`) already supports lockfile-stamped (`.vs-lock-sha256`), staged `npm ci` + atomic per-entry swap, so unchanged restarts skip the install entirely and only lockfile bumps pay the staged install/sync time. Giving `~/.vibesquad/runtime/node_modules` its own copy isolates the live server from all ~440 worktrees and any accidental install in main.
+**Yes (follow-up unit, no code change on this branch).** Today `server/runtime-dir.mjs:24` (`linkNodeModules`, called from `server/sync-runtime.mjs:657`) symlinks `~/.vibesquad/runtime/node_modules` straight to `~/projects/VibeSquad/node_modules`, and `server/sync-runtime.mjs:1296` does the same for `--tip` build worktrees. Even with the N2 PATH shims in place, the shared folder can still be emptied or mutated by unshimmed callers (owner shell, scripts using `/usr/bin/npm`, `corepack`, or `node .../npm-cli.js`), Windows agents (where the POSIX shims are a no-op), `npm ci --dry-run` / `npm install --dry-run` (which wrote `.package-lock.json` in N1), or lockfile drift across worktrees (`server/sync-runtime.mjs:1300` already warns that another worktree can sync a different lock after releasing the dependency lock). The cost of giving the live runtime its own real `node_modules` is small: the folder is **147 MB** (232 GB free on `/`), and `server/deps-sync.mjs` (`ensureMainNodeModules`) already supports lockfile-stamped (`.vs-lock-sha256`), staged `npm ci` + atomic per-entry swap, so unchanged restarts skip the install entirely and only lockfile bumps pay the staged install/sync time. Giving `~/.vibesquad/runtime/node_modules` its own copy isolates the live server from all ~440 worktrees and any accidental install in main.
 

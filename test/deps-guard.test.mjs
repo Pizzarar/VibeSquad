@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { agentEnv } from '../runner/runner.mjs';
-import { depsArgvRefusal, findLinkedNodeModules, parseDepsArgv } from '../runner/deps-guard.mjs';
+import { depsArgvRefusal, depsRefusalText, findLinkedNodeModules, parseDepsArgv } from '../runner/deps-guard.mjs';
 import { GIT_SHIM_DIR, isGitShimDir, isSourceShimDir, SOURCE_SHIM_DIR } from '../runner/git-guard.mjs';
 
 const posix = process.platform !== 'win32';
@@ -246,4 +246,139 @@ test('PATH shims refuse linked installs and allow safe calls for workers and lea
     assert.equal(run('npm', ['ci'], f.real, brokenEnv).status, 77, `${label} fail-closed failed`);
     assert.equal(readLog(), '');
   }
+});
+
+test('M1: findLinkedNodeModules follows npm project-root and workspace rules', { skip: !posix }, () => {
+  const f = makeLayout('unit-m1');
+  // Non-workspace subpackage (like server/): own package.json, no root workspaces -> allowed when server/node_modules missing.
+  writeFileSync(path.join(f.linked, 'package.json'), JSON.stringify({ name: 'root' }));
+  const serverDir = path.join(f.linked, 'server');
+  const serverSrc = path.join(serverDir, 'src');
+  mkdirSync(serverSrc, { recursive: true });
+  writeFileSync(path.join(serverDir, 'package.json'), JSON.stringify({ name: 'server' }));
+  assert.equal(findLinkedNodeModules(serverDir), null);
+  assert.equal(findLinkedNodeModules(serverSrc), null);
+  assert.equal(depsArgvRefusal('npm', ['ci'], { cwd: serverDir }), null);
+  // Still refused if the subpackage's own node_modules is a symlink.
+  symlinkSync(f.mainNm, path.join(serverDir, 'node_modules'), 'dir');
+  const srvWhy = depsArgvRefusal('npm', ['ci'], { cwd: serverDir });
+  assert.ok(srvWhy, 'expected refusal when server/node_modules is symlinked');
+  assert.ok(srvWhy.includes(f.mainNm), srvWhy);
+  rmSync(path.join(serverDir, 'node_modules'));
+
+  // Workspace member (array form): counts as workspace root and refuses root's linked node_modules.
+  writeFileSync(path.join(f.linked, 'package.json'), JSON.stringify({ name: 'root', workspaces: ['packages/*', '!packages/isolated'] }));
+  const wsMember = path.join(f.linked, 'packages', 'app');
+  const wsMemberSrc = path.join(wsMember, 'src');
+  const wsIsolated = path.join(f.linked, 'packages', 'isolated');
+  mkdirSync(wsMemberSrc, { recursive: true });
+  mkdirSync(wsIsolated, { recursive: true });
+  writeFileSync(path.join(wsMember, 'package.json'), JSON.stringify({ name: 'app' }));
+  writeFileSync(path.join(wsIsolated, 'package.json'), JSON.stringify({ name: 'isolated' }));
+
+  const wsWhy = depsArgvRefusal('npm', ['ci'], { cwd: wsMember });
+  assert.ok(wsWhy, 'expected refusal for workspace member');
+  assert.ok(wsWhy.includes(f.mainNm), wsWhy);
+  assert.ok(wsWhy.includes(path.join(f.linked, 'node_modules')), wsWhy);
+  assert.ok(depsArgvRefusal('npm', ['ci'], { cwd: wsMemberSrc }), 'expected refusal from nested dir inside workspace member');
+  // Negated pattern excludes isolated package.
+  assert.equal(depsArgvRefusal('npm', ['ci'], { cwd: wsIsolated }), null);
+
+  // Workspace member (object { packages } form).
+  writeFileSync(path.join(f.linked, 'package.json'), JSON.stringify({ name: 'root', workspaces: { packages: ['packages/**'] } }));
+  const wsObjWhy = depsArgvRefusal('npm', ['ci'], { cwd: wsMember });
+  assert.ok(wsObjWhy, 'expected refusal for object workspaces.packages form');
+  assert.ok(wsObjWhy.includes(f.mainNm), wsObjWhy);
+
+  // Malformed root package.json does not throw.
+  writeFileSync(path.join(f.linked, 'package.json'), '{not-json');
+  assert.equal(depsArgvRefusal('npm', ['ci'], { cwd: wsMember }), null);
+});
+
+test('M2: per-tool VALUE_FLAGS prevent pnpm -w and npm value flags from bypassing the guard', { skip: !posix }, () => {
+  const f = makeLayout('unit-m2');
+  assert.equal(parseDepsArgv('pnpm', ['-w', 'install']).sub, 'install');
+  assert.equal(parseDepsArgv('pnpm', ['-w', 'add', 'x']).sub, 'add');
+  assert.equal(parseDepsArgv('yarn', ['-w', 'install']).sub, 'install');
+  assert.equal(parseDepsArgv('npm', ['--omit', 'dev', 'ci']).sub, 'ci');
+  assert.equal(parseDepsArgv('npm', ['--include', 'optional', 'ci']).sub, 'ci');
+  assert.equal(parseDepsArgv('npm', ['--color', 'ci']).sub, 'ci');
+  assert.equal(parseDepsArgv('npm', ['--color', 'always', 'ci']).sub, 'ci');
+  assert.equal(parseDepsArgv('npm', ['-c', 'echo hi', 'ci']).sub, 'ci');
+  assert.equal(parseDepsArgv('npm', ['-w', 'pkg-a', 'ci']).sub, 'ci');
+
+  const mustRefuse = [
+    ['pnpm', ['-w', 'install']],
+    ['pnpm', ['-w', 'add', 'x']],
+    ['pnpm', ['--filter', 'app', 'install']],
+    ['yarn', ['-w', 'install']],
+    ['npm', ['--omit', 'dev', 'ci']],
+    ['npm', ['--include', 'optional', 'ci']],
+    ['npm', ['--install-strategy', 'hoisted', 'ci']],
+    ['npm', ['--lockfile-version', '3', 'ci']],
+    ['npm', ['--audit-level', 'high', 'audit', '--fix']],
+    ['npm', ['--before', '2026-01-01', 'install']],
+    ['npm', ['--script-shell', '/bin/sh', 'ci']],
+    ['npm', ['--fetch-timeout', '5000', 'ci']],
+    ['npm', ['--browser', 'firefox', 'ci']],
+    ['npm', ['--color', 'always', 'ci']],
+    ['npm', ['--color', 'ci']],
+    ['npm', ['-c', 'foo', 'ci']],
+    ['npm', ['-w', 'pkg-a', 'ci']],
+    ['npm', ['-L', 'project', 'ci']],
+    ['npm', ['--reg', 'https://registry.example', 'ci']],
+    ['npm', ['--enjoy-by', '2026-01-01', 'ci']],
+  ];
+  for (const [cmd, args] of mustRefuse) {
+    assert.ok(depsArgvRefusal(cmd, args, { cwd: f.linked, env: {} }), `expected refusal for ${cmd} ${args.join(' ')}`);
+  }
+});
+
+test('L3: suggested rm uses -- when the relative link path starts with -', { skip: !posix }, () => {
+  const f = makeLayout('unit-l3');
+  const dashWt = path.join(f.base, '-wt');
+  mkdirSync(dashWt, { recursive: true });
+  writeFileSync(path.join(dashWt, '.git'), 'gitdir: ../main/.git/worktrees/-wt\n');
+  const dashNm = path.join(dashWt, 'node_modules');
+  symlinkSync(f.mainNm, dashNm, 'dir');
+
+  const why = depsArgvRefusal('npm', ['--prefix', '-wt', 'ci'], { cwd: f.base, env: {} });
+  assert.ok(why, 'expected refusal for --prefix -wt');
+  assert.match(why, /rm -- -wt\/node_modules &&/, `expected rm -- for leading dash path: ${why}`);
+
+  const direct = depsRefusalText('npm', ['ci'], { nmPath: dashNm, target: f.mainNm }, f.base);
+  assert.match(direct, /rm -- -wt\/node_modules &&/, direct);
+});
+
+test('L1: npm honours npm_config_global and npm_config_location, while npm_config_prefix stays global-only', { skip: !posix }, () => {
+  const f = makeLayout('unit-l1');
+  // npm_config_global=true (case-insensitive) allows global installs.
+  assert.equal(depsArgvRefusal('npm', ['ci'], { cwd: f.linked, env: { npm_config_global: 'true' } }), null);
+  assert.equal(depsArgvRefusal('npm', ['ci'], { cwd: f.linked, env: { NPM_CONFIG_GLOBAL: 'true' } }), null);
+  // CLI overrides env global=true -> still refused.
+  assert.ok(depsArgvRefusal('npm', ['--no-global', 'ci'], { cwd: f.linked, env: { npm_config_global: 'true' } }));
+  assert.ok(depsArgvRefusal('npm', ['--local', 'ci'], { cwd: f.linked, env: { npm_config_global: 'true' } }));
+  assert.ok(depsArgvRefusal('npm', ['--global=false', 'ci'], { cwd: f.linked, env: { npm_config_global: 'true' } }));
+  // CLI -g overrides env global=false.
+  assert.equal(depsArgvRefusal('npm', ['-g', 'install', 'pkg'], { cwd: f.linked, env: { npm_config_global: 'false' } }), null);
+  // Ambiguous/non-true env values fail closed.
+  for (const val of ['false', '0', 'no', 'yes']) {
+    assert.ok(depsArgvRefusal('npm', ['ci'], { cwd: f.linked, env: { npm_config_global: val } }), `expected refusal for npm_config_global=${val}`);
+  }
+
+  // npm_config_location=global allows; CLI --location/-L overrides.
+  assert.equal(depsArgvRefusal('npm', ['ci'], { cwd: f.linked, env: { npm_config_location: 'global' } }), null);
+  assert.ok(depsArgvRefusal('npm', ['--location=project', 'ci'], { cwd: f.linked, env: { npm_config_location: 'global' } }));
+  assert.ok(depsArgvRefusal('npm', ['-L', 'project', 'ci'], { cwd: f.linked, env: { npm_config_location: 'global' } }));
+  assert.ok(depsArgvRefusal('npm', ['-Lproject', 'ci'], { cwd: f.linked, env: { npm_config_location: 'global' } }));
+  // Match npm 10.9.9: --local does not clear location=global, and --location=project does not clear global=true.
+  assert.equal(depsArgvRefusal('npm', ['--local', 'ci'], { cwd: f.linked, env: { npm_config_location: 'global' } }), null);
+  assert.equal(depsArgvRefusal('npm', ['--location=project', 'ci'], { cwd: f.linked, env: { npm_config_global: 'true' } }), null);
+
+  // npm_config_prefix sets globalPrefix only, never localPrefix: must still refuse in linked worktree.
+  assert.ok(depsArgvRefusal('npm', ['ci'], { cwd: f.linked, env: { npm_config_prefix: f.real } }));
+
+  // pnpm and yarn ignore npm_config_global.
+  assert.ok(depsArgvRefusal('pnpm', ['install'], { cwd: f.linked, env: { npm_config_global: 'true' } }));
+  assert.ok(depsArgvRefusal('yarn', ['install'], { cwd: f.linked, env: { npm_config_global: 'true' } }));
 });
