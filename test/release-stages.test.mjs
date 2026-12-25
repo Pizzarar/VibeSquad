@@ -361,6 +361,42 @@ describe("stage", () => {
     assert.match(lock, /name = "other"\nversion = "1\.0\.0"/);
   });
 
+  test("--stage-only --version 0.5.0 on a tree already at 0.5.0 is a version no-op (no bump, no commit, no error)", () => {
+    const root = makeRoot({ version: "0.5.0" });
+    writeFileSync(join(root, "src-tauri", "tauri.android.conf.json"), JSON.stringify({ version: "0.5.0" }, null, 2) + "\n");
+    // Normalize initial files to syncVersionFiles formatting to mirror a committed 0.5.0 bump.
+    syncVersionFiles(root, "0.5.0");
+    const versionFiles = [
+      "package.json",
+      "src-tauri/tauri.conf.json",
+      "src-tauri/tauri.android.conf.json",
+      "src-tauri/Cargo.toml",
+      "src-tauri/Cargo.lock",
+    ];
+    const before = Object.fromEntries(versionFiles.map((rel) => [rel, readFileSync(join(root, rel), "utf8")]));
+    const { exec, calls } = fakeExec();
+    const logs = [];
+    const res = runRelease(["--channel", "stable", "--stage-only", "--version", "0.5.0", "--no-authenticode"], {
+      rootDir: root,
+      exec,
+      env: { TAURI_SIGNING_PRIVATE_KEY: "k" },
+      log: (m) => logs.push(m),
+      resolveTauriCli: () => "t.js",
+      readSecret: noStore,
+    });
+    assert.equal(res.version, "0.5.0");
+    assert.equal(res.channel, "stable");
+    for (const rel of versionFiles) {
+      assert.equal(readFileSync(join(root, rel), "utf8"), before[rel], `${rel} changed`);
+    }
+    assert.ok(logs.some((m) => m.includes("Setting version 0.5.0 -> 0.5.0")));
+    assert.ok(!calls.some((c) => c[0] === "git" && c[1] === "commit"));
+    assert.ok(!calls.some((c) => c[0] === "git" && c[1] === "tag"));
+    assert.ok(!calls.some((c) => c[0] === "git" && c[1] === "push"));
+    assert.ok(!calls.some((c) => c[0] === "gh"));
+    assert.equal(existsSync(join(root, "docs", "releases", "vibesquad-0.5.0.md")), false);
+  });
+
   test("stage bumps files and writes a record, with no build or gh calls", () => {
     const root = makeRoot();
     const { exec, calls } = fakeExec();
