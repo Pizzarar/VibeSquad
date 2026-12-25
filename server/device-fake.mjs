@@ -157,7 +157,7 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
   const ownedEmulators = new Set();
   const bootCalls = [];
   const stopCalls = [];
-  let liveDevices = devices.map((d) => ({ ...d, serial: d.id }));
+  let liveDevices = devices.map((d) => ({ ...d, serial: d.serial || d.id }));
   let nextEmuSeq = 1;
   const events = new EventEmitter();
   const fail = { remove: 0, stop: 0 };
@@ -350,9 +350,9 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
   });
   const host = {
     kind: "fake", targetKey, controlLog, installLog, shellLog, bootCalls, stopCalls, servers, forwards, leases, ownedEmulators, events, fail, deployFail, calls, practice,
-    setDevices(next) { liveDevices = next.map((d) => ({ ...d, serial: d.id })); },
+    setDevices(next) { liveDevices = next.map((d) => ({ ...d, serial: d.serial || d.id })); },
     removeDevice(id) { liveDevices = liveDevices.filter((d) => d.id !== id); },
-    async listDevices() { return liveDevices.map((d) => ({ ...d, serial: d.id })); },
+    async listDevices() { return liveDevices.map((d) => ({ ...d, serial: d.serial || d.id })); },
     deviceKey(id, { home: callHome } = {}) {
       const dev = liveDevices.find((d) => d.id === id);
       if (!dev) throw new FakeHostError("UNKNOWN_DEVICE", "unknown device id");

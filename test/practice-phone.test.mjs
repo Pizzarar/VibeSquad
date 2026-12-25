@@ -2,8 +2,11 @@
 // Fake host only: never touches mediapp, adb, or a real emulator.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, test } from "node:test";
 import { createFakeDeviceHost } from "../server/device-fake.mjs";
 import { DEVICE_PREFIX, WS_PROTOCOL, createDeviceRoutes, defaultAuth } from "../server/device-routes.mjs";
@@ -934,4 +937,44 @@ test("L3: closeAll() runs deploy/streams/emulator stop in parallel under one dea
   assert.ok(emuDone.at <= hostStart.at, `emulator stop (${emuDone.at}ms) must finish before host.shutdown() (${hostStart.at}ms)`);
   assert.ok(Number.isFinite(shutdownOpts?.timeoutMs) && shutdownOpts.timeoutMs <= capMs, `host.shutdown must receive remaining budget, got ${JSON.stringify(shutdownOpts)}`);
   assert.ok(results.some((r) => r.ok === false), `unconfirmed/timed-out shutdown steps must be reported, got ${JSON.stringify(results)}`);
+});
+
+test("fake device host keeps caller serial for deviceKey across init, setDevices, and listDevices (idea-3720)", async () => {
+  const home = mkdtempSync(join(tmpdir(), "vs-fake-key-"));
+  try {
+    const hostA = createFakeDeviceHost({
+      home,
+      devices: [
+        { id: "dev_fakea01", serial: "SER-SAME-1", state: "device", kind: "emulator" },
+        { id: "dev_fakenoserial01", state: "device", kind: "emulator" },
+      ],
+    });
+    const hostB = createFakeDeviceHost({
+      home,
+      devices: [
+        { id: "dev_fakeb01", serial: "SER-SAME-1", state: "device", kind: "emulator" },
+        { id: "dev_fakediff01", serial: "SER-DIFF-2", state: "device", kind: "emulator" },
+      ],
+    });
+
+    assert.equal(hostA.deviceKey("dev_fakea01"), hostB.deviceKey("dev_fakeb01"));
+    assert.notEqual(hostA.deviceKey("dev_fakea01"), hostB.deviceKey("dev_fakediff01"));
+    const listA = await hostA.listDevices();
+    assert.equal(listA.find((d) => d.id === "dev_fakea01").serial, "SER-SAME-1");
+    assert.equal(listA.find((d) => d.id === "dev_fakenoserial01").serial, "dev_fakenoserial01");
+
+    hostA.setDevices([
+      { id: "dev_fakea02", serial: "SER-SAME-3", state: "device", kind: "emulator" },
+      { id: "dev_fakea03", state: "device", kind: "emulator" },
+    ]);
+    hostB.setDevices([
+      { id: "dev_fakeb02", serial: "SER-SAME-3", state: "device", kind: "emulator" },
+      { id: "dev_fakeb03", serial: "SER-DIFF-4", state: "device", kind: "emulator" },
+    ]);
+    assert.equal(hostA.deviceKey("dev_fakea02"), hostB.deviceKey("dev_fakeb02"));
+    assert.notEqual(hostA.deviceKey("dev_fakea02"), hostB.deviceKey("dev_fakeb03"));
+    assert.equal((await hostA.listDevices()).find((d) => d.id === "dev_fakea03").serial, "dev_fakea03");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
