@@ -127,24 +127,31 @@ test("idea-3574 (c): phone worker link while /api/teams is pending shows neutral
   });
 });
 
-test("idea-3574 (c): once teams load, a missing worker shows gone message; when /api/teams fails, never claim gone", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3574 (c)/idea-3612: once teams load, a missing worker in a known project opens Overlord with finished note; when /api/teams fails, never claim gone", { skip, timeout: 60_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    // Loaded & genuinely missing worker -> present gone message.
+    // Loaded & genuinely missing worker in a known project -> Overlord chat with finished note (idea-3612), no raw id, stale agent param cleared.
     const { page: p1 } = await openPage({
       routeHandlers: baseRoutes((r) => r.fulfill({ json: TEAMS_REGISTRY })),
       url: `${baseUrl}/?team=vibesquad&agent=rn-ghost`,
       contextOptions: { viewport: { width: 390, height: 844 } },
       initScript: initScript(AGENTS),
     });
-    const empty1 = p1.getByTestId("phone-empty");
-    await empty1.waitFor({ timeout: 10_000 });
-    assert.match(await empty1.innerText(), /That worker isn't running anymore\./);
-    assert.match(await empty1.innerText(), /Tap Back to pick another\./, "gone state must point to existing Back button");
-    assert.match(await p1.getByTestId("phone-worker-head").innerText(), /Worker not found/, "gone worker title replaces raw id");
-    assert.ok(!(await p1.getByTestId("phone-worker-head").innerText()).includes("rn-ghost"), "gone worker title hides raw id");
+    const note1 = p1.getByTestId("phone-worker-finished-note");
+    await note1.waitFor({ timeout: 10_000 });
+    assert.equal(await note1.getAttribute("role"), "status");
+    assert.match(await note1.innerText(), /That worker has finished\. Showing Overlord\./);
+    assert.equal(await note1.getByRole("button", { name: "Dismiss" }).count(), 1, "finished note must be dismissible");
+    assert.match(await p1.getByTestId("phone-squad-pill").innerText(), /VibeSquad/);
+    assert.equal(await p1.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
+    assert.equal(await p1.locator(".drawer-shell").isVisible(), true, "Overlord chat must be visible as the landing screen");
+    assert.equal(await p1.getByTestId("phone-worker-head").count(), 0);
+    assert.equal(await p1.getByTestId("phone-empty").count(), 0);
+    assert.equal(await p1.getByText("That worker isn't running anymore.").count(), 0);
+    assert.ok(!(await p1.locator("body").innerText()).includes("rn-ghost"), "gone worker view must hide raw id");
+    assert.equal(new URL(p1.url()).search, "?team=vibesquad", "gone worker redirect must clear stale agent param");
     await p1.close();
 
-    // Failed /api/teams -> must NOT claim worker is gone; shows error + Retry + visible non-green health dot.
+    // Failed /api/teams -> must NOT claim worker is gone or finished; shows error + Retry + visible non-green health dot.
     const { page: p2 } = await openPage({
       routeHandlers: baseRoutes((r) => r.fulfill({ status: 500, json: { error: "boom" } })),
       url: `${baseUrl}/?team=vibesquad&agent=rn-w1`,
@@ -158,13 +165,16 @@ test("idea-3574 (c): once teams load, a missing worker shows gone message; when 
       dotIsOk: !!document.querySelector('[data-testid="phone-health-dot"]')?.classList.contains("ok"),
       pillText: document.querySelector('[data-testid="phone-squad-pill"]')?.textContent?.trim() ?? "",
       workerHeadText: document.querySelector('[data-testid="phone-worker-head"]')?.textContent?.trim() ?? "",
+      finishedNoteExists: !!document.querySelector('[data-testid="phone-worker-finished-note"]'),
       bodyText: document.body.innerText,
     }));
     assert.equal(failed.dotExists, true, "health dot must remain visible when /api/teams fails");
     assert.equal(failed.dotIsOk, false, "no live dot when /api/teams fails");
     assert.equal(failed.pillText, "Can't reach projects", `header pill shows error (got ${JSON.stringify(failed.pillText)})`);
     assert.ok(!failed.workerHeadText.includes("rn-w1"), `no raw id when /api/teams fails (got ${JSON.stringify(failed.workerHeadText)})`);
+    assert.equal(failed.finishedNoteExists, false, "must not show finished-worker note when /api/teams fails");
     assert.ok(!failed.bodyText.includes("That worker isn't running anymore."), "must not claim worker is gone when /api/teams fails");
+    assert.ok(!failed.bodyText.includes("That worker has finished."), "must not claim worker has finished when /api/teams fails");
     assert.ok(failed.bodyText.includes("Couldn't load your projects. Check the connection, then Retry."), `must show teams error message (got ${JSON.stringify(failed.bodyText)})`);
     await p2.close();
   });
