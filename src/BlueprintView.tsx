@@ -11,12 +11,22 @@ import {
   type RewireAction, type RewireSource, type RewireState,
 } from "./blueprintRewire";
 import { nameList, nameScreens, nodeName, readableLabel, screenLinks, type ScreenLink } from "./blueprintScreens";
+import {
+  loadBlueprintSelection, mergeWireframeScreens, openScreenTitle, resolveOpenScreen, saveBlueprintSelection,
+  type BlueprintOpenResolution, type BlueprintOpenTarget, type BlueprintStationRef, type WireframeScreenRef,
+} from "./blueprintOpen";
+import { openDecideAt } from "./decideLink";
 import { DEMO } from "./demoFlag";
+import { listUiPackScreens } from "./mockApi";
+import { openAgent } from "./panes";
 import { ProjectTabs } from "./ProjectTabs";
 import { useSkin } from "./useSkin";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
+import { getStations } from "./stations";
+import { stationTabs } from "./stations/catalog";
 import { useStorybookPresent } from "./StorybookView";
 import { vsListProjectMedia } from "./vsFiles";
+import { loadLiveCaptures, madeScreenIds } from "./wireframeStationLogic";
 import type { TeamView } from "./teams";
 import "./blueprint.css";
 
@@ -108,7 +118,7 @@ const plainIssue: Record<BlueprintIssue["kind"], readonly [string, string]> = {
 
 type Selection = { kind: "node" | "edge"; id: string };
 
-function BlueprintInspector({ node, edge, index, select, close, actions, composer, wireControl, mockMode, summaryText, showDetails, onToggleDetails, onChangeThis, canChange, onWire, links = [], partial, note }: {
+function BlueprintInspector({ node, edge, index, select, close, actions, composer, wireControl, mockMode, summaryText, showDetails, onToggleDetails, onChangeThis, canChange, openScreen, onOpenScreen, onWire, links = [], partial, note }: {
   node?: BlueprintNode;
   edge?: BlueprintEdge;
   index: ReturnType<typeof indexBlueprint>;
@@ -123,6 +133,8 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
   onToggleDetails?: () => void;
   onChangeThis?: () => void;
   canChange?: boolean;
+  openScreen?: BlueprintOpenResolution;
+  onOpenScreen?: () => void;
   onWire?: (control: BlueprintNode) => void;
   links?: readonly ScreenLink[];
   /** The scan stopped early, so a screen without a problem has not been cleared. */
@@ -211,7 +223,11 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
               {canChange && onChangeThis && (
                 <button type="button" className="mock-b1" onClick={onChangeThis}>Change this</button>
               )}
-              {node?.kind === "screen" && <button type="button" className="mock-t" disabled title="Coming soon">Open screen <small>Coming soon</small></button>}
+              {node?.kind === "screen" && openScreen && (
+                openScreen.ok
+                  ? <button type="button" className="mock-t" title={openScreenTitle(openScreen.target)} onClick={onOpenScreen}>Open screen</button>
+                  : <button type="button" className="mock-t" disabled title={openScreen.reason}>Open screen <small>{openScreen.reason}</small></button>
+              )}
               <button type="button" className="mock-t" aria-expanded={Boolean(showDetails)} onClick={onToggleDetails}>
                 {showDetails ? "Hide details" : "Details"}
               </button>
@@ -435,6 +451,8 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
+  const [uiPackScreens, setUiPackScreens] = useState<WireframeScreenRef[]>([]);
+  const [wfLoading, setWfLoading] = useState(false);
   const cwd = useRef<string | undefined>(undefined);
   const [health, setHealth] = useState<HealthFilter>("all");
   const [search, setSearch] = useState("");
@@ -505,6 +523,44 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     void load();
     return () => abort.abort();
   }, [projectId, attempt]);
+
+  useEffect(() => {
+    if (!skinOn) return;
+    let cancelled = false;
+    setUiPackScreens([]);
+    setWfLoading(true);
+    listUiPackScreens(projectId)
+      .then((screens) => {
+        if (!cancelled) setUiPackScreens(screens.map((s) => ({ screenId: s.screenId, name: s.name })));
+      })
+      .catch(() => {
+        if (!cancelled) setUiPackScreens([]);
+      })
+      .finally(() => {
+        if (!cancelled) setWfLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [projectId, skinOn, attempt]);
+
+  const stations = useMemo<BlueprintStationRef[]>(() => {
+    const registered = new Map(getStations().map((s) => [s.id, s]));
+    const byId = new Map<string, BlueprintStationRef>();
+    for (const tab of stationTabs) {
+      const desc = registered.get(tab.id);
+      byId.set(tab.id, { id: tab.id, label: desc?.label ?? tab.label, hasBody: tab.id === "try" || Boolean(desc?.Body) });
+    }
+    for (const desc of registered.values()) {
+      if (!byId.has(desc.id)) byId.set(desc.id, { id: desc.id, label: desc.label, hasBody: Boolean(desc.Body) });
+    }
+    return [...byId.values()];
+  }, []);
+
+  const wireframeScreens = useMemo<WireframeScreenRef[]>(() => {
+    if (!skinOn) return [];
+    const captures = Object.entries(loadLiveCaptures(projectId)).map(([screenId, c]) => ({ screenId, name: c.name }));
+    const localIds = madeScreenIds(projectId).map((screenId) => ({ screenId }));
+    return mergeWireframeScreens(uiPackScreens, captures, localIds);
+  }, [projectId, skinOn, uiPackScreens, attempt]);
 
   // An effect event keeps one listener attached: another Esc handler can re-render this view mid-event, and a re-added listener misses that key.
   const onEscape = useEffectEvent((event: KeyboardEvent) => {
@@ -628,6 +684,12 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   }, [data.nodes, graph, index]);
   useLayoutEffect(() => {
     if (!skinOn || !graph || pickingTarget || autoSelectedFor.current === projectId) return;
+    const savedId = loadBlueprintSelection(projectId);
+    if (savedId && layout.placements.has(savedId)) {
+      autoSelectedFor.current = projectId;
+      setSelected({ kind: "node", id: savedId });
+      return;
+    }
     const screens = [...layout.placements.values()].map((p) => p.node);
     const firstIssue = screens.find((node) => nodeBadges(node, index.issues.get(node.id) ?? []).length > 0)
       ?? screens.find((node) => index.controls.get(node.id)?.some((control) => nodeBadges(control, index.issues.get(control.id) ?? []).length > 0))
@@ -682,10 +744,12 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const zoom = (factor: number) => moveCamera(zoomViewport(view, factor, { x: stage.width / 2, y: stage.height / 2 }, stage, layout));
   const closeInspector = () => {
     setSelected(undefined);
+    if (skinOn) saveBlueprintSelection(projectId, null);
     setInspector(false);
   };
   const select = (selection: Selection) => {
     setSelected(selection);
+    if (skinOn && selection.kind === "node") saveBlueprintSelection(projectId, selection.id);
     setInspector(true);
   };
   function jumpToNode(id: string) {
@@ -702,6 +766,45 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   }
   const selectedNode = selected?.kind === "node" ? index.nodes.get(selected.id) : undefined;
   const selectedEdge = selected?.kind === "edge" ? edges.find(({ edge }) => edge.id === selected.id)?.edge : undefined;
+  const resolveNodeOpen = (node: BlueprintNode) =>
+    resolveOpenScreen({ projectId, node, stations, wireframeScreens, wireframeLoading: wfLoading });
+  const selectedOpen = skinOn && selectedNode?.kind === "screen" ? resolveNodeOpen(selectedNode) : undefined;
+  function openScreenTarget(node: BlueprintNode, target: BlueprintOpenTarget) {
+    saveBlueprintSelection(projectId, node.id);
+    setSelected({ kind: "node", id: node.id });
+    const pushUrl = (viewName?: "decisions" | "home" | "return", agent?: string) => {
+      const params = new URLSearchParams(location.search);
+      for (const key of ["bp", "team", "agent", "view", "room", "decisionProject", "slot", "lane", "role", "tab"]) {
+        params.delete(key);
+      }
+      if (viewName) {
+        params.set("view", viewName);
+      } else if (agent) {
+        params.set("team", projectId);
+        params.set("agent", agent);
+      }
+      const query = params.toString();
+      history.pushState(null, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    };
+    if (!inMockFrame) {
+      if (target.kind === "station") pushUrl(undefined, `station:${target.stationId}`);
+      else if (target.kind === "wireframe") pushUrl(undefined, `wireframe:${target.screenId}`);
+      else if (target.kind === "decide") pushUrl("decisions");
+      else pushUrl(target.kind);
+      return;
+    }
+    if (target.kind === "station") {
+      // Same request the station tabs listen for (SHELL_OPEN_STATION_EVENT in ShellV2StationStrip).
+      window.dispatchEvent(new CustomEvent("vs:shell-open-station", { detail: { stationId: target.stationId } }));
+    } else if (target.kind === "wireframe") {
+      openAgent(`wireframe:${target.screenId}`);
+    } else if (target.kind === "decide") {
+      openDecideAt();
+    } else {
+      pushUrl(target.kind);
+    }
+  }
   function actionsFor(node?: BlueprintNode, edge?: BlueprintEdge): RewireAction[] {
     if (edge) return skinOn ? ["redirect", "change"] : ["redirect"];
     if (!node) return [];
@@ -994,6 +1097,19 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                       setCenter(node.id);
                     }
                   }}
+                  onDoubleClick={() => {
+                    if (!skinOn || rewire.step !== "off" || node.kind !== "screen") return;
+                    const resolved = resolveNodeOpen(node);
+                    if (resolved.ok) openScreenTarget(node, resolved.target);
+                  }}
+                  onKeyDown={(event) => {
+                    if (!skinOn || event.key !== "Enter" || rewire.step !== "off" || node.kind !== "screen") return;
+                    event.preventDefault();
+                    select({ kind: "node", id: node.id });
+                    const resolved = resolveNodeOpen(node);
+                    if (resolved.ok) openScreenTarget(node, resolved.target);
+                    else focusInspector.current = true;
+                  }}
                   onPointerEnter={() => setHovered({ kind: "node", id: node.id })}
                   onPointerLeave={() => setHovered(undefined)}
                   onFocus={(event) => {
@@ -1059,6 +1175,8 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
           onToggleDetails={() => setShowDetails((prev) => !prev)}
           onChangeThis={handleChangeThis}
           canChange={canChangeSelected}
+          openScreen={selectedOpen}
+          onOpenScreen={selectedNode && selectedOpen?.ok ? () => openScreenTarget(selectedNode, selectedOpen.target) : undefined}
           onWire={(control) => startRewire("wire", control)}
           links={simple.links}
           partial={graph?.truncated}

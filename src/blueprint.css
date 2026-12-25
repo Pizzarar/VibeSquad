@@ -680,9 +680,14 @@ html[data-skin="final-mock"] .bp-root .bp-mock-actions button.mock-t {
   font-weight: 600;
 }
 
-html[data-skin="final-mock"] .bp-root .bp-mock-actions button.mock-t:hover {
+html[data-skin="final-mock"] .bp-root .bp-mock-actions button.mock-t:hover:not(:disabled) {
   background: var(--violet);
   color: var(--mock-ink, #07040f);
+}
+
+html[data-skin="final-mock"][data-theme="light"] .bp-root .bp-mock-actions button.mock-t:hover:not(:disabled) {
+  background: var(--violet);
+  color: #2b1840;
 }
 
 html[data-skin="final-mock"] .bp-root .bp-mock-details {
@@ -783,6 +788,15 @@ html[data-skin="final-mock"][data-plain="1"] .bp-root .bp-mock-inspector {
 }
 
 @media (max-width: 620px) {
+  html[data-skin="final-mock"] .bp-root .bp-mock-toolbar {
+    height: auto;
+    flex-wrap: wrap;
+    padding: 4px 8px;
+  }
+  html[data-skin="final-mock"] .bp-root .bp-mock-toolbar > button.mock-t,
+  html[data-skin="final-mock"] .bp-root .bp-mock-tools > summary.mock-t {
+    flex: none;
+  }
   html[data-skin="final-mock"] .bp-root .bp-mock-inspector {
     flex: 0 1 40%;
     border-left: 0;

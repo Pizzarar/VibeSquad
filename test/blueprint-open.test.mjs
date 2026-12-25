@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  loadBlueprintSelection,
+  mergeWireframeScreens,
+  openScreenTitle,
+  resetBlueprintSelectionsForTest,
+  resolveOpenScreen,
+  saveBlueprintSelection,
+} from "../src/blueprintOpen.ts";
+import { nameScreens } from "../src/blueprintScreens.ts";
+
+const stations = [
+  { id: "try", label: "Try", hasBody: true },
+  { id: "timeline", label: "Timeline", hasBody: true },
+  { id: "storybook", label: "Storybook", hasBody: true },
+  { id: "blueprint", label: "Blueprint", hasBody: true },
+  { id: "darkroom", label: "Darkroom", hasBody: true },
+  { id: "gallery", label: "Gallery", hasBody: true },
+  { id: "wireframe", label: "Wireframe", hasBody: true },
+  { id: "conference", label: "Conference", hasBody: true },
+  { id: "release", label: "Release", hasBody: true },
+  { id: "usage", label: "Usage", hasBody: true },
+  { id: "playtest", label: "Playtest", hasBody: false },
+  { id: "phone", label: "Phone play", hasBody: true },
+  { id: "dials", label: "Dial Room", hasBody: false },
+  { id: "sound", label: "Soundboard", hasBody: false },
+  { id: "inbox", label: "Inbox", hasBody: true },
+  { id: "squad", label: "Squad", hasBody: true },
+];
+
+const screen = (id, label, extra = {}) => ({ id, kind: "screen", label, ...extra });
+
+test("VibeSquad's own built pages open directly in VibeSquad", () => {
+  const realGraph = nameScreens({
+    nodes: [
+      screen("h", "BoringHome"),
+      screen("d", "BoringDecisionDesk"),
+      screen("r", "BoringReturnView"),
+      screen("t", "ShellV2Timeline", { meta: { title: "Timeline" } }),
+      screen("dr", "DarkroomStationView", { meta: { title: "Darkroom" } }),
+      screen("conf", "SquadRooms", { meta: { title: "Conference" } }),
+      screen("try", "ShellV2TryPanel", { meta: { title: "Try" } }),
+      screen("bp", "BlueprintView", { meta: { title: "Blueprint" } }),
+      screen("chat", "Timeline"),
+      screen("feat", "FeatureDetailView"),
+    ],
+  }).nodes;
+  const byId = new Map(realGraph.map((n) => [n.id, n]));
+  const res = (id, wf = []) => resolveOpenScreen({ projectId: "vibesquad", node: byId.get(id), stations, wireframeScreens: wf });
+
+  assert.deepEqual(res("h"), { ok: true, target: { kind: "home", label: "Home" } });
+  assert.deepEqual(res("d"), { ok: true, target: { kind: "decide", label: "Decide" } });
+  assert.deepEqual(res("r"), { ok: true, target: { kind: "return", label: "While you were away" } });
+  assert.deepEqual(res("t"), { ok: true, target: { kind: "station", stationId: "timeline", label: "Timeline" } });
+  assert.deepEqual(res("dr"), { ok: true, target: { kind: "station", stationId: "darkroom", label: "Darkroom" } });
+  assert.deepEqual(res("conf"), { ok: true, target: { kind: "station", stationId: "conference", label: "Conference" } });
+  assert.deepEqual(res("try"), { ok: true, target: { kind: "station", stationId: "try", label: "Try" } });
+  assert.deepEqual(res("bp"), { ok: false, reason: "Already open" });
+  // Timeline.tsx is renamed to "Chat" and must not falsely open the Timeline station.
+  assert.deepEqual(res("chat"), { ok: false, reason: "No preview yet" });
+  assert.deepEqual(res("feat"), { ok: false, reason: "No preview yet" });
+  assert.equal(openScreenTitle(res("dr").target), "Open Darkroom");
+});
+
+test("unbuilt VibeSquad stations say Not built yet unless Wireframe can show them", () => {
+  const playtest = screen("playtest", "Playtest");
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "vibesquad", node: playtest, stations, wireframeScreens: [] }),
+    { ok: false, reason: "Not built yet" },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "vibesquad", node: playtest, stations, wireframeScreens: [{ screenId: "playtest", name: "Playtest" }] }),
+    { ok: true, target: { kind: "wireframe", screenId: "playtest", label: "Playtest" } },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "vibesquad", node: screen("dials", "Dial Room"), stations, wireframeScreens: [] }),
+    { ok: false, reason: "Not built yet" },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "vibesquad", node: screen("sound", "Soundboard"), stations, wireframeScreens: [] }),
+    { ok: false, reason: "Not built yet" },
+  );
+});
+
+test("other projects only open in Wireframe when Wireframe has that screen", () => {
+  const wf = [
+    { screenId: "main-menu", name: "Main Menu" },
+    { screenId: "shop", name: "Shop" },
+    { screenId: "audio-settings" },
+  ];
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "my-game", node: screen("s1", "MainMenuScreen"), stations, wireframeScreens: wf }),
+    { ok: true, target: { kind: "wireframe", screenId: "main-menu", label: "Main Menu" } },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "my-game", node: screen("s2", "Store", { route: "/shop" }), stations, wireframeScreens: wf }),
+    { ok: true, target: { kind: "wireframe", screenId: "shop", label: "Shop" } },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "my-game", node: screen("s3", "AudioSettingsView"), stations, wireframeScreens: wf }),
+    { ok: true, target: { kind: "wireframe", screenId: "audio-settings", label: "audio-settings" } },
+  );
+  assert.equal(openScreenTitle({ kind: "wireframe", screenId: "shop", label: "Shop" }), "Open Shop in Wireframe");
+  // Even a screen named "Home" or "Settings" in another project does not open VibeSquad pages or uncaptured samples.
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "my-game", node: screen("home", "Home"), stations, wireframeScreens: wf }),
+    { ok: false, reason: "No preview yet" },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "my-game", node: screen("settings", "Settings"), stations, wireframeScreens: wf }),
+    { ok: false, reason: "No preview yet" },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "my-game", node: screen("settings", "Settings"), stations, wireframeScreens: wf, wireframeLoading: true }),
+    { ok: false, reason: "Checking…" },
+  );
+  assert.deepEqual(
+    resolveOpenScreen({ projectId: "my-game", node: { id: "btn", kind: "control", label: "Play" }, stations, wireframeScreens: wf }),
+    { ok: false, reason: "Only screens can be opened" },
+  );
+});
+
+test("mergeWireframeScreens deduplicates, keeps names, and ignores invalid ids", () => {
+  assert.deepEqual(
+    mergeWireframeScreens(
+      [{ screenId: "shop" }, { screenId: "BAD ID!" }],
+      [{ screenId: "shop", name: "Shop" }, { screenId: "lobby", name: "Lobby" }],
+    ),
+    [{ screenId: "shop", name: "Shop" }, { screenId: "lobby", name: "Lobby" }],
+  );
+});
+
+test("selection persistence saves, restores, and clears per project", () => {
+  resetBlueprintSelectionsForTest();
+  assert.equal(loadBlueprintSelection("vibesquad"), null);
+  saveBlueprintSelection("vibesquad", "darkroom");
+  saveBlueprintSelection("other", "shop");
+  assert.equal(loadBlueprintSelection("vibesquad"), "darkroom");
+  assert.equal(loadBlueprintSelection("other"), "shop");
+  saveBlueprintSelection("vibesquad", null);
+  assert.equal(loadBlueprintSelection("vibesquad"), null);
+  assert.equal(loadBlueprintSelection("other"), "shop");
+  resetBlueprintSelectionsForTest();
+});
