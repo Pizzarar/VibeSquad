@@ -362,8 +362,8 @@ function MapConnectors({
       const rootRect = canvas.getBoundingClientRect();
       if (rootRect.width <= 0 || rootRect.height <= 0) return;
       // Compensate when an ancestor applies a CSS scale transform (phone pan/zoom Map).
-      const sx = canvas.offsetWidth > 0 ? rootRect.width / canvas.offsetWidth : 1;
-      const sy = canvas.offsetHeight > 0 ? rootRect.height / canvas.offsetHeight : 1;
+      const sx = canvas.offsetWidth > 0 && Math.abs(rootRect.width - canvas.offsetWidth) > 1 ? rootRect.width / canvas.offsetWidth : 1;
+      const sy = canvas.offsetHeight > 0 && Math.abs(rootRect.height - canvas.offsetHeight) > 1 ? rootRect.height / canvas.offsetHeight : 1;
 
       const rel = (el: Element) => {
         const r = el.getBoundingClientRect();
@@ -552,17 +552,17 @@ function clampMapTranslate(
   const padY = Math.min(48, vh * 0.12);
 
   let nx: number;
-  if (sw <= vw) {
-    nx = isFit ? (vw - sw) / 2 : clampNum(x, 0, vw - sw);
+  if (sw <= vw && isFit) {
+    nx = (vw - sw) / 2;
   } else {
-    nx = clampNum(x, vw - sw - padX, padX);
+    nx = clampNum(x, Math.min(0, vw - sw) - padX, Math.max(0, vw - sw) + padX);
   }
 
   let ny: number;
-  if (sh <= vh) {
-    ny = isFit ? (vh - sh) / 2 : clampNum(y, 0, vh - sh);
+  if (sh <= vh && isFit) {
+    ny = (vh - sh) / 2;
   } else {
-    ny = clampNum(y, vh - sh - padY, padY);
+    ny = clampNum(y, Math.min(0, vh - sh) - padY, Math.max(0, vh - sh) + padY);
   }
 
   return { x: nx, y: ny };
@@ -706,7 +706,9 @@ function useMapPanZoom({
     }
 
     const clamped = clampMapTranslate(rawX, rawY, initialScale, vw, vh, cw, ch, fitScale);
-    txRef.current = { x: clamped.x, y: clamped.y, scale: initialScale };
+    // When the full canvas height fits at readable scale, prefer leaving room above bottom zoom controls.
+    const y = ch * initialScale <= vh ? Math.min(clamped.y, Math.max(PAN_ZOOM_PAD, (vh - ch * initialScale) / 2)) : clamped.y;
+    txRef.current = { x: clamped.x, y, scale: initialScale };
     applyTransform(animate);
     syncReadout();
   };
