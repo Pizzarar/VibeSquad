@@ -1,0 +1,5 @@
+local-settings.json
+engines/
+games/
+logs/
+*.log

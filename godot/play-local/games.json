@@ -1,0 +1,30 @@
+{
+  "defaultGame": "efi",
+  "games": {
+    "efi": {
+      "id": "efi",
+      "name": "Escape From Idle",
+      "repoUrl": "https://github.com/IdleMinds-Dev/Escape-From-Idle.git",
+      "defaultBranch": "efi-playtest-refresh",
+      "minPlaytestVersion": "0.1.0",
+      "godotVersion": "4.8-dev7",
+      "godotFlavor": "win64",
+      "godotEnvVars": ["EFI_GODOT"],
+      "godotExeCandidates": [
+        "Godot_v4.8-dev7_win64.exe",
+        "Godot_v4.8-dev7_mono_win64.exe"
+      ],
+      "godotConsoleCandidates": [
+        "Godot_v4.8-dev7_win64_console.exe",
+        "Godot_v4.8-dev7_mono_win64_console.exe"
+      ],
+      "godotZipFile": "Godot_v4.8-dev7_win64.exe.zip",
+      "godotDownloadUrl": "https://github.com/godotengine/godot-builds/releases/download/4.8-dev7/Godot_v4.8-dev7_win64.exe.zip",
+      "godotChecksumUrl": "https://github.com/godotengine/godot-builds/releases/download/4.8-dev7/SHA512-SUMS.txt",
+      "godotSha512": "7b6dd16fd56a03ff8d0ae51ec242602db6ac5310b351cacbb6d4e3877feedec46974ff908e49bf19963a28c8300fe6c1d2534d379a316ad9b776333339cb95ca",
+      "windowSize": "1280x720",
+      "teamId": "",
+      "notes": "GDScript-only; downloads the standard win64 build (no .NET 10 runtime required)."
+    }
+  }
+}
