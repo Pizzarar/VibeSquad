@@ -9,9 +9,13 @@ import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { deflateRawSync } from "node:zlib";
 import {
+  ANDROID_CARGO_MOBILE_LINK_ARGS,
   ANDROID_TARGETS,
   androidRustRemapChildEnv,
+  assertAndroidSoNeeded,
   buildAndroidApk,
+  checkAndroidSoNeeded,
+  parseElfNeeded,
   parseScanOnlyArgs,
   readZipEntries,
   readZipSoEntries,
@@ -32,7 +36,91 @@ const POSIX_HOME = "/home/faketestuser";
 const winPrefixes = (env = {}) => hostPathPrefixes({ env, home: WIN_HOME, repoRoots: [WIN_REPO], platform: "win32" });
 const posixPrefixes = (repoRoots = []) => hostPathPrefixes({ home: POSIX_HOME, repoRoots, platform: "linux" });
 
-function makeZip(entries, { comment = Buffer.alloc(0) } = {}) {
+function makeElf64So(neededLibs = ["libandroid.so", "liblog.so", "libc.so"], { endian = "le", cls = 2 } = {}) {
+  const is64 = cls === 2;
+  const le = endian === "le";
+  const strParts = [Buffer.from([0])];
+  const strOffsets = [];
+  let cursor = 1;
+  for (const lib of neededLibs) {
+    strOffsets.push(cursor);
+    const b = Buffer.from(lib + "\0", "utf8");
+    strParts.push(b);
+    cursor += b.length;
+  }
+  const dynstr = Buffer.concat(strParts);
+  const dynEntSize = is64 ? 16 : 8;
+  const dynamic = Buffer.alloc((strOffsets.length + 1) * dynEntSize);
+  strOffsets.forEach((off, i) => {
+    const pos = i * dynEntSize;
+    if (is64) {
+      if (le) {
+        dynamic.writeBigUInt64LE(1n, pos);
+        dynamic.writeBigUInt64LE(BigInt(off), pos + 8);
+      } else {
+        dynamic.writeBigUInt64BE(1n, pos);
+        dynamic.writeBigUInt64BE(BigInt(off), pos + 8);
+      }
+    } else if (le) {
+      dynamic.writeUInt32LE(1, pos);
+      dynamic.writeUInt32LE(off, pos + 4);
+    } else {
+      dynamic.writeUInt32BE(1, pos);
+      dynamic.writeUInt32BE(off, pos + 4);
+    }
+  });
+  // Last entry is already zeroed (DT_NULL).
+
+  const ehSize = is64 ? 64 : 52;
+  const shEntSize = is64 ? 64 : 40;
+  const dynOff = ehSize;
+  const strOff = dynOff + dynamic.length;
+  const shOff = strOff + dynstr.length;
+  const eh = Buffer.alloc(ehSize);
+  eh[0] = 0x7f; eh[1] = 0x45; eh[2] = 0x4c; eh[3] = 0x46;
+  eh[4] = cls;
+  eh[5] = le ? 1 : 2;
+  const w16 = (b, o, v) => (le ? b.writeUInt16LE(v, o) : b.writeUInt16BE(v, o));
+  const w32 = (b, o, v) => (le ? b.writeUInt32LE(v, o) : b.writeUInt32BE(v, o));
+  const w64 = (b, o, v) => (le ? b.writeBigUInt64LE(BigInt(v), o) : b.writeBigUInt64BE(BigInt(v), o));
+  if (is64) {
+    w64(eh, 40, shOff);
+    w16(eh, 58, shEntSize);
+    w16(eh, 60, 3); // NULL, .dynamic, .dynstr
+  } else {
+    w32(eh, 32, shOff);
+    w16(eh, 46, shEntSize);
+    w16(eh, 48, 3);
+  }
+  const sh = Buffer.alloc(3 * shEntSize);
+  // Section 1: SHT_DYNAMIC (type=6), link=2 (.dynstr)
+  const s1 = shEntSize;
+  w32(sh, s1 + 4, 6);
+  if (is64) {
+    w64(sh, s1 + 24, dynOff);
+    w64(sh, s1 + 32, dynamic.length);
+    w32(sh, s1 + 40, 2);
+    w64(sh, s1 + 56, dynEntSize);
+  } else {
+    w32(sh, s1 + 16, dynOff);
+    w32(sh, s1 + 20, dynamic.length);
+    w32(sh, s1 + 24, 2);
+    w32(sh, s1 + 36, dynEntSize);
+  }
+  // Section 2: SHT_STRTAB (type=3)
+  const s2 = 2 * shEntSize;
+  w32(sh, s2 + 4, 3);
+  if (is64) {
+    w64(sh, s2 + 24, strOff);
+    w64(sh, s2 + 32, dynstr.length);
+  } else {
+    w32(sh, s2 + 16, strOff);
+    w32(sh, s2 + 20, dynstr.length);
+  }
+  return Buffer.concat([eh, dynamic, dynstr, sh]);
+}
+
+function makeZip(entries, { comment = Buffer.alloc(0), zip64Eocd = false } = {}) {
   const locals = [];
   const centrals = [];
   let offset = 0;
@@ -41,16 +129,27 @@ function makeZip(entries, { comment = Buffer.alloc(0) } = {}) {
     const raw = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
     const method = entry.method ?? 0;
     const comp = method === 8 ? deflateRawSync(raw) : raw;
-    const flags = entry.flags ?? 0;
+    const dataDesc = Boolean(entry.dataDescriptor);
+    const flags = (entry.flags ?? 0) | (dataDesc ? 0x0008 : 0);
     const lfh = Buffer.alloc(30);
     lfh.writeUInt32LE(0x04034b50, 0);
     lfh.writeUInt16LE(20, 4);
     lfh.writeUInt16LE(flags, 6);
     lfh.writeUInt16LE(method, 8);
-    lfh.writeUInt32LE(comp.length, 18);
-    lfh.writeUInt32LE(raw.length, 22);
+    // When bit-3 data descriptor is set, local file header stores 0 for crc/sizes and follows data with PK\x07\x08.
+    lfh.writeUInt32LE(dataDesc ? 0 : comp.length, 18);
+    lfh.writeUInt32LE(dataDesc ? 0 : raw.length, 22);
     lfh.writeUInt16LE(name.length, 26);
     locals.push(lfh, name, comp);
+    let dd = Buffer.alloc(0);
+    if (dataDesc) {
+      dd = Buffer.alloc(16);
+      dd.writeUInt32LE(0x08074b50, 0);
+      dd.writeUInt32LE(0, 4);
+      dd.writeUInt32LE(comp.length, 8);
+      dd.writeUInt32LE(raw.length, 12);
+      locals.push(dd);
+    }
     const cdh = Buffer.alloc(46);
     cdh.writeUInt32LE(0x02014b50, 0);
     cdh.writeUInt16LE(20, 4);
@@ -62,15 +161,15 @@ function makeZip(entries, { comment = Buffer.alloc(0) } = {}) {
     cdh.writeUInt16LE(name.length, 28);
     cdh.writeUInt32LE(offset, 42);
     centrals.push(cdh, name);
-    offset += lfh.length + name.length + comp.length;
+    offset += lfh.length + name.length + comp.length + dd.length;
   }
   const cdBuf = Buffer.concat(centrals);
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(cdBuf.length, 12);
-  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(zip64Eocd ? 0xffff : entries.length, 10);
+  eocd.writeUInt32LE(zip64Eocd ? 0xffffffff : cdBuf.length, 12);
+  eocd.writeUInt32LE(zip64Eocd ? 0xffffffff : offset, 16);
   eocd.writeUInt16LE(comment.length, 20);
   return Buffer.concat([...locals, cdBuf, eocd, comment]);
 }
@@ -106,25 +205,27 @@ function captureLogs(fn) {
 }
 
 describe("androidRustRemapChildEnv", () => {
-  test("uses CARGO_ENCODED_RUSTFLAGS (not --config build.rustflags) even when no rustflags env is set", () => {
+  test("uses CARGO_ENCODED_RUSTFLAGS (not --config build.rustflags) and prepends cargo-mobile2 Android link args", () => {
     const baseEnv = { Path: "C:\\Windows", COMSPEC: "cmd.exe" };
     const r = androidRustRemapChildEnv(baseEnv, winPrefixes(), { targetTriple: ANDROID_TARGETS.aarch64, platform: "win32" });
     assert.equal(r.via, "CARGO_ENCODED_RUSTFLAGS");
     assert.deepEqual(r.cargoArgs, []);
     assert.equal(r.env.Path, "C:\\Windows");
-    assert.equal(r.env.CARGO_ENCODED_RUSTFLAGS, r.flags.join("\x1f"));
+    assert.deepEqual(r.env.CARGO_ENCODED_RUSTFLAGS.split("\x1f"), [...ANDROID_CARGO_MOBILE_LINK_ARGS, ...r.flags]);
+    assert.deepEqual(ANDROID_CARGO_MOBILE_LINK_ARGS, ["-Clink-arg=-landroid", "-Clink-arg=-llog", "-Clink-arg=-lOpenSLES"]);
     assert.equal("CARGO_ENCODED_RUSTFLAGS" in baseEnv, false);
   });
 
-  test("preserves CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS (win32 case-insensitive) and drops the target var", () => {
+  test("preserves CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS (win32 case-insensitive), keeps missing cargo-mobile2 link args, and drops the target var", () => {
     const env = { Path: "p", cargo_target_aarch64_linux_android_rustflags: "-C link-arg=-Wl,-z,max-page-size=16384  -C link-arg=-llog" };
     const r = androidRustRemapChildEnv(env, winPrefixes(), { targetTriple: ANDROID_TARGETS.aarch64, platform: "win32" });
     assert.equal(r.via, "CARGO_ENCODED_RUSTFLAGS");
     assert.deepEqual(r.cargoArgs, []);
     assert.equal(Object.keys(r.env).some((k) => k.toUpperCase() === "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"), false);
     const parts = r.env.CARGO_ENCODED_RUSTFLAGS.split("\x1f");
-    assert.deepEqual(parts.slice(0, 4), ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-llog"]);
-    assert.deepEqual(parts.slice(4), r.flags);
+    // -Clink-arg=-llog was already present in split form (`-C`, `link-arg=-llog`), so only landroid + lOpenSLES are prepended.
+    assert.deepEqual(parts.slice(0, 6), ["-Clink-arg=-landroid", "-Clink-arg=-lOpenSLES", "-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-llog"]);
+    assert.deepEqual(parts.slice(6), r.flags);
   });
 
   test("preserves CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS for x86_64 preview target", () => {
@@ -132,7 +233,13 @@ describe("androidRustRemapChildEnv", () => {
     const r = androidRustRemapChildEnv(env, posixPrefixes(), { targetTriple: ANDROID_TARGETS.x86_64, platform: "linux" });
     assert.equal(r.via, "CARGO_ENCODED_RUSTFLAGS");
     assert.equal("CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS" in r.env, false);
-    assert.deepEqual(r.env.CARGO_ENCODED_RUSTFLAGS.split("\x1f"), ["-Cstrip=symbols", ...r.flags]);
+    assert.deepEqual(r.env.CARGO_ENCODED_RUSTFLAGS.split("\x1f"), [...ANDROID_CARGO_MOBILE_LINK_ARGS, "-Cstrip=symbols", ...r.flags]);
+  });
+
+  test("does not duplicate cargo-mobile2 link args when already present in CARGO_TARGET_*_RUSTFLAGS", () => {
+    const env = { CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES" };
+    const r = androidRustRemapChildEnv(env, posixPrefixes(), { targetTriple: ANDROID_TARGETS.aarch64, platform: "linux" });
+    assert.deepEqual(r.env.CARGO_ENCODED_RUSTFLAGS.split("\x1f"), ["-Clink-arg=-landroid", "-Clink-arg=-llog", "-Clink-arg=-lOpenSLES", ...r.flags]);
   });
 
   test("respects cargo precedence: CARGO_ENCODED_RUSTFLAGS > RUSTFLAGS > CARGO_TARGET_*_RUSTFLAGS", () => {
@@ -205,6 +312,82 @@ describe("readZipSoEntries", () => {
     const badDeflate = makeZip([{ name: "lib/arm64-v8a/a.so", data: "hello world hello world", method: 8 }]);
     badDeflate[badDeflate.indexOf(deflateRawSync(Buffer.from("hello world hello world")))] ^= 0xff;
     assert.throws(() => readZipSoEntries(badDeflate), /could not be inflated|size mismatch/);
+    assert.throws(
+      () => readZipEntries(makeZip([{ name: "lib/arm64-v8a/a.so", data: "x" }], { zip64Eocd: true })),
+      /ZIP64/,
+    );
+  });
+
+  test("reads bit-3 data-descriptor entries (zeroed local sizes, trailing PK\\x07\\x08 descriptor, true sizes in CD)", () => {
+    const zip = makeZip([
+      { name: "lib/arm64-v8a/libdeflated.so", data: "hello-descriptor-deflated", method: 8, dataDescriptor: true },
+      { name: "lib/arm64-v8a/libstored.so", data: "hello-descriptor-stored", method: 0, dataDescriptor: true },
+      { name: "assets/info.txt", data: "asset-dd", method: 8, dataDescriptor: true },
+    ]);
+    const out = readZipEntries(zip);
+    assert.deepEqual(
+      out.map((e) => [e.name, e.data.toString("utf8")]),
+      [
+        ["lib/arm64-v8a/libdeflated.so", "hello-descriptor-deflated"],
+        ["lib/arm64-v8a/libstored.so", "hello-descriptor-stored"],
+        ["assets/info.txt", "asset-dd"],
+      ],
+    );
+  });
+});
+
+describe("parseElfNeeded + checkAndroidSoNeeded (H1 guard)", () => {
+  test("parses ELF64 LE, ELF64 BE, and ELF32 LE DT_NEEDED entries", () => {
+    const libs = ["libandroid.so", "libdl.so", "liblog.so", "libm.so", "libc.so"];
+    assert.deepEqual(parseElfNeeded(makeElf64So(libs, { endian: "le", cls: 2 })), { ok: true, needed: libs });
+    assert.deepEqual(parseElfNeeded(makeElf64So(libs, { endian: "be", cls: 2 })), { ok: true, needed: libs });
+    assert.deepEqual(parseElfNeeded(makeElf64So(libs, { endian: "le", cls: 1 })), { ok: true, needed: libs });
+  });
+
+  test("fails closed when libandroid.so or liblog.so is missing; passes when both are present", () => {
+    const logs = [];
+    const warns = [];
+    const ok = checkAndroidSoNeeded({
+      buf: makeElf64So(["libandroid.so", "liblog.so", "libc.so"]),
+      log: (m) => logs.push(m),
+      warn: (m) => warns.push(m),
+    });
+    assert.deepEqual(ok, { checked: true, needed: ["libandroid.so", "liblog.so", "libc.so"] });
+    assert.match(logs[0], /NEEDED guard: OK \(libandroid\.so, liblog\.so, libc\.so\)/);
+    assert.equal(warns.length, 0);
+
+    assert.throws(
+      () => checkAndroidSoNeeded({ buf: makeElf64So(["libandroid.so", "libc.so"]), log: () => {}, warn: () => {} }),
+      /missing required DT_NEEDED libraries: liblog\.so/,
+    );
+    assert.throws(
+      () => checkAndroidSoNeeded({ buf: makeElf64So(["libc.so"]), log: () => {}, warn: () => {} }),
+      /missing required DT_NEEDED libraries: libandroid\.so, liblog\.so/,
+    );
+  });
+
+  test("fails soft to a warning on non-ELF or malformed binaries", () => {
+    const warns = [];
+    const res = checkAndroidSoNeeded({ buf: Buffer.from("not-an-elf"), log: () => {}, warn: (m) => warns.push(m) });
+    assert.equal(res.checked, false);
+    assert.equal(warns.length, 1);
+    assert.match(warns[0], /NEEDED guard skipped/);
+
+    assert.equal(parseElfNeeded(Buffer.from("tiny")).ok, false);
+    const noSh = Buffer.alloc(64);
+    noSh.write("\x7fELF\x02\x01", 0, "binary");
+    assert.equal(parseElfNeeded(noSh).ok, false);
+  });
+
+  test("assertAndroidSoNeeded falls back to the APK .so entry when disk .so is absent", () => {
+    const { root, apkPath } = stageRoot("needed-apk-fallback", {
+      soData: null,
+      apkEntries: [{ name: "lib/arm64-v8a/libvibesquad_desktop_lib.so", data: makeElf64So(["libandroid.so", "libc.so"]), method: 8 }],
+    });
+    assert.throws(
+      () => assertAndroidSoNeeded({ rootDir: root, apkPath, env: {}, platform: "linux", log: () => {}, warn: () => {} }),
+      /missing required DT_NEEDED libraries: liblog\.so/,
+    );
   });
 });
 
@@ -367,7 +550,7 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
     assert.equal(buildCall.env.VS_KS_PASS, undefined);
     assert.equal(buildCall.env.CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS, undefined);
     const parts = buildCall.env.CARGO_ENCODED_RUSTFLAGS.split("\x1f");
-    assert.equal(parts[0], "-Clink-arg=-Wl,-z,max-page-size=16384");
+    assert.deepEqual(parts.slice(0, 4), [...ANDROID_CARGO_MOBILE_LINK_ARGS, "-Clink-arg=-Wl,-z,max-page-size=16384"]);
     assert.ok(parts.includes(`--remap-path-prefix=${POSIX_HOME}=/home`));
     assert.ok(parts.includes(`--remap-path-prefix=${POSIX_HOME}/.cargo=/cargo`));
     assert.ok(parts.includes(`--remap-path-prefix=${POSIX_HOME}/.rustup=/rustup`));
@@ -385,14 +568,20 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
     assert.equal(existsSync(join(root, "dist-desktop", "VibeSquad.apk")), true);
   });
 
-  test("a leaking .so throws BEFORE signing and BEFORE staging (release and --unsigned)", () => {
+  test("a leaking .so throws BEFORE signing and BEFORE staging (release, --unsigned, --sideload, --debug)", () => {
     const leak = Buffer.from("/home/faketestuser/.cargo/registry/src/tokio-1.0/src/lib.rs\0");
     // Ensure the deflated APK zip bytes themselves do NOT contain the plaintext string; only the inflated .so does.
     const deflated = deflateRawSync(leak.toString("utf8").repeat(10));
     assert.equal(deflated.includes(Buffer.from("faketestuser")), false);
 
-    for (const unsigned of [false, true]) {
-      const { root, sdk } = stageRoot(`e2e-leak-${unsigned ? "unsigned" : "release"}`, {
+    const modes = [
+      ["release", {}],
+      ["unsigned", { unsigned: true }],
+      ["sideload", { sideload: true }],
+      ["debug", { debug: true }],
+    ];
+    for (const [label, opts] of modes) {
+      const { root, sdk } = stageRoot(`e2e-leak-${label}`, {
         soData: "clean-so",
         apkEntries: [{ name: "lib/arm64-v8a/libvibesquad_desktop_lib.so", data: leak.toString("utf8").repeat(10), method: 8 }],
       });
@@ -406,23 +595,44 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
             platform: "linux",
             env: { PATH: "/bin", ANDROID_HOME: sdk },
             exec: (cmd, args) => { calls.push([cmd, ...args]); },
-            unsigned,
+            ...opts,
           }),
         );
       } catch (err) {
         caught = err;
       }
-      assert.ok(caught, `expected throw (unsigned=${unsigned})`);
+      assert.ok(caught, `expected throw (${label})`);
       assert.match(caught.message, /hits by prefix:.*"home":10.*"cargo":10/);
       assert.doesNotMatch(caught.message, /faketestuser/i);
       assert.doesNotMatch((caught._capturedLogs || []).join("\n"), /faketestuser|remap-path-prefix/i);
-      assert.equal(calls.some((c) => c.some((a) => /apksigner|sign|verify/.test(String(a)))), false, "must fail before signing");
-      assert.equal(existsSync(join(root, "dist-desktop", "VibeSquad.apk")), false, "must fail before staging");
-      assert.equal(existsSync(join(root, "dist-desktop", "VibeSquad.apk.sha256")), false);
+      assert.equal(calls.some((c) => c.some((a) => /apksigner|sign|verify/.test(String(a)))), false, `${label}: must fail before signing`);
+      assert.equal(existsSync(join(root, "dist-desktop", "VibeSquad.apk")), false, `${label}: must fail before staging`);
+      assert.equal(existsSync(join(root, "dist-desktop", "VibeSquad.apk.sha256")), false, `${label}: no sidecar`);
     }
   });
 
-  test("preview mode passes CARGO_ENCODED_RUSTFLAGS per ABI only to tauri android build without logging flags", () => {
+  test("a built .so missing libandroid.so or liblog.so fails closed before signing/staging", () => {
+    const badSo = makeElf64So(["libc.so"]);
+    const { root, sdk } = stageRoot("e2e-needed-missing", {
+      soData: badSo,
+      apkEntries: [{ name: "lib/arm64-v8a/libvibesquad_desktop_lib.so", data: badSo, method: 8 }],
+    });
+    const calls = [];
+    assert.throws(
+      () => buildAndroidApk({
+        rootDir: root,
+        home: POSIX_HOME,
+        platform: "linux",
+        env: { PATH: "/bin", ANDROID_HOME: sdk },
+        exec: (cmd, args) => { calls.push([cmd, ...args]); },
+      }),
+      /missing required DT_NEEDED libraries: libandroid\.so, liblog\.so/,
+    );
+    assert.equal(calls.some((c) => c.some((a) => /apksigner|sign|verify/.test(String(a)))), false);
+    assert.equal(existsSync(join(root, "dist-desktop", "VibeSquad.apk")), false);
+  });
+
+  test("preview mode passes CARGO_ENCODED_RUSTFLAGS per ABI with cargo-mobile2 link args, scans debug APK, and never logs flags", () => {
     const { root } = stageRoot("e2e-preview", { soData: null });
     const scratchRoot = join(work, "scratch");
     const outDir = join(scratchRoot, "proj", "unit", "out");
@@ -431,7 +641,12 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
       calls.push({ cmd, args, env: opts?.env || {} });
       const i = args.indexOf("--target");
       if (args.includes("build") && i > -1) {
-        putFile(join(root, "src-tauri", "gen", "android", "app", "build", "outputs", "apk", "universal", "debug", "app-universal-debug.apk"), "debug-apk");
+        const abi = args[i + 1];
+        const jni = abi === "x86_64" ? "x86_64" : "arm64-v8a";
+        putFile(
+          join(root, "src-tauri", "gen", "android", "app", "build", "outputs", "apk", "universal", "debug", "app-universal-debug.apk"),
+          makeZip([{ name: `lib/${jni}/libvibesquad_desktop_lib.so`, data: "/cargo/ok.rs", method: 8 }]),
+        );
       }
     };
     const { logs } = captureLogs(() =>
@@ -449,19 +664,24 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
     );
     const buildCalls = calls.filter((c) => c.args.includes("build") && c.args.includes("android"));
     assert.equal(buildCalls.length, 2);
-    assert.equal(buildCalls[0].env.CARGO_ENCODED_RUSTFLAGS.split("\x1f")[0], "-Cx86");
+    assert.deepEqual(buildCalls[0].env.CARGO_ENCODED_RUSTFLAGS.split("\x1f").slice(0, 4), [...ANDROID_CARGO_MOBILE_LINK_ARGS, "-Cx86"]);
     assert.equal(buildCalls[0].env.CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS, undefined);
+    assert.deepEqual(buildCalls[1].env.CARGO_ENCODED_RUSTFLAGS.split("\x1f").slice(0, 3), [...ANDROID_CARGO_MOBILE_LINK_ARGS]);
     assert.ok(buildCalls[1].env.CARGO_ENCODED_RUSTFLAGS.includes(`--remap-path-prefix=${POSIX_HOME}/.cargo=/cargo`));
     assert.doesNotMatch(logs.join("\n"), /faketestuser|remap-path-prefix/i);
   });
 
-  test("build-android.mjs source guard: scan before signing/staging, never logs remap.flags", () => {
+  test("build-android.mjs source guard: scan before signing/staging and before preview copy, never logs remap.flags", () => {
     const src = readFileSync(join(import.meta.dirname, "..", "server", "build-android.mjs"), "utf8");
     const body = src.slice(src.indexOf("export function buildAndroidApk("));
-    const scanAt = body.indexOf("scanAndroidHostPaths({");
+    const previewBody = body.slice(body.indexOf('if (plan.mode === "preview")'), body.indexOf("// Step 4:"));
+    const previewScanAt = previewBody.indexOf("scanAndroidHostPaths({");
+    assert.ok(previewScanAt > 0 && previewScanAt < previewBody.indexOf("copyFileSync(built, dest)"), "preview scan must run before copyFileSync");
+    const releaseBody = body.slice(body.indexOf("// Step 4:"));
+    const scanAt = releaseBody.indexOf("scanAndroidHostPaths({");
     assert.ok(scanAt > 0);
-    for (const token of ["ensureAndroidKeystore({", "signAndVerifyApk({", "signSideloadApk({", "copyFileSync(apk, destApk)"]) {
-      assert.ok(scanAt < body.indexOf(token), `scan must run before ${token}`);
+    for (const token of ["assertAndroidSoNeeded({", "ensureAndroidKeystore({", "signAndVerifyApk({", "signSideloadApk({", "copyFileSync(apk, destApk)"]) {
+      assert.ok(scanAt < releaseBody.indexOf(token), `scan must run before ${token}`);
     }
     assert.doesNotMatch(src, /console\.log\([^)]*remap\.flags/);
     assert.match(src, /gradlew\.bat --no-daemon \$\{fb\.task\}/);
@@ -491,7 +711,10 @@ describe("withNoGradleDaemon (idea-3766)", () => {
       calls.push({ cmd, args, env: opts?.env || {} });
       if (args.includes("--target")) throw new Error("symlink");
       if (cmd === "cmd.exe") {
-        putFile(join(root, "src-tauri", "gen", "android", "app", "build", "outputs", "apk", "universal", "debug", "app-universal-debug.apk"), "debug-apk");
+        putFile(
+          join(root, "src-tauri", "gen", "android", "app", "build", "outputs", "apk", "universal", "debug", "app-universal-debug.apk"),
+          makeZip([{ name: "lib/x86_64/libvibesquad_desktop_lib.so", data: "debug-so", method: 8 }]),
+        );
       }
     };
     captureLogs(() =>

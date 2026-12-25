@@ -493,15 +493,42 @@ function findEnvKey(env, name, win) {
 }
 
 /**
+ * Linker args injected by cargo-mobile2 v0.22.5 (`src/android/target.rs:197-220`, `generate_cargo_config`) and
+ * written into `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` by tauri-cli v2.12.4 (`crates/tauri-cli/src/mobile/android/mod.rs:1127-1146`,
+ * `configure_cargo`, called from `android/build.rs:192`).
+ */
+export const ANDROID_CARGO_MOBILE_LINK_ARGS = Object.freeze([
+  "-Clink-arg=-landroid",
+  "-Clink-arg=-llog",
+  "-Clink-arg=-lOpenSLES",
+]);
+
+function hasRustcLinkArg(flags, flag) {
+  const splitForm = flag.slice(2); // "link-arg=-l..."
+  for (let i = 0; i < flags.length; i++) {
+    if (flags[i] === flag) return true;
+    if (flags[i] === "-C" && flags[i + 1] === splitForm) return true;
+  }
+  return false;
+}
+
+/**
  * Ensures `--remap-path-prefix` flags reach rustc for `targetTriple` during `tauri android build`.
  *
- * Cargo picks rustflags from one source (first match wins):
- *   CARGO_ENCODED_RUSTFLAGS > RUSTFLAGS > CARGO_TARGET_<TRIPLE>_RUSTFLAGS > target.<triple>.rustflags > build.rustflags.
- * `rustRemapChildEnv` defaults to `--config build.rustflags=[...]` when neither global env var is set, which:
- *   1) loses to any `target.<triple>.rustflags` config or `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` env, and
- *   2) puts the host username in argv (and may not be forwarded through Gradle -> `android-studio-script`).
- * So when `prefixes` is non-empty, this always delivers flags via `CARGO_ENCODED_RUSTFLAGS` (preserving any existing
- * `CARGO_ENCODED_RUSTFLAGS`, else `RUSTFLAGS`, else `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` flags first).
+ * Why `CARGO_ENCODED_RUSTFLAGS`:
+ *   - tauri-cli v2.12.4 `configure_cargo` (`crates/tauri-cli/src/mobile/android/mod.rs:1127-1146`, called from
+ *     `android/build.rs:192`) unconditionally overwrites `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` (`cargo-mobile2` v0.22.5
+ *     `src/env.rs:57-59`) with `generate_cargo_config`'s link args (`src/android/target.rs:214-218`:
+ *     `-Clink-arg=-landroid`, `-Clink-arg=-llog`, `-Clink-arg=-lOpenSLES`).
+ *   - Cargo picks rustflags from one source (first match wins):
+ *     CARGO_ENCODED_RUSTFLAGS > RUSTFLAGS > CARGO_TARGET_<TRIPLE>_RUSTFLAGS > target.<triple>.rustflags > build.rustflags.
+ *     So neither `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` (overwritten) nor `build.rustflags`/`target.<triple>.rustflags`
+ *     (loses to `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, and `tauri android build` doesn't forward cargo `--config` args)
+ *     can deliver the remap without leaking the username in argv.
+ *   - Therefore, when `prefixes` is non-empty, this delivers flags via `CARGO_ENCODED_RUSTFLAGS`. Because that beats
+ *     `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, on the path where neither `CARGO_ENCODED_RUSTFLAGS` nor `RUSTFLAGS` was
+ *     already set, we prepend any missing `ANDROID_CARGO_MOBILE_LINK_ARGS` plus any existing
+ *     `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` flags first so cargo-mobile2's link args are preserved.
  * Returned `flags` contain the username and must never be logged.
  */
 export function androidRustRemapChildEnv(env, prefixes, { targetTriple = ANDROID_TARGETS.aarch64, platform = process.platform } = {}) {
@@ -513,13 +540,172 @@ export function androidRustRemapChildEnv(env, prefixes, { targetTriple = ANDROID
   const seeded = { ...env };
   const targetVar = `CARGO_TARGET_${String(targetTriple).toUpperCase().replace(/-/g, "_")}_RUSTFLAGS`;
   const targetKey = findEnvKey(seeded, targetVar, win);
-  const existing = targetKey ? String(seeded[targetKey] ?? "").split(/\s+/).filter(Boolean) : [];
+  const targetFlags = targetKey ? String(seeded[targetKey] ?? "").split(/\s+/).filter(Boolean) : [];
   if (targetKey) {
     const upper = targetVar.toUpperCase();
     for (const k of Object.keys(seeded)) if (k === targetVar || (win && k.toUpperCase() === upper)) delete seeded[k];
   }
+  const missingLinkArgs = ANDROID_CARGO_MOBILE_LINK_ARGS.filter((flag) => !hasRustcLinkArg(targetFlags, flag));
+  const existing = [...missingLinkArgs, ...targetFlags];
   seeded.CARGO_ENCODED_RUSTFLAGS = existing.join("\x1f");
   return rustRemapChildEnv(seeded, prefixes, { platform });
+}
+
+/**
+ * Minimal bounds-checked ELF32/ELF64 `DT_NEEDED` parser (reads `SHT_DYNAMIC` + linked `SHT_STRTAB`).
+ * Returns `{ ok: true, needed: string[] }` or `{ ok: false, reason: string }` so callers can fail-soft when unreadable.
+ */
+export function parseElfNeeded(buf) {
+  const data = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (data.length < 52) return { ok: false, reason: "file too small for ELF header" };
+  if (data[0] !== 0x7f || data[1] !== 0x45 || data[2] !== 0x4c || data[3] !== 0x46) {
+    return { ok: false, reason: "missing ELF magic" };
+  }
+  const eiClass = data[4]; // 1 = ELF32, 2 = ELF64
+  const eiData = data[5]; // 1 = LE, 2 = BE
+  if (eiClass !== 1 && eiClass !== 2) return { ok: false, reason: `unsupported ELF class ${eiClass}` };
+  if (eiData !== 1 && eiData !== 2) return { ok: false, reason: `unsupported ELF endianness ${eiData}` };
+  const is64 = eiClass === 2;
+  const le = eiData === 1;
+  if (is64 && data.length < 64) return { ok: false, reason: "file too small for ELF64 header" };
+
+  const u16 = (off) => (le ? data.readUInt16LE(off) : data.readUInt16BE(off));
+  const u32 = (off) => (le ? data.readUInt32LE(off) : data.readUInt32BE(off));
+  const u64 = (off) => (le ? data.readBigUInt64LE(off) : data.readBigUInt64BE(off));
+  const toSafe = (v) => {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n >= 0 ? n : -1;
+  };
+
+  const shOff = is64 ? toSafe(u64(40)) : u32(32);
+  const shEntSize = u16(is64 ? 58 : 46);
+  const shNum = u16(is64 ? 60 : 48);
+  const minShEnt = is64 ? 64 : 40;
+  if (shOff <= 0 || shNum === 0) return { ok: false, reason: "no section headers" };
+  if (shEntSize < minShEnt || shOff + shNum * shEntSize > data.length) {
+    return { ok: false, reason: "section header table out of bounds" };
+  }
+
+  const readSh = (idx) => {
+    const o = shOff + idx * shEntSize;
+    return is64
+      ? { type: u32(o + 4), offset: toSafe(u64(o + 24)), size: toSafe(u64(o + 32)), link: u32(o + 40), entSize: toSafe(u64(o + 56)) }
+      : { type: u32(o + 4), offset: u32(o + 16), size: u32(o + 20), link: u32(o + 24), entSize: u32(o + 36) };
+  };
+
+  let dynSh = null;
+  for (let i = 0; i < shNum; i++) {
+    const sh = readSh(i);
+    if (sh.type === 6) { // SHT_DYNAMIC
+      dynSh = sh;
+      break;
+    }
+  }
+  if (!dynSh) return { ok: false, reason: "missing SHT_DYNAMIC section" };
+  if (dynSh.offset < 0 || dynSh.size < 0 || dynSh.offset + dynSh.size > data.length) {
+    return { ok: false, reason: "dynamic section out of bounds" };
+  }
+  if (dynSh.link >= shNum) return { ok: false, reason: "dynamic string table index out of bounds" };
+  const strSh = readSh(dynSh.link);
+  if (strSh.type !== 3) return { ok: false, reason: "dynamic sh_link is not SHT_STRTAB" };
+  if (strSh.offset < 0 || strSh.size < 0 || strSh.offset + strSh.size > data.length) {
+    return { ok: false, reason: "dynamic string table out of bounds" };
+  }
+
+  const minDynEnt = is64 ? 16 : 8;
+  const dynEnt = dynSh.entSize === 0 ? minDynEnt : dynSh.entSize;
+  if (dynEnt < minDynEnt) return { ok: false, reason: `invalid dynamic entry size ${dynEnt}` };
+
+  const dynEnd = dynSh.offset + dynSh.size;
+  const strEnd = strSh.offset + strSh.size;
+  const needed = [];
+  for (let off = dynSh.offset; off + dynEnt <= dynEnd; off += dynEnt) {
+    const tag = is64 ? u64(off) : BigInt(u32(off));
+    if (tag === 0n) break; // DT_NULL
+    if (tag !== 1n) continue; // DT_NEEDED
+    const val = is64 ? toSafe(u64(off + 8)) : u32(off + 4);
+    if (val < 0 || strSh.offset + val >= strEnd) return { ok: false, reason: "DT_NEEDED offset out of bounds" };
+    const start = strSh.offset + val;
+    const nul = data.indexOf(0, start);
+    if (nul === -1 || nul >= strEnd) return { ok: false, reason: "unterminated DT_NEEDED string" };
+    needed.push(data.subarray(start, nul).toString("utf8"));
+  }
+  return { ok: true, needed };
+}
+
+/** Required Android system libraries expected in `libvibesquad_desktop_lib.so` `DT_NEEDED`. */
+export const REQUIRED_ANDROID_NEEDED_LIBS = Object.freeze(["libandroid.so", "liblog.so"]);
+
+/**
+ * Verifies a built Android `.so` lists `required` libraries in its ELF `DT_NEEDED` entries.
+ * Fails closed if the ELF parses and any required library is missing; fails soft to a warning if unreadable.
+ */
+export function checkAndroidSoNeeded({
+  soPath,
+  buf,
+  required = REQUIRED_ANDROID_NEEDED_LIBS,
+  label = "libvibesquad_desktop_lib.so",
+  log = console.log,
+  warn = console.warn,
+} = {}) {
+  let bytes = buf;
+  if (!bytes) {
+    if (!soPath || !existsSync(soPath)) {
+      const warning = `${label} not found`;
+      warn(`[build:android] NEEDED guard skipped (${warning})`);
+      return { checked: false, needed: null, warning };
+    }
+    try {
+      bytes = readFileSync(soPath);
+    } catch (err) {
+      const warning = `could not read ${label}: ${err.message}`;
+      warn(`[build:android] NEEDED guard skipped (${warning})`);
+      return { checked: false, needed: null, warning };
+    }
+  }
+  const parsed = parseElfNeeded(bytes);
+  if (!parsed.ok) {
+    warn(`[build:android] NEEDED guard skipped (cannot parse ELF for ${label}: ${parsed.reason})`);
+    return { checked: false, needed: null, warning: parsed.reason };
+  }
+  const missing = required.filter((lib) => !parsed.needed.includes(lib));
+  if (missing.length) {
+    throw new Error(
+      `build-android: built ${label} is missing required DT_NEEDED libraries: ${missing.join(", ")} ` +
+        `(found: ${parsed.needed.join(", ") || "none"})`,
+    );
+  }
+  log(`[build:android] NEEDED guard: OK (${parsed.needed.join(", ")})`);
+  return { checked: true, needed: parsed.needed };
+}
+
+/**
+ * Runs `checkAndroidSoNeeded` against the built disk `.so` (preferred) or the matching `.so` inside `apkPath`.
+ */
+export function assertAndroidSoNeeded({
+  rootDir,
+  targetTriple = ANDROID_TARGETS.aarch64,
+  env = process.env,
+  profile = "release",
+  platform = process.platform,
+  apkPath,
+  required = REQUIRED_ANDROID_NEEDED_LIBS,
+  log = console.log,
+  warn = console.warn,
+} = {}) {
+  const diskSo = builtSoCandidates(rootDir, targetTriple, env, { profile, platform }).find((p) => existsSync(p));
+  if (diskSo) {
+    return checkAndroidSoNeeded({ soPath: diskSo, required, label: "libvibesquad_desktop_lib.so", log, warn });
+  }
+  if (apkPath && existsSync(apkPath)) {
+    const soEntries = readZipSoEntries(readFileSync(apkPath));
+    const main = soEntries.find((e) => /(?:^|\/)libvibesquad_desktop_lib\.so$/i.test(e.name)) || soEntries[0];
+    if (main) {
+      return checkAndroidSoNeeded({ buf: main.data, required, label: main.name, log, warn });
+    }
+  }
+  warn("[build:android] NEEDED guard skipped (no built .so found)");
+  return { checked: false, needed: null, warning: "no built .so found" };
 }
 
 /**
@@ -653,6 +839,7 @@ export function scanAndroidHostPaths({
   prefixes,
   env = process.env,
   targetTriple = ANDROID_TARGETS.aarch64,
+  profile = "release",
   platform = process.platform,
   log = console.log,
 } = {}) {
@@ -676,7 +863,7 @@ export function scanAndroidHostPaths({
     record(readFileSync(filePath));
     scannedSoCount++;
   };
-  for (const candidate of builtSoCandidates(rootDir, targetTriple, env, { platform })) {
+  for (const candidate of builtSoCandidates(rootDir, targetTriple, env, { profile, platform })) {
     scanFile(candidate);
   }
   const jniLibsDir = join(rootDir, "src-tauri", "gen", "android", "app", "src", "main", "jniLibs");
@@ -886,6 +1073,9 @@ export function buildAndroidApk({
       }
       const built = findDebugApk(rootDir);
       if (!built) throw new Error(`No built debug APK found under ${apkRoot} for ${step.abi}`);
+      const stepTargetTriple = ANDROID_TARGETS[step.abi];
+      scanAndroidHostPaths({ rootDir, apkPath: built, prefixes: remapPrefixes, env: androidEnv, targetTriple: stepTargetTriple, profile: "debug", platform });
+      assertAndroidSoNeeded({ rootDir, targetTriple: stepTargetTriple, env: androidEnv, profile: "debug", platform, apkPath: built });
       const dest = plan.outputs[i];
       assertPreviewOutDir(plan.outDir, { scratchRoot });
       copyFileSync(built, dest);
@@ -921,6 +1111,7 @@ export function buildAndroidApk({
   const apk = findBuiltApk(rootDir);
   if (!apk) throw new Error(`No built APK found under ${apkOutDir}`);
   scanAndroidHostPaths({ rootDir, apkPath: apk, prefixes: remapPrefixes, env: androidEnv, targetTriple, platform });
+  assertAndroidSoNeeded({ rootDir, targetTriple, env: androidEnv, profile: "release", platform, apkPath: apk });
 
   // Step 6: sign (if unsigned) and stage into dist-desktop/VibeSquad.apk.
   const distDesktopDir = join(rootDir, "dist-desktop");
