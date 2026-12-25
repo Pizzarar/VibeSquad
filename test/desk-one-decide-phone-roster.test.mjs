@@ -68,6 +68,24 @@ const waitingWorker = (id, team, lane, reason) => ({
   labels: { team, lane, role: "worker", "needs-you": "pick", "needs-you-reason": reason },
 });
 
+async function waitForStream(page) {
+  await page.waitForFunction(
+    () => window.__esList.some((es) => es.readyState === 1 && typeof es.onmessage === "function" && typeof es.onerror === "function"),
+    null,
+    { timeout: 5_000 },
+  );
+}
+
+async function emitRoster(page, agents) {
+  await waitForStream(page);
+  await page.evaluate((list) => window.__emitRoster(list), agents);
+}
+
+async function emitError(page) {
+  await waitForStream(page);
+  await page.evaluate(() => window.__emitError());
+}
+
 async function openPhoneWithControlledStream(t, { path, agents = [], registry = REGISTRY, localTeam = null, timelineByAgent = {} }, body) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
@@ -76,15 +94,19 @@ async function openPhoneWithControlledStream(t, { path, agents = [], registry = 
       initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");${localTeam ? `localStorage.setItem("vs.team", ${JSON.stringify(localTeam)});` : ""}
         window.__esList = [];
         window.__emitRoster = (agents) => {
-          for (const es of window.__esList) {
-            es.onmessage?.({ data: JSON.stringify({ kind: "connected" }) });
-            es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents }) });
+          const open = window.__esList.filter((es) => es.readyState === 1 && typeof es.onmessage === "function");
+          if (!open.length) throw new Error("emitRoster called before EventSource connected");
+          for (const es of open) {
+            es.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+            es.onmessage({ data: JSON.stringify({ kind: "roster", agents }) });
           }
         };
         window.__emitError = () => {
-          for (const es of window.__esList) {
+          const open = window.__esList.filter((es) => es.readyState === 1 && typeof es.onerror === "function");
+          if (!open.length) throw new Error("emitError called before EventSource connected");
+          for (const es of open) {
             es.readyState = 2;
-            es.onerror?.(new Event("error"));
+            es.onerror(new Event("error"));
           }
         };
         window.EventSource = class {
@@ -125,7 +147,7 @@ test("L3 phone deep link: shows Loading… while roster loads, never flashes gon
     await page.waitForTimeout(300);
     assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0, "must not flash gone message while roster is loading");
     assert.equal(await page.getByText("Loading…").count(), 1);
-    await page.evaluate((list) => window.__emitRoster(list), agents);
+    await emitRoster(page, agents);
     await page.getByTestId("phone-worker-head").waitFor({ timeout: 5_000 });
     assert.match(await page.getByTestId("phone-worker-head").innerText(), /alpha · main · rn-al/i);
   });
@@ -137,7 +159,7 @@ test("L3 phone deep link: missing worker in known project opens Overlord chat on
     await page.getByText("Loading…").waitFor({ timeout: 5_000 });
     assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
     assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
-    await page.evaluate((list) => window.__emitRoster(list), agents);
+    await emitRoster(page, agents);
     await page.getByTestId("phone-worker-finished-note").waitFor({ timeout: 5_000 });
     assert.equal(await page.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
     assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
@@ -147,7 +169,7 @@ test("L3 phone deep link: missing worker in known project opens Overlord chat on
 test("L3 phone deep link: failed roster stream does not stay on Loading… forever", { skip, timeout: 60_000 }, async (t) => {
   await openPhoneWithControlledStream(t, { path: "/?riff=1&calm=1&team=alpha&agent=rn-al" }, async (page) => {
     await page.getByText("Loading…").waitFor({ timeout: 5_000 });
-    await page.evaluate(() => window.__emitError());
+    await emitError(page);
     await page.getByText("That worker isn't running anymore.").waitFor({ timeout: 5_000 });
     assert.equal(await page.getByText("Loading…").count(), 0);
   });
@@ -167,7 +189,7 @@ test("idea-3612: finished worker link with known project opens that project's Ov
       assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0, "must not flash finished note while roster loads");
       assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0, "must not flash gone message while roster loads");
 
-      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await emitRoster(page, agents);
       const note = page.getByTestId("phone-worker-finished-note");
       await note.waitFor({ timeout: 5_000 });
       assert.match(await note.innerText(), /finished/i);
@@ -188,7 +210,7 @@ test("idea-3612: Back works in one press after a finished worker link and does n
     t,
     { path: "/?riff=1&calm=1&team=alpha", agents, registry: TWO_TEAM_REGISTRY },
     async (page) => {
-      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await emitRoster(page, agents);
       await page.getByTestId("phone-squad-pill").waitFor({ timeout: 5_000 });
       assert.match(await page.getByTestId("phone-squad-pill").innerText(), /Alpha/);
 
@@ -226,7 +248,7 @@ test("idea-3612: finished worker link with known project and no Overlord shows S
     { path: "/?riff=1&calm=1&team=beta&agent=rn-finished", agents, registry: TWO_TEAM_REGISTRY, localTeam: "alpha" },
     async (page) => {
       await page.getByText("Loading…").waitFor({ timeout: 5_000 });
-      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await emitRoster(page, agents);
       const empty = page.getByTestId("phone-empty");
       await empty.waitFor({ timeout: 5_000 });
       await page.getByTestId("phone-worker-finished-note").waitFor({ timeout: 5_000 });
@@ -243,7 +265,7 @@ test("idea-3612: unknown project keeps gone message and never opens another proj
     t,
     { path: "/?riff=1&calm=1&team=zzz&agent=rn-finished", agents, registry: TWO_TEAM_REGISTRY },
     async (page) => {
-      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await emitRoster(page, agents);
       await page.getByText("That worker isn't running anymore.").waitFor({ timeout: 5_000 });
       assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
       assert.equal(await page.locator(".drawer-shell").count(), 0);
@@ -258,7 +280,7 @@ test("idea-3612: link with no team whose worker is gone keeps gone message", { s
     { path: "/?riff=1&calm=1&agent=rn-finished", agents, registry: TWO_TEAM_REGISTRY },
     async (page) => {
       await page.getByText("Loading…").waitFor({ timeout: 5_000 });
-      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await emitRoster(page, agents);
       await page.getByText("That worker isn't running anymore.").waitFor({ timeout: 5_000 });
       assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
       assert.equal(await page.locator(".drawer-shell").count(), 0);
@@ -272,7 +294,7 @@ test("idea-3612: worker opened from Decide keeps gone message and Back to Decide
     t,
     { path: "/?riff=1&calm=1&team=alpha", agents: initialAgents, registry: TWO_TEAM_REGISTRY },
     async (page) => {
-      await page.evaluate((list) => window.__emitRoster(list), initialAgents);
+      await emitRoster(page, initialAgents);
       await page.locator("#shell-v2-phone-tab-needs").click();
       const row = page.getByTestId("decide-waiting-in-chat-rn-wait");
       await row.waitFor({ timeout: 5_000 });
@@ -280,7 +302,7 @@ test("idea-3612: worker opened from Decide keeps gone message and Back to Decide
       await page.getByTestId("phone-worker-head").waitFor({ timeout: 5_000 });
 
       // Worker finishes while open from Decide.
-      await page.evaluate((list) => window.__emitRoster(list), [lead("alpha")]);
+      await emitRoster(page, [lead("alpha")]);
       await page.getByText("That worker isn't running anymore.").waitFor({ timeout: 5_000 });
       assert.match(await page.getByTestId("phone-empty").innerText(), /Tap Back to Decide to pick another\./);
       assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
@@ -303,7 +325,7 @@ test("idea-3612 (Hub457 repro): /?agent=station:timeline without team= opens sel
     async (page) => {
       await page.getByText("Loading…").waitFor({ timeout: 5_000 });
       assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
-      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await emitRoster(page, agents);
       await page.getByText("Alpha Overlord for timeline").waitFor({ timeout: 5_000 });
       assert.equal(await page.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
       assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0, "station link must not show finished worker note");
@@ -324,7 +346,7 @@ test("idea-3612: /?team=beta&agent=station:timeline opens Beta Overlord with no 
     t,
     { path: "/?team=alpha", agents, registry: TWO_TEAM_REGISTRY, timelineByAgent },
     async (page) => {
-      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await emitRoster(page, agents);
       await page.getByTestId("phone-squad-pill").waitFor({ timeout: 5_000 });
       assert.match(await page.getByTestId("phone-squad-pill").innerText(), /Alpha/);
 
@@ -352,10 +374,9 @@ test("idea-3612: station:timeline with known project and no Overlord shows Start
     t,
     { path: "/?team=beta&agent=station:timeline", agents, registry: TWO_TEAM_REGISTRY, localTeam: "alpha" },
     async (page) => {
-      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await emitRoster(page, agents);
       const empty = page.getByTestId("phone-empty");
-      await empty.waitFor({ timeout: 5_000 });
-      assert.match(await empty.innerText(), /Beta has no Overlord running\./);
+      await empty.filter({ hasText: /Beta has no Overlord running\./ }).waitFor({ timeout: 5_000 });
       assert.equal(await empty.getByRole("button", { name: "Start Overlord" }).count(), 1);
       assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
       assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
@@ -369,7 +390,7 @@ test("idea-3612: station:timeline with unknown project keeps gone message", { sk
     t,
     { path: "/?team=zzz&agent=station:timeline", agents, registry: TWO_TEAM_REGISTRY },
     async (page) => {
-      await page.evaluate((list) => window.__emitRoster(list), agents);
+      await emitRoster(page, agents);
       await page.getByText("That worker isn't running anymore.").waitFor({ timeout: 5_000 });
       assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
       assert.equal(await page.locator(".drawer-shell").count(), 0);
