@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
-import { ANDROID_TARGETS, assertPreviewOutDir, buildAndroidApk, findDebugApk, parseBuildArgs, planBuild, previewFallback } from "../server/build-android.mjs";
+import { ANDROID_TARGETS, assertPreviewOutDir, buildAndroidApk, ensureAndroidBuildTaskCli, findDebugApk, parseBuildArgs, planBuild, previewFallback } from "../server/build-android.mjs";
 
 const base = process.env.TMPDIR || join(homedir(), ".cache", "vs-test-tmp");
 mkdirSync(base, { recursive: true });
@@ -223,5 +223,34 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
     symlinkSync(outside, join(scratchRoot, "proj", "unit", "lnk2"));
     const { exec } = stub(r);
     assert.throws(() => buildAndroidApk({ rootDir: r, exec, preview: true, outDir: join(scratchRoot, "proj", "unit", "lnk2", "o"), scratchRoot, env: {} }), /must be inside/);
+  });
+});
+
+describe("ensureAndroidBuildTaskCli", () => {
+  const sample = (exe) => [
+    `        val executable = """${exe}""";`,
+    `        val args = listOf("tauri", "android", "android-studio-script");`,
+  ].join("\n");
+
+  test("patches bare 'tauri' arg to tauri.js path when executable is node, and is idempotent", () => {
+    const p = join(work, "bt1", "BuildTask.kt");
+    put(p, sample("/usr/bin/node"));
+    assert.equal(ensureAndroidBuildTaskCli(p, "/repo/node_modules/@tauri-apps/cli/tauri.js"), true);
+    assert.match(readFileSync(p, "utf8"), /listOf\("\/repo\/node_modules\/@tauri-apps\/cli\/tauri\.js", "android", "android-studio-script"\)/);
+    assert.equal(ensureAndroidBuildTaskCli(p, "/repo/node_modules/@tauri-apps/cli/tauri.js"), false);
+  });
+
+  test("escapes '$' in Kotlin string literal and leaves non-node or missing files untouched", () => {
+    const p = join(work, "bt2", "BuildTask.kt");
+    put(p, sample("/usr/bin/node"));
+    assert.equal(ensureAndroidBuildTaskCli(p, "/opt/$vs/tauri.js"), true);
+    assert.ok(readFileSync(p, "utf8").includes('listOf("/opt/\\$vs/tauri.js", "android", "android-studio-script")'));
+
+    const p2 = join(work, "bt3", "BuildTask.kt");
+    put(p2, sample("npx"));
+    assert.equal(ensureAndroidBuildTaskCli(p2, "/repo/tauri.js"), false);
+    assert.equal(readFileSync(p2, "utf8"), sample("npx"));
+
+    assert.equal(ensureAndroidBuildTaskCli(join(work, "missing", "BuildTask.kt"), "/repo/tauri.js"), false);
   });
 });
