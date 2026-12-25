@@ -47,7 +47,17 @@ import { openPhoneUsage } from "./phoneUsageStore";
 import { armPhoneLayerReplace, isPhoneBackPop, navigateFromPhoneLayers, usePhoneBackLayer, withoutPhoneLayers } from "./phoneBack";
 import { CrunchToggle } from "./CrunchToggle";
 import { PhoneUsageView } from "./PhoneUsageView";
-import { orderViews } from "./projectOrder";
+import { canMove, orderViews } from "./projectOrder";
+import { knownFolderNames, projectOrder } from "./projectOrderActions";
+import {
+  latestDecisionTsByProject,
+  PHONE_PROJECT_SORT_OPTIONS,
+  phoneProjectNeedsCount,
+  readPhoneProjectSort,
+  sortPhoneViews,
+  writePhoneProjectSort,
+  type PhoneProjectSort,
+} from "./phoneProjectSort";
 import { DeskControllerFlip } from "./DeskControllerFlip";
 import { UNASSIGNED, brainstormUsedTokens, type FolderDef, type Member, type TeamView } from "./teams";
 import { cleanTitle } from "./ui";
@@ -410,19 +420,31 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const cockpitRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<HTMLElement>(null);
   // idea-2801: the squad menu and ⋯ drawer anchor to the real bottom edge of the bar, whatever its height (safe-area, wrapped bug pill).
+  // Also measure the bottom tab bar height so the scrollable project menu never covers it.
   useLayoutEffect(() => {
     const bar = barRef.current;
     const root = cockpitRef.current;
     if (!bar || !root) return;
-    const sync = () => root.style.setProperty("--phone-bar-bottom", `${bar.offsetTop + bar.offsetHeight}px`);
+    const tabs = root.querySelector<HTMLElement>(".shell-v2-phone-tabs, .phone-tabs");
+    const sync = () => {
+      root.style.setProperty("--phone-bar-bottom", `${bar.offsetTop + bar.offsetHeight}px`);
+      const tabsEl = root.querySelector<HTMLElement>(".shell-v2-phone-tabs, .phone-tabs");
+      if (tabsEl) root.style.setProperty("--phone-tabs-height", `${tabsEl.offsetHeight}px`);
+    };
     sync();
     if (typeof ResizeObserver !== "function") return;
     const ro = new ResizeObserver(sync);
     ro.observe(bar, { box: "border-box" }); // sync() reads offsetHeight (border box)
+    if (tabs) ro.observe(tabs, { box: "border-box" });
     return () => ro.disconnect();
-  }, []);
+  }, [shellV2]);
   const [squadMenu, setSquadMenu] = useState(false);
+  const [projectSort, setProjectSort] = useState<PhoneProjectSort>(readPhoneProjectSort);
   usePhoneBackLayer(squadMenu, () => setSquadMenu(false));
+  const chooseProjectSort = (next: PhoneProjectSort) => {
+    setProjectSort(next);
+    writePhoneProjectSort(next);
+  };
   const profilesState = useProfiles();
   const [preferredProfile, setPreferredProfile] = useState(() => getLastBrainstormProfile(""));
   const [stagedDefault, setStagedDefault] = useState<string | null>(null);
@@ -826,6 +848,13 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [doneLogRev, setDoneLogRev] = useState(0);
   const awakeViews = useMemo(() => filterAwakeViews(views, folders), [views, folders]);
   const allOpenDecisions = useOpenDecisions();
+  const orderedTeams = useMemo(() => views.map((v) => v.team), [views]);
+  const knownFolders = useMemo(() => knownFolderNames(folders), [folders]);
+  const decisionLatestTs = useMemo(() => latestDecisionTsByProject(allOpenDecisions), [allOpenDecisions]);
+  const sortedSquadViews = useMemo(
+    () => sortPhoneViews(views, projectSort, attention.counts, decisionLatestTs),
+    [views, projectSort, attention.counts, decisionLatestTs],
+  );
   const phoneAllAttentionRows = useMemo(
     () => (needsTabActive ? needsYouRows(views, attention.now) : []),
     [needsTabActive, views, attention.now],
@@ -1040,41 +1069,95 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         </button>
       </header>
       {squadMenu && (
-        <div className="phone-squad-menu" role="listbox" data-testid="phone-squad-menu">
-          {orderViews(views).map((v) => ( // Main first, then teams.json order (PLAN_PROJECT_ORDER); no reorder UI on the phone
-            <button
-              key={v.team.id}
-              type="button"
-              role="option"
-              aria-selected={v.team.id === view?.team.id}
-              className={`phone-squad-opt ${v.team.id === view?.team.id ? "on" : ""}`}
-              onClick={() => {
-                const switching = v.team.id !== view?.team.id;
-                if (!switching) {
-                  setSquadMenu(false);
-                  return;
-                }
-                navigateFromPhoneLayers((replace) => {
-                  setFinishedWorkerNote(null);
-                  if (workerAgentId) pick(shown); // an open worker chat would pull the pill back to its own squad
-                  if (replace) {
-                    const nextState = withoutPhoneLayers(history.state);
-                    if (nextState && workerAgentId) {
-                      delete nextState.phoneWorkerPushed;
-                      delete nextState.phoneWorkerFromDecide;
-                    }
-                    history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
-                    armPhoneLayerReplace();
-                  }
-                  onSquad(v.team.id);
-                  setSquadMenu(false);
-                });
-              }}
-            >
-              {v.team.name}
-              {v.needsYou > 0 && <span className="phone-badge">{v.needsYou}</span>}
-            </button>
-          ))}
+        <div className="phone-squad-menu" data-testid="phone-squad-menu">
+          <div className="phone-squad-sort" role="group" aria-label="Sort projects" data-testid="phone-squad-sort">
+            {PHONE_PROJECT_SORT_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className="phone-squad-sort-btn"
+                data-testid={`phone-squad-sort-${opt.value}`}
+                aria-pressed={projectSort === opt.value}
+                onClick={() => chooseProjectSort(opt.value)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="phone-squad-list" role="listbox" aria-label="Projects" data-testid="phone-squad-list">
+            {sortedSquadViews.map((v) => {
+              const badgeCount = phoneProjectNeedsCount(v, attention.counts);
+              const moveUpDisabled = !canMove(orderedTeams, v.team.id, "up", knownFolders);
+              const moveDownDisabled = !canMove(orderedTeams, v.team.id, "down", knownFolders);
+              return (
+                <div key={v.team.id} className="phone-squad-row" data-team-id={v.team.id} data-testid={`phone-squad-row-${v.team.id}`}>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={v.team.id === view?.team.id}
+                    className={`phone-squad-opt ${v.team.id === view?.team.id ? "on" : ""}`}
+                    onClick={() => {
+                      const switching = v.team.id !== view?.team.id;
+                      if (!switching) {
+                        setSquadMenu(false);
+                        return;
+                      }
+                      navigateFromPhoneLayers((replace) => {
+                        setFinishedWorkerNote(null);
+                        if (workerAgentId) pick(shown); // an open worker chat would pull the pill back to its own squad
+                        if (replace) {
+                          const nextState = withoutPhoneLayers(history.state);
+                          if (nextState && workerAgentId) {
+                            delete nextState.phoneWorkerPushed;
+                            delete nextState.phoneWorkerFromDecide;
+                          }
+                          history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
+                          armPhoneLayerReplace();
+                        }
+                        onSquad(v.team.id);
+                        setSquadMenu(false);
+                      });
+                    }}
+                  >
+                    <span className="phone-squad-opt-name">{v.team.name}</span>
+                    {badgeCount > 0 && <span className="phone-badge">{badgeCount}</span>}
+                  </button>
+                  {projectSort === "order" && (
+                    <>
+                      <button
+                        type="button"
+                        className="phone-squad-move"
+                        data-testid={`phone-squad-move-up-${v.team.id}`}
+                        aria-label={`Move ${v.team.name} up`}
+                        title="Move up"
+                        disabled={moveUpDisabled}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void projectOrder.move(v.team.id, "up", knownFolders);
+                        }}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="phone-squad-move"
+                        data-testid={`phone-squad-move-down-${v.team.id}`}
+                        aria-label={`Move ${v.team.name} down`}
+                        title="Move down"
+                        disabled={moveDownDisabled}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void projectOrder.move(v.team.id, "down", knownFolders);
+                        }}
+                      >
+                        ↓
+                      </button>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
       {menu && (

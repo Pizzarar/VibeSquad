@@ -6585,7 +6585,55 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   flex-direction: column;
   gap: 8px;
 }
-.phone-squad-menu { left: 8px; right: auto; }
+.phone-squad-menu {
+  left: 8px;
+  right: 8px;
+  /* Never overlap the bottom tab bar; keep sort controls pinned and scroll the project list inside itself. */
+  max-height: calc(100% - var(--phone-bar-bottom, calc(61px + var(--phone-safe-top, 0px))) - var(--phone-tabs-height, calc(56px + env(safe-area-inset-bottom, 0px))) - 8px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.phone-squad-sort {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  flex: none;
+}
+.phone-squad-sort-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.15;
+  text-align: center;
+}
+.phone-squad-sort-btn[aria-pressed="true"] {
+  border-color: var(--violet);
+  background: var(--violet-dim);
+  color: var(--text);
+}
+.phone-squad-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.phone-squad-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
 .phone-more.is-open { position: relative; z-index: 20; }
 .phone-drawer-backdrop { position: fixed; inset: 0; z-index: 19; background: transparent; }
 .phone-drawer {
@@ -6596,9 +6644,12 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 }
 .phone-drawer > * { flex-shrink: 0; }
 .phone-squad-opt {
+  flex: 1 1 0;
+  min-width: 0;
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   min-height: 44px;
   padding: 0 12px;
   border: 1px solid transparent;
@@ -6608,7 +6659,27 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   font: inherit;
   text-align: left;
 }
+.phone-squad-opt-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .phone-squad-opt.on { border-color: var(--violet); background: var(--violet-dim); }
+.phone-squad-move {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-hi);
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1;
+}
+.phone-squad-move:disabled { opacity: 0.35; }
 .phone-lanes { display: flex; flex-direction: column; gap: 4px; max-height: 50vh; overflow-y: auto; }
 .phone-lanes-head { font-size: 0.75rem; letter-spacing: 0.08em; color: var(--muted, #8a8a9a); }
 .phone-lane-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: var(--text); font: inherit; text-align: left; }

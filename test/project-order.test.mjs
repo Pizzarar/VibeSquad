@@ -155,11 +155,16 @@ test("r1: the Main menu has no Move items and Home drag cancels on Escape", () =
   assert.match(home, /className="home-drag-grip" aria-hidden="true"/);
 });
 
-test("r1: phone project picker lists Main first, then teams.json order (no drag, no Move)", () => {
+test("r1: phone project picker lists Main first, supports sort modes and Move up/down via projectOrder (no drag)", () => {
   const ph = src("PhoneCockpit.tsx");
-  assert.match(ph, /import \{ orderViews \} from "\.\/projectOrder"/);
-  assert.match(ph, /orderViews\(views\)\.map\(\(v\) =>/);
-  assert.ok(!/projectOrder\.|Move up|boring-drag-grip/.test(ph));
+  const ps = src("phoneProjectSort.ts");
+  assert.match(ph, /import \{ canMove, orderViews \} from "\.\/projectOrder"/);
+  assert.match(ph, /import \{ knownFolderNames, projectOrder \} from "\.\/projectOrderActions"/);
+  assert.match(ph, /sortPhoneViews\(views, projectSort/);
+  assert.match(ph, /projectOrder\.move\(v\.team\.id, "up", knownFolders\)/);
+  assert.match(ph, /projectOrder\.move\(v\.team\.id, "down", knownFolders\)/);
+  assert.match(ps, /orderViews\(\[\.\.\.views\]\)/);
+  assert.ok(!/boring-drag-grip|home-drag-grip/.test(ph));
   const views = [T("a"), T("b"), T("c", null, true)].map((team) => ({ team }));
   assert.deepEqual(po.orderViews(views).map((v) => v.team.id), ["c", "a", "b"]);
 });
