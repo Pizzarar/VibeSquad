@@ -1,5 +1,6 @@
-import { orderViews } from "./projectOrder.ts";
-import type { TeamView } from "./teams.ts";
+import { partitionViews } from "./boringFolders.ts";
+import { mainView, orderViews } from "./projectOrder.ts";
+import { SLEEP_FOLDER_NAME, type FolderDef, type TeamView } from "./teams.ts";
 
 export type PhoneProjectSort = "order" | "needs" | "recent";
 
@@ -36,9 +37,13 @@ export function writePhoneProjectSort(mode: PhoneProjectSort): void {
 export function phoneProjectNeedsCount(
   view: Pick<TeamView, "team" | "needsYou">,
   counts?: ReadonlyMap<string, number>,
+  asleepDecisionCounts?: ReadonlyMap<string, number>,
 ): number {
-  const fromCounts = counts?.get(view.team.id.toLowerCase());
-  return typeof fromCounts === "number" ? fromCounts : (view.needsYou > 0 ? view.needsYou : 0);
+  const id = view.team.id.toLowerCase();
+  const fromCounts = counts?.get(id);
+  if (typeof fromCounts === "number") return fromCounts;
+  const fromDecisions = asleepDecisionCounts?.get(id) ?? 0;
+  return Math.max(fromDecisions, view.needsYou > 0 ? view.needsYou : 0);
 }
 
 /** Latest activity timestamp (epoch ms) for a project from member timestamps and open decisions. */
@@ -72,6 +77,19 @@ export function latestDecisionTsByProject(
   return map;
 }
 
+/** Build a map of lowercase project id -> count of open logged decisions (used for asleep folders omitted from attention.counts). */
+export function decisionCountsByProject(
+  decisions: readonly { squad: string }[],
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const d of decisions) {
+    if (!d?.squad) continue;
+    const key = d.squad.toLowerCase();
+    map.set(key, (map.get(key) ?? 0) + 1);
+  }
+  return map;
+}
+
 /**
  * Sort project views for the phone project menu:
  * - "order": Main first, then teams.json order (`orderViews`)
@@ -83,6 +101,7 @@ export function sortPhoneViews<T extends Pick<TeamView, "team" | "needsYou" | "m
   mode: PhoneProjectSort,
   counts?: ReadonlyMap<string, number>,
   decisionLatestTs?: ReadonlyMap<string, number>,
+  asleepDecisionCounts?: ReadonlyMap<string, number>,
 ): T[] {
   const base = orderViews([...views]);
   if (mode === "order") return base;
@@ -90,7 +109,7 @@ export function sortPhoneViews<T extends Pick<TeamView, "team" | "needsYou" | "m
     const withNeeds: T[] = [];
     const withoutNeeds: T[] = [];
     for (const v of base) {
-      if (phoneProjectNeedsCount(v, counts) > 0) withNeeds.push(v);
+      if (phoneProjectNeedsCount(v, counts, asleepDecisionCounts) > 0) withNeeds.push(v);
       else withoutNeeds.push(v);
     }
     return [...withNeeds, ...withoutNeeds];
@@ -99,4 +118,51 @@ export function sortPhoneViews<T extends Pick<TeamView, "team" | "needsYou" | "m
     .map((v, idx) => ({ v, idx, ts: projectActivityMs(v, decisionLatestTs) }))
     .sort((a, b) => (b.ts - a.ts) || (a.idx - b.idx))
     .map((entry) => entry.v);
+}
+
+/**
+ * Group phone project menu views using the exact same PC rule as BoringHome:
+ * - Main lifted out first, then unfoldered/unknown-folder projects via `partitionViews`
+ * - Folders follow folder order; empty Sleep folder hidden
+ * - Each group is sorted independently by `mode`
+ * - Closed folders still expose summed `needsYou` count (including open decisions for asleep folders)
+ */
+export function groupPhoneViews(
+  views: TeamView[],
+  folders: FolderDef[],
+  mode: PhoneProjectSort,
+  counts?: ReadonlyMap<string, number>,
+  decisionLatestTs?: ReadonlyMap<string, number>,
+  decisionCounts?: ReadonlyMap<string, number>,
+) {
+  const asleepNames = new Set(folders.filter((f) => f.asleep).map((f) => f.name));
+  const needsFor = (v: TeamView) =>
+    phoneProjectNeedsCount(v, counts, v.team.folder && asleepNames.has(v.team.folder) ? decisionCounts : undefined);
+  const main = mainView(views);
+  const { activeViews, folderGroups } = partitionViews(
+    views.filter((v) => v !== main),
+    folders,
+    (v) => ({ needsYou: needsFor(v), err: false }),
+  );
+  const activeInput = main ? [main, ...activeViews] : activeViews;
+  const sortedActive = sortPhoneViews(
+    activeInput,
+    mode,
+    counts,
+    decisionLatestTs,
+    main?.team.folder && asleepNames.has(main.team.folder) ? decisionCounts : undefined,
+  );
+  const visibleFolders = folderGroups
+    .filter(({ folder, views: fv }) => !(folder.name === SLEEP_FOLDER_NAME && folder.asleep && fv.length === 0))
+    .map((group) => ({
+      ...group,
+      views: sortPhoneViews(
+        group.views,
+        mode,
+        counts,
+        decisionLatestTs,
+        group.folder.asleep ? decisionCounts : undefined,
+      ),
+    }));
+  return { activeViews: sortedActive, folderGroups: visibleFolders };
 }

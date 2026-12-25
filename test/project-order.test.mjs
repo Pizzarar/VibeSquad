@@ -160,7 +160,7 @@ test("r1: phone project picker lists Main first, supports sort modes and Move up
   const ps = src("phoneProjectSort.ts");
   assert.match(ph, /import \{ canMove, orderViews \} from "\.\/projectOrder"/);
   assert.match(ph, /import \{ knownFolderNames, projectOrder \} from "\.\/projectOrderActions"/);
-  assert.match(ph, /sortPhoneViews\(views, projectSort/);
+  assert.match(ph, /groupPhoneViews\(views, folders, projectSort/);
   assert.match(ph, /projectOrder\.move\(v\.team\.id, "up", knownFolders\)/);
   assert.match(ph, /projectOrder\.move\(v\.team\.id, "down", knownFolders\)/);
   assert.match(ps, /orderViews\(\[\.\.\.views\]\)/);

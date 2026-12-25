@@ -5,13 +5,17 @@ import { createServer } from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { browserSkipReason, closeServer, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { partitionViews } from "../src/boringFolders.ts";
 import {
+  decisionCountsByProject,
+  groupPhoneViews,
   latestDecisionTsByProject,
   PHONE_PROJECT_SORT_KEY,
   phoneProjectNeedsCount,
   projectActivityMs,
   sortPhoneViews,
 } from "../src/phoneProjectSort.ts";
+import { mainView } from "../src/projectOrder.ts";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -128,7 +132,7 @@ async function mountSharedRoutes(page, state, { agents, decisions, now }) {
       state.revision = `rev-${state.seq}`;
       return r.fulfill({ json: { ok: true, revision: state.revision, teams: state.teams } });
     }
-    return r.fulfill({ json: { folders: [], teams: state.teams, revision: state.revision } });
+    return r.fulfill({ json: { folders: state.folders ?? [], teams: state.teams, revision: state.revision } });
   });
   await page.route("**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner", hostLabel: "Fixture PC", headless: false, relay: { running: true, connected: true } } }));
   await page.route("**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } }));
@@ -298,6 +302,221 @@ test("phone project menu: sort modes persist, Move up/down shares order with des
       } finally {
         await ctx.close();
       }
+    }
+  });
+});
+
+test("groupPhoneViews matches PC partitionViews, hides empty Sleep, counts asleep needs, sorts inside each group", () => {
+  const mkView = (id, { folder, main = false, needsYou = 0, updatedAt = "" } = {}) => ({
+    team: { id, name: id, color: "#666", paths: [], lanes: [], ...(folder ? { folder } : {}), ...(main ? { main: true } : {}) },
+    needsYou,
+    members: updatedAt ? [{ agent: { id: `lead-${id}`, updatedAt, lastUserMessageAt: null, createdAt: "" } }] : [],
+  });
+  const folders = [
+    { name: "Client Work", asleep: false },
+    { name: "Archive", asleep: true },
+    { name: "Empty Open", asleep: false },
+    { name: "Sleep", asleep: true },
+  ];
+  const views = [
+    mkView("act-1", { updatedAt: "2026-12-25T10:00:00Z" }),
+    mkView("cw-a", { folder: "Client Work", updatedAt: "2026-12-25T10:00:00Z" }),
+    mkView("main", { main: true, updatedAt: "2026-12-25T09:00:00Z" }),
+    mkView("ar-a", { folder: "Archive", updatedAt: "2026-12-25T08:00:00Z" }),
+    mkView("ghost", { folder: "Unknown Folder", updatedAt: "2026-12-25T12:00:00Z" }),
+    mkView("cw-b", { folder: "Client Work", updatedAt: "2026-12-25T14:00:00Z" }),
+    mkView("ar-b", { folder: "Archive", updatedAt: "2026-12-25T15:00:00Z" }),
+  ];
+  const decisions = [
+    { squad: "cw-b", ts: Date.parse("2026-12-25T14:00:00Z") },
+    { squad: "ar-b", ts: Date.parse("2026-12-25T15:00:00Z") },
+    { squad: "ar-b", ts: Date.parse("2026-12-25T15:05:00Z") },
+  ];
+  // Awake-only counts map (matches computeDecideCounts omitting asleep projects)
+  const awakeCounts = new Map([["act-1", 0], ["main", 0], ["ghost", 1], ["cw-a", 0], ["cw-b", 1]]);
+  const decisionTs = latestDecisionTsByProject(decisions);
+  const decisionCounts = decisionCountsByProject(decisions);
+
+  // PC partition reference (BoringHome.tsx:693 + :1178)
+  const main = mainView(views);
+  const pcPart = partitionViews(views.filter((v) => v !== main), folders);
+  const byOrder = groupPhoneViews(views, folders, "order", awakeCounts, decisionTs, decisionCounts);
+  assert.deepEqual(byOrder.activeViews.map((v) => v.team.id), [main.team.id, ...pcPart.activeViews.map((v) => v.team.id)]);
+  assert.deepEqual(byOrder.folderGroups.map((g) => g.folder.name), ["Client Work", "Archive", "Empty Open"]);
+  assert.deepEqual(byOrder.folderGroups[0].views.map((v) => v.team.id), ["cw-a", "cw-b"]);
+  assert.deepEqual(byOrder.folderGroups[1].views.map((v) => v.team.id), ["ar-a", "ar-b"]);
+  assert.equal(byOrder.folderGroups[0].needsYou, 1);
+  assert.equal(byOrder.folderGroups[1].needsYou, 2);
+  assert.equal(byOrder.folderGroups[2].count, 0);
+
+  // Needs me first sorts inside each group without flattening or hiding folders
+  const byNeeds = groupPhoneViews(views, folders, "needs", awakeCounts, decisionTs, decisionCounts);
+  assert.deepEqual(byNeeds.activeViews.map((v) => v.team.id), ["ghost", "main", "act-1"]);
+  assert.deepEqual(byNeeds.folderGroups.map((g) => g.folder.name), ["Client Work", "Archive", "Empty Open"]);
+  assert.deepEqual(byNeeds.folderGroups[0].views.map((v) => v.team.id), ["cw-b", "cw-a"]);
+  assert.deepEqual(byNeeds.folderGroups[1].views.map((v) => v.team.id), ["ar-b", "ar-a"]);
+  assert.equal(byNeeds.folderGroups[1].needsYou, 2);
+
+  // Recent sorts inside each group independently
+  const byRecent = groupPhoneViews(views, folders, "recent", awakeCounts, decisionTs, decisionCounts);
+  assert.deepEqual(byRecent.activeViews.map((v) => v.team.id), ["ghost", "act-1", "main"]);
+  assert.deepEqual(byRecent.folderGroups[0].views.map((v) => v.team.id), ["cw-b", "cw-a"]);
+  assert.deepEqual(byRecent.folderGroups[1].views.map((v) => v.team.id), ["ar-b", "ar-a"]);
+  assert.equal(byRecent.folderGroups[1].needsYou, 2);
+
+  // Non-empty Sleep folder stays visible
+  const withSleepingProj = [...views, mkView("zz", { folder: "Sleep" })];
+  const withSleep = groupPhoneViews(withSleepingProj, folders, "order", awakeCounts, decisionTs, decisionCounts);
+  assert.deepEqual(withSleep.folderGroups.map((g) => g.folder.name), ["Client Work", "Archive", "Empty Open", "Sleep"]);
+});
+
+function makeFolderFixture(now) {
+  const folders = [
+    { name: "Client Work", asleep: false },
+    { name: "Archive", asleep: true },
+    { name: "Sleep", asleep: true },
+  ];
+  const teams = [
+    { id: "proj-main", name: "Main Studio", color: "#8b5cf6", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }], main: true },
+    { id: "proj-act-1", name: "Atlas", color: "#3b82f6", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }] },
+    { id: "proj-act-2", name: "Beacon", color: "#10b981", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }] },
+    { id: "proj-ghost", name: "Drift", color: "#f59e0b", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }], folder: "Ghost" },
+    { id: "cw-a", name: "Acme Web", color: "#3b82f6", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }], folder: "Client Work" },
+    { id: "cw-b", name: "Northstar App", color: "#8b5cf6", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }], folder: "Client Work" },
+    { id: "ar-a", name: "Legacy CLI", color: "#64748b", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }], folder: "Archive" },
+    { id: "ar-b", name: "Old Docs", color: "#64748b", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }], folder: "Archive" },
+  ];
+  const ageById = {
+    "proj-main": 90,
+    "proj-act-1": 60,
+    "proj-act-2": 20,
+    "proj-ghost": 40,
+    "cw-a": 70,
+    "cw-b": 10,
+    "ar-a": 120,
+    "ar-b": 15,
+  };
+  const agents = teams.map((t) => {
+    const iso = new Date(now - ageById[t.id] * 60_000).toISOString();
+    return {
+      id: `lead-${t.id}`,
+      title: `${t.name} Lead`,
+      status: "idle",
+      provider: "claude",
+      model: "claude-opus-4-6",
+      cwd: `/ws/${t.id}`,
+      createdAt: iso,
+      updatedAt: iso,
+      lastUserMessageAt: null,
+      labels: { team: t.id, lane: "hub", role: "lead", profile: "claude-opus" },
+    };
+  });
+  const decisions = [
+    { id: "ny-00000000000000003001", kind: "yesno", source: "log", ask: "Approve Northstar icon?", decides: "Ships icon.", lean: "Yes", squad: "cw-b", lane: "hub", ts: now - 10 * 60_000, structured: true, asker: { id: "lead-cw-b", title: "Northstar App Lead" } },
+    { id: "ny-00000000000000003002", kind: "yesno", source: "log", ask: "Archive old docs?", decides: "Closes repo.", lean: "Yes", squad: "ar-b", lane: "hub", ts: now - 15 * 60_000, structured: true, asker: { id: "lead-ar-b", title: "Old Docs Lead" } },
+    { id: "ny-00000000000000003003", kind: "yesno", source: "log", ask: "Keep redirect?", decides: "Preserves links.", lean: "Yes", squad: "ar-b", lane: "hub", ts: now - 12 * 60_000, structured: true, asker: { id: "lead-ar-b", title: "Old Docs Lead" } },
+  ];
+  return { folders, teams, agents, decisions };
+}
+
+test("phone project menu: folders match PC, asleep closed by default with needs count, sort inside groups, empty Sleep hidden", { skip, timeout: 120_000 }, async () => {
+  const sessionOpts = {
+    chromium: pw.chromium,
+    exe,
+    ...(CUSTOM_DIST ? { ensure: async () => {}, serve: () => serveDir(CUSTOM_DIST) } : {}),
+  };
+  const groupIds = (page, sel) =>
+    page.locator(`${sel} .phone-squad-row`).evaluateAll((els) => els.map((e) => e.getAttribute("data-team-id")));
+
+  await withBrowserSession(sessionOpts, async ({ browser, baseUrl }) => {
+    const now = Date.now();
+    const { folders, teams, agents, decisions } = makeFolderFixture(now);
+    const state = { folders: structuredClone(folders), teams: structuredClone(teams), revision: "rev-1", seq: 1, puts: [] };
+    const esStub = `window.EventSource = class { constructor(){this.readyState=1;setTimeout(()=>{this.onopen?.();this.onmessage?.({data:JSON.stringify({kind:"connected"})});this.onmessage?.({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})});},20);} close(){this.readyState=2;} };`;
+    const initStorage = `localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.team","proj-main");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark","app.vibe":"boring"}));${esStub}`;
+
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" });
+    try {
+      await ctx.addInitScript(initStorage);
+      const page = await ctx.newPage();
+      await mountSharedRoutes(page, state, { agents, decisions, now });
+      await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+      await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+      await page.locator("#shell-v2-phone-tab-chat").tap();
+      await page.getByTestId("phone-squad-pill").tap();
+      await page.getByTestId("phone-squad-menu").waitFor({ timeout: 10_000 });
+      await page.getByTestId("phone-squad-folder-needs-archive").waitFor({ timeout: 10_000 });
+
+      // Empty Sleep folder is hidden
+      assert.equal(await page.getByTestId("phone-squad-folder-sleep").count(), 0, "empty Sleep folder must be hidden");
+
+      // Active group matches PC partition (main + unfoldered + unknown folder)
+      assert.deepEqual(
+        await groupIds(page, '[data-testid="phone-squad-group-active"]'),
+        ["proj-main", "proj-act-1", "proj-act-2", "proj-ghost"],
+      );
+
+      // Open folder is expanded; asleep folder is marked Asleep and closed by default with its needs count
+      assert.equal(await page.getByTestId("phone-squad-folder-toggle-client-work").getAttribute("aria-expanded"), "true");
+      assert.deepEqual(await groupIds(page, '[data-testid="phone-squad-folder-items-client-work"]'), ["cw-a", "cw-b"]);
+      assert.equal(await page.getByTestId("phone-squad-folder-needs-client-work").textContent(), "1");
+
+      assert.equal(await page.getByTestId("phone-squad-folder-archive").getAttribute("data-asleep"), "true");
+      assert.equal(await page.getByTestId("phone-squad-folder-toggle-archive").getAttribute("aria-expanded"), "false");
+      assert.equal(await page.getByTestId("phone-squad-folder-items-archive").count(), 0, "asleep folder closed by default");
+      assert.equal(await page.getByTestId("phone-squad-folder-needs-archive").textContent(), "2");
+      assert.match(await page.getByTestId("phone-squad-folder-archive").textContent(), /Asleep/);
+
+      // Move buttons stay bounded inside each group
+      assert.equal(await page.getByTestId("phone-squad-move-up-cw-a").isDisabled(), true);
+      assert.equal(await page.getByTestId("phone-squad-move-down-cw-a").isDisabled(), false);
+      assert.equal(await page.getByTestId("phone-squad-move-up-cw-b").isDisabled(), false);
+      assert.equal(await page.getByTestId("phone-squad-move-down-cw-b").isDisabled(), true);
+
+      // Capture 390x844 screenshot when requested (one open folder + one asleep closed folder)
+      if (process.env.VS_TEST_SHOT_PATH) {
+        await page.screenshot({ path: process.env.VS_TEST_SHOT_PATH, fullPage: false });
+      }
+
+      // Needs me first keeps groups intact, closed folder still shows badge 2, sorts within each group
+      await page.getByTestId("phone-squad-sort-needs").tap();
+      await page.waitForFunction(() => {
+        const rows = [...document.querySelectorAll('[data-testid="phone-squad-folder-items-client-work"] .phone-squad-row')];
+        return rows[0]?.getAttribute("data-team-id") === "cw-b";
+      });
+      assert.deepEqual(await groupIds(page, '[data-testid="phone-squad-folder-items-client-work"]'), ["cw-b", "cw-a"]);
+      assert.equal(await page.getByTestId("phone-squad-folder-toggle-archive").getAttribute("aria-expanded"), "false");
+      assert.equal(await page.getByTestId("phone-squad-folder-needs-archive").textContent(), "2");
+
+      // Tap asleep folder to open it -> ar-b sorts first under Needs me first
+      await page.getByTestId("phone-squad-folder-toggle-archive").tap();
+      assert.equal(await page.getByTestId("phone-squad-folder-toggle-archive").getAttribute("aria-expanded"), "true");
+      assert.deepEqual(await groupIds(page, '[data-testid="phone-squad-folder-items-archive"]'), ["ar-b", "ar-a"]);
+      assert.equal(await page.getByTestId("phone-squad-row-ar-b").locator(".phone-badge").textContent(), "2");
+
+      // Recent sorts within each group independently
+      await page.getByTestId("phone-squad-sort-recent").tap();
+      assert.deepEqual(
+        await groupIds(page, '[data-testid="phone-squad-group-active"]'),
+        ["proj-act-2", "proj-ghost", "proj-act-1", "proj-main"],
+      );
+      assert.deepEqual(await groupIds(page, '[data-testid="phone-squad-folder-items-client-work"]'), ["cw-b", "cw-a"]);
+      assert.deepEqual(await groupIds(page, '[data-testid="phone-squad-folder-items-archive"]'), ["ar-b", "ar-a"]);
+
+      // Back to My order -> Move up inside Archive swaps only within Archive
+      await page.getByTestId("phone-squad-sort-order").tap();
+      assert.deepEqual(await groupIds(page, '[data-testid="phone-squad-folder-items-archive"]'), ["ar-a", "ar-b"]);
+      assert.equal(await page.getByTestId("phone-squad-move-up-ar-a").isDisabled(), true);
+      assert.equal(await page.getByTestId("phone-squad-move-down-ar-b").isDisabled(), true);
+      await page.getByTestId("phone-squad-move-up-ar-b").tap();
+      await page.waitForFunction(() => {
+        const rows = [...document.querySelectorAll('[data-testid="phone-squad-folder-items-archive"] .phone-squad-row')];
+        return rows[0]?.getAttribute("data-team-id") === "ar-b";
+      });
+      assert.equal(state.puts.length, 1);
+      assert.deepEqual(await groupIds(page, '[data-testid="phone-squad-folder-items-client-work"]'), ["cw-a", "cw-b"]);
+    } finally {
+      await ctx.close();
     }
   });
 });

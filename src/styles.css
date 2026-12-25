@@ -6628,6 +6628,78 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+.phone-squad-active-group,
+.phone-squad-folder-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.phone-squad-folder {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.phone-squad-folder-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-hi);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 700;
+  text-align: left;
+}
+.phone-squad-folder[data-asleep] .phone-squad-folder-toggle {
+  color: var(--muted);
+  background: transparent;
+}
+.phone-squad-folder-caret {
+  flex: none;
+  width: 1em;
+  text-align: center;
+}
+.phone-squad-folder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phone-squad-folder-count {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+.phone-squad-folder-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+.phone-squad-folder-toggle .phone-badge {
+  margin-left: auto;
+}
+.phone-squad-folder-empty {
+  margin: 0;
+  padding: 6px 12px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
 .phone-squad-row {
   display: flex;
   align-items: center;
