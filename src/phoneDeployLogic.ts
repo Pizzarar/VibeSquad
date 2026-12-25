@@ -152,6 +152,13 @@ export function buildDeployTopSummary(opts: {
       };
     }
     if (job.phase === "failed") {
+      if (job.code === "RESULT_UNKNOWN") {
+        return {
+          text: "Build ended, result unknown.",
+          actionLabel: "Show details",
+          tone: "warn",
+        };
+      }
       return {
         text: job.code === "INTERRUPTED" ? "Stopped during restart." : "Build failed.",
         actionLabel: "Show details",
@@ -473,6 +480,7 @@ export function describeDeployPhase(
         ? "Cancelled while installing"
         : "Build cancelled";
     case "failed":
+      if (opts.code === "RESULT_UNKNOWN") return "Build ended, result unknown";
       return opts.code === "INTERRUPTED"
         ? "Stopped during restart"
         : "Could not open branch";
@@ -564,6 +572,16 @@ export function describeDeployFailure(opts: {
     return {
       title: "Cancelled while installing",
       nextStep: "The app was already installing on the phone and may still finish. Wait a moment before starting another build.",
+      missingItems: [],
+      details,
+      tone: "warn",
+    };
+  }
+
+  if (code === "RESULT_UNKNOWN") {
+    return {
+      title: "Build ended, result unknown",
+      nextStep: "Its result could not be saved. Check the phone, or build again.",
       missingItems: [],
       details,
       tone: "warn",

@@ -417,3 +417,39 @@ test("H1/M2/L1: parseDeployStatusResponse, parseBranchSuggestionsResponse, other
   assert.equal(badResp.title, "Could not read the server's reply");
   assert.equal(badResp.tone, "warn");
 });
+
+test("RESULT_UNKNOWN uses warn tone and avoids claiming failure, success, or cancellation", () => {
+  const unknownJob = parseDeployJob({
+    ...SAMPLE_JOB,
+    phase: "failed",
+    code: "RESULT_UNKNOWN",
+    error: "could not save final job record",
+    finishedAt: "2026-12-24T20:01:00.000Z",
+  });
+  assert.ok(unknownJob);
+
+  const summary = buildDeployTopSummary({ job: unknownJob, requestError: null });
+  assert.deepEqual(summary, {
+    text: "Build ended, result unknown.",
+    actionLabel: "Show details",
+    tone: "warn",
+  });
+
+  const phaseText = describeDeployPhase("failed", { code: "RESULT_UNKNOWN" });
+  assert.equal(phaseText, "Build ended, result unknown");
+
+  const view = describeDeployFailure({ code: "RESULT_UNKNOWN", error: unknownJob.error });
+  assert.equal(view.tone, "warn");
+  assert.equal(view.title, "Build ended, result unknown");
+  assert.equal(view.nextStep, "Its result could not be saved. Check the phone, or build again.");
+  assert.deepEqual(view.missingItems, []);
+  assert.equal(view.details, "could not save final job record");
+
+  const spoken = buildDeployStatusAnnouncement(unknownJob, null);
+  assert.equal(spoken, "Build ended, result unknown. Its result could not be saved. Check the phone, or build again.");
+
+  const forbiddenOutcome = /\b(failed|succeeded|success|cancelled|canceled)\b/i;
+  for (const text of [summary.text, phaseText, view.title, view.nextStep, spoken]) {
+    assert.equal(forbiddenOutcome.test(text), false, `unexpected outcome claim in: ${text}`);
+  }
+});
