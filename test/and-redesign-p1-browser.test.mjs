@@ -69,6 +69,10 @@ test("P1 phone Settings: single Look switch sets both vs.skin and vs.shell and s
     const dialog = page.getByRole("dialog", { name: "Settings" });
     await dialog.getByTestId("settings-final-mock-skin-toggle").waitFor();
     assert.equal(await dialog.getByTestId("settings-shell-toggle").count(), 0, "phone shows one switch, not two");
+    const firstSettingId = await dialog.locator('[data-testid="settings-section-app"] .settings-row[data-setting-id]').first().getAttribute("data-setting-id");
+    assert.equal(firstSettingId, "final-mock-skin", "phone puts the Look row first in the App list");
+    const lookDesc = await dialog.locator('[data-testid="settings-section-app"] [data-setting-id="final-mock-skin"] .settings-row-text').innerText();
+    assert.doesNotMatch(lookDesc, /Psycho mode/i, "phone Look description omits Psycho mode");
 
     // Switch to Old look -> saves both off + classic, survives reload
     await dialog.getByTestId("settings-final-mock-skin-off").tap();
@@ -117,9 +121,9 @@ test("P1 quota banner at 390x844 (0, 1, 5 warnings) stays one line, opens full U
         assert.ok(btnBox.height >= 44, `count=${count}: tap target ${btnBox.height}px must be >= 44px`);
         if (count === 1) {
           assert.equal(await page.getByTestId("phone-quota-more").count(), 0);
-          assert.match(await trigger.innerText(), /Claude 5h: 5% left/);
+          assert.match(await trigger.innerText(), /Claude 5h: 5% left · resets \d+[dhm]/);
         } else {
-          assert.match(await trigger.innerText(), /Claude weekly: 1% left/, "most urgent (99% used) leads");
+          assert.match(await trigger.innerText(), /Claude weekly: 1% left · resets \d+[dhm]/, "most urgent (99% used) leads");
           assert.equal(await page.getByTestId("phone-quota-more").innerText(), "+4 more");
         }
         // Bottom tabs stay fully inside 844px viewport
@@ -150,11 +154,20 @@ test("P1 phone 360x640 with 5 warnings: zero overflow, tabs visible, tap targets
     await page.getByTestId("phone-quota-strip").waitFor();
     const result = await page.evaluate(() => {
       const tabs = document.querySelector(".shell-v2-phone-tabs").getBoundingClientRect();
+      const quotaText = document.querySelector(".phone-quota-text");
       const targets = [...document.querySelectorAll(".phone-bar button, .shell-v2-phone-tabs button, .phone-quota-trigger")]
         .map(el => ({ text: el.textContent?.trim(), h: el.getBoundingClientRect().height, w: el.getBoundingClientRect().width }));
-      return { overflow: document.documentElement.scrollWidth - window.innerWidth, tabsBottom: tabs.bottom, targets };
+      return {
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        tabsBottom: tabs.bottom,
+        targets,
+        quotaTextValue: quotaText?.textContent ?? "",
+        quotaClipped: quotaText ? quotaText.scrollWidth > quotaText.clientWidth + 1 : true,
+      };
     });
     assert.equal(result.overflow, 0, "no horizontal overflow at 360x640");
+    assert.match(result.quotaTextValue, /Claude weekly: 1% left · resets \d+[dhm]/);
+    assert.equal(result.quotaClipped, false, `quota text clipped at 360px: "${result.quotaTextValue}"`);
     assert.ok(result.tabsBottom <= 641, `bottom tabs clipped at ${result.tabsBottom} > 640`);
     for (const target of result.targets) {
       assert.ok(target.h >= 44 && target.w >= 44, `target "${target.text}" too small: ${target.w}x${target.h}`);
@@ -202,5 +215,9 @@ test("P1 desktop 1440x900 keeps both Look and Shell frame settings and classic u
     const dialog = page.getByRole("dialog", { name: "Settings" });
     await dialog.getByTestId("settings-final-mock-skin-toggle").waitFor();
     await dialog.getByTestId("settings-shell-toggle").waitFor();
+    const firstSettingId = await dialog.locator('[data-testid="settings-section-app"] .settings-row[data-setting-id]').first().getAttribute("data-setting-id");
+    assert.notEqual(firstSettingId, "final-mock-skin", "desktop keeps existing App list order");
+    const lookDesc = await dialog.locator('[data-testid="settings-section-app"] [data-setting-id="final-mock-skin"] .settings-row-text').innerText();
+    assert.match(lookDesc, /Psycho mode/, "desktop keeps the Psycho mode sentence");
   });
 });

@@ -63,6 +63,7 @@ export function requestSettingsTarget(id: string): void {
 }
 
 export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => void; onLicenses: () => void; onChecklist: () => void; initialSection?: HomeSection; autoFocusSearch?: boolean }) {
+  const isPhone = useIsPhone();
   const initialSection = props.initialSection ?? "app";
   const [section, setSection] = useState<HomeSection>(initialSection);
   const [visited, setVisited] = useState<Set<HomeSection>>(() => new Set([initialSection]));
@@ -238,11 +239,12 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
                 Agents keep running when you close this window — they live in the VibeSquad runner.
               </p>
             )}
+            {n.id === "app" && isPhone && <LookToggle />}
             {PREF_SECTIONS.has(n.id) && visiblePrefDefs().filter((d) => d.section === n.id).map((d) => <PrefRow key={d.key} k={d.key} />)}
             {n.id === "notifications" && <SoundTest />}
             {n.id === "app" && (
               <>
-                <LookToggle />
+                {!isPhone && <LookToggle />}
                 <DesktopShellModeToggle />
                 <PlainModeToggle />
                 <RevertOneChatSetting />
@@ -623,7 +625,11 @@ function LookToggle() {
     <div className="settings-row" data-setting-id="final-mock-skin">
       <div className="settings-row-text">
         <div className="settings-row-label">Look</div>
-        <div className="muted small">Choose the new look or go back to the old one. You can switch at any time. Psycho mode keeps its own look.</div>
+        <div className="muted small">
+          {isPhone
+            ? "Choose the new look or go back to the old one. You can switch at any time."
+            : "Choose the new look or go back to the old one. You can switch at any time. Psycho mode keeps its own look."}
+        </div>
       </div>
       <div className="settings-row-control" data-testid="settings-final-mock-skin-toggle" role="group" aria-label="Look" style={{ display: "flex", gap: 6 }}>
         <button type="button" className={`btn small ${!newLookOn ? "on" : "ghost"}`} aria-pressed={!newLookOn} data-testid="settings-final-mock-skin-off" onClick={() => pick(false)}>

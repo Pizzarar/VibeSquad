@@ -50,7 +50,7 @@ test("buildStreamWsUrl uses same-origin ws/wss, no query string, and validates d
 });
 
 test("buildWsProtocols encodes single-use token in Sec-WebSocket-Protocol only", () => {
-  const token = "AbCdEf0123456789_abcdefghijklmno";
+  const token = "AbCdEf0123456789_abcdefghijklmno"; // gitleaks:allow
   assert.deepEqual(buildWsProtocols(token), [WS_PROTOCOL, `vs-token.${token}`]);
   assert.throws(() => buildWsProtocols("short"));
   assert.throws(() => buildWsProtocols("bad token with spaces 0123456789"));
@@ -127,8 +127,8 @@ test("parseDeviceListResponse and parseSessionResponse filter untrusted shapes",
   });
   assert.equal(parseDeviceListResponse({ devices: "nope" }), null);
 
-  const sess = parseSessionResponse({ token: "AbCdEf0123456789_abcdefghijklmno", protocol: WS_PROTOCOL, expiresInMs: 30000 });
-  assert.equal(sess?.token, "AbCdEf0123456789_abcdefghijklmno");
+  const sess = parseSessionResponse({ token: "AbCdEf0123456789_abcdefghijklmno", protocol: WS_PROTOCOL, expiresInMs: 30000 }); // gitleaks:allow
+  assert.equal(sess?.token, "AbCdEf0123456789_abcdefghijklmno"); // gitleaks:allow
   assert.equal(parseSessionResponse({ token: "bad", protocol: WS_PROTOCOL }), null);
 });
 

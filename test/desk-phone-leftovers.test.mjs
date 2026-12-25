@@ -357,7 +357,7 @@ test("L3: PhoneCockpit clears retryFocusPendingRef when Retry settles without ch
   const focused = [];
   const retryEl = {
     isConnected: true,
-    matches: (sel) => sel.includes("phone-teams-retry"),
+    matches: (sel) => sel.includes("phone-teams-retry") || sel.includes(".phone-empty .btn"),
   };
   const targetEl = {
     isConnected: true,
@@ -404,9 +404,19 @@ test("L3: PhoneCockpit clears retryFocusPendingRef when Retry settles without ch
     return tree;
   };
 
-  // Initial error state, focus is on Retry projects button.
+  // Initial error state on shellV2 Chat renders Empty with the Retry projects button.
   const initial = render({ teamsLoaded: false, teamsError: true });
-  const retryBtn = findByTestId(initial, "phone-teams-retry")[0];
+  const findRetryBtn = (tree) => {
+    if (!isValidElement(tree)) return null;
+    if (tree.type?.name === "Empty") return findRetryBtn(tree.type(tree.props));
+    if (tree.type === "button" && tree.props.children === "Retry projects") return tree;
+    for (const child of Children.toArray(tree.props.children)) {
+      const hit = findRetryBtn(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const retryBtn = findRetryBtn(initial);
   assert.ok(retryBtn, "Retry projects button rendered");
   retryBtn.props.onClick();
   render({ teamsLoaded: false, teamsError: true });

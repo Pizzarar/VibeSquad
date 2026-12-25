@@ -1111,6 +1111,16 @@ export function sendingStatusText(progress: { sent: number; total: number } | nu
   return progress && progress.total > ANSWER_CHUNK_SIZE ? `Sending ${progress.sent} of ${progress.total} answers…` : "Sending answers…";
 }
 
+/** Label for the bar's Undo control: makes it unmistakable that Undo cancels the whole waiting batch. */
+export function undoButtonLabel(pendingCount: number): string {
+  return pendingCount > 1 ? `Undo all ${pendingCount}` : "Undo";
+}
+
+/** Label for a single card's Undo control: keeps the button short; callers put the full question in aria-label. */
+export function singleUndoLabel(_ask: string, pendingCount: number, _max = 28): string {
+  return pendingCount <= 1 ? "Undo" : "Undo this";
+}
+
 /** True when the server rejected an answer because the ask is no longer open. */
 function isUnknownOrClosedError(err: string | undefined): boolean {
   return Boolean(err && err.trim().toLowerCase() === "unknown or closed decision id");
@@ -1513,6 +1523,22 @@ export function CatchUpResultCard({ result, headingRef, onClose }: { result: Cat
         </dl>
       )}
       {result.auditWarning && <div className="boring-owner-alert" role="alert">The catch-up result could not be recorded. Ask the lead to check the squad log.</div>}
+      <div className="boring-decision-choices">
+        <button type="button" className="boring-decision-dismiss" onClick={onClose}>Close</button>
+      </div>
+    </div>
+  );
+}
+
+export function WaiverResultCard({ views, result, headingRef, onClose, plain = false }: { plain?: boolean; views: TeamView[]; result: WaiverResult; headingRef?: React.Ref<HTMLHeadingElement>; onClose: () => void }) {
+  return (
+    <div className="boring-decision-card boring-owner-action" data-testid="waiver-result">
+      <h3 className="boring-owner-result-title" tabIndex={-1} ref={headingRef}>{plain ? "Review skip allowed" : "Waiver granted"}</h3>
+      <div role="status">
+        {plain ? <>{skipPlace(result.target, views)} · {skipCovers(result.target)} · Ends {skipEnds(result.expires)}</>
+          : <>{waiverTeam(result.target, views)} · {waiverLane(result.target, views)} · {waiverScope(result.target, views)} · Expires {waiverExpiry(result.expires)}</>}
+      </div>
+      {result.auditWarning && <div className="boring-owner-alert" role="alert">{result.auditWarning}</div>}
       <div className="boring-decision-choices">
         <button type="button" className="boring-decision-dismiss" onClick={onClose}>Close</button>
       </div>
@@ -1991,11 +2017,11 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
   );
 }
 
-function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly, onAvailability, plain = false }: {
+function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly, hideResult = false, onAvailability, plain = false }: {
   /** New look: plain words, and no form (it needs an area plus a branch or promise reference). */
   plain?: boolean;
   views: TeamView[]; result: WaiverResult | null; onWaiversChanged: () => void;
-  hasPending: boolean; revokeOnly?: boolean; onAvailability?: (available: boolean) => void;
+  hasPending: boolean; revokeOnly?: boolean; hideResult?: boolean; onAvailability?: (available: boolean) => void;
 }) {
   const decisions = useOpenDecisions();
   const [open, setOpen] = useState<boolean | null>(null);
@@ -2015,10 +2041,10 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
   const resultRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!result) return;
+    if (!result || hideResult) return;
     resultRef.current?.focus({ preventScroll: true });
     resultRef.current?.scrollIntoView({ block: "nearest" });
-  }, [result]);
+  }, [result, hideResult]);
 
   useEffect(() => {
     let live = true;
@@ -2092,7 +2118,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
   if (revokeOnly && !grants.length && !error) return null;
   return (
     <div className="boring-decision-card boring-owner-action boring-waiver-panel">
-      {result && !revokeOnly && (
+      {result && !revokeOnly && !hideResult && (
         <div role="status" tabIndex={-1} ref={resultRef}>
           {plain ? <><strong>Review skip allowed</strong> · {skipPlace(result.target, views)} · {skipCovers(result.target)}</>
             : <><strong>Waiver granted</strong> · {waiverTeam(result.target, views)} · {waiverLane(result.target, views)} · {waiverScope(result.target, views)}</>}
@@ -3099,13 +3125,24 @@ export function BoringDecisionDesk({
   const [mockSort, setMockSort] = useState<"oldest" | "newest">("oldest");
   const [mockFocusKey, setMockFocusKey] = useState<string | null>(null);
   const [mockStoppedOpen, setMockStoppedOpen] = useState(true);
-  const [mockProposalInfo, setMockProposalInfo] = useState<{ rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }>({ rows: [], hiddenByTeam: {}, hidden: 0 });
-  const handleMockProposalsChange = useCallback((info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }) => {
+  const [mockProposalInfo, setMockProposalInfo] = useState<{ rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number; doneCount: number }>({ rows: [], hiddenByTeam: {}, hidden: 0, doneCount: 0 });
+  const handleMockProposalsChange = useCallback((info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number; doneCount: number }) => {
     setMockProposalInfo(info);
   }, []);
   const [mockNextKeys, setMockNextKeys] = useState<string[]>([]);
   const [mockProposalKey, setMockProposalKey] = useState<string | null>(null);
   const [mockOlderOpen, setMockOlderOpen] = useState(false);
+  const [mockQuestionsExpanded, setMockQuestionsExpanded] = useState(false);
+  const [undoOneOpen, setUndoOneOpen] = useState(false);
+  const [isPhoneWidth, setIsPhoneWidth] = useState(() => (typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 640px)").matches : false));
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(max-width: 640px)");
+    const onChange = () => setIsPhoneWidth(mql.matches);
+    onChange();
+    mql.addEventListener?.("change", onChange);
+    return () => mql.removeEventListener?.("change", onChange);
+  }, []);
   const [mockReceipt, setMockReceipt] = useState<MockReceipt | null>(null);
   const [permBusyId, setPermBusyId] = useState<string | null>(null);
   const [permErr, setPermErr] = useState<string | null>(null);
@@ -3134,6 +3171,9 @@ export function BoringDecisionDesk({
     if (logRev > 0) onLogChangedRef.current?.();
   }, [logRev]);
   const [pending, setPending] = useState<PendingSend | null>(null);
+  useEffect(() => {
+    if (!pending || pending.batch.length <= 1) setUndoOneOpen(false);
+  }, [pending]);
   const [sending, setSending] = useState(false);
   const [progress, setProgress] = useState<{ sent: number; total: number } | null>(null);
   /** `lines`: a banner with several messages (sent, not sent, already answered) shows one per line, each with its glyph. */
@@ -3180,10 +3220,12 @@ export function BoringDecisionDesk({
   const teamKey = views.map((v) => v.team.id).join("|");
 
   useEffect(() => {
-    if (!sweepResult && !catchUpResult) return;
-    ownerResultHeading.current?.focus({ preventScroll: true });
-    ownerResultHeading.current?.scrollIntoView({ block: "nearest" });
-  }, [sweepResult, catchUpResult]);
+    if (!sweepResult && !catchUpResult && !waiverResult) return;
+    const heading = ownerResultHeading.current;
+    if (!heading) return;
+    heading.focus({ preventScroll: true });
+    (heading.closest(".boring-decision-card") ?? heading).scrollIntoView({ block: "start" });
+  }, [sweepResult, catchUpResult, waiverResult]);
 
   // Load decisions on mount and publish the active Decision Desk view for App's URL sync (?view=decisions).
   useEffect(() => {
@@ -4534,6 +4576,8 @@ export function BoringDecisionDesk({
                   void refreshDecisions();
                 }} onWaiver={(result) => {
                   setWaiverResult(result);
+                  setSweepResult(null);
+                  setCatchUpResult(null);
                   setLogRev((n) => n + 1);
                   void refreshDecisions();
                 }} /> : null
@@ -4767,10 +4811,10 @@ export function BoringDecisionDesk({
     for (const o of mockSortedOffscreen) list.push(`offscreen:${o.id}`);
     for (const r of visibleWaitingInChat) list.push(`agent:${r.item.id}`);
     for (const r of visibleStoppedAgents) list.push(`stopped:${r.item.id}`);
-    if (waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error") list.push("proposals");
+    if (waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error" || (mockFocusKey === "proposals" && mockProposalInfo.doneCount > 0)) list.push("proposals");
     for (const o of mockOlder) list.push(mockOlderKey(o));
     return list;
-  }, [mockOlder, mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents, waitingProposals, hiddenProposals, proposalStatus]);
+  }, [mockOlder, mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents, waitingProposals, hiddenProposals, proposalStatus, mockFocusKey, mockProposalInfo.doneCount]);
 
   useEffect(() => {
     if (!useMockLayout || !decideTarget.askId) return;
@@ -4925,7 +4969,16 @@ export function BoringDecisionDesk({
                     {sel?.choice === "dismiss" ? `It closes in ${pending.remainingSec}s. The agent is not told.` : `Goes to ${askerName || "the agent that asked"} in ${pending.remainingSec}s.`}
                   </p>
                   <div className="bdd-mock-lean-actions">
-                    <button type="button" className="mock-b2" data-testid={`decide-mock-undo-${item.id}`} onClick={() => undoOne(item.id)}>Undo</button>
+                    <button
+                      type="button"
+                      className="mock-b2"
+                      data-testid={`decide-mock-undo-${item.id}`}
+                      aria-label={`Undo answer to: ${item.ask}`}
+                      title={pending.batch.length > 1 ? `Undo only: ${item.ask}` : undefined}
+                      onClick={() => undoOne(item.id)}
+                    >
+                      {singleUndoLabel(item.ask, pending.batch.length)}
+                    </button>
                   </div>
                 </div>
               </div>
@@ -4935,15 +4988,19 @@ export function BoringDecisionDesk({
               canAnswer ? <OwnerActionCard plain={plainWords} views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
                 setSweepResult(result);
                 setCatchUpResult(null);
+                setWaiverResult(null);
                 setLogRev((n) => n + 1);
                 void refreshDecisions();
               }} onCatchUp={(result) => {
                 setCatchUpResult(result);
                 setSweepResult(null);
+                setWaiverResult(null);
                 setLogRev((n) => n + 1);
                 void refreshDecisions();
               }} onWaiver={(result) => {
                 setWaiverResult(result);
+                setSweepResult(null);
+                setCatchUpResult(null);
                 setLogRev((n) => n + 1);
                 void refreshDecisions();
               }} /> : null
@@ -5783,72 +5840,121 @@ export function BoringDecisionDesk({
                 {mockSortedQuestions.length === 0 && mockSortedOffscreen.length === 0 && (
                   <p className="bdd-mock-q-empty">No open questions right now.</p>
                 )}
-                {mockSortedQuestions.map((row) => {
-                  const selected = resolvedMockKey === row.key;
-                  if (row.kind === "chat") {
-                    const c = row.chat;
-                    const sub = `${mockPlace(views, { squad: c.projectId, squadName: c.projectName, lane: c.laneLabel ?? "" })}, asked in chat`;
+                {(() => {
+                  const PHONE_QUEUE_CAP = 3;
+                  const pendingIds = new Set(pending?.batch.map((b) => b.id) ?? []);
+                  const allRows: Array<
+                    | { kind: "chat"; key: string; row: Extract<(typeof mockSortedQuestions)[number], { kind: "chat" }> }
+                    | { kind: "decision"; key: string; item: DecisionItem }
+                    | { kind: "offscreen"; key: string; item: DecisionItem }
+                  > = [
+                    ...mockSortedQuestions.map((r) => (r.kind === "chat"
+                      ? { kind: "chat" as const, key: r.key, row: r }
+                      : { kind: "decision" as const, key: r.key, item: r.item })),
+                    ...mockSortedOffscreen.map((item) => ({ kind: "offscreen" as const, key: `offscreen:${item.id}`, item })),
+                  ];
+                  const capped = isPhoneWidth && !mockQuestionsExpanded && allRows.length > PHONE_QUEUE_CAP;
+                  const shownRows = capped ? allRows.slice(0, PHONE_QUEUE_CAP) : allRows;
+                  const hiddenCount = allRows.length - shownRows.length;
+                  const renderItemRow = (key: string, item: DecisionItem, sub: string) => {
+                    const selected = resolvedMockKey === key;
+                    if (pendingIds.has(item.id)) {
+                      return (
+                        <div
+                          key={key}
+                          className={`mock-row bdd-mock-q-row bdd-mock-list-row is-pending${selected ? " is-selected" : ""}`}
+                          data-testid={`decide-mock-q-${item.id}`}
+                          aria-current={selected ? "true" : undefined}
+                        >
+                          <button type="button" className="bdd-mock-row-main" onClick={() => setMockFocusKey(key)}>
+                            <span className="bdd-mock-q-body">
+                              <span className="bdd-mock-q-title">
+                                {queueMark(item.id)}
+                                <AskText text={item.ask} />
+                              </span>
+                              <span className="bdd-mock-q-sub">{sub}</span>
+                            </span>
+                          </button>
+                          <div className="bdd-mock-q-right">
+                            <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
+                            <button
+                              type="button"
+                              className="bdd-mock-q-undo-btn"
+                              data-testid={`decide-mock-q-undo-${item.id}`}
+                              aria-label={`Undo answer to: ${item.ask}`}
+                              title={`Undo only: ${item.ask}`}
+                              onClick={() => undoOne(item.id)}
+                            >
+                              ↶ Undo
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
                     return (
                       <button
-                        key={row.key}
+                        key={key}
                         type="button"
                         className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
-                        data-testid={`decide-mock-q-${row.id}`}
+                        data-testid={`decide-mock-q-${item.id}`}
                         aria-current={selected ? "true" : undefined}
-                        onClick={() => setMockFocusKey(row.key)}
+                        onClick={() => setMockFocusKey(key)}
                       >
                         <span className="bdd-mock-q-body">
-                          <span className="bdd-mock-q-title">{c.offer.summary}</span>
+                          <span className="bdd-mock-q-title">
+                            {queueMark(item.id)}
+                            <AskText text={item.ask} />
+                          </span>
                           <span className="bdd-mock-q-sub">{sub}</span>
                         </span>
-                        {row.ts > 0 && <span className="bdd-mock-q-age">{formatMockAge(row.ts, now)}</span>}
+                        <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
                       </button>
                     );
-                  }
-                  const item = row.item;
+                  };
                   return (
-                    <button
-                      key={row.key}
-                      type="button"
-                      className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
-                      data-testid={`decide-mock-q-${item.id}`}
-                      aria-current={selected ? "true" : undefined}
-                      onClick={() => setMockFocusKey(row.key)}
-                    >
-                      <span className="bdd-mock-q-body">
-                        <span className="bdd-mock-q-title">
-                          {queueMark(item.id)}
-                          <AskText text={item.ask} />
-                        </span>
-                        <span className="bdd-mock-q-sub">{mockPlace(views, item)}</span>
-                      </span>
-                      <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
-                    </button>
+                    <>
+                      {shownRows.map((entry) => {
+                        if (entry.kind === "chat") {
+                          const row = entry.row;
+                          const c = row.chat;
+                          const selected = resolvedMockKey === row.key;
+                          const sub = `${mockPlace(views, { squad: c.projectId, squadName: c.projectName, lane: c.laneLabel ?? "" })}, asked in chat`;
+                          return (
+                            <button
+                              key={row.key}
+                              type="button"
+                              className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
+                              data-testid={`decide-mock-q-${row.id}`}
+                              aria-current={selected ? "true" : undefined}
+                              onClick={() => setMockFocusKey(row.key)}
+                            >
+                              <span className="bdd-mock-q-body">
+                                <span className="bdd-mock-q-title">{c.offer.summary}</span>
+                                <span className="bdd-mock-q-sub">{sub}</span>
+                              </span>
+                              {row.ts > 0 && <span className="bdd-mock-q-age">{formatMockAge(row.ts, now)}</span>}
+                            </button>
+                          );
+                        }
+                        if (entry.kind === "offscreen") {
+                          return renderItemRow(entry.key, entry.item, `${mockPlace(views, entry.item)}, something to do yourself`);
+                        }
+                        return renderItemRow(entry.key, entry.item, mockPlace(views, entry.item));
+                      })}
+                      {isPhoneWidth && allRows.length > PHONE_QUEUE_CAP && (
+                        <button
+                          type="button"
+                          className="mock-t bdd-mock-more-btn"
+                          data-testid="decide-mock-q-more"
+                          aria-expanded={mockQuestionsExpanded}
+                          onClick={() => setMockQuestionsExpanded((v) => !v)}
+                        >
+                          {mockQuestionsExpanded ? "Show fewer" : `Show ${hiddenCount} more`}
+                        </button>
+                      )}
+                    </>
                   );
-                })}
-                {mockSortedOffscreen.map((item) => {
-                  const key = `offscreen:${item.id}`;
-                  const selected = resolvedMockKey === key;
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      className={`mock-row bdd-mock-q-row${selected ? " is-selected" : ""}`}
-                      data-testid={`decide-mock-q-${item.id}`}
-                      aria-current={selected ? "true" : undefined}
-                      onClick={() => setMockFocusKey(key)}
-                    >
-                      <span className="bdd-mock-q-body">
-                        <span className="bdd-mock-q-title">
-                          {queueMark(item.id)}
-                          <AskText text={item.ask} />
-                        </span>
-                        <span className="bdd-mock-q-sub">{`${mockPlace(views, item)}, something to do yourself`}</span>
-                      </span>
-                      <span className="bdd-mock-q-age">{formatMockAge(item.ts, now)}</span>
-                    </button>
-                  );
-                })}
+                })()}
                 {mockOlder.length > 0 && (
                   <details className="bdd-mock-older" data-testid="decide-mock-older" open={mockOlderOpen} onToggle={(e) => setMockOlderOpen(e.currentTarget.open)}>
                     <summary className="mock-t">{`Older questions, probably settled ${mockOlder.length}`}</summary>
@@ -5966,6 +6072,7 @@ export function BoringDecisionDesk({
             <div className="bdd-mock-focus" data-testid="decide-mock-focus">
               {sweepResult && <SweepResultCard plain={plainWords} result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
               {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
+              {waiverResult && <WaiverResultCard plain={plainWords} views={views} result={waiverResult} headingRef={ownerResultHeading} onClose={() => setWaiverResult(null)} />}
 
               {mockReceipt && (
                 <div className="bdd-mock-receipt" role="status" data-testid="decide-mock-receipt">
@@ -6092,7 +6199,7 @@ export function BoringDecisionDesk({
                       </ul>
                     </section>
                   )}
-                  {canAnswer && !DEMO && <ReviewWaivers plain={plainWords} views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+                  {canAnswer && !DEMO && <ReviewWaivers plain={plainWords} views={views} result={waiverResult} hideResult hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
                   {liveStatusSection}
                 </div>
               </details>
@@ -6429,6 +6536,28 @@ export function BoringDecisionDesk({
       {!moreOnly && <AnswerNoticeList token={surfaceToken} />}
       {/* 4. Sticky batch Send bar with 5s Undo */}
       {!moreOnly && canAnswer && ((useMockLayout ? batch.some((b) => b.id !== mockFeatureItem?.id) : batch.length > 0) || hiddenStaged.total > 0 || pending || sending || banner || (!useMockLayout && lastSent && lastSent.length > 0)) && <footer className="boring-decision-bar" data-testid="boring-decision-bar" ref={barRef}>
+        {useMockLayout && pending && pending.batch.length > 1 && undoOneOpen && (
+          <ul className="boring-decision-undo-one-list" data-testid="boring-decision-undo-one-list" aria-label="Undo one pending answer">
+            {pending.batch.map((b) => {
+              const q = store.items.find((i) => i.id === b.id);
+              const ask = q?.ask ?? b.id;
+              return (
+                <li key={b.id} className="boring-decision-undo-one-item">
+                  <span className="boring-decision-undo-one-ask">{ask}</span>
+                  <button
+                    type="button"
+                    className="bdd-mock-q-undo-btn"
+                    data-testid={`boring-decision-undo-one-${b.id}`}
+                    aria-label={`Undo answer to: ${ask}`}
+                    onClick={() => undoOne(b.id)}
+                  >
+                    ↶ Undo
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
         <div className="boring-decision-bar-status" data-testid="boring-decision-bar-status" role="status" aria-live="polite" tabIndex={-1}>
           {pending ? (() => {
             const byId = new Map<string, DecisionItem>(seenDecisionItems);
@@ -6518,8 +6647,19 @@ export function BoringDecisionDesk({
           {pending ? (
             <>
               <button type="button" className="boring-decision-undo-btn" data-testid="boring-decision-undo-btn" onClick={cancelPending}>
-                Undo
+                {undoButtonLabel(pending.batch.length)}
               </button>
+              {useMockLayout && pending.batch.length > 1 && (
+                <button
+                  type="button"
+                  className="boring-decision-undo-one-toggle"
+                  data-testid="boring-decision-undo-one-toggle"
+                  aria-expanded={undoOneOpen}
+                  onClick={() => setUndoOneOpen((v) => !v)}
+                >
+                  {undoOneOpen ? "Hide list" : "Undo one ▾"}
+                </button>
+              )}
               <button type="button" className="boring-decision-send-btn" data-testid="boring-decision-send-now-btn" onClick={() => void executeBatch(pending.batch, pending.note)}>
                 Send now
               </button>

@@ -22,7 +22,7 @@ import {
   type UsageTab,
 } from "./usageHelpers";
 import {
-  buildLimitEntries, clockEt, finishedFeatureCosts, monthDayEt, shiftWorkDraft, summarizeLimits, whenEt, type CostItem, type LimitEntry,
+  buildLimitEntries, clockEt, finishedFeatureCosts, monthDayEt, RESET_SINCE_TEXT, shiftWorkDraft, summarizeLimits, whenEt, type CostItem, type LimitEntry,
 } from "./usageLimitsLogic";
 import "./usageMock.css";
 
@@ -519,57 +519,75 @@ function closeAndRefocus(setOpen: (open: boolean) => void, button: RefObject<HTM
 }
 
 function LimitsSection({ limits, now }: { limits: LimitEntry[]; now: number }) {
+  const staleRows = limits.filter((e) => e.staleReading);
+  const resetStaleCount = staleRows.filter((e) => e.resetText === RESET_SINCE_TEXT).length;
+  const dedupeReset = resetStaleCount > 1;
+  const allStaleReset = dedupeReset && resetStaleCount === staleRows.length;
   return (
     <section data-testid="usage-mock-limits">
       <div className="usage-mock-sec-head">
         <h2 className="mock-px usage-mock-sec-title">Limits</h2>
         <span className="mock-rule" aria-hidden="true" />
       </div>
+      {dedupeReset ? (
+        <p className="usage-mock-limit-sub usage-mock-reset-note" data-testid="usage-mock-reset-note">
+          {allStaleReset
+            ? "Old readings have reset since they were taken, waiting for new ones."
+            : "Readings marked “reset since” have passed their reset time, waiting for new ones."}
+        </p>
+      ) : null}
 
       {limits.length === 0 ? (
         <div className="usage-mock-empty" data-testid="usage-mock-limits-empty">No limit data</div>
       ) : (
         <ul className="usage-mock-limit-list">
-          {limits.map((entry) => (
-            <li
-              key={entry.key}
-              className={`usage-mock-limit-row is-${entry.tone}`}
-              data-testid="usage-mock-limit-row"
-              data-provider={entry.providerId}
-              data-has-data={entry.hasFreshData ? "true" : "false"}
-            >
-              <div className="usage-mock-limit-head">
-                <div className="usage-mock-limit-name">
-                  <strong>{entry.providerLabel}</strong>
-                  {entry.windowLabel && <span className="usage-mock-limit-win">{entry.windowLabel}</span>}
-                </div>
-                {entry.hasFreshData ? (
-                  <span className={`mock-px usage-mock-limit-pct is-${entry.tone}`}>{entry.leftText}</span>
-                ) : (
-                  <span className="usage-mock-limit-nodata" data-testid="usage-mock-nodata">No limit data</span>
-                )}
-              </div>
-              {entry.credit ? (
-                <div className="usage-mock-limit-sub">{entry.resetText}</div>
-              ) : entry.hasFreshData ? (
-                <>
-                  <SegmentedBar
-                    usedPct={100 - entry.leftPct}
-                    tone={entry.tone === "none" ? "ok" : entry.tone}
-                    label={`${entry.providerLabel} ${entry.windowLabel}`}
-                    valueText={`${usedText(entry.leftPct)}, ${entry.leftText}`}
-                  />
-                  <div className="usage-mock-limit-sub">
-                    {usedText(entry.leftPct)} · {entry.resetText}
-                    {entry.runsOutAtMs !== null ? <strong> · Runs out {whenEt(entry.runsOutAtMs, now)} at this pace</strong> : null}
+          {limits.map((entry) => {
+            const rowReset = dedupeReset && entry.resetText === RESET_SINCE_TEXT
+              ? (allStaleReset ? "" : "reset since")
+              : entry.resetText;
+            return (
+              <li
+                key={entry.key}
+                className={`usage-mock-limit-row is-${entry.tone}${entry.staleReading ? " is-stale" : ""}`}
+                data-testid="usage-mock-limit-row"
+                data-provider={entry.providerId}
+                data-has-data={entry.hasFreshData ? "true" : "false"}
+                data-stale={entry.staleReading ? "true" : undefined}
+              >
+                <div className="usage-mock-limit-head">
+                  <div className="usage-mock-limit-name">
+                    <strong>{entry.providerLabel}</strong>
+                    {entry.windowLabel && <span className="usage-mock-limit-win">{entry.windowLabel}</span>}
                   </div>
-                  {entry.blockedNote ? <div className="usage-mock-limit-sub">{entry.blockedNote}</div> : null}
-                </>
-              ) : (
-                <div className="usage-mock-limit-sub">{entry.note}</div>
-              )}
-            </li>
-          ))}
+                  {entry.hasFreshData || entry.staleReading ? (
+                    <span className={`mock-px usage-mock-limit-pct is-${entry.tone}`}>{entry.leftText}</span>
+                  ) : (
+                    <span className="usage-mock-limit-nodata" data-testid="usage-mock-nodata">No limit data</span>
+                  )}
+                </div>
+                {entry.credit ? (
+                  <div className="usage-mock-limit-sub">{entry.resetText}</div>
+                ) : entry.hasFreshData || entry.staleReading ? (
+                  <>
+                    <SegmentedBar
+                      usedPct={100 - entry.leftPct}
+                      tone={entry.tone === "none" ? "ok" : entry.tone}
+                      label={`${entry.providerLabel} ${entry.windowLabel}`}
+                      valueText={`${usedText(entry.leftPct)}, ${entry.leftText}${entry.staleReading && entry.ageText ? ` (${entry.ageText})` : ""}`}
+                    />
+                    <div className="usage-mock-limit-sub">
+                      {entry.staleReading
+                        ? `${usedText(entry.leftPct)} · ${entry.note}${rowReset ? ` · ${rowReset}` : ""}`
+                        : <>{usedText(entry.leftPct)} · {entry.resetText}{entry.runsOutAtMs !== null ? <strong> · Runs out {whenEt(entry.runsOutAtMs, now)} at this pace</strong> : null}</>}
+                    </div>
+                    {entry.blockedNote ? <div className="usage-mock-limit-sub">{entry.blockedNote}</div> : null}
+                  </>
+                ) : (
+                  <div className="usage-mock-limit-sub">{entry.note}</div>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>
@@ -684,7 +702,9 @@ export function UsageMockView({
 
   const limits = useMemo(() => buildLimitEntries(boxes, now), [boxes, now]);
   const summary = useMemo(() => summarizeLimits(limits, now), [limits, now]);
-  const noDataCount = limits.filter((l) => !l.hasFreshData).length;
+  const noDataCount = limits.filter((l) => !l.hasFreshData && !l.staleReading).length;
+  const staleCount = limits.filter((l) => l.staleReading).length;
+  const unknownAgeCount = limits.filter((l) => l.staleReading && l.checkedAtMs == null).length;
 
   const featureCosts = useMemo(
     () => buildFeatureCostRows(status, currentProjectId, views, now),
@@ -718,7 +738,15 @@ export function UsageMockView({
 
   const toolbarNote = refreshError
     ? "Could not refresh, showing the last reading"
-    : noDataCount > 0 ? `${noDataCount} ${noDataCount === 1 ? "lacks" : "lack"} limit data` : `As of ${clockEt(now)}`;
+    : noDataCount > 0
+      ? `${noDataCount} ${noDataCount === 1 ? "lacks" : "lack"} limit data`
+      : staleCount > 0
+        ? unknownAgeCount === staleCount
+          ? "Last known, age unknown"
+          : unknownAgeCount > 0
+            ? `Last known readings (${staleCount} old, ${unknownAgeCount} age unknown)`
+            : `Last known readings (${staleCount} old)`
+        : `As of ${clockEt(now)}`;
 
   const useFinished = finished !== null && (period === "week" || featureCosts.rows.length === 0);
   const known = (data.squads ?? []).map((id) => ({ id, view: views.find((v) => v.team.id.toLowerCase() === id.toLowerCase()) }));

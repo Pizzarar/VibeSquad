@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { buildCacheEnv, defaultPnpmStoreDir, projectOfCwd, resolveManagedCacheRoot } from "../server/build-caches.mjs";
+import { buildCacheEnv, defaultPnpmStoreDir, projectOfCwd, resolveDefaultAndroidSdkRoot, resolveManagedCacheRoot } from "../server/build-caches.mjs";
 import { agentEnv } from "../runner/runner.mjs";
 import { buildPsWrapper, buildShCommand, parseRemoteArgs, runRemote } from "../cli/remote.mjs";
 
@@ -143,4 +143,33 @@ test("vs remote --build-clone is refused, before any ssh, when the host's slot p
     assert.equal(got.spawned, 0);
     assert.match(got.err, /--build-clone refused: winbox has [23] slots/);
   }
+});
+
+test("resolveDefaultAndroidSdkRoot: managed cache root + android-sdk, with legacy fallback only when new default is absent", async () => {
+  const { symlinkSync } = await import("node:fs");
+  const h = join(root, "sdk-default-home");
+  const cacheSdk = join(h, ".vibesquad", "cache", "android-sdk");
+  const legacySdk = join(h, ".vibesquad", "android-sdk");
+  const plainEnv = {};
+  assert.equal(resolveManagedCacheRoot(plainEnv, h), join(h, ".vibesquad", "cache"));
+  assert.equal(resolveDefaultAndroidSdkRoot(plainEnv, h), cacheSdk, "neither exists -> new default");
+  mkdirSync(legacySdk, { recursive: true });
+  assert.equal(resolveDefaultAndroidSdkRoot(plainEnv, h), legacySdk, "only legacy exists -> keep using legacy");
+  mkdirSync(cacheSdk, { recursive: true });
+  assert.equal(resolveDefaultAndroidSdkRoot(plainEnv, h), cacheSdk, "both exist -> prefer new default");
+  rmSync(cacheSdk, { recursive: true, force: true });
+  symlinkSync(join(root, "missing-sdk-target"), cacheSdk);
+  assert.equal(resolveDefaultAndroidSdkRoot(plainEnv, h), cacheSdk, "dangling symlink at new default is not masked by legacy");
+  rmSync(cacheSdk, { force: true });
+  assert.equal(
+    resolveDefaultAndroidSdkRoot({ VIBESQUAD_WORKTREES_DIR: join(root, "custom-base", "worktrees") }, h),
+    legacySdk,
+    "custom cache root absent + legacy exists -> legacy",
+  );
+  mkdirSync(join(root, "custom-base", "cache", "android-sdk"), { recursive: true });
+  assert.equal(
+    resolveDefaultAndroidSdkRoot({ VIBESQUAD_WORKTREES_DIR: join(root, "custom-base", "worktrees") }, h),
+    join(root, "custom-base", "cache", "android-sdk"),
+    "custom cache root follows VIBESQUAD_WORKTREES_DIR",
+  );
 });

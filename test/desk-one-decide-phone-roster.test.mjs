@@ -161,7 +161,8 @@ test("L3 phone deep link: missing worker in known project opens Overlord chat on
     assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
     await emitRoster(page, agents);
     await page.getByTestId("phone-worker-finished-note").waitFor({ timeout: 5_000 });
-    assert.equal(await page.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+    assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
     assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
   });
 });
@@ -194,7 +195,8 @@ test("idea-3612: finished worker link with known project opens that project's Ov
       await note.waitFor({ timeout: 5_000 });
       assert.match(await note.innerText(), /finished/i);
       assert.match(await page.getByTestId("phone-squad-pill").innerText(), /Beta/);
-      assert.equal(await page.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
+      assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+      assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
       assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
       await page.waitForFunction(() => !new URLSearchParams(location.search).has("agent"), null, { timeout: 5_000 });
       assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("team")), "beta");
@@ -327,7 +329,8 @@ test("idea-3612 (Hub457 repro): /?agent=station:timeline without team= opens sel
       assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
       await emitRoster(page, agents);
       await page.getByText("Alpha Overlord for timeline").waitFor({ timeout: 5_000 });
-      assert.equal(await page.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
+      assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+      assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
       assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0, "station link must not show finished worker note");
       assert.equal(await page.getByText("That worker isn't running anymore.").count(), 0);
       assert.equal(await page.getByText("Beta Overlord for timeline").count(), 0);

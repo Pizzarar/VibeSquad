@@ -5586,10 +5586,11 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     const own = r.limits.filter((l) => !l.pool);
     const isStale = (l) => {
       const c = Date.parse(l.checkedAt);
+      if (!Number.isFinite(c)) return true; // missing or unparsable checkedAt: never treat as fresh (mirrors limits-read.mjs)
       const reset = Date.parse(l.resetsAt);
       const winMs = QUOTA_WINDOW_MS[l.window] ?? 0;
       const held = Number.isFinite(reset) && reset > now && winMs > QUOTA_READING_MAX_AGE_MS && reset - now <= winMs; // limits-read.mjs: a long window with resetsAt ahead stays valid
-      return Number.isFinite(c) && now - c > (held ? winMs : QUOTA_READING_MAX_AGE_MS);
+      return now - c > (held ? winMs : QUOTA_READING_MAX_AGE_MS);
     };
     const stale = own.length > 0 && own.every(isStale);
     const full = own.find((l) => l.usedPct >= 100 && !isStale(l)); // usa-95: a stale 100% reading (usageFromLimits drops it) never caps

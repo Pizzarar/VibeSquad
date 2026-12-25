@@ -2072,7 +2072,7 @@ export function App() {
       if (getPinFocus() || !getPinsHome() || getSquadsHome()) return;
       const t = e.target instanceof HTMLElement ? e.target : null;
       if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
-      if (document.querySelector(".modal-back, [role='dialog']")) return;
+      if (document.querySelector(".modal-back, [role='dialog'], .phone-drawer")) return;
       if ([...document.querySelectorAll<HTMLElement>(".chat-tools-panel")].some(el => el.checkVisibility?.({ visibilityProperty: true }) !== false)) return;
       enterSquadsHome();
     };

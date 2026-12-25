@@ -44,9 +44,9 @@ const catchItem = { id: "ny-00000000000000000902", kind: "action", source: "log"
 
 const waiverItem = { id: "ny-00000000000000000903", kind: "action", source: "log", ask: "Tier A review needs a waiver", squad: "vibesquad", lane: "desk", ts: Date.now(), structured: true, action: { verb: "review-waiver", args: { team: "vibesquad", lane: "desk", branch: "desk-phone-actions", reason: "Reviewer family capped" } } };
 
-async function openPhone(theme, width, height, items, setup, { demo = true } = {}) {
+async function openPhone(theme, width, height, items, setup, { demo = true, shell = "v2" } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: theme, hasTouch: true, isMobile: true });
-  await context.addInitScript(`try{ localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}","app.vibe":"boring"})); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", ${JSON.stringify(shell === "v2" ? "final-mock" : "off")}); localStorage.setItem("vs.shell", ${JSON.stringify(shell)}); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}","app.vibe":"boring"})); }catch{}`);
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
   const live = [...items];
@@ -56,6 +56,29 @@ async function openPhone(theme, width, height, items, setup, { demo = true } = {
   await page.goto(`${baseUrl}/${demo ? "?demo=" : ""}`, { waitUntil: "domcontentloaded" });
   await page.getByTestId("phone-cockpit").waitFor({ timeout: 20_000 });
   return { context, page, live };
+}
+
+const needsTab = (page) => page.getByRole("tablist", { name: "Cockpit", exact: true }).getByRole("tab", { name: /^Needs you/ });
+const chatTab = (page) => page.getByRole("tablist", { name: "Cockpit", exact: true }).getByRole("tab", { name: "Chat", exact: true });
+const needsBadge = (tab) => tab.locator(".shell-v2-decide-count");
+const actionResult = (page) => page.locator('[data-testid="phone-action-result"], [data-testid="sweep-result"], [data-testid="catch-up-result"], [data-testid="waiver-result"]');
+
+async function slideConfirm(page, track, fraction = 1) {
+  await track.scrollIntoViewIfNeeded();
+  const handle = await track.locator(".phone-action-slide-handle").boundingBox();
+  const { width } = await track.boundingBox();
+  assert.ok(handle.width >= 44 && handle.height >= 44, `slide handle >= 44px (${JSON.stringify(handle)})`);
+  const x = Math.round(handle.x + handle.width / 2);
+  const y = Math.round(handle.y + handle.height / 2);
+  const endX = x + Math.round((width - handle.width - 2) * fraction);
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y }] });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  } finally {
+    await cdp.detach();
+  }
 }
 
 // Proposal fixtures (idea-2800 M1): the same pending feed + revision-bound authorize route the desktop Decide uses.
@@ -83,7 +106,7 @@ async function mockProposals(page) {
 // Nothing in the scrolling body may start above the bottom edge of the top bar.
 const belowBar = (page) => page.evaluate(() => {
   const bar = document.querySelector(".phone-bar").getBoundingClientRect();
-  const body = document.querySelector(".phone-actions").getBoundingClientRect();
+  const body = (document.querySelector(".phone-actions") ?? document.querySelector('[data-testid="boring-decision-desk"]')).getBoundingClientRect();
   return { barBottom: bar.bottom, bodyTop: body.top, noHScroll: document.documentElement.scrollWidth <= window.innerWidth + 1 };
 });
 
@@ -114,9 +137,10 @@ for (const cfg of [
         live.splice(live.findIndex((i) => i.id === sweepItem.id), 1);
         return route.fulfill({ json: { result: { outcomes: [{ path: preview.targets[0].path, action: "removed", reason: null }, { path: preview.targets[1].path, action: "kept", reason: "live-cwd" }] } } });
       });
-      const tab = page.getByTestId("phone-tab-decide");
+      const tab = needsTab(page);
       await tab.waitFor();
-      assert.equal((await page.getByTestId("phone-tab-decide").locator(".phone-badge").textContent()).trim(), "2");
+      await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-needs .shell-v2-decide-count")?.textContent?.trim() === "2");
+      assert.equal((await needsBadge(tab).textContent()).trim(), "2");
       await tab.click();
       const card = page.getByTestId(`boring-decision-card-${sweepItem.id}`);
       await card.waitFor();
@@ -170,9 +194,9 @@ for (const cfg of [
       } else {
         await confirm.press("Enter");
       }
-      await page.getByTestId("phone-action-result").waitFor();
+      await actionResult(page).first().waitFor();
       assert.deepEqual(runs, [{ cardId: sweepItem.id, verb: "sweep-apply", previewHash: H1 }], "run carries cardId, verb and the previewed hash only");
-      assert.match(await page.getByTestId("phone-action-result").textContent(), /1 deleted · 1 kept/);
+      assert.match(await actionResult(page).first().textContent(), /1 deleted · 1 kept/);
     } finally { await context.close(); }
   });
 }
@@ -192,7 +216,7 @@ test("phone Decide approves a catch-up card at 390x844 and a stale hash is not a
       live.length = 0;
       return route.fulfill({ json: { result: {} } });
     });
-    await page.getByTestId("phone-tab-decide").click();
+    await needsTab(page).click();
     const card = page.getByTestId(`boring-decision-card-${catchItem.id}`);
     await card.getByRole("button", { name: "Review catch-up" }).click();
     await card.getByRole("button", { name: "Approve", exact: true }).click();
@@ -201,9 +225,9 @@ test("phone Decide approves a catch-up card at 390x844 and a stale hash is not a
     assert.equal(runs, 1);
     await card.getByRole("button", { name: "Approve", exact: true }).click();
     await card.getByRole("button", { name: "Confirm catch-up" }).click();
-    await page.getByTestId("phone-action-result").waitFor();
+    await actionResult(page).first().waitFor();
     assert.equal(runs, 2);
-    assert.match(await page.getByTestId("phone-action-result").textContent(), /Catch-up finished/);
+    assert.match(await actionResult(page).first().textContent(), /Catch-up (?:finished|result)/);
   } finally { await context.close(); }
 });
 
@@ -235,25 +259,27 @@ for (const cfg of [{ theme: "dark", width: 390, height: 844 }, { theme: "light",
     const { context, page } = await openPhone(cfg.theme, cfg.width, cfg.height, [], async (p) => mockProposals(p));
     try {
       const st = page.__proposals;
-      const tab = page.getByTestId("phone-tab-decide");
+      const tab = needsTab(page);
       await tab.waitFor({ timeout: 20_000 });
-      assert.equal((await tab.locator(".phone-badge").textContent()).trim(), "1");
+      await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-needs .shell-v2-decide-count")?.textContent?.trim() === "1");
+      assert.equal((await needsBadge(tab).textContent()).trim(), "1");
       await tab.click();
+      await page.getByTestId("decide-mock-proposals-btn").click();
       const card = page.locator('[data-proposal-id="prop-aaaa0001"][data-revision="2"]');
       await card.waitFor();
       const m = await belowBar(page);
       assert.ok(m.bodyTop >= m.barBottom - 0.5, `list starts below the bar (${m.bodyTop} vs ${m.barBottom})`);
       assert.equal(m.noHScroll, true, "no horizontal overflow");
       await page.screenshot({ path: path.join(SHOTS, `proposal-only-${tag}.png`) });
-      const apply = card.getByTestId("proposal-apply-btn");
+      const apply = card.getByTestId("phone-action-slide");
       assert.ok((await apply.boundingBox()).height >= 44, "Apply is a 44px+ touch target");
-      await apply.click();
-      await card.getByTestId("proposal-apply-wait").waitFor();
-      await card.getByTestId("proposal-apply-state").filter({ hasText: "Authorized r2" }).waitFor({ timeout: 20_000 });
+      await slideConfirm(page, apply, 1);
+      await page.getByTestId("proposal-apply-wait").waitFor();
+      await card.getByTestId("proposal-apply-state").filter({ hasText: /Authorized r2|Approved ✓/ }).waitFor({ timeout: 20_000 });
       assert.deepEqual({ ...st.authorizeCalls[0] }, { lane: "main-game", team: "efi", proposalId: "prop-aaaa0001", revision: 2 });
       assert.equal(st.authorizeCalls.length, 1);
       await page.screenshot({ path: path.join(SHOTS, `proposal-authorized-${tag}.png`) });
-      assert.equal(await page.getByTestId("phone-actions-empty").isVisible(), false, "authorized card is not an empty state");
+      assert.equal(await page.getByTestId("phone-actions-empty").count() === 0 || !(await page.getByTestId("phone-actions-empty").isVisible()), true, "authorized card is not an empty state");
     } finally { await context.close(); }
   });
 }
@@ -263,23 +289,25 @@ test("phone Decide: action cards and a proposal Apply share one list and one bad
   const { context, page } = await openPhone("dark", 390, 844, [sweepItem, catchItem], async (p) => mockProposals(p));
   try {
     const st = page.__proposals;
-    const tab = page.getByTestId("phone-tab-decide");
+    const tab = needsTab(page);
     await tab.waitFor();
-    await page.waitForFunction(() => document.querySelector('[data-testid="phone-tab-decide"] .phone-badge')?.textContent.trim() === "3");
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-needs .shell-v2-decide-count")?.textContent?.trim() === "3");
     await tab.click();
     await page.getByTestId(`boring-decision-card-${sweepItem.id}`).waitFor();
+    assert.equal(await page.getByTestId(`decide-mock-q-${catchItem.id}`).count(), 1);
+    await page.getByTestId("decide-mock-proposals-btn").click();
     const card = page.locator('[data-proposal-id="prop-aaaa0001"]');
     await card.waitFor();
-    assert.equal(await page.getByTestId(`boring-decision-card-${catchItem.id}`).count(), 1);
     assert.equal(await page.getByTestId("phone-actions-empty").count(), 0);
     await page.screenshot({ path: path.join(SHOTS, "proposal-mixed-dark-390x844.png") });
-    await card.getByTestId("proposal-apply-btn").click();
-    await card.getByTestId("proposal-apply-state").filter({ hasText: "Authorized r2" }).waitFor({ timeout: 20_000 });
+    await slideConfirm(page, card.getByTestId("phone-action-slide"), 1);
+    await card.getByTestId("proposal-apply-state").filter({ hasText: /Authorized r2|Approved ✓/ }).waitFor({ timeout: 20_000 });
     assert.equal(st.authorizeCalls.length, 1);
     // Switching tabs away and back keeps the feed (no lost authorized state, badge counts only the two action cards).
-    await page.getByTestId("phone-tab-overlord").click();
-    await page.getByTestId("phone-tab-decide").click();
-    await page.getByTestId(`boring-decision-card-${sweepItem.id}`).waitFor();
+    await chatTab(page).click();
+    await needsTab(page).click();
+    await page.getByTestId(`decide-mock-q-${sweepItem.id}`).waitFor();
+    await page.getByTestId(`decide-mock-q-${catchItem.id}`).waitFor();
   } finally { await context.close(); }
 });
 
@@ -295,7 +323,7 @@ test("phone Decide approves a review-waiver card at 390x844 through the hash-bou
       live.length = 0;
       return route.fulfill({ json: { result: { grant: { id: "g1", expires: Date.now() + 3600000 } } } });
     });
-    await page.getByTestId("phone-tab-decide").click();
+    await needsTab(page).click();
     const card = page.getByTestId(`boring-decision-card-${waiverItem.id}`);
     await card.getByRole("button", { name: "Review waiver" }).click();
     const approve = card.getByRole("button", { name: "Approve", exact: true });
@@ -305,7 +333,7 @@ test("phone Decide approves a review-waiver card at 390x844 through the hash-bou
     const diff = card.getByRole("region", { name: "Review waiver grant" });
     assert.match(await diff.textContent(), /Before.*Cross-family review required.*After.*desk-phone-actions.*1 use.*expires 1 hour/);
     await diff.getByRole("button", { name: "Confirm waiver" }).press("Enter");
-    await page.getByTestId("phone-action-result").waitFor();
+    await actionResult(page).first().waitFor();
     assert.deepEqual(runs, [{ cardId: waiverItem.id, verb: "review-waiver", previewHash: H3 }]);
   } finally { await context.close(); }
 });
@@ -325,9 +353,10 @@ test("phone Decide stays reachable with Retry when the proposal feed fails and n
   });
   try {
     const st = page.__proposals;
-    const tab = page.getByTestId("phone-tab-decide");
+    const tab = needsTab(page);
     await tab.waitFor({ timeout: 20_000 });
     await tab.click();
+    await page.getByTestId("decide-mock-proposals-btn").click();
     const retry = page.getByTestId("boring-proposals-waiting-refresh");
     await retry.waitFor();
     assert.equal((await retry.textContent()).trim(), "Retry");
@@ -340,29 +369,147 @@ test("phone Decide stays reachable with Retry when the proposal feed fails and n
   } finally { await context.close(); }
 });
 
-test("phone hides the waiver panel and waiver-only Decide tab after the last revoke", async t => {
+test("phone hides the waiver panel and waiver-only Decide tab after the last revoke (classic) and detaches panel (v2)", async t => {
   if (unavailable) return t.skip(unavailable);
-  let grants = [{ id: "grant", team: "efi", lane: "desk", branch: "desk", expires: Date.now() + 7200000 }];
-  const { context, page } = await openPhone("dark", 390, 844, [], async page => {
-    await page.addInitScript(() => localStorage.setItem("vs.firstRunDone", "1"));
-    await page.route("**/api/teams", route => route.fulfill({ json: { revision: "fixture", teams: [
-      { id: "efi", name: "EFI", lanes: [{ id: "desk", name: "Desk" }] },
-    ] } }));
-    await page.route("**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } }));
-    await page.route("**/__vibesquad/runner/review-waiver", route => {
-      if (route.request().method() === "DELETE") grants = [];
-      return route.fulfill({ json: { grants } });
-    });
-  }, { demo: false });
-  try {
-    page.setDefaultTimeout(6000);
-    const tab = page.getByTestId("phone-tab-decide");
-    await tab.click();
-    const panel = page.locator(".boring-waiver-panel");
-    await panel.getByRole("button", { name: /^Revoke waiver/ }).click();
-    await panel.getByText("Confirm revoke").click();
-    await panel.waitFor({ state: "detached" });
-    await tab.waitFor({ state: "detached" });
-    assert.equal(grants.length, 0);
-  } finally { await context.close(); }
+  for (const shell of ["v2", "classic"]) {
+    let grants = [{ id: "grant", team: "efi", lane: "desk", branch: "desk", expires: Date.now() + 7200000 }];
+    const { context, page } = await openPhone("dark", 390, 844, [], async page => {
+      await page.addInitScript(() => localStorage.setItem("vs.firstRunDone", "1"));
+      await page.route("**/api/teams", route => route.fulfill({ json: { revision: "fixture", teams: [
+        { id: "efi", name: "EFI", lanes: [{ id: "desk", name: "Desk" }] },
+      ] } }));
+      await page.route("**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } }));
+      await page.route("**/__vibesquad/runner/review-waiver", route => {
+        if (route.request().method() === "DELETE") grants = [];
+        return route.fulfill({ json: { grants } });
+      });
+    }, { demo: false, shell });
+    try {
+      page.setDefaultTimeout(6000);
+      const tab = shell === "v2" ? needsTab(page) : page.getByTestId("phone-tab-decide");
+      await tab.click();
+      if (shell === "v2") {
+        const fold = page.getByTestId("decide-more-fold");
+        if ((await fold.getAttribute("open")) === null) await fold.locator(":scope > summary").click();
+      }
+      const panel = page.locator(".boring-waiver-panel");
+      await panel.getByRole("button", { name: /^Revoke waiver/ }).click();
+      await panel.getByText("Confirm revoke").click();
+      if (shell === "classic") {
+        await panel.waitFor({ state: "detached" });
+        await tab.waitFor({ state: "detached" });
+      } else {
+        await panel.locator("summary").filter({ hasText: /Standing waivers · 0 active/ }).waitFor();
+        assert.equal(await panel.locator(".boring-waiver-grants li").count(), 0);
+        assert.equal(await needsBadge(tab).count(), 0);
+      }
+      assert.equal(grants.length, 0);
+    } finally { await context.close(); }
+  }
 });
+
+for (const cfg of [
+  { theme: "dark", width: 360, height: 640 },
+  { theme: "light", width: 360, height: 640 },
+  { theme: "dark", width: 390, height: 844 },
+  { theme: "light", width: 390, height: 844 },
+]) {
+  const tag = `${cfg.theme}-${cfg.width}x${cfg.height}`;
+  test(`phone Decide waiver grant shows one receipt fully inside the visible pane ${tag}`, { timeout: 120_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const keepShots = Boolean(process.env.VS_TEST_AND624_SHOTS);
+    const outDir = process.env.VS_TEST_AND624_SHOTS || SHOTS;
+    const filler = Array.from({ length: 4 }, (_, i) => ({
+      id: `ny-0000000000000000091${i}`,
+      kind: "yesno",
+      source: "log",
+      ask: `Earlier question ${i + 1}: keep the fixture queue tall enough to scroll the waiver card below the top edge?`,
+      decides: "Ensures the waiver receipt test starts with the focus pane scrolled down.",
+      lean: "Yes",
+      alts: ["No"],
+      squad: "vibesquad",
+      lane: "desk",
+      ts: Date.now() - (i + 1) * 60_000,
+    }));
+    const { context, page, live } = await openPhone(cfg.theme, cfg.width, cfg.height, [...filler, waiverItem], async (p) => {
+      await p.addInitScript(() => localStorage.setItem("vs.firstRunDone", "1"));
+      await p.route("**/api/teams*", (route) => route.fulfill({ json: { revision: "fixture", teams: [
+        { id: "vibesquad", name: "VibeSquad", lanes: [{ id: "desk", name: "Desk" }] },
+      ] } }));
+      await p.route("**/__vibesquad/proposals/find*", (route) => route.fulfill({ json: { ok: true, items: [] } }));
+      await p.route("**/__vibesquad/runner/review-waiver", (route) => route.fulfill({ json: { grants: [] } }));
+    }, { demo: false, shell: "v2" });
+    try {
+      const target = waiverItem.action.args;
+      await page.route("**/__vibesquad/owner-actions/preview?*", (route) => route.fulfill({ json: { preview: { cardId: waiverItem.id, verb: "review-waiver", previewHash: H3, targets: [target], reviewerGate: "Tier A reviewer independence", expiresAfterMs: 3600000, existingGrants: [] } } }));
+      await page.route("**/__vibesquad/owner-actions/run", (route) => {
+        live.splice(live.findIndex((i) => i.id === waiverItem.id), 1);
+        return route.fulfill({ json: { result: { grant: { id: "g1", expires: Date.now() + 3600000 } } } });
+      });
+      await needsTab(page).click();
+      // Select the waiver card directly and open the More fold so any duplicate ReviewWaivers receipt would also be visible.
+      const qBtn = page.getByTestId(`decide-mock-q-${waiverItem.id}`);
+      await qBtn.scrollIntoViewIfNeeded();
+      await qBtn.click();
+      const fold = page.getByTestId("decide-more-fold");
+      await fold.scrollIntoViewIfNeeded();
+      if ((await fold.getAttribute("open")) === null) await fold.locator(":scope > summary").click();
+
+      const card = page.getByTestId(`boring-decision-card-${waiverItem.id}`);
+      await card.getByRole("button", { name: "Review waiver" }).scrollIntoViewIfNeeded();
+      await card.getByRole("button", { name: "Review waiver" }).click();
+      const approve = card.getByRole("button", { name: "Approve", exact: true });
+      await approve.scrollIntoViewIfNeeded();
+      await approve.click();
+      const diff = card.getByRole("region", { name: "Review waiver grant" });
+      const confirmBtn = diff.getByRole("button", { name: "Confirm waiver" });
+      await confirmBtn.scrollIntoViewIfNeeded();
+      // Push the focus pane down so the top-of-pane WaiverResultCard starts above the scrollport unless scrolled back up.
+      await page.evaluate(() => {
+        const pane = document.querySelector('[data-testid="decide-mock-focus"]');
+        if (pane) pane.scrollTop = Math.max(pane.scrollTop, 300);
+      });
+      await confirmBtn.press("Enter");
+      const receipt = page.getByTestId("waiver-result");
+      await receipt.waitFor();
+      await page.waitForTimeout(150);
+
+      // Exactly one receipt in DOM and visible (never duplicated in ReviewWaivers).
+      const receiptCounts = await page.evaluate(() => {
+        const matches = [...document.querySelectorAll("strong, h3")].filter((el) => /^(Waiver granted|Review skip allowed)$/.test(el.textContent?.trim() ?? ""));
+        const visible = matches.filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden";
+        });
+        return { total: matches.length, visible: visible.length };
+      });
+      assert.deepEqual(receiptCounts, { total: 1, visible: 1 }, `expected exactly one waiver receipt (${JSON.stringify(receiptCounts)})`);
+
+      const geom = await page.evaluate(() => {
+        const r = document.querySelector('[data-testid="waiver-result"]').getBoundingClientRect();
+        const pane = document.querySelector('[data-testid="decide-mock-focus"]').getBoundingClientRect();
+        const bar = document.querySelector(".phone-bar").getBoundingClientRect();
+        const tabs = document.querySelector('[role="tablist"]')?.getBoundingClientRect();
+        const headingFocused = document.activeElement?.closest('[data-testid="waiver-result"]') !== null;
+        return {
+          receipt: { top: r.top, bottom: r.bottom, left: r.left, right: r.right },
+          pane: { top: pane.top, bottom: pane.bottom, left: pane.left, right: pane.right },
+          barBottom: bar.bottom,
+          tabsTop: tabs ? tabs.top : window.innerHeight,
+          vh: window.innerHeight,
+          headingFocused,
+        };
+      });
+      assert.ok(geom.receipt.top >= geom.pane.top + 4, `receipt top ${geom.receipt.top} must clear pane top ${geom.pane.top} so rounded border is unclipped`);
+      assert.ok(geom.receipt.bottom <= geom.pane.bottom + 1, `receipt bottom ${geom.receipt.bottom} must be inside pane bottom ${geom.pane.bottom}`);
+      assert.ok(geom.receipt.top >= geom.barBottom - 1, `receipt top ${geom.receipt.top} must be below bar bottom ${geom.barBottom}`);
+      assert.ok(geom.receipt.bottom <= geom.tabsTop + 1, `receipt bottom ${geom.receipt.bottom} must be above tabs top ${geom.tabsTop}`);
+      assert.equal(geom.headingFocused, true, "focus should move to the waiver receipt heading");
+
+      if (keepShots) {
+        mkdirSync(outDir, { recursive: true });
+        await page.screenshot({ path: path.join(outDir, `waiver-receipt-${tag}.png`) });
+      }
+    } finally { await context.close(); }
+  });
+}

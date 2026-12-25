@@ -54,18 +54,21 @@ const launchEntries = () => toTimeline([
   { type: "turn_done", seq: 3, ts: 1700000000002 },
 ]);
 /** Serve the Buddy chat with a vs:conference card. seats(route) answers GET /council/seats; creates collects POSTs. */
-async function routeLaunchCard(context, page, phone, seats, creates) {
+async function routeLaunchCard(context, page, mode, seats, creates) {
+  const phone = mode !== false;
   const agent = RIFF;
   const entries = launchEntries();
-  await context.addInitScript(({ agent, phone }) => {
-    localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
+  await context.addInitScript(({ agent, mode, phone }) => {
+    localStorage.setItem("vs.skin", mode === "v2" ? "final-mock" : "off"); localStorage.setItem("vs.vibePicked", "1");
+    if (mode === "classic") localStorage.setItem("vs.shell", "classic");
+    if (mode === "v2") localStorage.setItem("vs.shell", "v2");
     localStorage.setItem("vs.firstRunDone", "1");
     localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": phone ? "dark" : "light" }));
     window.EventSource = class {
       constructor() { setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: [agent] }) }); }, 0); }
       close() {}
     };
-  }, { agent, phone });
+  }, { agent, mode, phone });
   await page.route("**/__vibesquad/**", async route => {
     const req = route.request();
     const path = new URL(req.url()).pathname;
@@ -82,21 +85,27 @@ async function routeLaunchCard(context, page, phone, seats, creates) {
   });
 }
 
-for (const phone of [false, true]) {
-  test(`launch card holds a pending seat, then launches with it (${phone ? "phone" : "desktop"})`, { timeout: 45_000 }, async () => {
+for (const mode of [false, "classic", "v2"]) {
+  const phone = mode !== false;
+  const label = mode === false ? "desktop" : mode === "v2" ? "phone v2" : "phone classic";
+  test(`launch card holds a pending seat, then launches with it (${label})`, { timeout: 45_000 }, async () => {
     const { context, page, errors } = await newPage(phone);
     const agent = RIFF;
     try {
       let seatCalls = 0;
       const gate = Promise.withResolvers(); // the verdict is served only after the held state was checked
       const creates = [];
-      await routeLaunchCard(context, page, phone, async route => {
+      await routeLaunchCard(context, page, mode, async route => {
         const n = ++seatCalls;
         if (n > 2) await gate.promise;
         return route.fulfill({ json: { ok: true, seats: seatsFor(n, 2) } });
       }, creates);
-      await page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${agent.id}`, { waitUntil: "domcontentloaded" });
-      if (phone) await page.getByTestId("phone-tab-riffbot").click();
+      await page.goto(`${staticHost.baseUrl}/?team=vibesquad${mode === "v2" ? "" : `&agent=${agent.id}`}`, { waitUntil: "domcontentloaded" });
+      if (mode === "classic") await page.getByTestId("phone-tab-riffbot").click();
+      if (mode === "v2") {
+        await page.getByTestId("phone-more").click();
+        await page.getByTestId("phone-open-riffbot-btn").click();
+      }
       const card = page.getByTestId("conference-launch");
       // Held: the pending seat is named, nothing is skipped, and the launch button is disabled.
       const checking = card.getByTestId("conference-launch-checking");

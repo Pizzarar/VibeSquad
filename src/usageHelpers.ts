@@ -1467,7 +1467,7 @@ export function providerLimitText(r: Pick<ProviderRow, "limits">, now?: number):
   const n = nearestLimit(r);
   if (!n) return "no limit data yet";
   const base = `${100 - Math.round(Math.min(100, n.usedPct))}% left · ${n.window}`;
-  return now !== undefined && n.checkedAt && boxLimitStale(n, now) ? `${base} · ${limitSampledText(n.checkedAt, now)}` : base;
+  return now !== undefined && boxLimitStale(n, now) ? `${base} · ${limitSampledText(n.checkedAt, now) || "age unknown"}` : base;
 }
 /** The status why-line, or "" when it only restates the limit already shown ("weekly window at 100%" next to "100% · weekly"). */
 export function providerWhyText(r: Pick<ProviderRow, "status" | "statusDetail" | "limits">): string {
@@ -1577,12 +1577,12 @@ const capDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", 
 const windowRank = (w: string) => WINDOW_ORDER[w] ?? 2;
 const poolName = (l: Pick<ProviderLimit, "provider" | "pool">) => l.pool ?? (l.provider.includes("/") ? l.provider.split("/").slice(1).join("/") : l.provider);
 
-/** Same rule as the server (providers-catalog buildProviderOverview): a reading is stale after 5h, except a long window with its reset still ahead, which stays valid for its own length. */
+/** Same rule as the server (providers-catalog buildProviderOverview): a reading is stale after 5h, except a long window with its reset still ahead, which stays valid for its own length. A missing or unparsable checkedAt is treated as stale (unknown age). */
 const BOX_STALE_MS = 5 * 3600_000;
 const WINDOW_MS: Record<string, number> = { "5h": 5 * 3600_000, weekly: 7 * 24 * 3600_000, monthly: 31 * 24 * 3600_000 }; // server QUOTA_WINDOW_MS
 export function boxLimitStale(l: Pick<ProviderLimit, "window" | "checkedAt" | "resetsAt">, now: number): boolean {
   const c = l.checkedAt ? Date.parse(l.checkedAt) : NaN;
-  if (!Number.isFinite(c)) return false;
+  if (!Number.isFinite(c)) return true;
   const reset = l.resetsAt ? Date.parse(l.resetsAt) : NaN;
   const winMs = WINDOW_MS[l.window] ?? 0;
   const held = Number.isFinite(reset) && reset > now && winMs > BOX_STALE_MS && reset - now <= winMs;

@@ -312,10 +312,11 @@ test("Usage mock view (final-mock dark/light/plain) matches spec, enforces hones
       assert.equal(rowProviders[rowProviders.length - 1].hasData, "false");
       assert.equal(rowProviders[rowProviders.length - 2].hasData, "false");
 
-      // Stale (Delta) and unprobed (Epsilon) say "No limit data"
+      // Stale (Delta) shows last known numbers with age; unprobed (Epsilon) says "No limit data"
       const deltaRow = page.locator('[data-testid="usage-mock-limit-row"][data-provider="delta"]');
       assert.equal(await deltaRow.getAttribute("data-has-data"), "false");
-      assert.match(await deltaRow.innerText(), /No limit data/);
+      assert.equal(await deltaRow.getAttribute("data-stale"), "true");
+      assert.match(await deltaRow.innerText(), /50% left.*Last known · read 2d ago/s);
       const epsRow = page.locator('[data-testid="usage-mock-limit-row"][data-provider="epsilon"]');
       assert.equal(await epsRow.getAttribute("data-has-data"), "false");
       assert.match(await epsRow.innerText(), /No limit data/);

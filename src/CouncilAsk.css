@@ -70,6 +70,7 @@ html[data-theme="light"] .council-err { color: #b9264e; }
 .council-why { flex: 1 1 100%; }
 @media (max-width: 640px) {
   .modal.council-ask-modal { width: 100vw; max-width: 100vw; max-height: 96dvh; border-radius: 12px 12px 0 0; }
+  .modal.council-ask-modal .council-foot > .btn { min-height: 44px; min-width: 44px; }
   .council-msg { grid-template-columns: auto 1fr auto; }
   .council-msg input { grid-column: 1; grid-row: 1; }
   .council-msg-who { grid-column: 2; grid-row: 1; }

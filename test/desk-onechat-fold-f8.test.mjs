@@ -156,7 +156,7 @@ run("fold ON without a RiffBot: the verb says so and keeps the text", async (ses
 });
 
 run("fold OFF, verbs off, Classic or phone: the button opens the dialog with its question box", async (session) => {
-  for (const options of [{ fold: "off" }, { f0: "off" }, { shell: "classic" }, { width: 320, height: 720, agent: "" }]) {
+  for (const options of [{ fold: "off" }, { f0: "off" }, { shell: "classic" }, { shell: "classic", width: 320, height: 720, agent: "" }]) {
     const label = JSON.stringify(options);
     const ui = await open(session, options);
     if (options.width) await ui.page.getByTestId("phone-tab-riffbot").click();

@@ -142,6 +142,24 @@ export function ensureAndroidTrustKotlin(mainActivityDir, src = TRUST_KOTLIN_SRC
 }
 
 /**
+ * When `tauri android init` is invoked via `node .../tauri.js`, Tauri CLI 2.x writes `executable = "/.../node"` and
+ * `args = listOf("tauri", "android", "android-studio-script")` into the generated `BuildTask.kt`, which fails under Gradle
+ * with MODULE_NOT_FOUND (`src-tauri/tauri`). Replaces the bare `"tauri"` arg with the resolved `tauri.js` path when
+ * `executable` is a node binary. Idempotent: returns false when missing, not node, or already patched.
+ */
+export function ensureAndroidBuildTaskCli(buildTaskPath, tauriCliJs) {
+  if (!existsSync(buildTaskPath) || !tauriCliJs) return false;
+  const src = readFileSync(buildTaskPath, "utf8");
+  const exeMatch = /val executable = """([^"]+)"""/.exec(src);
+  if (!exeMatch || !/(?:^|[\\/])node(?:\.exe)?$/i.test(exeMatch[1])) return false;
+  const needle = 'val args = listOf("tauri", "android", "android-studio-script")';
+  if (!src.includes(needle)) return false;
+  const cliArg = JSON.stringify(tauriCliJs).replace(/\$/g, "\\$");
+  writeFileSync(buildTaskPath, src.replace(needle, `val args = listOf(${cliArg}, "android", "android-studio-script")`), "utf8");
+  return true;
+}
+
+/**
  * Committed Android launcher icons generated from the Windows VS mark (`src-tauri/icons/icon.png`):
  * legacy/round mipmaps, the adaptive foreground (safe-zone padded) and its background colour.
  */
@@ -519,6 +537,8 @@ export function buildAndroidApk({
   const activityDir = join(rootDir, "src-tauri", "gen", "android", "app", "src", "main", "java", "com", "vibesquad", "desktop");
   ensureAndroidSystemBarFit(join(activityDir, "MainActivity.kt"));
   ensureAndroidTrustKotlin(activityDir, undefined, { webDebug: sideload || plan.mode === "preview" });
+  const buildTask = join(genAndroidDir, "buildSrc", "src", "main", "java", "com", "vibesquad", "desktop", "kotlin", "BuildTask.kt");
+  if (platform !== "win32") ensureAndroidBuildTaskCli(buildTask, tauriCliJs);
 
   if (plan.mode === "preview") {
     // Preview: debug-signed by Gradle, one APK per ABI copied to the caller's scratch dir. Never touches dist-desktop/.
