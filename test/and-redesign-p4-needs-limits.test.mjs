@@ -6,8 +6,8 @@ import path from "node:path";
 import test from "node:test";
 import QRCode from "qrcode";
 import { browserSkipReason, closeServer, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
-import { buildLimitEntries, summarizeLimits } from "../src/usageLimitsLogic.ts";
-import { providerBoxes } from "../src/usageHelpers.ts";
+import { buildLimitEntries, RESET_SINCE_TEXT, summarizeLimits } from "../src/usageLimitsLogic.ts";
+import { boxLimitStale, providerBoxes, providerLimitText } from "../src/usageHelpers.ts";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -108,15 +108,31 @@ test("usageLimitsLogic: capped old reading uses warn tone and missing checkedAt 
   assert.equal(c5.tone, "warn");
   assert.equal(c5.staleReading, true);
 
-  // When a ProviderBox bar is marked stale without a checkedAt timestamp, the note says "Last known · age unknown".
-  const syntheticBox = {
-    ...providerBoxes([provRow("codex", "Codex", [lim("codex", "5h", 100, pastReset, old)], "stale", "old")], NOW)[0],
-    row: provRow("codex", "Codex", [lim("codex", "5h", 100, pastReset, null)], "stale", "old"),
-  };
-  const syntheticEntries = buildLimitEntries([syntheticBox], NOW);
-  assert.equal(syntheticEntries.length, 1);
-  assert.equal(syntheticEntries[0].tone, "warn");
-  assert.equal(syntheticEntries[0].note, "Last known · age unknown");
+  // Missing or unparsable checkedAt is treated as stale (unknown age), never fresh.
+  assert.equal(boxLimitStale({ window: "5h", checkedAt: null, resetsAt: new Date(NOW + 3600_000).toISOString() }, NOW), true);
+  assert.equal(boxLimitStale({ window: "5h", checkedAt: undefined, resetsAt: new Date(NOW + 3600_000).toISOString() }, NOW), true);
+  assert.equal(boxLimitStale({ window: "5h", checkedAt: "not-a-date", resetsAt: new Date(NOW + 3600_000).toISOString() }, NOW), true);
+  assert.equal(
+    providerLimitText({ limits: [{ provider: "claude", window: "5h", usedPct: 100, checkedAt: null }] }, NOW),
+    "0% left · 5h · age unknown",
+  );
+  const unknownRows = [
+    provRow("claude", "Claude", [
+      lim("claude", "5h", 100, pastReset, null),
+      lim("claude", "weekly", 82, new Date(NOW + 3 * 86400_000).toISOString(), null),
+    ]),
+    provRow("codex", "Codex", [
+      lim("codex", "5h", 48, new Date(NOW + 3600_000).toISOString(), null),
+    ]),
+  ];
+  const unknownEntries = buildLimitEntries(providerBoxes(unknownRows, NOW), NOW);
+  assert.equal(unknownEntries.length, 3);
+  assert.ok(unknownEntries.every((e) => !e.hasFreshData && e.staleReading === true && e.tone === "warn"));
+  assert.ok(unknownEntries.every((e) => e.note === "Last known · age unknown"));
+  const unknownSummary = summarizeLimits(unknownEntries, NOW);
+  assert.equal(unknownSummary.headline, "Last known, age unknown");
+  assert.equal(unknownSummary.tone, "warn");
+  assert.match(unknownSummary.detail, /age unknown/);
 });
 
 test("usageLimitsLogic: truly empty readings still report no fresh limit data yet", () => {
@@ -251,6 +267,7 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
             questionsJumpH: h('[data-testid="decide-mock-questions-jump"]'),
             agentsJumpH: h('[data-testid="decide-mock-agents-waiting-jump"]'),
             dismissH: h('[data-testid="boring-decision-dismiss-ny-00000000000000001001"]'),
+            qRowHeights: [...document.querySelectorAll('[data-testid^="decide-mock-q-ny-"]')].map((el) => Math.round(el.getBoundingClientRect().height)),
           };
         });
         assert.equal(initial.queueMaxHeight, "none", `${vp.width}x${vp.height} queue max-height`);
@@ -260,6 +277,10 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
         assert.equal(initial.winBtnsVisible, false, `${vp.width}x${vp.height} fake window buttons visible`);
         for (const [k, v] of [["goAllH", initial.goAllH], ["refreshH", initial.refreshH], ["questionsJumpH", initial.questionsJumpH], ["agentsJumpH", initial.agentsJumpH], ["dismissH", initial.dismissH]]) {
           assert.ok(v >= 44, `${vp.width}x${vp.height} ${k}=${v}px (< 44px)`);
+        }
+        assert.ok(initial.qRowHeights.length >= 3, `${vp.width}x${vp.height} expected unanswered queue rows`);
+        for (const qh of initial.qRowHeights) {
+          assert.ok(qh >= 44, `${vp.width}x${vp.height} unanswered queue row height=${qh}px (< 44px)`);
         }
 
         // Fix 1a: After "Go with all 3 picks", all 3 row "↶ Undo" buttons sit INSIDE the viewport without scrolling
@@ -307,13 +328,24 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
         await page.getByTestId("phone-more").tap();
         await page.getByTestId("phone-usage-btn").tap();
         await page.getByTestId("usage-mock-limits").waitFor({ timeout: 10_000 });
-        const freshCheck = await page.evaluate(() => ({
-          bars: document.querySelectorAll(".usage-mock-segbar").length,
-          text: document.querySelector('[data-testid="phone-usage-view"]')?.innerText || "",
-        }));
+        const freshCheck = await page.evaluate(() => {
+          const h = (sel) => Math.round(document.querySelector(sel)?.getBoundingClientRect().height ?? 0);
+          return {
+            bars: document.querySelectorAll(".usage-mock-segbar").length,
+            text: document.querySelector('[data-testid="phone-usage-view"]')?.innerText || "",
+            periodH: h('[data-testid="usage-mock-period"]'),
+            setCapH: h('[data-testid="usage-mock-set-cap"]'),
+            routingH: h('[data-testid="usage-mock-routing"]'),
+            moreH: h('[data-testid="usage-mock-more"]'),
+            shiftH: h('[data-testid="usage-mock-shift-btn"]'),
+          };
+        });
         assert.equal(freshCheck.bars, 3);
         assert.ok(freshCheck.text.includes("5% left"));
         assert.ok(!freshCheck.text.includes("No fresh limit data yet"));
+        for (const [k, v] of [["periodH", freshCheck.periodH], ["setCapH", freshCheck.setCapH], ["routingH", freshCheck.routingH], ["moreH", freshCheck.moreH], ["shiftH", freshCheck.shiftH]]) {
+          assert.ok(v >= 44, `${vp.width}x${vp.height} limits ${k}=${v}px (< 44px)`);
+        }
 
         // Fix 5 (pairing sheet layout): role buttons unclipped, long links wrap fully (no ellipsis clip), Copy button per link
         await page.getByTestId("phone-usage-back").tap();
@@ -379,6 +411,7 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
           redRows: document.querySelectorAll(".usage-mock-limit-row.is-stale.is-low").length,
           warnRows: document.querySelectorAll(".usage-mock-limit-row.is-stale.is-warn").length,
           headline: document.querySelector(".usage-mock-banner-title")?.textContent?.trim() ?? "",
+          resetNote: document.querySelector('[data-testid="usage-mock-reset-note"]')?.textContent?.trim() ?? "",
           text: document.querySelector('[data-testid="phone-usage-view"]')?.innerText || "",
         }));
         assert.equal(staleCheck.bars, 3);
@@ -386,11 +419,59 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
         assert.equal(staleCheck.redRows, 0, "capped stale reading must not show red/is-low");
         assert.equal(staleCheck.warnRows, 3, "stale readings must use warn tone");
         assert.equal(staleCheck.headline, "Limit readings are old");
+        assert.match(staleCheck.resetNote, /Old readings have reset since/i);
+        assert.equal(staleCheck.text.split(RESET_SINCE_TEXT).length - 1, 0, "repeated reset sentence must be consolidated");
         assert.match(staleCheck.text, /7h(?:\s+\d+m)? ago/);
         assert.ok(!staleCheck.text.includes("read age unknown"));
         assert.ok(!staleCheck.text.includes("No fresh limit data yet"));
       } finally {
         await ctxStale.close();
+      }
+
+      // Fix 4b (unknown-age readings, checkedAt: null): warn tone, never "As of", never "Claude is used up", says "Last known, age unknown"
+      const unknownLimits = {
+        costsPending: true,
+        creditThresholdUsd: 10,
+        providers: [
+          provRow("claude", "Claude", [
+            lim("claude", "5h", 100, new Date(now - 3600_000).toISOString(), null),
+            lim("claude", "weekly", 82, new Date(now + 3 * 86400_000).toISOString(), null),
+          ]),
+          provRow("codex", "Codex", [
+            lim("codex", "5h", 48, new Date(now + 3600_000).toISOString(), null),
+          ]),
+        ],
+      };
+      const ctxUnknown = await browser.newContext({ viewport: vp, hasTouch: true, isMobile: true, colorScheme: "dark" });
+      try {
+        await ctxUnknown.addInitScript(initStorage);
+        const page = await ctxUnknown.newPage();
+        await mountRoutes(page, { agents, decisions: [], limitsPayload: unknownLimits, postedAnswers: [], now, qrSvg });
+        await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+        await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+        await page.getByTestId("phone-more").tap();
+        await page.getByTestId("phone-usage-btn").tap();
+        await page.getByTestId("usage-mock-limits").waitFor({ timeout: 10_000 });
+        const unknownCheck = await page.evaluate(() => ({
+          bars: document.querySelectorAll(".usage-mock-segbar").length,
+          staleRows: document.querySelectorAll(".usage-mock-limit-row.is-stale").length,
+          redRows: document.querySelectorAll(".usage-mock-limit-row.is-stale.is-low").length,
+          warnRows: document.querySelectorAll(".usage-mock-limit-row.is-stale.is-warn").length,
+          headline: document.querySelector(".usage-mock-banner-title")?.textContent?.trim() ?? "",
+          toolbarNote: document.querySelector('[data-testid="usage-mock-toolbar-note"]')?.textContent?.trim() ?? "",
+          text: document.querySelector('[data-testid="phone-usage-view"]')?.innerText || "",
+        }));
+        assert.equal(unknownCheck.bars, 3);
+        assert.equal(unknownCheck.staleRows, 3);
+        assert.equal(unknownCheck.redRows, 0, "unknown-age 100% reading must not show red/is-low");
+        assert.equal(unknownCheck.warnRows, 3, "unknown-age readings must use warn tone");
+        assert.equal(unknownCheck.headline, "Last known, age unknown");
+        assert.equal(unknownCheck.toolbarNote, "Last known, age unknown");
+        assert.ok(!unknownCheck.text.includes("As of "), "must never print current time as age");
+        assert.ok(!unknownCheck.text.includes("Claude is used up"), "must never present unknown-age 100% as live");
+        assert.ok(unknownCheck.text.includes("Last known · age unknown"));
+      } finally {
+        await ctxUnknown.close();
       }
     }
 
@@ -414,6 +495,23 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
       await page.getByTestId("boring-decision-undo-one-toggle").waitFor({ timeout: 5_000 });
       await page.getByTestId("boring-decision-undo-one-toggle").tap();
       await page.getByTestId("boring-decision-undo-one-ny-00000000000000001004").waitFor({ timeout: 5_000 });
+      const pickerStyle = await page.evaluate(() => {
+        const list = document.querySelector('[data-testid="boring-decision-undo-one-list"]');
+        const asks = [...document.querySelectorAll(".boring-decision-undo-one-ask")];
+        const btns = [...document.querySelectorAll(".boring-decision-undo-one-item .bdd-mock-q-undo-btn")];
+        return {
+          listHeight: Math.round(list?.getBoundingClientRect().height ?? 0),
+          overflowY: list ? getComputedStyle(list).overflowY : "",
+          lineClamps: asks.map((a) => getComputedStyle(a).webkitLineClamp),
+          btnWidths: btns.map((b) => Math.round(b.getBoundingClientRect().width)),
+          btnHeights: btns.map((b) => Math.round(b.getBoundingClientRect().height)),
+        };
+      });
+      assert.equal(pickerStyle.overflowY, "auto");
+      assert.ok(pickerStyle.listHeight <= 212, `picker list too tall at 360x640: ${pickerStyle.listHeight}px`);
+      assert.ok(pickerStyle.lineClamps.every((c) => c === "2"), `expected 2-line clamp: ${JSON.stringify(pickerStyle.lineClamps)}`);
+      assert.ok(new Set(pickerStyle.btnWidths).size === 1, `Undo buttons must share equal width: ${JSON.stringify(pickerStyle.btnWidths)}`);
+      assert.ok(pickerStyle.btnHeights.every((h) => h >= 44), `Undo buttons must be >=44px tall: ${JSON.stringify(pickerStyle.btnHeights)}`);
       await page.getByTestId("boring-decision-undo-one-ny-00000000000000001004").tap();
       await page.waitForTimeout(5_600);
       assert.equal(postedFour.length, 1);

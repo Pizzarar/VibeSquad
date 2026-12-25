@@ -28,10 +28,12 @@ export function whenEt(ms: number, now: number): string {
   return ms - now > 7 * 24 * HOUR ? `${etMonthDay.format(ms)}, ${clockEt(ms)}` : `${etDayTime.format(ms)} ET`;
 }
 
+export const RESET_SINCE_TEXT = "Has reset since this reading, waiting for a new one";
+
 export function resetText(resetsAtMs: number | null, now: number): string {
   if (resetsAtMs === null) return "Reset time not reported";
   const diff = resetsAtMs - now;
-  if (diff <= 0) return "Has reset since this reading, waiting for a new one";
+  if (diff <= 0) return RESET_SINCE_TEXT;
   return diff < 12 * HOUR ? `Resets in ${spanText(diff)} (${clockEt(resetsAtMs)})` : `Resets ${whenEt(resetsAtMs, now)}`;
 }
 
@@ -225,10 +227,11 @@ export function summarizeLimits(entries: readonly LimitEntry[], now: number): Li
       const staleRows = entries.filter((e) => e.staleReading);
       if (staleRows.length > 0) {
         const worst = [...staleRows].sort((a, b) => a.leftPct - b.leftPct)[0];
+        const allUnknown = staleRows.every((r) => r.checkedAtMs == null);
         const age = worst.ageText ? ` (${worst.ageText})` : "";
         return {
           tone: "warn",
-          headline: "Limit readings are old",
+          headline: allUnknown ? "Last known, age unknown" : "Limit readings are old",
           detail: `Showing last known numbers. ${worst.providerLabel} ${worst.windowLabel} was ${worst.leftText}${age}.`,
           tip: "",
           about: null,
