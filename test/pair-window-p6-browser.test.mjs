@@ -235,6 +235,24 @@ test("P6 pair window: 3-step phone flow, closed browser cert section, unchanged 
       assert.ok(m.sw <= m.cw + 1, `${label} overflow: scrollWidth=${m.sw} > clientWidth=${m.cw}`);
     };
 
+    // Android sideload steps sit one per line at 1440px (no run-together inline list items).
+    const sideloadRows = await page.getByTestId("android-apk-card").locator(".pair-unknown-sources-list > li").evaluateAll((els) =>
+      els.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { text: el.textContent?.trim(), top: r.top, bottom: r.bottom, display: getComputedStyle(el).display };
+      }),
+    );
+    assert.equal(sideloadRows.length, 3, "three sideload steps");
+    for (let i = 0; i < sideloadRows.length; i++) {
+      assert.equal(sideloadRows[i].display, "list-item", `step ${i + 1} renders as list-item`);
+      if (i > 0) {
+        assert.ok(
+          sideloadRows[i].top >= sideloadRows[i - 1].bottom - 1,
+          `sideload step ${i + 1} starts on a new row: ${JSON.stringify(sideloadRows)}`,
+        );
+      }
+    }
+
     await checkOverflow("final-mock-1440");
     await shot(page.locator(".pair-modal-dialog"), "final-mock-1440-closed");
 
@@ -463,8 +481,19 @@ test("P6 pair window: GitHub release available shows separate smaller download Q
     }, bodyBox.y + bodyBox.height);
     assert.deepEqual(vis, { install: true, scan: true, pair: true, qr: true, sec: true });
 
-    // Android "Allow from this source" list is visible directly inside the GitHub card.
-    assert.match(await page.getByTestId("android-github-release").getByTestId("pair-unknown-sources").innerText(), /Allow from this source/i);
+    // Android "Allow from this source" list is visible directly inside the GitHub card, one step per line at 1440px.
+    const ghSideload = page.getByTestId("android-github-release").getByTestId("pair-unknown-sources");
+    assert.match(await ghSideload.innerText(), /Allow from this source/i);
+    const ghRows = await ghSideload.locator(".pair-unknown-sources-list > li").evaluateAll((els) =>
+      els.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { top: r.top, bottom: r.bottom, display: getComputedStyle(el).display };
+      }),
+    );
+    assert.equal(ghRows.length, 3);
+    for (let i = 1; i < ghRows.length; i++) {
+      assert.ok(ghRows[i].top >= ghRows[i - 1].bottom - 1, `GitHub sideload step ${i + 1} starts on a new row: ${JSON.stringify(ghRows)}`);
+    }
 
     // Local copy is folded behind the GitHub release and opens cleanly on click.
     const localFallback = page.getByTestId("android-local-fallback");
@@ -621,6 +650,36 @@ test("P6 pair window follow-ups: role switch POSTs new role, tester QR shows sec
     assert.match(await page.getByTestId("pair-lan-unavailable-text").innerText(), /No LAN or Meshnet address detected\./);
     const fullText = await page.locator(".pair-modal-dialog").innerText();
     assert.equal((fullText.match(/No LAN or Meshnet address detected\./g) ?? []).length, 1);
+    assert.doesNotMatch(
+      await page.getByTestId("pair-summary-text").innerText(),
+      /check Wi-Fi or Meshnet/i,
+      "summary strip does not repeat Wi-Fi/Meshnet advice while the banner is showing",
+    );
+
+    // Change panel with no network: intro sentence drops "(unavailable)", disabled chips look less clickable than enabled options.
+    await page.getByTestId("pair-options-toggle").click();
+    await page.getByTestId("pair-options-panel").waitFor();
+    const netBarText = await page.getByTestId("pair-network-mode-bar").innerText();
+    const introText = await page.getByTestId("pair-network-mode-bar").locator(".muted.small").innerText();
+    assert.doesNotMatch(introText, /\(unavailable\)/i, "intro sentence omits (unavailable)");
+    assert.equal((netBarText.match(/\(unavailable\)/gi) ?? []).length, 2, "(unavailable) shown once per disabled chip only");
+    const chipStyles = await page.evaluate(() => {
+      const read = (sel) => {
+        const el = document.querySelector(sel);
+        const s = getComputedStyle(el);
+        return { borderTopColor: s.borderTopColor, borderTopWidth: parseFloat(s.borderTopWidth), bg: s.backgroundColor, textDecorationLine: s.textDecorationLine, cursor: s.cursor };
+      };
+      return {
+        disabledLan: read('[data-testid="mode-home-lan"]'),
+        enabledUnselectedRole: read('[data-testid="pair-role-playtest"]'),
+      };
+    });
+    assert.equal(chipStyles.disabledLan.textDecorationLine, "line-through");
+    assert.equal(chipStyles.disabledLan.cursor, "not-allowed");
+    assert.equal(chipStyles.disabledLan.borderTopColor, "rgba(0, 0, 0, 0)", "disabled chip has no outline");
+    assert.equal(chipStyles.disabledLan.bg, "rgba(0, 0, 0, 0)", "disabled chip has no filled button background");
+    assert.ok(chipStyles.enabledUnselectedRole.borderTopWidth >= 1 && chipStyles.enabledUnselectedRole.borderTopColor !== "rgba(0, 0, 0, 0)", `enabled unselected role has hairline outline: ${JSON.stringify(chipStyles.enabledUnselectedRole)}`);
+    await shot(page, "pair-390-nonet-change");
 
     const beforeRetryGets = deviceGets;
     const beforeRetryPosts = startPosts.length;
@@ -633,5 +692,22 @@ test("P6 pair window follow-ups: role switch POSTs new role, tester QR shows sec
     assert.equal(await page.getByTestId("pair-lan-unavailable").count(), 0);
     assert.ok(deviceGets > beforeRetryGets, "Retry re-fetched devices");
     assert.ok(startPosts.length > beforeRetryPosts, "Retry re-minted pairing code");
+
+    // 1440 no-network Change panel shot & layout check in a fresh desktop viewport page.
+    noNetwork = true;
+    const { page: desktopPage } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: skinInit("final-mock", "dark"),
+      routeHandlers: routes,
+      defaultTimeout: 10_000,
+    });
+    await openPairModal(desktopPage);
+    await desktopPage.getByTestId("pair-lan-unavailable").waitFor();
+    await desktopPage.getByTestId("pair-options-toggle").click();
+    await desktopPage.getByTestId("pair-options-panel").waitFor();
+    const deskOv = await desktopPage.locator(".pair-modal-dialog .modal-body").evaluate((el) => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+    assert.ok(deskOv.sw <= deskOv.cw + 1, `no-net 1440 overflow: ${deskOv.sw} > ${deskOv.cw}`);
+    await shot(desktopPage.locator(".pair-modal-dialog"), "pair-1440-nonet-change");
   });
 });

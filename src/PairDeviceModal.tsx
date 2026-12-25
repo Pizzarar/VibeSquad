@@ -1037,7 +1037,7 @@ export function PairDeviceModal({
             <span className="muted" aria-hidden="true"> · </span>
             <span className={!isOwnerRole ? "pair-summary-role-highlight" : ""}>{roleSummaryLabel}</span>
             {testerBlocked && <span className="stat-alert small"> — pick a project</span>}
-            {pairChecked && !hasAnyNetwork && !lanCertBlocked && (
+            {pairChecked && !hasAnyNetwork && !lanCertBlocked && !showNoNetworkBanner && (
               <span className="stat-alert small"> — check Wi-Fi or Meshnet</span>
             )}
             {pairChecked && showFooterErr && <span className="stat-alert small"> — error</span>}
@@ -1101,7 +1101,7 @@ export function PairDeviceModal({
                 <div className="field-label">HOW TO CONNECT (same 6-digit code works either way)</div>
                 {!lanCertBlocked && (
                   <div className="muted small" style={{ marginTop: 2 }}>
-                    Use <b>Home Wi-Fi</b> on the same Wi-Fi/Ethernet ({lanIp ? `${lanIp}:${port}` : "unavailable"}), or <b>NordVPN Meshnet</b> when away ({hasMeshnet ? `${host}:${port}` : "unavailable"}).
+                    Use <b>Home Wi-Fi</b> on the same Wi-Fi/Ethernet{lanIp ? ` (${lanIp}:${port})` : ""}, or <b>NordVPN Meshnet</b> when away{hasMeshnet ? ` (${host}:${port})` : ""}.
                   </div>
                 )}
               </div>
