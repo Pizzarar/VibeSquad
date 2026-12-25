@@ -1534,6 +1534,50 @@ describe("idea-3775 round 4: unreadable backups, crash-safe replace log, missing
     assert.ok(caBytes().equals(caB), "CA B bytes untouched even when meshnetChanged");
     assert.equal(opensslVerify().status, 0, "rebuilt leaf verifies against live CA B even when meshnetChanged");
   });
+
+  test("L5: unreadable meta.json throws plain unreadable error with no JSON parse warning", { skip: skipChmod }, () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const ca0 = caBytes();
+    const key0 = readFileSync(tls("ca.key"));
+    const warns = [];
+    const origWarn = console.warn;
+    chmodSync(tls("meta.json"), 0o000);
+    try {
+      console.warn = (...a) => warns.push(a.join(" "));
+      let err;
+      try {
+        auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      } catch (e) {
+        err = e;
+      }
+      assert.ok(err, "expected ensureTls to throw on unreadable meta.json");
+      assert.match(err.message, /Could not read your existing phone security certificate or key \(EACCES\)\. Existing files were kept/);
+      assert.doesNotMatch(err.message, /permission denied, open/i, "no raw EACCES message");
+      assert.equal(warns.filter((w) => /JSON parse error/i.test(w)).length, 0, "no misleading JSON parse error warning");
+
+      const info = auth.inspectTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      assert.equal(info.metaStatus, "unreadable");
+      assert.ok(info.drift.includes("meta-unreadable"), JSON.stringify(info.drift));
+      assert.ok(caBytes().equals(ca0), "ca.crt preserved");
+      assert.ok(readFileSync(tls("ca.key")).equals(key0), "ca.key preserved");
+
+      // Also verify L5 when CA is missing and meta.json is mode 000: throws plain error and builds nothing.
+      rmSync(tls("ca.crt"));
+      rmSync(tls("ca.key"));
+      let err2;
+      try {
+        auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      } catch (e) {
+        err2 = e;
+      }
+      assert.ok(err2, "expected ensureTls to throw on missing CA + unreadable meta.json");
+      assert.match(err2.message, /Could not read your existing phone security certificate or key \(EACCES\)\. Existing files were kept/);
+      assert.equal(existsSync(tls("ca.crt")), false, "must not build new CA when meta.json is unreadable");
+    } finally {
+      console.warn = origWarn;
+      chmodSync(tls("meta.json"), 0o600);
+    }
+  });
 });
 
 describe("LAN-only host (no Meshnet IP): a LAN-IP change still rotates", () => {

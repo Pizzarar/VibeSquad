@@ -515,6 +515,21 @@ function logCaReplaced(reason) {
   );
 }
 
+function readTlsMeta(metaFile, dir, opts = {}) {
+  try {
+    readFileSync(metaFile);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      if (opts.recordWarning !== false) clearConfigWarning(metaFile);
+      return { ok: true, exists: false, value: null };
+    }
+    throw unreadableTlsError(dir, err?.code || "read error");
+  }
+  const res = readJsonFileWithBom(metaFile, { fallback: null, label: "tls/meta.json", ...opts });
+  if (res.detail) throw unreadableTlsError(dir, res.error?.split(":")[0] || "read error");
+  return res;
+}
+
 function readRawTlsMeta(metaPath, errDir) {
   let raw;
   try {
@@ -1012,7 +1027,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
 
       const f = (n) => join(dir, n);
       const metaFile = f("meta.json");
-      const metaRead = readJsonFileWithBom(metaFile, { fallback: null, label: "tls/meta.json" });
+      const metaRead = readTlsMeta(metaFile, dir);
       let meta = metaRead.ok && metaRead.value && typeof metaRead.value === "object" && !Array.isArray(metaRead.value) ? metaRead.value : null;
 
       const caPair = checkCertKeyPair(f("ca.crt"), f("ca.key"));
@@ -1210,9 +1225,17 @@ export function inspectTls(cfg = netConfig(), { opensslFn = openssl } = {}) {
       })()
     : { full: null, short: null };
   const constraints = caText ? parseCaConstraints(caText) : null;
-  const metaRead = readJsonFileWithBom(metaFile, { fallback: null, recordWarning: false, rewriteBom: false, label: "tls/meta.json" });
+  const metaRead = metaStat.status === "unreadable"
+    ? { ok: false, exists: true, value: null, detail: "unreadable" }
+    : readJsonFileWithBom(metaFile, { fallback: null, recordWarning: false, rewriteBom: false, label: "tls/meta.json" });
   const metaObj = metaRead.ok && metaRead.value && typeof metaRead.value === "object" && !Array.isArray(metaRead.value) ? metaRead.value : null;
-  const metaStatus = !metaRead.exists ? "missing" : metaObj && isMetaCaShapeOk(metaObj.ca) ? "ok" : "corrupt";
+  const metaStatus = metaRead.detail
+    ? "unreadable"
+    : !metaRead.exists
+      ? "missing"
+      : metaObj && isMetaCaShapeOk(metaObj.ca)
+        ? "ok"
+        : "corrupt";
   const stored =
     metaStatus === "ok"
       ? { host: metaObj.ca.host, ip: metaObj.ca.ip, lanIp: metaObj.ca.lanIp, v: metaObj.ca.v }
@@ -1226,6 +1249,7 @@ export function inspectTls(cfg = netConfig(), { opensslFn = openssl } = {}) {
   if (caText && caHasWideConstraints(caText)) drift.push("wide-constraints");
   if (metaStatus === "missing") drift.push("meta-missing");
   if (metaStatus === "corrupt") drift.push("meta-corrupt");
+  if (metaStatus === "unreadable") drift.push("meta-unreadable");
   if (stored) {
     if (stored.v !== CA_VERSION) drift.push("legacy-version");
     if (stored.host && !live.host) drift.push("meshnet-host-missing");
