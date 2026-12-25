@@ -26,6 +26,8 @@ export type Prefs = {
   "app.theme": ThemePref;
   "app.vibe": VibePref;
   "app.accent": Accent;
+  /** JSON of cast.ts RoleLookMap (role id -> variant 1..3); "" = all defaults. */
+  "app.roleLooks": string;
   "app.confirmClose": boolean;
   "app.restoreLastView": boolean;
   "app.openInIde": OpenInIde;
@@ -79,6 +81,7 @@ export const PREF_DEFAULTS: Prefs = {
   "app.theme": "system",
   "app.vibe": "boring",
   "app.accent": "cyan",
+  "app.roleLooks": "",
   "app.confirmClose": true,
   "app.restoreLastView": true,
   "app.openInIde": "none",
@@ -121,6 +124,7 @@ export const PREF_DEFS: PrefDef[] = [
     kind: "enum",
     options: [{ value: "cyan", label: "Neon cyan" }, { value: "magenta", label: "Hot magenta" }, { value: "violet", label: "Synth violet" }, { value: "amber", label: "Sunset amber" }],
   },
+  { key: "app.roleLooks", section: "app", label: "Role looks", kind: "text", hidden: true },
   { key: "app.confirmClose", section: "app", label: "Confirm before closing while agents run", hint: "Asks before the window closes or reloads while any agent is working.", kind: "bool" },
   { key: "app.restoreLastView", section: "app", label: "Reopen last view on launch", hint: "Restore the last squad, agent and panes when the app opens.", kind: "bool" },
   {
@@ -203,7 +207,7 @@ export function coercePref<K extends PrefKey>(key: K, value: unknown): Prefs[K] 
     if ((d.min !== undefined && value < d.min) || (d.max !== undefined && value > d.max)) return undefined;
     return value as Prefs[K];
   }
-  if (key === "keys.bindings") return typeof value === "string" && value.length <= 8000 && (value === "" || isJsonObject(value)) ? (value as Prefs[K]) : undefined;
+  if (key === "keys.bindings" || key === "app.roleLooks") return typeof value === "string" && value.length <= 8000 && (value === "" || isJsonObject(value)) ? (value as Prefs[K]) : undefined;
   return typeof value === "string" && value.length <= 1000 ? (value as Prefs[K]) : undefined;
 }
 

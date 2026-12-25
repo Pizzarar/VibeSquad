@@ -12,7 +12,24 @@ const tmpDir = mkdtempSync(join(tmpdir(), "vs-cast-"));
 test.after(() => { try { rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} });
 const tmp = join(tmpDir, "cast.mjs");
 writeFileSync(tmp, transformSync("cast.ts", readFileSync(join(root, "src", "cast.ts"), "utf8"), { lang: "ts" }).code);
-const { CAST_ROWS, CAST_VARIANTS, castRow, castVariant, castCell } = await import(pathToFileURL(tmp).href);
+const {
+  CAST_ROWS,
+  CAST_VARIANTS,
+  ROLE_LOOK_PREF_KEY,
+  ROLE_LOOK_PREFS_KEY,
+  availableRoleLooks,
+  castCell,
+  castCellForVariant,
+  castRoleForLook,
+  castRow,
+  castVariant,
+  getRoleLook,
+  parseRoleLooks,
+  readRoleLooks,
+  roleLookKey,
+  serializeRoleLooks,
+  withRoleLook,
+} = await import(pathToFileURL(tmp).href);
 
 const ORDER = ["lead", "retired-lead", "brainstorm", "implement", "mechanical", "review", "audit", "spec", "art", "unknown"];
 
@@ -50,4 +67,57 @@ test("public/cast.png is a 256x640 PNG", () => {
   assert.equal(b.readUInt32BE(16), 256);
   assert.equal(b.readUInt32BE(20), 640);
   assert.ok(statSync(join(root, "public", "cast.png")).size > 0);
+});
+
+test("multi-look and single-look Gallery roles report accurate available looks", () => {
+  for (const id of ["lead", "buddy", "worker"]) {
+    const looks = availableRoleLooks(id);
+    assert.equal(looks.length, CAST_VARIANTS, id);
+    assert.equal(looks[0].isDefault, true);
+    assert.equal(looks[0].variant, 0);
+    assert.equal(looks[2].label, "Look 3");
+  }
+  for (const id of ["overlord", "riffbot", "bugs", "guest-claude", "guest-other", "unknown"]) {
+    assert.deepEqual(availableRoleLooks(id), [{ variant: 0, label: "Default", isDefault: true }], id);
+    assert.equal(castRoleForLook(id), null, id);
+  }
+  assert.equal(roleLookKey("brainstorm"), "buddy");
+  assert.equal(roleLookKey("mechanical"), "worker");
+  assert.equal(roleLookKey("lead"), "lead");
+});
+
+test("role look parsing, update, serialization and storage reading are safe and normalized", () => {
+  assert.deepEqual(parseRoleLooks(""), {});
+  assert.deepEqual(parseRoleLooks("{bad json"), {});
+  assert.deepEqual(parseRoleLooks({ brainstorm: 2, mechanical: 3, lead: 0, overlord: 1, worker: 9, bad: 2 }), {
+    buddy: 2,
+    worker: 3,
+  });
+  const updated = withRoleLook({}, "lead", 2);
+  assert.deepEqual(updated, { lead: 2 });
+  assert.equal(getRoleLook("lead", updated), 2);
+  assert.equal(serializeRoleLooks(updated), '{"lead":2}');
+  const cleared = withRoleLook(updated, "lead", 0);
+  assert.deepEqual(cleared, {});
+  assert.equal(serializeRoleLooks(cleared), "");
+
+  const fakeStorage = {
+    getItem(k) {
+      if (k !== ROLE_LOOK_PREFS_KEY) return null;
+      return JSON.stringify({ [ROLE_LOOK_PREF_KEY]: '{"buddy":3,"lead":1}' });
+    },
+  };
+  assert.deepEqual(readRoleLooks(fakeStorage), { buddy: 3, lead: 1 });
+  assert.deepEqual(castCellForVariant("lead", 2), { x: 128, y: 0 });
+  assert.deepEqual(castCellForVariant("brainstorm", 3), { x: 192, y: 128 });
+});
+
+test("boringBusts inline BUST_CAST_ROW matches cast.ts CAST_ROWS", () => {
+  const bustsSrc = readFileSync(join(root, "src", "boringBusts.ts"), "utf8");
+  const match = bustsSrc.match(/BUST_CAST_ROW[^=]*=\s*\{([^}]+)\}/);
+  assert.ok(match, "BUST_CAST_ROW found");
+  const expected = { lead: castRow("lead"), buddy: castRow("brainstorm"), worker: castRow("mechanical") };
+  for (const [k, row] of Object.entries(expected)) {
+    assert.match(match[1], new RegExp(`\\b${k}:\\s*${row}\\b`), `${k} row ${row}`);
+  }
 });

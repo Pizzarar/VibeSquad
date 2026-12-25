@@ -607,7 +607,7 @@ const seat = (m: Member, seatKind: SeatKind, desk?: number): SeatedAgent => ({
   title: m.agent.title ?? m.agent.id.slice(0, 8),
   role: roleForMember(m),
   pose: poseFor(m),
-  variant: castVariant(m.agent.id),
+  variant: castVariant(m.agent.id, undefined, m.agentType),
   seat: seatKind,
   ...(desk !== undefined ? { desk } : {}),
 });

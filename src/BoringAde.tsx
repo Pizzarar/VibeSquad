@@ -599,6 +599,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // P3 (idea-1000): ?lane= names a feature lane's empty card (+ ?role=lead: its Lead card); a lane the view doesn't have is its Overview.
   const [urlLane0] = useState(() => (urlKeys0?.lane && view && boringLaneKnown(view, urlKeys0.lane) ? urlKeys0.lane : null));
   const owner = useDeviceRole() === "owner";
+  const [, setRoleLookTick] = useState(0);
+  useEffect(() => {
+    const onChange = () => setRoleLookTick((n) => n + 1);
+    window.addEventListener("vs:role-looks-changed", onChange);
+    return () => window.removeEventListener("vs:role-looks-changed", onChange);
+  }, []);
   const [shell, setShell, workspaceFits] = useShellMode();
   const shellV2 = shell === "v2";
   const mainRef = useRef<HTMLElement>(null);

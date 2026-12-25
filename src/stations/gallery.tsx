@@ -1,5 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { bustUrl, type BustRole } from "../boringBusts";
+import {
+  CAST_CELL,
+  CAST_URL,
+  CAST_VARIANTS,
+  ROLE_LOOK_CHANGED_EVENT,
+  ROLE_LOOK_PREF_KEY,
+  ROLE_LOOK_PREFS_KEY,
+  availableRoleLooks,
+  castCellForVariant,
+  castRoleForLook,
+  getRoleLook,
+  readRoleLooks,
+  serializeRoleLooks,
+  withRoleLook,
+  type RoleLookMap,
+} from "../cast";
+import { setPref } from "../prefs";
 import { prefillOverlordChat } from "../prefillOverlordChat";
 import { useSkin } from "../useSkin";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "../ShellV2StationFrame";
@@ -125,6 +142,227 @@ function isValidRole(value: unknown): value is BustManifestRole {
 
 const roleDefaultsStorageKey = (project: string) => `vs.gallery.roleDefaults.${project}`;
 
+function defaultRoleSrc(role: BustManifestRole, theme: "dark" | "light"): string {
+  return theme === "light"
+    ? (role.light ?? bustUrl(role.id as BustRole, "light"))
+    : (role.src ?? bustUrl(role.id as BustRole, "dark"));
+}
+
+/** Renders a role's default bust PNG or a picked column straight from public/cast.png at integer/pixelated scale. */
+function RoleSprite({
+  role,
+  variant,
+  theme,
+  size,
+  className,
+  alt = "",
+}: {
+  role: BustManifestRole;
+  variant: number;
+  theme: "dark" | "light";
+  size: number;
+  className?: string;
+  alt?: string;
+}) {
+  const castRole = castRoleForLook(role.id);
+  if (variant > 0 && castRole) {
+    const { x, y } = castCellForVariant(castRole, variant);
+    const scale = size / CAST_CELL;
+    return (
+      <span
+        className={className}
+        role={alt ? "img" : undefined}
+        aria-label={alt || undefined}
+        aria-hidden={!alt || undefined}
+        style={{
+          width: size,
+          height: size,
+          backgroundImage: `url(${CAST_URL})`,
+          backgroundSize: `${CAST_VARIANTS * size}px auto`,
+          backgroundPosition: `${-x * scale}px ${-y * scale}px`,
+          backgroundRepeat: "no-repeat",
+          imageRendering: "pixelated",
+          display: "block",
+        }}
+      />
+    );
+  }
+  // Use the raw canon manifest URL when showing Default so preview always matches look 0 (not the active override).
+  const src = variant === 0
+    ? (theme === "light" ? (role.light ?? `/ui/busts/${role.id}-light.png`) : (role.src ?? `/ui/busts/${role.id}.png`))
+    : defaultRoleSrc(role, theme);
+  return <img className={className} src={src} alt={alt} width={size} height={size} />;
+}
+
+function RoleLookPicker({
+  role,
+  theme,
+  savedVariant,
+  subtitle,
+  onChoose,
+  onClose,
+}: {
+  role: BustManifestRole;
+  theme: "dark" | "light";
+  savedVariant: number;
+  subtitle: string;
+  onChoose: (variant: number) => void;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  const radioRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const looks = useMemo(() => availableRoleLooks(role.id), [role.id]);
+  const [previewVariant, setPreviewVariant] = useState(savedVariant);
+  const hasMany = looks.length > 1;
+  const previewLook = looks.find((l) => l.variant === previewVariant) ?? looks[0];
+  const isCurrent = previewVariant === savedVariant;
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    dialog.showModal();
+    if (hasMany) {
+      const idx = Math.max(0, looks.findIndex((l) => l.variant === savedVariant));
+      radioRefs.current[idx]?.focus();
+    }
+  }, [hasMany, looks, savedVariant]);
+
+  const close = () => dialogRef.current?.close();
+
+  const onRadioKeyDown = (event: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx: number | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") nextIdx = (idx + 1) % looks.length;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowUp") nextIdx = (idx - 1 + looks.length) % looks.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = looks.length - 1;
+    if (nextIdx === null) return;
+    event.preventDefault();
+    setPreviewVariant(looks[nextIdx].variant);
+    radioRefs.current[nextIdx]?.focus();
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="sg-mock-look sg-mock-picker"
+      aria-labelledby={titleId}
+      data-owns-escape=""
+      data-testid="gallery-role-picker"
+      onClose={onClose}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault(); // Close only the look picker, not the Gallery station.
+        event.stopPropagation();
+        close();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) close();
+      }}
+    >
+      <header className="sg-mock-picker-head">
+        <div>
+          <strong id={titleId} className="sg-mock-cast-name">{role.label}</strong>
+          <span className="sg-mock-cast-note">{subtitle}</span>
+        </div>
+        <button type="button" className="mock-t" onClick={close}>Close</button>
+      </header>
+
+      {!hasMany ? (
+        <div className="sg-mock-picker-single">
+          <div className="sg-mock-picker-stage" data-preview-theme={theme}>
+            <RoleSprite role={role} variant={0} theme={theme} size={128} className="sg-img sg-mock-sprite" alt={role.label} />
+          </div>
+          <p className="sg-mock-picker-only" role="status">Only one look for {role.label} right now.</p>
+          <div className="sg-mock-picker-actions">
+            <button type="button" className="mock-t" onClick={close}>Done</button>
+          </div>
+        </div>
+      ) : (
+        <div className="sg-mock-picker-body">
+          <div className="sg-mock-picker-preview">
+            <div className="sg-mock-picker-stage" data-preview-theme={theme}>
+              <RoleSprite
+                role={role}
+                variant={previewVariant}
+                theme={theme}
+                size={128}
+                className="sg-img sg-mock-sprite"
+                alt={`${role.label} ${previewLook.label} preview`}
+              />
+            </div>
+            <div className="sg-mock-picker-meta">
+              <strong className="sg-mock-picker-label">{previewLook.label}</strong>
+              <span className="sg-mock-picker-state" data-in-use={isCurrent || undefined}>
+                {isCurrent ? "In use now" : "Preview — not saved yet"}
+              </span>
+              <span className="sg-mock-tiny-pair" aria-label="Tiny size preview">
+                <RoleSprite role={role} variant={previewVariant} theme={theme} size={32} className="sg-img" alt={`${role.label} at 32 pixels`} />
+                <RoleSprite role={role} variant={previewVariant} theme={theme} size={16} className="sg-img" alt={`${role.label} at 16 pixels`} />
+              </span>
+            </div>
+          </div>
+
+          <div className="sg-mock-picker-grid" role="radiogroup" aria-label={`Available looks for ${role.label}`}>
+            {looks.map((look, idx) => {
+              const checked = previewVariant === look.variant;
+              const inUse = savedVariant === look.variant;
+              return (
+                <button
+                  key={look.variant}
+                  ref={(el) => { radioRefs.current[idx] = el; }}
+                  type="button"
+                  role="radio"
+                  aria-checked={checked}
+                  tabIndex={checked ? 0 : -1}
+                  className="sg-mock-picker-option"
+                  data-in-use={inUse || undefined}
+                  data-variant={look.variant}
+                  onClick={() => setPreviewVariant(look.variant)}
+                  onKeyDown={(event) => onRadioKeyDown(event, idx)}
+                >
+                  <span className="sg-mock-picker-thumb" data-preview-theme={theme}>
+                    <RoleSprite role={role} variant={look.variant} theme={theme} size={64} className="sg-img" />
+                  </span>
+                  <span className="sg-mock-picker-opt-label">{look.label}</span>
+                  {inUse && <span className="sg-mock-picker-opt-tag">In use</span>}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="sg-mock-picker-actions">
+            <button
+              type="button"
+              className="mock-b2"
+              disabled={isCurrent}
+              onClick={() => {
+                onChoose(previewVariant);
+                close();
+              }}
+            >
+              {isCurrent ? "Using this look" : "Use this look"}
+            </button>
+            {savedVariant > 0 && (
+              <button
+                type="button"
+                className="mock-t"
+                onClick={() => {
+                  onChoose(0);
+                  close();
+                }}
+              >
+                Reset to default
+              </button>
+            )}
+            <button type="button" className="mock-t" onClick={close}>Cancel</button>
+          </div>
+        </div>
+      )}
+    </dialog>
+  );
+}
+
 function loadRoleDefaults(project: string): Record<string, boolean> {
   try {
     const raw = localStorage.getItem(roleDefaultsStorageKey(project));
@@ -167,6 +405,36 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
   useEffect(() => {
     setDefaults(loadRoleDefaults(project));
   }, [project]);
+
+  const [roleLooks, setRoleLooks] = useState<RoleLookMap>(() => readRoleLooks());
+  const [pickingRole, setPickingRole] = useState<BustManifestRole | null>(null);
+  const [lookNote, setLookNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    const syncLooks = () => setRoleLooks(readRoleLooks());
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === ROLE_LOOK_PREFS_KEY) syncLooks();
+    };
+    window.addEventListener(ROLE_LOOK_CHANGED_EVENT, syncLooks);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(ROLE_LOOK_CHANGED_EVENT, syncLooks);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  const chooseRoleLook = (role: BustManifestRole, variant: number) => {
+    const next = withRoleLook(roleLooks, role.id, variant);
+    setRoleLooks(next);
+    setPref(ROLE_LOOK_PREF_KEY, serializeRoleLooks(next));
+    window.dispatchEvent(new Event(ROLE_LOOK_CHANGED_EVENT));
+    if (variant === 0) {
+      setLookNote(`${role.label} is back to default.`);
+    } else {
+      const label = availableRoleLooks(role.id).find((l) => l.variant === variant)?.label ?? `Look ${variant + 1}`;
+      setLookNote(`${role.label} now uses ${label}.`);
+    }
+  };
 
   useEffect(() => {
     const controller = new AbortController();
@@ -299,26 +567,47 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
               {roles.map((role) => {
                 const meta = ROLE_META[role.id];
                 const subtitle = MOCK_ROLE_DESCRIPTIONS[role.id] ?? meta?.note ?? role.id;
-                const imgSrc = theme === "light"
-                  ? (role.light ?? bustUrl(role.id as BustRole, "light"))
-                  : (role.src ?? bustUrl(role.id as BustRole, "dark"));
+                const looks = availableRoleLooks(role.id);
+                const hasMany = looks.length > 1;
+                const activeVariant = getRoleLook(role.id, roleLooks);
+                const activeLook = looks.find((l) => l.variant === activeVariant) ?? looks[0];
+                const looksLabel = activeVariant > 0
+                  ? `${activeLook.label} chosen`
+                  : hasMany
+                    ? `${looks.length} looks`
+                    : "1 look";
                 return (
                   <article
                     key={role.id}
                     className="sg-mock-cast-item"
                     role="listitem"
                     data-tag={`Mascot: ${role.label}`}
+                    data-role-look={activeVariant}
                   >
-                    <div className="sg-mock-sprite-box" data-preview-theme={theme}>
-                      <img className="sg-img sg-mock-sprite" src={imgSrc} alt={role.label} width={128} height={128} />
-                    </div>
-                    <strong className="sg-mock-cast-name">{role.label}</strong>
-                    <span className="sg-mock-cast-note">{subtitle}</span>
+                    <button
+                      type="button"
+                      className="sg-mock-cast-btn"
+                      aria-haspopup="dialog"
+                      aria-label={`${role.label}. ${subtitle}. ${looksLabel}. ${hasMany ? "Pick a look" : "See details"}`}
+                      onClick={() => {
+                        setLookNote(null);
+                        setPickingRole(role);
+                      }}
+                    >
+                      <span className="sg-mock-sprite-box" data-preview-theme={theme}>
+                        <RoleSprite role={role} variant={activeVariant} theme={theme} size={128} className="sg-img sg-mock-sprite" alt={role.label} />
+                      </span>
+                      <strong className="sg-mock-cast-name">{role.label}</strong>
+                      <span className="sg-mock-cast-note">{subtitle}</span>
+                      <span className="sg-mock-cast-looks" data-custom={activeVariant > 0 || undefined}>
+                        {activeVariant > 0 ? activeLook.label : hasMany ? `${looks.length} looks` : "1 look"}
+                      </span>
+                    </button>
                   </article>
                 );
               })}
             </div>
-            {roles.length > 0 && <p className="sg-mock-note sg-mock-soon">Picking which look a role uses: Coming soon</p>}
+            {lookNote && <p className="sg-mock-note sg-mock-look-note" role="status">{lookNote}</p>}
           </section>}
 
           <div className="sg-mock-lower">
@@ -374,14 +663,12 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
               ) : (
                 <div className="sg-mock-tiny-grid">
                   {roles.map((role) => {
-                    const imgSrc = theme === "light"
-                      ? (role.light ?? bustUrl(role.id as BustRole, "light"))
-                      : (role.src ?? bustUrl(role.id as BustRole, "dark"));
+                    const activeVariant = getRoleLook(role.id, roleLooks);
                     return (
                       <div key={role.id} className="sg-mock-tiny-item" data-preview-theme={theme}>
                         <span className="sg-mock-tiny-pair">
-                          <img className="sg-img" src={imgSrc} alt={`${role.label} at 32 pixels`} width={32} height={32} />
-                          <img className="sg-img" src={imgSrc} alt={`${role.label} at 16 pixels`} width={16} height={16} />
+                          <RoleSprite role={role} variant={activeVariant} theme={theme} size={32} className="sg-img" alt={`${role.label} at 32 pixels`} />
+                          <RoleSprite role={role} variant={activeVariant} theme={theme} size={16} className="sg-img" alt={`${role.label} at 16 pixels`} />
                         </span>
                         <span className="sg-mock-tiny-name">{role.label}</span>
                       </div>
@@ -393,6 +680,17 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
             <GalleryNewArt key={project} art={newArt} ownCast={ownCast} onRedraw={askRedraw} />
           </div>
         </div>
+        {pickingRole && (
+          <RoleLookPicker
+            key={pickingRole.id}
+            role={pickingRole}
+            theme={theme}
+            savedVariant={getRoleLook(pickingRole.id, roleLooks)}
+            subtitle={MOCK_ROLE_DESCRIPTIONS[pickingRole.id] ?? ROLE_META[pickingRole.id]?.note ?? pickingRole.id}
+            onChoose={(variant) => chooseRoleLook(pickingRole, variant)}
+            onClose={() => setPickingRole(null)}
+          />
+        )}
       </div>
     );
   }
@@ -430,9 +728,9 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
               const subtitle = role.note ?? meta?.note ?? role.id;
               const accentColor = role.color ?? meta?.color ?? "#b9a2ff";
               const isDefault = Boolean(defaults[role.id]);
-              const imgSrc = theme === "light"
-                ? (role.light ?? bustUrl(role.id as BustRole, "light"))
-                : (role.src ?? bustUrl(role.id as BustRole, "dark"));
+              const activeVariant = getRoleLook(role.id, roleLooks);
+              const looks = availableRoleLooks(role.id);
+              const hasMany = looks.length > 1;
 
               return (
                 <article
@@ -440,17 +738,18 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                   className="sg-item"
                   role="listitem"
                   data-tag={`Mascot: ${role.label}`}
+                  data-role-look={activeVariant}
                 >
                   <div className="sg-rw">
                     <span className="sg-av" data-preview-theme={theme}>
-                      <img className="sg-img" src={imgSrc} alt={role.label} width={36} height={36} />
+                      <RoleSprite role={role} variant={activeVariant} theme={theme} size={36} className="sg-img" alt={role.label} />
                     </span>
                     <span
                       className="sg-bust"
                       data-preview-theme={theme}
                       style={{ ["--bc" as string]: accentColor }}
                     >
-                      <span className="sg-bust-img" aria-hidden="true" style={{ backgroundImage: `url(${imgSrc})` }} />
+                      <RoleSprite role={role} variant={activeVariant} theme={theme} size={24} className="sg-bust-img" />
                     </span>
                     <span className="sg-meta">
                       <b className="sg-ell">{role.label}</b>
@@ -464,6 +763,14 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                     onClick={() => toggleDefault(role)}
                   >
                     {isDefault ? "Default (local)" : "Set as role default"}
+                  </button>
+                  <button
+                    type="button"
+                    className="sg-btn"
+                    aria-haspopup="dialog"
+                    onClick={() => setPickingRole(role)}
+                  >
+                    {hasMany ? (activeVariant > 0 ? `Look ${activeVariant + 1} · Change` : "Pick look") : "1 look"}
                   </button>
                 </article>
               );
@@ -506,6 +813,17 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
           <StationConceptCard description="Review and approve mascot proposals from RiffBot here." />
         </div>
       </div>
+      {pickingRole && (
+        <RoleLookPicker
+          key={pickingRole.id}
+          role={pickingRole}
+          theme={theme}
+          savedVariant={getRoleLook(pickingRole.id, roleLooks)}
+          subtitle={pickingRole.note ?? ROLE_META[pickingRole.id]?.note ?? pickingRole.id}
+          onChoose={(variant) => chooseRoleLook(pickingRole, variant)}
+          onClose={() => setPickingRole(null)}
+        />
+      )}
     </div>
   );
 }

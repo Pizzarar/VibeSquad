@@ -5,7 +5,96 @@ import { BUG_LANE_FALLBACK_IDS, isHubLaneId } from "./teams";
 
 export type BustRole = "overlord" | "riffbot" | "bugs" | "buddy" | "lead" | "worker";
 
-export const bustUrl = (role: BustRole | GuestBustRole, theme: "dark" | "light" = "dark"): string => `/ui/busts/${role}${theme === "light" ? "-light" : ""}.png`;
+// Matches src/cast.ts (kept inline so standalone Node tests that transform only boringBusts.ts keep passing).
+const ROLE_LOOK_PREFS_KEY = "vs.prefs.v1";
+const ROLE_LOOK_PREF_KEY = "app.roleLooks";
+const ROLE_LOOK_CHANGED_EVENT = "vs:role-looks-changed";
+const CAST_CELL = 64;
+const CAST_VARIANTS = 4;
+const CAST_SHEET_URL = `${(import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? "/"}cast.png`;
+const BUST_CAST_ROW: Readonly<Record<string, number>> = { lead: 0, buddy: 2, worker: 4 };
+
+let castSheetImg: HTMLImageElement | null = null;
+let castSheetState: "idle" | "loading" | "ready" | "failed" = "idle";
+const castCellDataUrls = new Map<string, string>();
+
+function readSavedRoleLook(role: string): number {
+  if (!(role in BUST_CAST_ROW)) return 0;
+  try {
+    if (typeof localStorage === "undefined") return 0;
+    const raw = localStorage.getItem(ROLE_LOOK_PREFS_KEY);
+    if (!raw) return 0;
+    const prefs = JSON.parse(raw) as Record<string, unknown> | null;
+    const looksRaw = prefs?.[ROLE_LOOK_PREF_KEY];
+    if (typeof looksRaw !== "string" || !looksRaw.trim()) return 0;
+    const looks = JSON.parse(looksRaw) as Record<string, unknown> | null;
+    const v = looks?.[role];
+    return typeof v === "number" && Number.isInteger(v) && v >= 1 && v < CAST_VARIANTS ? v : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function ensureCastSheetLoaded(): void {
+  if (castSheetState !== "idle" || typeof Image === "undefined" || typeof document === "undefined") return;
+  castSheetState = "loading";
+  const img = new Image();
+  img.onload = () => {
+    castSheetImg = img;
+    castSheetState = "ready";
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(ROLE_LOOK_CHANGED_EVENT));
+  };
+  img.onerror = () => {
+    castSheetState = "failed";
+  };
+  img.src = CAST_SHEET_URL;
+}
+
+function croppedCastCellUrl(role: string, variant: number): string | null {
+  const row = BUST_CAST_ROW[role];
+  if (row === undefined || variant < 1 || variant >= CAST_VARIANTS) return null;
+  const cacheKey = `${role}:${variant}`;
+  const cached = castCellDataUrls.get(cacheKey);
+  if (cached) return cached;
+  if (castSheetState !== "ready" || !castSheetImg || typeof document === "undefined") {
+    ensureCastSheetLoaded();
+    return null;
+  }
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = CAST_CELL;
+    canvas.height = CAST_CELL;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(castSheetImg, variant * CAST_CELL, row * CAST_CELL, CAST_CELL, CAST_CELL, 0, 0, CAST_CELL, CAST_CELL);
+    const dataUrl = canvas.toDataURL("image/png");
+    castCellDataUrls.set(cacheKey, dataUrl);
+    return dataUrl;
+  } catch {
+    return null;
+  }
+}
+
+// Preload cast.png early when a non-default role look is saved or chosen (prevents flash when switching views).
+function preloadIfCustomRoleLook(): void {
+  if (readSavedRoleLook("lead") > 0 || readSavedRoleLook("buddy") > 0 || readSavedRoleLook("worker") > 0) {
+    ensureCastSheetLoaded();
+  }
+}
+preloadIfCustomRoleLook();
+if (typeof window !== "undefined") {
+  window.addEventListener(ROLE_LOOK_CHANGED_EVENT, preloadIfCustomRoleLook);
+}
+
+export const bustUrl = (role: BustRole | GuestBustRole, theme: "dark" | "light" = "dark"): string => {
+  const picked = readSavedRoleLook(role);
+  if (picked > 0) {
+    const custom = croppedCastCellUrl(role, picked);
+    if (custom) return custom;
+  }
+  return `/ui/busts/${role}${theme === "light" ? "-light" : ""}.png`;
+};
 
 const norm = (v: unknown): string => String(v ?? "").trim().toLowerCase();
 
