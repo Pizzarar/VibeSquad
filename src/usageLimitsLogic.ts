@@ -160,8 +160,8 @@ export function buildLimitEntries(boxes: readonly ProviderBox[], now: number): L
             resetText: resetText(resetsAtMs, now),
             runsOutAtMs: null,
             blockedNote: "",
-            note: `Last known · read ${age}`,
-            tone: tone(leftPct, bar.capped),
+            note: checkedAtMs === null ? "Last known · age unknown" : `Last known · read ${age}`,
+            tone: "warn",
           });
         }
       }

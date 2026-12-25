@@ -86,10 +86,37 @@ test("usageLimitsLogic: stale readings preserve last known percentages and age",
   assert.equal(claude5h.leftText, "5% left");
   assert.equal(claude5h.ageText, "7h ago");
   assert.match(claude5h.note, /7h ago/);
+  assert.ok(entries.every((e) => e.tone === "warn"), "old readings must use warn tone");
 
   const summary = summarizeLimits(entries, NOW);
   assert.equal(summary.headline, "Limit readings are old");
   assert.match(summary.detail, /Claude 5-hour was 5% left \(7h ago\)/);
+});
+
+test("usageLimitsLogic: capped old reading uses warn tone and missing checkedAt says Last known · age unknown", () => {
+  const pastReset = new Date(NOW - 3600_000).toISOString();
+  const old = new Date(NOW - 7 * 3600_000).toISOString();
+  const rows = [
+    provRow("claude", "Claude", [
+      lim("claude", "5h", 100, pastReset, old),
+      lim("claude", "weekly", 82, pastReset, old),
+    ], "stale", "no limit reading in the last 5h"),
+  ];
+  const entries = buildLimitEntries(providerBoxes(rows, NOW), NOW);
+  const c5 = entries.find((e) => e.windowLabel === "5-hour");
+  assert.ok(c5);
+  assert.equal(c5.tone, "warn");
+  assert.equal(c5.staleReading, true);
+
+  // When a ProviderBox bar is marked stale without a checkedAt timestamp, the note says "Last known · age unknown".
+  const syntheticBox = {
+    ...providerBoxes([provRow("codex", "Codex", [lim("codex", "5h", 100, pastReset, old)], "stale", "old")], NOW)[0],
+    row: provRow("codex", "Codex", [lim("codex", "5h", 100, pastReset, null)], "stale", "old"),
+  };
+  const syntheticEntries = buildLimitEntries([syntheticBox], NOW);
+  assert.equal(syntheticEntries.length, 1);
+  assert.equal(syntheticEntries[0].tone, "warn");
+  assert.equal(syntheticEntries[0].note, "Last known · age unknown");
 });
 
 test("usageLimitsLogic: truly empty readings still report no fresh limit data yet", () => {
@@ -115,8 +142,9 @@ function makeFixtures(now) {
     { id: "lead-beta", title: "VibeSquad Overlord", status: "idle", provider: "claude", model: "claude-opus-4-6", cwd: "/ws/beta", updatedAt: new Date(now - 300_000).toISOString(), labels: { team: "beta", lane: "hub", role: "lead", profile: "claude-opus" } },
   ];
   const decisions = [
-    { id: "ny-00000000000000001001", kind: "pick", source: "log", ask: "Which Android bottom tab should show Timeline?", decides: "Sets whether Timeline gets its own bottom tab or lives inside Home.", lean: "Dedicated Timeline tab", alts: ["Inside Home", "Inside Projects"], squad: "alpha", lane: "ui", ts: now - 120_000, structured: true, asker: { id: "lead-alpha", title: "Alpha Overlord" } },
-    { id: "ny-00000000000000001002", kind: "yesno", source: "log", ask: "Keep the old look reachable in Settings?", decides: "Controls whether the rollback switch stays visible.", lean: "Yes, keep it", squad: "beta", lane: "android", ts: now - 60_000, structured: true, asker: { id: "lead-beta", title: "VibeSquad Overlord" } },
+    { id: "ny-00000000000000001001", kind: "pick", source: "log", ask: "Which Android bottom tab should show Timeline?", decides: "Sets whether Timeline gets its own bottom tab or lives inside Home.", lean: "Dedicated Timeline tab", alts: ["Inside Home", "Inside Projects"], squad: "alpha", lane: "ui", ts: now - 180_000, structured: true, asker: { id: "lead-alpha", title: "Alpha Overlord" } },
+    { id: "ny-00000000000000001002", kind: "yesno", source: "log", ask: "Keep the old look reachable in Settings?", decides: "Controls whether the rollback switch stays visible.", lean: "Yes, keep it", squad: "beta", lane: "android", ts: now - 120_000, structured: true, asker: { id: "lead-beta", title: "VibeSquad Overlord" } },
+    { id: "ny-00000000000000001003", kind: "pick", source: "log", ask: "Should the phone Undo bar stay at the bottom while scrolling?", decides: "Keeps Undo reachable during the 5-second send window.", lean: "Sticky at bottom", alts: ["Top of screen"], squad: "alpha", lane: "ui", ts: now - 60_000, structured: true, asker: { id: "lead-alpha", title: "Alpha Overlord" } },
   ];
   const freshAt = new Date(now - 60_000).toISOString();
   const staleAt = new Date(now - 7 * 3600_000).toISOString();
@@ -138,7 +166,7 @@ function makeFixtures(now) {
     creditThresholdUsd: 10,
     providers: [
       provRow("claude", "Claude", [
-        lim("claude", "5h", 95, new Date(now - 3600_000).toISOString(), staleAt),
+        lim("claude", "5h", 100, new Date(now - 3600_000).toISOString(), staleAt),
         lim("claude", "weekly", 82, new Date(now - 3600_000).toISOString(), staleAt),
       ], "stale", "no limit reading in the last 5h"),
       provRow("codex", "Codex", [
@@ -149,17 +177,18 @@ function makeFixtures(now) {
   return { agents, decisions, freshLimits, staleLimits };
 }
 
-async function mountRoutes(page, { agents, decisions, limitsPayload, postedAnswers, now, qrSvg }) {
-  const pairUrl = "https://100.64.0.10:4180/pair?code=123456";
-  const browserLink = "https://relay.example.test/pair?code=123456&host=pc";
+async function mountRoutes(page, { agents, decisions, limitsPayload, postedAnswers, now, qrSvg, includeQuotaAlert = false }) {
+  const pairUrl = "https://100.64.0.10:4180/pair?code=123456&host=very-long-meshnet-host-name.internal.example.test&token=abcdef1234567890";
+  const browserLink = "https://relay.example.test/pair?code=123456&host=very-long-desktop-relay-host.example.test&from=phone&session=xyz987654321";
+  const alerts = includeQuotaAlert ? [{ provider: "claude", window: "5h", usedPct: 95, resetsAt: new Date(now + 3540_000).toISOString() }] : [];
   await page.route("**/api/teams", (r) => r.fulfill({ json: REGISTRY }));
   await page.route("**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner", hostLabel: "Fixture PC", headless: false, relay: { running: true, connected: true } } }));
   await page.route("**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner" } }));
   await page.route("**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } }));
   await page.route("**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } }));
   await page.route("**/__vibesquad/providers/usage-limits*", (r) => r.fulfill({ json: limitsPayload }));
-  await page.route("**/__vibesquad/providers/usage*", (r) => r.fulfill({ json: { ok: true, limits: limitsPayload.providers.flatMap((p) => p.limits), providers: limitsPayload.providers, creditThresholdUsd: 10, lanes: [], byRole: [], quotaAlerts: [{ provider: "claude", window: "5h", usedPct: 95, resetsAt: new Date(now + 3540_000).toISOString() }] } }));
-  await page.route("**/__vibesquad/providers/quota-alerts*", (r) => r.fulfill({ json: { quotaAlerts: [{ provider: "claude", window: "5h", usedPct: 95, resetsAt: new Date(now + 3540_000).toISOString() }], tripwireAlerts: [] } }));
+  await page.route("**/__vibesquad/providers/usage*", (r) => r.fulfill({ json: { ok: true, limits: limitsPayload.providers.flatMap((p) => p.limits), providers: limitsPayload.providers, creditThresholdUsd: 10, lanes: [], byRole: [], quotaAlerts: alerts } }));
+  await page.route("**/__vibesquad/providers/quota-alerts*", (r) => r.fulfill({ json: { quotaAlerts: alerts, tripwireAlerts: [] } }));
   await page.route("**/__vibesquad/decisions/answer", async (r) => {
     const body = r.request().postDataJSON();
     postedAnswers.push(body);
@@ -201,7 +230,7 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
         await page.locator("#shell-v2-phone-tab-needs").tap();
         await page.getByTestId("decide-mock-queue").waitFor({ timeout: 10_000 });
 
-        // Fix 2 & 3: queue not covered by question card, fake window buttons hidden
+        // Fix 2 & 3: queue not covered by question card, fake window buttons hidden, single scroll, 44px hit areas
         const initial = await page.evaluate(() => {
           const queue = document.querySelector(".bdd-mock-queue");
           const waitingEl = [...document.querySelectorAll(".bdd-mock-q-group")].find((el) => el.textContent?.includes("Agents waiting"));
@@ -210,40 +239,68 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
           const winBtns = document.querySelector(".bdd-mock-ramp .mock-win-btns");
           const wRect = waitingItem?.getBoundingClientRect();
           const fRect = focusEl?.getBoundingClientRect();
+          const h = (sel) => Math.round(document.querySelector(sel)?.getBoundingClientRect().height ?? 0);
           return {
             queueMaxHeight: queue ? getComputedStyle(queue).maxHeight : null,
+            queueOverflowY: queue ? getComputedStyle(queue).overflowY : null,
+            focusOverflowY: focusEl ? getComputedStyle(focusEl).overflowY : null,
             waitingCovered: Boolean(wRect && fRect && wRect.bottom > fRect.top + 1),
             winBtnsVisible: winBtns ? getComputedStyle(winBtns).display !== "none" && winBtns.getBoundingClientRect().width > 0 : false,
+            goAllH: h('[data-testid="decide-mock-go-all-picks"]'),
+            refreshH: h('[data-testid="boring-decision-refresh"]'),
+            questionsJumpH: h('[data-testid="decide-mock-questions-jump"]'),
+            agentsJumpH: h('[data-testid="decide-mock-agents-waiting-jump"]'),
+            dismissH: h('[data-testid="boring-decision-dismiss-ny-00000000000000001001"]'),
           };
         });
         assert.equal(initial.queueMaxHeight, "none", `${vp.width}x${vp.height} queue max-height`);
+        assert.equal(initial.queueOverflowY, "visible", `${vp.width}x${vp.height} queue must not create nested scroll`);
+        assert.equal(initial.focusOverflowY, "visible", `${vp.width}x${vp.height} focus must not create nested scroll`);
         assert.equal(initial.waitingCovered, false, `${vp.width}x${vp.height} Agents waiting covered by focus card`);
         assert.equal(initial.winBtnsVisible, false, `${vp.width}x${vp.height} fake window buttons visible`);
+        for (const [k, v] of [["goAllH", initial.goAllH], ["refreshH", initial.refreshH], ["questionsJumpH", initial.questionsJumpH], ["agentsJumpH", initial.agentsJumpH], ["dismissH", initial.dismissH]]) {
+          assert.ok(v >= 44, `${vp.width}x${vp.height} ${k}=${v}px (< 44px)`);
+        }
 
-        // Fix 1a: Undo labels unmistakably separate "Undo all 2" from single question Undo
+        // Fix 1a: After "Go with all 3 picks", all 3 row "↶ Undo" buttons sit INSIDE the viewport without scrolling
         await page.getByRole("button", { name: /Go with all/i }).tap();
         await page.getByTestId("boring-decision-undo-btn").waitFor({ timeout: 5_000 });
         const barUndoLabel = (await page.getByTestId("boring-decision-undo-btn").innerText()).trim();
-        const cardUndoLabel = (await page.getByTestId("decide-mock-undo-ny-00000000000000001001").innerText()).trim();
-        assert.equal(barUndoLabel, "Undo all 2", "main Undo must say Undo all 2");
-        assert.match(cardUndoLabel, /Undo: Which Android/, "single Undo must name its question");
+        const cardUndoBtn = page.getByTestId("decide-mock-undo-ny-00000000000000001001");
+        const cardUndoLabel = (await cardUndoBtn.innerText()).trim();
+        const cardUndoAria = (await cardUndoBtn.getAttribute("aria-label")) ?? "";
+        assert.equal(barUndoLabel, "Undo all 3", "main Undo must say Undo all 3");
+        assert.equal(cardUndoLabel, "Undo this", "single Undo label must be shortened to Undo this");
+        assert.match(cardUndoAria, /Which Android bottom tab should show Timeline\?/, "full question must stay in aria-label");
 
-        // Fix 1b: Tapping main "Undo all 2" just before the 5s timer ends sends NOTHING
+        const rowUndoRects = await page.evaluate((ids) => ids.map((id) => {
+          const el = document.querySelector(`[data-testid="decide-mock-q-undo-${id}"]`);
+          if (!el) return { id, missing: true };
+          const r = el.getBoundingClientRect();
+          return { id, top: Math.round(r.top), bottom: Math.round(r.bottom), height: Math.round(r.height), width: Math.round(r.width) };
+        }), decisions.map((d) => d.id));
+        for (const rr of rowUndoRects) {
+          assert.equal(Boolean(rr.missing), false, `${vp.width}x${vp.height} row undo missing for ${rr.id}`);
+          assert.ok(rr.top >= 0 && rr.bottom <= vp.height, `${vp.width}x${vp.height} row undo offscreen for ${rr.id}: top=${rr.top} bottom=${rr.bottom} vp=${vp.height}`);
+          assert.ok(rr.height >= 44, `${vp.width}x${vp.height} row undo height=${rr.height}px (< 44px)`);
+        }
+
+        // Fix 1b: Tapping main "Undo all 3" just before the 5s timer ends sends NOTHING
         await page.waitForTimeout(4_650);
         await page.getByTestId("boring-decision-undo-btn").tap();
         await page.waitForTimeout(1_200);
         assert.equal(postedAnswers.length, 0, "Undo all right before timer end must send nothing");
 
-        // Fix 1c: Tapping single-question Undo only cancels that question and sends the other
+        // Fix 1c: Real tap on row "↶ Undo" for ONE of three cancels only that question and sends the other two
         await page.getByRole("button", { name: /Go with all/i }).tap();
-        await page.getByTestId("decide-mock-undo-ny-00000000000000001001").waitFor({ timeout: 5_000 });
-        await page.getByTestId("decide-mock-undo-ny-00000000000000001001").tap();
+        await page.getByTestId("decide-mock-q-undo-ny-00000000000000001002").waitFor({ timeout: 5_000 });
+        await page.getByTestId("decide-mock-q-undo-ny-00000000000000001002").tap();
         await page.waitForTimeout(5_600);
-        assert.equal(postedAnswers.length, 1, "remaining answer should be sent once");
+        assert.equal(postedAnswers.length, 1, "remaining two answers should be sent once");
         assert.deepEqual(
-          postedAnswers[0].answers.map((a) => a.id),
-          ["ny-00000000000000001002"],
-          "undone question ny-1001 must never be POSTed",
+          postedAnswers[0].answers.map((a) => a.id).sort(),
+          ["ny-00000000000000001001", "ny-00000000000000001003"],
+          "undone question ny-1002 must never be POSTed; only the other two are sent",
         );
 
         // Fix 4 (fresh true shape): bars render with 5% left
@@ -258,7 +315,7 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
         assert.ok(freshCheck.text.includes("5% left"));
         assert.ok(!freshCheck.text.includes("No fresh limit data yet"));
 
-        // Fix 5 (pairing sheet layout): role buttons unclipped, links visible (not crushed to 0px)
+        // Fix 5 (pairing sheet layout): role buttons unclipped, long links wrap fully (no ellipsis clip), Copy button per link
         await page.getByTestId("phone-usage-back").tap();
         await page.getByTestId("phone-more").tap();
         await page.getByTestId("phone-pair-open").tap();
@@ -270,13 +327,23 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
           const sRect = sheet.getBoundingClientRect();
           const tester = document.querySelector('[data-testid="phone-pair-role-tester"]').getBoundingClientRect();
           const card = document.querySelector('[data-testid="phone-pair-code-card"]').getBoundingClientRect();
-          const link = document.querySelector('[data-testid="phone-pair-link"]').getBoundingClientRect();
-          const bLink = document.querySelector('[data-testid="phone-pair-browser-link"]').getBoundingClientRect();
+          const linkEl = document.querySelector('[data-testid="phone-pair-link"]');
+          const bLinkEl = document.querySelector('[data-testid="phone-pair-browser-link"]');
+          const link = linkEl.getBoundingClientRect();
+          const bLink = bLinkEl.getBoundingClientRect();
+          const browserCopyBtn = document.querySelector('[data-testid="phone-pair-browser-copy"]');
+          const localCopyBtn = linkEl.parentElement?.querySelector("button");
           return {
             testerClipped: tester.right > sRect.right + 1,
             cardClipped: card.right > sRect.right + 1,
             linkWidth: Math.round(link.width),
             browserLinkWidth: Math.round(bLink.width),
+            linkWhiteSpace: getComputedStyle(linkEl).whiteSpace,
+            bLinkWhiteSpace: getComputedStyle(bLinkEl).whiteSpace,
+            linkOverflowX: linkEl.scrollWidth > linkEl.clientWidth + 2,
+            bLinkOverflowX: bLinkEl.scrollWidth > bLinkEl.clientWidth + 2,
+            hasBrowserCopy: Boolean(browserCopyBtn),
+            hasLocalCopy: Boolean(localCopyBtn),
             sheetOverflow: sheet.scrollWidth > sheet.clientWidth + 1,
           };
         });
@@ -284,12 +351,18 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
         assert.equal(pairCheck.cardClipped, false, `${vp.width}x${vp.height} code card clipped`);
         assert.ok(pairCheck.linkWidth >= 100, `${vp.width}x${vp.height} linkWidth=${pairCheck.linkWidth}`);
         assert.ok(pairCheck.browserLinkWidth >= 100, `${vp.width}x${vp.height} browserLinkWidth=${pairCheck.browserLinkWidth}`);
+        assert.equal(pairCheck.linkWhiteSpace, "normal", `${vp.width}x${vp.height} link must wrap`);
+        assert.equal(pairCheck.bLinkWhiteSpace, "normal", `${vp.width}x${vp.height} browser link must wrap`);
+        assert.equal(pairCheck.linkOverflowX, false, `${vp.width}x${vp.height} link overflows horizontally`);
+        assert.equal(pairCheck.bLinkOverflowX, false, `${vp.width}x${vp.height} browser link overflows horizontally`);
+        assert.equal(pairCheck.hasBrowserCopy, true, "relay browser link must have Copy button");
+        assert.equal(pairCheck.hasLocalCopy, true, "local link must have Copy button");
         assert.equal(pairCheck.sheetOverflow, false, `${vp.width}x${vp.height} pair sheet horizontal overflow`);
       } finally {
         await ctx.close();
       }
 
-      // Fix 4 (stale readings): last known numbers + bars + age shown
+      // Fix 4 (stale readings): last known numbers + bars + age shown, warn tone (never red), age-unknown wording
       const ctxStale = await browser.newContext({ viewport: vp, hasTouch: true, isMobile: true, colorScheme: "dark" });
       try {
         await ctxStale.addInitScript(initStorage);
@@ -303,18 +376,54 @@ test("phone browser: Needs you undo (real taps + late-timer undo), queue layout,
         const staleCheck = await page.evaluate(() => ({
           bars: document.querySelectorAll(".usage-mock-segbar").length,
           staleRows: document.querySelectorAll(".usage-mock-limit-row.is-stale").length,
+          redRows: document.querySelectorAll(".usage-mock-limit-row.is-stale.is-low").length,
+          warnRows: document.querySelectorAll(".usage-mock-limit-row.is-stale.is-warn").length,
           headline: document.querySelector(".usage-mock-banner-title")?.textContent?.trim() ?? "",
           text: document.querySelector('[data-testid="phone-usage-view"]')?.innerText || "",
         }));
         assert.equal(staleCheck.bars, 3);
         assert.equal(staleCheck.staleRows, 3);
+        assert.equal(staleCheck.redRows, 0, "capped stale reading must not show red/is-low");
+        assert.equal(staleCheck.warnRows, 3, "stale readings must use warn tone");
         assert.equal(staleCheck.headline, "Limit readings are old");
-        assert.ok(staleCheck.text.includes("5% left"));
         assert.match(staleCheck.text, /7h(?:\s+\d+m)? ago/);
+        assert.ok(!staleCheck.text.includes("read age unknown"));
         assert.ok(!staleCheck.text.includes("No fresh limit data yet"));
       } finally {
         await ctxStale.close();
       }
+    }
+
+    // 4-question cap + bottom bar "Undo one ▾" picker on 360x640 phone
+    const fourDecisions = [
+      ...decisions,
+      { id: "ny-00000000000000001004", kind: "pick", source: "log", ask: "Fourth question hidden behind Show more?", decides: "Tests the bottom-bar Undo one picker.", lean: "Keep capped", alts: ["Show all"], squad: "beta", lane: "android", ts: now - 30_000, structured: true, asker: { id: "lead-beta", title: "VibeSquad Overlord" } },
+    ];
+    const postedFour = [];
+    const ctx4 = await browser.newContext({ viewport: { width: 360, height: 640 }, hasTouch: true, isMobile: true, colorScheme: "dark" });
+    try {
+      await ctx4.addInitScript(initStorage);
+      const page = await ctx4.newPage();
+      await mountRoutes(page, { agents, decisions: fourDecisions, limitsPayload: freshLimits, postedAnswers: postedFour, now, qrSvg });
+      await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+      await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+      await page.locator("#shell-v2-phone-tab-needs").tap();
+      await page.getByTestId("decide-mock-q-more").waitFor({ timeout: 10_000 });
+      assert.equal(await page.getByTestId("decide-mock-q-more").innerText(), "Show 1 more");
+      await page.getByRole("button", { name: /Go with all/i }).tap();
+      await page.getByTestId("boring-decision-undo-one-toggle").waitFor({ timeout: 5_000 });
+      await page.getByTestId("boring-decision-undo-one-toggle").tap();
+      await page.getByTestId("boring-decision-undo-one-ny-00000000000000001004").waitFor({ timeout: 5_000 });
+      await page.getByTestId("boring-decision-undo-one-ny-00000000000000001004").tap();
+      await page.waitForTimeout(5_600);
+      assert.equal(postedFour.length, 1);
+      assert.deepEqual(
+        postedFour[0].answers.map((a) => a.id).sort(),
+        ["ny-00000000000000001001", "ny-00000000000000001002", "ny-00000000000000001003"],
+        "hidden 4th question undone via bottom-bar picker must never be POSTed",
+      );
+    } finally {
+      await ctx4.close();
     }
   });
 });
