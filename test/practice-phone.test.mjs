@@ -93,7 +93,7 @@ function wsConnect(port, path, { protocols = [], headers = {} } = {}) {
         `Host: 127.0.0.1:${port}`,
         "Upgrade: websocket",
         "Connection: Upgrade",
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", // gitleaks:allow
         "Sec-WebSocket-Version: 13",
         ...(protocols.length ? [`Sec-WebSocket-Protocol: ${protocols.join(", ")}`] : []),
         ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),

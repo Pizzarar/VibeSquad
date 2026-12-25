@@ -46,7 +46,7 @@ function get(path, headers, method = "GET") {
 function upgrade(path, headers) {
   return new Promise((ok, fail) => {
     const s = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false }, () => {
-      const h = { host: GOOD_HOST, upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-protocol": "vs-device.v1", ...headers };
+      const h = { host: GOOD_HOST, upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-protocol": "vs-device.v1", ...headers }; // gitleaks:allow
       s.write(`GET ${path} HTTP/1.1\r\n${Object.entries(h).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n`);
     });
     let buf = "";

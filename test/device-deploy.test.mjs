@@ -526,7 +526,7 @@ test("error tail is bounded and redacts secrets, home paths, ANSI codes, and ser
     "\x1b[31mERROR\x1b[0m failed at /home/alice/secret/project",
     "Authorization: Bearer super_secret_token_value_12345",
     "VS_KS_PASS=mykeystorepass ANTHROPIC_API_KEY=sk-ant-api03-1234567890abcdef",
-    "ghp_1234567890abcdefghij1234567890abcdef",
+    "ghp_1234567890abcdefghij1234567890abcdef", // gitleaks:allow
     "adb failed on emulator-5554 at 192.168.1.42:5555",
     "x".repeat(6000),
   ].join("\n");
@@ -536,7 +536,7 @@ test("error tail is bounded and redacts secrets, home paths, ANSI codes, and ser
   assert.ok(!tail.includes("super_secret_token_value_12345"));
   assert.ok(!tail.includes("mykeystorepass"));
   assert.ok(!tail.includes("sk-ant-api03-1234567890abcdef"));
-  assert.ok(!tail.includes("ghp_1234567890abcdefghij1234567890abcdef"));
+  assert.ok(!tail.includes("ghp_1234567890abcdefghij1234567890abcdef")); // gitleaks:allow
   assert.ok(!tail.includes("/home/alice"));
   assert.ok(!tail.includes("emulator-5554"));
   assert.ok(!tail.includes("192.168.1.42:5555"));
@@ -2877,7 +2877,7 @@ test("idea-3698: empty device-dev_*.lock stops blocking after 1s grace without d
     writeFileSync(legacyLockPath, JSON.stringify({
       pid: livePeer.pid,
       startedAt: Date.now(),
-      token: "legacy-tok-3698",
+      token: "legacy-tok-3698", // gitleaks:allow
       processStart: processStart(livePeer.pid),
       jobId: sentinelJobId,
       deviceId: sentinelDevId,
@@ -5163,7 +5163,7 @@ test("idea-3708: getDeployById handles record removal and a new lock appearing b
           writeFileSync(lockPath, JSON.stringify({
             pid: process.ppid,
             startedAt: Date.now(),
-            token: "tok-3708-byid-edge",
+            token: "tok-3708-byid-edge", // gitleaks:allow
             processStart: processStart(process.ppid),
             jobId: baseRec.jobId,
             deviceKey: devKey,

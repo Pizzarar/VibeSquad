@@ -916,7 +916,7 @@ test("M1: only the probed Codex slugs are tools-off seats; every other active/tr
 });
 
 test("M2: a nonzero exit never puts the guest's stderr in the Council Ask record, response or chair handoff", async () => {
-  const secret = "Error: /home/alice/.codex/auth.json refresh_token=sk-live-SECRET123 account acct_42";
+  const secret = "Error: /home/alice/.codex/auth.json refresh_token=sk-live-SECRET123 account acct_42"; // gitleaks:allow
   const sent = [];
   const svc = council.createCouncilAsk({ spawnImpl: fakeSpawn, timeoutMs: 2000, capOpts, baseHome: HOME, sendToAgent: (_id, text) => sent.push(text) });
   const warn = console.warn;
