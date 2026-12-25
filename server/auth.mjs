@@ -548,6 +548,24 @@ function flushPendingReplaceLog(metaPath, errDir, liveCaFp, loggedFps) {
   return true;
 }
 
+function certSignedByCa(leafCert, caCert) {
+  try {
+    return leafCert.verify(caCert.publicKey);
+  } catch {
+    return false;
+  }
+}
+
+function readLiveLeafCert(dir) {
+  try {
+    return new X509Certificate(readFileSync(join(dir, "server.crt")));
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    if (err?.code) throw unreadableTlsError(dir, err.code);
+    return null;
+  }
+}
+
 /**
  * Recovers from an interrupted staged swap. Must be called while holding the TLS file lock so another live process's
  * staging or backup dir is never mistaken for a leftover.
@@ -580,6 +598,8 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
 
   let restored = false;
   if (live.ca.status !== "ok") {
+    const liveLeafCert = readLiveLeafCert(dir);
+    const candidates = [];
     for (const backup of readableBackups) {
       const hasBackupCaPart = backup.files.has("ca.crt") || backup.files.has("ca.key");
       if (!hasBackupCaPart) continue;
@@ -587,6 +607,17 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
       const candidateCa = checkCertKeyPair(overlayPath("ca.crt"), overlayPath("ca.key"));
       if (candidateCa.status === "unreadable") throw unreadableTlsError(backup.path, candidateCa.code);
       if (candidateCa.status !== "ok") continue;
+      candidates.push({
+        backup,
+        matchesLiveLeaf: Boolean(liveLeafCert && certSignedByCa(liveLeafCert, candidateCa.cert)),
+      });
+    }
+    // Prefer the backup whose CA signed the live server.crt; fall back to newest folder mtime.
+    candidates.sort((a, b) => {
+      if (a.matchesLiveLeaf !== b.matchesLiveLeaf) return a.matchesLiveLeaf ? -1 : 1;
+      return b.backup.mtimeMs - a.backup.mtimeMs;
+    });
+    for (const { backup } of candidates) {
       for (const name of TLS_SWAP_FILES) {
         if (!backup.files.has(name)) continue;
         const src = join(backup.path, name);

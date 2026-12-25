@@ -9,7 +9,7 @@ import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>`
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
@@ -1437,6 +1437,60 @@ describe("idea-3775 round 4: unreadable backups, crash-safe replace log, missing
     lines = capture(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }));
     assert.equal(lines.length, 1, JSON.stringify(lines));
     assert.match(lines[0], /certificate and key were missing/);
+  });
+
+  test("L3: recovery prefers backup whose CA signed live server.crt over newer folder mtime", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const fpA = caSha256();
+    const d = join(home, "tls");
+    const filesA = Object.fromEntries(SWAP_FILES.filter((n) => existsSync(join(d, n))).map((n) => [n, readFileSync(join(d, n))]));
+
+    auth.renewTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const fpB = caSha256();
+    assert.notEqual(fpB, fpA);
+    const filesB = Object.fromEntries(SWAP_FILES.filter((n) => existsSync(join(d, n))).map((n) => [n, readFileSync(join(d, n))]));
+
+    // Make backup A appear NEWER than backup B, while live server.crt is signed by CA B.
+    const bkA = join(d, ".backup-older-ca-newer-mtime");
+    const bkB = join(d, ".backup-signer-ca-older-mtime");
+    mkdirSync(bkA, { mode: 0o700 });
+    mkdirSync(bkB, { mode: 0o700 });
+    for (const [n, b] of Object.entries(filesA)) writeFileSync(join(bkA, n), b, { mode: n.endsWith(".key") ? 0o600 : 0o644 });
+    for (const [n, b] of Object.entries(filesB)) if (n === "ca.key" || n === "ca.crt") writeFileSync(join(bkB, n), b, { mode: n.endsWith(".key") ? 0o600 : 0o644 });
+    const older = new Date(Date.now() - 86_400_000);
+    utimesSync(bkB, older, older);
+
+    rmSync(join(d, "ca.key"));
+    rmSync(join(d, "ca.crt"));
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(caSha256(), fpB, "must prefer backup B whose CA signed live server.crt even when mtime is older");
+    assert.equal(opensslVerify().status, 0);
+
+    // Fallback: when live server.crt is also missing, newest folder mtime wins.
+    rmSync(join(d, "ca.key"));
+    rmSync(join(d, "ca.crt"));
+    rmSync(join(d, "server.crt"));
+    const bkA2 = join(d, ".backup-a-newest");
+    const bkB2 = join(d, ".backup-b-older");
+    mkdirSync(bkA2, { mode: 0o700 });
+    mkdirSync(bkB2, { mode: 0o700 });
+    for (const [n, b] of Object.entries(filesA)) writeFileSync(join(bkA2, n), b, { mode: n.endsWith(".key") ? 0o600 : 0o644 });
+    for (const [n, b] of Object.entries(filesB)) writeFileSync(join(bkB2, n), b, { mode: n.endsWith(".key") ? 0o600 : 0o644 });
+    utimesSync(bkB2, older, older);
+    console.warn = () => {};
+    try {
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(caSha256(), fpA, "without live server.crt, falls back to newest folder mtime");
+    assert.equal(opensslVerify().status, 0);
   });
 });
 
