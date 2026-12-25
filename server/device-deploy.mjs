@@ -52,6 +52,7 @@ const MAX_CAPTURE_BYTES = 64 * 1024;
 const SHA_RE = /^[0-9a-f]{40}$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const FAKE_FAIL_RE = /(?:^|\/)(?:fake[-_/])?fail(?:[-_/](preparing|building|installing|launching))?$/i;
+const RESULT_UNKNOWN_MESSAGE = "This build ended, but its result could not be saved.";
 
 export class DeployError extends Error {
   constructor(code, message, { status = 500, missing = null, job = null, otherServer = false } = {}) {
@@ -427,6 +428,17 @@ function publicView(rec, { otherServer = false, busy = false, deviceId = null } 
   if (otherServer) view.otherServer = true;
   if (busy) view.busy = true;
   return view;
+}
+
+function unknownResultView(rec, { deviceId = null } = {}) {
+  if (!rec) return null;
+  return publicView({
+    ...rec,
+    phase: "failed",
+    code: "RESULT_UNKNOWN",
+    error: RESULT_UNKNOWN_MESSAGE,
+    finishedAt: rec.finishedAt ?? null,
+  }, { deviceId });
 }
 
 /**
@@ -1541,11 +1553,27 @@ export function createDeviceDeployManager({
     if (!latest) {
       return { job: null, busy: false, otherServer: false };
     }
-    const otherLive = isRecActiveOtherLive(latest);
+    if (isRecActiveOtherLive(latest)) {
+      // Re-check the lock in case another server took the lock and saved this record
+      // between our initial lock check and reading the record from disk.
+      const peerAfter = getPeerLockState(deviceKey);
+      if (peerAfter) {
+        return {
+          job: peerAfter.rec ? publicView(peerAfter.rec, { otherServer: true, busy: true, deviceId }) : null,
+          busy: true,
+          otherServer: true,
+        };
+      }
+      return {
+        job: unknownResultView(latest, { deviceId }),
+        busy: false,
+        otherServer: false,
+      };
+    }
     return {
-      job: publicView(latest, otherLive ? { otherServer: true, busy: true, deviceId } : { deviceId }),
-      busy: otherLive,
-      otherServer: otherLive,
+      job: publicView(latest, { deviceId }),
+      busy: false,
+      otherServer: false,
     };
   }
 
@@ -1568,6 +1596,16 @@ export function createDeviceDeployManager({
     if (peer && !peer.legacy && peer?.info?.jobId === jobId) {
       return peer.rec ? publicView(peer.rec, { otherServer: true, busy: true, deviceId }) : null;
     }
+    const resolvePeerRecordView = (rec) => {
+      if (!isRecActiveOtherLive(rec)) return publicView(rec, { deviceId });
+      // Re-check the lock in case another server took the lock for this job
+      // between our initial lock check and reading the record from disk.
+      const peerAfter = getPeerLockState(deviceKey);
+      if (peerAfter && !peerAfter.legacy && peerAfter.info?.jobId === jobId) {
+        return peerAfter.rec ? publicView(peerAfter.rec, { otherServer: true, busy: true, deviceId }) : null;
+      }
+      return unknownResultView(rec, { deviceId });
+    };
     const cached = byJobId.get(jobId);
     if (cached && isValidDeviceKey(cached.deviceKey) && cached.deviceKey === deviceKey && TERMINAL_PHASES.has(cached.phase)) {
       return publicView(cached, { deviceId });
@@ -1575,15 +1613,13 @@ export function createDeviceDeployManager({
     try {
       const diskRec = readJson(deployStateFile(projectName, jobId, home));
       if (diskRec && diskRec.jobId === jobId && isValidDeviceKey(diskRec.deviceKey) && diskRec.deviceKey === deviceKey) {
-        const otherLive = isRecActiveOtherLive(diskRec);
-        return publicView(diskRec, otherLive ? { otherServer: true, busy: true, deviceId } : { deviceId });
+        return resolvePeerRecordView(diskRec);
       }
     } catch {
       // Invalid jobId or missing record file.
     }
     if (cached && isValidDeviceKey(cached.deviceKey) && cached.deviceKey === deviceKey) {
-      const otherLive = isRecActiveOtherLive(cached);
-      return publicView(cached, otherLive ? { otherServer: true, busy: true, deviceId } : { deviceId });
+      return resolvePeerRecordView(cached);
     }
     return null;
   }

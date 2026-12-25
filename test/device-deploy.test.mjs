@@ -2153,8 +2153,17 @@ test("idea-3686: GET status does not boot device host; active peer disk record c
   const dir = deployStateDir("repo-3686-status", home);
   mkdirSync(dir, { recursive: true });
 
-  // Active job owned by another live PID (use parent pid) written straight to disk (no lock file)
+  // Active job owned by another live PID (use parent pid) with a matching live lock file
   const peerActiveId = "dep_peeractive1";
+  const peerLockFile = join(dir, `device-${devKey}.lock`);
+  writeFileSync(peerLockFile, JSON.stringify({
+    pid: process.ppid,
+    startedAt: Date.now(),
+    token: "peer-active-tok",
+    processStart: processStart(process.ppid),
+    jobId: peerActiveId,
+    deviceKey: devKey,
+  }));
   writeFileSync(join(dir, `${peerActiveId}.json`), JSON.stringify({
     jobId: peerActiveId,
     deviceId: "dev_foreignid99",
@@ -2181,7 +2190,8 @@ test("idea-3686: GET status does not boot device host; active peer disk record c
   const activeResp = await api(port, "GET", `/__vibesquad/device/${ID}/deploy/${peerActiveId}`, { headers: LOCAL });
   assert.equal(activeResp.status, 200);
   assert.equal(activeResp.body.job?.deviceId, ID, "foreign deviceId must be mapped to caller's id");
-  assert.equal(activeResp.body.job?.otherServer, true, "active job owned by another live server must carry otherServer");
+  assert.equal(activeResp.body.job?.otherServer, true, "active job owned by another live server holding the lock must carry otherServer");
+  rmSync(peerLockFile, { force: true });
 
   // Finished job owned by another server must NOT carry otherServer
   const peerDoneId = "dep_peerdone01";
@@ -4176,5 +4186,615 @@ test("idea-3705: closeAll keeps handling other active jobs when one job's save f
   } finally {
     console.error = origConsoleError;
     installGate.resolve();
+  }
+});
+
+// ---- idea-3707 peer active record without lock (RESULT_UNKNOWN) tests ----
+
+const RESULT_UNKNOWN_MSG = "This build ended, but its result could not be saved.";
+
+/** Spawns a real peer Node process hosting a DeviceDeployManager controlled via JSON-line stdio gates (no sleeps). */
+function spawnPeerDeployServer({ repoDir, home, scratchRoot, deviceId, serial, gateList = false, gateShell = false }) {
+  const deployModUrl = pathToFileURL(join(import.meta.dirname, "..", "server", "device-deploy.mjs")).href;
+  const hostModUrl = pathToFileURL(join(import.meta.dirname, "..", "server", "device-host.mjs")).href;
+  const script = `
+    import { writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { createInterface } from "node:readline";
+    import { createDeviceDeployManager } from ${JSON.stringify(deployModUrl)};
+    import { computeDeviceKey, loadOrCreateDeviceKeySalt } from ${JSON.stringify(hostModUrl)};
+
+    const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+    const gates = new Map();
+    const waitGate = (name) => new Promise((resolve) => gates.set(name, resolve));
+    const rl = createInterface({ input: process.stdin });
+    let mgr = null;
+    const host = {
+      kind: "fake",
+      targetKey: "fake",
+      deviceKey(id) { return computeDeviceKey(loadOrCreateDeviceKeySalt(${JSON.stringify(home)}), "fake", ${JSON.stringify(serial)}); },
+      async listDevices() {
+        if (${gateList ? "true" : "false"}) {
+          send({ event: "list_entered" });
+          await waitGate("list");
+        }
+        return [{ id: ${JSON.stringify(deviceId)}, serial: ${JSON.stringify(serial)}, state: "device", kind: "emulator" }];
+      },
+      async install() { return { ok: true, stageCleanup: "ok" }; },
+      async shell() {
+        if (${gateShell ? "true" : "false"}) {
+          send({ event: "shell_entered" });
+          await waitGate("shell");
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    mgr = createDeviceDeployManager({
+      repoRoot: ${JSON.stringify(repoDir)},
+      home: ${JSON.stringify(home)},
+      scratchRoot: ${JSON.stringify(scratchRoot)},
+      builder: async ({ outDir, target, sha }) => {
+        const p = join(outDir, \`VibeSquad-preview-\${target}.apk\`);
+        writeFileSync(p, \`APK:\${sha}\`);
+        return p;
+      },
+    });
+    mgr.rememberDeviceKey(${JSON.stringify(deviceId)}, host);
+    send({ event: "ready", pid: process.pid, deviceKey: host.deviceKey(${JSON.stringify(deviceId)}) });
+
+    rl.on("line", async (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.cmd === "start") {
+        try {
+          const job = await mgr.startDeploy({ host, deviceId: ${JSON.stringify(deviceId)}, ref: msg.ref || "main" });
+          send({ event: "started", job });
+        } catch (e) {
+          send({ event: "start_error", code: e?.code ?? null, message: String(e?.message ?? e) });
+        }
+      } else if (msg.cmd === "release") {
+        const fn = gates.get(msg.name);
+        gates.delete(msg.name);
+        if (fn) fn();
+      } else if (msg.cmd === "wait") {
+        const job = await mgr.waitForDeploy(${JSON.stringify(deviceId)});
+        send({ event: "settled", job });
+      } else if (msg.cmd === "exit") {
+        await mgr.closeAll();
+        rl.close();
+        process.exit(0);
+      }
+    });
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const queue = [];
+  const waiters = [];
+  let buf = "";
+  let stderr = "";
+  child.stderr.on("data", (d) => { stderr += d.toString(); });
+  child.stdout.on("data", (chunk) => {
+    buf += chunk.toString();
+    let idx;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const parsed = JSON.parse(line);
+      const wIdx = waiters.findIndex((w) => w.pred(parsed));
+      if (wIdx >= 0) {
+        const [w] = waiters.splice(wIdx, 1);
+        w.resolve(parsed);
+      } else {
+        queue.push(parsed);
+      }
+    }
+  });
+  const waitFor = (pred) => {
+    const qIdx = queue.findIndex(pred);
+    if (qIdx >= 0) return Promise.resolve(queue.splice(qIdx, 1)[0]);
+    return new Promise((resolve, reject) => {
+      const onExit = (code) => reject(new Error(`peer exited early (code=${code}): ${stderr}`));
+      child.once("exit", onExit);
+      waiters.push({
+        pred,
+        resolve: (v) => {
+          child.off("exit", onExit);
+          resolve(v);
+        },
+      });
+    });
+  };
+  const send = (msg) => child.stdin.write(JSON.stringify(msg) + "\n");
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try { send({ cmd: "exit" }); } catch {}
+    await new Promise((resolve) => {
+      const t = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 3000);
+      t.unref?.();
+      child.once("exit", () => { clearTimeout(t); resolve(); });
+    });
+  };
+  return { child, send, waitFor, stop, getStderr: () => stderr };
+}
+
+test("idea-3707: two managers — peer active disk record after final save failure is RESULT_UNKNOWN, not busy, leaves file/lock untouched, and allows new build on B", async () => {
+  const repo = makeGitRepo("repo-3707-savefail");
+  const { home, scratchRoot } = makeSandbox("sb-3707-savefail");
+  const ID_A = "dev_peer3707a1";
+  const ID_B = "dev_peer3707b1";
+  const SERIAL = "SER-3707-SHARED";
+  const builder = async ({ outDir, target, sha }) => {
+    const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+    writeFileSync(p, `APK:${sha}`);
+    return p;
+  };
+  const peer = spawnPeerDeployServer({
+    repoDir: repo.dir,
+    home,
+    scratchRoot,
+    deviceId: ID_A,
+    serial: SERIAL,
+    gateShell: true,
+  });
+  const hostB = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID_B, serial: SERIAL, state: "device", kind: "emulator" }],
+  });
+  const srvB = await startServer({ host: hostB, deployOpts: { repoRoot: repo.dir, home, scratchRoot, builder } });
+  srvB.routes.deploy.rememberDeviceKey(ID_B, hostB);
+  const devKey = hostB.deviceKey(ID_B);
+  const stateDir = deployStateDir("repo-3707-savefail", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  let mgrC = null;
+  try {
+    const ready = await peer.waitFor((m) => m.event === "ready");
+    assert.equal(ready.deviceKey, devKey, "peer and B must share the same salted deviceKey");
+
+    peer.send({ cmd: "start", ref: "main" });
+    const started = await peer.waitFor((m) => m.event === "started");
+    const job1Id = started.job.jobId;
+    await peer.waitFor((m) => m.event === "shell_entered");
+
+    const job1File = deployStateFile("repo-3707-savefail", job1Id, home);
+    const preFinalBytes = readFileSync(job1File);
+    const preFinalRec = JSON.parse(preFinalBytes.toString("utf8"));
+    assert.equal(preFinalRec.phase, "launching");
+    assert.equal(preFinalRec.serverPid, ready.pid);
+    assert.equal(existsSync(lockPath), true);
+
+    // Force peer A's final save to fail while allowing A to release the lock cleanly.
+    rmSync(job1File, { force: true });
+    mkdirSync(job1File, { recursive: true });
+    peer.send({ cmd: "release", name: "shell" });
+    peer.send({ cmd: "wait" });
+    const settledA = await peer.waitFor((m) => m.event === "settled");
+    assert.equal(settledA.job?.phase, "done");
+    assert.equal(existsSync(lockPath), false, "peer A must release the lock after final save failure");
+
+    // Put back the exact pre-failure active snapshot (what atomic rename preserves on a transient write failure).
+    rmSync(job1File, { recursive: true, force: true });
+    writeFileSync(job1File, preFinalBytes);
+    const peerMtimeBefore = statSync(job1File).mtimeMs;
+
+    // Fresh manager C runs reconcileOnStart while job1.json is active with live peer A and no lock.
+    mgrC = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot, builder });
+    mgrC.rememberDeviceKey(ID_B, hostB);
+    assert.equal(mgrC.reconcileOnStart().recovered, 0, "live peer record must not be reconciled");
+
+    const statusB = srvB.routes.deploy.getDeployStatus(ID_B, { host: hostB });
+    assert.equal(statusB.busy, false, "un-locked peer active record must not report busy");
+    assert.equal(statusB.otherServer, false, "un-locked peer active record must not report otherServer");
+    assert.equal(statusB.job?.jobId, job1Id);
+    assert.equal(statusB.job?.deviceId, ID_B);
+    assert.equal(statusB.job?.phase, "failed");
+    assert.equal(statusB.job?.code, "RESULT_UNKNOWN");
+    assert.equal(statusB.job?.error, RESULT_UNKNOWN_MSG);
+    assert.equal(statusB.job?.finishedAt, null);
+    assert.equal(statusB.job?.otherServer, undefined);
+    assert.equal(statusB.job?.busy, undefined);
+
+    const byIdB = srvB.routes.deploy.getDeployById(ID_B, job1Id, { host: hostB });
+    assert.equal(byIdB?.jobId, job1Id);
+    assert.equal(byIdB?.deviceId, ID_B);
+    assert.equal(byIdB?.phase, "failed");
+    assert.equal(byIdB?.code, "RESULT_UNKNOWN");
+    assert.equal(byIdB?.error, RESULT_UNKNOWN_MSG);
+    assert.equal(byIdB?.otherServer, undefined);
+    assert.equal(byIdB?.busy, undefined);
+
+    const httpStatus = await api(srvB.port, "GET", `/__vibesquad/device/${ID_B}/deploy`, { headers: LOCAL });
+    assert.equal(httpStatus.status, 200);
+    assert.equal(httpStatus.body.busy, undefined);
+    assert.equal(httpStatus.body.otherServer, undefined);
+    assert.equal(httpStatus.body.job?.phase, "failed");
+    assert.equal(httpStatus.body.job?.code, "RESULT_UNKNOWN");
+    assert.equal(httpStatus.body.job?.error, RESULT_UNKNOWN_MSG);
+
+    const httpById = await api(srvB.port, "GET", `/__vibesquad/device/${ID_B}/deploy/${job1Id}`, { headers: LOCAL });
+    assert.equal(httpById.status, 200);
+    assert.equal(httpById.body.job?.phase, "failed");
+    assert.equal(httpById.body.job?.code, "RESULT_UNKNOWN");
+    assert.equal(httpById.body.job?.error, RESULT_UNKNOWN_MSG);
+    assert.equal(httpById.body.job?.otherServer, undefined);
+    assert.equal(httpById.body.job?.busy, undefined);
+
+    const cancelB = await api(srvB.port, "POST", `/__vibesquad/device/${ID_B}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: job1Id },
+    });
+    assert.equal(cancelB.status, 409);
+    assert.equal(cancelB.body.code, "NO_ACTIVE_DEPLOY");
+    assert.equal(cancelB.body.otherServer, undefined);
+    assert.equal(cancelB.body.job?.code, "RESULT_UNKNOWN");
+
+    // Verify no leaks and that A's file and lock are untouched.
+    const serialized = JSON.stringify({ status: httpStatus.body, byId: httpById.body, cancel: cancelB.body });
+    assert.equal(serialized.includes(home), false, "response must not leak home path");
+    assert.equal(serialized.includes(SERIAL), false, "response must not leak serial");
+    assert.equal(serialized.includes(devKey), false, "response must not leak deviceKey");
+    assert.equal(serialized.includes(String(ready.pid)), false, "response must not leak peer pid");
+    assert.deepEqual(readFileSync(job1File), preFinalBytes, "B must not rewrite A's file");
+    assert.equal(statSync(job1File).mtimeMs, peerMtimeBefore, "B must not touch A's file mtime");
+    assert.equal(existsSync(lockPath), false, "B must not create or touch lock");
+
+    // reconcileOnStart skips live peer records (leaves disk untouched and does not cache them in byJobId).
+    const mgrCMiss = (() => {
+      rmSync(job1File, { force: true });
+      try {
+        return mgrC.getDeployById(ID_B, job1Id, { host: hostB });
+      } finally {
+        writeFileSync(job1File, preFinalBytes);
+      }
+    })();
+    assert.equal(mgrCMiss, null, "reconcileOnStart must not cache skipped live peer records");
+
+    // B can immediately start a new build on the free phone.
+    const startB = await api(srvB.port, "POST", `/__vibesquad/device/${ID_B}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(startB.status, 202, `expected B to start build, got ${startB.status} ${JSON.stringify(startB.body)}`);
+    const job2Id = startB.body.job.jobId;
+    const doneB = await srvB.routes.deploy.waitForDeploy(ID_B);
+    assert.equal(doneB?.jobId, job2Id);
+    assert.equal(doneB?.phase, "done");
+
+    const oldAfterNew = srvB.routes.deploy.getDeployById(ID_B, job1Id, { host: hostB });
+    assert.equal(oldAfterNew?.phase, "failed");
+    assert.equal(oldAfterNew?.code, "RESULT_UNKNOWN");
+    assert.equal(oldAfterNew?.otherServer, undefined);
+    assert.equal(oldAfterNew?.busy, undefined);
+  } finally {
+    await peer.stop();
+    await mgrC?.closeAll();
+  }
+});
+
+test("idea-3707: live lock held for a different job keeps getDeployStatus busy on the locked job while getDeployById returns RESULT_UNKNOWN for the orphaned active record", async () => {
+  const repo = makeGitRepo("repo-3707-otherjob");
+  const { home, scratchRoot } = makeSandbox("sb-3707-otherjob");
+  const ID_A = "dev_other3707a1";
+  const ID_B = "dev_other3707b1";
+  const SERIAL = "SER-3707-OTHER";
+  const builder = async ({ outDir, target, sha }) => {
+    const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+    writeFileSync(p, `APK:${sha}`);
+    return p;
+  };
+  const peer = spawnPeerDeployServer({
+    repoDir: repo.dir,
+    home,
+    scratchRoot,
+    deviceId: ID_A,
+    serial: SERIAL,
+    gateShell: true,
+  });
+  const hostB = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID_B, serial: SERIAL, state: "device", kind: "emulator" }],
+  });
+  const mgrB = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot, builder });
+  mgrB.rememberDeviceKey(ID_B, hostB);
+  const devKey = hostB.deviceKey(ID_B);
+  const stateDir = deployStateDir("repo-3707-otherjob", home);
+  const lockPath = join(stateDir, `device-${devKey}.lock`);
+
+  try {
+    const ready = await peer.waitFor((m) => m.event === "ready");
+    assert.equal(ready.deviceKey, devKey);
+
+    // Seed an orphaned active record owned by peer A's live PID before A starts job 2.
+    mkdirSync(stateDir, { recursive: true });
+    const orphanId = "dep_orphan3707";
+    const orphanFile = join(stateDir, `${orphanId}.json`);
+    const orphanBytes = Buffer.from(JSON.stringify({
+      jobId: orphanId,
+      deviceId: ID_A,
+      deviceKey: devKey,
+      project: "repo-3707-otherjob",
+      ref: "orphan-branch",
+      slug: "orphan-branch",
+      sha: repo.sha,
+      target: "x86_64",
+      phase: "building",
+      reusedApk: false,
+      startedAt: "2026-12-25T01:00:00.000Z",
+      updatedAt: "2026-12-25T01:00:05.000Z",
+      finishedAt: null,
+      code: null,
+      error: null,
+      serverPid: ready.pid,
+      serverProcessStart: processStart(ready.pid),
+      buildPid: null,
+      buildProcessStart: null,
+      scratch: null,
+    }, null, 2) + "\n");
+    writeFileSync(orphanFile, orphanBytes);
+    const orphanMtime = statSync(orphanFile).mtimeMs;
+
+    // Peer A acquires the real lock for job 2 and pauses in shell.
+    peer.send({ cmd: "start", ref: "main" });
+    const started = await peer.waitFor((m) => m.event === "started");
+    const job2Id = started.job.jobId;
+    await peer.waitFor((m) => m.event === "shell_entered");
+    assert.equal(existsSync(lockPath), true);
+
+    const statusB = mgrB.getDeployStatus(ID_B, { host: hostB });
+    assert.equal(statusB.busy, true);
+    assert.equal(statusB.otherServer, true);
+    assert.equal(statusB.job?.jobId, job2Id);
+    assert.equal(statusB.job?.phase, "launching");
+
+    const lockedView = mgrB.getDeployById(ID_B, job2Id, { host: hostB });
+    assert.equal(lockedView?.jobId, job2Id);
+    assert.equal(lockedView?.otherServer, true);
+    assert.equal(lockedView?.busy, true);
+    assert.equal(lockedView?.phase, "launching");
+
+    const orphanView = mgrB.getDeployById(ID_B, orphanId, { host: hostB });
+    assert.equal(orphanView?.jobId, orphanId);
+    assert.equal(orphanView?.deviceId, ID_B);
+    assert.equal(orphanView?.phase, "failed");
+    assert.equal(orphanView?.code, "RESULT_UNKNOWN");
+    assert.equal(orphanView?.error, RESULT_UNKNOWN_MSG);
+    assert.equal(orphanView?.otherServer, undefined);
+    assert.equal(orphanView?.busy, undefined);
+
+    assert.deepEqual(readFileSync(orphanFile), orphanBytes);
+    assert.equal(statSync(orphanFile).mtimeMs, orphanMtime);
+    assert.equal(existsSync(lockPath), true);
+
+    peer.send({ cmd: "release", name: "shell" });
+    peer.send({ cmd: "wait" });
+    const settled = await peer.waitFor((m) => m.event === "settled");
+    assert.equal(settled.job?.phase, "done");
+
+    const afterStatus = mgrB.getDeployStatus(ID_B, { host: hostB });
+    assert.equal(afterStatus.busy, false);
+    assert.equal(afterStatus.otherServer, false);
+    assert.equal(afterStatus.job?.jobId, job2Id);
+    assert.equal(afterStatus.job?.phase, "done");
+
+    const orphanAfter = mgrB.getDeployById(ID_B, orphanId, { host: hostB });
+    assert.equal(orphanAfter?.phase, "failed");
+    assert.equal(orphanAfter?.code, "RESULT_UNKNOWN");
+  } finally {
+    try { peer.send({ cmd: "release", name: "shell" }); } catch {}
+    await peer.stop();
+    await mgrB.closeAll();
+  }
+});
+
+test("idea-3707: view-only RESULT_UNKNOWN is never cached over a later saved terminal result", async () => {
+  const repo = makeGitRepo("repo-3707-nocache");
+  const { home, scratchRoot } = makeSandbox("sb-3707-nocache");
+  const ID_B = "dev_nocache3707";
+  const hostB = createFakeDeviceHost({
+    home,
+    devices: [{ id: ID_B, serial: "SER-3707-NOCACHE", state: "device", kind: "emulator" }],
+  });
+  const mgrB = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot });
+  mgrB.rememberDeviceKey(ID_B, hostB);
+  const devKey = hostB.deviceKey(ID_B);
+  const stateDir = deployStateDir("repo-3707-nocache", home);
+  mkdirSync(stateDir, { recursive: true });
+
+  const jobId = "dep_nocache3707";
+  const jobFile = join(stateDir, `${jobId}.json`);
+  const baseRec = {
+    jobId,
+    deviceId: "dev_foreign3707b",
+    deviceKey: devKey,
+    project: "repo-3707-nocache",
+    ref: "main",
+    slug: "main",
+    sha: repo.sha,
+    target: "x86_64",
+    phase: "launching",
+    reusedApk: false,
+    startedAt: "2026-12-25T03:00:00.000Z",
+    updatedAt: "2026-12-25T03:00:05.000Z",
+    finishedAt: null,
+    code: null,
+    error: null,
+    serverPid: process.ppid,
+    serverProcessStart: processStart(process.ppid),
+    buildPid: null,
+    buildProcessStart: null,
+    scratch: null,
+  };
+  writeFileSync(jobFile, JSON.stringify(baseRec, null, 2) + "\n");
+
+  try {
+    const first = mgrB.getDeployStatus(ID_B, { host: hostB });
+    assert.equal(first.busy, false);
+    assert.equal(first.otherServer, false);
+    assert.equal(first.job?.phase, "failed");
+    assert.equal(first.job?.code, "RESULT_UNKNOWN");
+
+    const firstById = mgrB.getDeployById(ID_B, jobId, { host: hostB });
+    assert.equal(firstById?.phase, "failed");
+    assert.equal(firstById?.code, "RESULT_UNKNOWN");
+
+    // Now the real final save lands on disk with phase "done".
+    writeFileSync(jobFile, JSON.stringify({
+      ...baseRec,
+      phase: "done",
+      updatedAt: "2026-12-25T03:00:10.000Z",
+      finishedAt: "2026-12-25T03:00:10.000Z",
+    }, null, 2) + "\n");
+
+    const afterStatus = mgrB.getDeployStatus(ID_B, { host: hostB });
+    assert.equal(afterStatus.busy, false);
+    assert.equal(afterStatus.otherServer, false);
+    assert.equal(afterStatus.job?.phase, "done");
+    assert.equal(afterStatus.job?.code, null);
+
+    const afterById = mgrB.getDeployById(ID_B, jobId, { host: hostB });
+    assert.equal(afterById?.phase, "done");
+    assert.equal(afterById?.code, null);
+  } finally {
+    await mgrB.closeAll();
+  }
+});
+
+test("idea-3707 (regression): lock before first save prevents false free, real peer build and legacy lock stay busy, and startup reconcile still recovers dead owners", async () => {
+  const repo = makeGitRepo("repo-3707-reg");
+  const { home, scratchRoot } = makeSandbox("sb-3707-reg");
+  const ID_A = "dev_reg3707a1";
+  const ID_B = "dev_reg3707b1";
+  const SERIAL = "SER-3707-REG";
+  const builder = async ({ outDir, target, sha }) => {
+    const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+    writeFileSync(p, `APK:${sha}`);
+    return p;
+  };
+  const peer = spawnPeerDeployServer({
+    repoDir: repo.dir,
+    home,
+    scratchRoot,
+    deviceId: ID_A,
+    serial: SERIAL,
+    gateList: true,
+    gateShell: true,
+  });
+  const hostB = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID_B, serial: SERIAL, state: "device", kind: "emulator" }],
+  });
+  const srvB = await startServer({ host: hostB, deployOpts: { repoRoot: repo.dir, home, scratchRoot, builder } });
+  srvB.routes.deploy.rememberDeviceKey(ID_B, hostB);
+  const devKey = hostB.deviceKey(ID_B);
+  const stateDir = deployStateDir("repo-3707-reg", home);
+  const livePeer = spawnSleeper();
+  const waitExit = (child) => (child.exitCode !== null || child.signalCode !== null
+    ? Promise.resolve()
+    : new Promise((r) => child.once("exit", () => r())));
+  try {
+    const ready = await peer.waitFor((m) => m.event === "ready");
+    assert.equal(ready.deviceKey, devKey);
+
+    // 1. Lock acquired before first save (during listDevices gate): B must report busy/otherServer, never free.
+    peer.send({ cmd: "start", ref: "main" });
+    await peer.waitFor((m) => m.event === "list_entered");
+    assert.deepEqual(readdirSync(stateDir).filter((f) => f.endsWith(".json")), [], "no job record saved yet");
+
+    const statusBeforeSave = srvB.routes.deploy.getDeployStatus(ID_B, { host: hostB });
+    assert.equal(statusBeforeSave.busy, true);
+    assert.equal(statusBeforeSave.otherServer, true);
+    assert.equal(statusBeforeSave.job, null);
+    const busyBeforeSave = await api(srvB.port, "POST", `/__vibesquad/device/${ID_B}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(busyBeforeSave.status, 409);
+    assert.equal(busyBeforeSave.body.code, "DEPLOY_BUSY");
+    assert.equal(busyBeforeSave.body.otherServer, true);
+
+    // 2. Real running build on peer A (lock held + record saved): B reports busy/otherServer with A's job.
+    peer.send({ cmd: "release", name: "list" });
+    const started = await peer.waitFor((m) => m.event === "started");
+    const jobAId = started.job.jobId;
+    await peer.waitFor((m) => m.event === "shell_entered");
+
+    const statusWhileRunning = srvB.routes.deploy.getDeployStatus(ID_B, { host: hostB });
+    assert.equal(statusWhileRunning.busy, true);
+    assert.equal(statusWhileRunning.otherServer, true);
+    assert.equal(statusWhileRunning.job?.jobId, jobAId);
+    assert.equal(statusWhileRunning.job?.phase, "launching");
+
+    const byIdWhileRunning = srvB.routes.deploy.getDeployById(ID_B, jobAId, { host: hostB });
+    assert.equal(byIdWhileRunning?.jobId, jobAId);
+    assert.equal(byIdWhileRunning?.otherServer, true);
+    assert.equal(byIdWhileRunning?.busy, true);
+
+    // After peer A saves done and releases lock, B sees done (not RESULT_UNKNOWN).
+    peer.send({ cmd: "release", name: "shell" });
+    peer.send({ cmd: "wait" });
+    const settled = await peer.waitFor((m) => m.event === "settled");
+    assert.equal(settled.job?.phase, "done");
+    const statusAfterDone = srvB.routes.deploy.getDeployStatus(ID_B, { host: hostB });
+    assert.equal(statusAfterDone.busy, false);
+    assert.equal(statusAfterDone.otherServer, false);
+    assert.equal(statusAfterDone.job?.jobId, jobAId);
+    assert.equal(statusAfterDone.job?.phase, "done");
+
+    // 3. Live legacy lock still reports busy/otherServer.
+    const legacyLockPath = join(stateDir, "device-dev_legacy3707.lock");
+    writeFileSync(legacyLockPath, JSON.stringify({
+      pid: livePeer.pid,
+      startedAt: Date.now(),
+      token: "legacy-3707",
+      processStart: processStart(livePeer.pid),
+      jobId: "dep_legacy3707",
+      deviceId: "dev_legacy3707",
+    }));
+    const statusLegacy = srvB.routes.deploy.getDeployStatus(ID_B, { host: hostB });
+    assert.equal(statusLegacy.busy, true);
+    assert.equal(statusLegacy.otherServer, true);
+    assert.equal(statusLegacy.job, null);
+    const startLegacy = await api(srvB.port, "POST", `/__vibesquad/device/${ID_B}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(startLegacy.status, 409);
+    assert.equal(startLegacy.body.code, "DEPLOY_BUSY");
+    assert.equal(startLegacy.body.otherServer, true);
+    rmSync(legacyLockPath, { force: true });
+
+    // 4. Startup reconcile of a dead owner's active record still marks INTERRUPTED.
+    const deadId = "dep_dead3707";
+    writeFileSync(join(stateDir, `${deadId}.json`), JSON.stringify({
+      jobId: deadId,
+      deviceId: ID_B,
+      deviceKey: devKey,
+      project: "repo-3707-reg",
+      ref: "dead-branch",
+      slug: "dead-branch",
+      sha: repo.sha,
+      target: "x86_64",
+      phase: "building",
+      reusedApk: false,
+      startedAt: "2026-12-25T00:00:00.000Z",
+      updatedAt: "2026-12-25T00:00:05.000Z",
+      finishedAt: null,
+      code: null,
+      error: null,
+      serverPid: 99999999,
+      serverProcessStart: "dead-start",
+      buildPid: null,
+      buildProcessStart: null,
+      scratch: null,
+    }));
+    const mgrDead = createDeviceDeployManager({ repoRoot: repo.dir, home, scratchRoot, builder });
+    mgrDead.rememberDeviceKey(ID_B, hostB);
+    const deadRec = mgrDead.getDeployById(ID_B, deadId, { host: hostB });
+    assert.equal(deadRec?.phase, "failed");
+    assert.equal(deadRec?.code, "INTERRUPTED");
+    await mgrDead.closeAll();
+  } finally {
+    await peer.stop();
+    try { livePeer.kill("SIGKILL"); } catch {}
+    await waitExit(livePeer);
   }
 });
