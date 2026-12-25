@@ -7826,7 +7826,7 @@ ${detail}` : text, refs: [d.setId] };
           } catch (err: any) {
             if (err?.code === "OPEN_ASK_CATCHING_UP") {
               log(`worker sweep open-asks catching up for ${team}: ${err.message}`);
-            } else {
+            } else if (!err?.warned) {
               log(`worker sweep open-asks read failed for ${team}: ${err}`);
             }
             cache.set(key, null);
