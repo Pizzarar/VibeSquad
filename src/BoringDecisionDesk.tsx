@@ -1111,6 +1111,19 @@ export function sendingStatusText(progress: { sent: number; total: number } | nu
   return progress && progress.total > ANSWER_CHUNK_SIZE ? `Sending ${progress.sent} of ${progress.total} answers…` : "Sending answers…";
 }
 
+/** Label for the bar's Undo control: makes it unmistakable that Undo cancels the whole waiting batch. */
+export function undoButtonLabel(pendingCount: number): string {
+  return pendingCount > 1 ? `Undo all ${pendingCount}` : "Undo";
+}
+
+/** Label for a single card's Undo control: names the question whenever more than one answer is waiting to go. */
+export function singleUndoLabel(ask: string, pendingCount: number, max = 28): string {
+  if (pendingCount <= 1) return "Undo";
+  const clean = ask.replace(/\s+/g, " ").trim();
+  const short = clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+  return short ? `Undo: ${short}` : "Undo this";
+}
+
 /** True when the server rejected an answer because the ask is no longer open. */
 function isUnknownOrClosedError(err: string | undefined): boolean {
   return Boolean(err && err.trim().toLowerCase() === "unknown or closed decision id");
@@ -4869,7 +4882,16 @@ export function BoringDecisionDesk({
                     {sel?.choice === "dismiss" ? `It closes in ${pending.remainingSec}s. The agent is not told.` : `Goes to ${askerName || "the agent that asked"} in ${pending.remainingSec}s.`}
                   </p>
                   <div className="bdd-mock-lean-actions">
-                    <button type="button" className="mock-b2" data-testid={`decide-mock-undo-${item.id}`} onClick={() => undoOne(item.id)}>Undo</button>
+                    <button
+                      type="button"
+                      className="mock-b2"
+                      data-testid={`decide-mock-undo-${item.id}`}
+                      aria-label={`Undo answer to: ${item.ask}`}
+                      title={pending.batch.length > 1 ? `Undo only: ${item.ask}` : undefined}
+                      onClick={() => undoOne(item.id)}
+                    >
+                      {singleUndoLabel(item.ask, pending.batch.length)}
+                    </button>
                   </div>
                 </div>
               </div>
@@ -6443,7 +6465,7 @@ export function BoringDecisionDesk({
           {pending ? (
             <>
               <button type="button" className="boring-decision-undo-btn" data-testid="boring-decision-undo-btn" onClick={cancelPending}>
-                Undo
+                {undoButtonLabel(pending.batch.length)}
               </button>
               <button type="button" className="boring-decision-send-btn" data-testid="boring-decision-send-now-btn" onClick={() => void executeBatch(pending.batch, pending.note)}>
                 Send now
