@@ -1,0 +1,39 @@
+#!/bin/sh
+# VibeSquad shared node_modules guard (idea-3753). runner/git-guard.mjs applyGitShim puts this dir first on every
+# role=worker agent's PATH (runner/source-shim covers leads/Buddies). Fast path: allowlisted read-only/script-runner
+# subcommands exec the real tool at once; everything else goes to runner/cmd-guard-check.mjs, which refuses mutating
+# npm/pnpm/yarn commands when the target project's node_modules is a symlink or junction. Fails closed.
+cmd=${0##*/}
+dir=${0%/*}
+real=
+oldifs=$IFS
+IFS=:
+set -f
+for d in $PATH; do
+  case $d in
+    ''|*/git-shim|*/git-shim/) continue ;;
+    */source-shim|*/source-shim/) if [ -f "$d/source-write" ]; then continue; fi ;;
+  esac
+  if [ -x "$d/$cmd" ] && [ ! -d "$d/$cmd" ] && ! [ "$d/$cmd" -ef "$0" ]; then real=$d/$cmd; break; fi
+done
+set +f
+IFS=$oldifs
+if [ -z "$real" ]; then echo "vs deps-guard: no real $cmd found on PATH after the shim" >&2; exit 127; fi
+
+# Fast path (no node start): only allowlisted non-mutating first args skip the checker.
+# Anything else (ci, install, i, add, bare yarn, leading flags like --prefix/-C/--dir/--cwd) goes to Node.
+case "${1:-}" in
+  run|run-script|test|t|tst|ls|list|ll|la|view|info|show|v|version|-v|--version|help|-h|--help|whoami|outdated|why|explain|root|prefix|bin|ping)
+    exec "$real" "$@" ;;
+esac
+case "$cmd" in
+  npm|pnpm) [ "$#" -eq 0 ] && exec "$real" "$@" ;;
+esac
+
+NODE_OPTIONS= "${VS_GIT_GUARD_NODE:-node}" "$dir/../cmd-guard-check.mjs" "$cmd" "$@"
+rc=$?
+[ "$rc" -eq 0 ] && exec "$real" "$@"
+if [ "$rc" -ne 77 ]; then
+  echo "vs deps-guard: the node_modules check could not run (exit $rc, node=${VS_GIT_GUARD_NODE:-node}); refusing to be safe: $cmd $*" >&2
+fi
+exit 77
