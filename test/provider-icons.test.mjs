@@ -13,7 +13,8 @@ const code = transformSync("pixel.tsx", src, { lang: "tsx", jsx: { runtime: "cla
   .replace('"../server/provider-registry.mjs"', JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href))
   .replace('"./cast"', '"./cast.mjs"')
   .replace('"./uiScale"', '"./uiScale.mjs"')
-  .replace('"./useBotFace"', '"./useBotFace.mjs"');
+  .replace('"./useBotFace"', '"./useBotFace.mjs"')
+  .replace('"./useRoleLooks"', '"./useRoleLooks.mjs"');
 const dir = mkdtempSync(join(tmpdir(), "vs-provider-icons-"));
 const dirs = [dir];
 test.after(() => { for (const d of dirs) { try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} } });
@@ -23,9 +24,11 @@ writeFileSync(
   join(dir, "cast.mjs"),
   transformSync("cast.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "cast.ts"), "utf8"), { lang: "ts" }).code,
 );
-// pixel.tsx also imports the React-hook modules uiScale and useBotFace; the pure helpers under test never call them, so stub them.
+// pixel.tsx also imports the React-hook modules uiScale, useBotFace and useRoleLooks; the pure helpers under test never call them, so stub them.
 writeFileSync(join(dir, "uiScale.mjs"), "export const snapDeviceSize = (css) => ({ device: css, css });\nexport const useUiScale = () => 1;\n");
-writeFileSync(join(dir, "useBotFace.mjs"), "export const useDpr = () => 1;\n");const {
+writeFileSync(join(dir, "useBotFace.mjs"), "export const useDpr = () => 1;\n");
+writeFileSync(join(dir, "useRoleLooks.mjs"), "export const useRoleLookTick = () => 0;\n");
+const {
   providerSpec,
   setProviderOverrides,
   getProviderOverrides,

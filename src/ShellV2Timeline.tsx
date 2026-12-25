@@ -564,6 +564,12 @@ function useTimelineHits(projectId: string) {
 }
 
 function AvatarStack({ agents, lead = false }: { agents: readonly string[]; lead?: boolean }) {
+  const [, setLookTick] = useState(0);
+  useEffect(() => {
+    const onChange = () => setLookTick((n) => n + 1);
+    window.addEventListener("vs:role-looks-changed", onChange);
+    return () => window.removeEventListener("vs:role-looks-changed", onChange);
+  }, []);
   if (!agents.length) return null;
   return <span className="tl-avatars">
     {agents.slice(0, 3).map(agent => <span className="tl-avatar" key={agent} title={agent}>
