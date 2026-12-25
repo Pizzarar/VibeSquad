@@ -69,6 +69,7 @@ type PairStartResponse = {
   lanCertOldIp?: string | null;
   lanCertAction?: LanCertAction | null;
   lanCertNextStep?: string | null;
+  lanCertDirectRefused?: boolean | null;
   lanHttpsUrl?: string | null;
   lanCaUrl?: string | null;
   lanDesktopInstallerUrl?: string | null;
@@ -108,6 +109,7 @@ type DevicesResponse = {
   lanCertOldIp?: string | null;
   lanCertAction?: LanCertAction | null;
   lanCertNextStep?: string | null;
+  lanCertDirectRefused?: boolean | null;
   port: number;
   caHttpUrl: string | null;
   desktopSetupHttpUrl?: string | null;
@@ -146,6 +148,7 @@ export type LanCertMeta = {
   lanCertOldIp: string | null;
   lanCertAction?: LanCertAction | null;
   lanCertNextStep?: string | null;
+  lanCertDirectRefused?: boolean | null;
 };
 
 /**
@@ -175,6 +178,7 @@ export function mergeDevicesLanCert({
       lanCertOldIp: pairLanCert ? (pairLanCert.lanCertOldIp ?? null) : (prevMeta?.lanCertOldIp ?? null),
       lanCertAction: pairLanCert ? (pairLanCert.lanCertAction ?? null) : (prevMeta?.lanCertAction ?? null),
       lanCertNextStep: pairLanCert ? (pairLanCert.lanCertNextStep ?? null) : (prevMeta?.lanCertNextStep ?? null),
+      lanCertDirectRefused: pairLanCert ? (pairLanCert.lanCertDirectRefused ?? null) : (prevMeta?.lanCertDirectRefused ?? null),
     };
   }
   const devCovered = devices.lanCertCovered ?? null;
@@ -186,6 +190,7 @@ export function mergeDevicesLanCert({
       lanCertOldIp: null,
       lanCertAction: null,
       lanCertNextStep: null,
+      lanCertDirectRefused: null,
     };
   }
   return {
@@ -195,6 +200,7 @@ export function mergeDevicesLanCert({
     lanCertOldIp: devices.lanCertOldIp ?? null,
     lanCertAction: devices.lanCertAction ?? null,
     lanCertNextStep: devices.lanCertNextStep ?? null,
+    lanCertDirectRefused: devices.lanCertDirectRefused ?? null,
   };
 }
 
@@ -223,6 +229,7 @@ export function resolvePairModalUrls({
     lanCertOldIp?: string | null;
     lanCertAction?: LanCertAction | null;
     lanCertNextStep?: string | null;
+    lanCertDirectRefused?: boolean | null;
     port?: number | null;
     caHttpUrl?: string | null;
     lanCaUrl?: string | null;
@@ -244,6 +251,7 @@ export function resolvePairModalUrls({
   const lanCertOldIp = (pair?.lanCertOldIp || meta?.lanCertOldIp || "").trim();
   const lanCertAction = (pair?.lanCertAction ?? meta?.lanCertAction ?? null) as LanCertAction | null;
   const lanCertNextStep = (pair?.lanCertNextStep || meta?.lanCertNextStep || "").trim();
+  const lanCertDirectRefused = Boolean(pair?.lanCertDirectRefused ?? meta?.lanCertDirectRefused ?? false);
   const lanIp = lanCertBlocked ? "" : rawLanIp;
   const port = meta?.port || 4180;
   const isLan = networkMode === "lan" && Boolean(lanIp);
@@ -308,6 +316,7 @@ export function resolvePairModalUrls({
     lanCertOldIp,
     lanCertAction,
     lanCertNextStep,
+    lanCertDirectRefused,
     port,
     isLan,
     effectiveIpMode,
@@ -450,6 +459,7 @@ export function PairDeviceModal({
     lanCertOldIp?: string | null;
     lanCertAction?: LanCertAction | null;
     lanCertNextStep?: string | null;
+    lanCertDirectRefused?: boolean | null;
     port: number;
     caHttpUrl: string | null;
     lanCaUrl: string | null;
@@ -481,6 +491,7 @@ export function PairDeviceModal({
           lanCertOldIp: initialPair.lanCertOldIp ?? null,
           lanCertAction: initialPair.lanCertAction ?? null,
           lanCertNextStep: initialPair.lanCertNextStep ?? null,
+          lanCertDirectRefused: initialPair.lanCertDirectRefused ?? null,
         }
       : null,
   );
@@ -498,6 +509,7 @@ export function PairDeviceModal({
             lanCertOldIp: pendingDev.lanCertOldIp,
             lanCertAction: pendingDev.lanCertAction ?? null,
             lanCertNextStep: pendingDev.lanCertNextStep ?? null,
+            lanCertDirectRefused: pendingDev.lanCertDirectRefused ?? null,
             lanCaUrl: pendingDev.lanCertCovered === false ? null : prev.lanCaUrl,
             lanDesktopInstallerUrl: pendingDev.lanCertCovered === false ? null : prev.lanDesktopInstallerUrl,
             lanAndroidApkUrl: pendingDev.lanCertCovered === false ? null : prev.lanAndroidApkUrl,
@@ -551,6 +563,7 @@ export function PairDeviceModal({
         lanCertOldIp: data.lanCertOldIp ?? null,
         lanCertAction: data.lanCertAction ?? null,
         lanCertNextStep: data.lanCertNextStep ?? null,
+        lanCertDirectRefused: data.lanCertDirectRefused ?? null,
       };
       if (!pairSettledRef.current && mintInFlightRef.current && devicesLan.lanCertCovered === false) {
         pendingDevicesLanCertRef.current = devicesLan;
@@ -612,6 +625,7 @@ export function PairDeviceModal({
             lanCertOldIp: data.lanCertOldIp ?? null,
             lanCertAction: data.lanCertAction ?? null,
             lanCertNextStep: data.lanCertNextStep ?? null,
+            lanCertDirectRefused: data.lanCertDirectRefused ?? null,
           };
           setMeta((prev) => ({
             caFingerprint: prev?.caFingerprint ?? { full: null, short: null },
@@ -623,6 +637,7 @@ export function PairDeviceModal({
             lanCertOldIp: data.lanCertOldIp ?? null,
             lanCertAction: data.lanCertAction ?? null,
             lanCertNextStep: data.lanCertNextStep ?? null,
+            lanCertDirectRefused: data.lanCertDirectRefused ?? null,
             port: prev?.port ?? 4180,
             caHttpUrl: prev?.caHttpUrl ?? null,
             lanCaUrl: null,
@@ -651,6 +666,7 @@ export function PairDeviceModal({
         lanCertOldIp: data.lanCertOldIp ?? null,
         lanCertAction: data.lanCertAction ?? null,
         lanCertNextStep: data.lanCertNextStep ?? null,
+        lanCertDirectRefused: data.lanCertDirectRefused ?? null,
       };
       setPair(data);
       setMeta((prev) =>
@@ -663,6 +679,7 @@ export function PairDeviceModal({
               lanCertOldIp: data.lanCertOldIp ?? null,
               lanCertAction: data.lanCertAction ?? null,
               lanCertNextStep: data.lanCertNextStep ?? null,
+              lanCertDirectRefused: data.lanCertDirectRefused ?? null,
             }
           : prev,
       );
@@ -863,6 +880,7 @@ export function PairDeviceModal({
     lanCertOldIp,
     lanCertAction,
     lanCertNextStep,
+    lanCertDirectRefused,
     port,
     isLan,
     effectiveIpMode,
@@ -897,6 +915,7 @@ export function PairDeviceModal({
     lanCertNextStep,
     hasMeshnet,
     hasRelay: hasRelayOffer,
+    directRefused: lanCertDirectRefused,
     surface: "modal",
   });
   const roleSummaryLabel = isPlaytestRole ? PLAYTEST_ROLE_LABEL : isTesterRole ? TESTER_ROLE_LABEL : OWNER_ROLE_LABEL;

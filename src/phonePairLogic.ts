@@ -144,7 +144,7 @@ export function phonePairLinkAndQr(pair: PairLinkFields | null | undefined): { l
   };
 }
 
-export type LanCertAction = "turn-on-meshnet" | "restart" | "ca-key-problem" | "unverified";
+export type LanCertAction = "turn-on-meshnet" | "restart" | "restart-listener" | "ca-key-problem" | "unverified";
 export type LanCertNoticeSurface = "modal" | "phone";
 
 /**
@@ -159,6 +159,7 @@ export function formatLanCertNotice({
   lanCertNextStep,
   hasMeshnet,
   hasRelay = false,
+  directRefused = false,
   surface = "modal",
   retryLabel = "New code",
 }: {
@@ -168,11 +169,16 @@ export function formatLanCertNotice({
   lanCertNextStep?: string | null;
   hasMeshnet: boolean;
   hasRelay?: boolean;
+  directRefused?: boolean;
   surface?: LanCertNoticeSurface;
   retryLabel?: string;
 }): string {
   const action =
-    lanCertAction === "turn-on-meshnet" || lanCertAction === "restart" || lanCertAction === "ca-key-problem" || lanCertAction === "unverified"
+    lanCertAction === "turn-on-meshnet" ||
+    lanCertAction === "restart" ||
+    lanCertAction === "restart-listener" ||
+    lanCertAction === "ca-key-problem" ||
+    lanCertAction === "unverified"
       ? lanCertAction
       : null;
   const step = (lanCertNextStep ?? "").trim();
@@ -206,15 +212,23 @@ export function formatLanCertNotice({
       : "Restart VibeSquad on this PC, then reopen this window. Phones you paired over home Wi-Fi will need to pair again.";
   }
 
-  if (action === "ca-key-problem") {
+  if (action === "restart-listener") {
     if (hasRelay) {
       return surface === "phone"
-        ? "Home Wi-Fi pairing isn't available right now. On your PC: restore ca.key from a backup, or run `vs tls renew` (phones will need to pair again). Use the relay link below for now."
-        : "Home Wi-Fi pairing isn't available right now. Restore ca.key from a backup, or run `vs tls renew` on this PC (phones will need to pair again). Use the relay link below for now.";
+        ? `Direct pairing is waiting for a restart. On your PC, restart VibeSquad, then tap ${btn} here. Use the relay link below for now.`
+        : "Restart VibeSquad on this PC to start direct pairing again. Use the relay link below for now.";
     }
     return surface === "phone"
-      ? "Home Wi-Fi pairing isn't available right now. On your PC: restore ca.key from a backup, or run `vs tls renew` (phones will need to pair again)."
-      : "Home Wi-Fi pairing isn't available right now. Restore ca.key from a backup, or run `vs tls renew` on this PC (phones will need to pair again).";
+      ? `Direct pairing is waiting for a restart. On your PC, restart VibeSquad, then tap ${btn} here.`
+      : "Restart VibeSquad on this PC to start direct pairing again, then reopen this window.";
+  }
+
+  if (action === "ca-key-problem") {
+    const scope = directRefused ? "can't pair directly" : "can't pair over home Wi-Fi";
+    const relay = hasRelay ? " Use the relay link below for now." : "";
+    return surface === "phone"
+      ? `Your PC's phone security key is damaged, so new phones ${scope}. On your PC, run \`vs tls renew\`, restart VibeSquad, then pair your phones again. If you have a backup of ca.key, restore it instead and restart VibeSquad (your phones may stay paired).${relay}`
+      : `This PC's phone security key is damaged, so new phones ${scope}. Run \`vs tls renew\` on this PC, restart VibeSquad, then pair your phones again. If you have a backup of ca.key, restore it instead and restart VibeSquad (your phones may stay paired).${relay}`;
   }
 
   if (action === "unverified") {

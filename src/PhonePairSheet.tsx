@@ -35,6 +35,7 @@ type PairStart = {
   lanCertOldIp?: string | null;
   lanCertAction?: LanCertAction | null;
   lanCertNextStep?: string | null;
+  lanCertDirectRefused?: boolean | null;
   lanPairUrl?: string | null;
   qrSvg: string | null;
   qrSvgIp?: string | null;
@@ -54,7 +55,7 @@ export function PhonePairSheet() {
   const [pair, setPair] = useState<PairStart | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const [lanNotice, setLanNotice] = useState<{ lanCertAction: LanCertAction | null; lanCertNextStep: string | null; hasMeshnet: boolean; hasRelay: boolean } | null>(null);
+  const [lanNotice, setLanNotice] = useState<{ lanCertAction: LanCertAction | null; lanCertNextStep: string | null; directRefused?: boolean; hasMeshnet: boolean; hasRelay: boolean } | null>(null);
   const [devices, setDevices] = useState<PhoneDevice[]>([]);
   const [pending, setPending] = useState<PendingPair[]>([]);
   const [confirm, setConfirm] = useState<string | null>(null);
@@ -151,6 +152,7 @@ export function PhonePairSheet() {
           setLanNotice({
             lanCertAction: data.lanCertAction ?? null,
             lanCertNextStep: data.lanCertNextStep ?? null,
+            directRefused: Boolean(data.lanCertDirectRefused),
             hasMeshnet: Boolean((data.meshnetIp ?? "").trim()),
             hasRelay: false,
           });
@@ -164,6 +166,7 @@ export function PhonePairSheet() {
         setLanNotice({
           lanCertAction: data.lanCertAction ?? null,
           lanCertNextStep: data.lanCertNextStep ?? null,
+          directRefused: Boolean(data.lanCertDirectRefused),
           hasMeshnet: Boolean((data.meshnetIp ?? "").trim()),
           hasRelay: Boolean(data.relay?.link),
         });
