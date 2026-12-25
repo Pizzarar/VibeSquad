@@ -458,6 +458,7 @@ export function parseArgs(argv) {
     "all",
     "restart",
     "keepDevices",
+    "yes",
     "sizes",
     "keeps",
     "here",
@@ -886,6 +887,7 @@ Usage:
   vs pair [--role <owner|bug-tester>] [--team <id[,id]>] [--json]   mint a pairing code on the running local server (headless/SSH): prints the link, 6-digit code, CA fingerprint and an ASCII QR; --role bug-tester --team <squad> mints a scoped alpha-tester invite (Log Bug + Bug Desk chat only)
   vs devices list [--json] | vs devices revoke <id|--all>   paired devices in ~/.vibesquad/devices.json; revoke drops the token (lost phone)
   vs host-key show [--json] | vs host-key rotate [--keep-devices]   E5 relay host key (~/.vibesquad/host-keypair.json): show id + fingerprint; rotate replaces it (relay clients need a new link) and revokes every paired device unless --keep-devices
+  vs tls show [--json] | vs tls renew [--yes]   local TLS CA (~/.vibesquad/tls/ca.crt): show fingerprint, constraints, stored vs live addresses; renew replaces it for current addresses (paired phones must pair again; restart required)
 
 Types: ${LOG_TYPES.join(", ")} (text 1..${MAX_TEXT} chars)
 
@@ -3355,6 +3357,87 @@ async function commandHostKey(flags) {
   throw new Error(HOST_KEY_USAGE);
 }
 
+// vs tls — owner-only inspection and explicit renewal of ~/.vibesquad/tls/{ca,server}.{crt,key} (idea-3775).
+// Never prints key material.
+const TLS_USAGE = "usage: vs tls show [--json] | vs tls renew [--yes]";
+
+/** Pure formatter for `vs tls show|renew`; never includes private key material. */
+export function formatTlsInfo(info, { renewed = false } = {}) {
+  const fmt = (v) => (v ? String(v) : "-");
+  if (!info.exists) {
+    return `No TLS CA yet at ${info.caFile}. VibeSquad creates one when LAN/Meshnet is enabled, or run: vs tls renew\n`;
+  }
+  const lines = [];
+  if (renewed) {
+    lines.push("TLS CA renewed.");
+    lines.push("Every phone paired over Meshnet or home Wi-Fi must pair again (vs pair).");
+    lines.push("Restart VibeSquad so listeners pick up the new certificate.");
+  }
+  lines.push(`CA fingerprint: ${info.fingerprint?.full ?? "(unreadable)"}`);
+  lines.push(`Short:          ${info.fingerprint?.short ?? "(unreadable)"}`);
+  lines.push(`Status:         ${info.drift?.length ? info.drift.join(", ") : "ok"}`);
+  lines.push(`Stored (${info.metaStatus}): host=${fmt(info.stored?.host)} ip=${fmt(info.stored?.ip)} lanIp=${fmt(info.stored?.lanIp)} v=${info.stored?.v ?? "-"}`);
+  lines.push(`Live now:       host=${fmt(info.live?.host)} ip=${fmt(info.live?.ip)} lanIp=${fmt(info.live?.lanIp)}`);
+  if (info.constraints) {
+    const entries = [...info.constraints.dns.map((d) => `DNS:${d}`), ...info.constraints.ips.map((i) => `IP:${i}/32`)];
+    lines.push(`Constraints:    ${entries.join(", ")}`);
+  }
+  if (info.validTo) lines.push(`Valid until:    ${info.validTo}`);
+  if (info.leaf?.san) lines.push(`Leaf SAN:       ${info.leaf.san}`);
+  lines.push(`File:           ${info.caFile}`);
+  return lines.join("\n") + "\n";
+}
+
+async function commandTls(flags) {
+  const sub = String(flags._.shift() ?? "");
+  if (flags._.length) throw new Error(TLS_USAGE);
+  const auth = await import("../server/auth.mjs");
+  if (sub === "show" || sub === "") {
+    const info = auth.inspectTls();
+    process.stdout.write(flags.json ? JSON.stringify(info, null, 2) + "\n" : formatTlsInfo(info));
+    return 0;
+  }
+  if (sub === "renew") {
+    const before = auth.inspectTls();
+    const { host, ip, lanIp } = before.live;
+    if (!ip && !lanIp) {
+      throw new Error("Cannot replace the phone security certificate right now: no Meshnet or home-network address was detected. Connect to Meshnet or Wi-Fi and try again.");
+    }
+    const fmt = (v) => (v ? String(v) : "-");
+    process.stderr.write(
+      [
+        "WARNING: Renewing the TLS CA replaces ca.crt and ca.key.",
+        "Every phone paired over Meshnet or home Wi-Fi must pair again (vs pair).",
+        "VibeSquad must be restarted after renewing so listeners serve the new certificate.",
+        `New addresses: host=${fmt(host)} ip=${fmt(ip)} lanIp=${fmt(lanIp)}`,
+        before.fingerprint?.short ? `Current CA:    ${before.fingerprint.short}` : "Current CA:    (none)",
+        "",
+      ].join("\n"),
+    );
+    if (!flags.yes) {
+      if (!process.stdin.isTTY) {
+        throw new Error("vs tls renew replaces the pinned CA and breaks paired phones; re-run interactively or pass --yes");
+      }
+      const { createInterface } = await import("node:readline/promises");
+      const rl = createInterface({ input: process.stdin, output: process.stderr });
+      let answer = "";
+      try {
+        answer = (await rl.question("Type 'yes' to renew the TLS CA: ")).trim().toLowerCase();
+      } finally {
+        rl.close();
+      }
+      if (answer !== "yes" && answer !== "y") {
+        process.stderr.write("Cancelled. Existing TLS CA was not changed.\n");
+        return 1;
+      }
+    }
+    const info = auth.renewTls();
+    process.stdout.write(formatTlsInfo(info, { renewed: true }));
+    return 0;
+  }
+  throw new Error(TLS_USAGE);
+}
+
 // ---------------------------------------------------------------------------
 // vs spec / vs task / vs cap — durable lane artifacts (docs/lanes/<lane>/)
 // ---------------------------------------------------------------------------
@@ -5570,6 +5653,7 @@ export const KNOWN_VERBS = [
   "story",
   "storybook",
   "open",
+  "tls",
   "help",
 ];
 
@@ -5990,11 +6074,12 @@ export function main(argv) {
     if (command === "mcp") return commandMcp(flags);
     if (command === "install-shim") return commandInstallShim(flags);
     // X1b: owner verbs present the local token to the server; they never run from an agent shell.
-    if (command === "open" || command === "pair" || command === "devices" || command === "host-key") assertOwnerShell(`vs ${command}`); // host-key: R2 L1
+    if (command === "open" || command === "pair" || command === "devices" || command === "host-key" || command === "tls") assertOwnerShell(`vs ${command}`); // host-key: R2 L1
     if (command === "open") return commandOpen(flags);
     if (command === "pair") return commandPair(flags);
     if (command === "devices") return commandDevices(flags);
     if (command === "host-key") return commandHostKey(flags);
+    if (command === "tls") return commandTls(flags);
     const hint = suggestVerb(command);
     const didYouMean = hint ? `, did you mean "${hint}"?` : ".";
     process.stderr.write(`Error: unknown verb "${command}"${didYouMean} Try "vs --help".\n`);
