@@ -52,7 +52,21 @@ func get_encounters() -> Array[Dictionary]:
 			"fixtures": {"coins": 10},
 			"covers": ["node:/root/Main/Coins", "dial-room:coin-reward-step"],
 		},
+		{
+			"id": "coin-view-five",
+			"label": "Coin counter · in-shell view (+5)",
+			"reach": {"view": "coins", "cheat": {"id": "add_coins", "args": [5]}, "seed": "sample-seed-42"},
+			"fixtures": {"coins": 5},
+			"covers": ["node:/root/Main/Coins"],
+		},
 	]
+
+
+func open_review_view(view: String) -> bool:
+	if view != "coins":
+		return false
+	coins = 0
+	return true
 
 
 func run_cheat(id: String, args: Array) -> Variant:
