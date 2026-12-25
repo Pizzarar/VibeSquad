@@ -1,4 +1,5 @@
 import { isViewAsleep } from "./boringFolders";
+import { navigateFromPhoneLayersToUrl } from "./phoneBack";
 import type { SchedulerStatus } from "./shellV2Logic";
 import type { FolderDef, TeamView } from "./teams";
 
@@ -58,7 +59,6 @@ export function jumpToAsk(askId?: string, onDecide?: () => void) {
   for (const key of ["team", "agent", "slot", "lane", "role", "tab", "room", "decisionProject"]) params.delete(key);
   params.set("view", "decisions");
   const search = params.toString();
-  window.history.pushState(null, "", `${window.location.pathname}${search ? `?${search}` : ""}${hash}`);
-  window.dispatchEvent(new PopStateEvent("popstate"));
+  navigateFromPhoneLayersToUrl(`${window.location.pathname}${search ? `?${search}` : ""}${hash}`);
 }
 

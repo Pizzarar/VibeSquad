@@ -19,6 +19,7 @@ import { openDecideAt } from "./decideLink";
 import { DEMO } from "./demoFlag";
 import { listUiPackScreens } from "./mockApi";
 import { openAgent } from "./panes";
+import { navigateFromPhoneLayersToUrl } from "./phoneBack";
 import { ProjectTabs } from "./ProjectTabs";
 import { useSkin } from "./useSkin";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
@@ -784,8 +785,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
         params.set("agent", agent);
       }
       const query = params.toString();
-      history.pushState(null, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
-      window.dispatchEvent(new PopStateEvent("popstate"));
+      navigateFromPhoneLayersToUrl(`${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
     };
     if (!inMockFrame) {
       if (target.kind === "station") pushUrl(undefined, `station:${target.stationId}`);

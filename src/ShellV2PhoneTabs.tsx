@@ -3,6 +3,7 @@ import { AskText, type DecisionItem } from "./BoringDecisionDesk";
 import { formatWaitingDuration, homeTryLabel } from "./homePortfolio";
 import { prepareMessage } from "./paseo";
 import { inkFor } from "./pixel";
+import { isPhoneBackPop } from "./phoneBack";
 import { fetchReturnDigest, type ReturnDigest, type ReturnPlayable, type ReturnProject } from "./returnDigest";
 import { railInitials } from "./shellV2RailInitials";
 import { buildKeepRef, keepTry, opensHere } from "./shellV2TryMonitorLogic";
@@ -501,7 +502,8 @@ export function ShellV2PhoneTry({
   }, [viewerOpen]);
 
   useEffect(() => {
-    const onPop = () => {
+    const onPop = (e: PopStateEvent) => {
+      if (isPhoneBackPop(e)) return;
       closingViewer.current = false;
       const viewerKey = typeof history !== "undefined" ? history.state?.phoneTryViewer : null;
       if (!inFlight.current) {

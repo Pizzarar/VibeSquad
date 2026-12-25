@@ -44,7 +44,7 @@ import type { Pin } from "./pins";
 import { overlordProfile, skyZonesFor } from "./skyZonesLogic";
 import { openStorybook, useStorybookMissing } from "./StorybookView";
 import { openPhoneUsage } from "./phoneUsageStore";
-import { armPhoneLayerReplace, navigateFromPhoneLayers, usePhoneBackLayer, withoutPhoneLayers } from "./phoneBack";
+import { armPhoneLayerReplace, isPhoneBackPop, navigateFromPhoneLayers, usePhoneBackLayer, withoutPhoneLayers } from "./phoneBack";
 import { CrunchToggle } from "./CrunchToggle";
 import { PhoneUsageView } from "./PhoneUsageView";
 import { orderViews } from "./projectOrder";
@@ -506,7 +506,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   // Keep phone worker chat in sync with browser Back/Forward.
   useEffect(() => {
     if (!shellV2) return;
-    const onPop = () => {
+    const onPop = (e: PopStateEvent) => {
+      if (isPhoneBackPop(e)) return;
       const params = new URLSearchParams(location.search);
       const nextAgent = params.get("agent")?.trim() || null;
       const nextTeam = params.get("team")?.trim() || null;
