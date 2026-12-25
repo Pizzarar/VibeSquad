@@ -14,20 +14,23 @@
 // without writing the store.
 // A corrupt store file throws TIMELINE_PROMISES_CORRUPT (status 500), never an empty list, and is never overwritten.
 
-import { lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { normalizeFeatureText, resolveCanonicalFeature } from "./feature-aliases.mjs";
 import { withFileLockSync } from "./file-lock.mjs";
-import { gitExecOffLoop } from "./git-spawn.mjs";
+import { execOffLoop, gitExecOffLoop } from "./git-spawn.mjs";
 import { isLiveAgent } from "./identity.mjs";
 import { RUNNING } from "./restart-request.mjs";
-import { readRefSha } from "./stale-runtime.mjs";
+import { gitCommonDirOf, readRefSha } from "./stale-runtime.mjs";
 
 export const TIMELINE_PROMISES_PATH = "/__vibesquad/timeline-promises";
 export const TIMELINE_PROMISES_DIR = "timeline-promises";
 export const PROMISE_PIECE_TRAILER = "Promise-Piece";
+export const GIT_FETCH_MIN_INTERVAL_MS = 5 * 60_000;
+export const GIT_FETCH_TIMEOUT_MS = 20_000;
+export const GIT_STALE_AFTER_MS = 10 * 60_000;
 const GIT_ERROR_RETRY_MS = 30_000;
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
@@ -419,6 +422,129 @@ async function defaultGit(repoDir, args) {
   return r.ok ? r.out : null;
 }
 
+async function defaultFetch(repoDir, { timeoutMs = GIT_FETCH_TIMEOUT_MS } = {}) {
+  const r = await execOffLoop(
+    "git",
+    ["--no-optional-locks", "fetch", "--quiet", "--no-tags", "origin", "+refs/heads/master:refs/remotes/origin/master"],
+    {
+      cwd: repoDir,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      timeoutMs,
+    },
+  );
+  return r.ok;
+}
+
+function resolveRepoGitDirs(repoDir) {
+  let gitDir = repoDir;
+  try {
+    const dotGit = path.join(repoDir, ".git");
+    const st = statSync(dotGit);
+    if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
+      if (!m) return null;
+      gitDir = path.resolve(repoDir, m[1].trim());
+    } else if (st.isDirectory()) {
+      gitDir = dotGit;
+    }
+  } catch {
+    // No .git entry: repoDir itself may be a git dir.
+  }
+  const commonDir = gitCommonDirOf(repoDir) || gitDir;
+  return { gitDir, commonDir };
+}
+
+function hasOriginRemote(repoDir) {
+  const dirs = resolveRepoGitDirs(repoDir);
+  if (!dirs) return false;
+  try {
+    const cfg = readFileSync(path.join(dirs.commonDir, "config"), "utf8");
+    return /^\s*\[remote\s+"origin"\]/m.test(cfg);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Best-effort timestamp (ms) of when `refs/remotes/origin/master` was last fetched or updated locally, spawn-free.
+ * Prefers a matching `FETCH_HEAD` entry (covers up-to-date fetches where the ref file mtime does not change),
+ * then falls back to the loose ref file mtime, then `packed-refs` mtime.
+ */
+export function readOriginRefFreshnessMs(repoDir, masterSha = null) {
+  const dirs = resolveRepoGitDirs(repoDir);
+  if (!dirs) return null;
+  let fetchHeadMs = null;
+  const wantPrefix = masterSha ? `${masterSha}\t` : null;
+  const seen = new Set();
+  for (const dir of [dirs.gitDir, dirs.commonDir]) {
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    try {
+      const fh = path.join(dir, "FETCH_HEAD");
+      const st = statSync(fh);
+      if (st.size <= 0) continue;
+      const lines = readFileSync(fh, "utf8").split(/\r?\n/);
+      const matched = wantPrefix
+        ? lines.some((l) => l.startsWith(wantPrefix) && /branch 'master' of /.test(l))
+        : lines.some((l) => /branch 'master' of /.test(l));
+      if (matched && (fetchHeadMs === null || st.mtimeMs > fetchHeadMs)) {
+        fetchHeadMs = st.mtimeMs;
+      }
+    } catch {
+      // missing or unreadable
+    }
+  }
+  if (fetchHeadMs !== null) return fetchHeadMs;
+  try {
+    return statSync(path.join(dirs.commonDir, "refs/remotes/origin/master")).mtimeMs;
+  } catch {
+    // may be packed
+  }
+  try {
+    const packedPath = path.join(dirs.commonDir, "packed-refs");
+    const packed = readFileSync(packedPath, "utf8");
+    if (packed.split("\n").some((l) => l.trim().split(/\s+/)[1] === "refs/remotes/origin/master")) {
+      return statSync(packedPath).mtimeMs;
+    }
+  } catch {
+    // unreadable
+  }
+  return null;
+}
+
+function cachedLastChangeMap(entry) {
+  const out = new Map();
+  let oldestAt = null;
+  if (!entry?.lastChangeByPaths) return { map: out, oldestAt };
+  for (const [k, v] of entry.lastChangeByPaths) {
+    if (!v?.value) continue;
+    out.set(k, v.value);
+    if (typeof v.at === "number" && (oldestAt === null || v.at < oldestAt)) oldestAt = v.at;
+  }
+  return { map: out, oldestAt };
+}
+
+function startBackgroundOriginFetch(entry, repoDir, { fetchFn, currentTime, fetchTimeoutMs, now }) {
+  entry.lastFetchAttemptAt = currentTime;
+  const run = Promise.resolve()
+    .then(() => fetchFn(repoDir, { timeoutMs: fetchTimeoutMs }))
+    .then((ok) => {
+      if (ok) {
+        entry.lastFetchOkAt = now();
+        entry.fetchFailed = false;
+      } else {
+        entry.fetchFailed = true;
+      }
+    })
+    .catch(() => {
+      entry.fetchFailed = true;
+    })
+    .finally(() => {
+      if (entry.fetchInFlight === run) entry.fetchInFlight = null;
+    });
+  entry.fetchInFlight = run;
+}
+
 function parsePieceRefStrict(raw) {
   const parts = String(raw ?? "").trim().split("/");
   if (parts.length !== 3 || parts.some((p) => !isValidPromiseItemId(p))) return null;
@@ -465,27 +591,88 @@ function parseLastChangeOutput(stdout) {
 }
 
 /**
- * Load cached `lastChange` and `Promise-Piece` merge trailer info from local `origin/master` (no network fetch).
+ * Load cached `lastChange` and `Promise-Piece` merge trailer info from local `origin/master`.
  * Cache is keyed by the spawn-free `readRefSha(repoDir, "refs/remotes/origin/master")`.
- * On any git failure, omits `lastChange` / merge ticks and keeps answering.
+ * On git failure, keeps the last good merge ticks and lastChange values and marks `gitStatus` as stale.
+ * When `backgroundFetch` is enabled (or `fetchFn` is provided), triggers a non-blocking, rate-limited,
+ * single-flight background fetch of `refs/remotes/origin/master` only when callers read this endpoint.
+ * Never touches the working tree or local branches.
  */
-export async function loadPromiseGitInfo(repoDir, promises, { gitFn = defaultGit, gitCache = sharedGitCache, now = () => Date.now() } = {}) {
-  const empty = { lastChangeByPathKey: new Map(), mergeTicks: new Map() };
+export async function loadPromiseGitInfo(
+  repoDir,
+  promises,
+  {
+    gitFn = defaultGit,
+    gitCache = sharedGitCache,
+    now = () => Date.now(),
+    fetchFn = null,
+    backgroundFetch = false,
+    fetchIntervalMs = GIT_FETCH_MIN_INTERVAL_MS,
+    fetchTimeoutMs = GIT_FETCH_TIMEOUT_MS,
+    staleAfterMs = GIT_STALE_AFTER_MS,
+    readRefShaFn = readRefSha,
+    readRefFreshnessMsFn = readOriginRefFreshnessMs,
+    hasOriginRemoteFn = hasOriginRemote,
+  } = {},
+) {
+  const empty = { lastChangeByPathKey: new Map(), mergeTicks: new Map(), gitStatus: null };
   if (!repoDir || typeof repoDir !== "string") return empty;
-  const masterSha = readRefSha(repoDir, "refs/remotes/origin/master");
-  if (!masterSha) return empty;
-
   const repoKey = path.resolve(repoDir);
   const currentTime = now();
+  const masterSha = readRefShaFn(repoDir, "refs/remotes/origin/master");
+
   let entry = gitCache.get(repoKey);
-  if (!entry || entry.masterSha !== masterSha) {
+  if (!masterSha) {
+    if (!entry || (!entry.lastGoodMergeTicks && !entry.lastChangeByPaths?.size)) {
+      return empty;
+    }
+    const { map, oldestAt } = cachedLastChangeMap(entry);
+    const asOfMs = entry.lastGoodMergeTicksAt ?? oldestAt ?? (entry.lastFetchOkAt || null);
+    return {
+      lastChangeByPathKey: map,
+      mergeTicks: entry.lastGoodMergeTicks ?? new Map(),
+      gitStatus: {
+        stale: true,
+        asOf: asOfMs !== null ? new Date(asOfMs).toISOString() : null,
+        reason: "git-failed",
+      },
+    };
+  }
+
+  if (!entry) {
     entry = {
       masterSha,
       mergeTicks: null,
       mergeTicksRetryAfter: 0,
+      mergeTicksFailed: false,
+      lastGoodMergeTicks: null,
+      lastGoodMergeTicksAt: null,
       lastChangeByPaths: new Map(),
+      lastFetchAttemptAt: null,
+      lastFetchOkAt: 0,
+      fetchFailed: false,
+      fetchInFlight: null,
     };
     gitCache.set(repoKey, entry);
+  } else if (entry.masterSha !== masterSha) {
+    entry.masterSha = masterSha;
+    entry.mergeTicks = null;
+    entry.mergeTicksRetryAfter = 0;
+    entry.mergeTicksFailed = false;
+  }
+
+  const effectiveFetchFn = fetchFn ?? (backgroundFetch && gitFn === defaultGit ? defaultFetch : null);
+  const shouldAttemptFetch = effectiveFetchFn
+    && !entry.fetchInFlight
+    && (entry.lastFetchAttemptAt === null || currentTime - entry.lastFetchAttemptAt >= fetchIntervalMs)
+    && (Boolean(fetchFn) || hasOriginRemoteFn(repoDir));
+  if (shouldAttemptFetch) {
+    startBackgroundOriginFetch(entry, repoDir, {
+      fetchFn: effectiveFetchFn,
+      currentTime,
+      fetchTimeoutMs,
+      now,
+    });
   }
 
   if (entry.mergeTicks === null && currentTime >= entry.mergeTicksRetryAfter) {
@@ -496,17 +683,25 @@ export async function loadPromiseGitInfo(repoDir, promises, { gitFn = defaultGit
         masterSha,
       ]);
       if (typeof out === "string") {
-        entry.mergeTicks = parsePromisePieceTrailers(out);
+        const parsed = parsePromisePieceTrailers(out);
+        entry.mergeTicks = parsed;
+        entry.lastGoodMergeTicks = parsed;
+        entry.lastGoodMergeTicksAt = currentTime;
+        entry.mergeTicksFailed = false;
         entry.mergeTicksRetryAfter = 0;
       } else {
+        entry.mergeTicksFailed = true;
         entry.mergeTicksRetryAfter = currentTime + GIT_ERROR_RETRY_MS;
       }
     } catch {
+      entry.mergeTicksFailed = true;
       entry.mergeTicksRetryAfter = currentTime + GIT_ERROR_RETRY_MS;
     }
   }
 
   const lastChangeByPathKey = new Map();
+  let lastChangeFailed = false;
+  let oldestFailureAsOfMs = null;
   const seenKeys = new Set();
   const needed = [];
   for (const promise of promises ?? []) {
@@ -522,8 +717,15 @@ export async function loadPromiseGitInfo(repoDir, promises, { gitFn = defaultGit
 
   await Promise.all(needed.map(async ({ key, paths }) => {
     const cached = entry.lastChangeByPaths.get(key);
-    if (cached && (!cached.retryAfter || currentTime < cached.retryAfter)) {
-      if (cached.value) lastChangeByPathKey.set(key, cached.value);
+    const needsFetch = !cached || cached.sha !== masterSha || cached.failed;
+    if (!needsFetch || (cached?.retryAfter && currentTime < cached.retryAfter)) {
+      if (cached?.value) lastChangeByPathKey.set(key, cached.value);
+      if (cached?.failed) {
+        lastChangeFailed = true;
+        if (typeof cached.at === "number" && (oldestFailureAsOfMs === null || cached.at < oldestFailureAsOfMs)) {
+          oldestFailureAsOfMs = cached.at;
+        }
+      }
       return;
     }
     try {
@@ -535,19 +737,72 @@ export async function loadPromiseGitInfo(repoDir, promises, { gitFn = defaultGit
       ]);
       if (typeof out === "string") {
         const parsed = parseLastChangeOutput(out);
-        entry.lastChangeByPaths.set(key, { value: parsed, retryAfter: 0 });
+        entry.lastChangeByPaths.set(key, { sha: masterSha, value: parsed, at: currentTime, retryAfter: 0, failed: false });
         if (parsed) lastChangeByPathKey.set(key, parsed);
       } else {
-        entry.lastChangeByPaths.set(key, { value: null, retryAfter: currentTime + GIT_ERROR_RETRY_MS });
+        const prev = cached ?? null;
+        entry.lastChangeByPaths.set(key, {
+          sha: prev?.sha ?? null,
+          value: prev?.value ?? null,
+          at: prev?.at ?? null,
+          retryAfter: currentTime + GIT_ERROR_RETRY_MS,
+          failed: true,
+        });
+        if (prev?.value) lastChangeByPathKey.set(key, prev.value);
+        lastChangeFailed = true;
+        if (typeof prev?.at === "number" && (oldestFailureAsOfMs === null || prev.at < oldestFailureAsOfMs)) {
+          oldestFailureAsOfMs = prev.at;
+        }
       }
     } catch {
-      entry.lastChangeByPaths.set(key, { value: null, retryAfter: currentTime + GIT_ERROR_RETRY_MS });
+      const prev = cached ?? null;
+      entry.lastChangeByPaths.set(key, {
+        sha: prev?.sha ?? null,
+        value: prev?.value ?? null,
+        at: prev?.at ?? null,
+        retryAfter: currentTime + GIT_ERROR_RETRY_MS,
+        failed: true,
+      });
+      if (prev?.value) lastChangeByPathKey.set(key, prev.value);
+      lastChangeFailed = true;
+      if (typeof prev?.at === "number" && (oldestFailureAsOfMs === null || prev.at < oldestFailureAsOfMs)) {
+        oldestFailureAsOfMs = prev.at;
+      }
     }
   }));
 
+  const diskFreshnessMs = readRefFreshnessMsFn(repoDir, masterSha);
+  if (entry.fetchFailed && diskFreshnessMs !== null && entry.lastFetchAttemptAt !== null && diskFreshnessMs > entry.lastFetchAttemptAt) {
+    entry.fetchFailed = false;
+  }
+  const refFreshnessMs = Math.max(entry.lastFetchOkAt || 0, diskFreshnessMs || 0) || null;
+  const logFailed = entry.mergeTicksFailed || lastChangeFailed;
+  const isRefOld = staleAfterMs > 0 && (refFreshnessMs === null || currentTime - refFreshnessMs > staleAfterMs);
+  let gitStatus = null;
+  if (logFailed) {
+    const asOfMs = [
+      entry.mergeTicksFailed ? entry.lastGoodMergeTicksAt : null,
+      lastChangeFailed ? oldestFailureAsOfMs : null,
+      refFreshnessMs,
+    ].filter((v) => typeof v === "number");
+    const chosenMs = asOfMs.length ? Math.min(...asOfMs) : null;
+    gitStatus = {
+      stale: true,
+      asOf: chosenMs !== null ? new Date(chosenMs).toISOString() : null,
+      reason: "git-failed",
+    };
+  } else if (entry.fetchFailed || isRefOld) {
+    gitStatus = {
+      stale: true,
+      asOf: refFreshnessMs !== null ? new Date(refFreshnessMs).toISOString() : null,
+      reason: entry.fetchFailed ? "fetch-failed" : "stale",
+    };
+  }
+
   return {
     lastChangeByPathKey,
-    mergeTicks: entry.mergeTicks ?? new Map(),
+    mergeTicks: entry.mergeTicks ?? entry.lastGoodMergeTicks ?? new Map(),
+    gitStatus,
   };
 }
 
@@ -629,20 +884,54 @@ export function listTimelinePromises(teamId, { agents = [], gitInfo = null, ...o
     .map(({ p }) => projectTimelinePromise(p, teamId, agents, workingIndex, gitInfo));
 }
 
-export async function listTimelinePromisesWithGit(teamId, { agents = [], repoDir = null, gitFn, gitCache, now, ...opts } = {}) {
+export async function listTimelinePromisesWithGitStatus(
+  teamId,
+  {
+    agents = [],
+    repoDir = null,
+    gitFn,
+    gitCache,
+    now,
+    fetchFn,
+    backgroundFetch,
+    fetchIntervalMs,
+    fetchTimeoutMs,
+    staleAfterMs,
+    readRefShaFn,
+    readRefFreshnessMsFn,
+    hasOriginRemoteFn,
+    ...opts
+  } = {},
+) {
   const { promises } = readTimelinePromisesStore(teamId, opts);
   const gitInfo = repoDir
     ? await loadPromiseGitInfo(repoDir, promises, {
       ...(gitFn ? { gitFn } : {}),
       ...(gitCache ? { gitCache } : {}),
       ...(now ? { now } : {}),
+      ...(fetchFn ? { fetchFn } : {}),
+      ...(backgroundFetch !== undefined ? { backgroundFetch } : {}),
+      ...(fetchIntervalMs !== undefined ? { fetchIntervalMs } : {}),
+      ...(fetchTimeoutMs !== undefined ? { fetchTimeoutMs } : {}),
+      ...(staleAfterMs !== undefined ? { staleAfterMs } : {}),
+      ...(readRefShaFn ? { readRefShaFn } : {}),
+      ...(readRefFreshnessMsFn ? { readRefFreshnessMsFn } : {}),
+      ...(hasOriginRemoteFn ? { hasOriginRemoteFn } : {}),
     })
     : null;
   const workingIndex = buildWorkingAgentsIndex(agents, teamId);
-  return promises
+  const projected = promises
     .map((p, idx) => ({ p, idx }))
     .sort((a, b) => (a.p.order - b.p.order) || (a.idx - b.idx))
     .map(({ p }) => projectTimelinePromise(p, teamId, agents, workingIndex, gitInfo));
+  return {
+    promises: projected,
+    gitStatus: gitInfo?.gitStatus ?? null,
+  };
+}
+
+export async function listTimelinePromisesWithGit(teamId, opts = {}) {
+  return (await listTimelinePromisesWithGitStatus(teamId, opts)).promises;
 }
 
 /**

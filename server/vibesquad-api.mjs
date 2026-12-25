@@ -43,7 +43,7 @@ import { prepareQuietHoursExemption } from "./quiet-hours.mjs";
 import { withKeepBuildingTeam, foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsRegistry, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateLeadTurnHandoff, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
-import { TIMELINE_PROMISES_PATH, isValidTeamId, listTimelinePromisesWithGit } from "./timeline-promises.mjs";
+import { TIMELINE_PROMISES_PATH, isValidTeamId, listTimelinePromisesWithGitStatus } from "./timeline-promises.mjs";
 import { resolveScope as resolveTimelineScope } from "./timeline-history.mjs";
 import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
@@ -2566,16 +2566,22 @@ async function handleTimelinePromises(req, res, caller, rootDir, opts) {
       repoDir: opts.repoDir,
       teamsConfig,
     });
-    const promises = await listTimelinePromisesWithGit(team, {
+    const { promises, gitStatus } = await listTimelinePromisesWithGitStatus(team, {
       homeDir: opts.homeDir,
       agents,
       repoDir: scope?.repoDir ?? null,
+      backgroundFetch: true,
       ...(opts.gitFn ? { gitFn: opts.gitFn } : {}),
       ...(opts.gitCache ? { gitCache: opts.gitCache } : {}),
+      ...(opts.gitFetchFn ? { fetchFn: opts.gitFetchFn } : {}),
+      ...(opts.gitNow ? { now: opts.gitNow } : {}),
+      ...(opts.gitStaleAfterMs !== undefined ? { staleAfterMs: opts.gitStaleAfterMs } : {}),
+      ...(opts.gitFetchIntervalMs !== undefined ? { fetchIntervalMs: opts.gitFetchIntervalMs } : {}),
     });
     return sendFor(req, res, 200, {
       promises,
       ...(workingUnavailable ? { workingUnavailable: true } : {}),
+      ...(gitStatus ? { gitStatus } : {}),
     }, rootDir);
   } catch (error) {
     if (error?.code === "TIMELINE_PROMISES_CORRUPT") {

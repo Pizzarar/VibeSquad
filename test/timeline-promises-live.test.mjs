@@ -14,12 +14,17 @@ import { getLocalToken } from "../server/auth.mjs";
 import { localTokenPath } from "../server/local-token.mjs";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import {
+  GIT_FETCH_MIN_INTERVAL_MS,
+  GIT_STALE_AFTER_MS,
   TIMELINE_PROMISES_PATH,
   createTimelinePromisesGitCache,
   importTimelinePromise,
   listTimelinePromises,
   listTimelinePromisesWithGit,
+  listTimelinePromisesWithGitStatus,
+  loadPromiseGitInfo,
   parsePromisePieceTrailers,
+  readOriginRefFreshnessMs,
   setTimelinePromisePartLinks,
   setTimelinePromisePiece,
   timelinePromisesFile,
@@ -803,4 +808,236 @@ test("re-import preserves manual reopen evidence (in-place and moved) against ol
   const storedC1 = merged2.promise.parts.find((p) => p.id === "alpha").pieces.find((pc) => pc.id === "c1");
   assert.equal(storedC1.done, true);
   assert.deepEqual(storedC1.evidence, { kind: "manual", at: "2026-12-23T09:00:00.000Z" });
+});
+
+test("idea-3723: git failure keeps last good mergeTicks and lastChange marked stale, including across SHA advance and null ref", async (t) => {
+  const repo = makeGitRepo(t);
+  const promises = [makePromise()];
+  const cache = createTimelinePromisesGitCache();
+  const sha1 = "a".repeat(40);
+  const sha2 = "b".repeat(40);
+  let refSha = sha1;
+  let clock = Date.parse("2026-12-25T05:00:00.000Z");
+  const initialMs = clock - 60_000;
+  let failGit = false;
+
+  const gitFn = async (_cwd, args) => {
+    if (failGit) return null;
+    if (args.includes("--merges")) {
+      return `\x1e${sha1}\x1f2026-12-25T04:50:00Z\x1fdemo/beta/b1\x1f`;
+    }
+    if (args.some((a) => a.includes("src/alpha.ts"))) {
+      return `${sha1}\x002026-12-25T04:55:00Z\x00Merge alpha: good\n`;
+    }
+    return "";
+  };
+
+  // Initial good read -> fresh (gitStatus is null).
+  const first = await loadPromiseGitInfo(repo, promises, {
+    gitFn,
+    gitCache: cache,
+    now: () => clock,
+    readRefShaFn: () => refSha,
+    readRefFreshnessMsFn: () => initialMs,
+    hasOriginRemoteFn: () => false,
+  });
+  assert.equal(first.gitStatus, null);
+  assert.equal(first.mergeTicks.get("demo/beta/b1")?.commit, sha1);
+  assert.equal(first.lastChangeByPathKey.get("src/alpha.ts")?.commit, sha1);
+
+  // Advance origin/master to sha2, then fail git -> must keep sha1 evidence and mark stale!
+  const goodAtIso = new Date(clock).toISOString();
+  clock += 10_000;
+  refSha = sha2;
+  failGit = true;
+  const failed = await loadPromiseGitInfo(repo, promises, {
+    gitFn,
+    gitCache: cache,
+    now: () => clock,
+    readRefShaFn: () => refSha,
+    readRefFreshnessMsFn: () => clock - 1_000,
+    hasOriginRemoteFn: () => false,
+  });
+  assert.equal(failed.mergeTicks.get("demo/beta/b1")?.commit, sha1, "must keep last good mergeTicks on git failure");
+  assert.equal(failed.lastChangeByPathKey.get("src/alpha.ts")?.commit, sha1, "must keep last good lastChange on git failure");
+  assert.equal(failed.gitStatus?.stale, true);
+  assert.equal(failed.gitStatus?.reason, "git-failed");
+  assert.equal(failed.gitStatus?.asOf, goodAtIso);
+
+  // Even if readRefSha temporarily returns null, keep last good evidence marked git-failed!
+  refSha = null;
+  const nullRef = await loadPromiseGitInfo(repo, promises, {
+    gitFn,
+    gitCache: cache,
+    now: () => clock + 1_000,
+    readRefShaFn: () => refSha,
+    readRefFreshnessMsFn: () => clock,
+    hasOriginRemoteFn: () => false,
+  });
+  assert.equal(nullRef.mergeTicks.get("demo/beta/b1")?.commit, sha1);
+  assert.equal(nullRef.lastChangeByPathKey.get("src/alpha.ts")?.commit, sha1);
+  assert.equal(nullRef.gitStatus?.stale, true);
+  assert.equal(nullRef.gitStatus?.reason, "git-failed");
+  assert.equal(nullRef.gitStatus?.asOf, goodAtIso);
+
+  // After retry window passes and git recovers, stale flag clears.
+  refSha = sha2;
+  failGit = false;
+  clock += 31_000;
+  const recovered = await loadPromiseGitInfo(repo, promises, {
+    gitFn,
+    gitCache: cache,
+    now: () => clock,
+    readRefShaFn: () => refSha,
+    readRefFreshnessMsFn: () => clock - 1_000,
+    hasOriginRemoteFn: () => false,
+  });
+  assert.equal(recovered.gitStatus, null);
+  assert.equal(recovered.mergeTicks.get("demo/beta/b1")?.commit, sha1);
+});
+
+test("idea-3723: background fetch is non-blocking, single-flight, rate-limited, and marks stale/fetch-failed honestly", async (t) => {
+  const repo = makeGitRepo(t);
+  const promises = [makePromise()];
+  const cache = createTimelinePromisesGitCache();
+  const sha = "c".repeat(40);
+  let clock = Date.parse("2026-12-25T06:00:00.000Z");
+  const oldRefMs = clock - GIT_STALE_AFTER_MS - 60_000;
+  let fetchCalls = 0;
+  let resolveFetch;
+  let fetchResult = true;
+
+  const gitFn = async (_cwd, args) => {
+    if (args.includes("--merges")) return `\x1e${sha}\x1f2026-12-25T05:00:00Z\x1fdemo/beta/b1\x1f`;
+    return "";
+  };
+  const fetchFn = () => {
+    fetchCalls++;
+    return new Promise((res) => { resolveFetch = res; });
+  };
+
+  // First read starts background fetch without blocking and reports stale ref immediately.
+  const opts = {
+    gitFn,
+    gitCache: cache,
+    now: () => clock,
+    fetchFn,
+    readRefShaFn: () => sha,
+    readRefFreshnessMsFn: () => oldRefMs,
+    hasOriginRemoteFn: () => true,
+  };
+  const r1 = await loadPromiseGitInfo(repo, promises, opts);
+  assert.equal(fetchCalls, 1);
+  assert.equal(r1.gitStatus?.stale, true);
+  assert.equal(r1.gitStatus?.reason, "stale");
+  assert.equal(r1.gitStatus?.asOf, new Date(oldRefMs).toISOString());
+
+  // Concurrent second read while fetch is in flight does NOT start a second fetch.
+  await loadPromiseGitInfo(repo, promises, opts);
+  assert.equal(fetchCalls, 1);
+
+  // Resolve fetch ok -> next read is fresh even though origin/master SHA and oldRefMs didn't move.
+  resolveFetch(fetchResult);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const r2 = await loadPromiseGitInfo(repo, promises, { ...opts, now: () => clock + 1_000 });
+  assert.equal(fetchCalls, 1, "rate-limited within GIT_FETCH_MIN_INTERVAL_MS");
+  assert.equal(r2.gitStatus, null, "successful fetch keeps status fresh");
+
+  // After interval elapses, next view triggers a fetch; if it fails, mark fetch-failed with last good asOf.
+  const lastOkIso = new Date(clock).toISOString();
+  clock += GIT_FETCH_MIN_INTERVAL_MS + 1;
+  fetchResult = false;
+  const r3 = await loadPromiseGitInfo(repo, promises, opts);
+  assert.equal(fetchCalls, 2);
+  assert.equal(r3.gitStatus, null, "still within GIT_STALE_AFTER_MS while fetch is in flight");
+  resolveFetch(fetchResult);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const r4 = await loadPromiseGitInfo(repo, promises, { ...opts, now: () => clock + 1_000 });
+  assert.equal(r4.gitStatus?.stale, true);
+  assert.equal(r4.gitStatus?.reason, "fetch-failed");
+  assert.equal(r4.gitStatus?.asOf, lastOkIso);
+});
+
+test("idea-3723: API omits gitStatus when fresh and sends it when stale; default fetch leaves working tree untouched", async (t) => {
+  const home = makeHome(t);
+  const root = mkdtempSync(path.join(process.env.TMPDIR || tmpdir(), "tlp-remote-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bare = path.join(root, "origin.git");
+  const work = path.join(root, "work");
+  const other = path.join(root, "other");
+  mkdirSync(bare, { recursive: true });
+  execFileSync("git", ["init", "--bare", "-b", "master", bare], { stdio: "ignore" });
+  execFileSync("git", ["clone", bare, work], { stdio: "ignore" });
+  execFileSync("git", ["-C", work, "config", "user.email", "t@example.com"]);
+  execFileSync("git", ["-C", work, "config", "user.name", "Test"]);
+  writeFileSync(path.join(work, "src.txt"), "v1\n");
+  execFileSync("git", ["-C", work, "add", "."]);
+  execFileSync("git", ["-C", work, "commit", "-m", "init"], { stdio: "ignore" });
+  execFileSync("git", ["-C", work, "push", "-u", "origin", "master"], { stdio: "ignore" });
+  const initialLocalSha = execFileSync("git", ["-C", work, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  // Dirty working tree file in work must stay untouched by background fetch.
+  writeFileSync(path.join(work, "src.txt"), "dirty\n");
+
+  // Push a new commit from another clone to origin/master.
+  execFileSync("git", ["clone", bare, other], { stdio: "ignore" });
+  execFileSync("git", ["-C", other, "config", "user.email", "t@example.com"]);
+  execFileSync("git", ["-C", other, "config", "user.name", "Test"]);
+  writeFileSync(path.join(other, "src.txt"), "v2\n");
+  execFileSync("git", ["-C", other, "add", "."]);
+  execFileSync("git", ["-C", other, "commit", "-m", "remote-v2"], { stdio: "ignore" });
+  execFileSync("git", ["-C", other, "push", "origin", "master"], { stdio: "ignore" });
+  const remoteSha = execFileSync("git", ["-C", other, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+  importTimelinePromise("vibesquad", makePromise(), { homeDir: home });
+  const cache = createTimelinePromisesGitCache();
+  const res = await listTimelinePromisesWithGitStatus("vibesquad", {
+    homeDir: home,
+    repoDir: work,
+    gitCache: cache,
+    backgroundFetch: true,
+    staleAfterMs: GIT_STALE_AFTER_MS,
+  });
+  assert.equal(res.gitStatus, null, "fresh ref omits gitStatus");
+  const entry = cache.get(path.resolve(work));
+  assert.ok(entry?.fetchInFlight, "background fetch started for repo with origin remote");
+  await entry.fetchInFlight;
+
+  const updatedOriginSha = execFileSync("git", ["-C", work, "rev-parse", "refs/remotes/origin/master"], { encoding: "utf8" }).trim();
+  const localShaAfter = execFileSync("git", ["-C", work, "rev-parse", "refs/heads/master"], { encoding: "utf8" }).trim();
+  assert.equal(updatedOriginSha, remoteSha, "origin/master moved to remote tip");
+  assert.equal(localShaAfter, initialLocalSha, "local master branch must not move");
+  assert.equal(readFileSync(path.join(work, "src.txt"), "utf8"), "dirty\n", "working tree must not be touched");
+  assert.ok(readOriginRefFreshnessMs(work, remoteSha) !== null, "FETCH_HEAD records origin/master freshness");
+
+  // HTTP endpoint omits gitStatus when fresh and includes gitStatus when stale.
+  let clock = Date.now();
+  const api = createVibesquadMiddleware(work, {
+    homeDir: home,
+    repoDir: work,
+    gitCache: cache,
+    gitNow: () => clock,
+    gitStaleAfterMs: GIT_STALE_AFTER_MS,
+    backend: { listAgents: async () => [] },
+  });
+  const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { "x-vibesquad-token": getLocalToken() };
+
+  const freshRes = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, { headers });
+  assert.equal(freshRes.status, 200);
+  const freshBody = await freshRes.json();
+  assert.equal("gitStatus" in freshBody, false, "HTTP response omits gitStatus when fresh");
+
+  clock += GIT_STALE_AFTER_MS + 60_000;
+  const staleRes = await fetch(`${base}${TIMELINE_PROMISES_PATH}?team=vibesquad`, { headers });
+  assert.equal(staleRes.status, 200);
+  const staleBody = await staleRes.json();
+  assert.equal(staleBody.gitStatus?.stale, true, "HTTP response includes gitStatus when stale");
+  assert.equal(typeof staleBody.gitStatus?.asOf, "string");
+  if (entry.fetchInFlight) await entry.fetchInFlight;
 });

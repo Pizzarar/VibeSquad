@@ -2226,6 +2226,93 @@ test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts
       assert.deepEqual(unreachable, [], `1280x620 with Other promises: unreachable parts: ${unreachable.join(", ")}`);
       await context.close();
     }
+
+    // (b3) Fresh 1280x620 with stale gitStatus ("Changes as of ... ET"): notice visible, no subbar overlap/clipping,
+    // and fresh payload shows nothing extra.
+    {
+      const stalePayload = {
+        ...realPayload,
+        gitStatus: { stale: true, asOf: "2026-12-25T06:20:00Z", reason: "stale" },
+      };
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: stalePayload })),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.getByTestId("pv-changes-as-of").waitFor({ state: "visible", timeout: 10_000 });
+      await waitForSettle(page);
+      const text = await page.getByTestId("pv-changes-as-of").innerText();
+      assert.match(text, /Changes as of 1:20 AM ET/);
+      assert.equal(await page.getByTestId("pv-updated-at").count(), 0, "stale notice replaces Updated line");
+
+      const subbarCheck = await page.evaluate(() => {
+        const subbar = document.querySelector(".pv-subbar");
+        const right = document.querySelector(".pv-subbar-right");
+        const ask = document.querySelector(".pv-ask-btn");
+        const notice = document.querySelector("[data-testid='pv-changes-as-of']");
+        if (!subbar || !right || !ask || !notice) return { error: "missing subbar element" };
+        const items = [...right.children].map((el) => ({
+          cls: el.className,
+          rect: el.getBoundingClientRect(),
+          scrollW: el.scrollWidth,
+          clientW: el.clientWidth,
+        }));
+        const overlaps = [];
+        const overlap = (a, b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+        const askRect = ask.getBoundingClientRect();
+        const rightRect = right.getBoundingClientRect();
+        const subRect = subbar.getBoundingClientRect();
+        if (overlap(askRect, rightRect)) overlaps.push("ask<->right");
+        for (let i = 0; i < items.length; i += 1) {
+          for (let j = i + 1; j < items.length; j += 1) {
+            if (overlap(items[i].rect, items[j].rect)) overlaps.push(`${items[i].cls}<->${items[j].cls}`);
+          }
+        }
+        const nRect = notice.getBoundingClientRect();
+        return {
+          overlaps,
+          subbarOverflowX: subbar.scrollWidth - subbar.clientWidth,
+          noticeClipped: nRect.right > subRect.right + 1 || notice.scrollWidth > notice.clientWidth + 1,
+          noticeFontPx: Number.parseFloat(getComputedStyle(notice).fontSize),
+          noticeHeight: nRect.height,
+        };
+      });
+      assert.equal(subbarCheck.error, undefined, subbarCheck.error);
+      assert.deepEqual(subbarCheck.overlaps, [], `1280x620 subbar overlaps: ${subbarCheck.overlaps.join(", ")}`);
+      assert.ok(subbarCheck.subbarOverflowX <= 1, `1280x620 subbar overflowX=${subbarCheck.subbarOverflowX}`);
+      assert.equal(subbarCheck.noticeClipped, false, "1280x620 Changes as of notice must not clip or truncate");
+      assert.ok(subbarCheck.noticeFontPx >= 11, `notice font size ${subbarCheck.noticeFontPx}px < 11px`);
+
+      const metrics = await inspectMapAndConnectors(page);
+      assert.equal(metrics.error, undefined, metrics.error);
+      assert.ok(metrics.overflowX <= 1, `1280x620 stale: overflowX=${metrics.overflowX}px`);
+      assert.ok(metrics.overflowY <= 1, `1280x620 stale: overflowY=${metrics.overflowY}px`);
+      assert.deepEqual(metrics.cutOff, [], `1280x620 stale: cutOff=${metrics.cutOff.join(",")}`);
+      assert.deepEqual(metrics.overlaps, [], `1280x620 stale: overlaps=${metrics.overlaps.join(",")}`);
+
+      if (process.env.VS_TEST_SAVE_FRESHNESS_SHOT) {
+        fs.mkdirSync(path.dirname(process.env.VS_TEST_SAVE_FRESHNESS_SHOT), { recursive: true });
+        await page.screenshot({ path: process.env.VS_TEST_SAVE_FRESHNESS_SHOT, fullPage: false });
+      }
+      await context.close();
+    }
+
+    // (b4) Fresh payload shows nothing extra in .pv-subbar-right.
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+      assert.equal(await page.getByTestId("pv-changes-as-of").count(), 0, "fresh payload must show no stale notice");
+      assert.equal(await page.getByTestId("pv-updated-at").isVisible(), true);
+      await context.close();
+    }
   });
 });
 

@@ -26,6 +26,7 @@ import {
   promiseGroupsWithParts,
   safePartImageUrl,
   workerNamesText,
+  type PromiseGitStatus,
   type PromisePart,
   type TimelinePromise,
   type TimelinePromiseViewMode,
@@ -1067,6 +1068,7 @@ export function TimelinePromiseView({
   loading,
   error,
   workingUnavailable = false,
+  gitStatus = null,
   updatedAtMs = null,
   onRetry,
 }: {
@@ -1078,6 +1080,7 @@ export function TimelinePromiseView({
   loading: boolean;
   error: string | null;
   workingUnavailable?: boolean;
+  gitStatus?: PromiseGitStatus | null;
   updatedAtMs?: number | null;
   onRetry: () => void;
 }) {
@@ -1135,6 +1138,19 @@ export function TimelinePromiseView({
     : "";
   const updatedLabel = formatEasternTime(updatedAtMs);
   const updatedFullLabel = formatEasternClockWithSeconds(updatedAtMs);
+  const changesStale = gitStatus?.stale === true;
+  const changesAsOfLabel = changesStale ? formatEasternTime(gitStatus.asOf) : null;
+  const changesAsOfFullLabel = changesStale ? formatEasternClockWithSeconds(gitStatus.asOf) : null;
+  const changesAsOfText = changesAsOfLabel ? `Changes as of ${changesAsOfLabel}` : "Changes may be older";
+  const changesAsOfTitle = changesStale
+    ? `${changesAsOfFullLabel ? `Changes as of ${changesAsOfFullLabel}` : changesAsOfText}${
+      gitStatus.reason === "git-failed"
+        ? " (git read failed; showing last good evidence)"
+        : gitStatus.reason === "fetch-failed"
+          ? " (could not fetch latest changes)"
+          : ""
+    }`
+    : undefined;
   const refreshFailed = Boolean(error) && Boolean(activePromise);
   const refreshShortText = `Showing older data${updatedLabel ? ` from ${updatedLabel}` : ""}`;
   const refreshNarrowText = updatedLabel ? `Older data · ${updatedLabel}` : "Older data";
@@ -1188,6 +1204,17 @@ export function TimelinePromiseView({
                 Retry
               </button>
             </div>
+          ) : changesStale ? (
+            <span
+              className="pv-updated-at pv-changes-as-of"
+              data-testid="pv-changes-as-of"
+              data-stale="true"
+              data-reason={gitStatus.reason ?? "stale"}
+              role="status"
+              title={changesAsOfTitle}
+            >
+              {changesAsOfText}
+            </span>
           ) : (
             updatedLabel && (
               <span
