@@ -2179,14 +2179,14 @@ describe("idea-3775 round 7: keep the pinned CA when ca.key is missing or damage
     }
   }
 
-  function writeForeignStage(stageName = ".renew-foreign", cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }) {
+  function writeForeignStage(stageName = ".renew-foreign", cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }, files = SWAP_FILES) {
     const other = mkdtempSync(join(home, "foreign-stage-src-"));
     try {
       writeFileSync(join(other, "teams.json"), JSON.stringify({ teams: [] }));
       assert.equal(runEnsureChild(cfg, 1, other).status, 0);
       const stageDir = join(home, "tls", stageName);
       mkdirSync(stageDir, { recursive: true, mode: 0o700 });
-      for (const n of SWAP_FILES) {
+      for (const n of files) {
         if (existsSync(join(other, "tls", n))) copyFileSync(join(other, "tls", n), join(stageDir, n));
       }
       return createHash("sha256").update(new X509Certificate(readFileSync(join(other, "tls", "ca.crt"))).raw).digest("hex");
@@ -2371,6 +2371,158 @@ describe("idea-3775 round 7: keep the pinned CA when ca.key is missing or damage
           rmSync(h, { recursive: true, force: true });
         }
       }
+    }
+  });
+
+  for (const kind of ["missing", "empty", "garbage", "mismatch"]) {
+    test(`damaged ca.key (${kind}) with valid leaf and full foreign .backup-* keeps live files and leaves backup`, () => {
+      const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+      auth.ensureTls(cfg);
+      const fp0 = caSha256();
+      const fpForeign = writeForeignStage(".backup-foreign", cfg);
+      assert.notEqual(fpForeign, fp0);
+      damageCaKey(kind);
+      const before = snapshotTlsTree();
+
+      const r = runEnsureChild(cfg, 2);
+      assert.equal(r.status, 0, `${kind} failed: ${r.stderr}`);
+      assert.equal(caSha256(), fp0, `${kind}: live CA must not be replaced by foreign backup`);
+      assertTreeUnchanged(before, snapshotTlsTree(), `${kind}`);
+      const keyWarns = r.stderr.split("\n").filter((l) => /ca\.key/i.test(l) && /vs tls renew/i.test(l));
+      assert.equal(keyWarns.length, 1, `${kind}: expected 1 damaged-key warning, got ${JSON.stringify(r.stderr)}`);
+      assert.equal(/Restored/i.test(r.stderr), false, `${kind}: must not log Restored`);
+      assert.equal(/certificate replaced/i.test(r.stderr), false, `${kind}: must not log replacement`);
+      assert.equal(existsSync(join(home, "tls", ".backup-foreign")), true, `${kind}: foreign backup left on disk`);
+    });
+  }
+
+  for (const kind of ["missing", "empty", "garbage", "mismatch"]) {
+    test(`damaged ca.key (${kind}) with valid leaf and CA-only foreign .backup-* keeps live files and leaves backup`, () => {
+      const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+      auth.ensureTls(cfg);
+      const fp0 = caSha256();
+      const fpForeign = writeForeignStage(".backup-foreign-ca", cfg, ["ca.key", "ca.crt"]);
+      assert.notEqual(fpForeign, fp0);
+      damageCaKey(kind);
+      const before = snapshotTlsTree();
+
+      const r = runEnsureChild(cfg, 2);
+      assert.equal(r.status, 0, `${kind} failed: ${r.stderr}`);
+      assert.equal(caSha256(), fp0, `${kind}: live CA must not be replaced by CA-only foreign backup`);
+      assertTreeUnchanged(before, snapshotTlsTree(), `${kind}`);
+      const keyWarns = r.stderr.split("\n").filter((l) => /ca\.key/i.test(l) && /vs tls renew/i.test(l));
+      assert.equal(keyWarns.length, 1, `${kind}: expected 1 damaged-key warning, got ${JSON.stringify(r.stderr)}`);
+      assert.equal(/Restored/i.test(r.stderr), false, `${kind}: must not log Restored`);
+      assert.equal(/certificate replaced/i.test(r.stderr), false, `${kind}: must not log replacement`);
+      assert.equal(existsSync(join(home, "tls", ".backup-foreign-ca")), true, `${kind}: foreign backup left on disk`);
+    });
+  }
+
+  for (const kind of ["missing", "empty", "garbage", "mismatch"]) {
+    test(`damaged ca.key (${kind}) with unusable leaf and full or CA-only foreign .backup-* refuses and leaves all files unchanged`, () => {
+      for (const [label, files] of [["full", SWAP_FILES], ["ca-only", ["ca.key", "ca.crt"]]]) {
+        rmSync(join(home, "tls"), { recursive: true, force: true });
+        const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+        auth.ensureTls(cfg);
+        const bkName = `.backup-foreign-${label}`;
+        writeForeignStage(bkName, cfg, files);
+        writeFileSync(tls("server.crt"), "not a leaf cert");
+        damageCaKey(kind);
+        const before = snapshotTlsTree();
+
+        const r = runEnsureChild(cfg, 1);
+        assert.notEqual(r.status, 0, `${kind}/${label}: expected plain refusal`);
+        assert.match(r.stderr, /ca\.key/i, `${kind}/${label}: mentions ca.key`);
+        assert.match(r.stderr, /kept/i, `${kind}/${label}: says files were kept`);
+        assert.match(r.stderr, /restore.*backup/i, `${kind}/${label}: offers backup restore`);
+        assert.match(r.stderr, /vs tls renew/i, `${kind}/${label}: offers vs tls renew`);
+        assert.match(r.stderr, /pair again/i, `${kind}/${label}: warns phones must pair again`);
+        assert.equal(/Restored/i.test(r.stderr), false, `${kind}/${label}: must not log Restored`);
+        assertTreeUnchanged(before, snapshotTlsTree(), `${kind}/${label}`);
+        assert.equal(existsSync(join(home, "tls", bkName)), true, `${kind}/${label}: foreign backup left on disk`);
+      }
+    });
+  }
+
+  test("damaged ca.key with foreign .backup-* and same-CA .renew-* stage repairs the key and keeps the live CA", () => {
+    const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+    auth.ensureTls(cfg);
+    const fp0 = caSha256();
+    const fpForeign = writeForeignStage(".backup-foreign", cfg);
+    assert.notEqual(fpForeign, fp0);
+    const stageDir = join(home, "tls", ".renew-same-key");
+    mkdirSync(stageDir, { mode: 0o700 });
+    for (const n of ["ca.key", "ca.crt", "server.key", "server.crt"]) {
+      copyFileSync(tls(n), join(stageDir, n));
+    }
+    damageCaKey("garbage");
+
+    const r = runEnsureChild(cfg, 1);
+    assert.equal(r.status, 0, `expected stage repair to succeed: ${r.stderr}`);
+    assert.equal(caSha256(), fp0, "must keep live CA");
+    assert.equal(opensslVerify().status, 0, "openssl verify passes");
+    assert.equal(/Finished setting up/i.test(r.stderr), true, `expected Finished setting up log, got ${JSON.stringify(r.stderr)}`);
+    assert.equal(/Restored/i.test(r.stderr), false, "must not restore foreign backup");
+    assert.deepEqual(
+      readdirSync(join(home, "tls")).filter((n) => n.startsWith(".renew-") || n.startsWith(".backup-") || n.endsWith(".restore-tmp")),
+      [],
+      "leftovers cleaned once live set is complete",
+    );
+  });
+
+  test("damaged ca.key with newer foreign .backup-* and older same-CA .backup-* uses the same-CA backup", () => {
+    const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+    auth.ensureTls(cfg);
+    const fp0 = caSha256();
+    const sameBk = join(home, "tls", ".backup-same-older");
+    mkdirSync(sameBk, { mode: 0o700 });
+    copyFileSync(tls("ca.key"), join(sameBk, "ca.key"));
+    const older = new Date(Date.now() - 86_400_000);
+    utimesSync(sameBk, older, older);
+
+    const foreignBk = join(home, "tls", ".backup-foreign-newer");
+    const fpForeign = writeForeignStage(".backup-foreign-newer", cfg);
+    assert.notEqual(fpForeign, fp0);
+    const newer = new Date(Date.now() + 60_000);
+    utimesSync(foreignBk, newer, newer);
+
+    damageCaKey("garbage");
+    const r = runEnsureChild(cfg, 1);
+    assert.equal(r.status, 0, `expected same-CA backup restore to succeed: ${r.stderr}`);
+    assert.equal(caSha256(), fp0, "must restore same-CA backup, not newer foreign backup");
+    assert.equal(opensslVerify().status, 0, "openssl verify passes");
+    assert.equal(/Restored your previous/i.test(r.stderr), true, `expected Restored log, got ${JSON.stringify(r.stderr)}`);
+    assert.deepEqual(
+      readdirSync(join(home, "tls")).filter((n) => n.startsWith(".renew-") || n.startsWith(".backup-") || n.endsWith(".restore-tmp")),
+      [],
+      "leftovers cleaned once live set is complete",
+    );
+  });
+
+  test("missing or garbage live ca.crt with a good .backup-* still restores the backup", () => {
+    for (const mode of ["missing", "garbage"]) {
+      rmSync(join(home, "tls"), { recursive: true, force: true });
+      const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+      auth.ensureTls(cfg);
+      const fp0 = caSha256();
+      const bk = join(home, "tls", ".backup-good");
+      mkdirSync(bk, { mode: 0o700 });
+      for (const n of SWAP_FILES) {
+        if (existsSync(tls(n))) copyFileSync(tls(n), join(bk, n));
+      }
+      if (mode === "missing") rmSync(tls("ca.crt"));
+      else writeFileSync(tls("ca.crt"), "not a ca cert\n");
+
+      const r = runEnsureChild(cfg, 1);
+      assert.equal(r.status, 0, `${mode}: restore failed: ${r.stderr}`);
+      assert.equal(caSha256(), fp0, `${mode}: backup CA restored`);
+      assert.equal(opensslVerify().status, 0, `${mode}: openssl verify passes`);
+      assert.equal(/Restored your previous/i.test(r.stderr), true, `${mode}: expected Restored log`);
+      assert.deepEqual(
+        readdirSync(join(home, "tls")).filter((n) => n.startsWith(".renew-") || n.startsWith(".backup-") || n.endsWith(".restore-tmp")),
+        [],
+        `${mode}: backup cleaned after restore`,
+      );
     }
   });
 });

@@ -665,6 +665,7 @@ function readLiveLeafCert(dir) {
  * staging or backup dir is never mistaken for a leftover.
  * Only restores a backup when the live CA itself is missing or broken; evaluates each backup overlaid on the live files
  * so partial backups from an interrupted swap still recover the CA.
+ * When live ca.crt still parses, only accepts a backup or staging folder whose overlaid CA is that same certificate.
  * Never deletes any backup, staging dir, or *.restore-tmp while the live set isn't complete and usable.
  */
 function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
@@ -698,6 +699,8 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
 
   let restored = false;
   if (live.ca.status !== "ok") {
+    const liveCaCert = readCaCert(join(dir, "ca.crt"), dir);
+    const liveCaFp = liveCaCert ? sha256Hex(liveCaCert.raw) : null;
     const liveLeafCert = readLiveLeafCert(dir);
     const candidates = [];
     for (const backup of readableBackups) {
@@ -707,6 +710,7 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
       const candidateCa = checkCertKeyPair(overlayPath("ca.crt"), overlayPath("ca.key"));
       if (candidateCa.status === "unreadable") throw unreadableTlsError(backup.path, candidateCa.code);
       if (candidateCa.status !== "ok") continue;
+      if (liveCaFp && sha256Hex(candidateCa.cert.raw) !== liveCaFp) continue;
       candidates.push({
         backup,
         matchesLiveLeaf: Boolean(liveLeafCert && certSignedByCa(liveLeafCert, candidateCa.cert)),
@@ -743,8 +747,6 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
     // staging folder when live files overlaid with that folder form a complete, matching CA + server set.
     // When live ca.crt still parses, only accept a staging folder whose overlaid CA is that same certificate (idea-3775).
     if (!restored) {
-      const liveCaCert = readCaCert(join(dir, "ca.crt"), dir);
-      const liveCaFp = liveCaCert ? sha256Hex(liveCaCert.raw) : null;
       for (const stage of readableStages) {
         const hasStageCaPart = stage.files.has("ca.crt") || stage.files.has("ca.key");
         if (!hasStageCaPart) continue;
