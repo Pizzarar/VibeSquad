@@ -3,18 +3,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildDonutSlices,
+  cleanChangeTitle,
   countDonePieces,
   countReadyParts,
   defaultSelectedPartId,
   DONUT_LIST_THRESHOLD,
   donutUsesListLabels,
+  formatEasternClockWithSeconds,
+  formatEasternTime,
   formatPartsCount,
   groupStatusLabel,
+  lastChangeDisplay,
   missingPiecesText,
   otherPromisesOf,
   parseTimelinePromisesResponse,
   partAccessibleLabel,
   partDoneShare,
+  pieceEvidenceLabel,
   PROMISE_VIEW_KEY,
   promiseGroupsWithParts,
   readPromiseViewMode,
@@ -281,4 +286,116 @@ test("safePartImageUrl accepts only /ui/promise/<safe-name> and rejects everythi
     { id: "b", title: "B", detail: "", order: 1, groups: [], parts: [], updatedAt: "" },
   ], "a");
   assert.deepEqual(others.map((p) => p.id), ["b"]);
+});
+
+test("parseTimelinePromisesResponse accepts new live fields, missing fields, and drops malformed optional metadata", () => {
+  const payload = {
+    workingUnavailable: true,
+    promises: [
+      {
+        id: "p1",
+        title: "Live",
+        detail: "",
+        order: 1,
+        updatedAt: "2026-12-25T00:00:00Z",
+        groups: [{ id: "g1", title: "G1" }],
+        parts: [
+          {
+            id: "full",
+            title: "Full",
+            groupId: "g1",
+            image: null,
+            features: ["Timeline", "  ", 42],
+            paths: ["src/Timeline", ""],
+            lastChange: {
+              at: "2026-12-24T15:30:00Z",
+              commit: "abc1234",
+              title: "Merge feat-tl: show live status (@hub idea-42)",
+            },
+            ready: false,
+            working: [{ agentId: "a1", title: "Worker 1" }],
+            pieces: [
+              { id: "m1", text: "Merged", done: true, evidence: { kind: "merge", commit: "abc1234", at: "2026-12-24T15:30:00Z" } },
+              { id: "h1", text: "Manual", done: true, evidence: { kind: "manual", at: "2026-12-24T16:00:00Z" } },
+              { id: "n1", text: "Legacy", done: true },
+              { id: "bad1", text: "Bad ev kind", done: true, evidence: { kind: "guess", at: "2026-12-24T16:00:00Z" } },
+              { id: "bad2", text: "Bad ev date", done: true, evidence: { kind: "merge", at: "not-a-date" } },
+              { id: "bad3", text: "Bad ev shape", done: true, evidence: "oops" },
+            ],
+          },
+          {
+            id: "bad-lc",
+            title: "Bad lastChange",
+            groupId: "g1",
+            image: null,
+            features: "not-an-array",
+            paths: [123],
+            lastChange: { at: "nope", commit: "abc1234", title: "bad" },
+            ready: false,
+            working: [],
+            pieces: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  const parsed = parseTimelinePromisesResponse(200, "application/json", JSON.stringify(payload));
+  assert.equal(parsed.kind, "ok");
+  assert.equal(parsed.workingUnavailable, true);
+  const full = parsed.promises[0].parts[0];
+  assert.deepEqual(full.features, ["Timeline"]);
+  assert.deepEqual(full.paths, ["src/Timeline"]);
+  assert.deepEqual(full.lastChange, {
+    at: "2026-12-24T15:30:00Z",
+    commit: "abc1234",
+    title: "Merge feat-tl: show live status (@hub idea-42)",
+  });
+  assert.deepEqual(full.pieces[0].evidence, { kind: "merge", commit: "abc1234", at: "2026-12-24T15:30:00Z" });
+  assert.deepEqual(full.pieces[1].evidence, { kind: "manual", at: "2026-12-24T16:00:00Z" });
+  assert.equal(full.pieces[2].evidence, undefined);
+  assert.equal(full.pieces[3].evidence, undefined);
+  assert.equal(full.pieces[4].evidence, undefined);
+  assert.equal(full.pieces[5].evidence, undefined);
+
+  const badLc = parsed.promises[0].parts[1];
+  assert.equal(badLc.features, undefined);
+  assert.equal(badLc.paths, undefined);
+  assert.equal(badLc.lastChange, undefined);
+
+  const notBoolFlag = parseTimelinePromisesResponse(200, "application/json", JSON.stringify({
+    workingUnavailable: "yes",
+    promises: [],
+  }));
+  assert.deepEqual(notBoolFlag, { kind: "ok", promises: [] });
+});
+
+test("Eastern time, change title stripping, and piece evidence wording helpers", () => {
+  assert.equal(cleanChangeTitle("Merge hub-promise-live: live map (@vibesquad idea-3705)"), "live map");
+  assert.equal(cleanChangeTitle("Merge unit-and-phone-lock-release-3705: release phone (@vibesquad @android-app idea-3705)"), "release phone");
+  assert.equal(cleanChangeTitle("Merge branch 'feat-x': keep (parens) inside (@bug idea-9)"), "keep (parens) inside");
+  assert.equal(cleanChangeTitle("Initial commit"), "Initial commit");
+  assert.equal(cleanChangeTitle(""), "");
+
+  const nowMs = Date.parse("2026-12-25T15:00:00Z"); // 10:00 AM ET (EST)
+  assert.equal(formatEasternTime("2026-12-25T13:05:00Z", nowMs), "8:05 AM ET");
+  assert.equal(formatEasternTime("2026-12-21T15:30:00Z", nowMs), "Dec 21, 10:30 AM ET");
+  assert.equal(formatEasternTime("bad-date", nowMs), null);
+  assert.equal(formatEasternClockWithSeconds(Date.parse("2026-12-25T13:05:42Z")), "8:05:42 AM ET");
+
+  assert.deepEqual(lastChangeDisplay({
+    at: "2026-12-25T13:05:00Z",
+    commit: "abc1234",
+    title: "Merge feat-a: clean title (@hub idea-12)",
+  }, nowMs), { time: "8:05 AM ET", title: "clean title" });
+  assert.equal(lastChangeDisplay(undefined, nowMs), null);
+
+  assert.equal(pieceEvidenceLabel({ done: false, evidence: { kind: "manual", at: "2026-12-25T13:05:00Z" } }, nowMs), null);
+  assert.equal(pieceEvidenceLabel({ done: true, evidence: { kind: "merge", commit: "abc", at: "2026-12-25T13:05:00Z" } }, nowMs), "Finished 8:05 AM ET");
+  assert.equal(pieceEvidenceLabel({ done: true, evidence: { kind: "manual", at: "2026-12-25T13:05:00Z" } }, nowMs), "Marked done by hand 8:05 AM ET");
+  assert.equal(pieceEvidenceLabel({ done: true, evidence: { kind: "manual", at: "bad-date" } }, nowMs), "Marked done by hand");
+  assert.equal(pieceEvidenceLabel({ done: true }, nowMs), "Marked done, no record of when");
+  assert.equal(pieceEvidenceLabel({ done: true, evidence: { kind: "merge", at: "bad-date" } }, nowMs), "Marked done, no record of when");
+
+  assert.match(partAccessibleLabel(sampleParts()[0], true), /could not load who is working/i);
 });

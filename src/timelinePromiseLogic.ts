@@ -3,6 +3,7 @@
 
 export const TIMELINE_PROMISES_PATH = "/__vibesquad/timeline-promises";
 export const PROMISE_VIEW_KEY = "vs.timeline.promiseView.v1";
+export const PROMISE_REFRESH_MS = 10_000;
 
 export type TimelinePromiseViewMode = "map" | "donut" | "timeline";
 
@@ -11,14 +12,27 @@ export type PromiseGroup = {
   title: string;
 };
 
+export type PromisePieceEvidence = {
+  kind: "merge" | "manual";
+  at: string;
+  commit?: string;
+};
+
 export type PromisePiece = {
   id: string;
   text: string;
   done: boolean;
+  evidence?: PromisePieceEvidence;
 };
 
 export type PromiseWorker = {
   agentId: string;
+  title: string;
+};
+
+export type PromiseLastChange = {
+  at: string;
+  commit: string;
   title: string;
 };
 
@@ -27,9 +41,12 @@ export type PromisePart = {
   title: string;
   groupId: string;
   image: string | null;
+  features?: string[];
+  paths?: string[];
   pieces: PromisePiece[];
   ready: boolean;
   working: PromiseWorker[];
+  lastChange?: PromiseLastChange;
 };
 
 export type TimelinePromise = {
@@ -43,7 +60,7 @@ export type TimelinePromise = {
 };
 
 export type TimelinePromisesParseResult =
-  | { kind: "ok"; promises: TimelinePromise[] }
+  | { kind: "ok"; promises: TimelinePromise[]; workingUnavailable?: boolean }
   | { kind: "absent" }
   | { kind: "error"; message: string };
 
@@ -79,13 +96,53 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
+function parseTimestampMs(raw: unknown): number | null {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function normalizeEvidence(raw: unknown): PromisePieceEvidence | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
+  if (kind !== "merge" && kind !== "manual") return undefined;
+  if (typeof raw.at !== "string") return undefined;
+  const at = raw.at.trim();
+  if (parseTimestampMs(at) === null) return undefined;
+  const commit = typeof raw.commit === "string" && raw.commit.trim() ? raw.commit.trim() : undefined;
+  return commit ? { kind, at, commit } : { kind, at };
+}
+
+function normalizeLastChange(raw: unknown): PromiseLastChange | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  if (typeof raw.at !== "string" || typeof raw.commit !== "string") return undefined;
+  const at = raw.at.trim();
+  const commit = raw.commit.trim();
+  if (!commit || parseTimestampMs(at) === null) return undefined;
+  const title = typeof raw.title === "string" ? raw.title.trim() : "";
+  return { at, commit, title };
+}
+
+function normalizeStringList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out = raw
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return out.length ? out : undefined;
+}
+
 function normalizePiece(raw: unknown, idx: number): PromisePiece | null {
   if (!isPlainObject(raw)) return null;
   if (raw.text !== undefined && typeof raw.text !== "string") return null;
   const text = asString(raw.text).trim();
   if (!text) return null;
   const id = asString(raw.id).trim() || `piece-${idx}`;
-  return { id, text, done: Boolean(raw.done) };
+  const evidence = normalizeEvidence(raw.evidence);
+  return { id, text, done: Boolean(raw.done), ...(evidence ? { evidence } : {}) };
 }
 
 function normalizeWorker(raw: unknown, idx: number): PromiseWorker | null {
@@ -116,14 +173,20 @@ function normalizePart(raw: unknown, idx: number): PromisePart | null {
   const title = asString(raw.title).trim() || id;
   const groupId = asString(raw.groupId).trim();
   const image = typeof raw.image === "string" && raw.image.trim() ? raw.image.trim() : null;
+  const features = normalizeStringList(raw.features);
+  const paths = normalizeStringList(raw.paths);
+  const lastChange = normalizeLastChange(raw.lastChange);
   return {
     id,
     title,
     groupId,
     image,
+    ...(features ? { features } : {}),
+    ...(paths ? { paths } : {}),
     pieces,
     ready: Boolean(raw.ready),
     working,
+    ...(lastChange ? { lastChange } : {}),
   };
 }
 
@@ -201,7 +264,9 @@ export function parseTimelinePromisesResponse(
   const promises = normalized
     .sort((a, b) => a.item.order - b.item.order || a.i - b.i)
     .map((x) => x.item);
-  return { kind: "ok", promises };
+  return parsed.workingUnavailable === true
+    ? { kind: "ok", promises, workingUnavailable: true }
+    : { kind: "ok", promises };
 }
 
 export function countReadyParts(parts: readonly PromisePart[]): { ready: number; total: number } {
@@ -245,18 +310,117 @@ export function groupStatusLabel(parts: readonly PromisePart[]): { text: string;
   return { text: `${ready} of ${total} ready`, allReady: false };
 }
 
+const ET_TIME_ZONE = "America/New_York";
+
+const etDayKeyFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: ET_TIME_ZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+const etClockFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: ET_TIME_ZONE,
+  hour: "numeric",
+  minute: "2-digit",
+  hour12: true,
+});
+
+const etClockSecFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: ET_TIME_ZONE,
+  hour: "numeric",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: true,
+});
+
+const etMonthDayFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: ET_TIME_ZONE,
+  month: "short",
+  day: "numeric",
+});
+
+const etMonthDayYearFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: ET_TIME_ZONE,
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+
+export function formatEasternTime(value: string | number | null | undefined, nowMs = Date.now()): string | null {
+  const ms = parseTimestampMs(value);
+  if (ms === null) return null;
+  const date = new Date(ms);
+  const now = new Date(nowMs);
+  const clock = etClockFmt.format(date);
+  const dateKey = etDayKeyFmt.format(date);
+  const nowKey = etDayKeyFmt.format(now);
+  if (dateKey === nowKey) return `${clock} ET`;
+  const dateYear = dateKey.slice(-4);
+  const nowYear = nowKey.slice(-4);
+  const dayLabel = dateYear === nowYear ? etMonthDayFmt.format(date) : etMonthDayYearFmt.format(date);
+  return `${dayLabel}, ${clock} ET`;
+}
+
+export function formatEasternClockWithSeconds(value: string | number | null | undefined): string | null {
+  const ms = parseTimestampMs(value);
+  if (ms === null) return null;
+  return `${etClockSecFmt.format(new Date(ms))} ET`;
+}
+
+const MERGE_PREFIX_RE = /^Merge\s+(?:branch\s+['"][^'"]+['"]|\S+?):\s*/i;
+const TRAILING_TAG_RE = /\s*\((?:@[a-z0-9._-]+|idea-\d+)(?:\s+(?:@[a-z0-9._-]+|idea-\d+))*\)\s*$/i;
+
+export function cleanChangeTitle(raw: string | null | undefined): string {
+  if (typeof raw !== "string") return "";
+  let text = raw.trim();
+  if (!text) return "";
+  text = text.replace(MERGE_PREFIX_RE, "");
+  text = text.replace(TRAILING_TAG_RE, "");
+  return text.replace(/\s+/g, " ").trim();
+}
+
+export function lastChangeDisplay(
+  lastChange: PromiseLastChange | null | undefined,
+  nowMs = Date.now(),
+): { time: string; title: string } | null {
+  if (!lastChange) return null;
+  const time = formatEasternTime(lastChange.at, nowMs);
+  if (!time) return null;
+  return { time, title: cleanChangeTitle(lastChange.title) };
+}
+
+export function pieceEvidenceLabel(
+  piece: Pick<PromisePiece, "done" | "evidence">,
+  nowMs = Date.now(),
+): string | null {
+  if (!piece.done) return null;
+  const ev = piece.evidence;
+  if (ev?.kind === "merge") {
+    const time = formatEasternTime(ev.at, nowMs);
+    if (time) return `Finished ${time}`;
+  } else if (ev?.kind === "manual") {
+    const time = formatEasternTime(ev.at, nowMs);
+    if (time) return `Marked done by hand ${time}`;
+    return "Marked done by hand";
+  }
+  return "Marked done, no record of when";
+}
+
 export function workerNamesText(part: Pick<PromisePart, "working">): string {
   if (!part.working.length) return "";
   return `Working: ${part.working.map((w) => w.title).join(", ")}`;
 }
 
-export function partAccessibleLabel(part: PromisePart): string {
+export function partAccessibleLabel(part: PromisePart, workingUnavailable = false): string {
   const { done, total } = countDonePieces(part.pieces);
   const state = part.ready ? "Ready to check" : `Not ready, ${missingPiecesText(part)}`;
   const pieceText = total > 0 ? `${done} of ${total} pieces done` : "no pieces listed";
-  const workingText = part.working.length > 0
-    ? `, ${part.working.length} ${part.working.length === 1 ? "agent" : "agents"} working (${part.working.map((w) => w.title).join(", ")})`
-    : "";
+  const workingText = workingUnavailable
+    ? ", could not load who is working"
+    : part.working.length > 0
+      ? `, ${part.working.length} ${part.working.length === 1 ? "agent" : "agents"} working (${part.working.map((w) => w.title).join(", ")})`
+      : "";
   return `${part.title}, ${state}, ${pieceText}${workingText}`;
 }
 

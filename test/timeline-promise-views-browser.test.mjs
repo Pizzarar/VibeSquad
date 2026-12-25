@@ -2015,124 +2015,124 @@ test("Map becomes interactive again after drawer closes, resizes, or switches vi
   });
 });
 
+const waitForSettle = (page) =>
+  page.evaluate(
+    () => new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 220)),
+  );
+
+const inspectMapAndConnectors = (page) =>
+  page.evaluate(() => {
+    const sc = document.querySelector(".pv-map-scroll");
+    const canvas = document.querySelector(".pv-map-canvas");
+    const svg = document.querySelector(".pv-map-lines");
+    const promiseCard = document.querySelector("[data-pv-promise-card]");
+    if (!sc || !canvas || !svg || !promiseCard) {
+      return { error: "missing map elements" };
+    }
+    const cRect = canvas.getBoundingClientRect();
+    const sRect = svg.getBoundingClientRect();
+    const scRect = sc.getBoundingClientRect();
+    const rel = (el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        left: r.left - cRect.left,
+        right: r.right - cRect.left,
+        top: r.top - cRect.top,
+        bottom: r.bottom - cRect.top,
+        cy: r.top - cRect.top + r.height / 2,
+      };
+    };
+    const parseOrthogonal = (d) => {
+      const m = /^M\s+([-\d.]+)\s+([-\d.]+)\s+H\s+([-\d.]+)\s+V\s+([-\d.]+)\s+H\s+([-\d.]+)$/.exec(d.trim());
+      if (!m) return null;
+      return { x0: Number(m[1]), y0: Number(m[2]), midX: Number(m[3]), y1: Number(m[4]), x1: Number(m[5]) };
+    };
+
+    const pBox = rel(promiseCard);
+    const expected = [];
+    const groupSections = [...canvas.querySelectorAll(".pv-group-row")];
+    for (const sec of groupSections) {
+      const gEl = sec.querySelector("[data-pv-group-box]");
+      if (!gEl) continue;
+      const gid = gEl.getAttribute("data-pv-group-box") ?? "";
+      const gBox = rel(gEl);
+      expected.push({ label: `p->${gid}`, x0: pBox.right, y0: pBox.cy, x1: gBox.left, y1: gBox.cy });
+      for (const ptEl of sec.querySelectorAll("[data-pv-part-card]")) {
+        const pid = ptEl.getAttribute("data-pv-part-card") ?? "";
+        const ptBox = rel(ptEl);
+        expected.push({ label: `g:${gid}->${pid}`, x0: gBox.right, y0: gBox.cy, x1: ptBox.left, y1: ptBox.cy });
+      }
+    }
+
+    const pathEls = [...svg.querySelectorAll("path")];
+    const connectorMismatches = [];
+    if (pathEls.length !== expected.length) {
+      connectorMismatches.push(`path count ${pathEls.length} !== expected ${expected.length}`);
+    } else {
+      for (let i = 0; i < expected.length; i += 1) {
+        const parsed = parseOrthogonal(pathEls[i].getAttribute("d") ?? "");
+        const exp = expected[i];
+        if (!parsed) {
+          connectorMismatches.push(`${exp.label}: unparseable path d=${pathEls[i].getAttribute("d")}`);
+          continue;
+        }
+        const dx0 = Math.abs(parsed.x0 - exp.x0);
+        const dy0 = Math.abs(parsed.y0 - exp.y0);
+        const dx1 = Math.abs(parsed.x1 - exp.x1);
+        const dy1 = Math.abs(parsed.y1 - exp.y1);
+        if (dx0 > 2 || dy0 > 2 || dx1 > 2 || dy1 > 2) {
+          connectorMismatches.push(
+            `${exp.label}: delta=(${dx0.toFixed(1)},${dy0.toFixed(1)})->(${dx1.toFixed(1)},${dy1.toFixed(1)})`,
+          );
+        }
+      }
+    }
+
+    const partCards = [...canvas.querySelectorAll("[data-pv-part-card]")].map((el) => ({
+      id: el.getAttribute("data-pv-part-card") ?? "",
+      rect: el.getBoundingClientRect(),
+    }));
+    const overlaps = [];
+    for (let i = 0; i < partCards.length; i += 1) {
+      for (let j = i + 1; j < partCards.length; j += 1) {
+        const a = partCards[i].rect;
+        const b = partCards[j].rect;
+        if (a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5) {
+          overlaps.push(`${partCards[i].id}<->${partCards[j].id}`);
+        }
+      }
+    }
+
+    const smallFonts = [];
+    for (const sel of [".pv-eyebrow", ".pv-kpi-sub", ".pv-promise-card-detail", ".pv-group-title", ".pv-group-status", ".pv-part-name", ".pv-part-status"]) {
+      for (const el of canvas.querySelectorAll(sel)) {
+        const fs = parseFloat(getComputedStyle(el).fontSize);
+        if (fs < 11) smallFonts.push(`${sel}:${fs}px`);
+      }
+    }
+
+    const cutOff = partCards
+      .filter(({ rect }) => rect.top < scRect.top - 1 || rect.bottom > scRect.bottom + 1 || rect.left < scRect.left - 1 || rect.right > scRect.right + 1)
+      .map(({ id }) => id);
+
+    return {
+      client: [sc.clientWidth, sc.clientHeight],
+      scroll: [sc.scrollWidth, sc.scrollHeight],
+      overflowX: sc.scrollWidth - sc.clientWidth,
+      overflowY: sc.scrollHeight - sc.clientHeight,
+      svgAttr: [Number(svg.getAttribute("width") ?? 0), Number(svg.getAttribute("height") ?? 0)],
+      svgOriginDelta: [Math.abs(sRect.left - cRect.left), Math.abs(sRect.top - cRect.top)],
+      partsCount: partCards.length,
+      pathCount: pathEls.length,
+      connectorMismatches,
+      overlaps,
+      smallFonts,
+      cutOff,
+    };
+  });
+
 test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts fit or scroll cleanly at 1280x620", { skip, timeout: 120_000 }, async (t) => {
   const realPayload = loadRealUiPromisePayload();
-
-  const waitForSettle = (page) =>
-    page.evaluate(
-      () => new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 220)),
-    );
-
-  const inspectMapAndConnectors = (page) =>
-    page.evaluate(() => {
-      const sc = document.querySelector(".pv-map-scroll");
-      const canvas = document.querySelector(".pv-map-canvas");
-      const svg = document.querySelector(".pv-map-lines");
-      const promiseCard = document.querySelector("[data-pv-promise-card]");
-      if (!sc || !canvas || !svg || !promiseCard) {
-        return { error: "missing map elements" };
-      }
-      const cRect = canvas.getBoundingClientRect();
-      const sRect = svg.getBoundingClientRect();
-      const scRect = sc.getBoundingClientRect();
-      const rel = (el) => {
-        const r = el.getBoundingClientRect();
-        return {
-          left: r.left - cRect.left,
-          right: r.right - cRect.left,
-          top: r.top - cRect.top,
-          bottom: r.bottom - cRect.top,
-          cy: r.top - cRect.top + r.height / 2,
-        };
-      };
-      const parseOrthogonal = (d) => {
-        const m = /^M\s+([-\d.]+)\s+([-\d.]+)\s+H\s+([-\d.]+)\s+V\s+([-\d.]+)\s+H\s+([-\d.]+)$/.exec(d.trim());
-        if (!m) return null;
-        return { x0: Number(m[1]), y0: Number(m[2]), midX: Number(m[3]), y1: Number(m[4]), x1: Number(m[5]) };
-      };
-
-      const pBox = rel(promiseCard);
-      const expected = [];
-      const groupSections = [...canvas.querySelectorAll(".pv-group-row")];
-      for (const sec of groupSections) {
-        const gEl = sec.querySelector("[data-pv-group-box]");
-        if (!gEl) continue;
-        const gid = gEl.getAttribute("data-pv-group-box") ?? "";
-        const gBox = rel(gEl);
-        expected.push({ label: `p->${gid}`, x0: pBox.right, y0: pBox.cy, x1: gBox.left, y1: gBox.cy });
-        for (const ptEl of sec.querySelectorAll("[data-pv-part-card]")) {
-          const pid = ptEl.getAttribute("data-pv-part-card") ?? "";
-          const ptBox = rel(ptEl);
-          expected.push({ label: `g:${gid}->${pid}`, x0: gBox.right, y0: gBox.cy, x1: ptBox.left, y1: ptBox.cy });
-        }
-      }
-
-      const pathEls = [...svg.querySelectorAll("path")];
-      const connectorMismatches = [];
-      if (pathEls.length !== expected.length) {
-        connectorMismatches.push(`path count ${pathEls.length} !== expected ${expected.length}`);
-      } else {
-        for (let i = 0; i < expected.length; i += 1) {
-          const parsed = parseOrthogonal(pathEls[i].getAttribute("d") ?? "");
-          const exp = expected[i];
-          if (!parsed) {
-            connectorMismatches.push(`${exp.label}: unparseable path d=${pathEls[i].getAttribute("d")}`);
-            continue;
-          }
-          const dx0 = Math.abs(parsed.x0 - exp.x0);
-          const dy0 = Math.abs(parsed.y0 - exp.y0);
-          const dx1 = Math.abs(parsed.x1 - exp.x1);
-          const dy1 = Math.abs(parsed.y1 - exp.y1);
-          if (dx0 > 2 || dy0 > 2 || dx1 > 2 || dy1 > 2) {
-            connectorMismatches.push(
-              `${exp.label}: delta=(${dx0.toFixed(1)},${dy0.toFixed(1)})->(${dx1.toFixed(1)},${dy1.toFixed(1)})`,
-            );
-          }
-        }
-      }
-
-      const partCards = [...canvas.querySelectorAll("[data-pv-part-card]")].map((el) => ({
-        id: el.getAttribute("data-pv-part-card") ?? "",
-        rect: el.getBoundingClientRect(),
-      }));
-      const overlaps = [];
-      for (let i = 0; i < partCards.length; i += 1) {
-        for (let j = i + 1; j < partCards.length; j += 1) {
-          const a = partCards[i].rect;
-          const b = partCards[j].rect;
-          if (a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5) {
-            overlaps.push(`${partCards[i].id}<->${partCards[j].id}`);
-          }
-        }
-      }
-
-      const smallFonts = [];
-      for (const sel of [".pv-eyebrow", ".pv-kpi-sub", ".pv-promise-card-detail", ".pv-group-title", ".pv-group-status", ".pv-part-name", ".pv-part-status"]) {
-        for (const el of canvas.querySelectorAll(sel)) {
-          const fs = parseFloat(getComputedStyle(el).fontSize);
-          if (fs < 11) smallFonts.push(`${sel}:${fs}px`);
-        }
-      }
-
-      const cutOff = partCards
-        .filter(({ rect }) => rect.top < scRect.top - 1 || rect.bottom > scRect.bottom + 1 || rect.left < scRect.left - 1 || rect.right > scRect.right + 1)
-        .map(({ id }) => id);
-
-      return {
-        client: [sc.clientWidth, sc.clientHeight],
-        scroll: [sc.scrollWidth, sc.scrollHeight],
-        overflowX: sc.scrollWidth - sc.clientWidth,
-        overflowY: sc.scrollHeight - sc.clientHeight,
-        svgAttr: [Number(svg.getAttribute("width") ?? 0), Number(svg.getAttribute("height") ?? 0)],
-        svgOriginDelta: [Math.abs(sRect.left - cRect.left), Math.abs(sRect.top - cRect.top)],
-        partsCount: partCards.length,
-        pathCount: pathEls.length,
-        connectorMismatches,
-        overlaps,
-        smallFonts,
-        cutOff,
-      };
-    });
 
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
@@ -2224,6 +2224,561 @@ test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts
         if (!ok) unreachable.push(await card.getAttribute("data-pv-part-card"));
       }
       assert.deepEqual(unreachable, [], `1280x620 with Other promises: unreachable parts: ${unreachable.join(", ")}`);
+      await context.close();
+    }
+  });
+});
+
+function makeLivePromisesPayload({ working = true, workingUnavailable = false, extraLastChange = true, extraPieces = 24 } = {}) {
+  const base = loadRealUiPromisePayload();
+  const promise = base.promises[0];
+  return {
+    ...(workingUnavailable ? { workingUnavailable: true } : {}),
+    promises: [
+      {
+        ...promise,
+        parts: promise.parts.map((p) => {
+          if (p.id === "timeline") {
+            return {
+              ...p,
+              working: working
+                ? [
+                  { agentId: "ag-tl-1", title: "Timeline live builder" },
+                  { agentId: "ag-tl-2", title: "Donut refresh helper" },
+                ]
+                : [],
+              ...(extraLastChange ? {
+                lastChange: {
+                  at: "2026-12-24T15:30:00Z",
+                  commit: "abcdef1234567890abcdef1234567890abcdef12",
+                  title: "Merge hub-promise-live: show live workers and ticks (@vibesquad idea-3705)",
+                },
+              } : {}),
+              pieces: [
+                { id: "tl-merge", text: "Merged piece", done: true, evidence: { kind: "merge", commit: "abcdef1", at: "2026-12-24T15:30:00Z" } },
+                { id: "tl-manual", text: "Manual piece", done: true, evidence: { kind: "manual", at: "2026-12-24T16:15:00Z" } },
+                { id: "tl-legacy", text: "Legacy piece", done: true },
+                { id: "tl-open", text: "Still open piece", done: false },
+                ...Array.from({ length: extraPieces }, (_, i) => ({ id: `tl-pad-${i}`, text: `Extra piece ${i + 1}`, done: false })),
+              ],
+            };
+          }
+          if (p.id === "home") {
+            return {
+              ...p,
+              working: working ? [{ agentId: "ag-home", title: "Home polish worker" }] : [],
+            };
+          }
+          if (p.id === "decide") {
+            return {
+              ...p,
+              working: [],
+              lastChange: undefined,
+            };
+          }
+          return { ...p, working: [] };
+        }),
+      },
+    ],
+  };
+}
+
+test("Live promise status: workers appear and clear on refresh, evidence/lastChange/freshness/failure, drawer survives refresh, and 1280x620 fit with workers", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+    const measureLayoutBoxes = (page) => page.evaluate(() => {
+      const rect = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { top: r.top, left: r.left, width: r.width, height: r.height, right: r.right, bottom: r.bottom };
+      };
+      return {
+        subbar: rect(".pv-subbar"),
+        mapView: rect("[data-testid='pv-map-view']"),
+        mapPart: rect("[data-testid='pv-map-part-timeline']"),
+        drawer: rect("[data-testid='pv-map-drawer']"),
+        donutView: rect("[data-testid='pv-donut-view']"),
+      };
+    });
+    const checkNoticeNoOverlap = async (page, label, { checkRetryClickable = true } = {}) => {
+      const res = await page.evaluate(() => {
+        const notice = document.querySelector("[data-testid='pv-refresh-error']");
+        if (!notice) return { error: "notice not found" };
+        const nRect = notice.getBoundingClientRect();
+        const win = document.querySelector(".pv-win");
+        const winIsFixed = Boolean(win && getComputedStyle(win).position === "fixed");
+        const visibleRect = (el) => {
+          if (!el) return null;
+          const cs = getComputedStyle(el);
+          if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return null;
+          let { left, top, right, bottom } = el.getBoundingClientRect();
+          let cur = el;
+          while (cur && cur.parentElement && cur.parentElement !== document.documentElement) {
+            if (getComputedStyle(cur).position === "fixed") break;
+            const p = cur.parentElement;
+            const pcs = getComputedStyle(p);
+            if (pcs.display === "none" || pcs.visibility === "hidden" || Number(pcs.opacity) === 0) return null;
+            const clipX = /^(hidden|auto|scroll|clip)$/.test(pcs.overflowX);
+            const clipY = /^(hidden|auto|scroll|clip)$/.test(pcs.overflowY);
+            if (clipX || clipY) {
+              const pr = p.getBoundingClientRect();
+              if (clipX) {
+                left = Math.max(left, pr.left);
+                right = Math.min(right, pr.right);
+              }
+              if (clipY) {
+                top = Math.max(top, pr.top);
+                bottom = Math.min(bottom, pr.bottom);
+              }
+              if (right - left <= 0.5 || bottom - top <= 0.5) return null;
+            }
+            cur = p;
+          }
+          return right - left > 0.5 && bottom - top > 0.5 ? { left, top, right, bottom } : null;
+        };
+        const intersects = (a, b) =>
+          a.left < b.right - 0.5 &&
+          a.right > b.left + 0.5 &&
+          a.top < b.bottom - 0.5 &&
+          a.bottom > b.top + 0.5;
+        const retry = notice.querySelector("button");
+        const retryRect = retry ? retry.getBoundingClientRect() : null;
+        const controls = Array.from(
+          document.querySelectorAll("button, a[href], [role='button'], [data-testid^='pv-map-part-'], [data-testid^='pv-donut-label-']"),
+        );
+        const hits = [];
+        for (const el of controls) {
+          if (notice.contains(el) || el.contains(notice)) continue;
+          if (winIsFixed && win && !win.contains(el)) continue;
+          const r = visibleRect(el);
+          if (!r) continue;
+          if (intersects(nRect, r)) {
+            const id = el.getAttribute("data-testid") || el.getAttribute("aria-label") || (el.textContent || "").trim().slice(0, 40) || el.tagName;
+            hits.push(`${el.tagName.toLowerCase()}[${id}]`);
+          }
+        }
+        const subbar = document.querySelector(".pv-subbar");
+        const subbarRect = subbar ? subbar.getBoundingClientRect() : null;
+        const winRect = win ? win.getBoundingClientRect() : null;
+        const docOverflowX = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        const subbarOverflowX = subbar ? subbar.scrollWidth - subbar.clientWidth : 0;
+        const retryClickable = retry && retryRect
+          ? (() => {
+              const top = document.elementFromPoint(retryRect.left + retryRect.width / 2, retryRect.top + retryRect.height / 2);
+              return Boolean(top && (top === retry || retry.contains(top)));
+            })()
+          : false;
+        const retryClipped = retryRect ? (retryRect.right > nRect.right + 1 || retryRect.left < nRect.left - 1) : true;
+        const noticeClipped = winRect ? (nRect.left < winRect.left - 1 || nRect.right > winRect.right + 1 || nRect.top < winRect.top - 1 || nRect.bottom > winRect.bottom + 1) : false;
+        const subbarClipped = subbarRect && subbar.contains(notice) ? (nRect.right > subbarRect.right + 1 || nRect.bottom > subbarRect.bottom + 1) : false;
+        return {
+          noticeVisible: Boolean(visibleRect(notice)),
+          hits,
+          retryClickable,
+          retryClipped,
+          noticeClipped,
+          subbarClipped,
+          docOverflowX,
+          subbarOverflowX,
+        };
+      });
+      assert.equal(res.error, undefined, `${label}: ${res.error}`);
+      assert.equal(res.noticeVisible, true, `${label}: refresh notice not visible`);
+      assert.deepEqual(res.hits, [], `${label}: refresh notice overlaps visible controls: ${res.hits.join(", ")}`);
+      if (checkRetryClickable) {
+        assert.equal(res.retryClickable, true, `${label}: Retry button is not clickable at its center`);
+      }
+      assert.equal(res.retryClipped, false, `${label}: Retry button is clipped inside notice`);
+      assert.equal(res.noticeClipped, false, `${label}: refresh notice is clipped by window`);
+      assert.equal(res.subbarClipped, false, `${label}: refresh notice is clipped by subbar`);
+      assert.ok(res.docOverflowX <= 1, `${label}: doc horizontal overflow ${res.docOverflowX}px`);
+      assert.ok(res.subbarOverflowX <= 1, `${label}: subbar horizontal overflow ${res.subbarOverflowX}px`);
+    };
+
+    // 1. Live refresh cycle on Map & Donut: workers -> cleared -> unavailable -> failed refresh
+    {
+      let mode = "working";
+      let calls = 0;
+      const inFlight = { current: 0, max: 0 };
+      let holdNext = false;
+      let releaseHold = null;
+
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes(async (r) => {
+          calls += 1;
+          inFlight.current += 1;
+          inFlight.max = Math.max(inFlight.max, inFlight.current);
+          try {
+            if (holdNext) {
+              holdNext = false;
+              await new Promise((resolve) => { releaseHold = resolve; });
+            }
+            if (mode === "fail") {
+              return await r.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) });
+            }
+            if (mode === "cleared") return await r.fulfill({ json: makeLivePromisesPayload({ working: false }) });
+            if (mode === "unavailable") return await r.fulfill({ json: makeLivePromisesPayload({ working: false, workingUnavailable: true }) });
+            if (mode === "no-last-change") return await r.fulfill({ json: makeLivePromisesPayload({ working: false, extraLastChange: false }) });
+            return await r.fulfill({ json: makeLivePromisesPayload({ working: true }) });
+          } finally {
+            inFlight.current -= 1;
+          }
+        }),
+        url,
+      });
+
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.getByTestId("pv-updated-at").waitFor({ state: "visible" });
+      const firstUpdated = await page.getByTestId("pv-updated-at").innerText();
+      const firstUpdatedTitle = await page.getByTestId("pv-updated-at").getAttribute("title");
+      assert.match(firstUpdated, /^Updated (?:[A-Z][a-z]{2} \d{1,2}, )?\d{1,2}:\d{2} [AP]M ET$/);
+      assert.match(firstUpdatedTitle ?? "", /^Updated \d{1,2}:\d{2}:\d{2} [AP]M ET$/);
+
+      // Working sprite visible at a glance on Map for both working parts
+      assert.equal(await page.getByTestId("pv-map-worker-timeline").count(), 1);
+      assert.equal(await page.getByTestId("pv-map-worker-home").count(), 1);
+      assert.equal(await page.getByTestId("pv-map-part-timeline").getAttribute("data-working"), "true");
+
+      // Open drawer on Timeline and verify workers list, last change (stripped), and evidence wording
+      await page.getByTestId("pv-map-part-timeline").click();
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible" });
+      const workingText = await page.getByTestId("pv-detail-working").innerText();
+      assert.match(workingText, /Timeline live builder/);
+      assert.match(workingText, /Donut refresh helper/);
+
+      const lcText = await page.getByTestId("pv-detail-last-change").innerText();
+      assert.match(lcText, /Last changed .*ET/);
+      assert.match(lcText, /show live workers and ticks/);
+      assert.doesNotMatch(lcText, /Merge hub-promise-live:/);
+      assert.doesNotMatch(lcText, /@vibesquad|idea-3705/);
+
+      assert.match(await page.getByTestId("pv-piece-evidence-tl-merge").innerText(), /^Finished .*ET$/);
+      assert.match(await page.getByTestId("pv-piece-evidence-tl-manual").innerText(), /^Marked done by hand .*ET$/);
+      assert.equal(await page.getByTestId("pv-piece-evidence-tl-legacy").innerText(), "Marked done, no record of when");
+
+      // At 1440x900 working, last change, and pieces sit ABOVE the visible screenshot.
+      const order1440 = await page.evaluate(() => {
+        const w = document.querySelector("[data-testid='pv-detail-working']")?.getBoundingClientRect();
+        const lc = document.querySelector("[data-testid='pv-detail-last-change']")?.getBoundingClientRect();
+        const pl = document.querySelector(".pv-piece-list")?.getBoundingClientRect();
+        const media = document.querySelector(".pv-map-drawer .pv-detail-media")?.getBoundingClientRect();
+        return {
+          workingTop: w?.top ?? -1,
+          lcTop: lc?.top ?? -1,
+          piecesBottom: pl?.bottom ?? -1,
+          mediaTop: media?.top ?? -1,
+          mediaHeight: media?.height ?? 0,
+        };
+      });
+      assert.ok(order1440.mediaHeight > 40, `Expected screenshot visible at 1440x900, got height=${order1440.mediaHeight}`);
+      assert.ok(order1440.workingTop < order1440.lcTop, "working must sit above last change");
+      assert.ok(order1440.lcTop < order1440.piecesBottom, "last change must sit above pieces");
+      assert.ok(order1440.piecesBottom <= order1440.mediaTop + 1, `pieces (${order1440.piecesBottom}) must sit above screenshot (${order1440.mediaTop})`);
+
+      // Scroll the drawer partway down and keep focus on close button
+      await drawer.evaluate((el) => { el.scrollTop = Math.min(180, Math.max(0, el.scrollHeight - el.clientHeight)); });
+      const savedScrollTop = await drawer.evaluate((el) => el.scrollTop);
+      assert.ok(savedScrollTop >= 120, `Expected scrollable drawer, got scrollTop=${savedScrollTop}`);
+      const beforeWorkingH = await page.getByTestId("pv-detail-working").evaluate((el) => el.getBoundingClientRect().height);
+      await page.getByTestId("pv-detail-close").focus();
+
+      // Trigger immediate refresh on visibilitychange after >1s so "Updated <time> ET" advances
+      await page.waitForTimeout(1150);
+      mode = "cleared";
+      const prevCalls = calls;
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await page.waitForFunction((n) => n, prevCalls);
+      await page.getByTestId("pv-detail-working-none").waitFor({ state: "visible", timeout: 10_000 });
+      assert.ok(calls > prevCalls, "visibilitychange to visible must refresh right away");
+
+      const secondUpdated = await page.getByTestId("pv-updated-at").innerText();
+      const secondUpdatedTitle = await page.getByTestId("pv-updated-at").getAttribute("title");
+      assert.match(secondUpdated, /^Updated (?:[A-Z][a-z]{2} \d{1,2}, )?\d{1,2}:\d{2} [AP]M ET$/);
+      assert.match(secondUpdatedTitle ?? "", /^Updated \d{1,2}:\d{2}:\d{2} [AP]M ET$/);
+      assert.notEqual(secondUpdatedTitle, firstUpdatedTitle, "Updated hover time (with seconds) must change on successful refresh");
+      assert.equal(await page.getByTestId("pv-map-worker-timeline").count(), 0);
+      assert.match(await page.getByTestId("pv-detail-working-none").innerText(), /Nobody working right now/);
+
+      // Open drawer, focus, and scrollTop must survive the refresh
+      assert.equal(await drawer.isVisible(), true, "drawer must stay open across refresh");
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "pv-detail-close",
+        "focus must survive refresh",
+      );
+      const afterScrollTop = await drawer.evaluate((el) => el.scrollTop);
+      const afterWorkingH = await page.getByTestId("pv-detail-working-none").evaluate((el) => el.getBoundingClientRect().height);
+      const expectedShift = afterWorkingH - beforeWorkingH;
+      // Working sits above the scroll anchor now; browser scroll anchoring adjusts scrollTop by the height delta so visible text stays put.
+      assert.ok(afterScrollTop > 0, `scrollTop unexpectedly reset to ${afterScrollTop}`);
+      assert.ok(
+        Math.abs((afterScrollTop - savedScrollTop) - expectedShift) <= 4,
+        `scrollTop shifted unexpectedly across refresh (${savedScrollTop} -> ${afterScrollTop}, working delta ${expectedShift})`,
+      );
+
+      // Verify "no overlapping requests": hold one request and trigger visibilitychange again
+      holdNext = true;
+      mode = "unavailable";
+      const beforeHoldCalls = calls;
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await page.waitForFunction(() => true);
+      await page.waitForTimeout(80);
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await page.waitForTimeout(80);
+      assert.equal(calls, beforeHoldCalls + 1, "overlapping refresh request must not start while one is in flight");
+      assert.equal(inFlight.max, 1, `expected max 1 concurrent request, got ${inFlight.max}`);
+      releaseHold?.();
+
+      // Working unavailable looks clearly different from nobody working
+      await page.getByTestId("pv-workers-unavailable").waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByTestId("pv-detail-working-unavailable").waitFor({ state: "visible" });
+      assert.match(await page.getByTestId("pv-detail-working-unavailable").innerText(), /Could not load who is working/);
+      assert.equal(await page.getByTestId("pv-detail-working-none").count(), 0);
+
+      // Failed refresh shows stale banner while keeping older data visible and NOT shifting Map or drawer down
+      const beforeFailY = await measureLayoutBoxes(page);
+      mode = "fail";
+      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 10_000 });
+      assert.match(await page.getByTestId("pv-refresh-error").innerText(), /Could not load fresh data — showing older data/);
+      assert.equal(await page.getByTestId("pv-refresh-error").getAttribute("data-stale"), "true");
+      assert.match(await page.getByTestId("pv-refresh-error").getAttribute("title") ?? "", /Could not load fresh data — showing older data/);
+      assert.equal(await page.getByTestId("pv-updated-at").count(), 0);
+      assert.equal(await drawer.isVisible(), true);
+      const afterFailY = await measureLayoutBoxes(page);
+      assert.ok(Math.abs(afterFailY.subbar.height - beforeFailY.subbar.height) < 1, `1440x900: failed refresh changed subbar height (${beforeFailY.subbar.height} -> ${afterFailY.subbar.height})`);
+      assert.ok(Math.abs(afterFailY.mapPart.top - beforeFailY.mapPart.top) < 1, `failed refresh shifted Map part (${beforeFailY.mapPart.top} -> ${afterFailY.mapPart.top})`);
+      assert.ok(Math.abs(afterFailY.drawer.top - beforeFailY.drawer.top) < 1, `failed refresh shifted drawer (${beforeFailY.drawer.top} -> ${afterFailY.drawer.top})`);
+      await checkNoticeNoOverlap(page, "1440x900 dark Map drawer open");
+
+      // Last change line is omitted when there is none
+      mode = "no-last-change";
+      await page.getByTestId("pv-refresh-error").getByRole("button", { name: "Retry" }).click();
+      await page.getByTestId("pv-refresh-error").waitFor({ state: "hidden", timeout: 10_000 });
+      assert.equal(await page.getByTestId("pv-detail-last-change").count(), 0);
+
+      // Donut shows working dot and evidence/lastChange too
+      mode = "working";
+      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await page.getByTestId("pv-map-worker-timeline").waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+      assert.equal(await page.getByTestId("pv-donut-label-timeline").getAttribute("data-working"), "true");
+      await page.getByTestId("pv-donut-label-timeline").click();
+      assert.match(await page.getByTestId("pv-detail-working").innerText(), /Timeline live builder/);
+      assert.match(await page.getByTestId("pv-detail-last-change").innerText(), /show live workers and ticks/);
+      assert.match(await page.getByTestId("pv-piece-evidence-tl-merge").innerText(), /^Finished .*ET$/);
+
+      await context.close();
+    }
+
+    // 2. 1280x620 Map fit with agents working on multiple parts (zero added height, all 15 parts fit)
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: makeLivePromisesPayload({ working: true, extraPieces: 2 }) })),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+      const metrics = await inspectMapAndConnectors(page);
+      assert.equal(metrics.error, undefined, metrics.error);
+      assert.equal(metrics.partsCount, 15);
+      assert.ok(metrics.overflowX <= 1, `1280x620 working: overflowX=${metrics.overflowX}px`);
+      assert.ok(metrics.overflowY <= 1, `1280x620 working: overflowY=${metrics.overflowY}px`);
+      assert.deepEqual(metrics.cutOff, [], `1280x620 working: clipped parts: ${metrics.cutOff.join(", ")}`);
+      assert.deepEqual(metrics.overlaps, [], `1280x620 working: overlapping parts: ${metrics.overlaps.join(", ")}`);
+      assert.deepEqual(metrics.smallFonts, [], `1280x620 working: fonts below 11px: ${metrics.smallFonts.join(", ")}`);
+      await context.close();
+    }
+
+    // 3. 1280x620 Map drawer & Donut (short-window layout, scroll cue, failed refresh no-shift, light & dark)
+    for (const scheme of ["dark", "light"]) {
+      let failRefresh = false;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: scheme },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) =>
+          failRefresh
+            ? r.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) })
+            : r.fulfill({ json: makeLivePromisesPayload({ working: true, extraPieces: 0 }) }),
+        ),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+      await page.getByTestId("pv-map-part-timeline").click();
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await waitForSettle(page);
+
+      const mapDrawerCheck = await page.evaluate(() => {
+        const d = document.querySelector("[data-testid='pv-map-drawer']").getBoundingClientRect();
+        const media = document.querySelector(".pv-map-drawer .pv-detail-media");
+        const mediaDisplay = media ? getComputedStyle(media).display : "none";
+        const w = document.querySelector("[data-testid='pv-detail-working']")?.getBoundingClientRect();
+        const lc = document.querySelector("[data-testid='pv-detail-last-change']")?.getBoundingClientRect();
+        const pl = document.querySelector(".pv-map-drawer .pv-piece-list")?.getBoundingClientRect();
+        const ev = document.querySelector("[data-testid='pv-piece-evidence-tl-legacy']")?.textContent?.trim();
+        return {
+          vh: innerHeight,
+          drawerTop: d.top,
+          drawerBottom: d.bottom,
+          mediaDisplay,
+          working: w ? { top: w.top, bottom: w.bottom } : null,
+          lc: lc ? { top: lc.top, bottom: lc.bottom } : null,
+          pieces: pl ? { top: pl.top, bottom: pl.bottom } : null,
+          ev,
+        };
+      });
+      assert.equal(mapDrawerCheck.mediaDisplay, "none", `1280x620 ${scheme}: drawer screenshot must hide on short windows`);
+      assert.equal(mapDrawerCheck.ev, "Marked done, no record of when");
+      assert.ok(mapDrawerCheck.working && mapDrawerCheck.working.top >= mapDrawerCheck.drawerTop && mapDrawerCheck.working.bottom <= mapDrawerCheck.drawerBottom, `1280x620 ${scheme}: working must be visible inside drawer`);
+      assert.ok(mapDrawerCheck.lc && mapDrawerCheck.lc.top >= mapDrawerCheck.drawerTop && mapDrawerCheck.lc.bottom <= mapDrawerCheck.drawerBottom, `1280x620 ${scheme}: last change must be visible inside drawer`);
+      assert.ok(mapDrawerCheck.pieces && mapDrawerCheck.pieces.top >= mapDrawerCheck.drawerTop && mapDrawerCheck.pieces.bottom <= mapDrawerCheck.drawerBottom, `1280x620 ${scheme}: piece list must be visible inside drawer`);
+      assert.ok(mapDrawerCheck.pieces.bottom <= mapDrawerCheck.vh, `1280x620 ${scheme}: piece list must be inside viewport`);
+
+      // Verify failed refresh does NOT move Map, drawer, or subbar, and overlaps NO controls at 1280x620
+      const beforeFail = await measureLayoutBoxes(page);
+      failRefresh = true;
+      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 10_000 });
+      const afterFail = await measureLayoutBoxes(page);
+      assert.ok(Math.abs(afterFail.subbar.height - beforeFail.subbar.height) < 1, `1280x620 ${scheme}: failed refresh changed subbar height (${beforeFail.subbar.height} -> ${afterFail.subbar.height})`);
+      assert.ok(Math.abs(afterFail.mapView.top - beforeFail.mapView.top) < 1 && Math.abs(afterFail.mapView.height - beforeFail.mapView.height) < 1, `1280x620 ${scheme}: failed refresh shifted Map box (${JSON.stringify(beforeFail.mapView)} -> ${JSON.stringify(afterFail.mapView)})`);
+      assert.ok(Math.abs(afterFail.mapPart.top - beforeFail.mapPart.top) < 1, `1280x620 ${scheme}: failed refresh shifted Map (${beforeFail.mapPart.top} -> ${afterFail.mapPart.top})`);
+      assert.ok(Math.abs(afterFail.drawer.top - beforeFail.drawer.top) < 1, `1280x620 ${scheme}: failed refresh shifted drawer (${beforeFail.drawer.top} -> ${afterFail.drawer.top})`);
+      await checkNoticeNoOverlap(page, `1280x620 ${scheme} Map drawer open`);
+      if (scheme === "dark" && process.env.PV_REFRESH_SHOT_PATH) {
+        await page.screenshot({ path: process.env.PV_REFRESH_SHOT_PATH });
+      }
+
+      // Close drawer while still failing: no overlap on Map with drawer closed
+      await page.getByTestId("pv-detail-close").click();
+      await drawer.waitFor({ state: "hidden" });
+      await waitForSettle(page);
+      await checkNoticeNoOverlap(page, `1280x620 ${scheme} Map drawer closed`);
+
+      // Switch to Donut while still failing: no overlap on Donut
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+      await waitForSettle(page);
+      await checkNoticeNoOverlap(page, `1280x620 ${scheme} Donut`);
+      failRefresh = false;
+
+      // Re-open healthy Donut check (restores original assertions below)
+      const donutCheck = await page.evaluate(() => {
+        const col = document.querySelector(".pv-donut-detail-col");
+        const colRect = col.getBoundingClientRect();
+        const so = document.querySelector("[data-testid='pv-donut-still-open']")?.getBoundingClientRect();
+        const detail = document.querySelector(".pv-donut-detail-col [data-testid='pv-detail']")?.getBoundingClientRect();
+        const media = document.querySelector(".pv-donut-detail-col .pv-detail-media");
+        const cue = document.querySelector("[data-testid='pv-donut-detail-more']");
+        return {
+          vh: innerHeight,
+          colTop: colRect.top,
+          colBottom: colRect.bottom,
+          overflows: col.scrollHeight > col.clientHeight + 4,
+          so: so ? { top: so.top, bottom: so.bottom } : null,
+          detailTop: detail?.top ?? -1,
+          mediaDisplay: media ? getComputedStyle(media).display : "none",
+          cueVisible: Boolean(cue),
+        };
+      });
+      assert.equal(donutCheck.mediaDisplay, "none", `1280x620 ${scheme}: donut screenshot must hide on short windows`);
+      assert.ok(donutCheck.so && donutCheck.so.top >= donutCheck.colTop - 1 && donutCheck.so.top < donutCheck.vh, `1280x620 ${scheme}: Still open must start inside viewport (${JSON.stringify(donutCheck)})`);
+      assert.ok(donutCheck.so.bottom <= donutCheck.colBottom + 1, `1280x620 ${scheme}: Still open must fit inside visible Donut column (${JSON.stringify(donutCheck)})`);
+      assert.ok(donutCheck.so.top < donutCheck.detailTop, `1280x620 ${scheme}: Still open must appear above detail on short windows`);
+      assert.equal(donutCheck.cueVisible, donutCheck.overflows, `1280x620 ${scheme}: scroll cue visibility must match overflow`);
+      if (donutCheck.overflows) {
+        await page.locator(".pv-donut-detail-col").evaluate((el) => { el.scrollTop = el.scrollHeight; });
+        await page.waitForTimeout(100);
+        assert.equal(await page.getByTestId("pv-donut-detail-more").count(), 0, "scroll cue must hide when scrolled to bottom");
+      }
+
+      await context.close();
+    }
+
+    // 4. 1280x620 Map drawer scroll cue appears when a part has many pieces and disappears at bottom
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: makeLivePromisesPayload({ working: true, extraPieces: 16 }) })),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+      await page.getByTestId("pv-map-part-timeline").click();
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await waitForSettle(page);
+      const overflows = await drawer.evaluate((el) => el.scrollHeight > el.clientHeight + 4);
+      assert.equal(overflows, true, "expected drawer with 20 pieces to overflow at 1280x620");
+      assert.equal(await page.getByTestId("pv-map-drawer-more").count(), 1, "scroll cue must show when drawer continues below");
+      await drawer.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      await page.waitForTimeout(100);
+      assert.equal(await page.getByTestId("pv-map-drawer-more").count(), 0, "scroll cue must hide at bottom of drawer");
+      await context.close();
+    }
+
+    // 5. Phone width (390x844) failed refresh: no shift, no overlap in Map (drawer open/closed) and Donut, light & dark
+    for (const scheme of ["dark", "light"]) {
+      let failRefresh = false;
+      const phoneInit = makeInitScript(`
+        localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+        Object.defineProperty(window, "innerWidth", { get: () => 1200, configurable: true });
+      `);
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: scheme },
+        initScript: phoneInit,
+        routeHandlers: makeRoutes((r) =>
+          failRefresh
+            ? r.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) })
+            : r.fulfill({ json: makeLivePromisesPayload({ working: true, extraPieces: 0 }) }),
+        ),
+        url,
+      });
+      await page.addStyleTag({ content: ".pv-win { position: fixed !important; inset: 0 !important; z-index: 9999 !important; height: 100vh !important; }" });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+
+      const phoneBefore = await measureLayoutBoxes(page);
+      failRefresh = true;
+      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 10_000 });
+      const phoneAfter = await measureLayoutBoxes(page);
+      assert.ok(Math.abs(phoneAfter.subbar.height - phoneBefore.subbar.height) < 1, `phone ${scheme}: failed refresh changed subbar height (${phoneBefore.subbar.height} -> ${phoneAfter.subbar.height})`);
+      assert.ok(Math.abs(phoneAfter.mapView.top - phoneBefore.mapView.top) < 1 && Math.abs(phoneAfter.mapView.height - phoneBefore.mapView.height) < 1, `phone ${scheme}: failed refresh shifted Map box (${JSON.stringify(phoneBefore.mapView)} -> ${JSON.stringify(phoneAfter.mapView)})`);
+      await checkNoticeNoOverlap(page, `phone 390x844 ${scheme} Map drawer closed`);
+
+      // Open drawer while failing (on phone the modal backdrop covers the subbar behind the sheet, so check geometry/no control intersection)
+      await page.getByTestId("pv-map-part-timeline").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      await waitForSettle(page);
+      await checkNoticeNoOverlap(page, `phone 390x844 ${scheme} Map drawer open`, { checkRetryClickable: false });
+      await page.getByTestId("pv-detail-close").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+
+      // Switch to Donut while failing
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+      await waitForSettle(page);
+      await checkNoticeNoOverlap(page, `phone 390x844 ${scheme} Donut`);
       await context.close();
     }
   });

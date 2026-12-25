@@ -43,7 +43,8 @@ import { prepareQuietHoursExemption } from "./quiet-hours.mjs";
 import { withKeepBuildingTeam, foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsRegistry, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateLeadTurnHandoff, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
-import { TIMELINE_PROMISES_PATH, isValidTeamId, listTimelinePromises } from "./timeline-promises.mjs";
+import { TIMELINE_PROMISES_PATH, isValidTeamId, listTimelinePromisesWithGit } from "./timeline-promises.mjs";
+import { resolveScope as resolveTimelineScope } from "./timeline-history.mjs";
 import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
@@ -2528,6 +2529,18 @@ async function handleCommitments(req, res, caller, rootDir, opts) {
   }
 }
 
+function loadPromiseTeamsConfig(rootDir, opts) {
+  if (opts.teamsConfig && typeof opts.teamsConfig === "object") return opts.teamsConfig;
+  if (opts.homeDir) {
+    const candidate = join(opts.homeDir, "teams.json");
+    if (existsSync(candidate)) {
+      const res = readJsonFileWithBom(candidate, { label: "teams.json", fallback: null, recordWarning: true });
+      return res.ok && res.data && typeof res.data === "object" ? res.data : { teams: [] };
+    }
+  }
+  return readTeamsConfig(rootDir);
+}
+
 async function handleTimelinePromises(req, res, caller, rootDir, opts) {
   if (caller.kind !== "owner") return sendJson(res, 403, { error: "timeline promises require owner" });
   if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
@@ -2536,9 +2549,34 @@ async function handleTimelinePromises(req, res, caller, rootDir, opts) {
   if (!isValidTeamId(team)) return sendJson(res, 400, { error: "invalid team" });
   try {
     const backend = opts.backend ?? sharedRunnerBackend();
-    const agents = await backend.listAgents().catch(() => []);
-    const promises = listTimelinePromises(team, { homeDir: opts.homeDir, agents });
-    return sendFor(req, res, 200, { promises }, rootDir);
+    let agents = [];
+    let workingUnavailable = false;
+    try {
+      const list = await backend.listAgents();
+      if (Array.isArray(list)) agents = list;
+      else workingUnavailable = true;
+    } catch {
+      workingUnavailable = true;
+    }
+    const teamsConfig = loadPromiseTeamsConfig(rootDir, opts);
+    const scope = resolveTimelineScope({
+      project: team,
+      rootDir,
+      homeDir: opts.homeDir,
+      repoDir: opts.repoDir,
+      teamsConfig,
+    });
+    const promises = await listTimelinePromisesWithGit(team, {
+      homeDir: opts.homeDir,
+      agents,
+      repoDir: scope?.repoDir ?? null,
+      ...(opts.gitFn ? { gitFn: opts.gitFn } : {}),
+      ...(opts.gitCache ? { gitCache: opts.gitCache } : {}),
+    });
+    return sendFor(req, res, 200, {
+      promises,
+      ...(workingUnavailable ? { workingUnavailable: true } : {}),
+    }, rootDir);
   } catch (error) {
     if (error?.code === "TIMELINE_PROMISES_CORRUPT") {
       return sendJson(res, 500, { error: error.message, code: error.code });

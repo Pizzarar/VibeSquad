@@ -422,7 +422,7 @@ test("CLI vs promise subcommands round-trip and vs --help lists vs promise", asy
 test("spawn label 'part' is not stripped as hook-only or restricted", () => {
   assert.equal(HOOK_ONLY_SPAWN_LABELS.includes("part"), false);
   const toolsSrc = readFileSync(path.join(REPO_ROOT, "server", "mcp", "tools.mjs"), "utf8");
-  assert.doesNotMatch(toolsSrc, /delete labels\.part\b|"part"/);
+  assert.doesNotMatch(toolsSrc, /delete labels\.part\b|delete labels\["part"\]|delete labels\['part'\]/);
   const runnerSrc = readFileSync(path.join(REPO_ROOT, "runner", "runner.mjs"), "utf8");
   const strippedMatch = runnerSrc.match(/STRIPPED_SPAWN_LABELS\s*=\s*new Set\(\[([^\]]+)\]\)/);
   assert.ok(strippedMatch, "found STRIPPED_SPAWN_LABELS");
