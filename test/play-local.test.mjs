@@ -14,6 +14,7 @@ test("godot/play-local games.json is valid and pins official SHA-512 without rea
   const cfg = JSON.parse(raw);
   assert.equal(cfg.defaultGame, "efi");
   const efi = cfg.games.efi;
+  assert.equal(efi.repoUrl, "");
   assert.equal(efi.godotVersion, "4.8-dev7");
   assert.match(efi.godotDownloadUrl, /^https:\/\/github\.com\/godotengine\/godot-builds\//);
   assert.match(efi.godotSha512, /^[0-9a-f]{128}$/);

@@ -307,11 +307,11 @@ describe("idea-343 validators", () => {
   test("parseGithubRepoSpec accepts owner/repo and github.com URLs, normalized to owner/repo", () => {
     const ok = [
       ["Pizzarar/VibeSquad", "Pizzarar/VibeSquad"],
-      ["IdleMinds-Dev/SportsBallBattles", "IdleMinds-Dev/SportsBallBattles"],
+      ["ExampleOrg-Dev/PixelPaddleLeague", "ExampleOrg-Dev/PixelPaddleLeague"],
       ["a/b.git", "a/b"],
       ["a/b.GIT", "a/b"],
       ["o_1/r-2.x", "o_1/r-2.x"],
-      ["https://github.com/IdleMinds-Dev/SportsBallBattles", "IdleMinds-Dev/SportsBallBattles"],
+      ["https://github.com/ExampleOrg-Dev/PixelPaddleLeague", "ExampleOrg-Dev/PixelPaddleLeague"],
       ["https://github.com/o/r.git", "o/r"],
       ["https://github.com/o/r/", "o/r"],
       ["https://www.github.com/o/r", "o/r"],
@@ -334,7 +334,7 @@ describe("idea-343 validators", () => {
   });
 
   test("badFolderName / cloneDestination: one safe segment directly inside projectsDir", () => {
-    for (const n of ["SportsBallBattles", "my-app", "a_b.c", "x1", "con1", "COM10", "nulls", "auxiliary"]) assert.equal(badFolderName(n), null, n);
+    for (const n of ["PixelPaddleLeague", "my-app", "a_b.c", "x1", "con1", "COM10", "nulls", "auxiliary"]) assert.equal(badFolderName(n), null, n);
     const bad = [
       "", "-x", "--help", ".", "..", ".hidden", "a/b", "a\\b", "..\\x", "../x", "a b", "a.", "a ", "C:", "C:x", "a:b", "x\u0000",
       "CON", "con", "PRN", "AUX", "NUL", "nul.txt", "Con.tar.gz", "COM1", "com9", "LPT1", "lpt9.log", "a".repeat(101), null, undefined, 5,
@@ -396,7 +396,7 @@ describe("idea-343 routes with a stubbed gh", () => {
   test("gh-repos: fixed argv in the projects folder, mapped rows, junk names dropped; no cwd needed", async () => {
     calls.length = 0;
     ghImpl = async () => ({ stdout: JSON.stringify([
-      { full_name: "IdleMinds-Dev/SportsBallBattles", name: "SportsBallBattles", description: "ball", private: true, updated_at: "2026-11-18T00:00:00Z", owner: { login: "x" } },
+      { full_name: "ExampleOrg-Dev/PixelPaddleLeague", name: "PixelPaddleLeague", description: "ball", private: true, updated_at: "2026-11-18T00:00:00Z", owner: { login: "x" } },
       { full_name: "o/r", name: "r", description: null, private: false, updated_at: "2026-11-01T00:00:00Z" },
       { full_name: "-evil/--x", name: "--x" },
       { full_name: "o/r/x" },
@@ -406,7 +406,7 @@ describe("idea-343 routes with a stubbed gh", () => {
     assert.equal(r.body.projectsDir, projects);
     assert.equal(r.body.pathSeparator, sep);
     assert.deepEqual(r.body.repos, [
-      { nameWithOwner: "IdleMinds-Dev/SportsBallBattles", name: "SportsBallBattles", description: "ball", isPrivate: true, updatedAt: "2026-11-18T00:00:00Z" },
+      { nameWithOwner: "ExampleOrg-Dev/PixelPaddleLeague", name: "PixelPaddleLeague", description: "ball", isPrivate: true, updatedAt: "2026-11-18T00:00:00Z" },
       { nameWithOwner: "o/r", name: "r", description: "", isPrivate: false, updatedAt: "2026-11-01T00:00:00Z" },
     ]);
     assert.equal(calls.length, 1);
@@ -418,15 +418,15 @@ describe("idea-343 routes with a stubbed gh", () => {
   test("gh-clone: clones with an argv array into projectsDir/<repo>, then reuses that checkout", async () => {
     calls.length = 0;
     ghImpl = async (args) => { fakeClone(args[3], `https://github.com/${args[2]}.git`); return { stdout: "", stderr: "" }; };
-    const dest = join(projects, "SportsBallBattles");
-    const r = await call("POST", "gh-clone", { repo: "https://github.com/IdleMinds-Dev/SportsBallBattles.git" });
+    const dest = join(projects, "PixelPaddleLeague");
+    const r = await call("POST", "gh-clone", { repo: "https://github.com/ExampleOrg-Dev/PixelPaddleLeague.git" });
     assert.equal(r.status, 200, JSON.stringify(r.body));
-    assert.deepEqual(r.body, { ok: true, path: dest, reused: false, repo: "IdleMinds-Dev/SportsBallBattles" });
-    assert.deepEqual(calls[0].args, ["repo", "clone", "IdleMinds-Dev/SportsBallBattles", dest, "--", "--quiet"]);
+    assert.deepEqual(r.body, { ok: true, path: dest, reused: false, repo: "ExampleOrg-Dev/PixelPaddleLeague" });
+    assert.deepEqual(calls[0].args, ["repo", "clone", "ExampleOrg-Dev/PixelPaddleLeague", dest, "--", "--quiet"]);
     assert.equal(calls[0].cwd, projects);
     assert.equal(calls[0].opts.timeout, 120_000);
-    const again = await call("POST", "gh-clone", { repo: "IdleMinds-Dev/SportsBallBattles" });
-    assert.deepEqual(again.body, { ok: true, path: dest, reused: true, repo: "IdleMinds-Dev/SportsBallBattles" });
+    const again = await call("POST", "gh-clone", { repo: "ExampleOrg-Dev/PixelPaddleLeague" });
+    assert.deepEqual(again.body, { ok: true, path: dest, reused: true, repo: "ExampleOrg-Dev/PixelPaddleLeague" });
     assert.equal(calls.length, 1); // reuse never runs gh
   });
 
