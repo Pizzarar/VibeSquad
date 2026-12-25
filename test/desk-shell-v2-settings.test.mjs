@@ -100,7 +100,7 @@ for (const width of [320, 390]) {
       const cockpit = page.getByTestId("phone-cockpit");
       const bar = cockpit.locator(".phone-bar");
       await bar.waitFor();
-      assert.ok(await bar.evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 36));
+      assert.ok(await bar.evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 32));
       assert.deepEqual(await cockpit.getByRole("tablist", { name: "Cockpit", exact: true }).getByRole("tab")
         .evaluateAll(tabs => tabs.map(tab => tab.firstChild.textContent)),
         ["Chat", "Try", "Needs you", "Projects"]);

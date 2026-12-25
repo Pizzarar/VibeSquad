@@ -447,7 +447,11 @@ for (const cfg of [
         return route.fulfill({ json: { result: { grant: { id: "g1", expires: Date.now() + 3600000 } } } });
       });
       await needsTab(page).click();
-      // Select the waiver card directly and open the More fold so any duplicate ReviewWaivers receipt would also be visible.
+      // Select the waiver card directly (expand the phone 3-row queue cap first) and open the More fold so any duplicate ReviewWaivers receipt would also be visible.
+      const moreQ = page.getByTestId("decide-mock-q-more");
+      if (await moreQ.count() > 0 && await moreQ.isVisible()) {
+        await moreQ.click();
+      }
       const qBtn = page.getByTestId(`decide-mock-q-${waiverItem.id}`);
       await qBtn.scrollIntoViewIfNeeded();
       await qBtn.click();

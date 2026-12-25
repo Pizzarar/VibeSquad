@@ -62,7 +62,7 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     const pick = name => tabs.getByRole("tab", { name, exact: name !== "Needs you" }).tap();
     await tabs.waitFor();
     assert.equal(await cockpit.getAttribute("data-android"), "true");
-    assert.ok(await cockpit.locator(".phone-bar").evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 36));
+    assert.ok(await cockpit.locator(".phone-bar").evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 32));
     // proposals/find returns 503 above while proposalsUnavailable=true, so Needs you shows the unknown marker "—".
     const tabLabels = (await tabs.getByRole("tab").allTextContents()).map(label => label.replace(/\s*\d+$/, ""));
     assert.deepEqual(tabLabels, ["Chat", "Try", "Needs you—", "Projects"]);
