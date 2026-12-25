@@ -778,7 +778,7 @@ function Format-GitErrorMessage {
     )
     $s = $Stderr.ToLowerInvariant()
     if ($s -match 'authentication failed|permission denied|could not read from remote repository|repository not found|terminal prompts disabled|403|401') {
-        return "Git could not access $RepoUrl. Sign in to GitHub with Git Credential Manager or 'gh auth login', then try again."
+        return "Git could not access $RepoUrl. Sign in to GitHub with Git Credential Manager or 'gh auth login', or check that your account has access to this repository, then try again."
     }
     if ($s -match "couldn't find remote ref|remote branch .* not found|pathspec .* did not match") {
         return "Branch '$Branch' was not found on $RepoUrl. Check the branch name and try again."
@@ -947,6 +947,53 @@ function Normalize-RepoUrl {
         return "${scheme}://${authority}${path}"
     }
     return $u.TrimEnd("/")
+}
+
+function Write-GitSignInHint {
+    param([Parameter(Mandatory = $true)][string]$RepoUrl)
+    if ($RepoUrl -match '^https://') {
+        Write-Host "If prompted, a GitHub sign-in window may open (it may appear behind this window)." -ForegroundColor DarkGray
+    }
+}
+
+function Write-TempCloneMarker {
+    param(
+        [Parameter(Mandatory = $true)][string]$StagingDir,
+        [Parameter(Mandatory = $true)][string]$RepoUrl
+    )
+    $markerPath = Join-Path $StagingDir "vs-play-local-clone.marker"
+    $lines = @(
+        "managed-by=godot/play-local",
+        "purpose=temp-clone",
+        "repo-url=$RepoUrl"
+    )
+    [System.IO.File]::WriteAllText($markerPath, ($lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Test-TempCloneMarker {
+    param([Parameter(Mandatory = $true)][string]$StagingDir)
+    if (Test-IsReparsePoint -Path $StagingDir) { return $false }
+    if (-not (Test-Path -LiteralPath $StagingDir -PathType Container)) { return $false }
+    $markerPath = Join-Path $StagingDir "vs-play-local-clone.marker"
+    if (Test-IsReparsePoint -Path $markerPath) { return $false }
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return $false }
+    $lines = @(Get-Content -LiteralPath $markerPath -Encoding UTF8)
+    return (($lines -contains "managed-by=godot/play-local") -and ($lines -contains "purpose=temp-clone"))
+}
+
+function Remove-OwnedTempClones {
+    param(
+        [Parameter(Mandatory = $true)][string]$ParentDir,
+        [Parameter(Mandatory = $true)][string]$RepoLeaf
+    )
+    if (-not (Test-Path -LiteralPath $ParentDir -PathType Container)) { return }
+    $pattern = "$RepoLeaf.tmp.*"
+    $candidates = @(Get-ChildItem -LiteralPath $ParentDir -Directory -Filter $pattern -Force -ErrorAction SilentlyContinue)
+    foreach ($dir in $candidates) {
+        if (Test-TempCloneMarker -StagingDir $dir.FullName) {
+            Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Write-LauncherRepoMarker {
@@ -1137,20 +1184,35 @@ function Sync-GameCheckout {
     }
 
     $gitDir = Join-Path $RepoDir ".git"
+    $repoLeaf = Split-Path -Leaf $RepoDir
     if (-not (Test-Path -LiteralPath $gitDir)) {
         if ((Test-Path -LiteralPath $RepoDir) -and @(Get-ChildItem -LiteralPath $RepoDir -Force -ErrorAction SilentlyContinue).Count -gt 0) {
             throw "Launcher folder $RepoDir already exists and is not a git clone. Move or rename it so the launcher does not touch your files."
         }
-        $existedBefore = Test-Path -LiteralPath $RepoDir
+        Remove-OwnedTempClones -ParentDir $parent -RepoLeaf $repoLeaf
+        $stagingDir = Join-Path $parent ("$repoLeaf.tmp." + [System.Guid]::NewGuid().ToString("N").Substring(0, 12))
+        $stagingRepo = Join-Path $stagingDir "r"
         Write-Host "Cloning $RepoUrl (branch '$Branch') into launcher folder $RepoDir ..." -ForegroundColor Cyan
-        $clone = Invoke-GitCapture -GitExe $GitExe -GitArgs @("clone", "--progress", "--branch", $Branch, "--single-branch", "--", $RepoUrl, $RepoDir) -StreamProgress -ProgressWriter $ProgressWriter
-        if ($clone.ExitCode -ne 0) {
-            if (-not $existedBefore -and (Test-Path -LiteralPath $RepoDir) -and -not (Test-IsReparsePoint -Path $RepoDir)) {
-                Remove-Item -LiteralPath $RepoDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-GitSignInHint -RepoUrl $RepoUrl
+        New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+        try {
+            Write-TempCloneMarker -StagingDir $stagingDir -RepoUrl $RepoUrl
+            $clone = Invoke-GitCapture -GitExe $GitExe -GitArgs @("clone", "--progress", "--branch", $Branch, "--single-branch", "--", $RepoUrl, $stagingRepo) -StreamProgress -ProgressWriter $ProgressWriter
+            if ($clone.ExitCode -ne 0) {
+                & $throwGitFailure $clone $parent
             }
-            & $throwGitFailure $clone $parent
+            Write-LauncherRepoMarker -RepoDir $stagingRepo -RepoUrl $RepoUrl
+            if ((Test-Path -LiteralPath $RepoDir -PathType Container) -and -not (Test-IsReparsePoint -Path $RepoDir)) {
+                if (@(Get-ChildItem -LiteralPath $RepoDir -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+                    Remove-Item -LiteralPath $RepoDir -Force
+                }
+            }
+            Move-Item -LiteralPath $stagingRepo -Destination $RepoDir
+        } finally {
+            if ((Test-Path -LiteralPath $stagingDir) -and -not (Test-IsReparsePoint -Path $stagingDir)) {
+                Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
-        Write-LauncherRepoMarker -RepoDir $RepoDir -RepoUrl $RepoUrl
         return
     }
 
@@ -1162,7 +1224,7 @@ function Sync-GameCheckout {
         throw "Refusing to use $RepoDir because its .git is not a standalone repository directory."
     }
     if (-not (Test-LauncherRepoMarker -RepoDir $RepoDir)) {
-        throw "Refusing to use $RepoDir because it was not created by godot/play-local (missing marker). Move or rename it so the launcher does not touch your files."
+        throw "Refusing to use $RepoDir because it was not created by godot/play-local (missing marker). If an earlier clone was interrupted, delete $RepoDir and run again; otherwise move or rename it so the launcher does not touch your files."
     }
     $origin = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("remote", "get-url", "origin")
     if ($origin.ExitCode -ne 0) {
@@ -1185,6 +1247,7 @@ function Sync-GameCheckout {
     }
 
     Write-Host "Updating launcher copy on branch '$Branch'..." -ForegroundColor Cyan
+    Write-GitSignInHint -RepoUrl $RepoUrl
     $fetch = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("fetch", "--progress", "origin", "refs/heads/${Branch}:refs/remotes/origin/${Branch}") -StreamProgress -ProgressWriter $ProgressWriter
     if ($fetch.ExitCode -ne 0) {
         & $throwGitFailure $fetch $RepoDir
@@ -1268,19 +1331,77 @@ function Wait-KeyPressToClose {
     }
 }
 
+function Get-RepoHeadCommit {
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$RepoDir
+    )
+    if (-not (Test-Path -LiteralPath (Join-Path $RepoDir ".git"))) { return "" }
+    $res = Invoke-GitCapture -GitExe $GitExe -WorkingDirectory $RepoDir -GitArgs @("rev-parse", "HEAD")
+    if ($res.ExitCode -ne 0) { return "" }
+    return $res.StdOut.Trim()
+}
+
+function Get-ImportMarkerPath {
+    param([Parameter(Mandatory = $true)][string]$RepoDir)
+    return (Join-Path (Join-Path $RepoDir ".godot") "vs-play-local-import.marker")
+}
+
+function Read-ImportMarkerCommit {
+    param([Parameter(Mandatory = $true)][string]$RepoDir)
+    $markerPath = Get-ImportMarkerPath -RepoDir $RepoDir
+    if (Test-IsReparsePoint -Path $markerPath) { return $null }
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return $null }
+    $lines = @(Get-Content -LiteralPath $markerPath -Encoding UTF8)
+    if ($lines -notcontains "managed-by=godot/play-local") { return $null }
+    foreach ($line in $lines) {
+        if ($line -match '^commit=(.*)$') {
+            return $Matches[1].Trim()
+        }
+    }
+    return ""
+}
+
+function Write-ImportMarker {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoDir,
+        [string]$CommitSha = ""
+    )
+    $godotDir = Join-Path $RepoDir ".godot"
+    if (-not (Test-Path -LiteralPath $godotDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $godotDir -Force | Out-Null
+    }
+    $markerPath = Get-ImportMarkerPath -RepoDir $RepoDir
+    $lines = @(
+        "managed-by=godot/play-local",
+        "commit=$($CommitSha.Trim())"
+    )
+    [System.IO.File]::WriteAllText($markerPath, ($lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+}
+
 function Invoke-GodotImportIfNeeded {
     param(
         [Parameter(Mandatory = $true)][string]$GodotExe,
         [Parameter(Mandatory = $true)][string]$RepoDir,
+        [string]$CommitSha = "",
         [int]$TimeoutSec = 600,
         [string[]]$ConsoleCandidates = @()
     )
-    $uidCache = Join-Path (Join-Path $RepoDir ".godot") "uid_cache.bin"
-    if (Test-Path -LiteralPath $uidCache -PathType Leaf) {
+    $normalizedCommit = $CommitSha.Trim()
+    $recordedCommit = Read-ImportMarkerCommit -RepoDir $RepoDir
+    if ($null -ne $recordedCommit -and $recordedCommit -eq $normalizedCommit) {
         return $false
     }
+    $markerPath = Get-ImportMarkerPath -RepoDir $RepoDir
+    if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+        Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+    }
     $importExe = Resolve-GodotConsoleExe -GuiExePath $GodotExe -ConsoleCandidates $ConsoleCandidates
-    Write-Host "First run: importing game assets (this can take a minute or two)..." -ForegroundColor Cyan
+    if ($null -eq $recordedCommit) {
+        Write-Host "First run: importing game assets (this can take a minute or two)..." -ForegroundColor Cyan
+    } else {
+        Write-Host "Game updated; re-importing changed assets..." -ForegroundColor Cyan
+    }
     $proc = $null
     try {
         $argStr = "--headless --path `"$RepoDir`" --editor --import"
@@ -1296,6 +1417,7 @@ function Invoke-GodotImportIfNeeded {
         if ($proc.ExitCode -ne 0) {
             throw "Godot asset import failed with exit code $($proc.ExitCode)."
         }
+        Write-ImportMarker -RepoDir $RepoDir -CommitSha $normalizedCommit
         return $true
     } finally {
         if ($null -ne $proc -and -not $proc.HasExited) {
@@ -1304,33 +1426,176 @@ function Invoke-GodotImportIfNeeded {
     }
 }
 
+function Get-GamePidFilePath {
+    param([Parameter(Mandatory = $true)][string]$RepoDir)
+    return (Join-Path (Split-Path -Parent $RepoDir) ".game-running.pid")
+}
+
+function Test-CommandLineTargetsRepo {
+    param(
+        [Parameter(Mandatory = $false)][AllowEmptyString()][string]$CommandLine = "",
+        [Parameter(Mandatory = $true)][string]$RepoDir
+    )
+    if ([string]::IsNullOrWhiteSpace($CommandLine) -or [string]::IsNullOrWhiteSpace($RepoDir)) {
+        return $false
+    }
+    $normTarget = [System.IO.Path]::GetFullPath($RepoDir).Replace("/", "\").TrimEnd("\")
+    $normCmd = $CommandLine.Replace("/", "\")
+    $cmpOpt = if ($env:OS -eq "Windows_NT") { [System.Text.RegularExpressions.RegexOptions]::IgnoreCase } else { [System.Text.RegularExpressions.RegexOptions]::None }
+    $escaped = [regex]::Escape($normTarget)
+    $pattern = '(?:^|\s)--path(?:\s+|=)(?:"' + $escaped + '\\?"|' + $escaped + '\\?(?=\s|$))'
+    return [regex]::IsMatch($normCmd, $pattern, $cmpOpt)
+}
+
+function Get-RunningGameProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoDir,
+        [string]$PidFile = "",
+        [scriptblock]$ProcessListProvider = $null,
+        [scriptblock]$ProcessByIdProvider = $null
+    )
+    if ([string]::IsNullOrWhiteSpace($PidFile)) {
+        $PidFile = Get-GamePidFilePath -RepoDir $RepoDir
+    }
+    if (Test-Path -LiteralPath $PidFile -PathType Leaf) {
+        $stale = $true
+        try {
+            $meta = (Get-Content -LiteralPath $PidFile -Raw -Encoding UTF8) | ConvertFrom-Json
+            $savedPid = [int](Get-ObjProp -Obj $meta -Name "pid" -Default 0)
+            $savedTicks = [long](Get-ObjProp -Obj $meta -Name "startTimeTicks" -Default 0)
+            $savedName = [string](Get-ObjProp -Obj $meta -Name "processName" -Default "")
+            if ($savedPid -gt 0 -and $savedPid -ne $PID) {
+                $proc = if ($null -ne $ProcessByIdProvider) {
+                    & $ProcessByIdProvider $savedPid
+                } else {
+                    Get-Process -Id $savedPid -ErrorAction SilentlyContinue
+                }
+                if ($null -ne $proc) {
+                    $aliveMatch = $true
+                    if (-not [string]::IsNullOrWhiteSpace($savedName)) {
+                        $actualName = [string](Get-ObjProp -Obj $proc -Name "ProcessName" -Default "")
+                        if (-not [string]::IsNullOrWhiteSpace($actualName) -and -not $actualName.Equals($savedName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $aliveMatch = $false
+                        }
+                    }
+                    if ($aliveMatch -and $savedTicks -gt 0) {
+                        try {
+                            $actualTicks = $proc.StartTime.ToUniversalTime().Ticks
+                            if ($actualTicks -ne $savedTicks) { $aliveMatch = $false }
+                        } catch { }
+                    }
+                    if ($aliveMatch) {
+                        $stale = $false
+                        return [PSCustomObject]@{
+                            Id   = $savedPid
+                            Name = [string](Get-ObjProp -Obj $proc -Name "ProcessName" -Default "Godot")
+                        }
+                    }
+                }
+            }
+        } catch { }
+        if ($stale) {
+            Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $procs = $null
+    if ($null -ne $ProcessListProvider) {
+        $procs = @(& $ProcessListProvider)
+    } elseif ($env:OS -eq "Windows_NT") {
+        try {
+            $procs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name LIKE '%godot%' OR Name LIKE '%Godot%'" -ErrorAction Stop)
+        } catch {
+            $procs = @()
+        }
+    }
+    if ($null -ne $procs) {
+        foreach ($p in $procs) {
+            $procId = [int](Get-ObjProp -Obj $p -Name "ProcessId" -Default 0)
+            if ($procId -le 0 -or $procId -eq $PID) { continue }
+            $cmdLine = [string](Get-ObjProp -Obj $p -Name "CommandLine" -Default "")
+            if (Test-CommandLineTargetsRepo -CommandLine $cmdLine -RepoDir $RepoDir) {
+                return [PSCustomObject]@{
+                    Id   = $procId
+                    Name = [string](Get-ObjProp -Obj $p -Name "Name" -Default "Godot")
+                }
+            }
+        }
+    }
+    return $null
+}
+
 function Start-GodotGameWindow {
     param(
         [Parameter(Mandatory = $true)][string]$GodotExe,
         [Parameter(Mandatory = $true)][string]$RepoDir,
-        [string]$WindowSize = "1280x720"
+        [string]$WindowSize = "1280x720",
+        [string]$LogDir = "",
+        [string]$PidFile = ""
     )
     if (-not (Test-WindowSize -Size $WindowSize)) {
         throw "Invalid windowSize '$WindowSize' in games.json (expected WIDTHxHEIGHT, e.g. 1280x720)."
     }
-    $argList = "--path `"$RepoDir`" --windowed"
+    if ([string]::IsNullOrWhiteSpace($LogDir)) {
+        $LogDir = Join-Path (Split-Path -Parent $RepoDir) "logs"
+    }
+    if ([string]::IsNullOrWhiteSpace($PidFile)) {
+        $PidFile = Get-GamePidFilePath -RepoDir $RepoDir
+    }
+    if (-not (Test-Path -LiteralPath $LogDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    }
+    $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss-fff")
+    $gameLogPath = Join-Path $LogDir "game-$stamp.log"
+    $argList = "--path `"$RepoDir`" --windowed --log-file `"$gameLogPath`""
     if (-not [string]::IsNullOrWhiteSpace($WindowSize)) {
         $argList = "$argList --resolution $WindowSize"
     }
     Write-Host "Starting game window... (close the game window when you are done)" -ForegroundColor Green
     $proc = $null
+    $wrotePid = $false
     try {
         $proc = Start-Process -FilePath $GodotExe -ArgumentList $argList -WorkingDirectory $RepoDir -PassThru
         # Read Handle right after Start-Process so ExitCode is populated on Windows PowerShell 5.1.
         try { $null = $proc.Handle } catch { }
+        try {
+            $startTicks = [long]0
+            try { $startTicks = $proc.StartTime.ToUniversalTime().Ticks } catch { }
+            $pidMeta = [PSCustomObject]@{
+                pid            = $proc.Id
+                repoDir        = $RepoDir
+                processName    = [string]$proc.ProcessName
+                startTimeTicks = $startTicks
+            } | ConvertTo-Json -Compress
+            $pidParent = Split-Path -Parent $PidFile
+            if (-not [string]::IsNullOrEmpty($pidParent) -and -not (Test-Path -LiteralPath $pidParent -PathType Container)) {
+                New-Item -ItemType Directory -Path $pidParent -Force | Out-Null
+            }
+            [System.IO.File]::WriteAllText($PidFile, $pidMeta + "`n", (New-Object System.Text.UTF8Encoding($false)))
+            $wrotePid = $true
+        } catch { }
         $proc.WaitForExit()
-        if ($proc.ExitCode -ne 0) {
-            throw "Game exited with code $($proc.ExitCode)."
+        $exitCode = $proc.ExitCode
+        if ($null -ne $exitCode -and $exitCode -ne 0) {
+            if (-not (Test-Path -LiteralPath $gameLogPath -PathType Leaf)) {
+                $lines = @(
+                    "Timestamp (UTC): $((Get-Date).ToUniversalTime().ToString('o'))",
+                    "Executable: $GodotExe",
+                    "RepoDir: $RepoDir",
+                    "Arguments: $argList",
+                    "ExitCode: $exitCode"
+                )
+                [System.IO.File]::WriteAllText($gameLogPath, ($lines -join [Environment]::NewLine) + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+            }
+            throw "Game crashed (exit code $exitCode). Log: $gameLogPath"
         }
     } finally {
         if ($null -ne $proc -and -not $proc.HasExited) {
             Write-Host "Closing game process..." -ForegroundColor Yellow
             try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        if ($wrotePid -and (Test-Path -LiteralPath $PidFile -PathType Leaf)) {
+            Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -1380,6 +1645,13 @@ function Invoke-PlayLocal {
 
     Write-Host "=== VibeSquad Play Local: $gameName ($chosenBranch) ===" -ForegroundColor Cyan
 
+    $repoDir = Join-Path (Join-Path $RootDir "games") (Join-Path $gameId "repo")
+    $pidFile = Get-GamePidFilePath -RepoDir $repoDir
+    $running = Get-RunningGameProcess -RepoDir $repoDir -PidFile $pidFile
+    if ($null -ne $running) {
+        throw (New-Object System.OperationCanceledException("$gameName is already running from this launcher folder (process $($running.Id)). Close the game window and try again."))
+    }
+
     $resolvedUrl = Resolve-ServerUrl -Settings $settings -SettingsPath $SettingsPath -Override $ServerUrl
     $gitExe = Resolve-GitExe
 
@@ -1390,7 +1662,6 @@ function Invoke-PlayLocal {
         Write-Host "Using Godot: $godotExe" -ForegroundColor Green
     }
 
-    $repoDir = Join-Path (Join-Path $RootDir "games") (Join-Path $gameId "repo")
     Sync-GameCheckout -GitExe $gitExe -RepoUrl $repoUrl -Branch $chosenBranch -RepoDir $repoDir -LogDir $logDir
 
     $null = Assert-PlaytestAddonReady -RepoDir $repoDir -Branch $chosenBranch -ExpectedVersion $minPlaytestVer -DefaultBranch $defaultBranch
@@ -1402,10 +1673,11 @@ function Invoke-PlayLocal {
     }
     Write-PlaytestOverride -RepoDir $repoDir -ServerUrl $resolvedUrl -TeamId $teamId
 
-    $null = Invoke-GodotImportIfNeeded -GodotExe $godotExe -RepoDir $repoDir -TimeoutSec $ImportTimeoutSec -ConsoleCandidates $consoleCandidates
+    $headSha = Get-RepoHeadCommit -GitExe $gitExe -RepoDir $repoDir
+    $null = Invoke-GodotImportIfNeeded -GodotExe $godotExe -RepoDir $repoDir -CommitSha $headSha -TimeoutSec $ImportTimeoutSec -ConsoleCandidates $consoleCandidates
     if (-not $SkipLaunch) {
         $windowSize = [string](Get-ObjProp -Obj $entry -Name "windowSize" -Default "1280x720")
-        Start-GodotGameWindow -GodotExe $godotExe -RepoDir $repoDir -WindowSize $windowSize
+        Start-GodotGameWindow -GodotExe $godotExe -RepoDir $repoDir -WindowSize $windowSize -LogDir $logDir -PidFile $pidFile
     }
     Write-Host "Done. Nothing left running in the background." -ForegroundColor Green
 }

@@ -2,6 +2,9 @@
 # which turned small PRs into whole-file diffs and merge conflicts.
 * text=auto eol=lf
 
+# Windows batch files must have CRLF on checkout and in git archive output.
+*.cmd text eol=crlf
+
 *.png binary
 *.ico binary
 *.icns binary

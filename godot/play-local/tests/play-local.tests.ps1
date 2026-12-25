@@ -450,11 +450,17 @@ for ($i = 0; $i -lt 120; $i++) {
 }
 
 # 13. Git error formatting, marker, origin match, junction refusal, .uid/.import allowance, error log (M4, L5)
-Run-Test "Format-GitErrorMessage explains auth and missing branch in one plain sentence" {
+Run-Test "Format-GitErrorMessage explains auth, access, and missing branch in one plain sentence" {
     $auth = Format-GitErrorMessage -RepoUrl "https://github.com/org/repo.git" -Branch "main" -Stderr "fatal: Authentication failed for 'https://github.com/org/repo.git'"
     Assert-True ($auth -like "*Sign in to GitHub*") "Got: $auth"
+    Assert-True ($auth -like "*account has access*") "Got: $auth"
     $missing = Format-GitErrorMessage -RepoUrl "https://github.com/org/repo.git" -Branch "nope" -Stderr "fatal: couldn't find remote ref nope"
     Assert-True ($missing -like "*Branch 'nope' was not found*") "Got: $missing"
+
+    $syncFn = (Get-Command Sync-GameCheckout).ScriptBlock.ToString()
+    Assert-True ($syncFn -like "*Write-GitSignInHint*") "Sync-GameCheckout must print sign-in hint before clone/fetch"
+    $hintFn = (Get-Command Write-GitSignInHint).ScriptBlock.ToString()
+    Assert-True ($hintFn -like "*behind this window*") "Sign-in hint must warn window may appear behind console"
 }
 
 Run-Test "Get-BlockingDirtyEntries allows untracked .uid/.import and blocks real edits" {
@@ -583,8 +589,8 @@ Run-Test "Sync-GameCheckout writes marker, checks origin, refuses junctions/unma
     }
 }
 
-# 14. L1: Process Handle / ExitCode handling with fake godot (import + game window)
-Run-Test "Invoke-GodotImportIfNeeded imports once, skips once uid_cache.bin exists, and captures ExitCode" {
+# 14. L1: Process Handle / ExitCode handling with fake godot (import marker, commit change, crash log, running check)
+Run-Test "Invoke-GodotImportIfNeeded uses its own marker, ignores stale uid_cache.bin, and re-imports on commit change" {
     $tmp = New-TempDir
     try {
         $repo = Join-Path $tmp "repo"
@@ -593,28 +599,186 @@ Run-Test "Invoke-GodotImportIfNeeded imports once, skips once uid_cache.bin exis
         $shBody = "echo `"`$@`" >> `"$log`"`nif [ `"`$1`" = `"--version`" ]; then echo `"4.8.dev7.official.fake`"; exit 0; fi`nmkdir -p `"$repo/.godot`"`ntouch `"$repo/.godot/uid_cache.bin`"`nexit 0"
         $winBody = "echo %* >> `"$log`"`nif `"%1`"==`"--version`" (echo 4.8.dev7.official.fake& exit /b 0)`nmkdir `"$repo\.godot`" 2>nul`necho. > `"$repo\.godot\uid_cache.bin`"`nexit /b 0"
         $fakeGodot = Write-FakeExe -Path (Join-Path $tmp "fake-godot") -Body $shBody -WinBody $winBody
-        $ran1 = Invoke-GodotImportIfNeeded -GodotExe $fakeGodot -RepoDir $repo -TimeoutSec 30
-        Assert-True $ran1 "First run must import"
-        Assert-True (Test-Path -LiteralPath (Join-Path $repo ".godot/uid_cache.bin")) "uid_cache.bin created"
-        $ran2 = Invoke-GodotImportIfNeeded -GodotExe $fakeGodot -RepoDir $repo -TimeoutSec 30
-        Assert-True (-not $ran2) "Second run must skip import"
-        $lines = @(Get-Content -LiteralPath $log)
-        Assert-Equal $lines.Count 1 "Fake godot should only have run once for import"
 
-        # Non-zero exit code must throw with the real numeric code (not null)
-        $repoFail = Join-Path $tmp "repo-fail"
-        New-Item -ItemType Directory -Path $repoFail -Force | Out-Null
+        # Stale uid_cache.bin from a killed import must NOT skip import when marker is missing
+        $godotDir = Join-Path $repo ".godot"
+        New-Item -ItemType Directory -Path $godotDir -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $godotDir "uid_cache.bin"), "partial")
+
+        $ran1 = Invoke-GodotImportIfNeeded -GodotExe $fakeGodot -RepoDir $repo -CommitSha "aaa111" -TimeoutSec 30
+        Assert-True $ran1 "Import must run even if uid_cache.bin exists without marker"
+        $markerPath = Get-ImportMarkerPath -RepoDir $repo
+        Assert-True (Test-Path -LiteralPath $markerPath) "Import marker created after success"
+        Assert-Equal (Read-ImportMarkerCommit -RepoDir $repo) "aaa111" "Marker records commit SHA"
+
+        $ran2 = Invoke-GodotImportIfNeeded -GodotExe $fakeGodot -RepoDir $repo -CommitSha "aaa111" -TimeoutSec 30
+        Assert-True (-not $ran2) "Second run at same commit must skip import"
+
+        $ran3 = Invoke-GodotImportIfNeeded -GodotExe $fakeGodot -RepoDir $repo -CommitSha "bbb222" -TimeoutSec 30
+        Assert-True $ran3 "Changed commit must trigger re-import"
+        Assert-Equal (Read-ImportMarkerCommit -RepoDir $repo) "bbb222" "Marker updated to new commit"
+
+        $lines = @(Get-Content -LiteralPath $log)
+        Assert-Equal $lines.Count 2 "Fake godot should run twice (initial + changed commit)"
+
+        # Failed import removes old marker and does not write a new one
         $fakeFail = Write-FakeExe -Path (Join-Path $tmp "fake-fail") -Body "exit 7" -WinBody "exit /b 7"
         Assert-Throws {
-            Invoke-GodotImportIfNeeded -GodotExe $fakeFail -RepoDir $repoFail -TimeoutSec 30
+            Invoke-GodotImportIfNeeded -GodotExe $fakeFail -RepoDir $repo -CommitSha "ccc333" -TimeoutSec 30
         } "exit code 7"
+        Assert-True (-not (Test-Path -LiteralPath $markerPath)) "Failed import must leave no valid marker"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
-        # Start-GodotGameWindow also captures real exit code 0 and non-zero
-        $fakeOk = Write-FakeExe -Path (Join-Path $tmp "fake-ok") -Body "exit 0" -WinBody "exit /b 0"
-        Start-GodotGameWindow -GodotExe $fakeOk -RepoDir $repo -WindowSize "1280x720"
+Run-Test "Sync-GameCheckout clones into temp sibling, cleans only proven leftovers, and never strands half-clone" {
+    $gitCmd = Get-Command -Name "git" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $gitCmd) { return }
+    $git = $gitCmd.Source
+    $tmp = New-TempDir
+    try {
+        $originBare = Join-Path $tmp "origin.git"
+        $seedRepo = Join-Path $tmp "seed"
+        $logDir = Join-Path $tmp "logs"
+        $gameParent = Join-Path (Join-Path $tmp "games") "demo"
+        $launcherRepo = Join-Path $gameParent "repo"
+
+        $null = Invoke-GitCapture -GitExe $git -GitArgs @("init", "--bare", "-b", "main", $originBare)
+        $null = Invoke-GitCapture -GitExe $git -GitArgs @("clone", $originBare, $seedRepo)
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("config", "user.email", "test@example.test")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("config", "user.name", "Test")
+        [System.IO.File]::WriteAllText((Join-Path $seedRepo "project.godot"), "config_version=5`n")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("add", ".")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("commit", "-m", "init")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("push", "-u", "origin", "main")
+        $originUrl = New-FileUrl -Path $originBare
+
+        New-Item -ItemType Directory -Path $gameParent -Force | Out-Null
+
+        # Proven leftover temp clone (with marker) should be cleaned up
+        $ownedLeftover = Join-Path $gameParent "repo.tmp.deadbeef1234"
+        New-Item -ItemType Directory -Path $ownedLeftover -Force | Out-Null
+        Write-TempCloneMarker -StagingDir $ownedLeftover -RepoUrl $originUrl
+        [System.IO.File]::WriteAllText((Join-Path $ownedLeftover "partial.txt"), "interrupted")
+
+        # Unproven folder matching name pattern (no marker) must NOT be deleted
+        $foreignTemp = Join-Path $gameParent "repo.tmp.keepme"
+        New-Item -ItemType Directory -Path $foreignTemp -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $foreignTemp "mine.txt"), "user-data")
+
+        # Symlink/junction matching name pattern (even pointing to a dir with marker) must NOT be deleted
+        $targetWithMarker = Join-Path $tmp "target-with-marker"
+        New-Item -ItemType Directory -Path $targetWithMarker -Force | Out-Null
+        Write-TempCloneMarker -StagingDir $targetWithMarker -RepoUrl $originUrl
+        [System.IO.File]::WriteAllText((Join-Path $targetWithMarker "keep.txt"), "target")
+        $linkTemp = Join-Path $gameParent "repo.tmp.linked"
+        New-TestJunctionOrSymlink -LinkPath $linkTemp -TargetPath $targetWithMarker
+
+        # Failed clone cleans up its own staging dir and leaves $launcherRepo absent
         Assert-Throws {
-            Start-GodotGameWindow -GodotExe $fakeFail -RepoDir $repo -WindowSize "1280x720"
-        } "code 7"
+            Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "no-such-branch" -RepoDir $launcherRepo -LogDir $logDir
+        } "Full error log:"
+        Assert-True (-not (Test-Path -LiteralPath $launcherRepo)) "Failed clone must not leave half-cloned repo dir"
+        Assert-True (-not (Test-Path -LiteralPath $ownedLeftover)) "Proven leftover temp clone must be cleaned up"
+        Assert-True (Test-Path -LiteralPath (Join-Path $foreignTemp "mine.txt")) "Unmarked folder must not be deleted"
+        Assert-True (Test-Path -LiteralPath $linkTemp) "Symlink/junction leftover must not be deleted"
+        Assert-True (Test-Path -LiteralPath (Join-Path $targetWithMarker "keep.txt")) "Symlink target must not be touched"
+
+        # Succeeding clone right after failed clone must work cleanly (no 'missing marker' refusal)
+        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo -LogDir $logDir
+        Assert-True (Test-Path -LiteralPath (Join-Path $launcherRepo "project.godot")) "Clone succeeded after prior failure"
+        Assert-True (Test-LauncherRepoMarker -RepoDir $launcherRepo) "Repo marker written"
+        $remainingOwned = @(Get-ChildItem -LiteralPath $gameParent -Directory -Filter "repo.tmp.*" | Where-Object { Test-TempCloneMarker -StagingDir $_.FullName })
+        Assert-Equal $remainingOwned.Count 0 "No owned temp dirs left after successful clone"
+        Assert-True (Test-Path -LiteralPath (Join-Path $foreignTemp "mine.txt")) "Unmarked folder still intact"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Run-Test "Running game check detects matching repo before touching checkout; normal close has no error and crash logs path" {
+    $tmp = New-TempDir
+    try {
+        $repo = Join-Path (Join-Path (Join-Path $tmp "games") "efi") "repo"
+        $otherRepo = Join-Path (Join-Path (Join-Path $tmp "games") "efi") "repo2"
+        $logDir = Join-Path $tmp "logs"
+        New-Item -ItemType Directory -Path $repo -Force | Out-Null
+        $pidFile = Get-GamePidFilePath -RepoDir $repo
+
+        # Command-line matcher: exact match with quotes/slashes, rejects prefix match repo2
+        Assert-True (Test-CommandLineTargetsRepo -CommandLine "Godot.exe --path `"$repo`" --windowed" -RepoDir $repo) "Quoted path should match"
+        Assert-True (Test-CommandLineTargetsRepo -CommandLine "Godot.exe --path $repo/ --windowed" -RepoDir $repo) "Trailing slash should match"
+        Assert-True (-not (Test-CommandLineTargetsRepo -CommandLine "Godot.exe --path `"$otherRepo`" --windowed" -RepoDir $repo)) "Prefix repo2 must not match repo"
+
+        # ProcessListProvider detects matching repo and ignores non-matching repo
+        $hit = Get-RunningGameProcess -RepoDir $repo -PidFile $pidFile -ProcessListProvider {
+            return @(
+                [PSCustomObject]@{ ProcessId = 999001; Name = "Godot.exe"; CommandLine = "Godot.exe --path `"$otherRepo`" --windowed" },
+                [PSCustomObject]@{ ProcessId = 999002; Name = "Godot.exe"; CommandLine = "Godot.exe --path `"$repo`" --windowed" }
+            )
+        }
+        Assert-True ($null -ne $hit) "Expected matching running process"
+        Assert-Equal $hit.Id 999002
+
+        # PID file detects live process and removes stale PID file
+        [System.IO.File]::WriteAllText($pidFile, '{"pid":888888,"processName":"Godot","startTimeTicks":0}')
+        $liveHit = Get-RunningGameProcess -RepoDir $repo -PidFile $pidFile -ProcessListProvider { @() } -ProcessByIdProvider {
+            param($id) if ($id -eq 888888) { return [PSCustomObject]@{ Id = 888888; ProcessName = "Godot" } } return $null
+        }
+        Assert-True ($null -ne $liveHit) "Live PID file should be detected"
+        Assert-Equal $liveHit.Id 888888
+
+        $staleHit = Get-RunningGameProcess -RepoDir $repo -PidFile $pidFile -ProcessListProvider { @() } -ProcessByIdProvider { return $null }
+        Assert-True ($null -eq $staleHit) "Stale PID file should return null"
+        Assert-True (-not (Test-Path -LiteralPath $pidFile)) "Stale PID file should be removed"
+
+        # Invoke-PlayLocal exits cleanly with OperationCanceledException BEFORE touching checkout
+        $cfgPath = Join-Path $tmp "games.json"
+        $settingsPath = Join-Path $tmp "local-settings.json"
+        [System.IO.File]::WriteAllText($cfgPath, '{"defaultGame":"efi","games":{"efi":{"id":"efi","name":"EFI Test","repoUrl":"https://invalid.test/repo.git","defaultBranch":"main","godotVersion":"4.8-dev7"}}}')
+        [System.IO.File]::WriteAllText($settingsPath, '{"serverUrl":"https://invalid.test:4180"}')
+        $psExe = if ($env:OS -eq "Windows_NT") { (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source } else { (Get-Command pwsh).Source }
+        $holder = Start-Process -FilePath $psExe -ArgumentList "-NoProfile", "-Command", "Start-Sleep -Seconds 30" -PassThru
+        try {
+            $startTicks = [long]0
+            try { $startTicks = $holder.StartTime.ToUniversalTime().Ticks } catch { }
+            $meta = [PSCustomObject]@{ pid = $holder.Id; repoDir = $repo; processName = [string]$holder.ProcessName; startTimeTicks = $startTicks } | ConvertTo-Json -Compress
+            [System.IO.File]::WriteAllText($pidFile, $meta)
+            $canceled = $null
+            try {
+                Invoke-PlayLocal -RootDir $tmp -ConfigPath $cfgPath -SettingsPath $settingsPath -ServerUrl "https://invalid.test:4180" -NoPause -SkipLaunch
+            } catch {
+                $canceled = $_.Exception
+            }
+            Assert-True ($null -ne $canceled) "Already-running check must stop before checkout"
+            Assert-True ($canceled -is [System.OperationCanceledException]) "Expected clean OperationCanceledException, got $($canceled.GetType().FullName): $($canceled.Message)"
+            Assert-True ($canceled.Message -like "*already running*") "Expected plain 'already running' message, got: $($canceled.Message)"
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $repo ".git"))) "Must not touch or clone checkout while game is running"
+        } finally {
+            if ($null -ne $holder -and -not $holder.HasExited) {
+                Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+        }
+
+        # Start-GodotGameWindow: exit 0 succeeds cleanly and cleans up PID file; non-zero throws one line with log path
+        $fakeOk = Write-FakeExe -Path (Join-Path $tmp "fake-ok") -Body "exit 0" -WinBody "exit /b 0"
+        $fakeFail = Write-FakeExe -Path (Join-Path $tmp "fake-fail") -Body "exit 7" -WinBody "exit /b 7"
+        Start-GodotGameWindow -GodotExe $fakeOk -RepoDir $repo -WindowSize "1280x720" -LogDir $logDir -PidFile $pidFile
+        Assert-True (-not (Test-Path -LiteralPath $pidFile)) "PID file removed after normal exit"
+
+        $crashMsg = ""
+        try {
+            Start-GodotGameWindow -GodotExe $fakeFail -RepoDir $repo -WindowSize "1280x720" -LogDir $logDir -PidFile $pidFile
+        } catch {
+            $crashMsg = $_.Exception.Message
+        }
+        Assert-True ($crashMsg -like "*code 7*") "Expected exit code 7 in crash message, got: $crashMsg"
+        Assert-True ($crashMsg -like "*Log:*") "Expected log path in crash message, got: $crashMsg"
+        Assert-True ($crashMsg -notmatch "`n") "Crash message must be one plain line"
+        $logPathMatch = ($crashMsg -replace '^.*Log:\s*', '').Trim()
+        Assert-True (Test-Path -LiteralPath $logPathMatch -PathType Leaf) "Crash log path must exist on disk: $logPathMatch"
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
