@@ -27,12 +27,14 @@ export function getAuthStatus(rootDir?: string): {
   meshnetHost: string;
   lanIp: string | null;
   detectLanIp: string | null;
+  lanCertCovered: boolean;
+  lanCertReason: string | null;
   distReady: boolean;
   caFingerprint: { full: string | null; short: string | null };
   lanHttpsUrl: string | null;
   lanCaUrl: string | null;
   lanDesktopInstallerUrl: string | null;
-  meshnetHttpsUrl: string;
+  meshnetHttpsUrl: string | null;
   caHttpUrl: string | null;
   desktopSetupHttpUrl: string | null;
 };
@@ -86,6 +88,13 @@ export function renewTls(
   },
 ): TlsInfo;
 export function getTls(): { key: Buffer; cert: Buffer; ca: Buffer };
+export function setLanTlsRefused(err: unknown): void;
+export function resetTlsCacheForTest(): void;
+export function lanCertCoverage(
+  lanIp: string | null | undefined,
+  meshnetIp?: string | null,
+  opts?: { certPem?: Buffer | string | null; includeOldIp?: boolean },
+): { covered: boolean; reason: string | null; oldIp: string | null };
 export function caCrtPem(): Buffer | null;
 export function caFingerprint(): { full: string | null; short: string | null };
 export function parseCookies(header?: string): Record<string, string>;

@@ -39,11 +39,13 @@ import {
   handlePairRedeem,
   handlePairStatus,
   isAllowedHostHeader,
+  lanCertCoverage,
   lockDownVibesquadHome,
   netConfig,
   originRefusal,
   sendCrossSiteRefused,
   sendUnpaired,
+  setLanTlsRefused,
   setNoFraming,
 } from "./auth.mjs";
 import "./brainstorm.mjs";
@@ -723,26 +725,43 @@ if (isMain) {
       const bindIps = wantLan ? [...new Set([lanIp, meshnetIp].filter((ip) => ip && ip !== "127.0.0.1"))] : [];
       setExposure(wantLan, bindIps, applyLanListeners);
       if (!wantLan) {
+        setLanTlsRefused(null);
         console.log("Loopback only. Pass --lan (or VIBESQUAD_LAN=1) or enable in Settings to listen on LAN/meshnet.");
         return;
       }
       if (bindIps.length > 0) {
+        const nextMuxes = [];
         try {
           const tls = getTls();
+          const lanCert = lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
           for (const ip of bindIps) {
             const { mux } = createMeshnetMux({ port, meshnetHost, tls });
             mux.on("error", (err) => {
               console.warn(`TLS/HTTP mux listener on ${ip}:${port} failed:`, err.message);
             });
             mux.listen(port, ip, () => {
-              const label = ip === lanIp ? `Home LAN https://${ip}:${port}` : `Meshnet https://${meshnetHost}:${port} (${ip}:${port})`;
+              const label = ip === lanIp
+                ? lanCert.covered
+                  ? `Home LAN https://${ip}:${port}`
+                  : `Home LAN ${ip}:${port} (HTTPS unavailable: certificate doesn't cover ${ip})`
+                : `Meshnet https://${meshnetHost}:${port} (${ip}:${port})`;
               console.log(`VibeSquad HTTPS/HTTP mux serving on ${label}`);
             });
-            activeMuxes.push(mux);
+            nextMuxes.push(mux);
           }
+          activeMuxes = nextMuxes;
+          setLanTlsRefused(null);
         } catch (err) {
+          for (const m of nextMuxes) {
+            try {
+              m.close();
+            } catch {}
+          }
+          setLanTlsRefused(err);
           console.warn("TLS setup skipped:", err);
         }
+      } else {
+        setLanTlsRefused(null);
       }
     };
     applyLanListeners(lanEnabled);

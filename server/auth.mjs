@@ -2,6 +2,7 @@ import { createHash, createHmac, createPrivateKey, createPublicKey, randomBytes,
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname, networkInterfaces } from "node:os";
+import { isIP } from "node:net";
 import { join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
@@ -290,12 +291,13 @@ function restartRequestSummary() {
 export function getAuthStatus(rootDir = DEFAULT_ROOT_DIR) {
   const { port, meshnetIp, meshnetHost, lanIp } = netConfig();
   const distReady = hasDistIndex(rootDir);
-  let fp = { full: null, short: null };
-  try {
-    fp = caFingerprint();
-  } catch (err) {
-    console.warn(`[vibesquad] ${err?.message || "Could not read phone security certificate."}`);
-  }
+  const tlsRefused = isTlsRefused();
+  const lanCert = tlsRefused
+    ? { covered: false, reason: lanIp ? TLS_UNAVAILABLE_REASON : null, oldIp: null }
+    : lanCertCoverage(lanIp, meshnetIp, { includeOldIp: false });
+  const lanUsableIp = !tlsRefused && lanIp && lanCert.covered ? lanIp : null;
+  const usableMeshnetIp = tlsRefused ? null : meshnetIp;
+  const fp = safeCaFingerprint();
   return {
     ok: true,
     hostId: getHostId(),
@@ -307,14 +309,16 @@ export function getAuthStatus(rootDir = DEFAULT_ROOT_DIR) {
     meshnetHost,
     lanIp,
     detectLanIp: lanIp,
+    lanCertCovered: lanCert.covered,
+    lanCertReason: lanCert.reason,
     distReady,
     caFingerprint: fp,
-    lanHttpsUrl: lanIp ? `https://${lanIp}:${port}` : null,
-    lanCaUrl: lanIp ? `http://${lanIp}:${port}/ca.crt` : null,
-    lanDesktopInstallerUrl: installerHttpsUrl(lanIp, port),
-    meshnetHttpsUrl: `https://${meshnetHost}:${port}`,
-    caHttpUrl: meshnetIp ? `http://${meshnetIp}:${port}/ca.crt` : lanIp ? `http://${lanIp}:${port}/ca.crt` : null,
-    desktopSetupHttpUrl: installerHttpsUrl(meshnetIp || lanIp, port),
+    lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
+    lanCaUrl: lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
+    lanDesktopInstallerUrl: installerHttpsUrl(lanUsableIp, port),
+    meshnetHttpsUrl: !tlsRefused && meshnetHost ? `https://${meshnetHost}:${port}` : null,
+    caHttpUrl: usableMeshnetIp ? `http://${usableMeshnetIp}:${port}/ca.crt` : lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
+    desktopSetupHttpUrl: installerHttpsUrl(usableMeshnetIp || lanUsableIp, port),
   };
 }
 
@@ -1175,6 +1179,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
           if (leafPair.status === "ok" && leafSignedByCa && caValidNow && leafValidNow) {
             warnCaKeyDamagedOnce(dir, sha256Hex(caCert.raw), keyIssue);
             lockDown(dir);
+            tlsRefusedError = null;
             tlsCache = { key: readFileSync(f("server.key")), cert: readFileSync(f("server.crt")), ca: readFileSync(f("ca.crt")) };
             return tlsCache;
           }
@@ -1335,6 +1340,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
 
       if (metaDirty) writeFileSync(metaFile, JSON.stringify(meta));
       lockDown(dir);
+      tlsRefusedError = null;
       tlsCache = { key: readFileSync(f("server.key")), cert: readFileSync(f("server.crt")), ca: readFileSync(f("ca.crt")) };
       return tlsCache;
     },
@@ -1469,11 +1475,257 @@ export function renewTls(cfg = netConfig(), { opensslFn = openssl, renameFn = re
   return inspectTls(cfg, { opensslFn });
 }
 
+const TLS_UNAVAILABLE_REASON = "HTTPS pairing isn't available on this PC right now.";
+
 let tlsCache;
+let tlsRefusedError = null;
+let tlsListenerRefusedError = null;
+
+function isTlsListenerRefused() {
+  return tlsListenerRefusedError !== null;
+}
+
+function isTlsRefused() {
+  return tlsListenerRefusedError !== null || tlsRefusedError !== null;
+}
+
+/**
+ * Called by server/serve.mjs applyLanListeners to record whether listener TLS setup failed or succeeded.
+ * A refusal recorded here stays in force until listener setup succeeds (getTls/ensureTls succeeding elsewhere
+ * must not clear it and cause links to be offered with no HTTPS listener running).
+ */
+export function setLanTlsRefused(err) {
+  if (err) {
+    tlsListenerRefusedError = err instanceof Error ? err : new Error(String(err));
+  } else {
+    tlsListenerRefusedError = null;
+    tlsRefusedError = null;
+  }
+}
+
+const caFingerprintWarned = new Set();
+
+function safeCaFingerprint() {
+  try {
+    return caFingerprint();
+  } catch (err) {
+    const msg = err?.message || "Could not read phone security certificate.";
+    if (!caFingerprintWarned.has(msg)) {
+      caFingerprintWarned.add(msg);
+      console.warn(`[vibesquad] ${msg}`);
+    }
+    return { full: null, short: null };
+  }
+}
+
 export function getTls() {
   const cfg = netConfig();
-  tlsCache ??= ensureTls(cfg);
-  return tlsCache;
+  if (tlsCache) return tlsCache;
+  try {
+    tlsCache = ensureTls(cfg);
+    tlsRefusedError = null;
+    return tlsCache;
+  } catch (err) {
+    tlsRefusedError = err;
+    throw err;
+  }
+}
+
+/** Test seam: forget the in-memory served TLS cert cache and refusal state so disk fixtures are re-read. */
+export function resetTlsCacheForTest() {
+  tlsCache = undefined;
+  tlsRefusedError = null;
+  tlsListenerRefusedError = null;
+  caFingerprintWarned.clear();
+}
+
+function readServerCertPem() {
+  try {
+    const file = join(tlsDir(), "server.crt");
+    return existsSync(file) ? readFileSync(file) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read-only, fail-safe check of the stored CA files matching ensureTls()'s keep/replace rules:
+ * - "ca-key-problem": ca.crt still parses, but ca.key is missing, empty, damaged, mismatched, or unreadable (restart changes nothing).
+ * - "meshnet": valid stored ca.ip OR ca.host (not ambiguous, healthy matching ca.key); ensureTls() keeps this CA across restarts.
+ * - "lan-only-rotates": explicit LAN-only meta (empty ca.ip and ca.host, not ambiguous, current CA version), healthy matching ca.key,
+ *   and a different valid live LAN IP — the only case where a restart really replaces the certificate.
+ * - "unknown": missing/unreadable/invalid/ambiguous meta, older CA version, same/missing live LAN IP, or TLS setup refused.
+ */
+function readStoredCaMode({ lanIp = "", tlsRefused = false } = {}) {
+  try {
+    const dir = tlsDir();
+    const crtFile = join(dir, "ca.crt");
+    const keyFile = join(dir, "ca.key");
+    const caPair = checkCertKeyPair(crtFile, keyFile);
+    if (caPair.status !== "ok") {
+      try {
+        if (readCaCert(crtFile, dir)) return "ca-key-problem";
+      } catch {
+        // ca.crt itself is unreadable: do not claim it is a ca.key problem.
+      }
+      return "unknown";
+    }
+    if (tlsRefused) {
+      // Read-only check: when listener setup failed earlier but the files on disk are now a valid signed set,
+      // tell the owner to restart VibeSquad without claiming phones must pair again.
+      if (tlsListenerRefusedError !== null) {
+        try {
+          const caCert = readCaCert(crtFile, dir);
+          const leafPair = checkCertKeyPair(join(dir, "server.crt"), join(dir, "server.key"));
+          if (
+            caCert &&
+            leafPair.status === "ok" &&
+            isCertWithinValidity(caCert) &&
+            isCertWithinValidity(leafPair.cert) &&
+            certSignedByCa(leafPair.cert, caCert)
+          ) {
+            return "listener-down-files-ok";
+          }
+        } catch {
+          // Unreadable cert/leaf: stay conservative ("unknown").
+        }
+      }
+      return "unknown";
+    }
+
+    const metaFile = join(dir, "meta.json");
+    if (!existsSync(metaFile)) return "unknown";
+    const parsed = readJsonFileWithBom(metaFile, { fallback: null, label: "tls/meta.json", recordWarning: false, rewriteBom: false });
+    if (parsed.error || !parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+      return "unknown";
+    }
+    const ca = parsed.value.ca;
+    if (!isMetaCaShapeOk(ca) || ca.ambiguous || ca.v !== CA_VERSION) return "unknown";
+    if (ca.ip !== "" && isIP(ca.ip) !== 4) return "unknown";
+    if (ca.host !== "" && !HOST_RE.test(ca.host)) return "unknown";
+    if (ca.lanIp !== "" && !IPV4_RE.test(ca.lanIp)) return "unknown";
+    // Match ensureTls(): a stored ip OR host is treated as a Meshnet CA and kept across restarts.
+    if (ca.ip || ca.host) return "meshnet";
+
+    const okLanIp = typeof lanIp === "string" && IPV4_RE.test(lanIp.trim()) ? lanIp.trim() : "";
+    if (okLanIp && okLanIp !== ca.lanIp) return "lan-only-rotates";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** Owner-only action state for an uncovered Home Wi-Fi IP when no live Meshnet address is active (or TLS was refused). */
+function resolveLanCertAction({ covered, meshnetIp, lanIp = "", tlsRefused = false } = {}) {
+  if (!tlsRefused && (covered || meshnetIp)) return null;
+  const mode = readStoredCaMode({ lanIp, tlsRefused });
+  if (mode === "ca-key-problem") return "ca-key-problem";
+  if (mode === "listener-down-files-ok") return "restart-listener";
+  if (mode === "meshnet") return "turn-on-meshnet";
+  if (mode === "lan-only-rotates") return "restart";
+  return "unverified";
+}
+
+/** Owner-only next-step guidance for an uncovered Home Wi-Fi IP when no live Meshnet address is active (or TLS was refused). */
+function buildLanCertNextStep({
+  covered,
+  meshnetIp,
+  lanIp = "",
+  tlsRefused = false,
+  hasRelay = false,
+  action = resolveLanCertAction({ covered, meshnetIp, lanIp, tlsRefused }),
+} = {}) {
+  if (!action) return null;
+  if (action === "ca-key-problem") {
+    const scope = tlsRefused ? "can't pair directly" : "can't pair over home Wi-Fi";
+    const relay = hasRelay ? " Use the relay link below for now." : "";
+    return `This PC's phone security key is damaged, so new phones ${scope}. Run \`vs tls renew\` on this PC, restart VibeSquad, then pair your phones again. If you have a backup of ca.key, restore it instead and restart VibeSquad (your phones may stay paired).${relay}`;
+  }
+  if (action === "restart-listener") {
+    return hasRelay
+      ? "Restart VibeSquad on this PC to start direct pairing again. Use the relay link below for now."
+      : "Restart VibeSquad on this PC to start direct pairing again, then reopen this window.";
+  }
+  if (action === "turn-on-meshnet") {
+    return hasRelay
+      ? "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window. Use the relay link below for now."
+      : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window.";
+  }
+  if (action === "restart") {
+    return hasRelay
+      ? "Home Wi-Fi pairing needs a VibeSquad restart on this PC. Use the relay link below for now."
+      : "Restart VibeSquad on this PC, then reopen this window. Phones you paired over home Wi-Fi will need to pair again.";
+  }
+  if (tlsRefused) {
+    return hasRelay
+      ? "Direct pairing isn't available right now. Use the relay link below for now."
+      : "Phone pairing isn't available right now because this PC's pairing setup couldn't be started. Run `vs tls show` on this PC to check it, or run `vs tls renew` (phones will need to pair again).";
+  }
+  return hasRelay
+    ? "Home Wi-Fi pairing isn't available right now. Use the relay link below for now."
+    : "Home Wi-Fi pairing isn't available right now because this PC's pairing setup couldn't be verified. Close and reopen this window; if it stays, check your network connection or turn NordVPN Meshnet on.";
+}
+
+/** Informational hint for the previous LAN IP only; never used to decide certificate coverage. */
+function readOldLanIpHint(lanIp, meshnetIp, leafIps = []) {
+  const usable = (ip) => typeof ip === "string" && IPV4_RE.test(ip) && ip !== lanIp && ip !== meshnetIp && ip !== "127.0.0.1" && !inCgnat(ip);
+  try {
+    const metaFile = join(tlsDir(), "meta.json");
+    if (existsSync(metaFile)) {
+      const meta = readJsonFileWithBom(metaFile, { fallback: {}, label: "tls/meta.json", recordWarning: false, rewriteBom: false }).value ?? {};
+      const fromMeta = meta?.ca?.lanIp;
+      if (usable(fromMeta)) return fromMeta;
+    }
+  } catch {}
+  return leafIps.find(usable) ?? null;
+}
+
+/**
+ * Checks whether the leaf certificate actually being served covers `lanIp`, derived from the certificate's own IP SANs
+ * (never meta.json alone). Fails closed when the certificate is missing, unreadable, or lacks `lanIp`.
+ */
+export function lanCertCoverage(lanIp, meshnetIp = null, { certPem, includeOldIp = true } = {}) {
+  const ip = typeof lanIp === "string" ? lanIp.trim() : "";
+  if (!ip) return { covered: false, reason: null, oldIp: null };
+  const useMesh = meshnetIp ? ", so use Meshnet" : "";
+  if (!IPV4_RE.test(ip)) {
+    return {
+      covered: false,
+      reason: `The certificate phones trust doesn't cover this PC's home network address (${ip})${useMesh}.`,
+      oldIp: null,
+    };
+  }
+  const pem = certPem !== undefined ? certPem : (tlsCache?.cert ?? readServerCertPem());
+  if (!pem) {
+    return {
+      covered: false,
+      reason: `The certificate phones trust could not be checked for this PC's home network address (${ip})${useMesh}.`,
+      oldIp: null,
+    };
+  }
+  const leafIps = [];
+  try {
+    const x509 = new X509Certificate(pem);
+    const san = x509.subjectAltName ?? "";
+    for (const part of san.split(",")) {
+      const m = /^\s*IP Address:\s*(\S+)\s*$/i.exec(part);
+      if (m && IPV4_RE.test(m[1])) leafIps.push(m[1]);
+    }
+    if (x509.checkIP(ip) === ip) {
+      return { covered: true, reason: null, oldIp: null };
+    }
+  } catch {
+    return {
+      covered: false,
+      reason: `The certificate phones trust could not be checked for this PC's home network address (${ip})${useMesh}.`,
+      oldIp: null,
+    };
+  }
+  const oldIp = includeOldIp ? readOldLanIpHint(ip, meshnetIp, leafIps) : null;
+  const reason = oldIp
+    ? `This PC's home network address changed from ${oldIp} to ${ip}. The certificate phones trust doesn't cover the new one${useMesh}.`
+    : `The certificate phones trust doesn't cover this PC's home network address (${ip})${useMesh}.`;
+  return { covered: false, reason, oldIp };
 }
 
 // Read-only: never creates the CA. Unauthenticated GETs (/ca.crt, auth/status, devices) reach this, so CA creation
@@ -2565,7 +2817,7 @@ export function handleCaCrt(req, res) {
 
 /** `&fp=<64 hex>` for pairing links (the CA fingerprint without colons), or "" when there is no CA yet. */
 export function pairFpQuery() {
-  const full = caFingerprint().full;
+  const full = safeCaFingerprint().full;
   return full ? `&fp=${full.replace(/:/g, "").toLowerCase()}` : "";
 }
 
@@ -2609,47 +2861,107 @@ export async function handlePairStart(req, res, readBody) {
     return sendJson(res, 503, { error: "no LAN or Meshnet IP detected (check Wi-Fi/Ethernet or NordVPN Meshnet)" });
   }
   const effectiveMeshnetIp = meshnetIp || DEFAULT_MESHNET_IP;
-  getTls();
+  let tls = null;
+  let tlsRefused = isTlsListenerRefused();
+  if (!tlsRefused) {
+    try {
+      tls = getTls();
+    } catch (err) {
+      tlsRefused = true;
+      console.warn(`[vibesquad] TLS setup refused for pair/start: ${err?.message || "error"}`);
+    }
+  }
+  const lanCert = tlsRefused
+    ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
+    : lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
+  const directMeshnetIp = tlsRefused ? null : effectiveMeshnetIp;
+  const directMeshnetHost = tlsRefused ? "" : meshnetHost;
+  const lanUsableIp = !tlsRefused && lanIp && lanCert.covered ? lanIp : null;
+  const noDirectPair503 = () => {
+    const why = lanCert.reason || "No home network or Meshnet address was detected (check Wi-Fi/Ethernet or NordVPN Meshnet).";
+    const ownerAction =
+      scope.role === "owner"
+        ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, lanIp, tlsRefused })
+        : null;
+    const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasRelay: false, tlsRefused }) : null;
+    return sendJson(res, 503, {
+      error: tlsRefused
+        ? ownerStep || "Phone pairing isn't available right now."
+        : `Phone pairing isn't available right now. ${why}`,
+      lanIp,
+      lanCertCovered: false,
+      lanCertReason: lanCert.reason,
+      lanCertOldIp: lanCert.oldIp,
+      ...(ownerAction ? { lanCertAction: ownerAction } : {}),
+      ...(ownerStep ? { lanCertNextStep: ownerStep } : {}),
+      ...(ownerAction === "ca-key-problem" && tlsRefused ? { lanCertDirectRefused: true } : {}),
+    });
+  };
+  // E5 §7 item 8: only refuse 503 when neither direct pairing nor a running relay can carry the code.
+  // Probe before createPairCode so a 503 never mints a live code or fires pairCodeMintedListeners.
+  if (!directMeshnetIp && !lanUsableIp && !relayPairingFor("000000")) {
+    const minterId = minter?.id ?? null;
+    for (const [c, v] of codes) if (v.mintedBy === minterId) codes.delete(c);
+    return noDirectPair503();
+  }
   const code = createPairCode(CODE_TTL_MS, minter?.id ?? null, scope);
   const expiresAt = codes.get(code).expiresAt;
-  // `fp` (CA SHA-256, hex) lets the Android app pin this PC's VS CA at pairing (see src-tauri/android/VsTrust.kt).
-  const fpQuery = pairFpQuery();
-  // idea-69: pair by the Meshnet IP first (its CA survives LAN-IP changes), never by host name; LAN IP only as fallback.
-  const pairHost = effectiveMeshnetIp || lanIp;
-  const pairUrl = `https://${pairHost}:${port}/pair?code=${code}${fpQuery}`;
-  const pairIpUrl = `https://${effectiveMeshnetIp || lanIp}:${port}/pair?code=${code}${fpQuery}`;
-  const lanPairUrl = lanIp ? `https://${lanIp}:${port}/pair?code=${code}${fpQuery}` : null;
   // E5 §7 item 8: the same one-time code also redeems inside the E2EE relay channel, so the dialog can show a relay
   // link/QR whenever the relay is running (the fragment carries the code; the server never sees it in a URL).
   const relayOffer = relayPairingFor(code);
+  if (!directMeshnetIp && !lanUsableIp && !relayOffer) {
+    codes.delete(code);
+    return noDirectPair503();
+  }
+  // `fp` (CA SHA-256, hex) lets the Android app pin this PC's VS CA at pairing (see src-tauri/android/VsTrust.kt).
+  const fpQuery = pairFpQuery();
+  // idea-69: pair by the Meshnet IP first (its CA survives LAN-IP changes), never by host name; LAN IP only as fallback.
+  const pairHost = directMeshnetIp || lanUsableIp || null;
+  const pairUrl = pairHost ? `https://${pairHost}:${port}/pair?code=${code}${fpQuery}` : null;
+  const pairIpUrl = pairHost ? `https://${pairHost}:${port}/pair?code=${code}${fpQuery}` : null;
+  const lanPairUrl = lanUsableIp ? `https://${lanUsableIp}:${port}/pair?code=${code}${fpQuery}` : null;
+  const caHttpUrl = directMeshnetIp ? `http://${directMeshnetIp}:${port}/ca.crt` : null;
+  const ownerAction =
+    scope.role === "owner" && !lanCert.covered && !directMeshnetIp
+      ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, lanIp, tlsRefused })
+      : null;
+  const ownerStep = ownerAction
+    ? buildLanCertNextStep({ action: ownerAction, hasRelay: Boolean(relayOffer), tlsRefused })
+    : null;
   sendJson(res, 200, {
     code,
     relay: relayOffer ? { ...relayOffer, qrSvg: await qrSvg(relayOffer.link) } : null,
     pairUrl,
     pairIpUrl,
     lanIp,
-    lanHttpsUrl: lanIp ? `https://${lanIp}:${port}` : null,
-    lanCaUrl: lanIp ? `http://${lanIp}:${port}/ca.crt` : null,
-    lanDesktopInstallerUrl: installerHttpsUrl(lanIp, port),
-    lanAndroidApkUrl: apkHttpsUrl(lanIp, port),
+    lanCertCovered: lanCert.covered,
+    lanCertReason: lanCert.reason,
+    lanCertOldIp: lanCert.oldIp,
+    ...(ownerAction ? { lanCertAction: ownerAction } : {}),
+    ...(ownerStep ? { lanCertNextStep: ownerStep } : {}),
+    ...(ownerAction === "ca-key-problem" && tlsRefused ? { lanCertDirectRefused: true } : {}),
+    lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
+    lanCaUrl: lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
+    lanDesktopInstallerUrl: installerHttpsUrl(lanUsableIp, port),
+    lanAndroidApkUrl: apkHttpsUrl(lanUsableIp, port),
     lanPairUrl,
     lanQrSvg: lanPairUrl ? await qrSvg(lanPairUrl) : null,
-    caHttpUrl: `http://${effectiveMeshnetIp}:${port}/ca.crt`,
-    desktopSetupHttpUrl: installerHttpsUrl(effectiveMeshnetIp, port),
-    androidApkHttpUrl: apkHttpsUrl(effectiveMeshnetIp, port),
+    caHttpUrl,
+    desktopSetupHttpUrl: installerHttpsUrl(directMeshnetIp, port),
+    androidApkHttpUrl: apkHttpsUrl(directMeshnetIp, port),
     androidApkAvailable: isAndroidApkBuilt(),
-    caFingerprint: caFingerprint(),
+    caFingerprint: safeCaFingerprint(),
     ...artifactShaFields(await downloadArtifactSha256sAsync()),
-    meshnetHost,
-    meshnetIp: effectiveMeshnetIp,
+    meshnetHost: directMeshnetHost,
+    meshnetIp: directMeshnetIp,
     expiresAt,
     // E4b: a device-minted code needs the minting device's Approve tap after redeem (the sheet polls /pair/pending).
     requiresApproval: Boolean(minter),
     mintedByDeviceId: minter?.id ?? null,
     role: scope.role,
     allowedTeams: scope.allowedTeams,
-    qrSvg: await qrSvg(pairUrl),
-    qrSvgIp: await qrSvg(pairIpUrl),
+    qrSvg: pairUrl ? await qrSvg(pairUrl) : null,
+    qrSvgIp: pairIpUrl ? await qrSvg(pairIpUrl) : null,
   });
 }
 
@@ -2922,20 +3234,38 @@ export function handleDevices(req, res) {
   if (!ownerProof(req)) return sendJson(res, 403, { error: READ_ONLY_ERROR, readOnly: true }); // paired cookie or loopback token, never an agent
   const current = authenticate(req)?.id;
   const { port, meshnetIp, meshnetHost, lanIp } = netConfig();
+  const tlsRefused = isTlsRefused();
+  const lanCert = tlsRefused
+    ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
+    : lanCertCoverage(lanIp, meshnetIp);
+  const directMeshnetIp = tlsRefused ? null : meshnetIp;
+  const directMeshnetHost = tlsRefused ? "" : meshnetHost;
+  const lanUsableIp = !tlsRefused && lanIp && lanCert.covered ? lanIp : null;
+  const ownerAction =
+    !lanCert.covered && !directMeshnetIp
+      ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, lanIp, tlsRefused })
+      : null;
+  const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasRelay: false, tlsRefused }) : null;
   sendJson(res, 200, {
     devices: list.map((d) => publicDevice(d, current)),
-    caFingerprint: caFingerprint(),
-    meshnetHost,
-    meshnetIp,
+    caFingerprint: safeCaFingerprint(),
+    meshnetHost: directMeshnetHost,
+    meshnetIp: directMeshnetIp,
     lanIp,
+    lanCertCovered: lanCert.covered,
+    lanCertReason: lanCert.reason,
+    lanCertOldIp: lanCert.oldIp,
+    ...(ownerAction ? { lanCertAction: ownerAction } : {}),
+    ...(ownerStep ? { lanCertNextStep: ownerStep } : {}),
+    ...(ownerAction === "ca-key-problem" && tlsRefused ? { lanCertDirectRefused: true } : {}),
     port,
-    caHttpUrl: meshnetIp ? `http://${meshnetIp}:${port}/ca.crt` : null,
-    desktopSetupHttpUrl: installerHttpsUrl(meshnetIp, port),
-    androidApkHttpUrl: apkHttpsUrl(meshnetIp, port),
-    lanHttpsUrl: lanIp ? `https://${lanIp}:${port}` : null,
-    lanCaUrl: lanIp ? `http://${lanIp}:${port}/ca.crt` : null,
-    lanDesktopInstallerUrl: installerHttpsUrl(lanIp, port),
-    lanAndroidApkUrl: apkHttpsUrl(lanIp, port),
+    caHttpUrl: directMeshnetIp ? `http://${directMeshnetIp}:${port}/ca.crt` : null,
+    desktopSetupHttpUrl: installerHttpsUrl(directMeshnetIp, port),
+    androidApkHttpUrl: apkHttpsUrl(directMeshnetIp, port),
+    lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
+    lanCaUrl: lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
+    lanDesktopInstallerUrl: installerHttpsUrl(lanUsableIp, port),
+    lanAndroidApkUrl: apkHttpsUrl(lanUsableIp, port),
     androidApkAvailable: isAndroidApkBuilt(),
     ...artifactShaFields(downloadArtifactSha256s()), // sync: cached/sidecar hash now, else null + a background hash
   });

@@ -179,11 +179,13 @@ describe("PairDeviceModal: the relay card renders only with a relay offer, every
   const reactUrl = import.meta.resolve("react");
   writeFileSync(join(dir, "TeamActions.mjs"), `import React from ${JSON.stringify(reactUrl)};\nexport function Modal({ title, children, footer }) { return React.createElement("div", { "data-title": title }, children, footer); }\n`);
   writeFileSync(join(dir, "ui.mjs"), `import React from ${JSON.stringify(reactUrl)};\nexport function Ago({ iso }) { return React.createElement("span", null, iso); }\n`);
+  const phonePairLogicUrl = pathToFileURL(resolve(import.meta.dirname, "..", "src", "phonePairLogic.ts")).href;
   const transpiled = transformSync("PairDeviceModal.tsx", modalSrc, { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
     .replace('"react"', JSON.stringify(reactUrl))
     .replace('"./TeamActions"', '"./TeamActions.mjs"')
-    .replace('"./ui"', '"./ui.mjs"');
+    .replace('"./ui"', '"./ui.mjs"')
+    .replace('"./phonePairLogic"', JSON.stringify(phonePairLogicUrl));
   writeFileSync(join(dir, "PairDeviceModal.mjs"), transpiled);
   const basePair = {
     code: "123456",
