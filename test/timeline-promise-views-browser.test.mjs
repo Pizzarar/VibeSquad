@@ -1447,6 +1447,318 @@ test("Map drawer traps keyboard focus away from content behind backdrop, closes 
   });
 });
 
+test("Map drawer Tab trap ignores chat, top bar, rail, and wide layout while blocking covered map content", { skip, timeout: 120_000 }, async (t) => {
+  const demoPayload = makeDemoPromisesPayload();
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+
+    // 1. Overlord chat beside Timeline with backdrop active (1200x900, container ~808px).
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1200, height: 900 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: demoPayload })),
+        url,
+      });
+
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      const trigger = page.getByTestId("pv-map-part-timeline");
+      await trigger.focus();
+      await page.keyboard.press("Enter");
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await page.getByTestId("pv-map-backdrop").waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-detail-close");
+
+      // Tab from chat stays in normal chat order and never jumps into the drawer.
+      const fullToggle = page.getByTestId("shell-v2-chat-full-toggle");
+      await fullToggle.focus();
+      await page.keyboard.press("Tab");
+      const afterChatTab = await page.evaluate(() => {
+        const chat = document.querySelector("#shell-v2-overlord-chat");
+        const d = document.querySelector(".pv-map-drawer");
+        const ae = document.activeElement;
+        return {
+          inChat: Boolean(chat && ae && chat.contains(ae)),
+          inDrawer: Boolean(d && ae && d.contains(ae)),
+          sameAsToggle: ae?.getAttribute("data-testid") === "shell-v2-chat-full-toggle",
+          desc: ae ? `${ae.tagName.toLowerCase()}[${ae.getAttribute("data-testid") || ae.getAttribute("aria-label") || ""}] "${(ae.textContent || "").trim().slice(0, 30)}"` : "null",
+        };
+      });
+      assert.equal(afterChatTab.inDrawer, false, `Tab from chat jumped into drawer: ${afterChatTab.desc}`);
+      assert.equal(afterChatTab.inChat, true, `Tab from chat left chat unexpectedly: ${afterChatTab.desc}`);
+      assert.equal(afterChatTab.sameAsToggle, false, "Tab from chat toggle did not move focus");
+
+      // Shift+Tab moves back to the previous chat control normally.
+      await page.keyboard.press("Shift+Tab");
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "shell-v2-chat-full-toggle",
+        "Shift+Tab in chat did not return to previous control",
+      );
+
+      // Shift+Tab from Overlord message box stays inside chat.
+      await page.locator('#shell-v2-overlord-chat textarea[aria-label="Message Overlord"]').focus();
+      await page.keyboard.press("Shift+Tab");
+      const afterComposerShiftTab = await page.evaluate(() => {
+        const chat = document.querySelector("#shell-v2-overlord-chat");
+        const d = document.querySelector(".pv-map-drawer");
+        const ae = document.activeElement;
+        return {
+          inChat: Boolean(chat && ae && chat.contains(ae)),
+          inDrawer: Boolean(d && ae && d.contains(ae)),
+          isTextarea: ae?.tagName === "TEXTAREA",
+        };
+      });
+      assert.equal(afterComposerShiftTab.inDrawer, false, "Shift+Tab from chat composer jumped into drawer");
+      assert.equal(afterComposerShiftTab.inChat, true, "Shift+Tab from chat composer left chat");
+      assert.equal(afterComposerShiftTab.isTextarea, false, "Shift+Tab from chat composer did not move focus");
+
+      // Covered map content behind backdrop is not reachable by Tab from either side.
+      await page.getByTestId("pv-switch-timeline").focus();
+      await page.keyboard.press("Tab");
+      const fromBeforeMap = await page.evaluate(() => {
+        const sc = document.querySelector(".pv-map-scroll");
+        const d = document.querySelector(".pv-map-drawer");
+        const ae = document.activeElement;
+        return {
+          inCoveredMap: Boolean(sc && ae && sc.contains(ae)),
+          inDrawer: Boolean(d && ae && d.contains(ae)),
+        };
+      });
+      assert.equal(fromBeforeMap.inCoveredMap, false, "Tab from subbar entered covered map behind backdrop");
+      assert.equal(fromBeforeMap.inDrawer, true, "Tab from subbar did not skip covered map into drawer");
+
+      await page.getByTestId("pv-other-one-chat-solid").focus();
+      await page.keyboard.press("Shift+Tab");
+      const fromAfterMap = await page.evaluate(() => {
+        const sc = document.querySelector(".pv-map-scroll");
+        const d = document.querySelector(".pv-map-drawer");
+        const ae = document.activeElement;
+        return {
+          inCoveredMap: Boolean(sc && ae && sc.contains(ae)),
+          inDrawer: Boolean(d && ae && d.contains(ae)),
+        };
+      });
+      assert.equal(fromAfterMap.inCoveredMap, false, "Shift+Tab from Other promises entered covered map behind backdrop");
+      assert.equal(fromAfterMap.inDrawer, true, "Shift+Tab from Other promises did not skip covered map into drawer");
+
+      // Lost focus on document.body while the drawer is the covering layer pulls back into drawer.
+      await page.evaluate(() => { (document.activeElement instanceof HTMLElement) && document.activeElement.blur(); });
+      assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+      await page.keyboard.press("Tab");
+      assert.equal(
+        await page.evaluate(() => Boolean(document.querySelector(".pv-map-drawer")?.contains(document.activeElement))),
+        true,
+        "Tab from body while drawer covers map did not focus drawer",
+      );
+
+      // Escape closes drawer and restores focus to the part button that opened it.
+      await page.keyboard.press("Escape");
+      await drawer.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-map-part-timeline");
+      assert.equal(await page.getByTestId("shell-v2-timeline").isVisible(), true);
+      await context.close();
+    }
+
+    // 2. 900x900 viewport: Tab in top bar and rail moves normally (never jumps into drawer).
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 900, height: 900 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: demoPayload })),
+        url,
+      });
+
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.getByTestId("pv-map-part-timeline").focus();
+      await page.keyboard.press("Enter");
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      await page.getByTestId("pv-map-backdrop").waitFor({ state: "visible" });
+
+      // Top bar button (project switcher)
+      const switcher = page.getByTestId("shell-v2-project-switcher");
+      await switcher.focus();
+      await page.keyboard.press("Tab");
+      const afterTopbarTab = await page.evaluate(() => {
+        const d = document.querySelector(".pv-map-drawer");
+        const ae = document.activeElement;
+        return {
+          inDrawer: Boolean(d && ae && d.contains(ae)),
+          moved: ae?.getAttribute("data-testid") !== "shell-v2-project-switcher",
+          desc: ae ? `${ae.tagName.toLowerCase()}[${ae.getAttribute("data-testid") || ae.getAttribute("aria-label") || ""}]` : "null",
+        };
+      });
+      assert.equal(afterTopbarTab.inDrawer, false, `Tab from top bar jumped into drawer: ${afterTopbarTab.desc}`);
+      assert.equal(afterTopbarTab.moved, true, "Tab from top bar did not move focus");
+
+      // Rail button (first visible enabled button in rail outside .pv-win)
+      const railFocused = await page.evaluate(() => {
+        const rail = document.querySelector(".shell-v2-rail, nav");
+        if (!rail) return false;
+        const btns = [...rail.querySelectorAll("button:not([disabled])")].filter((el) => {
+          const cs = getComputedStyle(el);
+          return cs.display !== "none" && cs.visibility !== "hidden" && el.getClientRects().length > 0;
+        });
+        if (!btns.length) return false;
+        btns[0].focus();
+        return document.activeElement === btns[0];
+      });
+      assert.equal(railFocused, true, "Expected a focusable button in the rail at 900x900");
+      const railStart = await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || document.activeElement?.getAttribute("aria-label") || document.activeElement?.textContent?.trim() || "");
+      await page.keyboard.press("Tab");
+      const afterRailTab = await page.evaluate(() => {
+        const d = document.querySelector(".pv-map-drawer");
+        const ae = document.activeElement;
+        return {
+          inDrawer: Boolean(d && ae && d.contains(ae)),
+          key: ae?.getAttribute("data-testid") || ae?.getAttribute("aria-label") || ae?.textContent?.trim() || "",
+        };
+      });
+      assert.equal(afterRailTab.inDrawer, false, `Tab from rail jumped into drawer: ${afterRailTab.key}`);
+      assert.notEqual(afterRailTab.key, railStart, "Tab from rail did not move focus");
+
+      await context.close();
+    }
+
+    // 3. Wide layout (container > 960px, no backdrop): Tab is left alone.
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: demoPayload })),
+        url,
+      });
+
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      const wideInfo = await page.evaluate(() => ({
+        winW: Math.round(document.querySelector(".pv-win")?.getBoundingClientRect().width ?? 0),
+      }));
+      assert.ok(wideInfo.winW > 960, `Expected container width > 960px, got ${wideInfo.winW}px`);
+
+      await page.getByTestId("pv-map-part-timeline").focus();
+      await page.keyboard.press("Enter");
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-detail-close");
+
+      const bdDisplay = await page.evaluate(() => {
+        const bd = document.querySelector(".pv-map-backdrop");
+        return bd ? getComputedStyle(bd).display : "none";
+      });
+      assert.equal(bdDisplay, "none", "Expected no backdrop on wide layout");
+
+      // Forward Tab leaves the drawer normally (into Other promises).
+      await page.keyboard.press("Tab");
+      const wideAfterTab = await page.evaluate(() => {
+        const d = document.querySelector(".pv-map-drawer");
+        const others = document.querySelector(".pv-others");
+        const ae = document.activeElement;
+        return {
+          inDrawer: Boolean(d && ae && d.contains(ae)),
+          inOthers: Boolean(others && ae && others.contains(ae)),
+        };
+      });
+      assert.equal(wideAfterTab.inDrawer, false, "Tab on wide layout must not be trapped in drawer");
+      assert.equal(wideAfterTab.inOthers, true, "Tab on wide layout should continue to Other promises");
+
+      // Shift+Tab from drawer close returns into the uncovered map normally.
+      await page.getByTestId("pv-detail-close").focus();
+      await page.keyboard.press("Shift+Tab");
+      const wideAfterShiftTab = await page.evaluate(() => {
+        const sc = document.querySelector(".pv-map-scroll");
+        const d = document.querySelector(".pv-map-drawer");
+        const ae = document.activeElement;
+        return {
+          inDrawer: Boolean(d && ae && d.contains(ae)),
+          inMap: Boolean(sc && ae && sc.contains(ae)),
+        };
+      });
+      assert.equal(wideAfterShiftTab.inDrawer, false, "Shift+Tab on wide layout must not be trapped in drawer");
+      assert.equal(wideAfterShiftTab.inMap, true, "Shift+Tab on wide layout should reach uncovered map");
+
+      // Escape still closes drawer and restores focus.
+      await page.keyboard.press("Escape");
+      await drawer.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-map-part-timeline");
+      await context.close();
+    }
+  });
+});
+
+test("Map drawer at container widths 701-820px fits cleanly, traps focus in drawer, and closes on Escape", { skip, timeout: 120_000 }, async (t) => {
+  const demoPayload = makeDemoPromisesPayload();
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+
+    for (const vp of [{ width: 1100, height: 900 }, { width: 1200, height: 900 }]) {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: vp, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: demoPayload })),
+        url,
+      });
+
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await page.getByTestId("pv-map-part-timeline").focus();
+      await page.keyboard.press("Enter");
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await page.getByTestId("pv-map-backdrop").waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-detail-close");
+
+      const fit = await page.evaluate(() => {
+        const win = document.querySelector(".pv-win");
+        const wrap = document.querySelector(".pv-map-wrap");
+        const d = document.querySelector(".pv-map-drawer");
+        const bd = document.querySelector(".pv-map-backdrop");
+        const closeBtn = document.querySelector("[data-testid='pv-detail-close']");
+        const wRect = win?.getBoundingClientRect();
+        const wrapRect = wrap?.getBoundingClientRect();
+        const dRect = d?.getBoundingClientRect();
+        const cRect = closeBtn?.getBoundingClientRect();
+        const bdStyle = bd ? getComputedStyle(bd) : null;
+        return {
+          winW: Math.round(wRect?.width ?? 0),
+          bdVisible: Boolean(bdStyle && bdStyle.display !== "none" && bdStyle.visibility !== "hidden"),
+          bdPosition: bdStyle?.position ?? "",
+          fitsWrapX: Boolean(dRect && wrapRect && dRect.left >= wrapRect.left - 1 && dRect.right <= wrapRect.right + 1),
+          fitsWrapY: Boolean(dRect && wrapRect && dRect.top >= wrapRect.top - 1 && dRect.bottom <= wrapRect.bottom + 1),
+          fitsViewport: Boolean(dRect && dRect.left >= 0 && dRect.top >= 0 && dRect.right <= window.innerWidth && dRect.bottom <= window.innerHeight),
+          drawerOverflowX: d ? d.scrollWidth - d.clientWidth : 999,
+          closeVisible: Boolean(cRect && dRect && cRect.left >= dRect.left && cRect.right <= dRect.right && cRect.top >= dRect.top && cRect.bottom <= dRect.bottom),
+        };
+      });
+
+      assert.ok(fit.winW >= 701 && fit.winW <= 820, `Expected container width in 701-820px at ${vp.width}x${vp.height}, got ${fit.winW}px`);
+      assert.equal(fit.bdVisible, true, `Expected visible backdrop at container ${fit.winW}px`);
+      assert.equal(fit.bdPosition, "absolute", `Expected absolute backdrop covering map pane at container ${fit.winW}px`);
+      assert.equal(fit.fitsWrapX, true, `Drawer overflows map wrap horizontally at container ${fit.winW}px`);
+      assert.equal(fit.fitsWrapY, true, `Drawer overflows map wrap vertically at container ${fit.winW}px`);
+      assert.equal(fit.fitsViewport, true, `Drawer overflows viewport at container ${fit.winW}px`);
+      assert.ok(fit.drawerOverflowX <= 2, `Drawer scrolls horizontally by ${fit.drawerOverflowX}px at container ${fit.winW}px`);
+      assert.equal(fit.closeVisible, true, `Close button clipped in drawer at container ${fit.winW}px`);
+
+      // Focus stays trapped when pressing Tab / Shift+Tab inside drawer.
+      for (const key of ["Tab", "Tab", "Shift+Tab", "Shift+Tab"]) {
+        await page.keyboard.press(key);
+        const inDrawer = await page.evaluate(() => Boolean(document.querySelector(".pv-map-drawer")?.contains(document.activeElement)));
+        assert.equal(inDrawer, true, `${key} escaped drawer at container ${fit.winW}px`);
+      }
+
+      // Escape closes drawer and returns focus to the triggering part button.
+      await page.keyboard.press("Escape");
+      await drawer.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-map-part-timeline");
+      assert.equal(await page.getByTestId("shell-v2-timeline").isVisible(), true);
+
+      await context.close();
+    }
+  });
+});
+
 test("Error state Retry is visible, has >= 4.5:1 text contrast, and recovers after failed load (dark and light)", { skip, timeout: 120_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
@@ -1562,5 +1874,143 @@ test("Error state Retry is visible, has >= 4.5:1 text contrast, and recovers aft
         await context.close();
       }
     }
+  });
+});
+
+test("Map becomes interactive again after drawer closes, resizes, or switches view, and stays inert across data refresh", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+    let payload = makeDemoPromisesPayload();
+    let fetchCount = 0;
+
+    const getMapInert = (page) =>
+      page.evaluate(() => {
+        const sc = document.querySelector(".pv-map-scroll");
+        return sc
+          ? { found: true, inert: Boolean(sc.inert), attr: sc.hasAttribute("inert") }
+          : { found: false, inert: false, attr: false };
+      });
+
+    const waitForInert = (page, expected, label) =>
+      page.waitForFunction(
+        (exp) => {
+          const sc = document.querySelector(".pv-map-scroll");
+          return Boolean(sc) && Boolean(sc.inert) === exp && sc.hasAttribute("inert") === exp;
+        },
+        expected,
+        { timeout: 10_000 },
+      ).catch(async () => {
+        const state = await getMapInert(page);
+        assert.fail(`${label}: expected .pv-map-scroll inert=${expected}, got ${JSON.stringify(state)}`);
+      });
+
+    const clickMapPartToOpen = async (page, partId, expectedTitle, label) => {
+      const state = await getMapInert(page);
+      assert.equal(state.found, true, `${label}: .pv-map-scroll missing`);
+      assert.equal(state.inert, false, `${label}: .pv-map-scroll is still inert`);
+      assert.equal(state.attr, false, `${label}: .pv-map-scroll still has inert attribute`);
+      const btn = page.getByTestId(`pv-map-part-${partId}`);
+      await btn.scrollIntoViewIfNeeded();
+      await btn.click();
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible", timeout: 10_000 });
+      assert.match(await page.locator("#pv-map-detail-heading").innerText(), new RegExp(expectedTitle));
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-detail-close");
+      await waitForInert(page, true, `${label} (after reopening ${partId})`);
+    };
+
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 900, height: 900 }, colorScheme: "dark" },
+      initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+      routeHandlers: makeRoutes((r) => {
+        fetchCount += 1;
+        return r.fulfill({ json: payload });
+      }),
+      url,
+    });
+
+    await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+    const drawer = page.getByTestId("pv-map-drawer");
+    const backdrop = page.getByTestId("pv-map-backdrop");
+
+    // Open drawer at 900px and confirm the covered map is inert.
+    assert.deepEqual(await getMapInert(page), { found: true, inert: false, attr: false });
+    await page.getByTestId("pv-map-part-timeline").click();
+    await drawer.waitFor({ state: "visible" });
+    await backdrop.waitFor({ state: "visible" });
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pv-detail-close");
+    await waitForInert(page, true, "initial open at 900px");
+
+    // Data refresh while drawer is open leaves the map inert and focus where it was.
+    const countBeforeRefresh = fetchCount;
+    await page.evaluate(() => {
+      window.__prevFocusedEl = document.activeElement;
+    });
+    const refreshed = makeDemoPromisesPayload();
+    refreshed.promises[0].updatedAt = "2026-12-24T21:00:00Z";
+    refreshed.promises[0].parts = refreshed.promises[0].parts.map((p) =>
+      p.id === "timeline"
+        ? { ...p, pieces: [...p.pieces, { id: "timeline-p-refresh", text: "Refreshed piece check", done: false }] }
+        : p,
+    );
+    payload = refreshed;
+    await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+    await drawer.getByText("Refreshed piece check").waitFor({ state: "visible", timeout: 10_000 });
+    assert.ok(fetchCount > countBeforeRefresh, "Expected a new timeline-promises fetch on refresh");
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await waitForInert(page, true, "after data refresh while open");
+    const focusAfterRefresh = await page.evaluate(() => ({
+      sameNode: document.activeElement === window.__prevFocusedEl,
+      testId: document.activeElement?.getAttribute("data-testid") ?? null,
+    }));
+    assert.equal(focusAfterRefresh.sameNode, true, `Focus element changed on refresh: ${JSON.stringify(focusAfterRefresh)}`);
+    assert.equal(focusAfterRefresh.testId, "pv-detail-close", "Focus left close button on refresh");
+
+    // Case 1: close with Escape -> map not inert, real mouse click opens a map part.
+    await page.keyboard.press("Escape");
+    await drawer.waitFor({ state: "hidden" });
+    await waitForInert(page, false, "after Escape");
+    await clickMapPartToOpen(page, "wireframe", "Wireframe", "after Escape");
+
+    // Case 2: close by clicking the backdrop -> map not inert, real mouse click opens a map part.
+    const bdPoint = await page.evaluate(() => {
+      const bd = document.querySelector(".pv-map-backdrop");
+      const d = document.querySelector(".pv-map-drawer");
+      if (!bd || !d) return null;
+      const bdRect = bd.getBoundingClientRect();
+      const dRect = d.getBoundingClientRect();
+      const x = Math.round(bdRect.left + Math.min(24, Math.max(4, (dRect.left - bdRect.left) / 2)));
+      const y = Math.round(bdRect.top + 40);
+      const hit = document.elementFromPoint(x, y);
+      return { x, y, hitsBackdrop: hit === bd };
+    });
+    assert.ok(bdPoint && bdPoint.hitsBackdrop, `Expected clickable backdrop point, got ${JSON.stringify(bdPoint)}`);
+    await page.mouse.click(bdPoint.x, bdPoint.y);
+    await drawer.waitFor({ state: "hidden" });
+    await waitForInert(page, false, "after backdrop click");
+    await clickMapPartToOpen(page, "home", "Home", "after backdrop click");
+
+    // Case 3: resize to 1500px with drawer open, back to 900px (inert again), then close -> map not inert, click opens a part.
+    await page.setViewportSize({ width: 1500, height: 900 });
+    await waitForInert(page, false, "resized to 1500px with drawer open");
+    assert.equal(await drawer.isVisible(), true, "Drawer should remain open at 1500px");
+    await page.setViewportSize({ width: 900, height: 900 });
+    await waitForInert(page, true, "resized back to 900px with drawer open");
+    assert.equal(await drawer.isVisible(), true, "Drawer should remain open back at 900px");
+    await page.getByTestId("pv-detail-close").click();
+    await drawer.waitFor({ state: "hidden" });
+    await waitForInert(page, false, "after resize cycle and close");
+    await clickMapPartToOpen(page, "decide", "Decide", "after resize cycle and close");
+
+    // Case 4: switch to Donut and back to Map -> map not inert, real mouse click opens a map part.
+    await page.getByTestId("pv-switch-donut").click();
+    await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+    await page.getByTestId("pv-switch-map").click();
+    await page.getByTestId("pv-map-view").waitFor({ state: "visible" });
+    await waitForInert(page, false, "after switching to Donut and back to Map");
+    assert.equal(await drawer.count(), 0, "Expected Map drawer to be closed after switching to Donut and back to Map");
+    await clickMapPartToOpen(page, "blueprint", "Blueprint", "after switching to Donut and back to Map");
+
+    await context.close();
   });
 });
