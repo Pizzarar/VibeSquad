@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { PNG } from "pngjs";
 import { buildGraph } from "../server/blueprint/schema.mjs";
 import { toTimeline } from "../server/backend/runner-backend.mjs";
+import { PROVIDERS } from "../server/provider-registry.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(REPO_ROOT, "public", "ui", "promise");
@@ -243,11 +244,16 @@ const SAMPLE_TEAMS = [
 ];
 const SAMPLE_FOLDERS = [{ name: "Games", asleep: false }];
 
+const REGISTRY_PROVIDERS = Object.entries(PROVIDERS);
+const [SAMPLE_P0, SAMPLE_M0] = REGISTRY_PROVIDERS[0];
+const [SAMPLE_P1] = REGISTRY_PROVIDERS[1] ?? REGISTRY_PROVIDERS[0];
+const [SAMPLE_P2, SAMPLE_M2] = REGISTRY_PROVIDERS[2] ?? REGISTRY_PROVIDERS[0];
+
 const OVERLORD_ID = "rn-overlord";
 const BASE_AGENTS = [
   {
     id: OVERLORD_ID,
-    provider: "gemini",
+    provider: SAMPLE_M2.family,
     model: "gemini-2.5-pro",
     title: "Overlord",
     status: "running",
@@ -257,7 +263,7 @@ const BASE_AGENTS = [
   },
   {
     id: "rn-ui-lead",
-    provider: "claude",
+    provider: SAMPLE_P0,
     model: "claude-sonnet",
     title: "UI Lead",
     status: "idle",
@@ -267,7 +273,7 @@ const BASE_AGENTS = [
   },
   {
     id: "rn-builder-1",
-    provider: "claude",
+    provider: SAMPLE_P0,
     model: "claude-sonnet",
     title: "Hub UI builder",
     status: "running",
@@ -278,7 +284,7 @@ const BASE_AGENTS = [
   },
   {
     id: "rn-rev-1",
-    provider: "gemini",
+    provider: SAMPLE_M2.family,
     model: "gemini-2.5-pro",
     title: "Rev1 · Layout check",
     status: "running",
@@ -289,7 +295,7 @@ const BASE_AGENTS = [
   },
   {
     id: "rn-pf-lead",
-    provider: "gemini",
+    provider: SAMPLE_M2.family,
     title: "Overlord",
     status: "idle",
     cwd: "/workspace/pixelforge",
@@ -580,7 +586,7 @@ function featurePlanData() {
   const work5 = [
     { ...baseWork, state: "done", workId: "p-1", nextAction: "Map recorded steps from the feed", promiseRef: "prop-pic", createdAt: iso(FIXED_NOW - 120 * MIN) },
     { ...baseWork, state: "review", workId: "p-2", nextAction: "Draw state tiles with words and icons", promiseRef: "prop-pic", dependencies: ["p-1"], createdAt: iso(FIXED_NOW - 110 * MIN) },
-    { ...baseWork, state: "active", workId: "p-3", nextAction: "Connect real dependency links only", promiseRef: "prop-pic", dependencies: ["p-1"], createdAt: iso(FIXED_NOW - 100 * MIN), dispatch: { status: "running", attempts: [{ agentId: "rn-builder-1", outcome: "started", ts: iso(FIXED_NOW - 10 * MIN), family: "claude" }] } },
+    { ...baseWork, state: "active", workId: "p-3", nextAction: "Connect real dependency links only", promiseRef: "prop-pic", dependencies: ["p-1"], createdAt: iso(FIXED_NOW - 100 * MIN), dispatch: { status: "running", attempts: [{ agentId: "rn-builder-1", outcome: "started", ts: iso(FIXED_NOW - 10 * MIN), family: SAMPLE_M0.family }] } },
     { ...baseWork, state: "blocked", workId: "p-4", nextAction: "Jump clicked piece to its plan line", promiseRef: "prop-pic", dependencies: ["p-2", "p-3"], createdAt: iso(FIXED_NOW - 90 * MIN) },
     { ...baseWork, state: "queued", workId: "p-5", nextAction: "Check desktop and phone width", promiseRef: "prop-pic", dependencies: ["p-4", "p-1"], createdAt: iso(FIXED_NOW - 80 * MIN) },
   ];
@@ -600,13 +606,13 @@ function featurePlanData() {
 
 function conferenceData() {
   const lineup = [
-    { provider: "claude", family: "claude", model: "claude-opus-a", label: "Model Alpha" },
-    { provider: "antigravity-cli", family: "gemini", model: "gemini-web-c", label: "Model Gamma", toolsAllowed: ["search_web"] },
-    { provider: "codex", family: "openai", model: "codex-d", label: "Model Delta" },
+    { provider: SAMPLE_P0, family: SAMPLE_M0.family, model: "claude-opus-a", label: "Model Alpha" },
+    { provider: SAMPLE_P2, family: SAMPLE_M2.family, model: "gemini-web-c", label: "Model Gamma", toolsAllowed: ["search_web"] },
+    { provider: SAMPLE_P1, family: "openai", model: "codex-d", label: "Model Delta" },
   ];
   const seats = [
-    ...lineup.map((s) => ({ ...s, available: true, images: s.family === "claude" })),
-    { provider: "claude", family: "claude", model: "claude-sonnet-b", label: "Model Beta", available: true, images: true },
+    ...lineup.map((s) => ({ ...s, available: true, images: s.family === SAMPLE_M0.family })),
+    { provider: SAMPLE_P0, family: SAMPLE_M0.family, model: "claude-sonnet-b", label: "Model Beta", available: true, images: true },
   ];
   const room = {
     id: "room-1",
