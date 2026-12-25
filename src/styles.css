@@ -7930,7 +7930,7 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-
   color: var(--muted);
   border: 1px solid var(--line);
   border-style: solid;
-  opacity: 0.55;
+  opacity: 1;
 }
 html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn:focus-visible,
 html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:focus-visible,
