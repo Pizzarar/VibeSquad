@@ -350,9 +350,9 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(p.lanCertOldIp, LAN_OLD);
     assert.equal(p.lanIp, LAN_NEW);
     assert.equal(p.lanCertAction, "turn-on-meshnet");
-    assert.equal(p.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window.");
+    assert.equal(p.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
     assert.doesNotMatch(p.lanCertNextStep, /back on on/i);
-    assert.doesNotMatch(p.lanCertNextStep, /restart/i, "never advise restart when stored CA has Meshnet ca.ip");
+    assert.match(p.lanCertNextStep, /restart VibeSquad on this PC/i, "turn-on-meshnet requires a restart too (idea-3784)");
     assert.match(p.error, /Phone pairing isn't available right now/i);
     assert.match(p.error, /changed from 192\.0\.2\.10 to 192\.0\.2\.20/);
     assert.equal("code" in p, false);
@@ -377,7 +377,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(dev.lanHttpsUrl, null);
     assert.equal(dev.lanAndroidApkUrl, null);
     assert.equal(dev.lanCertAction, "turn-on-meshnet");
-    assert.equal(dev.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window.");
+    assert.equal(dev.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
 
     // Non-owner scopes (bug-tester / owner-playtest) must NOT receive lanCertNextStep or lanCertAction from pair/start.
     for (const nonOwnerScope of [{ role: "owner-playtest", allowedTeams: null }, { role: "bug-tester", allowedTeams: ["alpha"] }]) {
@@ -418,8 +418,8 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const bannerText = html.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)[1];
     assert.doesNotMatch(bannerText, /192\.0\.2\.(10|20)/, "no raw IP in banner");
     assert.doesNotMatch(bannerText, /back on on/i);
-    assert.match(bannerText, /Turn NordVPN Meshnet back on, then reopen this window/);
-    assert.doesNotMatch(html, /restart/i, "stored Meshnet CA must never advise restart");
+    assert.match(bannerText, /Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window/);
+    assert.match(html, /restart VibeSquad on this PC/i, "turn-on-meshnet also requires a restart (idea-3784)");
     assert.doesNotMatch(html, /certificate phones trust/i);
     assert.doesNotMatch(html, /data-testid="pair-phone-card"/, "steps 1-3 replaced by single message");
     assert.doesNotMatch(html, /data-testid="pair-browser-details"/, "Use a browser instead replaced");
@@ -468,8 +468,8 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const meshDown = await callPairStart();
     assert.equal(meshDown.status, 503);
     assert.equal(meshDown.body.lanCertAction, "turn-on-meshnet");
-    assert.equal(meshDown.body.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window.");
-    assert.doesNotMatch(meshDown.body.lanCertNextStep, /restart/i);
+    assert.equal(meshDown.body.lanCertNextStep, "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.");
+    assert.match(meshDown.body.lanCertNextStep, /restart VibeSquad on this PC/i);
 
     // Case B: Metadata missing -> unverified, NEVER restart.
     rmSync(metaPath, { force: true });
@@ -575,7 +575,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(status, 200);
     assert.equal(p.lanCertCovered, false);
     assert.match(p.lanCertNextStep, /Turn NordVPN Meshnet back on/i);
-    assert.doesNotMatch(p.lanCertNextStep, /restart/i, "stored Meshnet CA + relay must never advise restart");
+    assert.match(p.lanCertNextStep, /restart VibeSquad on this PC/i, "stored Meshnet CA + relay also needs a restart after turning Meshnet back on (idea-3784)");
     assert.ok(p.relay?.link?.startsWith("vibesquad://pair#"), "relay link present");
     assert.ok(p.relay?.browserLink?.startsWith("https://relay.example/pair#"), "relay browserLink present");
     assert.match(p.relay?.qrSvg ?? "", /<svg/);
@@ -604,7 +604,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.match(html, /Relay only/);
     assert.match(html, /Turn NordVPN Meshnet back on/i);
     assert.doesNotMatch(html, /back on on/i);
-    assert.doesNotMatch(html, /restart/i);
+    assert.match(html, /restart VibeSquad on this PC/i);
     assert.match(html, /data-testid="relay-pair-card"/);
     assert.match(html, /works anywhere/i);
     assert.doesNotMatch(html, /away from home Wi-Fi/i);
@@ -659,7 +659,7 @@ describe("round-4 checks: L2 read-only hint, L3 shared formatter, L4 stale clear
             assert.doesNotMatch(msg, /192\.0\.2\.(10|20)/, `no raw IP for ${lanCertAction}/${hasMeshnet}/${hasRelay}/${surface}`);
             assert.doesNotMatch(msg, /back on on/i, "no double 'on'");
             assert.doesNotMatch(msg, /Home LAN/i, "say Home Wi-Fi everywhere");
-            if ((lanCertAction === "restart" || lanCertAction === "restart-listener" || lanCertAction === "ca-key-problem") && !hasMeshnet) {
+            if ((lanCertAction === "restart" || lanCertAction === "restart-listener" || lanCertAction === "ca-key-problem" || lanCertAction === "turn-on-meshnet") && !hasMeshnet) {
               assert.match(msg, /restart/i, `${lanCertAction} mentions restart`);
             } else {
               assert.doesNotMatch(msg, /restart/i, `never advise restart for ${lanCertAction}/${hasMeshnet}/${hasRelay}/${surface}`);
@@ -863,16 +863,16 @@ describe("update.json, late /devices ordering, unavailable buttons, and phone sh
         surface: "phone",
         retryLabel: "Pair another device",
       }),
-      /On your PC: turn NordVPN Meshnet back on, then tap Pair another device here/,
+      /On your PC: turn NordVPN Meshnet back on, restart VibeSquad, then tap Pair another device here/,
     );
-    assert.doesNotMatch(
+    assert.match(
       formatLanCertNotice({
         lanCertAction: "turn-on-meshnet",
         hasMeshnet: false,
         surface: "phone",
         retryLabel: "Pair another device",
       }),
-      /Restart/i,
+      /restart VibeSquad/i,
     );
     assert.match(
       formatLanCertNotice({
@@ -1039,7 +1039,7 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
     const hostOnly = await callPairStart();
     assert.equal(hostOnly.status, 503);
     assert.equal(hostOnly.body.lanCertAction, "turn-on-meshnet");
-    assert.doesNotMatch(hostOnly.body.lanCertNextStep ?? "", /restart/i);
+    assert.match(hostOnly.body.lanCertNextStep ?? "", /restart VibeSquad on this PC/i);
 
     // Ambiguous rebuilt meta -> unverified (never restart, never turn-on-meshnet).
     for (const ambig of [

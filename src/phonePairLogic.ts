@@ -144,7 +144,7 @@ export function phonePairLinkAndQr(pair: PairLinkFields | null | undefined): { l
   };
 }
 
-export type LanCertAction = "turn-on-meshnet" | "meshnet-ip-changed" | "restart" | "restart-listener" | "ca-key-problem" | "unverified";
+export type LanCertAction = "lan-off" | "turn-on-meshnet" | "meshnet-ip-changed" | "restart" | "restart-listener" | "ca-key-problem" | "unverified";
 export type LanCertNoticeSurface = "modal" | "phone";
 
 /**
@@ -176,6 +176,7 @@ export function formatLanCertNotice({
   retryLabel?: string;
 }): string {
   const action =
+    lanCertAction === "lan-off" ||
     lanCertAction === "turn-on-meshnet" ||
     lanCertAction === "meshnet-ip-changed" ||
     lanCertAction === "restart" ||
@@ -186,6 +187,15 @@ export function formatLanCertNotice({
       : null;
   const step = (lanCertNextStep ?? "").trim();
   const btn = (retryLabel ?? "").trim() || "New code";
+
+  if (action === "lan-off") {
+    const relay = hasRelay ? " Use the relay link below for now." : "";
+    return surface === "phone"
+      ? hasRelay
+        ? `Direct pairing is off on your PC. In Settings on your PC, turn on Allow other devices (Home LAN / Meshnet).${relay}`
+        : `Direct pairing is off on your PC. In Settings on your PC, turn on Allow other devices (Home LAN / Meshnet), then tap ${btn} here.`
+      : `Direct pairing is off. In Settings, turn on Allow other devices (Home LAN / Meshnet).${relay}`;
+  }
 
   if (action === "meshnet-ip-changed") {
     const alt =
@@ -210,12 +220,12 @@ export function formatLanCertNotice({
   if (action === "turn-on-meshnet") {
     if (hasRelay) {
       return surface === "phone"
-        ? `Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. On your PC: turn NordVPN Meshnet back on, then tap ${btn} here. Use the relay link below for now.`
-        : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window. Use the relay link below for now.";
+        ? "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. On your PC: turn NordVPN Meshnet back on and restart VibeSquad. Use the relay link below for now."
+        : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC. Use the relay link below for now.";
     }
     return surface === "phone"
-      ? `Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. On your PC: turn NordVPN Meshnet back on, then tap ${btn} here.`
-      : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window.";
+      ? `Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. On your PC: turn NordVPN Meshnet back on, restart VibeSquad, then tap ${btn} here.`
+      : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.";
   }
 
   if (action === "restart") {
@@ -230,6 +240,12 @@ export function formatLanCertNotice({
   }
 
   if (action === "restart-listener") {
+    if (hasLan && !hasMeshnet) {
+      const alt = hasRelay ? " Use Home Wi-Fi or the relay link below for now." : " Use Home Wi-Fi for now.";
+      return surface === "phone"
+        ? `Meshnet pairing is waiting for a restart. On your PC, restart VibeSquad, then tap ${btn} here.${alt}`
+        : `Restart VibeSquad on this PC to start Meshnet pairing.${alt}`;
+    }
     if (hasRelay) {
       return surface === "phone"
         ? `Direct pairing is waiting for a restart. On your PC, restart VibeSquad, then tap ${btn} here. Use the relay link below for now.`

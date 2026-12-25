@@ -252,3 +252,172 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
     assert.equal(formatLanCertNotice({ lanCertAction: "meshnet-ip-changed", hasMeshnet: false, hasRelay: false, surface: "phone" }).includes("this PC"), false);
   });
 });
+
+describe("idea-3784: actually listening direct addresses", () => {
+  test("listening unknown (serve.mjs never reported) keeps today's behaviour", async () => {
+    auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    auth.resetTlsCacheForTest();
+
+    const ps = await callPairStart();
+    assert.equal(ps.status, 200);
+    assert.equal(ps.body.meshnetIp, MESH_OLD);
+    assert.equal(ps.body.lanCertCovered, true);
+    assert.ok(ps.body.lanPairUrl);
+    const st = auth.getAuthStatus();
+    assert.equal(st.lanHttpsUrl, `https://${LAN_IP}:4180`);
+    assert.equal(st.meshnetHttpsUrl, `https://${MESH_HOST}:4180`);
+  });
+
+  test("bind error: covered IP without mux.listen callback is not offered; next step says restart VibeSquad", async () => {
+    auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    auth.resetTlsCacheForTest();
+
+    const gen = auth.setLanListeningState({ enabled: true });
+    // Simulate mux bind error before listen callback fires.
+    auth.dropLanIpListening(LAN_IP, { id: "mux-lan" }, gen);
+    auth.dropLanIpListening(MESH_OLD, { id: "mux-mesh" }, gen);
+
+    const ps = await callPairStart();
+    assert.equal(ps.status, 503);
+    assert.equal(ps.body.code, undefined, "no pair code minted on 503");
+    assert.equal(ps.body.lanCertAction, "restart-listener");
+    assert.match(ps.body.lanCertNextStep ?? "", /restart VibeSquad/i);
+    assert.doesNotMatch(ps.body.lanCertNextStep ?? "", /pair .*again/i);
+
+    const dev = callDevices();
+    assert.equal(dev.status, 200);
+    assert.equal(dev.body.lanHttpsUrl, null);
+    assert.equal(dev.body.meshnetIp, null);
+    assert.equal(dev.body.caHttpUrl, null);
+    assert.equal(dev.body.desktopSetupHttpUrl, null);
+    assert.equal(dev.body.androidApkHttpUrl, null);
+    assert.equal(dev.body.lanCertAction, "restart-listener");
+
+    const st = auth.getAuthStatus();
+    assert.equal(st.lanHttpsUrl, null);
+    assert.equal(st.meshnetHttpsUrl, null);
+    assert.equal(st.caHttpUrl, null);
+    assert.equal(st.desktopSetupHttpUrl, null);
+    assert.equal("lanCertAction" in st, false);
+    assert.equal("lanCertNextStep" in st, false);
+  });
+
+  test("Meshnet turned on after start: offers listening Home Wi-Fi only and tells owner to restart VibeSquad", async () => {
+    auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    auth.resetTlsCacheForTest();
+
+    const gen = auth.setLanListeningState({ enabled: true });
+    // Only Home Wi-Fi was listening at startup; Meshnet came up afterwards.
+    auth.recordLanIpListening(LAN_IP, { id: "mux-lan" }, gen);
+
+    const ps = await callPairStart();
+    assert.equal(ps.status, 200);
+    assert.equal(ps.body.meshnetIp, null);
+    assert.equal(ps.body.meshnetHost, "");
+    assert.equal(ps.body.caHttpUrl, null);
+    assert.equal(ps.body.desktopSetupHttpUrl, null);
+    assert.equal(ps.body.androidApkHttpUrl, null);
+    assert.ok(ps.body.lanPairUrl);
+    assert.match(ps.body.pairUrl ?? "", new RegExp(`^https://${LAN_IP.replace(/\./g, "\\.")}:4180/pair\\?code=`));
+    assert.equal(ps.body.lanCertAction, "restart-listener");
+    assert.match(ps.body.lanCertNextStep ?? "", /restart VibeSquad/i);
+    assert.match(ps.body.lanCertNextStep ?? "", /Home Wi-Fi/i);
+
+    const st = auth.getAuthStatus();
+    assert.equal(st.meshnetHttpsUrl, null);
+    assert.equal(st.lanHttpsUrl, `https://${LAN_IP}:4180`);
+  });
+
+  test("Wi-Fi up after start: empty listener set offers no dead LAN link and says restart VibeSquad", async () => {
+    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_IP });
+    setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_IP });
+    auth.resetTlsCacheForTest();
+
+    auth.setLanListeningState({ enabled: true }); // started before Wi-Fi was up
+
+    const ps = await callPairStart();
+    assert.equal(ps.status, 503);
+    assert.equal(ps.body.code, undefined);
+    assert.equal(ps.body.lanCertAction, "restart-listener");
+    assert.match(ps.body.lanCertNextStep ?? "", /restart VibeSquad/i);
+
+    const st = auth.getAuthStatus();
+    assert.equal(st.lanHttpsUrl, null);
+    assert.equal(st.lanCaUrl, null);
+    assert.equal(st.lanDesktopInstallerUrl, null);
+  });
+
+  test("LAN off in Settings: offers no direct links and tells owner to turn on the real Settings label", async () => {
+    auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    auth.resetTlsCacheForTest();
+
+    auth.setLanListeningState({ enabled: false });
+
+    const ps = await callPairStart();
+    assert.equal(ps.status, 503);
+    assert.equal(ps.body.code, undefined);
+    assert.equal(ps.body.lanCertAction, "lan-off");
+    assert.match(ps.body.lanCertNextStep ?? "", /Settings/i);
+    assert.match(ps.body.lanCertNextStep ?? "", /Allow other devices \(Home LAN \/ Meshnet\)/);
+    assert.doesNotMatch(ps.body.lanCertNextStep ?? "", /restart/i);
+
+    const dev = callDevices();
+    assert.equal(dev.body.lanHttpsUrl, null);
+    assert.equal(dev.body.meshnetIp, null);
+    assert.equal(dev.body.lanCertAction, "lan-off");
+
+    const st = auth.getAuthStatus();
+    assert.equal(st.lanHttpsUrl, null);
+    assert.equal(st.meshnetHttpsUrl, null);
+    assert.equal("lanCertAction" in st, false);
+    assert.equal("lanCertNextStep" in st, false);
+
+    // Non-owner scopes do not receive lanCertAction or lanCertNextStep.
+    for (const scope of [{ role: "bug-tester", allowedTeams: ["efi"] }, { role: "owner-playtest" }]) {
+      const r = await callPairStart(scope);
+      assert.equal(r.status, 503);
+      assert.equal("lanCertAction" in r.body, false);
+      assert.equal("lanCertNextStep" in r.body, false);
+    }
+  });
+
+  test("late event from an old mux cannot add or remove an address owned by a new mux", () => {
+    const oldMux = { id: "old-mux" };
+    const newMux = { id: "new-mux" };
+
+    const gen1 = auth.setLanListeningState({ enabled: true });
+    assert.equal(auth.recordLanIpListening(LAN_IP, oldMux, gen1), true);
+    assert.equal(auth.isIpListening(LAN_IP), true);
+
+    // Replace listeners: new generation owns LAN_IP with newMux.
+    const gen2 = auth.setLanListeningState({ enabled: true });
+    assert.equal(auth.isIpListening(LAN_IP), false, "replacing listeners drops old entries until new mux listens");
+    assert.equal(auth.recordLanIpListening(LAN_IP, newMux, gen2), true);
+    assert.equal(auth.isIpListening(LAN_IP), true);
+
+    // Late close/error/listen from oldMux must have zero effect.
+    assert.equal(auth.dropLanIpListening(LAN_IP, oldMux, gen1), false);
+    assert.equal(auth.dropLanIpListening(LAN_IP, oldMux), false);
+    assert.equal(auth.recordLanIpListening(MESH_OLD, oldMux, gen1), false);
+    assert.equal(auth.isIpListening(LAN_IP), true, "new mux ownership must survive old mux close");
+    assert.equal(auth.isIpListening(MESH_OLD), false, "old mux late listen must not add address");
+
+    // Current owner dropping removes the address.
+    assert.equal(auth.dropLanIpListening(LAN_IP, newMux, gen2), true);
+    assert.equal(auth.isIpListening(LAN_IP), false);
+  });
+
+  test("turn-on-meshnet advice says a restart is also needed", () => {
+    const modalNoRelay = formatLanCertNotice({ lanCertAction: "turn-on-meshnet", hasMeshnet: false, hasRelay: false, surface: "modal" });
+    const modalRelay = formatLanCertNotice({ lanCertAction: "turn-on-meshnet", hasMeshnet: false, hasRelay: true, surface: "modal" });
+    const phoneNoRelay = formatLanCertNotice({ lanCertAction: "turn-on-meshnet", hasMeshnet: false, hasRelay: false, surface: "phone", retryLabel: "New code" });
+    for (const msg of [modalNoRelay, modalRelay, phoneNoRelay]) {
+      assert.match(msg, /NordVPN Meshnet/i);
+      assert.match(msg, /restart VibeSquad/i);
+    }
+  });
+});

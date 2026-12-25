@@ -45,6 +45,9 @@ import {
   originRefusal,
   sendCrossSiteRefused,
   sendUnpaired,
+  dropLanIpListening,
+  recordLanIpListening,
+  setLanListeningState,
   setLanTlsRefused,
   setNoFraming,
 } from "./auth.mjs";
@@ -724,6 +727,7 @@ if (isMain) {
       const { meshnetIp, meshnetHost, lanIp } = netConfig();
       const bindIps = wantLan ? [...new Set([lanIp, meshnetIp].filter((ip) => ip && ip !== "127.0.0.1"))] : [];
       setExposure(wantLan, bindIps, applyLanListeners);
+      const listenGen = setLanListeningState({ enabled: Boolean(wantLan) });
       if (!wantLan) {
         setLanTlsRefused(null);
         console.log("Loopback only. Pass --lan (or VIBESQUAD_LAN=1) or enable in Settings to listen on LAN/meshnet.");
@@ -736,10 +740,19 @@ if (isMain) {
           const lanCert = lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
           for (const ip of bindIps) {
             const { mux } = createMeshnetMux({ port, meshnetHost, tls });
+            let muxDead = false;
             mux.on("error", (err) => {
+              muxDead = true;
+              dropLanIpListening(ip, mux, listenGen);
               console.warn(`TLS/HTTP mux listener on ${ip}:${port} failed:`, err.message);
             });
+            mux.on("close", () => {
+              muxDead = true;
+              dropLanIpListening(ip, mux, listenGen);
+            });
             mux.listen(port, ip, () => {
+              if (muxDead) return;
+              recordLanIpListening(ip, mux, listenGen);
               const label = ip === lanIp
                 ? lanCert.covered
                   ? `Home LAN https://${ip}:${port}`
@@ -757,6 +770,7 @@ if (isMain) {
               m.close();
             } catch {}
           }
+          setLanListeningState({ enabled: true });
           setLanTlsRefused(err);
           console.warn("TLS setup skipped:", err);
         }

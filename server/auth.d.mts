@@ -89,6 +89,11 @@ export function renewTls(
 ): TlsInfo;
 export function getTls(): { key: Buffer; cert: Buffer; ca: Buffer };
 export function setLanTlsRefused(err: unknown): void;
+export function setLanListeningState(state: { enabled: boolean; ips?: string[] } | null): number;
+export function recordLanIpListening(ip: string, owner: unknown, gen?: number): boolean;
+export function dropLanIpListening(ip: string, owner?: unknown, gen?: number): boolean;
+export function isIpListening(ip: string | null | undefined): boolean;
+export function isLanDisabled(): boolean;
 export function resetTlsCacheForTest(): void;
 export function lanCertCoverage(
   lanIp: string | null | undefined,

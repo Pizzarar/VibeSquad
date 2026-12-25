@@ -292,14 +292,25 @@ export function getAuthStatus(rootDir = DEFAULT_ROOT_DIR) {
   const { port, meshnetIp, meshnetHost, lanIp } = netConfig();
   const distReady = hasDistIndex(rootDir);
   const tlsRefused = isTlsRefused();
+  const lanOff = isLanDisabled();
+  const lanListening = !lanIp || isIpListening(lanIp);
+  const meshnetListening = !meshnetIp || isIpListening(meshnetIp);
   const lanCert = tlsRefused
     ? { covered: false, reason: lanIp ? TLS_UNAVAILABLE_REASON : null, oldIp: null }
-    : lanCertCoverage(lanIp, meshnetIp, { includeOldIp: false });
-  const meshnetCert = tlsRefused
-    ? { covered: false, reason: meshnetIp ? TLS_UNAVAILABLE_REASON : null, oldIp: null }
+    : lanOff
+      ? { covered: false, reason: lanIp ? LAN_DISABLED_REASON : null, oldIp: null }
+      : lanCertCoverage(lanIp, meshnetIp, { includeOldIp: false });
+  const meshnetCert = tlsRefused || lanOff
+    ? { covered: false, reason: meshnetIp ? (lanOff ? LAN_DISABLED_REASON : TLS_UNAVAILABLE_REASON) : null, oldIp: null }
     : meshnetCertCoverage(meshnetIp, { includeOldIp: false });
-  const lanUsableIp = !tlsRefused && lanIp && lanCert.covered ? lanIp : null;
-  const usableMeshnetIp = !tlsRefused && meshnetIp && meshnetCert.covered ? meshnetIp : null;
+  const lanCoveredAndListening = !tlsRefused && !lanOff && lanCert.covered && lanListening;
+  const lanUsableIp = lanCoveredAndListening && lanIp ? lanIp : null;
+  const usableMeshnetIp = !tlsRefused && !lanOff && meshnetIp && meshnetCert.covered && meshnetListening ? meshnetIp : null;
+  const publicLanReason = lanOff
+    ? (lanIp ? LAN_DISABLED_REASON : null)
+    : !tlsRefused && lanIp && lanCert.covered && !lanListening
+      ? NOT_LISTENING_REASON
+      : lanCert.reason;
   const fp = safeCaFingerprint();
   return {
     ok: true,
@@ -312,8 +323,8 @@ export function getAuthStatus(rootDir = DEFAULT_ROOT_DIR) {
     meshnetHost,
     lanIp,
     detectLanIp: lanIp,
-    lanCertCovered: lanCert.covered,
-    lanCertReason: lanCert.reason,
+    lanCertCovered: lanCoveredAndListening,
+    lanCertReason: publicLanReason,
     distReady,
     caFingerprint: fp,
     lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
@@ -1479,10 +1490,66 @@ export function renewTls(cfg = netConfig(), { opensslFn = openssl, renameFn = re
 }
 
 const TLS_UNAVAILABLE_REASON = "HTTPS pairing isn't available on this PC right now.";
+const LAN_DISABLED_REASON = "Direct pairing is off in Settings.";
+const NOT_LISTENING_REASON = "Direct pairing isn't listening on this address yet.";
+const LAN_SETTING_LABEL = "Allow other devices (Home LAN / Meshnet)";
 
 let tlsCache;
 let tlsRefusedError = null;
 let tlsListenerRefusedError = null;
+
+// Tracks which direct IPs actually have a live mux listener (reported by server/serve.mjs applyLanListeners).
+// When `reported` is false (e.g. unit tests calling handlers directly without serve.mjs), listening is treated
+// as unknown and existing behaviour is preserved.
+let lanListeningGeneration = 0;
+let lanListeningState = { reported: false, enabled: true, owners: new Map() };
+
+export function setLanListeningState(state) {
+  lanListeningGeneration += 1;
+  if (state == null) {
+    lanListeningState = { reported: false, enabled: true, owners: new Map() };
+    return lanListeningGeneration;
+  }
+  const enabled = Boolean(state.enabled);
+  const owners = new Map();
+  if (enabled && Array.isArray(state.ips)) {
+    const sentinel = {};
+    for (const rawIp of state.ips) {
+      const ip = typeof rawIp === "string" ? rawIp.trim() : "";
+      if (ip) owners.set(ip, sentinel);
+    }
+  }
+  lanListeningState = { reported: true, enabled, owners };
+  return lanListeningGeneration;
+}
+
+export function recordLanIpListening(ip, owner, gen = lanListeningGeneration) {
+  const clean = typeof ip === "string" ? ip.trim() : "";
+  if (!clean || gen !== lanListeningGeneration || !lanListeningState.enabled) return false;
+  lanListeningState.reported = true;
+  lanListeningState.owners.set(clean, owner);
+  return true;
+}
+
+export function dropLanIpListening(ip, owner, gen = undefined) {
+  const clean = typeof ip === "string" ? ip.trim() : "";
+  if (!clean) return false;
+  if (gen !== undefined && gen !== lanListeningGeneration) return false;
+  if (owner !== undefined && lanListeningState.owners.get(clean) !== owner) return false;
+  return lanListeningState.owners.delete(clean);
+}
+
+export function isIpListening(ip) {
+  const clean = typeof ip === "string" ? ip.trim() : "";
+  if (!clean) return false;
+  if (!lanListeningState.reported) return true;
+  if (!lanListeningState.enabled) return false;
+  return lanListeningState.owners.has(clean);
+}
+
+export function isLanDisabled() {
+  return lanListeningState.reported && !lanListeningState.enabled;
+}
 
 function isTlsListenerRefused() {
   return tlsListenerRefusedError !== null;
@@ -1534,11 +1601,13 @@ export function getTls() {
   }
 }
 
-/** Test seam: forget the in-memory served TLS cert cache and refusal state so disk fixtures are re-read. */
+/** Test seam: forget the in-memory served TLS cert cache, refusal state, and listener state so fixtures start clean. */
 export function resetTlsCacheForTest() {
   tlsCache = undefined;
   tlsRefusedError = null;
   tlsListenerRefusedError = null;
+  lanListeningGeneration += 1;
+  lanListeningState = { reported: false, enabled: true, owners: new Map() };
   caFingerprintWarned.clear();
 }
 
@@ -1618,30 +1687,49 @@ function readStoredCaMode({ lanIp = "", tlsRefused = false } = {}) {
   }
 }
 
-/** Owner-only action state for an uncovered Home Wi-Fi or Meshnet IP (or TLS refusal). */
-function resolveLanCertAction({ covered, meshnetIp, meshnetUncovered = false, lanIp = "", tlsRefused = false } = {}) {
-  if (!tlsRefused && !meshnetUncovered && (covered || meshnetIp)) return null;
+/** Owner-only action state for an uncovered, disabled, non-listening, or refused direct pairing address. */
+function resolveLanCertAction({
+  covered,
+  meshnetIp,
+  meshnetUncovered = false,
+  lanNotListening = false,
+  meshnetNotListening = false,
+  lanOff = false,
+  lanIp = "",
+  tlsRefused = false,
+} = {}) {
+  if (lanOff) return "lan-off";
+  if (!tlsRefused && !meshnetUncovered && !lanNotListening && !meshnetNotListening && (covered || meshnetIp)) return null;
   const mode = readStoredCaMode({ lanIp, tlsRefused });
   if (mode === "ca-key-problem") return "ca-key-problem";
   if (mode === "listener-down-files-ok") return "restart-listener";
   if (meshnetUncovered && !tlsRefused) return "meshnet-ip-changed";
+  if (lanNotListening || meshnetNotListening) return "restart-listener";
   if (mode === "meshnet") return "turn-on-meshnet";
   if (mode === "lan-only-rotates") return "restart";
   return "unverified";
 }
 
-/** Owner-only next-step guidance for an uncovered Home Wi-Fi or Meshnet IP (or TLS refusal). */
+/** Owner-only next-step guidance for an uncovered, disabled, non-listening, or refused direct pairing address. */
 function buildLanCertNextStep({
   covered,
   meshnetIp,
   meshnetUncovered = false,
+  lanNotListening = false,
+  meshnetNotListening = false,
+  lanOff = false,
   lanIp = "",
   tlsRefused = false,
+  hasMeshnet = false,
   hasLan = false,
   hasRelay = false,
-  action = resolveLanCertAction({ covered, meshnetIp, meshnetUncovered, lanIp, tlsRefused }),
+  action = resolveLanCertAction({ covered, meshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, lanOff, lanIp, tlsRefused }),
 } = {}) {
   if (!action) return null;
+  if (action === "lan-off") {
+    const relay = hasRelay ? " Use the relay link below for now." : "";
+    return `Direct pairing is off. In Settings, turn on ${LAN_SETTING_LABEL}.${relay}`;
+  }
   if (action === "meshnet-ip-changed") {
     const alt =
       hasLan && hasRelay
@@ -1659,14 +1747,22 @@ function buildLanCertNextStep({
     return `This PC's phone security key is damaged, so new phones ${scope}. Run \`vs tls renew\` on this PC, restart VibeSquad, then pair your phones again. If you have a backup of ca.key, restore it instead and restart VibeSquad (your phones may stay paired).${relay}`;
   }
   if (action === "restart-listener") {
+    if (hasLan && !hasMeshnet) {
+      const alt = hasRelay ? " Use Home Wi-Fi or the relay link below for now." : " Use Home Wi-Fi for now.";
+      return `Restart VibeSquad on this PC to start Meshnet pairing.${alt}`;
+    }
+    if (hasMeshnet && !hasLan) {
+      const alt = hasRelay ? " Use NordVPN Meshnet or the relay link below for now." : " Use NordVPN Meshnet for now.";
+      return `Restart VibeSquad on this PC to start Home Wi-Fi pairing.${alt}`;
+    }
     return hasRelay
       ? "Restart VibeSquad on this PC to start direct pairing again. Use the relay link below for now."
       : "Restart VibeSquad on this PC to start direct pairing again, then reopen this window.";
   }
   if (action === "turn-on-meshnet") {
     return hasRelay
-      ? "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window. Use the relay link below for now."
-      : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window.";
+      ? "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on and restart VibeSquad on this PC. Use the relay link below for now."
+      : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, restart VibeSquad on this PC, then reopen this window.";
   }
   if (action === "restart") {
     return hasRelay
@@ -2914,9 +3010,12 @@ export async function handlePairStart(req, res, readBody) {
     return sendJson(res, 503, { error: "no LAN or Meshnet IP detected (check Wi-Fi/Ethernet or NordVPN Meshnet)" });
   }
   const effectiveMeshnetIp = meshnetIp || DEFAULT_MESHNET_IP;
+  const lanOff = isLanDisabled();
+  const lanListening = !lanIp || isIpListening(lanIp);
+  const meshnetListening = !effectiveMeshnetIp || isIpListening(effectiveMeshnetIp);
   let tls = null;
   let tlsRefused = isTlsListenerRefused();
-  if (!tlsRefused) {
+  if (!tlsRefused && !lanOff) {
     try {
       tls = getTls();
     } catch (err) {
@@ -2926,28 +3025,34 @@ export async function handlePairStart(req, res, readBody) {
   }
   const lanCert = tlsRefused
     ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
-    : lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
-  const meshnetCert = tlsRefused
-    ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
+    : lanOff
+      ? { covered: false, reason: LAN_DISABLED_REASON, oldIp: null }
+      : lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
+  const meshnetCert = tlsRefused || lanOff
+    ? { covered: false, reason: lanOff ? LAN_DISABLED_REASON : TLS_UNAVAILABLE_REASON, oldIp: null }
     : meshnetCertCoverage(effectiveMeshnetIp, { certPem: tls.cert });
-  const meshnetUncovered = Boolean(effectiveMeshnetIp) && !tlsRefused && !meshnetCert.covered;
-  const directMeshnetIp = tlsRefused || !meshnetCert.covered ? null : effectiveMeshnetIp;
-  const directMeshnetHost = tlsRefused || !meshnetCert.covered ? "" : meshnetHost;
-  const lanUsableIp = !tlsRefused && lanIp && lanCert.covered ? lanIp : null;
+  const meshnetUncovered = Boolean(effectiveMeshnetIp) && !tlsRefused && !lanOff && !meshnetCert.covered;
+  const lanNotListening = Boolean(lanIp) && !tlsRefused && !lanOff && lanCert.covered && !lanListening;
+  const meshnetNotListening = Boolean(effectiveMeshnetIp) && !tlsRefused && !lanOff && meshnetCert.covered && !meshnetListening;
+  const directMeshnetIp = tlsRefused || lanOff || !meshnetCert.covered || !meshnetListening ? null : effectiveMeshnetIp;
+  const directMeshnetHost = tlsRefused || lanOff || !meshnetCert.covered || !meshnetListening ? "" : meshnetHost;
+  const lanCoveredAndListening = !tlsRefused && !lanOff && lanCert.covered && lanListening;
+  const lanUsableIp = lanCoveredAndListening && lanIp ? lanIp : null;
+  const effectiveLanReason = lanNotListening ? NOT_LISTENING_REASON : lanCert.reason;
   const noDirectPair503 = () => {
-    const why = (meshnetUncovered ? meshnetCert.reason : null) || lanCert.reason || "No home network or Meshnet address was detected (check Wi-Fi/Ethernet or NordVPN Meshnet).";
+    const why = (lanOff ? LAN_DISABLED_REASON : null) || (meshnetUncovered ? meshnetCert.reason : null) || effectiveLanReason || "No home network or Meshnet address was detected (check Wi-Fi/Ethernet or NordVPN Meshnet).";
     const ownerAction =
       scope.role === "owner"
-        ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, meshnetUncovered, lanIp, tlsRefused })
+        ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, lanOff, lanIp, tlsRefused })
         : null;
-    const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasLan: false, hasRelay: false, tlsRefused }) : null;
+    const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasMeshnet: false, hasLan: false, hasRelay: false, tlsRefused }) : null;
     return sendJson(res, 503, {
-      error: tlsRefused || meshnetUncovered
+      error: tlsRefused || meshnetUncovered || lanOff || lanNotListening || meshnetNotListening
         ? ownerStep || "Phone pairing isn't available right now."
         : `Phone pairing isn't available right now. ${why}`,
       lanIp,
       lanCertCovered: false,
-      lanCertReason: lanCert.reason,
+      lanCertReason: effectiveLanReason,
       lanCertOldIp: lanCert.oldIp,
       ...(ownerAction ? { lanCertAction: ownerAction } : {}),
       ...(ownerStep ? { lanCertNextStep: ownerStep } : {}),
@@ -2979,11 +3084,11 @@ export async function handlePairStart(req, res, readBody) {
   const lanPairUrl = lanUsableIp ? `https://${lanUsableIp}:${port}/pair?code=${code}${fpQuery}` : null;
   const caHttpUrl = directMeshnetIp ? `http://${directMeshnetIp}:${port}/ca.crt` : null;
   const ownerAction =
-    scope.role === "owner" && (meshnetUncovered || (!lanCert.covered && !directMeshnetIp))
-      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanIp, tlsRefused })
+    scope.role === "owner" && (lanOff || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && !directMeshnetIp))
+      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, lanOff, lanIp, tlsRefused })
       : null;
-    const ownerStep = ownerAction
-    ? buildLanCertNextStep({ action: ownerAction, hasLan: Boolean(lanUsableIp), hasRelay: Boolean(relayOffer), tlsRefused })
+  const ownerStep = ownerAction
+    ? buildLanCertNextStep({ action: ownerAction, hasMeshnet: Boolean(directMeshnetIp), hasLan: Boolean(lanUsableIp), hasRelay: Boolean(relayOffer), tlsRefused })
     : null;
   sendJson(res, 200, {
     code,
@@ -2991,8 +3096,8 @@ export async function handlePairStart(req, res, readBody) {
     pairUrl,
     pairIpUrl,
     lanIp,
-    lanCertCovered: lanCert.covered,
-    lanCertReason: lanCert.reason,
+    lanCertCovered: lanCoveredAndListening,
+    lanCertReason: effectiveLanReason,
     lanCertOldIp: lanCert.oldIp,
     ...(ownerAction ? { lanCertAction: ownerAction } : {}),
     ...(ownerStep ? { lanCertNextStep: ownerStep } : {}),
@@ -3292,29 +3397,38 @@ export function handleDevices(req, res) {
   const current = authenticate(req)?.id;
   const { port, meshnetIp, meshnetHost, lanIp } = netConfig();
   const tlsRefused = isTlsRefused();
+  const lanOff = isLanDisabled();
+  const lanListening = !lanIp || isIpListening(lanIp);
+  const meshnetListening = !meshnetIp || isIpListening(meshnetIp);
   const lanCert = tlsRefused
     ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
-    : lanCertCoverage(lanIp, meshnetIp);
-  const meshnetCert = tlsRefused
-    ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
+    : lanOff
+      ? { covered: false, reason: LAN_DISABLED_REASON, oldIp: null }
+      : lanCertCoverage(lanIp, meshnetIp);
+  const meshnetCert = tlsRefused || lanOff
+    ? { covered: false, reason: lanOff ? LAN_DISABLED_REASON : TLS_UNAVAILABLE_REASON, oldIp: null }
     : meshnetCertCoverage(meshnetIp);
-  const meshnetUncovered = Boolean(meshnetIp) && !tlsRefused && !meshnetCert.covered;
-  const directMeshnetIp = tlsRefused || !meshnetCert.covered ? null : meshnetIp;
-  const directMeshnetHost = tlsRefused || !meshnetCert.covered ? "" : meshnetHost;
-  const lanUsableIp = !tlsRefused && lanIp && lanCert.covered ? lanIp : null;
+  const meshnetUncovered = Boolean(meshnetIp) && !tlsRefused && !lanOff && !meshnetCert.covered;
+  const lanNotListening = Boolean(lanIp) && !tlsRefused && !lanOff && lanCert.covered && !lanListening;
+  const meshnetNotListening = Boolean(meshnetIp) && !tlsRefused && !lanOff && meshnetCert.covered && !meshnetListening;
+  const directMeshnetIp = tlsRefused || lanOff || !meshnetCert.covered || !meshnetListening ? null : meshnetIp;
+  const directMeshnetHost = tlsRefused || lanOff || !meshnetCert.covered || !meshnetListening ? "" : meshnetHost;
+  const lanCoveredAndListening = !tlsRefused && !lanOff && lanCert.covered && lanListening;
+  const lanUsableIp = lanCoveredAndListening && lanIp ? lanIp : null;
+  const effectiveLanReason = lanNotListening ? NOT_LISTENING_REASON : lanCert.reason;
   const ownerAction =
-    meshnetUncovered || (!lanCert.covered && !directMeshnetIp)
-      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanIp, tlsRefused })
+    lanOff || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && !directMeshnetIp)
+      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, lanOff, lanIp, tlsRefused })
       : null;
-  const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasLan: Boolean(lanUsableIp), hasRelay: false, tlsRefused }) : null;
+  const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasMeshnet: Boolean(directMeshnetIp), hasLan: Boolean(lanUsableIp), hasRelay: false, tlsRefused }) : null;
   sendJson(res, 200, {
     devices: list.map((d) => publicDevice(d, current)),
     caFingerprint: safeCaFingerprint(),
     meshnetHost: directMeshnetHost,
     meshnetIp: directMeshnetIp,
     lanIp,
-    lanCertCovered: lanCert.covered,
-    lanCertReason: lanCert.reason,
+    lanCertCovered: lanCoveredAndListening,
+    lanCertReason: effectiveLanReason,
     lanCertOldIp: lanCert.oldIp,
     ...(ownerAction ? { lanCertAction: ownerAction } : {}),
     ...(ownerStep ? { lanCertNextStep: ownerStep } : {}),

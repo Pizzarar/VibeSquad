@@ -942,10 +942,10 @@ export function PairDeviceModal({
   const mins = Math.floor(remainingSec / 60);
   const secs = remainingSec % 60;
   const hasRelayOffer = Boolean(pair?.relay?.link && remainingSec > 0);
-  const showCertNotice = lanCertBlocked || lanCertAction === "meshnet-ip-changed";
+  const showCertNotice = lanCertBlocked || lanCertAction === "meshnet-ip-changed" || lanCertAction === "lan-off" || lanCertAction === "restart-listener";
   const nothingUsable = showCertNotice && !hasAnyNetwork && !hasRelayOffer;
   const relayOnlyLanBlocked = showCertNotice && !hasAnyNetwork && hasRelayOffer;
-  const lanBannerNeutral = hasMeshnet || hasRelayOffer || (lanCertAction === "meshnet-ip-changed" && Boolean(lanIp));
+  const lanBannerNeutral = hasMeshnet || hasRelayOffer || ((lanCertAction === "meshnet-ip-changed" || lanCertAction === "restart-listener") && Boolean(lanIp));
   const lanCertMessage = formatLanCertNotice({
     lanCertAction,
     lanCertNextStep,
@@ -1065,15 +1065,19 @@ export function PairDeviceModal({
             <div className="pair-lan-unavailable-row">
               <div className="pair-lan-unavailable-copy">
                 <div className="field-label">
-                  {lanCertAction === "meshnet-ip-changed"
-                    ? hasAnyNetwork || hasRelayOffer
-                      ? "MESHNET UNAVAILABLE"
-                      : "PHONE PAIRING UNAVAILABLE"
-                    : lanCertBlocked
-                      ? hasMeshnet || hasRelayOffer
-                        ? "HOME WI-FI UNAVAILABLE"
+                  {lanCertAction === "lan-off"
+                    ? "DIRECT PAIRING OFF"
+                    : lanCertAction === "meshnet-ip-changed"
+                      ? hasAnyNetwork || hasRelayOffer
+                        ? "MESHNET UNAVAILABLE"
                         : "PHONE PAIRING UNAVAILABLE"
-                      : "NO NETWORK AVAILABLE"}
+                      : lanCertAction === "restart-listener" && !hasMeshnet && Boolean(lanIp)
+                        ? "MESHNET UNAVAILABLE"
+                        : lanCertBlocked
+                          ? hasMeshnet || hasRelayOffer
+                            ? "HOME WI-FI UNAVAILABLE"
+                            : "PHONE PAIRING UNAVAILABLE"
+                          : "NO NETWORK AVAILABLE"}
                 </div>
                 <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
                   {showCertNotice
