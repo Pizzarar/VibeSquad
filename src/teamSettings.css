@@ -213,6 +213,19 @@
   box-sizing: border-box;
 }
 
+.pair-relay-row {
+  flex-wrap: wrap;
+}
+
+.pair-relay-body {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.pair-relay-body > span {
+  overflow-wrap: anywhere;
+}
+
 .pair-modal code,
 .pair-modal a {
   overflow-wrap: anywhere;

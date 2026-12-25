@@ -24,8 +24,9 @@ process.env.PASEO_HOME = join(baseHome, "paseo");
 process.env.PASEO_DAEMON = "127.0.0.1:1";
 writeFileSync(join(baseHome, "teams.json"), JSON.stringify({ teams: [] }));
 const auth = await import("../server/auth.mjs");
+const api = await import("../server/vibesquad-api.mjs");
 const cli = await import("../cli/vs.mjs");
-const { phonePairLinkAndQr } = await import("../src/phonePairLogic.ts");
+const { formatLanCertNotice, phonePairLinkAndQr } = await import("../src/phonePairLogic.ts");
 
 auth.setNetInterfacesForTest({
   lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, netmask: "255.0.0.0", mac: "00:00:00:00:00:00" }],
@@ -50,7 +51,7 @@ const transpiled = transformSync("PairDeviceModal.tsx", modalSrc, { lang: "tsx",
   .replace('"./ui"', '"./ui.mjs"');
 const modFile = join(modDir, "PairDeviceModal.mjs");
 writeFileSync(modFile, transpiled);
-const { PairDeviceModal, defaultPairNetworkMode, resolvePairModalUrls } = await import(pathToFileURL(modFile).href);
+const { PairDeviceModal, defaultPairNetworkMode, mergeDevicesLanCert, resolvePairModalUrls } = await import(pathToFileURL(modFile).href);
 
 const renderModal = (initialPair, initialRole = "owner", initialNetworkMode) =>
   renderToStaticMarkup(React.createElement(PairDeviceModal, { onClose: () => {}, initialPair, initialRole, initialNetworkMode }));
@@ -74,6 +75,8 @@ beforeEach(() => {
   auth.resetTlsCacheForTest();
 });
 afterEach(() => {
+  auth.setRelayStatusProvider(null);
+  auth.burnAllPairCodes();
   auth.resetTlsCacheForTest();
   for (const [k, v] of Object.entries(savedEnv)) {
     if (v === undefined) delete process.env[k];
@@ -207,9 +210,12 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     assert.equal(defaultPairNetworkMode("", LAN_NEW, false), "meshnet");
     const html = renderModal({ ...p, androidApkAvailable: true }, "owner", "lan");
     assert.match(html, /data-testid="pair-lan-unavailable"/);
+    assert.match(html, /pair-lan-unavailable is-info/, "Meshnet working uses neutral info style");
     assert.match(html, /HOME LAN UNAVAILABLE/);
     assert.match(html, /changed from 192\.0\.2\.10 to 192\.0\.2\.20/);
     assert.match(html, /NordVPN Meshnet/);
+    assert.doesNotMatch(html, /Restart VibeSquad/i, "never suggest restart when Meshnet exists");
+    assert.doesNotMatch(html, /certificate phones trust/i, "plain wording in modal banner");
     assert.doesNotMatch(html, /href="https?:\/\/192\.0\.2\.20/);
     assert.match(html, new RegExp(`href="https://${esc(MESH_IP)}:4180/VibeSquad\\.apk"`));
     assert.match(html, new RegExp(`href="https://${esc(MESH_IP)}:4180/VibeSquad-setup\\.exe"`));
@@ -319,8 +325,12 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_NEW });
     setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_NEW });
 
+    // Seed a prior live code to confirm 503 never leaves a live pairing code behind.
+    auth.createPairCode();
+    assert.equal(auth.liveCodeCountForTest(), 1);
     const { status, body: p } = await callPairStart();
     assert.equal(status, 503);
+    assert.equal(auth.liveCodeCountForTest(), 0, "503 must leave no live pairing code behind");
     assert.equal(p.lanCertCovered, false);
     assert.equal(p.lanCertOldIp, LAN_OLD);
     assert.equal(p.lanIp, LAN_NEW);
@@ -367,14 +377,205 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
       qrSvgIp: "<svg id='must-not-render'></svg>",
     });
     assert.match(html, /data-testid="pair-lan-unavailable"/);
+    assert.doesNotMatch(html, /pair-lan-unavailable is-info/, "nothing-usable banner keeps error style");
     assert.match(html, /PHONE PAIRING UNAVAILABLE/);
-    assert.match(html, /Phone pairing isn(?:'|&#x27;)t available right now\./);
     assert.match(html, /changed from 192\.0\.2\.10 to 192\.0\.2\.20/);
+    assert.match(html, /Restart VibeSquad on this PC, then open this window again/);
+    assert.match(html, /Phones you paired over home Wi-Fi will need to pair again/);
+    assert.doesNotMatch(html, /certificate phones trust/i);
+    assert.doesNotMatch(html, /data-testid="pair-phone-card"/, "steps 1-3 replaced by single message");
+    assert.doesNotMatch(html, /data-testid="pair-browser-details"/, "Use a browser instead replaced");
+    assert.doesNotMatch(html, /data-testid="pair-error"/, "no repeated footer error");
+    assert.doesNotMatch(html, /Home LAN certificate doesn/, "no repeated summary suffix");
     assert.doesNotMatch(html, /must-not-render/, "must never render a dead QR");
     assert.doesNotMatch(html, /href="https?:\/\/192\.0\.2\.20/);
     assert.doesNotMatch(html, /data-testid="download-android-apk"/);
     assert.doesNotMatch(html, /data-testid="download-desktop-app"/);
     assert.doesNotMatch(html, /data-testid="ca-http-link"/);
     assert.match(html, /data-testid="desktop-installer-unavailable"/);
+
+    // Unknown old LAN IP uses a neutral first sentence (does not say "changed").
+    const unknownOld = renderModal({
+      code: "123456",
+      pairUrl: null,
+      pairIpUrl: null,
+      meshnetHost: "",
+      meshnetIp: "",
+      lanIp: LAN_NEW,
+      lanCertCovered: false,
+      lanCertOldIp: null,
+      lanCertReason: null,
+      caHttpUrl: null,
+      caFingerprint: { full: "aa".repeat(32), short: "aaaa:aaaa" },
+      expiresAt: Date.now() + 300_000,
+      qrSvg: null,
+      qrSvgIp: null,
+    });
+    assert.doesNotMatch(unknownOld, /address changed/i);
+    assert.match(unknownOld, /Phones can(?:'|&#x27;)t connect to this PC(?:'|&#x27;)s home network address/);
+    assert.match(unknownOld, /Restart VibeSquad on this PC/);
+  });
+
+  test("5. No Meshnet, uncovered LAN, relay running: 200 with relay offer, null direct links, no 'null' host", async () => {
+    const PUB_B64 = Buffer.alloc(32, 0x42).toString("base64");
+    const HOST_ID = "c29tZS1yZWxheS1ob3N0LWlkLTEyMzQ1Ng";
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_OLD });
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_NEW });
+    setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_NEW });
+    auth.setRelayStatusProvider(() => ({
+      endpoint: "wss://relay.example/ws",
+      hostId: HOST_ID,
+      pub: PUB_B64,
+      running: true,
+      connected: true,
+    }));
+
+    const { status, body: p } = await callPairStart();
+    assert.equal(status, 200);
+    assert.equal(p.lanCertCovered, false);
+    assert.ok(p.relay?.link?.startsWith("vibesquad://pair#"), "relay link present");
+    assert.ok(p.relay?.browserLink?.startsWith("https://relay.example/pair#"), "relay browserLink present");
+    assert.match(p.relay?.qrSvg ?? "", /<svg/);
+    for (const k of [
+      "pairUrl",
+      "pairIpUrl",
+      "qrSvg",
+      "qrSvgIp",
+      "lanPairUrl",
+      "lanQrSvg",
+      "lanHttpsUrl",
+      "lanCaUrl",
+      "lanDesktopInstallerUrl",
+      "lanAndroidApkUrl",
+      "caHttpUrl",
+      "desktopSetupHttpUrl",
+      "androidApkHttpUrl",
+    ]) {
+      assert.equal(p[k], null, `${k} must be null in relay-only uncovered-LAN mode`);
+    }
+    assert.doesNotMatch(JSON.stringify(p), /https?:\/\/null[:/]|":\/\/null/i, "no link may contain null as host");
+
+    const html = renderModal(p);
+    assert.match(html, /data-testid="pair-lan-unavailable"/);
+    assert.match(html, /pair-lan-unavailable is-info/, "relay-only uses neutral info banner");
+    assert.match(html, /Relay only/);
+    assert.match(html, /needs a restart/i);
+    assert.match(html, /data-testid="relay-pair-card"/);
+    assert.match(html, /data-testid="relay-pair-link"/);
+    assert.doesNotMatch(html, /data-testid="pair-phone-card"/);
+    assert.doesNotMatch(html, /data-testid="pair-browser-details"/);
+    assert.doesNotMatch(html, /certificate phones trust/i);
+  });
+});
+
+describe("update.json, late /devices ordering, unavailable buttons, and phone sheet notice", () => {
+  test("update.json: remote request with uncovered LAN and no Meshnet returns available:false (no 127.0.0.1); loopback keeps local behavior", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_OLD });
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_NEW });
+    setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_NEW });
+
+    const remoteReq = {
+      url: "/__vibesquad/desktop/update.json",
+      method: "GET",
+      headers: { host: `${LAN_NEW}:4180` },
+      socket: { remoteAddress: "192.0.2.55", localAddress: LAN_NEW, localPort: 4180 },
+    };
+    const remoteRes = fakeRes();
+    api.handleDesktopUpdateJson(remoteReq, remoteRes, resolve(import.meta.dirname, ".."));
+    assert.equal(remoteRes.statusCode, 200);
+    const remoteBody = remoteRes.json();
+    assert.equal(remoteBody.available, false);
+    assert.equal(remoteBody.url, null);
+    assert.deepEqual(remoteBody.platforms, {});
+    assert.doesNotMatch(remoteRes.body, /127\.0\.0\.1/);
+
+    const localRes = fakeRes();
+    api.handleDesktopUpdateJson(localReq("/__vibesquad/desktop/update.json", "GET"), localRes, resolve(import.meta.dirname, ".."));
+    assert.equal(localRes.statusCode, 200);
+    const localBody = localRes.json();
+    assert.equal(localBody.url, "http://127.0.0.1:4180/__vibesquad/desktop/VibeSquad-setup.exe");
+    assert.equal(localBody.platforms["windows-x86_64"].url, localBody.url);
+  });
+
+  test("mergeDevicesLanCert: late /devices false never flashes while pending or overrides settled pair/start", () => {
+    // While pair/start is pending, a /devices false does not trigger unavailable banner.
+    assert.deepEqual(
+      mergeDevicesLanCert({
+        pairSettled: false,
+        pairLanCert: null,
+        prevMeta: null,
+        devices: { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "stale", lanCertOldIp: LAN_OLD },
+      }),
+      { lanIp: LAN_NEW, lanCertCovered: null, lanCertReason: null, lanCertOldIp: null },
+    );
+    // Once pair/start settled with covered:true, a late /devices false must NOT override it.
+    assert.deepEqual(
+      mergeDevicesLanCert({
+        pairSettled: true,
+        pairLanCert: { lanIp: LAN_OLD, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null },
+        prevMeta: { lanIp: LAN_OLD, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null },
+        devices: { lanIp: LAN_OLD, lanCertCovered: false, lanCertReason: "stale", lanCertOldIp: null },
+      }),
+      { lanIp: LAN_OLD, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null },
+    );
+    // Once pair/start settled with covered:false (503), a late /devices does not clear it.
+    assert.deepEqual(
+      mergeDevicesLanCert({
+        pairSettled: true,
+        pairLanCert: { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD },
+        prevMeta: null,
+        devices: { lanIp: LAN_NEW, lanCertCovered: true, lanCertReason: null, lanCertOldIp: null },
+      }),
+      { lanIp: LAN_NEW, lanCertCovered: false, lanCertReason: "uncovered", lanCertOldIp: LAN_OLD },
+    );
+  });
+
+  test("options panel marks both Home LAN and Meshnet unavailable with aria-describedby and hides Host/IP toggle when no Meshnet", () => {
+    // initialRole="bug-tester" auto-expands the options panel for SSR inspection.
+    const html = renderModal(
+      {
+        code: "123456",
+        pairUrl: null,
+        pairIpUrl: null,
+        meshnetHost: "",
+        meshnetIp: "",
+        lanIp: LAN_NEW,
+        lanCertCovered: false,
+        lanCertOldIp: LAN_OLD,
+        caHttpUrl: null,
+        caFingerprint: { full: "aa".repeat(32), short: "aaaa:aaaa" },
+        expiresAt: Date.now() + 300_000,
+        qrSvg: null,
+        qrSvgIp: null,
+      },
+      "bug-tester",
+    );
+    assert.match(html, /id="pair-lan-unavailable-text"/);
+    const lanBtn = html.match(/<button[^>]*data-testid="mode-home-lan"[^>]*>/)[0];
+    const meshBtn = html.match(/<button[^>]*data-testid="mode-meshnet"[^>]*>/)[0];
+    assert.match(lanBtn, /class="is-unavailable"/);
+    assert.match(lanBtn, /disabled=""/);
+    assert.match(lanBtn, /aria-describedby="pair-lan-unavailable-text"/);
+    assert.match(meshBtn, /class="is-unavailable"/);
+    assert.match(meshBtn, /disabled=""/);
+    assert.match(meshBtn, /aria-describedby="pair-lan-unavailable-text"/);
+    assert.doesNotMatch(html, /data-testid="pair-meshnet-addr-mode"/, "Host/IP toggle hidden when no Meshnet");
+    assert.doesNotMatch(html, /certificate phones trust/i);
+  });
+
+  test("phone sheet puts the plain-language notice right after the mint button and above Paired Devices", () => {
+    const sheetSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "PhonePairSheet.tsx"), "utf8");
+    const mintIdx = sheetSrc.indexOf('data-testid="phone-pair-mint"');
+    const noticeIdx = sheetSrc.indexOf('data-testid="phone-pair-lan-unavailable"');
+    const codeIdx = sheetSrc.indexOf('data-testid="phone-pair-code-card"');
+    const devicesIdx = sheetSrc.indexOf('data-testid="phone-pair-devices"');
+    assert.ok(mintIdx > 0 && noticeIdx > mintIdx && noticeIdx < codeIdx && noticeIdx < devicesIdx);
+    assert.equal(sheetSrc.indexOf('data-testid="phone-pair-lan-unavailable"', noticeIdx + 1), -1, "single notice location");
+
+    assert.match(formatLanCertNotice({ lanIp: LAN_NEW, lanCertOldIp: LAN_OLD, hasMeshnet: true }), /Use NordVPN Meshnet/);
+    assert.doesNotMatch(formatLanCertNotice({ lanIp: LAN_NEW, lanCertOldIp: LAN_OLD, hasMeshnet: true }), /Restart/i);
+    assert.match(formatLanCertNotice({ lanIp: LAN_NEW, lanCertOldIp: LAN_OLD, hasMeshnet: false, hasRelay: true }), /needs a restart/i);
+    assert.doesNotMatch(formatLanCertNotice({ lanIp: LAN_NEW, lanCertOldIp: null, hasMeshnet: false, hasRelay: false }), /changed/i);
+    assert.match(formatLanCertNotice({ lanIp: LAN_NEW, lanCertOldIp: null, hasMeshnet: false, hasRelay: false }), /Restart VibeSquad/);
   });
 });
