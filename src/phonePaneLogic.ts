@@ -609,14 +609,17 @@ export function classifyListFailure(status: number, code?: string): {
 }
 
 /** Plain-language guidance when /list returns no online devices. */
-export function describeNoOnlineDevice(devices: DeviceInfo[]): string {
+export function describeNoOnlineDevice(devices: DeviceInfo[], practice?: PracticePhoneStatus | null): string {
   if (devices.some((d) => d.state === "unauthorized")) {
     return "A phone is connected, but USB debugging isn't authorized yet. Unlock the phone, accept the prompt, then press Check again.";
   }
   if (devices.length > 0) {
     return "A device is listed, but it is offline. Reconnect the cable or restart the emulator, then press Check again.";
   }
-  return "Start an emulator, or plug in a phone with USB debugging on, then press Check again.";
+  if (practice?.configured && practice?.canStart) {
+    return "No phone is running. Press Start practice phone (takes a few minutes), or plug in a phone.";
+  }
+  return "No phone is running. Plug in a phone.";
 }
 
 const RAW_CODE_PREFIX_RE = /^[A-Z][A-Z0-9_]{2,}:\s*/;
@@ -783,10 +786,6 @@ export function shouldShowPracticeStop(
   return status.deviceId !== null && status.deviceId === selectedId;
 }
 
-export function describePracticeNotSetUp(status: PracticePhoneStatus): string {
-  if (status.error) return status.error;
-  if (status.notSetUpReason === "invalid_config") {
-    return "The practice phone setting on the server isn't valid.";
-  }
-  return "The practice phone isn't set up for this remote computer yet.";
+export function describePracticeNotSetUp(_status: PracticePhoneStatus): string {
+  return "The practice phone isn't set up on this server yet. Ask the coordinator in chat to set it up.";
 }

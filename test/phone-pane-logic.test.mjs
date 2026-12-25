@@ -299,7 +299,13 @@ test("R-L1: decideVideoFrameDecode gates deltas on keyframes and drops deltas un
 
 test("U-m1 & U-m5: plain no-device guidance and no raw error/ended codes in visible strings", () => {
   const emptyMsg = describeNoOnlineDevice([]);
-  assert.equal(emptyMsg, "Start an emulator, or plug in a phone with USB debugging on, then press Check again.");
+  assert.equal(emptyMsg, "No phone is running. Plug in a phone.");
+  const startMsg = describeNoOnlineDevice([], {
+    configured: true, state: "idle", deviceId: null, startedAt: null, elapsedMs: null,
+    canStart: true, canStop: false, stopUnavailableReason: null, error: null, errorCode: null,
+    unconfirmed: false, lastEvent: null, notSetUpReason: null,
+  });
+  assert.equal(startMsg, "No phone is running. Press Start practice phone (takes a few minutes), or plug in a phone.");
   const unauthMsg = describeNoOnlineDevice([{ id: "dev_phone01", kind: "phone", state: "unauthorized" }]);
   const offlineMsg = describeNoOnlineDevice([{ id: "dev_phone01", kind: "phone", state: "offline" }]);
   assert.notEqual(unauthMsg, emptyMsg);

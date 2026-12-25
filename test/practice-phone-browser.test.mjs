@@ -120,6 +120,7 @@ function startPhoneServer({ host, env = { VS_DEVICE_FAKE: "1" } } = {}) {
       resolve({
         baseUrl: `http://127.0.0.1:${port}`,
         cookieValue,
+        routes,
         close: async () => {
           await routes.closeAll();
           server.closeAllConnections?.();
@@ -162,7 +163,7 @@ async function openPhonePane(openPage, srv, viewport) {
 }
 
 test("browser flow: start practice phone, elapsed starting status, ready without reload, failed stop retry, confirmed stop, and 601x844 targets/contrast", { skip, timeout: 90_000 }, async (t) => {
-  const host = createFakeDeviceHost({ devices: [], delays: { boot: 1400 } });
+  const host = createFakeDeviceHost({ devices: [], delays: { boot: 2200, emuStop: 900 } });
   const srv = await startPhoneServer({ host });
   try {
     await withBrowserSession(
@@ -170,7 +171,7 @@ test("browser flow: start practice phone, elapsed starting status, ready without
       async ({ openPage }) => {
         const { page, pane } = await openPhonePane(openPage, srv, { width: 601, height: 844 });
 
-        // No phone online: Start practice phone visible, >= 44px at 601x844, plain wording, >=4.5:1 contrast.
+        // No phone online: Start practice phone visible, >= 44px at 601x844, Minor 6 wording, >=4.5:1 contrast.
         const startBtn = pane.getByTestId("phone-practice-start-btn");
         try {
           await startBtn.waitFor({ state: "visible", timeout: 4000 });
@@ -183,6 +184,7 @@ test("browser flow: start practice phone, elapsed starting status, ready without
           throw new Error(`Start button missing: ${JSON.stringify(diag)} :: ${err.message}`);
         }
         const startText = await pane.getByTestId("phone-state-overlay").innerText();
+        assert.match(startText, /No phone is running\. Press Start practice phone \(takes a few minutes\), or plug in a phone\./);
         assert.doesNotMatch(startText, /\bAVD\b|emulator serial/i);
         const startBox = await startBtn.boundingBox();
         assert.ok(startBox && startBox.height >= 44, `601x844 Start button height ${startBox?.height} < 44`);
@@ -193,26 +195,51 @@ test("browser flow: start practice phone, elapsed starting status, ready without
         }
         await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
 
-        // Click Start -> starting status with elapsed time, Stop unavailable.
+        // Major 1 & Minor 6: Click Start -> live text is static (no counter), counter is outside aria-live, no Check again, "Starting practice phone" said once.
         await startBtn.click();
         await page.waitForFunction(() => {
-          const el = document.querySelector('[data-testid="phone-overlay-msg"]');
+          const el = document.querySelector('[data-testid="phone-overlay-title"]');
           return el && /Starting practice phone/i.test(el.textContent || "");
         }, null, { timeout: 5000 });
-        const startingText = await pane.getByTestId("phone-overlay-msg").innerText();
-        assert.match(startingText, /\(\d+s\)/);
-        assert.match(startingText, /Stop isn't available while (the practice phone is|it's) starting/i);
+        const overlayTitle = await pane.getByTestId("phone-overlay-title").innerText();
+        const liveBefore = await pane.getByTestId("phone-overlay-live").innerText();
+        const elapsedBefore = await pane.getByTestId("phone-practice-elapsed").innerText();
+        assert.match(overlayTitle, /Starting practice phone/i);
+        assert.doesNotMatch(liveBefore, /Starting practice phone/i, "Starting practice phone should be said once");
+        assert.match(liveBefore, /few minutes/i);
+        assert.doesNotMatch(liveBefore, /\(\d+s\)/, "seconds counter must NOT be inside aria-live region");
+        assert.match(elapsedBefore, /\(\d+s\)/);
+        const elapsedInLive = await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-practice-elapsed"]');
+          return Boolean(el?.closest('[aria-live="polite"], [aria-live="assertive"], [role="alert"]'));
+        });
+        assert.equal(elapsedInLive, false, "elapsed counter must sit outside aria-live");
+        assert.equal(await pane.locator("button", { hasText: /Check again/i }).count(), 0, "no active Check again while starting");
         assert.equal(await pane.getByTestId("phone-practice-stop-btn").count(), 0);
+        await page.waitForTimeout(1150);
+        const liveAfter = await pane.getByTestId("phone-overlay-live").innerText();
+        assert.equal(liveAfter, liveBefore, "aria-live text must stay static while elapsed counter ticks");
 
-        // Without reloading, phone becomes live and Stop card appears.
+        // Without reloading, phone becomes live; Minor 4 & 6: single header Stop near Disconnect at 601x844, card says "Started by VibeSquad".
         await page.waitForFunction(() => {
           const el = document.querySelector('[data-testid="phone-pane"]');
           return el?.getAttribute("data-phase") === "live";
         }, null, { timeout: 12_000 });
+        assert.equal(await pane.getByTestId("phone-practice-stop-btn").count(), 1, "must not show two competing Stop buttons");
         const stopBtn = pane.getByTestId("phone-practice-stop-btn");
         await stopBtn.waitFor({ state: "visible", timeout: 5000 });
+        const inHeader = await page.evaluate(() => {
+          const s = document.querySelector('[data-testid="phone-practice-stop-btn"]');
+          const d = document.querySelector('[data-testid="phone-disconnect-btn"]');
+          return Boolean(s && d && s.closest(".pp-bar-actions") && d.closest(".pp-bar-actions"));
+        });
+        assert.equal(inHeader, true, "Stop must sit near Disconnect in the header row");
+        const cardText = await pane.getByTestId("phone-practice-card").innerText();
+        assert.match(cardText, /Started by VibeSquad/);
         const stopBox = await stopBtn.boundingBox();
-        assert.ok(stopBox && stopBox.height >= 44, `601x844 Stop button height ${stopBox?.height} < 44`);
+        const discBox = await pane.getByTestId("phone-disconnect-btn").boundingBox();
+        assert.ok(stopBox && stopBox.height >= 44, `601x844 header Stop button height ${stopBox?.height} < 44`);
+        assert.ok(stopBox && discBox && Math.abs(stopBox.y - discBox.y) < 10, "header Stop should sit on same row as Disconnect at 601x844");
         for (const theme of ["dark", "light"]) {
           await page.evaluate((th) => document.documentElement.setAttribute("data-theme", th), theme);
           const ratio = await measureContrast(stopBtn);
@@ -220,14 +247,43 @@ test("browser flow: start practice phone, elapsed starting status, ready without
         }
         await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark"));
 
-        // Unconfirmed stop stays retryable and never shows "stopped".
+        // Minor 7: Clicking Stop shows "Stopping… (Ns)" with non-live counter, and hides Connect.
         host.practice.stopFail = 1;
         await stopBtn.click();
         await page.waitForFunction(() => {
-          const err = document.querySelector('[data-testid="phone-practice-error"], [data-testid="phone-overlay-msg"]');
-          return err && /couldn't be confirmed stopped/i.test(err.textContent || "");
+          const el = document.querySelector('[data-testid="phone-practice-elapsed"]');
+          return el && /\(\d+s\)/.test(el.textContent || "");
+        }, null, { timeout: 5000 });
+        const stoppingLive = await pane.evaluate((root) => {
+          const live = root.querySelector('[data-testid="phone-overlay-live"]');
+          const meta = root.querySelector('[data-testid="phone-practice-card-meta"]');
+          return (live?.textContent || "") + " " + (meta?.textContent || "");
+        });
+        assert.match(stoppingLive, /Stopping…/);
+        const stoppingElapsedInLive = await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="phone-practice-elapsed"]');
+          return Boolean(el?.closest('[aria-live="polite"], [aria-live="assertive"], [role="alert"]'));
+        });
+        assert.equal(stoppingElapsedInLive, false, "stopping counter must sit outside aria-live");
+        assert.equal(await pane.getByTestId("phone-connect-btn").count(), 0, "Connect hidden while stopping");
+
+        // Major 2 & Minor 8: Unconfirmed stop shows Stop in overlay, hides Connect, single Stop, announced ONCE.
+        await page.waitForFunction(() => {
+          const el = document.querySelector('[data-testid="phone-overlay-msg"]');
+          return el && /couldn't be confirmed stopped/i.test(el.textContent || "");
         }, null, { timeout: 8000 });
-        assert.ok(await pane.getByTestId("phone-practice-stop-btn").isVisible(), "retry Stop stays visible");
+        assert.equal(await pane.getByTestId("phone-connect-btn").count(), 0, "Connect must be hidden on stop_failed");
+        assert.equal(await pane.getByTestId("phone-practice-stop-btn").count(), 1, "only one Stop button on stop_failed");
+        const stopInOverlay = await page.evaluate(() => {
+          const s = document.querySelector('[data-testid="phone-practice-stop-btn"]');
+          return Boolean(s?.closest('[data-testid="phone-state-overlay"]'));
+        });
+        assert.equal(stopInOverlay, true, "Stop must appear in the overlay on stop_failed");
+        const alertCount = await page.evaluate(() => {
+          const els = [...document.querySelectorAll('[aria-live="polite"], [aria-live="assertive"], [role="alert"]')];
+          return els.filter((el) => /couldn't be confirmed stopped/i.test(el.textContent || "")).length;
+        });
+        assert.equal(alertCount, 1, `stop_failed must be announced once only, saw ${alertCount} live/alert regions`);
 
         // Retry Stop -> confirmed stopped -> back to no_device with Start button.
         await pane.getByTestId("phone-practice-stop-btn").click();
@@ -242,8 +298,53 @@ test("browser flow: start practice phone, elapsed starting status, ready without
   }
 });
 
+test("browser: Major 3 self-exit fetches /practice after /list so first Refresh shows exited message and Stop", { skip, timeout: 90_000 }, async (t) => {
+  const host = createFakeDeviceHost({ devices: [], delays: { boot: 200 } });
+  const srv = await startPhoneServer({ host });
+  try {
+    await withBrowserSession(
+      { signal: t.signal, workTimeoutMs: 80_000, chromium: pw.chromium, exe, serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }) },
+      async ({ openPage }) => {
+        const { page, pane } = await openPhonePane(openPage, srv, { width: 1085, height: 720 });
+        const reqOrder = [];
+        page.on("request", (req) => {
+          const u = req.url();
+          if (u.includes("/__vibesquad/device/list")) reqOrder.push("list");
+          else if (u.includes("/__vibesquad/device/practice") && req.method() === "GET") reqOrder.push("practice");
+        });
+
+        await pane.getByTestId("phone-practice-start-btn").click();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+
+        // Simulate the emulator exiting on its own outside the pane: device disappears and active stream drops.
+        const [emuId] = [...host.ownedEmulators];
+        assert.ok(emuId);
+        host.removeDevice(emuId);
+        const sess = srv.routes.sessions.get(emuId);
+        if (sess) await sess.end("STOPPED");
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "ended", null, { timeout: 5000 });
+        reqOrder.length = 0;
+
+        // First Refresh must call /list BEFORE /practice and show the exited message + Stop immediately.
+        await pane.getByTestId("phone-refresh-btn").click();
+        await page.waitForFunction(() => {
+          const el = document.querySelector('[data-testid="phone-overlay-live"]');
+          return el && /went offline/i.test(el.textContent || "");
+        }, null, { timeout: 5000 });
+        const firstListIdx = reqOrder.indexOf("list");
+        const firstPracticeIdx = reqOrder.indexOf("practice");
+        assert.ok(firstListIdx !== -1 && firstPracticeIdx > firstListIdx, `expected /list before /practice, got ${JSON.stringify(reqOrder)}`);
+        assert.equal(await pane.getByTestId("phone-practice-stop-btn").count(), 1);
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
 test("browser: ssh host without practice setting shows plain message with no Start button; owner phone shows no Stop button", { skip, timeout: 90_000 }, async (t) => {
   const sshHost = createFakeDeviceHost({ devices: [] });
+  sshHost.kind = "ssh";
   const srvSsh = await startPhoneServer({ host: sshHost, env: { VS_DEVICE_HOST: "ssh:mediapp" } });
   try {
     await withBrowserSession(
@@ -252,9 +353,10 @@ test("browser: ssh host without practice setting shows plain message with no Sta
         const { pane: pane1, page: page1 } = await openPhonePane(openPage, srvSsh, { width: 1085, height: 720 });
         await page1.waitForFunction(() => {
           const el = document.querySelector('[data-testid="phone-overlay-msg"]');
-          return el && /isn't set up/i.test(el.textContent || "");
+          return el && /isn't set up on this server yet/i.test(el.textContent || "");
         }, null, { timeout: 10_000 });
         const msg = await pane1.getByTestId("phone-overlay-msg").innerText();
+        assert.match(msg, /coordinator in chat/i);
         assert.doesNotMatch(msg, /mediapp|\bAVD\b|serial/i);
         assert.equal(await pane1.getByTestId("phone-practice-start-btn").count(), 0);
       },

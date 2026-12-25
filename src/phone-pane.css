@@ -124,6 +124,15 @@
   flex: none;
 }
 
+.pp-practice-header-stop {
+  white-space: nowrap;
+}
+
+.pp-practice-elapsed {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
 .pp-deploy-top-btn {
   display: inline-flex;
   align-items: center;

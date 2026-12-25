@@ -573,7 +573,8 @@ test("phonePaneLogic practice helpers", () => {
   assert.equal(shouldShowPracticeStop({ ...parsed, state: "running", deviceId: "dev_abc12345", canStop: true }, "dev_abc12345"), true);
   assert.equal(shouldShowPracticeStop({ ...parsed, state: "running", deviceId: "dev_abc12345", canStop: true }, "dev_other001"), false);
   assert.equal(shouldShowPracticeStop({ ...parsed, state: "stop_failed", deviceId: "dev_abc12345", canStop: true }, ""), true);
-  assert.equal(describePracticeNotSetUp({ ...parsed, configured: false, notSetUpReason: "not_configured" }), "The practice phone isn't set up for this remote computer yet.");
+  assert.equal(describePracticeNotSetUp({ ...parsed, configured: false, notSetUpReason: "not_configured" }), "The practice phone isn't set up on this server yet. Ask the coordinator in chat to set it up.");
+  assert.equal(describePracticeNotSetUp({ ...parsed, configured: false, notSetUpReason: "invalid_config" }), "The practice phone isn't set up on this server yet. Ask the coordinator in chat to set it up.");
   assert.equal(formatEndedReason("EMULATOR_STOPPING"), "The practice phone is stopping.");
   assert.equal(shouldAutoReconnect({ stationClosed: false, userDisconnected: false, endedReason: "EMULATOR_STOPPING", attempt: 0 }), false);
 });
