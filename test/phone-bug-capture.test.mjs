@@ -21,7 +21,15 @@ process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
 const auth = await import("../server/auth.mjs");
 const api = await import("../server/vibesquad-api.mjs");
 const inbox = await import("../server/inbox.mjs");
-const { phoneBugStamp, submitPhoneBug } = await import("../src/phoneBugCapture.ts");
+const {
+  PHONE_BUG_MAX_DIM,
+  fitBugImageSize,
+  isSensitiveFieldMeta,
+  mapBugPointerToImage,
+  phoneBugStamp,
+  strokeWidthForImage,
+  submitPhoneBug,
+} = await import("../src/phoneBugCapture.ts");
 after(() => rmSync(home, { recursive: true, force: true }));
 
 const repoRoot = join(import.meta.dirname, "..");
@@ -218,5 +226,44 @@ describe("phone bug capture", () => {
     inbox.writeInboxCards(orig, home);
     await assert.rejects(() => inbox.attachInboxMedia({ cardId: id2, mime: "image/png", bytes: PNG, baseHome: home }), /archived/);
     assert.equal(existsSync(join(home, "inbox-media", id2)), false);
+  });
+
+  test("fitBugImageSize preserves small images and scales large photos proportionally to PHONE_BUG_MAX_DIM", () => {
+    assert.deepEqual(fitBugImageSize(390, 844), { width: 390, height: 844 });
+    assert.deepEqual(fitBugImageSize(1920, 1080), { width: 1920, height: 1080 });
+    assert.deepEqual(fitBugImageSize(4000, 3000), { width: PHONE_BUG_MAX_DIM, height: 1440 });
+    assert.deepEqual(fitBugImageSize(1080, 3840), { width: 540, height: PHONE_BUG_MAX_DIM });
+    assert.deepEqual(fitBugImageSize(0, -5), { width: 1, height: 1 });
+  });
+
+  test("mapBugPointerToImage maps scaled viewport coordinates to natural image pixels", () => {
+    const rect = { left: 20, top: 80, width: 350, height: 700 };
+    const natural = { width: 700, height: 1400 };
+    assert.deepEqual(mapBugPointerToImage({ x: 20, y: 80 }, rect, natural), { x: 0, y: 0 });
+    assert.deepEqual(mapBugPointerToImage({ x: 195, y: 430 }, rect, natural), { x: 350, y: 700 });
+    assert.deepEqual(mapBugPointerToImage({ x: 370, y: 780 }, rect, natural), { x: 700, y: 1400 });
+    assert.equal(mapBugPointerToImage({ x: 10, y: 430 }, rect, natural), null);
+    assert.deepEqual(mapBugPointerToImage({ x: 10, y: 900 }, rect, natural, { clamp: true }), { x: 0, y: 1400 });
+    assert.ok(strokeWidthForImage({ width: 1400, height: 1000 }, 350) > strokeWidthForImage({ width: 350, height: 250 }, 350));
+  });
+
+  test("isSensitiveFieldMeta redacts passwords, OTP, contenteditable, and pairing-code UI while keeping ordinary fields", () => {
+    assert.equal(isSensitiveFieldMeta({ tagName: "INPUT", type: "password" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "INPUT", type: "text", autocomplete: "one-time-code" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "INPUT", type: "text", name: "pairingCode" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "INPUT", type: "text", placeholder: "6-digit pair code" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", testId: "phone-pair-code-card" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", className: "phone-pair-qr" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "CODE", testId: "phone-pair-link" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "CODE", testId: "relay-browser-link" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "SPAN", testId: "relay-qr-caption" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", className: "pair-relay-qr" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "P", testId: "relay-confirm", className: "remote-pair-help remote-pair-relay" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", className: "remote-pair-relay" }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", contentEditable: true }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", contentEditable: false }), false);
+    assert.equal(isSensitiveFieldMeta({ tagName: "DIV", hasRedactAttr: true }), true);
+    assert.equal(isSensitiveFieldMeta({ tagName: "TEXTAREA", ariaLabel: "Bug description", placeholder: "What went wrong?" }), false);
+    assert.equal(isSensitiveFieldMeta({ tagName: "INPUT", type: "text", name: "search", placeholder: "Filter lanes" }), false);
   });
 });
