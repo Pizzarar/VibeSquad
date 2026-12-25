@@ -138,7 +138,7 @@ test("Timeline and One Chat rows tick, and the clock goes when the call finishes
       await page.goto(`${baseUrl}/?team=project&${agent === "rn-overlord" ? "focus=needs-you" : `agent=${agent}`}`);
       if (width < 768) {
         await page.locator("#shell-v2-phone-tab-chat").click();
-        await page.getByRole("tab", { name: "Overlord" }).click();
+        assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
       }
       const clock = page.locator(`${row} [data-testid="tl-tool-clock"]`).filter({ visible: true });
       await clock.first().waitFor({ timeout: 15_000 });

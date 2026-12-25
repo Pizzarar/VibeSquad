@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { isAndroidUserAgent, isPhoneShell } from "./phoneShell";
 import { pruneDismissed, providerLabel, requestOpenUsage, quotaAlertKey, quotaAlertText, QUOTA_DISMISS_KEY, QUOTA_ALERTS_URL, visibleQuotaAlerts, type QuotaAlert } from "./usageHelpers";
 import type { MouseEvent, ReactNode } from "react";
@@ -29,7 +29,7 @@ function phoneCompactQuotaText(a: QuotaAlert, now: number): string {
   const mins = Math.max(0, Math.floor((t - now) / 60_000));
   const d = Math.floor(mins / 1440), h = Math.floor((mins % 1440) / 60), m = mins % 60;
   const rel = d > 0 ? `${d}d` : h > 0 ? `${h}h` : `${m}m`;
-  return `${label}: ${left}% left · ${rel}`;
+  return `${label}: ${left}% left · resets ${rel}`;
 }
 
 /** usa-48: red banner per active quota alert (usage payload `quotaAlerts`). App-level; polls lightly and tolerates failures. */
@@ -114,8 +114,17 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
     </div>
   );
 
+  const phoneStripHost = isPhone && canOpenUsage && !compact;
+  useLayoutEffect(() => {
+    if (!phoneStripHost) return;
+    const root = document.getElementById("root");
+    if (!root) return;
+    root.classList.add("phone-cockpit-root");
+    return () => root.classList.remove("phone-cockpit-root");
+  }, [phoneStripHost]);
+
   // On phones outside the Usage overlay (canOpenUsage=true), collapse any warnings into one tappable line.
-  if (isPhone && canOpenUsage && !compact) {
+  if (phoneStripHost) {
     if (count === 0) return <>{children}{readOnlyBanner}</>;
     const topQuota = [...shown].sort(compareQuotaUrgency)[0];
     const leadText = topQuota ? phoneCompactQuotaText(topQuota, now) : shownTrip[0].text;
@@ -123,7 +132,11 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts, readOnly = f
     const fullAria = `${topQuota ? quotaAlertText(topQuota, now) : shownTrip[0].text}${more > 0 ? ` Plus ${more} more warning${more === 1 ? "" : "s"}.` : ""} Tap to open limits and usage.`;
     return (
       <>
-        <div className="phone-quota-strip" data-testid="phone-quota-strip">
+        <div
+          className="phone-quota-strip"
+          data-testid="phone-quota-strip"
+          data-android={isAndroidUserAgent() ? "true" : undefined}
+        >
           <button
             type="button"
             className="phone-quota-trigger"

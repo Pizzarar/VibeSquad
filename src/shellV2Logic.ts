@@ -1,6 +1,6 @@
 import { UNASSIGNED_TEAM_ID } from "./identity.ts";
 import { isAndroidUserAgent, isPhoneShell } from "./phoneShell.ts";
-import { readSkin } from "./skin.ts";
+import { readSkin, readSkinChoice } from "./skin.ts";
 import type { WaitingRow } from "./proposalsWaiting";
 
 // Shell v2 (PLAN_DESK_SHELL_V2 U3): pure logic for the frame toggle, plain mode, the spend pill,
@@ -59,7 +59,7 @@ export function readShell(): ShellMode {
     const saved = store()?.getItem(SHELL_KEY);
     if (saved === "v2" || saved === "classic") return saved;
   } catch { /* unreadable counts as unset */ }
-  return isPhoneViewport() ? "v2" : "classic";
+  return isPhoneViewport() && readSkinChoice() ? "v2" : "classic";
 }
 
 /** Frame toggle only: one localStorage write and a local event. Saves explicit "classic" so it survives reload on phones. Never a network call. */

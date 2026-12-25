@@ -22,7 +22,7 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   /** Targeted proposal askId (`proposal:<teamId>:<laneId>:<proposalId>`) from Build jump. */
   targetedAskId?: string | null;
   /** Optional listener for already-loaded pending rows (e.g. Decide mock queue summary; zero extra fetches). */
-  onWaitingChange?: (info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }) => void;
+  onWaitingChange?: (info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number; doneCount: number }) => void;
 }) {
   const phoneApproval = useContext(PhoneProposalApprovalContext);
   const plain = useSkin() && !phoneApproval;
@@ -98,8 +98,8 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   }, [rows, dismissed, done]);
   useEffect(() => { setProposalCounts(byTeam); }, [byTeam]);
   useEffect(() => {
-    onWaitingChange?.({ rows: shownNeeding, hiddenByTeam: hiddenInfo.byTeam, hidden: hiddenInfo.total });
-  }, [shownNeeding, hiddenInfo, onWaitingChange]);
+    onWaitingChange?.({ rows: shownNeeding, hiddenByTeam: hiddenInfo.byTeam, hidden: hiddenInfo.total, doneCount: doneRows.length });
+  }, [shownNeeding, hiddenInfo, doneRows.length, onWaitingChange]);
   useEffect(() => {
     waitingOwnerMounts += 1;
     return () => { waitingOwnerMounts = Math.max(0, waitingOwnerMounts - 1); };

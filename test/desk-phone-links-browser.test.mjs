@@ -142,7 +142,8 @@ test("idea-3574 (c)/idea-3612: once teams load, a missing worker in a known proj
     assert.match(await note1.innerText(), /That worker has finished\. Showing Overlord\./);
     assert.equal(await note1.getByRole("button", { name: "Dismiss" }).count(), 1, "finished note must be dismissible");
     assert.match(await p1.getByTestId("phone-squad-pill").innerText(), /VibeSquad/);
-    assert.equal(await p1.getByTestId("phone-tab-overlord").getAttribute("aria-selected"), "true");
+    assert.equal(await p1.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+    assert.equal(await p1.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
     assert.equal(await p1.locator(".drawer-shell").isVisible(), true, "Overlord chat must be visible as the landing screen");
     assert.equal(await p1.getByTestId("phone-worker-head").count(), 0);
     assert.equal(await p1.getByTestId("phone-empty").count(), 0);
