@@ -15,6 +15,7 @@ import { featureName, managedWorktree, OPEN_ROW_MS, workerWrites, type Actionabl
 import type { FeatureRowTiming, FeatureTimelineTiming } from "./featureTimelineTiming.ts";
 import type { SchedulerWork } from "./shellV2Logic.ts";
 import { isHiddenLane, type Member } from "./teams.ts";
+import { workWaitsOnOwner } from "./timelineBoardLogic.ts";
 import { normalizeFeatureText, resolveCanonicalFeature } from "../server/feature-aliases.mjs";
 
 export type PieceState = "built" | "checking" | "building" | "idle" | "notStarted" | "neverStarted" | "frozen" | "waiting" | "doneNoCode" | "live";
@@ -635,7 +636,8 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
 
   // An open work item with nobody on it can have no row of its own (e.g. a hidden lane). It joins its feature on the page, so the feature
   // never reads as all built. It never adds a feature, never crosses a clashing promise/feature, never downgrades a live piece, skips
-  // superseded/replaced/ended items and stale parked items with no agent, and matches history landings via the index built above.
+  // superseded/replaced/ended items and stale parked/blocked/queued items with no agent (held stays visible as waiting on owner), and
+  // matches history landings via the index built above.
   type WorkExtra = SchedulerWork & {
     superseded?: boolean;
     supersededBy?: string | null;
@@ -663,11 +665,24 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (u) keys.push(`unit:${u}`);
     return uniq(keys);
   };
+  const AGE_OUT_WORK_STATES = new Set(["parked", "blocked", "queued"]);
+  const hasVisibleAgent = (w: SchedulerWork): boolean => (w.dispatch?.attempts ?? []).some(a => {
+    const aid = clean(a?.agentId);
+    return !!aid && visible.has(aid);
+  });
+  // Only `held` waits on the owner to resume (workWaitsOnOwner); stale parked/blocked/queued records with no visible agent age out.
+  const isStaleWork = (w: SchedulerWork): boolean => {
+    const rawSt = low(w.state);
+    if (!AGE_OUT_WORK_STATES.has(rawSt) || workWaitsOnOwner({ state: rawSt })) return false;
+    if (hasVisibleAgent(w)) return false;
+    const at = workLastAt(w);
+    return Number.isFinite(at) && at < openSince;
+  };
   const explicitlySuperseded = new Set<string>();
   const worksByUnitKey = new Map<string, [string, WorkExtra][]>();
   for (const [wid, rawW] of works) {
     const wm = rawW as WorkExtra;
-    if (wm.superseded === true || ENDED_WORK_STATES.has(low(wm.state))) continue;
+    if (wm.superseded === true || ENDED_WORK_STATES.has(low(wm.state)) || isStaleWork(wm)) continue;
     const sup = low(clean(wm.supersedes));
     if (sup) explicitlySuperseded.add(sup);
     for (const uk of workUnitKeys(wm)) {
@@ -691,7 +706,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (w.superseded === true) return true;
     const supBy = low(clean(w.supersededBy));
     const supTarget = supBy ? works.get(supBy) as WorkExtra | undefined : undefined;
-    if (supTarget && supTarget.superseded !== true && !ENDED_WORK_STATES.has(low(supTarget.state))) return true;
+    if (supTarget && supTarget.superseded !== true && !ENDED_WORK_STATES.has(low(supTarget.state)) && !isStaleWork(supTarget)) return true;
     if (explicitlySuperseded.has(id)) return true;
     for (const uk of workUnitKeys(w)) {
       for (const [otherId, other] of worksByUnitKey.get(uk) ?? []) {
@@ -710,16 +725,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (id.startsWith("promise:") || st === "built" || st === "live" || ENDED_WORK_STATES.has(rawSt)) continue;
     const ownPromise = promiseOfWork.get(id) ?? "";
     if (isSupersededWork(id, w as WorkExtra, ownPromise)) continue;
-    if (rawSt === "parked") {
-      const hasAgent = (w.dispatch?.attempts ?? []).some(a => {
-        const aid = clean(a?.agentId);
-        return !!aid && visible.has(aid);
-      });
-      if (!hasAgent) {
-        const at = workLastAt(w);
-        if (Number.isFinite(at) && at < openSince) continue;
-      }
-    }
+    if (isStaleWork(w)) continue;
     // Known-open states attach in their recorded state; failed maps to frozen and unknown maps to idle (same as pieceStateOf).
     const itemState: PieceState = OPEN_WORK_STATES.has(rawSt) ? st : FAILED_WORK_STATES.has(rawSt) ? "frozen" : "idle";
     const recs = historyRecsOfWork(w, id);
