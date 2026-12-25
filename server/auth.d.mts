@@ -95,6 +95,10 @@ export function lanCertCoverage(
   meshnetIp?: string | null,
   opts?: { certPem?: Buffer | string | null; includeOldIp?: boolean },
 ): { covered: boolean; reason: string | null; oldIp: string | null };
+export function meshnetCertCoverage(
+  meshnetIp: string | null | undefined,
+  opts?: { certPem?: Buffer | string | null; includeOldIp?: boolean },
+): { covered: boolean; reason: string | null; oldIp: string | null };
 export function caCrtPem(): Buffer | null;
 export function caFingerprint(): { full: string | null; short: string | null };
 export function parseCookies(header?: string): Record<string, string>;

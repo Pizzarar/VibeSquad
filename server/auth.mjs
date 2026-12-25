@@ -295,8 +295,11 @@ export function getAuthStatus(rootDir = DEFAULT_ROOT_DIR) {
   const lanCert = tlsRefused
     ? { covered: false, reason: lanIp ? TLS_UNAVAILABLE_REASON : null, oldIp: null }
     : lanCertCoverage(lanIp, meshnetIp, { includeOldIp: false });
+  const meshnetCert = tlsRefused
+    ? { covered: false, reason: meshnetIp ? TLS_UNAVAILABLE_REASON : null, oldIp: null }
+    : meshnetCertCoverage(meshnetIp, { includeOldIp: false });
   const lanUsableIp = !tlsRefused && lanIp && lanCert.covered ? lanIp : null;
-  const usableMeshnetIp = tlsRefused ? null : meshnetIp;
+  const usableMeshnetIp = !tlsRefused && meshnetIp && meshnetCert.covered ? meshnetIp : null;
   const fp = safeCaFingerprint();
   return {
     ok: true,
@@ -316,7 +319,7 @@ export function getAuthStatus(rootDir = DEFAULT_ROOT_DIR) {
     lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
     lanCaUrl: lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
     lanDesktopInstallerUrl: installerHttpsUrl(lanUsableIp, port),
-    meshnetHttpsUrl: !tlsRefused && meshnetHost ? `https://${meshnetHost}:${port}` : null,
+    meshnetHttpsUrl: usableMeshnetIp && meshnetHost ? `https://${meshnetHost}:${port}` : null,
     caHttpUrl: usableMeshnetIp ? `http://${usableMeshnetIp}:${port}/ca.crt` : lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
     desktopSetupHttpUrl: installerHttpsUrl(usableMeshnetIp || lanUsableIp, port),
   };
@@ -1615,27 +1618,41 @@ function readStoredCaMode({ lanIp = "", tlsRefused = false } = {}) {
   }
 }
 
-/** Owner-only action state for an uncovered Home Wi-Fi IP when no live Meshnet address is active (or TLS was refused). */
-function resolveLanCertAction({ covered, meshnetIp, lanIp = "", tlsRefused = false } = {}) {
-  if (!tlsRefused && (covered || meshnetIp)) return null;
+/** Owner-only action state for an uncovered Home Wi-Fi or Meshnet IP (or TLS refusal). */
+function resolveLanCertAction({ covered, meshnetIp, meshnetUncovered = false, lanIp = "", tlsRefused = false } = {}) {
+  if (!tlsRefused && !meshnetUncovered && (covered || meshnetIp)) return null;
   const mode = readStoredCaMode({ lanIp, tlsRefused });
   if (mode === "ca-key-problem") return "ca-key-problem";
   if (mode === "listener-down-files-ok") return "restart-listener";
+  if (meshnetUncovered && !tlsRefused) return "meshnet-ip-changed";
   if (mode === "meshnet") return "turn-on-meshnet";
   if (mode === "lan-only-rotates") return "restart";
   return "unverified";
 }
 
-/** Owner-only next-step guidance for an uncovered Home Wi-Fi IP when no live Meshnet address is active (or TLS was refused). */
+/** Owner-only next-step guidance for an uncovered Home Wi-Fi or Meshnet IP (or TLS refusal). */
 function buildLanCertNextStep({
   covered,
   meshnetIp,
+  meshnetUncovered = false,
   lanIp = "",
   tlsRefused = false,
+  hasLan = false,
   hasRelay = false,
-  action = resolveLanCertAction({ covered, meshnetIp, lanIp, tlsRefused }),
+  action = resolveLanCertAction({ covered, meshnetIp, meshnetUncovered, lanIp, tlsRefused }),
 } = {}) {
   if (!action) return null;
+  if (action === "meshnet-ip-changed") {
+    const alt =
+      hasLan && hasRelay
+        ? " Use Home Wi-Fi or the relay link below for now."
+        : hasLan
+          ? " Use Home Wi-Fi for now."
+          : hasRelay
+            ? " Use the relay link below for now."
+            : "";
+    return `This PC's Meshnet address changed, so the Meshnet link won't work. Run vs tls renew on this PC, restart VibeSquad, then pair your phones again (already paired Meshnet and home Wi-Fi phones must pair again).${alt}`;
+  }
   if (action === "ca-key-problem") {
     const scope = tlsRefused ? "can't pair directly" : "can't pair over home Wi-Fi";
     const relay = hasRelay ? " Use the relay link below for now." : "";
@@ -1678,6 +1695,42 @@ function readOldLanIpHint(lanIp, meshnetIp, leafIps = []) {
     }
   } catch {}
   return leafIps.find(usable) ?? null;
+}
+
+/**
+ * Checks whether the leaf certificate actually being served covers `meshnetIp`, derived from the certificate's own IP SANs.
+ * Fails closed when the certificate is missing, unreadable, or lacks `meshnetIp`.
+ */
+export function meshnetCertCoverage(meshnetIp, { certPem, includeOldIp = false } = {}) {
+  const ip = typeof meshnetIp === "string" ? meshnetIp.trim() : "";
+  if (!ip) return { covered: false, reason: null, oldIp: null };
+  if (!IPV4_RE.test(ip)) {
+    return { covered: false, reason: "The certificate phones trust doesn't cover this PC's Meshnet address.", oldIp: null };
+  }
+  const pem = certPem !== undefined ? certPem : (tlsCache?.cert ?? readServerCertPem());
+  if (!pem) {
+    return { covered: false, reason: "The certificate phones trust could not be checked for this PC's Meshnet address.", oldIp: null };
+  }
+  const leafIps = [];
+  try {
+    const x509 = new X509Certificate(pem);
+    const san = x509.subjectAltName ?? "";
+    for (const part of san.split(",")) {
+      const m = /^\s*IP Address:\s*(\S+)\s*$/i.exec(part);
+      if (m && IPV4_RE.test(m[1])) leafIps.push(m[1]);
+    }
+    if (x509.checkIP(ip) === ip) {
+      return { covered: true, reason: null, oldIp: null };
+    }
+  } catch {
+    return { covered: false, reason: "The certificate phones trust could not be checked for this PC's Meshnet address.", oldIp: null };
+  }
+  const oldIp = includeOldIp ? leafIps.find((x) => x !== ip && inCgnat(x)) ?? null : null;
+  return {
+    covered: false,
+    reason: "This PC's Meshnet address changed, so the Meshnet link won't work.",
+    oldIp,
+  };
 }
 
 /**
@@ -2874,18 +2927,22 @@ export async function handlePairStart(req, res, readBody) {
   const lanCert = tlsRefused
     ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
     : lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
-  const directMeshnetIp = tlsRefused ? null : effectiveMeshnetIp;
-  const directMeshnetHost = tlsRefused ? "" : meshnetHost;
+  const meshnetCert = tlsRefused
+    ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
+    : meshnetCertCoverage(effectiveMeshnetIp, { certPem: tls.cert });
+  const meshnetUncovered = Boolean(effectiveMeshnetIp) && !tlsRefused && !meshnetCert.covered;
+  const directMeshnetIp = tlsRefused || !meshnetCert.covered ? null : effectiveMeshnetIp;
+  const directMeshnetHost = tlsRefused || !meshnetCert.covered ? "" : meshnetHost;
   const lanUsableIp = !tlsRefused && lanIp && lanCert.covered ? lanIp : null;
   const noDirectPair503 = () => {
-    const why = lanCert.reason || "No home network or Meshnet address was detected (check Wi-Fi/Ethernet or NordVPN Meshnet).";
+    const why = (meshnetUncovered ? meshnetCert.reason : null) || lanCert.reason || "No home network or Meshnet address was detected (check Wi-Fi/Ethernet or NordVPN Meshnet).";
     const ownerAction =
       scope.role === "owner"
-        ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, lanIp, tlsRefused })
+        ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, meshnetUncovered, lanIp, tlsRefused })
         : null;
-    const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasRelay: false, tlsRefused }) : null;
+    const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasLan: false, hasRelay: false, tlsRefused }) : null;
     return sendJson(res, 503, {
-      error: tlsRefused
+      error: tlsRefused || meshnetUncovered
         ? ownerStep || "Phone pairing isn't available right now."
         : `Phone pairing isn't available right now. ${why}`,
       lanIp,
@@ -2922,11 +2979,11 @@ export async function handlePairStart(req, res, readBody) {
   const lanPairUrl = lanUsableIp ? `https://${lanUsableIp}:${port}/pair?code=${code}${fpQuery}` : null;
   const caHttpUrl = directMeshnetIp ? `http://${directMeshnetIp}:${port}/ca.crt` : null;
   const ownerAction =
-    scope.role === "owner" && !lanCert.covered && !directMeshnetIp
-      ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, lanIp, tlsRefused })
+    scope.role === "owner" && (meshnetUncovered || (!lanCert.covered && !directMeshnetIp))
+      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanIp, tlsRefused })
       : null;
-  const ownerStep = ownerAction
-    ? buildLanCertNextStep({ action: ownerAction, hasRelay: Boolean(relayOffer), tlsRefused })
+    const ownerStep = ownerAction
+    ? buildLanCertNextStep({ action: ownerAction, hasLan: Boolean(lanUsableIp), hasRelay: Boolean(relayOffer), tlsRefused })
     : null;
   sendJson(res, 200, {
     code,
@@ -3238,14 +3295,18 @@ export function handleDevices(req, res) {
   const lanCert = tlsRefused
     ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
     : lanCertCoverage(lanIp, meshnetIp);
-  const directMeshnetIp = tlsRefused ? null : meshnetIp;
-  const directMeshnetHost = tlsRefused ? "" : meshnetHost;
+  const meshnetCert = tlsRefused
+    ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
+    : meshnetCertCoverage(meshnetIp);
+  const meshnetUncovered = Boolean(meshnetIp) && !tlsRefused && !meshnetCert.covered;
+  const directMeshnetIp = tlsRefused || !meshnetCert.covered ? null : meshnetIp;
+  const directMeshnetHost = tlsRefused || !meshnetCert.covered ? "" : meshnetHost;
   const lanUsableIp = !tlsRefused && lanIp && lanCert.covered ? lanIp : null;
   const ownerAction =
-    !lanCert.covered && !directMeshnetIp
-      ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, lanIp, tlsRefused })
+    meshnetUncovered || (!lanCert.covered && !directMeshnetIp)
+      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanIp, tlsRefused })
       : null;
-  const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasRelay: false, tlsRefused }) : null;
+  const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasLan: Boolean(lanUsableIp), hasRelay: false, tlsRefused }) : null;
   sendJson(res, 200, {
     devices: list.map((d) => publicDevice(d, current)),
     caFingerprint: safeCaFingerprint(),

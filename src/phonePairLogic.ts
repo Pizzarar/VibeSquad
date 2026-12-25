@@ -144,7 +144,7 @@ export function phonePairLinkAndQr(pair: PairLinkFields | null | undefined): { l
   };
 }
 
-export type LanCertAction = "turn-on-meshnet" | "restart" | "restart-listener" | "ca-key-problem" | "unverified";
+export type LanCertAction = "turn-on-meshnet" | "meshnet-ip-changed" | "restart" | "restart-listener" | "ca-key-problem" | "unverified";
 export type LanCertNoticeSurface = "modal" | "phone";
 
 /**
@@ -158,6 +158,7 @@ export function formatLanCertNotice({
   lanCertAction,
   lanCertNextStep,
   hasMeshnet,
+  hasLan = false,
   hasRelay = false,
   directRefused = false,
   surface = "modal",
@@ -168,6 +169,7 @@ export function formatLanCertNotice({
   lanCertAction?: LanCertAction | string | null;
   lanCertNextStep?: string | null;
   hasMeshnet: boolean;
+  hasLan?: boolean;
   hasRelay?: boolean;
   directRefused?: boolean;
   surface?: LanCertNoticeSurface;
@@ -175,6 +177,7 @@ export function formatLanCertNotice({
 }): string {
   const action =
     lanCertAction === "turn-on-meshnet" ||
+    lanCertAction === "meshnet-ip-changed" ||
     lanCertAction === "restart" ||
     lanCertAction === "restart-listener" ||
     lanCertAction === "ca-key-problem" ||
@@ -183,6 +186,20 @@ export function formatLanCertNotice({
       : null;
   const step = (lanCertNextStep ?? "").trim();
   const btn = (retryLabel ?? "").trim() || "New code";
+
+  if (action === "meshnet-ip-changed") {
+    const alt =
+      hasLan && hasRelay
+        ? " Use Home Wi-Fi or the relay link below for now."
+        : hasLan
+          ? " Use Home Wi-Fi for now."
+          : hasRelay
+            ? " Use the relay link below for now."
+            : "";
+    return surface === "phone"
+      ? `Your PC's Meshnet address changed, so the Meshnet link won't work. On your PC, run vs tls renew, restart VibeSquad, then pair your phones again (already paired Meshnet and home Wi-Fi phones must pair again).${alt}`
+      : `This PC's Meshnet address changed, so the Meshnet link won't work. Run vs tls renew on this PC, restart VibeSquad, then pair your phones again (already paired Meshnet and home Wi-Fi phones must pair again).${alt}`;
+  }
 
   if (hasMeshnet) {
     return surface === "phone"

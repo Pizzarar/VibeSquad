@@ -942,13 +942,15 @@ export function PairDeviceModal({
   const mins = Math.floor(remainingSec / 60);
   const secs = remainingSec % 60;
   const hasRelayOffer = Boolean(pair?.relay?.link && remainingSec > 0);
-  const nothingUsable = lanCertBlocked && !hasAnyNetwork && !hasRelayOffer;
-  const relayOnlyLanBlocked = lanCertBlocked && !hasAnyNetwork && hasRelayOffer;
-  const lanBannerNeutral = hasMeshnet || hasRelayOffer;
+  const showCertNotice = lanCertBlocked || lanCertAction === "meshnet-ip-changed";
+  const nothingUsable = showCertNotice && !hasAnyNetwork && !hasRelayOffer;
+  const relayOnlyLanBlocked = showCertNotice && !hasAnyNetwork && hasRelayOffer;
+  const lanBannerNeutral = hasMeshnet || hasRelayOffer || (lanCertAction === "meshnet-ip-changed" && Boolean(lanIp));
   const lanCertMessage = formatLanCertNotice({
     lanCertAction,
     lanCertNextStep,
     hasMeshnet,
+    hasLan: Boolean(lanIp),
     hasRelay: hasRelayOffer,
     directRefused: lanCertDirectRefused,
     surface: "modal",
@@ -959,17 +961,17 @@ export function PairDeviceModal({
     : !hasAnyNetwork
       ? hasRelayOffer
         ? "Relay only"
-        : lanCertBlocked
+        : showCertNotice
           ? "Phone pairing unavailable"
           : "No network available"
       : isLan
         ? "Home Wi-Fi"
         : "NordVPN Meshnet";
-  const summaryAttention = pairChecked && ((!hasAnyNetwork && !hasRelayOffer && !lanCertBlocked) || (Boolean(err) && !nothingUsable) || !isOwnerRole || testerBlocked);
+  const summaryAttention = pairChecked && ((!hasAnyNetwork && !hasRelayOffer && !showCertNotice) || (Boolean(err) && !nothingUsable) || !isOwnerRole || testerBlocked);
   const optionsOpen = showOptions || testerBlocked;
   const showPairingQrBlock = hasAnyApkDownload || showQrWithoutApp;
-  const showNoNetworkBanner = pairChecked && !hasAnyNetwork && !lanCertBlocked && !hasRelayOffer;
-  const showLanBanner = lanCertBlocked || showNoNetworkBanner;
+  const showNoNetworkBanner = pairChecked && !hasAnyNetwork && !showCertNotice && !hasRelayOffer;
+  const showLanBanner = showCertNotice || showNoNetworkBanner;
   const lanUnavailable = lanCertBlocked || !lanIp;
   const meshnetUnavailable = !hasMeshnet;
   const showFooterErr = Boolean(err) && !nothingUsable && !relayOnlyLanBlocked;
@@ -1056,21 +1058,25 @@ export function PairDeviceModal({
 
         {showLanBanner && (
           <div
-            className={`preview pair-lan-unavailable${lanCertBlocked && lanBannerNeutral ? " is-info" : ""}`}
+            className={`preview pair-lan-unavailable${showCertNotice && lanBannerNeutral ? " is-info" : ""}`}
             role="status"
             data-testid="pair-lan-unavailable"
           >
             <div className="pair-lan-unavailable-row">
               <div className="pair-lan-unavailable-copy">
                 <div className="field-label">
-                  {lanCertBlocked
-                    ? hasMeshnet || hasRelayOffer
-                      ? "HOME WI-FI UNAVAILABLE"
+                  {lanCertAction === "meshnet-ip-changed"
+                    ? hasAnyNetwork || hasRelayOffer
+                      ? "MESHNET UNAVAILABLE"
                       : "PHONE PAIRING UNAVAILABLE"
-                    : "NO NETWORK AVAILABLE"}
+                    : lanCertBlocked
+                      ? hasMeshnet || hasRelayOffer
+                        ? "HOME WI-FI UNAVAILABLE"
+                        : "PHONE PAIRING UNAVAILABLE"
+                      : "NO NETWORK AVAILABLE"}
                 </div>
                 <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
-                  {lanCertBlocked
+                  {showCertNotice
                     ? lanCertMessage
                     : "No LAN or Meshnet address detected. Connect to Wi-Fi or NordVPN Meshnet, then try again."}
                 </div>

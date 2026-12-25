@@ -55,7 +55,7 @@ export function PhonePairSheet() {
   const [pair, setPair] = useState<PairStart | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const [lanNotice, setLanNotice] = useState<{ lanCertAction: LanCertAction | null; lanCertNextStep: string | null; directRefused?: boolean; hasMeshnet: boolean; hasRelay: boolean } | null>(null);
+  const [lanNotice, setLanNotice] = useState<{ lanCertAction: LanCertAction | null; lanCertNextStep: string | null; directRefused?: boolean; hasMeshnet: boolean; hasLan?: boolean; hasRelay: boolean } | null>(null);
   const [devices, setDevices] = useState<PhoneDevice[]>([]);
   const [pending, setPending] = useState<PendingPair[]>([]);
   const [confirm, setConfirm] = useState<string | null>(null);
@@ -148,12 +148,13 @@ export function PhonePairSheet() {
       const data = await json<PairStart>(r);
       if (seq !== mintSeqRef.current) return;
       if (!r.ok) {
-        if (data.lanCertCovered === false) {
+        if (data.lanCertCovered === false || data.lanCertAction) {
           setLanNotice({
             lanCertAction: data.lanCertAction ?? null,
             lanCertNextStep: data.lanCertNextStep ?? null,
             directRefused: Boolean(data.lanCertDirectRefused),
             hasMeshnet: Boolean((data.meshnetIp ?? "").trim()),
+            hasLan: false,
             hasRelay: false,
           });
           setPair(null);
@@ -162,12 +163,13 @@ export function PhonePairSheet() {
         }
         return;
       }
-      if (data.lanCertCovered === false) {
+      if (data.lanCertCovered === false || data.lanCertAction) {
         setLanNotice({
           lanCertAction: data.lanCertAction ?? null,
           lanCertNextStep: data.lanCertNextStep ?? null,
           directRefused: Boolean(data.lanCertDirectRefused),
           hasMeshnet: Boolean((data.meshnetIp ?? "").trim()),
+          hasLan: Boolean(data.lanPairUrl),
           hasRelay: Boolean(data.relay?.link),
         });
       } else {
@@ -272,7 +274,7 @@ export function PhonePairSheet() {
           </button>
           {lanNotice && (
             <div
-              className={`small phone-pair-lan-notice${lanNotice.hasMeshnet || lanNotice.hasRelay ? " is-info" : ""}`}
+              className={`small phone-pair-lan-notice${lanNotice.hasMeshnet || lanNotice.hasLan || lanNotice.hasRelay ? " is-info" : ""}`}
               role="status"
               data-testid="phone-pair-lan-unavailable"
             >
