@@ -650,6 +650,7 @@ export function toTimeline(events) {
           ...(e.serverPing === true ? { serverPing: true } : {}),
           ...(e.origin !== undefined ? { origin: e.origin } : {}),
           ...(e.resume === true ? { resume: true } : {}),
+          ...(typeof e.clientMsgId === "string" && e.clientMsgId ? { clientMsgId: e.clientMsgId } : {}),
         } });
         break;
       case "output": {

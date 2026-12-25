@@ -1741,12 +1741,12 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   }, [handoffChain, predSegments, agentId, liveEntriesWithGap, currentIsHandoffSuccessor, currentStartsAtBeginning, currentDivider, switchLabel, rootAgent?.createdAt, predecessor]);
 
   useEffect(() => {
-    if (agentId && (entries.length || gap?.entries.length)) {
+    if (agentId && loadedAgentId === agentId && (entries.length || gap?.entries.length)) {
       if (entries.length) noteTimelineOffers(agentId, entries);
       if (gap?.entries.length) noteTimelineOffers(agentId, gap.entries);
       noteAgentSeq(agentId, maxEntrySeq(gap?.entries.length ? gap.entries : entries));
     }
-  }, [agentId, entries, gap]);
+  }, [agentId, loadedAgentId, entries, gap]);
 
   useEffect(() => {
     if (agentId) void refreshDismissedCards(); // a card fired on another tab/device while this tab was open
