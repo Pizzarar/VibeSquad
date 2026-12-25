@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mockPickerLabel, readChatSpot, restoreChatSpot, splitBareRefs, toolRunSummary, unfoldMixedWork } from "../src/mockChat.ts";
+import { mockPhonePickerLabel, mockPickerLabel, readChatSpot, restoreChatSpot, splitBareRefs, toolRunSummary, unfoldMixedWork } from "../src/mockChat.ts";
 import { groupToolRuns, isWorkEntry } from "../src/toolRuns.ts";
 
 const tool = (name, extra = {}) => ({ item: { type: "tool_call", name, status: "completed", detail: {}, ...extra } });
@@ -54,6 +54,14 @@ test("mockPickerLabel", () => {
   assert.equal(mockPickerLabel({ provider: "Claude", model: "Default", thinking: "Default" }), "Claude default");
   assert.equal(mockPickerLabel({ model: "Default" }), "Default");
   assert.equal(mockPickerLabel({ provider: "→ Codex", model: "gpt-6.2-sol", thinking: "High" }), "→ gpt-6.2-sol, high thinking", "a switch that is still pending keeps its arrow");
+});
+
+test("mockPhonePickerLabel", () => {
+  assert.equal(mockPhonePickerLabel({ provider: "Gemini", model: "gemini-4-neon", thinking: "Medium" }), "gemini-4-neon");
+  assert.equal(mockPhonePickerLabel({ provider: "Claude", model: "claude-sonnet-4-20250514", thinking: "High" }), "claude-sonnet-4");
+  assert.equal(mockPhonePickerLabel({ provider: "Claude", model: "Default", thinking: "Default" }), "Claude default");
+  assert.equal(mockPhonePickerLabel({ model: "Default" }), "Default");
+  assert.equal(mockPhonePickerLabel({ provider: "→ Codex", model: "gpt-6.2-sol", thinking: "High" }), "→ gpt-6.2-sol");
 });
 
 test("splitBareRefs links bare mentions and loses no text", () => {

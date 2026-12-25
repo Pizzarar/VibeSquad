@@ -128,7 +128,7 @@ test("AgentDrawer: typing an answer in chat closes that ask on Decide and leaves
 
     const input = page.locator("textarea").first();
     await input.fill("Comet");
-    await page.getByTestId("boring-composer-send-btn").click();
+    await page.locator(".shell-v2-chat-send").click();
     await pin.waitFor({ state: "detached", timeout: 10_000 });
     assert.equal(inputs.length, 1);
 
@@ -165,7 +165,7 @@ test("AgentDrawer: answering a timestamped pinned ask stores per-occurrence key 
 
     const input = page.locator("textarea").first();
     await input.fill("Comet");
-    await page.getByTestId("boring-composer-send-btn").click();
+    await page.locator(".shell-v2-chat-send").click();
     await pin.waitFor({ state: "detached", timeout: 10_000 });
 
     const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("vibesquad.decisionDismissed") || "[]"));
