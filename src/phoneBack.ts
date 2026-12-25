@@ -2,8 +2,7 @@
 // Each open overlay pushes one history entry tagged with its unique token in history.state.__vsPhoneLayers,
 // preserving every other state key (phoneWorkerPushed, phoneTryViewer, __vsPvPartSheet, usage, sb, etc.).
 import { useEffect, useRef } from "react";
-import { isPhoneShell } from "./phoneCockpitLogic";
-import { isAndroidUserAgent } from "./remoteSession";
+import { isAndroidUserAgent, isPhoneShell } from "./phoneShell";
 
 export const PHONE_LAYERS_KEY = "__vsPhoneLayers";
 

@@ -204,11 +204,42 @@ test("phone Back closes ⋯ menu, squad picker, Settings, Diagnostics, and provi
     } finally { await context.close(); }
   }
 
-  // 5. Provider switch dialog: Back closes it and second Back leaves page.
+  // 5. Provider switch dialog (opened via ComposerMore -> Switch provider on idle Overlord): Back closes it and second Back leaves page.
   {
-    const { context, page, appUrl, errors } = await openPhone();
+    const idleOverlord = {
+      id: "rn-overlord-modal-1",
+      title: "Overlord",
+      status: "idle",
+      cwd: "/workspace/vibesquad/worktrees/hub",
+      provider: "claude",
+      model: "claude-sonnet-5-5",
+      labels: { team: "vibesquad", lane: "riffbot", role: "lead" },
+    };
+    const { context, page, appUrl, errors } = await openPhone("?team=vibesquad", {
+      initScript: `
+        try { localStorage.setItem("vs.firstRunDone", "1"); } catch {}
+        class FixtureEventSource {
+          constructor() {
+            setTimeout(() => {
+              this.onopen && this.onopen();
+              this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([idleOverlord])} }) });
+            }, 0);
+          }
+          close() {}
+        }
+        window.EventSource = FixtureEventSource;
+      `,
+      setupRoutes: async (p) => {
+        await p.route("**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } }));
+        await p.route("**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false } }));
+        await p.route("**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } }));
+        await p.route(/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } }));
+      },
+    });
     try {
-      await page.getByTestId("phone-switch-provider-btn").tap();
+      await page.getByTestId("composer-more-btn").tap();
+      await page.getByTestId("composer-more-menu").waitFor();
+      await page.getByTestId("drawer-switch-provider-btn").tap();
       await page.locator('.modal-back [role="dialog"]').waitFor();
       await page.goBack();
       await page.locator('.modal-back [role="dialog"]').waitFor({ state: "detached" });
@@ -467,12 +498,14 @@ test("phone Back handles waiver confirmation, secret input, ref popover, and tea
     } finally { await context.close(); }
   }
 
-  // 2. Secret input popover (never stores secret in history.state or storage).
+  // 2. Secret input popover (opened from ComposerMore; never stores secret in history.state or storage).
   {
     const { context, page, appUrl, errors } = await openPhone();
     try {
       const secretVal = "vs-test-secret-never-persist-987654";
-      await page.getByTestId("boring-composer-secret-btn").tap();
+      await page.getByTestId("composer-more-btn").tap();
+      await page.getByTestId("composer-more-menu").waitFor();
+      await page.getByTestId("composer-secret-btn").tap();
       const pop = page.getByTestId("secret-input-popover");
       await pop.waitFor();
       await pop.getByTestId("secret-value-input").fill(secretVal);
@@ -489,7 +522,9 @@ test("phone Back handles waiver confirmation, secret input, ref popover, and tea
       await pop.waitFor({ state: "detached" });
       assert.equal(page.url(), appUrl, "Back closes secret input and stays on page");
 
-      await page.getByTestId("boring-composer-secret-btn").tap();
+      await page.getByTestId("composer-more-btn").tap();
+      await page.getByTestId("composer-more-menu").waitFor();
+      await page.getByTestId("composer-secret-btn").tap();
       await pop.waitFor();
       assert.equal(await pop.getByTestId("secret-value-input").inputValue(), "", "reopening secret input after Back starts empty");
       await pop.getByTestId("secret-cancel-btn").tap();
@@ -526,11 +561,42 @@ test("phone Back handles waiver confirmation, secret input, ref popover, and tea
     } finally { await context.close(); }
   }
 
-  // 4. TeamActions Modal own close control (provider picker ✕ and Diagnostics ✕).
+  // 4. TeamActions Modal own close control (provider picker ✕ via ComposerMore on idle Overlord).
   {
-    const { context, page, errors } = await openPhone();
+    const idleOverlord = {
+      id: "rn-overlord-modal-2",
+      title: "Overlord",
+      status: "idle",
+      cwd: "/workspace/vibesquad/worktrees/hub",
+      provider: "claude",
+      model: "claude-sonnet-5-5",
+      labels: { team: "vibesquad", lane: "riffbot", role: "lead" },
+    };
+    const { context, page, errors } = await openPhone("?team=vibesquad", {
+      initScript: `
+        try { localStorage.setItem("vs.firstRunDone", "1"); } catch {}
+        class FixtureEventSource {
+          constructor() {
+            setTimeout(() => {
+              this.onopen && this.onopen();
+              this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([idleOverlord])} }) });
+            }, 0);
+          }
+          close() {}
+        }
+        window.EventSource = FixtureEventSource;
+      `,
+      setupRoutes: async (p) => {
+        await p.route("**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } }));
+        await p.route("**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false } }));
+        await p.route("**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } }));
+        await p.route(/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } }));
+      },
+    });
     try {
-      await page.getByTestId("phone-switch-provider-btn").tap();
+      await page.getByTestId("composer-more-btn").tap();
+      await page.getByTestId("composer-more-menu").waitFor();
+      await page.getByTestId("drawer-switch-provider-btn").tap();
       const dlg = page.locator('.modal-back [role="dialog"]');
       await dlg.waitFor();
       await dlg.getByRole("button", { name: "✕" }).tap();
@@ -718,9 +784,11 @@ test("phone Back handles rapid open/close and Forward after Back without trappin
     }
     await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
 
-    // Rapid open/close cycles on Secret Input popover.
+    // Rapid open/close cycles on ComposerMore -> Secret Input popover.
     for (let i = 0; i < 4; i++) {
-      await page.getByTestId("boring-composer-secret-btn").tap();
+      await page.getByTestId("composer-more-btn").tap();
+      await page.getByTestId("composer-more-menu").waitFor();
+      await page.getByTestId("composer-secret-btn").tap();
       await page.getByTestId("secret-input-popover").waitFor();
       await page.getByTestId("secret-cancel-btn").tap();
       await page.getByTestId("secret-input-popover").waitFor({ state: "detached" });
@@ -808,4 +876,307 @@ test("phone top bar does not double-pay status-bar inset when limits strip is vi
       assert.deepEqual(errors, []);
     } finally { await context.close(); }
   }
+});
+
+test("phone Back handles new phone chat layers in Overlord and worker chats (ComposerMore, Tools, ContextMenuHost, stacking, draft & photo survive)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const CWD = "/workspace/vibesquad/worktrees/hub";
+  const overlordAgent = {
+    id: "rn-overlord-back",
+    title: "Overlord",
+    status: "idle",
+    cwd: CWD,
+    provider: "claude",
+    model: "claude-sonnet-5-5",
+    labels: { team: "vibesquad", lane: "riffbot", role: "lead" },
+  };
+  const workerAgent = {
+    id: "rn-worker-back",
+    title: "Worker · Back check",
+    status: "idle",
+    cwd: CWD,
+    provider: "claude",
+    model: "claude-sonnet-5-5",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+  };
+  const timelineEntries = [
+    { timestamp: "2026-12-25T15:00:00.000Z", seqStart: 0, seqEnd: 0, item: { type: "user_message", text: "Hello from phone" } },
+    { timestamp: "2026-12-25T15:00:05.000Z", seqStart: 1, seqEnd: 1, item: { type: "assistant_message", text: "Reply ready for long-press menu." } },
+  ];
+  const initScript = `
+    try { localStorage.setItem("vs.firstRunDone", "1"); } catch {}
+    class FixtureEventSource {
+      constructor() {
+        window.emitRunner = event => this.onmessage({ data: JSON.stringify(event) });
+        setTimeout(() => {
+          this.onopen && this.onopen();
+          window.emitRunner({ kind: "roster", agents: ${JSON.stringify([overlordAgent, workerAgent])} });
+        }, 0);
+      }
+      close() {}
+    }
+    window.EventSource = FixtureEventSource;
+  `;
+  const setupRoutes = async (p) => {
+    await p.route("**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } }));
+    await p.route("**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false } }));
+    await p.route("**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } }));
+    await p.route(/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: timelineEntries, hasOlder: false } }));
+    await p.route("**/__vibesquad/log*", (r) => r.fulfill({ json: [] }));
+  };
+  const seedDraftAndPhoto = async (page, text) => {
+    const ta = page.locator(".phone-mock-chat .composer textarea");
+    await ta.waitFor();
+    await ta.fill(text);
+    await page.locator('.phone-mock-chat .composer input[type="file"]').setInputFiles({
+      name: "keep-me.png",
+      mimeType: "image/png",
+      buffer: TINY_PNG,
+    });
+    await page.locator(".phone-mock-chat .composer-thumb").waitFor();
+  };
+  const assertDraftAndPhoto = async (page, text, label) => {
+    assert.equal(await page.locator(".phone-mock-chat .composer textarea").inputValue(), text, `${label}: draft survived`);
+    assert.equal(await page.locator(".phone-mock-chat .composer-thumb").count(), 1, `${label}: photo survived`);
+  };
+  const openCtxOnReply = async (page) => {
+    const msg = page.locator(".phone-mock-chat .tl-assistant").first();
+    await msg.waitFor();
+    await msg.scrollIntoViewIfNeeded();
+    const box = await msg.boundingBox();
+    await msg.dispatchEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 });
+    const menu = page.getByTestId("custom-context-menu");
+    await menu.waitFor();
+    return menu;
+  };
+
+  for (const chat of [
+    { name: "Overlord", query: "?team=vibesquad", draft: "Keep this Overlord draft" },
+    { name: "Worker", query: `?team=vibesquad&agent=${workerAgent.id}`, draft: "Keep this Worker draft" },
+  ]) {
+    const { context, page, appUrl, errors } = await openPhone(chat.query, { initScript, setupRoutes });
+    try {
+      await page.locator(".phone-mock-chat .tl-assistant").first().waitFor();
+      await seedDraftAndPhoto(page, chat.draft);
+
+      // 1. ComposerMore (model/provider/thinking/menu): Back closes only it; own close leaves no dead Back.
+      const moreBtn = page.getByTestId("composer-more-btn");
+      const moreMenu = page.getByTestId("composer-more-menu");
+      await moreBtn.tap();
+      await moreMenu.waitFor();
+      assert.equal(await moreMenu.getByTestId("drawer-provider-select").evaluate((el) => el.tagName), "SELECT", `${chat.name}: provider picker is native select`);
+      assert.equal(await moreMenu.getByTestId("drawer-model-select").evaluate((el) => el.tagName), "SELECT", `${chat.name}: model picker is native select`);
+      assert.equal(await moreMenu.getByTestId("drawer-thinking-select").count() > 0 ? await moreMenu.getByTestId("drawer-thinking-select").evaluate((el) => el.tagName) : "SELECT", "SELECT", `${chat.name}: thinking picker is native select if present`);
+      await page.goBack();
+      await moreMenu.waitFor({ state: "detached" });
+      assert.equal(page.url(), appUrl, `${chat.name}: Back closes ComposerMore and stays on page`);
+      await assertDraftAndPhoto(page, chat.draft, `${chat.name} ComposerMore Back`);
+
+      // Custom model input inside ComposerMore: Back closes ComposerMore, draft & photo survive.
+      await moreBtn.tap();
+      await moreMenu.waitFor();
+      await moreMenu.getByTestId("drawer-model-select").selectOption("__custom__");
+      await moreMenu.getByTestId("drawer-model-input").waitFor();
+      await page.goBack();
+      await moreMenu.waitFor({ state: "detached" });
+      assert.equal(page.url(), appUrl, `${chat.name}: Back closes ComposerMore from custom model input`);
+      await assertDraftAndPhoto(page, chat.draft, `${chat.name} custom model Back`);
+
+      // Own toggle close leaves no dead Back.
+      await moreBtn.tap();
+      await moreMenu.waitFor();
+      await moreBtn.tap();
+      await moreMenu.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+      // 2. Tools panel: Back closes only it; own ✕ button leaves no dead Back.
+      const toolsBtn = page.getByTestId("one-chat-tools-btn");
+      const toolsPanel = page.getByTestId("chat-tools-panel");
+      await toolsBtn.tap();
+      await toolsPanel.waitFor();
+      await page.goBack();
+      await toolsPanel.waitFor({ state: "detached" });
+      assert.equal(page.url(), appUrl, `${chat.name}: Back closes Tools and stays on page`);
+      await assertDraftAndPhoto(page, chat.draft, `${chat.name} Tools Back`);
+
+      await toolsBtn.tap();
+      await toolsPanel.waitFor();
+      await page.getByTestId("chat-tools-close").tap();
+      await toolsPanel.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+      // 3. Long-press / ContextMenuHost: Back closes only it; tap outside leaves no dead Back.
+      const ctxMenu = await openCtxOnReply(page);
+      await page.goBack();
+      await ctxMenu.waitFor({ state: "detached" });
+      assert.equal(page.url(), appUrl, `${chat.name}: Back closes context menu and stays on page`);
+      await assertDraftAndPhoto(page, chat.draft, `${chat.name} ContextMenu Back`);
+
+      const ctxMenu2 = await openCtxOnReply(page);
+      const ctxBox = await ctxMenu2.boundingBox();
+      const outX = ctxBox.x > 24 ? 10 : Math.min(350, ctxBox.x + ctxBox.width + 20);
+      const outY = ctxBox.y > 24 ? 10 : Math.min(620, ctxBox.y + ctxBox.height + 20);
+      await page.touchscreen.tap(outX, outY);
+      await ctxMenu2.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+      // 4. Stacked layers: Tools -> ComposerMore -> Back closes only ComposerMore -> Back closes Tools.
+      await toolsBtn.tap();
+      await toolsPanel.waitFor();
+      await moreBtn.tap();
+      await moreMenu.waitFor();
+      await page.goBack();
+      await moreMenu.waitFor({ state: "detached" });
+      assert.equal(await toolsPanel.count(), 1, `${chat.name}: Back #1 keeps Tools open`);
+      await page.goBack();
+      await toolsPanel.waitFor({ state: "detached" });
+      assert.equal(page.url(), appUrl, `${chat.name}: Back #2 closes Tools and stays on page`);
+
+      // 5. Menu item handoff: Tools -> ComposerMore -> Secure input (closes menu, opens SecretInputPopover) -> Back #1 closes Secret -> Back #2 closes Tools.
+      await toolsBtn.tap();
+      await toolsPanel.waitFor();
+      await moreBtn.tap();
+      await moreMenu.waitFor();
+      await moreMenu.getByTestId("composer-secret-btn").tap();
+      await moreMenu.waitFor({ state: "detached" });
+      const secretPop = page.getByTestId("secret-input-popover");
+      await secretPop.waitFor();
+      await page.goBack();
+      await secretPop.waitFor({ state: "detached" });
+      assert.equal(await toolsPanel.count(), 1, `${chat.name}: Back #1 after menu handoff keeps Tools open`);
+      await page.goBack();
+      await toolsPanel.waitFor({ state: "detached" });
+      assert.equal(page.url(), appUrl, `${chat.name}: Back #2 closes Tools after menu handoff`);
+      await assertDraftAndPhoto(page, chat.draft, `${chat.name} after stacked handoff`);
+
+      // 6. Stacked: Tools -> ContextMenuHost -> Back #1 closes only context menu -> Back #2 closes Tools.
+      await toolsBtn.tap();
+      await toolsPanel.waitFor();
+      const ctxMenu3 = await openCtxOnReply(page);
+      await page.goBack();
+      await ctxMenu3.waitFor({ state: "detached" });
+      assert.equal(await toolsPanel.count(), 1, `${chat.name}: Back #1 closes context menu while keeping Tools open`);
+      await page.goBack();
+      await toolsPanel.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+      // Final check: no dead Back left anywhere in history.
+      await page.goBack();
+      assert.equal(page.url(), "about:blank", `${chat.name}: no dead Back after all phone chat layers`);
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
+});
+
+test("phone Back handles Storybook Views menu, StorybookGuide, and sb-card popover on phone", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const sbSnapshot = {
+    schemaVersion: 1,
+    project: "vibesquad",
+    ref: "main",
+    sha: "1234567890abcdef",
+    generatedAt: "2026-12-25T15:00:00.000Z",
+    entities: [
+      { kind: "trader", id: "ada", display: "Ada", data: {}, links: [] },
+      { kind: "flag", id: "met_ada", display: "Met Ada", data: { status: "open" }, links: [] },
+      {
+        kind: "quest_step",
+        id: "step_1",
+        display: "Meet Ada at the gate",
+        data: { trader: "ada", index: 1 },
+        links: [
+          { rel: "trader", kind: "trader", id: "ada" },
+          { rel: "sets_flag", kind: "flag", id: "met_ada" },
+        ],
+      },
+    ],
+    findings: [],
+    warnings: [],
+  };
+  const { context, page, appUrl, errors } = await openPhone("?demo=&riff=1&team=vibesquad", {
+    setupRoutes: async (p) => {
+      await p.route("**/api/storybook/vibesquad*", (r) => {
+        const u = new URL(r.request().url());
+        if (r.request().method() === "HEAD") return r.fulfill({ status: 200 });
+        if (u.pathname.endsWith("/changes")) return r.fulfill({ status: 404, json: { error: "none" } });
+        if (u.pathname.endsWith("/suggestions")) return r.fulfill({ status: 404, json: { error: "none" } });
+        if (u.pathname.endsWith("/marks")) return r.fulfill({ json: { exists: false, marks: [] } });
+        return r.fulfill({ json: sbSnapshot });
+      });
+    },
+  });
+  try {
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-storybook-btn").scrollIntoViewIfNeeded();
+    await page.getByTestId("phone-storybook-btn").tap();
+    await page.getByTestId("storybook-view").waitFor();
+    const sbUrl = page.url();
+    assert.ok(sbUrl.includes("sb=vibesquad"), `expected Storybook URL, got ${sbUrl}`);
+
+    // 1. Views ▾ menu: Back closes only menu, stays in Storybook; own toggle leaves no dead Back.
+    const viewsBtn = page.getByTestId("sb-mock-views-btn");
+    const viewsMenu = page.getByTestId("sb-mock-views-menu");
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await page.goBack();
+    await viewsMenu.waitFor({ state: "detached" });
+    assert.equal(page.url(), sbUrl, "Back closes Views menu and stays in Storybook");
+
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await viewsBtn.tap();
+    await viewsMenu.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+    // 2. Views ▾ -> How to use (StorybookGuide): Back closes only guide, stays in Storybook; × closes cleanly with no dead Back.
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await viewsMenu.getByRole("menuitem", { name: "How to use" }).tap();
+    await viewsMenu.waitFor({ state: "detached" });
+    const guide = page.getByTestId("sb-guide");
+    await guide.waitFor();
+    await page.goBack();
+    await guide.waitFor({ state: "detached" });
+    assert.equal(page.url(), sbUrl, "Back closes StorybookGuide and stays in Storybook");
+
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await viewsMenu.getByRole("menuitem", { name: "How to use" }).tap();
+    await guide.waitFor();
+    await page.getByTestId("sb-guide-close").tap();
+    await guide.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+    // 3. Views ▾ -> Quests -> Quest web -> tap flag chip -> sb-card popover: Back closes only sb-card; Close button leaves no dead Back.
+    await viewsBtn.tap();
+    await viewsMenu.waitFor();
+    await page.getByTestId("sb-mock-view-quests").tap();
+    await viewsMenu.waitFor({ state: "detached" });
+    const questUrl = page.url();
+    await page.getByRole("tab", { name: "Quest web" }).tap();
+    const flagChip = page.getByTestId("sb-chip-flag-met_ada").first();
+    await flagChip.waitFor();
+    await flagChip.tap();
+    const card = page.getByTestId("sb-card");
+    await card.waitFor();
+    await page.goBack();
+    await card.waitFor({ state: "detached" });
+    assert.equal(page.url(), questUrl, "Back closes sb-card and stays on Quests tab");
+
+    await flagChip.tap();
+    await card.waitFor();
+    await card.getByRole("button", { name: "Close" }).tap();
+    await card.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+    // Exit Quests -> Story map -> app page -> about:blank with no dead Back.
+    await page.goBack(); // back from Quest web to Story arcs (or Map)
+    while (page.url().includes("sb=vibesquad")) {
+      await page.goBack();
+    }
+    assert.equal(page.url(), appUrl, "Back leaves Storybook cleanly to app page");
+    await page.goBack();
+    assert.equal(page.url(), "about:blank", "no dead Back after Storybook overlays");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
 });
