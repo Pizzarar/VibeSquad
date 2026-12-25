@@ -939,3 +939,92 @@ test("hub488: open-work loop skips superseded/old-parked/ended items, keeps curr
     assert.deepEqual(byShortSha.pieces.map((p) => p.state).sort(), ["built", "live"]);
   }
 });
+
+test("idea-3685: stale-parked never supersedes live work; blocked/queued age out without agent while held stays", () => {
+  const lanes = [{ id: "core", name: "Core" }, { id: "back", name: "Back", hidden: true }];
+  const promises = [promise("prop-1", "Pay by card", { workIds: ["w1", "w2", "w2-old", "w2-new"] })];
+  const ref = { promiseRef: "proposal:prop-1" };
+  const done = (id = "w1", over = {}) => work(id, "done", { nextAction: "Work w1", checkpoints: [{ ts: iso(ago(2)) }], ...ref, ...over });
+  const hidden = (id, state, over = {}) => work(id, state, { lane: "back", nextAction: `Work ${id}`, ...ref, ...over });
+  const get = (items, over = {}) => build({ lanes, promises: over.promises ?? promises, work: items, ...over }).out;
+
+  // (a) An older active record must NOT be superseded by a newer stale-parked record of the same unit.
+  {
+    const gWave = only(get([
+      done(),
+      hidden("w2-old", "active", { nextAction: "Live w2", waveRef: "wave:wv1:u2", bindEpoch: 0, createdAt: iso(ago(5)), updatedAt: iso(ago(1)) }),
+      hidden("w2-new", "parked", { nextAction: "Stale w2", waveRef: "wave:wv1:u2", bindEpoch: 1, createdAt: iso(ago(24 * 6)), parkedAt: iso(ago(24 * 5)) }),
+    ]));
+    assert.deepEqual(stateOf(gWave), { "Work w1": "built", "Live w2": "idle" }, "stale-parked waveRef/bindEpoch must not supersede live work");
+    assert.notEqual(gWave.statusLine, "All built, not live yet");
+
+    const gUnit = only(get([
+      done(),
+      hidden("w2-old", "active", { nextAction: "Live w2", unit: "u2", createdAt: iso(ago(24 * 10)), updatedAt: iso(ago(1)) }),
+      hidden("w2-new", "parked", { nextAction: "Stale w2", unit: "u2", createdAt: iso(ago(24 * 6)), parkedAt: iso(ago(24 * 5)) }),
+    ]));
+    assert.deepEqual(stateOf(gUnit), { "Work w1": "built", "Live w2": "idle" }, "stale-parked unit record must not supersede live work");
+    assert.notEqual(gUnit.statusLine, "All built, not live yet");
+
+    const gSupersedes = only(get([
+      done(),
+      hidden("w2-old", "active", { nextAction: "Live w2", updatedAt: iso(ago(1)) }),
+      hidden("w2-new", "parked", { nextAction: "Stale w2", supersedes: "w2-old", parkedAt: iso(ago(24 * 5)) }),
+    ]));
+    assert.deepEqual(stateOf(gSupersedes), { "Work w1": "built", "Live w2": "idle" }, "stale-parked supersedes link must not hide live work");
+    assert.notEqual(gSupersedes.statusLine, "All built, not live yet");
+
+    const gSupersededBy = only(get([
+      done(),
+      hidden("w2-old", "active", { nextAction: "Live w2", supersededBy: "w2-new", updatedAt: iso(ago(1)) }),
+      hidden("w2-new", "parked", { nextAction: "Stale w2", parkedAt: iso(ago(24 * 5)) }),
+    ]));
+    assert.deepEqual(stateOf(gSupersededBy), { "Work w1": "built", "Live w2": "idle" }, "stale-parked supersededBy target must not hide live work");
+    assert.notEqual(gSupersededBy.statusLine, "All built, not live yet");
+  }
+
+  // (a) A newer stale-blocked or stale-queued record also must not supersede a live record.
+  for (const st of ["blocked", "queued"]) {
+    const g = only(get([
+      done(),
+      hidden("w2-old", "active", { nextAction: "Live w2", unit: "u2", createdAt: iso(ago(24 * 10)), updatedAt: iso(ago(1)) }),
+      hidden("w2-new", st, { nextAction: `Stale ${st}`, unit: "u2", createdAt: iso(ago(24 * 6)), updatedAt: iso(ago(24 * 5)) }),
+    ]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built", "Live w2": "idle" }, `stale-${st} must not supersede live work`);
+    assert.notEqual(g.statusLine, "All built, not live yet");
+  }
+
+  // (b) Old blocked and queued records (> OPEN_ROW_MS) with no visible agent age out.
+  for (const st of ["blocked", "queued"]) {
+    const gOld = only(get([done(), hidden("w2", st, { updatedAt: iso(ago(24 * 5)) })]));
+    assert.deepEqual(stateOf(gOld), { "Work w1": "built" }, `old ${st} without agent ages out`);
+    assert.equal(gOld.statusLine, "All built, not live yet");
+
+    // Recent records stay visible without an agent.
+    const gRecent = only(get([done(), hidden("w2", st, { updatedAt: iso(ago(2)) })]));
+    assert.equal(stateOf(gRecent)["Work w2"], st === "queued" ? "notStarted" : "frozen", `recent ${st} stays visible`);
+    assert.notEqual(gRecent.statusLine, "All built, not live yet");
+
+    // Old records with a visible agent stay visible.
+    const gWithAgent = only(get(
+      [done(), hidden("w2", st, { updatedAt: iso(ago(24 * 5)), dispatch: { attempts: [{ agentId: "live-a", ts: iso(ago(24 * 5)) }] } })],
+      { members: [worker("live-a", { unit: "w2" }, { status: "idle", updatedAt: iso(ago(24 * 5)) })] },
+    ));
+    assert.equal(stateOf(gWithAgent)["Work w2"], st === "queued" ? "idle" : "frozen", `old ${st} with visible agent stays`);
+    assert.notEqual(gWithAgent.statusLine, "All built, not live yet");
+  }
+
+  // (b) Old blocked record with retired.outcome="needs-owner" has no open ask (only held waits on owner per workWaitsOnOwner), so it ages out.
+  {
+    const g = only(get([done(), hidden("w2", "blocked", { retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", ts: iso(ago(24 * 5)) } })]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built" });
+    assert.equal(g.statusLine, "All built, not live yet");
+  }
+
+  // (b) Old held record with no agent stays visible because held waits on the owner to resume.
+  {
+    const g = only(get([done(), hidden("w2", "held", { heldAt: iso(ago(24 * 5)) })]));
+    assert.deepEqual(stateOf(g), { "Work w1": "built", "Work w2": "frozen" });
+    assert.notEqual(g.statusLine, "All built, not live yet");
+  }
+});
