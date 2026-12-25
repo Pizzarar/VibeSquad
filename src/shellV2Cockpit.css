@@ -136,6 +136,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-card {
 }
 .shell-v2-phone-chat-content:not([hidden]) { display: flex; flex-direction: column; min-width: 0; }
 .shell-v2-phone-chat-content > * { flex: 1; min-height: 0; min-width: 0; }
+.shell-v2-phone-timeline-content { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; min-width: 0; overflow: hidden; }
+.shell-v2-phone-timeline-content > * { flex: 1 1 0; min-height: 0; min-width: 0; }
 .shell-v2-phone-needs-panel:not([hidden]) {
   display: flex;
   flex-direction: column;

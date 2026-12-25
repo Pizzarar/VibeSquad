@@ -747,6 +747,9 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       },
       restore: () => {
         if (openHandoff) return;
+        // On the new-look phone chat, sendMessage already keeps the failed bubble inline with Retry & Dismiss,
+        // so restoring the same text into the composer would invite sending it twice.
+        if (phoneChat && compactOverlordChat && pendingBubble) return;
         if (agentGenRef.current === opGen && mountedRef.current) {
           setDraft(restoredDraft(typed, draftRef.current));
           return;
