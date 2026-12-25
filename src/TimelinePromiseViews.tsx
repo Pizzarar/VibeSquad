@@ -930,7 +930,7 @@ export function TimelinePromiseView({
       {error && !activePromise && (
         <div className="pv-state-box pv-state-error" role="alert" data-testid="pv-error">
           <p>{error}</p>
-          <button type="button" className="mock-t pv-retry-btn" onClick={onRetry}>
+          <button type="button" className="pv-retry-btn" onClick={onRetry}>
             Retry
           </button>
         </div>
