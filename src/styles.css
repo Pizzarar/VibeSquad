@@ -3802,6 +3802,36 @@ html, body, #root { overflow-x: hidden; }
   padding: var(--sp-2) 14px; background: var(--panel); border: 1px solid var(--emerald); color: var(--text);
   box-shadow: var(--bevel), 0px 2px 0 var(--shadow-hard); font-size: 13px;
 }
+.pin-toast.is-actionable {
+  display: flex; align-items: stretch; gap: 0; padding: 0;
+  max-width: min(420px, calc(100vw - 24px));
+  border-color: var(--st-attn, var(--amber));
+}
+.pin-toast-btn {
+  display: flex; flex-direction: column; justify-content: center; gap: 2px;
+  min-height: 44px; min-width: 0; flex: 1 1 auto;
+  padding: 8px 10px 8px 14px; border: 0; background: transparent; color: inherit;
+  font: inherit; text-align: left; cursor: pointer;
+}
+.pin-toast-btn:focus-visible, .pin-toast-close:focus-visible { outline: 2px solid var(--cyan); outline-offset: -2px; }
+.pin-toast-msg { font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
+.pin-toast-detail {
+  font-size: 12px; line-height: 1.3; color: var(--muted, var(--text-2));
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.pin-toast-close {
+  flex: none; min-width: 44px; min-height: 44px; border: 0; border-left: 1px solid var(--line);
+  background: transparent; color: var(--muted, var(--text-2)); font: inherit; font-size: 18px; line-height: 1; cursor: pointer;
+}
+@media (max-width: 600px) {
+  .pin-toast {
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    max-width: calc(100vw - 24px);
+    box-sizing: border-box;
+  }
+  .pin-toast.is-actionable { width: calc(100vw - 24px); }
+}
 
 /* ADE Batch G: command palette, context menu, shortcut sheet, wide Focus mode */
 .cmd-palette {

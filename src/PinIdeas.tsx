@@ -22,7 +22,9 @@ import { focusOneChat } from "./prefillOverlordChat";
 import { getPaseoState } from "./paseo";
 
 // ── Toast ──────────────────────────────────────────────────────────────────
-let toast = "";
+export type PinToastAction = { label: string; onClick: () => void };
+type PinToastState = { msg: string; detail?: string; action?: PinToastAction };
+let toast: PinToastState | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 const toastListeners = new Set<() => void>();
 
@@ -33,29 +35,68 @@ export const briefFallbackWarning = (laneIds: string[]) =>
 /** A plain toast plus the fallback warning, so the later "Pinned ..." toast can't hide it. */
 export const withBriefWarning = (msg: string, laneIds: string[]) => [msg, briefFallbackWarning(laneIds)].filter(Boolean).join(" · ");
 
-export function showPinToast(msg: string) {
-  toast = msg;
+export function showPinToast(msg: string, opts?: { detail?: string; action?: PinToastAction; durationMs?: number }) {
+  toast = { msg, detail: opts?.detail, action: opts?.action };
   toastListeners.forEach((l) => l());
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
-    toast = "";
+    toast = null;
     toastListeners.forEach((l) => l());
-  }, 4000);
+  }, opts?.durationMs ?? 4000);
+}
+
+export function dismissPinToast() {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (!toast) return;
+  toast = null;
+  toastListeners.forEach((l) => l());
 }
 
 /** Mounted once (App). */
 export function PinToast() {
-  const msg = useSyncExternalStore(
+  const cur = useSyncExternalStore(
     (l) => {
       toastListeners.add(l);
       return () => toastListeners.delete(l);
     },
     () => toast,
   );
-  if (!msg) return null;
+  if (!cur) return null;
+  if (!cur.action) {
+    return (
+      <div className="pin-toast" role="status" data-testid="pin-toast">
+        {cur.msg}
+      </div>
+    );
+  }
   return (
-    <div className="pin-toast" role="status" data-testid="pin-toast">
-      {msg}
+    <div className="pin-toast is-actionable" role="status" data-testid="pin-toast" data-actionable="true">
+      <button
+        type="button"
+        className="pin-toast-btn"
+        data-testid="pin-toast-action"
+        aria-label={`${cur.msg}${cur.detail ? ` — ${cur.detail}` : ""}. ${cur.action.label}`}
+        onClick={() => {
+          const run = cur.action!.onClick;
+          dismissPinToast();
+          run();
+        }}
+      >
+        <span className="pin-toast-msg">{cur.msg}</span>
+        {cur.detail && <span className="pin-toast-detail">{cur.detail}</span>}
+      </button>
+      <button
+        type="button"
+        className="pin-toast-close"
+        data-testid="pin-toast-dismiss"
+        aria-label="Dismiss notification"
+        onClick={dismissPinToast}
+      >
+        ×
+      </button>
     </div>
   );
 }
