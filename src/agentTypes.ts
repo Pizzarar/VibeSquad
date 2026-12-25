@@ -137,6 +137,7 @@ export type TimelineInputProvenance = {
   serverPing?: boolean;
   origin?: string;
   resume?: boolean;
+  clientMsgId?: string;
 };
 
 /** A timeline event as the runner's handle delivers it to Timeline.tsx (the runner only signals "changed", the rows are refetched). */

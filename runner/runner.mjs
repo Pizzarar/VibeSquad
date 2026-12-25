@@ -2795,6 +2795,8 @@ export class Runner {
   _sendInput(id, text, opts) {
     const provenance = typeof opts.senderId === 'string' && opts.senderId ? { senderId: opts.senderId } : opts.origin === 'bg-wake' ? { origin: 'bg-wake' } : {}; // origin: a runtime wake (idea-112), never a caller's
     if (opts.serverPing === true) provenance.serverPing = true;
+    // Persist the validated retry key so clients reconcile by exact identity even across restarts/chip rewrites.
+    if (isClientMsgId(opts.clientMsgId)) provenance.clientMsgId = opts.clientMsgId;
     if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, provenance);
     // Persist the receipt in the very same event as the accepted input.
     if (opts.pilotReceipt) provenance.pilotReceipt = opts.pilotReceipt;
