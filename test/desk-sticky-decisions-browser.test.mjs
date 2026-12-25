@@ -143,7 +143,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     await safeAreaInsets.send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
     await safeAreaInsets.detach();
     const phone = page.getByTestId("phone-cockpit");
-    await phone.getByTestId("phone-tab-overlord").click();
+    await phone.locator('[data-surface="overlord"]').or(page.locator('.phone-cockpit[data-surface="overlord"]')).first().waitFor();
     const phoneStack = phone.getByTestId("decision-sticky-stack");
     await phoneStack.getByTestId("decision-sticky-count").getByText("2", { exact: true }).waitFor();
     const insets = await page.addStyleTag({ content: ".phone-cockpit { padding-inline: 16px; padding-bottom: 20px; }" });

@@ -1530,6 +1530,22 @@ export function CatchUpResultCard({ result, headingRef, onClose }: { result: Cat
   );
 }
 
+export function WaiverResultCard({ views, result, headingRef, onClose, plain = false }: { plain?: boolean; views: TeamView[]; result: WaiverResult; headingRef?: React.Ref<HTMLHeadingElement>; onClose: () => void }) {
+  return (
+    <div className="boring-decision-card boring-owner-action" data-testid="waiver-result">
+      <h3 className="boring-owner-result-title" tabIndex={-1} ref={headingRef}>{plain ? "Review skip allowed" : "Waiver granted"}</h3>
+      <div role="status">
+        {plain ? <>{skipPlace(result.target, views)} · {skipCovers(result.target)} · Ends {skipEnds(result.expires)}</>
+          : <>{waiverTeam(result.target, views)} · {waiverLane(result.target, views)} · {waiverScope(result.target, views)} · Expires {waiverExpiry(result.expires)}</>}
+      </div>
+      {result.auditWarning && <div className="boring-owner-alert" role="alert">{result.auditWarning}</div>}
+      <div className="boring-decision-choices">
+        <button type="button" className="boring-decision-dismiss" onClick={onClose}>Close</button>
+      </div>
+    </div>
+  );
+}
+
 export function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver, slideConfirm = false, plain: plainLook = false }: {
   /** New-look words for sweeps and review skips. Changes no request. */
   plain?: boolean;
@@ -2001,11 +2017,11 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
   );
 }
 
-function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly, onAvailability, plain = false }: {
+function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly, hideResult = false, onAvailability, plain = false }: {
   /** New look: plain words, and no form (it needs an area plus a branch or promise reference). */
   plain?: boolean;
   views: TeamView[]; result: WaiverResult | null; onWaiversChanged: () => void;
-  hasPending: boolean; revokeOnly?: boolean; onAvailability?: (available: boolean) => void;
+  hasPending: boolean; revokeOnly?: boolean; hideResult?: boolean; onAvailability?: (available: boolean) => void;
 }) {
   const decisions = useOpenDecisions();
   const [open, setOpen] = useState<boolean | null>(null);
@@ -2025,10 +2041,10 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
   const resultRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!result) return;
+    if (!result || hideResult) return;
     resultRef.current?.focus({ preventScroll: true });
     resultRef.current?.scrollIntoView({ block: "nearest" });
-  }, [result]);
+  }, [result, hideResult]);
 
   useEffect(() => {
     let live = true;
@@ -2102,7 +2118,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
   if (revokeOnly && !grants.length && !error) return null;
   return (
     <div className="boring-decision-card boring-owner-action boring-waiver-panel">
-      {result && !revokeOnly && (
+      {result && !revokeOnly && !hideResult && (
         <div role="status" tabIndex={-1} ref={resultRef}>
           {plain ? <><strong>Review skip allowed</strong> · {skipPlace(result.target, views)} · {skipCovers(result.target)}</>
             : <><strong>Waiver granted</strong> · {waiverTeam(result.target, views)} · {waiverLane(result.target, views)} · {waiverScope(result.target, views)}</>}
@@ -3068,8 +3084,8 @@ export function BoringDecisionDesk({
   const [mockSort, setMockSort] = useState<"oldest" | "newest">("oldest");
   const [mockFocusKey, setMockFocusKey] = useState<string | null>(null);
   const [mockStoppedOpen, setMockStoppedOpen] = useState(true);
-  const [mockProposalInfo, setMockProposalInfo] = useState<{ rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }>({ rows: [], hiddenByTeam: {}, hidden: 0 });
-  const handleMockProposalsChange = useCallback((info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number }) => {
+  const [mockProposalInfo, setMockProposalInfo] = useState<{ rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number; doneCount: number }>({ rows: [], hiddenByTeam: {}, hidden: 0, doneCount: 0 });
+  const handleMockProposalsChange = useCallback((info: { rows: WaitingRow[]; hiddenByTeam: Record<string, number>; hidden: number; doneCount: number }) => {
     setMockProposalInfo(info);
   }, []);
   const [mockNextKeys, setMockNextKeys] = useState<string[]>([]);
@@ -3160,10 +3176,12 @@ export function BoringDecisionDesk({
   const teamKey = views.map((v) => v.team.id).join("|");
 
   useEffect(() => {
-    if (!sweepResult && !catchUpResult) return;
-    ownerResultHeading.current?.focus({ preventScroll: true });
-    ownerResultHeading.current?.scrollIntoView({ block: "nearest" });
-  }, [sweepResult, catchUpResult]);
+    if (!sweepResult && !catchUpResult && !waiverResult) return;
+    const heading = ownerResultHeading.current;
+    if (!heading) return;
+    heading.focus({ preventScroll: true });
+    (heading.closest(".boring-decision-card") ?? heading).scrollIntoView({ block: "start" });
+  }, [sweepResult, catchUpResult, waiverResult]);
 
   // Load decisions on mount and publish the active Decision Desk view for App's URL sync (?view=decisions).
   useEffect(() => {
@@ -4502,6 +4520,8 @@ export function BoringDecisionDesk({
                   void refreshDecisions();
                 }} onWaiver={(result) => {
                   setWaiverResult(result);
+                  setSweepResult(null);
+                  setCatchUpResult(null);
                   setLogRev((n) => n + 1);
                   void refreshDecisions();
                 }} /> : null
@@ -4735,10 +4755,10 @@ export function BoringDecisionDesk({
     for (const o of mockSortedOffscreen) list.push(`offscreen:${o.id}`);
     for (const r of visibleWaitingInChat) list.push(`agent:${r.item.id}`);
     for (const r of visibleStoppedAgents) list.push(`stopped:${r.item.id}`);
-    if (waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error") list.push("proposals");
+    if (waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error" || (mockFocusKey === "proposals" && mockProposalInfo.doneCount > 0)) list.push("proposals");
     for (const o of mockOlder) list.push(mockOlderKey(o));
     return list;
-  }, [mockOlder, mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents, waitingProposals, hiddenProposals, proposalStatus]);
+  }, [mockOlder, mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents, waitingProposals, hiddenProposals, proposalStatus, mockFocusKey, mockProposalInfo.doneCount]);
 
   useEffect(() => {
     if (!useMockLayout || !decideTarget.askId) return;
@@ -4912,15 +4932,19 @@ export function BoringDecisionDesk({
               canAnswer ? <OwnerActionCard plain={plainWords} views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
                 setSweepResult(result);
                 setCatchUpResult(null);
+                setWaiverResult(null);
                 setLogRev((n) => n + 1);
                 void refreshDecisions();
               }} onCatchUp={(result) => {
                 setCatchUpResult(result);
                 setSweepResult(null);
+                setWaiverResult(null);
                 setLogRev((n) => n + 1);
                 void refreshDecisions();
               }} onWaiver={(result) => {
                 setWaiverResult(result);
+                setSweepResult(null);
+                setCatchUpResult(null);
                 setLogRev((n) => n + 1);
                 void refreshDecisions();
               }} /> : null
@@ -5992,6 +6016,7 @@ export function BoringDecisionDesk({
             <div className="bdd-mock-focus" data-testid="decide-mock-focus">
               {sweepResult && <SweepResultCard plain={plainWords} result={sweepResult} headingRef={ownerResultHeading} onClose={() => setSweepResult(null)} />}
               {catchUpResult && <CatchUpResultCard result={catchUpResult} headingRef={ownerResultHeading} onClose={() => setCatchUpResult(null)} />}
+              {waiverResult && <WaiverResultCard plain={plainWords} views={views} result={waiverResult} headingRef={ownerResultHeading} onClose={() => setWaiverResult(null)} />}
 
               {mockReceipt && (
                 <div className="bdd-mock-receipt" role="status" data-testid="decide-mock-receipt">
@@ -6118,7 +6143,7 @@ export function BoringDecisionDesk({
                       </ul>
                     </section>
                   )}
-                  {canAnswer && !DEMO && <ReviewWaivers plain={plainWords} views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+                  {canAnswer && !DEMO && <ReviewWaivers plain={plainWords} views={views} result={waiverResult} hideResult hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
                   {liveStatusSection}
                 </div>
               </details>
