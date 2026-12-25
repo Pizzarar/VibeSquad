@@ -4690,3 +4690,145 @@ test("RESULT_UNKNOWN: card shows warn tone, plain unknown-result wording, top su
     await srv.close();
   }
 });
+
+test("idea-3701/idea-3700/idea-3718: idle panel keyboard scroll (PageDown/Space/End), 1085x640 no body clip, first-arrival More below cue, long branch wrap", { skip, timeout: 120_000 }, async (t) => {
+  const srv = await startDeployPhoneServer({ fakeStepDelayMs: 120 });
+  try {
+    await withBrowserSession(
+      {
+        signal: t.signal,
+        workTimeoutMs: 110_000,
+        chromium: pw.chromium,
+        exe,
+        serve: async () => ({ baseUrl: srv.baseUrl, close: async () => {} }),
+      },
+      async ({ baseUrl, openPage }) => {
+        const waitFrames = (page, count = 2) =>
+          page.evaluate(
+            (n) =>
+              new Promise((resolve) => {
+                let left = n;
+                const step = () => {
+                  if (--left <= 0) resolve();
+                  else requestAnimationFrame(step);
+                };
+                requestAnimationFrame(step);
+              }),
+            count,
+          );
+
+        const { page, context } = await openPage({
+          url: `${baseUrl}/?team=vibesquad&focus=1`,
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          initScript: SHELL_INIT,
+          routeHandlers: SHELL_ROUTES,
+          defaultTimeout: 10_000,
+        });
+        await context.addCookies([
+          { name: LOCAL_COOKIE, value: srv.cookieValue, url: baseUrl, httpOnly: true, sameSite: "Strict" },
+        ]);
+        const pane = await openPhoneStation(page);
+        await pane.getByTestId("phone-deploy-card").waitFor({ state: "visible", timeout: 10_000 });
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+        await page.setViewportSize({ width: 1085, height: 640 });
+        await page.waitForFunction(() => innerWidth === 1085 && innerHeight === 640, null, { timeout: 5_000 });
+
+        // Item 2: at 1085x640, .pp-body does not clip the panel bottom.
+        await waitFrames(page, 3);
+        const liveBody = await page.evaluate(() => {
+          const body = document.querySelector(".pp-body");
+          const wrap = document.querySelector(".pp-panel-wrap");
+          const b = body?.getBoundingClientRect();
+          const w = wrap?.getBoundingClientRect();
+          return {
+            bodySH: body?.scrollHeight || 0,
+            bodyCH: body?.clientHeight || 0,
+            bodyBottom: b ? Math.round(b.bottom) : 0,
+            wrapBottom: w ? Math.round(w.bottom) : 0,
+          };
+        });
+        assert.ok(liveBody.bodySH <= liveBody.bodyCH + 1, `1085x640 .pp-body must not overflow internally: ${JSON.stringify(liveBody)}`);
+        assert.ok(liveBody.wrapBottom <= liveBody.bodyBottom + 1, `1085x640 panel must not clip past .pp-body bottom: ${JSON.stringify(liveBody)}`);
+
+        // Item 7: "More below ↓" cue is visible on first arrival (no scroll or resize performed).
+        const cueFirst = await pane.getByTestId("phone-panel-scroll-cue").isVisible();
+        assert.equal(cueFirst, true, "More below cue must be visible on first arrival at 1085x640");
+
+        // Item 1: Disconnect to show idle panel (.pp-guide-with-deploy), confirm keyboard scroll reaches bottom via PageDown, Space, End.
+        await pane.getByTestId("phone-disconnect-btn").click();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "ended", null, { timeout: 5_000 });
+        await page.waitForFunction(() => {
+          const g = document.querySelector('[data-testid="phone-guide-panel"]');
+          return Boolean(g && g.scrollHeight > g.clientHeight + 20 && g.getAttribute("tabindex") === "0");
+        }, null, { timeout: 5_000 });
+        const guideCue = await pane.getByTestId("phone-panel-scroll-cue").isVisible();
+        assert.equal(guideCue, true, "idle overflowing panel must show More below cue on arrival");
+
+        await pane.getByTestId("phone-guide-panel").focus();
+        await page.keyboard.press("PageDown");
+        await page.waitForFunction(() => (document.querySelector('[data-testid="phone-guide-panel"]')?.scrollTop || 0) > 0, null, { timeout: 3_000 });
+        const stAfterPageDown = await page.evaluate(() => document.querySelector('[data-testid="phone-guide-panel"]')?.scrollTop || 0);
+
+        await page.evaluate(() => {
+          const g = document.querySelector('[data-testid="phone-guide-panel"]');
+          if (g) g.scrollTop = 0;
+        });
+        await waitFrames(page, 2);
+        await page.keyboard.press(" ");
+        await page.waitForFunction(() => (document.querySelector('[data-testid="phone-guide-panel"]')?.scrollTop || 0) > 0, null, { timeout: 3_000 });
+        const stAfterSpace = await page.evaluate(() => document.querySelector('[data-testid="phone-guide-panel"]')?.scrollTop || 0);
+
+        await page.keyboard.press("End");
+        await page.waitForFunction(() => {
+          const g = document.querySelector('[data-testid="phone-guide-panel"]');
+          return Boolean(g && Math.abs(g.scrollHeight - g.clientHeight - g.scrollTop) <= 2);
+        }, null, { timeout: 3_000 });
+        assert.ok(stAfterPageDown > 0 && stAfterSpace > 0, `expected PageDown (${stAfterPageDown}) and Space (${stAfterSpace}) to scroll idle panel`);
+
+        // Item 10: long branch name lets "You can cancel in a moment." wrap underneath without horizontal overflow.
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.waitForFunction(() => innerWidth === 1440 && innerHeight === 900);
+        await pane.getByTestId("phone-connect-btn").click();
+        await page.waitForFunction(() => document.querySelector('[data-testid="phone-pane"]')?.getAttribute("data-phase") === "live", null, { timeout: 10_000 });
+        const longBranch = "feature/very-long-branch-name-that-forces-cancel-hint-to-wrap-underneath";
+        let releasePost;
+        let fulfillDone;
+        const postHeld = new Promise((resolve) => { releasePost = resolve; });
+        const postSettled = new Promise((resolve) => { fulfillDone = resolve; });
+        const holdPostRoute = async (route) => {
+          if (route.request().method() !== "POST") return route.continue();
+          await postHeld;
+          await route.fulfill({ status: 409, json: { ok: false, code: "BUSY", error: "Busy" } }).catch(() => {});
+          fulfillDone();
+        };
+        await page.route("**/__vibesquad/device/*/deploy", holdPostRoute);
+        await pane.getByTestId("phone-deploy-branch-input").fill(longBranch);
+        await pane.getByTestId("phone-deploy-start-btn").click();
+        await pane.getByTestId("phone-deploy-cancel-reason").waitFor({ state: "visible", timeout: 5_000 });
+        await waitFrames(page, 2);
+        const wrap = await page.evaluate(() => {
+          const card = document.querySelector('[data-testid="phone-deploy-card"]');
+          const br = document.querySelector('[data-testid="phone-deploy-job-branch"]');
+          const rs = document.querySelector('[data-testid="phone-deploy-cancel-reason"]');
+          const brR = br?.getBoundingClientRect();
+          const rsR = rs?.getBoundingClientRect();
+          return {
+            reasonText: rs?.textContent || "",
+            cardSw: card?.scrollWidth || 0,
+            cardCw: card?.clientWidth || 0,
+            wrappedBelow: Boolean(brR && rsR && rsR.top >= brR.bottom - 2),
+          };
+        });
+        releasePost();
+        await postSettled;
+        await page.unroute("**/__vibesquad/device/*/deploy", holdPostRoute);
+        assert.match(wrap.reasonText, /You can cancel in a moment\./);
+        assert.equal(wrap.wrappedBelow, true, `expected cancel hint to wrap under long branch: ${JSON.stringify(wrap)}`);
+        assert.ok(wrap.cardSw <= wrap.cardCw + 1, `deploy card overflowed horizontally: ${JSON.stringify(wrap)}`);
+        await page.close();
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});

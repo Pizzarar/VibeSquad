@@ -1024,6 +1024,9 @@ export function PhoneDeployCard(props: {
       if (t && t.closest('input, textarea, select, [contenteditable="true"], [data-testid="phone-screen-frame"]')) {
         return;
       }
+      if (ev.key === " " && t && t.closest('button, a[href], [role="button"], summary')) {
+        return;
+      }
       lastUserScrollGestureAtRef.current = Date.now();
     };
     const prevScrollHeights = new Map<HTMLElement, number>();
