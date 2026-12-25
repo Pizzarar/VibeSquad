@@ -1286,6 +1286,16 @@ export class Runner {
     if (typeof id !== 'string' || !id) return null;
     const want = this.tokensById.get(id);
     if (!want || !secretEquals(token, want)) return null;
+    return this.agentCallerRecord(id);
+  }
+
+  /**
+   * Caller scope record derived strictly from runner state (no token check).
+   * ONLY for admin-authenticated delivery guards (e.g. redirectGuard on POST /agents/:id/input),
+   * never for caller authentication.
+   */
+  agentCallerRecord(id) {
+    if (typeof id !== 'string' || !id) return null;
     let s = null;
     try { s = this.status(id); } catch { return null; }
     if (!s || s.status === 'exited' || s.exit || s.archivedAt) return null;

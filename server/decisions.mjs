@@ -362,6 +362,451 @@ export async function collectOpenDecisions({ teams, selectedTeams = teams, agent
   return openDecisions({ squads, agents, teams, now, maxItems, lookbackMs, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
 }
 
+const OVERSIZED_INVALID_FIELD = Symbol("oversized-invalid-field");
+const OVERSIZED_MAX_DEPTH = 64;
+const OVERSIZED_MAX_KEY_BYTES = 64;
+const OVERSIZED_FIELD_CAPS = { type: 128, agent: 512, lane: 512, ts: 128 };
+const isJsonWs = (b) => b === 0x20 || b === 0x09 || b === 0x0d || b === 0x0a;
+const isDigit = (b) => b >= 0x30 && b <= 0x39;
+const isHex = (b) => isDigit(b) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66);
+const OVERSIZED_SIMPLE_ESCAPES = new Set([0x22, 0x5c, 0x2f, 0x62, 0x66, 0x6e, 0x72, 0x74]);
+
+function decodeJsonStringBuf(chunks, len) {
+  try {
+    return JSON.parse(`"${Buffer.concat(chunks, len).toString("utf8")}"`);
+  } catch {
+    return OVERSIZED_INVALID_FIELD;
+  }
+}
+
+/**
+ * Streaming, bounded-memory top-level JSON object scanner for oversized log lines (> maxLineBytes).
+ * Validates JSON grammar across chunk boundaries, tracks nesting depth, and extracts only the
+ * last-key-wins top-level values of `type`, `agent`, `lane`, and `ts` (matching JSON.parse).
+ */
+function createOversizedLineScanner() {
+  const stack = []; // 1 = object, 2 = array
+  let phase = "root"; // root | obj_start | obj_next | arr_start | after_key | val_start | after_val | after_root
+  let invalid = false;
+
+  let inStr = false;
+  let strKind = ""; // "key" | "val" | "skip"
+  let strEsc = false;
+  let strHexLeft = 0;
+  let strCap = 0;
+  let strLen = 0;
+  let strOver = false;
+  let strChunks = [];
+  let activeField = null; // "type" | "agent" | "lane" | "ts" | null
+
+  let numState = ""; // "" | "sign" | "zero" | "int" | "frac_start" | "frac" | "exp_start" | "exp_sign" | "exp"
+  let litTarget = "";
+  let litIdx = 0;
+
+  let seenType;
+  let seenAgent;
+  let seenLane;
+  let seenTs;
+
+  const setField = (name, val) => {
+    if (name === "type") seenType = val;
+    else if (name === "agent") seenAgent = val;
+    else if (name === "lane") seenLane = val;
+    else if (name === "ts") seenTs = val;
+  };
+
+  const beginString = (kind, cap) => {
+    inStr = true;
+    strKind = kind;
+    strEsc = false;
+    strHexLeft = 0;
+    strCap = cap;
+    strLen = 0;
+    strOver = false;
+    strChunks = [];
+  };
+
+  const appendStrByte = (b) => {
+    if (strOver || strKind === "skip") return;
+    if (strLen + 1 > strCap) {
+      strOver = true;
+      strChunks = [];
+      return;
+    }
+    strLen += 1;
+    strChunks.push(b);
+  };
+
+  const closeContainer = (expected) => {
+    if (stack.pop() !== expected) {
+      invalid = true;
+      return;
+    }
+    phase = stack.length === 0 ? "after_root" : "after_val";
+  };
+
+  const openContainer = (kind) => {
+    if (stack.length >= OVERSIZED_MAX_DEPTH) {
+      invalid = true;
+      return;
+    }
+    stack.push(kind);
+    phase = kind === 1 ? "obj_start" : "arr_start";
+  };
+
+  const finishString = () => {
+    inStr = false;
+    if (strKind === "key") {
+      if (strOver) {
+        activeField = null;
+      } else {
+        const decoded = decodeJsonStringBuf(strChunks, strLen);
+        if (decoded === OVERSIZED_INVALID_FIELD) {
+          invalid = true;
+          return;
+        }
+        activeField =
+          decoded === "type" || decoded === "agent" || decoded === "lane" || decoded === "ts"
+            ? decoded
+            : null;
+      }
+      phase = "after_key";
+    } else {
+      if (strKind === "val" && activeField !== null) {
+        const decoded = strOver ? OVERSIZED_INVALID_FIELD : decodeJsonStringBuf(strChunks, strLen);
+        if (decoded === OVERSIZED_INVALID_FIELD && !strOver) {
+          invalid = true;
+          return;
+        }
+        setField(activeField, decoded);
+        activeField = null;
+      }
+      phase = "after_val";
+    }
+    strChunks = [];
+  };
+
+  const handleToken = (b) => {
+    if (phase === "root") {
+      if (isJsonWs(b)) return;
+      if (b === 0x7b) openContainer(1); // {
+      else invalid = true;
+      return;
+    }
+    if (phase === "after_root") {
+      if (!isJsonWs(b)) invalid = true;
+      return;
+    }
+    if (phase === "obj_start") {
+      if (isJsonWs(b)) return;
+      if (b === 0x7d) closeContainer(1); // }
+      else if (b === 0x22) beginString(stack.length === 1 ? "key" : "skip", OVERSIZED_MAX_KEY_BYTES);
+      else invalid = true;
+      return;
+    }
+    if (phase === "obj_next") {
+      if (isJsonWs(b)) return;
+      if (b === 0x22) beginString(stack.length === 1 ? "key" : "skip", OVERSIZED_MAX_KEY_BYTES);
+      else invalid = true;
+      return;
+    }
+    if (phase === "after_key") {
+      if (isJsonWs(b)) return;
+      if (b === 0x3a) phase = "val_start"; // :
+      else invalid = true;
+      return;
+    }
+    if (phase === "arr_start") {
+      if (isJsonWs(b)) return;
+      if (b === 0x5d) {
+        closeContainer(2); // ]
+        return;
+      }
+      phase = "val_start";
+      // fall through to val_start
+    }
+    if (phase === "val_start") {
+      if (isJsonWs(b)) return;
+      if (b === 0x22) {
+        if (stack.length === 1 && activeField !== null) {
+          beginString("val", OVERSIZED_FIELD_CAPS[activeField]);
+        } else {
+          beginString("skip", 0);
+        }
+        return;
+      }
+      if (stack.length === 1 && activeField !== null) {
+        setField(activeField, OVERSIZED_INVALID_FIELD);
+        activeField = null;
+      }
+      if (b === 0x7b) openContainer(1);
+      else if (b === 0x5b) openContainer(2);
+      else if (b === 0x2d) numState = "sign"; // -
+      else if (b === 0x30) numState = "zero"; // 0
+      else if (b >= 0x31 && b <= 0x39) numState = "int";
+      else if (b === 0x74) {
+        litTarget = "true";
+        litIdx = 1;
+      } else if (b === 0x66) {
+        litTarget = "false";
+        litIdx = 1;
+      } else if (b === 0x6e) {
+        litTarget = "null";
+        litIdx = 1;
+      } else {
+        invalid = true;
+      }
+      return;
+    }
+    if (phase === "after_val") {
+      if (isJsonWs(b)) return;
+      if (b === 0x2c) {
+        phase = stack[stack.length - 1] === 1 ? "obj_next" : "val_start";
+      } else if (b === 0x7d) {
+        closeContainer(1);
+      } else if (b === 0x5d) {
+        closeContainer(2);
+      } else {
+        invalid = true;
+      }
+    }
+  };
+
+  return {
+    push(buf) {
+      if (invalid || !buf || buf.length === 0) return;
+      for (let i = 0; i < buf.length && !invalid; ) {
+        if (inStr) {
+          // Fast-scan unescaped plain string bytes when skipping or capturing.
+          const start = i;
+          let handledByte = false;
+          while (i < buf.length) {
+            const b = buf[i];
+            if (strHexLeft > 0) {
+              if (!isHex(b)) {
+                invalid = true;
+                return;
+              }
+              strHexLeft -= 1;
+              if (strKind !== "skip") {
+                if (strLen + 1 > strCap) {
+                  strOver = true;
+                  strChunks = [];
+                } else {
+                  strLen += 1;
+                  strChunks.push(Buffer.from([b]));
+                }
+              }
+              i += 1;
+              handledByte = true;
+              break;
+            }
+            if (strEsc) {
+              strEsc = false;
+              if (b === 0x75) {
+                strHexLeft = 4;
+              } else if (!OVERSIZED_SIMPLE_ESCAPES.has(b)) {
+                invalid = true;
+                return;
+              }
+              if (strKind !== "skip") {
+                if (strLen + 1 > strCap) {
+                  strOver = true;
+                  strChunks = [];
+                } else {
+                  strLen += 1;
+                  strChunks.push(Buffer.from([b]));
+                }
+              }
+              i += 1;
+              handledByte = true;
+              break;
+            }
+            if (b === 0x22) {
+              if (strKind !== "skip" && !strOver && i > start) {
+                const seg = buf.subarray(start, i);
+                if (strLen + seg.length > strCap) {
+                  strOver = true;
+                  strChunks = [];
+                } else {
+                  strLen += seg.length;
+                  strChunks.push(Buffer.from(seg));
+                }
+              }
+              i += 1;
+              finishString();
+              handledByte = true;
+              break;
+            }
+            if (b === 0x5c) {
+              if (strKind !== "skip" && !strOver && i > start) {
+                const seg = buf.subarray(start, i);
+                if (strLen + seg.length > strCap) {
+                  strOver = true;
+                  strChunks = [];
+                } else {
+                  strLen += seg.length;
+                  strChunks.push(Buffer.from(seg));
+                }
+              }
+              strEsc = true;
+              appendStrByte(Buffer.from([b]));
+              i += 1;
+              handledByte = true;
+              break;
+            }
+            if (b < 0x20) {
+              invalid = true;
+              return;
+            }
+            i += 1;
+          }
+          if (!handledByte && inStr && strKind !== "skip" && !strOver && i > start) {
+            const seg = buf.subarray(start, i);
+            if (strLen + seg.length > strCap) {
+              strOver = true;
+              strChunks = [];
+            } else {
+              strLen += seg.length;
+              strChunks.push(Buffer.from(seg));
+            }
+          }
+          continue;
+        }
+        const b = buf[i];
+        if (litTarget) {
+          if (b !== litTarget.charCodeAt(litIdx)) {
+            invalid = true;
+            return;
+          }
+          litIdx += 1;
+          if (litIdx >= litTarget.length) {
+            litTarget = "";
+            litIdx = 0;
+            phase = "after_val";
+          }
+          i += 1;
+          continue;
+        }
+        if (numState) {
+          if (numState === "sign") {
+            if (b === 0x30) numState = "zero";
+            else if (b >= 0x31 && b <= 0x39) numState = "int";
+            else {
+              invalid = true;
+              return;
+            }
+            i += 1;
+            continue;
+          }
+          if (numState === "zero") {
+            if (b === 0x2e) numState = "frac_start";
+            else if (b === 0x65 || b === 0x45) numState = "exp_start";
+            else {
+              numState = "";
+              phase = "after_val";
+              handleToken(b);
+            }
+            i += 1;
+            continue;
+          }
+          if (numState === "int") {
+            if (isDigit(b)) {
+              i += 1;
+              continue;
+            }
+            if (b === 0x2e) numState = "frac_start";
+            else if (b === 0x65 || b === 0x45) numState = "exp_start";
+            else {
+              numState = "";
+              phase = "after_val";
+              handleToken(b);
+            }
+            i += 1;
+            continue;
+          }
+          if (numState === "frac_start") {
+            if (isDigit(b)) numState = "frac";
+            else {
+              invalid = true;
+              return;
+            }
+            i += 1;
+            continue;
+          }
+          if (numState === "frac") {
+            if (isDigit(b)) {
+              i += 1;
+              continue;
+            }
+            if (b === 0x65 || b === 0x45) numState = "exp_start";
+            else {
+              numState = "";
+              phase = "after_val";
+              handleToken(b);
+            }
+            i += 1;
+            continue;
+          }
+          if (numState === "exp_start") {
+            if (b === 0x2b || b === 0x2d) numState = "exp_sign";
+            else if (isDigit(b)) numState = "exp";
+            else {
+              invalid = true;
+              return;
+            }
+            i += 1;
+            continue;
+          }
+          if (numState === "exp_sign") {
+            if (isDigit(b)) numState = "exp";
+            else {
+              invalid = true;
+              return;
+            }
+            i += 1;
+            continue;
+          }
+          if (numState === "exp") {
+            if (isDigit(b)) {
+              i += 1;
+              continue;
+            }
+            numState = "";
+            phase = "after_val";
+            handleToken(b);
+            i += 1;
+            continue;
+          }
+        }
+        handleToken(b);
+        i += 1;
+      }
+    },
+    finish() {
+      if (invalid || inStr || litTarget || numState || stack.length !== 0 || phase !== "after_root") {
+        return { kind: "unclassified" };
+      }
+      if (typeof seenType !== "string" || !seenType) {
+        return { kind: "unclassified" };
+      }
+      if (!isNeedsYouType(seenType)) {
+        return { kind: "non-ask", type: seenType };
+      }
+      if (typeof seenAgent === "string" && seenAgent && typeof seenTs === "string" && Number.isFinite(tsOf(seenTs))) {
+        return {
+          kind: "needs-you",
+          type: seenType,
+          agent: seenAgent,
+          lane: typeof seenLane === "string" ? seenLane : "",
+          ts: seenTs,
+        };
+      }
+      return { kind: "unclassified" };
+    },
+  };
+}
+
 function createEmptyOpenAskState(file = "") {
   return {
     file,
@@ -372,7 +817,12 @@ function createEmptyOpenAskState(file = "") {
     headHash: "",
     pendingLine: Buffer.alloc(0),
     skippingLine: false,
+    skipScanner: null,
+    skipStartOffset: 0,
     skippedOversizedLines: 0,
+    oversizedAskLines: 0,
+    oversizedUnclassifiedLines: 0,
+    unclassifiedOversized: false,
     needsYou: new Map(), // id -> { entry, tsMs, bytes }
     needsYouBytes: 0,
     laneYou: new Map(), // `${type}\0${agent}\0${lane.toLowerCase()}` -> { type, agent, lane, ts, tsMs }
@@ -382,6 +832,8 @@ function createEmptyOpenAskState(file = "") {
     bytesBehind: 0,
     caughtUp: true,
     overflowed: false,
+    overflowBlockedAt: null,
+    overflowScanOffset: null,
     resets: 0,
   };
 }
@@ -426,6 +878,15 @@ function pruneMapNotInSet(map, keepIds, keyToId, targetSize) {
   }
 }
 
+function isOverBudget(state, maxStateBytes, maxRefEntries) {
+  return (
+    state.needsYouBytes > maxStateBytes ||
+    state.youRefs.size > maxRefEntries ||
+    state.closes.size > maxRefEntries ||
+    state.laneYou.size > maxRefEntries
+  );
+}
+
 function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }) {
   const ownerClosedIds = new Set();
   for (const v of state.youRefs.values()) {
@@ -463,14 +924,83 @@ function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }) 
     }
     for (const { k, v } of bestOwnerLane.values()) state.laneYou.set(k, v);
   }
-  if (
-    state.needsYouBytes > maxStateBytes ||
-    state.youRefs.size > maxRefEntries ||
-    state.closes.size > maxRefEntries ||
-    state.laneYou.size > maxRefEntries
-  ) {
-    state.overflowed = true;
+  // Reversible: clears overflowed once compaction brings state back within budget.
+  state.overflowed = isOverBudget(state, maxStateBytes, maxRefEntries);
+}
+
+function ingestSyntheticNeedsYou(squadId, state, verdict) {
+  const slim = slimNeedsYouEntry({
+    type: verdict.type,
+    agent: verdict.agent,
+    lane: verdict.lane ?? "",
+    ts: verdict.ts,
+    text: "[oversized needs-you line]",
+  });
+  if (!slim) return false;
+  const tsMs = tsOf(slim.ts);
+  if (!Number.isFinite(tsMs)) return false;
+  const id = logItemId(squadId, slim);
+  if (state.needsYou.has(id)) return true;
+  const bytes = approxNeedsYouBytes(slim);
+  state.needsYou.set(id, { entry: slim, tsMs, bytes });
+  state.needsYouBytes += bytes;
+  return true;
+}
+
+function applyClosingLineToState(state, line, ownerCtx) {
+  let e;
+  try {
+    e = JSON.parse(line);
+  } catch {
+    return;
   }
+  if (!e || typeof e !== "object") return;
+  const tsMs = tsOf(e.ts);
+  if (!Number.isFinite(tsMs)) return;
+  if (e.type === "you" || e.type === LEGACY_USER_TYPE) {
+    if (!isConfirmedOwnerYou(e.agent, ownerCtx)) return;
+    const refs = decisionRefsOf(e).filter((r) => DECISION_ID_RE.test(r));
+    if (refs.length) {
+      for (const refId of refs) {
+        const item = state.needsYou.get(refId);
+        if (item) {
+          state.needsYou.delete(refId);
+          state.needsYouBytes = Math.max(0, state.needsYouBytes - item.bytes);
+        }
+      }
+    } else {
+      const laneKey = String(e.lane ?? "").toLowerCase();
+      for (const [id, item] of state.needsYou) {
+        if (item.entry.lane.toLowerCase() === laneKey && tsMs > item.tsMs) {
+          state.needsYou.delete(id);
+          state.needsYouBytes = Math.max(0, state.needsYouBytes - item.bytes);
+        }
+      }
+    }
+    return;
+  }
+  const cids = closesOf(e);
+  if (cids.length) {
+    const agent = String(e.agent ?? "");
+    for (const closeId of cids) {
+      const item = state.needsYou.get(closeId);
+      if (item && item.entry.agent === agent && !(tsMs < item.tsMs)) {
+        state.needsYou.delete(closeId);
+        state.needsYouBytes = Math.max(0, state.needsYouBytes - item.bytes);
+      }
+    }
+  }
+}
+
+function lineMayOpenAsk(line) {
+  let e;
+  try {
+    e = JSON.parse(line);
+  } catch {
+    return false;
+  }
+  if (!e || typeof e !== "object" || !isNeedsYouType(e.type)) return false;
+  return Boolean(slimNeedsYouEntry(e) && Number.isFinite(tsOf(e.ts)));
 }
 
 function ingestOpenAskLine(squadId, state, line) {
@@ -589,7 +1119,13 @@ export function createOpenAskIndex({
     }
     try {
       const st = await fh.stat();
-      let reset = !prev || prev.file !== file || prev.dev !== st.dev || prev.ino !== st.ino || st.size < prev.offset;
+      let reset =
+        !prev ||
+        prev.file !== file ||
+        prev.dev !== st.dev ||
+        prev.ino !== st.ino ||
+        st.size < prev.offset ||
+        (prev.overflowScanOffset !== null && st.size < prev.overflowScanOffset);
       if (!reset && prev.headLen > 0) {
         const curHead = await hashFileHead(fh, prev.headLen);
         if (curHead !== prev.headHash) reset = true;
@@ -606,15 +1142,173 @@ export function createOpenAskIndex({
             lastBytesRead: 0,
           };
       if (reset && prev) next.resets = prev.resets + 1;
-      if (next.overflowed) {
+      if (next.unclassifiedOversized) {
         next.dev = st.dev;
         next.ino = st.ino;
         states.set(key, next);
-        throw openAskError("OPEN_ASK_STATE_OVERFLOW", `open-asks index exceeded state budget for ${id}`);
+        throw openAskError("OPEN_ASK_OVERSIZED_LINE", `open-asks index saw an unclassifiable oversized line for ${id}`);
       }
 
-      const startOffset = reset ? 0 : prev.offset;
-      const hadPriorPending = !reset && prev.pendingLine.length > 0;
+      if (next.overflowed) {
+        // First re-check compaction (e.g. owner settings changed).
+        compactOpenAskState(next, ownerCtx, { maxStateBytes, maxRefEntries });
+        if (!next.overflowed) {
+          if (next.overflowBlockedAt !== null) next.offset = next.overflowBlockedAt;
+          next.overflowBlockedAt = null;
+          next.overflowScanOffset = null;
+          next.pendingLine = Buffer.alloc(0);
+          next.skippingLine = false;
+          next.skipScanner = null;
+        } else {
+          // Bounded recovery scan: read forward applying ONLY closing entries directly to existing
+          // needsYou items (never growing memory), and pin overflowBlockedAt at the first skipped ask.
+          const scanStart = next.overflowScanOffset ?? next.offset;
+          const scanEnd = Math.min(st.size, scanStart + Math.max(1, readCap));
+          const scanCatchingUp = scanEnd < st.size;
+          let scanPos = scanStart;
+          let scanLastNl = scanStart;
+          let scanSawNl = false;
+          let scanCarry = next.skippingLine ? Buffer.alloc(0) : Buffer.from(next.pendingLine);
+          let scanSkipping = next.skippingLine;
+          let scanSkipScanner = next.skipScanner;
+          let scanSkipStart = next.skipStartOffset;
+          let scanBytes = 0;
+
+          while (scanPos < scanEnd) {
+            const len = Math.min(OPEN_ASK_CHUNK_BYTES, scanEnd - scanPos);
+            const chunk = Buffer.allocUnsafe(len);
+            let got = 0;
+            while (got < len) {
+              const { bytesRead } = await fh.read(chunk, got, len - got, scanPos + got);
+              if (bytesRead <= 0) break;
+              got += bytesRead;
+            }
+            if (got <= 0) break;
+            scanPos += got;
+            scanBytes += got;
+            const buf = scanCarry.length ? Buffer.concat([scanCarry, chunk.subarray(0, got)]) : chunk.subarray(0, got);
+            const bufBase = scanPos - buf.length;
+            let start = 0;
+            for (;;) {
+              const nl = buf.indexOf(0x0a, start);
+              if (nl < 0) break;
+              scanSawNl = true;
+              if (scanSkipping) {
+                if (!scanSkipScanner) scanSkipScanner = createOversizedLineScanner();
+                scanSkipScanner.push(buf.subarray(start, nl));
+                const verdict = scanSkipScanner.finish();
+                if (verdict.kind === "needs-you") {
+                  next.oversizedAskLines += 1;
+                  if (next.overflowBlockedAt === null) next.overflowBlockedAt = scanSkipStart;
+                } else if (verdict.kind === "unclassified") {
+                  next.unclassifiedOversized = true;
+                  next.oversizedUnclassifiedLines += 1;
+                }
+                scanSkipScanner = null;
+                scanSkipping = false;
+              } else {
+                const raw = buf.toString("utf8", start, nl);
+                const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+                if (line) {
+                  applyClosingLineToState(next, line, ownerCtx);
+                  if (next.overflowBlockedAt === null && lineMayOpenAsk(line)) {
+                    next.overflowBlockedAt = bufBase + start;
+                  }
+                }
+              }
+              start = nl + 1;
+              scanLastNl = bufBase + start;
+            }
+            if (scanSkipping) {
+              if (!scanSkipScanner) scanSkipScanner = createOversizedLineScanner();
+              scanSkipScanner.push(buf.subarray(start));
+              scanCarry = Buffer.alloc(0);
+            } else {
+              const tail = buf.subarray(start);
+              if (tail.length > maxLineBytes) {
+                scanSkipStart = bufBase + start;
+                scanSkipScanner = createOversizedLineScanner();
+                scanSkipScanner.push(tail);
+                scanCarry = Buffer.alloc(0);
+                scanSkipping = true;
+                next.skippedOversizedLines += 1;
+              } else {
+                scanCarry = Buffer.from(tail);
+              }
+            }
+          }
+
+          next.dev = st.dev;
+          next.ino = st.ino;
+          next.lastBytesRead = scanBytes;
+          if (scanSkipping) {
+            next.overflowScanOffset = scanPos;
+            next.pendingLine = Buffer.alloc(0);
+            next.skippingLine = true;
+            next.skipScanner = scanSkipScanner;
+            next.skipStartOffset = scanSkipStart;
+          } else if (scanSawNl && scanLastNl > scanStart) {
+            next.overflowScanOffset = scanLastNl;
+            next.pendingLine = Buffer.alloc(0);
+            next.skippingLine = false;
+            next.skipScanner = null;
+          } else if (scanCatchingUp) {
+            next.overflowScanOffset = scanPos;
+            next.pendingLine = scanCarry;
+            next.skippingLine = false;
+            next.skipScanner = null;
+          } else {
+            // Incomplete tail without newline at EOF: keep scanOffset at last committed newline.
+            next.overflowScanOffset = scanLastNl;
+            next.pendingLine = Buffer.alloc(0);
+            next.skippingLine = false;
+            next.skipScanner = null;
+          }
+          if (next.overflowBlockedAt !== null) {
+            next.offset = next.overflowBlockedAt;
+          } else {
+            next.offset = next.overflowScanOffset;
+          }
+          compactOpenAskState(next, ownerCtx, { maxStateBytes, maxRefEntries });
+          const wantHeadLen = Math.min(OPEN_ASK_HEAD_BYTES, next.offset);
+          if (reset || next.headLen < wantHeadLen) {
+            next.headLen = wantHeadLen;
+            next.headHash = await hashFileHead(fh, wantHeadLen);
+          }
+          if (next.unclassifiedOversized) {
+            next.caughtUp = false;
+            states.set(key, next);
+            throw openAskError("OPEN_ASK_OVERSIZED_LINE", `open-asks index saw an unclassifiable oversized line for ${id}`);
+          }
+          if (!next.overflowed) {
+            const hadBlocked = next.overflowBlockedAt !== null;
+            if (hadBlocked) next.offset = next.overflowBlockedAt;
+            next.overflowBlockedAt = null;
+            next.overflowScanOffset = null;
+            next.pendingLine = Buffer.alloc(0);
+            next.skippingLine = false;
+            next.skipScanner = null;
+            next.bytesBehind = Math.max(0, st.size - next.offset);
+            next.caughtUp = !hadBlocked && !scanCatchingUp && !scanSkipping;
+            states.set(key, next);
+            if (hadBlocked || scanCatchingUp || scanSkipping) {
+              throw openAskError(
+                "OPEN_ASK_CATCHING_UP",
+                `open-asks log catching up after overflow recovery for ${id} (${next.offset}/${st.size} bytes, ${next.bytesBehind} behind)`,
+                { offset: next.offset, size: st.size, bytesBehind: next.bytesBehind },
+              );
+            }
+            return materializeOpenAskEntries(id, next, []);
+          }
+          next.bytesBehind = Math.max(0, st.size - (next.overflowScanOffset ?? next.offset));
+          next.caughtUp = false;
+          states.set(key, next);
+          throw openAskError("OPEN_ASK_STATE_OVERFLOW", `open-asks index exceeded state budget for ${id}`);
+        }
+      }
+
+      const startOffset = reset ? 0 : next.offset;
+      const hadPriorPending = !reset && next.pendingLine.length > 0;
       const readEnd = Math.min(st.size, startOffset + Math.max(1, readCap));
       const isCatchingUp = readEnd < st.size;
 
@@ -623,6 +1317,8 @@ export function createOpenAskIndex({
       let sawNewline = false;
       let carry = next.skippingLine ? Buffer.alloc(0) : Buffer.from(next.pendingLine);
       let skipping = next.skippingLine;
+      let skipScanner = next.skipScanner;
+      let skipStartOffset = next.skipStartOffset;
       let bytesReadTotal = 0;
 
       while (pos < readEnd) {
@@ -638,12 +1334,28 @@ export function createOpenAskIndex({
         pos += got;
         bytesReadTotal += got;
         const buf = carry.length ? Buffer.concat([carry, chunk.subarray(0, got)]) : chunk.subarray(0, got);
+        const bufBase = pos - buf.length;
         let start = 0;
         for (;;) {
           const nl = buf.indexOf(0x0a, start);
           if (nl < 0) break;
           sawNewline = true;
           if (skipping) {
+            if (!skipScanner) skipScanner = createOversizedLineScanner();
+            skipScanner.push(buf.subarray(start, nl));
+            const verdict = skipScanner.finish();
+            if (verdict.kind === "needs-you") {
+              if (ingestSyntheticNeedsYou(id, next, verdict)) {
+                next.oversizedAskLines += 1;
+              } else {
+                next.unclassifiedOversized = true;
+                next.oversizedUnclassifiedLines += 1;
+              }
+            } else if (verdict.kind === "unclassified") {
+              next.unclassifiedOversized = true;
+              next.oversizedUnclassifiedLines += 1;
+            }
+            skipScanner = null;
             skipping = false;
           } else {
             const raw = buf.toString("utf8", start, nl);
@@ -654,10 +1366,15 @@ export function createOpenAskIndex({
           lastNewlineOffset = pos - (buf.length - start);
         }
         if (skipping) {
+          if (!skipScanner) skipScanner = createOversizedLineScanner();
+          skipScanner.push(buf.subarray(start));
           carry = Buffer.alloc(0);
         } else {
           const tail = buf.subarray(start);
           if (tail.length > maxLineBytes) {
+            skipStartOffset = bufBase + start;
+            skipScanner = createOversizedLineScanner();
+            skipScanner.push(tail);
             carry = Buffer.alloc(0);
             skipping = true;
             next.skippedOversizedLines += 1;
@@ -673,20 +1390,26 @@ export function createOpenAskIndex({
           next.offset = pos;
           next.pendingLine = Buffer.alloc(0);
           next.skippingLine = true;
+          next.skipScanner = skipScanner;
+          next.skipStartOffset = skipStartOffset;
         } else if (sawNewline && lastNewlineOffset > startOffset) {
           next.offset = lastNewlineOffset;
           next.pendingLine = Buffer.alloc(0);
           next.skippingLine = false;
+          next.skipScanner = null;
         } else {
           next.offset = pos;
           next.pendingLine = carry;
           next.skippingLine = false;
+          next.skipScanner = null;
         }
       } else {
         if (skipping) {
           next.offset = pos;
           next.pendingLine = Buffer.alloc(0);
           next.skippingLine = true;
+          next.skipScanner = skipScanner;
+          next.skipStartOffset = skipStartOffset;
         } else if (carry.length > 0) {
           const raw = carry.toString("utf8");
           const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
@@ -699,10 +1422,12 @@ export function createOpenAskIndex({
             next.pendingLine = Buffer.alloc(0);
           }
           next.skippingLine = false;
+          next.skipScanner = null;
         } else {
           next.offset = pos;
           next.pendingLine = Buffer.alloc(0);
           next.skippingLine = false;
+          next.skipScanner = null;
         }
       }
 
@@ -710,7 +1435,7 @@ export function createOpenAskIndex({
       next.ino = st.ino;
       next.lastBytesRead = bytesReadTotal;
       next.bytesBehind = isCatchingUp ? Math.max(0, st.size - next.offset) : 0;
-      next.caughtUp = !isCatchingUp;
+      next.caughtUp = !isCatchingUp && !skipping && !next.unclassifiedOversized;
       compactOpenAskState(next, ownerCtx, { maxStateBytes, maxRefEntries });
       const wantHeadLen = Math.min(OPEN_ASK_HEAD_BYTES, next.offset);
       if (reset || next.headLen < wantHeadLen) {
@@ -718,10 +1443,13 @@ export function createOpenAskIndex({
         next.headHash = await hashFileHead(fh, wantHeadLen);
       }
       states.set(key, next);
+      if (next.unclassifiedOversized) {
+        throw openAskError("OPEN_ASK_OVERSIZED_LINE", `open-asks index saw an unclassifiable oversized line for ${id}`);
+      }
       if (next.overflowed) {
         throw openAskError("OPEN_ASK_STATE_OVERFLOW", `open-asks index exceeded state budget for ${id}`);
       }
-      if (isCatchingUp) {
+      if (isCatchingUp || skipping) {
         throw openAskError(
           "OPEN_ASK_CATCHING_UP",
           `open-asks log catching up for ${id} (${next.offset}/${st.size} bytes, ${next.bytesBehind} behind)`,
@@ -778,6 +1506,9 @@ export function createOpenAskIndex({
         closesCount: s.closes.size,
         stateBytes: s.needsYouBytes + (s.laneYou.size + s.youRefs.size + s.closes.size) * 96 + s.pendingLine.length,
         skippedOversizedLines: s.skippedOversizedLines,
+        oversizedAskLines: s.oversizedAskLines,
+        oversizedUnclassifiedLines: s.oversizedUnclassifiedLines,
+        unclassifiedOversized: s.unclassifiedOversized,
       };
     },
   };

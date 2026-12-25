@@ -358,3 +358,95 @@ test("L1/H1: real handleSendAgentPrompt refuses redirect when successor moves to
     },
   );
 });
+
+test("M1 (idea-3694): agent.turn_started redirect enforces redirectGuard atomically on runner admin input route", async () => {
+  await withRealRedirectStack(
+    {
+      teams: [
+        { id: "alpha", name: "Alpha", lanes: [{ id: "hub", hub: true }, { id: "feat" }] },
+        { id: "beta", name: "Beta", lanes: [{ id: "hub", hub: true }, { id: "feat" }] },
+      ],
+    },
+    async ({ backend, host, runner, mk, waitAndPark, attachRealHooks, outputsOf }) => {
+      const workerA = await mk("alpha", "feat", "worker", "Worker A");
+      const workerB = await mk("alpha", "feat", "worker", "Worker B");
+      const workerC = await mk("alpha", "feat", "worker", "Worker C");
+      const oldLeadA = await mk("alpha", "feat", "former-lead", "(old) Old Alpha Lead");
+      const successor = await mk("alpha", "feat", "lead", "★ Successor");
+      for (const a of [workerA, workerB, workerC, oldLeadA, successor]) await waitAndPark(a);
+      await backend.archiveAgent(oldLeadA.id);
+      attachRealHooks();
+
+      const waitForRedirect = async (ms = 250) => new Promise((r) => setTimeout(r, ms));
+      const appendTurnInput = (fromId, text, msgId) => {
+        runner.store.append(oldLeadA.id, "input", { text, senderId: fromId, messageId: msgId });
+      };
+      const origSend = backend.sendAgentPrompt.bind(backend);
+      let mode = "normal";
+      let hookSeen = null;
+      let hookErr = null;
+      backend.sendAgentPrompt = async (id, text, opts) => {
+        if (id === successor.id && opts?.skipRedirect) {
+          hookSeen = { opts };
+          if (mode === "move-target") {
+            await runner.updateMeta(successor.id, { team: "beta", labels: { team: "beta" } });
+          } else if (mode === "archive-sender") {
+            runner.archive(workerB.id);
+          }
+          try {
+            return await origSend(id, text, opts);
+          } catch (err) {
+            hookErr = err;
+            throw err;
+          }
+        }
+        return origSend(id, text, opts);
+      };
+
+      // 1. Normal turn_started redirect succeeds with redirectGuard attached and no caller token.
+      appendTurnInput(workerA.id, "turn-normal", "m-norm");
+      await host.emit("agent.turn_started", { agent: { id: oldLeadA.id } });
+      await waitForRedirect();
+      assert.equal(hookSeen?.opts?.caller, undefined, "turn_started sends with no caller token");
+      assert.deepEqual(hookSeen?.opts?.redirectGuard, { senderId: workerA.id, expectedTeam: "alpha" });
+      assert.equal(hookErr, null);
+      assert.ok((await outputsOf(successor.id)).some((t) => t.includes("turn-normal")), "normal redirect delivered");
+
+      // 2. Archive sender between hook check and runner delivery -> runner refuses with 403.
+      hookSeen = null;
+      hookErr = null;
+      mode = "archive-sender";
+      appendTurnInput(workerB.id, "turn-archived-sender", "m-arch");
+      await host.emit("agent.turn_started", { agent: { id: oldLeadA.id } });
+      await waitForRedirect();
+      assert.ok(hookSeen?.opts?.redirectGuard?.senderId === workerB.id);
+      assert.equal(hookErr?.status, 403, "runner must reject archived sender at delivery time");
+      assert.ok(!(await outputsOf(successor.id)).some((t) => t.includes("turn-archived-sender")), "archived sender payload must not deliver");
+
+      // 3. Move successor to Squad beta between hook check and runner delivery -> runner refuses with 403.
+      hookSeen = null;
+      hookErr = null;
+      mode = "move-target";
+      appendTurnInput(workerC.id, "turn-moved-target", "m-move");
+      await host.emit("agent.turn_started", { agent: { id: oldLeadA.id } });
+      await waitForRedirect();
+      assert.deepEqual(hookSeen?.opts?.redirectGuard, { senderId: workerC.id, expectedTeam: "alpha" });
+      assert.equal(hookErr?.status, 403, "runner must reject moved successor at delivery time");
+      assert.ok(!(await outputsOf(successor.id)).some((t) => t.includes("turn-moved-target")), "moved successor payload must not deliver");
+
+      // 4. Direct admin input route validation: malformed redirectGuard, mismatched senderId, and pilotDelivery combo.
+      await assert.rejects(
+        () => backend.rc.request("POST", `/agents/${successor.id}/input`, { text: "bad1", senderId: workerA.id, redirectGuard: { senderId: workerC.id, expectedTeam: "beta" } }),
+        (e) => e?.status === 403,
+      );
+      await assert.rejects(
+        () => backend.rc.request("POST", `/agents/${successor.id}/input`, { text: "bad2", senderId: workerA.id, redirectGuard: { senderId: workerA.id } }),
+        (e) => e?.status === 403,
+      );
+      await assert.rejects(
+        () => backend.rc.request("POST", `/agents/${successor.id}/input`, { text: "bad3", senderId: workerA.id, redirectGuard: { senderId: workerA.id, expectedTeam: "beta" }, pilotDelivery: { cardId: "c1" } }),
+        (e) => e?.status === 400,
+      );
+    },
+  );
+});
