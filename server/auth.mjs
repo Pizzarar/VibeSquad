@@ -542,9 +542,7 @@ function readServerCertPem() {
 
 /** Informational hint for the previous LAN IP only; never used to decide certificate coverage. */
 function readOldLanIpHint(lanIp, meshnetIp, leafIps = []) {
-  const usable = (ip) => typeof ip === "string" && IPV4_RE.test(ip) && ip !== lanIp && ip !== meshnetIp && ip !== "127.0.0.1";
-  const fromLeaf = leafIps.find(usable);
-  if (fromLeaf) return fromLeaf;
+  const usable = (ip) => typeof ip === "string" && IPV4_RE.test(ip) && ip !== lanIp && ip !== meshnetIp && ip !== "127.0.0.1" && !inCgnat(ip);
   try {
     const metaFile = join(tlsDir(), "meta.json");
     if (existsSync(metaFile)) {
@@ -553,7 +551,7 @@ function readOldLanIpHint(lanIp, meshnetIp, leafIps = []) {
       if (usable(fromMeta)) return fromMeta;
     }
   } catch {}
-  return null;
+  return leafIps.find(usable) ?? null;
 }
 
 /**
