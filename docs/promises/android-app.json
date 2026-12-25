@@ -1,0 +1,291 @@
+{
+  "id": "android-app",
+  "title": "The Android app works and matches the new look",
+  "detail": "You can install it on your phone, run your projects from anywhere, and it looks like the new VibeSquad. Everything in it really works. A piece is ticked only after it has been checked working, not when it is just drawn.",
+  "order": 2,
+  "groups": [
+    {
+      "id": "get-in",
+      "title": "Get in"
+    },
+    {
+      "id": "run-the-work",
+      "title": "Run the work"
+    },
+    {
+      "id": "try-and-report",
+      "title": "Try and report"
+    },
+    {
+      "id": "away-from-the-desk",
+      "title": "Away from the desk"
+    }
+  ],
+  "parts": [
+    {
+      "id": "install-and-pair",
+      "title": "Install and pair",
+      "groupId": "get-in",
+      "image": null,
+      "paths": [
+        "src/PhonePairSheet.tsx",
+        "src/PairDeviceModal.tsx",
+        "server/build-android.mjs",
+        "src-tauri/android"
+      ],
+      "pieces": [
+        {
+          "id": "fresh-app-to-download",
+          "text": "A fresh app you can download from VibeSquad",
+          "done": false
+        },
+        {
+          "id": "scan-to-pair",
+          "text": "Scan a code on your PC to pair",
+          "done": false
+        },
+        {
+          "id": "reconnects-by-itself",
+          "text": "Reconnects by itself after a restart or a lost signal",
+          "done": false
+        },
+        {
+          "id": "tried-on-your-phone",
+          "text": "You have tried it on your own phone",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "new-look",
+      "title": "The new look",
+      "groupId": "get-in",
+      "image": null,
+      "paths": [
+        "src/PhoneCockpit.tsx",
+        "src/skin.ts",
+        "src/ShellV2PhoneTabs.tsx"
+      ],
+      "pieces": [
+        {
+          "id": "opens-in-the-new-look",
+          "text": "Opens in the new look without a setting",
+          "done": false
+        },
+        {
+          "id": "simple-tabs-at-the-bottom",
+          "text": "A few simple tabs at the bottom",
+          "done": false
+        },
+        {
+          "id": "warnings-stay-small",
+          "text": "Usage warnings take one small line, not half the screen",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "home",
+      "title": "Home",
+      "groupId": "run-the-work",
+      "image": null,
+      "paths": [
+        "src/PhoneCockpit.tsx",
+        "src/ShellV2PhoneTabs.tsx"
+      ],
+      "pieces": [
+        {
+          "id": "what-needs-you-first",
+          "text": "What needs you and what is ready to try, first",
+          "done": false
+        },
+        {
+          "id": "projects-at-a-glance",
+          "text": "Every project and whether it is moving",
+          "done": false
+        },
+        {
+          "id": "switch-project-in-one-tap",
+          "text": "Switch project in one tap",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "one-chat",
+      "title": "One chat",
+      "groupId": "run-the-work",
+      "image": null,
+      "paths": [
+        "src/PhoneCockpit.tsx",
+        "src/Composer.tsx"
+      ],
+      "pieces": [
+        {
+          "id": "same-chat-as-your-pc",
+          "text": "The same chat as on your PC, with the latest reply showing",
+          "done": false
+        },
+        {
+          "id": "send-photos-and-dictate",
+          "text": "Send photos and talk instead of typing",
+          "done": false
+        },
+        {
+          "id": "one-place-to-talk",
+          "text": "One place to talk, not four tabs",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "needs-you",
+      "title": "Needs you",
+      "groupId": "run-the-work",
+      "image": null,
+      "paths": [
+        "src/BoringDecisionDesk.tsx",
+        "src/DecisionCard.tsx",
+        "src/PhoneActionConfirmation.tsx"
+      ],
+      "pieces": [
+        {
+          "id": "answer-from-the-phone",
+          "text": "Answer or approve from the phone",
+          "done": false
+        },
+        {
+          "id": "see-why-it-is-asked",
+          "text": "See why it is being asked",
+          "done": false
+        },
+        {
+          "id": "undo-a-mistap",
+          "text": "Undo a mis-tap",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "timeline",
+      "title": "Timeline",
+      "groupId": "run-the-work",
+      "image": null,
+      "paths": [
+        "src/TimelinePromiseViews.tsx",
+        "src/timelinePromiseViews.css",
+        "src/ShellV2Timeline.tsx"
+      ],
+      "pieces": [
+        {
+          "id": "donut-fits-the-phone",
+          "text": "The donut and its preview fit the phone",
+          "done": false
+        },
+        {
+          "id": "map-you-can-pinch",
+          "text": "A Map you can drag and pinch",
+          "done": false
+        },
+        {
+          "id": "open-a-part",
+          "text": "Tap a part to see its pieces and who is on it",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "try",
+      "title": "Try",
+      "groupId": "try-and-report",
+      "image": null,
+      "paths": [
+        "src/ShellV2PhoneTabs.tsx",
+        "src/PhoneCockpit.tsx"
+      ],
+      "pieces": [
+        {
+          "id": "open-what-is-ready",
+          "text": "Open what is ready and try it on the phone",
+          "done": false
+        },
+        {
+          "id": "mark-it-good-or-not",
+          "text": "Say it is good or send it back",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "report-a-bug",
+      "title": "Report a bug",
+      "groupId": "try-and-report",
+      "image": null,
+      "paths": [
+        "src/PhoneBugSheet.tsx",
+        "src/phoneBugCapture.ts"
+      ],
+      "pieces": [
+        {
+          "id": "snap-and-draw",
+          "text": "Take a screenshot and draw on it",
+          "done": false
+        },
+        {
+          "id": "it-reaches-the-right-project",
+          "text": "It reaches the right project",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "notifications",
+      "title": "Notifications",
+      "groupId": "away-from-the-desk",
+      "image": null,
+      "paths": [
+        "src/PhoneCockpit.tsx",
+        "src-tauri/android"
+      ],
+      "pieces": [
+        {
+          "id": "told-when-you-are-needed",
+          "text": "Your phone tells you when you are needed or something is ready",
+          "done": false
+        },
+        {
+          "id": "tap-opens-the-right-place",
+          "text": "Tapping it opens the right place",
+          "done": false
+        },
+        {
+          "id": "choose-what-pings-you",
+          "text": "Choose what pings you",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "limits-and-restart",
+      "title": "Limits and restart",
+      "groupId": "away-from-the-desk",
+      "image": null,
+      "paths": [
+        "src/PhoneUsageView.tsx",
+        "src/phoneUsageStore.ts"
+      ],
+      "pieces": [
+        {
+          "id": "see-your-limits",
+          "text": "See your limits",
+          "done": false
+        },
+        {
+          "id": "restart-from-the-phone",
+          "text": "Restart VibeSquad from the phone",
+          "done": false
+        }
+      ]
+    }
+  ]
+}
