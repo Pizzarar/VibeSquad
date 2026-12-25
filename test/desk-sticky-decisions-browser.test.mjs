@@ -117,11 +117,11 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: width === 320 ? 700 : 844 });
       const tabs = page.getByRole("tablist", { name: "Cockpit" }).getByRole("tab");
-      await tabs.nth(2).locator(".shell-v2-decide-count").waitFor();
-      await page.waitForFunction(() => document.querySelector('[role="tablist"][aria-label="Cockpit"]')?.querySelectorAll('[role="tab"]')[2]?.querySelector(".shell-v2-decide-count")?.textContent?.trim() === "3");
+      await tabs.nth(3).locator(".shell-v2-decide-count").waitFor();
+      await page.waitForFunction(() => document.querySelector('[role="tablist"][aria-label="Cockpit"]')?.querySelectorAll('[role="tab"]')[3]?.querySelector(".shell-v2-decide-count")?.textContent?.trim() === "3");
       assert.equal(await tabs.count(), 4);
-      await tabs.nth(3).click();
-      await page.getByRole("region", { name: "Projects" }).getByText(/3 need you/).waitFor();
+      await tabs.nth(0).click();
+      await page.getByTestId("phone-home").getByText(/3 need you/).waitFor();
       badgeLayout.push(await tabs.evaluateAll(buttons => {
         const labels = buttons.map(button => {
           const range = document.createRange();
@@ -138,7 +138,7 @@ test("Overlord decisions stay docked, mirror into Needs you, and move into histo
           }),
         };
       }));
-      await tabs.nth(0).click();
+      await tabs.nth(1).click();
     }
     await safeAreaInsets.send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
     await safeAreaInsets.detach();

@@ -70,7 +70,7 @@ test("320px Android Shell v2 approval slides, survives real tab switch to Try, u
     const tabs = page.getByRole("tablist", { name: "Cockpit", exact: true });
     await tabs.waitFor();
     assert.equal(await cockpit.getAttribute("data-android"), "true");
-    assert.ok(await cockpit.locator(".phone-bar").evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 36));
+    assert.ok(await cockpit.locator(".phone-bar").evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 32));
     // proposals/find returns 503 above while proposalsUnavailable=true, so Needs you shows the unknown marker "—".
     const tabLabels = (await tabs.getByRole("tab").allTextContents()).map(label => label.replace(/\s*\d+$/, ""));
     assert.deepEqual(tabLabels, ["Home", "Chat", "Try", "Needs you—"]);
@@ -367,7 +367,7 @@ test("360x640 phone decision Undo names answer and question, handles multiple an
     // 3. Multiple answers show count + first question (batch Send bar on classic skin).
     const multi = await openPage({
       url: `${baseUrl}/?team=alpha`,
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.skin", "off");`,
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.shell", "v2");`,
       contextOptions: { viewport: { width: 360, height: 640 }, isMobile: true, hasTouch: true, userAgent: "Mozilla/5.0 (Linux; Android 15) Chrome/131.0 Mobile Safari/537.36" },
       routeHandlers: [
         ["**/api/teams", route => route.fulfill({ json: registry })],

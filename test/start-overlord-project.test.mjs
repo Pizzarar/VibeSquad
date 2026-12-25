@@ -90,6 +90,8 @@ for (const { width, height, skin, lead } of [
       const empty = page.getByTestId("phone-empty");
       await page.getByTestId("phone-cockpit").waitFor();
       assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+      assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "true");
+      await page.locator("#shell-v2-phone-tab-chat").click();
       assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
       await empty.getByText("Load Bearing has no Overlord running.").waitFor();
       await empty.getByRole("button", { name: "Start Overlord" }).click();
