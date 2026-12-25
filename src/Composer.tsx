@@ -274,7 +274,20 @@ export function Composer({
   const mock = useContext(MockChatContext);
   const draftNow = useRef(draft);
   draftNow.current = draft;
-  const dictation = useDictation(said => { setDraft(appendSaid(draftNow.current, said)); taRef.current?.focus(); }, atts.setNotice, mock?.active ?? true);
+  const activeChat = mock?.active ?? true;
+  const activeChatRef = useRef(activeChat);
+  activeChatRef.current = activeChat;
+  const dictation = useDictation(
+    (said) => {
+      const next = appendSaid(draftNow.current, said);
+      draftNow.current = next;
+      setDraft(next);
+      if (activeChatRef.current) taRef.current?.focus();
+    },
+    atts.setNotice,
+    activeChat,
+    phoneChat ? { flushInterim: true } : undefined,
+  );
   const foldOn = compactOverlordChat && oneChatFoldOn("f0");
   const armedNow = useOneChatArmed();
   const armedTo = compactOverlordChat && armedNow.recipient && armedNow.recipient !== agent.id ? agents.get(armedNow.recipient) : undefined;
@@ -571,7 +584,7 @@ export function Composer({
         className="btn warn composer-interrupt-btn"
         disabled={busy || draftEmpty || (compactOverlordChat && sendOff)}
         title={interruptTitle}
-        aria-label={compactOverlordChat ? "Interrupt & send" : undefined}
+        aria-label={compactOverlordChat ? (phoneChat ? "Send now" : "Interrupt & send") : undefined}
         data-testid="composer-interrupt-btn"
         onClick={onInterrupt}
       >

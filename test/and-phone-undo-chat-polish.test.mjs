@@ -1,0 +1,277 @@
+// Phone chat polish regression tests (idea-3743):
+// - Stop / Send now / Queue spacing (>= 8px) and accessible names matching visible labels at 320, 360, 390
+// - Failed send: Retry and Dismiss >= 44px, draft NOT restored (and attachments cleared) so Retry + Send cannot double-send,
+//   and Retry reuses the exact same clientMsgId
+// - Dictation flushes interim words on tab switch (and natural onend) without duplicating finals or accepting late results
+// (idea-3742 undo survival across tab switches is already fixed by e0fa2c2ca/f7fd053dd and tested in desk-cockpit-d5-phone-approval.test.mjs.)
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { toTimeline } from "../server/backend/runner-backend.mjs";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+const SHOTS_DIR = process.env.VS_TEST_AND708_SHOTS || "";
+const ANDROID_UA = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Mobile Safari/537.36";
+const OVERLORD = "rn-overlord";
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+const teams = [{
+  id: "vibesquad",
+  name: "VibeSquad",
+  color: "#9b72e8",
+  paths: ["VibeSquad"],
+  lanes: [{ id: "vibesquad", name: "VibeSquad", hub: true, paths: ["VibeSquad"] }],
+}];
+
+const START = Date.parse("2026-12-25T11:44:00Z");
+const history = toTimeline([
+  { type: "input", owner: true, text: "Check the phone composer spacing and retry flow.", seq: 0, ts: START },
+  { type: "output", text: "On it — checking Stop, Send now, Queue, and failed send retry.", seq: 1, ts: START + 60_000 },
+  { type: "turn_done", seq: 2, ts: START + 120_000 },
+]);
+
+const profiles = {
+  profiles: [{ name: "gemini-default", provider: "gemini", model: "gemini-4-neon", status: "active" }],
+  providers: [{ id: "gemini", name: "Gemini", status: "active", models: ["gemini-4-neon", "gemini-4-pro"] }],
+};
+
+const FAKE_SPEECH = `
+  window.__recognizers = [];
+  window.SpeechRecognition = class {
+    constructor() { window.__recognizers.push(this); this.started = 0; this.stopped = 0; this.interimResults = false; }
+    start() { this.started++; }
+    stop() { this.stopped++; this.onend?.(); }
+  };`;
+
+function makeAgent(status = "idle") {
+  return {
+    id: OVERLORD,
+    title: "Overlord",
+    lane: "vibesquad",
+    role: "lead",
+    status,
+    cwd: "/workspace/VibeSquad",
+    provider: "gemini",
+    model: "gemini-4-neon",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead" },
+    usedTokens: 45000,
+    contextWindow: 150000,
+    ...(status === "running" ? { openToolName: "Bash" } : {}),
+  };
+}
+
+function makeOptions({
+  agents = [makeAgent("idle")],
+  viewport = { width: 390, height: 844 },
+  onRequest = () => null,
+} = {}) {
+  return {
+    url: null,
+    contextOptions: { viewport, hasTouch: true, isMobile: true, colorScheme: "dark", userAgent: ANDROID_UA },
+    initScript: `
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.firstRunDone", "1");
+      localStorage.setItem("vs.skin", "final-mock");
+      localStorage.setItem("vs.shell", "v2");
+      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "dark", "app.vibe": "boring" }));
+      ${FAKE_SPEECH}
+      window.EventSource = class {
+        constructor() { setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} }); }, 15); }
+        close() {}
+      };`,
+    routeHandlers: [
+      ["**/api/teams", (r) => r.fulfill({ json: { teams, folders: [] } })],
+      [/\/__vibesquad\//, (r) => {
+        const req = r.request();
+        const url = new URL(req.url());
+        const custom = onRequest(req, url);
+        if (custom) return r.fulfill(custom);
+        const { pathname } = url;
+        if (pathname.endsWith(`/agents/${OVERLORD}/timeline`)) return r.fulfill({ json: { entries: history, hasOlder: false } });
+        if (pathname.endsWith("/timeline")) return r.fulfill({ json: { entries: [], hasOlder: false } });
+        if (pathname.endsWith("/health")) return r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner", lanEnabled: false, exposedIps: [] } });
+        if (pathname.endsWith("/runner/status")) return r.fulfill({ json: { enabled: true } });
+        if (pathname.endsWith("/first-run/status")) return r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
+        if (pathname.endsWith("/profiles")) return r.fulfill({ json: profiles });
+        if (pathname.endsWith("/log")) return r.fulfill({ json: [] });
+        if (pathname.endsWith("/proposals/find")) return r.fulfill({ json: { ok: true, items: [] } });
+        if (pathname.endsWith("/decisions")) return r.fulfill({ json: { ok: true, items: [] } });
+        if (pathname.endsWith("/proposals/stages")) return r.fulfill({ json: { ok: true, stages: {} } });
+        if (pathname.includes("/scheduler/")) return r.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
+        if (pathname.endsWith("/leave")) return r.fulfill({ json: { ok: true, projects: [] } });
+        if (pathname.includes("/conference/")) return r.fulfill({ json: { ok: true, rooms: [] } });
+        if (pathname.endsWith("/timeline-promises")) return r.fulfill({ json: { promises: [] } });
+        if (pathname.includes("/return")) return r.fulfill({ json: { projects: [] } });
+        if (pathname.includes("/usage")) return r.fulfill({ json: { ok: true, windows: [] } });
+        if (pathname.includes("/inbox")) return r.fulfill({ json: { ok: true, items: [] } });
+        if (pathname.includes("/devices")) return r.fulfill({ json: { ok: true, devices: [] } });
+        if (pathname.includes("/pair/pending")) return r.fulfill({ json: { ok: true, pending: [] } });
+        if (pathname.endsWith("/input") || pathname.endsWith("/cancel")) return r.fulfill({ json: { ok: true } });
+        return r.fulfill({ json: { ok: true } });
+      }],
+    ],
+  };
+}
+
+test("phone chat polish (idea-3743): spacing, accessible names, failed-send double-send guard + 44px Retry/Dismiss, dictation interim flush", { skip }, async (t) => {
+  const { server, baseUrl } = await serveDist();
+  try {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe }, async ({ openPage }) => {
+      await t.test("busy composer: Stop / Send now / Queue spacing >= 8px and accessible names match visible labels at 320, 360, 390", async () => {
+        for (const [width, height] of [[320, 640], [360, 640], [390, 844]]) {
+          const { page } = await openPage(makeOptions({ agents: [makeAgent("running")], viewport: { width, height } }));
+          await page.goto(`${baseUrl}/?team=vibesquad`);
+          await page.locator("#shell-v2-phone-tab-chat").tap();
+          const frame = page.getByTestId("phone-mock-chat");
+          await frame.waitFor();
+
+          // Accessible names must match visible labels exactly.
+          const stopBtn = frame.getByRole("button", { name: "Stop", exact: true });
+          const sendNowBtn = frame.getByRole("button", { name: "Send now", exact: true });
+          const queueBtn = frame.getByRole("button", { name: "Queue", exact: true });
+          assert.equal(await stopBtn.getAttribute("data-testid"), "composer-stop-btn");
+          assert.equal(await sendNowBtn.getAttribute("data-testid"), "composer-interrupt-btn");
+          assert.equal(await queueBtn.evaluate((el) => el.classList.contains("shell-v2-chat-send")), true);
+          assert.match((await sendNowBtn.innerText()).trim(), /^Send now$/);
+          assert.equal((await queueBtn.innerText()).trim(), "Queue");
+
+          // Spacing between Stop -> Send now and Send now -> Queue must be >= 8px, all >= 44px, no overflow.
+          const stopBox = await stopBtn.boundingBox();
+          const sendNowBox = await sendNowBtn.boundingBox();
+          const queueBox = await queueBtn.boundingBox();
+          assert.ok(stopBox && sendNowBox && queueBox, "expected all busy buttons to have bounding boxes");
+          const stopToSendNow = sendNowBox.x - (stopBox.x + stopBox.width);
+          const sendNowToQueue = queueBox.x - (sendNowBox.x + sendNowBox.width);
+          assert.ok(stopToSendNow >= 7.5, `${width}px: Stop to Send now gap too tight (${stopToSendNow.toFixed(1)}px)`);
+          assert.ok(sendNowToQueue >= 7.5, `${width}px: Send now to Queue gap too tight (${sendNowToQueue.toFixed(1)}px)`);
+          assert.ok(Math.abs(stopBox.y - sendNowBox.y) < 2 && Math.abs(sendNowBox.y - queueBox.y) < 2, `${width}px: busy buttons must share one row`);
+          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          assert.ok(overflow <= 1, `${width}px: horizontal overflow ${overflow}px`);
+
+          if (width === 390 && SHOTS_DIR) {
+            mkdirSync(SHOTS_DIR, { recursive: true });
+            await frame.locator(".composer").screenshot({ path: path.join(SHOTS_DIR, "composer-390.png") });
+          }
+          await page.close();
+        }
+      });
+
+      await t.test("failed send: Retry/Dismiss >= 44px, draft cleared (no double-send), Retry reuses clientMsgId", async () => {
+        let shouldFail = true;
+        const inputPosts = [];
+        const { page } = await openPage(makeOptions({
+          agents: [makeAgent("idle")],
+          onRequest: (req, url) => {
+            if (req.method() === "POST" && url.pathname.endsWith("/input")) {
+              let body = null;
+              try { body = req.postDataJSON(); } catch { /* ignore */ }
+              inputPosts.push(body);
+              if (shouldFail) return { status: 500, json: { ok: false, error: "agent unreachable" } };
+              return { status: 200, json: { ok: true } };
+            }
+            return null;
+          },
+        }));
+        await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
+        const frame = page.getByTestId("phone-mock-chat");
+        await frame.waitFor();
+
+        // Text + image failed send: neither text draft nor staged image may remain ready to double-send.
+        await frame.locator('input[type="file"]').setInputFiles({ name: "shot.png", mimeType: "image/png", buffer: TINY_PNG });
+        await frame.locator(".composer-thumb").waitFor();
+        const ta = frame.locator("textarea");
+        await ta.fill("Unique failed message");
+        const sendBtn = frame.locator(".shell-v2-chat-send");
+        await sendBtn.tap();
+
+        const failed = frame.getByTestId("tl-pending-failed");
+        await failed.waitFor({ timeout: 5_000 });
+        assert.equal(await frame.getByTestId("send-error").count(), 0, "no duplicate send-error banner");
+
+        // Draft is empty, staged image is cleared, and Send is disabled so Retry + Send cannot double-send.
+        assert.equal(await ta.inputValue(), "", "failed phone send must not restore draft alongside Retry bubble");
+        assert.equal(await frame.locator(".composer-thumb").count(), 0, "failed phone send must clear staged image alongside Retry bubble");
+        assert.equal(await sendBtn.isDisabled(), true, "Send button must be disabled when Retry bubble holds the message");
+
+        const retryBtn = failed.getByRole("button", { name: "Retry", exact: true });
+        const dismissBtn = failed.getByRole("button", { name: "Dismiss", exact: true });
+        const retryBox = await retryBtn.boundingBox();
+        const dismissBox = await dismissBtn.boundingBox();
+        assert.ok(retryBox && retryBox.width >= 43.5 && retryBox.height >= 43.5, `Retry target < 44px: ${JSON.stringify(retryBox)}`);
+        assert.ok(dismissBox && dismissBox.width >= 43.5 && dismissBox.height >= 43.5, `Dismiss target < 44px: ${JSON.stringify(dismissBox)}`);
+
+        // Retry with server healthy: exactly one retry request with the exact same clientMsgId.
+        assert.equal(inputPosts.length, 1);
+        const firstId = inputPosts[0]?.clientMsgId;
+        assert.ok(firstId, "first send should include clientMsgId");
+        shouldFail = false;
+        await retryBtn.tap();
+        await page.waitForTimeout(200);
+        assert.equal(inputPosts.length, 2, "Retry should send exactly once");
+        assert.equal(inputPosts[1]?.clientMsgId, firstId, "Retry must reuse original clientMsgId");
+        assert.equal(inputPosts[1]?.text, "Unique failed message");
+        assert.ok(Array.isArray(inputPosts[1]?.images) && inputPosts[1].images.length === 1, "Retry must preserve image payload");
+        await page.close();
+      });
+
+      await t.test("dictation: interimResults enabled on phone, interim words flushed on tab switch and onend, late results ignored", async () => {
+        const { page } = await openPage(makeOptions({ agents: [makeAgent("idle")] }));
+        await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
+        const frame = page.getByTestId("phone-mock-chat");
+        await frame.waitFor();
+
+        const mic = frame.getByTestId("one-chat-dictate");
+        const ta = frame.locator("textarea");
+        await mic.tap();
+        assert.equal(await page.evaluate(() => window.__recognizers[0].interimResults), true);
+
+        // Emit cumulative final + interim, then update interim without finalizing.
+        await page.evaluate(() => {
+          const r = window.__recognizers[0];
+          const final0 = Object.assign([{ transcript: "hello" }], { isFinal: true });
+          const interim1 = Object.assign([{ transcript: "last wor" }], { isFinal: false });
+          r.onresult?.({ resultIndex: 0, results: [final0, interim1] });
+          const interim1Updated = Object.assign([{ transcript: "last words here" }], { isFinal: false });
+          r.onresult?.({ resultIndex: 1, results: [final0, interim1Updated] });
+        });
+        await page.waitForTimeout(50);
+        assert.equal(await ta.inputValue(), "hello", "interim should wait until finalized or flushed");
+
+        // Switch away from Chat tab -> interim text flushed into draft, recognizer stopped.
+        await page.getByRole("tab", { name: /^Needs you/ }).tap();
+        await page.waitForTimeout(80);
+        await page.evaluate(() => {
+          const r = window.__recognizers[0];
+          r.onresult?.({ results: [Object.assign([{ transcript: "should not appear" }], { isFinal: true })] });
+        });
+        await page.getByRole("tab", { name: /^Chat/ }).tap();
+        await page.waitForTimeout(80);
+        assert.equal(await ta.inputValue(), "hello last words here", "interim words must be flushed on tab switch without duplicating finals or accepting late results");
+
+        // Natural stop (onend) also flushes interim words.
+        await mic.tap();
+        await page.evaluate(() => {
+          const r = window.__recognizers[1];
+          r.onresult?.({ resultIndex: 0, results: [Object.assign([{ transcript: "and goodbye" }], { isFinal: false })] });
+          r.stop();
+        });
+        await page.waitForTimeout(80);
+        assert.equal(await ta.inputValue(), "hello last words here and goodbye");
+        await page.close();
+      });
+    });
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});

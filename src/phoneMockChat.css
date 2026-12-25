@@ -400,6 +400,10 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row > .composer-interrupt-btn {
   order: 5;
+  margin-inline-start: 6px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row:has(> .composer-interrupt-btn) > .btn.shell-v2-chat-send {
+  margin-inline-start: 6px;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .composer-row :is(.composer-stop-label, .composer-interrupt-label) {
   display: inline;
@@ -613,8 +617,13 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   margin-top: 6px;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user-failed [role="alert"] > button {
-  min-height: 36px;
-  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
   border: 1px solid var(--line);
   border-radius: 0;
   background: var(--bg);
