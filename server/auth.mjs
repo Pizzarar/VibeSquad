@@ -540,6 +540,47 @@ function readServerCertPem() {
   }
 }
 
+/**
+ * Read-only, fail-safe inspection of tls/meta.json `ca.ip` to distinguish whether the stored CA was
+ * issued for Meshnet (where restarting while Meshnet is down would rotate the main CA and break paired phones).
+ * Returns "meshnet" (non-empty string), "lan-only" (explicit ""), or "unknown" (missing/unreadable/invalid).
+ */
+function readStoredCaMode() {
+  try {
+    const metaFile = join(tlsDir(), "meta.json");
+    if (!existsSync(metaFile)) return "unknown";
+    const parsed = readJsonFileWithBom(metaFile, { fallback: null, label: "tls/meta.json", recordWarning: false, rewriteBom: false });
+    if (parsed.error || !parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+      return "unknown";
+    }
+    const ca = parsed.value.ca;
+    if (!ca || typeof ca !== "object" || Array.isArray(ca)) return "unknown";
+    if (typeof ca.ip !== "string") return "unknown";
+    return ca.ip.trim().length > 0 ? "meshnet" : "lan-only";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** Owner-only next-step guidance for an uncovered Home LAN IP when no live Meshnet address is active. */
+function buildLanCertNextStep({ covered, meshnetIp, hasRelay = false } = {}) {
+  if (covered || meshnetIp) return null;
+  const mode = readStoredCaMode();
+  if (mode === "meshnet") {
+    return hasRelay
+      ? "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on on this PC, then open this window again. Use the relay link below for now."
+      : "Turn NordVPN Meshnet back on on this PC, then open this window again.";
+  }
+  if (mode === "lan-only") {
+    return hasRelay
+      ? "Home Wi-Fi pairing needs a restart of VibeSquad on this PC. Use the relay link below for now."
+      : "Restart VibeSquad on this PC, then open this window again. Phones you paired over home Wi-Fi will need to pair again.";
+  }
+  return hasRelay
+    ? "Home Wi-Fi pairing isn't available right now. Use the relay link below for now."
+    : "Home Wi-Fi pairing isn't available right now because this PC's pairing setup couldn't be verified. Check your network settings and try again later.";
+}
+
 /** Informational hint for the previous LAN IP only; never used to decide certificate coverage. */
 function readOldLanIpHint(lanIp, meshnetIp, leafIps = []) {
   const usable = (ip) => typeof ip === "string" && IPV4_RE.test(ip) && ip !== lanIp && ip !== meshnetIp && ip !== "127.0.0.1" && !inCgnat(ip);
@@ -1728,12 +1769,14 @@ export async function handlePairStart(req, res, readBody) {
   const lanUsableIp = lanIp && lanCert.covered ? lanIp : null;
   const noDirectPair503 = () => {
     const why = lanCert.reason || "No home network or Meshnet address was detected (check Wi-Fi/Ethernet or NordVPN Meshnet).";
+    const ownerStep = scope.role === "owner" ? buildLanCertNextStep({ covered: false, meshnetIp, hasRelay: false }) : null;
     return sendJson(res, 503, {
       error: `Phone pairing isn't available right now. ${why}`,
       lanIp,
       lanCertCovered: false,
       lanCertReason: lanCert.reason,
       lanCertOldIp: lanCert.oldIp,
+      ...(ownerStep ? { lanCertNextStep: ownerStep } : {}),
     });
   };
   // E5 §7 item 8: only refuse 503 when neither direct pairing nor a running relay can carry the code.
@@ -1760,6 +1803,10 @@ export async function handlePairStart(req, res, readBody) {
   const pairIpUrl = pairHost ? `https://${pairHost}:${port}/pair?code=${code}${fpQuery}` : null;
   const lanPairUrl = lanUsableIp ? `https://${lanUsableIp}:${port}/pair?code=${code}${fpQuery}` : null;
   const caHttpUrl = effectiveMeshnetIp ? `http://${effectiveMeshnetIp}:${port}/ca.crt` : null;
+  const ownerStep =
+    scope.role === "owner" && !lanCert.covered && !effectiveMeshnetIp
+      ? buildLanCertNextStep({ covered: false, meshnetIp: effectiveMeshnetIp, hasRelay: Boolean(relayOffer) })
+      : null;
   sendJson(res, 200, {
     code,
     relay: relayOffer ? { ...relayOffer, qrSvg: await qrSvg(relayOffer.link) } : null,
@@ -1769,6 +1816,7 @@ export async function handlePairStart(req, res, readBody) {
     lanCertCovered: lanCert.covered,
     lanCertReason: lanCert.reason,
     lanCertOldIp: lanCert.oldIp,
+    ...(ownerStep ? { lanCertNextStep: ownerStep } : {}),
     lanHttpsUrl: lanUsableIp ? `https://${lanUsableIp}:${port}` : null,
     lanCaUrl: lanUsableIp ? `http://${lanUsableIp}:${port}/ca.crt` : null,
     lanDesktopInstallerUrl: installerHttpsUrl(lanUsableIp, port),
@@ -2065,6 +2113,7 @@ export function handleDevices(req, res) {
   const { port, meshnetIp, meshnetHost, lanIp } = netConfig();
   const lanCert = lanCertCoverage(lanIp, meshnetIp);
   const lanUsableIp = lanIp && lanCert.covered ? lanIp : null;
+  const ownerStep = !lanCert.covered && !meshnetIp ? buildLanCertNextStep({ covered: false, meshnetIp, hasRelay: false }) : null;
   sendJson(res, 200, {
     devices: list.map((d) => publicDevice(d, current)),
     caFingerprint: caFingerprint(),
@@ -2074,6 +2123,7 @@ export function handleDevices(req, res) {
     lanCertCovered: lanCert.covered,
     lanCertReason: lanCert.reason,
     lanCertOldIp: lanCert.oldIp,
+    ...(ownerStep ? { lanCertNextStep: ownerStep } : {}),
     port,
     caHttpUrl: meshnetIp ? `http://${meshnetIp}:${port}/ca.crt` : null,
     desktopSetupHttpUrl: installerHttpsUrl(meshnetIp, port),

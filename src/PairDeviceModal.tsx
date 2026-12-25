@@ -66,6 +66,7 @@ type PairStartResponse = {
   lanCertCovered?: boolean | null;
   lanCertReason?: string | null;
   lanCertOldIp?: string | null;
+  lanCertNextStep?: string | null;
   lanHttpsUrl?: string | null;
   lanCaUrl?: string | null;
   lanDesktopInstallerUrl?: string | null;
@@ -103,6 +104,7 @@ type DevicesResponse = {
   lanCertCovered?: boolean | null;
   lanCertReason?: string | null;
   lanCertOldIp?: string | null;
+  lanCertNextStep?: string | null;
   port: number;
   caHttpUrl: string | null;
   desktopSetupHttpUrl?: string | null;
@@ -139,6 +141,7 @@ export type LanCertMeta = {
   lanCertCovered: boolean | null;
   lanCertReason: string | null;
   lanCertOldIp: string | null;
+  lanCertNextStep?: string | null;
 };
 
 /**
@@ -162,6 +165,7 @@ export function mergeDevicesLanCert({
       lanCertCovered: pairLanCert?.lanCertCovered ?? prevMeta?.lanCertCovered ?? null,
       lanCertReason: pairLanCert?.lanCertReason ?? prevMeta?.lanCertReason ?? null,
       lanCertOldIp: pairLanCert?.lanCertOldIp ?? prevMeta?.lanCertOldIp ?? null,
+      lanCertNextStep: pairLanCert ? (pairLanCert.lanCertNextStep ?? null) : (prevMeta?.lanCertNextStep ?? null),
     };
   }
   const devCovered = devices.lanCertCovered ?? null;
@@ -171,6 +175,7 @@ export function mergeDevicesLanCert({
       lanCertCovered: null,
       lanCertReason: null,
       lanCertOldIp: null,
+      lanCertNextStep: null,
     };
   }
   return {
@@ -178,40 +183,47 @@ export function mergeDevicesLanCert({
     lanCertCovered: devCovered,
     lanCertReason: devices.lanCertReason ?? null,
     lanCertOldIp: devices.lanCertOldIp ?? null,
+    lanCertNextStep: devices.lanCertNextStep ?? null,
   };
 }
 
 /**
  * Plain-language Home LAN unavailable message (matches formatLanCertNotice in phonePairLogic.ts; kept inline
  * so standalone modal tests only stub ./TeamActions and ./ui).
+ * Never advises a restart unless the owner-only server response explicitly supplies restart guidance (`lanCertNextStep`).
  */
 export function formatLanCertNotice({
   lanIp,
   lanCertOldIp,
+  lanCertNextStep,
   hasMeshnet,
   hasRelay = false,
 }: {
   lanIp?: string | null;
   lanCertOldIp?: string | null;
+  lanCertNextStep?: string | null;
   hasMeshnet: boolean;
   hasRelay?: boolean;
 }): string {
   const ip = (lanIp ?? "").trim();
   const oldIp = (lanCertOldIp ?? "").trim();
+  const step = (lanCertNextStep ?? "").trim();
   if (hasMeshnet) {
     return oldIp && ip
       ? `This PC's home network address changed from ${oldIp} to ${ip}, so home Wi-Fi pairing is unavailable right now. Use NordVPN Meshnet instead.`
       : `Home Wi-Fi pairing isn't available for this PC's current address${ip ? ` (${ip})` : ""}. Use NordVPN Meshnet instead.`;
   }
   if (hasRelay) {
-    return oldIp && ip
-      ? `Home Wi-Fi pairing needs a restart on this PC (address changed from ${oldIp} to ${ip}). Use the relay link below for now.`
-      : "Home Wi-Fi pairing needs a restart of VibeSquad on this PC. Use the relay link below for now.";
+    if (step) return /relay/i.test(step) ? step : `${step} Use the relay link below for now.`;
+    return "Home Wi-Fi pairing isn't available right now. Use the relay link below for now.";
   }
-  const first = oldIp && ip
-    ? `This PC's home network address changed from ${oldIp} to ${ip}, so phones can't connect to it yet.`
-    : `Phones can't connect to this PC's home network address${ip ? ` (${ip})` : ""} yet.`;
-  return `${first} Restart VibeSquad on this PC, then open this window again. Phones you paired over home Wi-Fi will need to pair again.`;
+  if (step) {
+    if (oldIp && ip && !/address changed/i.test(step) && !/couldn't be verified/i.test(step)) {
+      return `This PC's home network address changed from ${oldIp} to ${ip}, so phones can't connect to it yet. ${step}`;
+    }
+    return step;
+  }
+  return `Phones can't connect to this PC's home network address${ip ? ` (${ip})` : ""} right now. Check your network settings and try again later.`;
 }
 
 function urlMatchesHost(u: string | null | undefined, host: string): boolean {
@@ -237,6 +249,7 @@ export function resolvePairModalUrls({
     lanCertCovered?: boolean | null;
     lanCertReason?: string | null;
     lanCertOldIp?: string | null;
+    lanCertNextStep?: string | null;
     port?: number | null;
     caHttpUrl?: string | null;
     lanCaUrl?: string | null;
@@ -256,6 +269,7 @@ export function resolvePairModalUrls({
   const lanCertBlocked = Boolean(rawLanIp) && lanCertCoveredRaw === false;
   const lanCertReason = (pair?.lanCertReason || meta?.lanCertReason || "").trim();
   const lanCertOldIp = (pair?.lanCertOldIp || meta?.lanCertOldIp || "").trim();
+  const lanCertNextStep = (pair?.lanCertNextStep || meta?.lanCertNextStep || "").trim();
   const lanIp = lanCertBlocked ? "" : rawLanIp;
   const port = meta?.port || 4180;
   const isLan = networkMode === "lan" && Boolean(lanIp);
@@ -318,6 +332,7 @@ export function resolvePairModalUrls({
     lanCertBlocked,
     lanCertReason,
     lanCertOldIp,
+    lanCertNextStep,
     port,
     isLan,
     effectiveIpMode,
@@ -458,6 +473,7 @@ export function PairDeviceModal({
     lanCertCovered?: boolean | null;
     lanCertReason?: string | null;
     lanCertOldIp?: string | null;
+    lanCertNextStep?: string | null;
     port: number;
     caHttpUrl: string | null;
     lanCaUrl: string | null;
@@ -484,6 +500,7 @@ export function PairDeviceModal({
           lanCertCovered: initialPair.lanCertCovered ?? null,
           lanCertReason: initialPair.lanCertReason ?? null,
           lanCertOldIp: initialPair.lanCertOldIp ?? null,
+          lanCertNextStep: initialPair.lanCertNextStep ?? null,
         }
       : null,
   );
@@ -533,6 +550,7 @@ export function PairDeviceModal({
             lanCertCovered: data.lanCertCovered ?? null,
             lanCertReason: data.lanCertReason ?? null,
             lanCertOldIp: data.lanCertOldIp ?? null,
+            lanCertNextStep: data.lanCertNextStep ?? null,
           },
         });
         return {
@@ -578,6 +596,7 @@ export function PairDeviceModal({
             lanCertCovered: false,
             lanCertReason: data.lanCertReason ?? null,
             lanCertOldIp: data.lanCertOldIp ?? null,
+            lanCertNextStep: data.lanCertNextStep ?? null,
           };
           setMeta((prev) => ({
             caFingerprint: prev?.caFingerprint ?? { full: null, short: null },
@@ -587,6 +606,7 @@ export function PairDeviceModal({
             lanCertCovered: false,
             lanCertReason: data.lanCertReason ?? prev?.lanCertReason ?? null,
             lanCertOldIp: data.lanCertOldIp ?? prev?.lanCertOldIp ?? null,
+            lanCertNextStep: data.lanCertNextStep ?? prev?.lanCertNextStep ?? null,
             port: prev?.port ?? 4180,
             caHttpUrl: prev?.caHttpUrl ?? null,
             lanCaUrl: null,
@@ -612,6 +632,7 @@ export function PairDeviceModal({
         lanCertCovered: data.lanCertCovered ?? null,
         lanCertReason: data.lanCertReason ?? null,
         lanCertOldIp: data.lanCertOldIp ?? null,
+        lanCertNextStep: data.lanCertNextStep ?? null,
       };
       setPair(data);
       setMeta((prev) =>
@@ -622,6 +643,7 @@ export function PairDeviceModal({
               lanCertCovered: data.lanCertCovered ?? prev.lanCertCovered,
               lanCertReason: data.lanCertReason ?? prev.lanCertReason,
               lanCertOldIp: data.lanCertOldIp ?? prev.lanCertOldIp,
+              lanCertNextStep: data.lanCertNextStep ?? prev.lanCertNextStep,
             }
           : prev,
       );
@@ -806,6 +828,7 @@ export function PairDeviceModal({
     lanCertBlocked,
     lanCertReason,
     lanCertOldIp,
+    lanCertNextStep,
     port,
     isLan,
     effectiveIpMode,
@@ -838,6 +861,7 @@ export function PairDeviceModal({
   const lanCertMessage = formatLanCertNotice({
     lanIp: rawLanIp,
     lanCertOldIp,
+    lanCertNextStep,
     hasMeshnet,
     hasRelay: hasRelayOffer,
   });
