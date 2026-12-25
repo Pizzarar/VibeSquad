@@ -25,6 +25,7 @@ process.env.PASEO_HOME = join(baseHome, "paseo");
 process.env.PASEO_DAEMON = "127.0.0.1:1";
 writeFileSync(join(baseHome, "teams.json"), JSON.stringify({ teams: [] }));
 const auth = await import("../server/auth.mjs");
+const api = await import("../server/vibesquad-api.mjs");
 const { formatLanCertNotice } = await import("../src/phonePairLogic.ts");
 
 auth.setNetInterfacesForTest({
@@ -419,5 +420,71 @@ describe("idea-3784: actually listening direct addresses", () => {
       assert.match(msg, /NordVPN Meshnet/i);
       assert.match(msg, /restart VibeSquad/i);
     }
+  });
+});
+
+describe("handleDesktopUpdateJson gating (idea-3787 + idea-3784)", () => {
+  const callUpdate = (host, remoteAddress = "192.0.2.55") => {
+    const req = {
+      url: "/__vibesquad/desktop/update.json",
+      method: "GET",
+      headers: { host: `${host}:4180` },
+      socket: { remoteAddress, localAddress: host, localPort: 4180 },
+    };
+    const res = fakeRes();
+    api.handleDesktopUpdateJson(req, res, resolve(import.meta.dirname, ".."));
+    return { status: res.statusCode, body: res.json() };
+  };
+
+  test("refuses https installer URL when TLS is refused", () => {
+    auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    auth.resetTlsCacheForTest();
+    auth.setLanTlsRefused(new Error("tls refused"));
+
+    const r = callUpdate(MESH_OLD);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.available, false);
+    assert.equal(r.body.url, null);
+    assert.deepEqual(r.body.platforms, {});
+  });
+
+  test("refuses https installer URL on uncovered Meshnet IP and falls back to covered listening LAN IP", () => {
+    setupMeshnetChanged({ lanIp: LAN_IP });
+    const gen = auth.setLanListeningState({ enabled: true });
+    auth.recordLanIpListening(LAN_IP, { id: "mux-lan" }, gen);
+    auth.recordLanIpListening(MESH_NEW, { id: "mux-mesh" }, gen);
+
+    const r = callUpdate(MESH_NEW);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.url, `https://${LAN_IP}:4180/__vibesquad/desktop/VibeSquad-setup.exe`);
+    assert.doesNotMatch(r.body.url ?? "", /100\.64\.0\.20/);
+
+    // Without LAN IP, returns unavailable (no dead https URL).
+    setNetEnv({ meshnetIp: MESH_NEW, meshnetHost: MESH_HOST, lanIp: "" });
+    const r2 = callUpdate(MESH_NEW);
+    assert.equal(r2.body.available, false);
+    assert.equal(r2.body.url, null);
+    assert.deepEqual(r2.body.platforms, {});
+  });
+
+  test("refuses https installer URL when address is covered but not listening, or when LAN is off", () => {
+    auth.ensureTls({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    setNetEnv({ meshnetIp: MESH_OLD, meshnetHost: MESH_HOST, lanIp: LAN_IP });
+    auth.resetTlsCacheForTest();
+
+    // Covered but not listening.
+    auth.setLanListeningState({ enabled: true });
+    const notListening = callUpdate(MESH_OLD);
+    assert.equal(notListening.body.available, false);
+    assert.equal(notListening.body.url, null);
+    assert.deepEqual(notListening.body.platforms, {});
+
+    // LAN off in Settings.
+    auth.setLanListeningState({ enabled: false });
+    const lanOff = callUpdate(LAN_IP);
+    assert.equal(lanOff.body.available, false);
+    assert.equal(lanOff.body.url, null);
+    assert.deepEqual(lanOff.body.platforms, {});
   });
 });

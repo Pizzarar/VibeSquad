@@ -1555,7 +1555,7 @@ function isTlsListenerRefused() {
   return tlsListenerRefusedError !== null;
 }
 
-function isTlsRefused() {
+export function isTlsRefused() {
   return tlsListenerRefusedError !== null || tlsRefusedError !== null;
 }
 

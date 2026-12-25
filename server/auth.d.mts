@@ -93,6 +93,7 @@ export function setLanListeningState(state: { enabled: boolean; ips?: string[] }
 export function recordLanIpListening(ip: string, owner: unknown, gen?: number): boolean;
 export function dropLanIpListening(ip: string, owner?: unknown, gen?: number): boolean;
 export function isIpListening(ip: string | null | undefined): boolean;
+export function isTlsRefused(): boolean;
 export function isLanDisabled(): boolean;
 export function resetTlsCacheForTest(): void;
 export function lanCertCoverage(
