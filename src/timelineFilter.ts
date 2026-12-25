@@ -371,6 +371,35 @@ export function cursorForEntry(entry: Ent | undefined, epoch: string | null): an
   return { epoch: epoch ?? entry.timestamp ?? "runner", seq };
 }
 
+function sameCursor(a: any, b: any): boolean {
+  if (a == null && b == null) return true;
+  if (a == null || b == null) return false;
+  if (typeof a === "object" && typeof b === "object") {
+    return (a.epoch ?? null) === (b.epoch ?? null) && (a.seq ?? null) === (b.seq ?? null);
+  }
+  return a === b;
+}
+
+/**
+ * True when `liveGap` still starts at the same gap boundary (`epoch`, `cursor`, and first entry)
+ * as `startGap`. Tail appends preserve the anchor; front trims, gap replacements, or epoch changes
+ * move it so a late `fillGap` response must be dropped instead of leaving a silent hole.
+ */
+export function sameGapAnchor(
+  startGap: Pick<TimelineGap<any>, "entries" | "cursor" | "epoch"> | null | undefined,
+  liveGap: Pick<TimelineGap<any>, "entries" | "cursor" | "epoch"> | null | undefined,
+): boolean {
+  if (!startGap || !liveGap) return false;
+  if ((startGap.epoch ?? null) !== (liveGap.epoch ?? null)) return false;
+  if (!sameCursor(startGap.cursor, liveGap.cursor)) return false;
+  if ((startGap.entries.length === 0) !== (liveGap.entries.length === 0)) return false;
+  if (startGap.entries.length === 0) return true;
+  const aFirst = firstSeqOf(startGap.entries[0]);
+  const bFirst = firstSeqOf(liveGap.entries[0]);
+  if (aFirst != null || bFirst != null) return aFirst === bFirst;
+  return startGap.entries[0] === liveGap.entries[0];
+}
+
 /** Approximate count of skipped canonical seq numbers between loaded older entries and a gap tail. */
 export function calcMissedSeqs(olderEntries: Ent[], gapEntries: Ent[], gapCursor?: any): number {
   const olderMax = maxEntrySeq(olderEntries);

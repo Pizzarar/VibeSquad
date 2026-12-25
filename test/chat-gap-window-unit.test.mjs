@@ -8,6 +8,7 @@ import {
   matchesFilter,
   mergeLiveItem,
   markTurnBoundary,
+  sameGapAnchor,
   trimGapFront,
   trimOldestEntries,
 } from "../src/timelineFilter.ts";
@@ -104,4 +105,46 @@ test("live SSE items and turn boundaries fold into gap tail without touching old
   assert.equal(marked[0].turnEnd, true);
   const nextTurn = mergeLiveItem(marked, { type: "assistant_message", text: "Next" }, "2026-12-24T20:10:01Z", 502);
   assert.equal(nextTurn.length, 2);
+});
+
+test("sameGapAnchor accepts tail appends on the same gap and rejects front trims, epoch changes, or cursor moves", () => {
+  const start = {
+    entries: [row(100), row(101), row(102)],
+    cursor: { epoch: "runner", seq: 100 },
+    epoch: "runner",
+  };
+  assert.equal(sameGapAnchor(start, start), true);
+  assert.equal(sameGapAnchor(start, {
+    ...start,
+    entries: [...start.entries, row(103), row(104)],
+  }), true, "tail appends keep the gap anchor identical");
+  assert.equal(sameGapAnchor(start, {
+    ...start,
+    entries: [row(101), row(102), row(103)],
+    cursor: { epoch: "runner", seq: 101 },
+  }), false, "front trim moves cursor and head entry");
+  assert.equal(sameGapAnchor(start, {
+    ...start,
+    entries: [row(101), row(102)],
+  }), false, "front trim moving head entry without cursor change must still be rejected");
+  assert.equal(sameGapAnchor(start, {
+    ...start,
+    cursor: { epoch: "runner", seq: 101 },
+  }), false, "cursor seq change must be rejected");
+  assert.equal(sameGapAnchor(start, {
+    ...start,
+    epoch: "runner-2",
+  }), false, "epoch change must be rejected");
+  assert.equal(sameGapAnchor(start, {
+    ...start,
+    cursor: { epoch: "runner-2", seq: 100 },
+  }), false, "cursor epoch change must be rejected");
+  assert.equal(sameGapAnchor(start, null), false);
+  assert.equal(sameGapAnchor(start, { ...start, entries: [] }), false);
+
+  // Entries without numeric seq fall back to head reference identity.
+  const noSeqHead = { item: { type: "assistant_message", text: "live" } };
+  const noSeqGap = { entries: [noSeqHead], cursor: null, epoch: null };
+  assert.equal(sameGapAnchor(noSeqGap, { entries: [noSeqHead, row(5)], cursor: null, epoch: null }), true);
+  assert.equal(sameGapAnchor(noSeqGap, { entries: [{ item: { type: "assistant_message", text: "other" } }], cursor: null, epoch: null }), false);
 });
