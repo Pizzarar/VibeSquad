@@ -175,11 +175,13 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [reconnectAttempt, setReconnectAttempt] = useState<number>(0);
   const [scrollCueMode, setScrollCueMode] = useState<"none" | "panel" | "body">("none");
+  const [overlayHasMore, setOverlayHasMore] = useState<boolean>(false);
   const [deploySummary, setDeploySummary] = useState<DeployTopSummary | null>(null);
   const [deployScrollTick, setDeployScrollTick] = useState<number>(0);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const screenRef = useRef<HTMLDivElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
   const leaveFocusRef = useRef<HTMLButtonElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -874,18 +876,25 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
   const onlineDevices = devices.filter((d) => d.state === "device");
   const activeDevice = devices.find((d) => d.id === selectedId) ?? null;
 
-  // Track whether the active scroller (.pp-panel on wide, .pp-body on <= 680px) has more content below.
+  // Track whether the active scroller (.pp-panel/.pp-guide-with-deploy on wide, .pp-body on <= 680px) has more content below.
   useEffect(() => {
     if (!isStreaming) {
-      setScrollCueMode("none");
       setDeploySummary(null);
-      return;
     }
     const panelEl = panelRef.current;
     const bodyEl = bodyRef.current;
-    if (!panelEl && !bodyEl) return;
+    if (!panelEl && !bodyEl) {
+      setScrollCueMode("none");
+      return;
+    }
     const update = () => {
-      const scroller = getActivePhoneScroller(panelEl ?? bodyEl);
+      let scroller = getActivePhoneScroller(panelEl ?? bodyEl);
+      if (panelEl && !isStreaming) {
+        const ps = window.getComputedStyle(panelEl);
+        if ((ps.overflowY === "auto" || ps.overflowY === "scroll") && panelEl.clientHeight > 0) {
+          scroller = panelEl;
+        }
+      }
       if (!scroller) {
         setScrollCueMode("none");
         return;
@@ -913,7 +922,33 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
       ro?.disconnect();
       mo?.disconnect();
     };
-  }, [isStreaming, canControl, selectedId]);
+  }, [isStreaming, canControl, selectedId, phase]);
+
+  // Track whether the non-live state overlay overflows so short windows always show a scroll cue until the bottom is reached.
+  useEffect(() => {
+    if (isStreaming) {
+      setOverlayHasMore(false);
+      return;
+    }
+    const ovEl = overlayRef.current;
+    if (!ovEl) {
+      setOverlayHasMore(false);
+      return;
+    }
+    const update = () => {
+      setOverlayHasMore(ovEl.scrollHeight - ovEl.clientHeight - ovEl.scrollTop > 4);
+    };
+    update();
+    ovEl.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+    ro?.observe(ovEl);
+    return () => {
+      ovEl.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+      ro?.disconnect();
+    };
+  }, [isStreaming, phase, statusMessage]);
 
   const controllerLabel = !isStreaming
     ? "Not connected"
@@ -969,6 +1004,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               className={`pp-deploy-top-btn is-${deploySummary.tone}`}
               data-testid="phone-deploy-top-status"
               title={`${deploySummary.text} ${deploySummary.actionLabel}`}
+              aria-label={`${deploySummary.text} ${deploySummary.actionLabel}`}
               onClick={() => setDeployScrollTick((t) => t + 1)}
             >
               <span className="pp-deploy-top-text">{deploySummary.text}</span>
@@ -1012,7 +1048,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
       )}
 
       <div ref={bodyRef} className="pp-body">
-        <div className="pp-stage" data-testid="phone-stage">
+        <div className={`pp-stage${isStreaming ? " is-live" : ""}`} data-testid="phone-stage">
           <div className="pp-frame-wrap">
             <div
               ref={screenRef}
@@ -1048,9 +1084,11 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               />
 
               {!isStreaming && (
-                <div className="pp-overlay" data-testid="phone-state-overlay">
-                  <p className="pp-overlay-title">{pill.text}</p>
-                  <p className="pp-overlay-msg">{statusMessage}</p>
+                <div ref={overlayRef} className="pp-overlay" data-testid="phone-state-overlay">
+                  <div className="pp-overlay-copy">
+                    <p className="pp-overlay-title">{pill.text}</p>
+                    <p className="pp-overlay-msg">{statusMessage}</p>
+                  </div>
                   {phase === "stuck" && (
                     <button
                       type="button"
@@ -1085,6 +1123,11 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
               )}
             </div>
           </div>
+          {!isStreaming && overlayHasMore && (
+            <div className="pp-overlay-scroll-cue" data-testid="phone-overlay-scroll-cue" aria-hidden="true">
+              <span className="pp-panel-scroll-pill">More below ↓</span>
+            </div>
+          )}
 
           <div className="pp-focus-slot" aria-live="polite">
             {screenFocused && isStreaming && (
