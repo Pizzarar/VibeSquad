@@ -116,7 +116,7 @@ test("idea-838: phone shell has a Storybook entry gated by the known-missing pro
   assert.ok(c.includes("phone-storybook-btn"), "entry present");
   assert.match(c, /const sbMissing = useStorybookMissing\(view\?\.team\.id \?\? null\)/, "probe read through the subscribe/notify hook so a resolved probe re-renders");
   assert.match(c, /\{view && !sbMissing && \(/, "entry hidden when the probe reports no Storybook");
-  assert.match(c, /openStorybook\(view\.team\.id, view\.team\.name\)/, "entry opens the current project's Storybook");
+  assert.match(c, /openStorybook\(view\.team\.id, view\.team\.name(?:,\s*\{\s*replace\s*\})?\)/, "entry opens the current project's Storybook");
   // Storybook takeover must precede the phone-shell gate so a phone user actually sees the view (and its ← Back closes it).
   const app = src("App.tsx");
   const sbGate = app.indexOf("storybookOpen && deviceRole");
@@ -367,10 +367,10 @@ test("idea-894 pickLiveRestart: local yields to a newer host prop", () => {
 test("usa-57: drawer button, banner route and ≤600px CSS", () => {
   const c = src("PhoneCockpit.tsx"), app = src("App.tsx"), css = src("styles.css"), v = src("PhoneUsageView.tsx"), st = src("phoneUsageStore.ts");
   assert.match(c, /data-testid="phone-usage-btn"/);
-  assert.match(c, /openPhoneUsage\(\)/);
+  assert.match(c, /openPhoneUsage\((?:\{\s*replace\s*\})?\)/);
   assert.match(c, /<PhoneUsageView \/>/);
   assert.match(app, /<QuotaAlertBanner canOpenUsage \/>/);
-  assert.match(v, /OPEN_USAGE_EVENT, openPhoneUsage/); // banner tap -> view
+  assert.match(v, /OPEN_USAGE_EVENT, (?:openPhoneUsage|onOpen)\)/); // banner tap -> view
   assert.match(v, /e\.key === "Escape"/);
   assert.match(st, /history\.pushState/);
   assert.match(st, /history\.back\(\)/); // Back button undoes our pushed entry
