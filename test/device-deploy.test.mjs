@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
-import { readLock, tryCreateLock } from "../runner/lock.mjs";
+import { tryCreateLock } from "../runner/lock.mjs";
 import {
   ANDROID_ACTIVITY,
   ANDROID_PACKAGE,
@@ -2418,114 +2418,4 @@ test("idea-3687: live legacy device-dev_*.lock refuses deploy as busy without de
       await waitExit(c);
     }
   }
-});
-
-test("idea-3687: cancel while reserving enforces jobId check and cancels the reservation cleanly", async () => {
-  const repo = makeGitRepo("repo-3687-reserve-cancel");
-  const { home, scratchRoot } = makeSandbox("sb-3687-reserve-cancel");
-  let buildCalls = 0;
-  let installCalls = 0;
-  let shellCalls = 0;
-
-  let listEntered;
-  const listEnteredP = new Promise((r) => { listEntered = r; });
-  let releaseList;
-  let listGateP = new Promise((r) => { releaseList = r; });
-  let blockList = true;
-
-  const baseHost = createFakeDeviceHost({
-    home,
-    fps: 10,
-    delays: { install: 5, launch: 5 },
-    devices: [{ id: ID, serial: ID, state: "device", kind: "emulator" }],
-  });
-  const gatedHost = {
-    ...baseHost,
-    async listDevices() {
-      if (blockList) {
-        blockList = false;
-        listEntered();
-        await listGateP;
-      }
-      return [{ id: ID, serial: ID, state: "device", kind: "emulator" }];
-    },
-    async install(...args) {
-      installCalls++;
-      return baseHost.install(...args);
-    },
-    async shell(...args) {
-      shellCalls++;
-      return baseHost.shell(...args);
-    },
-  };
-
-  const { routes, port } = await startServer({
-    host: gatedHost,
-    deployOpts: {
-      repoRoot: repo.dir,
-      home,
-      scratchRoot,
-      builder: async ({ outDir, target, sha }) => {
-        buildCalls++;
-        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
-        writeFileSync(p, `APK:${sha}`);
-        return p;
-      },
-    },
-  });
-  routes.deploy.rememberDeviceKey(ID, gatedHost);
-  const devKey = gatedHost.deviceKey(ID);
-  const lockPath = join(deployStateDir("repo-3687-reserve-cancel", home), `device-${devKey}.lock`);
-
-  // Start deploy (will pause in reserving inside listDevices)
-  const startP = api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
-  try {
-    await listEnteredP;
-    const lockInfo = readLock(lockPath);
-    assert.ok(lockInfo?.jobId, "reservation lock must record jobId before listDevices resolves");
-
-    // Stale/wrong jobId must get 409 JOB_MISMATCH and NOT cancel the reservation
-    const wrong = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
-      headers: LOCAL,
-      body: { jobId: "dep_staleold01" },
-    });
-    assert.equal(wrong.status, 409);
-    assert.equal(wrong.body.code, "JOB_MISMATCH");
-
-    // Matching jobId must cancel the reservation (200 cancelled, NOT NO_ACTIVE_DEPLOY)
-    const cancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
-      headers: LOCAL,
-      body: { jobId: lockInfo.jobId },
-    });
-    assert.equal(cancel.status, 200);
-    assert.equal(cancel.body.job.jobId, lockInfo.jobId);
-    assert.equal(cancel.body.job.phase, "cancelled");
-    assert.equal(cancel.body.job.code, "CANCELLED");
-
-    // Second cancel on the already-cancelled reservation returns 409 NO_ACTIVE_DEPLOY
-    const again = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
-      headers: LOCAL,
-      body: { jobId: lockInfo.jobId },
-    });
-    assert.equal(again.status, 409);
-    assert.equal(again.body.code, "NO_ACTIVE_DEPLOY");
-  } finally {
-    releaseList();
-  }
-  // Release listDevices -> startDeploy aborts cleanly with no build/install/launch/state file and releases lock
-  const startRes = await startP;
-  assert.equal(startRes.body.code, "CANCELLED");
-  assert.equal(buildCalls, 0);
-  assert.equal(installCalls, 0);
-  assert.equal(shellCalls, 0);
-  assert.equal(existsSync(lockPath), false, "cancelled reservation must release device lock");
-  const stateDir = deployStateDir("repo-3687-reserve-cancel", home);
-  const jobFiles = existsSync(stateDir) ? readdirSync(stateDir).filter((f) => f.endsWith(".json")) : [];
-  assert.equal(jobFiles.length, 0, "cancelled reservation must not persist an incomplete job file");
-
-  // Next deploy succeeds cleanly
-  const next = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
-  assert.equal(next.status, 202);
-  assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
-  assert.equal(buildCalls, 1);
 });

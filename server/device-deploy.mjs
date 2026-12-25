@@ -1099,9 +1099,6 @@ export function createDeviceDeployManager({
       jobId,
       deviceKey: null,
       reserving: true,
-      ref,
-      target: target ?? null,
-      startedAt: nowIso(),
       rec: null,
       abortController: ac,
       cancelRequested: false,
@@ -1585,36 +1582,13 @@ export function createDeviceDeployManager({
       throw new DeployError("BAD_JOB_ID", "cancel requires a valid jobId", { status: 400 });
     }
     const live = activeByDevice.get(deviceId);
-    if (live?.reserving && !live.terminal) {
-      // Synchronous check-and-set: verify expectedJobId before cancelling the in-flight reservation.
-      if (live.jobId !== expectedJobId) {
+    if (!live || live.reserving || live.terminal) {
+      if (live?.reserving && live.jobId !== expectedJobId) {
         throw new DeployError("JOB_MISMATCH", "a newer deploy is starting for this device and was not cancelled", {
           status: 409,
           job: null,
         });
       }
-      live.cancelRequested = true;
-      live.terminal = true;
-      live.abortController.abort("cancelled");
-      const finishedAt = nowIso();
-      return publicView({
-        jobId: live.jobId,
-        deviceId,
-        project: projectName,
-        ref: live.ref,
-        slug: null,
-        sha: null,
-        target: live.target,
-        phase: "cancelled",
-        reusedApk: false,
-        startedAt: live.startedAt,
-        updatedAt: finishedAt,
-        finishedAt,
-        code: "CANCELLED",
-        error: "deploy cancelled",
-      }, { deviceId });
-    }
-    if (!live || live.terminal) {
       const deviceKey = resolveDeviceKey(deviceId, host);
       const peer = getPeerLockState(deviceKey);
       if (peer) {
