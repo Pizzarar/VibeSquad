@@ -34,7 +34,7 @@ export function getAuthStatus(rootDir?: string): {
   lanHttpsUrl: string | null;
   lanCaUrl: string | null;
   lanDesktopInstallerUrl: string | null;
-  meshnetHttpsUrl: string;
+  meshnetHttpsUrl: string | null;
   caHttpUrl: string | null;
   desktopSetupHttpUrl: string | null;
 };

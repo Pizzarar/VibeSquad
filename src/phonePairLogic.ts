@@ -144,14 +144,15 @@ export function phonePairLinkAndQr(pair: PairLinkFields | null | undefined): { l
   };
 }
 
-export type LanCertAction = "turn-on-meshnet" | "restart" | "unverified";
+export type LanCertAction = "turn-on-meshnet" | "restart" | "ca-key-problem" | "unverified";
 export type LanCertNoticeSurface = "modal" | "phone";
 
 /**
  * Plain-language notice when Home Wi-Fi isn't covered by the PC's current certificate (no "certificate phones trust" jargon).
  * Chooses wording by surface ("modal" vs "phone") from the server's structured `lanCertAction` state — never by string-replacing
- * sentences. Never advises a restart unless `lanCertAction === "restart"` (which the server sends ONLY when stored `ca.ip === ""`)
- * or a legacy modal-only server explicitly supplied `lanCertNextStep`.
+ * sentences. Never advises a restart unless `lanCertAction === "restart"` (which the server sends ONLY when the stored CA is
+ * LAN-only with empty `ca.ip` and `ca.host`, not ambiguous, `ca.key` is healthy and matches `ca.crt`, and the live home Wi-Fi
+ * address changed) or a legacy modal-only server explicitly supplied `lanCertNextStep`.
  */
 export function formatLanCertNotice({
   lanCertAction,
@@ -171,7 +172,7 @@ export function formatLanCertNotice({
   retryLabel?: string;
 }): string {
   const action =
-    lanCertAction === "turn-on-meshnet" || lanCertAction === "restart" || lanCertAction === "unverified"
+    lanCertAction === "turn-on-meshnet" || lanCertAction === "restart" || lanCertAction === "ca-key-problem" || lanCertAction === "unverified"
       ? lanCertAction
       : null;
   const step = (lanCertNextStep ?? "").trim();
@@ -203,6 +204,17 @@ export function formatLanCertNotice({
     return surface === "phone"
       ? `On your PC: restart VibeSquad, then tap ${btn} here. Phones you paired over home Wi-Fi will need to pair again.`
       : "Restart VibeSquad on this PC, then reopen this window. Phones you paired over home Wi-Fi will need to pair again.";
+  }
+
+  if (action === "ca-key-problem") {
+    if (hasRelay) {
+      return surface === "phone"
+        ? "Home Wi-Fi pairing isn't available right now. On your PC: restore ca.key from a backup, or run `vs tls renew` (phones will need to pair again). Use the relay link below for now."
+        : "Home Wi-Fi pairing isn't available right now. Restore ca.key from a backup, or run `vs tls renew` on this PC (phones will need to pair again). Use the relay link below for now.";
+    }
+    return surface === "phone"
+      ? "Home Wi-Fi pairing isn't available right now. On your PC: restore ca.key from a backup, or run `vs tls renew` (phones will need to pair again)."
+      : "Home Wi-Fi pairing isn't available right now. Restore ca.key from a backup, or run `vs tls renew` on this PC (phones will need to pair again).";
   }
 
   if (action === "unverified") {

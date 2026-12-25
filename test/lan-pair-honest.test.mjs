@@ -3,7 +3,7 @@
 // Uses RFC 5737 / RFC 6598 documentation addresses only.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -506,8 +506,10 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
       assert.doesNotMatch(r.body.lanCertNextStep, /restart/i, `ca=${JSON.stringify(badCa)} must never advise restart`);
     }
 
-    // Case C: Stored LAN-only CA (explicit ca.ip === "") -> ONLY case that advises restart + re-pair.
+    // Case C: Stored LAN-only CA (explicit ca.ip === "" and ca.host === "") -> ONLY case that advises restart + re-pair.
+    // Clear the previous Meshnet CA first: with 3775 merged, ensureTls() keeps a Meshnet CA even when Meshnet is down.
     auth.resetTlsCacheForTest();
+    rmSync(join(home, "tls"), { recursive: true, force: true });
     auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_OLD });
     setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_NEW });
     const lanOnly = await callPairStart();
@@ -636,7 +638,7 @@ describe("round-4 checks: L2 read-only hint, L3 shared formatter, L4 stale clear
 
   test("L3 + UX M1/m1/m2/m3: single shared formatLanCertNotice over all combinations", () => {
     assert.equal(modalFormatLanCertNotice, formatLanCertNotice, "PairDeviceModal and PhonePairSheet share one formatter");
-    const actions = ["turn-on-meshnet", "restart", "unverified", null];
+    const actions = ["turn-on-meshnet", "restart", "ca-key-problem", "unverified", null];
     const bools = [false, true];
     const surfaces = ["modal", "phone"];
     for (const lanCertAction of actions) {
@@ -662,10 +664,15 @@ describe("round-4 checks: L2 read-only hint, L3 shared formatter, L4 stale clear
             } else {
               assert.doesNotMatch(msg, /restart/i, `never advise restart for ${lanCertAction}/${hasMeshnet}/${hasRelay}/${surface}`);
             }
+            if (lanCertAction === "ca-key-problem" && !hasMeshnet) {
+              assert.match(msg, /ca\.key/i, "ca-key-problem mentions ca.key");
+              assert.match(msg, /vs tls renew/i, "ca-key-problem mentions vs tls renew");
+              assert.match(msg, /pair again/i, "ca-key-problem warns phones must pair again");
+            }
             if (surface === "phone") {
               assert.doesNotMatch(msg, /\bthis PC\b/i, "phone wording must not say 'this PC'");
               assert.doesNotMatch(msg, /open this window|reopen this window/i, "phone wording must not reference a window");
-              if (!hasMeshnet && !hasRelay) {
+              if (!hasMeshnet && !hasRelay && lanCertAction !== "ca-key-problem") {
                 assert.ok(msg.includes(`tap ${retryLabel} here`) || msg.includes(`Tap ${retryLabel} here`), `phone uses real retryLabel '${retryLabel}': ${msg}`);
               }
             }
@@ -892,5 +899,291 @@ describe("update.json, late /devices ordering, unavailable buttons, and phone sh
       /restart/i,
       "missing lanCertNextStep must never advise restart",
     );
+  });
+});
+
+describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/ambiguous meta, TLS refusal", () => {
+  const skipChmod = process.platform === "win32" || process.getuid?.() === 0;
+  const PUB_B64 = Buffer.alloc(32, 0x44).toString("base64");
+  const HOST_ID = "c29tZS1yZWxheS1ob3N0LWlkLTEyMzQ1Ng";
+  const enableRelay = () => {
+    auth.setRelayStatusProvider(() => ({
+      endpoint: "wss://relay.example/ws",
+      hostId: HOST_ID,
+      pub: PUB_B64,
+      running: true,
+      connected: true,
+    }));
+  };
+
+  test("point 1: damaged, missing, or mismatched ca.key on LAN-only CA + changed LAN IP gives no restart advice", async () => {
+    const keyPath = join(home, "tls", "ca.key");
+    const crtPath = join(home, "tls", "ca.crt");
+
+    for (const mode of ["damaged", "missing", "mismatch"]) {
+      auth.resetTlsCacheForTest();
+      rmSync(join(home, "tls"), { recursive: true, force: true });
+      auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_OLD });
+      const caBefore = readFileSync(crtPath);
+      if (mode === "damaged") {
+        writeFileSync(keyPath, "not a private key");
+      } else if (mode === "missing") {
+        rmSync(keyPath, { force: true });
+      } else {
+        const otherDir = mkdtempSync(join(tmpdir(), "vs-other-ca-"));
+        try {
+          auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", join(otherDir, "ca.key")]);
+          writeFileSync(keyPath, readFileSync(join(otherDir, "ca.key")));
+        } finally {
+          rmSync(otherDir, { recursive: true, force: true });
+        }
+      }
+      setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_NEW });
+      auth.resetTlsCacheForTest();
+
+      const { status, body } = await callPairStart();
+      assert.equal(status, 503, `mode=${mode}`);
+      assert.equal(body.lanCertCovered, false, `mode=${mode}`);
+      assert.equal(body.lanCertAction, "ca-key-problem", `mode=${mode}`);
+      assert.doesNotMatch(body.lanCertNextStep ?? "", /restart/i, `mode=${mode} must not advise restart`);
+      assert.match(body.lanCertNextStep ?? "", /ca\.key/i, `mode=${mode} must mention ca.key`);
+      assert.match(body.lanCertNextStep ?? "", /backup/i, `mode=${mode} must mention backup`);
+      assert.match(body.lanCertNextStep ?? "", /vs tls renew/i, `mode=${mode} must mention vs tls renew`);
+      assert.match(body.lanCertNextStep ?? "", /pair again/i, `mode=${mode} must warn phones must pair again`);
+      assert.ok(!JSON.stringify(body).includes(home), `mode=${mode} must not leak home path`);
+      assert.ok(readFileSync(crtPath).equals(caBefore), `mode=${mode} must keep ca.crt untouched`);
+
+      const dev = callDevices().body;
+      assert.equal(dev.lanCertAction, "ca-key-problem", `devices mode=${mode}`);
+      assert.doesNotMatch(dev.lanCertNextStep ?? "", /restart/i, `devices mode=${mode} must not advise restart`);
+
+      const html = renderModal({
+        code: "123456",
+        pairUrl: null,
+        pairIpUrl: null,
+        meshnetHost: "",
+        meshnetIp: "",
+        lanIp: LAN_NEW,
+        lanCertCovered: false,
+        lanCertAction: body.lanCertAction,
+        lanCertNextStep: body.lanCertNextStep,
+        caHttpUrl: null,
+        caFingerprint: { full: "aa".repeat(32), short: "aaaa:aaaa" },
+        expiresAt: Date.now() + 300_000,
+        qrSvg: null,
+        qrSvgIp: null,
+      });
+      assert.doesNotMatch(html, /restart/i, `modal mode=${mode} must not advise restart`);
+      assert.match(html, /vs tls renew/i, `modal mode=${mode} must mention vs tls renew`);
+    }
+  });
+
+  test("point 1: unreadable ca.key on LAN-only CA + changed LAN IP gives no restart advice", { skip: skipChmod }, async () => {
+    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_OLD });
+    setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_NEW });
+    const keyPath = join(home, "tls", "ca.key");
+    chmodSync(keyPath, 0o000);
+    try {
+      auth.resetTlsCacheForTest();
+      const { status, body } = await callPairStart();
+      assert.equal(status, 503);
+      assert.equal(body.lanCertAction, "ca-key-problem");
+      assert.doesNotMatch(body.lanCertNextStep ?? "", /restart/i);
+      assert.match(body.lanCertNextStep ?? "", /restore ca\.key from a backup/i);
+      assert.match(body.lanCertNextStep ?? "", /vs tls renew/i);
+      assert.ok(!JSON.stringify(body).includes(home), "must not leak home path");
+    } finally {
+      chmodSync(keyPath, 0o600);
+    }
+  });
+
+  test("point 1: healthy key + LAN-only CA + different IP still advises restart; same IP does not", async () => {
+    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_OLD });
+    setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_NEW });
+    const diffIp = await callPairStart();
+    assert.equal(diffIp.status, 503);
+    assert.equal(diffIp.body.lanCertAction, "restart");
+    assert.match(diffIp.body.lanCertNextStep, /Restart VibeSquad on this PC/);
+
+    // Same live LAN IP as stored meta.ca.lanIp (e.g. served leaf lacks SAN): ensureTls keeps the CA, so do not promise restart/re-pair.
+    auth.resetTlsCacheForTest();
+    rmSync(join(home, "tls"), { recursive: true, force: true });
+    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_OLD });
+    writeFileSync(join(home, "tls", "meta.json"), JSON.stringify({
+      ca: { host: "", ip: "", lanIp: LAN_NEW, v: 4 },
+      leaf: { host: "", ip: "", lanIp: LAN_OLD },
+    }));
+    setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_NEW });
+    const sameIp = callDevices();
+    assert.equal(sameIp.status, 200);
+    assert.equal(sameIp.body.lanCertCovered, false);
+    assert.equal(sameIp.body.lanCertAction, "unverified");
+    assert.doesNotMatch(sameIp.body.lanCertNextStep ?? "", /restart/i);
+  });
+
+  test("point 1: host-only CA (ca.host set, empty ca.ip) is treated as Meshnet; ambiguous/older/invalid meta is unverified", async () => {
+    auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_OLD });
+    const metaPath = join(home, "tls", "meta.json");
+    setNetEnv({ meshnetIp: "", meshnetHost: "", lanIp: LAN_NEW });
+
+    // Host-only CA (empty ca.ip, valid ca.host) -> 3775 keeps it as Meshnet, so NEVER advise restart.
+    writeFileSync(metaPath, JSON.stringify({
+      ca: { host: MESH_HOST, ip: "", lanIp: LAN_OLD, v: 4 },
+      leaf: { host: MESH_HOST, ip: "", lanIp: LAN_OLD },
+    }));
+    const hostOnly = await callPairStart();
+    assert.equal(hostOnly.status, 503);
+    assert.equal(hostOnly.body.lanCertAction, "turn-on-meshnet");
+    assert.doesNotMatch(hostOnly.body.lanCertNextStep ?? "", /restart/i);
+
+    // Ambiguous rebuilt meta -> unverified (never restart, never turn-on-meshnet).
+    for (const ambig of [
+      { host: "", ip: "", lanIp: LAN_OLD, v: 4, ambiguous: true },
+      { host: MESH_HOST, ip: "", lanIp: LAN_OLD, v: 4, ambiguous: true },
+      { host: "", ip: "", lanIp: LAN_OLD, v: 3 },
+      { host: "bad host!", ip: "", lanIp: LAN_OLD, v: 4 },
+    ]) {
+      writeFileSync(metaPath, JSON.stringify({ ca: ambig, leaf: { host: "", ip: "", lanIp: LAN_OLD } }));
+      const r = await callPairStart();
+      assert.equal(r.status, 503, JSON.stringify(ambig));
+      assert.equal(r.body.lanCertAction, "unverified", JSON.stringify(ambig));
+      assert.doesNotMatch(r.body.lanCertNextStep ?? "", /restart/i, JSON.stringify(ambig));
+    }
+  });
+
+  test("points 2 & 3: TLS refusal in pair/start and getAuthStatus gives plain answer, no path, no https link, relay still works", async () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_OLD });
+    // Break both ca.key and server.crt so ensureTls()/getTls() throws 3775's plain refusal.
+    writeFileSync(join(home, "tls", "ca.key"), "damaged key");
+    rmSync(join(home, "tls", "server.crt"), { force: true });
+    setNetEnv({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_OLD });
+    auth.resetTlsCacheForTest();
+
+    // No relay: pair/start returns 503 with plain actionable message and no path or key details.
+    const noRelay = await callPairStart();
+    assert.equal(noRelay.status, 503);
+    assert.equal(noRelay.body.lanCertCovered, false);
+    assert.equal(noRelay.body.lanCertAction, "ca-key-problem");
+    assert.match(noRelay.body.error, /restore ca\.key from a backup/i);
+    assert.match(noRelay.body.error, /vs tls renew/i);
+    assert.match(noRelay.body.error, /pair again/i);
+    assert.doesNotMatch(noRelay.body.error, /restart/i);
+    const noRelayStr = JSON.stringify(noRelay.body);
+    assert.ok(!noRelayStr.includes(home), "503 body must not leak file path");
+    assert.doesNotMatch(noRelayStr, /EACCES|ENOENT|openssl|damaged key|server\.crt/i, "503 body must not leak internal key/error details");
+    assert.equal("code" in noRelay.body, false);
+    assert.equal("pairUrl" in noRelay.body, false);
+    assert.equal("lanPairUrl" in noRelay.body, false);
+
+    // Non-owner scope must not get owner-only lanCertAction / lanCertNextStep / vs tls renew.
+    const nonOwner = await callPairStart(async () => ({ role: "bug-tester", allowedTeams: ["alpha"] }));
+    assert.equal(nonOwner.status, 503);
+    assert.equal("lanCertAction" in nonOwner.body, false);
+    assert.equal("lanCertNextStep" in nonOwner.body, false);
+    assert.doesNotMatch(nonOwner.body.error, /ca\.key|vs tls renew/i);
+    assert.ok(!JSON.stringify(nonOwner.body).includes(home));
+
+    // getAuthStatus after TLS refusal must not offer any home Wi-Fi or Meshnet https links.
+    const status = auth.getAuthStatus();
+    assert.equal(status.ok, true);
+    assert.equal(status.lanCertCovered, false);
+    assert.equal(status.lanHttpsUrl, null);
+    assert.equal(status.lanCaUrl, null);
+    assert.equal(status.lanDesktopInstallerUrl, null);
+    assert.equal(status.meshnetHttpsUrl, null);
+    assert.equal(status.caHttpUrl, null);
+    assert.equal(status.desktopSetupHttpUrl, null);
+    assert.ok(!JSON.stringify(status).includes(home));
+    assert.ok(status.caFingerprint?.full, "readable ca.crt still reports fingerprint");
+
+    // handleDevices after TLS refusal must not offer any direct https links either.
+    const dev = callDevices();
+    assert.equal(dev.status, 200);
+    assert.equal(dev.body.lanCertCovered, false);
+    assert.equal(dev.body.meshnetIp, null);
+    assert.equal(dev.body.meshnetHost, "");
+    assert.equal(dev.body.lanHttpsUrl, null);
+    assert.equal(dev.body.lanCaUrl, null);
+    assert.equal(dev.body.lanDesktopInstallerUrl, null);
+    assert.equal(dev.body.lanAndroidApkUrl, null);
+    assert.equal(dev.body.caHttpUrl, null);
+    assert.equal(dev.body.desktopSetupHttpUrl, null);
+    assert.equal(dev.body.androidApkHttpUrl, null);
+    assert.equal(dev.body.lanCertAction, "ca-key-problem");
+    assert.ok(!JSON.stringify(dev.body).includes(home));
+
+    // With relay running: pair/start returns 200 with relay offer, no direct https links, no meshnetIp/Host.
+    enableRelay();
+    const withRelay = await callPairStart();
+    assert.equal(withRelay.status, 200);
+    assert.ok(withRelay.body.relay?.link?.startsWith("vibesquad://pair#"));
+    assert.ok(withRelay.body.relay?.browserLink?.startsWith("https://relay.example/pair#"));
+    assert.match(withRelay.body.relay?.qrSvg ?? "", /<svg/);
+    assert.equal(withRelay.body.lanCertCovered, false);
+    assert.equal(withRelay.body.meshnetIp, null);
+    assert.equal(withRelay.body.meshnetHost, "");
+    assert.equal(withRelay.body.lanCertAction, "ca-key-problem");
+    assert.match(withRelay.body.lanCertNextStep ?? "", /relay link below/i);
+    assert.doesNotMatch(withRelay.body.lanCertNextStep ?? "", /restart/i);
+    for (const k of [
+      "pairUrl",
+      "pairIpUrl",
+      "qrSvg",
+      "qrSvgIp",
+      "lanPairUrl",
+      "lanQrSvg",
+      "lanHttpsUrl",
+      "lanCaUrl",
+      "lanDesktopInstallerUrl",
+      "lanAndroidApkUrl",
+      "caHttpUrl",
+      "desktopSetupHttpUrl",
+      "androidApkHttpUrl",
+    ]) {
+      assert.equal(withRelay.body[k], null, `${k} must be null after TLS refusal`);
+    }
+    assert.ok(!JSON.stringify(withRelay.body).includes(home), "relay response must not leak path");
+  });
+
+  test("point 2: unreadable ca.crt guards caFingerprint() in pair/start, devices, and getAuthStatus without leaking paths", { skip: skipChmod }, async () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_OLD });
+    setNetEnv({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_OLD });
+    const crtPath = join(home, "tls", "ca.crt");
+    chmodSync(crtPath, 0o000);
+    try {
+      auth.resetTlsCacheForTest();
+      enableRelay();
+      const origWarn = console.warn;
+      console.warn = () => {};
+      let ps;
+      let dev;
+      let st;
+      try {
+        ps = await callPairStart();
+        dev = callDevices();
+        st = auth.getAuthStatus();
+      } finally {
+        console.warn = origWarn;
+      }
+      assert.equal(ps.status, 200);
+      assert.deepEqual(ps.body.caFingerprint, { full: null, short: null });
+      assert.ok(ps.body.relay?.link?.startsWith("vibesquad://pair#"));
+      assert.equal(ps.body.pairUrl, null);
+      assert.equal(ps.body.lanCertAction, "unverified");
+      assert.ok(!JSON.stringify(ps.body).includes(home));
+
+      assert.equal(dev.status, 200);
+      assert.deepEqual(dev.body.caFingerprint, { full: null, short: null });
+      assert.equal(dev.body.caHttpUrl, null);
+      assert.ok(!JSON.stringify(dev.body).includes(home));
+
+      assert.equal(st.ok, true);
+      assert.deepEqual(st.caFingerprint, { full: null, short: null });
+      assert.equal(st.meshnetHttpsUrl, null);
+      assert.equal(st.lanHttpsUrl, null);
+      assert.ok(!JSON.stringify(st).includes(home));
+    } finally {
+      chmodSync(crtPath, 0o600);
+    }
   });
 });
