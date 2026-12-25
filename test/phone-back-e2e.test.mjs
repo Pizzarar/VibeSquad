@@ -1495,3 +1495,60 @@ test("phone Back L1/L4: overlay pop preserves utility tab and synthetic popstate
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
+
+test("phone Back over Try viewer preserves pending verdict and note state", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errors } = await openPhone("?demo=&riff=1&team=vibesquad", {
+    setupRoutes: async (p) => {
+      await p.route("**/__vibesquad/return*", (r) => r.fulfill({
+        json: {
+          since: "2026-12-25T00:00:00.000Z",
+          generatedAt: "2026-12-25T21:00:00.000Z",
+          studioBudget: null,
+          projects: [
+            {
+              projectId: "vibesquad",
+              name: "VibeSquad",
+              playable: [{ kind: "storybook", label: "Demo Build", href: "https://example.com/demo" }],
+              changes: [],
+              decisions: { openCount: 0, recentCount: 0 },
+              status: { posture: "push", asleep: false, held: false, blockedCount: 0, budgetTracked: false, budget: "untracked", stoppedAtBudget: null },
+            },
+          ],
+        },
+      }));
+    },
+  });
+  try {
+    const tryTab = page.locator('.shell-v2-phone-tabs [role="tab"]', { hasText: "Try" });
+    await tryTab.tap();
+    const openBtn = page.locator('[data-testid="phone-try-card"] [data-try-open]').first();
+    await openBtn.waitFor();
+    await openBtn.tap();
+
+    const viewer = page.getByTestId("phone-try-viewer");
+    await viewer.waitFor();
+    await viewer.getByRole("button", { name: "Send it back" }).tap();
+    const noteInput = viewer.locator(".phone-try-note-input");
+    await noteInput.fill("Needs a bigger button");
+
+    // Open ⋯ menu over the Try viewer, then Back to close only the menu.
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    await page.goBack();
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers && Boolean(history.state?.phoneTryViewer));
+
+    assert.equal(await viewer.count(), 1, "Try viewer remains open");
+    assert.equal(await noteInput.inputValue(), "Needs a bigger button", "pending send-back note survives overlay Back");
+
+    // Next Back closes the Try viewer and clears pending/note; final Back exits cleanly.
+    await page.goBack();
+    await viewer.waitFor({ state: "detached" });
+    assert.equal(await page.locator('[data-testid="phone-try-card"] .phone-try-note-input').count(), 0, "viewer Back clears pending/note");
+    await page.goBack();
+    await page.waitForURL("about:blank");
+    assert.equal(page.url(), "about:blank", "no dead Back left after Try viewer");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
