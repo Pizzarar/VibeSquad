@@ -326,17 +326,27 @@ test("Shell v2 Open lane opens a registered feature lane with id 'desk' instead 
   });
 });
 
-// Phone widths (600px and under) mount the phone cockpit, not the desktop shell. Shell v2 does not draw there
-// (the phone layout is U6), and a stored vs.shell=v2 must not break it or send a scheduler request.
+// Phone widths (600px and under) mount the phone cockpit, not the desktop Shell v2 chrome. With vs.shell=v2,
+// phone Home renders whatever vs.skin is set and reads /__vibesquad/scheduler/status for its liveness gate
+// (Hub73 ruling; replaces the old U3/U6 zero-request premise). Leaving Home for Chat must stop polling.
 for (const theme of ["dark", "light"]) {
-  test(`Shell v2 stays out of the phone cockpit at 390x844-${theme}`, { skip }, async t => {
+  test(`Desktop Shell v2 stays out of the phone cockpit at 390x844-${theme}, and scheduler polling stops when leaving Home`, { skip }, async t => {
     mkdirSync(screenshots, { recursive: true });
     await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       let schedulerRequests = 0;
+      const schedulerCalls = [];
+      let resolveFirstScheduler;
+      const firstScheduler = new Promise(resolve => { resolveFirstScheduler = resolve; });
       const { page } = await openPage({
         routeHandlers: [
           ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
-          ["**/__vibesquad/scheduler/**", route => { schedulerRequests += 1; return route.fulfill({ json: { ok: true, ...fixture(), events: [], pending: {} } }); }],
+          ["**/__vibesquad/scheduler/**", async route => {
+            const request = route.request();
+            schedulerRequests += 1;
+            schedulerCalls.push(`${request.method()} ${new URL(request.url()).pathname}`);
+            await route.fulfill({ json: { ok: true, ...fixture(), events: [], pending: {} } });
+            resolveFirstScheduler();
+          }],
         ],
         url: baseUrl + "/?demo=1&riff=1",
         contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: theme },
@@ -344,12 +354,37 @@ for (const theme of ["dark", "light"]) {
         defaultTimeout: 8_000,
       });
       await page.locator(".phone-cockpit").first().waitFor();
+      await page.getByTestId("phone-home").waitFor({ state: "visible" });
       assert.equal(await page.getByTestId("shell-v2-frame").count(), 0);
+      assert.equal(await page.getByTestId("boring-app").count(), 0);
       assert.equal(await page.getByTestId("boring-station-bar").count(), 0);
       assert.equal(await page.getByTestId("boring-spend-pill").count(), 0);
+      assert.equal(await page.getByTestId("shell-v2-build-timeline").count(), 0);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-      assert.equal(schedulerRequests, 0);
+      let firstTimer;
+      try {
+        await Promise.race([
+          firstScheduler,
+          new Promise((_, reject) => {
+            firstTimer = setTimeout(() => reject(new Error("expected phone Home scheduler request within 8s")), 8_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(firstTimer);
+      }
+      assert.equal(await page.getByTestId("phone-home").isVisible(), true);
+      assert.ok(schedulerRequests >= 1, `expected >= 1 scheduler request on phone Home, got ${schedulerRequests}`);
+      assert.deepEqual([...new Set(schedulerCalls)], ["GET /__vibesquad/scheduler/status"]);
       await page.screenshot({ path: join(screenshots, `phone-cockpit-390x844-${theme}.png`), animations: "disabled" });
+
+      // Leaving Home for Chat must stop phone Home's scheduler poll (useSchedulerStatus polls every 30_000ms).
+      await page.locator("#shell-v2-phone-tab-chat").click();
+      await page.getByTestId("phone-home").waitFor({ state: "detached" });
+      assert.equal(await page.locator('#shell-v2-phone-tab-chat[aria-selected="true"]').count(), 1);
+      schedulerRequests = 0;
+      schedulerCalls.length = 0;
+      await page.waitForTimeout(32_000);
+      assert.equal(schedulerRequests, 0, `expected 0 scheduler requests after leaving Home, got ${JSON.stringify(schedulerCalls)}`);
     });
   });
 }
