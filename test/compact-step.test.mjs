@@ -558,19 +558,20 @@ test("K2a C2: a queued /compact that never starts -> timeout reason=queue (bound
   assert.match(lines[0], /outcome=timeout .* reason=queue attempts=1 -> falling through to handoff$/);
 });
 
-test("K2a cleanup: a merged (C3 coalesced) or steered (C1/C4) landing ends without a boundary -> failed reason=no-boundary, one send, no late wait", async () => {
+test("K2a cleanup: a merged (C3 coalesced) or steered (C1/C4) landing waits up to the turn deadline -> failed reason=no-boundary, one send", async () => {
   for (const [label, events] of [["merged", () => [ev("status", { status: "idle" }), ev("input", { text: "New team log event\n\n/compact x" }), ev("status", { status: "running" })]], ["steered", STEERED_LOG]]) {
     const a = K(`rn-nb-${label}`);
-    // Pre-cleanup: a steered one waited for this late boundary, a merged one was re-sent alone once idle (up to 3 sends).
-    const { c, sends, lines } = scripted(a, { onSend: (_n, later) => { later(10, ENDED); later(300, COMPACTED); return { ok: true, queued: false }; }, events });
+    // timeoutMs is 150ms; the late boundary at 300ms falls outside the bound, so the wait fails closed at ~150ms.
+    const { c, sends, lines } = scripted(a, { onSend: (_n, later) => { later(10, ENDED); later(300, COMPACTED); return { ok: true, queued: false }; }, events, opts: { timeoutMs: 150 } });
     const t0 = Date.now();
     const res = await c.run(a, { focus: "x", cap: 200_000 });
+    const elapsed = Date.now() - t0;
     assert.equal(res.outcome, "failed", label);
     assert.equal(res.reason, "no-boundary", label);
     assert.equal(res.attempts, 1, label);
     assert.equal(res.retries, undefined, label);
     assert.equal(sends.length, 1, label);
-    assert.ok(Date.now() - t0 < 200, `${label}: fell through at the turn end: ${Date.now() - t0}ms`);
+    assert.ok(elapsed >= 130 && elapsed < 260, `${label}: waited up to the 150ms bound before failing closed: ${elapsed}ms`);
     assert.match(lines[0], /outcome=failed .* reason=no-boundary attempts=1 -> falling through to handoff$/, label);
     assert.equal((await c.run(a, { focus: "x" })).reason, "already-compacted", label); // one run per crossing
     assert.equal(sends.length, 1, label);
@@ -893,4 +894,56 @@ test("hard cap reached during the extra wait after a no-boundary turn_ended stop
   assert.equal(res.uncounted, undefined);
   assert.equal(sends.length, 1);
   assert.ok(elapsed < 150, `hard-cap poll should stop before the 300ms bound, got ${elapsed}ms`);
+});
+
+test("M1: a foreign turn failing or cancelled during the wait after a no-boundary turn_ended does not abort compaction", async () => {
+  for (const kind of ["failed", "cancelled"]) {
+    const a = K(`rn-foreign-${kind}`);
+    const { c, sends, lines } = scripted(a, {
+      onSend: (_n, later) => {
+        later(10, ENDED);
+        later(20, STARTED);
+        later(35, { kind: "turn_ended", outcome: { kind } });
+        setTimeout(() => { a.usedTokens = 10_820; }, 55);
+        later(60, COMPACTED);
+        later(65, ENDED);
+        return { ok: true, queued: false };
+      },
+      events: () => [
+        ev("input", { text: "/compact keep the plan" }),
+        ev("compacted", { before: 150_000, after: 10_820 }),
+        ev("usage", { contextTokens: 10_820, inputTokens: 10_820, outputTokens: 0 }),
+        ev("turn_done", { costUsd: 1.0 }),
+      ],
+      opts: { timeoutMs: 250 },
+    });
+    const res = await c.run(a, { focus: "keep the plan", cap: 150_000, kind: "lead", armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    assert.equal(res.outcome, "ok", `${kind}: ${lines.join("\n")}`);
+    assert.equal(res.after, 10_820, kind);
+    assert.equal(res.attempts, 1, kind);
+    assert.equal(sends.length, 1, kind);
+  }
+});
+
+test("direct /compact whose own turn fails or is cancelled (after its own turn_started) still fails promptly as turn-failed", async () => {
+  for (const kind of ["failed", "cancelled"]) {
+    const a = K(`rn-direct-${kind}`);
+    const { c, sends } = scripted(a, {
+      onSend: (_n, later) => {
+        later(5, STARTED);
+        later(15, { kind: "turn_ended", outcome: { kind } });
+        later(200, COMPACTED);
+        return { ok: true, queued: false };
+      },
+      events: DIRECT_LOG,
+      opts: { timeoutMs: 300 },
+    });
+    const t0 = Date.now();
+    const res = await c.run(a, { focus: "x", cap: 200_000 });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.outcome, "failed", kind);
+    assert.equal(res.reason, "turn-failed", kind);
+    assert.equal(sends.length, 1, kind);
+    assert.ok(elapsed < 120, `${kind}: should fail promptly without waiting for timeoutMs, got ${elapsed}ms`);
+  }
 });
