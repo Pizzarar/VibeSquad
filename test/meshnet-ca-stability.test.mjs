@@ -9,7 +9,7 @@ import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>`
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
@@ -151,7 +151,7 @@ describe("Meshnet host: a LAN-IP change never rotates the pinned CA", () => {
     }
   });
 
-  test("a Meshnet-IP change keeps the CA and warns; a missing ca.key still rotates the CA", () => {
+  test("a Meshnet-IP change keeps the CA and warns; a missing ca.key also keeps the CA while the leaf is valid", () => {
     auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_A });
     const ca0 = caBytes();
     const fp0 = caSha256();
@@ -175,10 +175,17 @@ describe("Meshnet host: a LAN-IP change never rotates the pinned CA", () => {
     assert.equal(opensslVerify().status, 0);
 
     rmSync(tls("ca.key"));
-    auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: "", lanIp: LAN_B });
-    assert.notEqual(caSha256(), fp0, "a missing ca.key rotates");
-    assertExactSlash32([MESH_IP_B, LAN_B]);
-    assert.match(leafSan(), new RegExp(`IP Address:${esc(LAN_B)}`), "a fresh CA permits and the leaf carries the current LAN IP");
+    const keyWarns = [];
+    console.warn = (...a) => keyWarns.push(a.join(" "));
+    try {
+      auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: "", lanIp: LAN_B });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(caSha256(), fp0, "a missing ca.key keeps the pinned CA when the leaf is valid");
+    assert.ok(readFileSync(tls("server.crt")).equals(leaf0), "leaf unchanged when ca.key is missing");
+    assert.equal(keyWarns.filter((w) => /certificate replaced/i.test(w)).length, 0, "no replacement line");
+    assert.equal(keyWarns.filter((w) => /ca\.key/i.test(w) && /vs tls renew/i.test(w)).length, 1, "one warning naming vs tls renew");
     assert.equal(opensslVerify().status, 0);
   });
 });
@@ -1213,20 +1220,29 @@ describe("idea-3775 round 3: partial backup overlay, keep good live CA, staged l
     const wideLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
     assertOnePlainLine(wideLines, "wide limits", /address limits were too wide/i);
 
-    // Missing ca.key beside existing ca.crt -> 1 line
+    // Missing ca.key beside valid ca.crt + valid leaf -> kept, 0 replacement lines
+    const fpBeforeKeyLoss = caSha256();
     rmSync(tls("ca.key"));
     const missKeyLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
-    assertOnePlainLine(missKeyLines, "missing ca.key", /private key was missing/i);
+    assert.equal(missKeyLines.length, 0, "missing ca.key beside valid ca.crt+leaf must not replace CA");
+    assert.equal(caSha256(), fpBeforeKeyLoss);
+
+    // Missing ca.crt beside existing (now also removed) ca.key -> 1 line
+    rmSync(tls("ca.crt"));
+    const missBothLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
+    assertOnePlainLine(missBothLines, "missing ca.crt+ca.key", /certificate and key were missing/i);
 
     // Missing ca.crt beside existing ca.key -> 1 line
     rmSync(tls("ca.crt"));
     const missCrtLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
     assertOnePlainLine(missCrtLines, "missing ca.crt", /certificate file was missing/i);
 
-    // Mismatched ca.crt + ca.key -> 1 line
+    // Mismatched ca.crt + ca.key beside valid leaf -> kept, 0 replacement lines
+    const fpBeforeMismatch = caSha256();
     auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", join(d, "ca.key")]);
     const mismatchLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
-    assertOnePlainLine(mismatchLines, "mismatched CA pair", /did not match/i);
+    assert.equal(mismatchLines.length, 0, "mismatched ca.key beside valid ca.crt+leaf must not replace CA");
+    assert.equal(caSha256(), fpBeforeMismatch);
 
     // Unparseable ca.crt -> 1 line
     writeFileSync(tls("ca.crt"), "not a cert");
@@ -1728,6 +1744,411 @@ describe("idea-3775 round 4: unreadable backups, crash-safe replace log, missing
     } finally {
       console.warn = origWarn;
       chmodSync(tls("meta.json"), 0o600);
+    }
+  });
+});
+
+describe("idea-3775 round 7: keep the pinned CA when ca.key is missing or damaged", () => {
+  const AUTH_URL = new URL("../server/auth.mjs", import.meta.url).href;
+  const SWAP_FILES = ["ca.key", "ca.crt", "server.key", "server.crt", "ca.srl", "ca.cnf", "leaf.cnf", "meta.json"];
+  const NO_IFACES_PRELOAD =
+    "data:text/javascript," +
+    encodeURIComponent(
+      'import os from "node:os"; import { syncBuiltinESMExports } from "node:module"; os.networkInterfaces = () => ({ lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, netmask: "255.0.0.0", mac: "00:00:00:00:00:00" }] }); syncBuiltinESMExports();',
+    );
+  const DAMAGED_KEY_FORMS = ["empty", "garbage", "truncated", "missing", "mismatch"];
+
+  function snapshotTlsDir(d = join(home, "tls")) {
+    const out = {};
+    for (const name of readdirSync(d).sort()) {
+      if (name.endsWith(".lock")) continue;
+      out[name] = readFileSync(join(d, name));
+    }
+    return out;
+  }
+
+  function assertSnapshotUnchanged(before, after, label) {
+    assert.deepEqual(Object.keys(after), Object.keys(before), `${label}: file list changed`);
+    for (const name of Object.keys(before)) {
+      assert.ok(after[name].equals(before[name]), `${label}: ${name} changed`);
+    }
+  }
+
+  function damageCaKey(kind) {
+    const p = tls("ca.key");
+    if (kind === "empty") writeFileSync(p, "", { mode: 0o600 });
+    else if (kind === "garbage") writeFileSync(p, "not a private key\n", { mode: 0o600 });
+    else if (kind === "truncated") truncateSync(p, Math.floor(statSync(p).size / 2));
+    else if (kind === "missing") rmSync(p);
+    else if (kind === "mismatch") {
+      const tmp = mkdtempSync(join(home, "other-key-"));
+      try {
+        auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", join(tmp, "k.pem")]);
+        writeFileSync(p, readFileSync(join(tmp, "k.pem")), { mode: 0o600 });
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  }
+
+  function runEnsureChild(cfg, calls = 1, targetHome = home) {
+    const script = [
+      `const auth = await import(${JSON.stringify(AUTH_URL)});`,
+      `auth.setNetInterfacesForTest({ lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, netmask: "255.0.0.0", mac: "00:00:00:00:00:00" }] });`,
+      `const cfg = ${JSON.stringify(cfg)};`,
+      `for (let i = 0; i < ${calls}; i++) auth.ensureTls(cfg);`,
+    ].join("\n");
+    const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, VIBESQUAD_HOME: targetHome },
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 30_000,
+    });
+    return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+  }
+
+  function runVsTls(args, extraEnv = {}) {
+    const env = {
+      ...process.env,
+      VIBESQUAD_HOME: home,
+      VS_AGENT_ID: "",
+      PASEO_AGENT_ID: "",
+      VS_AGENT_TOKEN: "",
+      VIBESQUAD_MESHNET_IP: "",
+      VIBESQUAD_MESHNET_HOST: "",
+      VIBESQUAD_LAN_IP: "",
+      ...extraEnv,
+    };
+    const r = spawnSync(process.execPath, ["--import", NO_IFACES_PRELOAD, VS, ...args], {
+      env,
+      encoding: "utf8",
+      input: "",
+      windowsHide: true,
+      timeout: 30_000,
+    });
+    return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+  }
+
+  for (const kind of DAMAGED_KEY_FORMS) {
+    test(`damaged ca.key (${kind}) with valid leaf keeps all files across two starts, warns once per start, no replacement line`, () => {
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      damageCaKey(kind);
+      const before = snapshotTlsDir();
+      const cfg = { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A };
+
+      // Start 1: two calls in the same process -> exactly 1 warning, no replacement line
+      const r1 = runEnsureChild(cfg, 2);
+      assert.equal(r1.status, 0, `${kind} start 1 failed: ${r1.stderr}`);
+      assertSnapshotUnchanged(before, snapshotTlsDir(), `${kind} after start 1`);
+      const warns1 = r1.stderr.split("\n").filter((l) => /ca\.key/i.test(l) && /vs tls renew/i.test(l));
+      assert.equal(warns1.length, 1, `${kind} start 1: expected 1 warning per process start, got ${JSON.stringify(r1.stderr)}`);
+      assert.match(warns1[0], /paired phones keep working/i);
+      assert.match(warns1[0], /cannot be renewed or changed/i);
+      assert.match(warns1[0], /pair again/i);
+      assert.equal(/certificate replaced/i.test(r1.stderr), false, `${kind} start 1: no replacement line`);
+
+      // Start 2: fresh process -> 1 warning again, files still byte-identical
+      const r2 = runEnsureChild(cfg, 1);
+      assert.equal(r2.status, 0, `${kind} start 2 failed: ${r2.stderr}`);
+      assertSnapshotUnchanged(before, snapshotTlsDir(), `${kind} after start 2`);
+      const warns2 = r2.stderr.split("\n").filter((l) => /ca\.key/i.test(l) && /vs tls renew/i.test(l));
+      assert.equal(warns2.length, 1, `${kind} start 2: expected 1 warning, got ${JSON.stringify(r2.stderr)}`);
+      assert.equal(/certificate replaced/i.test(r2.stderr), false, `${kind} start 2: no replacement line`);
+    });
+  }
+
+  test("damaged ca.key never replaces CA on changed Meshnet, changed LAN, first Meshnet, or no address (or wide/old CA)", () => {
+    const scenarios = [
+      { label: "changed Meshnet", setup: { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }, next: { meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_A } },
+      { label: "changed LAN", setup: { meshnetIp: "", meshnetHost: "", lanIp: LAN_A }, next: { meshnetIp: "", meshnetHost: "", lanIp: LAN_B } },
+      { label: "first Meshnet", setup: { meshnetIp: "", meshnetHost: "", lanIp: LAN_A }, next: { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A } },
+      { label: "no address", setup: { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }, next: { meshnetIp: "", meshnetHost: "", lanIp: "" } },
+    ];
+    for (const sc of scenarios) {
+      rmSync(join(home, "tls"), { recursive: true, force: true });
+      auth.ensureTls(sc.setup);
+      damageCaKey("garbage");
+      const before = snapshotTlsDir();
+      const r = runEnsureChild(sc.next, 2);
+      assert.equal(r.status, 0, `${sc.label}: ${r.stderr}`);
+      assertSnapshotUnchanged(before, snapshotTlsDir(), sc.label);
+      assert.equal(/certificate replaced/i.test(r.stderr), false, `${sc.label}: no replacement line`);
+    }
+
+    // Old CA version + damaged key -> still kept
+    rmSync(join(home, "tls"), { recursive: true, force: true });
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_A });
+    writeFileSync(tls("meta.json"), JSON.stringify({ ...meta(), ca: { ...meta().ca, v: 3 } }));
+    damageCaKey("empty");
+    const beforeOld = snapshotTlsDir();
+    const rOld = runEnsureChild({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_A }, 1);
+    assert.equal(rOld.status, 0, `old version: ${rOld.stderr}`);
+    assertSnapshotUnchanged(beforeOld, snapshotTlsDir(), "old version");
+    assert.equal(/certificate replaced/i.test(rOld.stderr), false);
+
+    // Wide constraints + damaged key -> still kept
+    rmSync(join(home, "tls"), { recursive: true, force: true });
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_A });
+    const d = join(home, "tls");
+    writeFileSync(
+      join(d, "ca.cnf"),
+      [
+        "[req]",
+        "distinguished_name = dn",
+        "prompt = no",
+        "[dn]",
+        "CN = VibeSquad Local CA",
+        "[v3_ca]",
+        "basicConstraints = critical, CA:TRUE, pathlen:0",
+        "keyUsage = critical, keyCertSign, cRLSign",
+        "subjectKeyIdentifier = hash",
+        "nameConstraints = critical, permitted;DNS:localhost, permitted;IP:127.0.0.1/255.255.255.255, permitted;IP:10.0.0.0/255.0.0.0",
+        "",
+      ].join("\n"),
+    );
+    auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", join(d, "ca.key")]);
+    auth.openssl(["req", "-x509", "-new", "-key", join(d, "ca.key"), "-sha256", "-days", "365", "-config", join(d, "ca.cnf"), "-extensions", "v3_ca", "-out", join(d, "ca.crt")]);
+    // Sign a valid leaf.cnf with the wide CA so leaf verifies under the wide CA.
+    auth.openssl(["req", "-new", "-key", join(d, "server.key"), "-config", join(d, "leaf.cnf"), "-out", join(d, "leaf-tmp.csr")]);
+    auth.openssl(["x509", "-req", "-in", join(d, "leaf-tmp.csr"), "-CA", join(d, "ca.crt"), "-CAkey", join(d, "ca.key"), "-set_serial", "9", "-days", "10", "-sha256", "-extfile", join(d, "leaf.cnf"), "-extensions", "v3_leaf", "-out", join(d, "server.crt")]);
+    rmSync(join(d, "leaf-tmp.csr"), { force: true });
+    damageCaKey("missing");
+    const beforeWide = snapshotTlsDir();
+    const rWide = runEnsureChild({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_A }, 1);
+    assert.equal(rWide.status, 0, `wide constraints: ${rWide.stderr}`);
+    assertSnapshotUnchanged(beforeWide, snapshotTlsDir(), "wide constraints");
+    assert.equal(/certificate replaced/i.test(rWide.stderr), false);
+  });
+
+  test("damaged ca.key plus unusable leaf (damaged, missing, mismatched key, foreign CA, expired) throws plain error and leaves every file unchanged", () => {
+    const leafForms = ["damaged", "missing", "mismatch", "foreign", "expired", "expired-ca"];
+    for (const leafForm of leafForms) {
+      rmSync(join(home, "tls"), { recursive: true, force: true });
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      const d = join(home, "tls");
+      if (leafForm === "damaged") {
+        writeFileSync(tls("server.crt"), "not a leaf cert");
+      } else if (leafForm === "missing") {
+        rmSync(tls("server.crt"));
+      } else if (leafForm === "mismatch") {
+        const tmp = mkdtempSync(join(home, "leaf-key-"));
+        try {
+          auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", join(tmp, "k.pem")]);
+          writeFileSync(tls("server.key"), readFileSync(join(tmp, "k.pem")), { mode: 0o600 });
+        } finally {
+          rmSync(tmp, { recursive: true, force: true });
+        }
+      } else if (leafForm === "foreign") {
+        const other = mkdtempSync(join(home, "other-ca-"));
+        try {
+          writeFileSync(join(other, "teams.json"), JSON.stringify({ teams: [] }));
+          const prev = process.env.VIBESQUAD_HOME;
+          process.env.VIBESQUAD_HOME = other;
+          try {
+            auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+          } finally {
+            process.env.VIBESQUAD_HOME = prev;
+          }
+          copyFileSync(join(other, "tls", "server.crt"), tls("server.crt"));
+          copyFileSync(join(other, "tls", "server.key"), tls("server.key"));
+        } finally {
+          rmSync(other, { recursive: true, force: true });
+        }
+      } else if (leafForm === "expired") {
+        auth.openssl(["req", "-new", "-key", join(d, "server.key"), "-config", join(d, "leaf.cnf"), "-out", join(d, "exp.csr")]);
+        auth.openssl([
+          "x509", "-req", "-in", join(d, "exp.csr"), "-CA", join(d, "ca.crt"), "-CAkey", join(d, "ca.key"),
+          "-set_serial", "99", "-not_before", "20200101000000Z", "-not_after", "20200102000000Z",
+          "-sha256", "-extfile", join(d, "leaf.cnf"), "-extensions", "v3_leaf", "-out", join(d, "server.crt"),
+        ]);
+        rmSync(join(d, "exp.csr"), { force: true });
+      } else if (leafForm === "expired-ca") {
+        auth.openssl([
+          "req", "-x509", "-new", "-key", join(d, "ca.key"), "-sha256",
+          "-not_before", "20200101000000Z", "-not_after", "20200102000000Z",
+          "-config", join(d, "ca.cnf"), "-extensions", "v3_ca", "-out", join(d, "ca.crt"),
+        ]);
+        auth.openssl(["req", "-new", "-key", join(d, "server.key"), "-config", join(d, "leaf.cnf"), "-out", join(d, "re.csr")]);
+        auth.openssl([
+          "x509", "-req", "-in", join(d, "re.csr"), "-CA", join(d, "ca.crt"), "-CAkey", join(d, "ca.key"),
+          "-set_serial", "98", "-days", "30", "-sha256", "-extfile", join(d, "leaf.cnf"), "-extensions", "v3_leaf", "-out", join(d, "server.crt"),
+        ]);
+        rmSync(join(d, "re.csr"), { force: true });
+      }
+
+      damageCaKey(leafForm === "expired" ? "missing" : "garbage");
+      const before = snapshotTlsDir();
+      let err;
+      try {
+        auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      } catch (e) {
+        err = e;
+      }
+      assert.ok(err, `${leafForm}: expected ensureTls to throw`);
+      assert.match(err.message, /ca\.key/i, `${leafForm}: mentions ca.key`);
+      assert.match(err.message, /kept/i, `${leafForm}: says files were kept`);
+      assert.match(err.message, /restore.*backup/i, `${leafForm}: offers backup restore`);
+      assert.match(err.message, /vs tls renew/i, `${leafForm}: offers vs tls renew`);
+      assert.match(err.message, /pair again/i, `${leafForm}: warns phones must pair again`);
+      assertSnapshotUnchanged(before, snapshotTlsDir(), leafForm);
+    }
+  });
+
+  test("damaged ca.key plus a good backup restores the original CA", () => {
+    for (const kind of DAMAGED_KEY_FORMS) {
+      rmSync(join(home, "tls"), { recursive: true, force: true });
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      const fp0 = caSha256();
+      const d = join(home, "tls");
+      const bk = join(d, ".backup-good");
+      mkdirSync(bk, { mode: 0o700 });
+      for (const n of SWAP_FILES) {
+        if (existsSync(join(d, n))) copyFileSync(join(d, n), join(bk, n));
+      }
+      damageCaKey(kind);
+      const warns = [];
+      const origWarn = console.warn;
+      console.warn = (...a) => warns.push(a.join(" "));
+      try {
+        auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+      } finally {
+        console.warn = origWarn;
+      }
+      assert.equal(caSha256(), fp0, `${kind}: restored original CA`);
+      assert.equal(existsSync(bk), false, `${kind}: backup cleaned after full restore`);
+      assert.ok(warns.some((w) => /Restored your previous/i.test(w)), `${kind}: logged restore`);
+      assert.equal(opensslVerify().status, 0, `${kind}: verify passes`);
+    }
+  });
+
+  test("first setup and replacement killed at every rename recover with no refusal and exact replacement log count", () => {
+    const scenarios = [
+      { name: "first-setup", setup: null, target: { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }, expectReplace: 0 },
+      { name: "replace-lan", setup: { meshnetIp: "", meshnetHost: "", lanIp: LAN_A }, target: { meshnetIp: "", meshnetHost: "", lanIp: LAN_B }, expectReplace: 1 },
+      { name: "replace-first-mesh", setup: { meshnetIp: "", meshnetHost: "", lanIp: LAN_A }, target: { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }, expectReplace: 1 },
+    ];
+    const killScript = [
+      `import { renameSync } from "node:fs";`,
+      `const [cfgJson, killAtStr] = process.argv.slice(1);`,
+      `const killAt = Number(killAtStr);`,
+      `const auth = await import(${JSON.stringify(AUTH_URL)});`,
+      `auth.setNetInterfacesForTest({ lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, netmask: "255.0.0.0", mac: "00:00:00:00:00:00" }] });`,
+      `let n = 0;`,
+      `const renameFn = (a, b) => {`,
+      `  renameSync(a, b);`,
+      `  n++;`,
+      `  if (killAt > 0 && n === killAt) process.kill(process.pid, "SIGKILL");`,
+      `};`,
+      `auth.ensureTls(JSON.parse(cfgJson), { renameFn });`,
+      `process.stdout.write(String(n));`,
+    ].join("\n");
+
+    for (const sc of scenarios) {
+      // Calibrate rename count
+      const calHome = mkdtempSync(join(home, `cal-${sc.name}-`));
+      writeFileSync(join(calHome, "teams.json"), JSON.stringify({ teams: [] }));
+      if (sc.setup) assert.equal(runEnsureChild(sc.setup, 1, calHome).status, 0);
+      const cal = spawnSync(process.execPath, ["--input-type=module", "-e", killScript, JSON.stringify(sc.target), "0"], {
+        env: { ...process.env, VIBESQUAD_HOME: calHome },
+        encoding: "utf8",
+      });
+      assert.equal(cal.status, 0, `${sc.name} calibrate: ${cal.stderr}`);
+      const totalRenames = Number(cal.stdout.trim());
+      assert.ok(totalRenames >= 4, `${sc.name}: expected >= 4 renames, got ${totalRenames}`);
+      rmSync(calHome, { recursive: true, force: true });
+
+      for (let i = 1; i <= totalRenames; i++) {
+        const h = mkdtempSync(join(home, `kill-${sc.name}-${i}-`));
+        writeFileSync(join(h, "teams.json"), JSON.stringify({ teams: [] }));
+        if (sc.setup) assert.equal(runEnsureChild(sc.setup, 1, h).status, 0);
+        const fpOld = existsSync(join(h, "tls", "ca.crt"))
+          ? createHash("sha256").update(new X509Certificate(readFileSync(join(h, "tls", "ca.crt"))).raw).digest("hex")
+          : null;
+        const r1 = spawnSync(process.execPath, ["--input-type=module", "-e", killScript, JSON.stringify(sc.target), String(i)], {
+          env: { ...process.env, VIBESQUAD_HOME: h },
+          encoding: "utf8",
+        });
+        assert.equal(r1.signal, "SIGKILL", `${sc.name} kill@${i}: expected SIGKILL`);
+        const r2 = runEnsureChild(sc.target, 1, h);
+        const r3 = runEnsureChild(sc.target, 1, h);
+        assert.equal(r2.status, 0, `${sc.name} kill@${i} r2 failed: ${r2.stderr}`);
+        assert.equal(r3.status, 0, `${sc.name} kill@${i} r3 failed: ${r3.stderr}`);
+        const fpNew = createHash("sha256").update(new X509Certificate(readFileSync(join(h, "tls", "ca.crt"))).raw).digest("hex");
+        const v = opensslVerify(join(h, "tls", "ca.crt"), join(h, "tls", "server.crt"));
+        assert.equal(v.status, 0, `${sc.name} kill@${i}: verify failed: ${v.out}`);
+        const leftovers = readdirSync(join(h, "tls")).filter((n) => n.startsWith(".renew-") || n.startsWith(".backup-") || n.endsWith(".restore-tmp"));
+        assert.deepEqual(leftovers, [], `${sc.name} kill@${i}: leftovers ${leftovers}`);
+        const logs = `${r1.stderr}\n${r2.stderr}\n${r3.stderr}`;
+        const repCount = (logs.match(/certificate replaced/gi) || []).length;
+        if (sc.expectReplace === 0) {
+          assert.equal(repCount, 0, `${sc.name} kill@${i}: unexpected replace log: ${logs}`);
+        } else if (fpNew !== fpOld) {
+          assert.equal(repCount, 1, `${sc.name} kill@${i}: expected 1 replace log, got ${repCount}: ${logs}`);
+        } else {
+          assert.equal(repCount, 0, `${sc.name} kill@${i}: old CA kept, expected 0 replace logs, got ${repCount}`);
+        }
+        rmSync(h, { recursive: true, force: true });
+      }
+    }
+
+    // Explicit trap: ca.crt moved into place before ca.key on first setup (no backup) -> stage finishes swap, no refusal.
+    const trapHome = mkdtempSync(join(home, "trap-crt-first-"));
+    writeFileSync(join(trapHome, "teams.json"), JSON.stringify({ teams: [] }));
+    const srcHome = mkdtempSync(join(home, "trap-src-"));
+    writeFileSync(join(srcHome, "teams.json"), JSON.stringify({ teams: [] }));
+    assert.equal(runEnsureChild({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }, 1, srcHome).status, 0);
+    const trapFp = createHash("sha256").update(new X509Certificate(readFileSync(join(srcHome, "tls", "ca.crt"))).raw).digest("hex");
+    mkdirSync(join(trapHome, "tls", ".renew-interrupted"), { recursive: true, mode: 0o700 });
+    for (const n of SWAP_FILES) {
+      if (!existsSync(join(srcHome, "tls", n))) continue;
+      if (n === "ca.crt") copyFileSync(join(srcHome, "tls", n), join(trapHome, "tls", n));
+      else copyFileSync(join(srcHome, "tls", n), join(trapHome, "tls", ".renew-interrupted", n));
+    }
+    const tr = runEnsureChild({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }, 1, trapHome);
+    assert.equal(tr.status, 0, `trap ca.crt-first failed: ${tr.stderr}`);
+    assert.equal(
+      createHash("sha256").update(new X509Certificate(readFileSync(join(trapHome, "tls", "ca.crt"))).raw).digest("hex"),
+      trapFp,
+      "trap ca.crt-first kept the staged CA",
+    );
+    assert.equal(opensslVerify(join(trapHome, "tls", "ca.crt"), join(trapHome, "tls", "server.crt")).status, 0);
+    assert.deepEqual(
+      readdirSync(join(trapHome, "tls")).filter((n) => n.startsWith(".renew-") || n.startsWith(".backup-") || n.endsWith(".restore-tmp")),
+      [],
+      "trap staging dir cleaned once live set complete",
+    );
+    assert.equal(/certificate replaced/i.test(tr.stderr), false);
+    rmSync(trapHome, { recursive: true, force: true });
+    rmSync(srcHome, { recursive: true, force: true });
+  });
+
+  test("vs tls show and vs tls renew work in every damaged ca.key state (including damaged leaf)", () => {
+    for (const kind of DAMAGED_KEY_FORMS) {
+      rmSync(join(home, "tls"), { recursive: true, force: true });
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      const fp0 = caSha256();
+      damageCaKey(kind);
+      if (kind === "empty") writeFileSync(tls("server.crt"), "corrupt leaf");
+
+      const show = runVsTls(["tls", "show", "--json"], {
+        VIBESQUAD_MESHNET_IP: MESH_IP,
+        VIBESQUAD_MESHNET_HOST: MESH_HOST,
+        VIBESQUAD_LAN_IP: LAN_A,
+      });
+      assert.equal(show.status, 0, `${kind} show failed: ${show.stderr}`);
+      const info = JSON.parse(show.stdout);
+      assert.equal(info.exists, true, `${kind} show exists`);
+      assert.equal(info.usable, false, `${kind} show usable=false`);
+      assert.ok(info.drift.includes("ca-unusable"), `${kind} show drift: ${JSON.stringify(info.drift)}`);
+
+      const renew = runVsTls(["tls", "renew", "--yes"], {
+        VIBESQUAD_MESHNET_IP: MESH_IP,
+        VIBESQUAD_MESHNET_HOST: MESH_HOST,
+        VIBESQUAD_LAN_IP: LAN_A,
+      });
+      assert.equal(renew.status, 0, `${kind} renew failed: ${renew.stderr}`);
+      assert.notEqual(caSha256(), fp0, `${kind} renew replaced CA`);
+      assert.equal(opensslVerify().status, 0, `${kind} verify passes after renew`);
     }
   });
 });
