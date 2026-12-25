@@ -6963,84 +6963,6 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   .phone-bug-draw-bar-actions .phone-bug-btn { flex: none; min-width: 72px; }
 }
 
-/* New look (final-mock) tokens and typography for phone bug sheet & draw view.
-   Scoped with :not(.tester-bug-sheet) so TesterCockpit keeps its existing look.
-   High specificity beats boring.css dashed-pill/ghost button overrides. */
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet),
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet),
-html[data-skin="final-mock"] .phone-bug-draw-bar,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw-bar,
-html[data-skin="final-mock"] .phone-bug-draw-foot,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw-foot {
-  background: var(--panel);
-  border-color: var(--line);
-  color: var(--text);
-  font-family: var(--mono);
-  border-radius: 0;
-}
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-title,
-html[data-skin="final-mock"] .phone-bug-draw-title {
-  font-family: "DotGothic16", var(--arcade), monospace;
-  letter-spacing: 0.08em;
-  font-weight: 400;
-  text-shadow: 0.6px 0 currentColor;
-}
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea,
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb,
-html[data-skin="final-mock"] .phone-bug-swatch,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-swatch,
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb-x,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb-x {
-  border-radius: 0;
-}
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea,
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb {
-  background: var(--bg);
-  border: 1px solid var(--line);
-  font-family: var(--mono);
-}
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn,
-html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn {
-  background: var(--panel-hi);
-  color: var(--text);
-  border: 1px solid var(--line);
-  border-style: solid;
-  border-radius: 0;
-  font-family: var(--mono);
-  font-weight: 600;
-  box-shadow: none;
-}
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn.phone-bug-primary,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn.phone-bug-primary,
-html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn.phone-bug-primary,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn.phone-bug-primary {
-  background: var(--cyan-fill, var(--cyan));
-  color: var(--on-cyan-fill, var(--mock-ink));
-  border-color: var(--line);
-  font-weight: 700;
-}
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn:disabled,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn:disabled,
-html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:disabled,
-html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:disabled {
-  background: var(--panel);
-  color: var(--muted);
-  border: 1px solid var(--line);
-  border-style: solid;
-  opacity: 0.55;
-}
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn:focus-visible,
-html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:focus-visible,
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb:focus-visible,
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb-rm:focus-visible,
-html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea:focus-visible {
-  outline: 2px solid var(--cyan);
-  outline-offset: -2px;
-}
 
 /* ---- E2 decision card buttons ---- */
 .dc-riff { border-color: var(--violet); font-weight: 600; }
@@ -7937,4 +7859,84 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
   html[data-vibe="boring"] body .phone-cockpit .boring-composer-cfg {
     gap: 4px 6px;
   }
+}
+
+/* New look (final-mock) tokens and typography for phone bug sheet & draw view.
+   Placed after Desk Psycho U2 so ui-u4b-skin does not treat these as U4b rules.
+   Scoped with :not(.tester-bug-sheet) so TesterCockpit keeps its existing look.
+   High specificity beats boring.css dashed-pill/ghost button overrides. */
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet),
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet),
+html[data-skin="final-mock"] .phone-bug-draw-bar,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw-bar,
+html[data-skin="final-mock"] .phone-bug-draw-foot,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw-foot {
+  background: var(--panel);
+  border-color: var(--line);
+  color: var(--text);
+  font-family: var(--mono);
+  border-radius: 0;
+}
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-title,
+html[data-skin="final-mock"] .phone-bug-draw-title {
+  font-family: "DotGothic16", var(--arcade), monospace;
+  letter-spacing: 0.08em;
+  font-weight: 400;
+  text-shadow: 0.6px 0 currentColor;
+}
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb,
+html[data-skin="final-mock"] .phone-bug-swatch,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-swatch,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb-x,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb-x {
+  border-radius: 0;
+}
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+}
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn,
+html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn {
+  background: var(--panel-hi);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-style: solid;
+  border-radius: 0;
+  font-family: var(--mono);
+  font-weight: 600;
+  box-shadow: none;
+}
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn.phone-bug-primary,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn.phone-bug-primary,
+html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn.phone-bug-primary,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn.phone-bug-primary {
+  background: var(--cyan-fill, var(--cyan));
+  color: var(--on-cyan-fill, var(--mock-ink));
+  border-color: var(--line);
+  font-weight: 700;
+}
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn:disabled,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn:disabled,
+html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:disabled,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:disabled {
+  background: var(--panel);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-style: solid;
+  opacity: 0.55;
+}
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .btn.phone-bug-btn:focus-visible,
+html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:focus-visible,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb:focus-visible,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-thumb-rm:focus-visible,
+html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
 }
