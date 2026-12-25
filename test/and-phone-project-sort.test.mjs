@@ -769,7 +769,9 @@ test("phone project menu: move into folder, back to top level, sleep (closed by 
       assert.equal(await page.getByTestId("phone-squad-folder-sleep").getAttribute("data-asleep"), "true");
       assert.equal(await page.getByTestId("phone-squad-folder-toggle-sleep").getAttribute("aria-expanded"), "false", "Sleep folder must be closed by default");
       assert.equal(await page.getByTestId("phone-squad-folder-items-sleep").count(), 0);
+      assert.equal(await page.getByTestId("phone-squad-folder-count-sleep").textContent(), "1");
       assert.match(await page.getByTestId("phone-squad-folder-toggle-sleep").textContent(), /Sleep.*1.*Asleep/);
+      assert.equal(await page.getByTestId("phone-squad-folder-status").textContent(), "Atlas moved to Sleep");
 
       // Open Sleep folder -> Wake Atlas -> returns to active top-level list, empty Sleep hides again
       await page.getByTestId("phone-squad-folder-toggle-sleep").tap();
@@ -786,9 +788,87 @@ test("phone project menu: move into folder, back to top level, sleep (closed by 
       assert.equal(state.patches[3].folder, null);
       assert.equal(state.teams.find((t) => t.id === "proj-act-1")?.folder, undefined);
       assert.equal(await page.getByTestId("phone-squad-folder-sleep").count(), 0, "empty Sleep folder hides again after Wake");
+      assert.equal(await page.getByTestId("phone-squad-folder-status").count(), 0, "sleep status clears after Wake");
       assert.equal(await page.getByTestId("phone-squad-sleep-toggle-proj-act-1").getAttribute("data-action"), "sleep");
     } finally {
       await ctx.close();
+    }
+
+    // 320x640: long project and folder names wrap to 2 lines in Move-to-folder picker; Sleep shows pinned status banner
+    const wrapFix = makeFolderFixture(now);
+    wrapFix.teams.find((t) => t.id === "proj-act-1").name = "Atlas Platform Migration Initiative";
+    const LONG_FOLDER = "A very long folder name for client deliverables";
+    wrapFix.folders.push({ name: LONG_FOLDER, asleep: false });
+    const wrapState = { folders: structuredClone(wrapFix.folders), teams: structuredClone(wrapFix.teams), revision: "rev-1", seq: 1, puts: [], patches: [] };
+    const wrapEsStub = `window.EventSource = class { constructor(){this.readyState=1;setTimeout(()=>{this.onopen?.();this.onmessage?.({data:JSON.stringify({kind:"connected"})});this.onmessage?.({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(wrapFix.agents)}})});},20);} close(){this.readyState=2;} };`;
+    const wrapInit = `localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.team","proj-main");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark","app.vibe":"boring"}));${wrapEsStub}`;
+    const ctxWrap = await browser.newContext({ viewport: { width: 320, height: 640 }, hasTouch: true, isMobile: true, colorScheme: "dark" });
+    try {
+      await ctxWrap.addInitScript(wrapInit);
+      const page = await ctxWrap.newPage();
+      await mountSharedRoutes(page, wrapState, { agents: wrapFix.agents, decisions: wrapFix.decisions, now });
+      await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+      await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+      await page.locator("#shell-v2-phone-tab-chat").tap();
+      await page.getByTestId("phone-squad-pill").tap();
+      await page.getByTestId("phone-squad-menu").waitFor({ timeout: 10_000 });
+      await page.getByTestId("phone-squad-move-folder-proj-act-1").tap();
+      await page.getByTestId("phone-squad-move-picker").waitFor({ timeout: 5_000 });
+
+      const wrapMetrics = await page.evaluate((folderName) => {
+        const picker = document.querySelector('[data-testid="phone-squad-move-picker"]');
+        const list = document.querySelector('[data-testid="phone-squad-move-options"]');
+        const titleEl = picker.querySelector(".phone-squad-picker-project");
+        const optBtn = [...list.querySelectorAll(".phone-squad-picker-opt")].find((b) => b.getAttribute("data-folder-name") === folderName);
+        const optName = optBtn.querySelector(".phone-squad-picker-opt-name");
+        const countLines = (el) => {
+          const r = document.createRange();
+          r.selectNodeContents(el);
+          return new Set([...r.getClientRects()].filter((x) => x.width > 1 && x.height > 1).map((x) => Math.round(x.top / 4))).size;
+        };
+        return {
+          titleLines: countLines(titleEl),
+          titleClamp: getComputedStyle(titleEl).webkitLineClamp,
+          titleWhiteSpace: getComputedStyle(titleEl).whiteSpace,
+          optLines: countLines(optName),
+          optClamp: getComputedStyle(optName).webkitLineClamp,
+          optWhiteSpace: getComputedStyle(optName).whiteSpace,
+          optH: optBtn.getBoundingClientRect().height,
+          overflowX: list.scrollWidth - list.clientWidth,
+        };
+      }, LONG_FOLDER);
+      assert.equal(wrapMetrics.titleClamp, "2", `picker title line-clamp must be 2, got ${wrapMetrics.titleClamp}`);
+      assert.equal(wrapMetrics.titleLines, 2, `picker title must wrap to 2 lines at 320px, got ${wrapMetrics.titleLines}`);
+      assert.notEqual(wrapMetrics.titleWhiteSpace, "nowrap");
+      assert.equal(wrapMetrics.optClamp, "2", `picker folder name line-clamp must be 2, got ${wrapMetrics.optClamp}`);
+      assert.equal(wrapMetrics.optLines, 2, `picker folder name must wrap to 2 lines at 320px, got ${wrapMetrics.optLines}`);
+      assert.notEqual(wrapMetrics.optWhiteSpace, "nowrap");
+      assert.ok(wrapMetrics.optH >= 43.5, `picker option height ${wrapMetrics.optH} < 44px`);
+      assert.ok(wrapMetrics.overflowX <= 1, `picker horizontal overflow ${wrapMetrics.overflowX}px at 320px`);
+
+      if (process.env.VS_TEST_PICKER_320_PATH) {
+        await page.screenshot({ path: process.env.VS_TEST_PICKER_320_PATH, fullPage: false });
+      }
+
+      // Close picker -> Sleep Beacon -> pinned status banner visible at 320 without scrolling to bottom
+      await page.getByTestId("phone-squad-move-cancel").tap();
+      await page.getByTestId("phone-squad-move-picker").waitFor({ state: "detached", timeout: 5_000 });
+      await page.getByTestId("phone-squad-sleep-toggle-proj-act-2").tap();
+      await page.getByTestId("phone-squad-folder-status").waitFor({ timeout: 5_000 });
+      assert.equal(await page.getByTestId("phone-squad-folder-status").textContent(), "Beacon moved to Sleep");
+      const statusBox = await page.evaluate(() => {
+        const menu = document.querySelector('[data-testid="phone-squad-menu"]').getBoundingClientRect();
+        const st = document.querySelector('[data-testid="phone-squad-folder-status"]').getBoundingClientRect();
+        const tabs = document.querySelector(".shell-v2-phone-tabs").getBoundingClientRect();
+        return { top: st.top, bottom: st.bottom, menuTop: menu.top, menuBottom: menu.bottom, tabsTop: tabs.top };
+      });
+      assert.ok(statusBox.top >= statusBox.menuTop && statusBox.bottom <= statusBox.menuBottom, "sleep status must be visible inside menu without scrolling");
+      assert.ok(statusBox.menuBottom <= statusBox.tabsTop + 0.5, "menu with sleep status must not cover bottom tabs");
+      if (process.env.VS_TEST_SLEEP_320_PATH) {
+        await page.screenshot({ path: process.env.VS_TEST_SLEEP_320_PATH, fullPage: false });
+      }
+    } finally {
+      await ctxWrap.close();
     }
   });
 });

@@ -447,6 +447,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [moveTarget, setMoveTarget] = useState<string | null>(null);
   const [folderPending, setFolderPending] = useState(false);
   const [folderError, setFolderError] = useState("");
+  const [folderStatus, setFolderStatus] = useState("");
   const folderSaving = useRef(false);
   const deviceRole = useDeviceRole();
   const localReadOnly = useLocalReadOnly();
@@ -465,6 +466,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     if (!squadMenu) {
       setMoveTarget(null);
       setFolderError("");
+      setFolderStatus("");
     }
   }, [squadMenu]);
   const saveFolderOp = async (op: FolderOp, after?: () => void): Promise<boolean> => {
@@ -472,6 +474,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     folderSaving.current = true;
     setFolderPending(true);
     setFolderError("");
+    setFolderStatus("");
     try {
       // Same save path and revision guard as ShellV2ProjectRail.tsx.
       const { revision } = snapshotTeams();
@@ -493,18 +496,19 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       setFolderPending(false);
     }
   };
-  const moveProjectToFolder = async (team: TeamDef, folder: string | null) => {
-    if (folderSaving.current) return;
+  const moveProjectToFolder = async (team: TeamDef, folder: string | null): Promise<boolean> => {
+    if (folderSaving.current) return false;
     if ((team.folder ?? null) === folder) {
       setMoveTarget(null);
       setFolderError("");
-      return;
+      return false;
     }
     const ok = await saveFolderOp(
       { op: "setTeamFolder", teamId: team.id, folder },
       () => setLastFolder(team.id, team.folder ?? null),
     );
     if (ok) setMoveTarget(null);
+    return ok;
   };
   const sleepProject = async (team: TeamDef) => {
     if (!canEditFolders || folderSaving.current) return;
@@ -513,6 +517,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       folderSaving.current = true;
       setFolderPending(true);
       setFolderError("");
+      setFolderStatus("");
       try {
         const { revision } = snapshotTeams();
         if (revision === "unknown") {
@@ -538,13 +543,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           return;
         }
         setLastFolder(team.id, team.folder ?? null);
+        setFolderStatus(`${team.name} moved to ${target}`);
         return;
       } finally {
         folderSaving.current = false;
         setFolderPending(false);
       }
     }
-    await moveProjectToFolder(team, target);
+    const ok = await moveProjectToFolder(team, target);
+    if (ok) setFolderStatus(`${team.name} moved to ${target}`);
   };
   const wakeProject = async (team: TeamDef) => {
     await moveProjectToFolder(team, null);
@@ -1363,6 +1370,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               ))}
             </div>
             {folderError && <p className="phone-squad-folder-error" role="alert" data-testid="phone-squad-folder-error">{folderError}</p>}
+            {folderStatus && <p className="phone-squad-folder-status" role="status" data-testid="phone-squad-folder-status">{folderStatus}</p>}
             <div className="phone-squad-list" role="listbox" aria-label="Projects" data-testid="phone-squad-list">
               {groupedSquadViews.activeViews.length > 0 && (
                 <div className="phone-squad-active-group" data-testid="phone-squad-group-active">
@@ -1390,7 +1398,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                     >
                       <span className="phone-squad-folder-caret" aria-hidden="true">{isOpen ? "▾" : "▸"}</span>
                       <span className="phone-squad-folder-name">{group.folder.name}</span>
-                      <span className="phone-squad-folder-count">{group.count}</span>
+                      <span className="phone-squad-folder-count" data-testid={`phone-squad-folder-count-${slug}`}>{group.count}</span>
                       {group.folder.asleep && <span className="phone-squad-folder-tag" data-state="asleep">Asleep</span>}
                       {group.needsYou > 0 && <span className="phone-badge" data-testid={`phone-squad-folder-needs-${slug}`}>{group.needsYou}</span>}
                     </button>

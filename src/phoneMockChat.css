@@ -128,7 +128,16 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   line-height: 1.25;
   white-space: normal;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-meta > span {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .shell-v2-chat-meta > time {
+  flex: none;
+  white-space: nowrap;
   letter-spacing: normal;
   font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   font-size: 12px;

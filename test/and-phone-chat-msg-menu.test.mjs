@@ -281,12 +281,14 @@ for (const vp of [{ width: 390, height: 844 }, { width: 360, height: 640 }]) {
           const btn = el.querySelector(`[data-testid="${id}"]`);
           const icon = btn?.querySelector(".utility-icon");
           const img = icon?.querySelector(".utility-icon-dark");
+          const s = img ? getComputedStyle(img) : null;
           return {
             id,
             kind: icon?.getAttribute("data-utility-icon") ?? null,
-            visible: Boolean(img && getComputedStyle(img).display !== "none"),
+            visible: Boolean(img && s?.display !== "none"),
             width: img?.getBoundingClientRect().width ?? 0,
             height: img?.getBoundingClientRect().height ?? 0,
+            filter: s?.filter ?? "",
           };
         });
       });
@@ -296,8 +298,11 @@ for (const vp of [{ width: 390, height: 844 }, { width: 360, height: 640 }]) {
         { id: "tl-msg-menu-park", kind: "park", visible: true },
       ], `${vp.width}x${vp.height}: all 3 sheet rows must show matching UtilityIcons`);
       for (const r of rowIcons) {
-        assert.ok(r.width >= 16 && r.height >= 16, `${vp.width}x${vp.height}: ${r.id} icon size >=16px, got ${r.width}x${r.height}`);
+        assert.equal(r.width, 16, `${vp.width}x${vp.height}: ${r.id} icon width must be 16px, got ${r.width}`);
+        assert.equal(r.height, 16, `${vp.width}x${vp.height}: ${r.id} icon height must be 16px, got ${r.height}`);
+        assert.equal(r.filter, rowIcons[0].filter, `${vp.width}x${vp.height}: ${r.id} icon filter (${r.filter}) must match Copy (${rowIcons[0].filter})`);
       }
+      assert.match(rowIcons[1].filter, /brightness\(0\)/, `${vp.width}x${vp.height}: Apply icon uses monochrome filter to match Copy/Park`);
       assert.equal(await sheet.locator(".phone-msg-menu-meta > strong").textContent(), "Overlord", `${vp.width}x${vp.height}: sheet header shows sender name`);
       if (SHOTS_DIR && vp.width === 390) {
         await page.screenshot({ path: path.join(SHOTS_DIR, "msg-menu-open-390x844.png") });
@@ -532,8 +537,45 @@ for (const vp of [{ width: 390, height: 844 }, { width: 320, height: 640 }]) {
       assert.equal(metrics.closeHitOk, true, `${vp.width}x${vp.height}: Close button is uncovered`);
       assert.ok(metrics.closeSize.w >= 44 && metrics.closeSize.h >= 44, `${vp.width}x${vp.height}: Close button keeps >=44px target`);
 
-      if (SHOTS_DIR && vp.width === 390) {
-        await page.screenshot({ path: path.join(SHOTS_DIR, "msg-menu-long-sender-390x844.png") });
+      const rowMeta = await msg.evaluate((el) => {
+        const meta = el.querySelector(".shell-v2-chat-meta");
+        const sender = meta?.querySelector("span");
+        const time = meta?.querySelector("time");
+        const menu = meta?.querySelector(".tl-msg-menu-btn");
+        const ts = time ? getComputedStyle(time) : null;
+        const ss = sender ? getComputedStyle(sender) : null;
+        const sr = sender?.getBoundingClientRect();
+        const tr = time?.getBoundingClientRect();
+        const br = menu?.getBoundingClientRect();
+        const range = document.createRange();
+        if (time) range.selectNodeContents(time);
+        const timeRects = time ? [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5) : [];
+        const timeLines = new Set(timeRects.map((r) => Math.round(r.top / 4))).size;
+        return {
+          timeText: time?.textContent?.trim() ?? "",
+          timeWhiteSpace: ts?.whiteSpace ?? "",
+          timeFlexShrink: ts?.flexShrink ?? "",
+          timeLines,
+          timeWidth: tr?.width ?? 0,
+          senderToTimeGap: sr && tr ? tr.left - sr.right : -1,
+          timeToMenuGap: tr && br ? br.left - tr.right : -1,
+          senderTextOverflow: ss?.textOverflow ?? "",
+          senderWhiteSpace: ss?.whiteSpace ?? "",
+          docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      });
+      assert.equal(rowMeta.timeWhiteSpace, "nowrap", `${vp.width}x${vp.height}: chat row timestamp must use nowrap`);
+      assert.equal(rowMeta.timeFlexShrink, "0", `${vp.width}x${vp.height}: chat row timestamp must not shrink`);
+      assert.equal(rowMeta.timeLines, 1, `${vp.width}x${vp.height}: chat row timestamp "${rowMeta.timeText}" must stay on 1 line (got ${rowMeta.timeLines})`);
+      assert.ok(rowMeta.timeWidth >= 40, `${vp.width}x${vp.height}: chat row timestamp width looks squeezed (${rowMeta.timeWidth}px)`);
+      assert.ok(rowMeta.senderToTimeGap >= 0, `${vp.width}x${vp.height}: sender name overlaps timestamp (gap=${rowMeta.senderToTimeGap})`);
+      assert.ok(rowMeta.timeToMenuGap >= -1, `${vp.width}x${vp.height}: timestamp overlaps ⋯ button (gap=${rowMeta.timeToMenuGap})`);
+      assert.equal(rowMeta.senderTextOverflow, "ellipsis", `${vp.width}x${vp.height}: long chat row sender must ellipsize`);
+      assert.equal(rowMeta.senderWhiteSpace, "nowrap", `${vp.width}x${vp.height}: long chat row sender must stay on 1 line`);
+      assert.ok(rowMeta.docOverflow <= 1, `${vp.width}x${vp.height}: document must not overflow horizontally (${rowMeta.docOverflow}px)`);
+
+      if (SHOTS_DIR && (vp.width === 390 || vp.width === 320)) {
+        await page.screenshot({ path: path.join(SHOTS_DIR, `msg-menu-long-sender-${vp.width}x${vp.height}.png`) });
       }
       assert.deepEqual(errors, []);
     } finally {

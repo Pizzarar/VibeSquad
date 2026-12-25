@@ -2394,6 +2394,14 @@ button.tl-msg-menu-btn:focus-visible .tl-msg-menu-glyph {
   text-align: left;
   cursor: pointer;
 }
+html[data-vibe="boring"] .phone-msg-menu-item .utility-icon-img {
+  width: 16px;
+  height: 16px;
+  filter: brightness(0) invert(1);
+}
+html[data-vibe="boring"][data-theme="light"] .phone-msg-menu-item .utility-icon-img {
+  filter: brightness(0);
+}
 .phone-msg-menu-item:active {
   background: var(--well, var(--bg));
 }
@@ -6936,6 +6944,17 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   line-height: 1.25;
   flex: none;
 }
+.phone-squad-folder-status {
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--violet);
+  border-radius: 10px;
+  background: var(--violet-dim);
+  color: var(--text);
+  font-size: 0.82rem;
+  line-height: 1.25;
+  flex: none;
+}
 .phone-squad-picker {
   display: flex;
   flex-direction: column;
@@ -6980,10 +6999,14 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-squad-picker-project {
   font-size: 0.92rem;
   font-weight: 700;
+  line-height: 1.25;
   color: var(--text);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .phone-squad-picker-list {
   display: flex;
@@ -7017,10 +7040,15 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 }
 .phone-squad-picker-opt:disabled { opacity: 0.45; }
 .phone-squad-picker-opt-name {
+  flex: 1 1 auto;
   min-width: 0;
+  line-height: 1.25;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .phone-squad-picker-opt-meta {
   display: inline-flex;
