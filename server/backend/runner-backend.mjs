@@ -1697,19 +1697,22 @@ export class RunnerBackend {
       if (host) {
         let allowRedirect = true;
         let redirectSenderId = opts.senderId;
+        let verified = null;
         if (opts.caller) {
           // Verify caller and target scope before invoking the admin-privileged redirect hook so a cross-Squad
           // or spoofed caller falls through to the runner's scoped('input') check (403) instead of redirecting.
           redirectSenderId = opts.caller.id;
-          const [verified, targetRes] = await Promise.all([
+          const [verifiedRes, targetRes] = await Promise.all([
             this.rc.request("GET", "/verify-agent", undefined, { caller: opts.caller }),
             this.fetchAgent(id).catch(() => null),
           ]);
+          verified = verifiedRes;
           const target = targetRes?.agent;
           const targetMeta = target
             ? {
                 id: target.id,
                 status: target.status,
+                exit: target.exit,
                 archivedAt: target.archivedAt,
                 meta: {
                   labels: target.labels ?? {},
@@ -1717,14 +1720,22 @@ export class RunnerBackend {
                   squad: target.labels?.squad,
                   lane: target.labels?.lane,
                   role: target.labels?.role,
+                  profile: target.labels?.profile,
                 },
               }
             : null;
           allowRedirect = Boolean(verified && targetMeta && agentMay(verified, "input", targetMeta));
         }
         if (allowRedirect) {
-          const res = await host.before("send_agent_prompt", { agentId: id, senderAgentId: redirectSenderId, prompt: text }).catch((err) => {
-            if (/is retired and no live/.test(String(err?.message ?? err))) throw err; // the sender must see "no live lead", not a delivery to the retired one
+          const res = await host.before("send_agent_prompt", {
+            agentId: id,
+            senderAgentId: redirectSenderId,
+            prompt: text,
+            ...(verified ? { verifiedCaller: verified } : {}),
+            ...(opts.caller ? { caller: opts.caller } : {}),
+          }).catch((err) => {
+            // Preserve both "no live lead" and scope refusals (403): never fall through to deliver to the original target.
+            if (err?.status === 403 || /is retired and no live/.test(String(err?.message ?? err))) throw err;
           });
           if (res?.redirected) return { redirectedTo: res.targetAgentId ?? res.agentId }; // the sender must learn the message went to the successor
         }

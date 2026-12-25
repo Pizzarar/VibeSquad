@@ -1,5 +1,6 @@
 import { formatSkillIndex, listSkills } from "../vs-skills.mjs";
-import { collectOpenDecisions } from "../decisions.mjs";
+import { createOpenAskIndex } from "../decisions.mjs";
+import { agentMay, identityOf } from "../../runner/runner.mjs";
 import { ownerNeedsYouOf } from "../token-flag-text.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
@@ -2369,6 +2370,8 @@ export interface Deps {
   modelDrift?: { probe?: () => Promise<any>; file?: string; team?: string; weeklyMs?: number; bootDelayMs?: number } | null;
   /** A worker is archived this long after its last `done` report (lead may still send a fix round meanwhile). */
   doneArchiveGraceMs?: number;
+  /** Hard byte cap per incremental open-ask log read in the sweep (default DECISIONS_SWEEP_MAX_BYTES). */
+  openAskMaxBytes?: number;
   /** Max agents archived per burst before yielding to the event loop and UI (default 25). */
   sweepArchiveBatchSize?: number;
   /** Pause in ms between archive bursts during a bulk sweep pass (default 250). */
@@ -2619,6 +2622,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
   return function contribute(server: PluginServerContext) {
     // Read per use (mtime-cached): a snapshot here missed lanes registered after load.
     const currentTeams = () => loadTeams();
+    const openAskIndex = createOpenAskIndex({ ...(deps.openAskMaxBytes !== undefined ? { maxBytes: deps.openAskMaxBytes } : {}) });
     const reviewWaivers = createReviewWaivers({
       file: path.join(baseDir(), "review-waivers", "grants.json"),
       log,
@@ -7058,6 +7062,79 @@ ${detail}` : text, refs: [d.setId] };
       }
       // A lone closed-but-resumable holder is its own winner: resume it in place, no redirect.
       if (current && current.id === target.id) return undefined;
+      const targetMetaOf = (a: AgentSnap) => {
+        const labels = a.labels ?? {};
+        return {
+          id: a.id,
+          status: a.status,
+          exit: (a as any).exit,
+          archivedAt: a.archivedAt,
+          meta: {
+            labels,
+            team: labels.team,
+            squad: labels.squad,
+            lane: labels.lane,
+            role: labels.role,
+            profile: labels.profile,
+          },
+        };
+      };
+      const callerFromSnap = (a: AgentSnap | null) => {
+        if (!a || a.status === "exited" || (a as any).exit || a.archivedAt) return null;
+        const meta = targetMetaOf(a).meta;
+        if ([meta?.role, meta?.labels?.role].some((r) => isRetiredRole(r))) return null;
+        const { role: cRole, lane: cLane, team: cTeam, labels } = identityOf(meta);
+        const orphan = String(labels.orphan ?? "").trim().toLowerCase();
+        if (orphan === "1" || orphan === "true") return null;
+        const teams = currentTeams();
+        const teamDef = teams.find((t) => String(t.id ?? "").toLowerCase() === String(cTeam ?? "").toLowerCase());
+        const hubLane = teamDef ? ((teamDef.lanes ?? []).find((l: any) => l?.hub === true)?.id ?? teamDef.id) : cTeam;
+        const overlord = cRole === "lead" && !!cLane && !!cTeam && String(hubLane).toLowerCase() === cLane.toLowerCase();
+        return { id: a.id, role: cRole, lane: cLane, team: cTeam, status: a.status, overlord };
+      };
+      const verifiedInput = input?.verifiedCaller ?? null;
+      const callerInput = input?.caller ?? null;
+      const deliverRedirect = async (
+        chosen: AgentSnap,
+        resolvedLane: string,
+        resolvedRole: "lead" | "brainstorm",
+        afterDeliver?: () => void,
+      ) => {
+        // Re-load the chosen successor right before delivery and enforce agentMay for any non-owner caller.
+        let freshSuccessor: AgentSnap = chosen;
+        if (verifiedInput || callerInput || senderId) {
+          const loaded = await snap(paseo, chosen.id);
+          if (!loaded) {
+            throw Object.assign(new Error(`${senderId || verifiedInput?.id || "agent"} may not redirect input to ${chosen.id}`), { status: 403 });
+          }
+          freshSuccessor = loaded;
+          const callerRec = verifiedInput ?? (senderId ? callerFromSnap(await snap(paseo, senderId)) : null);
+          if (!callerRec || !agentMay(callerRec, "input", targetMetaOf(freshSuccessor))) {
+            throw Object.assign(new Error(`${senderId || callerRec?.id || "agent"} may not redirect input to ${chosen.id}`), { status: 403 });
+          }
+        }
+        const notice = redirectNoticeText(target, freshSuccessor, resolvedLane, resolvedRole);
+        const sendOpts: Record<string, any> = {};
+        if (senderId) sendOpts.senderId = senderId;
+        if (callerInput) sendOpts.caller = callerInput;
+        await (Object.keys(sendOpts).length
+          ? paseo.agents.ref(chosen.id).send(promptText, sendOpts)
+          : paseo.agents.ref(chosen.id).send(promptText));
+        afterDeliver?.();
+        if (senderId) {
+          await paseo.agents
+            .ref(senderId)
+            .send(notice, { serverPing: true })
+            .catch(() => {});
+        }
+        return {
+          redirected: true,
+          agentId: chosen.id,
+          targetAgentId: chosen.id,
+          notice,
+          request: { ...(input?.request ?? input), agentId: chosen.id },
+        };
+      };
       // H2/B/C: an auto-archived former-lead/former-brainstorm, lead, or Buddy with NO live winner revives on send instead of failing.
       // When two auto-archived role=lead or role=brainstorm/buddy agents share a lane (C), reuse resolveLeadWinner so only the winner is revived.
       if (!current && isAutoArchived) {
@@ -7079,68 +7156,52 @@ ${detail}` : text, refs: [d.setId] };
               .map((a) => ({ ...a, archivedAt: null, status: "idle", lost: false } as AgentSnap));
             const autoWinner = resolveLeadWinner(candidates).winner;
             if (autoWinner && autoWinner.id !== target.id) {
-              const notice = redirectNoticeText(target, autoWinner, lane, role);
-              await (senderId
-                ? paseo.agents.ref(autoWinner.id).send(promptText, { senderId })
-                : paseo.agents.ref(autoWinner.id).send(promptText));
-              if (senderId) {
-                await paseo.agents.ref(senderId).send(notice, { serverPing: true }).catch(() => {});
-              }
-              return {
-                redirected: true,
-                agentId: autoWinner.id,
-                targetAgentId: autoWinner.id,
-                notice,
-                request: { ...(input?.request ?? input), agentId: autoWinner.id },
-              };
+              return await deliverRedirect(autoWinner, lane, role);
             }
           }
         }
         return undefined;
       }
 
-      const dateStr = new Date().toISOString().slice(0, 10);
-      const countKey = `${dateStr}:${team}`;
-      const dailyCount = (misrouteCounts.get(countKey) ?? 0) + 1;
-      misrouteCounts.set(countKey, dailyCount);
-      if (team) {
-        appendLog(team, {
-          agent: String(senderId || target.id),
-          lane: lane || team,
-          type: "metric",
-          text: `misroute-old: date=${dateStr} count=${dailyCount} target=${target.id}`,
-          refs: [target.id],
-        });
-      }
-
       const oldShort = extractLeadShortName(target);
       if (!current) {
+        const dateStr = new Date().toISOString().slice(0, 10);
+        const countKey = `${dateStr}:${team}`;
+        const dailyCount = (misrouteCounts.get(countKey) ?? 0) + 1;
+        misrouteCounts.set(countKey, dailyCount);
+        if (team) {
+          appendLog(team, {
+            agent: String(senderId || target.id),
+            lane: lane || team,
+            type: "metric",
+            text: `misroute-old: date=${dateStr} count=${dailyCount} target=${target.id}`,
+            refs: [target.id],
+          });
+        }
         throw new Error(`${oldShort} is retired and no live ${role === "brainstorm" ? "Buddy" : "lead"} exists for ${team}/${lane}`);
       }
       const currentLead = current;
-      const notice = redirectNoticeText(target, currentLead, lane, role);
-      // idea-768: one log line per sender + stale id (not per message): which senders keep using a retired id.
-      const staleKey = `${senderId || "?"}->${target.id}`;
-      if (!staleSendersLogged.has(staleKey)) {
-        staleSendersLogged.add(staleKey);
-        log(`stale-id send: sender=${senderId || "?"} used retired ${oldShort} (${target.id}); redirected to ${currentLead.id}`);
-      }
-      await (senderId
-        ? paseo.agents.ref(currentLead.id).send(promptText, { senderId })
-        : paseo.agents.ref(currentLead.id).send(promptText));
-      if (senderId) {
-        await paseo.agents
-          .ref(senderId)
-          .send(notice, { serverPing: true })
-          .catch(() => {});
-      }
-      return {
-        redirected: true,
-        agentId: currentLead.id,
-        targetAgentId: currentLead.id,
-        notice,
-        request: { ...(input?.request ?? input), agentId: currentLead.id },
-      };
+      return await deliverRedirect(currentLead, lane, role, () => {
+        const dateStr = new Date().toISOString().slice(0, 10);
+        const countKey = `${dateStr}:${team}`;
+        const dailyCount = (misrouteCounts.get(countKey) ?? 0) + 1;
+        misrouteCounts.set(countKey, dailyCount);
+        if (team) {
+          appendLog(team, {
+            agent: String(senderId || target.id),
+            lane: lane || team,
+            type: "metric",
+            text: `misroute-old: date=${dateStr} count=${dailyCount} target=${target.id}`,
+            refs: [target.id],
+          });
+        }
+        // idea-768: one log line per sender + stale id (not per message): which senders keep using a retired id.
+        const staleKey = `${senderId || "?"}->${target.id}`;
+        if (!staleSendersLogged.has(staleKey)) {
+          staleSendersLogged.add(staleKey);
+          log(`stale-id send: sender=${senderId || "?"} used retired ${oldShort} (${target.id}); redirected to ${currentLead.id}`);
+        }
+      });
     }
 
     // Paseo's before() only fires for agent.create / agent.session_open / workspace.create, so these
@@ -7711,15 +7772,12 @@ ${detail}` : text, refs: [d.setId] };
           if (cache.has(key)) return cache.get(key) ?? null;
           const teamDef = teams.find((t) => String(t.id ?? "").toLowerCase() === key) ?? { id: team, name: team };
           try {
-            const items = await collectOpenDecisions({
+            const items = await openAskIndex.collectOpenDecisions({
               teams,
               selectedTeams: [teamDef],
               agents: rosterList,
               now,
               homeDir: baseDir(),
-              lookbackMs: Infinity,
-              maxLines: Infinity,
-              maxItems: Infinity,
               strict: true,
             });
             const askers = new Set<string>(items.map((it: any) => String(it?.askerId ?? "")).filter(Boolean));

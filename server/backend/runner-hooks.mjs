@@ -70,6 +70,7 @@ export function runnerPaseoFacade(backend, plugin, { pollMs = 1000 } = {}) {
             ...(opts?.steerOnly ? { steerOnly: true } : opts?.pilotDelivery ? { pilotDelivery: opts.pilotDelivery } : {}),
             ...(opts?.serverPing === true ? { serverPing: true } : {}),
             ...(opts?.senderId ? { senderId: opts.senderId, skipRedirect: true } : {}),
+            ...(opts?.caller ? { caller: opts.caller, skipRedirect: true } : {}),
           }),
           archive: () => backend.archiveAgent(id),
           detach: async () => {}, // runner agents are independent processes, not children of the spawner

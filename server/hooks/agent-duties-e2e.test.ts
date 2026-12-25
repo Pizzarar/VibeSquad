@@ -190,6 +190,7 @@ function harness(
     snapStatusOverride?: (id: string) => string | null | undefined;
     sweepArchiveBatchSize?: number;
     sweepArchiveBatchPauseMs?: number;
+    openAskMaxBytes?: number;
     onSetLabels?: (id: string, labels: Record<string, string>) => void;
     onArchive?: (id: string) => void;
     watchSets?: false | Record<string, any>;
@@ -228,6 +229,7 @@ function harness(
     ...(opts.usageProviders !== undefined ? { usageProviders: opts.usageProviders } : {}),
     ...(opts.sweepArchiveBatchSize !== undefined ? { sweepArchiveBatchSize: opts.sweepArchiveBatchSize } : {}),
     ...(opts.sweepArchiveBatchPauseMs !== undefined ? { sweepArchiveBatchPauseMs: opts.sweepArchiveBatchPauseMs } : {}),
+    ...(opts.openAskMaxBytes !== undefined ? { openAskMaxBytes: opts.openAskMaxBytes } : {}),
     ...(opts.watchSets !== undefined ? { watchSets: opts.watchSets } : {}),
     setLabels: async (agentId: string, labels: Record<string, string>, name?: string) => {
       opts.onSetLabels?.(agentId, labels);
@@ -3600,6 +3602,7 @@ test(
           lanes: [
             { id: "hub", hub: true },
             { id: "l-open" },
+            { id: "l-buddy" },
             { id: "l-worker" },
             { id: "l-answered" },
           ],
@@ -3609,8 +3612,10 @@ test(
     mkdirSync(join(vsHome, "teams", "alpha"), { recursive: true });
     writeFileSync(join(vsHome, "teams", "alpha", "log.jsonl"), [
       JSON.stringify({ ts: d30, agent: "lead-old-ask", lane: "l-open", type: "needs-you", text: "Still waiting on decision?" }),
+      JSON.stringify({ ts: d30, agent: "buddy-old-ask", lane: "l-buddy", type: "needs-you", text: "Buddy waiting on owner?" }),
       JSON.stringify({ ts: d30, agent: "worker-old-ask", lane: "l-worker", type: "needs-you", text: "Still blocked on owner?" }),
       JSON.stringify({ ts: d30, agent: "lead-old-answered", lane: "l-answered", type: "needs-you", text: "Old answered ask" }),
+      JSON.stringify({ ts: d30, agent: "buddy-old-answered", lane: "l-answered", type: "needs-you", text: "Old answered buddy ask" }),
       JSON.stringify({ ts: d29, agent: "you", lane: "l-answered", type: "you", text: "Answered" }),
     ].join("\n") + "\n");
     const mk = (id: string, lane: string, role: string) => ({
@@ -3620,21 +3625,93 @@ test(
     const agents = new Map<string, any>([
       ["hub-lead", mk("hub-lead", "hub", "lead")],
       ["lead-old-ask", mk("lead-old-ask", "l-open", "lead")],
+      ["buddy-old-ask", mk("buddy-old-ask", "l-buddy", "brainstorm")],
       ["worker-old-ask", mk("worker-old-ask", "l-worker", "worker")],
       ["lead-old-answered", mk("lead-old-answered", "l-answered", "lead")],
+      ["buddy-old-answered", mk("buddy-old-answered", "l-answered", "brainstorm")],
     ]);
     const h = harness(agents, { briefRoot });
     try {
       await h.onTurnEnded(agents.get("hub-lead"));
       const rep = await h.sweepDoneWorkersReport({ apply: true, now });
-      assert.deepEqual(rep.archive.map((a: any) => a.id), ["lead-old-answered"], "only the answered 30d-old ask archives");
+      assert.deepEqual(
+        rep.archive.map((a: any) => a.id).sort(),
+        ["buddy-old-answered", "lead-old-answered"],
+        "only the answered 30d-old asks archive",
+      );
       assert.deepEqual(
         rep.kept["needs-attention"].map((a: any) => a.id).sort(),
-        ["lead-old-ask", "worker-old-ask"],
-        "open log asks older than 14d must protect their agents regardless of age",
+        ["buddy-old-ask", "lead-old-ask", "worker-old-ask"],
+        "open log asks older than 14d must protect leads, Buddies, and workers regardless of age",
       );
     } finally {
       h.stop?.();
+    }
+  }),
+);
+
+test(
+  "M1: open-ask sweep reads log.jsonl incrementally, handles truncation/rotation, and fails closed over byte cap",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const { createOpenAskIndex } = await import("../decisions.mjs");
+    const now = Date.now();
+    const d30 = new Date(now - 30 * 86400_000).toISOString();
+    const d29 = new Date(now - 29 * 86400_000).toISOString();
+    const d20 = new Date(now - 20 * 86400_000).toISOString();
+    const teams = [{ id: "alpha", name: "Alpha", lanes: [{ id: "hub", hub: true }, { id: "b-lane" }, { id: "c-lane" }] }];
+    writeFileSync(join(vsHome, "teams.json"), JSON.stringify({ teams }));
+    const logDir = join(vsHome, "teams", "alpha");
+    mkdirSync(logDir, { recursive: true });
+    const logFile = join(logDir, "log.jsonl");
+    const firstLine = JSON.stringify({ ts: d30, agent: "buddy-1", lane: "b-lane", type: "needs-you", text: "Old buddy ask?" }) + "\n";
+    const noiseLine = JSON.stringify({ ts: d29, agent: "m", lane: "b-lane", type: "metric", text: "x".repeat(200) }) + "\n";
+    writeFileSync(logFile, firstLine + noiseLine);
+
+    const agents = [
+      { id: "buddy-1", title: "Buddy 1", cwd: briefRoot, status: "idle", updatedAt: d20, labels: { team: "alpha", lane: "b-lane", role: "brainstorm" } },
+      { id: "buddy-2", title: "Buddy 2", cwd: briefRoot, status: "idle", updatedAt: d20, labels: { team: "alpha", lane: "c-lane", role: "brainstorm" } },
+    ];
+    const idx = createOpenAskIndex();
+    const r1 = await idx.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+    assert.deepEqual(r1.map((x: any) => x.askerId), ["buddy-1"]);
+    const s1 = idx.stats(vsHome, "alpha");
+    assert.ok(s1);
+    assert.equal(s1.lastBytesRead, Buffer.byteLength(firstLine + noiseLine));
+
+    // Unchanged file: reads 0 delta bytes and keeps old open ask.
+    const r2 = await idx.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+    assert.deepEqual(r2.map((x: any) => x.askerId), ["buddy-1"]);
+    assert.equal(idx.stats(vsHome, "alpha")?.lastBytesRead, 0);
+
+    // Append closing `you` line: reads only appended bytes.
+    const closeLine = JSON.stringify({ ts: d29, agent: "you", lane: "b-lane", type: "you", text: "Go ahead" }) + "\n";
+    writeFileSync(logFile, firstLine + noiseLine + closeLine);
+    const r3 = await idx.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+    assert.deepEqual(r3, []);
+    assert.equal(idx.stats(vsHome, "alpha")?.lastBytesRead, Buffer.byteLength(closeLine));
+
+    // Truncate / replace with a new open ask (shorter file): resets offset and finds new ask.
+    const newLine = JSON.stringify({ ts: d30, agent: "buddy-2", lane: "c-lane", type: "needs-you", text: "After truncate" }) + "\n";
+    writeFileSync(logFile, newLine);
+    const r4 = await idx.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+    assert.deepEqual(r4.map((x: any) => x.askerId), ["buddy-2"]);
+    assert.ok((idx.stats(vsHome, "alpha")?.resets ?? 0) >= 1);
+
+    // Exceeding byte cap in sweep fails closed (keeps agent as unverified-snapshot).
+    const cappedHarness = harness(
+      new Map<string, any>([
+        ["hub-lead", { id: "hub-lead", title: "hub", cwd: briefRoot, status: "idle", updatedAt: d20, labels: { team: "alpha", lane: "hub", role: "lead" } }],
+        ["buddy-2", { id: "buddy-2", title: "b2", cwd: briefRoot, status: "idle", updatedAt: d20, labels: { team: "alpha", lane: "c-lane", role: "brainstorm" } }],
+      ]),
+      { briefRoot, openAskMaxBytes: 10 },
+    );
+    try {
+      await cappedHarness.onTurnEnded({ id: "hub-lead", title: "hub", cwd: briefRoot, status: "idle", updatedAt: d20, labels: { team: "alpha", lane: "hub", role: "lead" } });
+      const rep = await cappedHarness.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(rep.archive, [], "byte-cap overflow must fail closed and archive nothing");
+      assert.deepEqual(rep.kept["unverified-snapshot"].map((a: any) => a.id), ["buddy-2"]);
+    } finally {
+      cappedHarness.stop?.();
     }
   }),
 );

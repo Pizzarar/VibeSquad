@@ -3,7 +3,7 @@
 // Cross-Squad callers still get 403 from runner scope checks and never trigger an admin redirect.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -12,6 +12,7 @@ import { Runner } from "../runner/runner.mjs";
 import { createServer, writeDiscovery } from "../runner/server.mjs";
 import { RunnerClient } from "../server/backend/runner-client.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { createRunnerHookHost } from "../server/backend/runner-hooks.mjs";
 
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), "vs-hub-redir-"));
 
@@ -164,4 +165,196 @@ test("HTTP agent send to archived old lead redirects for same-Squad caller and 4
     rmSync(dir, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+// Helper: build a real Runner + RunnerBackend + real createRunnerHookHost (real handleSendAgentPrompt)
+// with an isolated VIBESQUAD_HOME and teams.json.
+async function withRealRedirectStack(teamsConfig, fn) {
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevTeams = process.env.VIBESQUAD_TEAMS_FILE;
+  const dir = tmp();
+  const home = tmp();
+  const vsHome = tmp();
+  const teamsFile = path.join(vsHome, "teams.json");
+  mkdirSync(vsHome, { recursive: true });
+  writeFileSync(teamsFile, JSON.stringify(teamsConfig));
+  process.env.VIBESQUAD_HOME = vsHome;
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+
+  const runner = new Runner({ dir, adapters: { claude: parkableAdapter() } });
+  const server = createServer(runner, { token: "t" });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  writeDiscovery(home, { port: server.address().port, token: "t" });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), buildPrefix: async () => "", hooks: false });
+  const host = await createRunnerHookHost(backend, { startWatcher: false });
+
+  // Fixture creation runs with hooks detached so spawn canary/routing rules don't interfere;
+  // then attach the REAL createRunnerHookHost before sending prompts.
+  const mk = (team, lane, role, title, extraLabels = {}) =>
+    backend.createAgent({
+      config: { provider: "claude", model: "m", cwd: dir, title },
+      initialPrompt: "x",
+      labels: { team, lane, role, ...extraLabels },
+      env: {},
+    });
+  const waitAndPark = async (a) => {
+    await backend.waitForFinish(a.id, 2000);
+    await new Promise((r) => setTimeout(r, 20));
+    runner.park(a.id);
+  };
+  const attachRealHooks = () => {
+    backend.hookHost = async () => host;
+  };
+  const outputsOf = async (id) =>
+    (await backend.getAgentTimeline(id))
+      .filter((e) => e.item?.type === "assistant_message")
+      .map((e) => e.item.text);
+
+  try {
+    await fn({ backend, host, runner, mk, waitAndPark, attachRealHooks, outputsOf, dir, vsHome });
+  } finally {
+    host.dispose?.();
+    runner.shutdown();
+    server.close();
+    server.closeAllConnections?.();
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevTeams === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
+    else process.env.VIBESQUAD_TEAMS_FILE = prevTeams;
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+    rmSync(vsHome, { recursive: true, force: true });
+  }
+}
+
+test("L1: real handleSendAgentPrompt redirects same-Squad HTTP agent send to live lead", async () => {
+  await withRealRedirectStack(
+    { teams: [{ id: "alpha", name: "Alpha", lanes: [{ id: "hub", hub: true }, { id: "feat" }] }] },
+    async ({ backend, runner, mk, waitAndPark, attachRealHooks, outputsOf }) => {
+      const worker = await mk("alpha", "feat", "worker", "Worker");
+      const oldLead = await mk("alpha", "feat", "former-lead", "(old) Old Lead");
+      const liveLead = await mk("alpha", "feat", "lead", "★ Live Lead");
+      for (const a of [worker, oldLead, liveLead]) await waitAndPark(a);
+      await backend.archiveAgent(oldLead.id);
+      attachRealHooks();
+
+      const res = await invokeInput({
+        id: oldLead.id,
+        body: { text: "same-squad-ping" },
+        caller: { kind: "agent", id: worker.id, token: runner.tokensById.get(worker.id) },
+        backend,
+      });
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body.redirectedTo, liveLead.id);
+      assert.ok((await outputsOf(liveLead.id)).includes("echo:same-squad-ping"), "live lead received redirected message");
+      assert.ok(!(await outputsOf(oldLead.id)).includes("echo:same-squad-ping"), "archived lead received nothing");
+    },
+  );
+});
+
+test("L1/H1: real handleSendAgentPrompt refuses cross-Squad successor via lookupLane fallthrough with nothing delivered", async () => {
+  // Squad alpha does NOT have lane "shared-lane"; Squad beta DOES.
+  // lookupLane("shared-lane", teams, "alpha") falls through to beta!
+  // So oldLead labeled team=alpha, lane=shared-lane passes the initial agentMay check,
+  // while deriveTeamForSpawn resolves it to beta/shared-lane and picks beta's live lead.
+  await withRealRedirectStack(
+    {
+      teams: [
+        { id: "alpha", name: "Alpha", lanes: [{ id: "hub", hub: true }, { id: "home" }] },
+        { id: "beta", name: "Beta", lanes: [{ id: "hub", hub: true }, { id: "shared-lane" }] },
+      ],
+    },
+    async ({ backend, runner, mk, waitAndPark, attachRealHooks, outputsOf }) => {
+      const workerA = await mk("alpha", "home", "worker", "Worker A");
+      const oldLeadA = await mk("alpha", "shared-lane", "former-lead", "(old) Mislabelled Alpha Lead");
+      const liveLeadB = await mk("beta", "shared-lane", "lead", "★ Beta Live Lead");
+      for (const a of [workerA, oldLeadA, liveLeadB]) await waitAndPark(a);
+      await backend.archiveAgent(oldLeadA.id);
+      attachRealHooks();
+
+      const res = await invokeInput({
+        id: oldLeadA.id,
+        body: { text: "cross-squad-leak" },
+        caller: { kind: "agent", id: workerA.id, token: runner.tokensById.get(workerA.id) },
+        backend,
+      });
+      assert.equal(res.statusCode, 403, "cross-Squad redirect successor must be refused with 403");
+      assert.ok(!(await outputsOf(liveLeadB.id)).includes("echo:cross-squad-leak"), "Squad B lead must NOT receive message");
+      assert.ok(!(await outputsOf(oldLeadA.id)).includes("echo:cross-squad-leak"), "old lead must NOT receive message");
+      const workerTexts = await outputsOf(workerA.id);
+      assert.ok(!workerTexts.some((t) => /redirected to/i.test(t)), "refused redirect must not send redirect notice");
+    },
+  );
+});
+
+test("L1/H1: real handleSendAgentPrompt refuses cross-Squad autoWinner redirect with nothing delivered", async () => {
+  await withRealRedirectStack(
+    {
+      teams: [
+        { id: "alpha", name: "Alpha", lanes: [{ id: "hub", hub: true }, { id: "home" }] },
+        { id: "beta", name: "Beta", lanes: [{ id: "hub", hub: true }, { id: "shared-auto" }] },
+      ],
+    },
+    async ({ backend, runner, mk, waitAndPark, attachRealHooks, outputsOf }) => {
+      const workerA = await mk("alpha", "home", "worker", "Worker A");
+      const oldLeadA = await mk("alpha", "shared-auto", "lead", "Old Lead A", { ord: "1", "vs.auto-archived": "1" });
+      const winLeadB = await mk("beta", "shared-auto", "lead", "★ Win Lead B", { ord: "2", "vs.auto-archived": "1" });
+      for (const a of [workerA, oldLeadA, winLeadB]) await waitAndPark(a);
+      await backend.archiveAgent(oldLeadA.id);
+      await backend.archiveAgent(winLeadB.id);
+      attachRealHooks();
+
+      const res = await invokeInput({
+        id: oldLeadA.id,
+        body: { text: "cross-squad-auto" },
+        caller: { kind: "agent", id: workerA.id, token: runner.tokensById.get(workerA.id) },
+        backend,
+      });
+      assert.equal(res.statusCode, 403, "cross-Squad autoWinner redirect must be refused with 403");
+      assert.ok((await backend.fetchAgent(winLeadB.id)).agent.archivedAt, "Squad B autoWinner must stay archived");
+      assert.ok(!(await outputsOf(winLeadB.id)).includes("echo:cross-squad-auto"), "Squad B autoWinner must NOT receive message");
+      assert.ok(!(await outputsOf(oldLeadA.id)).includes("echo:cross-squad-auto"), "old lead must NOT receive message");
+    },
+  );
+});
+
+test("L1/H1: real handleSendAgentPrompt refuses redirect when successor moves to another Squad between check and delivery", async () => {
+  await withRealRedirectStack(
+    {
+      teams: [
+        { id: "alpha", name: "Alpha", lanes: [{ id: "hub", hub: true }, { id: "feat" }] },
+        { id: "beta", name: "Beta", lanes: [{ id: "hub", hub: true }, { id: "feat" }] },
+      ],
+    },
+    async ({ backend, runner, mk, waitAndPark, attachRealHooks, outputsOf }) => {
+      const workerA = await mk("alpha", "feat", "worker", "Worker A");
+      const oldLeadA = await mk("alpha", "feat", "former-lead", "(old) Old Alpha Lead");
+      const successor = await mk("alpha", "feat", "lead", "★ Successor");
+      for (const a of [workerA, oldLeadA, successor]) await waitAndPark(a);
+      await backend.archiveAgent(oldLeadA.id);
+      attachRealHooks();
+
+      // Flip successor to Squad beta right when sendAgentPrompt is about to deliver to it (after hook's snap() check).
+      const origSend = backend.sendAgentPrompt.bind(backend);
+      let flipped = false;
+      backend.sendAgentPrompt = async (id, text, opts) => {
+        if (!flipped && id === successor.id && opts?.skipRedirect) {
+          flipped = true;
+          await runner.updateMeta(successor.id, { team: "beta", labels: { team: "beta" } });
+        }
+        return origSend(id, text, opts);
+      };
+
+      const res = await invokeInput({
+        id: oldLeadA.id,
+        body: { text: "toctou-payload" },
+        caller: { kind: "agent", id: workerA.id, token: runner.tokensById.get(workerA.id) },
+        backend,
+      });
+      assert.equal(flipped, true, "test hook must have flipped successor team between check and delivery");
+      assert.equal(res.statusCode, 403, "runner must refuse delivery when successor moved to another Squad");
+      assert.ok(!(await outputsOf(successor.id)).includes("echo:toctou-payload"), "moved successor must NOT receive message");
+      assert.ok(!(await outputsOf(oldLeadA.id)).includes("echo:toctou-payload"), "old lead must NOT receive message");
+    },
+  );
 });
