@@ -64,8 +64,13 @@ test("Gallery, Usage, and Inbox render Live inside the D-6 station frame", { ski
     assert.ok((await galleryBody.getByRole("listitem").count()) >= 6, "Gallery should show core mascot cast");
     await galleryBody.getByRole("button", { name: "Light", exact: true }).click();
     assert.equal(await galleryBody.getByRole("button", { name: "Light", exact: true }).getAttribute("aria-pressed"), "true");
-    const firstLightSrc = await galleryBody.getByRole("listitem").first().locator("img").getAttribute("src");
-    assert.match(firstLightSrc ?? "", /-light\.png$/);
+    const firstLightSrcs = await galleryBody.getByRole("listitem").first().locator("img").evaluateAll(
+      (imgs) => imgs.map((img) => img.getAttribute("src") ?? ""),
+    );
+    assert.equal(firstLightSrcs.length, 2, "First mascot card should show both front and bust images");
+    for (const src of firstLightSrcs) {
+      assert.match(src, /-light\.png$/);
+    }
     await galleryBody.getByText("Palettes", { exact: true }).waitFor();
     await galleryBody.getByText("Art rules", { exact: true }).waitFor();
 
