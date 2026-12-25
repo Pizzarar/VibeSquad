@@ -236,6 +236,91 @@ test("legacy # Context chips entry without clientMsgId still matches multi-parag
   assert.deepEqual(getPending(), []);
 });
 
+test("legacy # Context chips entry compares only the full owner body, not a trailing paragraph", () => {
+  resetPending();
+  const agent = "rn-chips-suffix";
+  noteAgentSeq(agent, 10);
+  const undelivered = addPending(agent, "yeye", 10_000);
+  const olderWrapped = {
+    seqStart: 11,
+    item: {
+      type: "user_message",
+      owner: true,
+      text: "# Context chips (onechat, from vs records; capped 6000 chars)\n\n## Latest owner reply (quoted context)\n- \"earlier\"\n\n## Active work\n- none\n\nhello\n\nyeye",
+    },
+    timestamp: new Date(10_100).toISOString(),
+  };
+  // Undelivered "yeye" must not be claimed by the older "hello\n\nyeye" row.
+  assert.deepEqual(reconcile(getPending(), [olderWrapped]), []);
+  assert.deepEqual(getPending().map((p) => p.id), [undelivered]);
+
+  // The full owner body still matches.
+  resetPending();
+  noteAgentSeq(agent, 10);
+  const full = addPending(agent, "hello\n\nyeye", 10_000);
+  assert.deepEqual(reconcile(getPending(), [olderWrapped]).map((m) => m.id), [full]);
+
+  // A user-authored markdown heading after the chips preamble is kept as part of the body.
+  resetPending();
+  noteAgentSeq(agent, 10);
+  const afterHeading = addPending(agent, "yeye", 10_000);
+  const userHeadingWrapped = {
+    seqStart: 12,
+    item: {
+      type: "user_message",
+      owner: true,
+      text: "# Context chips (onechat, from vs records; capped 6000 chars)\n\n## Active work\n- none\n\n## Notes\n\nyeye",
+    },
+    timestamp: new Date(10_200).toISOString(),
+  };
+  assert.deepEqual(reconcile(getPending(), [userHeadingWrapped]), []);
+  assert.deepEqual(getPending().map((p) => p.id), [afterHeading]);
+});
+
+test("Hub73 incident: exact owner text without chips or clientMsgId is blocked by poisoned Hub72 baselineSeq and clears with Hub73 seq", () => {
+  resetPending();
+  const seq36Text = "will it need a new install? got a new phone. if so, can we try and simply the phone too while were at it. having to download that cert or wahtever is kinda annoying when paseo doesnt require it.\n\nAnywy id like to try and get a .5 release done today now that the imporrtant part of the revamp is done. once phone is ready wew probably throw that together, update the wiwki, yatta yatta";
+  const seq62Text = "yeye";
+  const entries = [
+    { seqStart: 36, item: { type: "user_message", owner: true, text: seq36Text }, timestamp: new Date(1798207815428).toISOString() },
+    { seqStart: 62, item: { type: "user_message", owner: true, text: seq62Text }, timestamp: new Date(1798207890698).toISOString() },
+  ];
+
+  // Poisoned baselineSeq from predecessor Hub72 (rn-7b87c454809d, last seq 2836) rejects both visible rows.
+  const poisonedAgent = "rn-acb96018d468-poisoned";
+  noteAgentSeq(poisonedAgent, 2836);
+  addPending(poisonedAgent, seq36Text, 1798207815000);
+  addPending(poisonedAgent, seq62Text, 1798207890000);
+  assert.deepEqual(reconcile(getPending(), entries), []);
+
+  // With Hub73's own seq as baseline (before seq 36), both exact-text rows clear without chips or clientMsgId even while delivered=false.
+  resetPending();
+  const cleanAgent = "rn-acb96018d468-clean";
+  noteAgentSeq(cleanAgent, 23);
+  const p1 = addPending(cleanAgent, seq36Text, 1798207815000);
+  const p2 = addPending(cleanAgent, seq62Text, 1798207890000);
+  const matches = reconcile(getPending(), entries);
+  assert.deepEqual(matches.map((m) => m.id), [p1, p2]);
+  dropMatched(matches);
+  assert.deepEqual(getPending(), []);
+});
+
+test("clock skew alone does not keep an undelivered exact-text ghost past baselineSeq, while older entries cannot claim it", () => {
+  resetPending();
+  const agent = "rn-skew";
+  noteAgentSeq(agent, 50);
+  // Device clock is 10 minutes ahead of server; ack lost (delivered=false); no clientMsgId.
+  const id = addPending(agent, "hello", 1_000_000);
+  const olderSameSeq = { seqStart: 50, item: { type: "user_message", owner: true, text: "hello" }, timestamp: new Date(1_000_000).toISOString() };
+  assert.deepEqual(reconcile(getPending(), [olderSameSeq]), []);
+
+  const landedSkewed = { seqStart: 51, item: { type: "user_message", owner: true, text: "hello" }, timestamp: new Date(1_000_000 - 600_000).toISOString() };
+  const matches = reconcile(getPending(), [olderSameSeq, landedSkewed]);
+  assert.deepEqual(matches.map((m) => m.id), [id]);
+  dropMatched(matches);
+  assert.deepEqual(getPending(), []);
+});
+
 test("handoff_pickup divider (seqStart: -1) does not disable Pass 2 tail scroll-out clearing", () => {
   resetPending();
   const agent = "rn-handoff-tail";

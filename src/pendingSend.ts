@@ -63,6 +63,8 @@ const CLOCK_SKEW_MS = 5000;
 const TAIL_WINDOW = 60;
 /** Upper bound for scanning past a prepended `# Context chips ` block (CHIPS_MAX_CHARS=6000 plus saved-reply margin). */
 const CHIPS_PREFIX_BOUND = 6500;
+/** Headings emitted by server/context-chips.mjs (`buildContextChips` / `withSavedReply`). */
+const CHIP_SECTION_HEADING = /^## (?:Latest owner reply|Active work|Open commitments|Open workers|Recent vs log|Inherited needs-you cards)\b/;
 const SYNTHETIC_DIVIDERS = new Set(["handoff_pickup", "provider_switch", "timeline_gap"]);
 
 const isSyntheticDivider = (e: Ent): boolean => SYNTHETIC_DIVIDERS.has(String(e.item?.type ?? ""));
@@ -79,19 +81,20 @@ const isOwnerUserEntry = (e: Ent): boolean => {
 const hasOtherClientId = (e: Ent, p: PendingSend): boolean =>
   typeof e.item?.clientMsgId === "string" && e.item.clientMsgId.length > 0 && e.item.clientMsgId !== p.clientMsgId;
 
-/** Exact trimmed match, or matching the trailing owner text after a legacy `# Context chips ` preamble. */
+/** Exact trimmed match, or matching the full trailing owner body after a legacy `# Context chips ` preamble. */
 function matchesEntryText(raw: string, want: string): boolean {
   if (raw.trim() === want) return true;
   if (!raw.startsWith("# Context chips ")) return false;
-  let pos = 0;
   const limit = Math.min(raw.length, CHIPS_PREFIX_BOUND);
-  while (pos < limit) {
-    const idx = raw.indexOf("\n\n", pos);
-    if (idx === -1 || idx > limit) break;
-    if (raw.slice(idx + 2).trim() === want) return true;
-    pos = idx + 2;
+  const headEnd = raw.indexOf("\n\n");
+  if (headEnd === -1 || headEnd > limit) return false;
+  let pos = headEnd + 2;
+  while (pos < limit && CHIP_SECTION_HEADING.test(raw.slice(pos, pos + 40))) {
+    const next = raw.indexOf("\n\n", pos);
+    if (next === -1 || next > limit) return false;
+    pos = next + 2;
   }
-  return false;
+  return raw.slice(pos).trim() === want;
 }
 
 export type Match = { id: string; agentId: string; seq: number | null };
@@ -136,9 +139,12 @@ export function reconcile(pending: PendingSend[], entries: Ent[]): Match[] {
       const e = entries[i];
       if (used.has(i) || !isOwnerUserEntry(e) || hasOtherClientId(e, p)) continue;
       if (!matchesEntryText(String(e.item.text ?? ""), want)) continue;
-      if (e.seqStart != null && p.baselineSeq != null && e.seqStart <= p.baselineSeq) continue;
-      const t = e.timestamp ? Date.parse(e.timestamp) : NaN;
-      if (!Number.isNaN(t) && t < p.at - CLOCK_SKEW_MS) continue;
+      const hasSeqOrder = e.seqStart != null && p.baselineSeq != null;
+      if (hasSeqOrder && e.seqStart! <= p.baselineSeq!) continue;
+      if (!hasSeqOrder) {
+        const t = e.timestamp ? Date.parse(e.timestamp) : NaN;
+        if (!Number.isNaN(t) && t < p.at - CLOCK_SKEW_MS) continue;
+      }
       take(p, i);
       break;
     }
