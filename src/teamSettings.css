@@ -128,6 +128,24 @@
   background: color-mix(in srgb, var(--pink, #f06090) 8%, var(--panel));
 }
 
+.pair-lan-unavailable {
+  margin-bottom: 0;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-color: var(--pink, #f06090);
+  background: color-mix(in srgb, var(--pink, #f06090) 8%, var(--panel));
+  min-width: 0;
+}
+
+.pair-option-seg button.is-unavailable,
+.pair-option-seg button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  text-decoration: line-through;
+}
+
 .pair-summary-text {
   font-size: 12px;
   line-height: 1.3;
@@ -495,7 +513,8 @@
   border-color: #1f6b46;
 }
 
-:root[data-theme="light"] .pair-summary-bar.is-attention {
+:root[data-theme="light"] .pair-summary-bar.is-attention,
+:root[data-theme="light"] .pair-lan-unavailable {
   border-color: color-mix(in srgb, var(--pink-t, #9d174d) 55%, var(--line));
   background: color-mix(in srgb, var(--pink-t, #9d174d) 7%, var(--panel, #fff));
 }

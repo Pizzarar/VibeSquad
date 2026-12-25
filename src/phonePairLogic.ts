@@ -112,13 +112,32 @@ export type PairLinkFields = {
   qrSvg?: string | null;
   qrSvgIp?: string | null;
   lanQrSvg?: string | null;
+  lanIp?: string | null;
+  lanCertCovered?: boolean | null;
 };
+
+function urlMatchesHost(url: string | null | undefined, host: string | null | undefined): boolean {
+  if (!url || !host) return false;
+  try {
+    return new URL(url).hostname === host.trim();
+  } catch {
+    return false;
+  }
+}
 
 /**
  * idea-69: the phone sheet's link + QR prefer the Meshnet IP (`pairIpUrl` / `qrSvgIp`): its CA survives LAN-IP changes, so a
- * phone paired that way never has to re-pair. Falls back to `pairUrl` / `qrSvg`, then the Home LAN pair.
+ * phone paired that way never has to re-pair. Falls back to `pairUrl` / `qrSvg`, then the Home LAN pair — except when
+ * `lanCertCovered === false`, where no Home LAN link or QR is ever returned (idea-3771).
  */
 export function phonePairLinkAndQr(pair: PairLinkFields | null | undefined): { link: string; qr: string } {
+  if (pair?.lanCertCovered === false) {
+    const ipUrl = pair.pairIpUrl && !urlMatchesHost(pair.pairIpUrl, pair.lanIp) ? pair.pairIpUrl : "";
+    const hostUrl = pair.pairUrl && !urlMatchesHost(pair.pairUrl, pair.lanIp) ? pair.pairUrl : "";
+    const link = ipUrl || hostUrl;
+    const qr = ipUrl ? pair.qrSvgIp || (hostUrl ? pair.qrSvg || "" : "") : hostUrl ? pair.qrSvg || "" : "";
+    return { link, qr };
+  }
   return {
     link: pair?.pairIpUrl || pair?.pairUrl || pair?.lanPairUrl || "",
     qr: pair?.qrSvgIp || pair?.qrSvg || pair?.lanQrSvg || "",

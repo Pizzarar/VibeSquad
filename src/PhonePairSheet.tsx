@@ -26,6 +26,10 @@ type PairStart = {
   code: string;
   pairUrl: string;
   pairIpUrl?: string | null;
+  lanIp?: string | null;
+  lanCertCovered?: boolean | null;
+  lanCertReason?: string | null;
+  lanCertOldIp?: string | null;
   lanPairUrl?: string | null;
   qrSvg: string;
   qrSvgIp?: string | null;
@@ -240,6 +244,11 @@ export function PhonePairSheet() {
               <div className="muted small">
                 Expires in {secondsLeft(pair.expiresAt, now)} s. Scan or open the link on the new device, then tap <b>Approve</b> here when it appears.
               </div>
+              {pair.lanCertCovered === false && (
+                <div className="muted small" data-testid="phone-pair-lan-unavailable">
+                  {pair.lanCertReason || "The certificate phones trust doesn't cover this PC's home network address."}
+                </div>
+              )}
               {qr && <div className="phone-pair-qr" data-testid="phone-pair-qr" dangerouslySetInnerHTML={{ __html: qr }} />}
               {/* UX R1 #4: the computer link comes first with the primary Copy; both links are labeled by what they are for. */}
               {pair.relay?.browserLink && (
@@ -260,16 +269,24 @@ export function PhonePairSheet() {
                   {copied === "!browser" && <div className="phone-pair-copy-fail">Couldn&apos;t copy. Long-press the link to select it.</div>}
                 </div>
               )}
-              <div className="phone-pair-link-label" data-testid="phone-pair-link-label">
-                Same network / phone app
-              </div>
-              <div className="phone-pair-link-row">
-                <code className="phone-pair-link" data-testid="phone-pair-link">{link}</code>
-                <button type="button" className="btn ghost small" onClick={() => void copy(link)}>
-                  {copied === "link" ? "Copied" : "Copy"}
-                </button>
-              </div>
-              {copied === "!link" && <div className="phone-pair-copy-fail">Couldn&apos;t copy. Long-press the link to select it.</div>}
+              {link ? (
+                <>
+                  <div className="phone-pair-link-label" data-testid="phone-pair-link-label">
+                    {pair.lanCertCovered === false ? "Meshnet / phone app" : "Same network / phone app"}
+                  </div>
+                  <div className="phone-pair-link-row">
+                    <code className="phone-pair-link" data-testid="phone-pair-link">{link}</code>
+                    <button type="button" className="btn ghost small" onClick={() => void copy(link)}>
+                      {copied === "link" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  {copied === "!link" && <div className="phone-pair-copy-fail">Couldn&apos;t copy. Long-press the link to select it.</div>}
+                </>
+              ) : (
+                <div className="muted small" data-testid="phone-pair-no-link">
+                  Phone pairing isn&apos;t available right now.{pair.lanCertReason ? ` ${pair.lanCertReason}` : ""}
+                </div>
+              )}
             </div>
           )}
           {pair && expired && (
