@@ -47,6 +47,7 @@ export const DEFAULT_ERROR_TAIL_BYTES = 4096;
 export const DEFAULT_ERROR_TAIL_LINES = 40;
 export const JOB_ID_RE = /^dep_[A-Za-z0-9_-]{4,64}$/;
 export { DEVICE_KEY_RE };
+const LEGACY_DEVICE_LOCK_RE = /^device-dev_[A-Za-z0-9._-]+\.lock$/;
 const MAX_CAPTURE_BYTES = 64 * 1024;
 const SHA_RE = /^[0-9a-f]{40}$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
@@ -635,7 +636,41 @@ export function createDeviceDeployManager({
   }
 
   /**
-   * Returns live lock info when another VS server process currently holds deviceKey's occupancy lock, else null.
+   * Checks for any live old-style per-device lock (`device-dev_*.lock`) written by older VS servers before salted
+   * deviceKey lock names existed. Old locks cannot be matched to one phone safely, so any live legacy lock refuses a
+   * new deploy (with no job record attached, so another phone's details are never leaked). Uses the existing
+   * `isLockStale` liveness rules and never deletes lock files owned by other processes.
+   *
+   * Race note: `acquireDeviceSlotLock` creates our own `device-<dk>.lock` first (O_EXCL) and then calls this scan,
+   * so two new servers stay strictly serialized and any already-created old lock (including a freshly created,
+   * still-unwritten file within `isLockStale`'s unreadable grace) is caught. An already-running old server does not
+   * check `device-<dk>.lock`, so the irreducible window where it creates a `device-dev_*.lock` after this scan
+   * finishes remains until no old server process is running.
+   */
+  function findLiveLegacyDeviceLock() {
+    const dir = deployStateDir(projectName, home);
+    let names;
+    try {
+      names = readdirSync(dir);
+    } catch (e) {
+      if (e?.code === "ENOENT") return null;
+      throw e;
+    }
+    for (const f of names) {
+      if (!LEGACY_DEVICE_LOCK_RE.test(f)) continue;
+      const lockPath = join(dir, f);
+      const info = readLock(lockPath);
+      let mtime = null;
+      try { mtime = statSync(lockPath).mtimeMs; } catch { continue; }
+      if (isLockStale(info, mtime, deviceLockStaleOpts)) continue;
+      return { lockPath, info };
+    }
+    return null;
+  }
+
+  /**
+   * Returns live lock info when another VS server process currently holds deviceKey's occupancy lock (or any live
+   * legacy `device-dev_*.lock`), else null.
    * Re-reads the peer's persisted job record from disk (validated strictly against deviceKey) so GET/cancel stay truthful.
    */
   function getPeerLockState(deviceKey) {
@@ -646,16 +681,22 @@ export function createDeviceDeployManager({
     } catch {
       return null;
     }
-    if (!existsSync(lockFile)) return null;
-    const info = readLock(lockFile);
-    let mtime = null;
-    try { mtime = statSync(lockFile).mtimeMs; } catch { return null; }
-    if (isLockStale(info, mtime, deviceLockStaleOpts)) return null;
-    if (info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart)) {
-      return null;
+    if (existsSync(lockFile)) {
+      const info = readLock(lockFile);
+      let mtime = null;
+      try { mtime = statSync(lockFile).mtimeMs; } catch { mtime = null; }
+      if (mtime !== null && !isLockStale(info, mtime, deviceLockStaleOpts)) {
+        const isOwn = info?.pid === process.pid && (!info.processStart || info.processStart === ownProcessStart);
+        if (isOwn) return null;
+        const rec = readBusyJobFromLock(info, deviceKey);
+        return { info, rec };
+      }
     }
-    const rec = readBusyJobFromLock(info, deviceKey);
-    return { info, rec };
+    const legacy = findLiveLegacyDeviceLock();
+    if (legacy) {
+      return { info: legacy.info, rec: null, legacy: true };
+    }
+    return null;
   }
 
   /**
@@ -680,7 +721,7 @@ export function createDeviceDeployManager({
       }
       if (created) {
         let released = false;
-        return () => {
+        const release = () => {
           if (released) return;
           released = true;
           const cur = readLock(lockFile);
@@ -688,6 +729,22 @@ export function createDeviceDeployManager({
             try { rmSync(lockFile, { force: true }); } catch {}
           }
         };
+        let legacy = null;
+        try {
+          legacy = findLiveLegacyDeviceLock();
+        } catch (e) {
+          release();
+          throw e;
+        }
+        if (legacy) {
+          release();
+          throw new DeployError("DEPLOY_BUSY", "another VibeSquad server is already deploying to this device", {
+            status: 409,
+            otherServer: true,
+            job: null,
+          });
+        }
+        return release;
       }
       const info = readLock(lockFile);
       let mtime = null;
@@ -1451,7 +1508,7 @@ export function createDeviceDeployManager({
       return publicView(liveByKey.rec, liveByKey.installStillRunning ? { busy: true, deviceId } : { deviceId });
     }
     const peer = getPeerLockState(deviceKey);
-    if (peer?.info?.jobId === jobId) {
+    if (peer && !peer.legacy && peer?.info?.jobId === jobId) {
       return peer.rec ? publicView(peer.rec, { otherServer: true, busy: true, deviceId }) : null;
     }
     const cached = byJobId.get(jobId);
