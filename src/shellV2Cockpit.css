@@ -363,6 +363,12 @@ html[data-skin="final-mock"] .phone-home-need-card {
   background: var(--panel-hi);
   border-left-color: var(--hot-pink);
 }
+.phone-home-try-card {
+  border-left: 3px solid var(--amber, var(--st-attn, #ffc46c));
+}
+html[data-skin="final-mock"] .phone-home-try-card {
+  border-left-color: var(--amber);
+}
 .phone-home-project-card[data-current="true"] {
   border-color: var(--cyan, var(--st-run));
 }

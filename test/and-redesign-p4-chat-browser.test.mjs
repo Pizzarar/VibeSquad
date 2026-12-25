@@ -155,6 +155,7 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
       for (const [width, height] of [[390, 844], [360, 640], [320, 640]]) {
         const { page } = await openPage(makeOptions({ viewport: { width, height } }));
         await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
         const frame = page.getByTestId("phone-mock-chat");
         await frame.waitFor();
         await page.getByText("Latest reply with").waitFor();
@@ -242,6 +243,7 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
       {
         const { page } = await openPage(makeOptions({ agents: [makeAgent("idle")], onRequest }));
         await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
         const frame = page.getByTestId("phone-mock-chat");
         await frame.waitFor();
 
@@ -269,6 +271,7 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
       for (const [width, height] of [[320, 640], [360, 640], [390, 844]]) {
         const { page } = await openPage(makeOptions({ agents: [makeAgent("running")], viewport: { width, height }, onRequest }));
         await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
         const frame = page.getByTestId("phone-mock-chat");
         await frame.waitFor();
 
@@ -316,6 +319,7 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
             : null,
         }));
         await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
         const frame = page.getByTestId("phone-mock-chat");
         await frame.waitFor();
         await frame.locator("textarea").fill("This one will fail");
@@ -334,6 +338,7 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
       {
         const { page } = await openPage(makeOptions({ speech: FAKE_SPEECH }));
         await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
         const frame = page.getByTestId("phone-mock-chat");
         await frame.waitFor();
         const mic = frame.getByTestId("one-chat-dictate");
@@ -394,6 +399,7 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
       {
         const { page } = await openPage(makeOptions({ speech: NO_SPEECH }));
         await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
         const frame = page.getByTestId("phone-mock-chat");
         await frame.waitFor();
         assert.equal(await frame.getByTestId("one-chat-dictate").count(), 0);
@@ -405,6 +411,7 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
       {
         const { page } = await openPage(makeOptions({ viewport: { width: 390, height: 844 } }));
         await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
         const frame = page.getByTestId("phone-mock-chat");
         await frame.waitFor();
         await page.getByText("Latest reply with").waitFor();
@@ -438,6 +445,7 @@ test("phone new-look chat e2e (390x844 and 360x640, real touch)", { skip }, asyn
           ` + opts.initScript,
         });
         await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
         const frame = page.getByTestId("phone-mock-chat");
         await frame.waitFor();
         await page.getByText("Latest reply with").waitFor();
