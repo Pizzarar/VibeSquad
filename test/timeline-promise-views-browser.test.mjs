@@ -2286,6 +2286,115 @@ function makeLivePromisesPayload({ working = true, workingUnavailable = false, e
 test("Live promise status: workers appear and clear on refresh, evidence/lastChange/freshness/failure, drawer survives refresh, and 1280x620 fit with workers", { skip, timeout: 120_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
+    const measureLayoutBoxes = (page) => page.evaluate(() => {
+      const rect = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { top: r.top, left: r.left, width: r.width, height: r.height, right: r.right, bottom: r.bottom };
+      };
+      return {
+        subbar: rect(".pv-subbar"),
+        mapView: rect("[data-testid='pv-map-view']"),
+        mapPart: rect("[data-testid='pv-map-part-timeline']"),
+        drawer: rect("[data-testid='pv-map-drawer']"),
+        donutView: rect("[data-testid='pv-donut-view']"),
+      };
+    });
+    const checkNoticeNoOverlap = async (page, label, { checkRetryClickable = true } = {}) => {
+      const res = await page.evaluate(() => {
+        const notice = document.querySelector("[data-testid='pv-refresh-error']");
+        if (!notice) return { error: "notice not found" };
+        const nRect = notice.getBoundingClientRect();
+        const win = document.querySelector(".pv-win");
+        const winIsFixed = Boolean(win && getComputedStyle(win).position === "fixed");
+        const visibleRect = (el) => {
+          if (!el) return null;
+          const cs = getComputedStyle(el);
+          if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return null;
+          let { left, top, right, bottom } = el.getBoundingClientRect();
+          let cur = el;
+          while (cur && cur.parentElement && cur.parentElement !== document.documentElement) {
+            if (getComputedStyle(cur).position === "fixed") break;
+            const p = cur.parentElement;
+            const pcs = getComputedStyle(p);
+            if (pcs.display === "none" || pcs.visibility === "hidden" || Number(pcs.opacity) === 0) return null;
+            const clipX = /^(hidden|auto|scroll|clip)$/.test(pcs.overflowX);
+            const clipY = /^(hidden|auto|scroll|clip)$/.test(pcs.overflowY);
+            if (clipX || clipY) {
+              const pr = p.getBoundingClientRect();
+              if (clipX) {
+                left = Math.max(left, pr.left);
+                right = Math.min(right, pr.right);
+              }
+              if (clipY) {
+                top = Math.max(top, pr.top);
+                bottom = Math.min(bottom, pr.bottom);
+              }
+              if (right - left <= 0.5 || bottom - top <= 0.5) return null;
+            }
+            cur = p;
+          }
+          return right - left > 0.5 && bottom - top > 0.5 ? { left, top, right, bottom } : null;
+        };
+        const intersects = (a, b) =>
+          a.left < b.right - 0.5 &&
+          a.right > b.left + 0.5 &&
+          a.top < b.bottom - 0.5 &&
+          a.bottom > b.top + 0.5;
+        const retry = notice.querySelector("button");
+        const retryRect = retry ? retry.getBoundingClientRect() : null;
+        const controls = Array.from(
+          document.querySelectorAll("button, a[href], [role='button'], [data-testid^='pv-map-part-'], [data-testid^='pv-donut-label-']"),
+        );
+        const hits = [];
+        for (const el of controls) {
+          if (notice.contains(el) || el.contains(notice)) continue;
+          if (winIsFixed && win && !win.contains(el)) continue;
+          const r = visibleRect(el);
+          if (!r) continue;
+          if (intersects(nRect, r)) {
+            const id = el.getAttribute("data-testid") || el.getAttribute("aria-label") || (el.textContent || "").trim().slice(0, 40) || el.tagName;
+            hits.push(`${el.tagName.toLowerCase()}[${id}]`);
+          }
+        }
+        const subbar = document.querySelector(".pv-subbar");
+        const subbarRect = subbar ? subbar.getBoundingClientRect() : null;
+        const winRect = win ? win.getBoundingClientRect() : null;
+        const docOverflowX = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        const subbarOverflowX = subbar ? subbar.scrollWidth - subbar.clientWidth : 0;
+        const retryClickable = retry && retryRect
+          ? (() => {
+              const top = document.elementFromPoint(retryRect.left + retryRect.width / 2, retryRect.top + retryRect.height / 2);
+              return Boolean(top && (top === retry || retry.contains(top)));
+            })()
+          : false;
+        const retryClipped = retryRect ? (retryRect.right > nRect.right + 1 || retryRect.left < nRect.left - 1) : true;
+        const noticeClipped = winRect ? (nRect.left < winRect.left - 1 || nRect.right > winRect.right + 1 || nRect.top < winRect.top - 1 || nRect.bottom > winRect.bottom + 1) : false;
+        const subbarClipped = subbarRect && subbar.contains(notice) ? (nRect.right > subbarRect.right + 1 || nRect.bottom > subbarRect.bottom + 1) : false;
+        return {
+          noticeVisible: Boolean(visibleRect(notice)),
+          hits,
+          retryClickable,
+          retryClipped,
+          noticeClipped,
+          subbarClipped,
+          docOverflowX,
+          subbarOverflowX,
+        };
+      });
+      assert.equal(res.error, undefined, `${label}: ${res.error}`);
+      assert.equal(res.noticeVisible, true, `${label}: refresh notice not visible`);
+      assert.deepEqual(res.hits, [], `${label}: refresh notice overlaps visible controls: ${res.hits.join(", ")}`);
+      if (checkRetryClickable) {
+        assert.equal(res.retryClickable, true, `${label}: Retry button is not clickable at its center`);
+      }
+      assert.equal(res.retryClipped, false, `${label}: Retry button is clipped inside notice`);
+      assert.equal(res.noticeClipped, false, `${label}: refresh notice is clipped by window`);
+      assert.equal(res.subbarClipped, false, `${label}: refresh notice is clipped by subbar`);
+      assert.ok(res.docOverflowX <= 1, `${label}: doc horizontal overflow ${res.docOverflowX}px`);
+      assert.ok(res.subbarOverflowX <= 1, `${label}: subbar horizontal overflow ${res.subbarOverflowX}px`);
+    };
 
     // 1. Live refresh cycle on Map & Donut: workers -> cleared -> unavailable -> failed refresh
     {
@@ -2440,22 +2549,20 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       assert.equal(await page.getByTestId("pv-detail-working-none").count(), 0);
 
       // Failed refresh shows stale banner while keeping older data visible and NOT shifting Map or drawer down
-      const beforeFailY = await page.evaluate(() => ({
-        mapPartY: document.querySelector("[data-testid='pv-map-part-timeline']")?.getBoundingClientRect().top ?? -1,
-        drawerY: document.querySelector("[data-testid='pv-map-drawer']")?.getBoundingClientRect().top ?? -1,
-      }));
+      const beforeFailY = await measureLayoutBoxes(page);
       mode = "fail";
       await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
       await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 10_000 });
       assert.match(await page.getByTestId("pv-refresh-error").innerText(), /Could not load fresh data — showing older data/);
-      assert.equal(await page.getByTestId("pv-updated-at").getAttribute("data-stale"), "true");
+      assert.equal(await page.getByTestId("pv-refresh-error").getAttribute("data-stale"), "true");
+      assert.match(await page.getByTestId("pv-refresh-error").getAttribute("title") ?? "", /Could not load fresh data — showing older data/);
+      assert.equal(await page.getByTestId("pv-updated-at").count(), 0);
       assert.equal(await drawer.isVisible(), true);
-      const afterFailY = await page.evaluate(() => ({
-        mapPartY: document.querySelector("[data-testid='pv-map-part-timeline']")?.getBoundingClientRect().top ?? -1,
-        drawerY: document.querySelector("[data-testid='pv-map-drawer']")?.getBoundingClientRect().top ?? -1,
-      }));
-      assert.ok(Math.abs(afterFailY.mapPartY - beforeFailY.mapPartY) < 1, `failed refresh shifted Map part (${beforeFailY.mapPartY} -> ${afterFailY.mapPartY})`);
-      assert.ok(Math.abs(afterFailY.drawerY - beforeFailY.drawerY) < 1, `failed refresh shifted drawer (${beforeFailY.drawerY} -> ${afterFailY.drawerY})`);
+      const afterFailY = await measureLayoutBoxes(page);
+      assert.ok(Math.abs(afterFailY.subbar.height - beforeFailY.subbar.height) < 1, `1440x900: failed refresh changed subbar height (${beforeFailY.subbar.height} -> ${afterFailY.subbar.height})`);
+      assert.ok(Math.abs(afterFailY.mapPart.top - beforeFailY.mapPart.top) < 1, `failed refresh shifted Map part (${beforeFailY.mapPart.top} -> ${afterFailY.mapPart.top})`);
+      assert.ok(Math.abs(afterFailY.drawer.top - beforeFailY.drawer.top) < 1, `failed refresh shifted drawer (${beforeFailY.drawer.top} -> ${afterFailY.drawer.top})`);
+      await checkNoticeNoOverlap(page, "1440x900 dark Map drawer open");
 
       // Last change line is omitted when there is none
       mode = "no-last-change";
@@ -2545,26 +2652,35 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       assert.ok(mapDrawerCheck.pieces && mapDrawerCheck.pieces.top >= mapDrawerCheck.drawerTop && mapDrawerCheck.pieces.bottom <= mapDrawerCheck.drawerBottom, `1280x620 ${scheme}: piece list must be visible inside drawer`);
       assert.ok(mapDrawerCheck.pieces.bottom <= mapDrawerCheck.vh, `1280x620 ${scheme}: piece list must be inside viewport`);
 
-      // Verify failed refresh does NOT move Map or drawer at 1280x620
-      const yBefore = await page.evaluate(() => ({
-        mapPartY: document.querySelector("[data-testid='pv-map-part-timeline']")?.getBoundingClientRect().top ?? -1,
-        drawerY: document.querySelector("[data-testid='pv-map-drawer']")?.getBoundingClientRect().top ?? -1,
-      }));
+      // Verify failed refresh does NOT move Map, drawer, or subbar, and overlaps NO controls at 1280x620
+      const beforeFail = await measureLayoutBoxes(page);
       failRefresh = true;
       await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
       await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 10_000 });
-      const yAfter = await page.evaluate(() => ({
-        mapPartY: document.querySelector("[data-testid='pv-map-part-timeline']")?.getBoundingClientRect().top ?? -1,
-        drawerY: document.querySelector("[data-testid='pv-map-drawer']")?.getBoundingClientRect().top ?? -1,
-      }));
-      assert.ok(Math.abs(yAfter.mapPartY - yBefore.mapPartY) < 1, `1280x620 ${scheme}: failed refresh shifted Map (${yBefore.mapPartY} -> ${yAfter.mapPartY})`);
-      assert.ok(Math.abs(yAfter.drawerY - yBefore.drawerY) < 1, `1280x620 ${scheme}: failed refresh shifted drawer (${yBefore.drawerY} -> ${yAfter.drawerY})`);
-      failRefresh = false;
+      const afterFail = await measureLayoutBoxes(page);
+      assert.ok(Math.abs(afterFail.subbar.height - beforeFail.subbar.height) < 1, `1280x620 ${scheme}: failed refresh changed subbar height (${beforeFail.subbar.height} -> ${afterFail.subbar.height})`);
+      assert.ok(Math.abs(afterFail.mapView.top - beforeFail.mapView.top) < 1 && Math.abs(afterFail.mapView.height - beforeFail.mapView.height) < 1, `1280x620 ${scheme}: failed refresh shifted Map box (${JSON.stringify(beforeFail.mapView)} -> ${JSON.stringify(afterFail.mapView)})`);
+      assert.ok(Math.abs(afterFail.mapPart.top - beforeFail.mapPart.top) < 1, `1280x620 ${scheme}: failed refresh shifted Map (${beforeFail.mapPart.top} -> ${afterFail.mapPart.top})`);
+      assert.ok(Math.abs(afterFail.drawer.top - beforeFail.drawer.top) < 1, `1280x620 ${scheme}: failed refresh shifted drawer (${beforeFail.drawer.top} -> ${afterFail.drawer.top})`);
+      await checkNoticeNoOverlap(page, `1280x620 ${scheme} Map drawer open`);
+      if (scheme === "dark" && process.env.PV_REFRESH_SHOT_PATH) {
+        await page.screenshot({ path: process.env.PV_REFRESH_SHOT_PATH });
+      }
 
-      // Switch to Donut at 1280x620: "Still open" is first and visible inside the window, scroll cue appears when overflowing.
+      // Close drawer while still failing: no overlap on Map with drawer closed
+      await page.getByTestId("pv-detail-close").click();
+      await drawer.waitFor({ state: "hidden" });
+      await waitForSettle(page);
+      await checkNoticeNoOverlap(page, `1280x620 ${scheme} Map drawer closed`);
+
+      // Switch to Donut while still failing: no overlap on Donut
       await page.getByTestId("pv-switch-donut").click();
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
       await waitForSettle(page);
+      await checkNoticeNoOverlap(page, `1280x620 ${scheme} Donut`);
+      failRefresh = false;
+
+      // Re-open healthy Donut check (restores original assertions below)
       const donutCheck = await page.evaluate(() => {
         const col = document.querySelector(".pv-donut-detail-col");
         const colRect = col.getBoundingClientRect();
@@ -2617,6 +2733,52 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       await drawer.evaluate((el) => { el.scrollTop = el.scrollHeight; });
       await page.waitForTimeout(100);
       assert.equal(await page.getByTestId("pv-map-drawer-more").count(), 0, "scroll cue must hide at bottom of drawer");
+      await context.close();
+    }
+
+    // 5. Phone width (390x844) failed refresh: no shift, no overlap in Map (drawer open/closed) and Donut, light & dark
+    for (const scheme of ["dark", "light"]) {
+      let failRefresh = false;
+      const phoneInit = makeInitScript(`
+        localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+        Object.defineProperty(window, "innerWidth", { get: () => 1200, configurable: true });
+      `);
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: scheme },
+        initScript: phoneInit,
+        routeHandlers: makeRoutes((r) =>
+          failRefresh
+            ? r.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) })
+            : r.fulfill({ json: makeLivePromisesPayload({ working: true, extraPieces: 0 }) }),
+        ),
+        url,
+      });
+      await page.addStyleTag({ content: ".pv-win { position: fixed !important; inset: 0 !important; z-index: 9999 !important; height: 100vh !important; }" });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+
+      const phoneBefore = await measureLayoutBoxes(page);
+      failRefresh = true;
+      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 10_000 });
+      const phoneAfter = await measureLayoutBoxes(page);
+      assert.ok(Math.abs(phoneAfter.subbar.height - phoneBefore.subbar.height) < 1, `phone ${scheme}: failed refresh changed subbar height (${phoneBefore.subbar.height} -> ${phoneAfter.subbar.height})`);
+      assert.ok(Math.abs(phoneAfter.mapView.top - phoneBefore.mapView.top) < 1 && Math.abs(phoneAfter.mapView.height - phoneBefore.mapView.height) < 1, `phone ${scheme}: failed refresh shifted Map box (${JSON.stringify(phoneBefore.mapView)} -> ${JSON.stringify(phoneAfter.mapView)})`);
+      await checkNoticeNoOverlap(page, `phone 390x844 ${scheme} Map drawer closed`);
+
+      // Open drawer while failing (on phone the modal backdrop covers the subbar behind the sheet, so check geometry/no control intersection)
+      await page.getByTestId("pv-map-part-timeline").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      await waitForSettle(page);
+      await checkNoticeNoOverlap(page, `phone 390x844 ${scheme} Map drawer open`, { checkRetryClickable: false });
+      await page.getByTestId("pv-detail-close").click();
+      await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
+
+      // Switch to Donut while failing
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+      await waitForSettle(page);
+      await checkNoticeNoOverlap(page, `phone 390x844 ${scheme} Donut`);
       await context.close();
     }
   });

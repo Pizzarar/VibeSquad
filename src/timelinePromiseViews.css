@@ -108,10 +108,15 @@ html[data-theme="light"] .pv-win {
 }
 
 .pv-updated-at {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
   font-size: 11px;
+  line-height: 1;
   color: var(--pv-muted);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  box-sizing: border-box;
 }
 
 .pv-updated-at[data-stale="true"] {
@@ -130,26 +135,51 @@ html[data-theme="light"] .pv-win {
 }
 
 .pv-refresh-notice {
-  position: absolute;
-  bottom: 8px;
-  left: 12px;
-  z-index: 14;
-  max-width: min(480px, calc(100% - 24px));
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--pv-warn);
   background: color-mix(in srgb, var(--pv-warn) 14%, var(--pv-bg));
-  border-color: var(--pv-warn);
   color: var(--pv-text);
-  box-shadow: 0 4px 16px rgba(7, 4, 15, 0.45);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  box-sizing: border-box;
 }
 
-.pv-win[data-owns-escape="detail"] .pv-refresh-notice {
-  max-width: min(480px, calc(100% - 372px));
+.pv-refresh-notice-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  color: var(--pv-text);
+}
+
+.pv-refresh-msg-narrow {
+  display: none;
 }
 
 .pv-refresh-notice button {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--pv-warn);
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  text-decoration: underline;
+  text-underline-offset: 2px;
   cursor: pointer;
+}
+
+.pv-refresh-notice button:hover {
+  color: var(--pv-text);
 }
 
 .pv-switch {
@@ -1630,13 +1660,18 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
     max-height: 76vh;
   }
 
-  .pv-refresh-notice,
-  .pv-win[data-owns-escape="detail"] .pv-refresh-notice {
-    top: 8px;
-    bottom: auto;
-    left: 8px;
-    right: 8px;
-    max-width: none;
+  .pv-subbar-right {
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+  }
+
+  .pv-refresh-msg-desktop {
+    display: none;
+  }
+
+  .pv-refresh-msg-narrow {
+    display: inline;
   }
 }
 
@@ -1645,6 +1680,20 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
     flex-wrap: wrap;
     padding: 4px 8px;
     gap: 6px;
+  }
+
+  .pv-subbar-right {
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+  }
+
+  .pv-refresh-msg-desktop {
+    display: none;
+  }
+
+  .pv-refresh-msg-narrow {
+    display: inline;
   }
 
   .pv-body-scroll {

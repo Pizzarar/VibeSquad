@@ -1135,6 +1135,11 @@ export function TimelinePromiseView({
     : "";
   const updatedLabel = formatEasternTime(updatedAtMs);
   const updatedFullLabel = formatEasternClockWithSeconds(updatedAtMs);
+  const refreshFailed = Boolean(error) && Boolean(activePromise);
+  const refreshShortText = `Showing older data${updatedLabel ? ` from ${updatedLabel}` : ""}`;
+  const refreshNarrowText = updatedLabel ? `Older data · ${updatedLabel}` : "Older data";
+  const refreshFullText = `Could not load fresh data — showing older data${updatedLabel ? ` from ${updatedLabel}` : ""}.`;
+  const refreshTitle = `Could not load fresh data — showing older data${updatedFullLabel ? ` from ${updatedFullLabel}` : updatedLabel ? ` from ${updatedLabel}` : ""}.`;
   const ownsMapEscape = Boolean(activePromise) && mode === "map" && mapDetailOpen;
 
   return (
@@ -1166,15 +1171,33 @@ export function TimelinePromiseView({
               Workers unavailable
             </span>
           )}
-          {updatedLabel && (
-            <span
-              className="pv-updated-at"
-              data-stale={(Boolean(error) && Boolean(activePromise)) || undefined}
-              data-testid="pv-updated-at"
-              title={updatedFullLabel ? `Updated ${updatedFullLabel}` : undefined}
+          {refreshFailed ? (
+            <div
+              className="pv-refresh-notice"
+              role="alert"
+              data-testid="pv-refresh-error"
+              data-stale="true"
+              title={refreshTitle}
             >
-              Updated {updatedLabel}{error && activePromise ? " · stale" : ""}
-            </span>
+              <span className="pv-refresh-notice-text" aria-hidden="true">
+                <span className="pv-refresh-msg-desktop">{refreshShortText}</span>
+                <span className="pv-refresh-msg-narrow">{refreshNarrowText}</span>
+              </span>
+              <span className="pv-sr-only">{refreshFullText}</span>
+              <button type="button" onClick={onRetry}>
+                Retry
+              </button>
+            </div>
+          ) : (
+            updatedLabel && (
+              <span
+                className="pv-updated-at"
+                data-testid="pv-updated-at"
+                title={updatedFullLabel ? `Updated ${updatedFullLabel}` : undefined}
+              >
+                Updated {updatedLabel}
+              </span>
+            )
           )}
           {countLabel && (
             <span className="pv-count-note" data-testid="pv-promises-count">
@@ -1228,16 +1251,6 @@ export function TimelinePromiseView({
                 selectedPartId={selectedPartId}
                 onSelectPart={(id) => setSelectedPartId(id)}
               />
-            )}
-            {error && (
-              <div className="tl-notice pv-refresh-notice" role="alert" data-testid="pv-refresh-error">
-                <span title={updatedFullLabel ? `Last loaded ${updatedFullLabel}` : undefined}>
-                  Could not load fresh data — showing older data{updatedLabel ? ` from ${updatedLabel}` : ""}.
-                </span>
-                <button type="button" onClick={onRetry}>
-                  Retry
-                </button>
-              </div>
             )}
           </div>
           <OtherPromisesBar promises={others} onPick={handlePickPromise} />
