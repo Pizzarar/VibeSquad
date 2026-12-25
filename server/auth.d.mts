@@ -29,7 +29,6 @@ export function getAuthStatus(rootDir?: string): {
   detectLanIp: string | null;
   lanCertCovered: boolean;
   lanCertReason: string | null;
-  lanCertOldIp: string | null;
   distReady: boolean;
   caFingerprint: { full: string | null; short: string | null };
   lanHttpsUrl: string | null;
@@ -54,7 +53,7 @@ export function resetTlsCacheForTest(): void;
 export function lanCertCoverage(
   lanIp: string | null | undefined,
   meshnetIp?: string | null,
-  opts?: { certPem?: Buffer | string | null },
+  opts?: { certPem?: Buffer | string | null; includeOldIp?: boolean },
 ): { covered: boolean; reason: string | null; oldIp: string | null };
 export function caCrtPem(): Buffer | null;
 export function caFingerprint(): { full: string | null; short: string | null };

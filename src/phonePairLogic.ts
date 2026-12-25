@@ -144,41 +144,83 @@ export function phonePairLinkAndQr(pair: PairLinkFields | null | undefined): { l
   };
 }
 
+export type LanCertAction = "turn-on-meshnet" | "restart" | "unverified";
+export type LanCertNoticeSurface = "modal" | "phone";
+
 /**
- * Plain-language notice when Home LAN isn't covered by the PC's current certificate (no "certificate phones trust" jargon).
- * Never advises a restart unless the owner-only server response explicitly supplies restart guidance (`lanCertNextStep`),
- * because restarting while a stored Meshnet CA's Meshnet is temporarily down would rotate the main CA and break paired phones.
+ * Plain-language notice when Home Wi-Fi isn't covered by the PC's current certificate (no "certificate phones trust" jargon).
+ * Chooses wording by surface ("modal" vs "phone") from the server's structured `lanCertAction` state — never by string-replacing
+ * sentences. Never advises a restart unless `lanCertAction === "restart"` (which the server sends ONLY when stored `ca.ip === ""`)
+ * or a legacy modal-only server explicitly supplied `lanCertNextStep`.
  */
 export function formatLanCertNotice({
-  lanIp,
-  lanCertOldIp,
+  lanCertAction,
   lanCertNextStep,
   hasMeshnet,
   hasRelay = false,
+  surface = "modal",
+  retryLabel = "New code",
 }: {
   lanIp?: string | null;
   lanCertOldIp?: string | null;
+  lanCertAction?: LanCertAction | string | null;
   lanCertNextStep?: string | null;
   hasMeshnet: boolean;
   hasRelay?: boolean;
+  surface?: LanCertNoticeSurface;
+  retryLabel?: string;
 }): string {
-  const ip = (lanIp ?? "").trim();
-  const oldIp = (lanCertOldIp ?? "").trim();
+  const action =
+    lanCertAction === "turn-on-meshnet" || lanCertAction === "restart" || lanCertAction === "unverified"
+      ? lanCertAction
+      : null;
   const step = (lanCertNextStep ?? "").trim();
+  const btn = (retryLabel ?? "").trim() || "New code";
+
   if (hasMeshnet) {
-    return oldIp && ip
-      ? `This PC's home network address changed from ${oldIp} to ${ip}, so home Wi-Fi pairing is unavailable right now. Use NordVPN Meshnet instead.`
-      : `Home Wi-Fi pairing isn't available for this PC's current address${ip ? ` (${ip})` : ""}. Use NordVPN Meshnet instead.`;
+    return surface === "phone"
+      ? "Home Wi-Fi pairing isn't available right now. Use NordVPN Meshnet instead."
+      : "Home Wi-Fi pairing isn't available on this PC right now. Use NordVPN Meshnet instead.";
   }
+
+  if (action === "turn-on-meshnet") {
+    if (hasRelay) {
+      return surface === "phone"
+        ? `Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. On your PC: turn NordVPN Meshnet back on, then tap ${btn} here. Use the relay link below for now.`
+        : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window. Use the relay link below for now.";
+    }
+    return surface === "phone"
+      ? `Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. On your PC: turn NordVPN Meshnet back on, then tap ${btn} here.`
+      : "Home Wi-Fi pairing is unavailable while NordVPN Meshnet is off. Turn NordVPN Meshnet back on, then reopen this window.";
+  }
+
+  if (action === "restart") {
+    if (hasRelay) {
+      return surface === "phone"
+        ? `On your PC: restart VibeSquad, then tap ${btn} here. Use the relay link below for now.`
+        : "Home Wi-Fi pairing needs a VibeSquad restart on this PC. Use the relay link below for now.";
+    }
+    return surface === "phone"
+      ? `On your PC: restart VibeSquad, then tap ${btn} here. Phones you paired over home Wi-Fi will need to pair again.`
+      : "Restart VibeSquad on this PC, then reopen this window. Phones you paired over home Wi-Fi will need to pair again.";
+  }
+
+  if (action === "unverified") {
+    if (hasRelay) {
+      return "Home Wi-Fi pairing isn't available right now. Use the relay link below for now.";
+    }
+    return surface === "phone"
+      ? `Home Wi-Fi pairing isn't available right now because your PC's pairing setup couldn't be verified. Tap ${btn} here to try again; if it stays, check your PC's network connection or turn NordVPN Meshnet on.`
+      : "Home Wi-Fi pairing isn't available right now because this PC's pairing setup couldn't be verified. Close and reopen this window; if it stays, check your network connection or turn NordVPN Meshnet on.";
+  }
+
   if (hasRelay) {
-    if (step) return /relay/i.test(step) ? step : `${step} Use the relay link below for now.`;
     return "Home Wi-Fi pairing isn't available right now. Use the relay link below for now.";
   }
-  if (step) {
-    if (oldIp && ip && !/address changed/i.test(step) && !/couldn't be verified/i.test(step)) {
-      return `This PC's home network address changed from ${oldIp} to ${ip}, so phones can't connect to it yet. ${step}`;
-    }
+  if (surface === "modal" && step) {
     return step;
   }
-  return `Phones can't connect to this PC's home network address${ip ? ` (${ip})` : ""} right now. Check your network settings and try again later.`;
+  return surface === "phone"
+    ? `Home Wi-Fi pairing isn't available right now. Tap ${btn} here to try again; if it stays, check your PC's network connection.`
+    : "Home Wi-Fi pairing isn't available right now. Close and reopen this window; if it stays, check your network connection.";
 }

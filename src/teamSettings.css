@@ -226,6 +226,20 @@
   overflow-wrap: anywhere;
 }
 
+@media (max-width: 600px) {
+  .pair-relay-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .pair-relay-qr-wrap {
+    align-self: center;
+  }
+  .pair-relay-body {
+    flex: 1 1 auto;
+    width: 100%;
+  }
+}
+
 .pair-modal code,
 .pair-modal a {
   overflow-wrap: anywhere;

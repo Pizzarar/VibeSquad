@@ -15,6 +15,7 @@ import {
   phonePairLinkAndQr,
   secondsLeft,
   type DeviceRole,
+  type LanCertAction,
   type PendingPair,
   type PhoneDevice,
 } from "./phonePairLogic";
@@ -32,6 +33,7 @@ type PairStart = {
   lanCertCovered?: boolean | null;
   lanCertReason?: string | null;
   lanCertOldIp?: string | null;
+  lanCertAction?: LanCertAction | null;
   lanCertNextStep?: string | null;
   lanPairUrl?: string | null;
   qrSvg: string | null;
@@ -52,7 +54,7 @@ export function PhonePairSheet() {
   const [pair, setPair] = useState<PairStart | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const [lanNotice, setLanNotice] = useState<{ lanIp: string | null; lanCertOldIp: string | null; lanCertNextStep: string | null; hasMeshnet: boolean; hasRelay: boolean } | null>(null);
+  const [lanNotice, setLanNotice] = useState<{ lanCertAction: LanCertAction | null; lanCertNextStep: string | null; hasMeshnet: boolean; hasRelay: boolean } | null>(null);
   const [devices, setDevices] = useState<PhoneDevice[]>([]);
   const [pending, setPending] = useState<PendingPair[]>([]);
   const [confirm, setConfirm] = useState<string | null>(null);
@@ -147,8 +149,7 @@ export function PhonePairSheet() {
       if (!r.ok) {
         if (data.lanCertCovered === false) {
           setLanNotice({
-            lanIp: data.lanIp ?? null,
-            lanCertOldIp: data.lanCertOldIp ?? null,
+            lanCertAction: data.lanCertAction ?? null,
             lanCertNextStep: data.lanCertNextStep ?? null,
             hasMeshnet: Boolean((data.meshnetIp ?? "").trim()),
             hasRelay: false,
@@ -161,8 +162,7 @@ export function PhonePairSheet() {
       }
       if (data.lanCertCovered === false) {
         setLanNotice({
-          lanIp: data.lanIp ?? null,
-          lanCertOldIp: data.lanCertOldIp ?? null,
+          lanCertAction: data.lanCertAction ?? null,
           lanCertNextStep: data.lanCertNextStep ?? null,
           hasMeshnet: Boolean((data.meshnetIp ?? "").trim()),
           hasRelay: Boolean(data.relay?.link),
@@ -231,6 +231,7 @@ export function PhonePairSheet() {
   const share = (url: string) => void navigator.share({ title: "VibeSquad pairing link", url }).catch(() => {});
 
   const expired = pair ? secondsLeft(pair.expiresAt, now) === 0 : false;
+  const retryLabel = pair ? "New code" : role === "bug-tester" ? "Generate tester invite" : "Pair another device";
   const { link, qr } = phonePairLinkAndQr(pair); // idea-69: Meshnet IP first, then pairUrl, then Home LAN
 
   return (
@@ -264,7 +265,7 @@ export function PhonePairSheet() {
             )}
           </div>
           <button type="button" className="btn phone-pair-mint" data-testid="phone-pair-mint" disabled={busy || testerBlocked} onClick={() => void mint()}>
-            {busy ? "Minting…" : pair ? "New code" : role === "bug-tester" ? "Generate tester invite" : "Pair another device"}
+            {busy ? "Minting…" : retryLabel}
           </button>
           {lanNotice && (
             <div
@@ -272,7 +273,7 @@ export function PhonePairSheet() {
               role="status"
               data-testid="phone-pair-lan-unavailable"
             >
-              {formatLanCertNotice(lanNotice)}
+              {formatLanCertNotice({ ...lanNotice, surface: "phone", retryLabel })}
             </div>
           )}
           {pair && !expired && (
