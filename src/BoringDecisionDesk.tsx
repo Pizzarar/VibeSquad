@@ -3043,6 +3043,7 @@ export function BoringDecisionDesk({
   cardsOnly = false,
   slideConfirm = false,
   parked = false,
+  onParkedSendSettled,
   mockFrame,
 }: {
   views: TeamView[];
@@ -3076,6 +3077,8 @@ export function BoringDecisionDesk({
   slideConfirm?: boolean;
   /** True while the phone keeps this panel mounted behind another tab so Undo timers and requests finish safely. */
   parked?: boolean;
+  /** Called right as a send batch settles so a parked phone strip clears in the same render commit as any AnswerNoticeDock update. */
+  onParkedSendSettled?: () => void;
   /** Shared final-mock window frame adapter (title bar + portaled subbar + focusable H1 ref). */
   mockFrame?: {
     Subbar: ComponentType<{ ownActions?: boolean; children: ReactNode }>;
@@ -4018,10 +4021,17 @@ export function BoringDecisionDesk({
       unlockDecisionAsks(ids, lockOwner);
       heldRef.current = [];
       if (!surfaceGone()) setBanner({ tone: "err", text: NOT_SENT_ELSEWHERE_TEXT });
-      else pushAnswerNotice(`elsewhere:${ids[0] ?? ""}`, NOT_SENT_ELSEWHERE_TEXT, "warn", ids); // the bar is gone: the dock says why
+      else {
+        onParkedSendSettled?.();
+        pushAnswerNotice(`elsewhere:${ids[0] ?? ""}`, NOT_SENT_ELSEWHERE_TEXT, "warn", ids); // the bar is gone: the dock says why
+      }
       return;
     }
     let pruneFallback: Map<string, DecisionItem> | undefined;
+    // Defer AnswerNoticeDock updates until finally runs setSending(false) and onParkedSendSettled so the parked
+    // "Sending…" strip and the failure/already notice never appear on screen together (including during refreshDecisions).
+    const deferredNotices: Array<Parameters<typeof pushAnswerNotice>> = [];
+    const deferredGone: Array<Parameters<typeof markDraftGone>> = [];
     // L1: from here on the locks are held, so everything (state updates included) sits inside the try and its finally
     // releases them and `sending`, whatever throws.
     try {
@@ -4042,7 +4052,7 @@ export function BoringDecisionDesk({
         // m3: say the answers were kept, with the same words as the shared notice.
         const kept = toSend.map((b) => notSentFailedText(itemsById.get(b.id), b, res.error!));
         if (!surfaceGone()) setBanner(bannerOf("err", kept.map((text) => ({ tone: "err", text }))));
-        else toSend.forEach((b, i) => pushAnswerNotice(b.id, kept[i]));
+        else toSend.forEach((b, i) => deferredNotices.push([b.id, kept[i]]));
         return;
       }
       const nextErrs: Record<string, string> = {};
@@ -4064,7 +4074,7 @@ export function BoringDecisionDesk({
           const text = notSentText(it?.ask ?? r.id, it && pay ? formatSentChoiceSummary(it, pay, Infinity) : pay?.text ?? r.choice, r.error);
           notSent.push(text);
           // This surface is gone (unmounted or parked behind another phone tab): its banner can't show it, the shared notices can.
-          if (surfaceGone()) pushAnswerNotice(r.id, text);
+          if (surfaceGone()) deferredNotices.push([r.id, text]);
         }
         if (r.status === "delivered") deliveredCount++;
         if (r.status === "delivered" || r.status === "dismissed") {
@@ -4099,18 +4109,18 @@ export function BoringDecisionDesk({
             const it = itemsById.get(id);
             const pay = payloadById.get(id);
             const answerText = it && pay ? formatGoneChoiceSummary(it, pay) : pay?.text ?? pay?.choice ?? id;
-            markDraftGone(id, it?.ask ?? id, answerText);
+            deferredGone.push([id, it?.ask ?? id, answerText]);
           }
         }
       }
       setRowErrors({ ...nextErrs, ...Object.fromEntries(unconfirmed.map((b) => [b.id, UNCONFIRMED_ROW_TEXT])) });
       const gone = surfaceGone();
       if (gone) {
-        for (const [id, err] of Object.entries(nextErrs)) { const b = payloadById.get(id); if (b) pushAnswerNotice(id, notSentFailedText(itemsById.get(id), b, err)); }
-        for (const b of unconfirmed) pushAnswerNotice(b.id, unconfirmedText(itemsById.get(b.id), b));
-        for (const b of res.unsent) if (!nextErrs[b.id] && !goneIds.has(b.id)) pushAnswerNotice(b.id, notSentFailedText(itemsById.get(b.id), b, res.error ?? "Not sent"));
+        for (const [id, err] of Object.entries(nextErrs)) { const b = payloadById.get(id); if (b) deferredNotices.push([id, notSentFailedText(itemsById.get(id), b, err)]); }
+        for (const b of unconfirmed) deferredNotices.push([b.id, unconfirmedText(itemsById.get(b.id), b)]);
+        for (const b of res.unsent) if (!nextErrs[b.id] && !goneIds.has(b.id)) deferredNotices.push([b.id, notSentFailedText(itemsById.get(b.id), b, res.error ?? "Not sent")]);
         // M3: the bar that would say "Sent" is gone; the shared notices confirm what the server delivered.
-        if (sentDetails.length > 0) pushAnswerNotice(`sent:${sentDetails[0].id}`, sentNoticeText(sentDetails), "ok");
+        if (sentDetails.length > 0) deferredNotices.push([`sent:${sentDetails[0].id}`, sentNoticeText(sentDetails), "ok"]);
       }
       const okCount = sentDetails.length;
       const failCount = Object.keys(nextErrs).length;
@@ -4145,12 +4155,15 @@ export function BoringDecisionDesk({
       // Drafts are cleared only for answers the server confirmed, so whatever did not go out is still a draft.
       const msg = e instanceof Error ? e.message : String(e);
       if (!surfaceGone()) setBanner({ tone: "err", text: `Send stopped (${msg}). Answers not confirmed are kept as drafts.` });
-      else pushAnswerNotice(`stopped:${ids[0] ?? ""}`, `Send stopped (${msg}). Answers not confirmed are kept as drafts.`, "warn", ids);
+      else deferredNotices.push([`stopped:${ids[0] ?? ""}`, `Send stopped (${msg}). Answers not confirmed are kept as drafts.`, "warn", ids]);
     } finally {
       unlockDecisionAsks(ids, lockOwner);
       heldRef.current = [];
       setSending(false);
       setProgress(null);
+      onParkedSendSettled?.();
+      for (const args of deferredGone) markDraftGone(...args);
+      for (const args of deferredNotices) pushAnswerNotice(...args);
       // Drafts left behind after a failed/unconfirmed send whose ask already left the feed are pruned right away instead of waiting for the next 15s poll.
       if (storeState.everOk && !storeState.error && ids.some((id) => id in getDecisionDrafts().drafts)) {
         pruneDecisionDrafts(new Set(storeState.items.map((i) => i.id)), (id, d) => describeGoneDraft(id, d, pruneFallback));
