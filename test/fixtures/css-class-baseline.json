@@ -12,6 +12,9 @@
     "unassigned-tray",
     "unsorted-agent-row"
   ],
+  "BoringContextPanel.tsx": [
+    "boring-ctx-worker-tag"
+  ],
   "BoringDecisionDesk.tsx": [
     "boring-decision-rail-link",
     "boring-decision-sub-label"
@@ -93,11 +96,19 @@
   "Timeline.tsx": [
     "tl-code-lang",
     "tl-diff",
+    "tl-gap-label",
     "tl-md",
     "tl-ol",
     "tl-p",
     "tl-tool-output",
     "tl-ul"
+  ],
+  "TimelinePromiseViews.tsx": [
+    "pv-group-box-col",
+    "pv-placeholder",
+    "pv-state-glyph",
+    "pv-thumb-ph-grid",
+    "pv-worker-sprite-inline"
   ],
   "demo.tsx": [
     "big"
