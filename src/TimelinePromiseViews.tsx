@@ -90,12 +90,10 @@ export function PromiseViewSwitch({
 function PartThumbnail({
   part,
   size,
-  light,
-  workingUnavailable = false,
 }: {
   part: PromisePart;
   size: "sm" | "lg";
-  light: boolean;
+  light?: boolean;
   workingUnavailable?: boolean;
 }) {
   const src = safePartImageUrl(part.image);
@@ -103,8 +101,6 @@ function PartThumbnail({
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const openBtnRef = useRef<HTMLButtonElement | null>(null);
   const showImg = !!src && failedSrc !== src;
-  const working = !workingUnavailable && part.working.length > 0;
-  const workerTitle = workerNamesText(part);
 
   useEffect(() => {
     setLightboxOpen(false);
@@ -152,17 +148,6 @@ function PartThumbnail({
             {size === "lg" ? part.title : "No preview"}
           </span>
         </span>
-      )}
-      {working && size === "lg" && (
-        <img
-          className="pv-worker-sprite pv-worker-sprite-lg"
-          src={workerSpriteSrc(light)}
-          alt={workerTitle}
-          title={workerTitle}
-          width={48}
-          height={48}
-          data-testid="pv-worker-sprite"
-        />
       )}
       {lightboxOpen && showImg && src && (
         <ImageLightbox

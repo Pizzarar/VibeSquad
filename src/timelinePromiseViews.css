@@ -2186,7 +2186,7 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-donut-wrap {
-    padding: 16px 24px 14px;
+    padding: 12px 18px 12px;
     gap: 10px;
   }
 
@@ -2199,8 +2199,8 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-donut-body {
-    grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
-    gap: 24px;
+    grid-template-columns: minmax(0, 0.98fr) minmax(0, 1.02fr);
+    gap: 12px;
     align-items: stretch;
   }
 
@@ -2210,12 +2210,18 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-donut-stage {
-    align-items: center;
+    align-items: flex-start;
     padding-top: 0;
   }
 
   .pv-donut-box {
-    width: min(100%, 760px, calc(100vh * 0.68));
+    width: min(760px, calc(100% + 112px), calc(100vh * 0.68));
+    margin-top: -8px;
+  }
+
+  .pv-donut-box[data-list-labels="true"] {
+    width: min(100%, 420px, calc(100vh * 0.56));
+    margin-top: 0;
   }
 
   .pv-donut-label {
