@@ -368,6 +368,32 @@ test("parseTimelinePromisesResponse accepts new live fields, missing fields, and
     promises: [],
   }));
   assert.deepEqual(notBoolFlag, { kind: "ok", promises: [] });
+
+  const staleOk = parseTimelinePromisesResponse(200, "application/json", JSON.stringify({
+    gitStatus: { stale: true, asOf: "2026-12-25T06:20:00Z", reason: "git-failed" },
+    promises: [],
+  }));
+  assert.deepEqual(staleOk, {
+    kind: "ok",
+    promises: [],
+    gitStatus: { stale: true, asOf: "2026-12-25T06:20:00Z", reason: "git-failed" },
+  });
+
+  const freshIgnored = parseTimelinePromisesResponse(200, "application/json", JSON.stringify({
+    gitStatus: { stale: false, asOf: "2026-12-25T06:20:00Z" },
+    promises: [],
+  }));
+  assert.deepEqual(freshIgnored, { kind: "ok", promises: [] });
+
+  const badAsOf = parseTimelinePromisesResponse(200, "application/json", JSON.stringify({
+    gitStatus: { stale: true, asOf: "not-a-date", reason: "unknown" },
+    promises: [],
+  }));
+  assert.deepEqual(badAsOf, {
+    kind: "ok",
+    promises: [],
+    gitStatus: { stale: true, asOf: null },
+  });
 });
 
 test("Eastern time, change title stripping, and piece evidence wording helpers", () => {

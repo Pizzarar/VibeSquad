@@ -689,7 +689,7 @@ export function leadFallbackPack(thresholds?: LeadThresholds): string {
     "- Title workers `<Code><ord> · <job>` (e.g. `Hub5 · drop files`) and label `job=<job>`, `ord=<ord>`. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile`; send no `features` (the plugin adds provider feature defaults).",
     "- " + STAKES_RULE,
     "- " + TIER_A_PRECHECK_RULE,
-    "- On block PASS or plan completion, add that line under `## In flight` in `docs/brainstorm/<lane>.md` (for \"looks done\").",
+    "- On block PASS or plan completion, add that line under `## In flight` in `docs/brainstorm/<lane>.md` (for \"looks done\"); touch nothing else there.",
     "- " + leadContextNote(thresholds) + " To hand off, run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
     "- " + PRIOR_ART_CHECK_RULE,
     "- " + SPIN_UP_BUDDY_RULE,

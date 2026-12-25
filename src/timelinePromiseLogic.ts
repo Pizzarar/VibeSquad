@@ -59,8 +59,14 @@ export type TimelinePromise = {
   updatedAt: string;
 };
 
+export type PromiseGitStatus = {
+  stale: true;
+  asOf: string | null;
+  reason?: "stale" | "git-failed" | "fetch-failed";
+};
+
 export type TimelinePromisesParseResult =
-  | { kind: "ok"; promises: TimelinePromise[]; workingUnavailable?: boolean }
+  | { kind: "ok"; promises: TimelinePromise[]; workingUnavailable?: boolean; gitStatus?: PromiseGitStatus }
   | { kind: "absent" }
   | { kind: "error"; message: string };
 
@@ -229,6 +235,16 @@ function normalizePromise(raw: unknown, idx: number): TimelinePromise | null {
   };
 }
 
+function normalizeGitStatus(raw: unknown): PromiseGitStatus | undefined {
+  if (!isPlainObject(raw) || raw.stale !== true) return undefined;
+  const asOfRaw = typeof raw.asOf === "string" ? raw.asOf.trim() : "";
+  const asOf = asOfRaw && parseTimestampMs(asOfRaw) !== null ? asOfRaw : null;
+  const reason = raw.reason === "stale" || raw.reason === "git-failed" || raw.reason === "fetch-failed"
+    ? raw.reason
+    : undefined;
+  return reason ? { stale: true, asOf, reason } : { stale: true, asOf };
+}
+
 export function parseTimelinePromisesResponse(
   status: number,
   contentType: string,
@@ -264,9 +280,13 @@ export function parseTimelinePromisesResponse(
   const promises = normalized
     .sort((a, b) => a.item.order - b.item.order || a.i - b.i)
     .map((x) => x.item);
-  return parsed.workingUnavailable === true
-    ? { kind: "ok", promises, workingUnavailable: true }
-    : { kind: "ok", promises };
+  const gitStatus = normalizeGitStatus(parsed.gitStatus);
+  return {
+    kind: "ok",
+    promises,
+    ...(parsed.workingUnavailable === true ? { workingUnavailable: true } : {}),
+    ...(gitStatus ? { gitStatus } : {}),
+  };
 }
 
 export function countReadyParts(parts: readonly PromisePart[]): { ready: number; total: number } {

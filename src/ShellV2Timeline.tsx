@@ -17,6 +17,7 @@ import {
   TIMELINE_PROMISES_PATH,
   writePromiseViewMode,
   type TimelinePromise,
+  type PromiseGitStatus,
   type TimelinePromiseViewMode,
 } from "./timelinePromiseLogic";
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
@@ -400,6 +401,7 @@ function useTimelinePromises(projectId: string) {
         kind: "ok";
         promises: TimelinePromise[];
         workingUnavailable: boolean;
+        gitStatus: PromiseGitStatus | null;
         lastUpdatedAt: number;
         refreshError: string | null;
       }
@@ -473,6 +475,7 @@ function useTimelinePromises(projectId: string) {
               kind: "ok",
               promises: parsed.promises,
               workingUnavailable: Boolean(parsed.workingUnavailable),
+              gitStatus: parsed.gitStatus ?? null,
               lastUpdatedAt: Date.now(),
               refreshError: null,
             },
@@ -1033,6 +1036,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const promiseList = promisesFeed.state.kind === "ok" ? promisesFeed.state.promises : [];
   const hasPromises = promiseList.length > 0;
   const promiseWorkingUnavailable = promisesFeed.state.kind === "ok" ? promisesFeed.state.workingUnavailable : false;
+  const promiseGitStatus = promisesFeed.state.kind === "ok" ? promisesFeed.state.gitStatus : null;
   const promiseUpdatedAtMs = promisesFeed.state.kind === "ok" ? promisesFeed.state.lastUpdatedAt : null;
   const promiseError = promisesFeed.state.kind === "error"
     ? promisesFeed.state.message
@@ -1177,6 +1181,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         loading={false}
         error={promisesFeed.state.kind === "error" ? promisesFeed.state.message : promiseError}
         workingUnavailable={promiseWorkingUnavailable}
+        gitStatus={promiseGitStatus}
         updatedAtMs={promiseUpdatedAtMs}
         onRetry={promisesFeed.refresh}
       />
