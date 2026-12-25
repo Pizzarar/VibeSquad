@@ -4,13 +4,13 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
-import { tryCreateLock } from "../runner/lock.mjs";
+import { readLock, tryCreateLock } from "../runner/lock.mjs";
 import {
   ANDROID_ACTIVITY,
   ANDROID_PACKAGE,
@@ -2264,4 +2264,268 @@ test("idea-3686: listRefs filters out refs checkRef would reject before applying
   assert.ok(refs.includes("main"));
   assert.ok(refs.includes("good-one"));
   assert.ok(refs.includes("good-two"));
+});
+
+// ---- idea-3687 regression tests ----
+
+test("idea-3687: live legacy device-dev_*.lock refuses deploy as busy without deleting it; dead, reused, and stale legacy locks do not block", async () => {
+  const repo = makeGitRepo("repo-3687-legacy");
+  const { home, scratchRoot } = makeSandbox("sb-3687-legacy");
+  const STALE_MS = 200;
+  let buildCalls = 0;
+
+  const { routes, port, host } = await startServer({
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      deviceLockStaleMs: STALE_MS,
+      builder: async ({ outDir, target, sha }) => {
+        buildCalls++;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, host);
+  const devKey = host.deviceKey(ID);
+  const stateDir = deployStateDir("repo-3687-legacy", home);
+  mkdirSync(stateDir, { recursive: true });
+  const currentLockPath = join(stateDir, `device-${devKey}.lock`);
+
+  const children = [];
+  const waitExit = (child) => (child.exitCode !== null || child.signalCode !== null
+    ? Promise.resolve()
+    : new Promise((r) => child.once("exit", () => r())));
+
+  try {
+    // Live legacy holder (different phone's old-style lock)
+    const livePeer = spawnSleeper();
+    children.push(livePeer);
+    const liveLegacyPath = join(stateDir, "device-dev_oldserver01.lock");
+    writeFileSync(liveLegacyPath, JSON.stringify({
+      pid: livePeer.pid,
+      startedAt: Date.now() - STALE_MS * 10, // older than staleMs, yet proven live via processStart
+      token: "legacy-live",
+      processStart: processStart(livePeer.pid),
+      jobId: "dep_legacy01",
+      deviceId: "dev_oldserver01",
+    }));
+    const oldTime = (Date.now() - STALE_MS * 10) / 1000;
+    utimesSync(liveLegacyPath, oldTime, oldTime);
+
+    // Parallel POSTs both refused with 409 DEPLOY_BUSY, otherServer: true, no leaked job or current lock
+    const [b1, b2] = await Promise.all([
+      api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } }),
+      api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } }),
+    ]);
+    for (const busy of [b1, b2]) {
+      assert.equal(busy.status, 409);
+      assert.equal(busy.body.code, "DEPLOY_BUSY");
+      assert.equal(busy.body.otherServer, true);
+      assert.equal(busy.body.job, undefined, "legacy lock must not leak an unmatched job record");
+    }
+    assert.equal(existsSync(currentLockPath), false, "refused deploy must release its own device-dk lock");
+    assert.equal(existsSync(liveLegacyPath), true, "must never delete another process's legacy lock");
+    assert.equal(buildCalls, 0);
+
+    // GET /deploy reports busy + otherServer with null job (never unmatched legacy job)
+    const status = await api(port, "GET", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL });
+    assert.equal(status.status, 200);
+    assert.equal(status.body.busy, true);
+    assert.equal(status.body.otherServer, true);
+    assert.equal(status.body.job, null);
+
+    // POST /deploy/cancel refuses with 409 DEPLOY_BUSY otherServer: true (not NO_ACTIVE_DEPLOY)
+    const cancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: "dep_legacy01" },
+    });
+    assert.equal(cancel.status, 409);
+    assert.equal(cancel.body.code, "DEPLOY_BUSY");
+    assert.equal(cancel.body.otherServer, true);
+
+    // Kill the legacy holder (now dead) -> must NOT block, and file must NOT be deleted by startDeploy
+    const deadStart = processStart(livePeer.pid);
+    livePeer.kill("SIGKILL");
+    await waitExit(livePeer);
+    writeFileSync(liveLegacyPath, JSON.stringify({
+      pid: livePeer.pid,
+      startedAt: Date.now(),
+      token: "legacy-dead",
+      processStart: deadStart,
+      jobId: "dep_legacy_dead",
+      deviceId: "dev_oldserver01",
+    }));
+
+    // Also place a PID-reused legacy lock (live PID, mismatched processStart)
+    const reusedPeer = spawnSleeper();
+    children.push(reusedPeer);
+    const reusedLegacyPath = join(stateDir, "device-dev_reused01.lock");
+    writeFileSync(reusedLegacyPath, JSON.stringify({
+      pid: reusedPeer.pid,
+      startedAt: Date.now(),
+      token: "legacy-reused",
+      processStart: "old-boot/1",
+      jobId: "dep_legacy_reused",
+      deviceId: "dev_reused01",
+    }));
+
+    // Also place an unsure stale legacy lock (live PID, no processStart, past staleMs)
+    const staleLegacyPath = join(stateDir, "device-dev_stale01.lock");
+    writeFileSync(staleLegacyPath, JSON.stringify({
+      pid: reusedPeer.pid,
+      startedAt: Date.now() - STALE_MS - 1000,
+      token: "legacy-stale",
+      processStart: null,
+      jobId: "dep_legacy_stale",
+      deviceId: "dev_stale01",
+    }));
+
+    // Also place a non-deploy lock matching device-*.lock (device-key.salt.lock) — must NOT block
+    const saltLockPath = join(stateDir, "device-key.salt.lock");
+    writeFileSync(saltLockPath, JSON.stringify({
+      pid: reusedPeer.pid,
+      startedAt: Date.now(),
+      token: "salt-lock",
+      processStart: processStart(reusedPeer.pid),
+    }));
+
+    const okAfterDead = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(okAfterDead.status, 202);
+    assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+    assert.equal(existsSync(liveLegacyPath), true, "dead legacy lock must not be deleted by startDeploy");
+    assert.equal(existsSync(reusedLegacyPath), true, "reused legacy lock must not be deleted by startDeploy");
+    assert.equal(existsSync(staleLegacyPath), true, "stale legacy lock must not be deleted by startDeploy");
+
+    // Fresh empty/unreadable legacy lock (mid-O_EXCL create) must block as busy within unreadable grace
+    const midWritePath = join(stateDir, "device-dev_midwrite01.lock");
+    writeFileSync(midWritePath, "");
+    const busyMid = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+    assert.equal(busyMid.status, 409);
+    assert.equal(busyMid.body.code, "DEPLOY_BUSY");
+    assert.equal(busyMid.body.otherServer, true);
+    assert.equal(existsSync(currentLockPath), false, "refused deploy must release its own device-dk lock");
+    assert.equal(existsSync(midWritePath), true, "mid-write legacy lock must not be deleted");
+    rmSync(midWritePath, { force: true });
+    rmSync(saltLockPath, { force: true });
+  } finally {
+    for (const c of children) {
+      try { c.kill("SIGKILL"); } catch {}
+    }
+    for (const c of children) {
+      await waitExit(c);
+    }
+  }
+});
+
+test("idea-3687: cancel while reserving enforces jobId check and cancels the reservation cleanly", async () => {
+  const repo = makeGitRepo("repo-3687-reserve-cancel");
+  const { home, scratchRoot } = makeSandbox("sb-3687-reserve-cancel");
+  let buildCalls = 0;
+  let installCalls = 0;
+  let shellCalls = 0;
+
+  let listEntered;
+  const listEnteredP = new Promise((r) => { listEntered = r; });
+  let releaseList;
+  let listGateP = new Promise((r) => { releaseList = r; });
+  let blockList = true;
+
+  const baseHost = createFakeDeviceHost({
+    home,
+    fps: 10,
+    delays: { install: 5, launch: 5 },
+    devices: [{ id: ID, serial: ID, state: "device", kind: "emulator" }],
+  });
+  const gatedHost = {
+    ...baseHost,
+    async listDevices() {
+      if (blockList) {
+        blockList = false;
+        listEntered();
+        await listGateP;
+      }
+      return [{ id: ID, serial: ID, state: "device", kind: "emulator" }];
+    },
+    async install(...args) {
+      installCalls++;
+      return baseHost.install(...args);
+    },
+    async shell(...args) {
+      shellCalls++;
+      return baseHost.shell(...args);
+    },
+  };
+
+  const { routes, port } = await startServer({
+    host: gatedHost,
+    deployOpts: {
+      repoRoot: repo.dir,
+      home,
+      scratchRoot,
+      builder: async ({ outDir, target, sha }) => {
+        buildCalls++;
+        const p = join(outDir, `VibeSquad-preview-${target}.apk`);
+        writeFileSync(p, `APK:${sha}`);
+        return p;
+      },
+    },
+  });
+  routes.deploy.rememberDeviceKey(ID, gatedHost);
+  const devKey = gatedHost.deviceKey(ID);
+  const lockPath = join(deployStateDir("repo-3687-reserve-cancel", home), `device-${devKey}.lock`);
+
+  // Start deploy (will pause in reserving inside listDevices)
+  const startP = api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  try {
+    await listEnteredP;
+    const lockInfo = readLock(lockPath);
+    assert.ok(lockInfo?.jobId, "reservation lock must record jobId before listDevices resolves");
+
+    // Stale/wrong jobId must get 409 JOB_MISMATCH and NOT cancel the reservation
+    const wrong = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: "dep_staleold01" },
+    });
+    assert.equal(wrong.status, 409);
+    assert.equal(wrong.body.code, "JOB_MISMATCH");
+
+    // Matching jobId must cancel the reservation (200 cancelled, NOT NO_ACTIVE_DEPLOY)
+    const cancel = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: lockInfo.jobId },
+    });
+    assert.equal(cancel.status, 200);
+    assert.equal(cancel.body.job.jobId, lockInfo.jobId);
+    assert.equal(cancel.body.job.phase, "cancelled");
+    assert.equal(cancel.body.job.code, "CANCELLED");
+
+    // Second cancel on the already-cancelled reservation returns 409 NO_ACTIVE_DEPLOY
+    const again = await api(port, "POST", `/__vibesquad/device/${ID}/deploy/cancel`, {
+      headers: LOCAL,
+      body: { jobId: lockInfo.jobId },
+    });
+    assert.equal(again.status, 409);
+    assert.equal(again.body.code, "NO_ACTIVE_DEPLOY");
+  } finally {
+    releaseList();
+  }
+  // Release listDevices -> startDeploy aborts cleanly with no build/install/launch/state file and releases lock
+  const startRes = await startP;
+  assert.equal(startRes.body.code, "CANCELLED");
+  assert.equal(buildCalls, 0);
+  assert.equal(installCalls, 0);
+  assert.equal(shellCalls, 0);
+  assert.equal(existsSync(lockPath), false, "cancelled reservation must release device lock");
+  const stateDir = deployStateDir("repo-3687-reserve-cancel", home);
+  const jobFiles = existsSync(stateDir) ? readdirSync(stateDir).filter((f) => f.endsWith(".json")) : [];
+  assert.equal(jobFiles.length, 0, "cancelled reservation must not persist an incomplete job file");
+
+  // Next deploy succeeds cleanly
+  const next = await api(port, "POST", `/__vibesquad/device/${ID}/deploy`, { headers: LOCAL, body: { ref: "main" } });
+  assert.equal(next.status, 202);
+  assert.equal((await routes.deploy.waitForDeploy(ID)).phase, "done");
+  assert.equal(buildCalls, 1);
 });
