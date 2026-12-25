@@ -154,15 +154,21 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
   const forwards = new Map(); // port -> srv
   const servers = new Set();
   const leases = new Map(); // deviceId -> lease record
+  const ownedEmulators = new Set();
+  const bootCalls = [];
+  const stopCalls = [];
+  let liveDevices = devices.map((d) => ({ ...d, serial: d.id }));
+  let nextEmuSeq = 1;
   const events = new EventEmitter();
   const fail = { remove: 0, stop: 0 };
+  const practice = { bootError: null, stopFail: 0 };
   const deployFail = { install: 0, launch: 0, build: 0 };
-  const calls = { shutdown: 0, verifyRecovery: 0, retryLeaseStop: 0, stopPasses: 0 };
+  const calls = { shutdown: 0, verifyRecovery: 0, retryLeaseStop: 0, stopPasses: 0, bootEmulator: 0, stopEmulator: 0 };
   let refuse = refuseConnects;
   let nextPort = 40000;
   let shutting = 0;
   const wait = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
-  const known = (id) => { if (!devices.some((d) => d.id === id)) throw new FakeHostError("UNKNOWN_DEVICE", "unknown device id"); };
+  const known = (id) => { if (!liveDevices.some((d) => d.id === id)) throw new FakeHostError("UNKNOWN_DEVICE", "unknown device id"); };
   const startVideo = (srv) => {
     const v = srv.video;
     let idr = 0;
@@ -343,13 +349,55 @@ export function createFakeDeviceHost({ width = 144, height = 256, fps = 10, name
     signal?.addEventListener("abort", onAbort, { once: true });
   });
   const host = {
-    kind: "fake", targetKey, controlLog, installLog, shellLog, servers, forwards, leases, events, fail, deployFail, calls,
-    async listDevices() { return devices.map((d) => ({ ...d, serial: d.id })); },
+    kind: "fake", targetKey, controlLog, installLog, shellLog, bootCalls, stopCalls, servers, forwards, leases, ownedEmulators, events, fail, deployFail, calls, practice,
+    setDevices(next) { liveDevices = next.map((d) => ({ ...d, serial: d.id })); },
+    removeDevice(id) { liveDevices = liveDevices.filter((d) => d.id !== id); },
+    async listDevices() { return liveDevices.map((d) => ({ ...d, serial: d.id })); },
     deviceKey(id, { home: callHome } = {}) {
-      const dev = devices.find((d) => d.id === id);
+      const dev = liveDevices.find((d) => d.id === id);
       if (!dev) throw new FakeHostError("UNKNOWN_DEVICE", "unknown device id");
       const salt = loadOrCreateDeviceKeySalt(callHome ?? home);
       return computeDeviceKey(salt, host.targetKey, dev.serial);
+    },
+    async bootEmulator(avdName, opts = {}) {
+      calls.bootEmulator++;
+      bootCalls.push({ avdName, opts, at: Date.now() });
+      if (shutting) throw new FakeHostError("HOST_SHUTTING_DOWN", "device host is shutting down");
+      if (typeof avdName !== "string" || !/^[A-Za-z0-9_.-]+$/.test(avdName) || avdName.startsWith("-")) {
+        throw new FakeHostError("BAD_AVD", "unsafe AVD name");
+      }
+      await wait(delays.boot ?? 0);
+      if (practice.bootError) {
+        const spec = practice.bootError;
+        const err = new FakeHostError(spec.code ?? "BOOT_FAILED", spec.message ?? "fake boot error");
+        if (spec.ownedEmulatorId) {
+          const id = spec.ownedEmulatorId;
+          ownedEmulators.add(id);
+          if (!liveDevices.some((d) => d.id === id)) {
+            liveDevices.push({ id, serial: id, state: "device", kind: "emulator" });
+          }
+          err.ownedEmulatorId = id;
+        }
+        throw err;
+      }
+      const id = `dev_fakepractice${String(nextEmuSeq++).padStart(2, "0")}`;
+      ownedEmulators.add(id);
+      liveDevices.push({ id, serial: id, state: "device", kind: "emulator" });
+      events.emit("emulator-booted", { deviceId: id, avdName });
+      return { id };
+    },
+    async stopEmulator(id) {
+      calls.stopEmulator++;
+      stopCalls.push({ id, at: Date.now() });
+      if (!ownedEmulators.has(id)) throw new FakeHostError("NOT_OURS", "this host did not boot that emulator");
+      await wait(delays.emuStop ?? 0);
+      if (practice.stopFail > 0) {
+        practice.stopFail--;
+        throw new FakeHostError("EMU_STOP_FAILED", "fake emulator stop not confirmed; ownership kept");
+      }
+      ownedEmulators.delete(id);
+      liveDevices = liveDevices.filter((d) => d.id !== id);
+      events.emit("emulator-stopped", { deviceId: id });
     },
     async install(id, apkPath, { signal = null } = {}) {
       known(id);

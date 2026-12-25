@@ -1017,7 +1017,9 @@
   .pp-deploy-form .pp-btn,
   .pp-deploy-pick,
   .pp-deploy-action-btn,
-  .pp-deploy-top-btn {
+  .pp-deploy-top-btn,
+  .pp-practice-btn,
+  .pp-overlay .pp-btn {
     min-height: 44px;
     height: auto;
     padding-top: 8px;
@@ -1138,7 +1140,9 @@
   .pp-deploy-form .pp-btn,
   .pp-deploy-pick,
   .pp-deploy-action-btn,
-  .pp-deploy-top-btn {
+  .pp-deploy-top-btn,
+  .pp-practice-btn,
+  .pp-overlay .pp-btn {
     min-height: 44px;
     height: auto;
     padding-top: 8px;

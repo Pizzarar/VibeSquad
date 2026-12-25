@@ -21,7 +21,8 @@ const OUT_CAP = 4 * 1024 * 1024;
 const DEFAULT_ADB_TIMEOUT_MS = 30_000;
 const DEFAULT_BOOT_TIMEOUT_MS = 180_000;
 const SERIAL_RE = /^[A-Za-z0-9._:-]+$/; // adb serials / ip:port; never starts with '-' (checked below)
-const AVD_RE = /^[A-Za-z0-9_.-]+$/;
+export const AVD_RE = /^[A-Za-z0-9_.-]+$/;
+export const DEFAULT_LOCAL_PRACTICE_AVD = "vs_pixel_x86_64";
 const ALIAS_RE = /^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/;
 
 export class DeviceHostError extends Error {
@@ -608,10 +609,10 @@ class BaseHost {
    * consecutive reads within the exit budget (raw reads on OUR port; never throws). An empty `adb devices` alone proves nothing: a
    * restarted adb server's default scan stops at port 5585 while we allocate console ports up to 5680, so a running emulator can be invisible.
    */
-  async #emuGone(adb, serial) {
+  async #emuGone(adb, serial, budgetMs = this.#emuExitBudget) {
     const cport = Number(/^emulator-(\d+)$/.exec(serial)?.[1]);
     if (!cport) return false;
-    const until = Date.now() + this.#emuExitBudget;
+    const until = Date.now() + Math.max(1, Math.min(this.#emuExitBudget, budgetMs));
     let absent = 0;
     for (;;) {
       try {
@@ -626,7 +627,7 @@ class BaseHost {
     }
   }
   /** Ask the remote emulator on `serial` to exit and CONFIRM it left `adb devices` (the console can exit 0 while rejecting the command). -> {ok, cause} */
-  async #remoteStop(serial, timeoutMs) {
+  async #remoteStop(serial, timeoutMs, exitBudgetMs = this.#emuExitBudget) {
     let r = null, cause = "";
     try {
       // A poisoned host must not start/ensure a server: talk straight to whatever is on our port.
@@ -634,7 +635,7 @@ class BaseHost {
       if (this.#stopping > 0) throw new DeviceHostError("HOST_SHUTTING_DOWN", "a shutdown is pending");
       if (this.poisoned) r = await this.#t.run(adb, ["-P", String(this.#serverPort), "-s", serial, "emu", "kill"], { timeoutMs });
       else r = await this.#adb(["-s", serial, "emu", "kill"], { timeoutMs });
-      if (r.code === 0 && !(await this.#emuGone(adb, serial))) cause = "the emulator is still listed after emu kill exited 0 (the console may have rejected it)";
+      if (r.code === 0 && !(await this.#emuGone(adb, serial, exitBudgetMs))) cause = "the emulator is still listed after emu kill exited 0 (the console may have rejected it)";
       else if (r.code !== 0) cause = `exit ${r.code}`;
     } catch (e) { cause = `${e?.code ?? "ERROR"}: ${this.#redact(e?.message)}`; }
     return { ok: !cause, cause };
@@ -871,19 +872,21 @@ class BaseHost {
       throw e;
     }
   }
-  async stopEmulator(id) {
+  async stopEmulator(id, { timeoutMs = 15_000, exitBudgetMs = this.#emuExitBudget } = {}) {
     // No poison guard: cleaning up an emulator WE booted must stay reachable after the host is poisoned.
     const serial = this.#serialOf(id);
     if (!serial.startsWith("emulator-")) throw new DeviceHostError("NOT_EMULATOR", "device is not an emulator");
     const child = this.#children.get(id);
     if (!child) throw new DeviceHostError("NOT_OURS", "this host did not boot that emulator");
     const port = Number(serial.slice("emulator-".length));
+    const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(15_000, Math.floor(timeoutMs)) : 15_000;
+    const safeExitBudget = Number.isFinite(exitBudgetMs) && exitBudgetMs > 0 ? Math.min(this.#emuExitBudget, Math.floor(exitBudgetMs)) : this.#emuExitBudget;
     if (!alive(child)) {
       // Our child is gone: the port may now belong to someone else's emulator. Drop the record and send nothing.
       // Remote + a failed boot left it unconfirmed: dropping the record releases the port, so only once the device host shows it gone.
       if (this.#t.remote && this.#unconfirmedEmus.has(id)) {
-        const adb = (await this.#t.sdkPaths({ timeoutMs: 15_000 })).adb;
-        if (!(await this.#emuGone(adb, serial))) throw new DeviceHostError("EMU_STOP_FAILED", "the emulator's console port is still present on the device host; ownership kept, stop it there and retry");
+        const adb = (await this.#t.sdkPaths({ timeoutMs: safeTimeout })).adb;
+        if (!(await this.#emuGone(adb, serial, safeExitBudget))) throw new DeviceHostError("EMU_STOP_FAILED", "the emulator's console port is still present on the device host; ownership kept, stop it there and retry");
         this.#unconfirmedEmus.delete(id);
       }
       this.#children.delete(id); this.#state.ports.delete(port);
@@ -894,7 +897,7 @@ class BaseHost {
       // have exited and another emulator could have taken the port; the window is a few ms and only the owner's own emulators
       // run on that box. A failed console kill is NOT success: the ownership record and our ssh client are kept (killing the
       // ssh client would not stop the remote emulator and would orphan it) and the error is surfaced; a retry can still work.
-      const stop = await this.#remoteStop(serial, 15_000);
+      const stop = await this.#remoteStop(serial, safeTimeout, safeExitBudget);
       if (!stop.ok) throw new DeviceHostError("EMU_STOP_FAILED", `remote emulator stop not confirmed (${stop.cause}); ownership kept, retry stopEmulator or stop it on the device host`);
     }
     if (alive(child)) killTree(child.pid, { sync: true });
