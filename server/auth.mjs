@@ -572,11 +572,16 @@ function certSignedByCa(leafCert, caCert) {
 }
 
 function readLiveLeafCert(dir) {
+  let raw;
   try {
-    return new X509Certificate(readFileSync(join(dir, "server.crt")));
+    raw = readFileSync(join(dir, "server.crt"));
   } catch (err) {
     if (err?.code === "ENOENT") return null;
-    if (err?.code) throw unreadableTlsError(dir, err.code);
+    throw unreadableTlsError(dir, err?.code || "read error");
+  }
+  try {
+    return new X509Certificate(raw);
+  } catch {
     return null;
   }
 }

@@ -9,7 +9,7 @@ import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>`
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
@@ -1491,6 +1491,57 @@ describe("idea-3775 round 4: unreadable backups, crash-safe replace log, missing
     }
     assert.equal(caSha256(), fpA, "without live server.crt, falls back to newest folder mtime");
     assert.equal(opensslVerify().status, 0);
+  });
+
+  test("M1: damaged or empty server.crt (and zeroed CA+leaf) still restores backup on first start", () => {
+    const hashRaw = (p) => createHash("sha256").update(new X509Certificate(readFileSync(p)).raw).digest("hex");
+    for (const variant of ["garbage-leaf", "empty-leaf", "zeroed-ca-and-leaf"]) {
+      const subHome = mkdtempSync(join(home, `m1-${variant}-`));
+      const savedHome = process.env.VIBESQUAD_HOME;
+      process.env.VIBESQUAD_HOME = subHome;
+      const t = (...p) => join(subHome, "tls", ...p);
+      try {
+        auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+        const fpA = hashRaw(t("ca.crt"));
+        const bk = t(".backup-m1");
+        mkdirSync(bk, { mode: 0o700 });
+        for (const n of SWAP_FILES) {
+          if (existsSync(t(n))) copyFileSync(t(n), join(bk, n));
+        }
+
+        if (variant === "zeroed-ca-and-leaf") {
+          writeFileSync(t("ca.crt"), "");
+          writeFileSync(t("ca.key"), "");
+          writeFileSync(t("server.crt"), "");
+        } else {
+          rmSync(t("ca.key"));
+          rmSync(t("ca.crt"));
+          writeFileSync(t("server.crt"), variant === "garbage-leaf" ? "garbage" : "");
+        }
+
+        const origWarn = console.warn;
+        console.warn = () => {};
+        try {
+          auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+        } finally {
+          console.warn = origWarn;
+        }
+        assert.equal(hashRaw(t("ca.crt")), fpA, `${variant}: original CA restored on first start`);
+        assert.equal(existsSync(bk), false, `${variant}: backup cleaned after restore`);
+
+        // Second start is clean and keeps the restored CA.
+        auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+        assert.equal(hashRaw(t("ca.crt")), fpA, `${variant}: second start keeps original CA`);
+        const verify = spawnSync("openssl", ["verify", "-CAfile", t("ca.crt"), t("server.crt")], {
+          encoding: "utf8",
+          windowsHide: true,
+        });
+        assert.equal(verify.status, 0, `${variant}: verify failed: ${verify.stderr || verify.stdout}`);
+      } finally {
+        process.env.VIBESQUAD_HOME = savedHome;
+        rmSync(subHome, { recursive: true, force: true });
+      }
+    }
   });
 
   test("L4: leaf signed by another CA rebuilds only the server certificate, never the CA", () => {
