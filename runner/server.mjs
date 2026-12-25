@@ -351,11 +351,38 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const b = await readBody(req, maxInputBytes);
         if (!scoped(res, caller, 'input', id)) return;
         const target = isAgent ? runner.status(id) : null;
-        const xsquad = isAgent && crossSquadInput(caller, target); // passed scope only through the Overlord's cross-Squad grant
+        // Delivery-time guard for admin-authenticated redirects that carry no agent token (e.g. agent.turn_started).
+        // Enforced synchronously against live runner state right before runner.send (no await in between).
+        let guardSender = null;
+        let guardTarget = null;
+        if (!isAgent && b.redirectGuard !== undefined) {
+          const g = b.redirectGuard;
+          const isObj = Boolean(g && typeof g === 'object' && !Array.isArray(g));
+          const gSender = isObj && typeof g.senderId === 'string' ? g.senderId.trim() : '';
+          const gTeam = isObj && typeof g.expectedTeam === 'string' ? g.expectedTeam : '';
+          if (!gSender || !gTeam || (typeof b.senderId === 'string' && b.senderId && b.senderId !== gSender)) {
+            return forbid(res, 'redirectGuard requires matching senderId and expectedTeam');
+          }
+          if (!b.steerOnly && b.pilotDelivery) {
+            return json(res, 400, { error: 'redirectGuard cannot be combined with pilotDelivery' });
+          }
+          guardSender = runner.agentCallerRecord(gSender);
+          guardTarget = runner.status(id);
+          if (!guardSender || !guardTarget) {
+            return forbid(res, `${gSender} may not redirect input to ${id}`);
+          }
+          const targetTeam = identityOf(guardTarget.meta).team;
+          if (targetTeam !== gTeam || !agentMay(guardSender, 'input', guardTarget)) {
+            return forbid(res, `${gSender} may not redirect input to ${id}`);
+          }
+        }
+        const auditCaller = isAgent ? caller : guardSender;
+        const auditTarget = isAgent ? target : guardTarget;
+        const xsquad = Boolean(auditCaller && auditTarget && crossSquadInput(auditCaller, auditTarget)); // passed scope only through the Overlord's cross-Squad grant
         // Agent callers: owner and senderId come from the verified caller, never the body; an interrupt needs cancel rights
         // on the target (runner.send cancels from input), else it is a steer.
         const owner = isAgent ? false : (b.owner === true ? true : b.owner === false ? false : undefined);
-        const senderId = isAgent ? caller.id : (typeof b.senderId === 'string' && b.senderId ? b.senderId : undefined);
+        const senderId = isAgent ? caller.id : (guardSender ? guardSender.id : (typeof b.senderId === 'string' && b.senderId ? b.senderId : undefined));
         const serverPing = !isAgent && b.serverPing === true;
         let activeTurnBehavior = b.activeTurnBehavior;
         if (isAgent && activeTurnBehavior === 'interrupt' && !agentMay(caller, 'cancel', target)) activeTurnBehavior = 'steer';
@@ -374,8 +401,8 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         }) : send();
         if (xsquad) {
           // Audit: every cross-Squad input lands in the sender's team log. Never fails the delivered send.
-          const to = target.meta?.team ?? target.meta?.labels?.team;
-          try { teamLog({ team: caller.team, lane: caller.lane, agent: caller.id, type: 'decision', text: `xsquad input ${caller.id} (${caller.team}) -> ${id} (${to})`, refs: [caller.id, id] }); } catch (err) { console.error('xsquad audit log failed', err); }
+          const to = auditTarget.meta?.team ?? auditTarget.meta?.labels?.team;
+          try { teamLog({ team: auditCaller.team, lane: auditCaller.lane, agent: auditCaller.id, type: 'decision', text: `xsquad input ${auditCaller.id} (${auditCaller.team}) -> ${id} (${to})`, refs: [auditCaller.id, id] }); } catch (err) { console.error('xsquad audit log failed', err); }
         }
         return json(res, 202, { ok: true, ...pos, ...(senderId ? { senderId } : {}) });
       }

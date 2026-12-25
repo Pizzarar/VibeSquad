@@ -7100,23 +7100,33 @@ ${detail}` : text, refs: [d.setId] };
         resolvedRole: "lead" | "brainstorm",
         afterDeliver?: () => void,
       ) => {
-        // Re-load the chosen successor right before delivery and enforce agentMay for any non-owner caller.
+        // Re-load the chosen successor and sender together right before delivery, enforce agentMay and
+        // unchanged Squad, and pass redirectGuard so the runner re-checks atomically at delivery when no caller token is sent.
         let freshSuccessor: AgentSnap = chosen;
+        let expectedTeam: string | undefined;
         if (verifiedInput || callerInput || senderId) {
-          const loaded = await snap(paseo, chosen.id);
-          if (!loaded) {
-            throw Object.assign(new Error(`${senderId || verifiedInput?.id || "agent"} may not redirect input to ${chosen.id}`), { status: 403 });
-          }
+          const chosenTeam = identityOf(targetMetaOf(chosen).meta).team;
+          const [loaded, loadedSender] = await Promise.all([
+            snap(paseo, chosen.id),
+            verifiedInput || !senderId ? Promise.resolve(null) : snap(paseo, senderId),
+          ]);
+          const deny = () =>
+            Object.assign(new Error(`${senderId || verifiedInput?.id || "agent"} may not redirect input to ${chosen.id}`), { status: 403 });
+          if (!loaded || (!verifiedInput && senderId && !loadedSender)) throw deny();
           freshSuccessor = loaded;
-          const callerRec = verifiedInput ?? (senderId ? callerFromSnap(await snap(paseo, senderId)) : null);
-          if (!callerRec || !agentMay(callerRec, "input", targetMetaOf(freshSuccessor))) {
-            throw Object.assign(new Error(`${senderId || callerRec?.id || "agent"} may not redirect input to ${chosen.id}`), { status: 403 });
+          const targetMeta = targetMetaOf(freshSuccessor);
+          const freshTeam = identityOf(targetMeta.meta).team;
+          const callerRec = verifiedInput ?? (senderId ? callerFromSnap(loadedSender) : null);
+          if (!callerRec || !freshTeam || freshTeam !== chosenTeam || !agentMay(callerRec, "input", targetMeta)) {
+            throw deny();
           }
+          expectedTeam = freshTeam;
         }
         const notice = redirectNoticeText(target, freshSuccessor, resolvedLane, resolvedRole);
         const sendOpts: Record<string, any> = {};
         if (senderId) sendOpts.senderId = senderId;
         if (callerInput) sendOpts.caller = callerInput;
+        else if (senderId && expectedTeam) sendOpts.redirectGuard = { senderId, expectedTeam };
         await (Object.keys(sendOpts).length
           ? paseo.agents.ref(chosen.id).send(promptText, sendOpts)
           : paseo.agents.ref(chosen.id).send(promptText));
@@ -7816,7 +7826,7 @@ ${detail}` : text, refs: [d.setId] };
           } catch (err: any) {
             if (err?.code === "OPEN_ASK_CATCHING_UP") {
               log(`worker sweep open-asks catching up for ${team}: ${err.message}`);
-            } else {
+            } else if (!err?.warned) {
               log(`worker sweep open-asks read failed for ${team}: ${err}`);
             }
             cache.set(key, null);
@@ -7942,6 +7952,10 @@ ${detail}` : text, refs: [d.setId] };
               keep("needs-attention");
               continue;
             }
+            if (!where?.team) {
+              keep("unverified-snapshot");
+              continue;
+            }
             candidates.push({ a, item, where, kind: "lead", aged: true, at: NaN, unit: String(a.labels.unit || a.labels.branch || "") });
             continue;
           }
@@ -7966,6 +7980,10 @@ ${detail}` : text, refs: [d.setId] };
             }
             if (hasPendingPermission(a)) {
               keep("needs-attention");
+              continue;
+            }
+            if (!where?.team) {
+              keep("unverified-snapshot");
               continue;
             }
             candidates.push({ a, item, where, kind: "retired", aged: true, at: NaN, unit: String(a.labels.unit || a.labels.branch || "") });
@@ -7997,6 +8015,10 @@ ${detail}` : text, refs: [d.setId] };
             }
             if (hasPendingPermission(a)) {
               keep("needs-attention");
+              continue;
+            }
+            if (!where?.team) {
+              keep("unverified-snapshot");
               continue;
             }
             // Git/folder state no longer holds back aged workers; archiving never deletes or modifies folders, branches or files.
@@ -8130,16 +8152,18 @@ ${detail}` : text, refs: [d.setId] };
               } else {
                 if (!idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > c.at) continue;
               }
-              if (c.where?.team) {
-                const openAskers = await loadOpenAskAskers(c.where.team, openAskRoster, batchOpenAskCache);
-                if (openAskers === null) {
-                  report.kept["unverified-snapshot"].push(c.item);
-                  continue;
-                }
-                if (openAskers.has(c.a.id)) {
-                  report.kept["needs-attention"].push(c.item);
-                  continue;
-                }
+              if (!c.where?.team) {
+                report.kept["unverified-snapshot"].push(c.item);
+                continue;
+              }
+              const openAskers = await loadOpenAskAskers(c.where.team, openAskRoster, batchOpenAskCache);
+              if (openAskers === null) {
+                report.kept["unverified-snapshot"].push(c.item);
+                continue;
+              }
+              if (openAskers.has(c.a.id)) {
+                report.kept["needs-attention"].push(c.item);
+                continue;
               }
               if (lifetime.signal.aborted) break;
               if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {

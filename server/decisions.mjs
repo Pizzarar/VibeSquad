@@ -57,7 +57,7 @@ export const DECISIONS_OLD_RUN = 200;
 /** Hard cap on bytes read from a single Squad log during one incremental open-ask sweep read. */
 export const DECISIONS_SWEEP_MAX_BYTES = 32 * 1024 * 1024;
 /** Hard cap on buffered bytes for an incomplete line in the incremental open-ask index. */
-const OPEN_ASK_MAX_LINE_BYTES = 1024 * 1024;
+const OPEN_ASK_MAX_LINE_BYTES = DECISIONS_SWEEP_MAX_BYTES;
 /** Hard cap on retained open-ask index state bytes per Squad before failing closed. */
 const OPEN_ASK_MAX_STATE_BYTES = 16 * 1024 * 1024;
 /** Hard cap on retained ref/close/lane maps per Squad before failing closed. */
@@ -371,8 +371,9 @@ function createEmptyOpenAskState(file = "") {
     headLen: 0,
     headHash: "",
     pendingLine: Buffer.alloc(0),
-    skippingLine: false,
-    skippedOversizedLines: 0,
+    oversizedLine: false,
+    warnedOversized: false,
+    warnedOverflow: false,
     needsYou: new Map(), // id -> { entry, tsMs, bytes }
     needsYouBytes: 0,
     laneYou: new Map(), // `${type}\0${agent}\0${lane.toLowerCase()}` -> { type, agent, lane, ts, tsMs }
@@ -571,6 +572,11 @@ export function createOpenAskIndex({
   maxRefEntries = OPEN_ASK_MAX_REF_ENTRIES,
 } = {}) {
   const states = new Map(); // `${homeDir}\0${squadId}` -> state
+  const warnOnce = (state, flag, message) => {
+    if (state[flag]) return;
+    state[flag] = true;
+    console.warn(`[vibesquad] decisions: ${message}`);
+  };
 
   async function syncSquadLog(homeDir, id, file, readCap, ownerCtx) {
     const key = `${homeDir}\u0000${id.toLowerCase()}`;
@@ -606,11 +612,17 @@ export function createOpenAskIndex({
             lastBytesRead: 0,
           };
       if (reset && prev) next.resets = prev.resets + 1;
+      if (next.oversizedLine) {
+        next.dev = st.dev;
+        next.ino = st.ino;
+        states.set(key, next);
+        throw openAskError("OPEN_ASK_OVERSIZED_LINE", `open-asks index saw a line exceeding ${maxLineBytes} bytes for ${id}`, { warned: next.warnedOversized });
+      }
       if (next.overflowed) {
         next.dev = st.dev;
         next.ino = st.ino;
         states.set(key, next);
-        throw openAskError("OPEN_ASK_STATE_OVERFLOW", `open-asks index exceeded state budget for ${id}`);
+        throw openAskError("OPEN_ASK_STATE_OVERFLOW", `open-asks index exceeded state budget for ${id}`, { warned: next.warnedOverflow });
       }
 
       const startOffset = reset ? 0 : prev.offset;
@@ -621,11 +633,12 @@ export function createOpenAskIndex({
       let pos = startOffset;
       let lastNewlineOffset = startOffset;
       let sawNewline = false;
-      let carry = next.skippingLine ? Buffer.alloc(0) : Buffer.from(next.pendingLine);
-      let skipping = next.skippingLine;
+      let carryParts = next.pendingLine.length ? [next.pendingLine] : [];
+      let carryBytes = next.pendingLine.length;
+      let oversized = false;
       let bytesReadTotal = 0;
 
-      while (pos < readEnd) {
+      while (pos < readEnd && !oversized) {
         const len = Math.min(OPEN_ASK_CHUNK_BYTES, readEnd - pos);
         const chunk = Buffer.allocUnsafe(len);
         let got = 0;
@@ -637,89 +650,97 @@ export function createOpenAskIndex({
         if (got <= 0) break;
         pos += got;
         bytesReadTotal += got;
-        const buf = carry.length ? Buffer.concat([carry, chunk.subarray(0, got)]) : chunk.subarray(0, got);
+        const buf = chunk.subarray(0, got);
         let start = 0;
         for (;;) {
           const nl = buf.indexOf(0x0a, start);
           if (nl < 0) break;
           sawNewline = true;
-          if (skipping) {
-            skipping = false;
+          let raw;
+          if (carryBytes) {
+            if (carryBytes + nl > maxLineBytes) {
+              oversized = true;
+              carryParts = [];
+              carryBytes = 0;
+              break;
+            }
+            raw = Buffer.concat([...carryParts, buf.subarray(0, nl)], carryBytes + nl).toString("utf8");
+            carryParts = [];
+            carryBytes = 0;
           } else {
-            const raw = buf.toString("utf8", start, nl);
-            const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-            if (line) ingestOpenAskLine(id, next, line);
+            if (nl - start > maxLineBytes) {
+              oversized = true;
+              break;
+            }
+            raw = buf.toString("utf8", start, nl);
           }
+          const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+          if (line) ingestOpenAskLine(id, next, line);
           start = nl + 1;
-          lastNewlineOffset = pos - (buf.length - start);
+          lastNewlineOffset = pos - (got - start);
         }
-        if (skipping) {
-          carry = Buffer.alloc(0);
-        } else {
+        if (!oversized && start < got) {
           const tail = buf.subarray(start);
-          if (tail.length > maxLineBytes) {
-            carry = Buffer.alloc(0);
-            skipping = true;
-            next.skippedOversizedLines += 1;
+          if (carryBytes + tail.length > maxLineBytes) {
+            oversized = true;
+            carryParts = [];
+            carryBytes = 0;
           } else {
-            carry = Buffer.from(tail);
+            carryParts.push(start === 0 && got === len ? tail : Buffer.from(tail));
+            carryBytes += tail.length;
           }
         }
       }
 
       const provisional = [];
-      if (isCatchingUp) {
-        if (skipping) {
-          next.offset = pos;
-          next.pendingLine = Buffer.alloc(0);
-          next.skippingLine = true;
-        } else if (sawNewline && lastNewlineOffset > startOffset) {
+      if (oversized) {
+        next.offset = pos;
+        next.pendingLine = Buffer.alloc(0);
+        next.oversizedLine = true;
+      } else if (isCatchingUp) {
+        if (sawNewline && lastNewlineOffset > startOffset) {
           next.offset = lastNewlineOffset;
           next.pendingLine = Buffer.alloc(0);
-          next.skippingLine = false;
         } else {
+          next.offset = pos;
+          next.pendingLine = carryBytes ? Buffer.concat(carryParts, carryBytes) : Buffer.alloc(0);
+        }
+      } else if (carryBytes > 0) {
+        const carry = Buffer.concat(carryParts, carryBytes);
+        const raw = carry.toString("utf8");
+        const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+        if (line) provisional.push(line);
+        if (!sawNewline && hadPriorPending) {
           next.offset = pos;
           next.pendingLine = carry;
-          next.skippingLine = false;
+        } else {
+          next.offset = lastNewlineOffset;
+          next.pendingLine = Buffer.alloc(0);
         }
       } else {
-        if (skipping) {
-          next.offset = pos;
-          next.pendingLine = Buffer.alloc(0);
-          next.skippingLine = true;
-        } else if (carry.length > 0) {
-          const raw = carry.toString("utf8");
-          const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-          if (line) provisional.push(line);
-          if (!sawNewline && hadPriorPending) {
-            next.offset = pos;
-            next.pendingLine = carry;
-          } else {
-            next.offset = lastNewlineOffset;
-            next.pendingLine = Buffer.alloc(0);
-          }
-          next.skippingLine = false;
-        } else {
-          next.offset = pos;
-          next.pendingLine = Buffer.alloc(0);
-          next.skippingLine = false;
-        }
+        next.offset = pos;
+        next.pendingLine = Buffer.alloc(0);
       }
 
       next.dev = st.dev;
       next.ino = st.ino;
       next.lastBytesRead = bytesReadTotal;
       next.bytesBehind = isCatchingUp ? Math.max(0, st.size - next.offset) : 0;
-      next.caughtUp = !isCatchingUp;
-      compactOpenAskState(next, ownerCtx, { maxStateBytes, maxRefEntries });
+      next.caughtUp = !isCatchingUp && !oversized;
+      if (!oversized) compactOpenAskState(next, ownerCtx, { maxStateBytes, maxRefEntries });
       const wantHeadLen = Math.min(OPEN_ASK_HEAD_BYTES, next.offset);
       if (reset || next.headLen < wantHeadLen) {
         next.headLen = wantHeadLen;
         next.headHash = await hashFileHead(fh, wantHeadLen);
       }
       states.set(key, next);
+      if (next.oversizedLine) {
+        warnOnce(next, "warnedOversized", `open-asks index failing closed for ${id}: log line exceeds ${maxLineBytes} bytes (rotate or truncate log to recover)`);
+        throw openAskError("OPEN_ASK_OVERSIZED_LINE", `open-asks index saw a line exceeding ${maxLineBytes} bytes for ${id}`, { warned: true });
+      }
       if (next.overflowed) {
-        throw openAskError("OPEN_ASK_STATE_OVERFLOW", `open-asks index exceeded state budget for ${id}`);
+        warnOnce(next, "warnedOverflow", `open-asks index failing closed for ${id}: state budget exceeded (rotate or truncate log to recover)`);
+        throw openAskError("OPEN_ASK_STATE_OVERFLOW", `open-asks index exceeded state budget for ${id}`, { warned: true });
       }
       if (isCatchingUp) {
         throw openAskError(
@@ -777,7 +798,7 @@ export function createOpenAskIndex({
         youRefsCount: s.youRefs.size,
         closesCount: s.closes.size,
         stateBytes: s.needsYouBytes + (s.laneYou.size + s.youRefs.size + s.closes.size) * 96 + s.pendingLine.length,
-        skippedOversizedLines: s.skippedOversizedLines,
+        oversizedLine: s.oversizedLine,
       };
     },
   };

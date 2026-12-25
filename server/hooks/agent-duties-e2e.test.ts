@@ -2675,10 +2675,10 @@ test(
       writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
         line("failed", "FAIL: red") + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent) +
         line("new-prompt", "PASS", new Date(now - 3600_000).toISOString()));
-      const expected = ["failed", "missing-report", "missing-dir", "orphan", "relabelled", "stranded"];
+      const expected = ["failed", "missing-report", "missing-dir", "relabelled", "stranded"];
       const dry = await h.sweepDoneWorkersReport({ now });
       assert.deepEqual(dry.archive.map((a: any) => a.id), [...expected, "racing"]);
-      assert.deepEqual(dry.kept["unverified-snapshot"].map((a: any) => a.id), ["missing-snapshot"]);
+      assert.deepEqual(dry.kept["unverified-snapshot"].map((a: any) => a.id), ["orphan", "missing-snapshot"]);
       assert.deepEqual(dry.kept["not-idle"].map((a: any) => a.id), ["stuck", "wedged"], "active statuses are never archived even when aged");
       assert.deepEqual(dry.kept["unknown-branch"], [], "aged workers archive regardless of folder/branch state");
       assert.deepEqual(h.archivedIds, []);
@@ -3984,6 +3984,185 @@ test(
       assert.equal(h.sent.filter((s) => s.to === "lead-2").length, beforeOwner, "cross-Squad item.senderId must be refused");
     } finally {
       h.stop?.();
+    }
+  }),
+);
+
+test(
+  "L1 (idea-3694): long log lines are buffered whole up to cap, spanning sweeps; over cap fails closed, warns once, and recovers on rotation",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const { createOpenAskIndex, DECISIONS_SWEEP_MAX_BYTES } = await import("../decisions.mjs");
+    const now = Date.parse("2026-12-20T00:00:00Z");
+    const d10 = new Date(now - 10 * 86_400_000).toISOString();
+    const d40 = new Date(now - 40 * 86_400_000).toISOString();
+    const teams = [{ id: "alpha", name: "Alpha", lanes: [{ id: "hub", hub: true }, { id: "feat" }, { id: "other" }] }];
+    const agents = [
+      { id: "buddy-ask", title: "Buddy Ask", cwd: briefRoot, status: "idle", createdAt: d40, updatedAt: d40, labels: { team: "alpha", lane: "feat", role: "brainstorm" } },
+      { id: "buddy-other", title: "Buddy Other", cwd: briefRoot, status: "idle", createdAt: d40, updatedAt: d40, labels: { team: "alpha", lane: "other", role: "brainstorm" } },
+    ];
+    const logDir = join(vsHome, "teams", "alpha");
+    mkdirSync(logDir, { recursive: true });
+    const logFile = join(logDir, "log.jsonl");
+    const pad2m = "p".repeat(2 * 1024 * 1024);
+
+    // 1. A 2 MiB non-ask line (even containing literal "type":"needs-you" inside text) does not stop cleanup.
+    const idx1 = createOpenAskIndex();
+    const bigMetric = JSON.stringify({
+      ts: d10,
+      agent: "buddy-other",
+      lane: "other",
+      type: "metric",
+      text: `{"type":"needs-you","agent":"buddy-other"} ${pad2m}`,
+    }) + "\n";
+    writeFileSync(logFile, bigMetric);
+    const items1 = await idx1.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+    assert.deepEqual(items1, [], "2 MiB non-ask line must not block or create an ask");
+    assert.equal(idx1.stats(vsHome, "alpha")?.oversizedLine, false);
+
+    // 2. A 2 MiB needs-you line (even with duplicate "type" key and spanning sweeps) protects its agent.
+    const idx2 = createOpenAskIndex({ maxBytes: 768 * 1024 });
+    const dupAsk = `{"type":"metric","agent":"buddy-ask","lane":"feat","ts":"${d10}","text":"${pad2m}","type":"needs-you"}\n`;
+    writeFileSync(logFile, dupAsk);
+    let items2: any[] | null = null;
+    for (let i = 0; i < 6; i++) {
+      try {
+        items2 = await idx2.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+        break;
+      } catch (err: any) {
+        assert.equal(err?.code, "OPEN_ASK_CATCHING_UP");
+      }
+    }
+    assert.deepEqual(items2?.map((x: any) => x.askerId), ["buddy-ask"], "2 MiB needs-you line spanning sweeps must protect its asker");
+    assert.equal(idx2.stats(vsHome, "alpha")?.oversizedLine, false);
+
+    // 3. Over the default 32 MiB cap fails closed, warns once, and recovers cleanly after rotation.
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: any[]) => warnings.push(args.join(" "));
+    try {
+      const idx3 = createOpenAskIndex();
+      writeFileSync(logFile, `{"type":"metric","text":"${"x".repeat(DECISIONS_SWEEP_MAX_BYTES + 128)}"}\n`);
+      // First sweep reads up to the 32 MiB sweep cap.
+      await assert.rejects(
+        () => idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_CATCHING_UP",
+      );
+      // Second sweep crosses the 32 MiB line cap, fails closed, and logs one warning.
+      await assert.rejects(
+        () => idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_OVERSIZED_LINE" && err?.warned === true,
+      );
+      assert.equal(idx3.stats(vsHome, "alpha")?.oversizedLine, true);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /alpha.*exceeds/i);
+      // Repeat sweeps stay fail-closed without repeating the warning.
+      await assert.rejects(
+        () => idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_OVERSIZED_LINE" && err?.warned === true,
+      );
+      await assert.rejects(
+        () => idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_OVERSIZED_LINE" && err?.warned === true,
+      );
+      assert.equal(warnings.length, 1, "oversized line warning must fire once per Squad until rotation");
+      // Rotation/truncation clears the fail-closed state.
+      writeFileSync(logFile, JSON.stringify({ ts: d10, agent: "buddy-ask", lane: "feat", type: "needs-you", text: "After rotate?" }) + "\n");
+      const afterRot = await idx3.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+      assert.deepEqual(afterRot.map((x: any) => x.askerId), ["buddy-ask"]);
+      assert.equal(idx3.stats(vsHome, "alpha")?.oversizedLine, false);
+    } finally {
+      console.warn = origWarn;
+    }
+  }),
+);
+
+test(
+  "L2 (idea-3694): aged worker/retired/lead with unresolvable team stays unverified-snapshot and is never archived",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.parse("2026-12-20T00:00:00Z");
+    const d40 = new Date(now - 40 * 86_400_000).toISOString();
+    const unmappedCwd = join(vsHome, "orphan-cwd");
+    mkdirSync(unmappedCwd, { recursive: true });
+    const agents = new Map<string, any>([
+      ["init-lead", { id: "init-lead", title: "Lead", cwd: briefRoot, status: "idle", createdAt: d40, updatedAt: d40, labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["aged-noteam", { id: "aged-noteam", title: "Aged No Team", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "worker" } }],
+      ["ret-noteam", { id: "ret-noteam", title: "Retired No Team", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "former-lead" } }],
+      ["lead-noteam", { id: "lead-noteam", title: "Lead No Team", cwd: unmappedCwd, status: "idle", createdAt: d40, updatedAt: d40, labels: { role: "lead" } }],
+    ]);
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("init-lead"));
+      const dry = await h.sweepDoneWorkersReport({ now });
+      assert.deepEqual(dry.archive, []);
+      assert.deepEqual(
+        dry.kept["unverified-snapshot"].map((a: any) => a.id).sort(),
+        ["aged-noteam", "ret-noteam"],
+      );
+      assert.ok(dry.kept["not-worker"].some((a: any) => a.id === "lead-noteam"), "lead without team is protected as not-worker");
+      const applied = await h.sweepDoneWorkersReport({ apply: true, now });
+      assert.deepEqual(applied.archive, []);
+      assert.deepEqual(h.archivedIds, []);
+      assert.deepEqual(
+        applied.kept["unverified-snapshot"].map((a: any) => a.id).sort(),
+        ["aged-noteam", "ret-noteam"],
+      );
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "L3 (idea-3694): open-ask index overflow fails closed, warns once, and recovers on rotation",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const { createOpenAskIndex } = await import("../decisions.mjs");
+    const now = Date.parse("2026-12-20T00:00:00Z");
+    const d30 = new Date(now - 30 * 86_400_000).toISOString();
+    const d10 = new Date(now - 10 * 86_400_000).toISOString();
+    const teams = [{ id: "alpha", name: "Alpha", lanes: [{ id: "hub", hub: true }, { id: "l1" }] }];
+    const agents = [
+      { id: "b1", title: "B1", cwd: briefRoot, status: "idle", labels: { team: "alpha", lane: "l1", role: "brainstorm" } },
+    ];
+    const logDir = join(vsHome, "teams", "alpha");
+    mkdirSync(logDir, { recursive: true });
+    const logFile = join(logDir, "log.jsonl");
+
+    const ask1 = JSON.stringify({ ts: d30, agent: "b1", lane: "l1", type: "needs-you", text: "Ask over budget?" }) + "\n";
+    const closeL1 = JSON.stringify({ ts: d10, agent: "you", lane: "l1", type: "you", text: "Answered l1" }) + "\n";
+
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: any[]) => warnings.push(args.join(" "));
+    try {
+      const idx = createOpenAskIndex({ maxStateBytes: 50 });
+      writeFileSync(logFile, ask1);
+      await assert.rejects(
+        () => idx.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_STATE_OVERFLOW" && err?.warned === true,
+      );
+      assert.equal(idx.stats(vsHome, "alpha")?.overflowed, true);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /alpha.*state budget/i);
+
+      // Repeat sweeps and appended closes stay fail-closed without repeating the warning.
+      await assert.rejects(
+        () => idx.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_STATE_OVERFLOW" && err?.warned === true,
+      );
+      writeFileSync(logFile, ask1 + closeL1);
+      await assert.rejects(
+        () => idx.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true }),
+        (err: any) => err?.code === "OPEN_ASK_STATE_OVERFLOW" && err?.warned === true,
+      );
+      assert.equal(warnings.length, 1, "overflow warning must fire once per Squad until rotation");
+
+      // Truncating/rotating the log clears overflow and re-indexes cleanly.
+      writeFileSync(logFile, closeL1);
+      const recovered = await idx.collectOpenDecisions({ teams, selectedTeams: teams, agents, now, homeDir: vsHome, strict: true });
+      assert.deepEqual(recovered, []);
+      assert.equal(idx.stats(vsHome, "alpha")?.overflowed, false);
+    } finally {
+      console.warn = origWarn;
     }
   }),
 );

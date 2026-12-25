@@ -1748,6 +1748,7 @@ export class RunnerBackend {
     if (opts.owner) body.owner = true;
     else if (opts.owner === false) body.owner = false;
     if (opts.senderId) body.senderId = opts.senderId;
+    if (opts.redirectGuard) body.redirectGuard = opts.redirectGuard;
     if (opts.serverPing === true) body.serverPing = true;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
