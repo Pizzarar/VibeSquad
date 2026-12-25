@@ -20,6 +20,34 @@ const Overlay := preload("res://addons/vs_playtest/overlay.gd")
 const POLL_SEC := 3.0
 const RECENT_ACTIONS_MAX := 10
 const SCREENSHOT_PNG_MAX := 6 * 1024 * 1024 # server cap is 8 MB decoded; fall back to JPEG above this
+const REVIEW_JUMP_TIMEOUT_SEC := 10.0
+const REVIEW_JUMP_TIMEOUT_MSG := "That screen did not finish opening. Try again."
+
+
+class _JumpRace extends RefCounted:
+	signal done
+	var finished := false
+	var timed_out := false
+	var value: Variant = null
+
+	func complete(v: Variant) -> void:
+		if finished or timed_out:
+			return
+		finished = true
+		value = v
+		done.emit()
+
+	func expire() -> void:
+		if finished or timed_out:
+			return
+		timed_out = true
+		done.emit()
+
+	static func run_view(adapter: VSPlaytestAdapter, view: String, race: _JumpRace) -> void:
+		if race.timed_out or not is_instance_valid(adapter):
+			return
+		var result: Variant = await adapter.open_review_view(view)
+		race.complete(result)
 
 var enabled: bool = false
 ## Test seam: replace before add_child() to simulate feature tags.
@@ -29,6 +57,10 @@ var grab_fn: Callable = Callable()
 var ui_scale: float = 1.0
 ## Replace before add_child() for hermetic tests.
 var dock_state_store := DockState.new()
+## Test seam: shorten the real-time wait limit for _jump.
+var review_jump_timeout_sec: float = REVIEW_JUMP_TIMEOUT_SEC
+## Test seam: Callable(scene_path: String) -> Error; replaces SceneTree.change_scene_to_file.
+var change_scene_fn: Callable = Callable()
 
 var _adapter: VSPlaytestAdapter = null
 var _transport: Node
@@ -276,6 +308,16 @@ func _review_action(action: String, encounter: Dictionary) -> void:
 		report_sent.emit(id)
 
 
+func _await_race(tree: SceneTree, race: _JumpRace) -> void:
+	if race.finished or race.timed_out or not is_instance_valid(tree):
+		return
+	var timer := tree.create_timer(maxf(review_jump_timeout_sec, 0.0), true, false, true)
+	timer.timeout.connect(race.expire, CONNECT_ONE_SHOT)
+	await race.done
+	if is_instance_valid(timer) and timer.timeout.is_connected(race.expire):
+		timer.timeout.disconnect(race.expire)
+
+
 func _jump(reach: Dictionary, generation: int) -> String:
 	var command: Variant = reach.get("cheat", {})
 	var run_seed: Variant = reach.get("seed", "")
@@ -297,8 +339,13 @@ func _jump(reach: Dictionary, generation: int) -> String:
 			return "Encounter changed during jump."
 		var start_scene: Node = tree.current_scene
 		var start_scene_id: int = start_scene.get_instance_id() if is_instance_valid(start_scene) else 0
-		var opened_raw: Variant = await adapter.open_review_view(view)
-		if generation != _team_generation or _adapter == null or _adapter != adapter or not is_instance_valid(tree):
+		var race := _JumpRace.new()
+		_JumpRace.run_view(adapter, view, race)
+		await _await_race(tree, race)
+		if race.timed_out:
+			return REVIEW_JUMP_TIMEOUT_MSG
+		var opened_raw: Variant = race.value
+		if generation != _team_generation or _adapter == null or not is_instance_valid(_adapter) or _adapter != adapter or not is_instance_valid(tree):
 			return "Encounter changed during jump."
 		var now_scene: Node = tree.current_scene
 		var now_scene_id: int = now_scene.get_instance_id() if is_instance_valid(now_scene) else 0
@@ -319,10 +366,20 @@ func _jump(reach: Dictionary, generation: int) -> String:
 	var scene: String = scene_raw
 	if not scene.begins_with("res://") or not ResourceLoader.exists(scene, "PackedScene"):
 		return "Encounter scene unavailable."
-	if tree.change_scene_to_file(scene) != OK:
+	var race := _JumpRace.new()
+	var on_changed := func() -> void: race.complete(true)
+	tree.scene_changed.connect(on_changed, CONNECT_ONE_SHOT)
+	var err: Error = change_scene_fn.call(scene) if change_scene_fn.is_valid() else tree.change_scene_to_file(scene)
+	if err != OK:
+		if is_instance_valid(tree) and tree.scene_changed.is_connected(on_changed):
+			tree.scene_changed.disconnect(on_changed)
 		return "Could not open encounter scene."
-	await tree.scene_changed
-	if generation != _team_generation or _adapter == null or not is_instance_valid(tree) or not is_instance_valid(tree.current_scene) or tree.current_scene.scene_file_path != scene:
+	await _await_race(tree, race)
+	if is_instance_valid(tree) and tree.scene_changed.is_connected(on_changed):
+		tree.scene_changed.disconnect(on_changed)
+	if race.timed_out:
+		return REVIEW_JUMP_TIMEOUT_MSG
+	if generation != _team_generation or _adapter == null or not is_instance_valid(_adapter) or not is_instance_valid(tree) or not is_instance_valid(tree.current_scene) or tree.current_scene.scene_file_path != scene:
 		return "Encounter changed during jump."
 	if run_seed != "" and not _adapter.apply_review_seed(run_seed):
 		return "Could not apply encounter seed."

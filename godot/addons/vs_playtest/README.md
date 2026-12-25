@@ -71,7 +71,7 @@ Autoload: `VSPlaytest` (only in the editor or `vs_playtest` builds; otherwise `V
   - `get_build_hash() -> String`; the default is `ProjectSettings application/config/version`
   - `describe_node(node: Node) -> String`; the default is `node.get_path()`, goes into `telemetry.cursorNode`
   - `describe_node_at(node: Node, point: Vector2) -> String`; called instead of `describe_node` when a capture has a click point. `point` is the same root-viewport position passed to `Picker.pick` and sent as `telemetry.clickedPoint`. Defaults to `describe_node(node)`
-  - `open_review_view(view: String) -> bool`; opens an in-shell review screen named by `reach.view` without changing the current scene (may be a coroutine). Defaults to `false`
+  - `open_review_view(view: String) -> bool`; opens an in-shell review screen named by `reach.view` without changing the current scene (may be a coroutine). Should return within 10 seconds (real time, even when paused or `Engine.time_scale` is `0`), must not replace the current scene, and should change nothing when it returns `false`. Defaults to `false`
   - `get_cheats() -> Array[Dictionary]`, each `{id, label, args?: Array}`
   - `run_cheat(id: String, args: Array) -> Variant`
 - Project settings: `vs_playtest/team_id` (required), `vs_playtest/server_url`, `vs_playtest/adapter_dir`, `vs_playtest/hotkey_dock` (default F4), `vs_playtest/hotkey_bug` (default F3), `vs_playtest/device_token_path`, `vs_playtest/ca_cert_path` (both below).
@@ -136,7 +136,8 @@ Non-game workflows use the same record shape through the bridge. Give `reach` a 
 
 Open **F4 → Review**. Use **↑/↓** or **K/J** to select an encounter. **Enter** or **Space** prepares it:
 - For `reach.scene`, the addon loads its `res://` scene afresh and waits for `scene_changed`.
-- For `reach.view`, the addon keeps the current scene mounted and awaits `open_review_view(view: String) -> bool`. Returning `false` shows `"This game could not open that screen."`
+- For `reach.view`, the addon keeps the current scene mounted and awaits `open_review_view(view: String) -> bool`. Returning `false` shows `"This game could not open that screen."` `open_review_view` should return within 10 seconds, must not replace the current scene, and should change nothing when it returns `false`.
+- Both waits have a 10-second real-time limit that keeps running when the tree is paused or `Engine.time_scale` is `0`. On timeout, Review unlocks, shows `"That screen did not finish opening. Try again."`, and ignores any late finish (no seed is applied, no cheat runs, and the Review message and lock are not overwritten).
 
 Once ready, the addon calls `apply_review_seed(value: String) -> bool` for a supplied seed, then runs the optional cheat. The default seed hook checks `get_seed()`. Override it to set a mutable seed and return true on success. The pane shows library refs from `covers` as text only.
 
