@@ -2,12 +2,12 @@ import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
-import { createPlugin } from "../server/hooks/agent-duties.ts";
-import { callTool, createContext } from "../server/mcp/tools.mjs";
+import { HUB_LEAD_RULES, createPlugin, leadFallbackPack, rolePack } from "../server/hooks/agent-duties.ts";
+import { VS_TOOLS, callTool, createContext } from "../server/mcp/tools.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { formatReviewOverrideAuth, formatReviewOverrideWindowAuth } from "../server/route-override.mjs";
 
@@ -27,6 +27,15 @@ const hub = { id: "rn-hub", role: "lead", lane: team, team, overlord: true };
 const hubAgent = { id: hub.id, labels: { role: "lead", team, lane: team } };
 
 const resetLog = () => writeFileSync(logFile, "");
+const readLogEntries = (file = logFile) => {
+  try {
+    return readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+  } catch {
+    return [];
+  }
+};
+const roundMetrics = (branch, file = logFile) =>
+  readLogEntries(file).filter(e => e.type === "metric" && String(e.text ?? "").includes(`review-rounds: branch=${branch} `));
 
 let seq = Date.now() - 60_000;
 const nextIso = () => new Date(seq++).toISOString();
@@ -118,42 +127,49 @@ function rig(t, branch, record = lead, { cwd: customCwd, omitBranchLabel = false
     prompt: "Check changes",
     labels: { ...(omitBranchLabel ? {} : { branch }), "vs.writer-family": "claude", ...(opts.labels ?? {}) },
     ...(opts.overrideAuthRef ? { overrideAuthRef: opts.overrideAuthRef } : {}),
+    ...(opts.overrideReason ? { overrideReason: opts.overrideReason } : {}),
+    ...(opts.provider ? { provider: opts.provider } : {}),
+    ...(opts.model ? { model: opts.model } : {}),
     ...(opts.profile ? { profile: opts.profile } : {}),
   });
   return { posts, spawnReview, setPaseo: stop.setPaseo, writer, cwd };
 }
 
-test("0 or 1 prior FAIL allows Review; 2 prior FAILs on same branch refuses with split / needs-you guidance", async t => {
+test("no round cap: rounds 1, 2, 3 (2 FAILs) and 5 (4 FAILs) spawn with no ref and log metric once fails >= 2", async t => {
   const branch = "unit-cap-basic";
   const { posts, spawnReview, setPaseo, writer } = rig(t, branch);
   setPaseo(makeRoster([hubAgent, writer]));
 
-  // 0 FAILs -> allowed
+  // Round 1 (0 FAILs) -> allowed, no metric line
   await spawnReview();
   assert.equal(posts.length, 1);
+  assert.equal(roundMetrics(branch).length, 0);
 
-  // 1 FAIL -> allowed
+  // Round 2 (1 FAIL) -> allowed, no metric line
   logVerdict({ reviewer: "rn-r1", branch, line: "FAIL 1/0/0 aaaaaaa" });
   await spawnReview();
   assert.equal(posts.length, 2);
+  assert.equal(roundMetrics(branch).length, 0);
 
-  // 2 FAILs -> refused with branch, count, split and needs-you instructions
+  // Round 3 (2 FAILs) -> allowed with NO ref, logs one metric line with branch + count
   logVerdict({ reviewer: "rn-r2", branch, line: "FAIL 0/2/0 bbbbbbb" });
-  await assert.rejects(
-    () => spawnReview(),
-    err => {
-      assert.equal(err.code, "REVIEW_ROUND_CAP");
-      assert.equal(err.spawnRefused, true);
-      assert.match(err.message, /Review round cap \(2 FAIL rounds\) reached for branch unit-cap-basic/);
-      assert.match(err.message, /Split into smaller reviewed slices/);
-      assert.match(err.message, /vs log needs-you/);
-      return true;
-    },
-  );
-  assert.equal(posts.length, 2);
+  await spawnReview();
+  assert.equal(posts.length, 3);
+  let metrics = roundMetrics(branch);
+  assert.equal(metrics.length, 1);
+  assert.match(metrics[0].text, /review-rounds: branch=unit-cap-basic fails=2\b/);
+
+  // Round 5 (4 FAILs) -> allowed with NO ref, logs another metric line with count=4
+  logVerdict({ reviewer: "rn-r3", branch, line: "FAIL 1/0/0 ccccccc" });
+  logVerdict({ reviewer: "rn-r4", branch, line: "FAIL 0/1/0 ddddddd" });
+  await spawnReview();
+  assert.equal(posts.length, 4);
+  metrics = roundMetrics(branch);
+  assert.equal(metrics.length, 2);
+  assert.match(metrics[1].text, /review-rounds: branch=unit-cap-basic fails=4\b/);
 });
 
-test("PASS, NO-VERDICT, UX Review, and active/initializing reviews do NOT count toward the 2-FAIL cap", async t => {
+test("PASS, NO-VERDICT, UX Review, and active/initializing reviews do NOT count in the review-rounds metric", async t => {
   const branch = "unit-cap-exclusions";
   const { posts, spawnReview, setPaseo, writer, cwd } = rig(t, branch);
 
@@ -191,22 +207,27 @@ test("PASS, NO-VERDICT, UX Review, and active/initializing reviews do NOT count 
   };
   setPaseo(makeRoster(agents, timelines));
 
-  // Only 1 qualifying FAIL -> still allowed!
+  // Only 1 qualifying FAIL -> no metric line
   await spawnReview();
   assert.equal(posts.length, 1);
+  assert.equal(roundMetrics(branch).length, 0);
 
-  // Add a 2nd completed code Review FAIL (from runner timeline only, not in log) -> now code Review is refused
+  // Add a 2nd completed code Review FAIL (from runner timeline only, not in log) -> allowed, logs fails=2
   agents.push({ id: "rn-r2-live", cwd, status: "idle", labels: { role: "worker", profile: "Review", team, lane, branch } });
   timelines["rn-r2-live"] = "FAIL 0/1/0 3333333";
   setPaseo(makeRoster(agents, timelines));
-  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
-
-  // UX Review spawn itself is excluded from the code Review cap
-  await spawnReview({ profile: "UX Review" });
+  await spawnReview();
   assert.equal(posts.length, 2);
+  assert.equal(roundMetrics(branch).length, 1);
+  assert.match(roundMetrics(branch)[0].text, /fails=2\b/);
+
+  // UX Review spawn itself does not emit a code Review metric line
+  await spawnReview({ profile: "UX Review" });
+  assert.equal(posts.length, 3);
+  assert.equal(roundMetrics(branch).length, 1);
 });
 
-test("different branch with 2 FAILs does NOT block a fresh branch", async t => {
+test("different branch with 2 FAILs does NOT emit a metric for a fresh branch", async t => {
   const fresh = "unit-fresh-branch";
   const { posts, spawnReview, setPaseo, writer } = rig(t, fresh);
   setPaseo(makeRoster([hubAgent, writer]));
@@ -216,59 +237,45 @@ test("different branch with 2 FAILs does NOT block a fresh branch", async t => {
 
   await spawnReview();
   assert.equal(posts.length, 1);
+  assert.equal(roundMetrics(fresh).length, 0);
 });
 
-test("valid Overlord/owner override ref allows round 3+; invalid or missing ref still refuses", async t => {
-  const branch = "unit-cap-override";
+test("same-family reviews and unauthorized pins are STILL refused at round 3+ (2+ FAILs)", async t => {
+  const branch = "unit-cap-still-guarded";
   const { posts, spawnReview, setPaseo, writer } = rig(t, branch);
-  const peerLead = { id: "rn-peer", labels: { role: "lead", team, lane } };
-  setPaseo(makeRoster([hubAgent, peerLead, writer]));
+  setPaseo(makeRoster([hubAgent, writer]));
 
   logVerdict({ reviewer: "rn-r1", branch, line: "FAIL 1/0/0 aaaaaaa" });
   logVerdict({ reviewer: "rn-r2", branch, line: "FAIL 1/1/0 bbbbbbb" });
 
-  // Missing ref -> refused
-  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+  // Unauthorized provider/model pin -> STILL refused
+  await assert.rejects(
+    () => spawnReview({ provider: "gemini", model: "gemini-2.5-pro" }),
+    /REVIEW_OVERRIDE_UNAUTHORIZED/,
+  );
 
-  // Invalid refs -> refused (bogus ts, peer issuer, wrong lane, non-decision entry)
-  const peerRef = logDecision({
-    agent: peerLead.id,
-    text: formatReviewOverrideAuth({ caller: lead.id, lane }),
-  });
-  const wrongLaneRef = logDecision({
-    agent: hub.id,
-    text: formatReviewOverrideAuth({ caller: lead.id, lane: "other-lane" }),
-  });
-  const noteRef = logDecision({
-    agent: "owner",
-    type: "note",
-    text: formatReviewOverrideAuth({ caller: lead.id, lane }),
-  });
-  for (const bad of ["not-a-timestamp", nextIso(), peerRef, wrongLaneRef, noteRef]) {
-    await assert.rejects(() => spawnReview({ overrideAuthRef: bad }), { code: "REVIEW_ROUND_CAP" });
-    await assert.rejects(() => spawnReview({ labels: { overrideRef: bad } }), { code: "REVIEW_ROUND_CAP" });
-  }
-  assert.equal(posts.length, 0);
+  // Pin with bogus overrideAuthRef -> STILL refused
+  await assert.rejects(
+    () => spawnReview({ provider: "gemini", model: "gemini-2.5-pro", overrideReason: "try", overrideAuthRef: "not-a-timestamp" }),
+    /REVIEW_OVERRIDE_UNAUTHORIZED/,
+  );
 
-  // Valid Overlord caller-bound decision via overrideAuthRef -> allowed
+  // Same-family review (writer=claude, pinned reviewer=claude) with valid Overlord pin ref -> STILL refused for writer independence
   const overlordRef = logDecision({
     agent: hub.id,
-    text: formatReviewOverrideAuth({ caller: lead.id, lane, note: "round 3 ok" }),
+    text: formatReviewOverrideAuth({ caller: lead.id, lane, note: "pin only" }),
   });
-  await spawnReview({ overrideAuthRef: overlordRef });
-  assert.equal(posts.length, 1);
+  await assert.rejects(
+    () => spawnReview({ provider: "claude", model: "claude-sonnet-5-5", overrideReason: "same family test", overrideAuthRef: overlordRef }),
+    /writer'?s own family|same-family|refused/i,
+  );
+  assert.equal(posts.length, 0);
 
-  // Valid owner standing-window decision via labels.overrideRef -> allowed
-  const ownerRef = logDecision({
-    agent: "owner",
-    text: formatReviewOverrideWindowAuth({
-      lanes: "bug*",
-      until: new Date(Date.now() + 3_600_000).toISOString(),
-      note: "owner ok",
-    }),
-  });
-  await spawnReview({ labels: { overrideRef: ownerRef } });
-  assert.equal(posts.length, 2);
+  // Unpinned cross-family review at round 3 -> succeeds with NO ref and logs fails=2
+  await spawnReview();
+  assert.equal(posts.length, 1);
+  assert.equal(roundMetrics(branch).length, 1);
+  assert.match(roundMetrics(branch)[0].text, /fails=2\b/);
 });
 
 test("M1: reviewer without branch label resolves actual Git branch from cwd even when folder name differs", async t => {
@@ -312,8 +319,10 @@ test("M1: reviewer without branch label resolves actual Git branch from cwd even
   };
   setPaseo(makeRoster(agents, timelines));
 
-  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
-  assert.equal(posts.length, 0);
+  await spawnReview();
+  assert.equal(posts.length, 1);
+  assert.equal(roundMetrics("unit-real-branch").length, 1);
+  assert.match(roundMetrics("unit-real-branch")[0].text, /fails=2\b/);
 });
 
 test("M2: plan-review FAIL verdicts (plan:<sha256>) do NOT count against code Review rounds", async t => {
@@ -341,47 +350,48 @@ test("M2: plan-review FAIL verdicts (plan:<sha256>) do NOT count against code Re
 
   await spawnReview();
   assert.equal(posts.length, 1);
+  assert.equal(roundMetrics(branch).length, 0);
 });
 
-test("M3: model-restricted owner override window matching the routed model allows round 3", async t => {
-  const branch = "unit-cap-model-window";
-  const { posts, spawnReview, setPaseo, writer } = rig(t, branch);
-  setPaseo(makeRoster([hubAgent, writer]));
-
-  // Observe the model selected by routing for Review
-  await spawnReview();
-  assert.equal(posts.length, 1);
-  const routedModel = posts[0].model;
-  assert.ok(routedModel, "expected routing to select a model");
-
-  logVerdict({ reviewer: "rn-m3-1", branch, line: "FAIL 1/0/0 aaaaaaa" });
-  logVerdict({ reviewer: "rn-m3-2", branch, line: "FAIL 0/1/0 bbbbbbb" });
-
-  // Window restricted to a different model -> refused
-  const wrongModelRef = logDecision({
-    agent: "owner",
-    text: formatReviewOverrideWindowAuth({
-      lanes: "bug*",
-      until: new Date(Date.now() + 3_600_000).toISOString(),
-      model: "other-model-id",
-      note: "wrong model",
+test("M3: --review-override-ask is refused on CLI and MCP report; help text and rules reflect no round cap", async () => {
+  const cliPath = resolve("cli/vs.mjs");
+  assert.throws(
+    () => execFileSync(process.execPath, [cliPath, "log", "needs-you", "Allow round 3?", "--review-override-ask"], {
+      env: { ...process.env, VIBESQUAD_HOME: home },
+      stdio: "pipe",
+      encoding: "utf8",
     }),
+    err => {
+      assert.match(String(err.stderr || err.message), /never need the owner/i);
+      assert.match(String(err.stderr || err.message), /spawn the next Review/i);
+      return true;
+    },
+  );
+  const help = execFileSync(process.execPath, [cliPath, "--help"], {
+    env: { ...process.env, VIBESQUAD_HOME: home },
+    encoding: "utf8",
   });
-  await assert.rejects(() => spawnReview({ overrideAuthRef: wrongModelRef }), { code: "REVIEW_ROUND_CAP" });
-  assert.equal(posts.length, 1);
+  assert.doesNotMatch(help, /--review-override-ask/);
+  assert.doesNotMatch(help, /Grant review override/);
 
-  // Window restricted to the actual routed model -> allowed
-  const matchingModelRef = logDecision({
-    agent: "owner",
-    text: formatReviewOverrideWindowAuth({
-      lanes: "bug*",
-      until: new Date(Date.now() + 3_600_000).toISOString(),
-      model: routedModel,
-      note: "routed model ok",
-    }),
+  const ctx = createContext({
+    env: {}, cwd: home,
+    identity: { team, lane, agentId: lead.id, token: "test" },
+    loadProfiles: async () => DEFAULT_PACK_PROFILES,
+    withBackend: async (_, fn) => fn({ verifyAgent: async () => lead }),
+    writeLog: async () => { throw new Error("must not log"); },
   });
-  await spawnReview({ overrideAuthRef: matchingModelRef });
-  assert.equal(posts.length, 2);
+  await assert.rejects(
+    () => callTool(ctx, "report", { type: "needs-you", text: "Allow round 3?", reviewOverrideAsk: true }),
+    /never need the owner.*spawn the next Review/i,
+  );
+  assert.doesNotMatch(VS_TOOLS.spawn_worker.description, /Grant review override|grant:<id>/);
+  assert.doesNotMatch(VS_TOOLS.report.description, /reviewOverrideAsk/);
+
+  const ruleLine = "Never ask the owner to start, repeat or approve a review. Fix and re-review until you judge the work usable.";
+  assert.ok(leadFallbackPack().includes(ruleLine));
+  assert.ok(rolePack("lead", "", false, true).includes(ruleLine));
+  assert.ok(rolePack("lead", "", false, true).includes(HUB_LEAD_RULES));
 });
 
 test("L1: branch comparison is case-sensitive (unit-Case FAILs do NOT block unit-case)", async t => {
@@ -439,11 +449,13 @@ test("r3 M1: task-only unit label does NOT shadow actual Git branch at cwd", asy
   };
   setPaseo(makeRoster(agents, timelines));
 
-  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
-  assert.equal(posts.length, 0);
+  await spawnReview();
+  assert.equal(posts.length, 1);
+  assert.equal(roundMetrics("bug-3041-test").length, 1);
+  assert.match(roundMetrics("bug-3041-test")[0].text, /fails=2\b/);
 });
 
-test("r3 M2: legacy docs: FAIL verdicts in team log do NOT trigger REVIEW_ROUND_CAP", async t => {
+test("r3 M2: legacy docs: FAIL verdicts in team log do NOT count in review-rounds metric", async t => {
   const branch = "unit-cap-docs-excluded";
   const { posts, spawnReview, setPaseo, writer } = rig(t, branch);
   setPaseo(makeRoster([hubAgent, writer]));
@@ -453,6 +465,7 @@ test("r3 M2: legacy docs: FAIL verdicts in team log do NOT trigger REVIEW_ROUND_
 
   await spawnReview();
   assert.equal(posts.length, 1);
+  assert.equal(roundMetrics(branch).length, 0);
 });
 
 test("r3 M3: older PASS in team log does not suppress newer completed FAIL in timeline; same FAIL in both still counts once", async t => {
@@ -485,11 +498,13 @@ test("r3 M3: older PASS in team log does not suppress newer completed FAIL in ti
     },
   ));
 
-  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
-  assert.equal(posts.length, 1);
+  await spawnReview();
+  assert.equal(posts.length, 2);
+  assert.equal(roundMetrics(branch).length, 1);
+  assert.match(roundMetrics(branch)[0].text, /fails=2\b/);
 });
 
-test("r3 M4: roster lookup error fails open with 0 team-log FAILs, but still enforces cap via team log", async t => {
+test("r3 M4: roster lookup error does not refuse spawn; team-log FAILs still log metric", async t => {
   const branch = "unit-cap-roster-error";
   const { posts, spawnReview, setPaseo } = rig(t, branch);
   setPaseo({
@@ -499,15 +514,18 @@ test("r3 M4: roster lookup error fails open with 0 team-log FAILs, but still enf
     },
   });
 
-  // 0 team-log FAILs -> succeeds despite roster error
+  // 0 team-log FAILs -> succeeds despite roster error, no metric
   await spawnReview();
   assert.equal(posts.length, 1);
+  assert.equal(roundMetrics(branch).length, 0);
 
-  // 2 team-log FAILs -> still refused via team-log check
+  // 2 team-log FAILs -> still succeeds despite roster error, logs fails=2
   logVerdict({ reviewer: "rn-log-1", branch, line: "FAIL 1/0/0 aaaaaaa" });
   logVerdict({ reviewer: "rn-log-2", branch, line: "FAIL 0/1/0 bbbbbbb" });
-  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
-  assert.equal(posts.length, 1);
+  await spawnReview();
+  assert.equal(posts.length, 2);
+  assert.equal(roundMetrics(branch).length, 1);
+  assert.match(roundMetrics(branch)[0].text, /fails=2\b/);
 });
 
 // idea-3172: the owner's "Grant review override" button mints a single-use grant:<id>; answers never mint.
@@ -566,13 +584,16 @@ test("idea-3172: lean, option and reply answers on a tagged override ask mint no
     assert.equal(res.status, "delivered", JSON.stringify(res));
   }
   assert.deepEqual(liveGrants(), []);
-  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
-  assert.equal(posts.length, 0);
+  await spawnReview();
+  assert.equal(posts.length, 1);
 });
 
-test("idea-3172: button -> grant -> one Review passes the cap; a second use is refused", async t => {
+test("idea-3172: legacy override-ask cards still load and grant button still handles races/binding without blocking spawn", async t => {
   const { posts, spawnReview } = capRig(t, "unit-grant-once");
   const id = askOverride();
+  const { collectOpenDecisions } = await import("../server/decisions.mjs");
+  const open = await collectOpenDecisions({ teams: deskTeams, agents: [leadAgent] });
+  assert.ok(open.some(i => i.id === id && i.reviewOverrideAsk === true), "older pending override-ask card still loads");
   const { status, body, prompts } = await pressGrant(id);
   assert.equal(status, 200, JSON.stringify(body));
   assert.equal(body.ok, true);
@@ -587,15 +608,10 @@ test("idea-3172: button -> grant -> one Review passes the cap; a second use is r
   assert.equal(again.status, 409);
   assert.equal(liveGrants().length, 1);
 
-  await spawnReview({ overrideAuthRef: body.grant.ref });
+  // Spawns pass with no cap refusal and do not consume the grant.
+  await spawnReview();
   assert.equal(posts.length, 1);
-  assert.deepEqual(liveGrants(), []);
-  await assert.rejects(() => spawnReview({ overrideAuthRef: body.grant.ref }), err => {
-    assert.equal(err.code, "REVIEW_ROUND_CAP");
-    assert.match(err.message, /already used \(single use\)/);
-    return true;
-  });
-  assert.equal(posts.length, 1);
+  assert.equal(liveGrants().length, 1);
 });
 
 test("idea-3172: the grant button refuses non-owners, untagged asks, a mismatched shown asker and owner-shell asks", async t => {
@@ -612,26 +628,14 @@ test("idea-3172: the grant button refuses non-owners, untagged asks, a mismatche
   assert.deepEqual(liveGrants(), []);
 });
 
-test("idea-3172: a grant for another caller or lane is refused and not burned; an expired grant is refused", async t => {
+test("idea-3172: a grant for another caller or lane is not consumed by Review spawn", async t => {
   const { posts, spawnReview } = capRig(t, "unit-grant-binding");
   const other = mintGrant({ team, lane, caller: "rn-someone-else", cardId: "ny-00000000000000000001" });
-  await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${other.grant.id}` }), err => {
-    assert.match(err.message, /bound to rn-someone-else/);
-    return true;
-  });
   const otherLane = mintGrant({ team, lane: "other-lane", caller: lead.id, cardId: "ny-00000000000000000002" });
-  await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${otherLane.grant.id}` }), err => {
-    assert.match(err.message, /bound to lane other-lane/);
-    return true;
-  });
-  assert.equal(liveGrants().length, 2); // refused uses do not consume
-  const stale = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000003", now: Date.now() - GRANT_TTL_MS - 1 });
-  await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${stale.grant.id}` }), err => {
-    assert.match(err.message, /unknown, expired or revoked grant/);
-    return true;
-  });
-  await assert.rejects(() => spawnReview({ overrideAuthRef: "grant:not-a-grant" }), /malformed grant ref/);
-  assert.equal(posts.length, 0);
+  await spawnReview({ overrideAuthRef: `grant:${other.grant.id}` });
+  await spawnReview({ overrideAuthRef: `grant:${otherLane.grant.id}` });
+  assert.equal(liveGrants().length, 2);
+  assert.equal(posts.length, 2);
 });
 
 const gate = () => { let open; const p = new Promise(r => { open = r; }); return { wait: () => p, open: () => open() }; };
@@ -684,13 +688,12 @@ test("Sol r1 M1: a close the asker logged before the press is seen after the cla
 });
 
 test("Sol r1 H2: a card that reopens after its grant was consumed (close lost before a restart) mints no second grant", async t => {
-  const { posts, spawnReview } = capRig(t, "unit-grant-reopen");
+  capRig(t, "unit-grant-reopen");
   const id = askOverride();
   const failingLog = (e) => { if (e.type === "you") throw new Error("disk full"); return appendVsLogEntry(e); };
   const first = await pressGrant(id, { appendLog: failingLog });
   assert.equal(first.status, 200, JSON.stringify(first.body));
-  await spawnReview({ overrideAuthRef: first.body.grant.ref });
-  assert.equal(posts.length, 1);
+  assert.equal(grantsMod.consumeGrant({ team, ref: first.body.grant.ref, caller: lead.id, lane }).ok, true);
   resetDecisionStateForTest(); // the restart: closedHere is gone and the `you` entry never landed, so the card is open again
   const again = await pressGrant(id);
   assert.equal(again.status, 409, JSON.stringify(again.body));
@@ -731,37 +734,8 @@ test("Sol r1 M1: an Answer that arrives while the button reads the card is rejec
   assert.equal(liveGrants().length, 1);
 });
 
-test("Sol r1 M2: redemption uses the caller's verified Squad, not the request's; a reassigned caller cannot redeem the old Squad's grant", async t => {
-  // The caller was minted a grant in `team`, then reassigned to squad-b; its spawn request still names `team` (labels + env).
-  const moved = { ...lead, team: "squad-b" };
-  const stale = (req) => ({ ...req, labels: { ...req.labels, team, lane }, env: { ...req.env, VS_TEAM: team, VS_LANE: lane } });
-  const { posts, spawnReview } = capRig(t, "unit-grant-moved", moved, { mutate: stale });
-  // The branch is capped in squad-b too (the cap counts in the caller's own Squad, Sol r2 M3).
-  const fileB = join(home, "teams", "squad-b", "log.jsonl");
-  mkdirSync(dirname(fileB), { recursive: true });
-  logVerdict({ reviewer: "rn-b1", branch: "unit-grant-moved", line: "FAIL 1/0/0 ccccccc", file: fileB });
-  logVerdict({ reviewer: "rn-b2", branch: "unit-grant-moved", line: "FAIL 1/0/0 ddddddd", file: fileB });
-  const { grant } = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000077" });
-  await assert.rejects(() => spawnReview({ overrideAuthRef: `grant:${grant.id}` }), err => {
-    assert.equal(err.code, "REVIEW_ROUND_CAP");
-    assert.match(err.message, /unknown, expired or revoked grant/);
-    return true;
-  });
-  assert.equal(posts.length, 0);
-  assert.equal(liveGrants().length, 1, "the old Squad's grant is not burned");
-});
-
-test("Sol r1 M2: a redeemed grant carries the checked Squad and lane to the runner", async t => {
-  const { posts, spawnReview } = capRig(t, "unit-grant-scope");
-  const { grant } = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000078" });
-  await spawnReview({ overrideAuthRef: `grant:${grant.id}` });
-  assert.equal(posts.length, 1);
-  assert.equal(posts[0].meta.labels["vs.override-team"], team);
-  assert.equal(posts[0].meta.labels["vs.override-lane"], lane);
-});
-
 test("Sol r2 M2: a handoff that retires the asker after the first read: nothing is minted or sent, the card stays open", async t => {
-  const { spawnReview } = capRig(t, "unit-grant-retired");
+  const { posts, spawnReview } = capRig(t, "unit-grant-retired");
   const id = askOverride();
   const retired = { ...leadAgent, labels: { ...leadAgent.labels, role: "former-lead" } };
   let reads = 0;
@@ -774,7 +748,8 @@ test("Sol r2 M2: a handoff that retires the asker after the first read: nothing 
   // Nothing minted: the card is not spent, and is still open for the lane.
   const { collectOpenDecisions } = await import("../server/decisions.mjs");
   assert.ok((await collectOpenDecisions({ teams: deskTeams, agents: [leadAgent] })).some(i => i.id === id), "the card stays open");
-  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+  await spawnReview();
+  assert.equal(posts.length, 1);
 });
 
 test("Sol r2 M2: a resend whose asker retired since the first (failed) delivery revokes the live grant and sends nothing", async t => {
@@ -795,23 +770,20 @@ test("Sol r2 M2: a resend whose asker retired since the first (failed) delivery 
 
 for (const [label, ans] of [["dismiss", { choice: "dismiss" }], ["an ordinary answer", { choice: "lean" }]]) {
   test(`Sol r3 M1: ${label} after a failed grant delivery revokes the live grant (no redeemable grant left)`, async t => {
-    const { posts, spawnReview } = capRig(t, `unit-grant-fail-${ans.choice}`);
+    capRig(t, `unit-grant-fail-${ans.choice}`);
     const id = askOverride();
     const first = await pressGrant(id, { send: async () => { throw new Error("runner down"); } });
     assert.equal(first.body.ok, false, JSON.stringify(first.body));
-    const ref = first.body.grant.ref;
     assert.equal(liveGrants().length, 1, "a failed delivery leaves the grant live for a resend");
     const backend = { listAgents: async () => [leadAgent], sendAgentPrompt: async () => {} };
     const [res] = await answerDecisions([{ id, altIndex: null, text: "", ...ans }], { backend, teams: deskTeams, appendLog: appendVsLogEntry, pickLiveAgent: () => null });
     assert.ok(["dismissed", "delivered"].includes(res.status), JSON.stringify(res));
     assert.deepEqual(liveGrants(), [], "the closed card's grant is revoked");
-    await assert.rejects(() => spawnReview({ overrideAuthRef: ref }), { code: "REVIEW_ROUND_CAP" });
-    assert.equal(posts.length, 0);
   });
 }
 
 test("Sol r3 M1 (a): an owner chat `you` entry closes the card after a failed delivery; the old grant is refused", async t => {
-  const { posts, spawnReview } = capRig(t, "unit-grant-fail-chat");
+  capRig(t, "unit-grant-fail-chat");
   const id = askOverride();
   const first = await pressGrant(id, { send: async () => { throw new Error("runner down"); } });
   assert.equal(first.body.ok, false, JSON.stringify(first.body));
@@ -820,46 +792,37 @@ test("Sol r3 M1 (a): an owner chat `you` entry closes the card after a failed de
   appendVsLogEntry({ teamId: team, laneId: lane, agent: "you", type: "you", text: "no, split it instead" });
   const again = await pressGrant(id);
   assert.equal(again.status, 409, JSON.stringify(again.body));
-  await assert.rejects(() => spawnReview({ overrideAuthRef: ref }), err => {
-    assert.equal(err.code, "REVIEW_ROUND_CAP");
-    assert.match(err.message, /never delivered/);
-    return true;
-  });
-  assert.equal(posts.length, 0);
+  const consumed = grantsMod.consumeGrant({ team, ref, caller: lead.id, lane });
+  assert.equal(consumed.ok, false);
+  assert.match(consumed.reason, /never delivered/);
 });
 
-test("Sol r3 M2: an agent caller whose lookup fails gets no Squad fallback from request labels/env; the Review is refused", async t => {
+test("Sol r3 M2: an agent caller whose lookup fails does NOT refuse a Review spawn", async t => {
   const decoy = (req) => ({ ...req, labels: { ...req.labels, team: "squad-b", lane }, env: { ...req.env, VS_TEAM: "squad-b", VS_LANE: lane } });
-  // (A verifyAgent that throws already refuses earlier in createAgent; these are the lookups that return no matching record.)
   for (const verify of [async () => null, async () => ({ ...lead, id: "rn-someone-else" })]) {
     const { posts, spawnReview } = capRig(t, "unit-grant-unverified", lead, { mutate: decoy, verify });
-    await assert.rejects(() => spawnReview(), err => {
-      assert.equal(err.code, "REVIEW_ROUND_CAP", err.message);
-      assert.match(err.message, /could not be verified/);
-      return true;
-    });
-    assert.equal(posts.length, 0);
+    await spawnReview();
+    assert.equal(posts.length, 1);
   }
 });
 
-test("Sol r3 M2: the owner path (no agent caller) still counts in the request's Squad", async t => {
+test("Sol r3 M2: the owner path (no agent caller) spawns with no cap and logs review-rounds metric for the request Squad", async t => {
   const { posts, spawnReview } = capRig(t, "unit-grant-owner-path", null);
-  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
+  await spawnReview();
+  assert.equal(posts.length, 1);
+  assert.equal(roundMetrics("unit-grant-owner-path").length, 1);
+  assert.match(roundMetrics("unit-grant-owner-path")[0].text, /fails=2\b/);
   const other = capRig(t, "unit-grant-owner-path-b", null, { mutate: (req) => ({ ...req, labels: { ...req.labels, team: "squad-b", lane } }) });
   await other.spawnReview();
   assert.equal(other.posts.length, 1);
-  assert.equal(posts.length, 0);
+  assert.equal(roundMetrics("unit-grant-owner-path-b").length, 0);
 });
 
-test("Sol r2 M3: an unpinned Review naming a decoy Squad in labels/env is still capped by the caller's own Squad's FAILs", async t => {
-  // The caller is verified in `team` (2 FAILs on the branch); its request names squad-b, where the branch has none.
+test("Sol r2 M3: an unpinned Review naming a decoy Squad still spawns and counts FAILs in the caller's own Squad for the metric", async t => {
   const decoy = (req) => ({ ...req, labels: { ...req.labels, team: "squad-b", lane }, env: { ...req.env, VS_TEAM: "squad-b", VS_LANE: lane } });
   const { posts, spawnReview } = capRig(t, "unit-grant-decoy", lead, { mutate: decoy });
-  await assert.rejects(() => spawnReview(), { code: "REVIEW_ROUND_CAP" });
-  assert.equal(posts.length, 0);
-  // And a grant redeems in the same (verified) Squad the cap counted in, with the scope stamp.
-  const { grant } = mintGrant({ team, lane, caller: lead.id, cardId: "ny-00000000000000000079" });
-  await spawnReview({ overrideAuthRef: `grant:${grant.id}` });
+  await spawnReview();
   assert.equal(posts.length, 1);
-  assert.equal(posts[0].meta.labels["vs.override-team"], team);
+  assert.equal(roundMetrics("unit-grant-decoy").length, 1);
+  assert.match(roundMetrics("unit-grant-decoy")[0].text, /fails=2\b/);
 });
