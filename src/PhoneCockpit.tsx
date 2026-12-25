@@ -1022,6 +1022,57 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     );
   }
 
+  const isChatVisible = shellV2 ? activeTab === "Chat" : shown !== "decide";
+  // Keep in-app toasts strictly above the active Chat composer on phones; other tabs fall back to clearing the tab bar.
+  useLayoutEffect(() => {
+    const root = cockpitRef.current;
+    const docEl = document.documentElement;
+    const clear = () => docEl.style.removeProperty("--phone-toast-bottom");
+    if (!root || !isChatVisible) {
+      clear();
+      return;
+    }
+    let observedComposer: HTMLElement | null = null;
+    const phoneBody = root.querySelector<HTMLElement>(".phone-body");
+    const sync = () => {
+      const composer = root.querySelector<HTMLElement>(
+        shellV2 ? ".shell-v2-phone-chat-content .composer" : ".phone-body > .drawer > .composer, .composer",
+      );
+      if (composer !== observedComposer) {
+        if (observedComposer && ro) ro.unobserve(observedComposer);
+        observedComposer = composer;
+        if (composer && ro) ro.observe(composer, { box: "border-box" });
+      }
+      if (!composer) {
+        clear();
+        return;
+      }
+      const rect = composer.getBoundingClientRect();
+      if (rect.height <= 0 || rect.width <= 0) {
+        clear();
+        return;
+      }
+      const appRoot = document.getElementById("root");
+      const bottomEdge = appRoot?.dataset.vvOpen === "true" ? appRoot.getBoundingClientRect().bottom : window.innerHeight;
+      const bottom = Math.max(64, Math.ceil(bottomEdge - rect.top + 8));
+      docEl.style.setProperty("--phone-toast-bottom", `${bottom}px`);
+    };
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(sync) : null;
+    if (ro && phoneBody) ro.observe(phoneBody, { box: "border-box" });
+    sync();
+    window.addEventListener("resize", sync);
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", sync);
+    vv?.addEventListener("scroll", sync);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", sync);
+      vv?.removeEventListener("resize", sync);
+      vv?.removeEventListener("scroll", sync);
+      clear();
+    };
+  }, [shellV2, isChatVisible, bodyAgentId]);
+
   const tab = (s: PhoneSurface, label: string, badge?: number) => (
     <button
       key={s}
