@@ -442,8 +442,8 @@ test("Blueprint final-mock skin matches B8 layout, stays honest, supports dark/l
     await page.keyboard.press("Escape");
     await root.locator(".bp-node").filter({ hasText: "Playtest" }).click();
 
-    // Details says what the scan found in plain words, with the file only in the hover text ("Open screen" says it is not built yet and cannot be pressed)
-    const openScreen = inspector.getByRole("button", { name: "Open screen Coming soon" });
+    // Details says what the scan found in plain words, with the file only in the hover text ("Open screen" says Playtest is not built yet and cannot be pressed)
+    const openScreen = inspector.getByRole("button", { name: "Open screen Not built yet" });
     assert.equal(await openScreen.isDisabled(), true);
     await inspector.getByRole("button", { name: "Details" }).click();
     await inspector.getByText("A screen", { exact: true }).waitFor();
@@ -606,6 +606,250 @@ test("Blueprint final-mock skin renders a 40-screen graph cleanly", { skip }, as
     if (SHOTS_DIR) {
       await page.screenshot({ path: join(SHOTS_DIR, "blueprint-40-dark-1920x1040.png"), fullPage: false });
     }
+    assert.deepEqual(pageErrors, []);
+  });
+});
+
+test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, disables unavailable ones with plain reasons, and Back restores selection", { skip }, async (t) => {
+  const cwd = mkdtempSync(join(process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp"), "bp-open-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const openShotsDir = process.env.BP_OPEN_SHOTS || "";
+  if (openShotsDir) mkdirSync(openShotsDir, { recursive: true });
+
+  const otherProject = {
+    id: "other-app",
+    name: "Other App",
+    color: "#4fd6cf",
+    paths: ["OtherApp"],
+    lanes: [{ id: "other-app", name: "Other App", hub: true, paths: ["OtherApp"] }],
+  };
+  const baseFixture = makeBlueprintFixture();
+  const vsGraph = buildGraph({
+    root: cwd, scannedAt: now, limits: {}, truncated: false,
+    results: [{
+      adapter: "react",
+      nodes: [
+        ...baseFixture.nodes,
+        { id: "blueprint", kind: "screen", label: "Blueprint", status: "ok", adapter: "react", file: "src/BlueprintView.tsx", line: 10 },
+      ],
+      edges: [
+        ...baseFixture.edges,
+        { id: "home-blueprint", from: "home", to: "blueprint", kind: "nav", ...src },
+      ],
+      issues: baseFixture.issues,
+    }],
+  });
+  const otherGraph = buildGraph({
+    root: cwd, scannedAt: now, limits: {}, truncated: false,
+    results: [{
+      adapter: "react",
+      nodes: [
+        { id: "shop", kind: "screen", label: "Shop", status: "ok", adapter: "react", file: "src/Shop.tsx", line: 1 },
+        { id: "checkout", kind: "screen", label: "Checkout", status: "ok", adapter: "react", file: "src/Checkout.tsx", line: 1 },
+      ],
+      edges: [{ id: "shop-checkout", from: "shop", to: "checkout", kind: "nav", file: "src/Shop.tsx", line: 5 }],
+      issues: [],
+    }],
+  });
+  const agents = [
+    {
+      id: "rn-bp-open-lead", title: "Blueprint Lead", provider: "fixture", model: null, status: "idle",
+      labels: { team: project.id, lane: project.id, role: "lead", profile: "Lead" },
+      cwd, createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
+    },
+    {
+      id: "rn-other-lead", title: "Other Lead", provider: "fixture", model: null, status: "idle",
+      labels: { team: otherProject.id, lane: otherProject.id, role: "lead", profile: "Lead" },
+      cwd, createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
+    },
+  ];
+  const pageErrors = [];
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 115000, chromium: pw.chromium, exe, ensureTimeoutMs: 70000 }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      label: "blueprint-open",
+      initScript: `localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.vibeMigratedNormal", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      routes: (context) => context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+        if (url.pathname === "/__vibesquad/runner/events") {
+          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });
+        }
+        if (url.pathname === "/api/teams") return route.fulfill({ json: { teams: [project, otherProject], revision: "bp-open" } });
+        if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+        if (url.pathname === "/__vibesquad/scheduler/status") {
+          return route.fulfill({
+            json: {
+              ok: true,
+              projects: {
+                [project.id]: { project: project.id, held: false, waveNumber: 4 },
+                [otherProject.id]: { project: otherProject.id, held: false, waveNumber: 1 },
+              },
+              work: [], events: [], pending: {},
+            },
+          });
+        }
+        if (url.pathname === "/__vibesquad/first-run/status") return route.fulfill({ status: 404 });
+        if (url.pathname === "/__vibesquad/log") return route.fulfill({ json: [] });
+        if (url.pathname === "/__vibesquad/decisions") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/find") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/stages") return route.fulfill({ json: { ok: true, stages: {} } });
+        if (url.pathname === "/__vibesquad/leave") return route.fulfill({ json: { ok: true, projects: [] } });
+        if (url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
+        if (url.pathname === "/__vibesquad/files") return route.fulfill({ json: { cwd, files: [], truncated: false } });
+        if (url.pathname === "/__vibesquad/mock-artifacts/screens") {
+          const p = url.searchParams.get("project");
+          const screens = p === otherProject.id
+            ? [{ id: "cap-shop", screenId: "shop", name: "Shop", theme: "dark", capturedAt: now, pngUrl: "/__vibesquad/mock-artifacts/screens/cap-shop/png?project=other-app" }]
+            : [];
+          return route.fulfill({ json: { ok: true, screens } });
+        }
+        if (url.pathname === "/__vibesquad/blueprint/graph") {
+          return route.fulfill({ json: url.searchParams.get("project") === otherProject.id ? otherGraph : vsGraph });
+        }
+        if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+        if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+        return route.continue();
+      }),
+      url: null,
+      defaultTimeout: 10_000,
+    });
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+
+    await page.goto(`${baseUrl}/?team=${project.id}`);
+    const strip = page.getByTestId("shell-v2-station-strip");
+    await strip.waitFor();
+    await strip.getByRole("button", { name: "Blueprint", exact: true }).click();
+    const root = page.getByTestId("blueprint-view");
+    const inspector = root.locator(".bp-mock-inspector");
+    const node = (label) => root.locator(".bp-node").filter({ has: page.locator("strong", { hasText: new RegExp(`^${label}$`) }) });
+    await node("Darkroom").waitFor();
+
+    // 1. Disabled states with short plain reasons
+    await node("Playtest").click();
+    await inspector.getByRole("heading", { name: "Playtest" }).waitFor();
+    assert.equal(await inspector.getByRole("button", { name: "Open screen Not built yet" }).isDisabled(), true);
+    if (openShotsDir) {
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: join(openShotsDir, "blueprint-open-disabled-dark-1440x900.png"), fullPage: false });
+    }
+    await node("Playtest").dblclick();
+    await inspector.getByRole("heading", { name: "Playtest" }).waitFor();
+    await node("Playtest").press("Enter");
+    await inspector.getByRole("heading", { name: "Playtest" }).waitFor();
+
+    await node("Blueprint").click();
+    await inspector.getByRole("heading", { name: "Blueprint" }).waitFor();
+    assert.equal(await inspector.getByRole("button", { name: "Open screen Already open" }).isDisabled(), true);
+
+    await node("Feature").click();
+    await inspector.getByRole("heading", { name: "Feature" }).waitFor();
+    assert.equal(await inspector.getByRole("button", { name: "Open screen No preview yet" }).isDisabled(), true);
+
+    // 2. Enabled "Open screen" button opens Darkroom; Back returns to Blueprint with Darkroom selected
+    await node("Darkroom").click();
+    await inspector.getByRole("heading", { name: "Darkroom" }).waitFor();
+    const openBtn = inspector.getByRole("button", { name: "Open screen", exact: true });
+    assert.equal(await openBtn.isDisabled(), false);
+
+    // Screenshots: 1440x900 dark & light
+    if (openShotsDir) {
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: join(openShotsDir, "blueprint-open-dark-1440x900.png"), fullPage: false });
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: join(openShotsDir, "blueprint-open-light-1440x900.png"), fullPage: false });
+      await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+      await page.waitForTimeout(100);
+    }
+
+    await openBtn.click();
+    await page.waitForURL((u) => u.searchParams.get("agent") === "station:darkroom");
+    await page.getByTestId("blueprint-view").waitFor({ state: "detached" });
+    await page.goBack();
+    await node("Darkroom").waitFor();
+    await inspector.getByRole("heading", { name: "Darkroom" }).waitFor();
+    assert.equal(await node("Darkroom").getAttribute("aria-pressed"), "true");
+
+    // 3. Double-click on Conference opens Conference; Back returns with Conference selected
+    await node("Conference").dblclick();
+    await page.waitForURL((u) => u.searchParams.get("agent") === "station:conference");
+    await page.goBack();
+    await node("Conference").waitFor();
+    await inspector.getByRole("heading", { name: "Conference" }).waitFor();
+    assert.equal(await node("Conference").getAttribute("aria-pressed"), "true");
+
+    // 4. Enter on Timeline opens Timeline; Back returns with Timeline selected
+    await node("Timeline").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForURL((u) => u.searchParams.get("agent") === "station:timeline");
+    await page.goBack();
+    await node("Timeline").waitFor();
+    await inspector.getByRole("heading", { name: "Timeline" }).waitFor();
+    assert.equal(await node("Timeline").getAttribute("aria-pressed"), "true");
+
+    // 5. Opening Decide and Home, then Back restores selection
+    await node("Decide").click();
+    await inspector.getByRole("button", { name: "Open screen", exact: true }).click();
+    await page.waitForURL((u) => u.searchParams.get("view") === "decisions");
+    await page.goBack();
+    await node("Decide").waitFor();
+    await inspector.getByRole("heading", { name: "Decide" }).waitFor();
+    assert.equal(await node("Decide").getAttribute("aria-pressed"), "true");
+
+    await node("Home").click();
+    await inspector.getByRole("button", { name: "Open screen", exact: true }).click();
+    await page.waitForURL((u) => u.searchParams.get("view") === "home");
+    await page.goBack();
+    await node("Home").waitFor();
+    await inspector.getByRole("heading", { name: "Home" }).waitFor();
+    assert.equal(await node("Home").getAttribute("aria-pressed"), "true");
+
+    // 6. Phone screenshots at 390x844 (dark & light) via standalone ?bp= host (mobile shell hides desktop station strip)
+    if (openShotsDir) {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(`${baseUrl}/?team=${project.id}&bp=${project.id}`);
+      await node("Darkroom").waitFor();
+      await node("Darkroom").click();
+      await inspector.getByRole("heading", { name: "Darkroom" }).waitFor();
+      await page.waitForTimeout(150);
+      await page.screenshot({ path: join(openShotsDir, "blueprint-open-dark-390x844.png"), fullPage: false });
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      await page.waitForTimeout(150);
+      await page.screenshot({ path: join(openShotsDir, "blueprint-open-light-390x844.png"), fullPage: false });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+    }
+
+    // 7. Non-VibeSquad project: screen in Wireframe opens in Wireframe; missing screen is disabled
+    await page.goto(`${baseUrl}/?team=${otherProject.id}&agent=${encodeURIComponent("station:blueprint")}`);
+    await node("Shop").waitFor();
+    await node("Checkout").click();
+    await inspector.getByRole("heading", { name: "Checkout" }).waitFor();
+    assert.equal(await inspector.getByRole("button", { name: "Open screen No preview yet" }).isDisabled(), true);
+
+    await node("Shop").click();
+    await inspector.getByRole("heading", { name: "Shop" }).waitFor();
+    const shopOpen = inspector.getByRole("button", { name: "Open screen", exact: true });
+    assert.equal(await shopOpen.isDisabled(), false);
+    await shopOpen.click();
+    await page.waitForURL((u) => u.searchParams.get("agent") === "wireframe:shop");
+    await page.getByTestId("wireframe-unified").waitFor();
+    await page.goBack();
+    await node("Shop").waitFor();
+    await inspector.getByRole("heading", { name: "Shop" }).waitFor();
+    assert.equal(await node("Shop").getAttribute("aria-pressed"), "true");
+
+    // 8. Contrast check on dark & light themes
+    const panel = page.getByTestId("shell-v2-station-panel");
+    await checkContrast(panel);
+    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+    await page.waitForTimeout(100);
+    await checkContrast(panel);
+
     assert.deepEqual(pageErrors, []);
   });
 });
