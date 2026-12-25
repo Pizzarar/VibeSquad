@@ -1136,7 +1136,59 @@ test("P1b/final-M5: isVsLayout uses the installer's canonical comparison (a .vib
   // plain layout still fine; unrelated path still not
   const h4 = mk("m5d");
   assert.equal(mod.isVsLayout(join(h4, ".vibesquad", "android-sdk"), h4), true);
+  assert.equal(mod.isVsLayout(join(h4, ".vibesquad", "cache", "android-sdk"), h4), true);
   assert.equal(mod.isVsLayout("/opt/android-sdk", h4), false);
+  // new cache/android-sdk location: cache or android-sdk linked outside ~/.vibesquad is NOT the VS layout
+  const h5 = mk("m5e"); const out5 = join(tmp, "m5e-out"); mkdirSync(join(out5, "android-sdk"), { recursive: true }); mkdirSync(join(h5, ".vibesquad"), { recursive: true });
+  symlinkSync(out5, join(h5, ".vibesquad", "cache"));
+  assert.equal(mod.isVsLayout(join(h5, ".vibesquad", "cache", "android-sdk"), h5), false);
+  const h6 = mk("m5f"); const out6 = join(tmp, "m5f-out"); mkdirSync(out6, { recursive: true }); mkdirSync(join(h6, ".vibesquad", "cache"), { recursive: true });
+  symlinkSync(out6, join(h6, ".vibesquad", "cache", "android-sdk"));
+  assert.equal(mod.isVsLayout(join(h6, ".vibesquad", "cache", "android-sdk"), h6), false);
+  // .vibesquad linked to a strict child with real cache/android-sdk counts
+  const h7 = mk("m5g"); mkdirSync(join(h7, "data", "vs", "cache", "android-sdk"), { recursive: true });
+  symlinkSync(join(h7, "data", "vs"), join(h7, ".vibesquad"));
+  assert.equal(mod.isVsLayout(join(h7, "data", "vs", "cache", "android-sdk"), h7), true);
+  assert.equal(mod.isVsLayout(join(h7, ".vibesquad", "cache", "android-sdk"), h7), true);
+});
+
+test("idea-3737: LocalDeviceHost uses managed cache root default with legacy fallback, and LocalDeviceHost/SshDeviceHost honour VS_DEVICE_SDK_ROOT directly", async () => {
+  const mkFakeAdb = (sdkRoot) => {
+    const adb = join(sdkRoot, "platform-tools", "adb");
+    mkdirSync(join(sdkRoot, "platform-tools"), { recursive: true });
+    writeFileSync(adb, "#!/bin/sh\n"); chmodSync(adb, 0o755);
+    return adb;
+  };
+  const h = join(tmp, "dh-3737");
+  const cacheSdk = join(h, ".vibesquad", "cache", "android-sdk");
+  const legacySdk = join(h, ".vibesquad", "android-sdk");
+  const envSdk = join(h, "env-sdk");
+  const androidSdkRoot = join(h, "android-sdk-root");
+  const androidHome = join(h, "android-home");
+  const cfgSdk = join(h, "cfg-sdk");
+  // Neither exists -> error names new default under cache/android-sdk
+  const hEmpty = new LocalDeviceHost({ home: h, env: { PATH: process.env.PATH } });
+  await assert.rejects(hEmpty.sdkPaths(), (e) => e.code === "SDK_NOT_INSTALLED" && e.message.includes(join(cacheSdk, "platform-tools", "adb")));
+  // Only legacy exists -> uses legacy
+  mkFakeAdb(legacySdk);
+  assert.equal((await new LocalDeviceHost({ home: h, env: { PATH: process.env.PATH } }).sdkPaths()).sdkRoot, legacySdk);
+  // Both exist -> prefers new default
+  mkFakeAdb(cacheSdk);
+  assert.equal((await new LocalDeviceHost({ home: h, env: { PATH: process.env.PATH } }).sdkPaths()).sdkRoot, cacheSdk);
+  // Priority: config.sdkRoot > VS_DEVICE_SDK_ROOT > ANDROID_SDK_ROOT > ANDROID_HOME > default
+  mkFakeAdb(androidHome);
+  assert.equal((await new LocalDeviceHost({ home: h, env: { PATH: process.env.PATH, ANDROID_HOME: androidHome } }).sdkPaths()).sdkRoot, androidHome);
+  mkFakeAdb(androidSdkRoot);
+  assert.equal((await new LocalDeviceHost({ home: h, env: { PATH: process.env.PATH, ANDROID_SDK_ROOT: androidSdkRoot, ANDROID_HOME: androidHome } }).sdkPaths()).sdkRoot, androidSdkRoot);
+  mkFakeAdb(envSdk);
+  assert.equal((await new LocalDeviceHost({ home: h, env: { PATH: process.env.PATH, VS_DEVICE_SDK_ROOT: envSdk, ANDROID_SDK_ROOT: androidSdkRoot, ANDROID_HOME: androidHome } }).sdkPaths()).sdkRoot, envSdk);
+  mkFakeAdb(cfgSdk);
+  assert.equal((await new LocalDeviceHost({ home: h, sdkRoot: cfgSdk, env: { PATH: process.env.PATH, VS_DEVICE_SDK_ROOT: envSdk, ANDROID_SDK_ROOT: androidSdkRoot, ANDROID_HOME: androidHome } }).sdkPaths()).sdkRoot, cfgSdk);
+  // Direct SshDeviceHost also honours env.VS_DEVICE_SDK_ROOT
+  const sshBin = join(tmp, "dh-3737-ssh");
+  writeFileSync(sshBin, `#!${process.execPath}\nconsole.log("Android Debug Bridge version 1.0.41");\n`); chmodSync(sshBin, 0o755);
+  const sh = new SshDeviceHost("mediapp", { sshBin, env: { PATH: process.env.PATH, VS_DEVICE_SDK_ROOT: "C:\\EnvSdk" } });
+  assert.equal((await sh.sdkPaths()).sdkRoot, "C:\\EnvSdk");
 });
 
 // ---- P1b round 6 (Sol r5): M1 per-port unresolved, M2 console-port exit evidence, M3 owned id + no release without exit proof ----
