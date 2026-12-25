@@ -3,11 +3,12 @@
 
 // @ts-expect-error The shared JS module has no declarations.
 import { PROVIDERS } from "../server/provider-registry.mjs";
-import { useEffect, useState, type CSSProperties } from "react";
+import type { CSSProperties } from "react";
 import type { AgentType } from "./teams";
 import { snapDeviceSize, useUiScale } from "./uiScale";
 import { useDpr } from "./useBotFace";
-import { CAST_CELL, CAST_SHOWN, CAST_URL, CAST_VARIANTS, ROLE_LOOK_CHANGED_EVENT, castCell } from "./cast";
+import { useRoleLookTick } from "./useRoleLooks";
+import { CAST_CELL, CAST_SHOWN, CAST_URL, CAST_VARIANTS, castCell } from "./cast";
 
 function hash(s: string): number {
   let h = 2166136261;
@@ -123,12 +124,7 @@ export function Avatar({
   // SS5: the root UI zoom x OS dpr would land a 32 css px cell on fractional device px (0.75x at 1080/150%): snap to a whole multiple of 16 / 32 DEVICE px.
   const dpr = useDpr();
   const zoom = useUiScale();
-  const [, setLookTick] = useState(0);
-  useEffect(() => {
-    const onChange = () => setLookTick((n) => n + 1);
-    window.addEventListener(ROLE_LOOK_CHANGED_EVENT, onChange);
-    return () => window.removeEventListener(ROLE_LOOK_CHANGED_EVENT, onChange);
-  }, []);
+  useRoleLookTick();
   const snapped = Number((snapDeviceSize(nominal, nominal < 24 ? 16 : CAST_SHOWN, dpr, zoom).css + 0.0001).toFixed(4));
   const scale = snapped / CAST_CELL;
   const cell = snapped;

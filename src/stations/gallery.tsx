@@ -408,7 +408,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
 
   const [roleLooks, setRoleLooks] = useState<RoleLookMap>(() => readRoleLooks());
   const [pickingRole, setPickingRole] = useState<BustManifestRole | null>(null);
-  const [lookNote, setLookNote] = useState<string | null>(null);
+  const [lookNote, setLookNote] = useState<{ text: string; error?: boolean } | null>(null);
 
   useEffect(() => {
     const syncLooks = () => setRoleLooks(readRoleLooks());
@@ -425,14 +425,24 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
 
   const chooseRoleLook = (role: BustManifestRole, variant: number) => {
     const next = withRoleLook(roleLooks, role.id, variant);
-    setRoleLooks(next);
     setPref(ROLE_LOOK_PREF_KEY, serializeRoleLooks(next));
     window.dispatchEvent(new Event(ROLE_LOOK_CHANGED_EVENT));
+    const savedLooks = readRoleLooks();
+    setRoleLooks(savedLooks);
+    if (getRoleLook(role.id, savedLooks) !== variant) {
+      setLookNote({
+        text: variant === 0
+          ? `Could not reset ${role.label} to default. Browser storage may be full.`
+          : `Could not save ${role.label}’s look. Browser storage may be full.`,
+        error: true,
+      });
+      return;
+    }
     if (variant === 0) {
-      setLookNote(`${role.label} is back to default.`);
+      setLookNote({ text: `${role.label} is back to default.` });
     } else {
       const label = availableRoleLooks(role.id).find((l) => l.variant === variant)?.label ?? `Look ${variant + 1}`;
-      setLookNote(`${role.label} now uses ${label}.`);
+      setLookNote({ text: `${role.label} now uses ${label}.` });
     }
   };
 
@@ -607,7 +617,7 @@ export function GalleryStationBody({ project }: { project: string; screenId?: st
                 );
               })}
             </div>
-            {lookNote && <p className="sg-mock-note sg-mock-look-note" role="status">{lookNote}</p>}
+            {lookNote && <p className="sg-mock-note sg-mock-look-note" role={lookNote.error ? "alert" : "status"}>{lookNote.text}</p>}
           </section>}
 
           <div className="sg-mock-lower">

@@ -303,6 +303,61 @@ test("Gallery final-mock skin renders cast, palettes, rules, and 16px tiny-read 
     const clearedPref = await page.evaluate(() => JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}")["app.roleLooks"]);
     assert.equal(clearedPref ?? "", "", "Reset clears app.roleLooks back to default");
 
+    // Full storage: choosing a look and Reset to default must report failure honestly instead of success.
+    await page.evaluate(() => {
+      window.__origSetItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = () => {
+        throw new DOMException("Storage full", "QuotaExceededError");
+      };
+    });
+    await leadCard.locator(".sg-mock-cast-btn").click();
+    await picker.waitFor();
+    await picker.getByRole("radio", { name: /Look 3/ }).click();
+    await picker.getByRole("button", { name: "Use this look", exact: true }).click();
+    await picker.waitFor({ state: "detached" });
+    assert.equal(await leadCard.getAttribute("data-role-look"), "0", "failed save must not change shown role look");
+    assert.equal(await body.getByText("Lead now uses Look 3.", { exact: true }).count(), 0);
+    await body.getByRole("alert").getByText(/Could not save Lead/).waitFor();
+    const afterFailedPick = await page.evaluate(() => JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}")["app.roleLooks"]);
+    assert.equal(afterFailedPick ?? "", "");
+
+    // Restore storage, save Look 3, then fill storage and attempt Reset to default.
+    await page.evaluate(() => {
+      Storage.prototype.setItem = window.__origSetItem;
+    });
+    await leadCard.locator(".sg-mock-cast-btn").click();
+    await picker.waitFor();
+    await picker.getByRole("radio", { name: /Look 3/ }).click();
+    await picker.getByRole("button", { name: "Use this look", exact: true }).click();
+    await picker.waitFor({ state: "detached" });
+    assert.equal(await leadCard.getAttribute("data-role-look"), "2");
+    await page.evaluate(() => {
+      Storage.prototype.setItem = () => {
+        throw new DOMException("Storage full", "QuotaExceededError");
+      };
+    });
+    await leadCard.locator(".sg-mock-cast-btn").click();
+    await picker.waitFor();
+    await picker.getByRole("button", { name: "Reset to default", exact: true }).click();
+    await picker.waitFor({ state: "detached" });
+    assert.equal(await leadCard.getAttribute("data-role-look"), "2", "failed reset must keep saved role look");
+    assert.equal(await body.getByText("Lead is back to default.", { exact: true }).count(), 0);
+    await body.getByRole("alert").getByText(/Could not reset Lead/).waitFor();
+    const afterFailedReset = await page.evaluate(() => JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}")["app.roleLooks"]);
+    assert.equal(afterFailedReset, '{"lead":2}');
+
+    // Restore storage and reset cleanly so subsequent assertions start from default.
+    await page.evaluate(() => {
+      Storage.prototype.setItem = window.__origSetItem;
+      delete window.__origSetItem;
+    });
+    await leadCard.locator(".sg-mock-cast-btn").click();
+    await picker.waitFor();
+    await picker.getByRole("button", { name: "Reset to default", exact: true }).click();
+    await picker.waitFor({ state: "detached" });
+    assert.equal(await leadCard.getAttribute("data-role-look"), "0");
+    await body.getByText("Lead is back to default.", { exact: true }).waitFor();
+
     const projectArt = body.getByTestId("gallery-project-art");
     await projectArt.getByText("No art in this project yet. New pieces show up here first.", { exact: true }).waitFor();
 

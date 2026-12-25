@@ -121,3 +121,91 @@ test("boringBusts inline BUST_CAST_ROW matches cast.ts CAST_ROWS", () => {
     assert.match(match[1], new RegExp(`\\b${k}:\\s*${row}\\b`), `${k} row ${row}`);
   }
 });
+
+test("role looks are cached until invalidated by event, storage event, or a new save", () => {
+  const origLocalStorage = globalThis.localStorage;
+  const origWindow = globalThis.window;
+  const origParse = JSON.parse;
+  const listeners = new Map();
+  const data = new Map();
+  let parseCount = 0;
+
+  const mockStorage = {
+    getItem: (k) => (data.has(k) ? data.get(k) : null),
+    setItem: (k, v) => { data.set(k, String(v)); },
+    removeItem: (k) => { data.delete(k); },
+  };
+  const mockWindow = {
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent: (event) => {
+      for (const fn of listeners.get(event.type) ?? []) fn(event);
+      return true;
+    },
+  };
+
+  JSON.parse = (...args) => {
+    parseCount++;
+    return origParse(...args);
+  };
+  globalThis.localStorage = mockStorage;
+  globalThis.window = mockWindow;
+
+  try {
+    const writeLooks = (looksJson) => {
+      mockStorage.setItem(ROLE_LOOK_PREFS_KEY, JSON.stringify({ [ROLE_LOOK_PREF_KEY]: looksJson }));
+    };
+
+    // First save and read parses once, then repeated sprite reads reuse the cache.
+    writeLooks('{"lead":2}');
+    parseCount = 0;
+    assert.equal(getRoleLook("lead"), 2);
+    const firstParses = parseCount;
+    assert.ok(firstParses >= 1);
+    for (let i = 0; i < 10; i++) {
+      assert.equal(castVariant(`agent-${i}`, undefined, "lead"), 2);
+      assert.equal(getRoleLook("lead"), 2);
+    }
+    assert.equal(parseCount, firstParses, "repeated reads must not re-parse localStorage");
+
+    // Unrelated storage event keeps cache warm.
+    mockWindow.dispatchEvent({ type: "storage", key: "some.other.key" });
+    assert.equal(getRoleLook("lead"), 2);
+    assert.equal(parseCount, firstParses, "unrelated storage event must not invalidate cache");
+
+    // Save + vs:role-looks-changed invalidates cache and reflects the new look.
+    writeLooks('{"lead":3}');
+    mockWindow.dispatchEvent({ type: "vs:role-looks-changed" });
+    assert.equal(getRoleLook("lead"), 3);
+    assert.ok(parseCount > firstParses);
+
+    // Save + storage event from another tab invalidates cache.
+    const parsesBeforeTab = parseCount;
+    writeLooks('{"lead":1}');
+    mockWindow.dispatchEvent({ type: "storage", key: ROLE_LOOK_PREFS_KEY });
+    assert.equal(getRoleLook("lead"), 1);
+    assert.ok(parseCount > parsesBeforeTab);
+
+    // Clear via storage event with key: null resets back to default.
+    data.clear();
+    mockWindow.dispatchEvent({ type: "storage", key: null });
+    assert.equal(getRoleLook("lead"), 0);
+
+    // Direct save without dispatching any event must still never read stale data.
+    writeLooks('{"lead":2}');
+    assert.equal(getRoleLook("lead"), 2);
+    writeLooks('{"lead":3}');
+    assert.equal(getRoleLook("lead"), 3);
+  } finally {
+    JSON.parse = origParse;
+    if (origLocalStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = origLocalStorage;
+    if (origWindow === undefined) delete globalThis.window;
+    else globalThis.window = origWindow;
+  }
+});

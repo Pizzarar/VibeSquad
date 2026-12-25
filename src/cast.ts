@@ -102,16 +102,60 @@ export function parseRoleLooks(raw: unknown): RoleLookMap {
   return out;
 }
 
+let cachedLooks: RoleLookMap | null = null;
+let cachedRaw: string | null | undefined = undefined;
+let cachedStorage: Pick<Storage, "getItem"> | null = null;
+let listenersWindow: Window | null = null;
+
+function invalidateRoleLooksCache(): void {
+  cachedLooks = null;
+  cachedRaw = undefined;
+  cachedStorage = null;
+}
+
+function ensureRoleLookListeners(): void {
+  if (typeof window === "undefined" || listenersWindow === window || typeof window.addEventListener !== "function") return;
+  listenersWindow = window;
+  window.addEventListener(ROLE_LOOK_CHANGED_EVENT, invalidateRoleLooksCache);
+  window.addEventListener("storage", (event: StorageEvent) => {
+    if (event.key === null || event.key === ROLE_LOOK_PREFS_KEY) {
+      invalidateRoleLooksCache();
+    }
+  });
+}
+ensureRoleLookListeners();
+
+function parsePrefsRoleLooks(raw: string | null): RoleLookMap {
+  if (!raw) return {};
+  const prefs = JSON.parse(raw) as Record<string, unknown> | null;
+  if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) return {};
+  return parseRoleLooks(prefs[ROLE_LOOK_PREF_KEY]);
+}
+
 /** Read saved role looks from vs.prefs.v1 in browser storage (returns {} in Node or when unset/corrupt). */
 export function readRoleLooks(storage?: Pick<Storage, "getItem"> | null): RoleLookMap {
   try {
-    const s = storage !== undefined ? storage : (typeof localStorage === "undefined" ? null : localStorage);
-    const raw = s?.getItem(ROLE_LOOK_PREFS_KEY);
-    if (!raw) return {};
-    const prefs = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) return {};
-    return parseRoleLooks(prefs[ROLE_LOOK_PREF_KEY]);
+    if (storage !== undefined) {
+      const raw = storage?.getItem(ROLE_LOOK_PREFS_KEY) ?? null;
+      return parsePrefsRoleLooks(raw);
+    }
+    ensureRoleLookListeners();
+    const s = typeof localStorage === "undefined" ? null : localStorage;
+    if (!s) {
+      invalidateRoleLooksCache();
+      return {};
+    }
+    const raw = s.getItem(ROLE_LOOK_PREFS_KEY);
+    if (cachedLooks !== null && cachedStorage === s && cachedRaw === raw) {
+      return cachedLooks;
+    }
+    const parsed = parsePrefsRoleLooks(raw);
+    cachedStorage = s;
+    cachedRaw = raw;
+    cachedLooks = parsed;
+    return parsed;
   } catch {
+    invalidateRoleLooksCache();
     return {};
   }
 }
