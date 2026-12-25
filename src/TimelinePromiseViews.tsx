@@ -382,6 +382,7 @@ export function PromiseMapView({
   onCloseDetail: () => void;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
@@ -444,13 +445,42 @@ export function PromiseMapView({
     return () => document.removeEventListener("keydown", onDocKeyDown);
   }, [detailOpen, onCloseDetail]);
 
-  // Trap Tab focus inside the drawer while its backdrop covers the map behind it.
+  // Keep the covered map behind the backdrop inert so Tab from either side cannot enter it.
+  useLayoutEffect(() => {
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+    if (!selectedPart) {
+      scrollEl.inert = false;
+      return;
+    }
+    const syncInert = () => {
+      const bd = backdropRef.current;
+      scrollEl.inert = Boolean(bd && getComputedStyle(bd).display !== "none");
+    };
+    syncInert();
+    const winEl = wrapRef.current?.closest(".pv-win") ?? wrapRef.current;
+    const ro = typeof ResizeObserver === "function" && winEl ? new ResizeObserver(syncInert) : null;
+    if (ro && winEl) ro.observe(winEl);
+    window.addEventListener("resize", syncInert);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncInert);
+      scrollEl.inert = false;
+    };
+  }, [selectedPart]);
+
+  // Trap Tab focus inside the drawer only when focus is inside the covered area
+  // (or was lost to body while the drawer is the covering layer).
   useEffect(() => {
     if (!detailOpen) return;
-    const isBackdropActive = () => {
+    const getActiveBackdrop = () => {
       const bd = backdropRef.current;
-      return Boolean(bd && getComputedStyle(bd).display !== "none");
+      return bd && getComputedStyle(bd).display !== "none" ? bd : null;
     };
+    const getCoveredLayer = (bd: HTMLDivElement) =>
+      getComputedStyle(bd).position === "fixed"
+        ? wrapRef.current?.closest<HTMLElement>(".pv-win") ?? wrapRef.current
+        : wrapRef.current;
     const getFocusable = () => {
       const drawer = drawerRef.current;
       if (!drawer) return [];
@@ -465,9 +495,18 @@ export function PromiseMapView({
     };
     const onTabKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key !== "Tab" || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
-      if (!isBackdropActive()) return;
+      const bd = getActiveBackdrop();
+      if (!bd) return;
       const drawer = drawerRef.current;
       if (!drawer) return;
+      const active = document.activeElement;
+      const coveredLayer = getCoveredLayer(bd);
+      const inCoveredArea = Boolean(active && coveredLayer?.contains(active));
+      const lostToBody = !active || active === document.body || active === document.documentElement;
+      if (!inCoveredArea) {
+        if (!lostToBody) return;
+        if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
+      }
       const items = getFocusable();
       if (!items.length) {
         e.preventDefault();
@@ -476,7 +515,6 @@ export function PromiseMapView({
       }
       const first = items[0];
       const last = items[items.length - 1];
-      const active = document.activeElement;
       if (!drawer.contains(active)) {
         e.preventDefault();
         (e.shiftKey ? last : first).focus();
@@ -501,7 +539,7 @@ export function PromiseMapView({
       data-testid="pv-map-view"
       data-owns-escape={detailOpen ? "detail" : undefined}
     >
-      <div className="pv-map-scroll">
+      <div className="pv-map-scroll" ref={scrollRef}>
         <div className="pv-map-canvas" ref={setCanvasEl}>
           <MapConnectors
             canvasEl={canvasEl}
