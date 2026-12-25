@@ -256,7 +256,7 @@ export function ShellV2PhoneHome({
                   </span>
                   {item.decides?.trim() && <span className="phone-home-card-desc"><AskText text={item.decides.trim()} /></span>}
                 </div>
-                <span className="phone-home-card-cta mock-b1" aria-hidden="true">Decide</span>
+                <span className="phone-home-card-cta mock-b1" aria-hidden="true">Review</span>
               </button>;
             })}
           </div>

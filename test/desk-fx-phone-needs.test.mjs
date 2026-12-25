@@ -50,7 +50,7 @@ test("phone cockpit 390x844: one Needs you entry with the count, no Decide or Di
     const entry = tabs.getByRole("tab", { name: /^Needs you/ });
     await entry.locator(".shell-v2-decide-count").getByText("5", { exact: true }).waitFor();
     assert.equal(await entry.count(), 1, "exactly one Needs you entry");
-    assert.deepEqual((await tabs.getByRole("tab").allTextContents()).map(s => s.replace(/\s*\d+$/, "")), ["Chat", "Try", "Needs you", "Projects"]);
+    assert.deepEqual((await tabs.getByRole("tab").allTextContents()).map(s => s.replace(/\s*\d+$/, "")), ["Home", "Chat", "Try", "Needs you"]);
     for (const word of ["Decide", "Direction"]) {
       assert.equal(await phone.getByText(new RegExp(`\\b${word}\\b`)).count(), 0, `no element with text ${word}`);
       assert.equal(await phone.getByRole("tab", { name: new RegExp(word) }).count(), 0);
