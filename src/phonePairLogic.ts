@@ -143,3 +143,33 @@ export function phonePairLinkAndQr(pair: PairLinkFields | null | undefined): { l
     qr: pair?.qrSvgIp || pair?.qrSvg || pair?.lanQrSvg || "",
   };
 }
+
+/** Plain-language notice when Home LAN isn't covered by the PC's current certificate (no "certificate phones trust" jargon). */
+export function formatLanCertNotice({
+  lanIp,
+  lanCertOldIp,
+  hasMeshnet,
+  hasRelay = false,
+}: {
+  lanIp?: string | null;
+  lanCertOldIp?: string | null;
+  hasMeshnet: boolean;
+  hasRelay?: boolean;
+}): string {
+  const ip = (lanIp ?? "").trim();
+  const oldIp = (lanCertOldIp ?? "").trim();
+  if (hasMeshnet) {
+    return oldIp && ip
+      ? `This PC's home network address changed from ${oldIp} to ${ip}, so home Wi-Fi pairing is unavailable right now. Use NordVPN Meshnet instead.`
+      : `Home Wi-Fi pairing isn't available for this PC's current address${ip ? ` (${ip})` : ""}. Use NordVPN Meshnet instead.`;
+  }
+  if (hasRelay) {
+    return oldIp && ip
+      ? `Home Wi-Fi pairing needs a restart on this PC (address changed from ${oldIp} to ${ip}). Use the relay link below for now.`
+      : "Home Wi-Fi pairing needs a restart of VibeSquad on this PC. Use the relay link below for now.";
+  }
+  const first = oldIp && ip
+    ? `This PC's home network address changed from ${oldIp} to ${ip}, so phones can't connect to it yet.`
+    : `Phones can't connect to this PC's home network address${ip ? ` (${ip})` : ""} yet.`;
+  return `${first} Restart VibeSquad on this PC, then open this window again. Phones you paired over home Wi-Fi will need to pair again.`;
+}
