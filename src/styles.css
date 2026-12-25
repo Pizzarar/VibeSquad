@@ -6800,40 +6800,39 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   font-size: 11px;
   font-weight: 700;
   text-align: center;
+  border-top: 1px solid var(--line);
   color: var(--on-cyan-fill, var(--bg));
   background: color-mix(in srgb, var(--cyan-fill, var(--cyan)) 92%, transparent);
 }
 .phone-bug-thumb-rm {
   position: absolute;
-  top: -6px;
-  right: -6px;
+  top: -8px;
+  right: -8px;
   width: 44px;
   height: 44px;
-  padding: 0;
+  padding: 2px 2px 0 0;
   border: 0;
   background: transparent;
-  color: var(--text);
-  font-size: 18px;
-  font-weight: 700;
   display: inline-flex;
   align-items: flex-start;
   justify-content: flex-end;
   cursor: pointer;
   z-index: 2;
 }
-.phone-bug-thumb-rm::before {
-  content: "";
-  position: absolute;
-  top: 2px;
-  right: 2px;
+.phone-bug-thumb-x {
   width: 24px;
   height: 24px;
   border-radius: 50%;
   background: var(--panel-hi, var(--panel));
   border: 1px solid var(--line);
-  z-index: -1;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
-.phone-bug-thumb-rm { padding: 2px 8px 0 0; line-height: 22px; }
 .phone-bug-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .phone-bug-meta { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
 .phone-bug-error { color: var(--hot-pink, #ff68a8); font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
@@ -6936,10 +6935,14 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-bug-draw-actions { display: flex; gap: 8px; }
 .phone-bug-draw-actions .phone-bug-btn { flex: 1 1 0; }
 
-/* New look (final-mock) tokens and typography for phone bug sheet & draw view */
+/* New look (final-mock) tokens and typography for phone bug sheet & draw view.
+   High specificity beats boring.css dashed-pill/ghost button overrides. */
 html[data-skin="final-mock"] .phone-bug-sheet,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet,
 html[data-skin="final-mock"] .phone-bug-draw-bar,
-html[data-skin="final-mock"] .phone-bug-draw-foot {
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw-bar,
+html[data-skin="final-mock"] .phone-bug-draw-foot,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw-foot {
   background: var(--panel);
   border-color: var(--line);
   color: var(--text);
@@ -6954,28 +6957,55 @@ html[data-skin="final-mock"] .phone-bug-draw-title {
   text-shadow: 0.6px 0 currentColor;
 }
 html[data-skin="final-mock"] .phone-bug-textarea,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-textarea,
+html[data-skin="final-mock"] .phone-bug-thumb,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-thumb,
+html[data-skin="final-mock"] .phone-bug-swatch,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-swatch,
+html[data-skin="final-mock"] .phone-bug-thumb-x,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-thumb-x {
+  border-radius: 0;
+}
+html[data-skin="final-mock"] .phone-bug-textarea,
 html[data-skin="final-mock"] .phone-bug-thumb {
   background: var(--bg);
-  border-color: var(--line);
-  border-radius: 0;
+  border: 1px solid var(--line);
   font-family: var(--mono);
 }
-html[data-skin="final-mock"] .phone-bug-btn {
+html[data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn,
+html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn {
   background: var(--panel-hi);
   color: var(--text);
   border: 1px solid var(--line);
+  border-style: solid;
   border-radius: 0;
   font-family: var(--mono);
+  font-weight: 600;
+  box-shadow: none;
 }
-html[data-skin="final-mock"] .phone-bug-btn.phone-bug-primary {
+html[data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn.phone-bug-primary,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn.phone-bug-primary,
+html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn.phone-bug-primary,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn.phone-bug-primary {
   background: var(--cyan-fill, var(--cyan));
   color: var(--on-cyan-fill, var(--mock-ink));
-  border-color: var(--cyan-fill, var(--cyan));
+  border-color: var(--line);
+  font-weight: 700;
 }
-html[data-skin="final-mock"] .phone-bug-btn:disabled {
-  opacity: 0.45;
+html[data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn:disabled,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn:disabled,
+html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:disabled,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:disabled {
+  background: var(--panel);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-style: solid;
+  opacity: 0.55;
 }
-html[data-skin="final-mock"] .phone-bug-btn:focus-visible,
+html[data-skin="final-mock"] .phone-bug-sheet .btn.phone-bug-btn:focus-visible,
+html[data-skin="final-mock"] .phone-bug-draw .btn.phone-bug-btn:focus-visible,
 html[data-skin="final-mock"] .phone-bug-thumb:focus-visible,
 html[data-skin="final-mock"] .phone-bug-thumb-rm:focus-visible,
 html[data-skin="final-mock"] .phone-bug-textarea:focus-visible {

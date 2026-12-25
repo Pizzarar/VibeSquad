@@ -533,7 +533,7 @@ export function PhoneBugSheet({
                     aria-label={`Remove picture ${idx + 1}`}
                     onClick={() => removeShot(s.id)}
                   >
-                    ×
+                    <span className="phone-bug-thumb-x" aria-hidden="true">×</span>
                   </button>
                 </div>
               ))}

@@ -749,7 +749,16 @@ export async function capturePageScreenshot(opts: {
       const isReplaced = el.tagName === "IMG" || el.tagName === "CANVAS" || el.tagName === "SVG" || el.tagName === "svg";
       const clipsChildren = cs.overflowX === "hidden" || cs.overflowX === "auto" || cs.overflowX === "scroll" || cs.overflowX === "clip"
         || cs.overflowY === "hidden" || cs.overflowY === "auto" || cs.overflowY === "scroll" || cs.overflowY === "clip";
-      const childClip = clipsChildren && hasBox ? intersectClip(clip, { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }) : clip;
+      const padClipL = cs.textOverflow === "ellipsis" ? parseFloat(cs.paddingLeft) || 0 : 0;
+      const padClipR = cs.textOverflow === "ellipsis" ? parseFloat(cs.paddingRight) || 0 : 0;
+      const childClip = clipsChildren && hasBox
+        ? intersectClip(clip, {
+          left: rect.left + padClipL,
+          top: rect.top,
+          right: Math.max(rect.left + padClipL, rect.right - padClipR),
+          bottom: rect.bottom,
+        })
+        : clip;
 
       if (visible && hasBox && boxClip) {
         ctx.save();
