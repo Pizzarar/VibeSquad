@@ -300,12 +300,12 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const savedShell = useSyncExternalStore(subscribeShell, readShell, () => "v2" as const);
   const shellV2 = vibe === "boring" && savedShell === "v2";
   const [utilityTab, setUtilityTab] = useState<"Home" | "Try" | null>(() => initialPhoneLocation(shellV2).utility);
-  const [pendingTryKey, setPendingTryKey] = useState<string | null>(null);
+  const [pendingTryItem, setPendingTryItem] = useState<{ projectId: string; key: string } | null>(null);
   const attention = useCockpitAttention(views, shellV2, folders);
   const decideScope = useDecisionScope(views, folders, null);
   const pick = useCallback((s: PhoneSurface) => {
     setUtilityTab(null);
-    setPendingTryKey(null);
+    setPendingTryItem(null);
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
@@ -813,7 +813,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       setWorkerFromDecide(false);
       setFinishedWorkerNote(null);
       setBoringShownAgent(null);
-      setPendingTryKey(null);
+      setPendingTryItem(null);
       setUtilityTab(next);
       writeSavedPhoneTab(next);
       setMenu(false);
@@ -1191,8 +1191,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               key={view?.team.id}
               project={view?.team.id}
               projectView={view}
-              initialItemKey={pendingTryKey}
-              onConsumeInitialItem={() => setPendingTryKey(null)}
+              initialItemKey={pendingTryItem && view?.team.id && pendingTryItem.projectId.toLowerCase() === view.team.id.toLowerCase() ? pendingTryItem.key : null}
+              initialItemProject={pendingTryItem?.projectId ?? null}
+              onConsumeInitialItem={(consumedProject, consumedKey) => {
+                setPendingTryItem(cur => (
+                  cur && cur.projectId.toLowerCase() === consumedProject.toLowerCase() && cur.key === consumedKey
+                    ? null
+                    : cur
+                ));
+              }}
             />
           )}
           {shellV2 && activeTab === "Home" && (
@@ -1210,7 +1217,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               onOpenNeeds={projectId => { if (projectId) onSquad(projectId); pick("decide"); }}
               onOpenTryItem={(projectId, itemKey) => {
                 onSquad(projectId);
-                setPendingTryKey(itemKey);
+                setPendingTryItem({ projectId, key: itemKey });
                 setWorkerAgentId(null);
                 setWorkerFromDecide(false);
                 setFinishedWorkerNote(null);
@@ -1221,7 +1228,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 setSquadMenu(false);
               }}
               onOpenTryTab={() => {
-                setPendingTryKey(null);
+                setPendingTryItem(null);
                 setWorkerAgentId(null);
                 setWorkerFromDecide(false);
                 setFinishedWorkerNote(null);

@@ -106,6 +106,28 @@ async function openCockpit(page) {
   await page.getByRole("button", { name: /^VibeSquad, / }).first().click();
   await page.locator('[data-testid="shell-v2-cockpit-grid"]').waitFor({ timeout: 8000 });
 }
+async function dockClearHome(page, label) {
+  const m = await page.evaluate(() => {
+    const box = e => { if (!e || !e.getClientRects().length) return null; const r = e.getBoundingClientRect(); return r.width && r.height ? r.toJSON() : null; };
+    const dock = document.querySelector('[data-testid="answer-notice-dock"]');
+    const obstacles = [...document.querySelectorAll('.phone-home-card, .phone-home-kpi, nav.shell-v2-phone-tabs')]
+      .filter(e => !dock?.contains(e)).map(e => ({ what: e.tagName + "." + e.className, box: box(e) })).filter(o => o.box);
+    const cs = dock ? getComputedStyle(dock) : null;
+    const first = dock?.querySelector("li");
+    return { dock: box(dock), first: box(first), close: box(first?.querySelector("button")), obstacles, vw: innerWidth, vh: innerHeight,
+      position: cs?.position, cards: obstacles.filter(o => o.what.includes("phone-home-card")).length };
+  });
+  assert.ok(m.dock, `${label}: the dock is shown`);
+  assert.ok(m.position !== "fixed" && m.position !== "absolute" && m.position !== "sticky", `${label}: the dock is in the page flow (position ${m.position})`);
+  const d = m.dock;
+  for (const o of m.obstacles) {
+    const hit = d.left < o.box.right && o.box.left < d.right && d.top < o.box.bottom && o.box.top < d.bottom;
+    assert.ok(!hit, `${label}: the dock covers ${o.what} ${JSON.stringify(o.box)} (dock ${JSON.stringify(d)})`);
+  }
+  assert.ok(d.left >= 0 && d.right <= m.vw && d.top >= 0 && d.bottom <= m.vh, `${label}: the dock leaves the screen ${JSON.stringify(d)}`);
+  assert.ok(m.first && m.close, `${label}: the first notice and its Close are shown`);
+  return m;
+}
 async function shots(page, name, { dock = false } = {}) {
   for (const width of [320, 1440, 1920]) {
     await page.setViewportSize({ width, height: 900 });
@@ -114,7 +136,18 @@ async function shots(page, name, { dock = false } = {}) {
     const shown = page.locator('[data-testid="answer-notices"] > li');
     await shown.first().waitFor({ timeout: 5000 });
     assert.ok(await shown.first().isVisible(), `${name} @${width}: the notice is on screen`);
-    if (dock) { await page.waitForTimeout(150); await dockClear(page, `${name} @${width}`); }
+    if (dock) {
+      await page.waitForTimeout(150);
+      if (width === 320 && await page.locator("nav.shell-v2-phone-tabs").count()) {
+        await page.locator("#shell-v2-phone-tab-home").waitFor();
+        await page.getByTestId("phone-home").waitFor();
+        await dockClearHome(page, `${name} Home @320`);
+        await page.locator("#shell-v2-phone-tab-chat").click();
+        await page.locator("footer.composer").first().waitFor({ timeout: 5000 });
+        await page.waitForTimeout(100);
+      }
+      await dockClear(page, `${name} @${width}`);
+    }
     for (const theme of ["light", "dark"]) {
       await page.evaluate(th => { document.documentElement.dataset.theme = th; }, theme);
       await page.waitForTimeout(50);

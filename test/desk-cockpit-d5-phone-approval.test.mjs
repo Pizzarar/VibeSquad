@@ -65,12 +65,13 @@ test("320px Android Shell v2 approval slides, survives tab switches, undoes and 
     assert.ok(await cockpit.locator(".phone-bar").evaluate(el => parseFloat(getComputedStyle(el).paddingTop) >= 36));
     // proposals/find returns 503 above while proposalsUnavailable=true, so Needs you shows the unknown marker "—".
     const tabLabels = (await tabs.getByRole("tab").allTextContents()).map(label => label.replace(/\s*\d+$/, ""));
-    assert.deepEqual(tabLabels, ["Chat", "Try", "Needs you—", "Projects"]);
+    assert.deepEqual(tabLabels, ["Home", "Chat", "Try", "Needs you—"]);
     assert.equal(await tabs.evaluate(el => el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth), true);
     await pick("Try");
-    await page.getByRole("link", { name: "Test preview" }).waitFor();
-    await pick("Projects");
-    await page.getByText("Open now", { exact: true }).waitFor();
+    await page.getByTestId("phone-try-card").getByText("Test preview").waitFor();
+    await pick("Home");
+    await page.getByTestId("phone-home").waitFor();
+    await page.getByText("Open chat", { exact: true }).waitFor();
     await pick("Chat");
     assert.equal(await page.getByRole("tablist", { name: "Chats" }).count(), 0);
     await page.locator('.phone-cockpit[data-surface="overlord"]').waitFor();

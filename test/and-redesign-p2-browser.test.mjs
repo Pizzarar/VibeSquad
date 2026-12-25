@@ -1,7 +1,12 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const SHOTS = process.env.P2_SHOTS || "";
+if (SHOTS) mkdirSync(SHOTS, { recursive: true });
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -498,6 +503,258 @@ test("P2 empty, failed, and partly failed states on Home and Try read plainly", 
       digest: makeReturnDigest(baseUrl, { fault: { kind: "registry-fault", code: "COLLISION", collisions: ["alpha"], title: "One project registry conflict", text: "Check registry" } }),
     });
     await p.page.getByRole("alert").filter({ hasText: "One project registry conflict" }).waitFor();
+    assert.equal(await p.page.getByTestId("phone-home-kpi-try").locator(".phone-home-kpi-num").innerText(), "3+");
+    assert.match(await p.page.getByTestId("phone-home-kpi-try").locator(".phone-home-kpi-label").innerText(), /partial/i);
     await p.page.close();
+
+    // Partly failed (project missing playable array, 0 loaded) -> shows "—" not "0"
+    const pm = await openPhone(openPage, baseUrl, {
+      digest: {
+        since: new Date(Date.now() - 86_400_000).toISOString(),
+        generatedAt: new Date().toISOString(),
+        studioBudget: null,
+        registryFault: null,
+        projects: [
+          { projectId: "alpha", name: "Alpha Game", playable: null, changes: [], decisions: { openCount: 0, recentCount: 0 }, status: { posture: "push", asleep: false, held: false, blockedCount: 0, running: true, budgetTracked: false, budget: "untracked", stoppedAtBudget: null } },
+        ],
+      },
+    });
+    await pm.page.getByRole("alert").filter({ hasText: "Some project results are unavailable." }).waitFor();
+    assert.equal(await pm.page.getByTestId("phone-home-kpi-try").locator(".phone-home-kpi-num").innerText(), "—");
+    assert.equal(await pm.page.getByText("Nothing ready to try yet.").count(), 0);
+    await pm.page.close();
+  });
+});
+
+test("P2 fix 1: non-build kept state persists across Try remount and appears on Home without double-sending", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const sends = [];
+    const { page } = await openPhone(openPage, baseUrl, {
+      onAgentInput: async r => {
+        sends.push(r.request().postDataJSON());
+        return r.fulfill({ json: { ok: true } });
+      },
+    });
+
+    await page.getByTestId("phone-home-try").getByText("Menu redesign preview").waitFor();
+    assert.equal(await page.getByTestId("phone-home-kpi-try").locator(".phone-home-kpi-num").innerText(), "3");
+
+    // Go to Try and mark the non-build playtest item good
+    await page.locator("#shell-v2-phone-tab-try").tap();
+    const playtestCard = page.getByTestId("phone-try-card").filter({ hasText: "Menu redesign preview" });
+    await playtestCard.waitFor();
+    await playtestCard.getByRole("button", { name: "It's good" }).tap();
+    await playtestCard.getByRole("button", { name: "Yes, it's good" }).tap();
+    await playtestCard.getByTestId("phone-try-kept").waitFor();
+    assert.equal(sends.length, 1);
+
+    // Go to Home: Home must show Kept pill and decrement "not kept yet" count to 2
+    await page.locator("#shell-v2-phone-tab-home").tap();
+    const homeRow = page.getByTestId("phone-home-try").locator(".phone-home-try-card").filter({ hasText: "Menu redesign preview" });
+    await homeRow.waitFor();
+    await homeRow.getByText("Kept", { exact: true }).waitFor();
+    assert.equal(await page.getByTestId("phone-home-kpi-try").locator(".phone-home-kpi-num").innerText(), "2");
+
+    // Return to Try (remounted): Kept persists and "It's good" button is gone so it cannot be sent twice
+    await page.locator("#shell-v2-phone-tab-try").tap();
+    const cardAgain = page.getByTestId("phone-try-card").filter({ hasText: "Menu redesign preview" });
+    await cardAgain.getByTestId("phone-try-kept").waitFor();
+    assert.equal(await cardAgain.getByRole("button", { name: "It's good" }).count(), 0);
+    assert.equal(sends.length, 1);
+  });
+});
+
+test("P2 fix 2: failed Refresh keeps last cards with plain error and Retry, never Failed to fetch", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    let failDigest = false;
+    const { page } = await openPhone(openPage, baseUrl, {
+      digest: r => failDigest
+        ? r.abort("failed")
+        : r.fulfill({ json: makeReturnDigest(baseUrl) }),
+      onAgentInput: r => r.abort("failed"),
+    });
+
+    await page.locator("#shell-v2-phone-tab-try").tap();
+    const firstCard = page.getByTestId("phone-try-card").first();
+    await firstCard.waitFor();
+
+    // Refresh fails with network abort -> keeps cards and shows plain-words error with Retry
+    failDigest = true;
+    await page.getByRole("button", { name: "Refresh" }).tap();
+    const alert = page.getByTestId("phone-try").getByRole("alert").filter({ hasText: /Could not refresh playable results/i });
+    await alert.waitFor();
+    assert.doesNotMatch(await page.getByTestId("phone-try").innerText(), /failed to fetch/i);
+    assert.equal(await page.getByTestId("phone-try-card").count(), 2, "last cards stay visible on failed Refresh");
+
+    // Retry succeeds -> alert clears
+    failDigest = false;
+    await alert.getByRole("button", { name: "Retry" }).tap();
+    await alert.waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("phone-try-card").count(), 2);
+
+    // Network abort on "It's good" for non-build item never prints "Failed to fetch"
+    const playtestCard = page.getByTestId("phone-try-card").filter({ hasText: "Menu redesign preview" });
+    await playtestCard.getByRole("button", { name: "It's good" }).tap();
+    await playtestCard.getByRole("button", { name: "Yes, it's good" }).tap();
+    const errText = await playtestCard.getByRole("alert").innerText();
+    assert.doesNotMatch(errText, /failed to fetch/i);
+    assert.match(errText, /couldn't save/i);
+  });
+});
+
+test("P2 fix 3: system Back closes viewer without leaving page, Back button leaves no stray history entry", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPhone(openPage, baseUrl, { path: "/?team=alpha" });
+    // Navigate to a known prior loopback page so we can verify no stray history entry remains
+    await page.evaluate(url => {
+      history.replaceState({ sentinel: "prior" }, "", `${url}/__fixture/preview.html`);
+      history.pushState({ sentinel: "app" }, "", `${url}/?team=alpha`);
+    }, baseUrl);
+    await page.reload();
+    await page.getByTestId("phone-home").waitFor();
+
+    // Open viewer via Try tab
+    await page.locator("#shell-v2-phone-tab-try").tap();
+    const card = page.getByTestId("phone-try-card").first();
+    await card.waitFor();
+    const lenBefore = await page.evaluate(() => history.length);
+    await card.getByRole("button", { name: /Try HUD layout pass/ }).tap();
+    const viewer = page.getByTestId("phone-try-viewer");
+    await viewer.waitFor();
+    assert.equal(await page.evaluate(() => history.length), lenBefore + 1);
+
+    // 1) System Back closes the viewer instead of leaving the page
+    await page.goBack();
+    await viewer.waitFor({ state: "detached" });
+    await page.getByTestId("phone-try").waitFor();
+    assert.match(page.url(), /\?team=alpha/);
+
+    // 2) Reopen viewer, then close by its button -> no stray entry left
+    await card.getByRole("button", { name: /Try HUD layout pass/ }).tap();
+    await viewer.waitFor();
+    await viewer.getByRole("button", { name: "Back to Try" }).tap();
+    await viewer.waitFor({ state: "detached" });
+    await page.getByTestId("phone-try").waitFor();
+    assert.equal(await page.evaluate(() => Boolean(history.state?.phoneTryViewer)), false);
+
+    // Next system Back must leave /?team=alpha straight back to the prior entry
+    await page.goBack();
+    await page.waitForFunction(() => location.pathname === "/__fixture/preview.html");
+  });
+});
+
+test("P2 fix 5: unsafe link schemes are never opened; single-slash paths open sandboxed without allow-same-origin", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const now = new Date().toISOString();
+    const digest = {
+      since: new Date(Date.now() - 86_400_000).toISOString(),
+      generatedAt: now,
+      studioBudget: null,
+      registryFault: null,
+      projects: [{
+        projectId: "alpha",
+        name: "Alpha Game",
+        playable: [
+          { kind: "playtest", label: "JS exploit", href: "javascript:alert(1)" },
+          { kind: "playtest", label: "Data exploit", href: "data:text/html,<script>alert(1)</script>" },
+          { kind: "playtest", label: "Protocol relative", href: "//evil.example/frame" },
+          { kind: "playtest", label: "Backslash relative", href: "/\\evil.example/frame" },
+          { kind: "storybook", label: "Safe local path", href: "/__fixture/preview.html" },
+        ],
+        changes: [],
+        decisions: { openCount: 0, recentCount: 0 },
+        status: { posture: "push", asleep: false, held: false, blockedCount: 0, running: true, budgetTracked: false, budget: "untracked", stoppedAtBudget: null },
+      }],
+    };
+    const { page } = await openPhone(openPage, baseUrl, { digest });
+    // Home omits unsafe items; only Safe local path counts
+    await page.getByTestId("phone-home-try").getByText("Safe local path").waitFor();
+    assert.equal(await page.getByTestId("phone-home-kpi-try").locator(".phone-home-kpi-num").innerText(), "1");
+    assert.equal(await page.getByTestId("phone-home-try").getByText("JS exploit").count(), 0);
+
+    // Try tab shows no "Try it" button and no clickable unsafe links
+    await page.locator("#shell-v2-phone-tab-try").tap();
+    await page.getByTestId("phone-try").waitFor();
+    const badCard = page.getByTestId("phone-try-card").filter({ hasText: "JS exploit" });
+    await badCard.getByText("Unsupported link").waitFor();
+    assert.equal(await badCard.getByRole("button", { name: /Try/ }).count(), 0);
+    assert.equal(await page.locator('a[href^="javascript:"], a[href^="data:"], a[href^="//"], iframe[src^="javascript:"], iframe[src^="data:"], iframe[src^="//"]').count(), 0);
+
+    // Safe single-slash path opens in sandboxed iframe WITHOUT allow-same-origin
+    await page.getByTestId("phone-try-card").filter({ hasText: "Safe local path" }).getByRole("button", { name: /Try Safe local path/ }).tap();
+    const viewer = page.getByTestId("phone-try-viewer");
+    await viewer.waitFor();
+    const iframe = viewer.locator("iframe");
+    await iframe.waitFor();
+    assert.equal(await iframe.getAttribute("src"), "/__fixture/preview.html");
+    const sandbox = await iframe.getAttribute("sandbox");
+    assert.ok(sandbox && !sandbox.includes("allow-same-origin"), `sandbox must not include allow-same-origin, got: ${sandbox}`);
+    assert.equal(await viewer.locator("a").getAttribute("href"), "/__fixture/preview.html");
+  });
+});
+
+test("P2 fix 6 & 7: cross-project Home launch opens target project viewer and 360x640 viewer header stays compact", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPhone(openPage, baseUrl, {
+      path: "/?team=alpha",
+      viewport: { width: 360, height: 640 },
+      digest: async r => {
+        const u = new URL(r.request().url());
+        if (u.searchParams.get("project") === "beta") {
+          await new Promise(res => setTimeout(res, 150));
+        }
+        return r.fulfill({ json: makeReturnDigest(baseUrl) });
+      },
+    });
+    await page.getByTestId("phone-home").waitFor();
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, "home-360x640.png") });
+
+    // Launch Beta Tool item while currently on Alpha Game
+    await page.getByRole("button", { name: "Try Search bar polish in Beta Tool" }).tap();
+    const viewer = page.getByTestId("phone-try-viewer");
+    await viewer.waitFor();
+    assert.match(await page.getByTestId("phone-squad-pill").innerText(), /Beta Tool/);
+    assert.match(await viewer.locator(".phone-try-viewer-title").innerText(), /Search bar polish/);
+
+    // Compact header at 360x640: iframe stage gets majority of body height, zero overflow, >= 44px buttons
+    const metrics = await page.evaluate(() => {
+      const vw = innerWidth;
+      const bar = document.querySelector(".phone-try-viewer-bar").getBoundingClientRect();
+      const stage = document.querySelector(".phone-try-stage").getBoundingClientRect();
+      const back = document.querySelector(".phone-try-viewer-back").getBoundingClientRect();
+      const ext = document.querySelector(".phone-try-viewer-ext").getBoundingClientRect();
+      return {
+        overflow: document.documentElement.scrollWidth - vw,
+        barH: bar.height,
+        stageH: stage.height,
+        backW: back.width,
+        backH: back.height,
+        extW: ext.width,
+        extH: ext.height,
+      };
+    });
+    assert.equal(metrics.overflow, 0);
+    assert.ok(metrics.backW >= 44 && metrics.backH >= 44, JSON.stringify(metrics));
+    assert.ok(metrics.extW >= 44 && metrics.extH >= 44, JSON.stringify(metrics));
+    assert.ok(metrics.barH <= 56, `compact viewer header expected <= 56px, got ${metrics.barH}`);
+    assert.ok(metrics.stageH >= 320, `framed page should get generous room at 360x640, got ${metrics.stageH}px`);
+    if (SHOTS) {
+      await page.screenshot({ path: join(SHOTS, "viewer-360x640.png") });
+      await viewer.getByRole("button", { name: "Back to Try" }).tap();
+      await page.getByTestId("phone-try").waitFor();
+      await page.screenshot({ path: join(SHOTS, "try-360x640.png") });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: join(SHOTS, "try-390x844.png") });
+      await page.locator("#shell-v2-phone-tab-home").tap();
+      await page.getByTestId("phone-home").waitFor();
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: join(SHOTS, "home-390x844.png") });
+      await page.locator("#shell-v2-phone-tab-try").tap();
+      await page.getByTestId("phone-try-card").first().getByRole("button", { name: /Try/ }).tap();
+      await page.getByTestId("phone-try-viewer").waitFor();
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: join(SHOTS, "viewer-390x844.png") });
+    }
   });
 });
