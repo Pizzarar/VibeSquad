@@ -16,6 +16,7 @@ import {
   defaultSelectedPartId,
   donutUsesListLabels,
   formatEasternClockWithSeconds,
+  formatEasternTime,
   formatPartsCount,
   lastChangeDisplay,
   missingPiecesText,
@@ -144,6 +145,45 @@ function PieceSquares({ part }: { part: PromisePart }) {
   );
 }
 
+function useScrollMore(ref: RefObject<HTMLElement | null>, depKey: string): boolean {
+  const [more, setMore] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) {
+      setMore(false);
+      return;
+    }
+    const update = () => {
+      const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setMore(remaining > 4);
+    };
+    update();
+    const raf = requestAnimationFrame(update);
+    el.addEventListener("scroll", update, { passive: true });
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(update) : null;
+    ro?.observe(el);
+    for (const child of Array.from(el.children)) ro?.observe(child);
+    window.addEventListener("resize", update);
+    return () => {
+      cancelAnimationFrame(raf);
+      el.removeEventListener("scroll", update);
+      ro?.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [ref, depKey]);
+  return more;
+}
+
+function ScrollCue({ testId }: { testId: string }) {
+  return (
+    <div className="pv-scroll-cue" data-testid={testId} aria-hidden="true">
+      <div className="pv-scroll-cue-inner">
+        <span className="pv-scroll-cue-label">More below ↓</span>
+      </div>
+    </div>
+  );
+}
+
 export function PromisePartDetail({
   part,
   light,
@@ -172,6 +212,7 @@ export function PromisePartDetail({
       data-ready={part.ready || undefined}
       data-working={working || undefined}
       data-working-unknown={workingUnavailable || undefined}
+      data-closable={Boolean(onClose) || undefined}
       data-testid="pv-detail"
     >
       {onClose && (
@@ -186,9 +227,6 @@ export function PromisePartDetail({
           ×
         </button>
       )}
-      <div className="pv-detail-media" data-ready={part.ready || undefined}>
-        <PartThumbnail part={part} size="lg" light={light} workingUnavailable={workingUnavailable} />
-      </div>
       <h3 className="mock-px pv-detail-title" id={headingId}>
         {part.title}
       </h3>
@@ -260,6 +298,9 @@ export function PromisePartDetail({
       ) : (
         <p className="pv-detail-empty">No pieces listed yet.</p>
       )}
+      <div className="pv-detail-media" data-ready={part.ready || undefined}>
+        <PartThumbnail part={part} size="lg" light={light} workingUnavailable={workingUnavailable} />
+      </div>
     </div>
   );
 }
@@ -457,6 +498,12 @@ export function PromiseMapView({
   const groups = useMemo(() => promiseGroupsWithParts(promise), [promise]);
   const { ready, total } = countReadyParts(promise.parts);
   const selectedPart = detailOpen && selectedPartId ? promise.parts.find((p) => p.id === selectedPartId) ?? null : null;
+  const drawerScrollMore = useScrollMore(
+    drawerRef,
+    selectedPart
+      ? `${selectedPart.id}:${selectedPart.pieces.length}:${selectedPart.working.length}:${selectedPart.lastChange?.commit ?? ""}:${workingUnavailable}`
+      : "closed",
+  );
 
   const restoreFocus = () => {
     const id = lastTriggerRef.current;
@@ -738,6 +785,7 @@ export function PromiseMapView({
               headingId="pv-map-detail-heading"
               closeButtonRef={closeBtnRef}
             />
+            {drawerScrollMore && <ScrollCue testId="pv-map-drawer-more" />}
           </aside>
         </>
       )}
@@ -787,6 +835,10 @@ export function PromiseDonutView({
     (selectedPartId ? promise.parts.find((p) => p.id === selectedPartId) : null) ??
     promise.parts[0] ??
     null;
+  const donutDetailScrollMore = useScrollMore(
+    detailRef,
+    `${selectedPart?.id ?? ""}:${selectedPart?.pieces.length ?? 0}:${selectedPart?.working.length ?? 0}:${selectedPart?.lastChange?.commit ?? ""}:${openParts.length}:${workingUnavailable}`,
+  );
 
   const spriteSize = promise.parts.length > 24 ? 22 : 40;
 
@@ -999,6 +1051,7 @@ export function PromiseDonutView({
               </ul>
             </section>
           )}
+          {donutDetailScrollMore && <ScrollCue testId="pv-donut-detail-more" />}
         </aside>
       </div>
     </div>
@@ -1080,7 +1133,8 @@ export function TimelinePromiseView({
   const countLabel = promises.length
     ? `${promises.length} ${promises.length === 1 ? "promise" : "promises"}`
     : "";
-  const updatedLabel = formatEasternClockWithSeconds(updatedAtMs);
+  const updatedLabel = formatEasternTime(updatedAtMs);
+  const updatedFullLabel = formatEasternClockWithSeconds(updatedAtMs);
   const ownsMapEscape = Boolean(activePromise) && mode === "map" && mapDetailOpen;
 
   return (
@@ -1117,6 +1171,7 @@ export function TimelinePromiseView({
               className="pv-updated-at"
               data-stale={(Boolean(error) && Boolean(activePromise)) || undefined}
               data-testid="pv-updated-at"
+              title={updatedFullLabel ? `Updated ${updatedFullLabel}` : undefined}
             >
               Updated {updatedLabel}{error && activePromise ? " · stale" : ""}
             </span>
@@ -1134,17 +1189,6 @@ export function TimelinePromiseView({
         <div className="pv-state-box pv-state-error" role="alert" data-testid="pv-error">
           <p>{error}</p>
           <button type="button" className="pv-retry-btn" onClick={onRetry}>
-            Retry
-          </button>
-        </div>
-      )}
-
-      {error && activePromise && (
-        <div className="tl-notice pv-refresh-notice" role="alert" data-testid="pv-refresh-error">
-          <span>
-            Could not load fresh data — showing older data{updatedLabel ? ` from ${updatedLabel}` : ""}.
-          </span>
-          <button type="button" onClick={onRetry}>
             Retry
           </button>
         </div>
@@ -1184,6 +1228,16 @@ export function TimelinePromiseView({
                 selectedPartId={selectedPartId}
                 onSelectPart={(id) => setSelectedPartId(id)}
               />
+            )}
+            {error && (
+              <div className="tl-notice pv-refresh-notice" role="alert" data-testid="pv-refresh-error">
+                <span title={updatedFullLabel ? `Last loaded ${updatedFullLabel}` : undefined}>
+                  Could not load fresh data — showing older data{updatedLabel ? ` from ${updatedLabel}` : ""}.
+                </span>
+                <button type="button" onClick={onRetry}>
+                  Retry
+                </button>
+              </div>
             )}
           </div>
           <OtherPromisesBar promises={others} onPick={handlePickPromise} />

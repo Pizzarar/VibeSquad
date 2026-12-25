@@ -393,8 +393,9 @@ test("Eastern time, change title stripping, and piece evidence wording helpers",
   assert.equal(pieceEvidenceLabel({ done: false, evidence: { kind: "manual", at: "2026-12-25T13:05:00Z" } }, nowMs), null);
   assert.equal(pieceEvidenceLabel({ done: true, evidence: { kind: "merge", commit: "abc", at: "2026-12-25T13:05:00Z" } }, nowMs), "Finished 8:05 AM ET");
   assert.equal(pieceEvidenceLabel({ done: true, evidence: { kind: "manual", at: "2026-12-25T13:05:00Z" } }, nowMs), "Marked done by hand 8:05 AM ET");
-  assert.equal(pieceEvidenceLabel({ done: true }, nowMs), "Marked done by hand");
-  assert.equal(pieceEvidenceLabel({ done: true, evidence: { kind: "merge", at: "bad-date" } }, nowMs), "Marked done by hand");
+  assert.equal(pieceEvidenceLabel({ done: true, evidence: { kind: "manual", at: "bad-date" } }, nowMs), "Marked done by hand");
+  assert.equal(pieceEvidenceLabel({ done: true }, nowMs), "Marked done, no record of when");
+  assert.equal(pieceEvidenceLabel({ done: true, evidence: { kind: "merge", at: "bad-date" } }, nowMs), "Marked done, no record of when");
 
   assert.match(partAccessibleLabel(sampleParts()[0], true), /could not load who is working/i);
 });

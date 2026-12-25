@@ -728,3 +728,79 @@ test("handleTimelinePromises resolves requested team repo when rootDir is not a 
   assert.equal(bodyFail.workingUnavailable, true);
   assert.equal(bodyFail.promises[0].parts[0].lastChange.commit, shaA);
 });
+
+test("re-import preserves manual reopen evidence (in-place and moved) against older merge trailers, and drops opposite-state evidence", async (t) => {
+  const home = makeHome(t);
+  const repo = makeGitRepo(t);
+  const cache = createTimelinePromisesGitCache();
+
+  // 1. Import promise with two open pieces (a2 in alpha, b1 in beta).
+  importTimelinePromise("vibesquad", makePromise(), { homeDir: home });
+
+  // 2. Older merges tick demo/alpha/a2 and demo/beta/b1 via Promise-Piece trailers.
+  mergeBranchCommit(repo, {
+    branch: "feat-old-merge-a2",
+    files: { "src/alpha.ts": "export const a = 10;\n" },
+    message: "Merge feat-old-merge-a2: finish a2\n\nPromise-Piece: demo/alpha/a2\nPromise-Piece: demo/beta/b1\nPromise-Piece: demo/gamma/b1",
+    isoDate: "2026-12-22T10:00:00Z",
+  });
+
+  let [demo] = await listTimelinePromisesWithGit("vibesquad", { homeDir: home, repoDir: repo, gitCache: cache });
+  assert.equal(demo.parts.find((p) => p.id === "alpha").pieces.find((pc) => pc.id === "a2").done, true);
+  assert.equal(demo.parts.find((p) => p.id === "beta").pieces.find((pc) => pc.id === "b1").done, true);
+
+  // 3. Reopen both pieces by hand after the merge timestamp.
+  const reopenAt = "2026-12-22T12:00:00.000Z";
+  setTimelinePromisePiece("vibesquad", "demo", "alpha", "a2", false, { homeDir: home, now: () => reopenAt });
+  setTimelinePromisePiece("vibesquad", "demo", "beta", "b1", false, { homeDir: home, now: () => reopenAt });
+  // Also reopen a1 by hand so we can test incoming done:true flipping it without carrying stale done:false evidence.
+  setTimelinePromisePiece("vibesquad", "demo", "alpha", "a1", false, { homeDir: home, now: () => reopenAt });
+
+  // 4. Re-import:
+  //    - a2 stays in alpha with done:false (no incoming evidence) -> keeps manual reopen evidence, stays open!
+  //    - b1 moves from beta -> gamma with done:false (no incoming evidence) -> keeps manual reopen evidence, stays open!
+  //    - a1 stays in alpha with done:true (no incoming evidence) -> import flipped done, must NOT attach done:false manual evidence!
+  const reimport = makePromise();
+  reimport.parts[0].pieces = [
+    { id: "a1", text: "Flipped done by import", done: true },
+    { id: "a2", text: "Open piece", done: false },
+  ];
+  reimport.parts[1].pieces = [];
+  reimport.parts[2].pieces = [
+    { id: "c1", text: "Gamma unlinked", done: false },
+    { id: "b1", text: "Beta open moved to gamma", done: false },
+  ];
+  const merged = importTimelinePromise("vibesquad", reimport, { homeDir: home });
+  assert.equal(merged.merged, true);
+
+  const storedA1 = merged.promise.parts.find((p) => p.id === "alpha").pieces.find((pc) => pc.id === "a1");
+  assert.equal(storedA1.done, true);
+  assert.equal("evidence" in storedA1, false, "import flipping done:false->true must not attach stale manual reopen evidence");
+
+  const storedA2 = merged.promise.parts.find((p) => p.id === "alpha").pieces.find((pc) => pc.id === "a2");
+  assert.equal(storedA2.done, false);
+  assert.deepEqual(storedA2.evidence, { kind: "manual", at: reopenAt });
+
+  const storedB1 = merged.promise.parts.find((p) => p.id === "gamma").pieces.find((pc) => pc.id === "b1");
+  assert.equal(storedB1.done, false);
+  assert.deepEqual(storedB1.evidence, { kind: "manual", at: reopenAt });
+
+  // 5. Read with git trailers present: both a2 and moved b1 MUST stay open despite the older merge trailers!
+  [demo] = await listTimelinePromisesWithGit("vibesquad", { homeDir: home, repoDir: repo, gitCache: cache });
+  const projA2 = demo.parts.find((p) => p.id === "alpha").pieces.find((pc) => pc.id === "a2");
+  const projB1 = demo.parts.find((p) => p.id === "gamma").pieces.find((pc) => pc.id === "b1");
+  assert.equal(projA2.done, false, "in-place reopened piece must stay open after re-import");
+  assert.deepEqual(projA2.evidence, { kind: "manual", at: reopenAt });
+  assert.equal(projB1.done, false, "moved reopened piece must stay open after re-import");
+  assert.deepEqual(projB1.evidence, { kind: "manual", at: reopenAt });
+
+  // 6. Done piece with manual evidence moved to another part with incoming done:false keeps done:true AND its evidence!
+  setTimelinePromisePiece("vibesquad", "demo", "gamma", "c1", true, { homeDir: home, now: () => "2026-12-23T09:00:00.000Z" });
+  const moveDone = makePromise();
+  moveDone.parts[0].pieces.push({ id: "c1", text: "Gamma done moved to alpha", done: false });
+  moveDone.parts[2].pieces = [{ id: "b1", text: "Beta open moved to gamma", done: false }];
+  const merged2 = importTimelinePromise("vibesquad", moveDone, { homeDir: home });
+  const storedC1 = merged2.promise.parts.find((p) => p.id === "alpha").pieces.find((pc) => pc.id === "c1");
+  assert.equal(storedC1.done, true);
+  assert.deepEqual(storedC1.evidence, { kind: "manual", at: "2026-12-23T09:00:00.000Z" });
+});

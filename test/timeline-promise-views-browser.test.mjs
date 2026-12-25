@@ -2324,7 +2324,9 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
       await page.getByTestId("pv-updated-at").waitFor({ state: "visible" });
       const firstUpdated = await page.getByTestId("pv-updated-at").innerText();
-      assert.match(firstUpdated, /^Updated \d{1,2}:\d{2}:\d{2} [AP]M ET$/);
+      const firstUpdatedTitle = await page.getByTestId("pv-updated-at").getAttribute("title");
+      assert.match(firstUpdated, /^Updated (?:[A-Z][a-z]{2} \d{1,2}, )?\d{1,2}:\d{2} [AP]M ET$/);
+      assert.match(firstUpdatedTitle ?? "", /^Updated \d{1,2}:\d{2}:\d{2} [AP]M ET$/);
 
       // Working sprite visible at a glance on Map for both working parts
       assert.equal(await page.getByTestId("pv-map-worker-timeline").count(), 1);
@@ -2347,12 +2349,32 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
 
       assert.match(await page.getByTestId("pv-piece-evidence-tl-merge").innerText(), /^Finished .*ET$/);
       assert.match(await page.getByTestId("pv-piece-evidence-tl-manual").innerText(), /^Marked done by hand .*ET$/);
-      assert.equal(await page.getByTestId("pv-piece-evidence-tl-legacy").innerText(), "Marked done by hand");
+      assert.equal(await page.getByTestId("pv-piece-evidence-tl-legacy").innerText(), "Marked done, no record of when");
 
-      // Scroll the drawer partway down (below working header, above bottom clamp) and keep focus on close button
+      // At 1440x900 working, last change, and pieces sit ABOVE the visible screenshot.
+      const order1440 = await page.evaluate(() => {
+        const w = document.querySelector("[data-testid='pv-detail-working']")?.getBoundingClientRect();
+        const lc = document.querySelector("[data-testid='pv-detail-last-change']")?.getBoundingClientRect();
+        const pl = document.querySelector(".pv-piece-list")?.getBoundingClientRect();
+        const media = document.querySelector(".pv-map-drawer .pv-detail-media")?.getBoundingClientRect();
+        return {
+          workingTop: w?.top ?? -1,
+          lcTop: lc?.top ?? -1,
+          piecesBottom: pl?.bottom ?? -1,
+          mediaTop: media?.top ?? -1,
+          mediaHeight: media?.height ?? 0,
+        };
+      });
+      assert.ok(order1440.mediaHeight > 40, `Expected screenshot visible at 1440x900, got height=${order1440.mediaHeight}`);
+      assert.ok(order1440.workingTop < order1440.lcTop, "working must sit above last change");
+      assert.ok(order1440.lcTop < order1440.piecesBottom, "last change must sit above pieces");
+      assert.ok(order1440.piecesBottom <= order1440.mediaTop + 1, `pieces (${order1440.piecesBottom}) must sit above screenshot (${order1440.mediaTop})`);
+
+      // Scroll the drawer partway down and keep focus on close button
       await drawer.evaluate((el) => { el.scrollTop = Math.min(180, Math.max(0, el.scrollHeight - el.clientHeight)); });
       const savedScrollTop = await drawer.evaluate((el) => el.scrollTop);
       assert.ok(savedScrollTop >= 120, `Expected scrollable drawer, got scrollTop=${savedScrollTop}`);
+      const beforeWorkingH = await page.getByTestId("pv-detail-working").evaluate((el) => el.getBoundingClientRect().height);
       await page.getByTestId("pv-detail-close").focus();
 
       // Trigger immediate refresh on visibilitychange after >1s so "Updated <time> ET" advances
@@ -2370,7 +2392,10 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       assert.ok(calls > prevCalls, "visibilitychange to visible must refresh right away");
 
       const secondUpdated = await page.getByTestId("pv-updated-at").innerText();
-      assert.notEqual(secondUpdated, firstUpdated, "Updated <time> ET must change on successful refresh");
+      const secondUpdatedTitle = await page.getByTestId("pv-updated-at").getAttribute("title");
+      assert.match(secondUpdated, /^Updated (?:[A-Z][a-z]{2} \d{1,2}, )?\d{1,2}:\d{2} [AP]M ET$/);
+      assert.match(secondUpdatedTitle ?? "", /^Updated \d{1,2}:\d{2}:\d{2} [AP]M ET$/);
+      assert.notEqual(secondUpdatedTitle, firstUpdatedTitle, "Updated hover time (with seconds) must change on successful refresh");
       assert.equal(await page.getByTestId("pv-map-worker-timeline").count(), 0);
       assert.match(await page.getByTestId("pv-detail-working-none").innerText(), /Nobody working right now/);
 
@@ -2382,7 +2407,14 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
         "focus must survive refresh",
       );
       const afterScrollTop = await drawer.evaluate((el) => el.scrollTop);
-      assert.equal(afterScrollTop, savedScrollTop, `scrollTop shifted across refresh (${savedScrollTop} -> ${afterScrollTop})`);
+      const afterWorkingH = await page.getByTestId("pv-detail-working-none").evaluate((el) => el.getBoundingClientRect().height);
+      const expectedShift = afterWorkingH - beforeWorkingH;
+      // Working sits above the scroll anchor now; browser scroll anchoring adjusts scrollTop by the height delta so visible text stays put.
+      assert.ok(afterScrollTop > 0, `scrollTop unexpectedly reset to ${afterScrollTop}`);
+      assert.ok(
+        Math.abs((afterScrollTop - savedScrollTop) - expectedShift) <= 4,
+        `scrollTop shifted unexpectedly across refresh (${savedScrollTop} -> ${afterScrollTop}, working delta ${expectedShift})`,
+      );
 
       // Verify "no overlapping requests": hold one request and trigger visibilitychange again
       holdNext = true;
@@ -2407,13 +2439,23 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       assert.match(await page.getByTestId("pv-detail-working-unavailable").innerText(), /Could not load who is working/);
       assert.equal(await page.getByTestId("pv-detail-working-none").count(), 0);
 
-      // Failed refresh shows stale banner while keeping older data visible
+      // Failed refresh shows stale banner while keeping older data visible and NOT shifting Map or drawer down
+      const beforeFailY = await page.evaluate(() => ({
+        mapPartY: document.querySelector("[data-testid='pv-map-part-timeline']")?.getBoundingClientRect().top ?? -1,
+        drawerY: document.querySelector("[data-testid='pv-map-drawer']")?.getBoundingClientRect().top ?? -1,
+      }));
       mode = "fail";
       await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
       await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 10_000 });
       assert.match(await page.getByTestId("pv-refresh-error").innerText(), /Could not load fresh data — showing older data/);
       assert.equal(await page.getByTestId("pv-updated-at").getAttribute("data-stale"), "true");
       assert.equal(await drawer.isVisible(), true);
+      const afterFailY = await page.evaluate(() => ({
+        mapPartY: document.querySelector("[data-testid='pv-map-part-timeline']")?.getBoundingClientRect().top ?? -1,
+        drawerY: document.querySelector("[data-testid='pv-map-drawer']")?.getBoundingClientRect().top ?? -1,
+      }));
+      assert.ok(Math.abs(afterFailY.mapPartY - beforeFailY.mapPartY) < 1, `failed refresh shifted Map part (${beforeFailY.mapPartY} -> ${afterFailY.mapPartY})`);
+      assert.ok(Math.abs(afterFailY.drawerY - beforeFailY.drawerY) < 1, `failed refresh shifted drawer (${beforeFailY.drawerY} -> ${afterFailY.drawerY})`);
 
       // Last change line is omitted when there is none
       mode = "no-last-change";
@@ -2454,6 +2496,127 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       assert.deepEqual(metrics.cutOff, [], `1280x620 working: clipped parts: ${metrics.cutOff.join(", ")}`);
       assert.deepEqual(metrics.overlaps, [], `1280x620 working: overlapping parts: ${metrics.overlaps.join(", ")}`);
       assert.deepEqual(metrics.smallFonts, [], `1280x620 working: fonts below 11px: ${metrics.smallFonts.join(", ")}`);
+      await context.close();
+    }
+
+    // 3. 1280x620 Map drawer & Donut (short-window layout, scroll cue, failed refresh no-shift, light & dark)
+    for (const scheme of ["dark", "light"]) {
+      let failRefresh = false;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: scheme },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) =>
+          failRefresh
+            ? r.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) })
+            : r.fulfill({ json: makeLivePromisesPayload({ working: true, extraPieces: 0 }) }),
+        ),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+      await page.getByTestId("pv-map-part-timeline").click();
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await waitForSettle(page);
+
+      const mapDrawerCheck = await page.evaluate(() => {
+        const d = document.querySelector("[data-testid='pv-map-drawer']").getBoundingClientRect();
+        const media = document.querySelector(".pv-map-drawer .pv-detail-media");
+        const mediaDisplay = media ? getComputedStyle(media).display : "none";
+        const w = document.querySelector("[data-testid='pv-detail-working']")?.getBoundingClientRect();
+        const lc = document.querySelector("[data-testid='pv-detail-last-change']")?.getBoundingClientRect();
+        const pl = document.querySelector(".pv-map-drawer .pv-piece-list")?.getBoundingClientRect();
+        const ev = document.querySelector("[data-testid='pv-piece-evidence-tl-legacy']")?.textContent?.trim();
+        return {
+          vh: innerHeight,
+          drawerTop: d.top,
+          drawerBottom: d.bottom,
+          mediaDisplay,
+          working: w ? { top: w.top, bottom: w.bottom } : null,
+          lc: lc ? { top: lc.top, bottom: lc.bottom } : null,
+          pieces: pl ? { top: pl.top, bottom: pl.bottom } : null,
+          ev,
+        };
+      });
+      assert.equal(mapDrawerCheck.mediaDisplay, "none", `1280x620 ${scheme}: drawer screenshot must hide on short windows`);
+      assert.equal(mapDrawerCheck.ev, "Marked done, no record of when");
+      assert.ok(mapDrawerCheck.working && mapDrawerCheck.working.top >= mapDrawerCheck.drawerTop && mapDrawerCheck.working.bottom <= mapDrawerCheck.drawerBottom, `1280x620 ${scheme}: working must be visible inside drawer`);
+      assert.ok(mapDrawerCheck.lc && mapDrawerCheck.lc.top >= mapDrawerCheck.drawerTop && mapDrawerCheck.lc.bottom <= mapDrawerCheck.drawerBottom, `1280x620 ${scheme}: last change must be visible inside drawer`);
+      assert.ok(mapDrawerCheck.pieces && mapDrawerCheck.pieces.top >= mapDrawerCheck.drawerTop && mapDrawerCheck.pieces.bottom <= mapDrawerCheck.drawerBottom, `1280x620 ${scheme}: piece list must be visible inside drawer`);
+      assert.ok(mapDrawerCheck.pieces.bottom <= mapDrawerCheck.vh, `1280x620 ${scheme}: piece list must be inside viewport`);
+
+      // Verify failed refresh does NOT move Map or drawer at 1280x620
+      const yBefore = await page.evaluate(() => ({
+        mapPartY: document.querySelector("[data-testid='pv-map-part-timeline']")?.getBoundingClientRect().top ?? -1,
+        drawerY: document.querySelector("[data-testid='pv-map-drawer']")?.getBoundingClientRect().top ?? -1,
+      }));
+      failRefresh = true;
+      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await page.getByTestId("pv-refresh-error").waitFor({ state: "visible", timeout: 10_000 });
+      const yAfter = await page.evaluate(() => ({
+        mapPartY: document.querySelector("[data-testid='pv-map-part-timeline']")?.getBoundingClientRect().top ?? -1,
+        drawerY: document.querySelector("[data-testid='pv-map-drawer']")?.getBoundingClientRect().top ?? -1,
+      }));
+      assert.ok(Math.abs(yAfter.mapPartY - yBefore.mapPartY) < 1, `1280x620 ${scheme}: failed refresh shifted Map (${yBefore.mapPartY} -> ${yAfter.mapPartY})`);
+      assert.ok(Math.abs(yAfter.drawerY - yBefore.drawerY) < 1, `1280x620 ${scheme}: failed refresh shifted drawer (${yBefore.drawerY} -> ${yAfter.drawerY})`);
+      failRefresh = false;
+
+      // Switch to Donut at 1280x620: "Still open" is first and visible inside the window, scroll cue appears when overflowing.
+      await page.getByTestId("pv-switch-donut").click();
+      await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
+      await waitForSettle(page);
+      const donutCheck = await page.evaluate(() => {
+        const col = document.querySelector(".pv-donut-detail-col");
+        const colRect = col.getBoundingClientRect();
+        const so = document.querySelector("[data-testid='pv-donut-still-open']")?.getBoundingClientRect();
+        const detail = document.querySelector(".pv-donut-detail-col [data-testid='pv-detail']")?.getBoundingClientRect();
+        const media = document.querySelector(".pv-donut-detail-col .pv-detail-media");
+        const cue = document.querySelector("[data-testid='pv-donut-detail-more']");
+        return {
+          vh: innerHeight,
+          colTop: colRect.top,
+          colBottom: colRect.bottom,
+          overflows: col.scrollHeight > col.clientHeight + 4,
+          so: so ? { top: so.top, bottom: so.bottom } : null,
+          detailTop: detail?.top ?? -1,
+          mediaDisplay: media ? getComputedStyle(media).display : "none",
+          cueVisible: Boolean(cue),
+        };
+      });
+      assert.equal(donutCheck.mediaDisplay, "none", `1280x620 ${scheme}: donut screenshot must hide on short windows`);
+      assert.ok(donutCheck.so && donutCheck.so.top >= donutCheck.colTop - 1 && donutCheck.so.top < donutCheck.vh, `1280x620 ${scheme}: Still open must start inside viewport (${JSON.stringify(donutCheck)})`);
+      assert.ok(donutCheck.so.bottom <= donutCheck.colBottom + 1, `1280x620 ${scheme}: Still open must fit inside visible Donut column (${JSON.stringify(donutCheck)})`);
+      assert.ok(donutCheck.so.top < donutCheck.detailTop, `1280x620 ${scheme}: Still open must appear above detail on short windows`);
+      assert.equal(donutCheck.cueVisible, donutCheck.overflows, `1280x620 ${scheme}: scroll cue visibility must match overflow`);
+      if (donutCheck.overflows) {
+        await page.locator(".pv-donut-detail-col").evaluate((el) => { el.scrollTop = el.scrollHeight; });
+        await page.waitForTimeout(100);
+        assert.equal(await page.getByTestId("pv-donut-detail-more").count(), 0, "scroll cue must hide when scrolled to bottom");
+      }
+
+      await context.close();
+    }
+
+    // 4. 1280x620 Map drawer scroll cue appears when a part has many pieces and disappears at bottom
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: makeLivePromisesPayload({ working: true, extraPieces: 16 }) })),
+        url,
+      });
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      await waitForSettle(page);
+      await page.getByTestId("pv-map-part-timeline").click();
+      const drawer = page.getByTestId("pv-map-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await waitForSettle(page);
+      const overflows = await drawer.evaluate((el) => el.scrollHeight > el.clientHeight + 4);
+      assert.equal(overflows, true, "expected drawer with 20 pieces to overflow at 1280x620");
+      assert.equal(await page.getByTestId("pv-map-drawer-more").count(), 1, "scroll cue must show when drawer continues below");
+      await drawer.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      await page.waitForTimeout(100);
+      assert.equal(await page.getByTestId("pv-map-drawer-more").count(), 0, "scroll cue must hide at bottom of drawer");
       await context.close();
     }
   });

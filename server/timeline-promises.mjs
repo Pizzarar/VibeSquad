@@ -729,15 +729,27 @@ function mergePromiseRecords(existing, incoming) {
     for (const id of ids) incomingPieceIds.add(id);
   }
   // Track existing pieces removed from their original part and present in another incoming part
-  // so moves carry `done` over by piece id and drop the old copy without bleeding into unmoved same-id pieces.
-  const movedDoneByPieceId = new Map();
+  // so moves carry `done` and `evidence` over by piece id and drop the old copy without bleeding into unmoved same-id pieces.
+  const movedByPieceId = new Map();
   const movedPieceKeys = new Set();
+  const evidenceMs = (ev) => {
+    const ms = ev?.at ? Date.parse(ev.at) : NaN;
+    return Number.isFinite(ms) ? ms : -Infinity;
+  };
   for (const ep of existing.parts) {
     const keptInSamePart = incomingPieceIdsByPart.get(ep.id);
     for (const pc of ep.pieces) {
       if (keptInSamePart?.has(pc.id)) continue;
       if (!incomingPieceIds.has(pc.id)) continue;
-      movedDoneByPieceId.set(pc.id, Boolean(movedDoneByPieceId.get(pc.id) || pc.done));
+      const prev = movedByPieceId.get(pc.id);
+      const pcEv = pc.evidence ? { ...pc.evidence } : null;
+      if (!prev) {
+        movedByPieceId.set(pc.id, { done: Boolean(pc.done), evidence: pcEv });
+      } else if (pc.done && !prev.done) {
+        movedByPieceId.set(pc.id, { done: true, evidence: pcEv });
+      } else if (Boolean(pc.done) === prev.done && pcEv && (!prev.evidence || evidenceMs(pcEv) > evidenceMs(prev.evidence))) {
+        movedByPieceId.set(pc.id, { done: prev.done, evidence: pcEv });
+      }
       movedPieceKeys.add(`${ep.id}\0${pc.id}`);
     }
   }
@@ -754,9 +766,14 @@ function mergePromiseRecords(existing, incoming) {
     const pieces = [];
     for (const pc of p.pieces) {
       const prevPiece = prevPiecesById.get(pc.id);
-      const carriedDone = prevPiece ? prevPiece.done : Boolean(movedDoneByPieceId.get(pc.id));
+      const source = prevPiece ?? movedByPieceId.get(pc.id) ?? null;
+      const carriedDone = Boolean(source?.done);
       const nextDone = Boolean(carriedDone || pc.done);
-      const evidence = pc.evidence ?? (carriedDone && prevPiece?.evidence ? { ...prevPiece.evidence } : null);
+      // Carry stored evidence when incoming has none (including done:false manual reopens),
+      // but never attach evidence describing the opposite done state if the import itself flipped done.
+      const evidence = pc.evidence
+        ? { ...pc.evidence }
+        : (source?.evidence && Boolean(source.done) === nextDone ? { ...source.evidence } : null);
       pieces.push({ id: pc.id, text: pc.text, done: nextDone, ...(evidence ? { evidence } : {}) });
       seenPieceIds.add(pc.id);
     }

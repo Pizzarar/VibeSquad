@@ -402,8 +402,9 @@ export function pieceEvidenceLabel(
   } else if (ev?.kind === "manual") {
     const time = formatEasternTime(ev.at, nowMs);
     if (time) return `Marked done by hand ${time}`;
+    return "Marked done by hand";
   }
-  return "Marked done by hand";
+  return "Marked done, no record of when";
 }
 
 export function workerNamesText(part: Pick<PromisePart, "working">): string {
