@@ -940,6 +940,134 @@ export function buildRequestText(o: { screenName: string; screenId?: string; ver
   ].join("\n");
 }
 
+/** What Undo drafts in the One Chat: asks an agent to put the built screen back. Never runs git or edits files itself. */
+export function undoRequestText(o: { screenName: string; screenId?: string; version: number; note?: string | null; file?: string; artifactId: string }): string {
+  return [
+    `Undo the build for ${o.screenName}, version ${o.version}, and put the screen back as it was before.`,
+    ...(o.note ? [`Change that was built: ${shortNote(o.note).replace(/[“”]/g, '"')}`] : []),
+    ...(o.screenId ? [`Screen: ${o.screenId}`] : []),
+    `Mock: ${o.file ?? `${o.artifactId} v${o.version}`}`,
+    "Put it back on a safe branch, do not delete anything without asking, and show me the screen when it is back.",
+  ].join("\n");
+}
+
+export type BuildRequest = { version: number; at: string };
+const buildRequestStorageKey = (project: string) => `vibesquad.wireframe.buildRequest.v1:${project}`;
+
+/** The last time the owner drafted a build request for a mock artifact version (browser clock). */
+export function loadBuildRequests(project: string, store: Store | null = defaultStore()): Record<string, BuildRequest> {
+  if (!store || !project) return {};
+  try {
+    const raw = store.getItem(buildRequestStorageKey(project));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isObj(parsed) || parsed.v !== 1 || !isObj(parsed.requests)) return {};
+    const out: Record<string, BuildRequest> = {};
+    for (const [artifactId, r] of Object.entries(parsed.requests)) {
+      if (!MOCK_ARTIFACT_ID_RE.test(artifactId) || !isObj(r)) continue;
+      if (!Number.isInteger(r.version) || (r.version as number) < 1) continue;
+      if (typeof r.at !== "string" || Number.isNaN(Date.parse(r.at))) continue;
+      out[artifactId] = { version: r.version as number, at: r.at };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Save (or with null, clear) the latest build request for one mock artifact. False = not saved. */
+export function saveBuildRequest(project: string, artifactId: string, request: BuildRequest | null, store: Store | null = defaultStore()): boolean {
+  if (!store || !project || !MOCK_ARTIFACT_ID_RE.test(artifactId)) return false;
+  if (request !== null) {
+    if (!Number.isInteger(request.version) || request.version < 1) return false;
+    if (typeof request.at !== "string" || Number.isNaN(Date.parse(request.at))) return false;
+  }
+  try {
+    const requests = loadBuildRequests(project, store);
+    if (request === null) delete requests[artifactId];
+    else requests[artifactId] = { version: request.version, at: request.at };
+    store.setItem(buildRequestStorageKey(project), JSON.stringify({ v: 1, requests }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True only when `capture` was taken strictly after a build request for `currentArtifactId` at `chosenVersion`. Both `at` values use the browser clock (`Date`). */
+export function captureAfterBuildRequest(
+  capture: Pick<LiveCapture, "artifactId" | "at"> | undefined,
+  request: BuildRequest | undefined,
+  currentArtifactId: string | null,
+  chosenVersion: number,
+): boolean {
+  if (!capture || !request || !currentArtifactId) return false;
+  if (capture.artifactId === currentArtifactId) return false;
+  if (request.version !== chosenVersion) return false;
+  const captureMs = Date.parse(capture.at);
+  const requestMs = Date.parse(request.at);
+  return Number.isFinite(captureMs) && Number.isFinite(requestMs) && captureMs > requestMs;
+}
+
+export type BuildReviewStatus = "accepted" | "undo-requested";
+export type BuildReview = { status: BuildReviewStatus; version: number; at: string; builtArtifactId?: string };
+const buildReviewStorageKey = (project: string) => `vibesquad.wireframe.buildReview.v1:${project}`;
+
+/** The owner's decision (accepted or undo requested) per mock artifact after a built result is captured. */
+export function loadBuildReviews(project: string, store: Store | null = defaultStore()): Record<string, BuildReview> {
+  if (!store || !project) return {};
+  try {
+    const raw = store.getItem(buildReviewStorageKey(project));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isObj(parsed) || parsed.v !== 1 || !isObj(parsed.reviews)) return {};
+    const out: Record<string, BuildReview> = {};
+    for (const [artifactId, r] of Object.entries(parsed.reviews)) {
+      if (!MOCK_ARTIFACT_ID_RE.test(artifactId) || !isObj(r)) continue;
+      if (r.status !== "accepted" && r.status !== "undo-requested") continue;
+      if (!Number.isInteger(r.version) || (r.version as number) < 1) continue;
+      if (typeof r.at !== "string" || Number.isNaN(Date.parse(r.at))) continue;
+      if (r.builtArtifactId !== undefined && (typeof r.builtArtifactId !== "string" || !MOCK_ARTIFACT_ID_RE.test(r.builtArtifactId))) continue;
+      const builtArtifactId = r.builtArtifactId as string | undefined;
+      out[artifactId] = {
+        status: r.status,
+        version: r.version as number,
+        at: r.at,
+        ...(builtArtifactId ? { builtArtifactId } : null),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Save (or with null, clear) the owner's build review for one artifact. False = not saved. */
+export function saveBuildReview(project: string, artifactId: string, review: BuildReview | null, store: Store | null = defaultStore()): boolean {
+  if (!store || !project || !MOCK_ARTIFACT_ID_RE.test(artifactId)) return false;
+  if (review !== null) {
+    if (review.status !== "accepted" && review.status !== "undo-requested") return false;
+    if (!Number.isInteger(review.version) || review.version < 1) return false;
+    if (typeof review.at !== "string" || Number.isNaN(Date.parse(review.at))) return false;
+    if (review.builtArtifactId !== undefined && !MOCK_ARTIFACT_ID_RE.test(review.builtArtifactId)) return false;
+  }
+  try {
+    const reviews = loadBuildReviews(project, store);
+    if (review === null) delete reviews[artifactId];
+    else {
+      reviews[artifactId] = {
+        status: review.status,
+        version: review.version,
+        at: review.at,
+        ...(review.builtArtifactId ? { builtArtifactId: review.builtArtifactId } : null),
+      };
+    }
+    store.setItem(buildReviewStorageKey(project), JSON.stringify({ v: 1, reviews }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const seededStorageKey = (project: string) => `vibesquad.wireframe.seeded.v1:${project}`;
 
 export function loadSeededScreens(project: string, store: Store | null = defaultStore()): Record<string, true> {
