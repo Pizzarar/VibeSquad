@@ -278,6 +278,9 @@ export function PhonePairSheet() {
               role="status"
               data-testid="phone-pair-lan-unavailable"
             >
+              {lanNotice.lanCertAction === "ca-key-problem" && (
+                <div className="field-label">Phone security key damaged</div>
+              )}
               {formatLanCertNotice({ ...lanNotice, surface: "phone", retryLabel })}
             </div>
           )}

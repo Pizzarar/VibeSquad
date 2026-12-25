@@ -488,3 +488,70 @@ describe("handleDesktopUpdateJson gating (idea-3787 + idea-3784)", () => {
     assert.deepEqual(lanOff.body.platforms, {});
   });
 });
+
+describe("idea-3786: pairing UI wording and real-start env isolation", () => {
+  test("damaged-key notice shows in PC window even when there is no LAN IP, with heading and no backticks", () => {
+    const html = renderModal({
+      code: "123456",
+      pairUrl: null,
+      pairIpUrl: null,
+      meshnetHost: "",
+      meshnetIp: "",
+      lanIp: "",
+      lanCertCovered: false,
+      lanCertAction: "ca-key-problem",
+      lanCertNextStep: formatLanCertNotice({
+        lanCertAction: "ca-key-problem",
+        hasMeshnet: false,
+        hasRelay: false,
+        directRefused: true,
+        surface: "modal",
+      }),
+      lanCertDirectRefused: true,
+      caHttpUrl: null,
+      caFingerprint: { full: "aa".repeat(32), short: "aaaa:aaaa" },
+      expiresAt: Date.now() + 300_000,
+      qrSvg: null,
+      qrSvgIp: null,
+    });
+    const banners = html.match(/data-testid="pair-lan-unavailable"/g) ?? [];
+    assert.equal(banners.length, 1, "one notice per screen");
+    assert.match(html, /Phone security key damaged/);
+    assert.match(html, /data-testid="pair-lan-unavailable-retry"/, "And711 Retry button preserved");
+    const text = html.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)?.[1] ?? "";
+    assert.doesNotMatch(text, /`/, "no raw backticks on screen");
+    assert.match(text, /Run vs tls renew on this PC, restart VibeSquad, then pair your phones again\./);
+    assert.match(text, /\(If you have a backup of ca\.key, restore it instead and restart VibeSquad; your phones may stay paired\.\)$/);
+  });
+
+  test("formatLanCertNotice ca-key-problem puts main step first and backup exception last in brackets with no backticks", () => {
+    for (const surface of ["modal", "phone"]) {
+      for (const hasRelay of [false, true]) {
+        const msg = formatLanCertNotice({
+          lanCertAction: "ca-key-problem",
+          hasMeshnet: false,
+          hasRelay,
+          directRefused: true,
+          surface,
+        });
+        assert.doesNotMatch(msg, /`/, `no backticks for ${surface}/${hasRelay}`);
+        const renewIdx = msg.indexOf("vs tls renew");
+        const backupIdx = msg.indexOf("(If you have a backup of ca.key");
+        assert.ok(renewIdx > 0 && backupIdx > renewIdx, `main step before bracketed backup for ${surface}/${hasRelay}: ${msg}`);
+        assert.ok(msg.trimEnd().endsWith(")"), `backup exception last in brackets for ${surface}/${hasRelay}: ${msg}`);
+      }
+    }
+  });
+
+  test("PhonePairSheet renders heading 'Phone security key damaged' for ca-key-problem", () => {
+    const sheetSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "PhonePairSheet.tsx"), "utf8");
+    assert.match(sheetSrc, /Phone security key damaged/);
+  });
+
+  test("tls-refusal-real-start strips VS_AGENT_*, VS_RUNNER_* and PASEO_* from child env", () => {
+    const testSrc = readFileSync(resolve(import.meta.dirname, "tls-refusal-real-start.test.mjs"), "utf8");
+    assert.match(testSrc, /VS_AGENT_/);
+    assert.match(testSrc, /VS_RUNNER_/);
+    assert.match(testSrc, /PASEO_/);
+  });
+});

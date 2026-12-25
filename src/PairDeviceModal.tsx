@@ -942,7 +942,12 @@ export function PairDeviceModal({
   const mins = Math.floor(remainingSec / 60);
   const secs = remainingSec % 60;
   const hasRelayOffer = Boolean(pair?.relay?.link && remainingSec > 0);
-  const showCertNotice = lanCertBlocked || lanCertAction === "meshnet-ip-changed" || lanCertAction === "lan-off" || lanCertAction === "restart-listener";
+  const showCertNotice =
+    lanCertBlocked ||
+    lanCertAction === "ca-key-problem" ||
+    lanCertAction === "meshnet-ip-changed" ||
+    lanCertAction === "lan-off" ||
+    lanCertAction === "restart-listener";
   const nothingUsable = showCertNotice && !hasAnyNetwork && !hasRelayOffer;
   const relayOnlyLanBlocked = showCertNotice && !hasAnyNetwork && hasRelayOffer;
   const lanBannerNeutral = hasMeshnet || hasRelayOffer || ((lanCertAction === "meshnet-ip-changed" || lanCertAction === "restart-listener") && Boolean(lanIp));
@@ -1065,19 +1070,21 @@ export function PairDeviceModal({
             <div className="pair-lan-unavailable-row">
               <div className="pair-lan-unavailable-copy">
                 <div className="field-label">
-                  {lanCertAction === "lan-off"
-                    ? "DIRECT PAIRING OFF"
-                    : lanCertAction === "meshnet-ip-changed"
-                      ? hasAnyNetwork || hasRelayOffer
-                        ? "MESHNET UNAVAILABLE"
-                        : "PHONE PAIRING UNAVAILABLE"
-                      : lanCertAction === "restart-listener" && !hasMeshnet && Boolean(lanIp)
-                        ? "MESHNET UNAVAILABLE"
-                        : lanCertBlocked
-                          ? hasMeshnet || hasRelayOffer
-                            ? "HOME WI-FI UNAVAILABLE"
-                            : "PHONE PAIRING UNAVAILABLE"
-                          : "NO NETWORK AVAILABLE"}
+                  {lanCertAction === "ca-key-problem"
+                    ? "Phone security key damaged"
+                    : lanCertAction === "lan-off"
+                      ? "DIRECT PAIRING OFF"
+                      : lanCertAction === "meshnet-ip-changed"
+                        ? hasAnyNetwork || hasRelayOffer
+                          ? "MESHNET UNAVAILABLE"
+                          : "PHONE PAIRING UNAVAILABLE"
+                        : lanCertAction === "restart-listener" && !hasMeshnet && Boolean(lanIp)
+                          ? "MESHNET UNAVAILABLE"
+                          : lanCertBlocked
+                            ? hasMeshnet || hasRelayOffer
+                              ? "HOME WI-FI UNAVAILABLE"
+                              : "PHONE PAIRING UNAVAILABLE"
+                            : "NO NETWORK AVAILABLE"}
                 </div>
                 <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
                   {showCertNotice
@@ -1121,7 +1128,7 @@ export function PairDeviceModal({
                   className={isLan ? "on" : lanUnavailable ? "is-unavailable" : ""}
                   disabled={lanUnavailable}
                   aria-disabled={lanUnavailable || undefined}
-                  aria-describedby={lanUnavailable && lanCertBlocked ? "pair-lan-unavailable-text" : undefined}
+                  aria-describedby={lanUnavailable && showCertNotice ? "pair-lan-unavailable-text" : undefined}
                   onClick={() => {
                     if (!lanUnavailable) pickNetworkMode("lan");
                   }}
@@ -1134,7 +1141,7 @@ export function PairDeviceModal({
                   className={!isLan && hasMeshnet ? "on" : meshnetUnavailable ? "is-unavailable" : ""}
                   disabled={meshnetUnavailable}
                   aria-disabled={meshnetUnavailable || undefined}
-                  aria-describedby={meshnetUnavailable && lanCertBlocked ? "pair-lan-unavailable-text" : undefined}
+                  aria-describedby={meshnetUnavailable && showCertNotice ? "pair-lan-unavailable-text" : undefined}
                   onClick={() => {
                     if (!meshnetUnavailable) pickNetworkMode("meshnet");
                   }}

@@ -129,8 +129,13 @@ async function waitForTcpOpen(host, port, timeoutMs = 5000) {
 function childEnv({ baseDir, vsHome, port }) {
   const fakeHome = join(baseDir, "home");
   mkdirSync(fakeHome, { recursive: true });
-  const env = {
-    ...process.env,
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("VS_AGENT_") || key.startsWith("VS_RUNNER_") || key.startsWith("PASEO_")) {
+      delete env[key];
+    }
+  }
+  Object.assign(env, {
     HOME: fakeHome,
     USERPROFILE: fakeHome,
     XDG_CONFIG_HOME: join(fakeHome, ".config"),
@@ -161,10 +166,9 @@ function childEnv({ baseDir, vsHome, port }) {
     VS_WORKTREE_AUTOSWEEP: "0",
     NODE_ENV: "test",
     PASEO_HOME: join(baseDir, "paseo"),
-  };
+  });
   delete env.INVOCATION_ID;
   delete env.VIBESQUAD_HEADLESS;
-  delete env.PASEO_DAEMON;
   return env;
 }
 

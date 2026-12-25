@@ -1744,7 +1744,7 @@ function buildLanCertNextStep({
   if (action === "ca-key-problem") {
     const scope = tlsRefused ? "can't pair directly" : "can't pair over home Wi-Fi";
     const relay = hasRelay ? " Use the relay link below for now." : "";
-    return `This PC's phone security key is damaged, so new phones ${scope}. Run \`vs tls renew\` on this PC, restart VibeSquad, then pair your phones again. If you have a backup of ca.key, restore it instead and restart VibeSquad (your phones may stay paired).${relay}`;
+    return `This PC's phone security key is damaged, so new phones ${scope}. Run vs tls renew on this PC, restart VibeSquad, then pair your phones again.${relay} (If you have a backup of ca.key, restore it instead and restart VibeSquad; your phones may stay paired.)`;
   }
   if (action === "restart-listener") {
     if (hasLan && !hasMeshnet) {
@@ -1772,7 +1772,7 @@ function buildLanCertNextStep({
   if (tlsRefused) {
     return hasRelay
       ? "Direct pairing isn't available right now. Use the relay link below for now."
-      : "Phone pairing isn't available right now because this PC's pairing setup couldn't be started. Run `vs tls show` on this PC to check it, or run `vs tls renew` (phones will need to pair again).";
+      : "Phone pairing isn't available right now because this PC's pairing setup couldn't be started. Run vs tls show on this PC to check it, or run vs tls renew (phones will need to pair again).";
   }
   return hasRelay
     ? "Home Wi-Fi pairing isn't available right now. Use the relay link below for now."

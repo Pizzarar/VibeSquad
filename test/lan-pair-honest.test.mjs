@@ -1274,8 +1274,9 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       surface: "modal",
     });
     assert.match(modalLanNoRelay, /^This PC's phone security key is damaged, so new phones can't pair over home Wi-Fi\./);
-    assert.match(modalLanNoRelay, /Run `vs tls renew` on this PC, restart VibeSquad, then pair your phones again\./);
-    assert.match(modalLanNoRelay, /If you have a backup of ca\.key, restore it instead and restart VibeSquad \(your phones may stay paired\)\./);
+    assert.match(modalLanNoRelay, /Run vs tls renew on this PC, restart VibeSquad, then pair your phones again\./);
+    assert.match(modalLanNoRelay, /\(If you have a backup of ca\.key, restore it instead and restart VibeSquad; your phones may stay paired\.\)$/);
+    assert.doesNotMatch(modalLanNoRelay, /`/, "no raw backticks on screen");
     assert.doesNotMatch(modalLanNoRelay, /and your phones stay paired\./);
     assert.ok(!modalLanNoRelay.includes(home));
 
@@ -1287,7 +1288,7 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       directRefused: true,
     });
     assert.match(modalDirectRelay, /^This PC's phone security key is damaged, so new phones can't pair directly\./);
-    assert.match(modalDirectRelay, /Use the relay link below for now\.$/);
+    assert.match(modalDirectRelay, /Use the relay link below for now\. \(If you have a backup of ca\.key, restore it instead and restart VibeSquad; your phones may stay paired\.\)$/);
 
     const phoneDirectNoRelay = formatLanCertNotice({
       lanCertAction: "ca-key-problem",
@@ -1297,7 +1298,8 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       directRefused: true,
     });
     assert.match(phoneDirectNoRelay, /^Your PC's phone security key is damaged, so new phones can't pair directly\./);
-    assert.match(phoneDirectNoRelay, /On your PC, run `vs tls renew`, restart VibeSquad, then pair your phones again\./);
+    assert.match(phoneDirectNoRelay, /On your PC, run vs tls renew, restart VibeSquad, then pair your phones again\./);
+    assert.doesNotMatch(phoneDirectNoRelay, /`/, "no raw backticks on screen");
     assert.doesNotMatch(phoneDirectNoRelay, /\bthis PC\b/i);
 
     // Server buildLanCertNextStep matches modal wording when direct pairing is refused.

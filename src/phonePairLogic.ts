@@ -260,8 +260,8 @@ export function formatLanCertNotice({
     const scope = directRefused ? "can't pair directly" : "can't pair over home Wi-Fi";
     const relay = hasRelay ? " Use the relay link below for now." : "";
     return surface === "phone"
-      ? `Your PC's phone security key is damaged, so new phones ${scope}. On your PC, run \`vs tls renew\`, restart VibeSquad, then pair your phones again. If you have a backup of ca.key, restore it instead and restart VibeSquad (your phones may stay paired).${relay}`
-      : `This PC's phone security key is damaged, so new phones ${scope}. Run \`vs tls renew\` on this PC, restart VibeSquad, then pair your phones again. If you have a backup of ca.key, restore it instead and restart VibeSquad (your phones may stay paired).${relay}`;
+      ? `Your PC's phone security key is damaged, so new phones ${scope}. On your PC, run vs tls renew, restart VibeSquad, then pair your phones again.${relay} (If you have a backup of ca.key, restore it instead and restart VibeSquad; your phones may stay paired.)`
+      : `This PC's phone security key is damaged, so new phones ${scope}. Run vs tls renew on this PC, restart VibeSquad, then pair your phones again.${relay} (If you have a backup of ca.key, restore it instead and restart VibeSquad; your phones may stay paired.)`;
   }
 
   if (action === "unverified") {
