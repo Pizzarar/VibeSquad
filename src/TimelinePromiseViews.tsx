@@ -246,15 +246,21 @@ function MapConnectors({
       const rel = (el: Element) => {
         const r = el.getBoundingClientRect();
         return {
-          left: r.left - rootRect.left + canvas.scrollLeft,
-          right: r.right - rootRect.left + canvas.scrollLeft,
-          top: r.top - rootRect.top + canvas.scrollTop,
-          bottom: r.bottom - rootRect.top + canvas.scrollTop,
-          cy: r.top - rootRect.top + canvas.scrollTop + r.height / 2,
+          left: r.left - rootRect.left,
+          right: r.right - rootRect.left,
+          top: r.top - rootRect.top,
+          bottom: r.bottom - rootRect.top,
+          cy: r.top - rootRect.top + r.height / 2,
         };
       };
 
       const paths: ConnectorPath[] = [];
+      let maxX = 0;
+      let maxY = 0;
+      const track = (x: number, y: number) => {
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      };
       const cardEl = canvas.querySelector("[data-pv-promise-card]");
       if (cardEl) {
         const pBox = rel(cardEl);
@@ -265,6 +271,9 @@ function MapConnectors({
           const midX = Math.round((pBox.right + gBox.left) / 2);
           const d = `M ${pBox.right.toFixed(1)} ${pBox.cy.toFixed(1)} H ${midX} V ${gBox.cy.toFixed(1)} H ${gBox.left.toFixed(1)}`;
           paths.push({ key: `p->${g.id}`, d, ready: g.allReady });
+          track(pBox.right, pBox.cy);
+          track(midX, gBox.cy);
+          track(gBox.left, gBox.cy);
 
           for (const part of g.parts) {
             const partEl = canvas.querySelector(`[data-pv-part-card="${CSS.escape(part.id)}"]`);
@@ -273,12 +282,17 @@ function MapConnectors({
             const gMidX = Math.round((gBox.right + ptBox.left) / 2);
             const pd = `M ${gBox.right.toFixed(1)} ${gBox.cy.toFixed(1)} H ${gMidX} V ${ptBox.cy.toFixed(1)} H ${ptBox.left.toFixed(1)}`;
             paths.push({ key: `g:${g.id}->${part.id}`, d: pd, ready: part.ready });
+            track(gBox.right, gBox.cy);
+            track(gMidX, ptBox.cy);
+            track(ptBox.left, ptBox.cy);
           }
         }
       }
 
-      const nextW = Math.ceil(canvas.scrollWidth);
-      const nextH = Math.ceil(canvas.scrollHeight);
+      // Size from real connector geometry, never canvas.scrollWidth/scrollHeight
+      // (which includes this SVG and creates a ratchet loop that never shrinks).
+      const nextW = maxX > 0 ? Math.ceil(maxX + 2) : 0;
+      const nextH = maxY > 0 ? Math.ceil(maxY + 2) : 0;
       setSvgState((prev) => {
         if (
           prev.w === nextW &&
@@ -302,6 +316,8 @@ function MapConnectors({
     const t = window.setTimeout(compute, 120);
     const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedule);
     ro?.observe(canvas);
+    const promiseCol = canvas.querySelector(".pv-map-promise-col");
+    if (promiseCol) ro?.observe(promiseCol);
     const groupsCol = canvas.querySelector(".pv-map-groups-col");
     if (groupsCol) ro?.observe(groupsCol);
     window.addEventListener("resize", schedule);
@@ -318,8 +334,8 @@ function MapConnectors({
   return (
     <svg
       className="pv-map-lines"
-      width={svgState.w || undefined}
-      height={svgState.h || undefined}
+      width={svgState.w}
+      height={svgState.h}
       aria-hidden="true"
     >
       {svgState.paths.map((p) => (
