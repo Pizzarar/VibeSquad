@@ -141,8 +141,9 @@ html[data-vibe="boring"] .quota-alert { box-shadow: none; }
   padding-top: max(env(safe-area-inset-top, 0px), 28px);
 }
 
-.phone-quota-strip + .phone-cockpit .phone-bar {
-  padding-top: 8px;
+.phone-quota-strip + .phone-cockpit .phone-bar,
+html[data-vibe="boring"] body .phone-quota-strip + .phone-cockpit .phone-bar {
+  padding-top: 4px;
 }
 
 html[data-skin="final-mock"] .phone-quota-strip {

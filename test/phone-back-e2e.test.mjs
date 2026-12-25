@@ -5,12 +5,14 @@ import "./setup/hermetic.mjs";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, withStepTimeout, closeBrowser, closeServer } from "../scripts/ui-overlap/env.mjs";
 
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 const TINY_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+const SHOTS_DIR = process.env.VS_TEST_PHONE_BACK_SHOTS || "";
+const ANDROID_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36";
 let pw, exe, server, baseUrl, browser, unavailable;
 
 before(async () => {
@@ -36,15 +38,23 @@ after(async () => {
   await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]);
 });
 
-async function openPhone(urlQuery = "?demo=&riff=1&team=vibesquad") {
-  const context = await browser.newContext({ viewport: { width: 360, height: 640 }, deviceScaleFactor: 2, colorScheme: "dark", hasTouch: true, isMobile: true });
+async function openPhone(urlQuery = "?demo=&riff=1&team=vibesquad", opts = {}) {
+  const { userAgent, initScript = "", setupRoutes, viewport = { width: 360, height: 640 } } = opts;
+  const context = await browser.newContext({
+    viewport,
+    deviceScaleFactor: 2,
+    colorScheme: "dark",
+    hasTouch: true,
+    isMobile: true,
+    ...(userAgent ? { userAgent } : {}),
+  });
   await context.addInitScript(`try{
     localStorage.setItem("vs.skin", "final-mock");
     localStorage.setItem("vs.shell", "v2");
     localStorage.setItem("vs.vibePicked", "1");
     const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}");
     localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.theme": "dark", "app.vibe": "boring" }));
-  }catch{}`);
+  }catch{}${initScript}`);
   const page = await context.newPage();
   page.setDefaultTimeout(20_000);
   const errors = [];
@@ -104,6 +114,7 @@ async function openPhone(urlQuery = "?demo=&riff=1&team=vibesquad") {
       roles: {},
     },
   }));
+  if (setupRoutes) await setupRoutes(page);
 
   await page.goto("about:blank");
   const appUrl = `${baseUrl}/${urlQuery}`;
@@ -393,4 +404,408 @@ test("phone Back strips stale reload state and preserves phoneTryViewer / __vsPv
     assert.equal(page.url(), appUrl);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
+});
+
+test("phone Back handles waiver confirmation, secret input, ref popover, and team actions modal (Back + own close)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+
+  // 1. Waiver confirmation (PhoneActionConfirmation inside Needs you -> OwnerActionCard).
+  {
+    const H3 = "c".repeat(64);
+    const waiverItem = {
+      id: "ny-00000000000000000903",
+      kind: "action",
+      source: "log",
+      ask: "Tier A review needs a waiver",
+      squad: "vibesquad",
+      lane: "vibesquad",
+      ts: Date.now(),
+      structured: true,
+      action: { verb: "review-waiver", args: { team: "vibesquad", lane: "vibesquad", branch: "unit-and-phone-back", reason: "Reviewer family capped" } },
+    };
+    const { context, page, appUrl, errors } = await openPhone("?team=vibesquad", {
+      setupRoutes: async (p) => {
+        await p.route("**/__vibesquad/decisions", (r) => r.fulfill({ json: { ok: true, items: [waiverItem], count: 1, agentsOk: true, generatedAt: new Date().toISOString() } }));
+        await p.route("**/__vibesquad/runner/review-waiver", (r) => r.fulfill({ json: { grants: [] } }));
+        await p.route("**/__vibesquad/owner-actions/preview?*", (r) => r.fulfill({
+          json: { preview: { cardId: waiverItem.id, verb: "review-waiver", previewHash: H3, targets: [waiverItem.action.args], reviewerGate: "Tier A reviewer independence", expiresAfterMs: 3600000, existingGrants: [] } },
+        }));
+      },
+    });
+    try {
+      await page.getByRole("tablist", { name: "Cockpit", exact: true }).getByRole("tab", { name: /^Needs you/ }).tap();
+      const moreQ = page.getByTestId("decide-mock-q-more");
+      if (await moreQ.count() > 0 && await moreQ.isVisible()) await moreQ.tap();
+      const qBtn = page.getByTestId(`decide-mock-q-${waiverItem.id}`);
+      if (await qBtn.count() > 0) {
+        await qBtn.scrollIntoViewIfNeeded();
+        await qBtn.tap();
+      }
+      const card = page.getByTestId(`boring-decision-card-${waiverItem.id}`);
+      await card.getByRole("button", { name: /Review waiver|See the details/i }).scrollIntoViewIfNeeded();
+      await card.getByRole("button", { name: /Review waiver|See the details/i }).tap();
+      const approveBtn = card.getByRole("button", { name: /^(Approve|Allow this skip)$/i });
+      await approveBtn.scrollIntoViewIfNeeded();
+      await approveBtn.tap();
+      const diff = card.getByRole("region", { name: "Review waiver grant" });
+      await diff.waitFor();
+      const needsUrl = page.url();
+
+      await page.goBack();
+      await diff.waitFor({ state: "detached" });
+      assert.equal(await approveBtn.isVisible(), true, "Back cancels waiver confirmation and returns to preview");
+      assert.equal(page.url(), needsUrl, "Back stays on Needs you page after closing waiver confirmation");
+
+      await approveBtn.tap();
+      await diff.waitFor();
+      await diff.getByRole("button", { name: "Cancel" }).tap();
+      await diff.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+      await page.goBack();
+      assert.notEqual(page.url(), needsUrl, "no dead Back after Cancel on waiver confirmation");
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
+
+  // 2. Secret input popover (never stores secret in history.state or storage).
+  {
+    const { context, page, appUrl, errors } = await openPhone();
+    try {
+      const secretVal = "vs-test-secret-never-persist-987654";
+      await page.getByTestId("boring-composer-secret-btn").tap();
+      const pop = page.getByTestId("secret-input-popover");
+      await pop.waitFor();
+      await pop.getByTestId("secret-value-input").fill(secretVal);
+      const leakCheck = await page.evaluate((s) => {
+        return {
+          inHistory: JSON.stringify(history.state ?? {}).includes(s),
+          inLocal: Object.values(localStorage).some((v) => String(v).includes(s)),
+          inSession: Object.values(sessionStorage).some((v) => String(v).includes(s)),
+        };
+      }, secretVal);
+      assert.deepEqual(leakCheck, { inHistory: false, inLocal: false, inSession: false }, "secret never written to history/storage");
+
+      await page.goBack();
+      await pop.waitFor({ state: "detached" });
+      assert.equal(page.url(), appUrl, "Back closes secret input and stays on page");
+
+      await page.getByTestId("boring-composer-secret-btn").tap();
+      await pop.waitFor();
+      assert.equal(await pop.getByTestId("secret-value-input").inputValue(), "", "reopening secret input after Back starts empty");
+      await pop.getByTestId("secret-cancel-btn").tap();
+      await pop.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+      await page.goBack();
+      assert.equal(page.url(), "about:blank", "no dead Back after closing secret input with ✕");
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
+
+  // 3. Ref popover (context ref link in demo chat timeline).
+  {
+    const { context, page, appUrl, errors } = await openPhone();
+    try {
+      const refLink = page.getByTestId("tl-ref-link").first();
+      await refLink.scrollIntoViewIfNeeded();
+      await refLink.tap();
+      const pop = page.locator('.ref-popover[role="dialog"]');
+      await pop.waitFor();
+
+      await page.goBack();
+      await pop.waitFor({ state: "detached" });
+      assert.equal(page.url(), appUrl, "Back closes ref popover and stays on page");
+
+      await refLink.tap();
+      await pop.waitFor();
+      await refLink.tap();
+      await pop.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+      await page.goBack();
+      assert.equal(page.url(), "about:blank", "no dead Back after toggling ref popover closed");
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
+
+  // 4. TeamActions Modal own close control (provider picker ✕ and Diagnostics ✕).
+  {
+    const { context, page, errors } = await openPhone();
+    try {
+      await page.getByTestId("phone-switch-provider-btn").tap();
+      const dlg = page.locator('.modal-back [role="dialog"]');
+      await dlg.waitFor();
+      await dlg.getByRole("button", { name: "✕" }).tap();
+      await dlg.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+      await page.goBack();
+      assert.equal(page.url(), "about:blank", "no dead Back after closing TeamActions Modal with ✕");
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
+});
+
+test("phone Back handles allow rules, apply to promise, and chat file actions via mocked runner", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const CWD = "/workspace/vibesquad/worktrees/hub";
+  const agent = {
+    id: "rn-phone-riff",
+    title: "RiffBot",
+    status: "idle",
+    cwd: CWD,
+    provider: "claude",
+    labels: { team: "vibesquad", lane: "riffbot", role: "brainstorm" },
+    requiresAttention: true,
+    pendingPermissions: [{
+      id: "perm-1",
+      toolName: "Bash",
+      description: "Run git status",
+      input: { command: "git status" },
+    }],
+  };
+  const timelineEntries = [
+    { timestamp: "2026-12-25T15:00:00.000Z", seqStart: 0, seqEnd: 0, item: { type: "user_message", text: "Check docs/example.md" } },
+    { timestamp: "2026-12-25T15:00:05.000Z", seqStart: 1, seqEnd: 1, item: { type: "assistant_message", text: "Docs: `docs/example.md` is ready for review." } },
+  ];
+  const makeRunnerInit = (withPerm = false) => `
+    try { localStorage.setItem("vs.firstRunDone", "1"); } catch {}
+    class FixtureEventSource {
+      constructor() {
+        window.emitRunner = event => this.onmessage({ data: JSON.stringify(event) });
+        setTimeout(() => {
+          this.onopen && this.onopen();
+          window.emitRunner({ kind: "roster", agents: ${JSON.stringify([{ ...agent, pendingPermissions: withPerm ? agent.pendingPermissions : [], requiresAttention: withPerm }])} });
+        }, 0);
+      }
+      close() {}
+    }
+    window.EventSource = FixtureEventSource;
+  `;
+  const runnerRoutes = async (p) => {
+    await p.route("**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } }));
+    await p.route("**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false } }));
+    await p.route("**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } }));
+    await p.route(/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: timelineEntries, hasOlder: false } }));
+    await p.route("**/__vibesquad/fs/resolve?*", (r) => {
+      const name = new URL(r.request().url()).searchParams.get("name");
+      return r.fulfill({ json: { ok: true, cwd: CWD, path: name === "docs/example.md" ? "docs/example.md" : null } });
+    });
+    await p.route("**/__vibesquad/fs/read?*", (r) => r.fulfill({
+      status: 200,
+      body: "# Example\n\nPhone test file.\n",
+      headers: { "content-type": "text/markdown", "x-vs-size": "29", "x-vs-modified": new Date().toISOString() },
+    }));
+    await p.route("**/__vibesquad/conference/rooms*", (r) => r.fulfill({
+      json: { ok: true, rooms: [{ id: "room-1", title: "Phone room", squad: "vibesquad", lineup: [], finalizer: 0, slate: "", slateFlagged: false, archived: false, docs: [], roundCount: 1, status: "done" }] },
+    }));
+    await p.route("**/__vibesquad/conference/rooms/room-1", (r) => r.fulfill({
+      json: { ok: true, room: { id: "room-1", title: "Phone room", squad: "vibesquad", lineup: [], finalizer: 0, slate: "", slateFlagged: false, archived: false, docs: [], roundCount: 1, status: "done", rounds: [] } },
+    }));
+    await p.route("**/__vibesquad/proposals*", (r) => r.fulfill({ json: { ok: true, proposals: [], items: [] } }));
+    await p.route("**/__vibesquad/claude/settings*", (r) => r.fulfill({ json: { ok: true, files: [] } }));
+  };
+  const openRiffBot = async (page) => {
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-open-riffbot-btn").scrollIntoViewIfNeeded();
+    await page.getByTestId("phone-open-riffbot-btn").tap();
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+  };
+
+  // 1. Allow rules modal (opened from PermissionCard -> ⋯ -> Allow rules…).
+  {
+    const { context, page, errors } = await openPhone("?team=vibesquad", { initScript: makeRunnerInit(true), setupRoutes: runnerRoutes });
+    try {
+      await openRiffBot(page);
+      const riffUrl = page.url();
+      await page.getByTestId("perm-question-more-btn").waitFor();
+      await page.getByTestId("perm-question-more-btn").tap();
+      await page.getByTestId("perm-allow-rules-menu-item").tap();
+      const modal = page.getByTestId("allow-rules-modal");
+      await modal.waitFor();
+
+      await page.goBack();
+      await modal.waitFor({ state: "detached" });
+      assert.equal(page.url(), riffUrl, "Back closes AllowRulesModal and stays on page");
+
+      await page.getByTestId("perm-question-more-btn").tap();
+      await page.getByTestId("perm-allow-rules-menu-item").tap();
+      await modal.waitFor();
+      await modal.getByRole("button", { name: "Close", exact: true }).tap();
+      await modal.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+      await page.goBack();
+      assert.equal(page.url(), "about:blank", "no dead Back after closing AllowRulesModal with Close");
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
+
+  // 2. Apply to Promise sheet (opened from assistant message Apply to Promise button).
+  {
+    const { context, page, errors } = await openPhone("?team=vibesquad", { initScript: makeRunnerInit(false), setupRoutes: runnerRoutes });
+    try {
+      await openRiffBot(page);
+      const riffUrl = page.url();
+      const assistantMsg = page.locator(".tl-assistant").first();
+      await assistantMsg.waitFor();
+      await assistantMsg.tap();
+      const applyBtn = assistantMsg.getByRole("button", { name: "Apply to Promise" });
+      await applyBtn.waitFor();
+      await applyBtn.tap();
+      const sheet = page.locator("dialog.promise-sheet");
+      await sheet.waitFor();
+
+      await page.goBack();
+      await sheet.waitFor({ state: "detached" });
+      assert.equal(page.url(), riffUrl, "Back closes ApplyToPromiseSheet and stays on page");
+
+      await applyBtn.tap();
+      await sheet.waitFor();
+      await sheet.getByRole("button", { name: "Cancel" }).tap();
+      await sheet.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+      await page.goBack();
+      assert.equal(page.url(), "about:blank", "no dead Back after closing ApplyToPromiseSheet with Cancel");
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
+
+  // 3. Chat file actions dialog (opened via contextmenu on assistant file link -> Attach to Conference room…).
+  {
+    const { context, page, errors } = await openPhone("?team=vibesquad", { initScript: makeRunnerInit(false), setupRoutes: runnerRoutes });
+    try {
+      await openRiffBot(page);
+      const riffUrl = page.url();
+      const docLink = page.locator(".tl-assistant .tl-file-link", { hasText: "docs/example.md" }).first();
+      await docLink.waitFor();
+      await docLink.scrollIntoViewIfNeeded();
+      const box = await docLink.boundingBox();
+      await docLink.dispatchEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 });
+      const menu = page.getByTestId("custom-context-menu");
+      await menu.waitFor();
+      await menu.getByRole("menuitem", { name: /^Attach to Conference room/ }).click();
+      const dialog = page.getByTestId("chat-file-attach-dialog");
+      await dialog.waitFor();
+
+      await page.goBack();
+      await dialog.waitFor({ state: "detached" });
+      assert.equal(page.url(), riffUrl, "Back closes ChatFileActions dialog and stays on page");
+
+      await docLink.scrollIntoViewIfNeeded();
+      const box2 = await docLink.boundingBox();
+      await docLink.dispatchEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box2.x + box2.width / 2, clientY: box2.y + box2.height / 2 });
+      await menu.waitFor();
+      await menu.getByRole("menuitem", { name: /^Attach to Conference room/ }).click();
+      await dialog.waitFor();
+      await dialog.getByRole("button", { name: "Cancel" }).tap();
+      await dialog.waitFor({ state: "detached" });
+      await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+      await page.goBack();
+      assert.equal(page.url(), "about:blank", "no dead Back after closing ChatFileActions dialog with Cancel");
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
+});
+
+test("phone Back handles rapid open/close and Forward after Back without trapping", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, appUrl, errors } = await openPhone();
+  try {
+    // Rapid open/close cycles on ⋯ menu.
+    for (let i = 0; i < 4; i++) {
+      await page.getByTestId("phone-more").tap();
+      await page.getByTestId("phone-drawer").waitFor();
+      await page.getByTestId("phone-more").tap();
+      await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    }
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+    // Rapid open/close cycles on Secret Input popover.
+    for (let i = 0; i < 4; i++) {
+      await page.getByTestId("boring-composer-secret-btn").tap();
+      await page.getByTestId("secret-input-popover").waitFor();
+      await page.getByTestId("secret-cancel-btn").tap();
+      await page.getByTestId("secret-input-popover").waitFor({ state: "detached" });
+    }
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+    // Open ⋯ menu -> Back closes it -> Forward must not trap or reopen a broken overlay.
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    await page.goBack();
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    assert.equal(page.url(), appUrl);
+
+    await page.goForward();
+    await page.waitForTimeout(100);
+    assert.equal(page.url(), appUrl, "Forward stays on app page");
+    assert.equal(await page.getByTestId("phone-drawer").count(), 0, "Forward after Back does not reopen closed overlay");
+    assert.equal(await page.getByTestId("phone-cockpit").isVisible(), true, "cockpit remains healthy after Forward");
+
+    // Reopening after Forward + Back works normally.
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    await page.goBack();
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    assert.equal(page.url(), appUrl);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("phone top bar does not double-pay status-bar inset when limits strip is visible (0px and 28px)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const quotaPayload = () => ({
+    quotaAlerts: [{
+      provider: "claude",
+      window: "5h",
+      usedPct: 92,
+      resetsAt: new Date(Date.now() + 2 * 3600_000).toISOString(),
+    }],
+    tripwireAlerts: [],
+  });
+
+  const cases = [
+    { name: "0px-no-strip", android: false, strip: false, expectPadTop: 4 },
+    { name: "0px-with-strip", android: false, strip: true, expectPadTop: 4 },
+    { name: "28px-no-strip", android: true, strip: false, expectPadTop: 32 },
+    { name: "28px-with-strip", android: true, strip: true, expectPadTop: 4 },
+  ];
+
+  for (const c of cases) {
+    const { context, page, errors } = await openPhone("?demo=&riff=1&team=vibesquad", {
+      userAgent: c.android ? ANDROID_UA : undefined,
+      setupRoutes: async (p) => {
+        await p.route("**/__vibesquad/providers/quota-alerts", (r) => r.fulfill({ json: c.strip ? quotaPayload() : { quotaAlerts: [], tripwireAlerts: [] } }));
+      },
+    });
+    try {
+      if (c.strip) await page.getByTestId("phone-quota-strip").waitFor();
+      else assert.equal(await page.getByTestId("phone-quota-strip").count(), 0);
+      const m = await page.evaluate(() => {
+        const strip = document.querySelector('[data-testid="phone-quota-strip"]');
+        const bar = document.querySelector(".phone-bar");
+        const btn = bar?.querySelector("button");
+        const stripRect = strip?.getBoundingClientRect();
+        const barRect = bar?.getBoundingClientRect();
+        const btnRect = btn?.getBoundingClientRect();
+        return {
+          padTop: parseFloat(getComputedStyle(bar).paddingTop),
+          stripPadTop: strip ? parseFloat(getComputedStyle(strip).paddingTop) : 0,
+          stripBottom: stripRect ? stripRect.bottom : 0,
+          barTop: barRect ? barRect.top : 0,
+          btnTop: btnRect ? btnRect.top : 0,
+        };
+      });
+      assert.equal(m.padTop, c.expectPadTop, `${c.name}: expected .phone-bar paddingTop=${c.expectPadTop}, got ${m.padTop}`);
+      if (c.strip && c.android) {
+        assert.equal(m.stripPadTop, 28, "strip pays 28px Android inset once");
+        assert.ok(m.btnTop >= 75 && m.btnTop <= 80, `${c.name}: expected buttons near y=77, got y=${m.btnTop}`);
+      } else if (!c.strip && c.android) {
+        assert.ok(m.btnTop >= 30 && m.btnTop <= 36, `${c.name}: expected buttons near y=32, got y=${m.btnTop}`);
+      }
+      if (SHOTS_DIR && c.strip && c.android) {
+        mkdirSync(SHOTS_DIR, { recursive: true });
+        await page.screenshot({ path: path.join(SHOTS_DIR, "top-bar-strip-28px.png") });
+      }
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
 });

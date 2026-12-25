@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import { rootZoom } from "./pinMenuPlace";
 import { parseContextRef, resolveMsgRef, type ContextRef, type IdeaRef, type RefEntry } from "./contextRefs";
 import { focusInboxCard, isInboxLoadedOnce, openAndScrollToInbox, refreshInboxCards, useInboxCards } from "./IdeaInbox";
+import { usePhoneBackLayer } from "./phoneBack";
 
 const HOVER_OPEN_MS = 250;
 const HOVER_CLOSE_MS = 160;
@@ -82,6 +83,8 @@ export function RefLink({ token, agentId, entries, citing, hasMore }: RefLinkPro
     }
     close();
   }, [close]);
+
+  usePhoneBackLayer(Boolean(open && ref), closeReturnFocus);
 
   // Place the popover anchored under the token, clamped into the viewport (flip above when short);
   // re-place on window resize (L2).
