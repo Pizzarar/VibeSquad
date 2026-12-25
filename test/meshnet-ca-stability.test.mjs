@@ -1560,6 +1560,40 @@ describe("idea-3775 round 4: unreadable backups, crash-safe replace log, missing
     assert.equal(warns.filter((w) => /simulated interrupted replace/.test(w)).length, 1);
   });
 
+  test("L1: unreadable ca.crt makes /ca.crt return 503 without path and getAuthStatus return null caFingerprint", { skip: skipChmod }, () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const warns = [];
+    const origWarn = console.warn;
+    chmodSync(tls("ca.crt"), 0o000);
+    try {
+      console.warn = (...a) => warns.push(a.join(" "));
+      const res = fakeRes();
+      auth.handleCaCrt({ method: "GET" }, res);
+      assert.equal(res.statusCode, 503);
+      assert.equal(res.json().error, "Phone security certificate is temporarily unreadable on this PC.");
+      assert.equal(res.body.includes(home), false, "response must not include filesystem path");
+      assert.equal(res.body.includes("ca.crt"), false, "response must not include filename");
+      assert.equal(warns.length, 1, "server log records the plain error");
+      assert.match(warns[0], /Could not read your existing phone security certificate or key \(EACCES\)/);
+
+      warns.length = 0;
+      const headRes = fakeRes();
+      auth.handleCaCrt({ method: "HEAD" }, headRes);
+      assert.equal(headRes.statusCode, 503);
+      assert.equal(headRes.body.includes(home), false);
+
+      warns.length = 0;
+      const status = auth.getAuthStatus();
+      assert.equal(status.ok, true);
+      assert.deepEqual(status.caFingerprint, { full: null, short: null });
+      assert.equal(warns.length, 1, "server log records the plain error for getAuthStatus");
+      assert.match(warns[0], /Could not read your existing phone security certificate or key \(EACCES\)/);
+    } finally {
+      console.warn = origWarn;
+      chmodSync(tls("ca.crt"), 0o644);
+    }
+  });
+
   test("M1: damaged or empty server.crt (and zeroed CA+leaf) still restores backup on first start", () => {
     const hashRaw = (p) => createHash("sha256").update(new X509Certificate(readFileSync(p)).raw).digest("hex");
     for (const variant of ["garbage-leaf", "empty-leaf", "zeroed-ca-and-leaf"]) {

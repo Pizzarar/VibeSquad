@@ -290,6 +290,12 @@ function restartRequestSummary() {
 export function getAuthStatus(rootDir = DEFAULT_ROOT_DIR) {
   const { port, meshnetIp, meshnetHost, lanIp } = netConfig();
   const distReady = hasDistIndex(rootDir);
+  let fp = { full: null, short: null };
+  try {
+    fp = caFingerprint();
+  } catch (err) {
+    console.warn(`[vibesquad] ${err?.message || "Could not read phone security certificate."}`);
+  }
   return {
     ok: true,
     hostId: getHostId(),
@@ -302,7 +308,7 @@ export function getAuthStatus(rootDir = DEFAULT_ROOT_DIR) {
     lanIp,
     detectLanIp: lanIp,
     distReady,
-    caFingerprint: caFingerprint(),
+    caFingerprint: fp,
     lanHttpsUrl: lanIp ? `https://${lanIp}:${port}` : null,
     lanCaUrl: lanIp ? `http://${lanIp}:${port}/ca.crt` : null,
     lanDesktopInstallerUrl: installerHttpsUrl(lanIp, port),
@@ -2406,7 +2412,13 @@ export function handleCaCrt(req, res) {
     res.statusCode = 405;
     return res.end();
   }
-  const pem = caCrtPem();
+  let pem;
+  try {
+    pem = caCrtPem();
+  } catch (err) {
+    console.warn(`[vibesquad] ${err?.message || "Could not read phone security certificate."}`);
+    return sendJson(res, 503, { error: "Phone security certificate is temporarily unreadable on this PC." });
+  }
   if (!pem) return sendJson(res, 404, { error: "no CA yet" });
   res.statusCode = 200;
   res.setHeader("content-type", "application/x-x509-ca-cert");
