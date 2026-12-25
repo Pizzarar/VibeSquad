@@ -252,7 +252,11 @@ test("Desk Psycho U2: the cross-squad Needs-you spine mounts above SQUADS with P
   assert.match(app, /expanded && v\.team\.id !== UNASSIGNED\.id && <SidebarPins/);
   // chrome: styles.css only, Psycho-scoped, dim text by colour (never opacity), no boring.css leakage
   assert.match(css, /\.sidebar \.boring-needs-you \{[^}]*var\(--panel\)[^}]*var\(--line\)[^}]*var\(--bevel\)[^}]*var\(--text\)/);
-  const u2 = css.slice(css.indexOf("Desk Psycho U2"));
+  const u2Start = css.indexOf("Desk Psycho U2");
+  const u2End = css.indexOf("/* ── idea-255 3.1: PermissionCard", u2Start);
+  assert.ok(u2Start >= 0, "Desk Psycho U2 section missing");
+  assert.ok(u2End > u2Start, "Desk Psycho U2 end marker missing");
+  const u2 = css.slice(u2Start, u2End);
   assert.match(u2, /\.sidebar \.boring-needs-where \{[^}]*color: var\(--muted\)/);
   assert.doesNotMatch(u2, /opacity/);
   assert.doesNotMatch(srcOf("boring.css"), /\.sidebar \.boring-needs/);
