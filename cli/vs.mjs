@@ -795,12 +795,12 @@ Usage:
     preview <branch> [--stop|--refresh|--status|--hit "<text>" [--repro-json '["node","x"]']|--verify]: pinned preview (advances only on --refresh; badge N commits behind, M hits resolved); build the branch in a managed scratch worktree and serve it on its own 127.0.0.1 port (no live restart), registered as a playable version at its SHA. NOTE: building a branch runs that branch's own vite config (same trust as running its tests); the build env is scrubbed (no VIBESQUAD_*/tokens, HOME/TMPDIR in the scratch) and sync-runtime is never run. Hit repros are limited to node <script in the branch> or npm test|run <script>
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
-  vs task list [--lane <lane>] [--json]
-  vs task add <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+  vs task list [@<lane>] [--lane <lane>] [--json]
+  vs task add [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
     A new unit; refuses an id that exists.
-  vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+  vs task set [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
     --feature: the feature this unit is a piece of. Units with the same title share one Timeline row. --feature "" clears it.
-    vs task @<lane> list|add|set ... is short for --lane <lane>.
+    vs task @<lane> list|add|set ... and vs task list|add|set @<lane> ... are short for --lane <lane>.
   vs promise list [--team <team>] [--repo <dir>] [--json]
   vs promise import <file.json> [--replace] [--team <team>] [--json]
   vs promise part <promiseId>/<partId> [--features "<a>,<b>"] [--paths "<p>,<q>"] [--team <team>] [--json]
@@ -3401,15 +3401,44 @@ function commandSpec(flags) {
   throw new Error(`unknown spec subcommand "${sub}". Use: vs spec show | write`);
 }
 
+const TASK_UNIT_OPTS = '[--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]';
+
+function sameTaskLane(a, b, preferTeamId = "") {
+  const hitA = findLane(a, preferTeamId);
+  const hitB = findLane(b, preferTeamId);
+  if (hitA && hitB) return hitA.team.id === hitB.team.id && hitA.lane.id === hitB.lane.id;
+  if (hitA || hitB) return false;
+  return String(a).trim().replace(/^@+/, "").toLowerCase() === String(b).trim().replace(/^@+/, "").toLowerCase();
+}
+
 function commandTask(flags) {
-  const [handle, ...rest] = flags._;
-  if (/^@./.test(handle ?? "")) flags = { ...flags, _: rest, lane: flags.lane ?? handle };
-  const identity = resolveIdentity(flags);
-  const rootDir = LANE_SPEC_ROOT;
-  const baseDir = laneArtifactBase(identity, rootDir);
-  const sub = String(flags._[0] ?? "list").toLowerCase();
+  let args = flags._;
+  let laneHandle;
+  if (/^@./.test(args[0] ?? "")) {
+    [laneHandle, ...args] = args;
+  }
+  const sub = String(args[0] ?? "list").toLowerCase();
+  if (!laneHandle && ["list", "ls", "set", "add"].includes(sub) && /^@./.test(args[1] ?? "")) {
+    laneHandle = args[1];
+    args = [args[0], ...args.slice(2)];
+  }
+  if (laneHandle !== undefined) {
+    if (flags.lane !== undefined && !sameTaskLane(laneHandle, flags.lane, flags.team || "")) {
+      throw new Error(`conflicting lane "${laneHandle}" and --lane "${flags.lane}". Use only one.`);
+    }
+    flags = { ...flags, _: args, lane: laneHandle };
+  } else {
+    flags = { ...flags, _: args };
+  }
 
   if (sub === "list" || sub === "ls") {
+    const extra = args.slice(1);
+    if (extra.length) {
+      throw new Error(`unexpected argument(s) for task ${sub}: ${extra.join(" ")}. Use: vs task [@<lane>] list [--lane <lane>] [--json]`);
+    }
+    const identity = resolveIdentity(flags);
+    const rootDir = LANE_SPEC_ROOT;
+    const baseDir = laneArtifactBase(identity, rootDir);
     const board = readLaneTasks(identity.team.id, identity.lane, rootDir, baseDir);
     if (flags.json) {
       process.stdout.write(JSON.stringify(board, null, 2) + "\n");
@@ -3424,8 +3453,12 @@ function commandTask(flags) {
   }
 
   if (sub === "set" || sub === "add") {
-    const id = String(flags._[1] ?? "").trim();
-    if (!id) throw new Error(`task ${sub} needs a unit id: vs task ${sub} <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]`);
+    const id = String(args[1] ?? "").trim();
+    if (!id) throw new Error(`task ${sub} needs a unit id: vs task ${sub} [@<lane>] <unit-id> ${TASK_UNIT_OPTS}`);
+    const extra = args.slice(2);
+    if (extra.length) {
+      throw new Error(`unexpected argument(s) for task ${sub}: ${extra.join(" ")}. Use: vs task ${sub} [@<lane>] <unit-id> ${TASK_UNIT_OPTS}`);
+    }
     const status = flags.status !== undefined ? String(flags.status) : undefined;
     if (status && !["todo", "running", "done", "blocked"].includes(status)) {
       throw new Error(`--status must be todo|running|done|blocked (got "${status}")`);
@@ -3439,6 +3472,9 @@ function commandTask(flags) {
     if (flags.commit !== undefined) patch.commit = String(flags.commit);
     if (flags.feature !== undefined) patch.feature = String(flags.feature);
 
+    const identity = resolveIdentity(flags);
+    const rootDir = LANE_SPEC_ROOT;
+    const baseDir = laneArtifactBase(identity, rootDir);
     const res = upsertLaneTask(identity.team.id, identity.lane, patch, rootDir, baseDir, { create: sub === "add" });
     if (flags.json) {
       process.stdout.write(JSON.stringify(res.unit, null, 2) + "\n");
@@ -3449,7 +3485,7 @@ function commandTask(flags) {
     return 0;
   }
 
-  throw new Error(`unknown task subcommand "${sub}". Use: vs task list | add | set`);
+  throw new Error(`unknown task subcommand "${sub}". Use: vs task [@<lane>] list | add | set`);
 }
 
 const PROMISE_USAGE = [
