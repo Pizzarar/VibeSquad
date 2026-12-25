@@ -74,6 +74,7 @@ import {
 } from "./oneChatHandoff";
 import { readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
 import { usePhoneBackLayer } from "./phoneBack";
+import { cleanTitle } from "./ui";
 import "./oneChat.css";
 
 const LiveCommitmentsContext = createContext<readonly OneChatCommitment[]>([]);
@@ -1105,6 +1106,11 @@ function PhoneMsgMenuSheet({
   onClose: () => void;
 }) {
   const boring = useBoringTimeline();
+  const speakerName = useSyncExternalStore(subscribePaseo, () => {
+    const raw = request?.speaker ?? "";
+    if (!raw) return "";
+    return getPaseoState().agents.get(raw)?.title || (isRunnerId(raw) ? "Another agent" : raw);
+  });
   usePhoneBackLayer(Boolean(request), () => {
     onClose();
   });
@@ -1154,7 +1160,7 @@ function PhoneMsgMenuSheet({
       >
         <div className="phone-msg-menu-head">
           <div className="phone-msg-menu-meta">
-            <strong>{request.speaker}</strong>
+            <strong>{speakerName}</strong>
             {preview && <span className="phone-msg-menu-preview">{preview}</span>}
           </div>
           <button
@@ -1182,7 +1188,7 @@ function PhoneMsgMenuSheet({
               data-testid="tl-msg-menu-apply"
               onClick={apply}
             >
-              <span>Apply to Promise</span>
+              {boring ? <UtilityIcon kind="promise-track" /> : "📌"} <span>Apply to Promise</span>
             </button>
           )}
           {request.onPark && (
@@ -1226,6 +1232,7 @@ export function TimelineItem({
   phoneChat = false,
   onOpenMsgMenu,
   assistantSpeaker,
+  assistantMenuSpeaker,
   blip = null,
   toolOpen = false,
   onFillGap,
@@ -1249,6 +1256,8 @@ export function TimelineItem({
   onOpenMsgMenu?: (req: PhoneMsgMenuRequest) => void;
   /** Speaker label shown on assistant replies in compact/mock mode (defaults to "Overlord"). */
   assistantSpeaker?: string;
+  /** Speaker label shown in the phone message actions sheet header (also used in non-compact layout). */
+  assistantMenuSpeaker?: string;
   /** Set when this is a transient error the agent recovered from: renders the "signal interrupted" blip. */
   blip?: { raw: string; line: string } | null;
   /** This tool call is running right now (openToolEntries): its row shows the elapsed clock. */
@@ -1305,7 +1314,7 @@ export function TimelineItem({
           onClick={(ev) => {
             ev.stopPropagation();
             onOpenMsgMenu({
-              speaker: compactOverlordChat ? (agentTrafficSender(e) ?? "You") : "You",
+              speaker: agentTrafficSender(e) ?? "You",
               text: clean,
               onPark: parkMessage,
             });
@@ -1382,7 +1391,7 @@ export function TimelineItem({
           onClick={(ev) => {
             ev.stopPropagation();
             onOpenMsgMenu({
-              speaker: compactOverlordChat ? (assistantSpeaker || "Overlord") : "Message",
+              speaker: compactOverlordChat ? (assistantSpeaker || "Overlord") : (assistantMenuSpeaker || assistantSpeaker || "Overlord"),
               text: typeof it.text === "string" ? it.text : "",
               onApply: applyMessage,
               onPark: parkMessage,
@@ -2894,6 +2903,7 @@ function ToolRunRow({
   phoneChat,
   onOpenMsgMenu,
   assistantSpeaker,
+  assistantMenuSpeaker,
   blips,
   selectedEntryKey,
   onSelectEntryKey,
@@ -2914,6 +2924,7 @@ function ToolRunRow({
   phoneChat?: boolean;
   onOpenMsgMenu?: (req: PhoneMsgMenuRequest) => void;
   assistantSpeaker?: string;
+  assistantMenuSpeaker?: string;
   blips: ReturnType<typeof recoveredBlips>;
   selectedEntryKey: string | null;
   onSelectEntryKey: (key: string) => void;
@@ -3001,6 +3012,7 @@ function ToolRunRow({
                   phoneChat={phoneChat}
                   onOpenMsgMenu={onOpenMsgMenu}
                   assistantSpeaker={assistantSpeaker}
+                  assistantMenuSpeaker={assistantMenuSpeaker}
                   blip={blips.get(entry) ?? null}
                   selected={!phoneChat && selectedEntryKey === key}
                   onSelect={phoneChat ? undefined : () => onSelectEntryKey(key)}
@@ -3100,6 +3112,8 @@ export function Timeline({
   assistantSpeaker,
 }: TimelineProps) {
   const scopeKey = conversationKey || agentId;
+  const cleanedAgentTitle = agentTitle?.trim() ? cleanTitle(agentTitle) : "";
+  const assistantMenuSpeaker = assistantSpeaker || cleanedAgentTitle || "Overlord";
   const [msgMenu, setMsgMenu] = useState<PhoneMsgMenuRequest | null>(null);
   useEffect(() => {
     setMsgMenu(null);
@@ -3533,6 +3547,7 @@ export function Timeline({
         phoneChat={phoneChat}
         onOpenMsgMenu={phoneChat ? setMsgMenu : undefined}
         assistantSpeaker={assistantSpeaker}
+        assistantMenuSpeaker={assistantMenuSpeaker}
         blips={blips}
         selectedEntryKey={selectedEntryKey}
         onSelectEntryKey={(key) => setSelectedEntryKey((k) => (k === key ? null : key))}
@@ -3562,6 +3577,7 @@ export function Timeline({
             phoneChat={phoneChat}
             onOpenMsgMenu={phoneChat ? setMsgMenu : undefined}
             assistantSpeaker={assistantSpeaker}
+            assistantMenuSpeaker={assistantMenuSpeaker}
             blip={blips.get(e.entry) ?? null}
             toolOpen={openTools.has(e.entry)}
             onFillGap={handleFillGap}

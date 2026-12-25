@@ -2331,11 +2331,19 @@ button.tl-msg-menu-btn:focus-visible .tl-msg-menu-glyph {
   padding: 0 2px;
 }
 .phone-msg-menu-meta {
+  flex: 1 1 auto;
   min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
 }
 .phone-msg-menu-meta > strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
   font-size: 15px;
   line-height: 1.25;
   color: var(--text);
