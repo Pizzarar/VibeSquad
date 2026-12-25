@@ -311,7 +311,7 @@ describe("idea-3775: keep the pinned main CA when addresses disappear, change, o
     console.warn = (...a) => warns.push(a.join(" "));
     try {
       auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
-      assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning on first-ever CA");
+      assert.equal(warns.filter((w) => /certificate replaced/i.test(w)).length, 0, "no replacement warning on first-ever CA");
       const ca0 = caBytes();
       const fp0 = caSha256();
       const meta0 = meta();
@@ -320,7 +320,7 @@ describe("idea-3775: keep the pinned main CA when addresses disappear, change, o
       assert.equal(caSha256(), fp0);
       assert.deepEqual(meta().ca, meta0.ca);
       assert.equal(opensslVerify().status, 0);
-      assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning when CA is kept");
+      assert.equal(warns.filter((w) => /certificate replaced/i.test(w)).length, 0, "no replacement warning when CA is kept");
     } finally {
       console.warn = origWarn;
     }
@@ -332,7 +332,7 @@ describe("idea-3775: keep the pinned main CA when addresses disappear, change, o
     console.warn = (...a) => warns.push(a.join(" "));
     try {
       auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
-      assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning on first-ever CA");
+      assert.equal(warns.filter((w) => /certificate replaced/i.test(w)).length, 0, "no replacement warning on first-ever CA");
       const fp0 = caSha256();
       auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
       assert.notEqual(caSha256(), fp0, "first-time Meshnet rotates LAN-only CA");
@@ -340,10 +340,11 @@ describe("idea-3775: keep the pinned main CA when addresses disappear, change, o
       assert.match(leafSan(), new RegExp(`IP Address:${esc(MESH_IP)}`));
       assert.match(leafSan(), new RegExp(`DNS:${esc(MESH_HOST)}`));
       assert.equal(opensslVerify().status, 0);
-      const replaced = warns.filter((w) => /TLS CA replaced/i.test(w));
+      const replaced = warns.filter((w) => /Phone security certificate replaced/i.test(w));
       assert.equal(replaced.length, 1, "one plain line logged on first-time Meshnet CA replacement");
-      assert.match(replaced[0], /first-time Meshnet/i);
-      assert.match(replaced[0], /pair again/i);
+      assert.doesNotMatch(replaced[0], /TLS CA/i);
+      assert.match(replaced[0], /Meshnet address.*first time/i);
+      assert.match(replaced[0], /pair again \(vs pair\)/i);
       assertNoKeyMaterial(replaced[0]);
     } finally {
       console.warn = origWarn;
@@ -685,7 +686,7 @@ describe("idea-3775 round 2: durability, recovery, concurrency, and plain errors
       console.warn = origWarn;
     }
     assertSnapshotsEqual(before, snapshotTls(), "old CA and leaf untouched after failed automatic rotation");
-    assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning when rotation failed");
+    assert.equal(warns.filter((w) => /certificate replaced/i.test(w)).length, 0, "no replacement warning when rotation failed");
     assert.deepEqual(
       readdirSync(join(home, "tls")).filter((n) => n.startsWith(".renew-") || n.startsWith(".backup-")),
       [],
@@ -933,6 +934,329 @@ describe("idea-3775 round 2: durability, recovery, concurrency, and plain errors
   });
 });
 
+describe("idea-3775 round 3: partial backup overlay, keep good live CA, staged leaf, plain logs, leftover cleanup", () => {
+  const SWAP_FILES = ["ca.key", "ca.crt", "server.key", "server.crt", "ca.srl", "ca.cnf", "leaf.cnf", "meta.json"];
+
+  function leftoverNames(d = join(home, "tls")) {
+    return readdirSync(d).filter((n) => n.startsWith(".renew-") || n.startsWith(".backup-") || n.endsWith(".restore-tmp"));
+  }
+
+  for (const moves of [1, 2, 3, 4]) {
+    test(`M1: kill after ${moves} backup move(s) preserves original CA across two ensureTls calls`, () => {
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      const fp0 = caSha256();
+      const d = join(home, "tls");
+      const bk = mkdtempSync(join(d, ".backup-"));
+      const st = mkdtempSync(join(d, ".renew-"));
+      writeFileSync(join(st, "partial"), "x");
+      for (const name of SWAP_FILES.slice(0, moves)) {
+        renameSync(join(d, name), join(bk, name));
+      }
+
+      const warns = [];
+      const origWarn = console.warn;
+      console.warn = (...a) => warns.push(a.join(" "));
+      try {
+        auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+        auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+      } finally {
+        console.warn = origWarn;
+      }
+      assert.equal(caSha256(), fp0, `original CA lost after ${moves} backup move(s)`);
+      assert.ok(warns.some((w) => /restored/i.test(w)), "logged restoration warning");
+      assert.deepEqual(leftoverNames(d), [], "leftovers cleaned after two ensureTls calls");
+      assert.equal(opensslVerify().status, 0);
+    });
+  }
+
+  for (const steps of [1, 2, 3, 4, 5, 6, 7, 8]) {
+    test(`M1/M2: kill after ${steps} install step(s) keeps either old CA A or new CA B across two ensureTls calls`, () => {
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+      const fpA = caSha256();
+      const d = join(home, "tls");
+
+      // Generate a distinct complete CA B in a temporary stage dir.
+      const savedHome = process.env.VIBESQUAD_HOME;
+      const otherHome = mkdtempSync(join(tmpdir(), "vs-mesh-ca-b-"));
+      let fpB;
+      const st = mkdtempSync(join(d, ".renew-"));
+      try {
+        writeFileSync(join(otherHome, "teams.json"), JSON.stringify({ teams: [] }));
+        process.env.VIBESQUAD_HOME = otherHome;
+        auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+        fpB = createHash("sha256")
+          .update(new X509Certificate(readFileSync(join(otherHome, "tls", "ca.crt"))).raw)
+          .digest("hex");
+        for (const name of SWAP_FILES) {
+          const src = join(otherHome, "tls", name);
+          if (existsSync(src)) renameSync(src, join(st, name));
+        }
+      } finally {
+        process.env.VIBESQUAD_HOME = savedHome;
+        rmSync(otherHome, { recursive: true, force: true });
+      }
+      assert.notEqual(fpB, fpA);
+
+      // Simulate full backup phase completed, then `steps` install moves completed.
+      const bk = mkdtempSync(join(d, ".backup-"));
+      for (const name of SWAP_FILES) {
+        if (existsSync(join(d, name))) renameSync(join(d, name), join(bk, name));
+      }
+      const installList = SWAP_FILES.filter((n) => existsSync(join(st, n)));
+      for (const name of installList.slice(0, steps)) {
+        renameSync(join(st, name), join(d, name));
+      }
+
+      const origWarn = console.warn;
+      console.warn = () => {};
+      try {
+        auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+        auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+      } finally {
+        console.warn = origWarn;
+      }
+      const got = caSha256();
+      if (steps < 2) {
+        assert.equal(got, fpA, `before new CA pair is installed (step ${steps}), old CA A must survive`);
+      } else {
+        assert.equal(got, fpB, `once new CA pair is installed (step ${steps}), new CA B must stay`);
+      }
+      assert.deepEqual(leftoverNames(d), [], "leftovers cleaned after two ensureTls calls");
+      assert.equal(opensslVerify().status, 0);
+    });
+  }
+
+  test("M2: live CA B + complete old backup A + server.crt deleted keeps CA B and rebuilds leaf", () => {
+    // First create CA A and snapshot it as a complete backup folder.
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const fpA = caSha256();
+    const d = join(home, "tls");
+    const bk = mkdtempSync(join(d, ".backup-"));
+    for (const name of SWAP_FILES) {
+      if (existsSync(join(d, name))) renameSync(join(d, name), join(bk, name));
+    }
+
+    // Install newer CA B directly in live dir (without triggering backup cleanup via a separate home).
+    const savedHome = process.env.VIBESQUAD_HOME;
+    const otherHome = mkdtempSync(join(tmpdir(), "vs-mesh-ca-b2-"));
+    let fpB;
+    try {
+      writeFileSync(join(otherHome, "teams.json"), JSON.stringify({ teams: [] }));
+      process.env.VIBESQUAD_HOME = otherHome;
+      auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+      fpB = createHash("sha256")
+        .update(new X509Certificate(readFileSync(join(otherHome, "tls", "ca.crt"))).raw)
+        .digest("hex");
+      for (const name of SWAP_FILES) {
+        const src = join(otherHome, "tls", name);
+        if (existsSync(src)) renameSync(src, join(d, name));
+      }
+    } finally {
+      process.env.VIBESQUAD_HOME = savedHome;
+      rmSync(otherHome, { recursive: true, force: true });
+    }
+    assert.notEqual(fpB, fpA);
+
+    // Delete only server.crt while CA B is valid and complete backup A sits alongside it.
+    rmSync(join(d, "server.crt"));
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warns.push(a.join(" "));
+    try {
+      auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+      auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(caSha256(), fpB, "must keep live CA B instead of restoring old backup A");
+    assert.ok(!warns.some((w) => /restored/i.test(w)), "must not report restoring backup A over good CA B");
+    assert.deepEqual(leftoverNames(d), [], "leftovers cleaned after two ensureTls calls");
+    assert.equal(opensslVerify().status, 0);
+  });
+
+  test("M1: failed renew during backup move + failed rollback keeps partial backup and next ensureTls restores", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const fp0 = caSha256();
+    const d = join(home, "tls");
+
+    let backupMoves = 0;
+    let err;
+    try {
+      auth.renewTls(
+        { meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST, lanIp: LAN_A },
+        {
+          renameFn: (from, to) => {
+            if (to.includes(".backup-")) {
+              backupMoves++;
+              if (backupMoves === 2) throw new Error("simulated backup move failure");
+            }
+            if (from.endsWith(".restore-tmp")) throw new Error("simulated rollback failure");
+            return renameSync(from, to);
+          },
+        },
+      );
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err, "expected renewTls to throw");
+    assert.match(err.message, /\.backup-/);
+    assert.equal(readdirSync(d).filter((n) => n.startsWith(".backup-")).length, 1, "partial backup kept");
+
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+      auth.ensureTls({ meshnetIp: MESH_IP_B, meshnetHost: MESH_HOST_B, lanIp: LAN_B });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(caSha256(), fp0, "next ensureTls restores original CA from partial backup");
+    assert.deepEqual(leftoverNames(d), [], "leftovers cleaned after recovery");
+    assert.equal(opensslVerify().status, 0);
+  });
+
+  test("M2: staged leaf rebuild failure leaves existing CA and leaf intact", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const ca0 = caBytes();
+    const key0 = readFileSync(tls("ca.key"));
+    const leaf0 = readFileSync(tls("server.crt"));
+    const leafKey0 = readFileSync(tls("server.key"));
+    const d = join(home, "tls");
+
+    // Force a leaf rebuild by deleting meta.leaf from meta.json while keeping server.crt/server.key.
+    const m = meta();
+    writeFileSync(tls("meta.json"), JSON.stringify({ ca: m.ca, leaf: null }));
+    assert.throws(
+      () =>
+        auth.ensureTls(
+          { meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A },
+          {
+            opensslFn: (args, cwd) => {
+              if (args[0] === "x509" && args.includes("-req")) throw new Error("simulated leaf sign failure");
+              return auth.openssl(args, cwd);
+            },
+          },
+        ),
+      /simulated leaf sign failure/,
+    );
+    assert.ok(caBytes().equals(ca0), "ca.crt untouched");
+    assert.ok(readFileSync(tls("ca.key")).equals(key0), "ca.key untouched");
+    assert.ok(readFileSync(tls("server.crt")).equals(leaf0), "old server.crt untouched");
+    assert.ok(readFileSync(tls("server.key")).equals(leafKey0), "old server.key untouched");
+    assert.deepEqual(leftoverNames(d), [], "staging dir cleaned up on leaf rebuild failure");
+    assert.equal(opensslVerify().status, 0);
+  });
+
+  test("L1/L2: every replacement of an existing CA logs exactly one plain line; first-ever and kept log none", () => {
+    function captureWarns(fn) {
+      const warns = [];
+      const origWarn = console.warn;
+      console.warn = (...a) => warns.push(a.join(" "));
+      try {
+        fn();
+      } finally {
+        console.warn = origWarn;
+      }
+      return warns.filter((w) => /certificate replaced/i.test(w));
+    }
+
+    function assertOnePlainLine(lines, label, extraRe) {
+      assert.equal(lines.length, 1, `${label}: expected 1 line, got ${JSON.stringify(lines)}`);
+      const line = lines[0];
+      assert.doesNotMatch(line, /TLS CA/i, `${label}: no TLS CA jargon`);
+      assert.match(line, /^\[vibesquad\] Phone security certificate replaced because .+\. Phones paired before must pair again \(vs pair\)\.$/);
+      assert.doesNotMatch(line, /\([^)]*\(/, `${label}: no nested parentheses`);
+      if (extraRe) assert.match(line, extraRe, `${label}: unexpected wording: ${line}`);
+    }
+
+    // First-ever CA -> 0 lines; kept -> 0 lines
+    assert.equal(captureWarns(() => auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A })).length, 0);
+    assert.equal(captureWarns(() => auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A })).length, 0);
+
+    // Home-network address changed -> exact L1 wording
+    const lanLines = captureWarns(() => auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_B }));
+    assertOnePlainLine(
+      lanLines,
+      "LAN IP change",
+      new RegExp(`because this PC's home-network address changed \\(${esc(LAN_A)} -> ${esc(LAN_B)}\\)\\.`),
+    );
+
+    // First-time Meshnet -> 1 line
+    const meshLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
+    assertOnePlainLine(meshLines, "first-time Meshnet", /Meshnet address.*first time/i);
+
+    // Old version -> 1 line
+    writeFileSync(tls("meta.json"), JSON.stringify({ ...meta(), ca: { ...meta().ca, v: 3 } }));
+    const verLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
+    assertOnePlainLine(verLines, "old version", /older format \(v3 -> v4\)/i);
+
+    // Wide limits -> 1 line
+    const d = join(home, "tls");
+    writeFileSync(
+      join(d, "ca.cnf"),
+      [
+        "[req]",
+        "distinguished_name = dn",
+        "prompt = no",
+        "[dn]",
+        "CN = VibeSquad Local CA",
+        "[v3_ca]",
+        "basicConstraints = critical, CA:TRUE, pathlen:0",
+        "keyUsage = critical, keyCertSign, cRLSign",
+        "subjectKeyIdentifier = hash",
+        "nameConstraints = critical, permitted;DNS:localhost, permitted;IP:127.0.0.1/255.255.255.255, permitted;IP:10.0.0.0/255.0.0.0",
+        "",
+      ].join("\n"),
+    );
+    auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", join(d, "ca.key")]);
+    auth.openssl(["req", "-x509", "-new", "-key", join(d, "ca.key"), "-sha256", "-days", "365", "-config", join(d, "ca.cnf"), "-extensions", "v3_ca", "-out", join(d, "ca.crt")]);
+    const wideLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
+    assertOnePlainLine(wideLines, "wide limits", /address limits were too wide/i);
+
+    // Missing ca.key beside existing ca.crt -> 1 line
+    rmSync(tls("ca.key"));
+    const missKeyLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
+    assertOnePlainLine(missKeyLines, "missing ca.key", /private key was missing/i);
+
+    // Missing ca.crt beside existing ca.key -> 1 line
+    rmSync(tls("ca.crt"));
+    const missCrtLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
+    assertOnePlainLine(missCrtLines, "missing ca.crt", /certificate file was missing/i);
+
+    // Mismatched ca.crt + ca.key -> 1 line
+    auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", join(d, "ca.key")]);
+    const mismatchLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
+    assertOnePlainLine(mismatchLines, "mismatched CA pair", /did not match/i);
+
+    // Unparseable ca.crt -> 1 line
+    writeFileSync(tls("ca.crt"), "not a cert");
+    const parseLines = captureWarns(() => auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: "", lanIp: LAN_B }));
+    assertOnePlainLine(parseLines, "unparseable CA", /could not be read or parsed/i);
+  });
+
+  test("L3: stale *.restore-tmp files are removed once the live set is good", () => {
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const d = join(home, "tls");
+    const tmp1 = join(d, "ca.key.restore-tmp");
+    const tmp2 = join(d, "server.crt.restore-tmp");
+    writeFileSync(tmp1, "stale-1");
+    writeFileSync(tmp2, "stale-2");
+    assert.equal(existsSync(tmp1), true);
+    assert.equal(existsSync(tmp2), true);
+
+    // With live set incomplete (server.crt missing), *.restore-tmp is kept until live set is good.
+    rmSync(join(d, "server.crt"));
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    assert.equal(existsSync(tmp1), true, "kept while live set was incomplete before call 1");
+
+    // Next call sees complete live set and removes stale *.restore-tmp files.
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    assert.equal(existsSync(tmp1), false, "ca.key.restore-tmp removed");
+    assert.equal(existsSync(tmp2), false, "server.crt.restore-tmp removed");
+    assert.deepEqual(leftoverNames(d), []);
+  });
+});
+
 describe("LAN-only host (no Meshnet IP): a LAN-IP change still rotates", () => {
   test("CA rotates to the new /32 LAN IP, logs one plain line, and openssl verify passes", () => {
     const warns = [];
@@ -940,12 +1264,12 @@ describe("LAN-only host (no Meshnet IP): a LAN-IP change still rotates", () => {
     console.warn = (...a) => warns.push(a.join(" "));
     try {
       auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
-      assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning on first-ever CA");
+      assert.equal(warns.filter((w) => /certificate replaced/i.test(w)).length, 0, "no replacement warning on first-ever CA");
       const fp0 = caSha256();
       assertExactSlash32([LAN_A]);
       assert.equal(opensslVerify().status, 0);
       auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_A });
-      assert.equal(warns.filter((w) => /TLS CA replaced/i.test(w)).length, 0, "no replacement warning when CA is kept");
+      assert.equal(warns.filter((w) => /certificate replaced/i.test(w)).length, 0, "no replacement warning when CA is kept");
       auth.ensureTls({ meshnetIp: "", meshnetHost: "", lanIp: LAN_B });
       assert.notEqual(caSha256(), fp0, "LAN-only host rotates on LAN-IP change");
       assertExactSlash32([LAN_B]);
@@ -954,10 +1278,13 @@ describe("LAN-only host (no Meshnet IP): a LAN-IP change still rotates", () => {
       assert.equal(v.status, 0, v.out);
       assert.match(leafSan(), new RegExp(`IP Address:${esc(LAN_B)}`));
       assert.doesNotMatch(leafSan(), new RegExp(esc(LAN_A)));
-      const replaced = warns.filter((w) => /TLS CA replaced/i.test(w));
+      const replaced = warns.filter((w) => /Phone security certificate replaced/i.test(w));
       assert.equal(replaced.length, 1, "one plain line logged on LAN-only IP change");
-      assert.match(replaced[0], /home-network IP changed/i);
-      assert.match(replaced[0], /pair again/i);
+      assert.equal(
+        replaced[0],
+        `[vibesquad] Phone security certificate replaced because this PC's home-network address changed (${LAN_A} -> ${LAN_B}). Phones paired before must pair again (vs pair).`,
+      );
+      assert.doesNotMatch(replaced[0], /TLS CA/i);
       assert.doesNotMatch(replaced[0], /PRIVATE KEY|BEGIN EC|-----BEGIN/);
     } finally {
       console.warn = origWarn;

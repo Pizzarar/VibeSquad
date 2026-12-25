@@ -420,12 +420,17 @@ function readCaText(crtFile, opensslFn = openssl) {
   }
 }
 
-function checkCompleteUsableSet(targetDir) {
+function checkLiveCaAndLeaf(targetDir) {
   const ca = checkCertKeyPair(join(targetDir, "ca.crt"), join(targetDir, "ca.key"));
-  if (ca.status === "unreadable") return { complete: false, unreadable: ca };
+  if (ca.status === "unreadable") return { ca, leaf: null, complete: false, unreadable: ca };
   const leaf = checkCertKeyPair(join(targetDir, "server.crt"), join(targetDir, "server.key"));
-  if (leaf.status === "unreadable") return { complete: false, unreadable: leaf };
-  return { complete: ca.status === "ok" && leaf.status === "ok", unreadable: null };
+  if (leaf.status === "unreadable") return { ca, leaf, complete: false, unreadable: leaf };
+  return { ca, leaf, complete: ca.status === "ok" && leaf.status === "ok", unreadable: null };
+}
+
+function checkCompleteUsableSet(targetDir) {
+  const res = checkLiveCaAndLeaf(targetDir);
+  return { complete: res.complete, unreadable: res.unreadable };
 }
 
 function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync) {
@@ -444,49 +449,63 @@ function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync) {
   }
 }
 
-function listLeftoverDirs(dir) {
+function listLeftoverEntries(dir) {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
-    return { backups: [], stages: [] };
+    return { backups: [], stages: [], restoreTmps: [] };
   }
   const backups = [];
   const stages = [];
+  const restoreTmps = [];
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
     const full = join(dir, entry.name);
-    if (entry.name.startsWith(".backup-")) {
-      let mtimeMs = 0;
-      try {
-        mtimeMs = statSync(full).mtimeMs;
-      } catch {}
-      backups.push({ name: entry.name, path: full, mtimeMs });
-    } else if (entry.name.startsWith(".renew-")) {
-      stages.push({ name: entry.name, path: full });
+    if (entry.isDirectory()) {
+      if (entry.name.startsWith(".backup-")) {
+        let mtimeMs = 0;
+        try {
+          mtimeMs = statSync(full).mtimeMs;
+        } catch {}
+        backups.push({ name: entry.name, path: full, mtimeMs });
+      } else if (entry.name.startsWith(".renew-")) {
+        stages.push({ name: entry.name, path: full });
+      }
+    } else if (entry.isFile() && entry.name.endsWith(".restore-tmp")) {
+      restoreTmps.push({ name: entry.name, path: full });
     }
   }
   backups.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return { backups, stages };
+  return { backups, stages, restoreTmps };
 }
 
 /**
  * Recovers from an interrupted staged swap. Must be called while holding the TLS file lock so another live process's
  * staging or backup dir is never mistaken for a leftover.
- * Never deletes any backup or staging dir while the live set isn't complete and usable.
+ * Only restores a backup when the live CA itself is missing or broken; evaluates each backup overlaid on the live files
+ * so partial backups from an interrupted swap still recover the CA.
+ * Never deletes any backup, staging dir, or *.restore-tmp while the live set isn't complete and usable.
  */
 function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
-  const { backups, stages } = listLeftoverDirs(dir);
-  if (backups.length === 0 && stages.length === 0) return false;
+  const { backups, stages, restoreTmps } = listLeftoverEntries(dir);
+  if (backups.length === 0 && stages.length === 0 && restoreTmps.length === 0) return false;
 
-  const live = checkCompleteUsableSet(dir);
+  const live = checkLiveCaAndLeaf(dir);
   if (live.unreadable) throw unreadableTlsError(dir, live.unreadable.code);
 
   let restored = false;
-  if (!live.complete) {
+  if (live.ca.status !== "ok") {
     for (const backup of backups) {
-      const candidate = checkCompleteUsableSet(backup.path);
-      if (!candidate.complete) continue;
+      const hasBackupCaPart =
+        existsSync(join(backup.path, "ca.crt")) || existsSync(join(backup.path, "ca.key"));
+      if (!hasBackupCaPart) continue;
+      const overlayPath = (name) => {
+        const bkPath = join(backup.path, name);
+        return existsSync(bkPath) ? bkPath : join(dir, name);
+      };
+      const candidateCa = checkCertKeyPair(overlayPath("ca.crt"), overlayPath("ca.key"));
+      if (candidateCa.status === "unreadable") throw unreadableTlsError(backup.path, candidateCa.code);
+      if (candidateCa.status !== "ok") continue;
       for (const name of TLS_SWAP_FILES) {
         const src = join(backup.path, name);
         if (!existsSync(src)) continue;
@@ -499,7 +518,9 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
           );
         }
       }
-      restored = checkCompleteUsableSet(dir).complete;
+      const afterRestore = checkCertKeyPair(join(dir, "ca.crt"), join(dir, "ca.key"));
+      if (afterRestore.status === "unreadable") throw unreadableTlsError(dir, afterRestore.code);
+      restored = afterRestore.status === "ok";
       if (restored) {
         tlsCache = undefined;
         console.warn("[vibesquad] Restored your previous phone security certificate after an interrupted update.");
@@ -508,12 +529,17 @@ function recoverTlsLeftovers(dir, { renameFn = renameSync } = {}) {
     }
   }
 
-  const finalLive = checkCompleteUsableSet(dir);
+  const finalLive = checkLiveCaAndLeaf(dir);
   if (finalLive.unreadable) throw unreadableTlsError(dir, finalLive.unreadable.code);
   if (finalLive.complete) {
     for (const d of [...backups, ...stages]) {
       try {
         rmSync(d.path, { recursive: true, force: true });
+      } catch {}
+    }
+    for (const f of restoreTmps) {
+      try {
+        rmSync(f.path, { force: true });
       } catch {}
     }
   }
@@ -676,7 +702,7 @@ function writeCaFiles(dir, { okHost, okMeshIp, okLanIp }, opensslFn = openssl) {
   ]);
 }
 
-function writeLeafFiles(dir, { okHost, okMeshIp, okLanIp }, opensslFn = openssl) {
+function writeLeafFiles(dir, { okHost, okMeshIp, okLanIp }, opensslFn = openssl, { caDir = dir } = {}) {
   const f = (n) => join(dir, n);
   const san = ["DNS:localhost"];
   if (okHost) san.unshift(`DNS:${okHost}`);
@@ -708,9 +734,11 @@ function writeLeafFiles(dir, { okHost, okMeshIp, okLanIp }, opensslFn = openssl)
     "-in",
     f("server.csr"),
     "-CA",
-    f("ca.crt"),
+    join(caDir, "ca.crt"),
     "-CAkey",
-    f("ca.key"),
+    join(caDir, "ca.key"),
+    "-CAserial",
+    f("ca.srl"),
     "-CAcreateserial",
     "-days",
     "825",
@@ -722,6 +750,38 @@ function writeLeafFiles(dir, { okHost, okMeshIp, okLanIp }, opensslFn = openssl)
     "-out",
     f("server.crt"),
   ]);
+}
+
+/**
+ * Builds and verifies a new server certificate and key inside a staging dir before moving them into `dir`.
+ * Never modifies `ca.crt` or `ca.key`, so a failure or kill cannot leave a half-written leaf or damage the CA.
+ */
+function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = renameSync } = {}) {
+  const stageDir = mkdtempSync(join(dir, ".renew-"));
+  try {
+    lockDown(stageDir);
+    if (existsSync(join(dir, "ca.srl"))) {
+      copyFileSync(join(dir, "ca.srl"), join(stageDir, "ca.srl"));
+    }
+    writeLeafFiles(stageDir, addrs, opensslFn, { caDir: dir });
+    rmSync(join(stageDir, "server.csr"), { force: true });
+    const stagedLeaf = checkCertKeyPair(join(stageDir, "server.crt"), join(stageDir, "server.key"));
+    if (stagedLeaf.status !== "ok") {
+      throw new Error("The new server certificate failed its safety check, so your existing certificate files were kept untouched.");
+    }
+    for (const name of ["leaf.cnf", "ca.srl", "server.key", "server.crt"]) {
+      const src = join(stageDir, name);
+      if (!existsSync(src)) continue;
+      const dst = join(dir, name);
+      if (process.platform !== "win32" && name.endsWith(".key")) chmodSync(src, 0o600);
+      if (process.platform === "win32" && existsSync(dst)) rmSync(dst, { force: true });
+      renameFn(src, dst);
+    }
+  } finally {
+    try {
+      rmSync(stageDir, { recursive: true, force: true });
+    } catch {}
+  }
 }
 
 /**
@@ -845,7 +905,9 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
           );
         }
         const hasWide = caTextRes.ok && caHasWideConstraints(caTextRes.text);
-        if (!hasWide) {
+        if (hasWide) {
+          rotateReason = "its address limits were too wide";
+        } else {
           if (!meta || !isMetaCaShapeOk(meta.ca)) {
             const rebuilt = rebuildMetaCaFromCert(caTextRes.text, { okHost, okMeshIp, okLanIp });
             if (!rebuilt) {
@@ -856,7 +918,9 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
             meta = { ca: rebuilt, leaf: null };
             metaRebuilt = true;
           }
-          if (meta.ca.v === CA_VERSION) {
+          if (meta.ca.v !== CA_VERSION) {
+            rotateReason = `it used an older format (v${meta.ca.v} -> v${CA_VERSION})`;
+          } else {
             const stored = meta.ca;
             const hasStoredMeshnet = Boolean(stored.ip || stored.host);
             const hasLiveMeshnet = Boolean(okMeshIp || okHost);
@@ -886,17 +950,27 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
             } else if (hasLiveMeshnet) {
               // First-time Meshnet setup on a LAN-only host rotates so the CA covers Meshnet.
               keepCa = false;
-              rotateReason = "first-time Meshnet address detected";
+              rotateReason = "a Meshnet address was detected for the first time";
             } else if (!okLanIp) {
               // LAN-only CA with no live LAN IP detected: keep the CA.
               keepCa = true;
             } else {
               // LAN-only CA rotates only when a different live LAN IP is present.
               keepCa = okLanIp === stored.lanIp;
-              if (!keepCa) rotateReason = `home-network IP changed (${stored.lanIp || "-"} -> ${okLanIp})`;
+              if (!keepCa) rotateReason = `this PC's home-network address changed (${stored.lanIp || "-"} -> ${okLanIp})`;
             }
           }
         }
+      } else if (caPair.status === "missing") {
+        const hasCrt = existsSync(f("ca.crt"));
+        const hasKey = existsSync(f("ca.key"));
+        if (hasCrt && !hasKey) rotateReason = "its private key was missing";
+        else if (hasKey && !hasCrt) rotateReason = "its certificate file was missing";
+      } else if (caPair.status === "invalid") {
+        rotateReason =
+          caPair.reason === "key-mismatch"
+            ? "its certificate and private key did not match"
+            : "it could not be read or parsed";
       }
 
       let metaDirty = metaRebuilt;
@@ -906,7 +980,9 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
         meta = { ca: wantCa, leaf: wantLeaf };
         metaDirty = false;
         if (rotateReason) {
-          console.warn(`[vibesquad] TLS CA replaced (${rotateReason}); phones paired before need to pair again (vs pair).`);
+          console.warn(
+            `[vibesquad] Phone security certificate replaced because ${rotateReason}. Phones paired before must pair again (vs pair).`,
+          );
         }
       } else {
         const leafPair = checkCertKeyPair(f("server.crt"), f("server.key"));
@@ -939,7 +1015,11 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
             meta.leaf?.lanIp === wantLeaf.lanIp;
 
           if (!leafOk) {
-            writeLeafFiles(dir, { okHost: effectiveLeafHost, okMeshIp: effectiveLeafMeshIp, okLanIp: effectiveLeafLanIp }, opensslFn);
+            writeLeafFilesStaged(
+              dir,
+              { okHost: effectiveLeafHost, okMeshIp: effectiveLeafMeshIp, okLanIp: effectiveLeafLanIp },
+              { opensslFn, renameFn },
+            );
             meta.leaf = wantLeaf;
             metaDirty = true;
           }
