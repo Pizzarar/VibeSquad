@@ -6773,7 +6773,14 @@ export async function handleProvidersApi(req, res, { sendJson, readBody, home, u
       return sendJson(res, 200, { quotaAlerts: activeQuotaAlerts(limits, home), tripwireAlerts: activeTripwireAlerts(home, { limits }) });
     }
     if (sub === "usage-limits") return sendJson(res, 200, getUsageLimits({ home }));
-    if (sub === "usage") return sendJson(res, 200, await getUsageAsync({ home, since: url.searchParams.get("since") || undefined, until: url.searchParams.get("until") || undefined, squad: url.searchParams.get("squad") || undefined, leadLongThreshold: url.searchParams.get("leadLongThreshold") ?? undefined, git: probeOpts.git, usageReview }));
+    if (sub === "usage") {
+      const full = await getUsageAsync({ home, since: url.searchParams.get("since") || undefined, until: url.searchParams.get("until") || undefined, squad: url.searchParams.get("squad") || undefined, leadLongThreshold: url.searchParams.get("leadLongThreshold") ?? undefined, git: probeOpts.git, usageReview });
+      if (url.searchParams.get("summary") === "1") {
+        const { note, files, totals, byProvider, byModel, byLane, byDay } = full;
+        return sendJson(res, 200, { note, files, totals, byProvider, byModel, byLane, byDay });
+      }
+      return sendJson(res, 200, full);
+    }
     return sendJson(res, 404, { error: "not found" });
   } catch (err) {
     // idea-242 L1: an fs fault (settings write/rename, usage scan) names the host path; it goes to the server log only.
