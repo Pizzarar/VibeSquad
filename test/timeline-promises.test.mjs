@@ -825,3 +825,39 @@ test("idea-3679: re-import carries done across parts by piece id and drops the o
   assert.equal(occurrences("moved-to-beta").length, 1);
   assert.equal(occurrences("moved-to-gamma").length, 1);
 });
+
+function readWebpSize(buf, label) {
+  assert.ok(buf.length >= 30, `${label}: too short to be a WebP image`);
+  assert.equal(buf.toString("ascii", 0, 4), "RIFF", `${label}: missing RIFF header`);
+  assert.equal(buf.toString("ascii", 8, 12), "WEBP", `${label}: missing WEBP signature`);
+  const chunk = buf.toString("ascii", 12, 16);
+  if (chunk === "VP8X") {
+    const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+    const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+    return { w, h };
+  }
+  if (chunk === "VP8L") {
+    assert.equal(buf[20], 0x2f, `${label}: bad VP8L signature`);
+    const bits = buf.readUInt32LE(21);
+    return { w: (bits & 0x3fff) + 1, h: ((bits >> 14) & 0x3fff) + 1 };
+  }
+  if (chunk === "VP8 ") {
+    assert.ok(buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a, `${label}: bad VP8 start code`);
+    return { w: buf.readUInt16LE(26) & 0x3fff, h: buf.readUInt16LE(28) & 0x3fff };
+  }
+  assert.fail(`${label}: unsupported WebP chunk ${chunk}`);
+}
+
+test("all 15 promise part pictures exist, are 16:9, and are at least 1600px wide", () => {
+  const uiFile = path.join(REPO_ROOT, "docs", "promises", "vibesquad-ui.json");
+  const raw = JSON.parse(readFileSync(uiFile, "utf8"));
+  assert.equal(raw.parts.length, 15);
+  for (const part of raw.parts) {
+    assert.ok(part.image?.startsWith("/ui/promise/"), `${part.id}: unexpected image path ${part.image}`);
+    const file = path.join(REPO_ROOT, "public", part.image);
+    const buf = readFileSync(file);
+    const { w, h } = readWebpSize(buf, part.image);
+    assert.ok(w >= 1600, `${part.image}: expected width >= 1600, got ${w}`);
+    assert.equal(w * 9, h * 16, `${part.image}: expected exact 16:9 ratio, got ${w}x${h}`);
+  }
+});
