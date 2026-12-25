@@ -20,7 +20,9 @@ Reproducible steps to build an **unsigned** `arm64-v8a` release APK on Linux x86
 
 ## SDK location note
 
-The default SDK root in `server/device-sdk-setup.mjs` is `$HOME/.vibesquad/android-sdk`. Because `runner/dir-guard.mjs` currently refuses worker `mkdir` calls outside the managed roots, this initial install lives at the durable managed cache root `$HOME/.vibesquad/cache/android-sdk` (not scratch). Set `ANDROID_HOME` accordingly, or move that directory to `$HOME/.vibesquad/android-sdk` from a non-worker shell and update `ANDROID_HOME`.
+The SDK is intentionally kept at the durable managed cache root `$HOME/.vibesquad/cache/android-sdk` (not scratch; no automatic cleanup targets this folder on `master`, and `runner/dir-guard.mjs` refuses worker `mkdir` calls for `$HOME/.vibesquad/android-sdk`). Always set `ANDROID_HOME="$HOME/.vibesquad/cache/android-sdk"` explicitly when building.
+
+`server/device-sdk-setup.mjs` still defaults to `$HOME/.vibesquad/android-sdk`, so it will not find this SDK unless `VS_DEVICE_SDK_ROOT="$HOME/.vibesquad/cache/android-sdk"` (or `ANDROID_SDK_ROOT` / `ANDROID_HOME`) is set.
 
 ## Licence files
 
