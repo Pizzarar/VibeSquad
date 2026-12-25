@@ -393,7 +393,7 @@ test("M1: failed /api/teams shows Retry (>=44px) on worker link and plain /, rec
       contextOptions: { viewport: { width: 390, height: 844 } },
       initScript: initScript(AGENTS),
     });
-    const retryBtn2 = p2.getByTestId("phone-empty").getByRole("button", { name: "Retry" });
+    const retryBtn2 = p2.getByTestId("phone-teams-error").getByRole("button", { name: "Retry" });
     await retryBtn2.waitFor({ timeout: 10_000 });
     const box2 = await retryBtn2.boundingBox();
     assert.ok(box2 && box2.height >= 44, `plain / Retry button height ${box2?.height}px < 44px`);
@@ -405,7 +405,8 @@ test("M1: failed /api/teams shows Retry (>=44px) on worker link and plain /, rec
     await p2.evaluate(() => window.dispatchEvent(new Event("focus")));
     await p2.waitForFunction(() => document.querySelector('[data-testid="phone-squad-pill"]')?.textContent?.includes("VibeSquad"), null, { timeout: 10_000 });
     assert.ok(!(await p2.locator("body").innerText()).includes("Couldn't load your projects."), "error clears once app refresh succeeds");
-    assert.equal(await p2.getByRole("button", { name: "Retry" }).count(), 0, "Retry button clears once app refresh succeeds");
+    assert.equal(await p2.getByTestId("phone-teams-error").count(), 0, "teams error strip clears once app refresh succeeds");
+    assert.equal(await p2.getByRole("button", { name: "Retry projects" }).count(), 0, "Retry projects button clears once app refresh succeeds");
     assert.equal(await p2.getByTestId("phone-health-dot").evaluate((el) => el.classList.contains("ok")), true);
     await p2.close();
   });

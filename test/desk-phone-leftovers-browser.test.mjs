@@ -344,6 +344,9 @@ test("m1: Chat tab .phone-empty Retry button says 'Retry projects' with visible 
           contextOptions: { viewport: { width, height: 844 } },
           initScript: initScript(theme),
         });
+        const chatTab = page.getByRole("tablist", { name: "Cockpit", exact: true }).getByRole("tab", { name: "Chat", exact: true });
+        await chatTab.waitFor({ timeout: 10_000 });
+        await chatTab.click();
         const btn = page.getByTestId("phone-empty").locator(".btn");
         await btn.waitFor({ timeout: 10_000 });
         const info = await btn.evaluate((el) => {
