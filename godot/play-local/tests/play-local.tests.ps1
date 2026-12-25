@@ -108,6 +108,7 @@ Run-Test "games.json loads with efi-playtest-refresh defaultBranch, minPlaytestV
     Assert-Equal $cfg.defaultGame "efi"
     $entry = Resolve-GameEntry -Config $cfg -GameId ""
     Assert-Equal $entry.id "efi"
+    Assert-Equal $entry.repoUrl ""
     Assert-Equal $entry.defaultBranch "efi-playtest-refresh"
     Assert-Equal $entry.minPlaytestVersion "0.1.0"
     Assert-Equal $entry.godotVersion "4.8-dev7"
@@ -145,6 +146,141 @@ Run-Test "Resolve-ServerUrl asks once, saves, and skips prompt next time" {
         $u2 = Resolve-ServerUrl -Settings $s2 -SettingsPath $sp -PromptFunc { $script:promptCount++; return "https://other.test:4180" }
         Assert-Equal $u2 "https://example.test:4180"
         Assert-Equal $script:promptCount 1
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 4b. Repo URL validation and resolution (gameRepos.<id>, existing clone origin, ask-once)
+Run-Test "Assert-SafeRepoUrl allows https, git@, and file:// and rejects unsafe URLs" {
+    Assert-Equal (Assert-SafeRepoUrl "  https://github.com/org/repo.git  ") "https://github.com/org/repo.git"
+    Assert-Equal (Assert-SafeRepoUrl "git@github.com:org/repo.git") "git@github.com:org/repo.git"
+    Assert-Equal (Assert-SafeRepoUrl "file:///path/to/origin.git") "file:///path/to/origin.git"
+    Assert-Throws { Assert-SafeRepoUrl "" } "empty"
+    Assert-Throws { Assert-SafeRepoUrl "http://github.com/org/repo.git" } "expected https://"
+    Assert-Throws { Assert-SafeRepoUrl "ssh://git@github.com/org/repo.git" } "expected https://"
+    Assert-Throws { Assert-SafeRepoUrl "https://user:pass@github.com/org/repo.git" } "userinfo"
+    Assert-Throws { Assert-SafeRepoUrl "https://github.com/org/repo.git?x=1" } "query"
+    Assert-Throws { Assert-SafeRepoUrl "https://github.com/org/repo.git#main" } "fragment"
+    Assert-Throws { Assert-SafeRepoUrl "https://github.com/org/my repo.git" } "spaces"
+    Assert-Throws { Assert-SafeRepoUrl "https://github.com:99999/org/repo.git" } "65535"
+    Assert-Throws { Assert-SafeRepoUrl "https://github.com" } "must look like"
+    Assert-Throws { Assert-SafeRepoUrl "git@github.com:org/my repo.git" } "spaces"
+    Assert-Throws { Assert-SafeRepoUrl "https://github.com/org/repo.git`nInjected" } "control characters"
+}
+
+Run-Test "Resolve-GameRepoUrl prompts once, validates, saves gameRepos.<id>, and skips prompt next time" {
+    $tmp = New-TempDir
+    try {
+        $sp = Join-Path $tmp "local-settings.json"
+        $entry = [PSCustomObject]@{ id = "efi"; name = "Escape From Idle"; repoUrl = ""; godotVersion = "4.8-dev7" }
+        $s1 = Load-LocalSettings -Path $sp
+
+        # Invalid URL throws without saving
+        Assert-Throws {
+            Resolve-GameRepoUrl -GameId "efi" -GameName "EFI" -GameEntry $entry -Settings $s1 -SettingsPath $sp -PromptFunc { return "http://insecure.test/repo.git" }
+        } "expected https://"
+        Assert-True (-not (Test-Path -LiteralPath $sp)) "Invalid repo URL must not be saved"
+
+        # Valid URL asks once, saves, and persists across reload
+        $script:repoPromptCount = 0
+        $r1 = Resolve-GameRepoUrl -GameId "efi" -GameName "EFI" -GameEntry $entry -Settings $s1 -SettingsPath $sp -PromptFunc { $script:repoPromptCount++; return "https://example.test/org/game.git" }
+        Assert-Equal $r1 "https://example.test/org/game.git"
+        Assert-Equal $script:repoPromptCount 1
+        Assert-True (Test-Path -LiteralPath $sp) "Settings file should be saved"
+
+        $s2 = Load-LocalSettings -Path $sp
+        Assert-Equal $s2.gameRepos.efi "https://example.test/org/game.git"
+        $r2 = Resolve-GameRepoUrl -GameId "efi" -GameName "EFI" -GameEntry $entry -Settings $s2 -SettingsPath $sp -PromptFunc { $script:repoPromptCount++; return "https://other.test/org/game.git" }
+        Assert-Equal $r2 "https://example.test/org/game.git"
+        Assert-Equal $script:repoPromptCount 1
+
+        # Saved gameRepos.<id> overrides games.json repoUrl
+        $entryWithUrl = [PSCustomObject]@{ id = "efi"; name = "EFI"; repoUrl = "https://config.test/org/game.git"; godotVersion = "4.8-dev7" }
+        $r3 = Resolve-GameRepoUrl -GameId "efi" -GameName "EFI" -GameEntry $entryWithUrl -Settings $s2 -SettingsPath $sp -PromptFunc { $script:repoPromptCount++; return "https://other.test/org/game.git" }
+        Assert-Equal $r3 "https://example.test/org/game.git"
+        Assert-Equal $script:repoPromptCount 1
+
+        # Unsafe saved gameRepos.<id> is rejected
+        $sBad = Load-LocalSettings -Path $sp
+        Set-ObjProp -Obj $sBad.gameRepos -Name "efi" -Value "https://user:pass@example.test/org/game.git"
+        Assert-Throws {
+            Resolve-GameRepoUrl -GameId "efi" -GameName "EFI" -GameEntry $entry -Settings $sBad -SettingsPath $sp
+        } "userinfo"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Run-Test "Resolve-GameRepoUrl migrates origin from existing launcher clone without prompting or re-cloning" {
+    $gitCmd = Get-Command -Name "git" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $gitCmd) { return }
+    $git = $gitCmd.Source
+    $tmp = New-TempDir
+    try {
+        $originBare = Join-Path $tmp "origin.git"
+        $seedRepo = Join-Path $tmp "seed"
+        $logDir = Join-Path $tmp "logs"
+        $launcherRepo = Join-Path (Join-Path (Join-Path $tmp "games") "efi") "repo"
+        $sp = Join-Path $tmp "local-settings.json"
+
+        $null = Invoke-GitCapture -GitExe $git -GitArgs @("init", "--bare", "-b", "main", $originBare)
+        $null = Invoke-GitCapture -GitExe $git -GitArgs @("clone", $originBare, $seedRepo)
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("config", "user.email", "test@example.test")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("config", "user.name", "Test")
+        [System.IO.File]::WriteAllText((Join-Path $seedRepo "project.godot"), "config_version=5`n")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("add", ".")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("commit", "-m", "init")
+        $null = Invoke-GitCapture -GitExe $git -WorkingDirectory $seedRepo -GitArgs @("push", "-u", "origin", "main")
+        $originUrl = New-FileUrl -Path $originBare
+
+        # Existing launcher clone from before gameRepos existed
+        Sync-GameCheckout -GitExe $git -RepoUrl $originUrl -Branch "main" -RepoDir $launcherRepo -LogDir $logDir
+        $sentinelPath = Join-Path (Join-Path $launcherRepo ".git") "keep-existing-clone"
+        [System.IO.File]::WriteAllText($sentinelPath, "ok")
+
+        $entry = [PSCustomObject]@{ id = "efi"; name = "EFI"; repoUrl = ""; godotVersion = "4.8-dev7" }
+        $settings = Load-LocalSettings -Path $sp
+        $script:clonePromptCount = 0
+        $resolved = Resolve-GameRepoUrl -GameId "efi" -GameName "EFI" -GameEntry $entry -Settings $settings -SettingsPath $sp -RepoDir $launcherRepo -GitExe $git -PromptFunc {
+            $script:clonePromptCount++
+            return "https://should-not-be-called.test/repo.git"
+        }
+        Assert-Equal $resolved $originUrl
+        Assert-Equal $script:clonePromptCount 0 "Existing launcher clone must not prompt"
+
+        # Persisted to local-settings.json and Sync-GameCheckout updates in place without re-cloning
+        $reloaded = Load-LocalSettings -Path $sp
+        Assert-Equal $reloaded.gameRepos.efi $originUrl
+        Sync-GameCheckout -GitExe $git -RepoUrl $resolved -Branch "main" -RepoDir $launcherRepo -LogDir $logDir
+        Assert-True (Test-Path -LiteralPath $sentinelPath) "Existing clone must not be re-cloned"
+
+        # Unmarked clone must NOT be trusted/saved
+        $unmarkedRepo = Join-Path (Join-Path (Join-Path $tmp "games") "unmarked") "repo"
+        $null = Invoke-GitCapture -GitExe $git -GitArgs @("clone", $originUrl, $unmarkedRepo)
+        $spUnmarked = Join-Path $tmp "unmarked-settings.json"
+        $sUnmarked = Load-LocalSettings -Path $spUnmarked
+        $script:unmarkedPromptCount = 0
+        $rUnmarked = Resolve-GameRepoUrl -GameId "unmarked" -GameEntry $entry -Settings $sUnmarked -SettingsPath $spUnmarked -RepoDir $unmarkedRepo -GitExe $git -PromptFunc {
+            $script:unmarkedPromptCount++
+            return "https://example.test/org/unmarked.git"
+        }
+        Assert-Equal $rUnmarked "https://example.test/org/unmarked.git"
+        Assert-Equal $script:unmarkedPromptCount 1 "Unmarked clone origin must not be silently adopted"
+
+        # Symlink/junction clone must NOT be trusted/saved
+        $linkRepo = Join-Path (Join-Path (Join-Path $tmp "games") "linked") "repo"
+        New-Item -ItemType Directory -Path (Split-Path -Parent $linkRepo) -Force | Out-Null
+        New-TestJunctionOrSymlink -LinkPath $linkRepo -TargetPath $launcherRepo
+        $spLink = Join-Path $tmp "link-settings.json"
+        $sLink = Load-LocalSettings -Path $spLink
+        $script:linkPromptCount = 0
+        $rLink = Resolve-GameRepoUrl -GameId "linked" -GameEntry $entry -Settings $sLink -SettingsPath $spLink -RepoDir $linkRepo -GitExe $git -PromptFunc {
+            $script:linkPromptCount++
+            return "https://example.test/org/linked.git"
+        }
+        Assert-Equal $rLink "https://example.test/org/linked.git"
+        Assert-Equal $script:linkPromptCount 1 "Symlink/junction clone origin must not be silently adopted"
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
