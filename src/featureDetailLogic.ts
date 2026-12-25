@@ -1,8 +1,8 @@
 // Pure data model for the Feature detail page (docs/PLAN_FINAL_MOCK_1222.md, Block B3, mock 03-feature).
-// Strictly reuses featureTimelineLogic + featureTimelineTiming + SchedulerStatus — no new server fields.
-// Sections without real data (e.g. diagram, cost split) are omitted. The full plan text is loaded by featurePageActions.ts.
+// Strictly reuses featureTimelineLogic + featureTimelineTiming + featureGroups + SchedulerStatus — no new server fields.
+// Sections without real data (e.g. cost split) are omitted. The full plan text is loaded by featurePageActions.ts.
 import { buildFeatureTimeline, ownerText, type ComingRow, type FeatureRow } from "./featureTimelineLogic.ts";
-import { COMING_STATE_META, comingStateOf, isCheckingWorkState } from "./featureGroups.ts";
+import { COMING_STATE_META, comingStateOf, groupFeatures, isCheckingWorkState, type FeatureGroup, type PieceState } from "./featureGroups.ts";
 import { normalizeFeatureText, resolveCanonicalFeature } from "../server/feature-aliases.mjs";
 import {
   buildFeatureTimelineTiming,
@@ -60,6 +60,32 @@ export type FeatureHoldUp = {
 /** Something this feature has already turned out. `change` is the short id of the recorded change. */
 export type FeatureOutput = { text: string; timeLabel: string | null };
 
+export type PlanPieceState = "live" | "done" | "checking" | "building" | "needs-you" | "stuck" | "no-code" | "idle" | "todo";
+export type PlanPieceBucket = "done" | "working" | "waiting" | "todo";
+
+export type PlanPicturePiece = {
+  index: number;
+  key: string;
+  title: string;
+  state: PlanPieceState;
+  bucket: PlanPieceBucket;
+  stateLabel: string;
+  symbol: string;
+  /** Indices of other pieces in this feature that this piece genuinely waits on (recorded data only). */
+  dependsOn: number[];
+  layer: number;
+};
+
+export type PlanPictureEdge = { from: number; to: number };
+
+export type FeaturePlanPicture = {
+  pieces: PlanPicturePiece[];
+  edges: PlanPictureEdge[];
+  layers: number[][];
+  hasLinks: boolean;
+  counts: { done: number; working: number; waiting: number; todo: number };
+};
+
 export type FeatureDetailModel = {
   found: boolean;
   key: string;
@@ -72,6 +98,7 @@ export type FeatureDetailModel = {
   canTryEarly: boolean;
   tryLabel: string;
   planText: string | null;
+  planPicture: FeaturePlanPicture;
   workers: FeatureWorkerItem[];
   events: FeatureTimelineEvent[];
   spend: { usd: number | null; tokens: number | null; usdLabel: string | null; tokensLabel: string | null } | null;
@@ -381,6 +408,343 @@ function buildHoldUp(input: {
   return waitsFor.length ? make("waits", "Another feature has to finish first.") : null;
 }
 
+const EMPTY_PLAN_PICTURE: FeaturePlanPicture = {
+  pieces: [],
+  edges: [],
+  layers: [],
+  hasLinks: false,
+  counts: { done: 0, working: 0, waiting: 0, todo: 0 },
+};
+
+const PIECE_STATE_META: Record<PieceState, { state: PlanPieceState; bucket: PlanPieceBucket; stateLabel: string; symbol: string }> = {
+  live: { state: "live", bucket: "done", stateLabel: "Live", symbol: "●" },
+  built: { state: "done", bucket: "done", stateLabel: "Done", symbol: "✓" },
+  checking: { state: "checking", bucket: "working", stateLabel: "Checking", symbol: "◐" },
+  building: { state: "building", bucket: "working", stateLabel: "Building", symbol: "▸" },
+  waiting: { state: "needs-you", bucket: "waiting", stateLabel: "Needs you", symbol: "?" },
+  frozen: { state: "stuck", bucket: "waiting", stateLabel: "Stuck", symbol: "!" },
+  doneNoCode: { state: "no-code", bucket: "waiting", stateLabel: "No code", symbol: "!" },
+  idle: { state: "idle", bucket: "todo", stateLabel: "Idle", symbol: "‖" },
+  notStarted: { state: "todo", bucket: "todo", stateLabel: "To come", symbol: "○" },
+  neverStarted: { state: "todo", bucket: "todo", stateLabel: "To come", symbol: "○" },
+};
+
+const lowId = (raw: string | null | undefined) => (raw ?? "").trim().toLowerCase();
+const cleanDepRef = (raw: string): string => {
+  const s = lowId(raw);
+  if (s.startsWith("work:")) return s.slice(5);
+  if (s.startsWith("unit:")) return s.slice(5);
+  if (s.startsWith("next:")) return s.split(":").slice(2).join(":");
+  return s;
+};
+
+function compareOrderTuple(a: readonly number[], b: readonly number[]): number {
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+/** Find the one FeatureGroup corresponding to this Feature page key (never merges unrelated features). */
+function findMatchingGroup(
+  groups: readonly FeatureGroup[],
+  resolvedKey: string,
+  proposalId: string | null,
+): FeatureGroup | null {
+  const byRow = groups.filter(g => g.pieces.some(p => p.rowKey === resolvedKey));
+  if (byRow.length === 1) return byRow[0];
+  if (byRow.length > 1) {
+    if (proposalId) {
+      const exactPromise = byRow.find(g => g.key === `promise:${proposalId}`);
+      if (exactPromise) return exactPromise;
+    }
+    return [...byRow].sort((a, b) => b.pieces.length - a.pieces.length)[0];
+  }
+  if (proposalId) {
+    const byPromise = groups.find(g => g.key === `promise:${proposalId}`);
+    if (byPromise) return byPromise;
+  }
+  const byPiece = groups.find(g => g.pieces.some(p => p.key === resolvedKey || p.key.startsWith(`${resolvedKey}#`)));
+  if (byPiece) return byPiece;
+  return groups.find(g => g.key === resolvedKey) ?? null;
+}
+
+/**
+ * Builds the Feature page's plan picture strictly from real grouped pieces and recorded dependency links.
+ * Never invents steps, links, or states.
+ */
+function buildPlanPicture(input: {
+  resolvedKey: string;
+  proposalId: string | null;
+  projectId: string;
+  status: SchedulerStatus | null;
+  timingData: ReturnType<typeof buildFeatureTimelineTiming>;
+  view: TeamView | null | undefined;
+}): FeaturePlanPicture {
+  const { resolvedKey, proposalId, projectId, status, timingData, view } = input;
+  if (!status && !view) return EMPTY_PLAN_PICTURE;
+  const views = view ? [view] : [];
+  const grouped = groupFeatures(timingData, {
+    status,
+    projectId,
+    views,
+    history: status?.history ?? null,
+  });
+  const group = findMatchingGroup([...grouped.groups, ...grouped.live], resolvedKey, proposalId);
+  if (!group || group.pieces.length === 0) return EMPTY_PLAN_PICTURE;
+
+  const projectPrefix = `${lowId(projectId)}/`;
+  const laneUnitsByKey = new Map<string, { lane: string; id: string; goal: string; branch: string; dependsOn: string[]; sourceRank: number; idx: number }>();
+  const laneUnitsById = new Map<string, { lane: string; id: string; goal: string; branch: string; dependsOn: string[]; sourceRank: number; idx: number }[]>();
+  const recordLaneUnits = (map: SchedulerStatus["laneNext"], sourceRank: number) => {
+    for (const [k, list] of Object.entries(map ?? {})) {
+      if (projectId && !lowId(k).startsWith(projectPrefix)) continue;
+      const lane = lowId(k).slice(projectId ? projectPrefix.length : 0);
+      (list ?? []).forEach((u, idx) => {
+        const id = lowId(u?.id);
+        if (!id) return;
+        const entry = {
+          lane,
+          id,
+          goal: (u.goal ?? "").trim(),
+          branch: lowId(u.branch),
+          dependsOn: Array.isArray(u.dependsOn) ? u.dependsOn.filter((d): d is string => typeof d === "string" && !!d.trim()) : [],
+          sourceRank,
+          idx,
+        };
+        laneUnitsByKey.set(`next:${lane}:${id}`, entry);
+        const bucket = laneUnitsById.get(id) ?? [];
+        bucket.push(entry);
+        laneUnitsById.set(id, bucket);
+      });
+    }
+  };
+  recordLaneUnits(status?.laneNext, 2);
+  recordLaneUnits(status?.laneFeatureUnits, 3);
+
+  const projectWork = (status?.work ?? []).filter(w => !projectId || same(w.project, projectId));
+  const workById = new Map<string, { work: SchedulerWork; idx: number }>();
+  projectWork.forEach((w, idx) => {
+    workById.set(lowId(w.workId), { work: w, idx });
+  });
+
+  const promiseWorkOrder = new Map<string, number>();
+  if (proposalId) {
+    for (const p of status?.promises ?? []) {
+      if (same(p.project, projectId) && proposalIdOf(p.proposalId) === proposalId) {
+        (p.workIds ?? []).forEach((wid, idx) => {
+          const k = lowId(wid);
+          if (k && !promiseWorkOrder.has(k)) promiseWorkOrder.set(k, idx);
+        });
+      }
+    }
+  }
+
+  const historyById = new Map<string, number>();
+  for (const u of status?.history?.units ?? []) {
+    const ts = u.writerStartAt ?? u.landedAt ?? null;
+    if (ts === null || !Number.isFinite(ts) || ts <= 0) continue;
+    for (const raw of [u.unit, u.workId]) {
+      const k = lowId(raw);
+      if (k && (!historyById.has(k) || ts < historyById.get(k)!)) historyById.set(k, ts);
+    }
+  }
+
+  const recordedTitles = [
+    ...[...laneUnitsByKey.values()].map(u => u.goal),
+    ...projectWork.map(w => w.nextAction),
+  ];
+
+  // Gather metadata per piece for ordering, full titles, and genuine recorded links.
+  const entries = group.pieces.map(piece => {
+    const keyLow = lowId(piece.key);
+    const hashAt = piece.key.indexOf("#");
+    const unitSuffix = hashAt >= 0 ? lowId(piece.key.slice(hashAt + 1)) : "";
+    const nextUnit = laneUnitsByKey.get(keyLow)
+      ?? (unitSuffix && (laneUnitsById.get(unitSuffix)?.length === 1) ? laneUnitsById.get(unitSuffix)![0] : undefined);
+    const workCandidateIds = [
+      unitSuffix,
+      keyLow.startsWith("work:") ? keyLow.slice(5).split("#")[0] : "",
+      keyLow.startsWith("unit:") ? keyLow.slice(5).split("#")[0] : "",
+    ].filter(Boolean);
+    const workEntry = workCandidateIds.map(id => workById.get(id)).find((x): x is { work: SchedulerWork; idx: number } => !!x);
+
+    const aliasSet = new Set<string>([keyLow]);
+    if (unitSuffix) aliasSet.add(unitSuffix);
+    if (nextUnit) {
+      aliasSet.add(nextUnit.id);
+      if (nextUnit.branch) aliasSet.add(nextUnit.branch);
+    }
+    if (workEntry) aliasSet.add(lowId(workEntry.work.workId));
+    if (keyLow.startsWith("work:")) aliasSet.add(keyLow.slice(5));
+    if (keyLow.startsWith("unit:")) aliasSet.add(keyLow.slice(5));
+    if (keyLow.startsWith("next:")) {
+      const rest = keyLow.split(":").slice(2).join(":");
+      if (rest) aliasSet.add(rest);
+    }
+
+    const rawDeps = new Set<string>();
+    for (const d of nextUnit?.dependsOn ?? []) rawDeps.add(d);
+    for (const d of workEntry?.work.dependencies ?? []) rawDeps.add(d);
+
+    const promiseIdx = workEntry ? promiseWorkOrder.get(lowId(workEntry.work.workId)) : unitSuffix ? promiseWorkOrder.get(unitSuffix) : undefined;
+    const workCreatedMs = workEntry ? parseMs(workEntry.work.createdAt) : null;
+    const histTs = (nextUnit ? historyById.get(nextUnit.id) : undefined)
+      ?? (unitSuffix ? historyById.get(unitSuffix) : undefined)
+      ?? (workEntry ? historyById.get(lowId(workEntry.work.workId)) : undefined);
+
+    const orderTuple: number[] = promiseIdx !== undefined
+      ? [0, promiseIdx]
+      : workCreatedMs !== null && workEntry
+        ? [1, workCreatedMs, workEntry.idx]
+        : nextUnit
+          ? [nextUnit.sourceRank, nextUnit.idx]
+          : histTs !== undefined
+            ? [4, histTs]
+            : workEntry
+              ? [5, workEntry.idx]
+              : [6, 0];
+
+    const title = fullName(
+      piece.title,
+      [nextUnit?.goal, workEntry?.work.nextAction ? ownerText(workEntry.work.nextAction) : null, ...recordedTitles],
+    ).trim() || piece.title;
+
+    const meta = PIECE_STATE_META[piece.state];
+    return {
+      key: piece.key,
+      title,
+      meta,
+      aliasSet,
+      rawDeps: [...rawDeps],
+      orderTuple,
+    };
+  });
+
+  // Sort initially by recorded order, with key as deterministic tie-breaker.
+  entries.sort((a, b) => compareOrderTuple(a.orderTuple, b.orderTuple) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+
+  // Build unique alias -> piece index map (ambiguous aliases match nothing so we never draw a wrong link).
+  const aliasCounts = new Map<string, number>();
+  const aliasOwner = new Map<string, number>();
+  entries.forEach((entry, idx) => {
+    for (const alias of entry.aliasSet) {
+      if (!alias) continue;
+      aliasCounts.set(alias, (aliasCounts.get(alias) ?? 0) + 1);
+      aliasOwner.set(alias, idx);
+    }
+  });
+  const resolveAlias = (raw: string): number | null => {
+    const candidates = [lowId(raw), cleanDepRef(raw)].filter(Boolean);
+    for (const c of candidates) {
+      if (aliasCounts.get(c) === 1) return aliasOwner.get(c) ?? null;
+    }
+    return null;
+  };
+
+  // Resolve real in-feature edges only (drop missing external refs, self-links, duplicates).
+  const rawEdges: { from: number; to: number }[] = [];
+  const edgeSeen = new Set<string>();
+  entries.forEach((entry, toIdx) => {
+    for (const dep of entry.rawDeps) {
+      const fromIdx = resolveAlias(dep);
+      if (fromIdx === null || fromIdx === toIdx) continue;
+      const edgeKey = `${fromIdx}->${toIdx}`;
+      if (edgeSeen.has(edgeKey)) continue;
+      edgeSeen.add(edgeKey);
+      rawEdges.push({ from: fromIdx, to: toIdx });
+    }
+  });
+
+  // Cycle-safe topological ordering (Kahn's algorithm with recorded-order tie-breaker).
+  const n = entries.length;
+  const outAdj: number[][] = Array.from({ length: n }, () => []);
+  const inDeg = new Array<number>(n).fill(0);
+  const edgeKeyOk = new Set<string>();
+  for (const e of rawEdges) {
+    outAdj[e.from].push(e.to);
+    inDeg[e.to] += 1;
+    edgeKeyOk.add(`${e.from}->${e.to}`);
+  }
+  const placed = new Set<number>();
+  const topoOrder: number[] = [];
+  while (topoOrder.length < n) {
+    let pick = -1;
+    for (let i = 0; i < n; i++) {
+      if (!placed.has(i) && inDeg[i] === 0) { pick = i; break; }
+    }
+    if (pick === -1) {
+      // Break a cycle strictly by recorded order without dropping any piece.
+      for (let i = 0; i < n; i++) {
+        if (!placed.has(i)) { pick = i; break; }
+      }
+      // Drop back-edges entering `pick` from still-unplaced nodes.
+      for (const e of rawEdges) {
+        if (e.to === pick && !placed.has(e.from)) {
+          edgeKeyOk.delete(`${e.from}->${e.to}`);
+          inDeg[e.to] -= 1;
+        }
+      }
+    }
+    placed.add(pick);
+    topoOrder.push(pick);
+    for (const nxt of outAdj[pick]) {
+      if (edgeKeyOk.has(`${pick}->${nxt}`)) inDeg[nxt] -= 1;
+    }
+  }
+
+  // Re-index pieces into final topological display order.
+  const newIndexOfOld = new Array<number>(n);
+  topoOrder.forEach((oldIdx, newIdx) => { newIndexOfOld[oldIdx] = newIdx; });
+
+  const edges: PlanPictureEdge[] = [];
+  const depsByNew: number[][] = Array.from({ length: n }, () => []);
+  for (const e of rawEdges) {
+    if (!edgeKeyOk.has(`${e.from}->${e.to}`)) continue;
+    const from = newIndexOfOld[e.from];
+    const to = newIndexOfOld[e.to];
+    if (from === to) continue;
+    edges.push({ from, to });
+    depsByNew[to].push(from);
+  }
+  for (const list of depsByNew) list.sort((a, b) => a - b);
+  edges.sort((a, b) => a.from - b.from || a.to - b.to);
+
+  // Longest-path layering when real links exist; single wrapping layer when no links exist.
+  const hasLinks = edges.length > 0;
+  const layerOf = new Array<number>(n).fill(0);
+  if (hasLinks) {
+    for (const e of edges) {
+      if (layerOf[e.to] < layerOf[e.from] + 1) layerOf[e.to] = layerOf[e.from] + 1;
+    }
+  }
+  const layerCount = hasLinks ? Math.max(0, ...layerOf) + 1 : 1;
+  const layers: number[][] = Array.from({ length: layerCount }, () => []);
+
+  const counts = { done: 0, working: 0, waiting: 0, todo: 0 };
+  const pieces: PlanPicturePiece[] = topoOrder.map((oldIdx, index) => {
+    const entry = entries[oldIdx];
+    const layer = layerOf[index];
+    layers[layer].push(index);
+    counts[entry.meta.bucket] += 1;
+    return {
+      index,
+      key: entry.key,
+      title: entry.title,
+      state: entry.meta.state,
+      bucket: entry.meta.bucket,
+      stateLabel: entry.meta.stateLabel,
+      symbol: entry.meta.symbol,
+      dependsOn: depsByNew[index],
+      layer,
+    };
+  });
+
+  return { pieces, edges, layers, hasLinks, counts };
+}
+
 /**
  * The one place a feature's stage is decided, so every page that shows it agrees (Feature page, Decide).
  * Rows come from buildFeatureTimeline / buildFeatureTimelineTiming; `linkedWork` is the scheduler work named by activeRow.workIds.
@@ -540,6 +904,7 @@ export function buildFeatureDetailModel(input: {
       canTryEarly: false,
       tryLabel: "Try it early",
       planText: null,
+      planPicture: EMPTY_PLAN_PICTURE,
       workers: [],
       events: [],
       spend: null,
@@ -586,6 +951,15 @@ export function buildFeatureDetailModel(input: {
   const proposalId = proposalIds.length === 1 ? proposalIds[0] : null;
   const proposalPromises = (status?.promises ?? []).filter(p => same(p.project, projectId) && proposalIdOf(p.proposalId) === proposalId);
 
+  const planPicture = buildPlanPicture({
+    resolvedKey,
+    proposalId,
+    projectId,
+    status,
+    timingData,
+    view,
+  });
+
   const workers = buildWorkerItems(activeRow, timing, agentById);
   const events = buildEventsForWork(linkedWork, timing, finishedRow?.endedAt ?? null, now, activeRow?.built?.lastAt ?? null);
   const spend = computeSpend(linkedWork);
@@ -620,6 +994,7 @@ export function buildFeatureDetailModel(input: {
     canTryEarly,
     tryLabel,
     planText,
+    planPicture,
     workers,
     events,
     spend,

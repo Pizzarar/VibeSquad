@@ -1,10 +1,10 @@
 // Feature detail page (docs/PLAN_FINAL_MOCK_1222.md, Block B3, mock 03-feature).
 // Opened via route `feature:<key>` (from Timeline "Open feature" or Decide "The feature").
-// Strictly reuses featureDetailLogic + featureTimelineLogic + featureTimelineTiming + SchedulerStatus — no new server fields.
-// The plan, "Done when" and Park / Resume come from featurePageActions.ts. Sections without real data (diagram, per-line
+// Strictly reuses featureDetailLogic + featureTimelineLogic + featureTimelineTiming + featureGroups + SchedulerStatus — no new server fields.
+// The plan, "Done when" and Park / Resume come from featurePageActions.ts. Sections without real data (per-line
 // passed/checking words, cost split) are omitted.
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { buildFeatureDetailModel, FEATURE_STAGES, type FeatureLinkRef } from "./featureDetailLogic.ts";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { buildFeatureDetailModel, FEATURE_STAGES, type FeatureLinkRef, type FeaturePlanPicture } from "./featureDetailLogic.ts";
 import { parkControl, useFeaturePlan, useTryBuild, useParkAction, type ParkControl } from "./featurePageActions.ts";
 import type { FeatureAgentBadge } from "./featureTimelineTiming.ts";
 import { cancelPick, noteOrigin, pickOnTimeline } from "./featurePageBack.ts";
@@ -31,7 +31,7 @@ import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./Shel
 import "./featureDetail.css";
 
 export { buildFeatureDetailModel, FEATURE_STAGES } from "./featureDetailLogic.ts";
-export type { FeatureDetailModel, FeatureStageId, FeatureStageTone, FeatureTimelineEvent, FeatureWorkerItem } from "./featureDetailLogic.ts";
+export type { FeatureDetailModel, FeaturePlanPicture, FeatureStageId, FeatureStageTone, FeatureTimelineEvent, FeatureWorkerItem, PlanPictureEdge, PlanPicturePiece, PlanPieceBucket, PlanPieceState } from "./featureDetailLogic.ts";
 
 function mascotSrcFor(role: FeatureAgentBadge["role"], light: boolean): string {
   const theme = light ? "light" : "dark";
@@ -117,6 +117,261 @@ function FeatureLinks({ items }: { items: readonly FeatureLinkRef[] }) {
   ))}</>;
 }
 
+type MeasuredEdge = { from: number; to: number; d: string; arrow: string; skip: boolean };
+
+function PlanPicture({
+  picture,
+  selectedIndex,
+  targetIds,
+  onSelectPiece,
+}: {
+  picture: FeaturePlanPicture;
+  selectedIndex: number | null;
+  targetIds: readonly string[];
+  onSelectPiece: (index: number) => void;
+}) {
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const nodeRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const [svgSize, setSvgSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [measuredEdges, setMeasuredEdges] = useState<MeasuredEdge[]>([]);
+
+  const measureEdges = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !picture.hasLinks) {
+      setMeasuredEdges([]);
+      setSvgSize({ w: 0, h: 0 });
+      return;
+    }
+    const cRect = canvas.getBoundingClientRect();
+    const w = Math.max(0, Math.round(canvas.clientWidth));
+    const h = Math.max(0, Math.round(canvas.scrollHeight));
+    const rects = new Map<number, { left: number; right: number; top: number; bottom: number; cx: number; cy: number; layer: number }>();
+    for (const p of picture.pieces) {
+      const el = nodeRefs.current.get(p.index);
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      rects.set(p.index, {
+        left: r.left - cRect.left,
+        right: r.right - cRect.left,
+        top: r.top - cRect.top,
+        bottom: r.bottom - cRect.top,
+        cx: r.left - cRect.left + r.width / 2,
+        cy: r.top - cRect.top + r.height / 2,
+        layer: p.layer,
+      });
+    }
+
+    const next: MeasuredEdge[] = [];
+    const total = picture.edges.length;
+    const outGutterCounts = new Map<number, number>();
+    // Spread departure/arrival X coordinates slightly when a node connects to multiple edges so arrowheads never stack.
+    const outLists = new Map<number, number[]>();
+    const inLists = new Map<number, number[]>();
+    picture.edges.forEach((edge, idx) => {
+      (outLists.get(edge.from) ?? outLists.set(edge.from, []).get(edge.from)!).push(idx);
+      (inLists.get(edge.to) ?? inLists.set(edge.to, []).get(edge.to)!).push(idx);
+    });
+    const portX = (rect: { left: number; width: number; cx: number }, list: number[] | undefined, idx: number) => {
+      const count = list?.length ?? 1;
+      if (count <= 1) return Math.round(rect.cx);
+      const pos = list!.indexOf(idx);
+      const span = Math.min(rect.width - 28, (count - 1) * 18);
+      return Math.round(rect.cx - span / 2 + (pos / (count - 1)) * span);
+    };
+    let skipLane = 0;
+
+    picture.edges.forEach((edge, idx) => {
+      const a = rects.get(edge.from);
+      const b = rects.get(edge.to);
+      if (!a || !b) return;
+      const sameRow = Math.abs(a.cy - b.cy) < 12;
+      if (sameRow) {
+        const goRight = b.cx >= a.cx;
+        const x1 = goRight ? a.right : a.left;
+        const x2 = goRight ? b.left - 1 : b.right + 1;
+        const y = a.cy;
+        const dir = goRight ? 1 : -1;
+        const d = `M ${x1} ${y} L ${x2} ${y}`;
+        const arrow = `${x2},${y} ${x2 - 5 * dir},${y - 3.5} ${x2 - 5 * dir},${y + 3.5}`;
+        next.push({ from: edge.from, to: edge.to, d, arrow, skip: false });
+        return;
+      }
+
+      const goesDown = b.top >= a.bottom - 2;
+      const x1 = portX({ left: a.left, width: a.right - a.left, cx: a.cx }, outLists.get(edge.from), idx);
+      const y1 = Math.round(goesDown ? a.bottom : a.top);
+      const x2 = portX({ left: b.left, width: b.right - b.left, cx: b.cx }, inLists.get(edge.to), idx);
+      const y2 = Math.round(goesDown ? b.top - 1 : b.bottom + 1);
+      const skip = b.layer - a.layer > 1;
+      const isVerticalClear = Math.abs(x1 - x2) < 3 && !skip;
+
+      let d = "";
+      if (isVerticalClear) {
+        d = `M ${x1} ${y1} L ${x2} ${y2}`;
+      } else if (skip) {
+        // Route skip-layer edges down the outer side so they never slice behind intermediate cards.
+        const useRight = (a.cx + b.cx) / 2 >= w / 2;
+        const laneStep = (skipLane++ % 3) * 5;
+        const railX = useRight ? Math.max(8, w - 5 - laneStep) : Math.min(w - 8, 5 + laneStep);
+        const yOut = goesDown ? y1 + 10 : y1 - 10;
+        const yIn = goesDown ? y2 - 10 : y2 + 10;
+        d = `M ${x1} ${y1} L ${x1} ${yOut} L ${railX} ${yOut} L ${railX} ${yIn} L ${x2} ${yIn} L ${x2} ${y2}`;
+      } else {
+        const gIdx = outGutterCounts.get(a.layer) ?? 0;
+        outGutterCounts.set(a.layer, gIdx + 1);
+        const gap = y2 - y1;
+        const offset = total > 1 ? ((gIdx % 3) - 1) * 4 : 0;
+        const midY = Math.round(y1 + gap * 0.5 + offset);
+        const safeMidY = goesDown
+          ? Math.max(y1 + 5, Math.min(y2 - 6, midY))
+          : Math.min(y1 - 5, Math.max(y2 + 6, midY));
+        d = `M ${x1} ${y1} L ${x1} ${safeMidY} L ${x2} ${safeMidY} L ${x2} ${y2}`;
+      }
+      const adir = goesDown ? 1 : -1;
+      const arrow = `${x2},${y2} ${x2 - 4},${y2 - 5.5 * adir} ${x2 + 4},${y2 - 5.5 * adir}`;
+      next.push({ from: edge.from, to: edge.to, d, arrow, skip });
+    });
+
+    setSvgSize({ w, h });
+    setMeasuredEdges(next);
+  }, [picture]);
+
+  useLayoutEffect(() => {
+    measureEdges();
+    const canvas = canvasRef.current;
+    if (!canvas || !picture.hasLinks) return;
+    let raf = 0;
+    const schedule = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(measureEdges);
+    };
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
+    ro?.observe(canvas);
+    window.addEventListener("resize", schedule);
+    document.fonts?.ready?.then(schedule).catch(() => {});
+    return () => {
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener("resize", schedule);
+    };
+  }, [measureEdges, picture.hasLinks]);
+
+  const hasSkipEdges = picture.edges.some(e => {
+    const from = picture.pieces[e.from];
+    const to = picture.pieces[e.to];
+    return from && to && to.layer - from.layer > 1;
+  });
+
+  const legendItems = [
+    picture.counts.done > 0 && { bucket: "done", symbol: "✓", text: `${picture.counts.done} done` },
+    picture.counts.working > 0 && { bucket: "working", symbol: "▸", text: `${picture.counts.working} working` },
+    picture.counts.waiting > 0 && { bucket: "waiting", symbol: "!", text: `${picture.counts.waiting} needs attention` },
+    picture.counts.todo > 0 && { bucket: "todo", symbol: "○", text: `${picture.counts.todo} to come` },
+  ].filter((x): x is { bucket: string; symbol: string; text: string } => !!x);
+
+  return (
+    <div
+      className="fd-plan-picture"
+      data-testid="fd-plan-picture"
+      data-has-links={picture.hasLinks ? "true" : "false"}
+      data-piece-count={picture.pieces.length}
+    >
+      <div className="fd-plan-legend" aria-label="Piece summary">
+        {legendItems.map(item => (
+          <span key={item.bucket} className="fd-plan-legend-item" data-bucket={item.bucket}>
+            <span className="fd-plan-legend-sym" aria-hidden="true">{item.symbol}</span>
+            <span>{item.text}</span>
+          </span>
+        ))}
+        {!picture.hasLinks && <span className="fd-plan-legend-note">In order</span>}
+      </div>
+
+      <div className={`fd-plan-well${hasSkipEdges ? " fd-plan-well-gutter" : ""}`}>
+        <div ref={canvasRef} className="fd-plan-canvas">
+          {picture.hasLinks && svgSize.w > 0 && svgSize.h > 0 && (
+            <svg
+              className="fd-plan-edges"
+              width={svgSize.w}
+              height={svgSize.h}
+              viewBox={`0 0 ${svgSize.w} ${svgSize.h}`}
+              style={{ width: "100%", height: svgSize.h }}
+              aria-hidden="true"
+              data-testid="fd-plan-edges"
+            >
+              {measuredEdges.map(edge => {
+                const active = selectedIndex !== null && (edge.from === selectedIndex || edge.to === selectedIndex);
+                const dim = selectedIndex !== null && !active;
+                return (
+                  <g
+                    key={`${edge.from}->${edge.to}`}
+                    className="fd-plan-edge"
+                    data-from={edge.from}
+                    data-to={edge.to}
+                    data-active={active ? "true" : undefined}
+                    data-dim={dim ? "true" : undefined}
+                    data-skip={edge.skip ? "true" : undefined}
+                  >
+                    <path d={edge.d} />
+                    <polygon points={edge.arrow} />
+                  </g>
+                );
+              })}
+            </svg>
+          )}
+
+          <div className={`fd-plan-layers${picture.hasLinks ? " fd-plan-layers-linked" : ""}`}>
+            {picture.layers.map((layerIds, layerIdx) => (
+              <div
+                key={layerIdx}
+                className={picture.hasLinks ? "fd-plan-layer fd-plan-layer-linked" : "fd-plan-layer fd-plan-layer-flat"}
+                data-layer={layerIdx}
+              >
+                {layerIds.map(idx => {
+                  const piece = picture.pieces[idx];
+                  const isSelected = selectedIndex === piece.index;
+                  const targetId = targetIds[piece.index];
+                  const afterText = piece.dependsOn.length > 0 ? `After ${piece.dependsOn.map(i => i + 1).join(", ")}` : null;
+                  return (
+                    <button
+                      key={piece.key}
+                      ref={el => {
+                        if (el) nodeRefs.current.set(piece.index, el);
+                        else nodeRefs.current.delete(piece.index);
+                      }}
+                      type="button"
+                      className="fd-plan-node"
+                      data-testid={`fd-plan-node-${piece.index}`}
+                      data-piece-key={piece.key}
+                      data-bucket={piece.bucket}
+                      data-state={piece.state}
+                      data-selected={isSelected ? "true" : undefined}
+                      aria-pressed={isSelected}
+                      aria-controls={targetId}
+                      title={piece.title}
+                      aria-label={`Piece ${piece.index + 1} of ${picture.pieces.length}: ${piece.title}. ${piece.stateLabel}.${afterText ? ` ${afterText}.` : ""} Jump to its line in the plan.`}
+                      onClick={() => onSelectPiece(piece.index)}
+                    >
+                      <span className="fd-plan-node-top">
+                        <span className="fd-plan-node-num">{piece.index + 1}</span>
+                        <span className="fd-plan-node-state">
+                          <span aria-hidden="true">{piece.symbol}</span>
+                          <span>{piece.stateLabel}</span>
+                        </span>
+                      </span>
+                      <span className="fd-plan-node-title">{piece.title}</span>
+                      {afterText && <span className="fd-plan-node-after">{afterText}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function FeatureDetailView({
   project,
   projectName,
@@ -167,6 +422,44 @@ export function FeatureDetailView({
   const recordedPlan = (planState.plan?.plan ?? []).filter(line => !sameText(line, model.title));
   const planLines = recordedPlan.length ? recordedPlan : model.planText ? [model.planText] : [];
   const doneWhen = planState.plan?.doneWhen ?? [];
+  const planPicture = model.planPicture;
+  const hasPlanPicture = planPicture.pieces.length >= 2;
+  const [selectedPiece, setSelectedPiece] = useState<{ key: string; index: number } | null>(null);
+  const activePieceIndex = selectedPiece?.key === featureKey && hasPlanPicture && selectedPiece.index < planPicture.pieces.length
+    ? selectedPiece.index
+    : null;
+
+  // Map each piece to an existing recorded plan line when identical, otherwise to its own line below the picture.
+  const planLineMap = useMemo(() => {
+    const introLines = recordedPlan.length > 0
+      ? recordedPlan
+      : (model.planText && !planPicture.pieces.some(p => sameText(p.title, model.planText!)) ? [model.planText] : []);
+    const targetIds: string[] = [];
+    const introOwner = new Map<number, number>();
+    const extraPieces: number[] = [];
+    for (const piece of planPicture.pieces) {
+      const matchIdx = introLines.findIndex(line => sameText(line, piece.title));
+      if (matchIdx >= 0 && !introOwner.has(matchIdx)) {
+        introOwner.set(matchIdx, piece.index);
+        targetIds.push(`fd-plan-intro-${matchIdx}`);
+      } else {
+        targetIds.push(`fd-plan-line-${piece.index}`);
+        extraPieces.push(piece.index);
+      }
+    }
+    return { introLines, introOwner, targetIds, extraPieces };
+  }, [recordedPlan, model.planText, planPicture.pieces]);
+
+  const jumpToPiece = useCallback((index: number) => {
+    setSelectedPiece({ key: featureKey, index });
+    const targetId = planLineMap.targetIds[index];
+    if (!targetId) return;
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
+    el.focus({ preventScroll: true });
+  }, [featureKey, planLineMap.targetIds]);
 
   const control = useMemo(
     () => (scheduler.error ? null : parkControl(scheduler.status, project, model.workIds)),
@@ -243,13 +536,74 @@ export function FeatureDetailView({
     prefillOverlordChat(overlord.id, model.askContext);
   };
 
-  const planSection = planLines.length > 0 ? (
+  const planSection = (planLines.length > 0 || hasPlanPicture) ? (
     <section key="plan" className="fd-section" aria-labelledby="fd-sec-plan" data-testid="fd-plan">
       <div className="fd-sec-head">
         <h2 id="fd-sec-plan" className="mock-px">The plan</h2>
         <span className="mock-rule" aria-hidden="true" />
       </div>
-      {planLines.map((line, i) => <p key={i} className="fd-prose">{line}</p>)}
+      {hasPlanPicture ? (
+        <>
+          {planLineMap.introLines.map((line, i) => {
+            const linkedIdx = planLineMap.introOwner.get(i);
+            const highlighted = linkedIdx !== undefined && activePieceIndex === linkedIdx;
+            return (
+              <p
+                key={i}
+                id={`fd-plan-intro-${i}`}
+                className="fd-prose fd-plan-intro"
+                data-highlighted={highlighted ? "true" : undefined}
+                tabIndex={linkedIdx !== undefined ? -1 : undefined}
+              >
+                {line}
+              </p>
+            );
+          })}
+          <PlanPicture
+            picture={planPicture}
+            selectedIndex={activePieceIndex}
+            targetIds={planLineMap.targetIds}
+            onSelectPiece={jumpToPiece}
+          />
+          {planLineMap.extraPieces.length > 0 && (
+            <ol className="fd-plan-lines" data-testid="fd-plan-lines">
+              {planLineMap.extraPieces.map(pieceIdx => {
+                const piece = planPicture.pieces[pieceIdx];
+                const highlighted = activePieceIndex === piece.index;
+                return (
+                  <li
+                    key={piece.key}
+                    id={`fd-plan-line-${piece.index}`}
+                    className="fd-plan-line"
+                    data-testid={`fd-plan-line-${piece.index}`}
+                    data-piece-key={piece.key}
+                    data-bucket={piece.bucket}
+                    data-highlighted={highlighted ? "true" : undefined}
+                    tabIndex={-1}
+                  >
+                    <span className="fd-plan-line-num">{piece.index + 1}.</span>
+                    <span className="fd-plan-line-body">
+                      <span className="fd-plan-line-title">{piece.title}</span>
+                      <span className="fd-plan-line-state">
+                        <span aria-hidden="true">{piece.symbol}</span> {piece.stateLabel}
+                      </span>
+                    </span>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+        </>
+      ) : (
+        <>
+          {planLines.map((line, i) => <p key={i} className="fd-prose">{line}</p>)}
+          <p className="fd-quiet fd-plan-too-few" data-testid="fd-plan-too-few">
+            {planPicture.pieces.length === 1
+              ? "Only 1 piece so far, so no picture yet."
+              : "No separate pieces recorded to draw yet."}
+          </p>
+        </>
+      )}
     </section>
   ) : planState.error ? (
     <p key="plan" className="fd-quiet" data-testid="fd-plan-error">Couldn't load the plan. It will try again when you come back to this page.</p>

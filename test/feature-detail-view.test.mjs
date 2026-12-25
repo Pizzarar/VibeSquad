@@ -1256,3 +1256,564 @@ test("work whose agent stopped sits on Building, as the Timeline says, not back 
     view: { team: { id: "vibesquad", name: "VibeSquad", lanes: [lane] }, members: [member], lanes: [{ lane, members: [member] }] } });
   assert.deepEqual([model.found, model.stageId, model.stageTone, model.subtitle], [true, "building", "bad", "Nobody has picked it up again."]);
 });
+
+function makePlanPictureFixture() {
+  const fixture = makeFixture();
+  const baseWork = {
+    workId: "w-pic",
+    project: "vibesquad",
+    lane: "ui",
+    state: "active",
+    waveNumber: 4,
+    nextAction: "Plan view upgrade",
+    createdAt: iso(DEMO_NOW - 120 * MIN),
+    updatedAt: iso(DEMO_NOW - 5 * MIN),
+  };
+  const promise = {
+    project: "vibesquad",
+    lane: "ui",
+    proposalId: "prop-pic",
+    title: "Plan view upgrade",
+    workIds: ["w-pic"],
+  };
+  return { fixture, baseWork, promise };
+}
+
+test("planPicture: honest on 1 piece, real DAG links and states on 5 pieces, no invented links on 20 pieces, cycle-safe", () => {
+  const { fixture, baseWork, promise } = makePlanPictureFixture();
+  const view = makeTeamView(fixture);
+  const run = (status, featureKey = "work:w-pic") =>
+    buildFeatureDetailModel({ featureKey, projectId: "vibesquad", status, pending: [], view, now: DEMO_NOW, live: true }).planPicture;
+
+  // 1 piece: too few to draw, zero edges
+  const one = run({ projects: { vibesquad: { waveNumber: 4 } }, work: [baseWork], laneNext: {}, promises: [promise], history: { units: [], total: 0 } });
+  assert.equal(one.pieces.length, 1);
+  assert.equal(one.hasLinks, false);
+  assert.deepEqual(one.edges, []);
+
+  // 5 pieces with real recorded diamond + skip link, external ref and self-link dropped.
+  // u-3 has a real running worker labeled unit:"u-3", so it shows as "Building" (not guessed from work.state alone).
+  const buildingAgent = {
+    cwd: "/workspace/project",
+    id: "rn-build-u3",
+    provider: "claude",
+    title: "Ui3 · Link arrows",
+    status: "running",
+    updatedAt: iso(DEMO_NOW - MIN),
+    lastActivityAt: iso(DEMO_NOW - MIN),
+    labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", unit: "u-3", "vs.promise-ref": "prop-pic" },
+  };
+  const baseView = makeTeamView({ ...fixture, agents: [...fixture.agents, buildingAgent] });
+  const withWorkerKind = m => (m.agent.id === "rn-build-u3" ? { ...m, kind: "worker", agentType: "work" } : m);
+  const viewWithBuilder = {
+    ...baseView,
+    members: baseView.members.map(withWorkerKind),
+    lanes: baseView.lanes.map(l => ({ ...l, members: l.members.map(withWorkerKind) })),
+  };
+  const five = buildFeatureDetailModel({
+    featureKey: "work:u-1",
+    projectId: "vibesquad",
+    pending: [],
+    view: viewWithBuilder,
+    now: DEMO_NOW,
+    live: true,
+    status: {
+      projects: { vibesquad: { waveNumber: 4 } },
+      work: [
+        { ...baseWork, state: "done", workId: "u-1", nextAction: "Map recorded steps", promiseRef: "prop-pic", createdAt: iso(DEMO_NOW - 120 * MIN) },
+        { ...baseWork, state: "review", workId: "u-2", nextAction: "Draw piece tiles", promiseRef: "prop-pic", dependencies: ["u-1", "u-outside-feature"], createdAt: iso(DEMO_NOW - 110 * MIN) },
+        { ...baseWork, state: "active", workId: "u-3", nextAction: "Wire link arrows", promiseRef: "prop-pic", dependencies: ["u-1", "u-3"], createdAt: iso(DEMO_NOW - 100 * MIN), dispatch: { status: "running", attempts: [{ agentId: "rn-build-u3", outcome: "started", ts: iso(DEMO_NOW - 10 * MIN), family: "claude" }] } },
+        { ...baseWork, state: "blocked", workId: "u-4", nextAction: "Jump click to line", promiseRef: "prop-pic", dependencies: ["u-2", "u-3"], createdAt: iso(DEMO_NOW - 90 * MIN) },
+        { ...baseWork, state: "queued", workId: "u-5", nextAction: "Verify phone layout", promiseRef: "prop-pic", dependencies: ["u-4", "u-1"], createdAt: iso(DEMO_NOW - 80 * MIN) },
+      ],
+      laneNext: {},
+      promises: [{ ...promise, workIds: ["u-1", "u-2", "u-3", "u-4", "u-5"] }],
+      history: { units: [], total: 0 },
+    },
+  }).planPicture;
+  assert.equal(five.pieces.length, 5);
+  assert.equal(five.hasLinks, true);
+  assert.deepEqual(five.pieces.map(p => p.layer), [0, 1, 1, 2, 3]);
+  assert.deepEqual(five.edges, [
+    { from: 0, to: 1 },
+    { from: 0, to: 2 },
+    { from: 0, to: 4 },
+    { from: 1, to: 3 },
+    { from: 2, to: 3 },
+    { from: 3, to: 4 },
+  ]);
+  for (const p of five.pieces) {
+    assert.ok(p.symbol.length > 0 && p.stateLabel.length > 0, `piece ${p.index} must have symbol + word`);
+  }
+  assert.equal(five.pieces[2].state, "building");
+  assert.deepEqual(five.counts, { done: 1, working: 2, waiting: 1, todo: 1 });
+
+  // Without any live worker on the lane, state:"active" stays honestly "idle" (never pretending someone is building)
+  const quietView = makeTeamView({ ...fixture, agents: fixture.agents.filter(a => a.labels.role === "lead") });
+  const noWorker = buildFeatureDetailModel({
+    featureKey: "work:i-1",
+    projectId: "vibesquad",
+    pending: [],
+    view: quietView,
+    now: DEMO_NOW,
+    live: true,
+    status: {
+      projects: { vibesquad: { waveNumber: 4 } },
+      work: [
+        { ...baseWork, state: "done", workId: "i-1", nextAction: "First step", promiseRef: "prop-pic", createdAt: iso(DEMO_NOW - 120 * MIN) },
+        { ...baseWork, state: "active", workId: "i-2", nextAction: "Second step", promiseRef: "prop-pic", createdAt: iso(DEMO_NOW - 110 * MIN) },
+      ],
+      laneNext: {},
+      promises: [{ ...promise, workIds: ["i-1", "i-2"] }],
+      history: { units: [], total: 0 },
+    },
+  }).planPicture;
+  assert.equal(noWorker.pieces[1].state, "idle");
+
+  // No dependencies -> zero invented edges, single wrapping layer
+  const flat3 = run({
+    projects: { vibesquad: { waveNumber: 4 } },
+    work: [
+      { ...baseWork, workId: "f-1", nextAction: "First piece", promiseRef: "prop-pic", createdAt: iso(DEMO_NOW - 90 * MIN) },
+      { ...baseWork, workId: "f-2", nextAction: "Second piece", promiseRef: "prop-pic", createdAt: iso(DEMO_NOW - 80 * MIN) },
+      { ...baseWork, workId: "f-3", nextAction: "Third piece", promiseRef: "prop-pic", createdAt: iso(DEMO_NOW - 70 * MIN) },
+    ],
+    laneNext: {},
+    promises: [{ ...promise, workIds: ["f-1", "f-2", "f-3"] }],
+    history: { units: [], total: 0 },
+  }, "work:f-1");
+  assert.equal(flat3.pieces.length, 3);
+  assert.equal(flat3.hasLinks, false);
+  assert.deepEqual(flat3.edges, []);
+  assert.equal(flat3.layers.length, 1);
+
+  // Cycle safety: A waits on B and B waits on A -> both kept, no hang
+  const cycle = run({
+    projects: { vibesquad: { waveNumber: 4 } },
+    work: [
+      { ...baseWork, workId: "c-1", nextAction: "Cycle A", promiseRef: "prop-pic", dependencies: ["c-2"], createdAt: iso(DEMO_NOW - 90 * MIN) },
+      { ...baseWork, workId: "c-2", nextAction: "Cycle B", promiseRef: "prop-pic", dependencies: ["c-1"], createdAt: iso(DEMO_NOW - 80 * MIN) },
+    ],
+    laneNext: {},
+    promises: [{ ...promise, workIds: ["c-1", "c-2"] }],
+    history: { units: [], total: 0 },
+  }, "work:c-1");
+  assert.equal(cycle.pieces.length, 2);
+  assert.equal(cycle.edges.length, 1);
+
+  // 20 pieces: all preserved cleanly
+  const twentyWork = Array.from({ length: 20 }, (_, i) => ({
+    ...baseWork,
+    workId: `t-${String(i + 1).padStart(2, "0")}`,
+    state: i < 7 ? "done" : i === 7 ? "review" : i < 10 ? "active" : i === 10 ? "blocked" : "queued",
+    nextAction: `Step ${i + 1}: wire plan slice ${i + 1}`,
+    promiseRef: "prop-pic",
+    createdAt: iso(DEMO_NOW - (200 - i * 5) * MIN),
+  }));
+  const twenty = run({
+    projects: { vibesquad: { waveNumber: 4 } },
+    work: twentyWork,
+    laneNext: {},
+    promises: [{ ...promise, workIds: twentyWork.map(w => w.workId) }],
+    history: { units: [], total: 0 },
+  }, "work:t-01");
+  assert.equal(twenty.pieces.length, 20);
+  assert.equal(twenty.hasLinks, false);
+  assert.deepEqual(twenty.edges, []);
+  // 7 done, 1 review (working), 2 active with no live workers (honestly idle -> todo), 1 blocked (waiting), 9 queued (todo)
+  assert.deepEqual(twenty.counts, { done: 7, working: 1, waiting: 1, todo: 11 });
+});
+
+async function openFeaturePicturePage(t, openPage, baseUrl, { fixture, status, proposal, targetKey, viewport, theme = "dark" }) {
+  return openPage({
+    contextOptions: { viewport, colorScheme: theme, reducedMotion: "reduce" },
+    initScript: `
+      localStorage.setItem("vs.vibePicked","1");
+      localStorage.setItem("vs.shell","v2");
+      localStorage.setItem("vs.firstRunDone","1");
+      localStorage.setItem("vs.theme",${JSON.stringify(theme)});
+      localStorage.setItem("vs.skin","final-mock");
+      const __OrigDate = Date; const __fixed = ${DEMO_NOW};
+      class FixedDate extends __OrigDate { constructor(...a) { if (a.length === 0) super(__fixed); else super(...a); } static now() { return __fixed; } }
+      window.Date = FixedDate;
+      window.EventSource = class {
+        constructor() {
+          setTimeout(() => {
+            this.onopen && this.onopen();
+            this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+            this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(fixture.agents)} }) });
+          }, 0);
+        }
+        close() {}
+      };
+    `,
+    routeHandlers: [
+      ["**/fonts/*.woff2", r => {
+        const fname = path.basename(new URL(r.request().url()).pathname);
+        const fpath = path.join(DIST_FONTS_DIR, fname);
+        if (fs.existsSync(fpath)) return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
+        return r.continue();
+      }],
+      ["**/api/teams", r => r.fulfill({ json: { teams: fixture.teams, folders: [] } })],
+      [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
+      ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+      ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+      ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
+      [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => r.fulfill({ json: { ok: true, ...status } })],
+      [/\/__vibesquad\/bugs\/hits(?:\?|$)/, r => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+      [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
+      [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
+      ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
+      ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: proposal ? { ok: true, laneId: "ui", proposal } : { ok: true, items: [] } })],
+      [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
+    ],
+    url: baseUrl + "/?team=vibesquad&focus=1&agent=" + encodeURIComponent(`feature:${targetKey}`),
+  });
+}
+
+async function assertNoSidewaysScroll(page, label) {
+  const m = await page.evaluate(() => {
+    const body = document.querySelector(".fd-body");
+    const well = document.querySelector(".fd-plan-well");
+    return {
+      docScroll: document.documentElement.scrollWidth,
+      winWidth: window.innerWidth,
+      bodyScroll: body ? body.scrollWidth : 0,
+      bodyClient: body ? body.clientWidth : 0,
+      wellScroll: well ? well.scrollWidth : 0,
+      wellClient: well ? well.clientWidth : 0,
+    };
+  });
+  assert.ok(m.docScroll <= m.winWidth + 1, `${label}: doc horizontal overflow ${m.docScroll} > ${m.winWidth}`);
+  assert.ok(m.bodyScroll <= m.bodyClient + 1, `${label}: .fd-body horizontal overflow ${m.bodyScroll} > ${m.bodyClient}`);
+  if (m.wellClient > 0) {
+    assert.ok(m.wellScroll <= m.wellClient + 1, `${label}: .fd-plan-well horizontal overflow ${m.wellScroll} > ${m.wellClient}`);
+  }
+}
+
+async function assertPlanPictureContrast(page, label) {
+  const samples = await page.evaluate(() => {
+    const getBg = el => {
+      let cur = el;
+      while (cur) {
+        const bg = getComputedStyle(cur).backgroundColor;
+        if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") return bg;
+        cur = cur.parentElement;
+      }
+      return "rgb(0, 0, 0)";
+    };
+    const out = [];
+    for (const sel of [".fd-plan-node-title", ".fd-plan-node-state", ".fd-plan-legend-item", ".fd-plan-line-title", ".fd-plan-line-state", ".fd-plan-too-few"]) {
+      for (const el of document.querySelectorAll(sel)) {
+        const cs = getComputedStyle(el);
+        out.push({ sel, color: cs.color, bg: getBg(el), text: (el.textContent || "").trim().slice(0, 30) });
+      }
+    }
+    return out;
+  });
+  for (const s of samples) {
+    const fg = parseRgb(s.color);
+    const bg = parseRgb(s.bg);
+    if (!fg || !bg) continue;
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(ratio >= 4.5, `${label} contrast ${s.sel} ("${s.text}"): ${ratio.toFixed(2)} < 4.5 (${s.color} on ${s.bg})`);
+  }
+}
+
+/**
+ * Render the exact built Feature page DOM + stylesheets inside a 390x844 phone viewport with final-mock active.
+ * Note: the live app's PhoneCockpit (PHONE_MAX_WIDTH = 600) currently redirects feature:* routes to Overlord and disables
+ * final-mock skin; this checks FeatureDetailView's own phone CSS (@media max-width: 480px) without modifying PhoneCockpit.
+ */
+async function checkPhoneCssSnapshot(context, sourcePage, { label, theme, savePath, baseUrl }) {
+  const snapshot = await sourcePage.evaluate(() => {
+    const win = document.querySelector(".fd-win");
+    const cssText = [...document.styleSheets].map(sheet => {
+      try { return [...sheet.cssRules].map(r => r.cssText).join("\n"); } catch { return ""; }
+    }).join("\n");
+    return { html: win ? win.outerHTML : "", cssText };
+  });
+  assert.ok(snapshot.html.length > 0, `${label}: expected .fd-win HTML`);
+  assert.ok(snapshot.cssText.length > 1000, `${label}: expected stylesheets`);
+  const phonePage = await context.newPage();
+  await phonePage.setViewportSize({ width: 390, height: 844 });
+  await phonePage.setContent(
+    `<!doctype html><html data-vibe="boring" data-skin="final-mock" data-theme="${theme}"><head><meta charset="utf-8"><base href="${baseUrl}/"><style>${snapshot.cssText}</style><style>html,body{margin:0;padding:0;height:100%;background:var(--panel);}</style></head><body>${snapshot.html}</body></html>`,
+    { waitUntil: "load" },
+  );
+  await phonePage.evaluate(() => {
+    // Recompute SVG edge paths at 390px width matching PlanPicture's geometry for accurate visual check.
+    const canvas = document.querySelector(".fd-plan-canvas");
+    const svg = document.querySelector(".fd-plan-edges");
+    if (canvas && svg) {
+      const cRect = canvas.getBoundingClientRect();
+      const w = Math.max(0, Math.round(canvas.clientWidth));
+      const h = Math.max(0, Math.round(canvas.scrollHeight));
+      svg.setAttribute("width", String(w));
+      svg.setAttribute("height", String(h));
+      svg.style.width = "100%";
+      svg.style.height = `${h}px`;
+      svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+      const rects = new Map();
+      for (const btn of canvas.querySelectorAll(".fd-plan-node")) {
+        const idx = Number((btn.getAttribute("data-testid") || "").replace("fd-plan-node-", ""));
+        const layerEl = btn.closest(".fd-plan-layer");
+        const r = btn.getBoundingClientRect();
+        rects.set(idx, {
+          left: r.left - cRect.left,
+          right: r.right - cRect.left,
+          top: r.top - cRect.top,
+          bottom: r.bottom - cRect.top,
+          cx: r.left - cRect.left + r.width / 2,
+          cy: r.top - cRect.top + r.height / 2,
+          layer: Number(layerEl?.getAttribute("data-layer") || 0),
+        });
+      }
+      const edges = [...svg.querySelectorAll(".fd-plan-edge")];
+      const outLists = new Map();
+      const inLists = new Map();
+      edges.forEach((g, idx) => {
+        const f = Number(g.getAttribute("data-from")), to = Number(g.getAttribute("data-to"));
+        (outLists.get(f) ?? outLists.set(f, []).get(f)).push(idx);
+        (inLists.get(to) ?? inLists.set(to, []).get(to)).push(idx);
+      });
+      const portX = (rect, list, idx) => {
+        const count = list?.length ?? 1;
+        if (count <= 1) return Math.round(rect.cx);
+        const pos = list.indexOf(idx);
+        const span = Math.min(rect.width - 28, (count - 1) * 18);
+        return Math.round(rect.cx - span / 2 + (pos / (count - 1)) * span);
+      };
+      let skipLane = 0;
+      const outGutter = new Map();
+      edges.forEach((g, idx) => {
+        const f = Number(g.getAttribute("data-from")), to = Number(g.getAttribute("data-to"));
+        const a = rects.get(f), b = rects.get(to);
+        if (!a || !b) return;
+        const path = g.querySelector("path");
+        const poly = g.querySelector("polygon");
+        if (!path || !poly) return;
+        const goesDown = b.top >= a.bottom - 2;
+        const x1 = portX({ left: a.left, width: a.right - a.left, cx: a.cx }, outLists.get(f), idx);
+        const y1 = Math.round(goesDown ? a.bottom : a.top);
+        const x2 = portX({ left: b.left, width: b.right - b.left, cx: b.cx }, inLists.get(to), idx);
+        const y2 = Math.round(goesDown ? b.top - 1 : b.bottom + 1);
+        const skip = b.layer - a.layer > 1;
+        let d;
+        if (Math.abs(x1 - x2) < 3 && !skip) d = `M ${x1} ${y1} L ${x2} ${y2}`;
+        else if (skip) {
+          const useRight = (a.cx + b.cx) / 2 >= w / 2;
+          const railX = useRight ? Math.max(8, w - 5 - (skipLane++ % 3) * 5) : Math.min(w - 8, 5 + (skipLane++ % 3) * 5);
+          d = `M ${x1} ${y1} L ${x1} ${y1 + 10} L ${railX} ${y1 + 10} L ${railX} ${y2 - 10} L ${x2} ${y2 - 10} L ${x2} ${y2}`;
+        } else {
+          const gIdx = outGutter.get(a.layer) ?? 0;
+          outGutter.set(a.layer, gIdx + 1);
+          const midY = Math.round(y1 + (y2 - y1) * 0.5 + ((gIdx % 3) - 1) * 4);
+          d = `M ${x1} ${y1} L ${x1} ${Math.max(y1 + 5, Math.min(y2 - 6, midY))} L ${x2} ${Math.max(y1 + 5, Math.min(y2 - 6, midY))} L ${x2} ${y2}`;
+        }
+        path.setAttribute("d", d);
+        const adir = goesDown ? 1 : -1;
+        poly.setAttribute("points", `${x2},${y2} ${x2 - 4},${y2 - 5.5 * adir} ${x2 + 4},${y2 - 5.5 * adir}`);
+      });
+    }
+    const target = document.querySelector(".fd-plan-picture") || document.querySelector('[data-testid="fd-plan"]');
+    if (target) target.scrollIntoView({ block: "start" });
+  });
+  await phonePage.waitForTimeout(150);
+  await assertNoSidewaysScroll(phonePage, label);
+  await assertPlanPictureContrast(phonePage, label);
+  if (savePath) {
+    fs.mkdirSync(path.dirname(savePath), { recursive: true });
+    await phonePage.screenshot({ path: savePath });
+  }
+  await phonePage.close();
+}
+
+test("Feature page plan picture browser: too-few (1 piece), linked 5-piece click-to-line, and 20-piece grid at 1440x900 and 390x844 in dark and light", { skip, timeout: 180_000 }, async t => {
+  const { fixture, baseWork, promise } = makePlanPictureFixture();
+  const fixture5 = {
+    ...fixture,
+    agents: [
+      ...fixture.agents,
+      {
+        cwd: "/workspace/project",
+        id: "rn-build-p3",
+        provider: "claude",
+        title: "Ui3 · Link arrows",
+        status: "running",
+        updatedAt: iso(DEMO_NOW - MIN),
+        lastActivityAt: iso(DEMO_NOW - MIN),
+        labels: { team: "vibesquad", lane: "ui", role: "worker", profile: "Implement", unit: "p-3", "vs.promise-ref": "prop-pic" },
+      },
+    ],
+  };
+  const saveShot = async (page, name) => {
+    if (!SHOTS) return;
+    fs.mkdirSync(SHOTS, { recursive: true });
+    await page.screenshot({ path: path.join(SHOTS, name) });
+  };
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const errors = [];
+
+    // 1) Too few (1 piece) — leaves text plan + one short line, no picture
+    const status1 = {
+      projects: { vibesquad: { waveNumber: 4 } },
+      work: [baseWork],
+      laneNext: {},
+      promises: [promise],
+      history: { units: [], total: 0 },
+    };
+    const prop1 = {
+      id: "prop-pic",
+      promise: { kind: "deliver", direction: "One short direction for a single piece feature.", completionCondition: "It loads cleanly.", spendingLimit: { maxUsd: 5 } },
+    };
+    {
+      const { page } = await openFeaturePicturePage(t, openPage, baseUrl, {
+        fixture, status: status1, proposal: prop1, targetKey: "work:w-pic", viewport: { width: 1440, height: 900 }, theme: "dark",
+      });
+      page.on("pageerror", err => errors.push(err.message));
+      const detail = page.getByTestId("feature-detail");
+      await detail.getByTestId("fd-plan-too-few").waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(200);
+      assert.equal(await detail.getByTestId("fd-plan-picture").count(), 0, "1 piece must not render a picture");
+      assert.match(await detail.getByTestId("fd-plan-too-few").innerText(), /Only 1 piece so far/i);
+      assert.match(await detail.getByTestId("fd-plan").innerText(), /One short direction/);
+      await assertNoSidewaysScroll(page, "1-piece 1440 dark");
+      await assertPlanPictureContrast(page, "1-piece 1440 dark");
+      await saveShot(page, "plan-1piece-1440-dark.png");
+
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      await page.waitForTimeout(200);
+      await assertNoSidewaysScroll(page, "1-piece 1440 light");
+      await assertPlanPictureContrast(page, "1-piece 1440 light");
+      await saveShot(page, "plan-1piece-1440-light.png");
+
+      await checkPhoneCssSnapshot(page.context(), page, { baseUrl, label: "1-piece 390 dark", theme: "dark", savePath: SHOTS ? path.join(SHOTS, "plan-1piece-390-dark.png") : "" });
+      await checkPhoneCssSnapshot(page.context(), page, { baseUrl, label: "1-piece 390 light", theme: "light", savePath: SHOTS ? path.join(SHOTS, "plan-1piece-390-light.png") : "" });
+      await page.close();
+    }
+
+    // 2) 5 pieces with real links (diamond + skip edge) — click jumps to line, highlights edges, contrast, mobile
+    const work5 = [
+      { ...baseWork, state: "done", workId: "p-1", nextAction: "Map recorded steps from the feed", promiseRef: "prop-pic", createdAt: iso(DEMO_NOW - 120 * MIN) },
+      { ...baseWork, state: "review", workId: "p-2", nextAction: "Draw state tiles with words and icons", promiseRef: "prop-pic", dependencies: ["p-1", "external-ref"], createdAt: iso(DEMO_NOW - 110 * MIN) },
+      { ...baseWork, state: "active", workId: "p-3", nextAction: "Connect real dependency links only", promiseRef: "prop-pic", dependencies: ["p-1"], createdAt: iso(DEMO_NOW - 100 * MIN), dispatch: { status: "running", attempts: [{ agentId: "rn-build-p3", outcome: "started", ts: iso(DEMO_NOW - 10 * MIN), family: "claude" }] } },
+      { ...baseWork, state: "blocked", workId: "p-4", nextAction: "Jump clicked piece to its plan line", promiseRef: "prop-pic", dependencies: ["p-2", "p-3"], createdAt: iso(DEMO_NOW - 90 * MIN) },
+      { ...baseWork, state: "queued", workId: "p-5", nextAction: "Check desktop and phone width", promiseRef: "prop-pic", dependencies: ["p-4", "p-1"], createdAt: iso(DEMO_NOW - 80 * MIN) },
+    ];
+    const status5 = {
+      projects: { vibesquad: { waveNumber: 4 } },
+      work: work5,
+      laneNext: {},
+      promises: [{ ...promise, workIds: work5.map(w => w.workId) }],
+      history: { units: [], total: 0 },
+    };
+    const prop5 = {
+      id: "prop-pic",
+      promise: { kind: "deliver", direction: "Show the real pieces in order and connect only recorded links.\nDraw state tiles with words and icons.", spendingLimit: { maxUsd: 5 } },
+    };
+    {
+      const { page } = await openFeaturePicturePage(t, openPage, baseUrl, {
+        fixture: fixture5, status: status5, proposal: prop5, targetKey: "work:p-1", viewport: { width: 1440, height: 900 }, theme: "dark",
+      });
+      page.on("pageerror", err => errors.push(err.message));
+      const detail = page.getByTestId("feature-detail");
+      const pic = detail.getByTestId("fd-plan-picture");
+      await pic.waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(300);
+
+      assert.equal(await pic.getAttribute("data-piece-count"), "5");
+      assert.equal(await pic.getAttribute("data-has-links"), "true");
+      assert.equal(await pic.locator(".fd-plan-edge").count(), 6, "only real in-feature links should draw");
+      assert.equal(await pic.getByTestId("fd-plan-node-2").getAttribute("data-state"), "building", "live worker on p-3 shows Building");
+
+      // Click piece 4 (index 3) -> highlights its own line below the picture and its touching edges
+      await pic.getByTestId("fd-plan-node-3").click();
+      await page.waitForTimeout(150);
+      assert.equal(await pic.getByTestId("fd-plan-node-3").getAttribute("aria-pressed"), "true");
+      assert.equal(await detail.getByTestId("fd-plan-line-3").getAttribute("data-highlighted"), "true");
+      const activeId = await page.evaluate(() => document.activeElement?.id || "");
+      assert.equal(activeId, "fd-plan-line-3", "focus moves to the matching line in the plan");
+      assert.equal(await pic.locator('.fd-plan-edge[data-active="true"]').count(), 3, "piece 4 has 2 incoming + 1 outgoing real links");
+
+      // Click piece 2 (index 1) whose title matches an existing proposal intro line -> jumps to #fd-plan-intro-1
+      await pic.getByTestId("fd-plan-node-1").click();
+      await page.waitForTimeout(150);
+      assert.equal(await page.evaluate(() => document.activeElement?.id || ""), "fd-plan-intro-1");
+      assert.equal(await page.locator("#fd-plan-intro-1").getAttribute("data-highlighted"), "true");
+
+      // Select piece 4 for clean dark/light screenshot
+      await pic.getByTestId("fd-plan-node-3").click();
+      await page.waitForTimeout(200);
+      await assertNoSidewaysScroll(page, "5-piece 1440 dark");
+      await assertPlanPictureContrast(page, "5-piece 1440 dark");
+      await saveShot(page, "plan-5pieces-1440-dark.png");
+
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      await page.waitForTimeout(250);
+      await assertNoSidewaysScroll(page, "5-piece 1440 light");
+      await assertPlanPictureContrast(page, "5-piece 1440 light");
+      await saveShot(page, "plan-5pieces-1440-light.png");
+
+      await checkPhoneCssSnapshot(page.context(), page, { baseUrl, label: "5-piece 390 dark", theme: "dark", savePath: SHOTS ? path.join(SHOTS, "plan-5pieces-390-dark.png") : "" });
+      await checkPhoneCssSnapshot(page.context(), page, { baseUrl, label: "5-piece 390 light", theme: "light", savePath: SHOTS ? path.join(SHOTS, "plan-5pieces-390-light.png") : "" });
+      await page.close();
+    }
+
+    // 3) 20 pieces with no recorded links — clean wrapping grid, zero invented arrows, click-to-line
+    const work20 = Array.from({ length: 20 }, (_, i) => ({
+      ...baseWork,
+      workId: `m-${String(i + 1).padStart(2, "0")}`,
+      state: i < 8 ? "done" : i === 8 ? "review" : i < 11 ? "active" : i === 11 ? "blocked" : "queued",
+      nextAction: `Piece ${i + 1}: ship part ${i + 1} of the feature plan`,
+      promiseRef: "prop-pic",
+      createdAt: iso(DEMO_NOW - (220 - i * 5) * MIN),
+    }));
+    const status20 = {
+      projects: { vibesquad: { waveNumber: 4 } },
+      work: work20,
+      laneNext: {},
+      promises: [{ ...promise, workIds: work20.map(w => w.workId) }],
+      history: { units: [], total: 0 },
+    };
+    {
+      const { page } = await openFeaturePicturePage(t, openPage, baseUrl, {
+        fixture, status: status20, proposal: null, targetKey: "work:m-01", viewport: { width: 1440, height: 900 }, theme: "dark",
+      });
+      page.on("pageerror", err => errors.push(err.message));
+      const detail = page.getByTestId("feature-detail");
+      const pic = detail.getByTestId("fd-plan-picture");
+      await pic.waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(300);
+
+      assert.equal(await pic.getAttribute("data-piece-count"), "20");
+      assert.equal(await pic.getAttribute("data-has-links"), "false");
+      assert.equal(await pic.locator(".fd-plan-edge").count(), 0, "no links exist so zero edges should draw");
+
+      await pic.getByTestId("fd-plan-node-18").click();
+      await page.waitForTimeout(200);
+      assert.equal(await page.evaluate(() => document.activeElement?.id || ""), "fd-plan-line-18");
+      await page.evaluate(() => document.querySelector(".fd-plan-picture")?.scrollIntoView({ block: "start" }));
+      await page.waitForTimeout(200);
+      await assertNoSidewaysScroll(page, "20-piece 1440 dark");
+      await assertPlanPictureContrast(page, "20-piece 1440 dark");
+      await saveShot(page, "plan-20pieces-1440-dark.png");
+
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      await page.waitForTimeout(250);
+      await assertNoSidewaysScroll(page, "20-piece 1440 light");
+      await assertPlanPictureContrast(page, "20-piece 1440 light");
+      await saveShot(page, "plan-20pieces-1440-light.png");
+
+      await checkPhoneCssSnapshot(page.context(), page, { baseUrl, label: "20-piece 390 dark", theme: "dark", savePath: SHOTS ? path.join(SHOTS, "plan-20pieces-390-dark.png") : "" });
+      await checkPhoneCssSnapshot(page.context(), page, { baseUrl, label: "20-piece 390 light", theme: "light", savePath: SHOTS ? path.join(SHOTS, "plan-20pieces-390-light.png") : "" });
+      await page.close();
+    }
+
+    assert.deepEqual(errors, [], `unexpected page errors: ${errors.join("; ")}`);
+  });
+});
