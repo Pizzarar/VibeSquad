@@ -4839,7 +4839,13 @@ test("scroll tracking ignores scroll keys outside cockpit centre and pointerdown
   let releaseBuildResolve = null;
   let buildEnteredP = Promise.resolve();
   let releaseBuildP = Promise.resolve();
-  const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+  const shas = [
+    execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim(),
+    execFileSync("git", ["rev-parse", "HEAD~1"], { cwd: REPO_ROOT, encoding: "utf8" }).trim(),
+    execFileSync("git", ["rev-parse", "HEAD~2"], { cwd: REPO_ROOT, encoding: "utf8" }).trim(),
+    execFileSync("git", ["rev-parse", "HEAD~3"], { cwd: REPO_ROOT, encoding: "utf8" }).trim(),
+  ];
+  let shaIdx = 0;
   const srv = await startDeployPhoneServer({
     fakeStepDelayMs: 20,
     builder: async ({ outDir, target }) => {
@@ -4849,7 +4855,7 @@ test("scroll tracking ignores scroll keys outside cockpit centre and pointerdown
         await releaseBuildP;
       }
       const apk = path.join(outDir, `VibeSquad-preview-${target}.apk`);
-      fs.writeFileSync(apk, "fake-apk-scroll-scope");
+      fs.writeFileSync(apk, `fake-apk-scroll-scope-${shaIdx}`);
       return apk;
     },
   });
@@ -4865,7 +4871,7 @@ test("scroll tracking ignores scroll keys outside cockpit centre and pointerdown
       async ({ baseUrl, openPage }) => {
         const { page, context } = await openPage({
           url: `${baseUrl}/?team=vibesquad&focus=1`,
-          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+          contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark", reducedMotion: "no-preference" },
           initScript: SHELL_INIT,
           routeHandlers: SHELL_ROUTES,
           defaultTimeout: 10_000,
@@ -4902,31 +4908,66 @@ test("scroll tracking ignores scroll keys outside cockpit centre and pointerdown
               }),
           );
 
-        const runCase = async (name, actWhileGuarded) => {
-          // Ensure a clean idle starting state at scrollTop = 0.
+        const runCase = async (name) => {
           await page.evaluate(() => {
             const p = document.querySelector('[data-testid="phone-panel"]');
             const c = document.querySelector(".shell-v2-cockpit-center");
             if (p) p.scrollTop = 0;
             if (c) c.scrollTop = 0;
           });
+          // Install an in-page hook that fires on the VERY FIRST programmatic scroll event (0ms into the 600ms guard),
+          // avoiding any Playwright IPC round-trip delay after click().
+          await page.evaluate((actKind) => {
+            const p = document.querySelector('[data-testid="phone-panel"]');
+            window.__caseResult = null;
+            if (!p) return;
+            const onFirstScroll = () => {
+              if (p.scrollTop < 2) return;
+              p.removeEventListener("scroll", onFirstScroll);
+              let meta = { ok: false };
+              if (actKind === "outside-keydown") {
+                const outside = document.createElement("button");
+                outside.id = "pp-test-outside-key-target";
+                outside.textContent = "Outside";
+                document.body.prepend(outside);
+                outside.focus();
+                outside.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+                outside.remove();
+                meta = { ok: true };
+              } else if (actKind === "padding-pointerdown") {
+                const r = p.getBoundingClientRect();
+                p.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: r.left + 8, clientY: r.top + 8 }));
+                meta = { ok: true, x: r.left + 8, y: r.top + 8 };
+              } else if (actKind === "inside-keydown") {
+                p.setAttribute("tabindex", "-1");
+                p.focus();
+                p.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+                meta = { ok: true };
+              } else if (actKind === "scrollbar-pointerdown") {
+                const r = p.getBoundingClientRect();
+                const s = window.getComputedStyle(p);
+                const bRight = parseFloat(s.borderRightWidth) || 0;
+                const x = r.right - bRight - 2;
+                const y = r.top + 24;
+                p.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: x, clientY: y }));
+                meta = { ok: true, x, y };
+              }
+              const stAtTrigger = Math.round(p.scrollTop);
+              p.scrollTo({ top: 0, behavior: "instant" });
+              p.dispatchEvent(new Event("scroll"));
+              window.__caseResult = { triggered: true, stAtTrigger, beforeReleaseTop: Math.round(p.scrollTop), meta };
+            };
+            p.addEventListener("scroll", onFirstScroll, { passive: true });
+          }, name);
           buildEnteredP = new Promise((r) => { buildEnteredResolve = r; });
           releaseBuildP = new Promise((r) => { releaseBuildResolve = r; });
           blockBuild = true;
+          const sha = shas[shaIdx++ % shas.length];
           await pane.getByTestId("phone-deploy-branch-input").fill(sha);
           await pane.getByTestId("phone-deploy-start-btn").click();
           await buildEnteredP;
-          await page.waitForFunction(
-            () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "building",
-            null,
-            { timeout: 5_000 },
-          );
-          const meta = await actWhileGuarded();
-          // Dispatch an in-flight programmatic scroll event on the panel while the guard window is still active.
-          await page.evaluate(() => {
-            const p = document.querySelector('[data-testid="phone-panel"]');
-            if (p) p.dispatchEvent(new Event("scroll"));
-          });
+          const hookResult = await page.evaluate(() => window.__caseResult);
+          assert.ok(hookResult?.triggered, `${name}: expected in-page first-scroll hook to trigger during start auto-scroll`);
           releaseBuildResolve();
           await page.waitForFunction(
             () => document.querySelector('[data-testid="phone-deploy-card"]')?.getAttribute("data-deploy-state") === "done",
@@ -4938,54 +4979,23 @@ test("scroll tracking ignores scroll keys outside cockpit centre and pointerdown
             const p = document.querySelector('[data-testid="phone-panel"]');
             return p ? Math.round(p.scrollTop) : 0;
           });
-          return { name, finalTop, meta };
+          return { name, ...hookResult, finalTop };
         };
 
-        // Ensure there's enough scrollable space above the result box to distinguish auto-scroll (>0) vs suppressed (0).
+        // Control check: verify that resetting inside the 600ms guard with NO gesture allows done auto-scroll!
+        const control = await runCase("none");
         // Case A: scroll key pressed OUTSIDE .shell-v2-cockpit-center must NOT suppress finish auto-scroll.
-        const caseA = await runCase("outside-keydown", async () => {
-          return page.evaluate(() => {
-            const outside = document.createElement("button");
-            outside.id = "pp-test-outside-key-target";
-            outside.textContent = "Outside";
-            document.body.prepend(outside);
-            outside.focus();
-            outside.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
-            outside.remove();
-            return { ok: true };
-          });
-        });
-        assert.ok(caseA.finalTop > 0, `ArrowDown outside cockpit centre must not suppress finish auto-scroll: ${JSON.stringify(caseA)}`);
+        const caseA = await runCase("outside-keydown");
+        assert.ok(control.finalTop > control.beforeReleaseTop, `CONTROL failed (no gesture): ${JSON.stringify(control)}`);
+        assert.ok(caseA.finalTop > caseA.beforeReleaseTop, `ArrowDown outside cockpit centre must not suppress finish auto-scroll: ${JSON.stringify(caseA)}`);
 
         // Case B: pointerdown on empty space / padding of .pp-panel (NOT scrollbar) must NOT suppress finish auto-scroll.
-        const caseB = await runCase("padding-pointerdown", async () => {
-          return page.evaluate(() => {
-            const p = document.querySelector('[data-testid="phone-panel"]');
-            if (!p) return { ok: false };
-            const r = p.getBoundingClientRect();
-            const ev = new PointerEvent("pointerdown", {
-              bubbles: true,
-              clientX: r.left + 8,
-              clientY: r.top + 8,
-            });
-            p.dispatchEvent(ev);
-            return { ok: true, x: r.left + 8, y: r.top + 8 };
-          });
-        });
-        assert.ok(caseB.finalTop > 0, `pointerdown on padding/empty space must not suppress finish auto-scroll: ${JSON.stringify(caseB)}`);
+        const caseB = await runCase("padding-pointerdown");
+        assert.ok(caseB.finalTop > caseB.beforeReleaseTop, `pointerdown on padding/empty space must not suppress finish auto-scroll: ${JSON.stringify(caseB)}`);
 
         // Case C: scroll key pressed INSIDE .shell-v2-cockpit-center (non-input) MUST suppress finish auto-scroll.
-        const caseC = await runCase("inside-keydown", async () => {
-          return page.evaluate(() => {
-            const p = document.querySelector('[data-testid="phone-panel"]');
-            if (!p) return { ok: false };
-            p.setAttribute("tabindex", "-1");
-            p.focus();
-            p.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
-            return { ok: true };
-          });
-        });
-        assert.equal(caseC.finalTop, 0, `ArrowDown inside cockpit centre must suppress finish auto-scroll: ${JSON.stringify(caseC)}`);
+        const caseC = await runCase("inside-keydown");
+        assert.equal(caseC.finalTop, caseC.beforeReleaseTop, `ArrowDown inside cockpit centre must suppress finish auto-scroll: ${JSON.stringify(caseC)}`);
 
         // Case D: if panel has a classic scrollbar gutter (vBar > 1), pointerdown on scrollbar MUST suppress finish auto-scroll.
         const hasClassicScrollbar = await page.evaluate(() => {
@@ -4996,25 +5006,14 @@ test("scroll tracking ignores scroll keys outside cockpit centre and pointerdown
           return vBar > 1 && p.scrollHeight > p.clientHeight + 1;
         });
         if (hasClassicScrollbar) {
-          const caseD = await runCase("scrollbar-pointerdown", async () => {
-            return page.evaluate(() => {
-              const p = document.querySelector('[data-testid="phone-panel"]');
-              if (!p) return { ok: false };
-              const r = p.getBoundingClientRect();
-              const s = window.getComputedStyle(p);
-              const bRight = parseFloat(s.borderRightWidth) || 0;
-              const x = r.right - bRight - 2;
-              const y = r.top + 24;
-              p.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: x, clientY: y }));
-              return { ok: true, x, y };
-            });
-          });
-          assert.equal(caseD.finalTop, 0, `pointerdown on scrollbar must suppress finish auto-scroll: ${JSON.stringify(caseD)}`);
+          const caseD = await runCase("scrollbar-pointerdown");
+          assert.equal(caseD.finalTop, caseD.beforeReleaseTop, `pointerdown on scrollbar must suppress finish auto-scroll: ${JSON.stringify(caseD)}`);
         }
         await page.close();
       },
     );
   } finally {
+    releaseBuildResolve?.();
     await srv.close();
   }
 });
