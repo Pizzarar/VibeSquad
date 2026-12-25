@@ -1855,11 +1855,8 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       const caller = agentCaller(req);
       const teamId = (caller ? bindAgentTeam(caller, body.teamId || body.team, "vs-log") : body.teamId || body.team) || "vibesquad"; // idea-176
       let laneId = body.laneId || body.lane || teamId;
-      // idea-3172: a tagged Review override ask is bound to its verified agent caller's own lane (the lane its Review
-      // spawn is checked against), never the request's lane; the owner's shell cannot tag one.
       if (body.reviewOverrideAsk === true) {
-        if (!caller || !caller.lane) return sendJson(res, 400, { ok: false, error: "reviewOverrideAsk: only a lane agent can tag a Review override ask" });
-        laneId = String(caller.lane);
+        return sendJson(res, 400, { ok: false, error: "Reviews never need the owner; fix and spawn the next Review instead of setting reviewOverrideAsk." });
       }
       if (!TEAM_ID.test(String(teamId)) || !TEAM_ID.test(String(laneId))) return sendJson(res, 400, { ok: false, error: "bad team/lane" });
       const type = body.type || "metric";
