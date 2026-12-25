@@ -2,6 +2,7 @@
 // thread messages that go in the packet, watches the char/token meter, and sends. The server (council-ask.mjs) is the authority
 // on who may run; this modal only mirrors its limits so a refusal is explained before the wait.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { usePhoneBackLayer } from "./phoneBack";
 import { createPortal } from "react-dom";
 import "./CouncilAsk.css";
 import {
@@ -56,6 +57,12 @@ export function CouncilAskModal({ agentId, laneLabel, messages: loadedMessages, 
   const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => { if (asked !== undefined) dialog.current?.focus({ preventScroll: true }); }, [asked]);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  busyRef.current = busy;
+  usePhoneBackLayer(true, () => {
+    if (busyRef.current) return false;
+    onClose();
+  });
   const [sendErr, setSendErr] = useState<string | null>(null);
   const mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; }, []);

@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, useContex
 import { createPortal } from "react-dom";
 import { MockChatContext, mockPhonePickerLabel, mockPickerLabel } from "./mockChat";
 import { placePinMenuZoomed, rootZoom } from "./pinMenuPlace";
+import { usePhoneBackLayer } from "./phoneBack";
 
 export type ComposerMoreItem = {
   key: string;
@@ -30,6 +31,7 @@ export function ComposerMore({ items, compact, config }: { items: ComposerMoreIt
     setPos(null);
     if (refocus) tab.current?.focus();
   };
+  usePhoneBackLayer(open, () => close());
 
   useLayoutEffect(() => {
     const trigger = tab.current;

@@ -1,5 +1,6 @@
 import { buddyProfileOptions } from "./coordinatorChoices";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePhoneBackLayer } from "./phoneBack";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { spawnTeamAgent, usePaseo } from "./paseo";
 import { branchHint } from "./workspaceLogic";
@@ -67,11 +68,12 @@ export function buildName(i: NameInput): { title: string; labels: Record<string,
 // Top-most modal owns Escape, so closing a dialog stacked over Settings leaves Settings open.
 const openModalStack: symbol[] = [];
 
-export function Modal(props: { title: string; onClose: () => void; children: React.ReactNode; footer?: React.ReactNode; wide?: boolean; className?: string }) {
-  const { onClose } = props;
+export function Modal(props: { title: string; onClose: () => void; onBack?: () => boolean | void; children: React.ReactNode; footer?: React.ReactNode; wide?: boolean; className?: string }) {
+  const { onClose, onBack } = props;
   const openerRef = useRef(document.activeElement as HTMLElement | null); // render-time: before autoFocus children run
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  usePhoneBackLayer(true, () => (onBack ? onBack() : onCloseRef.current()));
   useEffect(() => {
     const opener = openerRef.current;
     return () => {

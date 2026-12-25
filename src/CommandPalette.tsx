@@ -14,6 +14,7 @@ import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
 import { isStorybookMissing, openStorybook, useStorybookProbes } from "./StorybookView";
 import { paletteWindow } from "./paletteWindow";
 import { useSkin } from "./useSkin";
+import { usePhoneBackLayer } from "./phoneBack";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { LaneStageBadges, useLaneStages } from "./LaneStageBadges";
 import { runnerFetchTimeline } from "./runnerBridge";
@@ -320,6 +321,12 @@ function ContextMenuHost() {
       window.removeEventListener("blur", clearPre);
     };
   }, []);
+  const isCtxOpen = Boolean(s);
+  usePhoneBackLayer(isCtxOpen, () => {
+    setCtx(null);
+    clearCtxAnchor();
+    restoreFocus(s?.anchor);
+  });
   useEffect(() => {
     if (!s) {
       wasOpenRef.current = false;

@@ -1,6 +1,7 @@
 // Storybook in-app "How to use" walkthrough overlay (PLAN_STORYBOOK_V2 W4-guide).
 import { useEffect, useRef } from "react";
 import { GUIDE_FOOTER_NOTE, GUIDE_STEPS, GUIDE_SUBTITLE, GUIDE_TITLE, type GuideStep } from "./storybookGuideLogic";
+import { usePhoneBackLayer } from "./phoneBack";
 import "./StorybookGuide.css";
 
 export function StorybookGuide({ open, onClose, onShowMe }: {
@@ -9,6 +10,7 @@ export function StorybookGuide({ open, onClose, onShowMe }: {
   onShowMe: (step: GuideStep) => void;
 }) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  usePhoneBackLayer(open, onClose);
 
   useEffect(() => {
     if (!open) return;

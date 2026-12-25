@@ -334,7 +334,7 @@ test("B1 M1: App owns the pop alone: popActive armed in onPop, ended only by inp
   assert.match(app, /addEventListener\("pointerdown", end, \{ capture: true, once: true \}\)/);
   assert.match(app, /addEventListener\("keydown", end, \{ capture: true, once: true \}\)/);
   assert.match(app, /popActive: popActive\.current, storybookReplace: takeWorkspaceReplace/, "the URL decision receives the active pop and the workspace replace callback");
-  assert.match(app, /function takeWorkspaceReplace\(\) \{\s+const darkroom = takeDarkroomReplace\(\);\s+const blueprint = takeBlueprintReplace\(\);\s+return takeStorybookReplace\(\) \|\| darkroom \|\| blueprint;\s+\}/, "all station replace flags are consumed even when one is set");
+  assert.match(app, /function takeWorkspaceReplace\(\) \{\s+const darkroom = takeDarkroomReplace\(\);\s+const blueprint = takeBlueprintReplace\(\);\s+const phoneLayer = takePhoneLayerReplace\(\);\s+return takeStorybookReplace\(\) \|\| darkroom \|\| blueprint \|\| phoneLayer;\s+\}/, "all station replace flags are consumed even when one is set");
   assert.doesNotMatch(app, /app\.vibe"\) === "boring"\) popActive/, "armed in every vibe/screen: nothing depends on BoringApp");
 });
 

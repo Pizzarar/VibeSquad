@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { usePhoneBackLayer } from "./phoneBack";
 import {
   OWNER_ROLE_LABEL,
   TESTER_ROLE_LABEL,
@@ -40,6 +41,7 @@ const json = async <T,>(r: Response): Promise<T> => (await r.json().catch(() => 
 
 export function PhonePairSheet() {
   const [open, setOpen] = useState(false);
+  usePhoneBackLayer(open, () => setOpen(false));
   const [pair, setPair] = useState<PairStart | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
