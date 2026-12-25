@@ -38,4 +38,6 @@ regexes = [
   '''^sk-live-SECRET123$''',
   # godot/tests/run_tests.gd fake typed secret fixture for LineEdit focus test
   '''^my_secret_pw_123$''',
+  # fake pairing token fixture, test/and-redesign-p4-needs-limits.test.mjs, 0.5 B1
+  '''^abcdef1234567890$''',
 ]
