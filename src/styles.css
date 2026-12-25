@@ -6586,8 +6586,11 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   gap: 8px;
 }
 .phone-squad-menu { left: 8px; right: auto; }
+.phone-more.is-open { position: relative; z-index: 20; }
+.phone-drawer-backdrop { position: fixed; inset: 0; z-index: 19; background: transparent; }
 .phone-drawer {
-  max-height: calc(100dvh - var(--phone-bar-bottom, 61px) - 8px - env(safe-area-inset-bottom, 0px));
+  /* Size from the cockpit's real height (100%) so a limits/banner strip above .phone-cockpit never pushes the drawer bottom off screen. */
+  max-height: calc(100% - var(--phone-bar-bottom, 61px) - 8px - env(safe-area-inset-bottom, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
 }

@@ -329,6 +329,18 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const workerFromDecideRef = useRef(false);
   workerFromDecideRef.current = workerFromDecide;
   const [menu, setMenu] = useState(false);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      setMenu(false);
+      moreBtnRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [menu]);
   const [openCouncil, setOpenCouncil] = useState(false);
   const clearOpenCouncil = useCallback(() => setOpenCouncil(false), []);
   const cockpitRef = useRef<HTMLDivElement>(null);
@@ -877,7 +889,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           setSquadMenu(false);
           onSettings();
         }}>Settings</button>}
-        <button type="button" className="phone-more" data-testid="phone-more" aria-label="More" aria-expanded={menu} onClick={() => setMenu((v) => !v)}>
+        <button ref={moreBtnRef} type="button" className={`phone-more${menu ? " is-open" : ""}`} data-testid="phone-more" aria-label="More" aria-expanded={menu} onClick={() => setMenu((v) => !v)}>
           ⋯
         </button>
       </header>
@@ -902,6 +914,18 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             </button>
           ))}
         </div>
+      )}
+      {menu && (
+        <div
+          className="phone-drawer-backdrop"
+          data-testid="phone-drawer-backdrop"
+          aria-hidden="true"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setMenu(false);
+          }}
+        />
       )}
       {menu && (
         <aside className="phone-drawer" data-testid="phone-drawer" aria-label="Host">

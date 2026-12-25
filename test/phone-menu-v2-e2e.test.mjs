@@ -152,3 +152,206 @@ test("new phone look at 360x640: menu scrolls and taps open Conference, RiffBot,
     await context.close();
   }
 });
+
+const AND624_SHOTS = process.env.VS_TEST_AND624_SHOTS || "";
+const activeQuotaPayload = () => ({
+  quotaAlerts: [
+    { provider: "claude", window: "5h", usedPct: 92, resetsAt: new Date(Date.now() + 2 * 3600_000).toISOString() },
+  ],
+  tripwireAlerts: [],
+});
+
+async function setupMenuPage(browser, { theme, width, height, withStrip, dynamicStrip = false }) {
+  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: theme, hasTouch: true, isMobile: true });
+  await context.addInitScript(`try{
+    localStorage.setItem("vs.skin", "final-mock");
+    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.vibePicked", "1");
+    const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}");
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.theme": ${JSON.stringify(theme)}, "app.vibe": "boring" }));
+  }catch{}`);
+  const page = await context.newPage();
+  page.setDefaultTimeout(20_000);
+  if (dynamicStrip) await page.clock.install();
+  const state = { showStrip: withStrip };
+  await page.route("**/api/teams*", (r) => r.fulfill({
+    json: {
+      revision: "phone-menu-v2",
+      teams: [{
+        id: "vibesquad",
+        name: "VibeSquad",
+        color: "#b07cf5",
+        lanes: [
+          { id: "riffbot", name: "RiffBot", hub: true, paths: ["VibeSquad"] },
+          { id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"] },
+        ],
+        paths: ["VibeSquad"],
+      }],
+    },
+  }));
+  await page.route("**/__vibesquad/providers/quota-alerts", (r) => r.fulfill({
+    json: state.showStrip ? activeQuotaPayload() : { quotaAlerts: [], tripwireAlerts: [] },
+  }));
+  await page.route("**/__vibesquad/decisions", (r) => r.fulfill({ json: { ok: true, items: [], count: 0, agentsOk: true, generatedAt: new Date().toISOString() } }));
+  await page.route("**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } }));
+  await page.route("**/__vibesquad/conference/rooms*", (r) => r.fulfill({ json: { ok: true, rooms: [] } }));
+  await page.route("**/__vibesquad/council/seats*", (r) => r.fulfill({
+    json: {
+      ok: true,
+      preamble: "You are a guest reviewer.",
+      limits: { maxPacketChars: 16000, maxOutputChars: 2500, maxQuestionChars: 2000 },
+      seats: [
+        { provider: "claude", model: "claude-sonnet-5-5", family: "claude", label: "Claude Sonnet 5.5", available: true, toolsAllowed: [] },
+      ],
+    },
+  }));
+  await page.route("**/__vibesquad/council/asks*", (r) => r.fulfill({ json: { ok: true, asks: [] } }));
+  await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
+  await page.getByTestId("phone-cockpit").waitFor();
+  return { context, page, state };
+}
+
+async function measureDrawerBottom(page) {
+  return page.evaluate(() => {
+    const drawer = document.querySelector('[data-testid="phone-drawer"]');
+    if (!drawer) return null;
+    drawer.scrollTop = drawer.scrollHeight;
+    const dr = drawer.getBoundingClientRect();
+    const candidates = [...drawer.querySelectorAll("button, a, [role='button'], .phone-lane-row, .phone-lanes > *, .phone-drawer > *")]
+      .filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && el.children.length === 0 || el.matches("button, .phone-lane-row");
+      });
+    const last = candidates[candidates.length - 1] ?? drawer.lastElementChild;
+    const lr = last ? last.getBoundingClientRect() : dr;
+    const strip = document.querySelector('[data-testid="phone-quota-strip"]');
+    return {
+      vh: window.innerHeight,
+      stripHeight: strip ? strip.getBoundingClientRect().height : 0,
+      drawerBottom: dr.bottom,
+      drawerTop: dr.top,
+      lastTag: last ? `${last.tagName}:${(last.textContent || "").trim().slice(0, 40)}` : "none",
+      lastTop: lr.top,
+      lastBottom: lr.bottom,
+    };
+  });
+}
+
+for (const cfg of [
+  { theme: "dark", width: 360, height: 640 },
+  { theme: "light", width: 360, height: 640 },
+  { theme: "dark", width: 390, height: 844 },
+  { theme: "light", width: 390, height: 844 },
+]) {
+  const tag = `${cfg.theme}-${cfg.width}x${cfg.height}`;
+  test(`phone ⋯ menu keeps last item fully on screen with and without limits strip ${tag}`, { timeout: 120_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    // Without strip
+    {
+      const { context, page } = await setupMenuPage(browser, { ...cfg, withStrip: false });
+      try {
+        await page.getByTestId("phone-more").tap();
+        await page.getByTestId("phone-drawer").waitFor();
+        const m = await measureDrawerBottom(page);
+        assert.equal(m.stripHeight, 0, "strip should be absent");
+        assert.ok(m.drawerBottom <= m.vh + 0.5, `drawer bottom ${m.drawerBottom} <= vh ${m.vh}`);
+        assert.ok(m.lastBottom <= m.vh + 0.5, `last item (${m.lastTag}) bottom ${m.lastBottom} <= vh ${m.vh}`);
+        assert.ok(m.lastBottom <= m.drawerBottom + 1.5, `last item bottom ${m.lastBottom} <= drawer bottom ${m.drawerBottom}`);
+      } finally { await context.close(); }
+    }
+    // With strip + live toggle while menu is open
+    {
+      const { context, page, state } = await setupMenuPage(browser, { ...cfg, withStrip: true, dynamicStrip: cfg.width === 360 && cfg.theme === "dark" });
+      try {
+        await page.getByTestId("phone-quota-strip").waitFor();
+        await page.getByTestId("phone-more").tap();
+        await page.getByTestId("phone-drawer").waitFor();
+        const withStrip = await measureDrawerBottom(page);
+        assert.ok(withStrip.stripHeight > 0, "strip should be visible");
+        assert.ok(withStrip.drawerBottom <= withStrip.vh + 0.5, `with strip: drawer bottom ${withStrip.drawerBottom} <= vh ${withStrip.vh}`);
+        assert.ok(withStrip.lastBottom <= withStrip.vh + 0.5, `with strip: last item (${withStrip.lastTag}) bottom ${withStrip.lastBottom} <= vh ${withStrip.vh}`);
+        assert.ok(withStrip.lastBottom <= withStrip.drawerBottom + 1.5, `with strip: last item bottom ${withStrip.lastBottom} <= drawer bottom ${withStrip.drawerBottom}`);
+        if (AND624_SHOTS) {
+          mkdirSync(AND624_SHOTS, { recursive: true });
+          await page.screenshot({ path: path.join(AND624_SHOTS, `menu-bottom-${tag}.png`) });
+        }
+        if (cfg.width === 360 && cfg.theme === "dark") {
+          // Dismiss the strip while the menu is open, then show it again.
+          state.showStrip = false;
+          await page.clock.runFor(61_000);
+          await page.getByTestId("phone-quota-strip").waitFor({ state: "detached" });
+          const afterHide = await measureDrawerBottom(page);
+          assert.equal(afterHide.stripHeight, 0);
+          assert.ok(afterHide.drawerBottom <= afterHide.vh + 0.5, `after dismiss: drawer bottom ${afterHide.drawerBottom} <= vh ${afterHide.vh}`);
+          assert.ok(afterHide.lastBottom <= afterHide.vh + 0.5, `after dismiss: last item bottom ${afterHide.lastBottom} <= vh ${afterHide.vh}`);
+
+          state.showStrip = true;
+          await page.clock.runFor(61_000);
+          await page.getByTestId("phone-quota-strip").waitFor();
+          const afterShow = await measureDrawerBottom(page);
+          assert.ok(afterShow.stripHeight > 0);
+          assert.ok(afterShow.drawerBottom <= afterShow.vh + 0.5, `after reappear: drawer bottom ${afterShow.drawerBottom} <= vh ${afterShow.vh}`);
+          assert.ok(afterShow.lastBottom <= afterShow.vh + 0.5, `after reappear: last item bottom ${afterShow.lastBottom} <= vh ${afterShow.vh}`);
+        }
+      } finally { await context.close(); }
+    }
+  });
+}
+
+test("phone ⋯ menu closes on outside tap (without pressing underneath) and Escape with no history entries", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await setupMenuPage(browser, { theme: "dark", width: 360, height: 640, withStrip: true });
+  try {
+    const historyBefore = await page.evaluate(() => history.length);
+    const surfaceBefore = await page.getByTestId("phone-cockpit").getAttribute("data-surface");
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+
+    // Tap directly over the squad pill (outside the drawer); it must close the menu and NOT open the squad menu.
+    const pillBox = await page.getByTestId("phone-squad-pill").boundingBox();
+    await page.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2);
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("phone-squad-menu").count(), 0, "tap closing menu must not open squad menu underneath");
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), surfaceBefore, "surface unchanged");
+    assert.equal(await page.evaluate(() => history.length), historyBefore, "outside tap must not add history entries");
+
+    // Also verify tapping over the limits strip above the cockpit closes the menu without opening Usage.
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    const stripBox = await page.getByTestId("phone-quota-trigger").boundingBox();
+    const drawerBox = await page.getByTestId("phone-drawer").boundingBox();
+    assert.ok(stripBox.y + stripBox.height <= drawerBox.y, "limits strip tap point is outside the drawer");
+    await page.touchscreen.tap(stripBox.x + stripBox.width / 2, stripBox.y + stripBox.height / 2);
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    assert.equal(await page.locator(".phone-usage-view").count(), 0, "tap closing menu must not open Usage underneath");
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), surfaceBefore, "surface unchanged");
+    assert.equal(await page.evaluate(() => history.length), historyBefore, "outside strip tap must not add history entries");
+
+    // Escape closes the menu, returns focus to ⋯, and adds no history entries.
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "phone-more", "focus returns to ⋯ after Escape");
+    assert.equal(await page.evaluate(() => history.length), historyBefore, "Escape must not add history entries");
+  } finally { await context.close(); }
+});
+
+test("Ask a second model Cancel and Ask guest buttons are >= 44px on phone width", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const cfg of [{ width: 360, height: 640 }, { width: 390, height: 844 }]) {
+    const { context, page } = await setupMenuPage(browser, { theme: "dark", ...cfg, withStrip: false });
+    try {
+      await page.getByTestId("phone-more").tap();
+      const askBtn = page.getByTestId("phone-ask-second-model-btn");
+      await askBtn.scrollIntoViewIfNeeded();
+      await askBtn.tap();
+      const modal = page.getByTestId("council-ask-modal");
+      await modal.waitFor();
+      const cancelBox = await modal.getByTestId("council-cancel").boundingBox();
+      const sendBox = await modal.getByTestId("council-send").boundingBox();
+      assert.ok(cancelBox && cancelBox.height >= 44, `${cfg.width}x${cfg.height} Cancel button height ${cancelBox?.height} must be >= 44px`);
+      assert.ok(sendBox && sendBox.height >= 44, `${cfg.width}x${cfg.height} Ask guest button height ${sendBox?.height} must be >= 44px`);
+    } finally { await context.close(); }
+  }
+});

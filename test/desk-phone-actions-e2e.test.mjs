@@ -407,3 +407,109 @@ test("phone hides the waiver panel and waiver-only Decide tab after the last rev
     } finally { await context.close(); }
   }
 });
+
+for (const cfg of [
+  { theme: "dark", width: 360, height: 640 },
+  { theme: "light", width: 360, height: 640 },
+  { theme: "dark", width: 390, height: 844 },
+  { theme: "light", width: 390, height: 844 },
+]) {
+  const tag = `${cfg.theme}-${cfg.width}x${cfg.height}`;
+  test(`phone Decide waiver grant shows one receipt fully inside the visible pane ${tag}`, { timeout: 120_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const keepShots = Boolean(process.env.VS_TEST_AND624_SHOTS);
+    const outDir = process.env.VS_TEST_AND624_SHOTS || SHOTS;
+    const filler = Array.from({ length: 4 }, (_, i) => ({
+      id: `ny-0000000000000000091${i}`,
+      kind: "yesno",
+      source: "log",
+      ask: `Earlier question ${i + 1}: keep the fixture queue tall enough to scroll the waiver card below the top edge?`,
+      decides: "Ensures the waiver receipt test starts with the focus pane scrolled down.",
+      lean: "Yes",
+      alts: ["No"],
+      squad: "vibesquad",
+      lane: "desk",
+      ts: Date.now() - (i + 1) * 60_000,
+    }));
+    const { context, page, live } = await openPhone(cfg.theme, cfg.width, cfg.height, [...filler, waiverItem], async (p) => {
+      await p.addInitScript(() => localStorage.setItem("vs.firstRunDone", "1"));
+      await p.route("**/api/teams*", (route) => route.fulfill({ json: { revision: "fixture", teams: [
+        { id: "vibesquad", name: "VibeSquad", lanes: [{ id: "desk", name: "Desk" }] },
+      ] } }));
+      await p.route("**/__vibesquad/proposals/find*", (route) => route.fulfill({ json: { ok: true, items: [] } }));
+      await p.route("**/__vibesquad/runner/review-waiver", (route) => route.fulfill({ json: { grants: [] } }));
+    }, { demo: false, shell: "v2" });
+    try {
+      const target = waiverItem.action.args;
+      await page.route("**/__vibesquad/owner-actions/preview?*", (route) => route.fulfill({ json: { preview: { cardId: waiverItem.id, verb: "review-waiver", previewHash: H3, targets: [target], reviewerGate: "Tier A reviewer independence", expiresAfterMs: 3600000, existingGrants: [] } } }));
+      await page.route("**/__vibesquad/owner-actions/run", (route) => {
+        live.splice(live.findIndex((i) => i.id === waiverItem.id), 1);
+        return route.fulfill({ json: { result: { grant: { id: "g1", expires: Date.now() + 3600000 } } } });
+      });
+      await needsTab(page).click();
+      // Select the waiver card directly and open the More fold so any duplicate ReviewWaivers receipt would also be visible.
+      const qBtn = page.getByTestId(`decide-mock-q-${waiverItem.id}`);
+      await qBtn.scrollIntoViewIfNeeded();
+      await qBtn.click();
+      const fold = page.getByTestId("decide-more-fold");
+      await fold.scrollIntoViewIfNeeded();
+      if ((await fold.getAttribute("open")) === null) await fold.locator(":scope > summary").click();
+
+      const card = page.getByTestId(`boring-decision-card-${waiverItem.id}`);
+      await card.getByRole("button", { name: "Review waiver" }).scrollIntoViewIfNeeded();
+      await card.getByRole("button", { name: "Review waiver" }).click();
+      const approve = card.getByRole("button", { name: "Approve", exact: true });
+      await approve.scrollIntoViewIfNeeded();
+      await approve.click();
+      const diff = card.getByRole("region", { name: "Review waiver grant" });
+      const confirmBtn = diff.getByRole("button", { name: "Confirm waiver" });
+      await confirmBtn.scrollIntoViewIfNeeded();
+      // Push the focus pane down so the top-of-pane WaiverResultCard starts above the scrollport unless scrolled back up.
+      await page.evaluate(() => {
+        const pane = document.querySelector('[data-testid="decide-mock-focus"]');
+        if (pane) pane.scrollTop = Math.max(pane.scrollTop, 300);
+      });
+      await confirmBtn.press("Enter");
+      const receipt = page.getByTestId("waiver-result");
+      await receipt.waitFor();
+      await page.waitForTimeout(150);
+
+      // Exactly one receipt in DOM and visible (never duplicated in ReviewWaivers).
+      const receiptCounts = await page.evaluate(() => {
+        const matches = [...document.querySelectorAll("strong, h3")].filter((el) => /^(Waiver granted|Review skip allowed)$/.test(el.textContent?.trim() ?? ""));
+        const visible = matches.filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden";
+        });
+        return { total: matches.length, visible: visible.length };
+      });
+      assert.deepEqual(receiptCounts, { total: 1, visible: 1 }, `expected exactly one waiver receipt (${JSON.stringify(receiptCounts)})`);
+
+      const geom = await page.evaluate(() => {
+        const r = document.querySelector('[data-testid="waiver-result"]').getBoundingClientRect();
+        const pane = document.querySelector('[data-testid="decide-mock-focus"]').getBoundingClientRect();
+        const bar = document.querySelector(".phone-bar").getBoundingClientRect();
+        const tabs = document.querySelector('[role="tablist"]')?.getBoundingClientRect();
+        const headingFocused = document.activeElement?.closest('[data-testid="waiver-result"]') !== null;
+        return {
+          receipt: { top: r.top, bottom: r.bottom, left: r.left, right: r.right },
+          pane: { top: pane.top, bottom: pane.bottom, left: pane.left, right: pane.right },
+          barBottom: bar.bottom,
+          tabsTop: tabs ? tabs.top : window.innerHeight,
+          vh: window.innerHeight,
+          headingFocused,
+        };
+      });
+      assert.ok(geom.receipt.top >= geom.pane.top + 4, `receipt top ${geom.receipt.top} must clear pane top ${geom.pane.top} so rounded border is unclipped`);
+      assert.ok(geom.receipt.bottom <= geom.pane.bottom + 1, `receipt bottom ${geom.receipt.bottom} must be inside pane bottom ${geom.pane.bottom}`);
+      assert.ok(geom.receipt.top >= geom.barBottom - 1, `receipt top ${geom.receipt.top} must be below bar bottom ${geom.barBottom}`);
+      assert.ok(geom.receipt.bottom <= geom.tabsTop + 1, `receipt bottom ${geom.receipt.bottom} must be above tabs top ${geom.tabsTop}`);
+      assert.equal(geom.headingFocused, true, "focus should move to the waiver receipt heading");
+
+      if (keepShots) {
+        mkdirSync(outDir, { recursive: true });
+        await page.screenshot({ path: path.join(outDir, `waiver-receipt-${tag}.png`) });
+      }
+    } finally { await context.close(); }
+  });
+}

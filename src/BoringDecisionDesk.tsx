@@ -2007,11 +2007,11 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
   );
 }
 
-function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly, onAvailability, plain = false }: {
+function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly, hideResult = false, onAvailability, plain = false }: {
   /** New look: plain words, and no form (it needs an area plus a branch or promise reference). */
   plain?: boolean;
   views: TeamView[]; result: WaiverResult | null; onWaiversChanged: () => void;
-  hasPending: boolean; revokeOnly?: boolean; onAvailability?: (available: boolean) => void;
+  hasPending: boolean; revokeOnly?: boolean; hideResult?: boolean; onAvailability?: (available: boolean) => void;
 }) {
   const decisions = useOpenDecisions();
   const [open, setOpen] = useState<boolean | null>(null);
@@ -2031,10 +2031,10 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
   const resultRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!result) return;
+    if (!result || hideResult) return;
     resultRef.current?.focus({ preventScroll: true });
     resultRef.current?.scrollIntoView({ block: "nearest" });
-  }, [result]);
+  }, [result, hideResult]);
 
   useEffect(() => {
     let live = true;
@@ -2108,7 +2108,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
   if (revokeOnly && !grants.length && !error) return null;
   return (
     <div className="boring-decision-card boring-owner-action boring-waiver-panel">
-      {result && !revokeOnly && (
+      {result && !revokeOnly && !hideResult && (
         <div role="status" tabIndex={-1} ref={resultRef}>
           {plain ? <><strong>Review skip allowed</strong> · {skipPlace(result.target, views)} · {skipCovers(result.target)}</>
             : <><strong>Waiver granted</strong> · {waiverTeam(result.target, views)} · {waiverLane(result.target, views)} · {waiverScope(result.target, views)}</>}
@@ -3152,10 +3152,12 @@ export function BoringDecisionDesk({
   const teamKey = views.map((v) => v.team.id).join("|");
 
   useEffect(() => {
-    if (!sweepResult && !catchUpResult) return;
-    ownerResultHeading.current?.focus({ preventScroll: true });
-    ownerResultHeading.current?.scrollIntoView({ block: "nearest" });
-  }, [sweepResult, catchUpResult]);
+    if (!sweepResult && !catchUpResult && !waiverResult) return;
+    const heading = ownerResultHeading.current;
+    if (!heading) return;
+    heading.focus({ preventScroll: true });
+    (heading.closest(".boring-decision-card") ?? heading).scrollIntoView({ block: "start" });
+  }, [sweepResult, catchUpResult, waiverResult]);
 
   // Load decisions on mount and publish the active Decision Desk view for App's URL sync (?view=decisions).
   useEffect(() => {
@@ -4494,6 +4496,8 @@ export function BoringDecisionDesk({
                   void refreshDecisions();
                 }} onWaiver={(result) => {
                   setWaiverResult(result);
+                  setSweepResult(null);
+                  setCatchUpResult(null);
                   setLogRev((n) => n + 1);
                   void refreshDecisions();
                 }} /> : null
@@ -6057,7 +6061,7 @@ export function BoringDecisionDesk({
                       </ul>
                     </section>
                   )}
-                  {canAnswer && !DEMO && <ReviewWaivers plain={plainWords} views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+                  {canAnswer && !DEMO && <ReviewWaivers plain={plainWords} views={views} result={waiverResult} hideResult hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
                   {liveStatusSection}
                 </div>
               </details>
