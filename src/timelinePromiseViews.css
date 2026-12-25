@@ -2784,8 +2784,24 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
   overscroll-behavior: contain;
   cursor: grab;
+}
+
+.pv-win[data-phone="true"] .pv-map-scroll.pv-map-viewport *,
+.pv-win[data-phone="true"] .pv-map-controls,
+.pv-win[data-phone="true"] .pv-map-controls * {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.pv-win[data-phone="true"] .pv-map-scroll.pv-map-viewport img {
+  -webkit-user-drag: none;
+  pointer-events: none;
 }
 
 .pv-win[data-phone="true"] .pv-map-scroll.pv-map-viewport:active {
@@ -3232,6 +3248,8 @@ html[data-skin="final-mock"] .pv-win[data-phone="true"] .pv-donut-box.pv-phone-d
   border-radius: 8px;
   background: var(--pv-bg);
   box-shadow: 0 10px 28px rgba(7, 4, 15, 0.55);
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .pv-win[data-phone="true"] .pv-detail-close {
@@ -3243,9 +3261,12 @@ html[data-skin="final-mock"] .pv-win[data-phone="true"] .pv-donut-box.pv-phone-d
   min-height: 44px;
   font-size: 22px;
   border-radius: 6px;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
-.pv-win[data-phone="true"] .pv-detail[data-closable="true"] .pv-detail-title {
+.pv-win[data-phone="true"] .pv-detail[data-closable="true"] .pv-detail-title,
+.pv-win[data-phone="true"] .pv-detail[data-closable="true"] .pv-detail-state {
   padding-right: 48px;
 }
 

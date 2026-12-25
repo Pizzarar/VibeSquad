@@ -583,6 +583,7 @@ function useMapPanZoom({
 }) {
   const txRef = useRef<MapTransform>({ x: 0, y: 0, scale: 1 });
   const boundsRef = useRef({ vw: 0, vh: 0, cw: 0, ch: 0, fitScale: 1, minScale: 0.25, maxScale: MAX_ZOOM_DEFAULT });
+  const hasInteractedRef = useRef(false);
   const [readout, setReadout] = useState<MapZoomReadout>({ pct: 100, atMin: true, atMax: false, atFit: true });
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const gestureRef = useRef<{
@@ -666,6 +667,7 @@ function useMapPanZoom({
   const fitToView = (animate = false) => {
     const b = measureAndComputeFit();
     if (!b) return;
+    hasInteractedRef.current = true;
     const { vw, vh, cw, ch, fitScale } = b;
     const x = (vw - cw * fitScale) / 2;
     const y = (vh - ch * fitScale) / 2;
@@ -674,9 +676,45 @@ function useMapPanZoom({
     syncReadout();
   };
 
+  const focusInitialReadableView = (animate = false) => {
+    const b = measureAndComputeFit();
+    const canvas = canvasEl;
+    if (!b || !canvas) return;
+    const { vw, vh, cw, ch, fitScale, minScale, maxScale } = b;
+    // Part names are 12.5px at scale 1.0, so 1.0 keeps text >= 12px on screen.
+    const initialScale = clampNum(1, minScale, maxScale);
+
+    const canvasRect = canvas.getBoundingClientRect();
+    const sx = canvas.offsetWidth > 0 && canvasRect.width > 0 ? canvasRect.width / canvas.offsetWidth : 1;
+    const sy = canvas.offsetHeight > 0 && canvasRect.height > 0 ? canvasRect.height / canvas.offsetHeight : 1;
+
+    const workingCard =
+      canvas.querySelector<HTMLElement>('[data-pv-part-btn][data-working="true"] [data-pv-part-card]') ??
+      canvas.querySelector<HTMLElement>('[data-pv-part-btn][data-working="true"]');
+    const target = workingCard ?? canvas.querySelector<HTMLElement>("[data-pv-promise-card]");
+
+    let rawX = PAN_ZOOM_PAD;
+    let rawY = PAN_ZOOM_PAD;
+    if (target) {
+      const tr = target.getBoundingClientRect();
+      const tLeft = (tr.left - canvasRect.left) / sx;
+      const tTop = (tr.top - canvasRect.top) / sy;
+      const tH = tr.height / sy;
+      const leftMargin = workingCard ? Math.min(36, Math.max(12, vw * 0.08)) : 12;
+      rawX = leftMargin - tLeft * initialScale;
+      rawY = vh / 2 - (tTop + tH / 2) * initialScale;
+    }
+
+    const clamped = clampMapTranslate(rawX, rawY, initialScale, vw, vh, cw, ch, fitScale);
+    txRef.current = { x: clamped.x, y: clamped.y, scale: initialScale };
+    applyTransform(animate);
+    syncReadout();
+  };
+
   const zoomAt = (fx: number, fy: number, targetScale: number, animate = false) => {
     const b = boundsRef.current;
     if (b.vw <= 0 || b.cw <= 0) return;
+    hasInteractedRef.current = true;
     const prev = txRef.current;
     const nextScale = clampNum(targetScale, b.minScale, b.maxScale);
     const cx = (fx - prev.x) / prev.scale;
@@ -703,6 +741,7 @@ function useMapPanZoom({
 
   const panBy = (dx: number, dy: number) => {
     const b = boundsRef.current;
+    hasInteractedRef.current = true;
     const prev = txRef.current;
     const clamped = clampMapTranslate(prev.x + dx, prev.y + dy, prev.scale, b.vw, b.vh, b.cw, b.ch, b.fitScale);
     txRef.current = { ...prev, x: clamped.x, y: clamped.y };
@@ -710,11 +749,14 @@ function useMapPanZoom({
     syncReadout();
   };
 
-  // Fit on enable / promise change.
+  // Open at a readable scale on work in progress (or promise start) on enable / promise change.
   useLayoutEffect(() => {
     if (!enabled || !canvasEl) return;
-    const raf = window.requestAnimationFrame(() => fitToView(false));
-    fitToView(false);
+    hasInteractedRef.current = false;
+    focusInitialReadableView(false);
+    const raf = window.requestAnimationFrame(() => {
+      if (!hasInteractedRef.current) focusInitialReadableView(false);
+    });
     return () => window.cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, canvasEl, resetKey]);
@@ -725,6 +767,10 @@ function useMapPanZoom({
     const vp = viewportRef.current;
     if (!vp) return;
     const handleResize = () => {
+      if (!hasInteractedRef.current) {
+        focusInitialReadableView(false);
+        return;
+      }
       const prevFit = boundsRef.current.fitScale;
       const wasAtFit = Math.abs(txRef.current.scale - prevFit) <= 0.02;
       const b = measureAndComputeFit();
@@ -803,17 +849,27 @@ function useMapPanZoom({
       }
     };
 
+    const clearMapSelection = () => {
+      const sel = window.getSelection?.();
+      if (!sel || sel.isCollapsed) return;
+      const anchorInVp = sel.anchorNode ? vp.contains(sel.anchorNode) : false;
+      const focusInVp = sel.focusNode ? vp.contains(sel.focusNode) : false;
+      if (anchorInVp || focusInVp) sel.removeAllRanges();
+    };
+
     const scheduleSuppressClear = () => {
       if (g.suppressTimer !== null) window.clearTimeout(g.suppressTimer);
       g.suppressTimer = window.setTimeout(() => {
         g.suppressTimer = null;
         g.suppressClick = false;
-      }, 150);
+      }, 350);
     };
 
     const onPointerDown = (e: PointerEvent) => {
       if (e.target instanceof Element && e.target.closest("[data-pv-map-controls]")) return;
       if (e.pointerType === "mouse" && e.button !== 0) return;
+
+      clearMapSelection();
 
       if (g.suppressTimer !== null) {
         window.clearTimeout(g.suppressTimer);
@@ -867,11 +923,13 @@ function useMapPanZoom({
             b.fitScale,
           );
           txRef.current = { x: clamped.x, y: clamped.y, scale: nextScale };
+          hasInteractedRef.current = true;
           applyTransform(false);
         }
         g.lastPinch = nextPinch;
         g.hasDragged = true;
         g.suppressClick = true;
+        clearMapSelection();
         e.preventDefault();
         return;
       }
@@ -908,7 +966,9 @@ function useMapPanZoom({
         b.fitScale,
       );
       txRef.current = { x: clamped.x, y: clamped.y, scale: prev.scale };
+      hasInteractedRef.current = true;
       g.lastSingle = pt;
+      clearMapSelection();
       applyTransform(false);
       e.preventDefault();
     };
@@ -950,6 +1010,7 @@ function useMapPanZoom({
 
     const onClickCapture = (e: MouseEvent) => {
       if (e.target instanceof Element && e.target.closest("[data-pv-map-controls]")) return;
+      clearMapSelection();
       if (g.suppressClick) {
         e.preventDefault();
         e.stopPropagation();
@@ -959,6 +1020,14 @@ function useMapPanZoom({
         }
         g.suppressClick = false;
       }
+    };
+
+    const onWindowBlur = () => {
+      if (g.capturedId !== null) releaseCap(g.capturedId);
+      pointers.clear();
+      g.startSingle = null;
+      g.lastSingle = null;
+      g.lastPinch = null;
     };
 
     const onWheel = (e: WheelEvent) => {
@@ -983,6 +1052,7 @@ function useMapPanZoom({
         b.fitScale,
       );
       txRef.current = { x: clamped.x, y: clamped.y, scale: nextScale };
+      hasInteractedRef.current = true;
       applyTransform(false);
       scheduleReadout();
     };
@@ -1013,6 +1083,7 @@ function useMapPanZoom({
     vp.addEventListener("click", onClickCapture, true);
     vp.addEventListener("wheel", onWheel, { passive: false });
     vp.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       vp.removeEventListener("pointerdown", onPointerDown);
       vp.removeEventListener("pointermove", onPointerMove);
@@ -1021,7 +1092,20 @@ function useMapPanZoom({
       vp.removeEventListener("click", onClickCapture, true);
       vp.removeEventListener("wheel", onWheel);
       vp.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onWindowBlur);
+      if (g.capturedId !== null) releaseCap(g.capturedId);
       pointers.clear();
+      g.startSingle = null;
+      g.lastSingle = null;
+      g.lastPinch = null;
+      if (g.suppressTimer !== null) {
+        window.clearTimeout(g.suppressTimer);
+        g.suppressTimer = null;
+      }
+      if (g.readoutTimer !== null) {
+        window.clearTimeout(g.readoutTimer);
+        g.readoutTimer = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, canvasEl]);
@@ -1083,7 +1167,9 @@ export function PromiseMapView({
     const id = lastTriggerRef.current;
     if (id) {
       window.requestAnimationFrame(() => {
-        wrapRef.current?.querySelector<HTMLButtonElement>(`[data-pv-part-btn="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+        wrapRef.current
+          ?.querySelector<HTMLButtonElement>(`[data-pv-part-btn="${CSS.escape(id)}"]`)
+          ?.focus(phone ? { preventScroll: true } : undefined);
       });
     }
   };
@@ -1118,7 +1204,7 @@ export function PromiseMapView({
     const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       if (document.querySelector("dialog[open], [role='dialog'], .modal-back")) return;
-      const stationRoot = wrapRef.current?.closest(".shell-v2-timeline, .pv-win");
+      const stationRoot = wrapRef.current?.closest(phone ? ".pv-win" : ".shell-v2-timeline");
       const target = e.target;
       const insideTimeline =
         target instanceof Node && stationRoot
@@ -1367,11 +1453,11 @@ export function PromiseMapView({
             type="button"
             className="pv-map-ctrl-btn pv-map-ctrl-fit"
             data-testid="pv-map-fit"
-            aria-label={`Reset to full view (currently ${panZoom.readout.pct}%)`}
+            aria-label={panZoom.readout.atFit ? "Full view (showing whole map)" : `Full view (currently ${panZoom.readout.pct}%)`}
             aria-pressed={panZoom.readout.atFit}
             onClick={panZoom.resetFit}
           >
-            {panZoom.readout.atFit ? "Full view" : `${panZoom.readout.pct}% · Fit`}
+            Full view
           </button>
           <button
             type="button"
