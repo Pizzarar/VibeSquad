@@ -609,7 +609,7 @@ test("sweep approval binds one project's exact paths and keeps live paths and sy
 
 const waiverPath = "/runner/review-waiver";
 const waiverBody = (args) => ({
-  type: "needs-you", text: "Waive reviewer independence", kind: "action",
+  type: "needs-you", text: "Waive reviewer independence", kind: "action", laneId: lane,
   action: { verb: "review-waiver", args },
 });
 
@@ -781,5 +781,15 @@ test("a waiver card cannot request a grant in a different Squad", async () => {
   const { decisionId } = await request("/vs-log", 200, { headers: agent, body: waiverBody(args) });
   const before = waiverGrantCalls;
   await request(previewPath(decisionId), 400);
+  assert.equal(waiverGrantCalls, before);
+});
+
+test("Solid205 L3: a waiver card cannot request a grant in a different lane of the same Squad", async () => {
+  const args = { team, lane: "other-lane", branch: "other-branch", reason: "Capped" };
+  const { decisionId } = await request("/vs-log", 200, { headers: agent, body: waiverBody(args) });
+  const before = waiverGrantCalls;
+  const err = await request(previewPath(decisionId), 400);
+  assert.equal(err.code, "OWNER_ACTION_INVALID");
+  assert.match(err.error, /lane/i);
   assert.equal(waiverGrantCalls, before);
 });
