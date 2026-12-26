@@ -53,7 +53,8 @@ export function CouncilAskModal({ agentId, laneLabel, messages: loadedMessages, 
     if (!wasLoading.current || loading) return;
     wasLoading.current = false;
     setPicked(lastExchange(messages));
-  }, [loading, messages]);
+    if (asked === undefined) setQuestion((cur) => cur || lastOwnerMessage(messages));
+  }, [loading, messages, asked]);
   const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => { if (asked !== undefined) dialog.current?.focus({ preventScroll: true }); }, [asked]);
   const [busy, setBusy] = useState(false);

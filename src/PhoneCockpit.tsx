@@ -14,7 +14,7 @@ import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerAction
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import { CouncilAskModal, riffBotMessages } from "./CouncilAskModal";
-import type { ContextMsg } from "./councilAsk";
+import type { ContextMsg, CouncilAsk } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
 import type { RunnerConn } from "./daemonOverlay";
 import { normalizeProviderId, providerSwitchOptions, resolveProviderSwitchTarget } from "./DrawerHeader";
@@ -324,10 +324,20 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const savedShell = useSyncExternalStore(subscribeShell, readShell, () => "v2" as const);
   const shellV2 = vibe === "boring" && savedShell === "v2";
   const [utilityTab, setUtilityTab] = useState<"Home" | "Timeline" | "Try" | null>(() => initialPhoneLocation(shellV2).utility);
+  const utilityTabRef = useRef<"Home" | "Timeline" | "Try" | null>(utilityTab);
+  utilityTabRef.current = utilityTab;
+  const surfaceRef = useRef<PhoneSurface>("overlord");
+  const prevBeforeDecideRef = useRef<{ utility: "Home" | "Timeline" | "Try" | null; surface: Exclude<PhoneSurface, "decide"> }>({ utility: null, surface: "overlord" });
   const [pendingTryItem, setPendingTryItem] = useState<{ projectId: string; key: string } | null>(null);
   const attention = useCockpitAttention(views, shellV2, folders);
   const decideScope = useDecisionScope(views, folders, null);
   const pick = useCallback((s: PhoneSurface) => {
+    if (s === "decide" && (utilityTabRef.current !== null || surfaceRef.current !== "decide")) {
+      prevBeforeDecideRef.current = {
+        utility: utilityTabRef.current,
+        surface: surfaceRef.current === "decide" ? "overlord" : surfaceRef.current,
+      };
+    }
     setUtilityTab(null);
     setPendingTryItem(null);
     setWorkerAgentId(null);
@@ -399,6 +409,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     if (shellV2) return initialPhoneLocation(true).decide ? "decide" : "overlord";
     return defaultSurface(needsYou);
   });
+  surfaceRef.current = surface;
   const prevShellV2 = useRef(shellV2);
   useEffect(() => {
     if (shellV2 && !prevShellV2.current && (surface === "riffbot" || surface === "bugs")) {
@@ -438,17 +449,20 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     return () => window.removeEventListener("keydown", onKey);
   }, [menu]);
   const [councilAsk, setCouncilAsk] = useState<{ agentId: string; teamId: string; messages: ContextMsg[] | null } | null>(null);
-  const closeCouncilAsk = useCallback(() => {
+  const closeCouncilAsk = useCallback((ask?: CouncilAsk) => {
     setCouncilAsk(null);
+    if (ask) {
+      pick("riffbot");
+      return;
+    }
     moreBtnRef.current?.focus();
-  }, []);
+  }, [pick]);
   const openPhoneCouncil = useCallback((agentId: string, teamId: string) => {
     setMenu(false);
-    setCouncilAsk({ agentId, teamId, messages: null });
-    void riffBotMessages(agentId).then(
-      (messages) => setCouncilAsk((cur) => (cur?.agentId === agentId && cur?.teamId === teamId ? { ...cur, messages } : cur)),
-      () => setCouncilAsk((cur) => (cur?.agentId === agentId && cur?.teamId === teamId ? { ...cur, messages: [] } : cur)),
-    );
+    const entry = { agentId, teamId, messages: null as ContextMsg[] | null };
+    setCouncilAsk(entry);
+    const show = (messages: ContextMsg[]) => setCouncilAsk((cur) => (cur === entry ? { ...cur, messages } : cur));
+    void riffBotMessages(agentId).then(show, () => show([]));
   }, []);
   useEffect(() => {
     if (councilAsk && view?.team.id && councilAsk.teamId !== view.team.id) {
@@ -619,10 +633,6 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   workerAgentIdRef.current = workerAgentId;
   const workerTeamParamRef = useRef<string | null>(workerTeamParam);
   workerTeamParamRef.current = workerTeamParam;
-  const surfaceRef = useRef<PhoneSurface>(surface);
-  surfaceRef.current = surface;
-  const utilityTabRef = useRef<"Home" | "Timeline" | "Try" | null>(utilityTab);
-  utilityTabRef.current = utilityTab;
   const pendingPopFocusRef = useRef<"worker" | "decide" | "chat" | null>(null);
   const [popFocusSeq, setPopFocusSeq] = useState(0);
   const [retryingTeams, setRetryingTeams] = useState(false);
@@ -703,6 +713,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         setPopFocusSeq((n) => n + 1);
       } else if (urlDecide) {
         if (utilityTabRef.current !== null || surfaceRef.current !== "decide") {
+          prevBeforeDecideRef.current = {
+            utility: utilityTabRef.current,
+            surface: surfaceRef.current === "decide" ? "overlord" : surfaceRef.current,
+          };
           setUtilityTab(null);
           setSurface("decide");
           writeSavedPhoneTab("Needs");
@@ -710,8 +724,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           setPopFocusSeq((n) => n + 1);
         }
       } else if (utilityTabRef.current === null && surfaceRef.current === "decide") {
-        setSurface("overlord");
-        writeSavedPhoneTab("Chat");
+        const prev = prevBeforeDecideRef.current;
+        if (prev.utility) {
+          setUtilityTab(prev.utility);
+          setSurface(prev.surface);
+          writeSavedPhoneTab(prev.utility);
+        } else {
+          setSurface(prev.surface);
+          writeSavedPhoneTab("Chat");
+        }
         pendingPopFocusRef.current = "chat";
         setPopFocusSeq((n) => n + 1);
       }

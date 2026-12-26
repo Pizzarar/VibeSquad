@@ -466,6 +466,54 @@ test("Ask a second model keeps Overlord, Needs you, and Home with a single Back 
     await page.waitForFunction(() => new URLSearchParams(location.search).get("team") === "vibesquad");
     await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "overlord");
     assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "false");
+    assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "true");
+  } finally { await context.close(); }
+});
+
+test("Ask a second model submit from Home prefills question and routes to RiffBot guest card (idea-3749a)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await setupMenuPage(browser, { theme: "dark", width: 360, height: 640, withStrip: false });
+  const stored = [];
+  let posts = 0;
+  await page.route("**/__vibesquad/council/asks*", (r) => r.fulfill({ json: { ok: true, asks: stored } }));
+  await page.route("**/__vibesquad/council/ask", async (r) => {
+    const body = JSON.parse(r.request().postData() ?? "{}");
+    posts++;
+    const ask = {
+      askId: "ask-submit-route-1",
+      agentId: body.agentId,
+      guest: { provider: "claude", model: "claude-sonnet-5-5", family: "claude", label: "Claude Sonnet 5.5" },
+      question: body.question,
+      lane: body.lane,
+      status: "ok",
+      text: "Guest answer for phone submit route.",
+      ts: new Date().toISOString(),
+    };
+    stored.push(ask);
+    await r.fulfill({ json: { ok: true, ask } });
+  });
+  try {
+    await page.getByTestId("phone-home").waitFor();
+    assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "true");
+    await page.getByTestId("phone-more").tap();
+    const askBtn = page.getByTestId("phone-ask-second-model-btn");
+    await askBtn.scrollIntoViewIfNeeded();
+    await askBtn.tap();
+    const modal = page.getByTestId("council-ask-modal");
+    await modal.waitFor();
+    await modal.locator('[data-testid="council-seat"]').first().waitFor();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="council-question"]');
+      return el && el.value && el.value.length > 0;
+    });
+    assert.ok((await modal.locator('[data-testid="council-msg-check"]').count()) >= 2, "RiffBot thread messages loaded into modal");
+    await modal.locator('[data-testid="council-send"]').tap();
+    await modal.waitFor({ state: "detached" });
+    assert.equal(posts, 1);
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "riffbot");
+    const card = page.getByTestId("tl-guest-card");
+    await card.waitFor();
+    assert.equal(await card.locator('[data-testid="tl-guest-label"]').innerText(), "Claude Sonnet 5.5 · guest");
   } finally { await context.close(); }
 });
 
@@ -475,6 +523,8 @@ test("popstate restores surface matching URL: Back to ?team= clears Needs you, F
   try {
     await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
     await page.getByTestId("phone-cockpit").waitFor();
+    await page.locator("#shell-v2-phone-tab-chat").tap();
+    assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
     assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
 
     // Push ?view=decisions and open Decide, matching a link/notification transition to Needs you.
@@ -505,5 +555,36 @@ test("popstate restores surface matching URL: Back to ?team= clears Needs you, F
     await page.goBack();
     await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "overlord");
     assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
+  } finally { await context.close(); }
+});
+
+test("From Home (?team=), tapping Needs you then Back restores Home (idea-3749b UX)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await setupMenuPage(browser, { theme: "dark", width: 360, height: 640, withStrip: false });
+  try {
+    await page.getByTestId("phone-home").waitFor();
+    assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "true");
+
+    // Tap Needs you -> pushes ?view=decisions.
+    await page.locator("#shell-v2-phone-tab-needs").tap();
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "decide");
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "true");
+
+    // Back pops to ?team=vibesquad -> restores Home, not Chat.
+    await page.goBack();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("team") === "vibesquad");
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-home")?.getAttribute("aria-selected") === "true");
+    await page.getByTestId("phone-home").waitFor();
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "false");
+    assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "false");
+
+    // Forward returns to Needs you; Back restores Home again.
+    await page.goForward();
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "decide");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "true");
+    await page.goBack();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-home")?.getAttribute("aria-selected") === "true");
+    await page.getByTestId("phone-home").waitFor();
   } finally { await context.close(); }
 });
