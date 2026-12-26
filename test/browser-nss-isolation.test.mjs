@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import {
+  applySnapSafeTmpdir,
   buildSnapIsolationWrapper,
   closeBrowser,
   createBrowserIsolation,
@@ -513,18 +514,15 @@ test("M2: snap Chromium never falls back to host /tmp when snapCommon is unavail
     assert.equal(iso, null, `expected null isolation when snapCommon=null and env=${JSON.stringify(env)}`);
   }
 
-  // withDefaultBrowserExecutable gracefully launches unisolated when createIsolation returns null.
-  let seenOpts = null;
+  // withDefaultBrowserExecutable fails closed when createIsolation returns null (never launches unisolated).
+  let launchCalled = false;
+  let persistentCalled = false;
+  let serverCalled = false;
   const mod = {
     chromium: {
-      launch: async (opts) => {
-        seenOpts = opts;
-        const b = new EventEmitter();
-        b.isConnected = () => true;
-        b.close = async () => {};
-        b.newContext = async () => ({ browser: () => b });
-        return b;
-      },
+      launch: async () => { launchCalled = true; throw new Error("should not be called"); },
+      launchPersistentContext: async () => { persistentCalled = true; throw new Error("should not be called"); },
+      launchServer: async () => { serverCalled = true; throw new Error("should not be called"); },
     },
   };
   const wrapped = withDefaultBrowserExecutable(mod, {
@@ -533,10 +531,21 @@ test("M2: snap Chromium never falls back to host /tmp when snapCommon is unavail
     isolateBrowser: true,
     createIsolation: () => null,
   });
-  const browser = await wrapped.chromium.launch({ args: ["--no-sandbox"] });
-  assert.equal(seenOpts.executablePath, "/snap/bin/chromium");
-  assert.ok(!seenOpts.args.some((a) => String(a).startsWith("--log-file=")));
-  await browser.close();
+  await assert.rejects(
+    () => wrapped.chromium.launch({ args: ["--no-sandbox"] }),
+    /Refusing unisolated browser launch.*no snap-visible isolation directory/i,
+  );
+  await assert.rejects(
+    () => wrapped.chromium.launchPersistentContext("", { args: ["--no-sandbox"] }),
+    /Refusing unisolated browser launch.*no snap-visible isolation directory/i,
+  );
+  await assert.rejects(
+    () => wrapped.chromium.launchServer({ args: ["--no-sandbox"] }),
+    /Refusing unisolated browser launch.*no snap-visible isolation directory/i,
+  );
+  assert.equal(launchCalled, false);
+  assert.equal(persistentCalled, false);
+  assert.equal(serverCalled, false);
 });
 
 test("M3: detects browser-shim/chromium and browser-shim/chromium-browser by their real target binary", { skip: process.platform !== "linux" }, () => {
@@ -702,4 +711,227 @@ test("M3: snap isolation rewrites hidden userDataDir and --user-data-dir args in
   assert.ok(fs.existsSync(createdIsoDir));
   ctx.emit("close");
   assert.equal(fs.existsSync(createdIsoDir), false);
+});
+
+test("H1: applySnapSafeTmpdir resolves browser-shim/chromium and browser-shim/chromium-browser by their real target binary", { skip: process.platform !== "linux" }, () => {
+  const root = mkTmp("vs-h1-shim-");
+  const fakeHome = path.join(root, "home");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  const realSnapBin = path.join(root, "snap-bin");
+  const realElfBin = path.join(root, "elf-bin");
+  fs.mkdirSync(hiddenCache, { recursive: true });
+  fs.mkdirSync(realSnapBin, { recursive: true });
+  fs.mkdirSync(realElfBin, { recursive: true });
+
+  const snapWrapper = path.join(realSnapBin, "chromium-browser");
+  fs.writeFileSync(snapWrapper, "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n", { mode: 0o755 });
+  const fakeChrome = path.join(realElfBin, "google-chrome");
+  fs.writeFileSync(fakeChrome, "\x7fELF", { mode: 0o755 });
+
+  const shimDir = path.resolve(import.meta.dirname, "..", "runner", "browser-shim");
+  const shimChromium = path.join(shimDir, "chromium");
+  const shimChromiumBrowser = path.join(shimDir, "chromium-browser");
+
+  // 1. browser-shim/chromium backed by snap chromium redirects hidden TMPDIR even though shim file lacks '/snap/bin/'.
+  const snapTargetEnv = { TMPDIR: hiddenCache };
+  const redirected = applySnapSafeTmpdir(shimChromium, {
+    platform: "linux",
+    home: fakeHome,
+    env: { PATH: realSnapBin, TMPDIR: hiddenCache },
+    targetEnv: snapTargetEnv,
+    exists: (p) => p === shimChromium || p === snapWrapper,
+  });
+  assert.ok(redirected, "expected browser-shim/chromium backed by snap to redirect hidden TMPDIR");
+  assert.equal(snapTargetEnv.TMPDIR, redirected);
+  assert.notEqual(redirected, hiddenCache);
+
+  // 2. browser-shim/chromium-browser backed by snap chromium also redirects hidden TMPDIR.
+  const snapBrowserTargetEnv = { TMPDIR: hiddenCache };
+  const redirectedBrowser = applySnapSafeTmpdir(shimChromiumBrowser, {
+    platform: "linux",
+    home: fakeHome,
+    env: { PATH: realSnapBin, TMPDIR: hiddenCache },
+    targetEnv: snapBrowserTargetEnv,
+    exists: (p) => p === shimChromiumBrowser || p === snapWrapper,
+  });
+  assert.ok(redirectedBrowser, "expected browser-shim/chromium-browser backed by snap to redirect hidden TMPDIR");
+  assert.equal(snapBrowserTargetEnv.TMPDIR, redirectedBrowser);
+
+  // 3. Neither shim redirects TMPDIR when backed by non-snap google-chrome (even though chromium-browser mentions '/snap/bin/').
+  for (const shim of [shimChromium, shimChromiumBrowser]) {
+    const elfTargetEnv = { TMPDIR: hiddenCache };
+    const result = applySnapSafeTmpdir(shim, {
+      platform: "linux",
+      home: fakeHome,
+      env: { PATH: realElfBin, TMPDIR: hiddenCache },
+      targetEnv: elfTargetEnv,
+      exists: (p) => p === shim || p === fakeChrome,
+    });
+    assert.equal(result, null, `expected non-snap target behind ${path.basename(shim)} to keep TMPDIR`);
+    assert.equal(elfTargetEnv.TMPDIR, hiddenCache);
+  }
+
+  // 4. Non-existent shim returns null and leaves TMPDIR untouched.
+  const missingTargetEnv = { TMPDIR: hiddenCache };
+  const missingRes = applySnapSafeTmpdir(shimChromium, {
+    platform: "linux",
+    home: fakeHome,
+    env: { PATH: realSnapBin, TMPDIR: hiddenCache },
+    targetEnv: missingTargetEnv,
+    exists: (p) => p === snapWrapper,
+  });
+  assert.equal(missingRes, null);
+  assert.equal(missingTargetEnv.TMPDIR, hiddenCache);
+});
+
+test("M2: snap isolation rewrites non-existent profile leaves under symlinks to hidden dirs", { skip: process.platform !== "linux" }, () => {
+  const fakeHome = mkTmp("vs-m2-leaf-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const hiddenCache = path.join(fakeHome, ".cache");
+  const hiddenFile = path.join(hiddenCache, "some-file");
+  const visibleDir = path.join(fakeHome, "visible-base");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(hiddenCache, { recursive: true });
+  fs.writeFileSync(hiddenFile, "not a dir");
+  fs.mkdirSync(visibleDir, { recursive: true });
+
+  const linkHidden = path.join(fakeHome, "profile-link");
+  fs.symlinkSync(hiddenCache, linkHidden);
+  const linkHiddenFile = path.join(fakeHome, "file-link");
+  fs.symlinkSync(hiddenFile, linkHiddenFile);
+  const linkBrokenHidden = path.join(fakeHome, "broken-link");
+  fs.symlinkSync(path.join(hiddenCache, "does-not-exist"), linkBrokenHidden);
+  const linkVisible = path.join(fakeHome, "visible-link");
+  fs.symlinkSync(visibleDir, linkVisible);
+
+  const iso = createBrowserIsolation({
+    exe: "/snap/bin/chromium",
+    isSnap: true,
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { TMPDIR: "/tmp" },
+    readHead: () => "",
+  });
+  assert.ok(iso);
+  try {
+    const expectedProfile = path.join(iso.isoDir, "profile");
+    const newLeaf = path.join(linkHidden, "new-profile");
+    const nestedLeaf = path.join(linkHidden, "a", "b", "c");
+    const fileChild = path.join(linkHiddenFile, "child");
+    const brokenLeaf = path.join(linkBrokenHidden, "new-profile");
+    const visibleLeaf = path.join(linkVisible, "new-profile");
+
+    assert.equal(iso.resolveUserDataDir(newLeaf), expectedProfile);
+    assert.equal(iso.resolveUserDataDir(nestedLeaf), expectedProfile);
+    assert.equal(iso.resolveUserDataDir(fileChild), expectedProfile);
+    assert.equal(iso.resolveUserDataDir(brokenLeaf), expectedProfile);
+    assert.equal(iso.resolveUserDataDir(visibleLeaf), visibleLeaf);
+
+    const opts = iso.applyOptions({
+      ignoreDefaultArgs: true,
+      args: [
+        `--user-data-dir=${newLeaf}`,
+        "--user-data-dir", nestedLeaf,
+        `--user-data-dir=${brokenLeaf}`,
+        `--user-data-dir=${visibleLeaf}`,
+      ],
+    });
+    assert.deepEqual(opts.args, [
+      `--user-data-dir=${expectedProfile}`,
+      "--user-data-dir", expectedProfile,
+      `--user-data-dir=${expectedProfile}`,
+      `--user-data-dir=${visibleLeaf}`,
+    ]);
+  } finally {
+    iso.cleanup();
+  }
+});
+
+test("M3: launchPersistentContext and launchServer persist crash logs before deleting isoDir, and stay quiet on close()", async () => {
+  const prevTmp = process.env.VS_TEST_TMPDIR;
+  const isoRoot = mkTmp("vs-m3-crash-");
+  process.env.VS_TEST_TMPDIR = isoRoot;
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...a) => warns.push(a.join(" "));
+  try {
+    const seedLog = (opts, text) => {
+      const flag = opts.args?.find((a) => String(a).startsWith("--log-file="));
+      const logFile = flag.slice("--log-file=".length);
+      if (text) fs.writeFileSync(logFile, text);
+      return path.dirname(logFile);
+    };
+    const mod = {
+      chromium: {
+        launch: async () => { throw new Error("unused"); },
+        launchPersistentContext: async (_dir, opts) => {
+          const ctx = new EventEmitter();
+          ctx._isoDir = seedLog(opts, opts.args.includes("--crash") ? "FATAL persistent boom\n" : "");
+          ctx._connection = {
+            toImpl: () => ({ options: { browserLogsCollector: { recentLogs: () => (opts.args.includes("--crash") ? ["[pid=2][err] persistent stderr"] : []) } } }),
+          };
+          ctx.close = async () => { ctx.emit("close"); };
+          return ctx;
+        },
+        launchServer: async (opts) => {
+          const srv = new EventEmitter();
+          srv._isoDir = seedLog(opts, opts.args.includes("--crash") ? "FATAL server boom\n" : "");
+          srv._connection = {
+            toImpl: () => ({ options: { browserLogsCollector: { recentLogs: () => (opts.args.includes("--crash") ? ["[pid=3][err] server stderr"] : []) } } }),
+          };
+          srv.close = async () => { srv.emit("close"); };
+          srv.kill = async () => { srv.emit("close"); };
+          return srv;
+        },
+      },
+    };
+    const wrapped = withDefaultBrowserExecutable(mod, {
+      exe: "/usr/bin/google-chrome",
+      applyTmpdir: () => {},
+      isolateBrowser: true,
+    });
+
+    // 1. Simulated crash on launchPersistentContext saves crash log before cleanup.
+    const crashedCtx = await wrapped.chromium.launchPersistentContext(path.join(isoRoot, "p1"), { args: ["--crash"] });
+    assert.ok(fs.existsSync(crashedCtx._isoDir));
+    crashedCtx.emit("close");
+    assert.equal(fs.existsSync(crashedCtx._isoDir), false);
+    const ctxWarn = warns.find((w) => w.includes("FATAL persistent boom"));
+    assert.ok(ctxWarn && ctxWarn.includes("persistent stderr"), `expected persistent crash warning, got ${JSON.stringify(warns)}`);
+    const ctxSaved = ctxWarn.match(/log: ([^\n)]+)\)/)?.[1];
+    assert.ok(ctxSaved && fs.existsSync(ctxSaved));
+    assert.ok(fs.readFileSync(ctxSaved, "utf8").includes("FATAL persistent boom"));
+
+    // 2. Simulated crash on launchServer saves crash log before cleanup.
+    warns.length = 0;
+    const crashedSrv = await wrapped.chromium.launchServer({ args: ["--crash"] });
+    assert.ok(fs.existsSync(crashedSrv._isoDir));
+    crashedSrv.emit("close");
+    assert.equal(fs.existsSync(crashedSrv._isoDir), false);
+    const srvWarn = warns.find((w) => w.includes("FATAL server boom"));
+    assert.ok(srvWarn && srvWarn.includes("server stderr"), `expected server crash warning, got ${JSON.stringify(warns)}`);
+    const srvSaved = srvWarn.match(/log: ([^\n)]+)\)/)?.[1];
+    assert.ok(srvSaved && fs.existsSync(srvSaved));
+    assert.ok(fs.readFileSync(srvSaved, "utf8").includes("FATAL server boom"));
+
+    // 3. Normal close()/kill() clean up isoDir without emitting crash warnings.
+    warns.length = 0;
+    const cleanCtx = await wrapped.chromium.launchPersistentContext(path.join(isoRoot, "p2"), { args: ["--crash"] });
+    await cleanCtx.close();
+    assert.equal(fs.existsSync(cleanCtx._isoDir), false);
+
+    const cleanSrv = await wrapped.chromium.launchServer({ args: ["--crash"] });
+    await cleanSrv.close();
+    assert.equal(fs.existsSync(cleanSrv._isoDir), false);
+
+    const killedSrv = await wrapped.chromium.launchServer({ args: ["--crash"] });
+    await killedSrv.kill();
+    assert.equal(fs.existsSync(killedSrv._isoDir), false);
+    assert.equal(warns.length, 0);
+  } finally {
+    console.warn = origWarn;
+    if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevTmp;
+  }
 });

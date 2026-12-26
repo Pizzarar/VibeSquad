@@ -134,12 +134,53 @@ export function snapRunDir(base, { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE
   return dir;
 }
 
-/** Point TMPDIR at a snap-visible dir when the browser we will launch needs it. */
-function applySnapSafeTmpdir(exe = findBrowser()) {
+function readFileHeadSafe(p, n = 4096) {
   try {
-    const dir = snapSafeTmpdir({ exe });
-    if (dir) process.env.TMPDIR = dir === "/tmp" ? dir : snapRunDir(dir);
+    const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      if (!fs.fstatSync(fd).isFile()) return "";
+      const buf = Buffer.alloc(n);
+      return buf.subarray(0, fs.readSync(fd, buf, 0, n, 0)).toString("latin1");
+    } finally { fs.closeSync(fd); }
+  } catch { return ""; }
+}
+
+function resolveShimTarget(
+  exe,
+  { platform = process.platform, env = process.env, exists, readHead = readFileHeadSafe } = {},
+) {
+  if (!exe) return null;
+  if (!isBrowserShim(exe, { readHead })) return exe;
+  const has = exists ?? fs.existsSync;
+  if (!has(exe)) return null;
+  return findRealBrowser({ platform, env, preferName: path.basename(String(exe)), exists, readHead });
+}
+
+/** Point TMPDIR at a snap-visible dir when the browser we will launch needs it (resolving worker browser shims first). */
+export function applySnapSafeTmpdir(
+  exe = findBrowser(),
+  { platform = process.platform, env = process.env, targetEnv = env, home = os.homedir(), exists, readHead = readFileHeadSafe, tmpdir } = {},
+) {
+  try {
+    const target = resolveShimTarget(exe, { platform, env, exists, readHead });
+    if (!target) return null;
+    const effectiveTmpdir = tmpdir ?? (env === process.env ? os.tmpdir() : env.TMPDIR || os.tmpdir());
+    const dir = snapSafeTmpdir({
+      exe: target,
+      tmpdir: effectiveTmpdir,
+      home,
+      platform,
+      snap: isSnapBrowser(target, { readHead }),
+      readHead,
+      ...(exists ? { exists } : {}),
+    });
+    if (dir) {
+      const next = dir === "/tmp" ? dir : snapRunDir(dir);
+      targetEnv.TMPDIR = next;
+      return next;
+    }
   } catch {}
+  return null;
 }
 
 const RAW_BROWSER = Symbol("vsRawBrowser");
@@ -171,9 +212,31 @@ function isPathInside(child, parent) {
   return Boolean(rel) && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
 
-function resolveRealPath(p) {
-  if (!p) return null;
-  try { return fs.realpathSync(p); } catch { return null; }
+function resolvePathThroughExistingAncestor(targetPath, { maxSymlinks = 16 } = {}) {
+  if (!targetPath) return null;
+  let cur = path.resolve(targetPath);
+  const tail = [];
+  let followed = 0;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return null;
+    }
+    try {
+      if (followed < maxSymlinks && fs.lstatSync(cur).isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(cur);
+        cur = path.resolve(path.dirname(cur), linkTarget);
+        followed++;
+        continue;
+      }
+    } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    tail.push(path.basename(cur));
+    cur = parent;
+  }
 }
 
 function resolveRealDir(p) {
@@ -208,9 +271,9 @@ function isRealDirInside(child, parent, { home = os.homedir(), platform = proces
 }
 
 function isHiddenForSnap(targetPath, { home = os.homedir(), platform = process.platform } = {}) {
-  if (!targetPath) return false;
+  if (platform !== "linux" || !targetPath) return false;
   if (isSnapHiddenPath(targetPath, { home, platform })) return true;
-  const realTarget = resolveRealPath(targetPath);
+  const realTarget = resolvePathThroughExistingAncestor(targetPath);
   if (!realTarget) return false;
   const realHome = resolveRealDir(home) ?? home;
   return isSnapHiddenPath(realTarget, { home: realHome, platform });
@@ -258,27 +321,12 @@ function shSingleQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 
-function readFileHeadSafe(p, n = 4096) {
-  try {
-    const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
-    try {
-      if (!fs.fstatSync(fd).isFile()) return "";
-      const buf = Buffer.alloc(n);
-      return buf.subarray(0, fs.readSync(fd, buf, 0, n, 0)).toString("latin1");
-    } finally { fs.closeSync(fd); }
-  } catch { return ""; }
-}
-
 /** Detect snap name from `/snap/<name>/...` or a wrapper script referencing `/snap/bin/<name>`. */
 export function resolveSnapName(
   exe,
   { platform = process.platform, env = process.env, exists, readHead = readFileHeadSafe } = {},
 ) {
-  let target = exe;
-  if (isBrowserShim(target, { readHead })) {
-    const realExe = findRealBrowser({ platform, env, preferName: path.basename(String(target)), exists, readHead });
-    if (realExe) target = realExe;
-  }
+  const target = resolveShimTarget(exe, { platform, env, exists, readHead }) ?? exe;
   const fromPath = String(target ?? "").match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\/|$)/);
   if (fromPath && fromPath[1] !== "bin") return fromPath[1];
   const head = readHead(target);
@@ -298,13 +346,8 @@ export function isRealSnapChromium(
 ) {
   if (platform !== "linux" || !exe) return false;
   const has = exists ?? fs.existsSync;
-  let target = exe;
-  if (isBrowserShim(target, { readHead })) {
-    if (!has(target)) return false;
-    const realExe = findRealBrowser({ platform, env, preferName: path.basename(String(target)), exists, readHead });
-    if (!realExe) return false;
-    target = realExe;
-  }
+  const target = resolveShimTarget(exe, { platform, env, exists, readHead });
+  if (!target) return false;
   if (!isSnapBrowser(target, { readHead })) return false;
   if (!has(target) || !has(snapBin)) return false;
   const snapName = resolveSnapName(target, { platform, env, exists, readHead });
@@ -561,7 +604,11 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
       return { launchOpts: withGpu, iso: null };
     }
     const iso = createIsolation({ exe: resolvedExe });
-    if (!iso) return { launchOpts: withGpu, iso: null };
+    if (!iso) {
+      throw new Error(
+        `[browser-env] Refusing unisolated browser launch for ${resolvedExe}: no snap-visible isolation directory is available (would share ~/.pki/nssdb).`,
+      );
+    }
     return { launchOpts: iso.applyOptions(withGpu), iso };
   };
   const surfaceCrash = (iso, browser) => {
@@ -698,11 +745,38 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     return proxy;
   };
   const bindIsolatedClose = (res, iso) => {
-    if (iso) {
-      if (typeof res?.on === "function") res.on("close", () => iso.cleanup());
-      else iso.cleanup();
+    if (!iso) return res;
+    if (!res || typeof res !== "object" || typeof res.on !== "function") {
+      iso.cleanup();
+      return res;
     }
-    return res;
+    let callerClosed = false;
+    let crashHandled = false;
+    res.on("close", () => {
+      if (!callerClosed && !crashHandled) {
+        crashHandled = true;
+        surfaceCrash(iso, res);
+      }
+      iso.cleanup();
+    });
+    return new Proxy(res, {
+      get(t, p) {
+        if (p === "close" || p === "kill") {
+          const fn = Reflect.get(t, p, t);
+          if (typeof fn !== "function") return fn;
+          return async (...a) => {
+            callerClosed = true;
+            try {
+              return await fn.apply(t, a);
+            } finally {
+              iso.cleanup();
+            }
+          };
+        }
+        const v = Reflect.get(t, p, t);
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+    });
   };
   const wrappedChromium = new Proxy(mod.chromium, {
     get(target, prop) {
@@ -745,7 +819,7 @@ export function resolvePlaywrightInfo({ load, ...opts } = {}) {
     try { mod = load(c); } catch { continue; }
     if (real) {
       const exe = findBrowser({ env: opts.env });
-      applySnapSafeTmpdir(exe);
+      applySnapSafeTmpdir(exe, { env: opts.env ?? process.env, targetEnv: process.env });
       mod = withDefaultBrowserExecutable(mod, { exe });
     }
     return { mod, from: c };
