@@ -4,7 +4,7 @@
 // with git's reason so the dialog can say why.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, fstatSync, openSync, readSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, copyFileSync, fstatSync, openSync, readSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
@@ -13,7 +13,12 @@ import { runnerHome } from "./backend/runner-client.mjs";
 import { isAutoArchivedAgent, isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { gitCommonDirOf } from "./stale-runtime.mjs";
-import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
+import * as depsSync from "./deps-sync.mjs";
+import { LOCK_TIMEOUT } from "./file-lock.mjs";
+const { ensureMainNodeModules, installedLockMatches } = depsSync;
+const DEPS_INCOMPLETE_MARKER = depsSync.DEPS_INCOMPLETE_MARKER ?? ".vs-deps-incomplete";
+const MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS = depsSync.MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS ?? 30_000;
+const withMainDepsLock = depsSync.withMainDepsLock ?? ((_repoRoot, fn) => fn(null));
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { buildCacheEnv, resolveManagedCacheRoot } from "./build-caches.mjs";
 import { killTrees } from "./proc-tree.mjs";
@@ -604,8 +609,8 @@ export function createManagedWorktree(
   } else {
     try {
       nodeModules = syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn });
-    } catch {
-      // best-effort: a worker can still npm ci
+    } catch (err) {
+      warn?.(`worktree ${cleanBranch}: node_modules setup failed (${err?.message ?? err})`);
     }
   }
   let venv = "none";
@@ -644,7 +649,9 @@ function syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn }) 
   } catch (err) {
     warn?.(`worktree ${basename(dest)}: shared dependency sync failed, node_modules may be stale (${err.message ?? err})`);
   }
-  return linkNodeModules(repoRoot, dest, git);
+  const rootStatus = linkNodeModules(repoRoot, dest, git, { warn, env });
+  const sub = linkSubPackageNodeModules(repoRoot, dest, { warn, git });
+  return rootStatus === "no-source" && sub.count > 0 ? (sub.copied ? "copied" : "hardlinked") : rootStatus;
 }
 
 /** idea-1801: a pnpm project (workspace file or pnpm lockfile at the root) must not get a node_modules junction. */
@@ -685,15 +692,234 @@ export function defaultPnpmInstall({ cwd, env, logPath, capMs = PNPM_INSTALL_TIM
   return { started: true, note: `pnpm install running in the background (log: ${logPath}); wait for node_modules before running tests, rerun \`pnpm install --frozen-lockfile --prefer-offline\` if it failed` };
 }
 
+const NODE_MODULES_COPY_ROOT_FILES = new Set([".package-lock.json", ".vs-lock-sha256"]);
+const NODE_MODULES_SKIP_PREFIXES = [".vs-old-", ".vs-new-"];
+const NODE_MODULES_SKIP_CACHE_DIRS = new Set([".cache", ".vite"]);
+const NM_CLONE_TMP_PREFIX = ".vs-nm-clone-";
+const SUB_PACKAGE_SKIP_DIRS = new Set([
+  "node_modules", ".git", "dist", "build", ".svelte-kit", ".next", "target", "out", "coverage", "artifacts", "scratch",
+]);
+
+function winSymlinkType(srcPath) {
+  try {
+    return statSync(srcPath).isDirectory() ? "junction" : "file";
+  } catch {
+    return "file";
+  }
+}
+
+function cleanStaleNodeModulesClones(parentDir) {
+  let entries;
+  try {
+    entries = readdirSync(parentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (!e.name.startsWith(NM_CLONE_TMP_PREFIX)) continue;
+    try { rmSync(join(parentDir, e.name), { recursive: true, force: true }); } catch {}
+  }
+}
+
 /**
- * Junction the worktree's node_modules to the main checkout's (idea-79), so workers do not need npm ci.
- * Idempotent; never replaces a real node_modules. The repo .gitignore pattern `node_modules/` only matches a
- * directory, and git sees a junction as a symlink, so `/node_modules` is also added to info/exclude to keep the
- * link untracked (else it shows dirty and sweep keeps the worktree).
- * Returns "linked" | "exists" | "no-source".
+ * Hardlink-clone a `node_modules` directory tree from `src` into `dst` (idea-2066).
+ * Every directory is real and every regular file is hardlinked (sharing data blocks with `src` at ~1-2% disk overhead),
+ * except root metadata files (`.package-lock.json`, `.vs-lock-sha256`) which are copied so an in-place write in the
+ * worktree cannot mutate main's metadata. Tool cache directories (`.cache`, `.vite`) under `node_modules` are skipped
+ * so vitest/vite/babel/eslint create worktree-local caches instead of writing into main's.
+ * Built in a sibling `.vs-nm-clone-<uuid>` temp dir and renamed into place atomically.
+ * On cross-device `EXDEV`, falls back to a real file copy (never a writable symlink into main).
+ * Returns `"hardlinked" | "copied"`.
  */
-export function linkNodeModules(repoRoot, dest, git = defaultGit) {
-  return linkMainCheckoutDir(repoRoot, dest, "node_modules", { git });
+export function cloneNodeModulesTree(src, dst, { repoRoot = null, dest = null, copyFile = copyFileSync, linkFile = linkSync } = {}) {
+  if (lstatSync(join(src, DEPS_INCOMPLETE_MARKER), { throwIfNoEntry: false })) {
+    throw Object.assign(
+      new Error(`cannot clone ${src}: ${DEPS_INCOMPLETE_MARKER} is present (dependency sync incomplete)`),
+      { code: "EDEPSINCOMPLETE" },
+    );
+  }
+  const absRepo = repoRoot ? resolve(repoRoot) : null;
+  const absDest = dest ? resolve(dest) : null;
+  const tmp = resolve(dirname(dst), `${NM_CLONE_TMP_PREFIX}${randomUUID()}`);
+  let copyOnly = false;
+  const walk = (from, to, isRoot) => {
+    mkdirSync(to, { recursive: true });
+    const isNodeModulesDir = isRoot || basename(from) === "node_modules";
+    for (const e of readdirSync(from, { withFileTypes: true })) {
+      if (isRoot && NODE_MODULES_SKIP_PREFIXES.some((p) => e.name.startsWith(p))) {
+        continue;
+      }
+      if (e.isDirectory() && isNodeModulesDir && NODE_MODULES_SKIP_CACHE_DIRS.has(e.name)) {
+        continue;
+      }
+      const s = join(from, e.name);
+      const d = join(to, e.name);
+      if (e.isDirectory()) {
+        walk(s, d, false);
+      } else if (e.isSymbolicLink()) {
+        let target = readlinkSync(s);
+        if (absRepo && absDest && isAbsolute(target)) {
+          const rel = relative(absRepo, target);
+          if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+            const remapped = resolve(absDest, rel);
+            if (existsSync(remapped)) target = remapped;
+          }
+        }
+        symlinkSync(target, d, process.platform === "win32" ? winSymlinkType(s) : undefined);
+      } else if (e.isFile()) {
+        if (copyOnly || (isRoot && NODE_MODULES_COPY_ROOT_FILES.has(e.name))) {
+          copyFile(s, d);
+        } else {
+          try {
+            linkFile(s, d);
+          } catch (err) {
+            if (err?.code === "EMLINK") {
+              copyFile(s, d);
+            } else if (err?.code === "EXDEV") {
+              copyOnly = true;
+              copyFile(s, d);
+            } else {
+              throw err;
+            }
+          }
+        }
+      }
+    }
+  };
+  try {
+    walk(src, tmp, true);
+    renameSync(tmp, dst);
+    return copyOnly ? "copied" : "hardlinked";
+  } catch (err) {
+    try { rmSync(tmp, { recursive: true, force: true }); } catch {}
+    throw err;
+  }
+}
+
+function addGitExclude(repoRoot, pattern, git) {
+  try {
+    const common = resolve(repoRoot, git(["rev-parse", "--git-common-dir"], repoRoot));
+    const exclude = resolve(common, "info", "exclude");
+    mkdirSync(dirname(exclude), { recursive: true });
+    const cur = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+    if (!cur.split(/\r?\n/).includes(pattern)) {
+      appendFileSync(exclude, (cur && !cur.endsWith("\n") ? "\n" : "") + `${pattern}\n`);
+    }
+  } catch {}
+}
+
+/**
+ * Give the worktree its own hardlink-cloned `node_modules` from the main checkout (idea-2066, replacing the old
+ * writable symlink/junction from idea-79). Isolates deletes (`rm -rf node_modules`), renames, package-folder swaps
+ * during `npm install`, root lock metadata (`.package-lock.json`, `.vs-lock-sha256` are copied), and `.cache`/`.vite`
+ * tool caches (skipped so tools write worktree-local caches). Hardlinks still share inodes with main, so in-place
+ * writes or `chmod` on linked package files (e.g. `patch-package` or `node-gyp` rebuilds) are not isolated.
+ * Runs under the shared dependency lock (`withMainDepsLock`) and refuses when `.vs-deps-incomplete` is present.
+ * Falls back to a real copy on cross-device `EXDEV` (never a writable symlink into main).
+ * Idempotent; never replaces an existing `node_modules`. Adds `/node_modules` and `.vs-nm-clone-*` to info/exclude.
+ * Returns `"hardlinked" | "copied" | "exists" | "no-source" | "incomplete" | "lock-timeout"`.
+ */
+export function linkNodeModules(
+  repoRoot,
+  dest,
+  git = defaultGit,
+  { warn, env = process.env, lockDir, lockTimeoutMs = MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS, copyFile, linkFile } = {},
+) {
+  const src = resolve(repoRoot, "node_modules");
+  const dst = resolve(dest, "node_modules");
+  if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
+  let present = false;
+  try {
+    lstatSync(dst);
+    present = true;
+  } catch {}
+  if (present) {
+    cleanStaleNodeModulesClones(dest);
+    return "exists";
+  }
+  // Exclude temp clone dirs before cloning starts so a mid-clone crash never leaves a dirty worktree.
+  addGitExclude(repoRoot, `${NM_CLONE_TMP_PREFIX}*`, git);
+  try {
+    return withMainDepsLock(repoRoot, () => {
+      if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
+      cleanStaleNodeModulesClones(dest);
+      if (lstatSync(join(src, DEPS_INCOMPLETE_MARKER), { throwIfNoEntry: false })) {
+        warn?.(`worktree ${basename(dest)}: main node_modules is incomplete (${DEPS_INCOMPLETE_MARKER} present); skipping clone (retry after dependency sync finishes or run \`npm ci\`)`);
+        return "incomplete";
+      }
+      let mode;
+      try {
+        mode = cloneNodeModulesTree(src, dst, { repoRoot, dest, ...(copyFile ? { copyFile } : {}), ...(linkFile ? { linkFile } : {}) });
+      } catch (err) {
+        if (err?.code === "EDEPSINCOMPLETE") {
+          warn?.(`worktree ${basename(dest)}: main node_modules is incomplete (${DEPS_INCOMPLETE_MARKER} present); skipping clone (retry after dependency sync finishes or run \`npm ci\`)`);
+          return "incomplete";
+        }
+        throw err;
+      }
+      if (mode === "copied") {
+        warn?.(`worktree ${basename(dest)}: main node_modules is on a different volume; fell back to a full copy`);
+      }
+      addGitExclude(repoRoot, "/node_modules", git);
+      return mode;
+    }, { env, lockDir, timeoutMs: lockTimeoutMs });
+  } catch (err) {
+    if (err?.code === LOCK_TIMEOUT) {
+      warn?.(`worktree ${basename(dest)}: timed out after ${lockTimeoutMs}ms waiting for shared dependency lock on main node_modules; skipping clone (retry or run \`npm ci\` in the worktree)`);
+      return "lock-timeout";
+    }
+    throw err;
+  }
+}
+
+/**
+ * idea-2062: hardlink-clone sub-package `node_modules` (depth 1-2 beside a `package.json` in `dest`) when the main
+ * checkout already has them, so monorepos / nested frontend packages have working dependencies in new worktrees.
+ */
+function linkSubPackageNodeModules(repoRoot, dest, { warn, git = defaultGit, maxDepth = 2 } = {}) {
+  let count = 0;
+  let copied = false;
+  let excludedTmp = false;
+  const scan = (relDir, depth) => {
+    if (depth > maxDepth) return;
+    let entries;
+    try {
+      entries = readdirSync(resolve(dest, relDir), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith(".") || SUB_PACKAGE_SKIP_DIRS.has(e.name)) continue;
+      const rel = relDir ? join(relDir, e.name) : e.name;
+      const pkgJson = resolve(dest, rel, "package.json");
+      const srcNm = resolve(repoRoot, rel, "node_modules");
+      const dstNm = resolve(dest, rel, "node_modules");
+      if (existsSync(pkgJson) && existsSync(srcNm) && statSync(srcNm).isDirectory()) {
+        cleanStaleNodeModulesClones(resolve(dest, rel));
+        let present = false;
+        try { lstatSync(dstNm); present = true; } catch {}
+        if (!present) {
+          if (!excludedTmp) {
+            addGitExclude(repoRoot, `${NM_CLONE_TMP_PREFIX}*`, git);
+            excludedTmp = true;
+          }
+          try {
+            const mode = cloneNodeModulesTree(srcNm, dstNm, { repoRoot, dest });
+            if (mode === "copied") {
+              copied = true;
+              warn?.(`worktree ${basename(dest)}: ${rel}/node_modules is on a different volume; fell back to a full copy`);
+            }
+            count++;
+          } catch (err) {
+            warn?.(`worktree ${basename(dest)}: ${rel}/node_modules setup failed (${err?.message ?? err})`);
+          }
+        }
+      }
+      if (depth < maxDepth) scan(rel, depth + 1);
+    }
+  };
+  scan("", 1);
+  return { count, copied };
 }
 
 /**
@@ -3299,8 +3525,10 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInsta
     }
   } else {
     try {
-      syncAndLinkNodeModules(repo, dest, { git, env, ensureDeps, warn });
-    } catch {}
+      out.nodeModules = syncAndLinkNodeModules(repo, dest, { git, env, ensureDeps, warn });
+    } catch (err) {
+      warn?.(`worktree ${unit}: node_modules setup failed (${err?.message ?? err})`);
+    }
   }
   try {
     linkVenv(repo, dest, git); // idea-1090: ignored, so not archived; recreated like node_modules

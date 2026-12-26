@@ -7,12 +7,14 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { withFileLockSync } from "./file-lock.mjs";
+import { currentHeldLock, withFileLockSync } from "./file-lock.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 
 const hash = (text) => createHash("sha256").update(text).digest("hex");
 const stamp = ".vs-lock-sha256";
 const pending = ".vs-deps-incomplete";
+export const DEPS_INCOMPLETE_MARKER = pending;
+export const MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS = 30_000;
 const hiddenLock = ".package-lock.json";
 const info = (file) => lstatSync(file, { throwIfNoEntry: false });
 
@@ -208,6 +210,28 @@ function merge(stage, repoRoot, packages) {
   rmSync(join(dest, pending));
 }
 
+function resolveDepsCacheDir({ repoRoot, env = process.env, lockDir }) {
+  const testing = underTestRunner(env) || underTestRunner();
+  const cache = lockDir ?? join(testing ? env.VS_TEST_TMPDIR || env.TMPDIR || tmpdir() : join(homedir(), ".cache"), "vibesquad-deps");
+  const root = realpathSync(repoRoot);
+  mkdirSync(cache, { recursive: true });
+  const rel = relative(root, realpathSync(cache));
+  if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep)) throw new Error("Dependency cache must be outside the checkout");
+  return { cache, lockPath: join(cache, hash(root)) };
+}
+
+/**
+ * Run `fn(lock)` under the same per-repo dependency lock that `ensureMainNodeModules` holds.
+ * Re-entrant within the same async execution context (no deadlock if a caller already holds the lock),
+ * and bounded by `timeoutMs` with `staleMs: Infinity` (reaps dead PIDs only, never a live npm ci).
+ */
+export function withMainDepsLock(repoRoot, fn, { env = process.env, lockDir, timeoutMs = MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS, staleMs = Infinity } = {}) {
+  const { lockPath } = resolveDepsCacheDir({ repoRoot, env, lockDir });
+  const held = currentHeldLock(lockPath);
+  if (held) return fn(held);
+  return withFileLockSync(lockPath, fn, { timeoutMs, staleMs });
+}
+
 export function ensureMainNodeModules({
   repoRoot, commit, sourceDir, env = process.env, git = gitFile, install = (stage) => npmCi(stage, env),
   lockDir, logger = console.warn, allowSync,
@@ -228,13 +252,8 @@ export function ensureMainNodeModules({
   if (info(dir)?.isSymbolicLink()) throw new Error("Dependency sync requires the main checkout");
   const { packages } = JSON.parse(text);
   if (!packages) throw new Error("Expected package-lock.json with a packages map");
-  const testing = underTestRunner(env) || underTestRunner();
-  const cache = lockDir ?? join(testing ? env.VS_TEST_TMPDIR || env.TMPDIR || tmpdir() : join(homedir(), ".cache"), "vibesquad-deps");
-  const root = realpathSync(repoRoot);
-  mkdirSync(cache, { recursive: true });
-  const rel = relative(root, realpathSync(cache));
-  if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep)) throw new Error("Dependency cache must be outside the checkout");
-  return withFileLockSync(join(cache, hash(root)), (lock) => {
+  const { cache } = resolveDepsCacheDir({ repoRoot, env, lockDir });
+  return withMainDepsLock(repoRoot, (lock) => {
     if (stamped(dir, digest)) return current;
     if (allowSync && !allowSync(text)) return { status: "skipped" };
     if (!info(join(dir, stamp)) && !info(join(dir, pending)) && matchesPackages(repoRoot, packages)) {
@@ -271,5 +290,5 @@ export function ensureMainNodeModules({
     } finally {
       discard(stage);
     }
-  }, { timeoutMs: 20 * 60_000, staleMs: Infinity }); // reap dead PIDs only, never a slow live npm ci
+  }, { env, lockDir, timeoutMs: 20 * 60_000, staleMs: Infinity }); // reap dead PIDs only, never a slow live npm ci
 }

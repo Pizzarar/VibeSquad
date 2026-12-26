@@ -83,13 +83,15 @@ export function testTmpdirEnv(env = process.env, { platform = process.platform, 
 }
 
 export const TEST_TMP_MIN_FREE_BYTES = 256 * 1024 * 1024;
+export const TEST_TMP_MIN_FREE_INODES = 10_000;
 
 /**
- * idea-1209: fail-fast check that the test temp dir is writable and has room. Returns {ok:true, freeBytes} or {ok:false, error}
- * (one line: dir, free space, fix). Writes and removes a small probe file (catches EDQUOT/ENOSPC/EACCES, which statfs cannot
- * see on a quota'd tmpfs). `statfs`/`minFreeBytes` are injectable for tests.
+ * idea-1209 / idea-1827: fail-fast check that the test temp dir is writable and has room (both bytes and inodes).
+ * Returns {ok:true, freeBytes, freeInodes} or {ok:false, error} (one line: dir, free space/inodes, fix).
+ * Writes and removes a small probe file (catches EDQUOT/ENOSPC/EACCES, which statfs cannot see on a quota'd tmpfs).
+ * `statfs`/`minFreeBytes`/`minFreeInodes` are injectable for tests.
  */
-export function checkTestTmp(dir = os.tmpdir(), { minFreeBytes = TEST_TMP_MIN_FREE_BYTES, statfs = fs.statfsSync } = {}) {
+export function checkTestTmp(dir = os.tmpdir(), { minFreeBytes = TEST_TMP_MIN_FREE_BYTES, minFreeInodes = TEST_TMP_MIN_FREE_INODES, statfs = fs.statfsSync } = {}) {
   const fix = "clear stale scratch there (rm -rf the old vs-t-* / worker dirs) or set VS_TEST_TMPDIR=~/.cache/vs-test-tmp";
   const probe = path.join(dir, `.vs-tmp-probe-${process.pid}-${Date.now()}`);
   try {
@@ -101,11 +103,22 @@ export function checkTestTmp(dir = os.tmpdir(), { minFreeBytes = TEST_TMP_MIN_FR
     try { fs.rmSync(probe, { force: true }); } catch {}
   }
   let freeBytes = null;
-  try { const st = statfs(dir); freeBytes = Number(st.bavail) * Number(st.bsize); } catch {}
+  let freeInodes = null;
+  try {
+    const st = statfs(dir);
+    freeBytes = Number(st.bavail) * Number(st.bsize);
+    if (Number(st.files) > 0) {
+      freeInodes = Number(st.ffree);
+      const needInodes = Math.min(minFreeInodes, Math.max(1, Math.floor(Number(st.files) * 0.05)));
+      if (freeInodes < needInodes) {
+        return { ok: false, freeBytes, freeInodes, error: `npm test: test temp dir ${dir} has only ${freeInodes} free inodes (need ${needInodes}); ${fix}` };
+      }
+    }
+  } catch {}
   if (freeBytes !== null && freeBytes < minFreeBytes) {
-    return { ok: false, freeBytes, error: `npm test: test temp dir ${dir} has only ${Math.floor(freeBytes / 1048576)} MB free (need ${Math.floor(minFreeBytes / 1048576)} MB); ${fix}` };
+    return { ok: false, freeBytes, freeInodes, error: `npm test: test temp dir ${dir} has only ${Math.floor(freeBytes / 1048576)} MB free (need ${Math.floor(minFreeBytes / 1048576)} MB); ${fix}` };
   }
-  return { ok: true, freeBytes };
+  return { ok: true, freeBytes, freeInodes };
 }
 
 /** In place: drops inherited live/identity env and points the temp dir outside ~/.vibesquad. Returns `env`. */
