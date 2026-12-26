@@ -247,12 +247,136 @@ function safePath(p) {
   return s;
 }
 
+/** Strict pattern for read-only previewable Storybook review branches. */
+export const REVIEW_BRANCH_RE = /^storybook\/review-[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** True only for a safe `storybook/review-*` branch name (no traversal, flags, locks, or git metachars). */
+export function isValidReviewBranchName(ref) {
+  if (typeof ref !== "string" || !REVIEW_BRANCH_RE.test(ref)) return false;
+  if (ref.includes("..") || ref.includes("//")) return false;
+  if (ref.endsWith(".") || ref.endsWith(".lock") || ref.includes(".lock/")) return false;
+  return true;
+}
+
+function isSafeBranchSegmentName(name) {
+  if (typeof name !== "string" || !name || name !== name.trim() || name.startsWith("-")) return false;
+  if (/[\0\r\n\\~^:?*\[\s]/.test(name) || name.includes("..") || name.includes("@{") || name.includes("//")) return false;
+  if (name.startsWith("/") || name.endsWith("/") || name.endsWith(".") || name.endsWith(".lock") || name.includes(".lock/")) return false;
+  return true;
+}
+
+/** Reject OS symlinks along packed-refs / ref path segments, and git symrefs for non-HEAD leaf refs. */
+function hasSymlinkedRef(commonDirReal, fullRef) {
+  if (!commonDirReal || !fullRef) return false;
+  const packed = path.join(commonDirReal, "packed-refs");
+  const packedSt = fs.lstatSync(packed, { throwIfNoEntry: false });
+  if (packedSt?.isSymbolicLink()) return true;
+  const parts = fullRef.split("/");
+  if (parts.some((p) => !p || p === "." || p === "..")) return true;
+  let cur = commonDirReal;
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]);
+    const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) break; // remaining segments may live in packed-refs
+    if (st.isSymbolicLink()) return true;
+    const isLeaf = i === parts.length - 1;
+    if (isLeaf) {
+      if (!st.isFile()) return true;
+      if (!fullRef.endsWith("/HEAD")) {
+        const text = readSmallRegularFile(cur);
+        if (text === null || /^\s*ref:/i.test(text)) return true;
+      }
+    } else if (!st.isDirectory()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** The remote default branch name (`main`), from refs/remotes/origin/HEAD; falls back to `main`. */
 export async function defaultBranch(repo) {
   const r = await runGit(repo, ["rev-parse", "--abbrev-ref", "origin/HEAD"]);
   const m = /^origin\/(.+)$/.exec(r.out.trim());
-  if (r.ok && m && m[1] !== "HEAD") return m[1];
+  if (r.ok && m && m[1] !== "HEAD" && isSafeBranchSegmentName(m[1])) return m[1];
   return "main";
+}
+
+/** List selectable read-only refs: `[origin/<default>, ...valid storybook/review-* branches]`. */
+export async function listSelectableRefs(repo, { allowedRoots } = {}) {
+  const def = `origin/${await defaultBranch(repo)}`;
+  const dir = inspectGitDir(repo, allowedRoots ? { allowedRoots } : undefined);
+  if (!dir.ok) return { defaultRef: def, refs: [def] };
+  const refs = [def];
+  const r = await runGit(repo, ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads/storybook/review-*"]);
+  if (r.ok) {
+    const seen = new Set(refs);
+    for (const raw of r.out.split("\n")) {
+      const b = raw.trim();
+      if (!b || seen.has(b) || !isValidReviewBranchName(b)) continue;
+      if (hasSymlinkedRef(dir.commonDirReal, `refs/heads/${b}`)) continue;
+      seen.add(b);
+      refs.push(b);
+    }
+  }
+  return { defaultRef: def, refs };
+}
+
+/**
+ * Strictly validate and resolve a requested read-only Storybook ref.
+ * Only `origin/<default>` (or omitted/empty) and existing local `storybook/review-*` branches are allowed.
+ * Rejects arbitrary refs, flags, traversal (`..`), whitespace/control chars, symlinked refs, and git symrefs.
+ */
+export async function resolveSelectableRef(repo, requestedRef, { allowedRoots } = {}) {
+  const dir = inspectGitDir(repo, allowedRoots ? { allowedRoots } : undefined);
+  if (!dir.ok) return { ok: false, status: dir.status, reason: dir.reason };
+
+  const def = `origin/${await defaultBranch(repo)}`;
+  const hasExplicit = requestedRef !== undefined && requestedRef !== null && requestedRef !== "";
+  if (hasExplicit && typeof requestedRef !== "string") {
+    return { ok: false, status: 400, reason: "invalid ref parameter" };
+  }
+  const want = hasExplicit ? requestedRef : def;
+  if (want !== want.trim() || want.startsWith("-") || /[\0\r\n\t]/.test(want) || want.includes("..")) {
+    return { ok: false, status: 400, reason: "invalid ref syntax" };
+  }
+
+  let fullRef;
+  let isDefault = false;
+  if (want === def) {
+    fullRef = `refs/remotes/${def}`;
+    isDefault = true;
+  } else if (isValidReviewBranchName(want)) {
+    fullRef = `refs/heads/${want}`;
+  } else {
+    return { ok: false, status: 400, reason: "ref is not allowed; only origin default or storybook/review-* branches may be selected" };
+  }
+
+  if (hasSymlinkedRef(dir.commonDirReal, fullRef) || (isDefault && hasSymlinkedRef(dir.commonDirReal, "refs/remotes/origin/HEAD"))) {
+    return { ok: false, status: 400, reason: "symlinked refs are not allowed" };
+  }
+
+  const verifyExact = await runGit(repo, ["show-ref", "--verify", "--quiet", fullRef]);
+  if (!verifyExact.ok) {
+    return isDefault
+      ? { ok: false, status: 404, reason: `cannot resolve ${def}` }
+      : { ok: false, status: 400, reason: "review branch does not exist" };
+  }
+  const rev = await runGit(repo, ["rev-parse", "--verify", "--quiet", `${fullRef}^{commit}`]);
+  const sha = rev.out.trim();
+  if (!rev.ok || !/^[0-9a-f]{40,64}$/.test(sha)) {
+    return isDefault
+      ? { ok: false, status: 404, reason: `cannot resolve ${def}` }
+      : { ok: false, status: 400, reason: "review branch is not a valid commit ref" };
+  }
+  return { ok: true, ref: want, fullRef, sha, isDefault, defaultRef: def };
+}
+
+/** Commit timestamp (committer date, normalized UTC ISO string) for a resolved commit sha, or null. */
+export async function readCommitDate(repo, sha) {
+  const r = await runGit(repo, ["show", "-s", "--format=%cI", safeRef(sha)]);
+  if (!r.ok) return null;
+  const ms = Date.parse(r.out.trim());
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
 /**
@@ -314,17 +438,48 @@ export function fetchStampPath(repo, { home = dataHome() } = {}) {
   return path.join(home, "storybook", "fetch-stamps", `${key}.json`);
 }
 
+/** Last successful fetch timestamp (UTC ISO string) from the stamp file, or null if un-fetched / failed. */
+export function readFetchStamp(repo, { home = dataHome() } = {}) {
+  const stamp = fetchStampPath(repo, { home });
+  try {
+    const parsed = JSON.parse(fs.readFileSync(stamp, "utf8"));
+    const ms = Number(parsed?.fetchedAt) || (parsed?.ok !== false ? Number(parsed?.at) : 0) || 0;
+    return ms > 0 && Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Optional `git fetch origin`, at most once per hour per repo (stamp file). Returns {fetched, skipped, nextAllowedAt, ok}.
+ * Optional `git fetch origin`, at most once per hour per repo (stamp file). Returns {fetched, skipped, nextAllowedAt, ok, fetchedAt}.
  * Only attempts are stamped (a failed fetch also waits the hour, so a broken remote is not hammered).
  */
 export async function fetchRepo(repo, { home, now = Date.now(), minIntervalMs = FETCH_MIN_INTERVAL_MS } = {}) {
   const stamp = fetchStampPath(repo, home ? { home } : undefined);
-  let last = 0;
-  try { last = Number(JSON.parse(fs.readFileSync(stamp, "utf8")).at) || 0; } catch { /* no stamp yet */ }
-  if (last && now - last < minIntervalMs) return { fetched: false, skipped: "rate-limited", ok: true, nextAllowedAt: last + minIntervalMs };
+  let prev = null;
+  try { prev = JSON.parse(fs.readFileSync(stamp, "utf8")); } catch { /* no stamp yet */ }
+  const last = Number(prev?.at) || 0;
+  const prevFetchedAt = Number(prev?.fetchedAt) || (prev?.ok !== false && last ? last : 0);
+  if (last && now - last < minIntervalMs) {
+    return {
+      fetched: false,
+      skipped: "rate-limited",
+      ok: true,
+      nextAllowedAt: last + minIntervalMs,
+      fetchedAt: prevFetchedAt ? new Date(prevFetchedAt).toISOString() : null,
+    };
+  }
   fs.mkdirSync(path.dirname(stamp), { recursive: true });
-  fs.writeFileSync(stamp, JSON.stringify({ at: now, repo: path.resolve(repo) }));
+  fs.writeFileSync(stamp, JSON.stringify({ at: now, ...(prevFetchedAt ? { fetchedAt: prevFetchedAt } : {}), ok: false, repo: path.resolve(repo) }));
   const r = await runGit(repo, ["fetch", "--quiet", "origin"], { timeoutMs: 120_000, allowFetch: true });
-  return { fetched: r.ok, skipped: null, ok: r.ok, err: r.ok ? "" : r.err.slice(0, 300), nextAllowedAt: now + minIntervalMs };
+  const fetchedAtMs = r.ok ? now : prevFetchedAt;
+  fs.writeFileSync(stamp, JSON.stringify({ at: now, ...(fetchedAtMs ? { fetchedAt: fetchedAtMs } : {}), ok: r.ok, repo: path.resolve(repo) }));
+  return {
+    fetched: r.ok,
+    skipped: null,
+    ok: r.ok,
+    err: r.ok ? "" : r.err.slice(0, 300),
+    nextAllowedAt: now + minIntervalMs,
+    fetchedAt: fetchedAtMs ? new Date(fetchedAtMs).toISOString() : null,
+  };
 }

@@ -279,7 +279,7 @@ export const useMemo = (f) => f();
 export const useRef = (v) => ({ current: v });
 export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];`,
   );
-  writeFileSync(join(dir, "stub.mjs"), `export const plainBreak = () => null; export const taskWords = () => ({}); export const noStorybookReason = () => ({ why: "", ask: null }); export const vsListProjectMedia = async () => ({}); export const entityTarget = () => null; export const opensWhen = () => []; export const placesOf = () => []; export const playerKnows = () => ({ met: [], done: [], places: [] }); export const questReadingOrder = () => []; export const routeTo = () => null; export const StationSubbar = ({ children }) => children ?? null; export const useStationFrameTitle = () => {}; export const useStationMockFrame = () => false; export const useSkin = () => false; export const usePhoneBackLayer = () => {}; export const navigateFromPhoneLayers = (fn) => fn(false); export const withoutPhoneLayers = (s) => s; export const isPhoneBackPop = () => false; export const createPortal = () => null; export const MermaidView = () => null; export const rootZoom = () => 1; export const ProjectTabs = () => null; export const SB_CATEGORIES = []; export const SB_CATEGORY_LABEL = {}; export const NO_STORYBOOK = ""; export const SB_CATEGORY_HELP = {}; export const auditSignalTarget = () => ({}); export const signalCard = () => ({ target: {} }); export const auditCounts = () => null; export const buildTextChanges = () => null; export const canMarkChangesSeen = () => false; export const buildListItems = () => []; export const chainToMermaid = () => ({}); export const checkLabel = () => ""; export const plainText = (s) => s; export const characterViews = () => []; export const groupCharacterViews = () => ({ traders: [], squad: [], screens: [] }); export const speakerKeyOf = () => null; export const countByCategory = () => ({}); export const entityCard = () => ({}); export const entityNavTarget = () => null; export const filterItems = () => []; export const fmtSource = () => ""; export const fmtWindow = () => ""; export const indexEntities = () => ({}); export const interpretLoad = () => ({}); export const interpretRefresh = () => ({}); export const locationView = () => ({}); export const questChains = () => []; export const shortSha = () => ""; export const toggleCategory = () => new Set(); export const cleanTodo = (s) => s; export const StorybookHome = () => null; export const StorybookText = () => null; export const buildReviewRows = () => []; export const entityKey = () => ""; export const StorybookItems = () => null; export const StorybookGlossary = () => null; export const StorybookArc = () => null; export const CharacterSheet = () => null; export const EnemySheet = () => null; export const MapSheet = () => null; export const FINDING_SCOPE_HELP = {}; export const FINDING_SCOPE_LABEL = {}; export const problemCount = () => 0; export const scopeCounts = () => ({}); export const scopeItems = () => []; export const effectiveScope = (s) => s; export const MarkBatch = () => null; export const MarkButtons = () => null; export const MarksBar = () => null; export const useMarks = () => ({ stateOf: () => ({ kind: "none" }), state: { marks: [] } }); export const applyLiveMarks = (p) => p; export const statusBucket = () => "todo"; export const liveLineBucket = () => "todo"; export const StorybookGuide = () => null; export const setGuideDismissed = () => {}; export const shouldAutoOpenGuide = () => false; export const EMPTY_SB_SEL = { home: null, review: null, quests: null, world: null, cast: null, items: null, problems: null, glossary: null }; export const initialSbNav = () => ({ tab: "home", sel: EMPTY_SB_SEL, questMode: "arcs", scope: "problems", checks: null, scrollTop: 0, depth: 0, fromTab: null }); export const isSameSbNav = () => false; export const nextSbNav = (c) => c; export const readSbNav = () => null; export const sheetBackLabel = () => null; export const sbCloseSteps = () => ({ go: 0, strip: true }); export const hasSessionError = () => false; export const buildAdoptMark = () => null; export const buildAdoptMarksForGroup = () => []; export const prepareAdoptGroup = () => ({ batch: [], notice: null }); export const matchSuggestions = () => ({ exists: false, judge: null, efiSha: null, createdAt: null, byRowId: new Map(), openCount: 0, staleCount: 0, resolvedCount: 0, dismissedCount: 0 });`);
+  writeFileSync(join(dir, "stub.mjs"), `export const plainBreak = () => null; export const taskWords = () => ({}); export const noStorybookReason = () => ({ why: "", ask: null }); export const vsListProjectMedia = async () => ({}); export const entityTarget = () => null; export const opensWhen = () => []; export const placesOf = () => []; export const playerKnows = () => ({ met: [], done: [], places: [] }); export const questReadingOrder = () => []; export const routeTo = () => null; export const StationSubbar = ({ children }) => children ?? null; export const useStationFrameTitle = () => {}; export const useStationMockFrame = () => false; export const useSkin = () => false; export const usePhoneBackLayer = () => {}; export const navigateFromPhoneLayers = (fn) => fn(false); export const withoutPhoneLayers = (s) => s; export const isPhoneBackPop = () => false; export const createPortal = () => null; export const MermaidView = () => null; export const rootZoom = () => 1; export const ProjectTabs = () => null; export const SB_CATEGORIES = []; export const SB_CATEGORY_LABEL = {}; export const NO_STORYBOOK = ""; export const SB_CATEGORY_HELP = {}; export const auditSignalTarget = () => ({}); export const signalCard = () => ({ target: {} }); export const auditCounts = () => null; export const buildTextChanges = () => null; export const canMarkChangesSeen = () => false; export const buildListItems = () => []; export const chainToMermaid = () => ({}); export const checkLabel = () => ""; export const plainText = (s) => s; export const characterViews = () => []; export const groupCharacterViews = () => ({ traders: [], squad: [], screens: [] }); export const speakerKeyOf = () => null; export const countByCategory = () => ({}); export const entityCard = () => ({}); export const entityNavTarget = () => null; export const filterItems = () => []; export const fmtSource = () => ""; export const fmtWindow = () => ""; export const indexEntities = () => ({}); export const interpretLoad = () => ({}); export const interpretRefresh = () => ({}); export const locationView = () => ({}); export const questChains = () => []; export const shortSha = () => ""; export const describeFreshness = () => ({}); export const refDisplayLabel = (r) => r; export const snapshotUrl = (p) => \`/api/storybook/\${p}\`; export const toggleCategory = () => new Set(); export const cleanTodo = (s) => s; export const StorybookHome = () => null; export const StorybookText = () => null; export const buildReviewRows = () => []; export const entityKey = () => ""; export const StorybookItems = () => null; export const StorybookGlossary = () => null; export const StorybookArc = () => null; export const CharacterSheet = () => null; export const EnemySheet = () => null; export const MapSheet = () => null; export const FINDING_SCOPE_HELP = {}; export const FINDING_SCOPE_LABEL = {}; export const problemCount = () => 0; export const scopeCounts = () => ({}); export const scopeItems = () => []; export const effectiveScope = (s) => s; export const MarkBatch = () => null; export const MarkButtons = () => null; export const MarksBar = () => null; export const useMarks = () => ({ stateOf: () => ({ kind: "none" }), state: { marks: [] } }); export const applyLiveMarks = (p) => p; export const statusBucket = () => "todo"; export const liveLineBucket = () => "todo"; export const StorybookGuide = () => null; export const setGuideDismissed = () => {}; export const shouldAutoOpenGuide = () => false; export const EMPTY_SB_SEL = { home: null, review: null, quests: null, world: null, cast: null, items: null, problems: null, glossary: null }; export const initialSbNav = () => ({ tab: "home", sel: EMPTY_SB_SEL, questMode: "arcs", scope: "problems", checks: null, scrollTop: 0, depth: 0, fromTab: null }); export const isSameSbNav = () => false; export const nextSbNav = (c) => c; export const readSbNav = () => null; export const sheetBackLabel = () => null; export const sbCloseSteps = () => ({ go: 0, strip: true }); export const hasSessionError = () => false; export const buildAdoptMark = () => null; export const buildAdoptMarksForGroup = () => []; export const prepareAdoptGroup = () => ({ batch: [], notice: null }); export const matchSuggestions = () => ({ exists: false, judge: null, efiSha: null, createdAt: null, byRowId: new Map(), openCount: 0, staleCount: 0, resolvedCount: 0, dismissedCount: 0 });`);
 
   writeFileSync(
     join(dir, "darkroomNavigation.mjs"),
@@ -833,5 +833,99 @@ describe("V2 Home + findings split", () => {
     const home = readFileSync(new URL("../src/StorybookHome.tsx", import.meta.url), "utf8");
     assert.ok(home.includes('data-testid={`sb-signal-legend-${s}`}'), "Home renders signal legend");
     assert.ok(home.includes('data-testid={`sb-signal-act-${s}`}'), "Home renders signal action cue");
+  });
+
+  test("sb-freshness-ref: formatRelativeAge, describeFreshness, refDisplayLabel, snapshotUrl", () => {
+    const now = Date.parse("2026-12-26T12:00:00Z");
+    assert.equal(L.formatRelativeAge("2026-12-26T11:59:30Z", now), "just now");
+    assert.equal(L.formatRelativeAge("2026-12-26T11:48:00Z", now), "12m ago");
+    assert.equal(L.formatRelativeAge("2026-12-25T17:00:00Z", now), "19h ago");
+    assert.equal(L.formatRelativeAge("2026-12-23T12:00:00Z", now), "3d ago");
+    assert.equal(L.formatRelativeAge("2026-10-20T12:00:00Z", now), "2mo ago");
+    assert.equal(L.formatRelativeAge("2024-12-01T12:00:00Z", now), "2y ago");
+    assert.equal(L.formatRelativeAge(null, now), "");
+    assert.equal(L.formatRelativeAge("not-a-date", now), "");
+
+    // Fresh + fetched -> no warning
+    const fresh = L.describeFreshness({
+      ref: "origin/main",
+      sha: "abcdef1234567890",
+      generatedAt: "2026-12-26T12:00:00Z",
+      commitDate: "2026-12-25T17:00:00Z",
+      fetchedAt: "2026-12-26T11:30:00Z",
+    }, now);
+    assert.equal(fresh.ageLabel, "19h ago");
+    assert.equal(fresh.stale, false);
+    assert.equal(fresh.unfetched, false);
+    assert.equal(fresh.warning, null);
+    assert.equal(fresh.badgeText, "19h ago");
+
+    // Older than 24h + fetched -> stale warning
+    const stale = L.describeFreshness({
+      ref: "origin/main",
+      sha: "abcdef1234567890",
+      generatedAt: "2026-12-26T12:00:00Z",
+      commitDate: "2026-12-23T12:00:00Z",
+      fetchedAt: "2026-12-26T11:30:00Z",
+    }, now);
+    assert.equal(stale.stale, true);
+    assert.equal(stale.unfetched, false);
+    assert.equal(stale.badgeText, "Stale · 3d ago");
+    assert.match(stale.ariaLabel, /stale/);
+
+    // Fresh commit but never fetched -> unfetched warning
+    const unfetched = L.describeFreshness({
+      ref: "origin/main",
+      sha: "abcdef1234567890",
+      generatedAt: "2026-12-26T12:00:00Z",
+      commitDate: "2026-12-26T10:00:00Z",
+      fetchedAt: null,
+    }, now);
+    assert.equal(unfetched.stale, false);
+    assert.equal(unfetched.unfetched, true);
+    assert.equal(unfetched.badgeText, "2h ago · not fetched");
+
+    // Missing commitDate must NOT fall back to generatedAt ("just now")
+    const missingDate = L.describeFreshness({
+      ref: "origin/main",
+      sha: "abcdef1234567890",
+      generatedAt: "2026-12-26T12:00:00Z",
+      commitDate: null,
+      fetchedAt: "2026-12-26T11:55:00Z",
+    }, now);
+    assert.equal(missingDate.commitMs, null);
+    assert.equal(missingDate.ageLabel, "age unknown");
+    assert.doesNotMatch(missingDate.badgeText, /just now/);
+
+    // Review branch: no unfetched warning, still flags stale > 24h
+    const reviewFresh = L.describeFreshness({
+      ref: "storybook/review-2026-12-26",
+      sha: "abcdef1234567890",
+      generatedAt: "2026-12-26T12:00:00Z",
+      commitDate: "2026-12-26T11:00:00Z",
+      fetchedAt: null,
+    }, now);
+    assert.equal(reviewFresh.isReviewBranch, true);
+    assert.equal(reviewFresh.unfetched, false);
+    assert.equal(reviewFresh.stale, false);
+    assert.equal(reviewFresh.badgeText, "1h ago");
+
+    const reviewStale = L.describeFreshness({
+      ref: "storybook/review-2026-12-20",
+      sha: "abcdef1234567890",
+      generatedAt: "2026-12-26T12:00:00Z",
+      commitDate: "2026-12-20T12:00:00Z",
+      fetchedAt: null,
+    }, now);
+    assert.equal(reviewStale.stale, true);
+    assert.equal(reviewStale.unfetched, false);
+    assert.equal(reviewStale.badgeText, "Stale · 6d ago");
+
+    // refDisplayLabel & snapshotUrl
+    assert.equal(L.refDisplayLabel("origin/main", "origin/main"), "origin/main");
+    assert.equal(L.refDisplayLabel("storybook/review-2026-12-26", "origin/main"), "Review (2026-12-26)");
+    assert.equal(L.snapshotUrl("efi", null, "origin/main"), "/api/storybook/efi");
+    assert.equal(L.snapshotUrl("efi", "origin/main", "origin/main"), "/api/storybook/efi");
+    assert.equal(L.snapshotUrl("efi", "storybook/review-2026-12-26", "origin/main"), "/api/storybook/efi?ref=storybook%2Freview-2026-12-26");
   });
 });
