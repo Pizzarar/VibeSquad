@@ -422,10 +422,54 @@ async function defaultGit(repoDir, args) {
   return r.ok ? r.out : null;
 }
 
-async function defaultFetch(repoDir, { timeoutMs = GIT_FETCH_TIMEOUT_MS } = {}) {
+function readOriginHeadBranch(repoDir) {
+  const dirs = resolveRepoGitDirs(repoDir);
+  if (!dirs) return null;
+  try {
+    const raw = readFileSync(path.join(dirs.commonDir, "refs/remotes/origin/HEAD"), "utf8").trim();
+    const m = /^ref:\s*refs\/remotes\/origin\/([A-Za-z0-9._/-]+)$/.exec(raw);
+    if (!m) return null;
+    const branch = m[1];
+    if (branch.split("/").some((p) => p === "" || p === "." || p === "..")) return null;
+    return branch;
+  } catch {
+    return null;
+  }
+}
+
+function readLocalDefaultBranch(repoDir) {
+  const dirs = resolveRepoGitDirs(repoDir);
+  if (!dirs) return null;
+  try {
+    const raw = readFileSync(path.join(dirs.gitDir, "HEAD"), "utf8").trim();
+    const m = /^ref:\s*refs\/heads\/(main|master)$/.exec(raw);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveDefaultTrackingRef(repoDir, readRefShaFn = readRefSha) {
+  const originHead = readOriginHeadBranch(repoDir);
+  const candidates = [];
+  if (originHead) candidates.push(originHead);
+  for (const b of ["master", "main"]) {
+    if (!candidates.includes(b)) candidates.push(b);
+  }
+  for (const branch of candidates) {
+    const ref = `refs/remotes/origin/${branch}`;
+    const sha = readRefShaFn(repoDir, ref);
+    if (sha) return { branch, ref, sha };
+  }
+  const preferred = originHead ?? readLocalDefaultBranch(repoDir) ?? "master";
+  return { branch: preferred, ref: `refs/remotes/origin/${preferred}`, sha: null };
+}
+
+async function defaultFetch(repoDir, { timeoutMs = GIT_FETCH_TIMEOUT_MS, branch = null } = {}) {
+  const target = branch || resolveDefaultTrackingRef(repoDir).branch;
   const r = await execOffLoop(
     "git",
-    ["--no-optional-locks", "fetch", "--quiet", "--no-tags", "origin", "+refs/heads/master:refs/remotes/origin/master"],
+    ["--no-optional-locks", "fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${target}:refs/remotes/origin/${target}`],
     {
       cwd: repoDir,
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
@@ -466,14 +510,18 @@ function hasOriginRemote(repoDir) {
 }
 
 /**
- * Best-effort timestamp (ms) of when `refs/remotes/origin/master` was last fetched or updated locally, spawn-free.
+ * Best-effort timestamp (ms) of when the repo's default origin tracking ref (e.g. `origin/master` or `origin/main`)
+ * was last fetched or updated locally, spawn-free.
  * Prefers a matching `FETCH_HEAD` entry (covers up-to-date fetches where the ref file mtime does not change),
  * then falls back to the loose ref file mtime. Never uses `packed-refs` mtime because `git gc` / `pack-refs`
  * rewrites it without fetching (idea-3724).
  */
-export function readOriginRefFreshnessMs(repoDir, masterSha = null) {
+export function readOriginRefFreshnessMs(repoDir, masterSha = null, branch = null) {
   const dirs = resolveRepoGitDirs(repoDir);
   if (!dirs) return null;
+  const resolvedBranch = branch || resolveDefaultTrackingRef(repoDir).branch;
+  const escapedBranch = resolvedBranch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const fetchHeadRe = new RegExp(`branch '${escapedBranch}' of `);
   let fetchHeadMs = null;
   const wantPrefix = masterSha ? `${masterSha}\t` : null;
   const seen = new Set();
@@ -486,8 +534,8 @@ export function readOriginRefFreshnessMs(repoDir, masterSha = null) {
       if (st.size <= 0) continue;
       const lines = readFileSync(fh, "utf8").split(/\r?\n/);
       const matched = wantPrefix
-        ? lines.some((l) => l.startsWith(wantPrefix) && /branch 'master' of /.test(l))
-        : lines.some((l) => /branch 'master' of /.test(l));
+        ? lines.some((l) => l.startsWith(wantPrefix) && fetchHeadRe.test(l))
+        : lines.some((l) => fetchHeadRe.test(l));
       if (matched && (fetchHeadMs === null || st.mtimeMs > fetchHeadMs)) {
         fetchHeadMs = st.mtimeMs;
       }
@@ -497,7 +545,7 @@ export function readOriginRefFreshnessMs(repoDir, masterSha = null) {
   }
   if (fetchHeadMs !== null) return fetchHeadMs;
   try {
-    return statSync(path.join(dirs.commonDir, "refs/remotes/origin/master")).mtimeMs;
+    return statSync(path.join(dirs.commonDir, `refs/remotes/origin/${resolvedBranch}`)).mtimeMs;
   } catch {
     // packed or missing; do not treat packed-refs mtime as fetch time
   }
@@ -528,9 +576,10 @@ function getOrCreateFetchState(gitCache, fetchKey) {
   return state;
 }
 
-function createRepoCacheEntry(masterSha, fetchState) {
+function createRepoCacheEntry(masterSha, fetchState, masterRef = null) {
   return {
     masterSha,
+    masterRef,
     mergeTicks: null,
     mergeTicksRetryAfter: 0,
     mergeTicksFailed: false,
@@ -651,12 +700,12 @@ export async function loadPromiseGitInfo(
   if (!repoDir || typeof repoDir !== "string") return empty;
   const repoKey = path.resolve(repoDir);
   const currentTime = now();
-  const masterSha = readRefShaFn(repoDir, "refs/remotes/origin/master");
+  const { branch: defaultBranch, ref: masterRef, sha: masterSha } = resolveDefaultTrackingRef(repoDir, readRefShaFn);
 
   // Key background fetch state by git common dir so linked worktrees share one single-flight,
-  // rate-limited fetch, and start it even when refs/remotes/origin/master is missing (idea-3724).
+  // rate-limited fetch, and start it even when the default origin ref is missing (idea-3724).
   const fetchState = getOrCreateFetchState(gitCache, resolveFetchCacheKey(repoDir));
-  const effectiveFetchFn = fetchFn ?? (backgroundFetch && gitFn === defaultGit ? defaultFetch : null);
+  const effectiveFetchFn = fetchFn ?? (backgroundFetch && gitFn === defaultGit ? (dir, opts) => defaultFetch(dir, { ...opts, branch: defaultBranch }) : null);
   const shouldAttemptFetch = effectiveFetchFn
     && !fetchState.fetchInFlight
     && (fetchState.lastFetchAttemptAt === null || currentTime - fetchState.lastFetchAttemptAt >= fetchIntervalMs)
@@ -673,17 +722,16 @@ export async function loadPromiseGitInfo(
   let entry = gitCache.get(repoKey);
   if (!masterSha) {
     if (!entry && fetchState.fetchInFlight) {
-      entry = createRepoCacheEntry(null, fetchState);
+      entry = createRepoCacheEntry(null, fetchState, masterRef);
       gitCache.set(repoKey, entry);
     }
-    if (!entry || (!entry.lastGoodMergeTicks && !entry.lastChangeByPaths?.size)) {
-      return empty;
-    }
-    const { map, oldestAt } = cachedLastChangeMap(entry);
-    const asOfMs = entry.lastGoodMergeTicksAt ?? oldestAt ?? (fetchState.lastFetchOkAt || null);
+    const { map, oldestAt } = entry ? cachedLastChangeMap(entry) : { map: new Map(), oldestAt: null };
+    const asOfMs = entry
+      ? (entry.lastGoodMergeTicksAt ?? oldestAt ?? (fetchState.lastFetchOkAt || null))
+      : null;
     return {
       lastChangeByPathKey: map,
-      mergeTicks: entry.lastGoodMergeTicks ?? new Map(),
+      mergeTicks: entry?.lastGoodMergeTicks ?? new Map(),
       gitStatus: {
         stale: true,
         asOf: asOfMs !== null ? new Date(asOfMs).toISOString() : null,
@@ -693,13 +741,16 @@ export async function loadPromiseGitInfo(
   }
 
   if (!entry) {
-    entry = createRepoCacheEntry(masterSha, fetchState);
+    entry = createRepoCacheEntry(masterSha, fetchState, masterRef);
     gitCache.set(repoKey, entry);
-  } else if (entry.masterSha !== masterSha) {
+  } else if (entry.masterSha !== masterSha || (entry.masterRef && entry.masterRef !== masterRef)) {
     entry.masterSha = masterSha;
+    entry.masterRef = masterRef;
     entry.mergeTicks = null;
     entry.mergeTicksRetryAfter = 0;
     entry.mergeTicksFailed = false;
+  } else if (!entry.masterRef) {
+    entry.masterRef = masterRef;
   }
 
   if (entry.mergeTicks === null && currentTime >= entry.mergeTicksRetryAfter) {
@@ -798,7 +849,7 @@ export async function loadPromiseGitInfo(
     }
   }));
 
-  const diskFreshnessMs = readRefFreshnessMsFn(repoDir, masterSha);
+  const diskFreshnessMs = readRefFreshnessMsFn(repoDir, masterSha, defaultBranch);
   if (fetchState.fetchFailed && diskFreshnessMs !== null && fetchState.lastFetchAttemptAt !== null && diskFreshnessMs > fetchState.lastFetchAttemptAt) {
     fetchState.fetchFailed = false;
   }

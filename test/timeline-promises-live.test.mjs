@@ -1160,3 +1160,72 @@ test("idea-3724 (3): background fetch is keyed by git common dir across linked w
   assert.equal(fetchCalls, 1, "linked worktree must share fetch rate limit via git common dir");
   assert.equal(rWt.gitStatus, null, "linked worktree must see lastFetchOkAt from shared fetch state");
 });
+
+test("bug790 item 12: origin/main repo loads merge ticks and missing default ref reports git-failed instead of null", async (t) => {
+  const mainRepo = mkdtempSync(path.join(TEST_TMP_ROOT, "vs-tp-main-"));
+  t.after(() => rmSync(mainRepo, { recursive: true, force: true }));
+  git(mainRepo, ["init", "-q", "-b", "main"]);
+  git(mainRepo, ["config", "user.email", "test@example.com"]);
+  git(mainRepo, ["config", "user.name", "Test"]);
+  writeFileSync(path.join(mainRepo, "a.txt"), "base\n");
+  git(mainRepo, ["add", "a.txt"]);
+  git(mainRepo, ["commit", "-q", "-m", "base"]);
+  git(mainRepo, ["checkout", "-q", "-b", "feat"]);
+  writeFileSync(path.join(mainRepo, "b.txt"), "feat\n");
+  git(mainRepo, ["add", "b.txt"]);
+  git(mainRepo, ["commit", "-q", "-m", "feat"]);
+  git(mainRepo, ["checkout", "-q", "main"]);
+  git(mainRepo, ["merge", "-q", "--no-ff", "feat", "-m", "Merge feat\n\nPromise-Piece: demo/beta/b1"]);
+  const mainSha = git(mainRepo, ["rev-parse", "HEAD"]);
+  git(mainRepo, ["update-ref", "refs/remotes/origin/main", mainSha]);
+
+  const promises = [makePromise()];
+  const resMain = await loadPromiseGitInfo(mainRepo, promises, {
+    gitCache: createTimelinePromisesGitCache(),
+    now: () => Date.now(),
+  });
+  assert.equal(resMain.mergeTicks.get("demo/beta/b1")?.commit, mainSha, "must read merge ticks from origin/main");
+  assert.equal(resMain.gitStatus, null, "fresh origin/main ref must not warn");
+
+  // Also test a repo with origin/HEAD -> origin/main even if an older origin/master ref exists.
+  const bothRepo = mkdtempSync(path.join(TEST_TMP_ROOT, "vs-tp-both-"));
+  t.after(() => rmSync(bothRepo, { recursive: true, force: true }));
+  git(bothRepo, ["init", "-q", "-b", "main"]);
+  git(bothRepo, ["config", "user.email", "test@example.com"]);
+  git(bothRepo, ["config", "user.name", "Test"]);
+  writeFileSync(path.join(bothRepo, "a.txt"), "base\n");
+  git(bothRepo, ["add", "a.txt"]);
+  git(bothRepo, ["commit", "-q", "-m", "base"]);
+  const oldSha = git(bothRepo, ["rev-parse", "HEAD"]);
+  git(bothRepo, ["update-ref", "refs/remotes/origin/master", oldSha]);
+  git(bothRepo, ["checkout", "-q", "-b", "feat"]);
+  writeFileSync(path.join(bothRepo, "b.txt"), "feat\n");
+  git(bothRepo, ["add", "b.txt"]);
+  git(bothRepo, ["commit", "-q", "-m", "feat"]);
+  git(bothRepo, ["checkout", "-q", "main"]);
+  git(bothRepo, ["merge", "-q", "--no-ff", "feat", "-m", "Merge feat\n\nPromise-Piece: demo/beta/b1"]);
+  const headSha = git(bothRepo, ["rev-parse", "HEAD"]);
+  git(bothRepo, ["update-ref", "refs/remotes/origin/main", headSha]);
+  git(bothRepo, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+  const resBoth = await loadPromiseGitInfo(bothRepo, promises, {
+    gitCache: createTimelinePromisesGitCache(),
+    now: () => Date.now(),
+  });
+  assert.equal(resBoth.mergeTicks.get("demo/beta/b1")?.commit, headSha, "origin/HEAD -> origin/main must win over origin/master");
+
+  // Repo with neither origin/master nor origin/main must report git-failed, never null (fine).
+  const noOriginRepo = mkdtempSync(path.join(TEST_TMP_ROOT, "vs-tp-none-"));
+  t.after(() => rmSync(noOriginRepo, { recursive: true, force: true }));
+  git(noOriginRepo, ["init", "-q", "-b", "main"]);
+  git(noOriginRepo, ["config", "user.email", "test@example.com"]);
+  git(noOriginRepo, ["config", "user.name", "Test"]);
+  writeFileSync(path.join(noOriginRepo, "a.txt"), "base\n");
+  git(noOriginRepo, ["add", "a.txt"]);
+  git(noOriginRepo, ["commit", "-q", "-m", "base"]);
+  const resNone = await loadPromiseGitInfo(noOriginRepo, promises, {
+    gitCache: createTimelinePromisesGitCache(),
+    now: () => Date.now(),
+  });
+  assert.deepEqual(resNone.gitStatus, { stale: true, asOf: null, reason: "git-failed" });
+  assert.equal(resNone.mergeTicks.size, 0);
+});
