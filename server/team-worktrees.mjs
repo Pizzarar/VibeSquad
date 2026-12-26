@@ -3087,6 +3087,20 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInsta
       links.skipped.push({ rel: l.rel, why: `link-failed (${e?.code ?? "error"})` });
     }
   }
+  out.links = links;
+  // Verify: the restored tree re-captures to the archived WIP tree, and the index to the archived index tree.
+  let verified = false;
+  try {
+    const wipTree = String(git(["rev-parse", `${commit}^{tree}`], repo)).trim();
+    const indexTree = String(git(["rev-parse", `${meta.index}^{tree}`], repo)).trim();
+    const sc = scanWorktreeNoFollow(dest);
+    const plan = planWip(dest, { git, links: sc.links });
+    verified = plan.ok && plan.head === meta.head && captureWipTree(dest, plan, git) === wipTree && String(git(["write-tree"], dest)).trim() === indexTree;
+  } catch {}
+  out.verified = verified;
+  if (!verified) return fail("verify-mismatch", out); // ref kept: the archive still holds the WIP
+  // idea-2468: attach deps / start background pnpmInstall only after verification passes, so a failed restore never
+  // triggers an install and the verification scan never races node_modules writes.
   if (isPnpmRepo(dest)) {
     // idea-1801: pnpm repos need a real install, never a junction; same background install as create
     try {
@@ -3105,18 +3119,6 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInsta
   try {
     linkVenv(repo, dest, git); // idea-1090: ignored, so not archived; recreated like node_modules
   } catch {}
-  out.links = links;
-  // Verify: the restored tree re-captures to the archived WIP tree, and the index to the archived index tree.
-  let verified = false;
-  try {
-    const wipTree = String(git(["rev-parse", `${commit}^{tree}`], repo)).trim();
-    const indexTree = String(git(["rev-parse", `${meta.index}^{tree}`], repo)).trim();
-    const sc = scanWorktreeNoFollow(dest);
-    const plan = planWip(dest, { git, links: sc.links });
-    verified = plan.ok && plan.head === meta.head && captureWipTree(dest, plan, git) === wipTree && String(git(["write-tree"], dest)).trim() === indexTree;
-  } catch {}
-  out.verified = verified;
-  if (!verified) return fail("verify-mismatch", out); // ref kept: the archive still holds the WIP
   const retired = `${RESTORED_REF_PREFIX}${unit}/${now}`;
   if (tryGit(git, ["update-ref", "-m", `vs-archive restored ${unit}`, retired, commit, ""], repo) !== null) {
     tryGit(git, ["update-ref", "-d", ref, commit], repo);
