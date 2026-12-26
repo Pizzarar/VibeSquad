@@ -514,8 +514,12 @@ export function parkedByTriage(card) {
   return card.status === "parked" && !!card.parkedAt;
 }
 
+/** Plain reopen line appended when a held card is reopened (a triage merge may have bulleted it). */
+export const REOPEN_LINE_RE = /^(?:- )?Reopened \d{4}-\d\d-\d\d: /;
+
 /**
- * Clear an explicit park hold on a card and append one plain reason line.
+ * Clear an explicit park hold on a card and append one plain reason line, replacing any earlier reopen line
+ * so repeated park/reopen cycles keep only the latest one.
  * Never touches unheld, accepted, handed-off, rejected, or archived cards.
  */
 export function reopenParkedCard(card, { date, reason }) {
@@ -524,7 +528,9 @@ export function reopenParkedCard(card, { date, reason }) {
   delete card.parkUntil;
   const line = `Reopened ${date}: ${reason}`;
   const text = String(card.text || "");
-  card.text = text ? `${text}\n${line}` : line;
+  const kept = text ? text.split("\n").filter((l) => !REOPEN_LINE_RE.test(l)) : [];
+  kept.push(line);
+  card.text = kept.join("\n");
   return true;
 }
 

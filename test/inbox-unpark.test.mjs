@@ -210,3 +210,77 @@ test("F1 weekly pass: skips young holds, future parkUntil, and closed cards; wat
     ["idea-6", "idea-7"],
   );
 });
+
+test("F1 weekly pass: deleted, damaged, or stale state.json after inbox write never releases a second batch in the same week", async (t) => {
+  const home = mkHome(t);
+  const cards = [];
+  for (let i = 1; i <= 12; i++) {
+    cards.push(heldCard(i, { ageDays: 20 + i }));
+  }
+  writeCards(home, cards);
+  const stateFile = unparkStatePath(home);
+
+  const metrics = [];
+  const r1 = await runWeeklyUnparkPass({ home, nowMs: MON_W52, logMetric: (m) => metrics.push(m) });
+  assert.equal(r1.releasedIds.length, UNPARK_PER_LANE_CAP);
+  assert.equal(metrics.length, 1);
+  for (const id of r1.releasedIds) {
+    assert.equal(readInboxCards(home).find((c) => c.id === id).unparkedWeek, r1.weekKey);
+  }
+
+  // 1) Deleted state.json in the same week releases zero extra cards and restores state.json.
+  fs.unlinkSync(stateFile);
+  const rDeleted = await runWeeklyUnparkPass({ home, nowMs: MON_W52 + 3_600_000, logMetric: (m) => metrics.push(m) });
+  assert.equal(rDeleted.alreadyRan, true);
+  assert.deepEqual(rDeleted.releasedIds, []);
+  assert.equal(readInboxCards(home).filter((c) => !c.parkedAt).length, UNPARK_PER_LANE_CAP);
+  const restored = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  assert.equal(restored.weekKey, r1.weekKey);
+  assert.deepEqual(restored.releasedIds.sort(), [...r1.releasedIds].sort());
+
+  // 2) Damaged (unparseable) state.json in the same week releases zero extra cards and repairs state.json.
+  fs.writeFileSync(stateFile, "{not valid json");
+  const rDamaged = await runWeeklyUnparkPass({ home, nowMs: MON_W52 + 7_200_000, logMetric: (m) => metrics.push(m) });
+  assert.equal(rDamaged.alreadyRan, true);
+  assert.deepEqual(rDamaged.releasedIds, []);
+  assert.equal(readInboxCards(home).filter((c) => !c.parkedAt).length, UNPARK_PER_LANE_CAP);
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).weekKey, r1.weekKey);
+
+  // 3) Crash between inbox write and state.json write (stale prior week in state.json), even after a released
+  //    card bounces and its "Reopened ... weekly review" line is replaced by another reopen reason.
+  fs.writeFileSync(stateFile, JSON.stringify({ lastRunAt: MON_W52 - 7 * DAY_MS, weekKey: "2026-W51", releasedIds: [], releasedByLane: {} }));
+  const modified = readInboxCards(home);
+  const bounced = modified.find((c) => c.id === r1.releasedIds[0]);
+  bounced.text = `${bounced.text.split("\n")[0]}\nReopened 2026-12-22: seen again by usage review (usage-review:opus).`;
+  writeCards(home, modified);
+  const rCrash = await runWeeklyUnparkPass({ home, nowMs: MON_W52 + 10_800_000, logMetric: (m) => metrics.push(m) });
+  assert.equal(rCrash.alreadyRan, true);
+  assert.deepEqual(rCrash.releasedIds, []);
+  assert.equal(readInboxCards(home).filter((c) => !c.parkedAt).length, UNPARK_PER_LANE_CAP);
+  assert.equal(metrics.length, 1, "no duplicate summary metric for skipped reruns");
+
+  // 4) Next ISO week releases the next batch normally.
+  const rNext = await runWeeklyUnparkPass({ home, nowMs: MON_W53, logMetric: (m) => metrics.push(m) });
+  assert.equal(rNext.releasedIds.length, UNPARK_PER_LANE_CAP);
+  assert.equal(readInboxCards(home).filter((c) => !c.parkedAt).length, UNPARK_PER_LANE_CAP * 2);
+});
+
+test("F1 weekly pass: failed inbox write does not mark the week done or skip the pass forever", async (t) => {
+  const home = mkHome(t);
+  const inboxFile = path.join(home, "inbox.json");
+  const cards = [];
+  for (let i = 1; i <= 5; i++) cards.push(heldCard(i, { ageDays: 20 + i }));
+  writeCards(home, cards);
+  const goodInbox = fs.readFileSync(inboxFile, "utf8");
+
+  // Corrupt inbox.json so updateInboxCards throws before committing.
+  fs.writeFileSync(inboxFile, "{broken");
+  await assert.rejects(() => runWeeklyUnparkPass({ home, nowMs: MON_W52 }));
+  assert.equal(fs.existsSync(unparkStatePath(home)), false, "state.json must not advance when inbox write failed");
+
+  // Once inbox.json is healthy again, the same week's pass runs and releases its capped batch.
+  fs.writeFileSync(inboxFile, goodInbox);
+  const r = await runWeeklyUnparkPass({ home, nowMs: MON_W52 + 3_600_000 });
+  assert.equal(r.releasedIds.length, UNPARK_PER_LANE_CAP);
+  assert.equal(readInboxCards(home).filter((c) => !c.parkedAt).length, UNPARK_PER_LANE_CAP);
+});

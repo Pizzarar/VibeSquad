@@ -39,7 +39,7 @@ import { resolveTeamsFilePath } from "./teams-file.mjs";
 import { normalizeStakes, STAKES_VALUES } from "./stakes-ladder.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { readEarnedTrust } from "./earned-trust.mjs";
-import { addInboxCardsAsync, parkedByTriage, readInboxCards, reopenParkedCard, significantTokenOverlap, updateInboxCards } from "./inbox.mjs";
+import { addInboxCardsAsync, parkedByTriage, parkUntilMs, readInboxCards, REOPEN_LINE_RE, reopenParkedCard, significantTokenOverlap, updateInboxCards } from "./inbox.mjs";
 import { BUG_LANE_FALLBACK_IDS } from "./lane-pure.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { MISSING, parsePackedRefs, safeRefName } from "./git-refs-fs.mjs";
@@ -4921,8 +4921,6 @@ const isNearDuplicate = ({ shared, jaccard }) => shared >= 3 && jaccard >= 0.5;
 const isSameFinding = ({ shared, jaccard }) => shared >= 7 && jaccard >= 0.27;
 /** A line recordReviewRepeat appended to a card (a triage merge may have bulleted it). */
 const REVIEW_RESEEN_LINE_RE = /^(?:- )?\+ re-seen by usage review \d{4}-\d\d-\d\d \([^)]*\): /;
-/** Plain reopen line appended when a held card is reopened by review repeat or expiry (filtered out of token matching). */
-const REVIEW_REOPEN_LINE_RE = /^(?:- )?Reopened \d{4}-\d\d-\d\d: /;
 /** A handed-off card stops blocking a refile after this long: the bug has come back. */
 const REVIEW_HANDED_OFF_BLOCK_MS = 14 * 24 * 60 * 60 * 1000;
 /** Max `+ re-seen` lines kept on one card; past it only the summaryNote count moves. */
@@ -4938,7 +4936,7 @@ const handedOffExpired = (c, nowMs) => {
  * re-seen / reopen lines are left out, so a card never drifts toward the findings folded into it.
  */
 const cardTexts = (c) => {
-  const lines = String(c.text || "").split("\n").filter((l) => !REVIEW_RESEEN_LINE_RE.test(l) && !REVIEW_REOPEN_LINE_RE.test(l));
+  const lines = String(c.text || "").split("\n").filter((l) => !REVIEW_RESEEN_LINE_RE.test(l) && !REOPEN_LINE_RE.test(l));
   return [`${c.title || ""} ${lines.join(" ")}`.trim(), ...lines].filter(Boolean);
 };
 const matchesAny = (bullet, texts, rule) => texts.some((t) => rule(significantTokenOverlap(bullet, t)));
@@ -4966,10 +4964,11 @@ export const REVIEW_RESEEN_RE = /\n?re-seen by usage review x(\d+), last [^\n]*/
 /**
  * Keep the repeated bullet's wording on the matched card (text, so the owning lane sees it), count the sighting and
  * emit the `usage-review-dedupe` metric (best-effort). A sighting is one per card per UTC day, whatever the source: a same-day rerun adds
- * nothing. A held card (status "parked" with parkedAt) re-seen on a later UTC day than it was parked is reopened
- * atomically under the inbox lock (parkedAt cleared, one plain reason line appended); same-day repeats stay held, and
- * rejected/archived/handed-off cards never reopen. `sameRun` = this run already filed or counted the card, so only a
- * differently worded bullet is appended.
+ * nothing. A held card (status "parked" with parkedAt) without a future parkUntil re-seen on a later UTC day than it
+ * was parked is reopened atomically under the inbox lock (parkedAt cleared, one plain reason line appended); same-day
+ * repeats and cards with a future parkUntil stay held (still counting the sighting), and rejected/archived/handed-off
+ * cards never reopen. `sameRun` = this run already filed or counted the card, so only a differently worded bullet is
+ * appended.
  */
 async function recordReviewRepeat(card, { bullet, source, dir, nowMs, sameRun }) {
   try {
@@ -4990,7 +4989,7 @@ async function recordReviewRepeat(card, { bullet, source, dir, nowMs, sameRun })
       const text = String(current.text || "");
       const note = String(current.summaryNote || "");
       const lines = text.split("\n");
-      const known = lines.filter((l) => !REVIEW_REOPEN_LINE_RE.test(l)).map((l) => l.replace(REVIEW_RESEEN_LINE_RE, ""));
+      const known = lines.filter((l) => !REOPEN_LINE_RE.test(l)).map((l) => l.replace(REVIEW_RESEEN_LINE_RE, ""));
       // One sighting per card per UTC day, whatever the source: the day lives in summaryNote, not in a text line.
       const sighted = !sameRun && (note.includes(`last ${date} (`) || text.includes(`re-seen by usage review ${date} (`)
         || (String(current.source || "").startsWith("usage-review:") && String(current.createdAt).slice(0, 10) === date));
@@ -5010,7 +5009,9 @@ async function recordReviewRepeat(card, { bullet, source, dir, nowMs, sameRun })
         }
       }
       const parkedMs = parkedByTriage(current) ? Date.parse(current.parkedAt) : NaN;
-      if (Number.isFinite(parkedMs) && date > new Date(parkedMs).toISOString().slice(0, 10)) {
+      const untilMs = parkUntilMs(current.parkUntil);
+      const holdUntilFuture = Number.isFinite(untilMs) && untilMs > nowMs;
+      if (!holdUntilFuture && Number.isFinite(parkedMs) && date > new Date(parkedMs).toISOString().slice(0, 10)) {
         if (reopenParkedCard(current, { date, reason: `seen again by usage review (${source}).` })) {
           reopened = true;
           changed = true;

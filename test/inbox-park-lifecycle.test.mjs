@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { addInboxCards, readInboxCards, reopenDueParkedCards, triageInboxCards } from "../server/inbox.mjs";
+import { addInboxCards, readInboxCards, reopenDueParkedCards, reopenParkedCard, triageInboxCards } from "../server/inbox.mjs";
 import { runUsageReview } from "../server/providers-catalog.mjs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -244,4 +244,80 @@ test("F8 CLI: vs inbox add --owner-principle and triage --park --until enforce t
   const c = readInboxCards(home)[0];
   assert.ok(c.parkedAt);
   assert.equal(c.parkUntil, future);
+});
+
+test("F1: held card with future parkUntil stays parked and keeps its date when usage review re-sees it, while counting the repeat", async (t) => {
+  const home = mkHome(t);
+  const futureUntil = "2027-01-15";
+  const parkedAt = "2026-12-23T18:00:00.000Z";
+  const id = seedCard(home, BUG_A, {
+    status: "parked",
+    parkedAt,
+    parkUntil: futureUntil,
+    ownerPrinciple: true,
+    createdAt: "2026-12-23T10:00:00.000Z",
+  });
+  const dueUntil = "2026-12-25";
+  const dueId = seedCard(home, "[engine-bug] retry queue stalls after disconnect -> runner/queue.mjs -> reconnect drops job -> 3/8 errors", {
+    status: "parked",
+    parkedAt,
+    parkUntil: dueUntil,
+    createdAt: "2026-12-23T10:00:00.000Z",
+  });
+
+  await reviewOnce(home, [
+    BUG_B,
+    "[engine-bug] retry queue stalls after disconnect -> runner/queue.mjs -> reconnect drops job -> 5/8 errors",
+  ], BASE_MS);
+
+  const cards = readInboxCards(home);
+  const futureCard = cards.find((c) => c.id === id);
+  assert.equal(futureCard.status, "parked");
+  assert.equal(futureCard.parkedAt, parkedAt, "future parkUntil must keep parkedAt");
+  assert.equal(futureCard.parkUntil, futureUntil, "future parkUntil must not be deleted");
+  assert.doesNotMatch(futureCard.text, /^Reopened /m);
+  assert.match(futureCard.summaryNote, /re-seen by usage review x1, last 2026-12-26/);
+
+  const dueCard = cards.find((c) => c.id === dueId);
+  assert.equal(dueCard.parkedAt, undefined, "past/due parkUntil should still reopen");
+  assert.equal(dueCard.parkUntil, undefined);
+  assert.match(dueCard.text, /^Reopened 2026-12-26: seen again by usage review/m);
+});
+
+test("F1: repeated park/reopen cycles keep only the latest Reopened line per card", (t) => {
+  const card = {
+    id: "idea-1",
+    status: "parked",
+    parkedAt: "2026-12-01T00:00:00.000Z",
+    text: [
+      "Original bug summary",
+      "Reopened 2026-12-02: weekly review of old held cards (held 20d).",
+      "- Reopened 2026-12-05: park date 2026-12-05 reached.",
+      "+ re-seen by usage review 2026-12-08 (usage-review:opus): extra detail",
+    ].join("\n"),
+  };
+  assert.equal(reopenParkedCard(card, { date: "2026-12-10", reason: "seen again by usage review (usage-review:opus)." }), true);
+  assert.equal(card.text, [
+    "Original bug summary",
+    "+ re-seen by usage review 2026-12-08 (usage-review:opus): extra detail",
+    "Reopened 2026-12-10: seen again by usage review (usage-review:opus).",
+  ].join("\n"));
+
+  // Second bounce keeps only the newest line.
+  card.parkedAt = "2026-12-12T00:00:00.000Z";
+  assert.equal(reopenParkedCard(card, { date: "2026-12-26", reason: "weekly review of old held cards (held 14d)." }), true);
+  const reopenLines = card.text.split("\n").filter((l) => /^(?:- )?Reopened \d{4}-\d\d-\d\d: /.test(l));
+  assert.deepEqual(reopenLines, ["Reopened 2026-12-26: weekly review of old held cards (held 14d)."]);
+
+  // Edge case: card with empty text or only a prior Reopened line produces no leading newline.
+  const emptyCard = { id: "idea-2", status: "parked", parkedAt: "2026-12-01T00:00:00.000Z", text: "" };
+  assert.equal(reopenParkedCard(emptyCard, { date: "2026-12-26", reason: "first reopen." }), true);
+  assert.equal(emptyCard.text, "Reopened 2026-12-26: first reopen.");
+
+  const onlyReopen = { id: "idea-3", status: "parked", parkedAt: "2026-12-01T00:00:00.000Z", text: "Reopened 2026-12-01: old." };
+  assert.equal(reopenParkedCard(onlyReopen, { date: "2026-12-26", reason: "latest." }), true);
+  assert.equal(onlyReopen.text, "Reopened 2026-12-26: latest.");
+
+  // Unused import guard check isn't needed; confirm helper is exercised.
+  assert.ok(t);
 });

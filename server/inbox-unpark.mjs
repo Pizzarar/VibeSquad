@@ -94,8 +94,19 @@ export async function runWeeklyUnparkPass({
 
     const releasedIds = [];
     const releasedByLane = {};
+    const existingIds = [];
+    const existingByLane = {};
 
     await updateInboxCards(dir, (cards) => {
+      // Check the cards themselves under the inbox lock so a crash between the inbox write and state.json write,
+      // or a damaged/deleted state.json, cannot release a second batch in the same week.
+      for (const card of cards) {
+        if (card?.unparkedWeek !== weekKey) continue;
+        existingIds.push(card.id);
+        (existingByLane[laneKeyOf(card)] ??= []).push(card.id);
+      }
+      if (existingIds.length > 0) return;
+
       const byLane = new Map();
       for (const card of cards) {
         if (!parkedByTriage(card)) continue;
@@ -131,11 +142,22 @@ export async function runWeeklyUnparkPass({
           ? `weekly review of old held cards (held ${ageDays}d, seen ${item.repeats}x).`
           : `weekly review of old held cards (held ${ageDays}d).`;
         if (!reopenParkedCard(item.card, { date, reason })) continue;
+        item.card.unparkedWeek = weekKey;
         item.card.updatedAt = nowIso;
         releasedIds.push(item.card.id);
         (releasedByLane[item.laneKey] ??= []).push(item.card.id);
       }
     });
+
+    if (existingIds.length > 0) {
+      writeFileAtomic(stateFile, JSON.stringify({
+        lastRunAt: nowMs,
+        weekKey,
+        releasedIds: existingIds,
+        releasedByLane: existingByLane,
+      }, null, 2));
+      return { alreadyRan: true, weekKey, releasedIds: [], releasedByLane: {} };
+    }
 
     writeFileAtomic(stateFile, JSON.stringify({ lastRunAt: nowMs, weekKey, releasedIds, releasedByLane }, null, 2));
     if (logMetric && releasedIds.length > 0) {
