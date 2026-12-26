@@ -127,3 +127,48 @@ test("idea-3254: finishLeadSuccessor reuses the plan predicate for late joiners 
   assert.deepEqual(S.messages.map(([id]) => id), ["w-initial", "w-late-ok"]);
   assert.match(S.logs[0][1].text, /2 worker\(s\) re-parented/);
 });
+
+test("finishLeadSuccessor handles late workers when lead's team/lane is unregistered in TEAMS", async () => {
+  S.updates = [];
+  S.messages = [];
+  S.logs = [];
+  const leadAgent = {
+    id: "lead-dyn",
+    title: "lead-dyn",
+    status: "idle",
+    provider: "claude",
+    cwd: "/w",
+    labels: { team: "sq", lane: "lane-dyn", role: "lead", ord: "1" },
+  };
+  const leadMember = { kind: "lead", laneId: "lane-dyn", agent: leadAgent };
+  const initialWorker = { kind: "worker", laneId: "lane-dyn", agent: { id: "w-dyn-init", status: "idle", labels: { "vs.parent": "lead-dyn" } } };
+  const view = {
+    team: { id: "sq", name: "sq", lanes: [{ id: "lane-dyn", name: "Dyn" }] },
+    lanes: [{ lane: { id: "lane-dyn", name: "Dyn" } }],
+    members: [leadMember, initialWorker],
+  };
+  const plan = M.leadSuccessorPlan(view, leadMember, "claude");
+  assert.deepEqual(plan.workers.map((w) => w.agent.id), ["w-dyn-init"]);
+
+  S.agents = new Map([
+    [leadAgent.id, leadAgent],
+    ["w-dyn-late-parent-only", { id: "w-dyn-late-parent-only", status: "running", labels: { "vs.parent": "lead-dyn" } }],
+    ["w-dyn-late-same-lane", { id: "w-dyn-late-same-lane", status: "running", cwd: "/w", labels: { team: "sq", lane: "lane-dyn", "vs.parent": "lead-dyn" } }],
+    ["w-dyn-late-other-lane", { id: "w-dyn-late-other-lane", status: "running", cwd: "/w", labels: { team: "sq", lane: "other-dyn", "vs.parent": "lead-dyn" } }],
+    ["w-dyn-late-other-team", { id: "w-dyn-late-other-team", status: "running", labels: { team: "other-sq", "vs.parent": "lead-dyn" } }],
+    ["w-dyn-late-orphan", { id: "w-dyn-late-orphan", status: "running", labels: { orphan: "1", "vs.parent": "lead-dyn" } }],
+    ["b-dyn-late-buddy", { id: "b-dyn-late-buddy", status: "running", labels: { role: "brainstorm", "vs.parent": "lead-dyn" } }],
+  ]);
+
+  await M.finishLeadSuccessor({
+    plan,
+    lead: leadMember,
+    title: "Lead ord2",
+    packet: { exists: true, path: "p.md" },
+    successorId: "lead-dyn-2",
+  });
+
+  const reparentedIds = S.updates.filter(([id]) => id !== "lead-dyn").map(([id]) => id);
+  assert.deepEqual(reparentedIds, ["w-dyn-init", "w-dyn-late-parent-only", "w-dyn-late-same-lane"]);
+  assert.match(S.logs[0][1].text, /3 worker\(s\) re-parented/);
+});
