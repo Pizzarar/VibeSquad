@@ -1879,6 +1879,27 @@ export function createDeviceDeployManager({
     return jobs.filter((j) => j.rec && !j.reserving).map((j) => ({ jobId: j.rec.jobId, deviceId: j.rec.deviceId, phase: j.rec.phase }));
   }
 
+  /**
+   * Acquire the cross-server per-device occupancy lock for stopping a practice phone.
+   * Reuses the same `device-<deviceKey>.lock` file and stale-reap rules as deploy.
+   */
+  function acquireDeviceStopLock(deviceId, host) {
+    const deviceKey = resolveDeviceKey(deviceId, host);
+    if (!deviceKey) {
+      throw new DeployError("DEVICE_KEY_UNAVAILABLE", "cannot compute a stable device key for deploy locking", { status: 503 });
+    }
+    const existingByKey = activeByDeviceKey.get(deviceKey);
+    if (existingByKey) {
+      throw new DeployError("DEPLOY_BUSY", "a deploy is already running for this device", {
+        status: 409,
+        otherServer: false,
+        job: existingByKey.rec ? publicView(existingByKey.rec, { busy: true, deviceId }) : null,
+      });
+    }
+    const jobId = `practice-stop-${randomBytes(6).toString("hex")}`;
+    return acquireDeviceSlotLock(deviceKey, jobId, deviceId);
+  }
+
   /** Wait for an active deploy on deviceId to settle (test helper). */
   async function waitForDeploy(deviceId) {
     const live = activeByDevice.get(deviceId);
@@ -1895,6 +1916,7 @@ export function createDeviceDeployManager({
     cancelDeploy,
     rememberDeviceKey,
     readBusyJobFromLock,
+    acquireDeviceStopLock,
     reconcileOnStart,
     closeAll,
     listCachedApks,

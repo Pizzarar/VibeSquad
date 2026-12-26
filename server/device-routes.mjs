@@ -113,6 +113,8 @@ function plainPracticeError(code, action, { hasOwned = false, unregistered = fal
       return "The practice phone couldn't be confirmed stopped yet. Press Stop to try again.";
     case "DEPLOY_BUSY":
       return "A branch build is running on this practice phone. Wait for it to finish or cancel it before stopping.";
+    case "PEER_BUSY":
+      return "Another VibeSquad server is using this practice phone right now. Wait for it to finish, then press Stop again.";
     case "NOT_OURS":
       return "This server didn't start that phone, so it won't stop it.";
     case "NOT_EMULATOR":
@@ -460,6 +462,7 @@ export function createDeviceRoutes({
         practice.ownedId = id;
         practice.ownedHost = targetHost;
         practice.ownedUnregistered = false;
+        deploy.rememberDeviceKey?.(id, targetHost);
         practice.state = "running";
         practice.startedAt = null;
         practice.error = null;
@@ -643,8 +646,13 @@ export function createDeviceRoutes({
     const checkDeployBusy = () => {
       if (onShutdown || targetUnregistered) return null;
       let deployBusy = false;
+      let deployOtherServer = false;
       let deployCheckFailed = false;
-      try { deployBusy = Boolean(deploy.getDeployStatus?.(targetId, { host: targetHost })?.busy); }
+      try {
+        const st = deploy.getDeployStatus?.(targetId, { host: targetHost });
+        deployBusy = Boolean(st?.busy);
+        deployOtherServer = Boolean(st?.otherServer);
+      }
       catch (e) {
         deployCheckFailed = true;
         console.warn(`[device-routes] getDeployStatus failed for ${targetId}: ${String(e?.message ?? e)}`);
@@ -658,7 +666,13 @@ export function createDeviceRoutes({
         };
       }
       if (deployBusy) {
-        return { status: 409, ok: false, code: "DEPLOY_BUSY", error: plainPracticeError("DEPLOY_BUSY", "stop") };
+        return {
+          status: 409,
+          ok: false,
+          code: "DEPLOY_BUSY",
+          error: plainPracticeError(deployOtherServer ? "PEER_BUSY" : "DEPLOY_BUSY", "stop"),
+          ...(deployOtherServer ? { otherServer: true } : {}),
+        };
       }
       return null;
     };
@@ -682,6 +696,26 @@ export function createDeviceRoutes({
     if (initialBusy) {
       restorePrev();
       return initialBusy;
+    }
+    let releaseStopLock = null;
+    if (!targetUnregistered && typeof deploy.acquireDeviceStopLock === "function") {
+      try {
+        releaseStopLock = deploy.acquireDeviceStopLock(targetId, targetHost);
+      } catch (e) {
+        const isBusy = e?.code === "DEPLOY_BUSY";
+        const isPeer = Boolean(isBusy && e?.otherServer);
+        if (onShutdown && isBusy && !isPeer) {
+          // Local deploy is already being aborted in parallel by closeAll().
+        } else {
+          restorePrev();
+          const msg = isPeer
+            ? plainPracticeError("PEER_BUSY", "stop")
+            : isBusy
+              ? plainPracticeError("DEPLOY_BUSY", "stop")
+              : "Couldn't check if another VibeSquad server is using this phone, so Stop paused for safety. Wait a moment and press Stop again.";
+          return { status: 409, ok: false, code: "DEPLOY_BUSY", error: msg, ...(isPeer ? { otherServer: true } : {}) };
+        }
+      }
     }
     const p = (async () => {
       try {
@@ -776,6 +810,10 @@ export function createDeviceRoutes({
         practice.error = plainPracticeError(code, "stop", { hasOwned: true, unregistered: targetUnregistered });
         return { status: 503, ok: false, code, error: practice.error };
       } finally {
+        if (releaseStopLock) {
+          try { releaseStopLock(); } catch {}
+          releaseStopLock = null;
+        }
         if (practice.stopPromise === p) practice.stopPromise = null;
       }
     })();
@@ -827,7 +865,7 @@ export function createDeviceRoutes({
     }
     const r = await executePracticeStop({ onShutdown: false });
     if (r.ok) return sendJson(res, r.status, { ok: true, ...practiceStatus() });
-    return sendJson(res, r.status, { error: r.error, code: r.code, ...practiceStatus() });
+    return sendJson(res, r.status, { ...practiceStatus(), error: r.error, code: r.code, ...(r.otherServer ? { otherServer: true } : {}) });
   }
 
   async function mintSession(res, id, principal) {
@@ -1344,12 +1382,14 @@ export function createDeviceRoutes({
               if (!pending.length) break;
               const remBefore = remaining();
               if (remBefore <= 0) {
-                recordResult(key, Object.assign(new Error("practice phone cleanup still running at shutdown timeout; host.shutdown() skipped"), { code: "SHUTDOWN_UNCONFIRMED" }));
+                // Intentionally skip host.shutdown() while cleanup is still running so we don't kill adb beneath it;
+                // the remote adb server may stay up until cleaned up manually or on the next start.
+                recordResult(key, Object.assign(new Error("practice phone cleanup still running at shutdown timeout; host.shutdown() skipped so in-flight cleanup is not disrupted (remote adb server may stay up)"), { code: "SHUTDOWN_UNCONFIRMED" }));
                 return;
               }
               const pw = await waitBounded(Promise.allSettled(pending), Math.max(1, remBefore));
               if (pw.timedOut) {
-                recordResult(key, Object.assign(new Error("practice phone cleanup still running at shutdown timeout; host.shutdown() skipped"), { code: "SHUTDOWN_UNCONFIRMED" }));
+                recordResult(key, Object.assign(new Error("practice phone cleanup still running at shutdown timeout; host.shutdown() skipped so in-flight cleanup is not disrupted (remote adb server may stay up)"), { code: "SHUTDOWN_UNCONFIRMED" }));
                 return;
               }
               if (practiceWait.timedOut && !practice.bootPromise && !practice.stopPromise) break;

@@ -2,7 +2,8 @@
 // Fake host only: never touches mediapp, adb, or a real emulator.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -10,6 +11,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { createFakeDeviceHost } from "../server/device-fake.mjs";
 import { DEVICE_PREFIX, WS_PROTOCOL, createDeviceRoutes, defaultAuth } from "../server/device-routes.mjs";
+import { createDeviceDeployManager, deployStateDir } from "../server/device-deploy.mjs";
+import { processStart } from "../server/file-lock.mjs";
 import { normalizeRelayTarget } from "../server/relay-tunnel.mjs";
 import { ClientFrameParser, encodeClientFrame } from "../server/device-ws.mjs";
 import {
@@ -1309,4 +1312,160 @@ test("practice/cancel aborts an in-flight start cleanly and enforces state/body 
   assert.equal(retryStop.body.state, "idle");
   const closed = await r3.closeAll();
   assert.equal(closed.every((x) => x.ok), true);
+});
+
+async function spawnPeerSleeper() {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "ignore" });
+  await new Promise((resolve, reject) => {
+    child.once("spawn", resolve);
+    child.once("error", reject);
+  });
+  return child;
+}
+
+test("practice/stop shares cross-server phone lock: refuses live peer, keeps stream, releases on error, reaps dead lock, guards shutdown (idea-3725)", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "vs-practice-lock-"));
+  const peer = await spawnPeerSleeper();
+  t.after(() => {
+    try { peer.kill("SIGKILL"); } catch {}
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const projectName = "VibeSquad";
+  const host = createFakeDeviceHost({ devices: [] });
+  const deploy = createDeviceDeployManager({ home, project: projectName, repoRoot: process.cwd() });
+  const { port, routes } = await start({
+    host,
+    routes: { deployManager: deploy, deployOpts: { home, project: projectName } },
+  });
+
+  // Start the practice phone so this server owns it.
+  assert.equal((await http(port, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {})).status, 202);
+  let practice;
+  await until(async () => {
+    practice = (await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL)).body;
+    return practice.state === "running" && Boolean(practice.deviceId);
+  });
+  const ownedId = practice.deviceId;
+  const deviceKey = host.deviceKey(ownedId, { home });
+  assert.ok(deviceKey, "expected fake host to compute stable deviceKey");
+  const lockDir = deployStateDir(projectName, home);
+  mkdirSync(lockDir, { recursive: true });
+  const lockFile = join(lockDir, `device-${deviceKey}.lock`);
+
+  // Attach a fake session so we verify a refused Stop never ends the viewer's stream.
+  let sessionEnded = 0;
+  routes.sessions.set(ownedId, {
+    id: ownedId,
+    end: async () => { sessionEnded++; return { ok: true }; },
+  });
+
+  // 1. Live peer holds the lock -> Stop refuses with 409, does not call stopEmulator, does not end stream, leaves lock intact.
+  const peerStart = processStart(peer.pid);
+  const peerLockBody = JSON.stringify({
+    pid: peer.pid,
+    startedAt: new Date().toISOString(),
+    token: "peer-token-1234",
+    processStart: peerStart,
+    jobId: "peer-job-1",
+    deviceKey,
+  });
+  writeFileSync(lockFile, peerLockBody);
+  let stopInvoked = 0;
+  const origStop = host.stopEmulator.bind(host);
+  host.stopEmulator = async (...args) => {
+    stopInvoked++;
+    return origStop(...args);
+  };
+
+  const refusedPeer = await http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  assert.equal(refusedPeer.status, 409);
+  assert.equal(refusedPeer.body.code, "DEPLOY_BUSY");
+  assert.equal(refusedPeer.body.otherServer, true);
+  assert.match(refusedPeer.body.error, /Another VibeSquad server/i);
+  assert.equal(stopInvoked, 0, "Stop must not kill a phone held by a live peer");
+  assert.equal(sessionEnded, 0, "Stop refused by peer lock must not end active stream");
+  assert.equal(existsSync(lockFile), true, "peer lock file must remain untouched");
+  assert.equal(readFileSync(lockFile, "utf8"), peerLockBody);
+  assert.equal((await http(port, "GET", `${DEVICE_PREFIX}practice`, LOCAL)).body.state, "running");
+
+  // 1b. Server shutdown must NOT kill a phone held by a live peer.
+  const closeRes = await routes.closeAll();
+  assert.equal(stopInvoked, 0, "closeAll must not kill a phone held by a live peer");
+  assert.equal(closeRes.some((x) => x.ok === false && x.error?.code === "DEPLOY_BUSY"), true);
+  assert.equal(existsSync(lockFile), true, "peer lock file must remain intact after shutdown");
+
+  // 2. Crashed holder (dead PID) does not block Stop for good.
+  peer.kill("SIGKILL");
+  await new Promise((r) => peer.once("exit", r));
+  // Keep a lock owned by the now-dead PID (stale).
+  writeFileSync(lockFile, JSON.stringify({
+    pid: peer.pid,
+    startedAt: new Date(Date.now() - 60_000).toISOString(),
+    token: "dead-token-1234",
+    processStart: peerStart,
+    jobId: "dead-job-1",
+    deviceKey,
+  }));
+
+  // 3. Stop error releases the lock so a retry or peer deploy can proceed.
+  let enteredStop;
+  let releaseStop;
+  const enteredStopP = new Promise((r) => { enteredStop = r; });
+  const releaseStopP = new Promise((r) => { releaseStop = r; });
+  let failNextStop = true;
+  host.stopEmulator = async (...args) => {
+    stopInvoked++;
+    enteredStop();
+    await releaseStopP;
+    if (failNextStop) {
+      failNextStop = false;
+      throw Object.assign(new Error("boom"), { code: "EMU_STOP_FAILED" });
+    }
+    return origStop(...args);
+  };
+
+  const failingStopP = http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  await enteredStopP;
+  // While Stop is in flight, the cross-server lock file MUST be held by this server.
+  assert.equal(existsSync(lockFile), true, "Stop must hold the cross-server lock while stopping");
+  const heldLock = JSON.parse(readFileSync(lockFile, "utf8"));
+  assert.equal(heldLock.pid, process.pid);
+  assert.equal(heldLock.deviceKey, deviceKey);
+  assert.match(heldLock.jobId, /^practice-stop-/);
+  assert.throws(
+    () => deploy.acquireDeviceStopLock(ownedId, host),
+    (err) => err?.code === "DEPLOY_BUSY" && err?.status === 409,
+    "concurrent lock acquire must be refused while Stop holds the phone lock",
+  );
+  // Real second process (different PID) must see the lock as held by a live peer server.
+  const peerProbe = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [
+      "--input-type=module",
+      "-e",
+      `import { createDeviceDeployManager } from "./server/device-deploy.mjs";
+       const mgr = createDeviceDeployManager({ home: ${JSON.stringify(home)}, project: ${JSON.stringify(projectName)}, repoRoot: process.cwd() });
+       try {
+         mgr.acquireDeviceStopLock(${JSON.stringify(ownedId)}, { deviceKey: () => ${JSON.stringify(deviceKey)} });
+         console.log("ACQUIRED");
+       } catch (e) {
+         console.log(JSON.stringify({ code: e?.code, status: e?.status, otherServer: e?.otherServer }));
+       }`,
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.once("close", () => resolve(out.trim()));
+  });
+  assert.deepEqual(JSON.parse(peerProbe), { code: "DEPLOY_BUSY", status: 409, otherServer: true });
+  releaseStop();
+  const failingStop = await failingStopP;
+  assert.equal(failingStop.status, 503);
+  assert.equal(existsSync(lockFile), false, "Stop MUST release the phone lock even when stopEmulator throws");
+
+  // 4. Retry Stop succeeds and leaves no lock behind.
+  const okStop = await http(port, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+  assert.equal(okStop.status, 200);
+  assert.equal(okStop.body.state, "idle");
+  assert.equal(existsSync(lockFile), false, "lock file must be removed after Stop succeeds");
+  assert.ok(stopInvoked >= 2);
 });
