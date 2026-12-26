@@ -398,7 +398,7 @@ test("hydrateOneChatAck clears waitReason, waitNext, and supersededBy when omitt
 test("lane-scoped commitment change signal fires on idle ledger hold and scopes runnerBridge listeners (M1, L1)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vs-cmt-signal-"));
   const events = [];
-  const offLedger = onCommitmentChange((ev) => events.push(ev));
+  const offLedger = onCommitmentChange((ev) => events.push(ev), { rootDir: dir });
 
   let deskHits = 0;
   let otherHits = 0;

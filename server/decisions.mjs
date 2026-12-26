@@ -484,7 +484,7 @@ function pruneMapNotInSet(map, keepIds, keyToId, targetSize) {
   }
 }
 
-function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }) {
+function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }, closeCtx = null) {
   const ownerClosedIds = new Set();
   for (const v of state.youRefs.values()) {
     if (isConfirmedOwnerYou(v.agent, ownerCtx)) ownerClosedIds.add(v.refId);
@@ -495,16 +495,39 @@ function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }) 
     const lk = v.lane.toLowerCase();
     ownerLaneTs.set(lk, Math.max(ownerLaneTs.get(lk) ?? -Infinity, v.tsMs));
   }
+  const closersById = new Map();
+  if (closeCtx) {
+    for (const c of state.closes.values()) {
+      let list = closersById.get(c.closeId);
+      if (!list) {
+        list = [];
+        closersById.set(c.closeId, list);
+      }
+      list.push(c);
+    }
+  }
   const restartDoneTs = state.restartDone && isSuccessfulRestartDoneEntry({ type: "metric", agent: state.restartDone.agent, text: state.restartDone.text }, ownerCtx)
     ? state.restartDone.tsMs
     : -Infinity;
   for (const [id, item] of state.needsYou) {
     const lk = item.entry.lane.toLowerCase();
-    const sc = state.closes.get(`${item.entry.agent}\u0000${id}`);
+    let agentClosed = false;
+    if (closeCtx) {
+      const list = closersById.get(id);
+      if (list) {
+        const owner = closeCtx.owners?.[id];
+        const askerId = owner?.askerId && sameText(owner.lane, item.entry.lane) ? owner.askerId : item.entry.agent;
+        const closeItem = { ...item.entry, id, squad: closeCtx.squad, ts: item.tsMs, askerId };
+        agentClosed = list.some((c) => !(c.tsMs < item.tsMs) && mayCloseItem(c.agent, closeItem, closeCtx));
+      }
+    } else {
+      const sc = state.closes.get(`${item.entry.agent}\u0000${id}`);
+      agentClosed = Boolean(sc && !(sc.tsMs < item.tsMs) && !isButtonOnlyDecision(item.entry));
+    }
     const closed =
       ownerClosedIds.has(id) ||
       (ownerLaneTs.get(lk) ?? -Infinity) > item.tsMs ||
-      Boolean(sc && !(sc.tsMs < item.tsMs)) ||
+      agentClosed ||
       (REFUSED_RESTART_ASK_RE.test(norm(item.entry.text)) && restartDoneTs > item.tsMs);
     if (closed) {
       state.needsYou.delete(id);
@@ -650,7 +673,7 @@ export function createOpenAskIndex({
     console.warn(`[vibesquad] decisions: ${message}`);
   };
 
-  async function syncSquadLog(homeDir, id, file, readCap, ownerCtx) {
+  async function syncSquadLog(homeDir, id, file, readCap, ownerCtx, closeCtx = null) {
     const key = `${homeDir}\u0000${id.toLowerCase()}`;
     let prev = states.get(key);
     let fh;
@@ -799,7 +822,7 @@ export function createOpenAskIndex({
       next.lastBytesRead = bytesReadTotal;
       next.bytesBehind = isCatchingUp ? Math.max(0, st.size - next.offset) : 0;
       next.caughtUp = !isCatchingUp && !oversized;
-      if (!oversized) compactOpenAskState(next, ownerCtx, { maxStateBytes, maxRefEntries });
+      if (!oversized) compactOpenAskState(next, ownerCtx, { maxStateBytes, maxRefEntries }, closeCtx);
       const wantHeadLen = Math.min(OPEN_ASK_HEAD_BYTES, next.offset);
       if (reset || next.headLen < wantHeadLen) {
         next.headLen = wantHeadLen;
@@ -833,14 +856,14 @@ export function createOpenAskIndex({
      */
     async collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds = undefined, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName), strict = false, maxBytes: overrideMaxBytes } = {}) {
       const readCap = overrideMaxBytes ?? maxBytes;
-      const agentIds = new Set((agents ?? []).map((a) => a?.id).filter(Boolean));
+      const byId = new Map((agents ?? []).map((a) => [a?.id, a]).filter(([id]) => id));
+      const agentIds = new Set(byId.keys());
       const ownerCtx = { ownerNames, agentIds };
       const squads = [];
       for (const t of selectedTeams ?? []) {
         const id = String(t?.id ?? "");
         if (!SQUAD_ID.test(id)) continue;
         const dir = join(homeDir, "teams", id);
-        const entries = await syncSquadLog(homeDir, id, join(dir, "log.jsonl"), readCap, ownerCtx);
         let owners;
         try {
           owners = checkedOwners(JSON.parse(await readFile(join(dir, "decision-owners.json"), "utf8")));
@@ -850,6 +873,8 @@ export function createOpenAskIndex({
             console.warn(`[vibesquad] decisions: ignoring unreadable decision-owners.json for ${id}: ${e.message}`);
           }
         }
+        const closeCtx = { squad: id, byId, teams, ownerNames, owners };
+        const entries = await syncSquadLog(homeDir, id, join(dir, "log.jsonl"), readCap, ownerCtx, closeCtx);
         squads.push({ id, name: String(t.name ?? id), entries, owners });
       }
       pruneClosed(now);
@@ -1002,15 +1027,41 @@ export function validateDuplicateOf(dupOf, closes) {
   return v;
 }
 
+async function hasDuplicateOfLoop(dupOf, closingId, { teamId, homeDir = vsHome(), now = Date.now(), lookbackMs = DECISIONS_LOOKBACK_MS, maxLines = DECISIONS_MAX_LINES } = {}) {
+  const cutoff = Number.isFinite(lookbackMs) ? now - lookbackMs : -Infinity;
+  const entries = await readSquadLog(join(homeDir, "teams", teamId, "log.jsonl"), cutoff, { maxLines });
+  const edges = new Map();
+  for (const e of entries) {
+    if (e?.type !== "decision" || typeof e.duplicateOf !== "string" || !DECISION_ID_RE.test(e.duplicateOf)) continue;
+    for (const cid of closesOf(e)) {
+      if (!edges.has(cid)) edges.set(cid, new Set());
+      edges.get(cid).add(e.duplicateOf);
+    }
+  }
+  const seen = new Set([closingId]);
+  const stack = [dupOf];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (cur === closingId) return true;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    for (const nxt of edges.get(cur) ?? []) stack.push(nxt);
+  }
+  return false;
+}
+
 /**
  * Decides whether a `decision` log write by verified agent `caller` ({ id, team? }) or verified `owner` may close `closes`
  * (an id, or "last" = the caller's own newest open needs-you). The item must be open in the Squad the entry is written to
  * (`teamId`), and the caller must be its asker, a live lead / Buddy of its Squad and lane, the Squad's live Overlord, or
- * the verified owner. Returns { id, closed: true, as: "asker"|"lead"|"buddy"|"overlord"|"owner" } or { id?, closed: false, reason }.
- * Throws a 400 for a bad value / type / non-agent non-owner caller and a 503 when the agent list cannot be read (nothing is logged).
+ * the verified owner. When `dupOf` is provided, it must also exist, be open, be in the same Squad, and not form a loop
+ * with the closed card (throws 400 otherwise). Returns { id, closed: true, as: "asker"|"lead"|"buddy"|"overlord"|"owner" }
+ * or { id?, closed: false, reason }. Throws a 400 for a bad value / type / non-agent non-owner caller and a 503 when the
+ * agent list cannot be read (nothing is logged).
  */
-export async function resolveLogClose({ caller, owner = false, type, closes, teamId, backend, teams, now = Date.now(), collect = collectOpenDecisions }) {
+export async function resolveLogClose({ caller, owner = false, type, closes, dupOf = "", teamId, homeDir = vsHome(), backend, teams, now = Date.now(), collect = collectOpenDecisions }) {
   const want = validateClosesValue(closes);
+  const validDupOf = validateDuplicateOf(dupOf, closes);
   if (type !== "decision") throw closeError("closes applies to decision entries only");
   if (!caller?.id && !owner) throw closeError("closes needs an agent caller (the owner closes cards on the Decision Desk)");
   let agents;
@@ -1023,11 +1074,22 @@ export async function resolveLogClose({ caller, owner = false, type, closes, tea
     throw closeError("could not read the agent list or the logs to check the close; nothing was logged", 503);
   }
   const inSquad = (i) => sameText(i.squad, teamId);
+  const checkDupTarget = async (closingItem) => {
+    if (!validDupOf) return;
+    if (validDupOf === closingItem.id) throw closeError("duplicateOf must name a different card than closes");
+    const dupItem = items.find((i) => i.id === validDupOf);
+    if (!dupItem) throw closeError(`duplicateOf ${validDupOf} must be an existing, open decision`);
+    if (!inSquad(dupItem)) throw closeError(`duplicateOf ${validDupOf} is in another Squad`);
+    if (await hasDuplicateOfLoop(validDupOf, closingItem.id, { teamId: closingItem.squad, homeDir, now })) {
+      throw closeError(`duplicateOf ${validDupOf} would form a duplicate loop with ${closingItem.id}`);
+    }
+  };
   if (owner && !caller?.id) {
     if (want === CLOSES_LAST) throw closeError('owner withdrawal requires an explicit decision id (not "last")');
     const item = items.find((i) => i.id === want);
     if (!item) return { id: want, closed: false, reason: "unknown or already closed decision id" };
     if (!inSquad(item)) return { id: want, closed: false, reason: "that decision is in another Squad" };
+    await checkDupTarget(item);
     return { id: item.id, closed: true, as: "owner" };
   }
   let item;
@@ -1044,12 +1106,19 @@ export async function resolveLogClose({ caller, owner = false, type, closes, tea
       return { id: item.id, closed: false, reason: "button-only approval cards cannot be closed by decision log; the owner must act on the Decision Desk" };
     }
   }
-  if (item.askerId === caller.id) return { id: item.id, closed: true, as: "asker" };
-  const rec = (agents ?? []).find((a) => a?.id === caller.id);
-  const role = rec ? whoCandidate(rec, { teams, wantTeamId: item.squad, wantLane: item.lane })?.role : null;
-  if (role === "lead" || role === "brainstorm") return { id: item.id, closed: true, as: role === "lead" ? "lead" : "buddy" };
-  if (isLiveOverlordWinner(agents, teams, item.squad, caller.id)) return { id: item.id, closed: true, as: "overlord" };
-  return { id: item.id, closed: false, reason: `only its asker, or the live lead or Buddy of ${item.squad} › ${item.lane}, the Squad's Overlord, or the owner may close it` };
+  let as = null;
+  if (item.askerId === caller.id) as = "asker";
+  else {
+    const rec = (agents ?? []).find((a) => a?.id === caller.id);
+    const role = rec ? whoCandidate(rec, { teams, wantTeamId: item.squad, wantLane: item.lane })?.role : null;
+    if (role === "lead" || role === "brainstorm") as = role === "lead" ? "lead" : "buddy";
+    else if (isLiveOverlordWinner(agents, teams, item.squad, caller.id)) as = "overlord";
+  }
+  if (!as) {
+    return { id: item.id, closed: false, reason: `only its asker, or the live lead or Buddy of ${item.squad} › ${item.lane}, the Squad's Overlord, or the owner may close it` };
+  }
+  await checkDupTarget(item);
+  return { id: item.id, closed: true, as };
 }
 
 // ---- w2-chat-answer-names-card: annotate owner chat with open non-action needs-you cards ----
