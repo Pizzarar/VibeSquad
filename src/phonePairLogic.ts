@@ -413,3 +413,61 @@ export function lanCertRetryLabel(action: LanCertAction | string | null | undefi
   }
   return "Retry";
 }
+
+/** Heading for the pairing notice banner; distinguishes partial availability from total failure. */
+export function lanCertHeading({
+  lanCertAction,
+  lanCertBlocked = false,
+  hasLan = false,
+  hasMeshnet = false,
+  hasRelay = false,
+}: {
+  lanCertAction?: LanCertAction | string | null;
+  lanCertBlocked?: boolean;
+  hasLan?: boolean;
+  hasMeshnet?: boolean;
+  hasRelay?: boolean;
+}): string {
+  const action = normalizeLanCertAction(lanCertAction);
+  if (action === "ca-key-problem") {
+    return hasLan
+      ? "Phone security key damaged · Home Wi-Fi works"
+      : hasRelay
+        ? "Phone security key damaged · Relay works"
+        : "Phone security key damaged";
+  }
+  if (action === "lan-off") {
+    return hasRelay ? "Direct pairing off · Relay works" : "DIRECT PAIRING OFF";
+  }
+  if (action === "meshnet-new") {
+    return hasLan
+      ? "Meshnet needs a restart · Home Wi-Fi works"
+      : hasRelay
+        ? "Meshnet needs a restart · Relay works"
+        : "PHONE PAIRING UNAVAILABLE";
+  }
+  if (action === "meshnet-ip-changed") {
+    return hasLan
+      ? "Meshnet address changed · Home Wi-Fi works"
+      : hasRelay
+        ? "Meshnet address changed · Relay works"
+        : "PHONE PAIRING UNAVAILABLE";
+  }
+  if (action === "meshnet-uncovered") {
+    return hasLan
+      ? "Meshnet needs renewal · Home Wi-Fi works"
+      : hasRelay
+        ? "Meshnet needs renewal · Relay works"
+        : "PHONE PAIRING UNAVAILABLE";
+  }
+  if (action === "restart-listener") {
+    if (!hasMeshnet && hasLan) return "Meshnet needs a restart · Home Wi-Fi works";
+    if (!hasLan && hasMeshnet) return "Home Wi-Fi needs a restart · Meshnet works";
+    if (hasRelay) return "Direct pairing needs a restart · Relay works";
+    return "PHONE PAIRING UNAVAILABLE";
+  }
+  if (lanCertBlocked) {
+    return hasMeshnet || hasRelay ? "HOME WI-FI UNAVAILABLE" : "PHONE PAIRING UNAVAILABLE";
+  }
+  return "NO NETWORK AVAILABLE";
+}

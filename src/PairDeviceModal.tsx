@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal } from "./TeamActions";
 import { Ago } from "./ui";
-import { formatLanCertNotice, lanCertNoticeParts, lanCertRetryLabel, type DeviceRole, type LanCertAction } from "./phonePairLogic";
+import { formatLanCertNotice, lanCertHeading, lanCertNoticeParts, lanCertRetryLabel, type DeviceRole, type LanCertAction } from "./phonePairLogic";
 export { formatLanCertNotice };
 
 // E6c: same rules as defaultTesterTeams / formatDeviceRoleBadge / pairStartInit in phonePairLogic.ts (which PhonePairSheet imports).
@@ -1080,26 +1080,14 @@ export function PairDeviceModal({
           >
             <div className="pair-lan-unavailable-row">
               <div className="pair-lan-unavailable-copy">
-                <div className="field-label">
-                  {lanCertAction === "ca-key-problem"
-                    ? "Phone security key damaged"
-                    : lanCertAction === "lan-off"
-                      ? "DIRECT PAIRING OFF"
-                      : lanCertAction === "meshnet-new"
-                        ? hasAnyNetwork || hasRelayOffer
-                          ? "MESHNET NOT READY YET"
-                          : "PHONE PAIRING UNAVAILABLE"
-                        : lanCertAction === "meshnet-ip-changed" || lanCertAction === "meshnet-uncovered"
-                          ? hasAnyNetwork || hasRelayOffer
-                            ? "MESHNET UNAVAILABLE"
-                            : "PHONE PAIRING UNAVAILABLE"
-                          : lanCertAction === "restart-listener" && !hasMeshnet && Boolean(lanIp)
-                            ? "MESHNET UNAVAILABLE"
-                            : lanCertBlocked
-                              ? hasMeshnet || hasRelayOffer
-                                ? "HOME WI-FI UNAVAILABLE"
-                                : "PHONE PAIRING UNAVAILABLE"
-                              : "NO NETWORK AVAILABLE"}
+                <div className="field-label" data-testid="pair-lan-unavailable-heading">
+                  {lanCertHeading({
+                    lanCertAction: showCertNotice ? lanCertAction : null,
+                    lanCertBlocked,
+                    hasLan: Boolean(lanIp),
+                    hasMeshnet,
+                    hasRelay: hasRelayOffer,
+                  })}
                 </div>
                 <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
                   {showCertNotice ? (
