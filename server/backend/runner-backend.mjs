@@ -608,10 +608,77 @@ export const endsTurn = (e) => {
   return false;
 };
 
+const WAKE_TOOL_ID_RE = /^[\w-]{1,128}$/;
+
+/**
+ * idea-3155: allowlist resolver for `wake` events. Folds ONLY when every notice in the wake is well-formed
+ * and carries a tool-use id that resolves, inside the loaded window, to exactly one non-owner turn.
+ * Anything malformed, missing, unresolved, ambiguous, mixed, invalidated, or outside the window returns undefined (stays visible).
+ */
+export function resolveWakeTurnOwner(event, toolTurns, invalidatedBefore = 0) {
+  if (!event || typeof event !== "object" || event.malformed === true) return undefined;
+  const hasNotices = event.notices !== undefined;
+  const hasIds = event.toolUseIds !== undefined;
+  const hasSingle = event.toolUseId !== undefined;
+  if ((hasNotices ? 1 : 0) + (hasIds ? 1 : 0) + (hasSingle ? 1 : 0) !== 1) return undefined;
+
+  let ids;
+  if (hasNotices) {
+    if (!Array.isArray(event.notices) || event.notices.length === 0) return undefined;
+    if (event.noticeCount !== undefined && event.noticeCount !== event.notices.length) return undefined;
+    ids = [];
+    for (const n of event.notices) {
+      if (!n || typeof n !== "object" || n.malformed === true) return undefined;
+      if (typeof n.toolUseId !== "string" || !WAKE_TOOL_ID_RE.test(n.toolUseId)) return undefined;
+      ids.push(n.toolUseId);
+    }
+  } else if (hasIds) {
+    if (!Array.isArray(event.toolUseIds) || event.toolUseIds.length === 0) return undefined;
+    if (event.noticeCount !== undefined && event.noticeCount !== event.toolUseIds.length) return undefined;
+    ids = [];
+    for (const id of event.toolUseIds) {
+      if (typeof id !== "string" || !WAKE_TOOL_ID_RE.test(id)) return undefined;
+      ids.push(id);
+    }
+  } else {
+    if (event.noticeCount !== undefined && event.noticeCount !== 1) return undefined;
+    if (typeof event.toolUseId !== "string" || !WAKE_TOOL_ID_RE.test(event.toolUseId)) return undefined;
+    ids = [event.toolUseId];
+  }
+
+  let resolvedOwner;
+  let resolvedTurn;
+  for (const id of ids) {
+    const matches = toolTurns.get(id);
+    if (!matches || matches.length !== 1) return undefined;
+    const hit = matches[0];
+    if (!hit || hit.index < invalidatedBefore || hit.untrusted === true || hit.mixed === true || !hit.owner || hit.owner === "owner") {
+      return undefined;
+    }
+    if (resolvedTurn === undefined) {
+      resolvedTurn = hit;
+      resolvedOwner = hit.owner;
+    } else if (resolvedTurn !== hit || resolvedOwner !== hit.owner) {
+      return undefined;
+    }
+  }
+  return resolvedOwner;
+}
+
 /** Runner JSONL events -> timeline entries ({ item, timestamp, seqStart, seqEnd }) as the timeline UI expects. */
-export function toTimeline(events) {
+export function toTimeline(events, opts = {}) {
   const entries = [];
   const toolIdx = new Map();
+  // idea-3155: tool_use id -> array of turn records seen inside this loaded window.
+  // Storing every call (including owner/unowned/untrusted/invalidated) ensures reused ids stay ambiguous and visible.
+  const toolTurns = new Map();
+  let nextTurnIdx = 0;
+  let invalidatedBefore = 0;
+  const wakeTrustedFromSeq = opts?.windowStart > 0
+    ? (events.find((e) => endsTurn(e) && !(e.type === "status" && e.status === "lost"))?.seq ?? Infinity)
+    : -Infinity;
+  const newTurn = (owner = undefined, untrusted = false) => ({ index: nextTurnIdx++, owner, mixed: false, untrusted });
+  let currentTurn = newTurn(undefined, wakeTrustedFromSeq > -Infinity);
   let turnOwner;
   let lostOwner; // owner of a turn cut by status: "lost", inherited by a following resume: true Continue input
   const queued = []; // inputs logged behind an open turn ({ seq, who }): they own their turn only when inputs-consumed delivers them
@@ -622,14 +689,44 @@ export function toTimeline(events) {
     // or the reply to the owner folds into the backstage group. Fail open: only a turn with no owner input stays agent-owned.
     // An input tagged ownTurn waits for a turn of its own: it is owned at delivery (inputs-consumed), not at log time.
     let rowOwner;
-    if (e.type === "input") {
+    if (e.type === "wake") {
+      if (turnOwner === undefined) {
+        const resolved = resolveWakeTurnOwner(e, toolTurns, invalidatedBefore);
+        if (resolved) {
+          turnOwner = resolved;
+          currentTurn.owner = resolved;
+        }
+      } else if (turnOwner !== "owner") {
+        // A malformed, unresolved, or conflicting wake mid-turn makes ownership ambiguous: fail open.
+        if (resolveWakeTurnOwner(e, toolTurns, invalidatedBefore) !== turnOwner) {
+          turnOwner = undefined;
+          currentTurn.mixed = true;
+        }
+      }
+    } else if (e.type === "input") {
       const who = whoOf(e);
       lostOwner = undefined;
       if (e.ownTurn === true && turnOwner !== undefined) { queued.push({ seq: e.seq, who }); rowOwner = who; }
-      else if (turnOwner !== "owner") turnOwner = who;
+      else {
+        if (turnOwner !== undefined && ((turnOwner === "owner") !== (who === "owner"))) currentTurn.mixed = true;
+        if (turnOwner !== "owner") {
+          turnOwner = who;
+          currentTurn.owner = who;
+        }
+      }
     } else if (e.type === "inputs-consumed") {
       const done = queued.filter((q) => !Number.isSafeInteger(e.upTo) || q.seq <= e.upTo);
-      for (const q of done) { queued.splice(queued.indexOf(q), 1); if (e.how !== "dropped" && turnOwner !== "owner") { turnOwner = q.who; lostOwner = undefined; } }
+      for (const q of done) {
+        queued.splice(queued.indexOf(q), 1);
+        if (e.how !== "dropped") {
+          if (turnOwner !== undefined && ((turnOwner === "owner") !== (q.who === "owner"))) currentTurn.mixed = true;
+          if (turnOwner !== "owner") {
+            turnOwner = q.who;
+            currentTurn.owner = q.who;
+            lostOwner = undefined;
+          }
+        }
+      }
     } else if (e.type === "exit") queued.length = 0; // a process exit drops what was queued; status: lost still re-delivers or drops via inputs-consumed
     const own = rowOwner ?? turnOwner;
     const base = {
@@ -642,7 +739,11 @@ export function toTimeline(events) {
     const turnEnds = endsTurn(e);
     if (turnEnds) {
       lostOwner = e.type === "status" && e.status === "lost" ? turnOwner : undefined;
+      if (e.type === "exit" || (e.type === "status" && (e.status === "parked" || e.status === "lost"))) {
+        invalidatedBefore = nextTurnIdx;
+      }
       turnOwner = undefined; // every turn-ending boundary hands the next turn back (this row keeps its owner: base is already built)
+      currentTurn = newTurn(undefined, e.seq < wakeTrustedFromSeq);
     }
     switch (e.type) {
       case "input":
@@ -673,6 +774,11 @@ export function toTimeline(events) {
         break;
       case "tool":
         if (e.phase === "call") {
+          if (typeof e.id === "string" && e.id) {
+            let list = toolTurns.get(e.id);
+            if (!list) { list = []; toolTurns.set(e.id, list); }
+            if (list[list.length - 1] !== currentTurn) list.push(currentTurn);
+          }
           toolIdx.set(e.id, entries.length);
           entries.push({ ...base, item: { type: "tool_call", callId: e.id, name: e.name ?? "tool", status: "running", detail: { input: e.input, kind: e.kind } } });
         } else {
@@ -2209,7 +2315,7 @@ export class RunnerBackend {
     for (let w = Math.max(limit * 4, 400); ; w *= 4) {
       const r = before == null ? await get(`${path}?tail=${w}`) : await this._beforeWindow(path, before, w, get);
       const from = r.from ?? (before == null ? 0 : Math.max(0, before - w));
-      const entries = toTimeline(r.events);
+      const entries = toTimeline(r.events, { windowStart: from });
       if (from <= 0) return finish(entries); // the window holds the whole log: exactly the full read
       // Rows from the first barrier (anything but an assistant reply / thought) on are what a full read would build: nothing
       // joins across a barrier, so the cut-off head of the window cannot change them.

@@ -66,6 +66,11 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   font-size: 14px;
   line-height: 1.5;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user.tl-user-agent {
+  margin: 0 42px 0 0;
+  border-left: 2px solid var(--border-strong, var(--line));
+  background: var(--panel);
+}
 
 html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-assistant {
   position: relative;
@@ -641,4 +646,9 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   width: 100%;
   box-sizing: border-box;
   border-radius: 0;
+}
+
+/* Match desktop shellV2Chat.css: 26px height less the pixel frame so the label is not cut on phone. */
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .tl-jump-bottom.tl-jump-rail {
+  line-height: 18px;
 }

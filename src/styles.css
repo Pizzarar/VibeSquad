@@ -1156,6 +1156,37 @@ code {
   color: var(--pink-t);
 }
 
+.timeline .tl-user.tl-user-agent {
+  align-self: flex-start;
+  margin-left: 0;
+  margin-right: auto;
+  border-color: var(--line, var(--border));
+  border-left: 2px solid var(--line, var(--border));
+  background: var(--panel);
+}
+
+.tl-agent-head {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0 0 4px;
+}
+
+.tl-agent-sender {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.35;
+  font-weight: 600;
+  color: var(--muted);
+}
+
 .tl-assistant {
   padding: 2px 0;
 }
@@ -2242,8 +2273,14 @@ html[data-vibe="boring"] dialog.cfa-dialog .btn.ok:disabled { opacity: 1; backgr
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   min-height: 28px;
   margin: 0 0 4px;
+}
+.tl-msg-head .tl-stamp {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  line-height: 1.35;
 }
 .tl-msg-menu-btn {
   flex: none;
@@ -7974,6 +8011,32 @@ html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
 .tl-backstage-item-last {
   padding-block-end: 8px;
   border-block-end: 1px dashed var(--line);
+}
+.tl-backstage-prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin: 6px 0 2px;
+  padding: 4px 8px;
+  border-inline-start: 2px solid var(--border-strong, var(--line));
+  background: var(--surface-1, var(--panel));
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+.tl-backstage-prompt-text {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  .tl-backstage-prompt,
+  .tl-backstage-prompt .tl-agent-sender {
+    font-size: 12px;
+  }
 }
 
 .tl-reasoning { cursor: pointer; color: var(--muted); font-size: 0.9em; }

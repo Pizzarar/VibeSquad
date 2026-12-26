@@ -1009,7 +1009,7 @@ ${draft}`);
       <Timeline
         agentId={agent.id}
         conversationKey={conversationKey}
-        backstageEnabled={isBs || bustRoleForAgent(agent) === "overlord"}
+        backstageEnabled={isBs || bustRoleForAgent(agent) === "overlord" || (Boolean(compactOverlordChat) && bustRoleForAgent(agent) !== "worker")}
         compactOverlordChat={compactOverlordChat}
         phoneChat={phoneChat}
         assistantSpeaker={compactTarget}

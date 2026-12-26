@@ -759,6 +759,19 @@ html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill:not([data-te
 /* Surfaces: flat tone steps. Your message = surface-2 + 2px accent rule; agent text sits on the canvas. */
 html[data-vibe="boring"] .tl-user,
 html[data-vibe="boring"] .timeline .tl-user { background: var(--surface-2); border-left: 2px solid var(--accent); border-radius: 8px; padding: 12px 16px; }
+html[data-vibe="boring"] .tl-user.tl-user-agent,
+html[data-vibe="boring"] .timeline .tl-user.tl-user-agent {
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 88%;
+  margin-left: 0;
+  margin-right: auto;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong, var(--border));
+  border-left: 2px solid var(--border-strong, var(--border));
+  border-radius: 8px;
+  box-sizing: border-box;
+}
 html[data-vibe="boring"] .tl-assistant,
 html[data-vibe="boring"] .timeline .tl-assistant { background: transparent; padding: 4px 0; border-radius: 0; }
 html[data-vibe="boring"] .tl-tool,
@@ -1622,6 +1635,18 @@ html[data-vibe="boring"] .drawer:has(.boring-context-panel.collapsed) { --ctx-w:
 html[data-vibe="boring"] .boring-empty-card { max-width: 720px; width: 100%; box-sizing: border-box; text-align: left; align-items: flex-start; }
 /* B17 r4 D2/N8: user bubbles right-align to the 960px prose edge (accounting for the 58px .tl-assistant avatar gutter). */
 html[data-vibe="boring"] .boring-drawer .tl-user, html[data-vibe="boring"] .boring-drawer .timeline .tl-user { margin-right: calc(max(0px, (100% - var(--measure-col)) / 2) + max(0px, var(--measure-col) - var(--measure-prose) - 58px)); }
+html[data-vibe="boring"] .boring-drawer .tl-user.tl-user-agent,
+html[data-vibe="boring"] .boring-drawer .timeline .tl-user.tl-user-agent {
+  align-self: flex-start;
+  margin-left: max(0px, calc((100% - var(--measure-col)) / 2));
+  margin-right: auto;
+  max-width: min(640px, 85%);
+  width: fit-content;
+  border: 1px solid var(--border-strong, var(--border));
+  border-left: 2px solid var(--border-strong, var(--border));
+  border-radius: 16px 16px 16px 4px;
+  background: var(--surface-1);
+}
 html[data-vibe="boring"] .boring-empty-lane { margin: 0; font-size: var(--t-title); line-height: 1.3; font-weight: 600; color: var(--text-1); }
 html[data-vibe="boring"] .boring-empty-card > p { margin: 0; color: var(--text-1); font-size: var(--t-body); }
 html[data-vibe="boring"] .boring-empty-jumps { display: flex; flex-direction: column; gap: 14px; width: 100%; padding-top: 12px; border-top: 1px solid var(--border); }

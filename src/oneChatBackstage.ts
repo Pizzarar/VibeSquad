@@ -46,6 +46,7 @@ const CATEGORY_ORDER: BackstageCategory[] = ["handoffs", "restarts", "routing", 
 function isAgentTrafficItem(item: any): boolean {
   if (!item || typeof item !== "object" || item.type !== "user_message") return false;
   return Boolean(
+    item.owner === false ||
     (typeof item.senderId === "string" && item.senderId) ||
     item.serverPing === true ||
     (typeof item.origin === "string" && item.origin) ||
@@ -350,9 +351,9 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
 }
 
 export function formatBackstageSummary(run: BackstageRun, expanded: boolean): string {
-  const noun = run.count === 1 ? "check-in" : "check-ins";
+  const noun = run.count === 1 ? "agent update" : "agent updates";
   const nonStatus = run.categories.filter((c) => c !== "status");
   const detail = nonStatus.length > 0 ? ` (${run.categories.join(", ")})` : "";
-  const action = expanded ? "Collapse" : "Expand";
-  return `⚙ ${run.count} backstage ${noun} handled${detail} · ${action}`;
+  const action = expanded ? "Hide" : "Show";
+  return `${run.count} ${noun}${detail} · ${action}`;
 }

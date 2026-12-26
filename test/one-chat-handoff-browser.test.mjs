@@ -217,7 +217,7 @@ test("One Chat shows real exchanges across handoffs, hides packet, folds backsta
     assert.ok(text1.indexOf("Overlord picked up where it left off") < text1.indexOf("Taken over as ord2."));
 
     // 2. Backstage watch ping from ord1 stays folded.
-    assert.equal(await chat.getByRole("button", { name: /1 backstage check-in handled/ }).count(), 1);
+    assert.equal(await chat.getByRole("button", { name: /1 agent update/ }).count(), 1);
     assert.equal(await chat.getByText("Logged bug-1234 completion.").count(), 0);
 
     // 3. Lazy loading: ord0 was NOT fetched yet until the owner asks for older messages.
