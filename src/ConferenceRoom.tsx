@@ -290,7 +290,9 @@ const ordinal = (n: number) => `${n}${["st", "nd", "rd"][n - 1] ?? "th"}`;
 
 const replyLabels = { ok: "Answered", timeout: "Timed out", error: "Failed" };
 const noAnswer = (reply: Reply) => {
-  const why = reply.status === "timeout" ? "it took too long" : plainReplyError(reply.error);
+  const why = reply.status === "timeout" ? "it took too long"
+    : reply.quotaExhausted ? "usage limit reached"
+    : plainReplyError(reply.error);
   return `No answer${why ? `: ${why}` : ""}`;
 };
 const trayDrag = "application/x-vs-conference-seat";
@@ -364,7 +366,7 @@ function ReplyCard({ reply, open, onToggle, mock, roundNumber }: { reply: Reply;
         <div id={id} className="conf-answer conf-mock-answer" hidden={!open}>
           {open && skippedImages(reply) && <p className="conf-img-note" data-testid="conf-images-not-sent-reason">
             <strong>Images not sent</strong> · {imageSkipText(skippedImages(reply)!.reason)}.</p>}
-          {open && (reply.status === "ok" ? <GuestMarkdown text={readableMarkdown(reply.text)} /> : <p>{reply.error || replyLabels[reply.status]}</p>)}
+          {open && (reply.status === "ok" ? <GuestMarkdown text={readableMarkdown(reply.text)} /> : <p>{reply.quotaExhausted ? "usage limit reached" : (reply.error || replyLabels[reply.status])}</p>)}
         </div>
       </article>
     );
@@ -379,7 +381,7 @@ function ReplyCard({ reply, open, onToggle, mock, roundNumber }: { reply: Reply;
       <div id={id} className="conf-answer" hidden={!open}>
         {open && skippedImages(reply) && <p className="conf-img-note" data-testid="conf-images-not-sent-reason">
           <strong>Images not sent</strong> · {imageSkipText(skippedImages(reply)!.reason)}.</p>}
-        {open && (reply.status === "ok" ? <GuestMarkdown text={reply.text} /> : <p>{reply.error || replyLabels[reply.status]}</p>)}
+        {open && (reply.status === "ok" ? <GuestMarkdown text={reply.text} /> : <p>{reply.quotaExhausted ? "usage limit reached" : (reply.error || replyLabels[reply.status])}</p>)}
       </div>
     </article>
   );
@@ -1027,7 +1029,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const canGraduate = !locked && !!room.slate.trim() && (slateDraft === null || slateDraft === room.slate);
   const showRetryFinalizer = !locked && canRetryFinalizer(room);
   const finalizerReply = latest?.replies.find(r => r.seatIndex === finalizer);
-  const finalizerHitLimit = Boolean(room.slateFlagged && finalizerReply?.status === "error" && plainReplyError(finalizerReply.error) === "usage limit reached");
+  const finalizerHitLimit = Boolean(room.slateFlagged && finalizerReply?.status === "error" && finalizerReply.quotaExhausted === true);
 
   async function retryFinalizer() {
     if (!showRetryFinalizer || lock.current) return;

@@ -8,6 +8,7 @@ import { updateJsonFile } from "./file-lock.mjs";
 import { findTeamInRegistry, isHubLane, isRemovedLane, loadTeamsRegistry } from "./identity.mjs";
 import { addInboxCardsAsync } from "./inbox.mjs";
 import * as council from "./council-ask.mjs";
+import { spawnFamily } from "./provider-failover.mjs";
 import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
 import { formatSlateCardText, formatSlateCardTitle, parseSlateItems, SLATE_BATCH_SIZE } from "./conference-slate-items.mjs";
@@ -358,7 +359,8 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, 
     signal.removeEventListener("abort", onAbort);
   }
 
-  const { text, isError, ...usage } = council.parseGuestOutput(result?.ok ? result.text : "", result?.parserKind);
+  const parsed = council.parseGuestOutput(result?.ok ? result.text : "", result?.parserKind, { family: spawnFamily(seat.provider, seat.model) });
+  const { text, isError, errorCode: parsedErrorCode, quotaTtlMs: parsedQuotaTtlMs, ...usage } = parsed;
   const status = result?.timedOut || timer.signal.aborted ? "timeout"
     : result?.ok && !isError && text.trim() ? "ok" : "error";
   const visible = status === "ok" ? text : "";
@@ -368,9 +370,18 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, 
     ms: Number.isFinite(result?.ms) ? result.ms : Date.now() - started, usage,
   };
   if (status === "error") {
-    reply.error = String(result?.error ?? "guest run failed or returned no text").slice(0, 500);
-    if (council.recordGuestQuotaRefusal(seat, reply.error, { capOpts: council.withLastQuota(opts.capOpts), baseHome: opts.baseHome })) {
+    const errorCode = result?.errorCode === council.GUEST_QUOTA_EXHAUSTED_CODE
+      ? council.GUEST_QUOTA_EXHAUSTED_CODE
+      : parsedErrorCode === council.GUEST_QUOTA_EXHAUSTED_CODE
+        ? council.GUEST_QUOTA_EXHAUSTED_CODE
+        : undefined;
+    const quotaTtlMs = result?.quotaTtlMs ?? parsedQuotaTtlMs;
+    reply.error = errorCode === council.GUEST_QUOTA_EXHAUSTED_CODE
+      ? council.GUEST_QUOTA_EXHAUSTED_ERROR
+      : String(result?.error ?? "guest run failed or returned no text").slice(0, 500);
+    if (council.recordGuestQuotaRefusal(seat, reply.error, { capOpts: council.withLastQuota(opts.capOpts), baseHome: opts.baseHome, errorCode, quotaTtlMs })) {
       reply.quotaExhausted = true;
+      reply.error = council.GUEST_QUOTA_EXHAUSTED_ERROR;
     }
   }
   if (images) reply.images = replyImages(result, images.length);

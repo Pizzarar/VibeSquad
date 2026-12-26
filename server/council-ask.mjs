@@ -31,7 +31,7 @@ import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, getGuestImageSpec, gues
 import { runGuestAcp } from "./guest-acp.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { CONFERENCE_LAST_QUOTA_FAMILIES, isModelHardDisabled, isProviderOverQuota, readCappedProviders, setProviderCapped, spawnFamily } from "./provider-failover.mjs";
-import { capProviderOnUpstreamExit } from "./backend/runner-backend.mjs";
+import { PROVIDER_ERROR_MAX_CHARS, capProviderOnUpstreamExit, providerFaultOf } from "./backend/runner-backend.mjs";
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
 export const MAX_OUTPUT_CHARS = 200_000;
@@ -232,7 +232,7 @@ export function peekGuestCli(cmd, opts = {}) {
 }
 
 const GUEST_CLI_FAIL_REASONS = {
-  missing: cmd => `unavailable: could not read \`${cmd} --version\``,
+  missing: cmd => `unavailable: \`${cmd}\` is not installed`,
   unreadable: cmd => `unavailable: could not read \`${cmd} --version\``,
   unrecognized: cmd => `unavailable: \`${cmd} --version\` printed no recognizable version`,
   launcher: cmd => `unavailable: \`${cmd}\` resolves to a launcher script or shim, not the probed executable`,
@@ -304,31 +304,82 @@ export async function warmGuestSeat(guest, capOpts = {}) {
 /** Opt a guest capOpts object into using a flat-rate subscription's last few percent (unless caller set useLastQuota explicitly). */
 export const withLastQuota = (capOpts = {}) => ({ useLastQuota: true, ...capOpts });
 
-const QUOTA_ERROR_RE = /quota|usage limit|rate.?limit|\b429\b|\bcapped\b/i;
-/** True when a guest run error string indicates a quota / usage limit refusal. */
-export const isGuestQuotaError = (error) => typeof error === "string" && QUOTA_ERROR_RE.test(error);
+export const GUEST_QUOTA_EXHAUSTED_CODE = "quota-exhausted";
+export const GUEST_QUOTA_EXHAUSTED_ERROR = "usage limit reached";
+const GUEST_STDERR_CLASSIFY_BYTES = 4096;
+const MAX_QUOTA_TTL_MS = 7 * 86_400_000;
+
+/**
+ * Classify a failed run's error-channel message using the runner's providerFaultOf classifier.
+ * Returns { code: "quota-exhausted", error: "usage limit reached", ttlMs } only for confirmed
+ * quota/plan/balance exhaustion (never transient 429 / rate limits, task error_* subtypes, or prose).
+ * Raw message text never leaves this function.
+ */
+export function classifyGuestQuotaError(family, message, { subtype } = {}) {
+  if (typeof message !== "string") return null;
+  const trimmed = message.trim();
+  if (!trimmed) return null;
+  const fault = providerFaultOf(
+    { type: "error", message: trimmed, ...(subtype ? { subtype: String(subtype) } : {}) },
+    { family },
+  );
+  if (fault?.classification !== "confirmed-quota-exhausted") return null;
+  const ttlMs = fault.resetParsed && Number.isFinite(fault.ttlMs) && fault.ttlMs > 0
+    ? Math.min(fault.ttlMs, MAX_QUOTA_TTL_MS)
+    : null;
+  return { code: GUEST_QUOTA_EXHAUSTED_CODE, error: GUEST_QUOTA_EXHAUSTED_ERROR, ttlMs };
+}
+
+function classifyGuestQuotaStderr(family, raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length <= PROVIDER_ERROR_MAX_CHARS) return classifyGuestQuotaError(family, trimmed);
+  const lines = trimmed.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(-20);
+  for (const line of lines) {
+    if (line.length > PROVIDER_ERROR_MAX_CHARS) continue;
+    const hit = classifyGuestQuotaError(family, line);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** True when a guest run error string indicates confirmed quota / plan exhaustion (never transient 429 / rate limit). */
+export const isGuestQuotaError = (error, family) => Boolean(classifyGuestQuotaError(family, error));
 
 /**
  * Record a provider quota refusal observed during a conference/council guest run. Reuses capProviderOnUpstreamExit
  * (keepLonger, seat: true so raw error text never leaks into caps/metrics). Skips disk writes when the caller disabled
- * disk caps without specifying a cappedProvidersPath. Returns true when the error was a quota refusal.
+ * disk caps without specifying a cappedProvidersPath. Returns true only for confirmed quota exhaustion.
  */
-export function recordGuestQuotaRefusal(seat, error, { capOpts = {}, baseHome } = {}) {
-  if (!error || !seat?.provider) return false;
+export function recordGuestQuotaRefusal(seat, error, { capOpts = {}, baseHome, errorCode, quotaTtlMs } = {}) {
+  if (!seat?.provider) return false;
   const family = spawnFamily(seat.provider, seat.model);
-  const hit = isGuestQuotaError(error);
-  if (capOpts.ignoreDiskCaps === true && !capOpts.cappedProvidersPath) return hit;
+  let ttlMs = null;
+  if (errorCode === GUEST_QUOTA_EXHAUSTED_CODE) {
+    ttlMs = Number.isFinite(quotaTtlMs) && quotaTtlMs > 0 ? Math.min(quotaTtlMs, MAX_QUOTA_TTL_MS) : null;
+  } else {
+    const hit = classifyGuestQuotaError(family, error);
+    if (!hit) return false;
+    ttlMs = hit.ttlMs;
+  }
+  if (capOpts.ignoreDiskCaps === true && !capOpts.cappedProvidersPath) return true;
   const capReadOpts = {
     ...(capOpts.cappedProvidersPath ? { cappedProvidersPath: capOpts.cappedProvidersPath } : {}),
     ...(baseHome && !capOpts.baseHome ? { baseHome } : capOpts.baseHome ? { baseHome: capOpts.baseHome } : {}),
   };
-  const capped = capProviderOnUpstreamExit(family, { type: "error", message: error }, {
+  // Pass only fixed synthetic text (never raw provider output) so capProviderOnUpstreamExit writes a lapsing cap
+  // with the parsed reset duration when known.
+  const syntheticMsg = ttlMs
+    ? `${GUEST_QUOTA_EXHAUSTED_ERROR}. Resets in ${Math.ceil(ttlMs / 1000)}s`
+    : GUEST_QUOTA_EXHAUSTED_ERROR;
+  capProviderOnUpstreamExit(family, { type: "error", message: syntheticMsg }, {
     seat: true,
     cap: (p, on, o) => setProviderCapped(p, on, { ...o, ...capReadOpts }),
     readCaps: () => readCappedProviders({ ...capReadOpts, useDiskCaps: true }),
     log: () => {},
   });
-  return hit || Boolean(capped);
+  return true;
 }
 
 // A persistent/manual cap outranks any usage reading (a healthy 5% sample must not hide it). By default only acp seats
@@ -460,19 +511,85 @@ export function enforceGuestOutputCeiling(text) {
 const CODEX_TEXT_ITEMS = new Set(["agent_message", "reasoning", "error"]);
 const CODEX_EVENT_TYPES = new Set(["thread.started", "turn.started", "item.started", "item.updated", "item.completed", "turn.completed", "turn.failed", "error"]);
 
+const errorTextOf = v => (typeof v === "string" ? v : typeof v?.message === "string" ? v.message : "");
+
+/**
+ * Internal only: extract { message, subtype } from a failed run's structured error event.
+ * Never reads normal answer text, prompts, or Codex non-fatal item notices.
+ */
+function extractGuestErrorEvent(raw, parserKind) {
+  const s = String(raw ?? "");
+  if (parserKind === GUEST_PARSERS.resultStream) {
+    let j;
+    for (const line of s.split("\n")) {
+      let event;
+      try { event = JSON.parse(line); } catch { continue; }
+      if (event && typeof event === "object" && event.type === "result") j = event;
+    }
+    if (j?.is_error === true && typeof j.result === "string") return { message: j.result, subtype: j.subtype };
+    return null;
+  }
+  if (parserKind === GUEST_PARSERS.events) {
+    let failed = null;
+    for (const line of s.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let event;
+      try { event = JSON.parse(line); } catch { continue; }
+      if (event?.type === "turn.failed") failed = { message: errorTextOf(event.error) || errorTextOf(event.message) };
+      else if (event?.type === "error") failed = { message: errorTextOf(event.message) || errorTextOf(event.error) };
+    }
+    return failed?.message ? failed : null;
+  }
+  let j;
+  try { j = JSON.parse(s); } catch { /* event stream or plain text */ }
+  if ((!parserKind || parserKind === GUEST_PARSERS.result) && j && typeof j === "object" && "result" in j && j.event !== "result") {
+    return j.is_error === true && typeof j.result === "string" ? { message: j.result, subtype: j.subtype } : null;
+  }
+  if ((!parserKind || parserKind === GUEST_PARSERS.chat) && j?.error) {
+    const message = errorTextOf(j.error);
+    return message ? { message } : null;
+  }
+  if (!parserKind || parserKind === GUEST_PARSERS.stream) {
+    let result, failed = null, stream = parserKind === GUEST_PARSERS.stream;
+    for (const line of s.split("\n")) {
+      let event;
+      try { event = JSON.parse(line); } catch { continue; }
+      if (parserKind !== GUEST_PARSERS.events && ["init", "step_update", "result"].includes(event?.event)) {
+        stream = true;
+        if (event.event === "result") result = event.result;
+      }
+      if (event?.type === "turn.failed") failed = { message: errorTextOf(event.error) || errorTextOf(event.message) };
+      else if (event?.type === "error") failed = { message: errorTextOf(event.message) || errorTextOf(event.error) };
+    }
+    if (stream && result && !(result.status === "SUCCESS" && !result.error && typeof result.response === "string")) {
+      const message = errorTextOf(result.error);
+      return message ? { message } : null;
+    }
+    return failed?.message ? failed : null;
+  }
+  return null;
+}
+
+const withQuotaCode = (out, family, errorMessage, subtype) => {
+  if (!out.isError || !errorMessage) return out;
+  const hit = classifyGuestQuotaError(family, errorMessage, { subtype });
+  if (!hit) return out;
+  return { ...out, errorCode: hit.code, ...(hit.ttlMs ? { quotaTtlMs: hit.ttlMs } : {}) };
+};
+
 /** Normalize transport output. The one-argument form also accepts raw relay results. */
-export function parseGuestOutput(raw, parserKind) {
+export function parseGuestOutput(raw, parserKind, { family } = {}) {
   const s = String(raw ?? "");
   const plain = { text: s, costUsd: null, inputTokens: 0, outputTokens: 0, isError: false };
   const n = v => Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0;
-  if (parserKind === GUEST_PARSERS.resultStream) return parseResultStream(s, n);
-  if (parserKind === GUEST_PARSERS.events) return parseCodexEvents(s, n);
+  if (parserKind === GUEST_PARSERS.resultStream) return parseResultStream(s, n, family);
+  if (parserKind === GUEST_PARSERS.events) return parseCodexEvents(s, n, family);
   let j;
   try { j = JSON.parse(s); } catch { /* event stream or plain text */ }
   if ((!parserKind || parserKind === GUEST_PARSERS.result) && j && typeof j === "object" && "result" in j && j.event !== "result") {
     const u = j.usage ?? {};
     const cost = Number(j.total_cost_usd ?? j.cost_usd ?? NaN);
-    return {
+    return withQuotaCode({
       text: typeof j.result === "string" ? j.result : "",
       costUsd: Number.isFinite(cost) && cost >= 0 ? cost : null,
       inputTokens: n(u.input_tokens) + n(u.cache_creation_input_tokens) + n(u.cache_read_input_tokens),
@@ -481,19 +598,19 @@ export function parseGuestOutput(raw, parserKind) {
       cacheReadTokens: n(u.cache_read_input_tokens),
       cacheWriteTokens: n(u.cache_creation_input_tokens),
       isError: j.is_error === true,
-    };
+    }, family, j.is_error === true ? j.result : null, j.subtype);
   }
   if ((!parserKind || parserKind === GUEST_PARSERS.chat) && (j?.message || j?.error)) {
-    return {
+    return withQuotaCode({
       text: typeof j.message?.content === "string" ? j.message.content : "",
       costUsd: 0, inputTokens: n(j.prompt_eval_count), freshInputTokens: n(j.prompt_eval_count),
       outputTokens: n(j.eval_count), isError: !!j.error,
-    };
+    }, family, j.error ? errorTextOf(j.error) : null);
   }
   if (!parserKind || parserKind === GUEST_PARSERS.stream) {
     let result, stream = parserKind === GUEST_PARSERS.stream;
     const messages = [];
-    let usage, failed = false, events = false, toolItem = false;
+    let usage, failed = false, events = false, toolItem = false, failedMsg = "";
     for (const line of s.split("\n")) {
       let event;
       try { event = JSON.parse(line); } catch { continue; }
@@ -507,7 +624,10 @@ export function parseGuestOutput(raw, parserKind) {
       // idea-2923: the one-argument (relay) form; codex-jsonl runs use parseCodexEvents. A non-text item fails closed.
       if (/^item\./.test(event.type) && !CODEX_TEXT_ITEMS.has(event.item?.type)) toolItem = true;
       if (event.type === "turn.completed") usage = event.usage;
-      if (event.type === "turn.failed" || event.type === "error") failed = true;
+      if (event.type === "turn.failed" || event.type === "error") {
+        failed = true;
+        failedMsg = event.type === "turn.failed" ? (errorTextOf(event.error) || errorTextOf(event.message)) : (errorTextOf(event.message) || errorTextOf(event.error));
+      }
     }
     if (stream) {
       // The terminal response includes all assistant deltas. Never echo raw tool events on failure.
@@ -515,18 +635,18 @@ export function parseGuestOutput(raw, parserKind) {
       const inputTokens = n(usage?.input_tokens);
       const cacheReadTokens = n(usage?.cache_read_tokens);
       const success = result?.status === "SUCCESS" && !result.error && typeof result.response === "string";
-      return {
+      return withQuotaCode({
         text: success ? result.response : "", costUsd: null, inputTokens, cacheReadTokens,
         freshInputTokens: Math.max(0, inputTokens - cacheReadTokens), outputTokens: n(usage?.output_tokens), isError: !success,
-      };
+      }, family, !success ? errorTextOf(result?.error) : null);
     }
     if (events) {
       const inputTokens = n(usage?.input_tokens);
       const cacheReadTokens = Math.min(inputTokens, n(usage?.cached_input_tokens));
-      return {
+      return withQuotaCode({
         text: toolItem ? "" : messages.join("\n"), costUsd: null, inputTokens, cacheReadTokens,
         freshInputTokens: inputTokens - cacheReadTokens, outputTokens: n(usage?.output_tokens), isError: failed || toolItem,
-      };
+      }, family, failed ? failedMsg : null);
     }
   }
   return plain;
@@ -538,9 +658,9 @@ export function parseGuestOutput(raw, parserKind) {
 // turn or a missing turn.completed is an error with empty text (usage is still read for metering). A tools-off guest
 // emits only messages, reasoning and notices (an "error" item, e.g. "code-mode host is disabled", is a notice: never
 // shown, never fatal). Any other item (collab_tool_call, command_execution, ...) means a tool ran: fail closed.
-function parseCodexEvents(s, n) {
+function parseCodexEvents(s, n, family) {
   const messages = [];
-  let usage, completed = false, bad = false;
+  let usage, completed = false, bad = false, errorMsg = "";
   for (const line of s.split(/\r?\n/)) {
     if (!line.trim()) continue;
     // Nothing may follow the terminal turn.completed (not even a second one). Keep reading for usage only.
@@ -561,20 +681,23 @@ function parseCodexEvents(s, n) {
       // Meter every completed turn, even on a stream rejected for its order.
       usage = { input: (usage?.input ?? 0) + n(event.usage?.input_tokens), cached: (usage?.cached ?? 0) + n(event.usage?.cached_input_tokens), output: (usage?.output ?? 0) + n(event.usage?.output_tokens) };
     }
-    if (event.type === "turn.failed" || event.type === "error") bad = true;
+    if (event.type === "turn.failed" || event.type === "error") {
+      bad = true;
+      errorMsg = event.type === "turn.failed" ? (errorTextOf(event.error) || errorTextOf(event.message)) : (errorTextOf(event.message) || errorTextOf(event.error));
+    }
   }
   const isError = bad || !completed || !messages.length;
   const inputTokens = usage?.input ?? 0;
   const cacheReadTokens = Math.min(inputTokens, usage?.cached ?? 0);
-  return {
+  return withQuotaCode({
     text: isError ? "" : messages.join("\n"), costUsd: null, inputTokens, cacheReadTokens,
     freshInputTokens: inputTokens - cacheReadTokens, outputTokens: usage?.output ?? 0, isError,
-  };
+  }, family, errorMsg);
 }
 
 // claude-stream-json (idea-2700): JSONL; the last type:"result" event, mapped like claude-json. No result, an empty
 // result or is_error is an error; non-JSON lines are skipped, and other events are never echoed.
-function parseResultStream(s, n) {
+function parseResultStream(s, n, family) {
   let j;
   for (const line of s.split("\n")) {
     let event;
@@ -585,7 +708,7 @@ function parseResultStream(s, n) {
   const cost = Number(j?.total_cost_usd ?? j?.cost_usd ?? NaN);
   const text = typeof j?.result === "string" ? j.result : "";
   const isError = !j || j.is_error === true || !text.trim();
-  return {
+  return withQuotaCode({
     text: isError ? "" : text,
     costUsd: Number.isFinite(cost) && cost >= 0 ? cost : null,
     inputTokens: n(u.input_tokens) + n(u.cache_creation_input_tokens) + n(u.cache_read_input_tokens),
@@ -594,7 +717,7 @@ function parseResultStream(s, n) {
     cacheReadTokens: n(u.cache_read_input_tokens),
     cacheWriteTokens: n(u.cache_creation_input_tokens),
     isError,
-  };
+  }, family, j?.is_error === true ? j.result : null, j?.subtype);
 }
 
 /**
@@ -713,7 +836,7 @@ export function guestPromptRefusal(seat, input, capOpts) {
 /** The only text a failed guest CLI run puts in a record: the exit code, never its stderr (idea-2923 M2). */
 export const guestExitError = code => `guest CLI exited with code ${Number.isInteger(code) ? code : "unknown (signal)"}`;
 
-async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl, signal, onDispatch, capOpts }) {
+async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl, signal, onDispatch, capOpts, family }) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   // idea-2923 M1: a version-bound route is resolved and verified here, per dispatch, before anything is staged; the
   // verified realpath is what spawns (re-checked unchanged right before the spawn), never a fresh PATH lookup.
@@ -752,20 +875,43 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
     return await new Promise((resolve, reject) => {
       const out = guestOutputBuffer();
       let stderrBytes = 0;
-      abort = () => { reject(signal.reason); killTree(child); };
+      let stderrChunks = [];
+      abort = () => { stderrChunks = []; reject(signal.reason); killTree(child); };
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) return abort(); // never wait on a run whose stop already fired
       child.stdout?.on("data", chunk => {
         if (!out.append(chunk)) reject(new Error(RAW_OUTPUT_LIMIT_ERROR));
       });
-      // idea-2923 M2: stderr is drained and counted, never kept: it can hold local paths or credential metadata, and the
-      // error below reaches the Council Ask and Conference records and the UI.
-      child.stderr?.on("data", d => { stderrBytes += Buffer.byteLength(d); });
+      // idea-2923 M2: stderr is never returned, stored or logged (it can hold local paths or credential metadata).
+      // Keep only a tiny bounded buffer in memory to classify a failed exit into a fixed code (e.g. quota-exhausted),
+      // then drop it immediately.
+      child.stderr?.on("data", d => {
+        const size = Buffer.byteLength(d);
+        if (stderrBytes < GUEST_STDERR_CLASSIFY_BYTES) {
+          const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+          stderrChunks.push(buf.subarray(0, GUEST_STDERR_CLASSIFY_BYTES - stderrBytes));
+        }
+        stderrBytes += size;
+      });
       child.once("error", reject);
       // Wait for stdout to drain on real processes. Test doubles can emit just exit.
       child.once(child.stdout?.readable === undefined ? "exit" : "close", code => {
+        const chunks = stderrChunks;
+        stderrChunks = [];
         if (code === 0) return resolve(out.text());
+        const stderrText = chunks.length ? Buffer.concat(chunks).toString("utf8") : "";
+        let quota = classifyGuestQuotaStderr(family, stderrText);
+        if (!quota) {
+          const ev = extractGuestErrorEvent(out.text(), imageSpec ? imageSpec.parserKind : entry.oneShotGuest.parserKind);
+          if (ev) quota = classifyGuestQuotaError(family, ev.message, { subtype: ev.subtype });
+        }
         console.warn(`[vibesquad] guest ${cmd} exited with code ${code} (${stderrBytes} stderr bytes withheld)`);
+        if (quota) {
+          const err = new Error(quota.error);
+          err.errorCode = quota.code;
+          if (quota.ttlMs) err.quotaTtlMs = quota.ttlMs;
+          return reject(err);
+        }
         reject(new Error(guestExitError(code)));
       });
       child.stdin.on?.("error", reject);
@@ -844,7 +990,7 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
   let timeout;
   if (left > 0) timeout = setTimeout(() => timer.abort(), left);
   else timer.abort();
-  let meter, dispatched = false;
+  let meter, dispatched = false, family, kind;
   const onDispatch = () => { dispatched = true; };
   try {
     await untilAborted(warmGuestSeat(guest, capOpts), stop);
@@ -865,7 +1011,8 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
     if (refusal) return { ok: false, dispatched: false, promptRefused: true, error: refusal, ms: 0 };
     stop.throwIfAborted();
     const pool = budgetPool(seat.provider, seat.model);
-    const kind = entry.oneShotGuest.kind;
+    family = spawnFamily(seat.provider, seat.model);
+    kind = entry.oneShotGuest.kind;
     await checkPoolBudget(pool, home(baseHome), seat.model);
     stop.throwIfAborted();
     // Persist before dispatch even for direct callers. A timeout, crash or
@@ -875,16 +1022,23 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
     const run = kind === "acp" ? runGuestAcp : kind === "cli" ? runGuestCli : runGuestHttp;
     // images/imageSpec are only ever set for a cli seat (getGuestImageSpec requires kind "cli"); acp and http never get them.
     const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop, onDispatch,
-      ...(kind === "cli" && { images, imageSpec, capOpts }),
+      ...(kind === "cli" && { images, imageSpec, capOpts, family }),
       ...(kind === "acp" && { maxRawBytes: MAX_RAW_OUTPUT_BYTES, log: (ev, data) => console.warn("[vibesquad] guest acp", seat.model, ev, JSON.stringify(data)) }) });
     stop.throwIfAborted();
     const parserKind = imageSpec ? imageSpec.parserKind : entry.oneShotGuest.parserKind;
+    const parsed = parseGuestOutput(text, parserKind, { family });
     if (meter) {
-      const usage = parseGuestOutput(text, parserKind);
       // The local chat parser synthesizes a free turn. Never apply that
       // assumption to a metered transport.
-      if (parserKind === GUEST_PARSERS.chat) usage.costUsd = null;
-      meter(usage);
+      if (parserKind === GUEST_PARSERS.chat) parsed.costUsd = null;
+      meter(parsed);
+    }
+    if (parsed.errorCode === GUEST_QUOTA_EXHAUSTED_CODE) {
+      return {
+        ok: false, dispatched, errorCode: GUEST_QUOTA_EXHAUSTED_CODE, error: GUEST_QUOTA_EXHAUSTED_ERROR,
+        ...(parsed.quotaTtlMs ? { quotaTtlMs: parsed.quotaTtlMs } : {}),
+        ms: Date.now() - started, ...(meter && { usageRecorded: true }),
+      };
     }
     return { ok: true, text, parserKind, ms: Date.now() - started, ...(images && { images: { sent: images.length } }), ...(meter && { usageRecorded: true }) };
   } catch (e) {
@@ -892,6 +1046,23 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
     // itself failed, the unmatched start still prevents further spending.
     try { meter?.(); } catch { /* keep the original error */ }
     const timedOut = timer.signal.aborted;
+    if (!timedOut && e?.errorCode === GUEST_QUOTA_EXHAUSTED_CODE) {
+      return {
+        ok: false, dispatched, timedOut: false, errorCode: GUEST_QUOTA_EXHAUSTED_CODE, error: GUEST_QUOTA_EXHAUSTED_ERROR,
+        ...(e.quotaTtlMs ? { quotaTtlMs: e.quotaTtlMs } : {}),
+        ms: Date.now() - started,
+      };
+    }
+    if (!timedOut && kind === "acp" && typeof e?.message === "string") {
+      const hit = classifyGuestQuotaError(family, e.message);
+      if (hit) {
+        return {
+          ok: false, dispatched, timedOut: false, errorCode: hit.code, error: hit.error,
+          ...(hit.ttlMs ? { quotaTtlMs: hit.ttlMs } : {}),
+          ms: Date.now() - started,
+        };
+      }
+    }
     // A system error (spawn ENOENT/EACCES, auth copy) names local paths: keep only its code.
     const error = timedOut ? `timed out after ${timeoutMs}ms` : e?.syscall ? `guest run failed (${String(e.code ?? "system error")})` : String(e?.message ?? e);
     return { ok: false, dispatched, timedOut, error, ms: Date.now() - started };
@@ -1027,17 +1198,28 @@ export function createCouncilAsk(opts = {}) {
       } catch (e) {
         res = { ok: false, error: String(e?.message ?? e) };
       }
-      const parsed = res?.ok ? parseGuestOutput(res.text, res.parserKind) : { text: "", costUsd: null, inputTokens: 0, outputTokens: 0 };
+      const family = spawnFamily(seat.provider, seat.model);
+      const parsed = res?.ok ? parseGuestOutput(res.text, res.parserKind, { family }) : { text: "", costUsd: null, inputTokens: 0, outputTokens: 0 };
       let status = res?.timedOut ? "timeout" : res?.ok ? "ok" : "error";
       let error = res?.ok ? undefined : String(res?.error ?? "guest run failed").slice(0, 500);
       if (status === "ok" && (parsed.isError || !parsed.text.trim())) { status = "error"; error = parsed.isError ? "guest reported an error" : "guest returned no text"; }
-      if (status === "error" && error) recordGuestQuotaRefusal(seat, error, { capOpts, baseHome: opts.baseHome });
+      const errorCode = status === "error"
+        ? (res?.errorCode === GUEST_QUOTA_EXHAUSTED_CODE ? GUEST_QUOTA_EXHAUSTED_CODE
+          : parsed.errorCode === GUEST_QUOTA_EXHAUSTED_CODE ? GUEST_QUOTA_EXHAUSTED_CODE : undefined)
+        : undefined;
+      const quotaTtlMs = status === "error" ? (res?.quotaTtlMs ?? parsed.quotaTtlMs) : undefined;
+      let quotaExhausted = false;
+      if (status === "error" && (error || errorCode)) {
+        quotaExhausted = recordGuestQuotaRefusal(seat, error, { capOpts, baseHome: opts.baseHome, errorCode, quotaTtlMs });
+        if (quotaExhausted) error = GUEST_QUOTA_EXHAUSTED_ERROR;
+      }
       const record = {
         askId, agentId,
         guest: { provider: seat.provider, model: seat.model, family: seat.family, label: seat.label, toolsAllowed: seat.toolsAllowed },
         packetHash: sha256(packet), question, lane,
         status, text: status === "ok" ? enforceGuestOutputCeiling(parsed.text) : "",
         ...(error ? { error } : {}),
+        ...(quotaExhausted ? { quotaExhausted: true } : {}),
         ms: Number.isFinite(res?.ms) ? res.ms : now() - started,
         ts: new Date(now()).toISOString(),
       };

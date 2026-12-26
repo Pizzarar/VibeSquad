@@ -13,6 +13,7 @@ export function plainSeatReason(reason?: string): string {
   if (/no isolated auth/i.test(text)) return "its sign-in doesn't work in conferences yet";
   if (/tools-off mode|not covered by the tools-off probe/i.test(text)) return "not set up for conferences";
   if (/not the tools-off-probed version/i.test(text)) return "its app was updated and needs a safety check first";
+  if (/is not installed/i.test(text)) return "its app is not installed";
   if (/could not read|no recognizable version|launcher script|changed while/i.test(text)) return "its app didn't answer the check";
   return text;
 }
