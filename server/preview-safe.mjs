@@ -30,16 +30,20 @@ export function scrubbedEnv(tmpDir) {
 /** Run argv (no shell) in its own process group; on timeout (and after exit) the WHOLE group is killed, grandchildren included. */
 export function runGrouped(argv, { cwd, env, timeoutMs, captureOutput = false, maxOutputBytes = 64 * 1024 }) {
   return new Promise((ok) => {
+    const isWin = process.platform === "win32";
     const child = spawn(argv[0], argv.slice(1), {
       cwd,
       env,
       stdio: captureOutput ? ["ignore", "pipe", "pipe"] : "ignore",
       shell: false,
-      detached: process.platform !== "win32",
+      detached: !isWin,
     });
     let timedOut = false, done = false;
     const outChunks = [], errChunks = [];
     let outBytes = 0, errBytes = 0;
+    const closed = captureOutput
+      ? new Promise((resolveClosed) => { child.once("close", resolveClosed); })
+      : Promise.resolve();
     if (captureOutput) {
       child.stdout?.on("data", (chunk) => {
         if (outBytes >= maxOutputBytes) return;
@@ -56,20 +60,41 @@ export function runGrouped(argv, { cwd, env, timeoutMs, captureOutput = false, m
         errBytes += take.length;
       });
     }
-    const killGroup = () => { try { process.kill(process.platform === "win32" ? child.pid : -child.pid, "SIGKILL"); } catch { /* already gone */ } };
+    const killGroup = () => {
+      if (!child.pid) return;
+      try { process.kill(isWin ? child.pid : -child.pid, "SIGKILL"); } catch { /* already gone */ }
+    };
+    const waitGroupDead = async () => {
+      if (isWin || !child.pid) return;
+      const deadline = Date.now() + 500;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(-child.pid, 0);
+        } catch (err) {
+          if (err?.code === "ESRCH") return;
+          return;
+        }
+        killGroup();
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
     const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
-    const finish = (code, signal) => {
+    const finish = async (code, signal) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       killGroup();
+      await waitGroupDead();
       if (captureOutput) {
+        await Promise.race([closed, new Promise((r) => setTimeout(r, 100))]);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
         ok({ code, signal, timedOut, stdout: Buffer.concat(outChunks).toString("utf8"), stderr: Buffer.concat(errChunks).toString("utf8") });
       } else {
         ok({ code, signal, timedOut });
       }
     };
-    child.once("error", () => finish(null, null));
-    child.once("exit", (code, signal) => finish(code, signal));
+    child.once("error", () => { void finish(null, null); });
+    child.once("exit", (code, signal) => { void finish(code, signal); });
   });
 }

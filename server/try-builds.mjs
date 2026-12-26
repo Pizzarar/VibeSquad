@@ -96,14 +96,42 @@ export async function listTryOptions({ project, repoRoot, home }) {
   });
 }
 
-const PLAIN_ERROR_CODES = new Set(["GODOT_ENGINE_MISSING", "GODOT_TEMPLATE_MISSING", "GODOT_BUILD_FAILED", "BAD_PRESET"]);
+const STRICT_GODOT_VER = /^\d+\.\d+$/;
+const STRICT_TEMPLATE_VER = /^\d+\.\d+(?:\.\d+)?\.[a-z0-9]+$/i;
+const STRICT_SCRIPT_LOC = /^res:\/\/[A-Za-z0-9_./-]{1,200}\.(?:gd|gdshader|tscn|tres|cs):\d{1,6}$/;
 
+function validScriptLoc(error) {
+  const loc = error?.scriptLocation;
+  return typeof loc === "string" && STRICT_SCRIPT_LOC.test(loc) ? loc : null;
+}
+
+/** Never forward raw build/engine output to the Try UI or logs: map to fixed sentences by step. */
 function plainFailure(error) {
-  if (PLAIN_ERROR_CODES.has(error?.code) && typeof error?.message === "string" && error.message.trim()) {
-    return error.message;
+  const code = error?.code;
+  if (code === "GODOT_ENGINE_MISSING") {
+    const v = typeof error?.godotVersion === "string" && STRICT_GODOT_VER.test(error.godotVersion) ? error.godotVersion : null;
+    return v ? `Godot ${v} is not installed on this computer.` : "No matching Godot version is installed on this computer.";
   }
-  if (error?.code === "BUILD_FAILED") {
-    return /timed out/.test(error.message) ? "The build took longer than 10 minutes and was stopped." : "It did not build as a web page.";
+  if (code === "GODOT_TEMPLATE_MISSING") {
+    const tv = typeof error?.templateVersion === "string" && STRICT_TEMPLATE_VER.test(error.templateVersion) ? error.templateVersion : null;
+    return tv ? `The Godot ${tv} web export template is not installed on this computer.` : "The matching Godot web export template is not installed on this computer.";
+  }
+  if (code === "GODOT_BUILD_TIMEOUT") {
+    return "The build took longer than 10 minutes and was stopped.";
+  }
+  if (code === "GODOT_IMPORT_FAILED") {
+    const loc = validScriptLoc(error);
+    return loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.";
+  }
+  if (code === "GODOT_EXPORT_FAILED" || code === "GODOT_BUILD_FAILED") {
+    const loc = validScriptLoc(error);
+    return loc ? `The game could not be exported for the browser (${loc}).` : "The game could not be exported for the browser.";
+  }
+  if (code === "BAD_PRESET") {
+    return "The game's export preset could not be prepared.";
+  }
+  if (code === "BUILD_FAILED") {
+    return /timed out/.test(String(error?.message ?? "")) ? "The build took longer than 10 minutes and was stopped." : "It did not build as a web page.";
   }
   return "It could not be started on this computer.";
 }
@@ -125,8 +153,9 @@ export async function startTryBuild({ project, repoRoot, home, ref, refresh = fa
   const done = startPreview({ project, ref, repoRoot, refresh, home, ...(home && { registerOpts: { homeDir: home } }), ...previewOpts }).then(
     () => { jobs.delete(key); },
     error => {
-      console.warn(`[vibesquad] try build ${key} failed: ${error?.message ?? error}`);
-      jobs.set(key, { state: "failed", error: plainFailure(error) });
+      const safe = plainFailure(error);
+      console.warn(`[vibesquad] try build ${key} failed (${error?.code ?? "UNKNOWN"}): ${safe}`);
+      jobs.set(key, { state: "failed", error: safe });
     },
   );
   return { state: "building", done };

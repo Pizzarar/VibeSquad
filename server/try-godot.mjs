@@ -1,13 +1,35 @@
 // Godot Web export build step for Try: detects project.godot, picks a matching engine from an allowed list of installed
-// engines, writes the single-threaded Web preset + gl_compatibility web renderer override in the preview's managed copy
+// engines, writes a fresh single-threaded Web preset + gl_compatibility web renderer override in the preview's managed copy
 // only, imports, exports web release into the preview output folder, and precompresses large web assets (.wasm, .pck, .js).
 //
 // Security: Godot import runs branch scripts (@tool / EditorImportPlugin), so we reuse preview-safe.mjs (scrubbedEnv,
 // private HOME/XDG inside scratch, runGrouped process group, timeout, shell: false). We deliberately do NOT share a
 // per-project .godot/ import cache across branches because one branch's import scripts could poison another branch's cache.
-import { accessSync, constants as FS, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+// Every write inside the managed copy refuses symlinks and uses O_CREAT|O_EXCL|O_NOFOLLOW temp files + atomic rename.
+// Raw Godot output is never forwarded to the UI or server logs.
+import { createHash, randomBytes } from "node:crypto";
+import {
+  accessSync,
+  closeSync,
+  constants as FS,
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, isAbsolute, join, normalize, posix, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, normalize, posix, resolve, sep } from "node:path";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import { PreviewError, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
@@ -16,6 +38,8 @@ const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_OUTPUT_DIR = ".vs-godot-dist";
 const DEFAULT_PRESET_NAME = "Web";
 const PRESET_NAME_OK = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,60}$/;
+const FILTER_ITEM_OK = /^[A-Za-z0-9_.*?\/ -]{1,120}$/;
+const SCRIPT_LOC_RE = /\b(res:\/\/([A-Za-z0-9_./-]{1,200}\.(?:gd|gdshader|tscn|tres|cs))):(\d{1,6})\b/g;
 const DEFAULT_EXCLUDES = [
   "addons/vs_playtest/*",
   "vs_playtest_adapter/*",
@@ -33,19 +57,61 @@ function insideReal(root, target) {
   }
 }
 
-function assertNotEscapingSymlink(root, target, label) {
+function assertNotSymlink(target, label) {
   let st = null;
   try { st = lstatSync(target); } catch { return; }
-  if (st.isSymbolicLink() && !insideReal(root, target)) {
-    throw new PreviewError("UNSAFE_SCRATCH", `${label} escapes the preview directory.`);
+  if (st.isSymbolicLink()) {
+    throw new PreviewError("UNSAFE_SCRATCH", `${label} must not be a symlink.`);
   }
 }
 
-/** True when `dir` contains a regular `project.godot` inside `dir`. */
+/**
+ * Write `content` to `targetPath` inside `rootDir` without ever following a symlink:
+ * verifies parent realpath is inside `rootDir`, refuses a symlink at `targetPath`, writes to a fresh
+ * O_CREAT|O_EXCL|O_NOFOLLOW temp file in the verified directory, then atomically renames over `targetPath`.
+ */
+function safeWriteFileInRoot(rootDir, targetPath, content) {
+  const rootReal = realpathSync(rootDir);
+  const parentReal = realpathSync(dirname(targetPath));
+  if (parentReal !== rootReal && !parentReal.startsWith(rootReal + sep)) {
+    throw new PreviewError("UNSAFE_SCRATCH", "Write target escapes the preview directory.");
+  }
+  const finalPath = join(parentReal, basename(targetPath));
+  assertNotSymlink(finalPath, basename(targetPath));
+
+  const tmpPath = join(parentReal, `.vs-tmp-${randomBytes(8).toString("hex")}`);
+  const flags = FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | (FS.O_NOFOLLOW ?? 0);
+  const fd = openSync(tmpPath, flags, 0o644);
+  try {
+    const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), "utf8");
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+  } catch (err) {
+    try { closeSync(fd); } catch {}
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+  closeSync(fd);
+  try {
+    renameSync(tmpPath, finalPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+/** True when `dir` contains a regular (non-symlink) `project.godot` inside `dir`. */
 export function isGodotProject(dir) {
   const file = join(dir, "project.godot");
   if (!existsSync(file) || !insideReal(dir, file)) return false;
-  try { return statSync(file).isFile(); } catch { return false; }
+  try {
+    const st = lstatSync(file);
+    return st.isFile() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
 
 /** Parse `config/features=PackedStringArray(...)` from `project.godot` text. */
@@ -170,7 +236,9 @@ export function pickGodotEngine(requiredMinor, engines) {
   }).filter((e) => e && `${e.major}.${e.minor}` === requiredMinor);
   list.sort(compareEngines);
   if (!list.length) {
-    throw new PreviewError("GODOT_ENGINE_MISSING", `Godot ${requiredMinor} is not installed on this computer.`);
+    const err = new PreviewError("GODOT_ENGINE_MISSING", `Godot ${requiredMinor} is not installed on this computer.`);
+    err.godotVersion = requiredMinor;
+    throw err;
   }
   return list[0];
 }
@@ -182,10 +250,12 @@ export function findWebTemplates(templateVersion, { templatesRoot, homeDir = hom
   const release = join(dir, "web_nothreads_release.zip");
   const debug = join(dir, "web_nothreads_debug.zip");
   if (!existsSync(release) || !statSync(release).isFile()) {
-    throw new PreviewError(
+    const err = new PreviewError(
       "GODOT_TEMPLATE_MISSING",
       `The Godot ${templateVersion} web export template is not installed on this computer.`,
     );
+    err.templateVersion = templateVersion;
+    throw err;
   }
   const hasDebug = existsSync(debug) && statSync(debug).isFile();
   return {
@@ -246,23 +316,37 @@ function parsePresetSections(text) {
     } else if (current) {
       current.lines.push(line);
     } else if (trimmed && !trimmed.startsWith(";") && !trimmed.startsWith("#")) {
-      throw new PreviewError("BAD_PRESET", "The project's export_presets.cfg is not valid.");
+      throw new PreviewError("BAD_PRESET", "The game's export preset could not be prepared.");
     }
   }
   return sections;
 }
 
+/** Read a preset key value, supporting both quoted (`key="val"`) and unquoted (`key=val`) forms. */
 function readSectionKey(section, key) {
-  const re = new RegExp(`^\\s*${key}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"\\s*$`);
+  const quoted = new RegExp(`^\\s*${key}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"\\s*$`);
+  const unquoted = new RegExp(`^\\s*${key}\\s*=\\s*([^\\r\\n;#]+?)\\s*$`);
   for (const line of section.lines) {
-    const m = line.match(re);
-    if (m) return m[1];
+    const mq = line.match(quoted);
+    if (mq) return mq[1];
+    const mu = line.match(unquoted);
+    if (mu) return mu[1].trim();
   }
   return null;
 }
 
+function sanitizeFilterList(raw) {
+  const out = [];
+  for (const part of String(raw ?? "").split(",")) {
+    const item = part.trim().replace(/^["']|["']$/g, "").trim();
+    if (!item || item.includes("..") || !FILTER_ITEM_OK.test(item)) continue;
+    if (!out.includes(item)) out.push(item);
+  }
+  return out;
+}
+
 function mergeExcludeFilter(existing) {
-  const items = String(existing ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const items = sanitizeFilterList(existing);
   for (const d of DEFAULT_EXCLUDES) {
     if (!items.includes(d)) items.push(d);
   }
@@ -273,7 +357,11 @@ function escapeGodotString(value) {
   return String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
-/** Write or replace the single-threaded Web export preset in `export_presets.cfg` text (for the managed copy only). */
+/**
+ * Write a fresh `export_presets.cfg` holding ONLY our single-threaded Web preset (`[preset.0]`),
+ * carrying over nothing from `existingText` except an allowlist of harmless filter settings
+ * (`include_filter` / `exclude_filter`), never `custom_template`, paths, or any other preset.
+ */
 export function upsertWebExportPreset(existingText, {
   presetName = DEFAULT_PRESET_NAME,
   exportPath = `${DEFAULT_OUTPUT_DIR}/index.html`,
@@ -281,47 +369,46 @@ export function upsertWebExportPreset(existingText, {
   debugTemplate,
 }) {
   if (typeof presetName !== "string" || !PRESET_NAME_OK.test(presetName)) {
-    throw new PreviewError("BAD_PRESET", "Invalid Godot export preset name.");
+    throw new PreviewError("BAD_PRESET", "The game's export preset could not be prepared.");
   }
   if (typeof exportPath !== "string" || !exportPath.trim() || exportPath.includes("\0") || /[\r\n"]/.test(exportPath) || isAbsolute(exportPath)) {
-    throw new PreviewError("BAD_PRESET", "Invalid Godot web export path.");
+    throw new PreviewError("BAD_PRESET", "The game's export preset could not be prepared.");
   }
   const normRel = posix.normalize(exportPath.replace(/\\/g, "/"));
   if (!normRel.endsWith(".html") || normRel.startsWith("..") || normRel.startsWith("/")) {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output folder escapes the preview directory.");
   }
   if (!releaseTemplate || /[\r\n"\0]/.test(releaseTemplate)) {
-    throw new PreviewError("BAD_PRESET", "Invalid Godot web export template path.");
+    throw new PreviewError("BAD_PRESET", "The game's export preset could not be prepared.");
   }
   const dbg = debugTemplate || releaseTemplate;
 
   const sections = existingText ? parsePresetSections(existingText) : [];
-  let maxIndex = -1;
-  let replaceIndex = null;
   let inheritedInclude = "";
   let inheritedExclude = "";
+  let matchedNamedWeb = false;
 
   for (const sec of sections) {
     const m = sec.header.match(/^preset\.(\d+)$/);
     if (!m) continue;
     const idx = Number(m[1]);
-    if (idx > maxIndex) maxIndex = idx;
     const name = readSectionKey(sec, "name");
-    if (idx === 0 || (!inheritedExclude && readSectionKey(sec, "exclude_filter"))) {
-      inheritedInclude = readSectionKey(sec, "include_filter") ?? inheritedInclude;
-      inheritedExclude = readSectionKey(sec, "exclude_filter") ?? inheritedExclude;
+    const inc = readSectionKey(sec, "include_filter");
+    const exc = readSectionKey(sec, "exclude_filter");
+    if (name === presetName) {
+      inheritedInclude = inc ?? inheritedInclude;
+      inheritedExclude = exc ?? inheritedExclude;
+      matchedNamedWeb = true;
+    } else if (!matchedNamedWeb && (idx === 0 || (!inheritedExclude && exc))) {
+      inheritedInclude = inc ?? inheritedInclude;
+      inheritedExclude = exc ?? inheritedExclude;
     }
-    if (name === presetName) replaceIndex = idx;
   }
 
-  const targetIndex = replaceIndex ?? (maxIndex + 1);
-  const kept = sections.filter(
-    (sec) => sec.header !== `preset.${targetIndex}` && sec.header !== `preset.${targetIndex}.options`,
-  );
-
+  const includeFilter = sanitizeFilterList(inheritedInclude).join(", ");
   const excludeFilter = mergeExcludeFilter(inheritedExclude);
-  const presetBlock = [
-    `[preset.${targetIndex}]`,
+  return [
+    "[preset.0]",
     "",
     `name="${escapeGodotString(presetName)}"`,
     'platform="Web"',
@@ -329,11 +416,11 @@ export function upsertWebExportPreset(existingText, {
     "dedicated_server=false",
     'custom_features=""',
     'export_filter="all_resources"',
-    `include_filter="${escapeGodotString(inheritedInclude)}"`,
+    `include_filter="${escapeGodotString(includeFilter)}"`,
     `exclude_filter="${escapeGodotString(excludeFilter)}"`,
     `export_path="${escapeGodotString(normRel)}"`,
     "",
-    `[preset.${targetIndex}.options]`,
+    "[preset.0.options]",
     "",
     `custom_template/debug="${escapeGodotString(dbg)}"`,
     `custom_template/release="${escapeGodotString(releaseTemplate)}"`,
@@ -350,54 +437,44 @@ export function upsertWebExportPreset(existingText, {
     "progressive_web_app/enabled=false",
     "",
   ].join("\n");
-
-  const prefix = kept.map((s) => s.lines.join("\n").trimEnd()).filter(Boolean).join("\n\n");
-  return prefix ? `${prefix}\n\n${presetBlock}` : presetBlock;
 }
 
-/** Scrub host paths from a Godot error line so nothing about the host filesystem leaks to the UI. */
-export function stripHostPaths(line) {
-  return String(line ?? "")
-    // Windows drive paths
-    .replace(/[A-Za-z]:\\[^\s'",):;]+/g, (m) => basename(m.replace(/\\/g, "/")))
-    // Unix absolute paths (keep res:// and user:// untouched because they have ://)
-    .replace(/(^|[\s"'(=])\/(?:[^\s'",):;]+\/)+([^\s'",):;]+)/g, "$1$2")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-/** Pick the first useful error line from Godot stdout/stderr with host paths removed. */
-export function firstUsefulGodotError(stderr, stdout = "") {
-  const lines = `${stderr ?? ""}\n${stdout ?? ""}`.split(/\r?\n/);
-  const skip = (l) =>
-    !l
-    || /^Godot Engine v\d/i.test(l)
-    || /^(?:at|from):\s/i.test(l)
-    || /^USER WARNING:/i.test(l)
-    || /^WARNING:/i.test(l)
-    || /^\[?\d+\]?\s*$/.test(l);
-  const priority = (l) =>
-    /^(?:SCRIPT )?ERROR:/i.test(l)
-    || /^Parse Error:/i.test(l)
-    || /\b(?:export template|cannot open|failed to|invalid preset|no export preset|could not)\b/i.test(l);
-
-  let fallback = "";
-  for (const raw of lines) {
-    const clean = stripHostPaths(raw);
-    if (skip(clean)) continue;
-    if (priority(clean)) return clean.slice(0, 180);
-    if (!fallback) fallback = clean.slice(0, 180);
+/**
+ * Extract ONLY the first verified script error location (`res://<existing-file>:<line>`) from Godot output.
+ * Returns null unless the file actually exists as a regular file inside `cwd`. Never returns raw error prose.
+ */
+export function extractBranchScriptErrorLocation(cwd, stderr, stdout = "") {
+  const text = `${stderr ?? ""}\n${stdout ?? ""}`;
+  SCRIPT_LOC_RE.lastIndex = 0;
+  let m;
+  while ((m = SCRIPT_LOC_RE.exec(text)) !== null) {
+    const rel = m[2];
+    const lineNum = Number(m[3]);
+    if (!rel || rel.startsWith("/") || rel.includes("..") || !(lineNum >= 1)) continue;
+    const candidate = resolve(cwd, rel);
+    if (!insideReal(cwd, candidate)) continue;
+    try {
+      const st = lstatSync(candidate);
+      if (st.isFile() && !st.isSymbolicLink()) return `res://${rel}:${lineNum}`;
+    } catch { /* ignore */ }
   }
-  return fallback;
+  return null;
 }
 
 function buildGodotEnv(cwd, baseEnv) {
   const env = baseEnv ? { ...baseEnv } : scrubbedEnv(join(cwd, ".vs-home"));
   const home = env.HOME || join(cwd, ".vs-home");
+  assertNotSymlink(home, ".vs-home");
   const xdgData = join(home, ".local", "share");
   const xdgConfig = join(home, ".config");
   const xdgCache = join(home, ".cache");
-  for (const d of [home, xdgData, xdgConfig, xdgCache]) mkdirSync(d, { recursive: true });
+  for (const d of [home, join(home, ".local"), xdgData, xdgConfig, xdgCache]) {
+    assertNotSymlink(d, basename(d));
+    mkdirSync(d, { recursive: true });
+    if (!insideReal(cwd, d)) {
+      throw new PreviewError("UNSAFE_SCRATCH", "Private Godot HOME escapes the preview directory.");
+    }
+  }
   return {
     ...env,
     XDG_DATA_HOME: xdgData,
@@ -406,24 +483,100 @@ function buildGodotEnv(cwd, baseEnv) {
   };
 }
 
-async function precompressWebAssets(outDir) {
-  const entries = readdirSync(outDir, { withFileTypes: true });
+/**
+ * Precompress `.wasm`, `.pck`, `.js` assets inside `outDir` safely (no symlink follow on read or write).
+ * Removes any pre-existing `.gz` first, writes to a fresh O_CREAT|O_EXCL|O_NOFOLLOW temp file inside the
+ * realpath-verified output directory, renames over `<file>.gz`, and returns a manifest of sizes + sha256 hashes.
+ */
+async function precompressWebAssets(outDir, cwd) {
+  const cwdReal = realpathSync(cwd);
+  const outDirReal = realpathSync(outDir);
+  if (outDirReal !== cwdReal && !outDirReal.startsWith(cwdReal + sep)) {
+    throw new PreviewError("UNSAFE_SCRATCH", "Godot web output folder escapes the preview directory.");
+  }
+
+  const entries = readdirSync(outDirReal, { withFileTypes: true });
   const targets = entries.filter((e) => e.isFile() && [".wasm", ".pck", ".js"].includes(extname(e.name).toLowerCase()));
+  const manifest = {};
+
   await Promise.all(targets.map(async (entry) => {
-    const src = join(outDir, entry.name);
-    const dst = `${src}.gz`;
+    const src = join(outDirReal, entry.name);
+    const srcStat = lstatSync(src);
+    if (!srcStat.isFile() || srcStat.isSymbolicLink()) return;
+
+    const dst = join(outDirReal, `${entry.name}.gz`);
+    let dstStat = null;
+    try { dstStat = lstatSync(dst); } catch { /* absent */ }
+    if (dstStat) {
+      if (dstStat.isDirectory()) {
+        throw new PreviewError("UNSAFE_SCRATCH", `${entry.name}.gz is a directory.`);
+      }
+      unlinkSync(dst);
+    }
+
     const level = extname(entry.name).toLowerCase() === ".pck" ? 1 : 6;
-    await pipeline(createReadStream(src), createGzip({ level }), createWriteStream(dst));
+    const tmpPath = join(outDirReal, `.vs-gz-${randomBytes(8).toString("hex")}.tmp`);
+    const srcFd = openSync(src, FS.O_RDONLY | (FS.O_NOFOLLOW ?? 0));
+    let dstFd;
+    try {
+      dstFd = openSync(tmpPath, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | (FS.O_NOFOLLOW ?? 0), 0o644);
+    } catch (err) {
+      try { closeSync(srcFd); } catch {}
+      throw err;
+    }
+
+    const srcHash = createHash("sha256");
+    const gzHash = createHash("sha256");
+    let srcSize = 0;
+    let gzSize = 0;
+    const hashSrc = new Transform({
+      transform(chunk, _enc, cb) {
+        srcSize += chunk.length;
+        srcHash.update(chunk);
+        cb(null, chunk);
+      },
+    });
+    const hashGz = new Transform({
+      transform(chunk, _enc, cb) {
+        gzSize += chunk.length;
+        gzHash.update(chunk);
+        cb(null, chunk);
+      },
+    });
+
+    try {
+      await pipeline(
+        createReadStream("", { fd: srcFd, autoClose: true }),
+        hashSrc,
+        createGzip({ level }),
+        hashGz,
+        createWriteStream("", { fd: dstFd, autoClose: true }),
+      );
+      renameSync(tmpPath, dst);
+      manifest[`/${entry.name}`] = {
+        srcSize,
+        srcSha256: srcHash.digest("hex"),
+        gzSize,
+        gzSha256: gzHash.digest("hex"),
+      };
+    } catch (err) {
+      rmSync(tmpPath, { force: true });
+      throw err;
+    }
   }));
+
+  return manifest;
 }
 
 /**
  * Build a Godot project in `cwd` (must be a managed preview worktree copy) into a single-threaded Web release.
- * Returns the relative output directory name (e.g. `".vs-godot-dist"`).
+ * Returns `{ distDir, gzManifest, isGodot: true }`.
  */
 export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
+  const projectFile = join(cwd, "project.godot");
+  assertNotSymlink(projectFile, "project.godot");
   if (!isGodotProject(cwd)) {
-    throw new PreviewError("GODOT_BUILD_FAILED", "The game did not build for the browser. Missing project.godot.");
+    throw new PreviewError("GODOT_IMPORT_FAILED", "The game could not be opened for a browser build.");
   }
   const outputDirRel = opts.outputDir ?? DEFAULT_OUTPUT_DIR;
   if (typeof outputDirRel !== "string" || !outputDirRel.trim() || outputDirRel.includes("\0") || isAbsolute(outputDirRel)) {
@@ -435,10 +588,8 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
   }
 
   const presetName = opts.presetName ?? DEFAULT_PRESET_NAME;
-  const projectFile = join(cwd, "project.godot");
   const presetsFile = join(cwd, "export_presets.cfg");
-  assertNotEscapingSymlink(cwd, projectFile, "project.godot");
-  assertNotEscapingSymlink(cwd, presetsFile, "export_presets.cfg");
+  assertNotSymlink(presetsFile, "export_presets.cfg");
 
   const projectText = readFileSync(projectFile, "utf8");
   const requiredMinor = requiredGodotMinor(projectText);
@@ -446,7 +597,7 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
   const engine = pickGodotEngine(requiredMinor, engines);
   const templates = opts.templates ?? findWebTemplates(engine.templateVersion, { templatesRoot: opts.templatesRoot, homeDir: opts.homeDir });
 
-  // Validate and prepare the output directory inside cwd before running Godot (reject any escaping symlink prefix).
+  // Validate and prepare the output directory inside cwd before running Godot (reject any symlink component).
   const outDir = resolve(cwd, normOut);
   const cwdReal = realpathSync(cwd);
   if (outDir !== cwdReal && !outDir.startsWith(cwdReal + sep)) {
@@ -455,7 +606,7 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
   let walk = cwd;
   for (const part of normOut.split(sep).filter(Boolean)) {
     walk = join(walk, part);
-    assertNotEscapingSymlink(cwd, walk, "output folder");
+    assertNotSymlink(walk, "output folder");
   }
   mkdirSync(outDir, { recursive: true });
   if (!insideReal(cwd, outDir)) {
@@ -471,9 +622,9 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     debugTemplate: templates.debug,
   });
 
-  // Apply web overrides ONLY in this managed preview copy (never committed).
-  writeFileSync(projectFile, applyWebRendererOverride(projectText));
-  writeFileSync(presetsFile, updatedPresets);
+  // Apply web overrides ONLY in this managed preview copy (never committed, never following symlinks).
+  safeWriteFileInRoot(cwd, projectFile, applyWebRendererOverride(projectText));
+  safeWriteFileInRoot(cwd, presetsFile, updatedPresets);
 
   const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
@@ -485,19 +636,21 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     { cwd, env, timeoutMs: Math.max(1000, deadline - Date.now()), captureOutput: true },
   );
   if (importRes.timedOut) {
-    throw new PreviewError("GODOT_BUILD_FAILED", "The build took longer than 10 minutes and was stopped.");
+    throw new PreviewError("GODOT_BUILD_TIMEOUT", "The build took longer than 10 minutes and was stopped.");
   }
   if (importRes.code !== 0) {
-    const detail = firstUsefulGodotError(importRes.stderr, importRes.stdout);
-    throw new PreviewError(
-      "GODOT_BUILD_FAILED",
-      detail ? `The game did not build for the browser. ${detail}` : "The game did not build for the browser.",
+    const loc = extractBranchScriptErrorLocation(cwd, importRes.stderr, importRes.stdout);
+    const err = new PreviewError(
+      "GODOT_IMPORT_FAILED",
+      loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.",
     );
+    if (loc) err.scriptLocation = loc;
+    throw err;
   }
 
   const remaining = deadline - Date.now();
   if (remaining <= 0) {
-    throw new PreviewError("GODOT_BUILD_FAILED", "The build took longer than 10 minutes and was stopped.");
+    throw new PreviewError("GODOT_BUILD_TIMEOUT", "The build took longer than 10 minutes and was stopped.");
   }
 
   // Step 2: headless single-threaded web release export.
@@ -506,23 +659,30 @@ export async function buildGodotWeb(cwd, ctx = {}, opts = {}) {
     { cwd, env, timeoutMs: remaining, captureOutput: true },
   );
   if (exportRes.timedOut) {
-    throw new PreviewError("GODOT_BUILD_FAILED", "The build took longer than 10 minutes and was stopped.");
+    throw new PreviewError("GODOT_BUILD_TIMEOUT", "The build took longer than 10 minutes and was stopped.");
   }
   if (exportRes.code !== 0) {
-    const detail = firstUsefulGodotError(exportRes.stderr, exportRes.stdout);
-    throw new PreviewError(
-      "GODOT_BUILD_FAILED",
-      detail ? `The game did not build for the browser. ${detail}` : "The game did not build for the browser.",
+    const loc = extractBranchScriptErrorLocation(cwd, exportRes.stderr, exportRes.stdout);
+    const err = new PreviewError(
+      "GODOT_EXPORT_FAILED",
+      loc ? `The game could not be exported for the browser (${loc}).` : "The game could not be exported for the browser.",
     );
+    if (loc) err.scriptLocation = loc;
+    throw err;
   }
 
+  // Re-verify outDir and index.html after branch code ran (refuse any symlink planted by branch scripts).
+  let walkAfter = cwd;
+  for (const part of normOut.split(sep).filter(Boolean)) {
+    walkAfter = join(walkAfter, part);
+    assertNotSymlink(walkAfter, "output folder");
+  }
   const indexPath = join(outDir, "index.html");
+  assertNotSymlink(indexPath, "index.html");
   if (!insideReal(cwd, outDir) || !existsSync(indexPath) || !insideReal(outDir, indexPath)) {
     throw new PreviewError("UNSAFE_SCRATCH", "Godot web output escaped the preview directory or produced no index.html.");
   }
 
-  if (opts.precompress !== false) {
-    await precompressWebAssets(outDir);
-  }
-  return normOut;
+  const gzManifest = opts.precompress !== false ? await precompressWebAssets(outDir, cwd) : {};
+  return { distDir: normOut, gzManifest, isGodot: true };
 }

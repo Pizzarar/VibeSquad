@@ -281,6 +281,10 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     const customDist = typeof buildOut === "string" && buildOut.trim()
       ? buildOut
       : (buildOut && typeof buildOut === "object" && typeof buildOut.distDir === "string" && buildOut.distDir.trim() ? buildOut.distDir : null);
+    const gzManifest = buildOut && typeof buildOut === "object" && buildOut.gzManifest && typeof buildOut.gzManifest === "object"
+      ? buildOut.gzManifest
+      : null;
+    const isGodot = Boolean(buildOut && typeof buildOut === "object" && buildOut.isGodot);
     const dist = customDist ? resolve(sc.path, customDist) : join(sc.path, "dist");
     if (!existsSync(dist)) {
       throw new PreviewError("BUILD_FAILED", customDist ? "build produced no index.html" : "build produced no dist/index.html");
@@ -293,7 +297,15 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     }
     const port = await freePort();
     mkdirSync(stateDir(project, home), { recursive: true });
-    writeFileSync(cfg, JSON.stringify({ project, ref, repoRoot, pinnedSha: sha, home: home ?? null }));
+    writeFileSync(cfg, JSON.stringify({
+      project,
+      ref,
+      repoRoot,
+      pinnedSha: sha,
+      home: home ?? null,
+      ...(isGodot ? { isGodot: true } : {}),
+      ...(gzManifest ? { gzManifest } : {}),
+    }));
     const spawnEnv = { ...process.env };
     if (watchParent) spawnEnv.VS_PREVIEW_PARENT_PID = String(process.pid);
     else delete spawnEnv.VS_PREVIEW_PARENT_PID;

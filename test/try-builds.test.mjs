@@ -174,13 +174,17 @@ test("a Godot project counts as openable and shows plain Godot errors without ho
     { ref: "new-level", state: "ready", landed: undefined },
   ], "Godot projects are offered on Try");
 
-  t.mock.method(console, "warn", () => {});
+  const warns = [];
+  t.mock.method(console, "warn", (...args) => { warns.push(args.join(" ")); });
   await (await startTryBuild({
     ...scope,
     root,
     ref: "new-level",
     build: async () => {
-      throw Object.assign(new Error("The Godot 4.8.dev7 web export template is not installed on this computer."), { code: "GODOT_TEMPLATE_MISSING" });
+      throw Object.assign(new Error("raw secret should not show"), {
+        code: "GODOT_TEMPLATE_MISSING",
+        templateVersion: "4.8.dev7",
+      });
     },
   })).done;
   const failed = (await listTryOptions(scope)).find(item => item.ref === "new-level");
@@ -191,9 +195,16 @@ test("a Godot project counts as openable and shows plain Godot errors without ho
     root,
     ref: "master",
     build: async () => {
-      throw Object.assign(new Error("The game did not build for the browser. ERROR: Parse Error: bad script"), { code: "GODOT_BUILD_FAILED" });
+      throw Object.assign(new Error("LEAKED_HOST_SECRET_999 Parse Error"), {
+        code: "GODOT_EXPORT_FAILED",
+        scriptLocation: "res://scripts/main.gd:12",
+      });
     },
   })).done;
   const failedBuild = (await listTryOptions(scope)).find(item => item.ref === "master");
-  assert.deepEqual([failedBuild.state, failedBuild.error], ["failed", "The game did not build for the browser. ERROR: Parse Error: bad script"]);
+  assert.deepEqual([failedBuild.state, failedBuild.error], ["failed", "The game could not be exported for the browser (res://scripts/main.gd:12)."]);
+  for (const w of warns) {
+    assert.doesNotMatch(w, /LEAKED_HOST_SECRET_999/, "server log must never leak raw error message");
+    assert.doesNotMatch(w, /raw secret/, "server log must never leak raw error message");
+  }
 });
