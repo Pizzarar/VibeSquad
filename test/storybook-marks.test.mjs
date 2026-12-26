@@ -2777,3 +2777,170 @@ test("L1/L2 round 4: set() and reload return the same staleMarks, and dismissing
     fake.cleanup();
   }
 }));
+
+test("H1 round 5: unrelated-history old review branch is skipped with warning, does not block reads or Apply", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    clearBranchInspectCache();
+    // Create an old review branch with completely unrelated (orphan) history.
+    git(fake.clone, "checkout", "-q", "--orphan", "storybook/review-2026-01-01");
+    git(fake.clone, "rm", "-rf", "-q", ".");
+    fs.writeFileSync(path.join(fake.clone, "orphan.txt"), "unrelated\n", "utf8");
+    git(fake.clone, "add", "orphan.txt");
+    git(fake.clone, "commit", "-q", "-m", "orphan commit");
+    git(fake.clone, "checkout", "-q", "main");
+
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    const g = await api.get();
+    assert.equal(g.exists, false);
+    assert.ok(Array.isArray(g.warnings) && g.warnings.some((w) => w.includes("storybook/review-2026-01-01")),
+      `expected warning naming orphan branch, got: ${JSON.stringify(g.warnings)}`);
+
+    // Setting a mark on today's fresh branch still works.
+    const saved = await api.set([{ target: WARY, action: "redo", note: "still works" }]);
+    assert.equal(saved.marks.length, 1);
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("H1 round 5: old review branch with missing git object is skipped with warning, does not block reads", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    clearBranchInspectCache();
+    const apiOld = marksFor(fake.clone, { now: () => new Date("2026-01-02T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await apiOld.set([{ target: WARY, action: "redo", note: "old note" }]);
+    await apiOld.commit();
+    const oldBranch = "storybook/review-2026-01-02";
+    const oldWt = mp(fake.clone, oldBranch);
+    git(fake.clone, "worktree", "remove", "--force", oldWt);
+    const oldBlob = git(fake.clone, "rev-parse", `${oldBranch}:${SHEET}`).trim();
+    const oldTree = git(fake.clone, "rev-parse", `${oldBranch}^{tree}`).trim();
+    // Delete the old branch's unique sheet blob so reading it fails deterministically.
+    fs.rmSync(path.join(fake.clone, ".git", "objects", oldBlob.slice(0, 2), oldBlob.slice(2)));
+    // Also remove its tree if it exists as a loose object (blob alone is enough to fail `git show`).
+    const treePath = path.join(fake.clone, ".git", "objects", oldTree.slice(0, 2), oldTree.slice(2));
+    if (fs.existsSync(treePath)) fs.rmSync(treePath);
+
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    const g = await api.get();
+    assert.equal(g.exists, false);
+    assert.ok(Array.isArray(g.warnings) && g.warnings.some((w) => w.includes(oldBranch)),
+      `expected warning naming corrupt branch, got: ${JSON.stringify(g.warnings)}`);
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("H1 round 5: transient git failure (spawn error) returns 503 unknown and is never cached", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  const origPath = process.env.PATH;
+  const binDir = path.join(fake.root, "fake-bin");
+  try {
+    clearBranchInspectCache();
+    const apiOld = marksFor(fake.clone, { now: () => new Date("2026-01-03T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await apiOld.set([{ target: WARY, action: "redo", note: "note on healthy branch" }]);
+    await apiOld.commit();
+
+    // Advance main so the old branch is checked against main.
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "bump\n", "utf8");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-q", "-m", "bump");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    // Replace PATH with a dir whose `git` forwards everything except `merge-base`, where it terminates with SIGTERM
+    // so runGit receives code === null inside inspectReviewBranch (transient failure).
+    clearBranchInspectCache();
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    fs.mkdirSync(binDir, { recursive: true });
+    const shim = path.join(binDir, "git");
+    fs.writeFileSync(
+      shim,
+      `#!/bin/sh\ncase "$*" in\n  *"merge-base"*) kill -TERM $$ ;;\nesac\nPATH="${origPath}"\nexport PATH\nexec "${realGit}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${binDir}${path.delimiter}${origPath}`;
+
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await assert.rejects(
+      () => api.get(),
+      (err) => err?.status === 503 && /try again/i.test(err.message),
+      "transient git signal/timeout error must stay 503 unknown",
+    );
+    assert.equal(branchInspectCacheStats().size, 0, "transient failure must never be cached");
+
+    // Once PATH is restored, the read succeeds immediately.
+    process.env.PATH = origPath;
+    const g = await api.get();
+    assert.ok(g && g.branch === "storybook/review-2026-01-03");
+
+    // Also verify a hard spawn error (ENOENT: no git in PATH) stays 503.
+    const emptyBin = path.join(fake.root, "empty-bin");
+    fs.mkdirSync(emptyBin, { recursive: true });
+    process.env.PATH = emptyBin;
+    await assert.rejects(
+      () => api.get(),
+      (err) => err?.status === 503 && /try again/i.test(err.message),
+      "spawn error (ENOENT) must stay 503 unknown",
+    );
+  } finally {
+    process.env.PATH = origPath;
+    fake.cleanup();
+  }
+}));
+
+test("H1 round 5: missing-object branch with uncommitted edits still blocks, and broken today branch blocks Apply", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  try {
+    clearBranchInspectCache();
+    // Create today's branch with an unrelated history (orphan) -> read skips with warning, write/create blocks!
+    git(fake.clone, "checkout", "-q", "--orphan", "storybook/review-2026-12-26");
+    git(fake.clone, "rm", "-rf", "-q", ".");
+    fs.writeFileSync(path.join(fake.clone, "orphan.txt"), "today orphan\n", "utf8");
+    git(fake.clone, "add", "orphan.txt");
+    git(fake.clone, "commit", "-q", "-m", "today orphan");
+    git(fake.clone, "checkout", "-q", "main");
+
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    const g = await api.get();
+    assert.ok(Array.isArray(g.warnings) && g.warnings.some((w) => w.includes("storybook/review-2026-12-26")));
+    await assert.rejects(
+      () => api.set([{ target: WARY, action: "redo", note: "should block on broken today branch" }]),
+      (err) => err?.status === 503 && err.message.includes("storybook/review-2026-12-26"),
+    );
+
+    // Separate old branch with missing object AND pending uncommitted mark on its worktree -> must block!
+    const fake2 = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+    const mp2 = wtPathFor(path.join(fake2.root, "wt"));
+    try {
+      const apiOld = marksFor(fake2.clone, { now: () => new Date("2026-01-04T12:00:00Z"), autoCommitMs: 0, managedPath: mp2 });
+      await apiOld.set([{ target: WARY, action: "redo", note: "committed note" }]);
+      await apiOld.commit();
+      // Leave an uncommitted mark in the old worktree.
+      await apiOld.set([{ target: WARY, action: "redo", note: "uncommitted owner edit" }]);
+      const oldBranch = "storybook/review-2026-01-04";
+      const oldBlob = git(fake2.clone, "rev-parse", `${oldBranch}:${SHEET}`).trim();
+      fs.rmSync(path.join(fake2.clone, ".git", "objects", oldBlob.slice(0, 2), oldBlob.slice(2)));
+      clearBranchInspectCache();
+      const api2 = marksFor(fake2.clone, { now: () => new Date("2026-12-26T12:00:00Z"), autoCommitMs: 0, managedPath: mp2 });
+      await assert.rejects(
+        () => api2.get(),
+        (err) => err?.status === 503 && err.message.includes(oldBranch),
+        "must not hide uncommitted edits on a corrupt branch",
+      );
+    } finally {
+      fake2.cleanup();
+    }
+  } finally {
+    fake.cleanup();
+  }
+}));
+

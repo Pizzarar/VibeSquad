@@ -606,15 +606,17 @@ export function StorybookVault({
     [ready, unchecked],
   );
 
-  const pickedApplyCount = useMemo(() => {
-    let n = 0;
+  const { pickedApplyCount, pickedKeepGameCount } = useMemo(() => {
+    let applyN = 0;
+    let keepN = 0;
     for (const c of conflicts) {
       const p = picks[c.id];
       if (!p) continue;
-      if (c.kind === "duplicate" && "source" in p) n++;
-      if (c.kind === "three_way" && "action" in p && p.action === "keep-mine") n++;
+      if (c.kind === "duplicate" && "source" in p) applyN++;
+      if (c.kind === "three_way" && "action" in p && p.action === "keep-mine") applyN++;
+      if (c.kind === "three_way" && "action" in p && p.action === "keep-game") keepN++;
     }
-    return n;
+    return { pickedApplyCount: applyN, pickedKeepGameCount: keepN };
   }, [conflicts, picks]);
 
   const unpickedConflictCount = useMemo(
@@ -622,8 +624,8 @@ export function StorybookVault({
     [conflicts, picks],
   );
 
-  const totalToApply = selectedReadyIds.length + pickedApplyCount;
-  const totalAvailable = ready.length + pickedApplyCount;
+  const totalToApply = selectedReadyIds.length + pickedApplyCount + pickedKeepGameCount;
+  const totalAvailable = ready.length + pickedApplyCount + pickedKeepGameCount;
   const hasAnything = ready.length > 0 || conflicts.length > 0 || seen.length > 0 || staleMarks.length > 0;
 
   const toggleReady = (id: string) => {
@@ -721,11 +723,17 @@ export function StorybookVault({
         lastShownReady: {},
         lastShownConflicts: {},
       }));
-      const count = Number(r.body?.appliedCount ?? totalToApply);
+      const count = Number(r.body?.appliedCount ?? 0);
+      const settledCount = Number(r.body?.settledCount ?? 0);
       const branch = typeof r.body?.branch === "string" ? r.body.branch : null;
+      const okText = count > 0 && settledCount > 0
+        ? `Saved ${count} change${count === 1 ? "" : "s"} for review and kept ${settledCount} game line${settledCount === 1 ? "" : "s"}. Not in the main game yet.`
+        : count === 0 && settledCount > 0
+          ? `Saved ${settledCount} choice${settledCount === 1 ? "" : "s"}. Kept what the game says now.`
+          : `Saved ${count || totalToApply} change${(count || totalToApply) === 1 ? "" : "s"} for review. Not in the main game yet.`;
       setMessage({
         kind: "ok",
-        text: `Saved ${count} change${count === 1 ? "" : "s"} for review. Not in the main game yet.`,
+        text: okText,
         branch,
       });
       onAfterMutate?.();
@@ -825,6 +833,9 @@ export function StorybookVault({
 
   const applyButtonLabel = (() => {
     if (busy === "apply") return "Applying…";
+    if (selectedReadyIds.length + pickedApplyCount === 0 && pickedKeepGameCount > 0) {
+      return `Save ${pickedKeepGameCount} choice${pickedKeepGameCount === 1 ? "" : "s"}`;
+    }
     if (ready.length > 1 || (ready.length > 0 && selectedReadyIds.length < ready.length)) {
       return `Apply ${totalToApply} of ${totalAvailable}`;
     }
@@ -899,6 +910,16 @@ export function StorybookVault({
                 {showErrorDetails ? "Hide details" : "Details"}
               </button>
             )}
+          </div>
+        )}
+
+        {!unreachable && status?.warnings && status.warnings.length > 0 && (
+          <div className="sb-vault-banner sb-vault-banner-warn" role="status" data-testid="sb-vault-warnings">
+            <div className="sb-vault-banner-text">
+              {status.warnings.map((w, idx) => (
+                <div key={idx}>{w}</div>
+              ))}
+            </div>
           </div>
         )}
 

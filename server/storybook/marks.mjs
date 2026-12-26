@@ -803,6 +803,48 @@ function nextTodayBranchName(base, existing) {
 }
 
 const UNKNOWN_BRANCH_MSG = "Could not check your review branch right now. Nothing was changed; try again.";
+const DETERMINISTIC_BRANCH_ERR_RE = /bad object|missing (?:blob|tree|commit|tag|object)|unable to read (?:tree|blob|commit|tag|object|[0-9a-f]{7,64})|not a valid object name|invalid object|unknown revision|ambiguous argument|corrupt|is empty|does not point to a commit|bad tree object|bad commit|failed to parse|no merge base/i;
+const TRANSIENT_GIT_ERR_RE = /cannot lock|unable to create|permission denied|out of memory|cannot allocate memory|resource temporarily unavailable|input\/output error|too many open files|killed|timed out|maxbuffer/i;
+
+function isTransientGitResult(r) {
+  if (!r) return true;
+  if (r.ok) return false;
+  if (r.code === null || r.code === undefined) return true;
+  if (TRANSIENT_GIT_ERR_RE.test(r.err || "")) return true;
+  return false;
+}
+
+function isDeterministicBranchError(r, { allowExit1 = false } = {}) {
+  if (!r || r.ok) return false;
+  if (isTransientGitResult(r)) return false;
+  if (allowExit1 && r.code === 1) return true;
+  if (r.code === 128 && DETERMINISTIC_BRANCH_ERR_RE.test(r.err || "")) return true;
+  return false;
+}
+
+function branchSkipWarning(branch, reason) {
+  if (reason === "unrelated-history") {
+    return `Skipped old review branch ${branch} because it has unrelated history.`;
+  }
+  if (reason === "missing-object") {
+    return `Skipped old review branch ${branch} because git could not read one of its saved objects.`;
+  }
+  return `Skipped old review branch ${branch} because git could not check it.`;
+}
+
+function branchPendingBlockMsg(branch, reason) {
+  if (reason === "unrelated-history") {
+    return `Review branch ${branch} has unrelated history and has unsaved edits; check it before continuing.`;
+  }
+  if (reason === "missing-object") {
+    return `Review branch ${branch} has a missing or unreadable git object and cannot be used safely right now.`;
+  }
+  return `Review branch ${branch} could not be checked right now.`;
+}
+
+function pushUniqueWarning(list, msg) {
+  if (list && msg && !list.includes(msg)) list.push(msg);
+}
 
 function isMissingPathGitError(res) {
   return Boolean(res && !res.ok && res.code === 128 && /does not exist in|exists on disk, but not in/i.test(res.err || ""));
@@ -813,14 +855,14 @@ async function readSheetAtRefChecked(repo, ref) {
   const r = await runGit(repo, ["show", `${ref}:${SHEET}`]);
   if (r.ok) return { ok: true, text: r.out };
   if (isMissingPathGitError(r)) return { ok: true, text: null };
-  return { ok: false, err: r.err || `git show failed (${r.code ?? "error"})` };
+  return { ok: false, err: r.err || `git show failed (${r.code ?? "error"})`, result: r };
 }
 
 async function readBlobShaChecked(repo, ref, file) {
   const r = await runGit(repo, ["rev-parse", "--verify", "--quiet", `${ref}:${file}`]);
   if (r.ok) return { ok: true, sha: r.out.trim() };
   if (r.code === 1) return { ok: true, sha: "" };
-  return { ok: false, sha: "", err: r.err || `git rev-parse failed (${r.code ?? "error"})` };
+  return { ok: false, sha: "", err: r.err || `git rev-parse failed (${r.code ?? "error"})`, result: r };
 }
 
 async function readSheetAtRef(repo, ref) {
@@ -1111,8 +1153,10 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
   const undecided = [];
   const undecidedMeta = {};
   let incomplete = false;
-  if (!candidates.length) return { unmerged, undecided, undecidedMeta, incomplete };
-  if (!mergeBase) return { unmerged: [], undecided: [...candidates], undecidedMeta, incomplete: true };
+  let branchCorrupt = false;
+  let branchCorruptReason = null;
+  if (!candidates.length) return { unmerged, undecided, undecidedMeta, incomplete, branchCorrupt, branchCorruptReason };
+  if (!mergeBase) return { unmerged: [], undecided: [...candidates], undecidedMeta, incomplete: true, branchCorrupt, branchCorruptReason };
 
   const differing = [];
   const blobInfo = new Map(); // f -> { bSha, mSha, mbSha }
@@ -1123,7 +1167,12 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
       readBlobShaChecked(repo, mergeBase, f),
     ]);
     if (!bObj.ok || !mObj.ok || !mbObj.ok) {
-      incomplete = true;
+      if (!bObj.ok && mObj.ok && mbObj.ok && isDeterministicBranchError(bObj.result)) {
+        branchCorrupt = true;
+        branchCorruptReason ??= "missing-object";
+      } else {
+        incomplete = true;
+      }
       undecided.push(f);
       undecidedMeta[f] = { branchBlob: bObj.sha, mergeBaseBlob: mbObj.sha, mainBlob: mObj.sha };
       continue;
@@ -1135,7 +1184,7 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
     differing.push(f);
     blobInfo.set(f, { bSha, mSha, mbSha });
   }
-  if (!differing.length) return { unmerged, undecided, undecidedMeta, incomplete };
+  if (!differing.length) return { unmerged, undecided, undecidedMeta, incomplete, branchCorrupt, branchCorruptReason };
 
   const markUndecided = (f) => {
     const info = blobInfo.get(f);
@@ -1172,7 +1221,16 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
 
     // Main touched this file. Compare unified diff hunks (handles squash merges where main edited other lines).
     const branchDiff = await runGit(repo, ["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U3", mergeBase, branch, "--", f], { literalPathspecs: true });
-    if (!branchDiff.ok) { incomplete = true; markUndecided(f); continue; }
+    if (!branchDiff.ok) {
+      if (isDeterministicBranchError(branchDiff)) {
+        branchCorrupt = true;
+        branchCorruptReason ??= "missing-object";
+      } else {
+        incomplete = true;
+      }
+      markUndecided(f);
+      continue;
+    }
     const branchHunks = parseFileDiffHunks(branchDiff.out);
     if (!branchHunks || !branchHunks.length) {
       markUndecided(f);
@@ -1223,7 +1281,12 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
       `--max-count=${MAX_APPLIED_PATCH_COMMITS}`, "-U3", "-p", "--format=%x1e%H", `${mergeBase}..${branch}`, "--", f,
     ], { literalPathspecs: true });
     if (!branchLog.ok) {
-      incomplete = true;
+      if (isDeterministicBranchError(branchLog)) {
+        branchCorrupt = true;
+        branchCorruptReason ??= "missing-object";
+      } else {
+        incomplete = true;
+      }
     } else {
       const branchChunks = branchLog.out.split("\x1e").filter(Boolean);
       const branchTruncated = branchChunks.length >= MAX_APPLIED_PATCH_COMMITS;
@@ -1246,7 +1309,7 @@ async function classifyAppliedFiles(repo, branch, main, mergeBase, candidates) {
     markUndecided(f);
   }
 
-  return { unmerged, undecided, undecidedMeta, incomplete };
+  return { unmerged, undecided, undecidedMeta, incomplete, branchCorrupt, branchCorruptReason };
 }
 
 function isStaleDealtWith(m, todayIdx, mainIdx) {
@@ -1264,17 +1327,22 @@ function filterStaleDealtWith(staleMarks, todaySheet, mainSheet) {
   return staleMarks.filter((m) => !isStaleDealtWith(m, todayIdx, mainIdx));
 }
 
-async function resolveCommitSha(repo, ref) {
-  if (!ref) return "";
+async function resolveCommitShaChecked(repo, ref) {
+  if (!ref) return { ok: false, sha: "", result: { ok: false, code: 1, err: "empty ref" } };
   const r = await runGit(repo, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-  return r.ok ? r.out.trim() : "";
+  return r.ok ? { ok: true, sha: r.out.trim(), result: r } : { ok: false, sha: "", result: r };
+}
+
+async function resolveCommitSha(repo, ref) {
+  const r = await resolveCommitShaChecked(repo, ref);
+  return r.ok ? r.sha : "";
 }
 
 async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSha = null, mainSheet = undefined, expectedCommonDir = null } = {}) {
   const live = livePath && fs.existsSync(livePath) ? livePath : null;
-  const [branchSha, resolvedMainSha, pending] = await Promise.all([
-    resolveCommitSha(repo, branch),
-    mainSha ? Promise.resolve(mainSha) : resolveCommitSha(repo, main),
+  const [branchShaRes, resolvedMainShaRes, pending] = await Promise.all([
+    resolveCommitShaChecked(repo, branch),
+    mainSha ? Promise.resolve({ ok: true, sha: mainSha, result: null }) : resolveCommitShaChecked(repo, main),
     live ? pendingRows(live) : Promise.resolve(0),
   ]);
   const makeUnknown = (reason = UNKNOWN_BRANCH_MSG) => ({
@@ -1293,20 +1361,53 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
     alreadyInMain: 0,
     isOpen: true,
     statusUnknown: true,
+    statusSkipped: false,
     unknownReason: reason,
   });
+  const makeSkipped = (reason = "missing-object") => ({
+    branch,
+    path: live,
+    isAncestor: false,
+    behindCount: 0,
+    pending,
+    mergeBase: null,
+    appliedFiles: [],
+    undecidedAppliedFiles: [],
+    hasAppliedEdits: false,
+    openMarks: 0,
+    carryMarks: [],
+    staleMarks: [],
+    alreadyInMain: 0,
+    isOpen: false,
+    statusUnknown: false,
+    statusSkipped: true,
+    skipReason: reason,
+  });
 
-  if (!branchSha || !resolvedMainSha) {
+  // A failure on main itself always blocks (never skipped).
+  if (!resolvedMainShaRes.ok || !resolvedMainShaRes.sha) {
     return makeUnknown();
   }
+  const resolvedMainSha = resolvedMainShaRes.sha;
+
+  if (!branchShaRes.ok || !branchShaRes.sha) {
+    if (isDeterministicBranchError(branchShaRes.result, { allowExit1: true })) {
+      return makeSkipped("missing-object");
+    }
+    return makeUnknown();
+  }
+  const branchSha = branchShaRes.sha;
 
   const cacheKey = `${lockKey(repo)}\0${branchSha}\0${resolvedMainSha}`;
   let cached = getCachedInspect(cacheKey);
 
   if (!cached) {
     let incomplete = false;
+    let branchCorrupt = false;
+    let branchCorruptReason = null;
     const isAncRes = await runGit(repo, ["merge-base", "--is-ancestor", branch, main]);
     if (!isAncRes.ok && isAncRes.code !== 1) {
+      if (isDeterministicBranchError(isAncRes)) return makeSkipped("missing-object");
       return makeUnknown();
     }
     const isAncestor = isAncRes.ok;
@@ -1314,6 +1415,7 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
     const revCnt = await runGit(repo, ["rev-list", "--count", `${branch}..${main}`]);
     const behindRaw = revCnt.ok ? revCnt.out.trim() : "";
     if (!revCnt.ok || !/^\d+$/.test(behindRaw)) {
+      if (isDeterministicBranchError(revCnt)) return makeSkipped("missing-object");
       return makeUnknown();
     }
     const behindCount = Number(behindRaw);
@@ -1332,6 +1434,10 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
     } else {
       const mbRes = await runGit(repo, ["merge-base", branch, main]);
       if (!mbRes.ok || !mbRes.out.trim()) {
+        if (mbRes.code === 1 && !isTransientGitResult(mbRes)) {
+          return makeSkipped("unrelated-history");
+        }
+        if (isDeterministicBranchError(mbRes)) return makeSkipped("missing-object");
         return makeUnknown();
       }
       const mergeBase = mbRes.out.trim();
@@ -1340,6 +1446,7 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
       let undecidedMeta = {};
       const diffRes = await runGit(repo, ["diff", "--name-only", "--no-renames", "-z", mergeBase, branch]);
       if (!diffRes.ok) {
+        if (isDeterministicBranchError(diffRes)) return makeSkipped("missing-object");
         return makeUnknown();
       }
       const candidates = parseNulPaths(diffRes.out).filter((f) => f !== SHEET && !f.startsWith(`${REVIEW_DIR}/`));
@@ -1347,15 +1454,32 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
       if (classified.incomplete) {
         incomplete = true;
       }
+      if (classified.branchCorrupt) {
+        branchCorrupt = true;
+        branchCorruptReason ??= classified.branchCorruptReason || "missing-object";
+      }
       appliedFiles = classified.unmerged;
       undecidedAppliedFiles = classified.undecided;
       undecidedMeta = classified.undecidedMeta;
 
       const committedRes = await readSheetAtRefChecked(repo, branch);
+      let committedSheet = null;
       if (!committedRes.ok) {
+        if (isDeterministicBranchError(committedRes.result)) {
+          branchCorrupt = true;
+          branchCorruptReason ??= "missing-object";
+        } else {
+          return makeUnknown();
+        }
+      } else {
+        committedSheet = committedRes.text;
+      }
+      if (incomplete) {
         return makeUnknown();
       }
-      const committedSheet = committedRes.text;
+      if (branchCorrupt) {
+        return makeSkipped(branchCorruptReason || "missing-object");
+      }
       let analysis;
       if (committedSheet == null) {
         analysis = { openCount: 1, carryMarks: [], staleMarks: [], alreadyInMain: 0 };
@@ -1376,9 +1500,6 @@ async function inspectReviewBranch(repo, branch, main, { livePath = null, mainSh
           }
           analysis = analyzeReviewMarks(baseSheet, committedSheet, resolvedMainSheet);
         }
-      }
-      if (incomplete) {
-        return makeUnknown();
       }
       cached = {
         isAncestor: false,
@@ -1466,7 +1587,7 @@ async function collectCarryoverStaleMarks(
   excludeBranches,
   todaySheet,
   main,
-  { mainSha = null, mainSheet, expectedCommonDir, dismissed, seedStale = [], allBranches = null, wtMap = null, ancestorOfBranches = null } = {},
+  { mainSha = null, mainSheet, expectedCommonDir, dismissed, seedStale = [], allBranches = null, wtMap = null, ancestorOfBranches = null, warnings = null } = {},
 ) {
   const skipSet = new Set(
     (Array.isArray(excludeBranches) ? excludeBranches : (excludeBranches ? [excludeBranches] : [])).filter(Boolean),
@@ -1494,17 +1615,35 @@ async function collectCarryoverStaleMarks(
   for (const b of older) {
     if (scanned >= 20 || openChecked >= 5) break;
     scanned++;
-    let isAnc = false;
-    for (const target of ancTargets) {
-      const ancRes = await runGit(repo, ["merge-base", "--is-ancestor", b, target]);
-      if (!ancRes.ok && ancRes.code !== 1) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
-      if (ancRes.ok) { isAnc = true; break; }
-    }
-    if (isAnc) continue;
     const wt = lookupWorktree(resolvedWtMap, b);
     const live = wt && fs.existsSync(wt) ? wt : null;
+    let isAnc = false;
+    let skipAncErr = false;
+    for (const target of ancTargets) {
+      const ancRes = await runGit(repo, ["merge-base", "--is-ancestor", b, target]);
+      if (!ancRes.ok && ancRes.code !== 1) {
+        if (isDeterministicBranchError(ancRes)) {
+          if (live && await hasPendingOrUnreadableSheet(live)) {
+            throw new MarkError(branchPendingBlockMsg(b, "missing-object"), 503);
+          }
+          pushUniqueWarning(warnings, branchSkipWarning(b, "missing-object"));
+          skipAncErr = true;
+          break;
+        }
+        throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
+      }
+      if (ancRes.ok) { isAnc = true; break; }
+    }
+    if (skipAncErr || isAnc) continue;
     const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSha, mainSheet, expectedCommonDir });
     if (info.statusUnknown) throw new MarkError(info.unknownReason || UNKNOWN_BRANCH_MSG, 503);
+    if (info.statusSkipped) {
+      if (info.pending > 0 || (live && await hasPendingOrUnreadableSheet(live))) {
+        throw new MarkError(branchPendingBlockMsg(b, info.skipReason), 503);
+      }
+      pushUniqueWarning(warnings, branchSkipWarning(b, info.skipReason));
+      continue;
+    }
     if (!info.isOpen) continue;
     openChecked++;
     for (const m of info.staleMarks) {
@@ -1599,11 +1738,12 @@ async function carryMarksOntoWorktree(wt, branch, sourceInfo, { expectedCommonDi
  *   - An existing review branch from today that is behind origin/<default> with no applied edits is left untouched;
  *     reads compare with origin/<default>, and writes allocate a fresh sibling branch (storybook/review-<date>-r02, ...).
  */
-async function resolveSession(repo, { now = new Date(), create = true, wtPath, managedPath, allowedGitRoots, repoInfo, main, dismissed } = {}) {
+async function resolveSession(repo, { now = new Date(), create = true, wtPath, managedPath, allowedGitRoots, repoInfo, main, dismissed, warnings = [] } = {}) {
   const allBranches = await reviewBranches(repo);
   const wtMap = await worktreeMap(repo);
   const { base, existing } = await todayReviewBranches(repo, now, allBranches);
   const mainSha = await resolveCommitSha(repo, main);
+  if (!mainSha) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
   const mainSheetRes = await readSheetAtRefChecked(repo, main);
   if (!mainSheetRes.ok) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
   const mainSheet = mainSheetRes.text;
@@ -1619,15 +1759,21 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
   };
 
   // 1. Existing branch(es) from today
+  let skippedTodayBranch = null;
   if (existing.length > 0) {
     const todayB = existing[0];
     const wt = lookupWorktree(wtMap, todayB);
     const live = wt && fs.existsSync(wt) ? wt : null;
     const info = await inspectReviewBranch(repo, todayB, main, { livePath: live, mainSha, mainSheet, expectedCommonDir: repoInfo.commonDirReal });
     if (info.statusUnknown) throw new MarkError(info.unknownReason || UNKNOWN_BRANCH_MSG, 503);
-
-    // Up to date with main, OR holds genuinely unmerged applied edits that must not vanish or be overwritten.
-    if (info.behindCount === 0 || info.hasAppliedEdits) {
+    if (info.statusSkipped) {
+      // Never skip today's branch on writes (create) or when it holds unsaved/unverifiable edits on disk.
+      if (create || info.pending > 0 || (live && await hasPendingOrUnreadableSheet(live))) {
+        throw new MarkError(branchPendingBlockMsg(todayB, info.skipReason), 503);
+      }
+      pushUniqueWarning(warnings, branchSkipWarning(todayB, info.skipReason));
+      skippedTodayBranch = todayB;
+    } else if (info.behindCount === 0 || info.hasAppliedEdits) {
       const todaySheet = await readBranchSheet(todayB, live);
       const common = {
         skipBranches: [todayB],
@@ -1708,83 +1854,86 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
       };
     }
 
-    // Today's branch is behind origin/<default> (or already merged while main moved on) with NO unmerged applied edits:
-    // leave it untouched, compare reads with origin/<default>, and allocate a fresh sibling branch on writes.
-    const visibleStale = filterDismissedStale(info.staleMarks, dismissed);
-    const hasCarry = info.carryMarks.length > 0 || visibleStale.length > 0;
-    const carrySource = hasCarry ? { ...info, staleMarks: visibleStale } : null;
-    const freshBranch = nextTodayBranchName(base, existing);
-    if (!create) {
+    if (!skippedTodayBranch) {
+      // Today's branch is behind origin/<default> (or already merged while main moved on) with NO unmerged applied edits:
+      // leave it untouched, compare reads with origin/<default>, and allocate a fresh sibling branch on writes.
+      const visibleStale = filterDismissedStale(info.staleMarks, dismissed);
+      const hasCarry = info.carryMarks.length > 0 || visibleStale.length > 0;
+      const carrySource = hasCarry ? { ...info, staleMarks: visibleStale } : null;
+      const freshBranch = nextTodayBranchName(base, existing);
+      if (!create) {
+        return {
+          skipBranches: [todayB],
+          ancestorOfBranches: [todayB],
+          currentSheet: null, // todayB is behind main; don't let its stale marks suppress older branches
+          allBranchesEmpty: false,
+          mainSheet,
+          mainSha,
+          allBranches,
+          wtMap,
+          session: {
+            branch: carrySource && live ? todayB : freshBranch,
+            freshBranch,
+            path: carrySource ? live : null,
+            created: false,
+            base: main,
+            baseKind: carrySource ? "main-plus-carry" : "main",
+            compareRef: main,
+            behindMain: info.behindCount,
+            hasAppliedEdits: false,
+            appliedFiles: [],
+            staleMarks: visibleStale,
+            carryMarks: carrySource ? info.carryMarks : [],
+            carryMarkCount: carrySource ? info.carryMarks.length : 0,
+            carriedMarks: 0,
+            sourceReviewBranch: carrySource ? todayB : null,
+          },
+        };
+      }
+      assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, freshBranch);
+      const dest = makeDest(freshBranch);
+      if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${freshBranch}; remove it or finish that session`, 409);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      await addWorktree(repo, ["worktree", "add", "-b", freshBranch, dest, main], freshBranch);
+      const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
+      assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, freshBranch);
+      const baseline = await baselinePack(dest, freshBranch, repoInfo.commonDirReal);
+      const carried = carrySource
+        ? await carryMarksOntoWorktree(dest, freshBranch, carrySource, { expectedCommonDir: repoInfo.commonDirReal })
+        : { carriedMarks: 0, staleMarks: [] };
+      const destSheet = (() => { try { return readSheet(dest); } catch { return null; } })();
       return {
-        skipBranches: [todayB],
-        ancestorOfBranches: [todayB],
-        currentSheet: null, // todayB is behind main; don't let its stale marks suppress older branches
+        skipBranches: [freshBranch, todayB],
+        ancestorOfBranches: [freshBranch, todayB],
+        currentSheet: destSheet,
         allBranchesEmpty: false,
         mainSheet,
         mainSha,
         allBranches,
         wtMap,
         session: {
-          branch: carrySource && live ? todayB : freshBranch,
-          freshBranch,
-          path: carrySource ? live : null,
-          created: false,
+          branch: freshBranch,
+          path: dest,
+          created: true,
           base: main,
           baseKind: carrySource ? "main-plus-carry" : "main",
-          compareRef: main,
-          behindMain: info.behindCount,
+          compareRef: freshBranch,
+          behindMain: 0,
           hasAppliedEdits: false,
           appliedFiles: [],
-          staleMarks: visibleStale,
-          carryMarks: carrySource ? info.carryMarks : [],
-          carryMarkCount: carrySource ? info.carryMarks.length : 0,
-          carriedMarks: 0,
+          baseline,
+          carriedMarks: carried.carriedMarks,
+          carryMarkCount: carried.carriedMarks,
+          staleMarks: carried.staleMarks,
           sourceReviewBranch: carrySource ? todayB : null,
         },
       };
     }
-    assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, freshBranch);
-    const dest = makeDest(freshBranch);
-    if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${freshBranch}; remove it or finish that session`, 409);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    await addWorktree(repo, ["worktree", "add", "-b", freshBranch, dest, main], freshBranch);
-    const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
-    assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, freshBranch);
-    const baseline = await baselinePack(dest, freshBranch, repoInfo.commonDirReal);
-    const carried = carrySource
-      ? await carryMarksOntoWorktree(dest, freshBranch, carrySource, { expectedCommonDir: repoInfo.commonDirReal })
-      : { carriedMarks: 0, staleMarks: [] };
-    const destSheet = (() => { try { return readSheet(dest); } catch { return null; } })();
-    return {
-      skipBranches: [freshBranch, todayB],
-      ancestorOfBranches: [freshBranch, todayB],
-      currentSheet: destSheet,
-      allBranchesEmpty: false,
-      mainSheet,
-      mainSha,
-      allBranches,
-      wtMap,
-      session: {
-        branch: freshBranch,
-        path: dest,
-        created: true,
-        base: main,
-        baseKind: carrySource ? "main-plus-carry" : "main",
-        compareRef: freshBranch,
-        behindMain: 0,
-        hasAppliedEdits: false,
-        appliedFiles: [],
-        baseline,
-        carriedMarks: carried.carriedMarks,
-        carryMarkCount: carried.carriedMarks,
-        staleMarks: carried.staleMarks,
-        sourceReviewBranch: carrySource ? todayB : null,
-      },
-    };
   }
 
   // 2. No branch from today yet: look for the newest review branch with real open work.
-  const open = await newestOpenReview(repo, main, { expectedCommonDir: repoInfo.commonDirReal, allBranches, wtMap, mainSha, mainSheet });
+  const candidateBranches = skippedTodayBranch ? allBranches.filter((b) => b !== skippedTodayBranch) : allBranches;
+  const open = await newestOpenReview(repo, main, { expectedCommonDir: repoInfo.commonDirReal, allBranches: candidateBranches, wtMap, mainSha, mainSheet, warnings });
   const openNeedsMainBase = Boolean(open && !open.hasAppliedEdits && (open.behindCount > 0 || (open.undecidedAppliedFiles?.length ?? 0) > 0));
   if (!create) {
     if (!open) {
@@ -1808,7 +1957,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     if (openNeedsMainBase) {
       // Review page still sees open.path's marks; vault and Apply start from origin/<default> (never from the old branch).
       return {
-        skipBranches: [open.branch],
+        skipBranches: skippedTodayBranch ? [open.branch, skippedTodayBranch] : [open.branch],
         ancestorOfBranches: [open.branch],
         currentSheet: null,
         allBranchesEmpty: false,
@@ -1839,7 +1988,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     if (open.path) assertSafeRepo(open.path, { expectedCommonDir: repoInfo.commonDirReal });
     const openSheet = await readBranchSheet(open.branch, open.path);
     return {
-      skipBranches: [open.branch],
+      skipBranches: skippedTodayBranch ? [open.branch, skippedTodayBranch] : [open.branch],
       ancestorOfBranches: [open.branch],
       currentSheet: openSheet,
       allBranchesEmpty: false,
@@ -1936,7 +2085,8 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
   if (create) await assertSupportedRefFormat(repo);
   const main = await resolveMainRef(repo);
   const dismissed = readDismissedStale(repoInfo.commonDirReal);
-  const resolved = await resolveSession(repo, { now, create, wtPath, managedPath, allowedGitRoots, repoInfo, main, dismissed });
+  const warnings = [];
+  const resolved = await resolveSession(repo, { now, create, wtPath, managedPath, allowedGitRoots, repoInfo, main, dismissed, warnings });
 
   // M1: Single place that completes `staleMarks` for EVERY session state so older marks needing a look
   // never disappear in behind-main or new-day states until dealt with or dismissed.
@@ -1951,9 +2101,10 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
       allBranches: resolved.allBranches,
       wtMap: resolved.wtMap,
       ancestorOfBranches: resolved.ancestorOfBranches,
+      warnings,
     });
 
-  const out = { ...resolved.session, staleMarks };
+  const out = { ...resolved.session, staleMarks, ...(warnings.length ? { warnings } : {}) };
   Object.defineProperty(out, "_mainSheet", { value: resolved.mainSheet, enumerable: false });
   return out;
 }
@@ -1963,7 +2114,7 @@ export async function ensureSession(repo, { now = new Date(), create = true, wtP
  * docs/review/, or net open marks vs its merge-base that are not already in origin/<default>.
  * Branches whose marks are all cleared or already in main (and with no applied edits) count as finished.
  */
-async function newestOpenReview(repo, main, { expectedCommonDir = null, allBranches = null, wtMap = null, mainSha = null, mainSheet = undefined } = {}) {
+async function newestOpenReview(repo, main, { expectedCommonDir = null, allBranches = null, wtMap = null, mainSha = null, mainSheet = undefined, warnings = null } = {}) {
   let resolvedMainSheet = mainSheet;
   if (resolvedMainSheet === undefined) {
     const msRes = await readSheetAtRefChecked(repo, main);
@@ -1976,6 +2127,13 @@ async function newestOpenReview(repo, main, { expectedCommonDir = null, allBranc
     const live = p && fs.existsSync(p) ? p : null;
     const info = await inspectReviewBranch(repo, b, main, { livePath: live, mainSha, mainSheet: resolvedMainSheet, expectedCommonDir });
     if (info.statusUnknown) throw new MarkError(info.unknownReason || UNKNOWN_BRANCH_MSG, 503);
+    if (info.statusSkipped) {
+      if (info.pending > 0 || (live && await hasPendingOrUnreadableSheet(live))) {
+        throw new MarkError(branchPendingBlockMsg(b, info.skipReason), 503);
+      }
+      pushUniqueWarning(warnings, branchSkipWarning(b, info.skipReason));
+      continue;
+    }
     if (info.isOpen) return info;
   }
   return null;
@@ -2127,6 +2285,14 @@ export async function pendingRows(wt) {
   const r = await runGit(wt, ["diff", "--numstat", "HEAD", "--", SHEET]);
   const m = /^(\d+)\s+(\d+)/.exec(r.out.trim());
   return m ? Number(m[1]) : 0;
+}
+
+async function hasPendingOrUnreadableSheet(wt) {
+  if (!wt || !fs.existsSync(wt)) return false;
+  const r = await runGit(wt, ["diff", "--numstat", "HEAD", "--", SHEET]);
+  if (!r.ok) return true;
+  const m = /^(\d+)\s+(\d+)/.exec(r.out.trim());
+  return Boolean(m && Number(m[1]) > 0);
 }
 
 /** Commit pending marks in a worktree as one session commit (after `review_pack --write` so the branch passes --check). */
@@ -3130,6 +3296,7 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
             ...(ses.sourceReviewBranch ? { sourceReviewBranch: ses.sourceReviewBranch } : {}),
           } : {}),
           ...(ses.behindMain > 0 ? { behindMain: ses.behindMain } : {}),
+          ...(ses.warnings?.length ? { warnings: ses.warnings } : {}),
         };
       }
       const pending = await pendingRows(ses.path);
@@ -3146,6 +3313,7 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
         ...(ses.behindMain > 0 ? { behindMain: ses.behindMain } : {}),
         ...(ses.baseKind ? { compareKind: ses.baseKind } : {}),
         ...(ses.sourceReviewBranch ? { sourceReviewBranch: ses.sourceReviewBranch } : {}),
+        ...(ses.warnings?.length ? { warnings: ses.warnings } : {}),
       };
     }),
     set: (marks) => {
