@@ -1,5 +1,6 @@
 // Retakes all 15 Timeline promise part pictures into public/ui/promise/<part>.webp (1600x900, 16:9, dark final-mock skin).
 // Uses 100% synthetic sample fixtures adapted from existing browser tests; never touches the live server on 4180.
+// Note: runs ensureDist(), which rebuilds dist/ if missing, stale, or UI_OVERLAP_REBUILD is set.
 // Run: node scripts/capture-promise-pictures.mjs [--only=part1,part2]
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -51,33 +52,138 @@ const MIME = {
   ".webmanifest": "application/manifest+json",
 };
 
-const pw = resolvePlaywright({ npx: true });
-const exe = findBrowser();
-if (!pw || !exe) {
-  console.error("Missing Playwright or Chromium browser:", { pw: Boolean(pw), exe });
-  process.exit(1);
+function isWithinRoot(rootPath, candidatePath) {
+  const rel = path.relative(rootPath, candidatePath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function hasUnsafeRequestPath(rawPath) {
+  if (rawPath.includes("\0") || rawPath.includes("\\")) return true;
+  return rawPath.split("/").some((seg) => seg === "..");
+}
+
+function ancestorEscapesRoot(rootResolved, rootReal, candidate) {
+  let cur = candidate;
+  while (cur !== rootResolved && cur !== path.dirname(cur)) {
+    try {
+      const realCur = fs.realpathSync(cur);
+      return !isWithinRoot(rootReal, realCur);
+    } catch (err) {
+      if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+        cur = path.dirname(cur);
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveContainedFile(rootDir, pathname) {
+  if (hasUnsafeRequestPath(pathname)) return { ok: false, status: 403 };
+  const rootResolved = path.resolve(rootDir);
+  let rootReal;
+  try {
+    rootReal = fs.realpathSync(rootResolved);
+  } catch {
+    return { ok: false, status: 404 };
+  }
+  const rel = pathname.replace(/^\/+/, "");
+  const candidate = path.resolve(rootResolved, rel);
+  if (!isWithinRoot(rootResolved, candidate)) return { ok: false, status: 403 };
+  let stat;
+  try {
+    stat = fs.lstatSync(candidate);
+  } catch (err) {
+    if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+      return ancestorEscapesRoot(rootResolved, rootReal, candidate)
+        ? { ok: false, status: 403 }
+        : { ok: false, status: 404 };
+    }
+    return { ok: false, status: 403 };
+  }
+  let realCandidate;
+  try {
+    realCandidate = fs.realpathSync(candidate);
+  } catch {
+    return { ok: false, status: stat.isSymbolicLink() ? 403 : 404 };
+  }
+  if (!isWithinRoot(rootReal, realCandidate)) return { ok: false, status: 403 };
+  let realStat;
+  try {
+    realStat = fs.statSync(realCandidate);
+  } catch {
+    return { ok: false, status: 404 };
+  }
+  if (!realStat.isFile()) return { ok: false, status: 404 };
+  return { ok: true, filePath: realCandidate };
+}
+
+function sendError(res, status, message) {
+  res.statusCode = status;
+  res.setHeader("content-type", "text/plain; charset=utf-8");
+  res.end(message);
 }
 
 // Serve dist/ with real MIME types; prefer freshly written public/ui/promise/*.webp so Timeline Map shows new thumbnails.
-async function serveDistWithPromiseWebp() {
+// Fails closed: refuses any path that contains traversal/null/backslash sequences or resolves (including symlinks) outside public/ or dist/.
+export async function serveDistWithPromiseWebp({ publicDir = path.join(REPO_ROOT, "public"), distDir = DIST_DIR } = {}) {
   const server = createServer((req, res) => {
-    const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
-    let filePath = null;
-    if (pathname.startsWith("/ui/promise/") && pathname.endsWith(".webp")) {
-      const candidate = path.join(REPO_ROOT, "public", pathname);
-      if (fs.existsSync(candidate)) filePath = candidate;
+    const rawPath = (req.url ?? "/").split(/[?#]/, 1)[0] || "/";
+    if (hasUnsafeRequestPath(rawPath)) {
+      sendError(res, 403, "Forbidden");
+      return;
     }
-    if (!filePath) {
-      filePath = path.join(DIST_DIR, pathname === "/" ? "index.html" : pathname);
-      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-        filePath = path.join(DIST_DIR, "index.html");
+    let pathname;
+    try {
+      pathname = decodeURIComponent(rawPath);
+    } catch {
+      sendError(res, 400, "Bad request");
+      return;
+    }
+    if (hasUnsafeRequestPath(pathname)) {
+      sendError(res, 403, "Forbidden");
+      return;
+    }
+
+    let filePath = null;
+    if (pathname.startsWith("/ui/promise/") && pathname.toLowerCase().endsWith(".webp")) {
+      const fromPublic = resolveContainedFile(publicDir, pathname);
+      if (fromPublic.ok) {
+        filePath = fromPublic.filePath;
+      } else if (fromPublic.status === 403) {
+        sendError(res, 403, "Forbidden");
+        return;
       }
     }
+    if (!filePath) {
+      const target = pathname === "/" ? "/index.html" : pathname;
+      const fromDist = resolveContainedFile(distDir, target);
+      if (fromDist.ok) {
+        filePath = fromDist.filePath;
+      } else if (fromDist.status === 403) {
+        sendError(res, 403, "Forbidden");
+        return;
+      } else {
+        const fallback = resolveContainedFile(distDir, "/index.html");
+        if (!fallback.ok) {
+          sendError(res, fallback.status, fallback.status === 403 ? "Forbidden" : "Not found");
+          return;
+        }
+        filePath = fallback.filePath;
+      }
+    }
+
+    const stream = fs.createReadStream(filePath);
+    stream.on("error", () => {
+      if (!res.headersSent) {
+        sendError(res, 404, "Not found");
+      } else {
+        res.destroy();
+      }
+    });
     res.setHeader("content-type", MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream");
-    fs.createReadStream(filePath).on("error", () => {
-      res.statusCode = 404;
-      res.end("Not found");
-    }).pipe(res);
+    stream.pipe(res);
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   return {
@@ -1466,42 +1572,65 @@ else:
   return { quality, size };
 }
 
-fs.mkdirSync(OUT_DIR, { recursive: true });
-fs.mkdirSync(TMP_BASE, { recursive: true });
-const tmpDir = fs.mkdtempSync(path.join(TMP_BASE, "run-"));
+async function main() {
+  if (process.argv.includes("--help") || process.argv.includes("-h")) {
+    console.log(
+      "Usage: node scripts/capture-promise-pictures.mjs [--only=part1,part2]\n" +
+      "Retakes Timeline promise part pictures into public/ui/promise/<part>.webp (1600x900).\n" +
+      "Note: calls ensureDist(), which rebuilds dist/ if missing, stale, or UI_OVERLAP_REBUILD is set.",
+    );
+    return;
+  }
 
-const targets = ONLY.size ? CAPTURE_ORDER.filter((id) => ONLY.has(id)) : CAPTURE_ORDER;
-if (!targets.length) {
-  console.error("No matching targets for --only=", [...ONLY].join(","));
-  process.exit(1);
+  const pw = resolvePlaywright({ npx: true });
+  const exe = findBrowser();
+  if (!pw || !exe) {
+    console.error("Missing Playwright or Chromium browser:", { pw: Boolean(pw), exe });
+    process.exit(1);
+  }
+
+  const targets = ONLY.size ? CAPTURE_ORDER.filter((id) => ONLY.has(id)) : CAPTURE_ORDER;
+  if (!targets.length) {
+    console.error("No matching targets for --only=", [...ONLY].join(","));
+    process.exit(1);
+  }
+
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  fs.mkdirSync(TMP_BASE, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(TMP_BASE, "run-"));
+
+  const results = [];
+  try {
+    console.log("Ensuring dist/ is up to date (rebuilds dist/ if missing, stale, or UI_OVERLAP_REBUILD is set)...");
+    await ensureDist();
+    const recipes = makeRecipes(tmpDir, tmpDir);
+    await withBrowserSession({ chromium: pw.chromium, exe, serve: serveDistWithPromiseWebp }, async ({ baseUrl, openPage }) => {
+      const openCleanPage = (opts) => openPage({ routes: null, ...opts });
+      for (const partId of targets) {
+        const { context, page } = await recipes[partId](openCleanPage, baseUrl);
+        const fonts = await verifyFontsLoaded(page, partId);
+        const pngPath = path.join(tmpDir, `${partId}.png`);
+        const webpPath = path.join(OUT_DIR, `${partId}.webp`);
+        await page.screenshot({ path: pngPath, fullPage: false, animations: "disabled" });
+        await context.close();
+        const { quality, size } = encodeWebpUnderBudget(pngPath, webpPath);
+        results.push({ partId, quality, size, fonts });
+        console.log(`Captured ${partId}.webp  ${WIDTH}x${HEIGHT}  q=${quality}  ${(size / 1024).toFixed(1)} KB  fonts=[${fonts.join(", ")}]`);
+      }
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const totalBytes = fs.readdirSync(OUT_DIR)
+    .filter((f) => f.endsWith(".webp"))
+    .reduce((sum, f) => sum + fs.statSync(path.join(OUT_DIR, f)).size, 0);
+  console.log(`Total across public/ui/promise/*.webp: ${(totalBytes / 1024).toFixed(1)} KB (${(totalBytes / (1024 * 1024)).toFixed(2)} MB)`);
+  if (totalBytes > MAX_TOTAL_BYTES) {
+    console.warn(`WARNING: total exceeds ${(MAX_TOTAL_BYTES / (1024 * 1024)).toFixed(2)} MB target`);
+  }
 }
 
-const results = [];
-try {
-  await ensureDist();
-  const recipes = makeRecipes(tmpDir, tmpDir);
-  await withBrowserSession({ chromium: pw.chromium, exe, serve: serveDistWithPromiseWebp }, async ({ baseUrl, openPage }) => {
-    const openCleanPage = (opts) => openPage({ routes: null, ...opts });
-    for (const partId of targets) {
-      const { context, page } = await recipes[partId](openCleanPage, baseUrl);
-      const fonts = await verifyFontsLoaded(page, partId);
-      const pngPath = path.join(tmpDir, `${partId}.png`);
-      const webpPath = path.join(OUT_DIR, `${partId}.webp`);
-      await page.screenshot({ path: pngPath, fullPage: false, animations: "disabled" });
-      await context.close();
-      const { quality, size } = encodeWebpUnderBudget(pngPath, webpPath);
-      results.push({ partId, quality, size, fonts });
-      console.log(`Captured ${partId}.webp  ${WIDTH}x${HEIGHT}  q=${quality}  ${(size / 1024).toFixed(1)} KB  fonts=[${fonts.join(", ")}]`);
-    }
-  });
-} finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-}
-
-const totalBytes = fs.readdirSync(OUT_DIR)
-  .filter((f) => f.endsWith(".webp"))
-  .reduce((sum, f) => sum + fs.statSync(path.join(OUT_DIR, f)).size, 0);
-console.log(`Total across public/ui/promise/*.webp: ${(totalBytes / 1024).toFixed(1)} KB (${(totalBytes / (1024 * 1024)).toFixed(2)} MB)`);
-if (totalBytes > MAX_TOTAL_BYTES) {
-  console.warn(`WARNING: total exceeds ${(MAX_TOTAL_BYTES / (1024 * 1024)).toFixed(2)} MB target`);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
 }
