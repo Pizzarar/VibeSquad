@@ -3936,6 +3936,22 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
+    // idea-3850: after an ok compaction (crossing still armed while waiting for a real post-compact reading to re-arm),
+    // ACP agents (antigravity-cli) can emit a stale pre-compaction usage_update at the start of the resumed next turn
+    // before the model runs (without estimated:true). Defer soft stages (flag nudge, 250k auto-handoff) while mid-turn
+    // so the turn's real reading can arrive and re-arm; once the turn ends (idle/parked) or if compaction actually failed
+    // / timed out / stayed over, soft stages proceed normally. The raw 300k hard cap above is never deferred.
+    if (used >= flagTokens && !handoffUnderway() && !turnRotationDue && !isDeadForCompact(lead) && !isStalePredecessor(lead)) {
+      const compactState = compactCrossing.state(lead, [flagTokens, autoHandoffTokens]);
+      const compactOutcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
+      const compactFailed = compactOutcome === "failed" || compactOutcome === "timeout" || compactOutcome === "still-over";
+      const status = String(lead.status ?? "").trim().toLowerCase();
+      const midTurn = status === "running" || status === "starting" || status === "initializing" || status === "queued";
+      if (compactState.stage > 0 && !compactFailed && midTurn) {
+        return { stage: "compact-deferred", triggered: false, usedTokens: used };
+      }
+    }
+
     // Stage 3: >= 250k and < 300k VS Auto-Handoff.
     if (used >= autoHandoffTokens) {
       const blocked = await recoverStaleStageStamp({

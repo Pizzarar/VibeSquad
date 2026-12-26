@@ -2341,3 +2341,101 @@ test("idea-3849: non-pilot lead compacts past 5 (no life cap), no reason=life-ca
     s.w.stop();
   }
 });
+
+test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE; real still-over still reaches nudge, 250k auto-handoff, and 300k hard cap", async () => {
+  // 1) Reproduces rn-1b1b8b8a5d67 / rn-0a7e4ff998b1: ACP /compact succeeds (estimated 6517 -> crossing still armed at 150k),
+  //    then next turn starts (status=running) and emits stale pre-compact usage 208193 (without estimated:true), then 51494.
+  {
+    const compactor = { tried: new Set(), run: async () => ({ outcome: "ok", after: 6_517 }) };
+    const { r, w } = setup("ok", { compactor });
+    r.agents.set("rn-agy", { ...lead("rn-agy"), provider: "antigravity-cli", status: "idle" });
+    r.agents.get("rn-agy").lastUsage = { contextWindowUsedTokens: 200_820, inputTokens: 200_820 };
+
+    const c = await w.evaluate({ ...r.agents.get("rn-agy") });
+    assert.equal(c.result.stage, "compact");
+    assert.equal(r.agents.get("rn-agy").labels["vs.compact-outcome"], "ok");
+
+    // Next turn begins after resume: stale pre-compact usage 208193 arrives mid-turn (no estimated/compactEstimate).
+    const agy = r.agents.get("rn-agy");
+    agy.status = "running";
+    agy.lastUsage = { contextWindowUsedTokens: 208_193, inputTokens: 208_193 };
+    const staleEval = await w.evaluate({ ...agy });
+    assert.equal(staleEval.result.stage, "compact-deferred");
+    assert.equal(staleEval.result.triggered, false);
+    assert.equal(texts(r).includes("nudge"), false, "stale mid-turn reading must not send SOFT_FLAG_NUDGE");
+    assert.notEqual(r.agents.get("rn-agy").labels["handoff-nudged"], "1");
+
+    // 9s later, real post-compact reading 51494 arrives mid-turn -> re-arms cleanly, still no nudge.
+    agy.lastUsage = { contextWindowUsedTokens: 51_494, inputTokens: 51_494 };
+    await w.evaluate({ ...agy });
+    assert.equal(r.agents.get("rn-agy").labels[COMPACT_STAGE_LABEL], "");
+    assert.equal(texts(r).includes("nudge"), false);
+    w.stop();
+  }
+
+  // 2) Real still-over after ok compaction: when the turn finishes (status=idle) still over 150k, SOFT_FLAG_NUDGE fires.
+  {
+    const compactor = { tried: new Set(), run: async () => ({ outcome: "ok", after: 6_517 }) };
+    const { r, w } = setup("ok", { compactor });
+    r.agents.set("rn-over150", { ...lead("rn-over150"), status: "idle" });
+    r.agents.get("rn-over150").lastUsage = { contextWindowUsedTokens: FLAG + 20_000, inputTokens: FLAG + 20_000 };
+    assert.equal((await w.evaluate({ ...r.agents.get("rn-over150") })).result.stage, "compact");
+
+    // Mid-turn reading still over 150k -> deferred while running
+    const a = r.agents.get("rn-over150");
+    a.status = "running";
+    a.lastUsage = { contextWindowUsedTokens: FLAG + 25_000, inputTokens: FLAG + 25_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact-deferred");
+    assert.equal(texts(r).includes("nudge"), false);
+
+    // Turn ends (idle) still over 150k -> SOFT_FLAG_NUDGE fires immediately
+    a.status = "idle";
+    const idleEval = await w.evaluate({ ...a });
+    assert.equal(idleEval.result.stage, "flag-150");
+    assert.equal(idleEval.result.triggered, true);
+    assert.equal(texts(r).includes("nudge"), true);
+    w.stop();
+  }
+
+  // 3) Real still-over after ok compaction at 250k: when idle, 250k auto-handoff fires.
+  {
+    const compactor = { tried: new Set(), run: async () => ({ outcome: "ok", after: 6_517 }) };
+    const { r, w } = setup("ok", { compactor });
+    r.agents.set("rn-over250", { ...lead("rn-over250"), status: "idle" });
+    r.agents.get("rn-over250").lastUsage = { contextWindowUsedTokens: AUTO + 10_000, inputTokens: AUTO + 10_000 };
+    assert.equal((await w.evaluate({ ...r.agents.get("rn-over250") })).result.stage, "compact");
+
+    const a = r.agents.get("rn-over250");
+    a.status = "running";
+    a.lastUsage = { contextWindowUsedTokens: AUTO + 15_000, inputTokens: AUTO + 15_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact-deferred");
+    assert.equal(texts(r).includes("packet"), false);
+
+    // Turn ends (idle) still over 250k -> packet prompt & auto-250 handoff fire
+    a.status = "idle";
+    const idleEval = await w.evaluate({ ...a });
+    assert.equal(idleEval.result.stage, "prompt-250");
+    assert.equal(idleEval.result.triggered, true);
+    assert.equal(texts(r).includes("packet"), true);
+    w.stop();
+  }
+
+  // 4) Raw 300k hard cap is NEVER deferred, even mid-turn right after an ok compaction.
+  {
+    const compactor = { tried: new Set(), run: async () => ({ outcome: "ok", after: 6_517 }) };
+    const { r, w } = setup("ok", { compactor });
+    r.agents.set("rn-hard300", { ...lead("rn-hard300"), status: "idle" });
+    r.agents.get("rn-hard300").lastUsage = { contextWindowUsedTokens: FLAG + 10_000, inputTokens: FLAG + 10_000 };
+    assert.equal((await w.evaluate({ ...r.agents.get("rn-hard300") })).result.stage, "compact");
+
+    const a = r.agents.get("rn-hard300");
+    a.status = "running";
+    a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 500, inputTokens: LEAD_HARD_CAP_DEFAULT + 500 };
+    const hardEval = await w.evaluate({ ...a });
+    assert.equal(hardEval.result.stage, "hard-300");
+    assert.equal(hardEval.result.triggered, true);
+    assert.equal(r.created.length, 1);
+    assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
+    w.stop();
+  }
+});
