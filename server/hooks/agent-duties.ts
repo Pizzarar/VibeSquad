@@ -175,11 +175,11 @@ import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEviden
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model-guard.mjs";
-import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, openWatchScope, verdictBlock } from "../watch-sets.mjs";
+import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextFor, maskVerdictWords, openWatchScope, verdictBlock } from "../watch-sets.mjs";
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
-import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
+import type { DeliveredWatchFinal, WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
   LEGACY_USER_TYPE,
@@ -1263,6 +1263,22 @@ export interface InlineDigestWorker {
 }
 
 const INLINE_STILL_RUNNING_RE = /^(?:still\s+)?(?:running|working|in\s+progress|thinking|queued|waiting|checking|investigating|reading|building|testing|exploring|looking)\b/i;
+const INTERRUPTED_SESSION_RE = /^(?:this\s+)?session\s+stopped\s+unexpectedly\b/i;
+const PROGRESS_NOTE_LINE_RE = /^(?:(?:still|now|currently)\s+)?(?:running|working|in\s+progress|thinking|queued|waiting|checking|investigating|reading|building|testing|exploring|looking|fetching|scanning|re-?running|compiling|editing|writing|updating|installing|starting|launching|searching|grepping|inspecting|analyzing|parsing|reviewing)\b/i;
+const PROGRESS_LEAD_IN_RE = /^(?:let\s+me|i['’]?ll|i\s+will|i['’]?m\s+(?:going\s+to|now|still|currently|checking|reading|running|working|looking|testing|building|investigating|waiting))\b/i;
+
+function isInterruptedMessage(raw: string): boolean {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return true;
+  if (statesVerdict(trimmed) || failureVerdictLine(trimmed)) return false;
+  if (INTERRUPTED_SESSION_RE.test(trimmed)) return true;
+  const substantive = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !INLINE_PURE_HEADING_RE.test(l));
+  if (!substantive.length) return true;
+  return substantive.every((l) => INLINE_STILL_RUNNING_RE.test(l) || PROGRESS_NOTE_LINE_RE.test(l) || PROGRESS_LEAD_IN_RE.test(l));
+}
 const INLINE_PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
 // idea-2856: `PASS.` / `PASS!` lead too (trailing punctuation), not only `PASS:` / `PASS —`.
 const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL|NO-VERDICT)(?:\s*[:.!—\-]\s*|\s+|$)/;
@@ -1408,7 +1424,8 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
     return capDigestLine(`NO-VERDICT: ${firstRev}`);
   }
 
-  // Non-reviewer: skip messages that look like mid-turn status with no final report or verdict.
+  // Non-reviewer: skip messages that look like mid-turn status or unexpected session stop with no final report or verdict.
+  if (!statesVerdict(raw) && INTERRUPTED_SESSION_RE.test(raw)) return null;
   if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(lines[0]) && lines.length === 1) return null;
 
   const substantive = lines.filter((l) => !INLINE_PURE_HEADING_RE.test(l));
@@ -1497,6 +1514,7 @@ export interface LogEntry {
   refs: string[];
   reviewOverride?: Record<string, string>;
   verdict?: { reviewer: string; profile: string | null; line: string };
+  silent?: boolean;
 }
 
 function logPath(team: string): string {
@@ -1783,7 +1801,7 @@ async function countBranchReviewFails(
   return failed.size;
 }
 
-export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { refs?: string[] }): void {
+export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] }): void {
   const file = logPath(team);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const full: LogEntry = {
@@ -2482,6 +2500,10 @@ export interface Deps {
   queueInboxCard?(body: any, scope: any): Promise<any>;
   /** Sweep cadence for archiving long-done workers (0 disables). Piggybacks on the log-watch interval. */
   doneSweepIntervalMs?: number;
+  /** Run one done-worker sweep shortly after server start (when startWatcher is true; default true). */
+  doneSweepOnStart?: boolean;
+  /** Delay before the one-shot startup done-worker sweep (default 15s). */
+  doneSweepBootDelayMs?: number;
   /** @mod registry R3: model drift check (registry rows vs live lists). 0/unset disables; injected in tests. */
   modelDrift?: { probe?: () => Promise<any>; file?: string; team?: string; weeklyMs?: number; bootDelayMs?: number } | null;
   /** A worker is archived this long after its last `done` report (lead may still send a fix round meanwhile). */
@@ -2521,8 +2543,13 @@ export function gitUnitBranchState(cwd: string | undefined): Promise<{ unit: str
 /** idea-3141: true when `cwd` is a git worktree with uncommitted changes (fails closed on git error inside a repo). */
 export async function gitWorktreeDirty(cwd: string | undefined): Promise<boolean> {
   if (!cwd || !fs.existsSync(cwd)) return false;
-  const dirs = await gitDirsFs(cwd).catch(() => null);
-  if (!dirs) return false;
+  let dirs: GitDirs | null;
+  try {
+    dirs = await gitDirsFs(cwd);
+  } catch {
+    return true; // fail closed when .git metadata cannot be read
+  }
+  if (!dirs && !fs.existsSync(path.join(cwd, ".git"))) return false;
   const r = await unitBranchGit(cwd, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]);
   if (!r.ok) return true;
   return Boolean(r.out);
@@ -2696,6 +2723,7 @@ interface AgentSnap {
   requiresAttention?: boolean;
   errorTurnId?: string | null;
   bgHeld?: boolean;
+  queued?: unknown;
   pendingPermissions?: unknown[];
   archivedAt?: string | null;
   internal?: boolean;
@@ -2708,6 +2736,8 @@ interface AgentSnap {
 }
 
 const WORKER_AGE_OUT_MS = 7 * 24 * 60 * 60_000;
+const INTERRUPTED_WORKER_AGE_OUT_MS = 48 * 60 * 60_000;
+const RECOVER_WAKE_MAX_AGE_MS = 4 * 60 * 60_000;
 const RETIRED_AGE_OUT_MS = 24 * 60 * 60_000;
 const LEAD_BUDDY_AGE_OUT_MS = 14 * 24 * 60 * 60_000;
 // 25 agents per burst with a 250 ms pause spreads a ~1500-agent first pass over ~60 bursts (~15 s in pauses, ~30–60 s
@@ -6281,6 +6311,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
       }
     };
+    const readPendingContextResumesStrict = (): Record<string, PendingContextResume> | null => {
+      const file = pendingContextResumePath();
+      try {
+        const text = fs.readFileSync(file, "utf8");
+        const raw = JSON.parse(text);
+        return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+      } catch (e: any) {
+        if (e?.code === "ENOENT") return {};
+        return null; // fail closed for sweep without mutating the file
+      }
+    };
     const readPendingContextResumes = (): Record<string, PendingContextResume> => {
       const file = pendingContextResumePath();
       let text: string;
@@ -7783,6 +7824,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     function noteWorkerDone(entry: LogEntry) {
+      // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
+      if (reportsFailure(entry.text)) return;
       // The subject of a final report: the author (worker's own `report`) and its refs (the digest agent files PASS/FAIL verdicts
       // against the worker). Non-agent refs and non-worker roles fall out in closeFinishedWorker.
       const ids = new Set([entry.agent, ...(entry.refs ?? [])].map((x) => String(x ?? "").trim()).filter((x) => x && x !== "plugin" && x !== "you"));
@@ -7817,6 +7860,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     function noteEntry(team: string, entry: LogEntry) {
+      // idea-3141: recovered old/already-delivered [done] lines are logged durably without waking anyone or triggering 3s auto-close.
+      if (entry.type === "done" && entry.silent === true) return;
       if (entry.type === "done") noteWorkerDone(entry);
       const taken = watch?.onLogEntry(team, entry) ?? [];
       if (taken.length) watchTaken.set(entry, taken);
@@ -8867,7 +8912,7 @@ ${detail}` : text, refs: [d.setId] };
           // idea-3141: auto-archive clean idle workers whose [done] digest was just delivered to their lane lead (no new timers/polling).
           const deliveredWorkers = new Set<string>();
           for (const e of plain) {
-            if (e.type !== "done") continue;
+            if (e.type !== "done" || reportsFailure(e.text)) continue;
             for (const id of [e.agent, ...(e.refs ?? [])]) {
               const s = String(id ?? "").trim();
               if (s && s !== "plugin" && s !== "you" && s !== "vibesquad-server") deliveredWorkers.add(s);
@@ -9101,8 +9146,82 @@ ${detail}` : text, refs: [d.setId] };
           return p;
         };
         const cutoff = now - WORKER_AGE_OUT_MS;
+        const interruptedCutoff = now - INTERRUPTED_WORKER_AGE_OUT_MS;
         const retiredCutoff = now - RETIRED_AGE_OUT_MS;
         const leadBuddyCutoff = now - LEAD_BUDDY_AGE_OUT_MS;
+        let watchFinalsLoaded = false;
+        let watchFinals: Map<string, DeliveredWatchFinal[]> | null = null;
+        const getWatchFinals = (): Map<string, DeliveredWatchFinal[]> | null => {
+          if (!watchFinalsLoaded) {
+            watchFinalsLoaded = true;
+            watchFinals = deps.watchSets === false ? new Map() : deliveredWatchFinals({ home: baseDir() });
+          }
+          return watchFinals;
+        };
+        const alreadyDeliveredByWatch = (workerId: string, promptAtMs: number, rawFinal: string): boolean | null => {
+          const map = getWatchFinals();
+          if (map === null) return null; // unreadable watches.json: fail closed
+          const hits = map.get(workerId);
+          if (!hits?.length) return false;
+          const trimmed = rawFinal.trim();
+          return hits.some((h) => {
+            if (Number.isFinite(promptAtMs) && h.at < promptAtMs) return false;
+            return !h.final || h.final === trimmed;
+          });
+        };
+        const workerHasPendingWake = (id: string): boolean => {
+          const match = (e: LogEntry) => e.agent === id || (Array.isArray(e.refs) && e.refs.includes(id));
+          if (wakeQueue.some((w) => match(w.entry))) return true;
+          for (const q of pendingWake.values()) {
+            if (q.some(match)) return true;
+          }
+          return false;
+        };
+        type TimelineInspection =
+          | { kind: "unknown" }
+          | { kind: "interrupted"; raw: string }
+          | { kind: "no-work"; raw: string }
+          | { kind: "completed"; raw: string; digest: string; verdict: LogEntry["verdict"] | undefined };
+        const inspectWorkerTimeline = async (worker: AgentSnap): Promise<TimelineInspection> => {
+          const refFn = paseo.agents?.ref;
+          if (typeof refFn !== "function") return { kind: "unknown" };
+          let timeline: any;
+          try {
+            timeline = refFn.call(paseo.agents, worker.id)?.timeline;
+          } catch {
+            return { kind: "unknown" };
+          }
+          if (typeof timeline?.refetch !== "function") return { kind: "unknown" };
+          try {
+            if (isReviewerAgent(worker)) {
+              const parts = await lastReviewTurnParts(paseo, worker.id, true);
+              if (!parts.full) return { kind: "interrupted", raw: parts.final || "" };
+              if (isInterruptedMessage(parts.full)) return { kind: "interrupted", raw: parts.full };
+              const digest = formatInlineDigest(parts.full, worker, { finalMessage: parts.final });
+              if (!digest) return { kind: "no-work", raw: parts.full };
+              return { kind: "completed", raw: parts.full, digest, verdict: attestedVerdict({ worker, workerText: parts.full }) ?? undefined };
+            }
+            const page = await timeline.refetch({ direction: "tail", limit: 20 });
+            const entries = page?.entries;
+            if (!Array.isArray(entries)) return { kind: "unknown" };
+            const completed = completedTurnText(entries as any[]);
+            if (!completed) {
+              let lastMsg = "";
+              for (const entry of entries) {
+                const it = entry?.item;
+                if (it?.type === "assistant_message" && typeof it.text === "string" && it.text.trim()) lastMsg = it.text.trim();
+                else if (it?.type === "user_message") lastMsg = "";
+              }
+              return { kind: "interrupted", raw: lastMsg };
+            }
+            if (isInterruptedMessage(completed)) return { kind: "interrupted", raw: completed };
+            const digest = formatInlineDigest(completed, worker);
+            if (!digest) return { kind: "no-work", raw: completed };
+            return { kind: "completed", raw: completed, digest, verdict: attestedVerdict({ worker, workerText: completed }) ?? undefined };
+          } catch {
+            return { kind: "unknown" };
+          }
+        };
         const roleOf = (labels: Labels) => String(labels.role ?? "").trim().toLowerCase();
         const idle = (a: AgentSnap) => ["idle", "closed"].includes(String(a.status ?? "").toLowerCase()) && a.bgHeld !== true;
         const isErrored = (a: AgentSnap) => String(a.status ?? "").toLowerCase() === "error" && a.bgHeld !== true;
@@ -9183,7 +9302,7 @@ ${detail}` : text, refs: [d.setId] };
           if (kind === "lead" && isProtectedLeadOrBuddyLane(teamOf(fresh.labels, fresh.cwd), teams)) return false;
           return fresh.cwd === listed.cwd && ["team", "lane", "branch", "unit", AUTO_ARCHIVED_LABEL].every((k) => fresh.labels[k] === listed.labels[k]);
         };
-        type SweepCandidate = { a: AgentSnap; item: SweepItem; where: { team: string; lane: string } | null; kind: SweepKind; aged: boolean; errored?: boolean; at: number; unit: string };
+        type SweepCandidate = { a: AgentSnap; item: SweepItem; where: { team: string; lane: string } | null; kind: SweepKind; aged: boolean; interruptedAged?: boolean; errored?: boolean; at: number; unit: string };
         const candidates: SweepCandidate[] = [];
         let scanned = 0;
         for (const listed of agents) {
@@ -9297,8 +9416,8 @@ ${detail}` : text, refs: [d.setId] };
             continue;
           }
           if (where && !logIndex.has(where.team)) logIndex.set(where.team, await indexDoneEntries(where.team, authorKind));
-          const done = where ? logIndex.get(where.team)?.get(a.id) : undefined;
-          const at = Date.parse(done?.ts ?? "");
+          let done = where ? logIndex.get(where.team)?.get(a.id) : undefined;
+          let at = Date.parse(done?.ts ?? "");
           // Runner lists omit turn clocks. An old worker recently re-labelled by handoff
           // needs its single-agent clocks to distinguish that write from a real turn.
           if (Date.parse(a.createdAt ?? "") < cutoff && workerActivityAt(a) >= cutoff &&
@@ -9316,6 +9435,7 @@ ${detail}` : text, refs: [d.setId] };
           if (!aged && a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
           let unit = "";
           let errored = false;
+          let interruptedAged = false;
           if (aged) {
             if (!idle(a) && !(isErrored(a) && isErrRelayed(a))) {
               keep("not-idle");
@@ -9362,7 +9482,7 @@ ${detail}` : text, refs: [d.setId] };
               keep("no-squad");
               continue;
             }
-            if (!idle(a)) {
+            if (!idle(a) || isWorkerBusy(a)) {
               keep("not-idle");
               continue;
             }
@@ -9370,7 +9490,118 @@ ${detail}` : text, refs: [d.setId] };
               keep("needs-attention");
               continue;
             }
+            const teamId = teamIdOf(where.team, teams);
+            const promptAtMs = Date.parse(a.lastPromptAt ?? "");
+            const doneStale = Boolean(done && Number.isFinite(at) && Number.isFinite(promptAtMs) && promptAtMs > at);
+            // idea-3141 A/B: when a worker has no [done] entry (or a stale one from an earlier turn),
+            // inspect its completed timeline so finished reports missed across a restart are delivered once,
+            // and interrupted workers idle >= 48 h can be archived when all safety checks hold.
+            let inspected: TimelineInspection | undefined;
+            if (apply && (!done || doneStale)) {
+              inspected = await inspectWorkerTimeline(a);
+              if (inspected.kind === "completed") {
+                const rawAct = workerActivityAt(a);
+                const completedAt = Number.isFinite(rawAct) && rawAct <= now ? rawAct : now;
+                const isOldReport = !Number.isFinite(rawAct) || now - rawAct > RECOVER_WAKE_MAX_AGE_MS;
+                const watchHit = alreadyDeliveredByWatch(a.id, promptAtMs, inspected.raw);
+                if (watchHit === null) {
+                  keep("unverified-snapshot");
+                  continue;
+                }
+                const memHit = await laneLeadHasFinal(paseo, teamId, where.lane, a.id, inspected.raw, now);
+                const ownHit = !doneStale && await workerSentOwnReport(paseo, a.id, teamId, completedAt);
+                const alreadyDelivered = watchHit || memHit || ownHit;
+                const ts = new Date(completedAt).toISOString();
+                if (!alreadyDelivered && !isOldReport) {
+                  const asleep = teamAsleep(teamId, where.lane, "lead");
+                  const liveLead = asleep ? null : await findLead(paseo, teamId, where.lane).catch(() => null);
+                  if (!liveLead || liveLead.id === a.id) {
+                    keep(doneStale ? "recent-turn" : "no-done-report");
+                    continue;
+                  }
+                  const entry: LogEntry = {
+                    ts,
+                    agent: a.id,
+                    lane: where.lane,
+                    type: "done",
+                    text: inspected.digest,
+                    refs: [a.id],
+                    ...(inspected.verdict ? { verdict: inspected.verdict } : {}),
+                  };
+                  appendLog(teamId, entry);
+                  logIndex.get(where.team)?.set(a.id, entry);
+                  if (!deps.startWatcher) queueWake(teamId, entry);
+                  keep("in-grace"); // flushWake delivers first and archives only on send success (never FAIL)
+                  continue;
+                }
+                // Old (> 4 h) or already-delivered report: log silently once (never flood leads or wake retired ones).
+                const entry: LogEntry = {
+                  ts,
+                  agent: a.id,
+                  lane: where.lane,
+                  type: "done",
+                  text: inspected.digest,
+                  refs: [a.id],
+                  ...(inspected.verdict ? { verdict: inspected.verdict } : {}),
+                  silent: true,
+                };
+                appendLog(teamId, entry);
+                logIndex.get(where.team)?.set(a.id, entry);
+                done = entry;
+                at = Date.parse(entry.ts);
+              }
+            }
             if (!done) {
+              // Rule B: interrupted workers cut off mid-turn may be archived after 48 h without activity
+              // only when every safety guard holds (fail closed if anything cannot be determined).
+              if (Date.parse(a.createdAt ?? "") < interruptedCutoff && workerActivityAt(a) >= interruptedCutoff &&
+                  !a.lastPromptAt && !a.lastProgressAt) {
+                const detail = await snap(paseo, a.id);
+                if (!stillEligible(detail, a, "worker", agents)) {
+                  keep("unverified-snapshot");
+                  continue;
+                }
+                a = detail;
+              }
+              const actAt = workerActivityAt(a);
+              if (Number.isFinite(actAt) && actAt < interruptedCutoff) {
+                if (inspected === undefined) inspected = await inspectWorkerTimeline(a);
+                if (inspected.kind === "unknown") {
+                  keep("unverified-snapshot");
+                  continue;
+                }
+                if (inspected.kind === "interrupted" || inspected.kind === "no-work") {
+                  if (inflightDigests.has(a.id) || inflightDigestIds.has(a.id) || workerHasPendingWake(a.id)) {
+                    keep("not-idle");
+                    continue;
+                  }
+                  const pendingResumes = readPendingContextResumesStrict();
+                  if (pendingResumes === null) {
+                    keep("unverified-snapshot");
+                    continue;
+                  }
+                  if (a.id in pendingResumes || (inspected.raw && parseContinueSignal(inspected.raw) && hasWorkerContextMark(a.id, baseDir()))) {
+                    keep("not-idle");
+                    continue;
+                  }
+                  if (!idle(a) || isWorkerBusy(a)) {
+                    keep("not-idle");
+                    continue;
+                  }
+                  if (blocked(a)) {
+                    keep("needs-attention");
+                    continue;
+                  }
+                  if (await checkDirty(a.cwd)) {
+                    keep("dirty");
+                    continue;
+                  }
+                  unit = String(a.labels.unit || a.labels.branch || "");
+                  interruptedAged = true;
+                  candidates.push({ a, item, where, kind: "worker", aged: false, interruptedAged, at: NaN, unit });
+                  continue;
+                }
+              }
               keep("no-done-report");
               continue;
             }
@@ -9405,7 +9636,7 @@ ${detail}` : text, refs: [d.setId] };
             }
             unit = state.unit;
           }
-          candidates.push({ a, item, where, kind: "worker", aged, errored, at, unit });
+          candidates.push({ a, item, where, kind: "worker", aged, interruptedAged, errored, at, unit });
         }
         if (!apply) {
           for (const c of candidates) {
@@ -9487,6 +9718,26 @@ ${detail}` : text, refs: [d.setId] };
                 if (!(workerActivityAt(fresh) < retiredCutoff) || !idle(fresh) || hasPendingPermission(fresh)) continue;
               } else if (c.aged) {
                 if (!(workerActivityAt(fresh) < cutoff) || (!idle(fresh) && !(isErrored(fresh) && isErrRelayed(fresh))) || hasPendingPermission(fresh)) continue;
+              } else if (c.interruptedAged) {
+                const freshAct = workerActivityAt(fresh);
+                if (!(Number.isFinite(freshAct) && freshAct < interruptedCutoff) || !idle(fresh) || isWorkerBusy(fresh) || blocked(fresh)) continue;
+                if (inflightDigests.has(c.a.id) || inflightDigestIds.has(c.a.id) || workerHasPendingWake(c.a.id)) {
+                  report.kept["not-idle"].push(c.item);
+                  continue;
+                }
+                const pendingResumes = readPendingContextResumesStrict();
+                if (pendingResumes === null) {
+                  report.kept["unverified-snapshot"].push(c.item);
+                  continue;
+                }
+                if (c.a.id in pendingResumes) {
+                  report.kept["not-idle"].push(c.item);
+                  continue;
+                }
+                if (await checkDirty(fresh.cwd)) {
+                  report.kept.dirty.push(c.item);
+                  continue;
+                }
               } else if (c.errored) {
                 const freshDoneOk = Number.isFinite(c.at) && c.at >= cutoff && !(Date.parse(fresh.lastPromptAt ?? "") > c.at);
                 if (!isErrored(fresh) || (!isErrRelayed(fresh) && !freshDoneOk) || hasPendingPermission(fresh)) continue;
@@ -9550,7 +9801,8 @@ ${detail}` : text, refs: [d.setId] };
                   if (st.ids.length < 10) st.ids.push(c.a.id);
                 }
               } else if (c.where) {
-                appendLog(c.where.team, { agent: c.a.id, lane: c.where.lane, type: "metric", text: `worker-auto-archive id=${c.a.id} unit=${c.unit || c.a.labels.unit || "-"}`, refs: [c.a.id] });
+                const metricPrefix = c.interruptedAged ? "worker-auto-archive-interrupted" : "worker-auto-archive";
+                appendLog(c.where.team, { agent: c.a.id, lane: c.where.lane, type: "metric", text: `${metricPrefix} id=${c.a.id} unit=${c.unit || c.a.labels.unit || "-"}`, refs: [c.a.id] });
               }
               report.archive.push(c.item);
               ((report.byLane[c.item.team] ??= {})[c.item.lane] ??= []).push(c.item.id);
@@ -9713,6 +9965,13 @@ ${detail}` : text, refs: [d.setId] };
     (dispose as any).setPaseo = (p: Paseo) => {
       paseoApi = p;
       void recoverPendingContextResumes(p).catch((err) => log(`context-resume recovery failed: ${err}`));
+      if (deps.startWatcher && deps.doneSweepOnStart !== false) {
+        later(() => {
+          if (lifetime.signal.aborted) return;
+          lastSweepAt = Date.now();
+          void sweepDoneWorkers().catch((err) => log(`startup worker sweep failed: ${err}`));
+        }, deps.doneSweepBootDelayMs ?? 15_000);
+      }
     };
     return dispose;
   };

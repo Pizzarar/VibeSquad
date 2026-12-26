@@ -100,6 +100,11 @@ export interface WatchScope {
 }
 export function openWatchedAgentRefs(opts?: { home?: string }): Set<string> | null;
 export function openWatchScope(opts?: { home?: string }): WatchScope | null;
+export interface DeliveredWatchFinal {
+  at: number;
+  final?: string;
+}
+export function deliveredWatchFinals(opts?: { home?: string }): Map<string, DeliveredWatchFinal[]> | null;
 
 export function addWatch(
   spec: { owner: string; team?: string; lane?: string; items: Array<{ kind: WatchKind; ref?: string }>; stallMin?: number; escalateMin?: number },
