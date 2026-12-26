@@ -170,7 +170,15 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
         </div>
       )}
       {cancelledByReadOnly
-        ? <p role="status" className="proposal-apply-reason" data-testid="proposal-apply-reason">Read-only turned on. Nothing was approved.</p>
+        ? <p role="status" className="proposal-apply-reason" data-testid="proposal-apply-reason">{
+            state === "authorized" || state === "stale"
+              ? plain
+                ? "Read-only turned on. This change was not approved; your earlier approval still stands."
+                : proposal.buildAuthorization?.revision !== undefined
+                  ? `Read-only turned on. This revision was not approved; r${proposal.buildAuthorization.revision} is still authorized.`
+                  : "Read-only turned on. This revision was not approved; an earlier revision is still authorized."
+              : "Read-only turned on. Nothing was approved."
+          }</p>
         : controls.reason && <p className="proposal-apply-reason muted" data-testid="proposal-apply-reason">{controls.reason}</p>}
       {owner && waiting && !toastHost && undoStatus}
       {toastHost && createPortal(

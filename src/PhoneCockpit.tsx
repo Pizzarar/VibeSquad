@@ -235,7 +235,7 @@ function RestartHost({ hostRestart }: { hostRestart?: HostRestartReq }) {
   );
 }
 
-const TEAMS_ERROR_TEXT = "Couldn't load your projects. Check the connection, then Retry.";
+const TEAMS_ERROR_TEXT = "Couldn't load your projects. Check the connection, then Retry projects.";
 
 function Empty({ what, hint, error, action, busy, busyLabel = "Starting…", ariaDisabled = false, onAction }: { what: string; hint?: string; error?: string; action: string; busy?: boolean; busyLabel?: string; ariaDisabled?: boolean; onAction?: () => void }) {
   return (
@@ -639,14 +639,19 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [retrySettledSeq, setRetrySettledSeq] = useState(0);
   const retryInFlight = useRef(false);
   const retryFocusPendingRef = useRef(false);
+  const retrySucceededRef = useRef(false);
   const handleRetryTeams = () => {
     if (!onRetryTeams || retryInFlight.current) return;
     retryInFlight.current = true;
+    retrySucceededRef.current = false;
     const active = typeof document !== "undefined" ? document.activeElement : null;
     retryFocusPendingRef.current = Boolean(active?.matches?.('[data-testid="phone-teams-retry"], .phone-empty .btn'));
     setRetryingTeams(true);
     Promise.resolve(onRetryTeams()).then(
-      (ok) => { if (ok === false) retryFocusPendingRef.current = false; },
+      (ok) => {
+        if (ok === true) retrySucceededRef.current = true;
+        else retryFocusPendingRef.current = false;
+      },
       () => { retryFocusPendingRef.current = false; },
     ).finally(() => {
       retryInFlight.current = false;
@@ -1023,9 +1028,19 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   // Move focus to a labelled target if Retry succeeded and removed the focused Retry button.
   useEffect(() => {
     if (!retryFocusPendingRef.current || retryInFlight.current || typeof document === "undefined") return;
-    retryFocusPendingRef.current = false;
-    if (!teamsLoaded || teamsError) return;
     const active = document.activeElement;
+    if (!teamsLoaded || teamsError) {
+      // If the retry explicitly succeeded, keep waiting until updated props arrive (unless focus moved elsewhere).
+      if (!retrySucceededRef.current) {
+        retryFocusPendingRef.current = false;
+      } else if (active && active !== document.body && active.isConnected && !active.matches('[data-testid="phone-teams-retry"], .phone-empty .btn')) {
+        retryFocusPendingRef.current = false;
+        retrySucceededRef.current = false;
+      }
+      return;
+    }
+    retryFocusPendingRef.current = false;
+    retrySucceededRef.current = false;
     if (active && active !== document.body && active.isConnected) return;
     const pickVisible = (sel: string) => {
       const el = document.querySelector<HTMLElement>(sel);

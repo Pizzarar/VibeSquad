@@ -176,7 +176,7 @@ test("idea-3574 (c)/idea-3612: once teams load, a missing worker in a known proj
     assert.equal(failed.finishedNoteExists, false, "must not show finished-worker note when /api/teams fails");
     assert.ok(!failed.bodyText.includes("That worker isn't running anymore."), "must not claim worker is gone when /api/teams fails");
     assert.ok(!failed.bodyText.includes("That worker has finished."), "must not claim worker has finished when /api/teams fails");
-    assert.ok(failed.bodyText.includes("Couldn't load your projects. Check the connection, then Retry."), `must show teams error message (got ${JSON.stringify(failed.bodyText)})`);
+    assert.ok(failed.bodyText.includes("Couldn't load your projects. Check the connection, then Retry projects."), `must show teams error message (got ${JSON.stringify(failed.bodyText)})`);
     await p2.close();
   });
 });
@@ -362,7 +362,7 @@ test("M1: failed /api/teams shows Retry (>=44px) on worker link and plain /, rec
     await retryBtn1.waitFor({ timeout: 10_000 });
     const box1 = await retryBtn1.boundingBox();
     assert.ok(box1 && box1.height >= 44, `Retry button height ${box1?.height}px < 44px`);
-    assert.match(await p1.getByTestId("phone-empty").innerText(), /Couldn't load your projects\. Check the connection, then Retry\./);
+    assert.match(await p1.getByTestId("phone-empty").innerText(), /Couldn't load your projects\. Check the connection, then Retry projects\./);
     assert.equal(await p1.getByTestId("phone-health-dot").isVisible(), true, "health dot visible on failure");
     assert.equal(await p1.getByTestId("phone-health-dot").evaluate((el) => el.classList.contains("ok")), false, "health dot not green on failure");
 
