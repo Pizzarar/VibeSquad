@@ -5,7 +5,7 @@
 // State: <vibesquadHome>/branch-previews/<project>/<slug>.json { pid, port, url, sha, branch, versionId, scratch, startedAt }.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as FS, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve, sep } from "node:path";
 import { SCRATCH_KEEP_MARKER, assertManagedScratchPath, createLocalScratch, resolveManagedScratchRoot, scratchNameOf } from "./managed-scratch.mjs";
@@ -13,6 +13,7 @@ import { COMMITMENT_ERROR_CODES, CommitmentError, commitmentLedgerPath, demoteSt
 import { pinFile, previewSlug, readJson, readPreview, stateDir, stateFile } from "./preview-read.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { PreviewError, checkRef, runGrouped, scrubbedEnv } from "./preview-safe.mjs";
+import { buildGodotWeb, inspectGodotRef, isGodotMainline } from "./try-godot.mjs";
 import { resolvedSince } from "./preview-hits.mjs";
 import {
   getJudgingSession,
@@ -286,11 +287,23 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     writeKeepMarker(join(sc.path, SCRATCH_KEEP_MARKER));
     const nm = join(sc.path, "node_modules");
     if (!existsSync(nm) && existsSync(join(repoRoot, "node_modules"))) symlinkSync(join(repoRoot, "node_modules"), nm, "dir");
-    const buildCtx = { project, ref, sha, repoRoot, env: scrubbedEnv(join(sc.path, ".vs-home")) };
-    const buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
+    const previewStateDir = stateDir(project, home);
+    mkdirSync(previewStateDir, { recursive: true });
+    const buildHome = mkdtempSync(join(previewStateDir, ".vs-home-"));
+    let buildOut;
+    try {
+      const buildCtx = { project, ref, sha, repoRoot, buildHome, env: scrubbedEnv(buildHome) };
+      buildOut = await runBuildHook(buildHook, sc.path, buildCtx);
+    } finally {
+      rmSync(buildHome, { recursive: true, force: true });
+    }
     const customDist = typeof buildOut === "string" && buildOut.trim()
       ? buildOut
       : (buildOut && typeof buildOut === "object" && typeof buildOut.distDir === "string" && buildOut.distDir.trim() ? buildOut.distDir : null);
+    const gzManifest = buildOut && typeof buildOut === "object" && buildOut.gzManifest && typeof buildOut.gzManifest === "object"
+      ? buildOut.gzManifest
+      : null;
+    const isGodot = Boolean(buildOut && typeof buildOut === "object" && buildOut.isGodot);
     const dist = customDist ? resolve(sc.path, customDist) : join(sc.path, "dist");
     if (!existsSync(dist)) {
       throw new PreviewError("BUILD_FAILED", customDist ? "build produced no index.html" : "build produced no dist/index.html");
@@ -303,7 +316,15 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     }
     const port = await freePort();
     mkdirSync(stateDir(project, home), { recursive: true });
-    writeFileSync(cfg, JSON.stringify({ project, ref, repoRoot, pinnedSha: sha, home: home ?? null }));
+    writeFileSync(cfg, JSON.stringify({
+      project,
+      ref,
+      repoRoot,
+      pinnedSha: sha,
+      home: home ?? null,
+      ...(isGodot ? { isGodot: true } : {}),
+      ...(gzManifest ? { gzManifest } : {}),
+    }));
     const spawnEnv = { ...process.env };
     if (watchParent) spawnEnv.VS_PREVIEW_PARENT_PID = String(process.pid);
     else delete spawnEnv.VS_PREVIEW_PARENT_PID;
@@ -426,9 +447,21 @@ function waitReady(child, timeoutMs = 10_000) {
   });
 }
 
-/** `vite build` of the branch with a scrubbed env (no inherited secrets; HOME/TMPDIR inside the scratch unit), own process group. */
+/** `vite build` (or Godot web export when git tree has `project.godot`) with scrubbed env and own process group. */
 async function defaultBuild(cwd, ctx) {
-  const env = ctx?.env ?? scrubbedEnv(join(cwd, ".vs-home"));
+  if (!ctx?.repoRoot || !ctx?.sha) {
+    throw new PreviewError("GODOT_PROJECT_INVALID", "Could not verify project.godot from git history.");
+  }
+  const branchGodot = await inspectGodotRef(ctx.repoRoot, ctx.sha);
+  if (branchGodot.isGodot) return buildGodotWeb(cwd, ctx);
+  if (branchGodot.kind !== "missing") {
+    throw new PreviewError("GODOT_PROJECT_INVALID", "This branch's project.godot is not a regular file.");
+  }
+  if (await isGodotMainline(ctx.repoRoot)) {
+    throw new PreviewError("GODOT_PROJECT_MISSING", "This branch is missing project.godot.");
+  }
+  const env = ctx.env;
+  if (!env) throw new PreviewError("BUILD_FAILED", "missing scrubbed build env");
   const r = await runGrouped([process.execPath, join(cwd, "node_modules", "vite", "bin", "vite.js"), "build"], { cwd, env, timeoutMs: 10 * 60_000 });
   if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "vite build timed out" : `vite build failed (exit ${r.code})`);
 }

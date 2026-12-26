@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { checkRef, getPreviewBuildHook, listPreviews, plainSubject, startPreview } from "./branch-preview.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { listHits } from "./preview-hits.mjs";
+import { GODOT_MAINLINES, inspectGodotRef } from "./try-godot.mjs";
 
 const SHOWN = 12;
 const MAX_BUILDING = 2;
@@ -40,7 +41,7 @@ async function git(repoRoot, args) {
   return result.out;
 }
 
-const MAINLINES = ["refs/heads/master", "refs/heads/main", "refs/remotes/origin/master", "refs/remotes/origin/main"];
+const MAINLINES = GODOT_MAINLINES;
 const isMainline = ref => MAINLINES.includes(`refs/heads/${ref}`) || MAINLINES.includes(`refs/remotes/${ref}`);
 const ROW = "--format=%(refname:short)%09%(objectname)%09%(committerdate:iso-strict)%09%(subject)";
 /** A branch name read as words, for work whose last commit says nothing. */
@@ -49,9 +50,11 @@ const spoken = ref => {
   return words ? words[0].toUpperCase() + words.slice(1) : ref;
 };
 
-/** Only a web project can be opened here, so a game made in an engine is not offered a build that must fail. */
+/** Web apps and Godot games can be built and opened in the browser here. */
 async function opensInBrowser(project, repoRoot, ref) {
-  return Boolean(getPreviewBuildHook(project)) || (await git(repoRoot, ["ls-tree", "--name-only", ref])).split("\n").some(name => /^vite\.config\.[cm]?[jt]s$/.test(name));
+  if (getPreviewBuildHook(project)) return true;
+  if ((await inspectGodotRef(repoRoot, ref)).isGodot) return true;
+  return (await git(repoRoot, ["ls-tree", "--name-only", ref])).split("\n").some(name => /^vite\.config\.[cm]?[jt]s$/.test(name));
 }
 
 /** Everything finished so far comes first, then work already started here, then unfinished work, newest first. */
@@ -95,9 +98,63 @@ export async function listTryOptions({ project, repoRoot, home }) {
   });
 }
 
+const STRICT_GODOT_VER = /^\d+\.\d+$/;
+const STRICT_TEMPLATE_VER = /^\d+\.\d+(?:\.\d+)?\.[a-z0-9]+$/i;
+const STRICT_SCRIPT_LOC = /^res:\/\/[A-Za-z0-9_./-]{1,200}\.(?:gd|gdshader|tscn|tres|cs):\d{1,6}$/;
+
+const STRICT_TIMEOUT_MSG = /^The build took longer than \d+ (?:ms|seconds?|minutes?) and was stopped\.$/;
+
+function validScriptLoc(error) {
+  const loc = error?.scriptLocation;
+  return typeof loc === "string" && STRICT_SCRIPT_LOC.test(loc) ? loc : null;
+}
+
+/** Never forward raw build/engine output to the Try UI or logs: map to fixed sentences by step. */
 function plainFailure(error) {
-  if (error?.code === "BUILD_FAILED") {
-    return /timed out/.test(error.message) ? "The build took longer than 10 minutes and was stopped." : "It did not build as a web page.";
+  const code = error?.code;
+  if (code === "GODOT_PROJECT_MISSING") {
+    return "This branch is missing project.godot.";
+  }
+  if (code === "GODOT_PROJECT_INVALID") {
+    return "This branch's project.godot is not a regular file.";
+  }
+  if (code === "GODOT_ENGINE_MISSING") {
+    const v = typeof error?.godotVersion === "string" && STRICT_GODOT_VER.test(error.godotVersion) ? error.godotVersion : null;
+    return v ? `Godot ${v} is not installed on this computer.` : "No matching Godot version is installed on this computer.";
+  }
+  if (code === "GODOT_TEMPLATE_MISSING") {
+    const tv = typeof error?.templateVersion === "string" && STRICT_TEMPLATE_VER.test(error.templateVersion) ? error.templateVersion : null;
+    return tv ? `The Godot ${tv} web export template is not installed on this computer.` : "The matching Godot web export template is not installed on this computer.";
+  }
+  if (code === "GODOT_BUILD_TIMEOUT") {
+    const msg = typeof error?.message === "string" && STRICT_TIMEOUT_MSG.test(error.message) ? error.message : null;
+    return msg ?? "The build took longer than 10 minutes and was stopped.";
+  }
+  if (code === "GODOT_BUILD_CANCELLED") {
+    return "The build was stopped.";
+  }
+  if (code === "GODOT_DISK_LIMIT") {
+    return "The build used too much disk space and was stopped.";
+  }
+  if (code === "GODOT_SANDBOX_UNAVAILABLE") {
+    return "The build sandbox (bubblewrap) is not available on this computer.";
+  }
+  if (code === "GODOT_OUTPUT_TOO_LARGE") {
+    return "The built game is larger than the allowed preview limit.";
+  }
+  if (code === "GODOT_IMPORT_FAILED") {
+    const loc = validScriptLoc(error);
+    return loc ? `The game could not be opened for a browser build (${loc}).` : "The game could not be opened for a browser build.";
+  }
+  if (code === "GODOT_EXPORT_FAILED" || code === "GODOT_BUILD_FAILED") {
+    const loc = validScriptLoc(error);
+    return loc ? `The game could not be exported for the browser (${loc}).` : "The game could not be exported for the browser.";
+  }
+  if (code === "BAD_PRESET") {
+    return "The game's export preset could not be prepared.";
+  }
+  if (code === "BUILD_FAILED") {
+    return /timed out/.test(String(error?.message ?? "")) ? "The build took longer than 10 minutes and was stopped." : "It did not build as a web page.";
   }
   return "It could not be started on this computer.";
 }
@@ -119,8 +176,9 @@ export async function startTryBuild({ project, repoRoot, home, ref, refresh = fa
   const done = startPreview({ project, ref, repoRoot, refresh, home, ...(home && { registerOpts: { homeDir: home } }), ...previewOpts }).then(
     () => { jobs.delete(key); },
     error => {
-      console.warn(`[vibesquad] try build ${key} failed: ${error?.message ?? error}`);
-      jobs.set(key, { state: "failed", error: plainFailure(error) });
+      const safe = plainFailure(error);
+      console.warn(`[vibesquad] try build ${key} failed (${error?.code ?? "UNKNOWN"}): ${safe}`);
+      jobs.set(key, { state: "failed", error: safe });
     },
   );
   return { state: "building", done };
