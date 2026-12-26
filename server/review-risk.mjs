@@ -6,7 +6,7 @@ import { pairReviewWriters } from "./review-rule.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 import { parseVerdictLine } from "./verdict.mjs";
 
-/** @returns {Promise<ReturnType<typeof reviewRisk> & { base: string, tip: string, branch: string, range: string[], narrowed?: boolean }>} */
+/** @returns {Promise<ReturnType<typeof reviewRisk> & { base: string, tip: string, branch: string, range: string[], narrowed?: boolean, nonCode?: boolean }>} */
 export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPaths = true } = {}) {
   const git = (...args) => defaultGit(cwd, args);
   let tip = expectedTip;
@@ -55,6 +55,13 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
     return { ...risk, base: delta.base, tip: delta.tip, branch, range, narrowed: true };
   }
   const { base, range } = scope;
+  // idea-2719 / idea-3175: a fresh worktree at an upstream mainline tip (0 commits ahead, no range label) has no branch
+  // diff to scan. Apply only at admission (!expectedTip) and never when caller/policy stakes are already Tier A.
+  // `vs verdict` (expectedTip) keeps full verification so a mainline tip carrying Tier A paths never passes via this path.
+  if (!expectedTip && scope.atUpstream && !base && !scope.deltaBase) {
+    const noDiff = reviewRisk([], labels);
+    if (!noDiff.elevated) return { ...noDiff, base: "", tip: "", branch: "", range: [], nonCode: true };
+  }
   // idea-3148: a landed tip whose fork cannot be proved is judged on the label range only at Review admission. `vs verdict`
   // (expectedTip) keeps the whole-history scan, so a stamped delta base never clears a landed Tier A tip.
   const deltaBase = scope.deltaBase && (base || !expectedTip) ? scope.deltaBase : "";
@@ -432,6 +439,10 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   if (stamp?.mode === "pair") {
     throw new Error("pair review requires a second reviewer from another writer family (usage: vs verdict <id1> <id2> --branch <b>)");
   }
+  // idea-2719 / idea-3175: the hook-only, meta-protected non-code stamp (zero-commit atUpstream review) never attests a code tip.
+  if (labels["vs.review-evidence"] === "non-code") {
+    throw new Error("Non-code review cannot attest a code tip");
+  }
   const scopeLabels = { ...labels, branch: labels["vs.review-branch"] };
   const review = await inspectReview(cwd, scopeLabels, tip);
   if (!review.elevated) return;
@@ -515,7 +526,7 @@ export async function verifyPairReview(cwd, tip, entries, loadAgents) {
     const labels = agent?.labels ?? {};
     if (reviewed !== tip || labels["vs.review-tip"] !== tip || labels["vs.review-base"] !== review.base ||
         labels["vs.review-branch"] !== review.branch || REVIEW_RANGE_LABEL_KEYS.some(key => labels[key]) ||
-        labels["vs.review-evidence"] === "delta") {
+        labels["vs.review-evidence"] === "delta" || labels["vs.review-evidence"] === "non-code") {
       throw new Error("pair review requires full-range review of this exact tip by every reviewer");
     }
     if (review.elevated && labels.stakes !== review.stakes) {

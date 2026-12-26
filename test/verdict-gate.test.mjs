@@ -1799,3 +1799,23 @@ test("rn-3e2c7f16c1ab H1: a narrowed Tier A delta stamp never yields a merge-gat
   assert.equal(runnerRecordVerdict({ agent: delta, lastMessage: `FAIL 1/0/0 ${tip.slice(0, 8)}`, tip })?.verdict, "FAIL");
   assert.equal(attestedVerdict({ worker: delta, workerText: `FAIL 1/0/0 ${tip.slice(0, 8)}` })?.line, `FAIL 1/0/0 ${tip.slice(0, 8)}`);
 });
+
+test("idea-2719 / idea-3175: vs.review-evidence=non-code refuses code PASS (digest, runner record, vs verdict) while allowing plan PASS", () => {
+  const tip = "ed4da6e6".padEnd(40, "0");
+  const planSha = "a".repeat(64);
+  const baseLabels = { role: "worker", profile: "Review", stakes: "normal", "vs.review-evidence": "non-code" };
+  const nonCode = { id: "rn-noncode", provider: "gemini", title: "Review · plan", labels: baseLabels };
+  const codePass = `PASS 0/0/0 ${tip.slice(0, 8)}`;
+  const gate = evaluateVerdictGate({ agent: nonCode, lastMessage: codePass, tip });
+  assert.equal(gate.code, GATE_EXIT.staleHash);
+  assert.match(gate.reason, /non-code review/);
+  assert.equal(attestedVerdict({ worker: nonCode, workerText: codePass }), null);
+  assert.equal(runnerRecordVerdict({ agent: nonCode, lastMessage: codePass, tip }), null);
+  // A code FAIL still blocks (fail closed).
+  assert.equal(runnerRecordVerdict({ agent: nonCode, lastMessage: `FAIL 1/0/0 ${tip.slice(0, 8)}`, tip })?.verdict, "FAIL");
+  assert.equal(attestedVerdict({ worker: nonCode, workerText: `FAIL 1/0/0 ${tip.slice(0, 8)}` })?.line, `FAIL 1/0/0 ${tip.slice(0, 8)}`);
+  // Plan PASS still works on a non-code review.
+  const planPass = `PASS 0/0/0 plan:${planSha}`;
+  assert.equal(evaluateVerdictGate({ agent: nonCode, lastMessage: planPass, planSha }).code, GATE_EXIT.pass);
+  assert.ok(attestedVerdict({ worker: nonCode, workerText: planPass }));
+});

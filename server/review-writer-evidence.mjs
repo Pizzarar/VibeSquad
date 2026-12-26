@@ -316,9 +316,14 @@ export async function sameRepoAsRuns(cwd, runs, git, { allowSwept = false } = {}
  * proved fork..tip range and narrows the reviewed range to deltaBase..tip only when that is not Tier A.
  */
 export async function reviewScope(cwd, tip, baseRef = "", git = defaultGit) {
-  const { upstream, bases, mergedBase, deltaBase } = await upstreamReview(cwd, tip, baseRef, git);
+  const { upstream, bases, mergedBase, deltaBase, atUpstream } = await upstreamReview(cwd, tip, baseRef, git);
   if (mergedBase != null) {
-    return { base: mergedBase, range: mergedBase ? [`${mergedBase}..${tip}`] : [], ...(deltaBase ? { deltaBase } : {}) };
+    return {
+      base: mergedBase,
+      range: mergedBase ? [`${mergedBase}..${tip}`] : [],
+      ...(deltaBase ? { deltaBase } : {}),
+      ...(atUpstream ? { atUpstream: true } : {}),
+    };
   }
   if (upstream) return nearestFork(cwd, tip, upstream, bases, git);
   return reviewForkScope(cwd, tip, git);
@@ -337,7 +342,7 @@ async function upstreamReview(cwd, tip, baseRef, git) {
     if (!bases) return { mergedBase: "" };
     if (bases[0] !== tip) return { upstream, bases };
     const fork = await historicalFork(cwd, tip, upstream, git);
-    if (!baseRef) return { mergedBase: fork };
+    if (!baseRef) return { mergedBase: fork, ...(tip === upstream ? { atUpstream: true } : {}) };
     if (!REF_SAFE_RE.test(baseRef) || baseRef.includes("..")) return { mergedBase: "" };
     const base = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]))?.trim();
     // The tip is on the upstream, so a base that is its ancestor is on the upstream too (both range ends on origin).

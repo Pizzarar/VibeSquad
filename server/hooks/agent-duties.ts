@@ -5679,6 +5679,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (config.labels) next.labels = nextReqLabels;
           changed = true;
         }
+        // idea-2719 / idea-3175: a zero-commit atUpstream review carries the hook-only non-code stamp so a code PASS
+        // from it never passes verifyReview or verdict.mjs (plan PASSes still work).
+        if (risk?.nonCode && (nextReqLabels ?? reqLabels)["vs.review-evidence"] !== "non-code") {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.review-evidence": "non-code" };
+          if (config.labels) next.labels = nextReqLabels;
+          changed = true;
+        }
         // idea-3109 r16 H4/H5: THE final Lead model chokepoint, after catalog / effort resolution, ladder writes, registry
         // fallback (admission.replaceModel) and every stamp above. The runner re-checks the same rule (leadLaunchGuard) at
         // every launch from LEAD_PIN_LABEL, which only this trusted path stamps.
@@ -5735,7 +5742,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || leadRelabeled || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || reviewOverrideScope || attestedReview || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || leadRelabeled || workerPrefixArm || trialUnit || normalEvidence || spawnKeyStamped || reviewOverrideScope || attestedReview || risk?.nonCode || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }
