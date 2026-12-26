@@ -9858,8 +9858,10 @@ ${detail}` : text, refs: [d.setId] };
                   if (st.ids.length < 10) st.ids.push(c.a.id);
                 }
               } else if (c.where) {
-                const metricPrefix = c.interruptedAged ? "worker-auto-archive-interrupted" : "worker-auto-archive";
-                appendLog(c.where.team, { agent: c.a.id, lane: c.where.lane, type: "metric", text: `${metricPrefix} id=${c.a.id} unit=${c.unit || c.a.labels.unit || "-"}`, refs: [c.a.id] });
+                const text = c.interruptedAged
+                  ? `worker-auto-archive-interrupted id=${c.a.id} unit=${c.unit || c.a.labels.unit || "-"}`
+                  : `worker-auto-archive id=${c.a.id} unit=${c.unit || c.a.labels.unit || "-"}`;
+                appendLog(c.where.team, { agent: c.a.id, lane: c.where.lane, type: "metric", text, refs: [c.a.id] });
               }
               report.archive.push(c.item);
               ((report.byLane[c.item.team] ??= {})[c.item.lane] ??= []).push(c.item.id);
