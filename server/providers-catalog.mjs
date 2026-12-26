@@ -2982,7 +2982,7 @@ function* autonomyEntriesSteps(home, laneTeams) {
       if (seen.has(key)) continue;
       seen.add(key);
       const own = typeof e.team === "string" && e.team ? e.team : typeof e.squad === "string" && e.squad ? e.squad : null;
-      out.push({ ts: t, lane, type: e.type, text: textStr, squad: squad ?? own ?? laneTeams.get(lane) ?? null, agent: typeof e.agent === "string" ? e.agent : null, role: typeof e.role === "string" ? e.role : null, plan: typeof e.plan === "string" ? e.plan : null, pass: e.pass === true });
+      out.push({ ts: t, lane, type: e.type, text: textStr, squad: squad ?? own ?? laneTeams.get(lane) ?? null, agent: typeof e.agent === "string" ? e.agent : null, role: typeof e.role === "string" ? e.role : null, plan: typeof e.plan === "string" ? e.plan : null, pass: e.pass === true, ...(e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}) });
     }
   }
   return out.sort((a, b) => a.ts - b.ts);
@@ -2990,7 +2990,18 @@ function* autonomyEntriesSteps(home, laneTeams) {
 
 const pctile = (sorted, p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil(p * sorted.length) - 1)] : null);
 const ratio2 = (n, d) => (d ? Math.round((n / d) * 100) / 100 : null);
-const isFailDone = (e) => e.type === "done" && /\bFAIL\b/i.test(e.text);
+const isFailDone = (e) => {
+  if (e.type !== "done") return false;
+  const v = entryVerdict(e);
+  if (v) return v.verdict === "FAIL";
+  return /\bFAIL\b/i.test(e.text);
+};
+const isPassDone = (e) => {
+  if (e.type !== "done") return false;
+  const v = entryVerdict(e);
+  if (v) return v.verdict === "PASS";
+  return /\bPASS\b/i.test(e.text) && !/\bFAIL\b/i.test(e.text);
+};
 /** Index of the first value > x in an ascending number array (arr.length when none). */
 function firstAfter(arr, x) {
   let lo = 0, hi = arr.length;
@@ -3026,7 +3037,7 @@ function* autonomySteps(entries, mergedUnits) {
   const stalls = entries.filter((e) => e.type === "blocker" || isFailDone(e));
   const resolveTsByLane = new Map(); // lane -> ts of `decision` / `done` PASS entries, ascending
   const mergeTsByLane = new Map(); // lane -> mergedAtMs, ascending
-  for (const e of entries) if (e.type === "decision" || (e.type === "done" && /\bPASS\b/i.test(e.text) && !/\bFAIL\b/i.test(e.text))) getOrSet(resolveTsByLane, e.lane, () => []).push(e.ts);
+  for (const e of entries) if (e.type === "decision" || isPassDone(e)) getOrSet(resolveTsByLane, e.lane, () => []).push(e.ts);
   for (const m of merges) getOrSet(mergeTsByLane, m.lane, () => []).push(m.mergedAtMs);
   yield;
   const unblock = [];

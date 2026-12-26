@@ -54,6 +54,8 @@ const {
   reviewMediumCardRequestId,
 } = await import("../server/hooks/agent-duties.ts");
 const { attestedVerdict, entryVerdict, latestRecordedVerdict, recordedVerdictsForTip } = await import("../server/verdict.mjs");
+const { clearUsageCache, getUsage } = await import("../server/providers-catalog.mjs");
+const { buildReturnDigest } = await import("../server/return-digest.mjs");
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/review-audit/${name}.txt`, import.meta.url), "utf8");
 const LOG = path.join(VS_HOME, "teams", "vibesquad", "log.jsonl");
@@ -697,4 +699,180 @@ test("L4: multi-line decision and blocker wakes keep all lines without '(N findi
       host.dispose();
     }
   }
+});
+
+// --- L3: providers-catalog autonomy stats and return-digest use entryVerdict first and keep away digest to one line ---
+
+test("L3: providers-catalog autonomy uses entryVerdict first so PASS findings mentioning FAIL are not stalls", () => {
+  const h = tmp("vs-bug805-l3-usage-");
+  const teamDir = path.join(h, "teams", "vibesquad");
+  mkdirSync(teamDir, { recursive: true });
+  writeFileSync(path.join(h, "teams.json"), teamsJson, "utf8");
+  const tipPass = "5555555555555555555555555555555555555555";
+  const tipFail = "6666666666666666666666666666666666666666";
+  const t0 = Date.now() - 120_000;
+  const passVerdict = attestedVerdict({
+    worker: { id: "rn-rev-l3-pass", profile: "Review", labels: { role: "worker", profile: "Review", "vs.review-tip": tipPass } },
+    workerText: `PASS 0/1/0 ${tipPass}\n\nFindings:\n- M1 [retry] server/a.mjs:10 fail-open when cache fails`,
+  });
+  const failVerdict = attestedVerdict({
+    worker: { id: "rn-rev-l3-fail", profile: "Review", labels: { role: "worker", profile: "Review", "vs.review-tip": tipFail } },
+    workerText: `FAIL 1/0/0 ${tipFail}\n\nFindings:\n- H1 [auth] server/b.mjs:20 bypasses PASS check`,
+  });
+  const rows = [
+    { ts: new Date(t0).toISOString(), agent: "plugin", lane: "bug-chaser", type: "blocker", text: "Waiting on review fix" },
+    {
+      ts: new Date(t0 + 30_000).toISOString(),
+      agent: "rn-rev-l3-pass",
+      lane: "bug-chaser",
+      type: "done",
+      text: `PASS 0/1/0 ${tipPass}\nM1 [retry] server/a.mjs:10 FAIL path can fail-open when cache fails`,
+      verdict: passVerdict,
+    },
+    {
+      ts: new Date(t0 + 60_000).toISOString(),
+      agent: "rn-rev-l3-fail",
+      lane: "bug-chaser",
+      type: "done",
+      text: `FAIL 1/0/0 ${tipFail}\nH1 [auth] server/b.mjs:20 bypasses PASS check`,
+      verdict: failVerdict,
+    },
+  ];
+  writeFileSync(path.join(teamDir, "log.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+  clearUsageCache();
+  const u = getUsage({ home: h, squad: "vibesquad", usageReview: { suppressSchedule: true } });
+  assert.equal(u.autonomy.stalls.failRuns, 1, "only the recorded FAIL counts as failRuns, not the recorded PASS whose findings say FAIL");
+  assert.equal(u.autonomy.stalls.medianUnblockMs, 30_000, "the recorded PASS with FAIL in findings must unblock the prior blocker");
+});
+
+test("L3: return-digest uses entryVerdict first and keeps away digest entries to one line", async () => {
+  const h = tmp("vs-bug805-l3-return-");
+  const root = tmp("vs-bug805-l3-root-");
+  mkdirSync(path.join(h, "teams", "vibesquad"), { recursive: true });
+  writeFileSync(path.join(h, "teams.json"), teamsJson, "utf8");
+  writeFileSync(path.join(root, "teams.json"), teamsJson, "utf8");
+  const tipPass = "7777777777777777777777777777777777777777";
+  const tipFail = "8888888888888888888888888888888888888888";
+  const now = Date.now();
+  const since = new Date(now - 60_000).toISOString();
+  const passVerdict = attestedVerdict({
+    worker: { id: "rn-rev-ret-pass", profile: "Review", labels: { role: "worker", profile: "Review", "vs.review-tip": tipPass } },
+    workerText: `PASS 0/1/0 ${tipPass}\n\nFindings:\n- M1 [ui] src/a.tsx:10 polish spacing`,
+  });
+  const failVerdict = attestedVerdict({
+    worker: { id: "rn-rev-ret-fail", profile: "Review", labels: { role: "worker", profile: "Review", "vs.review-tip": tipFail } },
+    workerText: `FAIL 1/0/0 ${tipFail}\n\nFindings:\n- H1 [auth] server/b.mjs:20 bypasses PASS check`,
+  });
+  const rows = [
+    {
+      ts: new Date(now - 20_000).toISOString(),
+      agent: "rn-rev-ret-pass",
+      lane: "bug-chaser",
+      type: "done",
+      text: `PASS 0/1/0 ${tipPass} reviewer=Review\nM1 [ui] src/a.tsx:10 polish spacing\nL1 [style] src/b.tsx:5 typo`,
+      verdict: passVerdict,
+    },
+    {
+      ts: new Date(now - 10_000).toISOString(),
+      agent: "rn-rev-ret-fail",
+      lane: "bug-chaser",
+      type: "done",
+      text: `FAIL 1/0/0 ${tipFail} reviewer=Review\nH1 [auth] server/b.mjs:20 bypasses PASS check`,
+      verdict: failVerdict,
+    },
+  ];
+  writeFileSync(path.join(h, "teams", "vibesquad", "log.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+  const digest = await buildReturnDigest({ since, project: "vibesquad", rootDir: root, homeDir: h, now });
+  const entries = digest.projects[0].changes.flatMap((g) => g.entries);
+  assert.equal(entries.length, 1, `only recorded PASS should appear in changes (recorded FAIL mentioning PASS must not), got: ${JSON.stringify(entries)}`);
+  assert.equal(entries[0].kind, "pass");
+  assert.ok(!entries[0].text.includes("\n"), `away digest entry must stay one line, got: ${JSON.stringify(entries[0].text)}`);
+  assert.match(entries[0].text, new RegExp(`^PASS 0/1/0 ${tipPass}`));
+});
+
+// --- L1: sweep-path replay tests for card filing (:10451 live sweep and :10485 silent/old-report sweep) ---
+
+test("L1: sweep paths file one Mediums card and replay creates no duplicate (live and old/silent paths)", async () => {
+  const now = Date.now();
+  const recentIso = new Date(now - 60_000).toISOString();
+  const oldIso = new Date(now - 6 * 60 * 60_000).toISOString();
+
+  // Path 1 (:10451): recent completed review missed by turn_ended -> live sweep logs done + files 1 card; replay dedupes.
+  clearTeamLog();
+  const liveRevId = "rn-rev-l1-sweep-live";
+  const liveTip = "9999999999999999999999999999999999999991";
+  const liveText = `PASS 0/1/0 ${liveTip}\n\nFindings:\n- M1 [sweep] server/a.mjs:12 missed on live sweep`;
+  const fLive = makeFakeBackend({
+    reviewerId: liveRevId,
+    reviewerText: liveText,
+    reviewerLabels: {
+      "vs.review-branch": "bug-l1-sweep-live",
+      "vs.review-tip": liveTip,
+    },
+  });
+  fLive.agents.get(liveRevId).createdAt = recentIso;
+  fLive.agents.get(liveRevId).lastProgressAt = recentIso;
+
+  const cardsBeforeLive = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length;
+  const hostLive1 = await createRunnerHookHost(fLive.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+  try {
+    await hostLive1.dispose.sweepDoneWorkers(now);
+  } finally {
+    hostLive1.dispose();
+  }
+  const liveDone = readTeamLog().find((e) => e.type === "done" && e.agent === liveRevId);
+  assert.ok(liveDone && !liveDone.silent, "live sweep path (:10451) writes non-silent done entry");
+  const afterLive1 = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums");
+  assert.equal(afterLive1.length, cardsBeforeLive + 1, "live sweep path files exactly 1 Mediums card");
+
+  // Replay on a fresh host (clearing log to force sweep recovery to run again) -> requestId dedupes!
+  clearTeamLog();
+  const hostLive2 = await createRunnerHookHost(fLive.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+  try {
+    await hostLive2.dispose.sweepDoneWorkers(now);
+  } finally {
+    hostLive2.dispose();
+  }
+  const afterLive2 = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums");
+  assert.equal(afterLive2.length, cardsBeforeLive + 1, "live sweep replay must not create a second card");
+
+  // Path 2 (:10485): old (>4h) completed review -> silent sweep logs silent done + files 1 card; replay dedupes.
+  clearTeamLog();
+  const oldRevId = "rn-rev-l1-sweep-old";
+  const oldTip = "9999999999999999999999999999999999999992";
+  const oldText = `PASS 0/1/0 ${oldTip}\n\nFindings:\n- M1 [sweep] server/b.mjs:34 missed on old silent sweep`;
+  const fOld = makeFakeBackend({
+    reviewerId: oldRevId,
+    reviewerText: oldText,
+    reviewerLabels: {
+      "vs.review-branch": "bug-l1-sweep-old",
+      "vs.review-tip": oldTip,
+    },
+  });
+  fOld.agents.get(oldRevId).createdAt = oldIso;
+  fOld.agents.get(oldRevId).lastProgressAt = oldIso;
+
+  const cardsBeforeOld = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums").length;
+  const hostOld1 = await createRunnerHookHost(fOld.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+  try {
+    await hostOld1.dispose.sweepDoneWorkers(now);
+  } finally {
+    hostOld1.dispose();
+  }
+  const oldDone = readTeamLog().find((e) => e.type === "done" && e.agent === oldRevId);
+  assert.ok(oldDone && oldDone.silent === true, "old-report sweep path (:10485) writes silent done entry");
+  const afterOld1 = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums");
+  assert.equal(afterOld1.length, cardsBeforeOld + 1, "old/silent sweep path files exactly 1 Mediums card");
+
+  // Replay on a fresh host -> requestId dedupes!
+  clearTeamLog();
+  fOld.agents.get(oldRevId).archivedAt = null;
+  const hostOld2 = await createRunnerHookHost(fOld.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+  try {
+    await hostOld2.dispose.sweepDoneWorkers(now);
+  } finally {
+    hostOld2.dispose();
+  }
+  const afterOld2 = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums");
+  assert.equal(afterOld2.length, cardsBeforeOld + 1, "old/silent sweep replay must not create a second card");
 });
