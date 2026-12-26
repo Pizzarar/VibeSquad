@@ -267,3 +267,45 @@ it("R1: the routing standing rule names roles, not model-named profiles, and the
   assert.doesNotMatch(rule, / - (Sonnet|Opus|Gemini|DSP|DSF|Flash|Haiku|Claude)\b/);
   assert.ok(rule.length <= 400, `${rule.length} chars`);
 });
+
+it("vs lesson add defaults category to VS_LANE and supports --scope team", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const vsHome = mkdtempSync(join(tmpdir(), "vs-lesson-cli-"));
+  const cliPath = join(ROOT, "cli", "vs.mjs");
+  try {
+    const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^VS_/.test(k)));
+    const r1 = spawnSync(process.execPath, [cliPath, "lesson", "add", "Lane default", "Keep it in lane", "--json"], {
+      encoding: "utf8",
+      env: { ...baseEnv, VIBESQUAD_HOME: vsHome, VS_LANE: "ui-bois" },
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    const l1 = JSON.parse(r1.stdout);
+    assert.equal(l1.category, "ui-bois");
+    assert.equal(l1.scope, undefined);
+
+    const r2 = spawnSync(process.execPath, [cliPath, "lesson", "add", "Team rule", "Applies to squad", "--scope", "team", "--json"], {
+      encoding: "utf8",
+      env: { ...baseEnv, VIBESQUAD_HOME: vsHome, VS_LANE: "ui-bois", VS_TEAM: "vibesquad" },
+    });
+    assert.equal(r2.status, 0, r2.stderr);
+    const l2 = JSON.parse(r2.stdout);
+    assert.equal(l2.scope, "team");
+    assert.equal(l2.team, "vibesquad");
+
+    const rBad = spawnSync(process.execPath, [cliPath, "lesson", "add", "Bad", "Scope", "--scope", "global"], {
+      encoding: "utf8",
+      env: { ...baseEnv, VIBESQUAD_HOME: vsHome },
+    });
+    assert.notEqual(rBad.status, 0);
+    assert.match(rBad.stderr, /--scope/);
+
+    const r3 = spawnSync(process.execPath, [cliPath, "lesson", "add", "Fallback", "No lane env", "--json"], {
+      encoding: "utf8",
+      env: { ...baseEnv, VIBESQUAD_HOME: vsHome },
+    });
+    assert.equal(r3.status, 0, r3.stderr);
+    assert.equal(JSON.parse(r3.stdout).category, "general");
+  } finally {
+    rmSync(vsHome, { recursive: true, force: true });
+  }
+});

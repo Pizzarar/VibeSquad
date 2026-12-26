@@ -79,6 +79,16 @@ export function normalizeLesson(entry) {
     rule: String(entry.rule).trim(),
     createdAt,
   };
+  if (entry.scope != null && String(entry.scope).trim() !== "") {
+    const scope = String(entry.scope).trim().toLowerCase();
+    if (scope !== "team" && scope !== "lane") {
+      throw new Error('lesson.scope must be "team" or "lane"');
+    }
+    normalized.scope = scope;
+  }
+  if (entry.team != null && String(entry.team).trim() !== "") {
+    normalized.team = String(entry.team).trim();
+  }
   const refs = asStringArray(entry.refs, "refs");
   if (refs.length) normalized.refs = refs;
   const tags = asStringArray(entry.tags, "tags");
@@ -137,6 +147,17 @@ function matchesCategory(entry, category) {
   return String(entry.category || "").toLowerCase() === String(category).trim().toLowerCase();
 }
 
+function matchesScope(entry, scope) {
+  if (scope == null || scope === "") return true;
+  return String(entry.scope || "").toLowerCase() === String(scope).trim().toLowerCase();
+}
+
+function matchesTeam(entry, team) {
+  if (team == null || team === "") return true;
+  if (!entry.team) return true;
+  return String(entry.team).trim().toLowerCase() === String(team).trim().toLowerCase();
+}
+
 function matchesQuery(entry, query) {
   const q = String(query ?? "").trim().toLowerCase();
   if (!q) return true;
@@ -156,7 +177,7 @@ const byTime = (x) => {
  * a case-insensitive `query` substring matched across category/title/cause/rule/refs/tags.
  * `limit` caps the returned count (default 50).
  */
-export function readLessons({ category, query, limit = 50, storePath, rootDir } = {}) {
+export function readLessons({ category, scope, team, query, limit = 50, storePath, rootDir } = {}) {
   const store = pickStore({ storePath, rootDir });
   const lines = readRawLines(store).map((line, index) => ({ line, index }));
   const parsed = [];
@@ -166,7 +187,13 @@ export function readLessons({ category, query, limit = 50, storePath, rootDir } 
   }
   const retired = new Set(parsed.filter((x) => x.entry && x.entry.retire != null).map((x) => String(x.entry.retire)));
   const filtered = parsed.filter(
-    (x) => x.entry.retire == null && !retired.has(String(x.entry.id)) && matchesCategory(x.entry, category) && matchesQuery(x.entry, query),
+    (x) =>
+      x.entry.retire == null &&
+      !retired.has(String(x.entry.id)) &&
+      matchesCategory(x.entry, category) &&
+      matchesScope(x.entry, scope) &&
+      matchesTeam(x.entry, team) &&
+      matchesQuery(x.entry, query),
   );
   const cap = typeof limit === "number" && Number.isFinite(limit) && limit >= 0 ? Math.floor(limit) : 50;
   filtered.sort((a, b) => byTime(b) - byTime(a) || b.index - a.index);

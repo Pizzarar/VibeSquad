@@ -2016,8 +2016,9 @@ export function projectRulesBlock(cwd: string, provider: string): string {
 /** Spawn-prompt caps: the file stays the source of truth; the prompt gets the head plus a pointer. */
 export const MAX_INJECT_BRIEF_CHARS = 6_000;
 export const MAX_INJECT_OPEN_UNITS = 30;
-/** Lessons digest caps: most-recent N lessons and a hard char cap (idea-135). */
+/** Lessons digest caps: most-recent N lane lessons, at most 2 explicit team-scoped lessons, and a hard char cap (idea-135). */
 export const MAX_LESSONS_DIGEST_LESSONS = 5;
+export const MAX_TEAM_LESSONS_DIGEST = 2;
 export const MAX_LESSONS_DIGEST_CHARS = 1_500;
 
 function clipForPrompt(text: string, max: number, pointer: string): string {
@@ -2122,11 +2123,12 @@ export function laneArtifactBlock(root: string, lane: string): string {
 /**
  * The `vs lesson add` digest as a spawn-prompt block, or "" when nothing is logged. Lessons only —
  * the STANDING_RULES are too big to inject (one lesson + rules already ~2.6k chars) and are not
- * repeated here. Lane-tagged lessons only (no global fallback), capped by count (most recent first) and
- * by a hard char cap; a lane with no tagged lessons yields no section at all.
+ * repeated here. Shows lane-tagged lessons (category === lane, capped by `limit`) plus up to
+ * MAX_TEAM_LESSONS_DIGEST explicit `--scope team` lessons (matching `team` when set), with no
+ * untagged global fallback (idea-2769).
  */
 export function lessonsDigestBlock(
-  opts: { storePath?: string; rootDir?: string; limit?: number; maxChars?: number; lane?: string; role?: string } = {},
+  opts: { storePath?: string; rootDir?: string; limit?: number; maxChars?: number; lane?: string; team?: string; role?: string } = {},
 ): string {
   const limit =
     typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit >= 0
@@ -2137,18 +2139,33 @@ export function lessonsDigestBlock(
       ? Math.floor(opts.maxChars)
       : MAX_LESSONS_DIGEST_CHARS;
   const lane = String(opts.lane ?? "").trim().toLowerCase();
+  const team = String(opts.team ?? "").trim().toLowerCase();
+  if (!lane && !team) return "";
 
-  // Lane filter happens inside the reader, before its limit, so a lane lesson is never crowded out
-  // by newer lessons from other lanes.
-  if (!lane) return "";
-  const all = readLessons({ category: lane, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir });
-  if (!all.length) return "";
+  const laneLessons = lane
+    ? readLessons({ category: lane, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir })
+        .filter((l) => String(l.category ?? "").trim().toLowerCase() === lane && String(l.scope ?? "").trim().toLowerCase() !== "team")
+    : [];
+  const teamLessons = readLessons({ scope: "team", team: team || undefined, limit: MAX_TEAM_LESSONS_DIGEST, storePath: opts.storePath, rootDir: opts.rootDir });
+  const totalTeam = teamLessons.length
+    ? readLessons({ scope: "team", team: team || undefined, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir }).length
+    : 0;
 
-  // Lane-only (idea-2769): lessons tagged with this lane (category === lane). No global fallback:
-  // no lane, or no tagged lessons, means no block at all.
-  if (!lane) return "";
-  const ordered = all.filter((l) => String(l.category ?? "").trim().toLowerCase() === lane);
-  if (!ordered.length) return "";
+  const seen = new Set<string>();
+  const picked: Array<{ category: string; title: string; rule: string; scope?: string }> = [];
+  for (const l of laneLessons.slice(0, limit)) {
+    const id = String(l.id ?? "");
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    picked.push(l);
+  }
+  for (const l of teamLessons) {
+    const id = String(l.id ?? "");
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    picked.push(l);
+  }
+  if (!picked.length) return "";
 
   const header = "## Recent lessons";
   const truncNote = "[... lessons digest truncated]";
@@ -2157,16 +2174,16 @@ export function lessonsDigestBlock(
   const reserved = LESSONS_BEGIN.length + header.length + truncNote.length + LESSONS_END.length + 4;
   let budget = maxChars - reserved;
   const lines: string[] = [];
-  for (const l of ordered) {
-    if (lines.length >= limit) break;
-    const line = `- [${l.category}] ${l.title} — ${l.rule}`;
+  for (const l of picked) {
+    const tag = l.scope === "team" ? "team" : l.category;
+    const line = `- [${tag}] ${l.title} — ${l.rule}`;
     if (line.length + 1 > budget) break;
     lines.push(line);
     budget -= line.length + 1;
   }
   if (!lines.length) return "";
 
-  const truncated = lines.length < ordered.length;
+  const truncated = lines.length < picked.length || laneLessons.length > limit || totalTeam > MAX_TEAM_LESSONS_DIGEST;
   const body = `${LESSONS_BEGIN}\n${header}\n${lines.join("\n")}`;
   const tail = truncated ? `\n${truncNote}\n${LESSONS_END}` : `\n${LESSONS_END}`;
   return body + tail;
@@ -5368,7 +5385,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           try {
             // A registered alias (`bug`) resolves to its lane id (`bug-chaser`) so lane lessons match.
             const lessonLane = (artifactLane && findLaneInRegistry(artifactLane, currentTeams(), spawnTeamId)?.lane?.id) || artifactLane;
-            lessonsBlock = lessonsDigestBlock({ lane: lessonLane, role });
+            lessonsBlock = lessonsDigestBlock({ lane: lessonLane, team: spawnTeamId, role });
           } catch (err) {
             log(`lessons digest skipped: ${err}`);
             readOk = false; // a failed read appends nothing, but a stale inherited block is still stripped

@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 import {
   MAX_LESSONS_DIGEST_CHARS,
   MAX_LESSONS_DIGEST_LESSONS,
+  MAX_TEAM_LESSONS_DIGEST,
   createPlugin,
   lessonsDigestBlock,
 } from "../server/hooks/agent-duties.ts";
@@ -84,6 +85,32 @@ describe("lessonsDigestBlock (the before(agent.create) caller)", () => {
 
   it("defaults the count cap to MAX_LESSONS_DIGEST_LESSONS", () => {
     assert.equal(MAX_LESSONS_DIGEST_LESSONS, 5);
+    assert.equal(MAX_TEAM_LESSONS_DIGEST, 2);
+  });
+
+  it("shows at most 2 recent explicit --scope team lessons while ignoring untagged general lessons", () => {
+    const store = tempStore();
+    appendLesson(lesson({ id: "u1", category: "general", title: "old general noise" }), { storePath: store });
+    appendLesson(lesson({ id: "t1", category: "general", scope: "team", team: "squad-a", title: "team oldest" }), { storePath: store });
+    appendLesson(lesson({ id: "t2", category: "process", scope: "team", team: "squad-a", title: "team middle" }), { storePath: store });
+    appendLesson(lesson({ id: "t3", category: "tooling", scope: "team", team: "squad-a", title: "team newest" }), { storePath: store });
+    appendLesson(lesson({ id: "tb", category: "process", scope: "team", team: "squad-b", title: "other squad lesson" }), { storePath: store });
+    appendLesson(lesson({ id: "l1", category: "bug-chaser", title: "lane specific" }), { storePath: store });
+
+    const block = lessonsDigestBlock({ storePath: store, lane: "bug-chaser", team: "squad-a" });
+    assert.match(block, /\[bug-chaser\] lane specific/);
+    assert.match(block, /\[team\] team newest/);
+    assert.match(block, /\[team\] team middle/);
+    assert.doesNotMatch(block, /team oldest/);
+    assert.doesNotMatch(block, /old general noise/);
+    assert.doesNotMatch(block, /other squad lesson/);
+
+    // Lane with no lane-tagged lessons still gets its squad's explicit team lessons, capped at 2.
+    const teamOnly = lessonsDigestBlock({ storePath: store, lane: "no-own-lessons", team: "squad-a" });
+    assert.match(teamOnly, /team newest/);
+    assert.match(teamOnly, /team middle/);
+    assert.doesNotMatch(teamOnly, /team oldest/);
+    assert.doesNotMatch(teamOnly, /old general noise/);
   });
 });
 
