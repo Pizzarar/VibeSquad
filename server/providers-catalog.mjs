@@ -1580,7 +1580,8 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true, lan
   const out = [];
   const excluded = new Map();
   const gitSource = [];
-  for (const r of readSquadRepos(home, now)) {
+  const repos = readSquadRepos(home, now);
+  for (const r of repos) {
     const key = normRepoKey(r.root);
     const t = now();
     let hc = repoHeadCheck.get(key);
@@ -1619,7 +1620,8 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true, lan
   }
   out.excluded = excluded; // usa-54: non-unit merges across every repo, for the ledger re-fold
   out.gitSource = gitSource; // idea-2787: integration ref + sha used for merge walk, LOC walk and cache key
-  out.logTokens = new Set(); for (const r of readSquadRepos(home, now)) for (const t of repoHeadCheck.get(normRepoKey(r.root))?.units?.logTokens ?? []) out.logTokens.add(t);
+  out.gitFailed = repos.length > 0 && gitSource.length === 0;
+  out.logTokens = new Set(); for (const r of repos) for (const t of repoHeadCheck.get(normRepoKey(r.root))?.units?.logTokens ?? []) out.logTokens.add(t);
   return out;
 }
 
@@ -6313,7 +6315,12 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   // Fold only when the raw source is present but partial: units when git returned a (non-empty) bounded log whose older
   // merges fell off MAX_COMMITS, days when agent logs were pruned (respect the since/until day filter like rows do).
   // usa-54: a row the re-fold marked `excluded` (a back-merge / branch-to-branch merge, not a unit) stays in the file but never folds.
-  const foldedUnits = merged.length > 0 ? ledger.filter((r) => r.kind === "unit" && r.sha && !r.excluded && !rawShas.has(r.sha) && (!squadTarget || ledgerRowSquad(r) === squadTarget)) : [];
+  // Fold when git returned merges (even if this Squad had none in the raw window) or during a git outage (no source),
+  // never on a healthy empty repo. Excluded rows (usa-54) stay in the file but never fold.
+  const gitOutage = mergedRawAll.length === 0 && (mergedSrc ? !mergedSrc.source : Boolean(mergedRawAll.gitFailed));
+  const foldedUnits = (mergedRawAll.length > 0 || gitOutage)
+    ? ledger.filter((r) => r.kind === "unit" && r.sha && !r.excluded && !rawShas.has(r.sha) && (!squadTarget || ledgerRowSquad(r) === squadTarget))
+    : [];
   const foldedDays = squad ? [] : ledger.filter((r) => r.kind === "day" && r.day && !rawDays.has(r.day) && (!since || r.day >= since) && (!until || r.day <= until));
   for (const r of foldedUnits) {
     merged.push({

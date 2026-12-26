@@ -5473,6 +5473,33 @@ test('idea-2636: folded ledger units backfill unambiguous Squad from lane/code, 
 
   clearUsageCache();
   const beta = getUsage({ home, git, squad: 'beta', usageReview: { suppressSchedule: true } });
-  // Beta has no raw merge in git (idea-2636 focuses on unambiguous filter; ambiguous arch-sh must never appear)
+  // Beta has no raw merge in git, yet git returned merges (idea-2637): beta's own archived unit folds, ambiguous arch-sh never appears.
+  assert.deepEqual(beta.merged.units.map((u) => u.sha), ['arch-ui']);
   assert.ok(!beta.merged.units.some((u) => u.sha === 'arch-sh'));
+});
+
+test('idea-2637: archived non-excluded units survive git outage without reviving excluded rows or folding on healthy empty repo', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0 = Date.UTC(2026, 11, 20, 12);
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({
+    teams: [{ id: 'alpha', lanes: [{ id: 'engine', code: 'eng' }] }],
+  }));
+  const ledgerFile = path.join(home, 'runner', 'usage-ledger.jsonl');
+  fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+  const base = { kind: 'unit', lane: 'engine', squad: 'alpha', ts: new Date(T0 - 86400_000).toISOString(), locAdded: 10, locDeleted: 2, filesChanged: 1, reviewRounds: 1, costUsd: 1 };
+  fs.writeFileSync(ledgerFile, [
+    { ...base, sha: 'arch-ok', unit: 'unit-eng-ok' },
+    { ...base, sha: 'arch-ex', unit: 'unit-eng-ex', excluded: 'back-merge' },
+  ].map((r) => JSON.stringify(r) + '\n').join(''));
+
+  // Healthy empty repo: does not fold ledger units
+  const empty = getUsage({ home, git: noGit, usageReview: { suppressSchedule: true } });
+  assert.deepEqual(empty.merged.units, []);
+
+  // Git outage (throws): non-excluded archived units survive; excluded stale row stays excluded
+  clearUsageCache();
+  const outage = getUsage({ home, git: () => { throw new Error('git unavailable'); }, usageReview: { suppressSchedule: true } });
+  assert.deepEqual(outage.merged.units.map((u) => u.sha), ['arch-ok']);
+  assert.equal(outage.merged.units[0].fromLedger, true);
 });
