@@ -635,6 +635,15 @@ export async function verbatimDigestText(caller, type, text, backend) {
   return (await digestLogRecord(caller, type, text, backend)).text;
 }
 
+/** Safe structured cause for UNVERIFIED digest failures (no raw message text, no colon inside parens). */
+function unreadableCause(err) {
+  if (typeof err?.status === "number") return err.status === 0 ? "runner not running" : `runner HTTP ${err.status}`;
+  if (typeof err?.code === "string" && /^[A-Z0-9_]{2,32}$/.test(err.code)) return err.code;
+  if (err?.name === "RunnerDownError") return "runner down";
+  if (err?.name && err.name !== "Error" && /^[A-Za-z][A-Za-z0-9_]{1,32}$/.test(err.name)) return err.name;
+  return "";
+}
+
 /**
  * idea-883: verbatimDigestText's text plus the server-attested `verdict` with review evidence a digest's `done` entry
  * stores when the digested worker is a reviewer with a verdict line (attestedVerdict). The merge/push verdict gate trusts only
@@ -664,8 +673,9 @@ export async function digestLogRecord(caller, type, text, backend) {
     const out = digestVerdictText({ workerText, digestText: text, reviewer, profile: stamp }).text;
     const verdict = attestedVerdict({ worker: { ...worker, id: worker?.id ?? id }, workerText });
     return { text: out, verdict };
-  } catch {
-    return { text: `UNVERIFIED (worker report unreadable): ${text}`, verdict: null };
+  } catch (err) {
+    const why = unreadableCause(err);
+    return { text: `UNVERIFIED (worker report unreadable${why ? ` - ${why}` : ""}): ${text}`, verdict: null };
   }
 }
 

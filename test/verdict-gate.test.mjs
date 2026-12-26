@@ -1799,3 +1799,58 @@ test("rn-3e2c7f16c1ab H1: a narrowed Tier A delta stamp never yields a merge-gat
   assert.equal(runnerRecordVerdict({ agent: delta, lastMessage: `FAIL 1/0/0 ${tip.slice(0, 8)}`, tip })?.verdict, "FAIL");
   assert.equal(attestedVerdict({ worker: delta, workerText: `FAIL 1/0/0 ${tip.slice(0, 8)}` })?.line, `FAIL 1/0/0 ${tip.slice(0, 8)}`);
 });
+
+test("idea-2668 / idea-2963: watch itemVerdict agrees with vs verdict on bold/underscore stamped digests and final-turn verdicts", () => {
+  const tip44 = "44bb2dc100000000000000000000000000000000";
+  const tipBe = "beaeaeef00000000000000000000000000000000";
+  const rev = { id: "rn-rev", labels: { role: "worker", profile: "Review" } };
+  const item = (report, extra = {}) => ({ kind: "agent", ref: "rn-rev", state: "done", labels: rev.labels, report, ...extra });
+
+  // idea-2963: opening line + final VERDICT: PASS 0/0/1/2 beaeaeef
+  const turn2963 = "I'll review the diff now.\n\nVERDICT: PASS 0/0/1/2 beaeaeef\n\nLooks good.";
+  assert.equal(evaluateVerdictGate({ agent: rev, lastMessage: turn2963, tip: tipBe }).ok, true);
+  assert.equal(itemVerdict(item(turn2963, { final: turn2963 })), "PASS 0/1/2 beaeaeef");
+
+  // idea-2668: Working tree clean first, typed PASS at end
+  const turn2668 = "Working tree clean.\n\nPASS 0/2/0 44bb2dc1";
+  assert.equal(evaluateVerdictGate({ agent: rev, lastMessage: turn2668, tip: tip44 }).ok, true);
+  assert.equal(itemVerdict(item(turn2668, { final: turn2668 })), "PASS 0/2/0 44bb2dc1");
+
+  // stampReviewer places reviewer=<profile> inside closing ** / __; itemVerdict must preserve the closing marker.
+  const boldPass = digestVerdictText({ workerText: "**PASS 0/2/0 44bb2dc1**", digestText: "ok", reviewer: true, profile: "Review · gemini-4-pro" }).text;
+  assert.equal(itemVerdict(item(boldPass)), "PASS 0/2/0 44bb2dc1");
+  const boldFail = digestVerdictText({ workerText: "**FAIL 1/0/0 44bb2dc1**", digestText: "rework", reviewer: true, profile: "Review - Gemini" }).text;
+  assert.equal(itemVerdict(item(boldFail)), "FAIL 1/0/0 44bb2dc1");
+  const boldPrefix = digestVerdictText({ workerText: "VERDICT: **PASS 0/2/0 44bb2dc1**", digestText: "ok", reviewer: true, profile: "Review - Sonnet" }).text;
+  assert.equal(itemVerdict(item(boldPrefix)), "PASS 0/2/0 44bb2dc1");
+  const boldLabel = digestVerdictText({ workerText: "**Verdict: PASS 0/2/0 44bb2dc1**", digestText: "ok", reviewer: true, profile: "Review" }).text;
+  assert.equal(itemVerdict(item(boldLabel)), "PASS 0/2/0 44bb2dc1");
+  const boldWrap = digestVerdictText({ workerText: "**VERDICT:** PASS 0/2/0 44bb2dc1", digestText: "ok", reviewer: true, profile: "Review" }).text;
+  assert.equal(itemVerdict(item(boldWrap)), "PASS 0/2/0 44bb2dc1");
+  const underPass = digestVerdictText({ workerText: "__PASS 0/2/0 44bb2dc1__", digestText: "ok", reviewer: true, profile: "Review_bot" }).text;
+  assert.equal(itemVerdict(item(underPass)), "PASS 0/2/0 44bb2dc1");
+  // Multi-line report: a trailing FAIL line must still win over a bold stamped PASS line.
+  assert.equal(itemVerdict(item(`${boldPass}\nFAIL 1/0/0 44bb2dc1`)), "FAIL 1/0/0 44bb2dc1");
+  // Fail closed: never invent a closing ** from summary text or accept non-summary text after the closing **.
+  assert.equal(itemVerdict(item("PASS 0/2/0 44bb2dc1 reviewer=Review — **bold**")), "PASS 0/2/0 44bb2dc1");
+  assert.equal(itemVerdict(item("**PASS 0/2/0 44bb2dc1 reviewer=Review** extra")), null);
+  assert.equal(itemVerdict(item("PASS 0/2/0 44bb2dc1 — ok")), null);
+});
+
+test("idea-1587: digestLogRecord includes safe structured cause when worker report is unreadable", async () => {
+  const caller = { id: "rn-d", digest: true, digestFor: "rn-w" };
+  const failing = (err) => ({ fetchAgent: async () => { throw err; }, fetchAgentTimeline: async () => ({ entries: [] }) });
+  const http404 = Object.assign(new Error("404 secret-ish detail"), { status: 404 });
+  assert.equal(await verbatimDigestText(caller, "done", "PASS: x", failing(http404)), "UNVERIFIED (worker report unreadable - runner HTTP 404): PASS: x");
+  const http0 = Object.assign(new Error("runner is not running"), { status: 0 });
+  assert.equal(await verbatimDigestText(caller, "done", "PASS: x", failing(http0)), "UNVERIFIED (worker report unreadable - runner not running): PASS: x");
+  const econn = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:9999"), { code: "ECONNREFUSED" });
+  assert.equal(await verbatimDigestText(caller, "done", "PASS: x", failing(econn)), "UNVERIFIED (worker report unreadable - ECONNREFUSED): PASS: x");
+  const down = Object.assign(new Error("down"), { name: "RunnerDownError" });
+  assert.equal(await verbatimDigestText(caller, "done", "PASS: x", failing(down)), "UNVERIFIED (worker report unreadable - runner down): PASS: x");
+  // Generic Error stays free of arbitrary message text (never leaks secrets), and stripUnverifiedPrefix strips the caused prefix cleanly.
+  const secretErr = new Error("Bearer sk-should-never-leak");
+  assert.equal(await verbatimDigestText(caller, "done", "PASS: x", failing(secretErr)), "UNVERIFIED (worker report unreadable): PASS: x");
+  const unvFail = await verbatimDigestText(caller, "done", "FAIL 1/0/0 44bb2dc1", failing(http404));
+  assert.equal(itemVerdict({ kind: "agent", ref: "rn-w", state: "done", labels: { role: "worker", profile: "Review" }, report: unvFail }), "FAIL 1/0/0 44bb2dc1");
+});
