@@ -72,6 +72,7 @@ export function entryVerdict(entry: unknown): {
   line: string;
   reviewer: string;
   v: NonNullable<ReturnType<typeof parseVerdictLine>>;
+  branch?: string;
   mode?: "pair";
   reviewerFamily?: string;
   writers?: string[];

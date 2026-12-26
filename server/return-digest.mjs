@@ -14,6 +14,7 @@ import { inQuietWindow, readQuietHoursConfig } from "./quiet-hours.mjs";
 import { loadRegistry, registryFault } from "./registry-resolve.mjs";
 import { projectPause, readSchedulerState } from "./studio-scheduler.mjs";
 import { directionOf, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
+import { entryVerdict } from "./verdict.mjs";
 
 const DAY_MS = 24 * 60 * 60_000;
 const ISO_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/i;
@@ -102,14 +103,18 @@ function meaningfulChanges(entries, since) {
     if (!text) continue;
     const merge = entry.type === "merge" || (["done", "decision", "metric"].includes(entry.type) &&
       /^(?:(?:PASS|\[merge\])[:\s]+)?(?:merge[ds]?\b|merged\b)/i.test(text));
-    const pass = entry.type === "done" && (entry.pass === true || /\bPASS\b/.test(text));
+    const recorded = entry.type === "done" ? entryVerdict(entry) : null;
+    const pass = entry.type === "done" && (
+      recorded ? recorded.verdict === "PASS" : (entry.pass === true || /\bPASS\b/.test(text))
+    );
     if (!merge && !pass) continue;
     const plan = PLAN_PATH_RE.test(entry.plan ?? "") ? entry.plan :
       planPathInText(text) || (Array.isArray(entry.refs) && entry.refs.map(planPathInText).find(Boolean)) || null;
     const key = plan?.toLowerCase() ?? null;
     if (!groups.has(key)) groups.set(key, { plan, entries: [] });
+    const firstLine = text.split(/\r?\n/, 1)[0].trim();
     groups.get(key).entries.push({
-      kind: merge ? "merge" : "pass", at: new Date(timeOf(entry.ts)).toISOString(), text,
+      kind: merge ? "merge" : "pass", at: new Date(timeOf(entry.ts)).toISOString(), text: firstLine,
     });
   }
   return [...groups.values()];

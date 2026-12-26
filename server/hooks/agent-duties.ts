@@ -19,6 +19,7 @@ import { leadContextNote } from "../lead-thresholds.mjs";
 // config + env), so role comes from env VS_ROLE or the title convention and
 // team from cwd. Labels and parentage are handled in agent.created.
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createInterface } from "node:readline";
 import { matchReviewOverrideAuth, OVERRIDE_AUTH_REF, OVERRIDE_REASON, parseReviewOverrideAuth, REVIEW_DECISION_TTL_MS, REVIEW_OVERRIDE_MAX_WINDOW_MS, reviewOverrideGrant, reviewOverrideLaneMatches, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
@@ -1266,14 +1267,233 @@ export function unverifiedDigestText(why: string, last: string, worker?: { title
   const line = extractVerdictLine(scanText);
   if (line) return head + line;
   const snippetSource = opts?.finalMessage !== undefined && reviewer ? opts.finalMessage : last;
+  if (reviewer) {
+    const continueStep = parseContinueSignal(opts?.finalMessage ?? "") || parseContinueSignal(last);
+    if (continueStep) return head + `NO-VERDICT: unfinished review (CONTINUE: ${continueStep})`;
+    const first = snippetSource.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
+    return head + `NO-VERDICT: ${first}`;
+  }
   const first = snippetSource.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
-  if (reviewer) return head + `NO-VERDICT: ${first}`;
   // rn-50c9aed38f39 M1: a non-reviewer's unparsed FAIL attempt is never logged under a passing first line.
   return head + (failLine && !reportsFailure(first) ? failureDigestLabel(failLine) : first);
 }
 
 /** Max length for deterministic 1-line inline digest entries (SPAWN_LEAKS_1213 #5). */
 export const INLINE_DIGEST_MAX = 200;
+/** Max length for a finished review's log entry when structured findings lines are appended. */
+export const REVIEW_FINDINGS_MAX = 1800;
+/** Max length for a single extracted review finding line. */
+const FINDING_LINE_MAX = 260;
+
+export type FindingSeverity = "H" | "M" | "L";
+export interface ReviewFindingLine {
+  severity: FindingSeverity;
+  text: string;
+}
+
+const FINDING_FILE_LINE_RE = /[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+/;
+const FINDING_CODE_RE = /^\s*(?:[-*•]\s+|\d+\.\s+)?(?:#{1,6}\s+)?(?:\*{1,2}|_{1,2})?([CHML])(\d+)(?:\*{1,2}|_{1,2})?(?=\s*[:—–\-\[.]|\s+`|\s*$)(.*)$/;
+const FINDING_WORD_BULLET_RE = /^\s*[-*•]\s+(?:\*{1,2}|_{1,2})?(critical|high|major|medium|med|minor|low)(?:\*{1,2}|_{1,2})?(?:\s*[\[(][^\]\)]+[\])])?\s*(?:[—–:\-]\s*|\.\s+)(.+)$/i;
+const FINDING_WHERE_BULLET_RE = /^\s*[-*•]\s+(?:\*{1,2}|_{1,2})?where:?(?:\*{1,2}|_{1,2})?:?\s*(.+)$/i;
+const FINDING_PLAIN_BULLET_RE = /^\s*[-*•]\s+(.+)$/;
+const FINDING_STOP_SECTION_RE = /^(?:what\s+(?:checked\s+out|i\s+checked)|checked,?\s+no\s+(?:problem|issue)s?\s+found|answers?\s+to\s+(?:your\s+)?(?:checklist|questions?)|checks?\s+(?:i\s+)?ran|tests?(?:\s+and\s+typecheck)?|not\s+checked|unchanged|verified|no\s+issues?(?:\s+found)?|summary\s+of\s+checks)\b/i;
+const FINDING_START_SECTION_RE = /^(?:findings?|highs?|mediums?|lows?|criticals?|majors?|minors?|issues?|blockers?|bugs?|notes?\s+for\s+follow[- ]?up)\b/i;
+const SECTION_HEADER_LINE_RE = /^\s*(?:#{1,6}\s+(.+?)|(?:\*{2}|_{2})(.+?)(?:\*{2}|_{2})\s*:?|([A-Za-z][A-Za-z ,/()-]{1,48}):)\s*$/;
+const CODE_FENCE_RE = /^\s*(?:```|~~~)/;
+
+function sectionHeaderLabel(line: string): string | null {
+  const m = SECTION_HEADER_LINE_RE.exec(line);
+  if (!m) return null;
+  return (m[1] ?? m[2] ?? m[3] ?? "").trim().replace(/:$/, "").trim();
+}
+
+function severityFromWord(word: string): FindingSeverity {
+  const w = word.toLowerCase();
+  if (w === "critical" || w === "high" || w === "major") return "H";
+  if (w === "medium" || w === "med") return "M";
+  return "L";
+}
+
+function clipFindingLine(text: string, max = FINDING_LINE_MAX): string {
+  const clean = sanitizeReviewCardText(text, [], true, { redactPaths: false });
+  if (clean.length <= max) return clean;
+  return clean.slice(0, max - 1).trimEnd() + "…";
+}
+
+/** True when a numbered finding heading carries only its code/tag/paths and no prose description yet. */
+function isPathOnlyFinding(line: string): boolean {
+  const stripped = line
+    .replace(/`[^`]*`/g, " ")
+    .replace(/^\s*(?:[-*•]\s+|\d+\.\s+)?(?:#{1,6}\s+)?(?:\*{1,2}|_{1,2})?[CHML]\d+(?:\*{1,2}|_{1,2})?/, " ")
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/\bvs\b/gi, " ")
+    .replace(/[^A-Za-z]+/g, " ")
+    .trim();
+  return stripped.length < 8;
+}
+
+/**
+ * Extract structured review findings lines (bullets that name a severity, or H1/M1/L1 headings with their file:line)
+ * from a reviewer's report, stopping at post-findings sections such as "What checked out" / "Not checked".
+ */
+export function extractReviewFindings(text: string, opts?: { repoRoots?: string[] }): ReviewFindingLine[] {
+  const lines = String(text ?? "").split(/\r?\n/);
+  const out: ReviewFindingLine[] = [];
+  let inFence = false;
+  let inNonFindingSection = false;
+  let lastFinding: { severity: FindingSeverity; raw: string; needsWhere: boolean; needsDesc: boolean } | null = null;
+  let awaitingSubBullet = false;
+
+  const flush = () => {
+    if (!lastFinding) return;
+    const cleaned = sanitizeReviewCardText(lastFinding.raw, opts?.repoRoots ?? [], true, {
+      redactPaths: opts?.repoRoots !== undefined,
+    });
+    out.push({ severity: lastFinding.severity, text: clipFindingLine(cleaned) });
+    lastFinding = null;
+    awaitingSubBullet = false;
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (CODE_FENCE_RE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (!line) {
+      awaitingSubBullet = false;
+      continue;
+    }
+
+    const header = sectionHeaderLabel(line);
+    if (header && !FINDING_CODE_RE.test(line) && !FINDING_WORD_BULLET_RE.test(line)) {
+      if (FINDING_STOP_SECTION_RE.test(header)) {
+        flush();
+        inNonFindingSection = true;
+        continue;
+      }
+      if (FINDING_START_SECTION_RE.test(header)) {
+        flush();
+        inNonFindingSection = false;
+        continue;
+      }
+    }
+
+    if (inNonFindingSection) continue;
+
+    if (awaitingSubBullet && lastFinding) {
+      const whereMatch = FINDING_WHERE_BULLET_RE.exec(line);
+      if (whereMatch && lastFinding.needsWhere) {
+        const whereText = whereMatch[1].trim().replace(/\.$/, "");
+        if (whereText) {
+          lastFinding.raw = `${lastFinding.raw} — Where: ${whereText}`;
+          lastFinding.needsWhere = !FINDING_FILE_LINE_RE.test(whereText);
+          continue;
+        }
+      }
+      if (lastFinding.needsDesc && !FINDING_CODE_RE.test(line) && !FINDING_WORD_BULLET_RE.test(line)) {
+        const bullet = FINDING_PLAIN_BULLET_RE.exec(line);
+        if (bullet && !FINDING_WHERE_BULLET_RE.test(line)) {
+          lastFinding.raw = `${lastFinding.raw} — ${bullet[1].trim()}`;
+          lastFinding.needsDesc = false;
+          if (FINDING_FILE_LINE_RE.test(bullet[1])) lastFinding.needsWhere = false;
+          continue;
+        }
+      }
+    }
+
+    const codeMatch = FINDING_CODE_RE.exec(line);
+    if (codeMatch) {
+      flush();
+      const severity: FindingSeverity = codeMatch[1] === "M" ? "M" : codeMatch[1] === "L" ? "L" : "H";
+      lastFinding = {
+        severity,
+        raw: line,
+        needsWhere: !FINDING_FILE_LINE_RE.test(line),
+        needsDesc: isPathOnlyFinding(line),
+      };
+      awaitingSubBullet = true;
+      continue;
+    }
+
+    const wordMatch = FINDING_WORD_BULLET_RE.exec(line);
+    if (wordMatch) {
+      flush();
+      lastFinding = {
+        severity: severityFromWord(wordMatch[1]),
+        raw: line,
+        needsWhere: !FINDING_FILE_LINE_RE.test(line),
+        needsDesc: false,
+      };
+      awaitingSubBullet = true;
+      continue;
+    }
+
+    if (!FINDING_PLAIN_BULLET_RE.test(line)) {
+      awaitingSubBullet = false;
+    }
+  }
+  flush();
+  return out;
+}
+
+function formatCutNotice(cut: { H: number; M: number; L: number }): string {
+  const parts: string[] = [];
+  if (cut.H) parts.push(`${cut.H} high${cut.H === 1 ? "" : "s"}`);
+  if (cut.M) parts.push(`${cut.M} medium${cut.M === 1 ? "" : "s"}`);
+  if (cut.L) parts.push(`${cut.L} low${cut.L === 1 ? "" : "s"}`);
+  return parts.length ? `(... ${parts.join(", ")} cut)` : "";
+}
+
+/**
+ * Format extracted findings lines within `maxRoom` chars.
+ * Drops lows first (from the end), then mediums, then highs, and appends a cut count note when any are dropped.
+ */
+export function formatFindingsWithinBudget(
+  findings: ReviewFindingLine[],
+  maxRoom: number,
+  opts?: { formatCut?: (cut: { H: number; M: number; L: number }) => string },
+): string {
+  if (!findings.length || maxRoom <= 0) return "";
+  const formatCut = opts?.formatCut ?? formatCutNotice;
+  const kept = findings.map((f) => ({ ...f }));
+  const cut = { H: 0, M: 0, L: 0 };
+
+  const render = (): string => {
+    const notice = formatCut(cut);
+    const lines = kept.map((f) => f.text);
+    if (notice) lines.push(notice);
+    return lines.join("\n");
+  };
+
+  while (render().length > maxRoom && kept.length > 0) {
+    let dropIdx = -1;
+    for (const sev of ["L", "M", "H"] as FindingSeverity[]) {
+      for (let i = kept.length - 1; i >= 0; i--) {
+        if (kept[i].severity === sev) {
+          dropIdx = i;
+          break;
+        }
+      }
+      if (dropIdx >= 0) break;
+    }
+    if (dropIdx < 0) break;
+    if (kept.length === 1) {
+      const notice = formatCut(cut);
+      const room = maxRoom - (notice ? notice.length + 1 : 0);
+      if (room >= 24) {
+        kept[0] = { ...kept[0], text: clipFindingLine(kept[0].text, room) };
+        break;
+      }
+    }
+    const [removed] = kept.splice(dropIdx, 1);
+    cut[removed.severity]++;
+  }
+
+  const result = render();
+  return result.length <= maxRoom ? result : formatCut(cut).slice(0, maxRoom);
+}
 
 export interface InlineDigestWorker {
   id?: string;
@@ -1397,26 +1617,175 @@ function isNoWorkReport(text: string): boolean {
   return /^(?:(?:i have|there(?:'s| is)|i did|i['’]ve done) )?(?:nothing(?: (?:left|further|new))?(?: for me)? to (?:do|wrap up|hand over)|no new (?:task|work|assignment)(?: came with this message)?)[.!]?$/i.test(body);
 }
 
+const FILLER_LEAD_IN_RE = /^(?:let\s+me|i['’]?ll|i\s+will|this\s+is\s+a\s+read[- ]only\s+review\b|i\s+(?:made\s+no\s+(?:commits?|edits?|changes?)|changed\s+nothing|edited\s+nothing)\b|i['’]?m\s+(?:going\s+to|now|still|currently|wrapping\s+up|checking|reading|running|working|looking|testing|building|investigating|waiting|starting))\b/i;
+
+function isFillerReportLine(line: string): boolean {
+  const t = line.trim();
+  if (!t || INLINE_PURE_HEADING_RE.test(t)) return true;
+  if (statesVerdict(t) || failureVerdictLine(t) || isCompletedProgressLine(t)) return false;
+  if (/^[*_\s]*(?:BLOCKED|ERROR)\b/i.test(t)) return false;
+  if (FILLER_LEAD_IN_RE.test(t)) return true;
+  if (
+    PROGRESS_NOTE_LINE_RE.test(t) &&
+    !/\b(?:fixed|found|added|removed|updated|changed|committed|verified|confirmed|passed|failed|broken|caused|returns|throws)\b/i.test(t)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Deterministic 1-line inline digest for a worker's final assistant message (SPAWN_LEAKS_1213 #5).
+ * Deterministic inline digest for a worker's final assistant message (SPAWN_LEAKS_1213 #5).
  * - Reviewers: copies the exact `PASS|FAIL H/M/L <sha|docs:...>` line byte-for-byte at the front
  *   with the R2 `reviewer=<profile> · <model>` stamp (and a brief 1-line snippet if room remains,
  *   capped at 200 chars), or `NO-VERDICT: <snippet>` when no verdict line exists (never `PASS`).
+ *   When `opts.includeFindings` is true, appends extracted findings lines up to `opts.maxChars`
+ *   (default `REVIEW_FINDINGS_MAX`), dropping lows first and reporting how many were cut.
  * - Non-reviewers: returns null for empty/whitespace or still-running/no-final-report messages;
- *   otherwise skips pure markdown heading lines and returns a clean 1-line summary (<= 200 chars),
- *   preferring verdict lines over prose. Infer failure from test counts only for reports without a verdict.
+ *   otherwise skips pure markdown heading lines and leading filler narration and returns a clean
+ *   1-line summary (<= 200 chars), preferring verdict lines over prose. Infer failure from test
+ *   counts only for reports without a verdict.
  */
-export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null, opts?: { finalMessage?: string }): string | null {
-  const text = inlineDigestText(last, worker, opts);
-  if (!text || reportsFailure(text)) return text;
-  // rn-50c9aed38f39 M1 / idea-3584: any FAIL attempt in the body (except a strictly interior typed `FAIL H/M/L <sha-or-range>`
-  // audit row for non-reviewers) is never digested into a passing label. Reviewers still scan the full turn.
-  const scanText = isReviewerAgent(worker) ? String(last ?? "") : nonReviewerVerdictText(last);
-  const failLine = failureVerdictLine(scanText);
-  return failLine ? capDigestLine(failureDigestLabel(failLine)) : text;
+export function formatInlineDigest(
+  last: string,
+  worker?: InlineDigestWorker | null,
+  opts?: { finalMessage?: string; includeFindings?: boolean; maxChars?: number },
+): string | null {
+  const reviewer = isReviewerAgent(worker);
+  const header = inlineDigestText(last, worker, opts);
+  if (!header) return null;
+  let safeHeader = header;
+  if (!reportsFailure(safeHeader)) {
+    // rn-50c9aed38f39 M1 / idea-3584: any FAIL attempt in the body (except a strictly interior typed `FAIL H/M/L <sha-or-range>`
+    // audit row for non-reviewers) is never digested into a passing label. Reviewers still scan the full turn.
+    const scanText = reviewer ? String(last ?? "") : nonReviewerVerdictText(last);
+    const failLine = failureVerdictLine(scanText);
+    if (failLine) safeHeader = capDigestLine(failureDigestLabel(failLine));
+  }
+  if (!opts?.includeFindings || !reviewer) return safeHeader;
+  const maxChars = opts.maxChars ?? REVIEW_FINDINGS_MAX;
+  const primaryFindings = opts.finalMessage ? extractReviewFindings(opts.finalMessage) : [];
+  const findings = primaryFindings.length ? primaryFindings : extractReviewFindings(last);
+  if (!findings.length) return safeHeader;
+  const room = maxChars - safeHeader.length - 1; // "\n"
+  const block = formatFindingsWithinBudget(findings, room);
+  return block ? `${safeHeader}\n${block}` : safeHeader;
 }
 
-function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts?: { finalMessage?: string }): string | null {
+/** Deterministic inbox requestId for one review's PASS-with-Mediums card (<= 80 chars, idempotent per reviewer + range). */
+export function reviewMediumCardRequestId(reviewerId: string, rangeKey: string): string {
+  const rev = String(reviewerId ?? "").trim() || "rev";
+  const key = String(rangeKey ?? "").trim().toLowerCase() || "unknown";
+  const digest = createHash("sha256").update(`${rev}\0${key}`).digest("hex").slice(0, 16);
+  const safeRev = rev.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 24) || "rev";
+  return `review-med:${safeRev}:${digest}`;
+}
+
+export interface ReviewMediumsCardSpec {
+  requestId: string;
+  title: string;
+  text: string;
+  meta: {
+    branch: string;
+    tip: string;
+    base?: string;
+    reviewerId: string;
+    mediumCount: number;
+    verdict: string;
+  };
+}
+
+const CARD_ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const CARD_CTRL_NON_NL_RE = /(?!\n)[\p{Cc}\p{Cf}]/gu;
+const CARD_CTRL_ALL_RE = /[\p{Cc}\p{Cf}]/gu;
+
+function sanitizeReviewCardText(
+  text: string,
+  repoRoots: string[],
+  singleLine = false,
+  opts: { redactPaths?: boolean } = {},
+): string {
+  let s = String(text ?? "").replace(CARD_ANSI_ESCAPE_RE, "");
+  if (singleLine) {
+    s = s.replace(/\s+/g, " ").replace(CARD_CTRL_ALL_RE, "").trim();
+  } else {
+    s = s.replace(/\r\n?/g, "\n").replace(/\t/g, " ").replace(CARD_CTRL_NON_NL_RE, "");
+  }
+  return opts.redactPaths === false ? s : redactHostPathTokens(s, { repoRoots });
+}
+
+/**
+ * Build the single follow-up inbox card for a PASS review with one or more Mediums.
+ * Reuses `entryVerdict` (never writes a second verdict reader). Returns null for FAIL,
+ * lows-only, or clean PASS reviews.
+ */
+export function buildReviewMediumsCard(input: {
+  verdict: LogEntry["verdict"] | null | undefined;
+  workerText: string;
+  workerLabels?: Labels;
+  reviewerId: string;
+  repoRoots?: string[];
+}): ReviewMediumsCardSpec | null {
+  if (!input.verdict) return null;
+  const parsed = entryVerdict({ type: "done", verdict: input.verdict });
+  if (!parsed || parsed.verdict !== "PASS") return null;
+  const mediumCount = parsed.v.medium ?? 0;
+  if (mediumCount <= 0) return null;
+  const repoRoots = (input.repoRoots ?? []).filter((r): r is string => typeof r === "string" && r.length > 0);
+  const reviewerId = sanitizeReviewCardText(String(input.reviewerId || parsed.reviewer || ""), repoRoots, true);
+  const tip = sanitizeReviewCardText(String(parsed.hash || input.workerLabels?.["vs.review-tip"] || ""), repoRoots, true) || "unknown";
+  const base = sanitizeReviewCardText(String(parsed.v.base || input.workerLabels?.["vs.review-base"] || ""), repoRoots, true).toLowerCase();
+  const branch = sanitizeReviewCardText(
+    String(parsed.branch || input.workerLabels?.["vs.review-branch"] || input.workerLabels?.branch || input.workerLabels?.unit || ""),
+    repoRoots,
+    true,
+  ) || "unknown";
+  const rangeKey = base ? `${base}..${tip.toLowerCase()}` : tip.toLowerCase();
+  const rangeDisplay = base ? `${base.slice(0, 12)}..${tip.slice(0, 12)}` : tip;
+  const mediums = extractReviewFindings(input.workerText, { repoRoots })
+    .filter((f) => f.severity === "M")
+    .filter((f) => f.text.length > 0);
+  const mediumsBlock = mediums.length
+    ? formatFindingsWithinBudget(mediums, REVIEW_FINDINGS_MAX, {
+        formatCut: (cut) => {
+          const n = cut.H + cut.M + cut.L;
+          return n > 0 ? `(+${n} more; vs status ${reviewerId})` : "";
+        },
+      })
+    : `- ${mediumCount} Medium finding${mediumCount === 1 ? "" : "s"} reported; run \`vs status ${reviewerId}\` for details.`;
+  const requestId = reviewMediumCardRequestId(reviewerId, rangeKey);
+  const title = sanitizeReviewCardText(`Review mediums on ${branch}: ${mediumCount}M (${reviewerId})`, repoRoots, true).slice(0, 120);
+  const verdictLine = sanitizeReviewCardText(parsed.line, repoRoots, true);
+  const lines = [
+    `PASS with ${mediumCount} Medium${mediumCount === 1 ? "" : "s"} — follow-up card`,
+    `Branch: ${branch}`,
+    `Tip: ${tip}${base ? ` (range ${rangeDisplay})` : ""}`,
+    `Reviewer: ${reviewerId}`,
+    `Verdict: ${verdictLine}`,
+    "",
+    "Mediums:",
+    mediumsBlock,
+  ];
+  return {
+    requestId,
+    title,
+    text: sanitizeReviewCardText(lines.join("\n"), repoRoots, false),
+    meta: {
+      branch,
+      tip,
+      ...(base ? { base } : {}),
+      reviewerId,
+      mediumCount,
+      verdict: verdictLine,
+    },
+  };
+}
+
+function inlineDigestText(
+  last: string,
+  worker?: InlineDigestWorker | null,
+  opts?: { finalMessage?: string; includeFindings?: boolean; maxChars?: number },
+): string | null {
   const raw = String(last ?? "").trim();
   if (!raw) return null;
   if (!isReviewerAgent(worker) && isNoWorkReport(raw) && !extractVerdictLine(raw)) return null;
@@ -1430,7 +1799,11 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
     const displayLines = opts?.finalMessage !== undefined
       ? String(opts.finalMessage ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
       : lines;
-    const verdictLine = extractVerdictLine(raw);
+    const continueStep = parseContinueSignal(opts?.finalMessage ?? "") || parseContinueSignal(raw);
+    const rawVerdictLine = extractVerdictLine(raw);
+    const verdictLine = continueStep && rawVerdictLine && parseVerdictLine(rawVerdictLine)?.verdict === "PASS"
+      ? null
+      : rawVerdictLine;
     if (verdictLine) {
       const stamp = reviewerStampOf(worker);
       const stamped = digestVerdictText({
@@ -1443,7 +1816,17 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
         return stamped.slice(0, INLINE_DIGEST_MAX - 1).trimEnd() + "…";
       }
       const verdictTrimmed = verdictLine.trim();
-      const extra = displayLines.find((l) => l !== verdictTrimmed && !INLINE_PURE_HEADING_RE.test(l));
+      const extra = opts?.includeFindings
+        ? displayLines.find(
+            (l) =>
+              l !== verdictTrimmed &&
+              !INLINE_PURE_HEADING_RE.test(l) &&
+              !isFillerReportLine(l) &&
+              !FINDING_CODE_RE.test(l) &&
+              !FINDING_WORD_BULLET_RE.test(l) &&
+              !sectionHeaderLabel(l),
+          )
+        : displayLines.find((l) => l !== verdictTrimmed && !INLINE_PURE_HEADING_RE.test(l));
       if (!extra || stamped.length + 12 >= INLINE_DIGEST_MAX) return stamped;
       const room = INLINE_DIGEST_MAX - stamped.length - 3; // " — "
       const snippet = capDigestLine(extra, room);
@@ -1457,6 +1840,9 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
       const tag = contradictoryPass(stripUnverifiedPrefix(failLine)) ? CONTRADICTORY_PASS_TAG : UNTYPED_FAIL_TAG;
       return capDigestLine(`NO-VERDICT: ${tag} ${failLine}`);
     }
+    if (continueStep) {
+      return capDigestLine(`NO-VERDICT: unfinished review (CONTINUE: ${continueStep})`);
+    }
     const firstRev = displayLines.find((l) => !INLINE_PURE_HEADING_RE.test(l)) ?? displayLines[0] ?? "no final message";
     return capDigestLine(`NO-VERDICT: ${firstRev}`);
   }
@@ -1469,7 +1855,7 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
   const bodyLines = substantive.length
     ? substantive
     : [lines[0].replace(/^#{1,6}\s*/, "").trim() || lines[0]];
-  const first = bodyLines[0];
+  const first = bodyLines.find((l) => !isFillerReportLine(l)) ?? bodyLines[0];
 
   if (!statesVerdict(raw) && isStillRunningLine(first) && bodyLines.length === 1) return null;
 
@@ -1840,15 +2226,20 @@ async function countBranchReviewFails(
   return failed.size;
 }
 
-export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] }): void {
+export function appendLog(
+  team: string,
+  entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] },
+  opts?: { maxText?: number },
+): void {
   const file = logPath(team);
   if (isForbiddenRealHome(file)) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  const maxText = opts?.maxText ?? MAX_TEXT;
   const full: LogEntry = {
     ts: new Date().toISOString(),
     refs: [],
     ...entry,
-    text: entry.text.slice(0, MAX_TEXT),
+    text: entry.text.slice(0, maxText),
   };
   fs.appendFileSync(file, JSON.stringify(full) + "\n", "utf8");
 }
@@ -3356,6 +3747,68 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       } catch (err) {
         if (reviewOverride && !reviewOverride.cause) throw err; // never dispatch an unaudited exception
         log(`profile metric write failed: ${err}`);
+      }
+    };
+
+    const queueReviewMediumsCard = async (args: {
+      teamId: string;
+      lane: string;
+      workerId: string;
+      workerLabels?: Labels;
+      verdict: LogEntry["verdict"] | null | undefined;
+      workerText: string;
+      workerCwd?: string;
+    }): Promise<{ ok: boolean; skipped?: boolean; replayed?: boolean; error?: string }> => {
+      let branchForLog = String(
+        args.workerLabels?.["vs.review-branch"] || args.workerLabels?.branch || args.workerLabels?.unit || "",
+      ).trim() || "unknown";
+      try {
+        const spec = buildReviewMediumsCard({
+          verdict: args.verdict,
+          workerText: args.workerText,
+          workerLabels: args.workerLabels,
+          reviewerId: args.workerId,
+          repoRoots: args.workerCwd ? [args.workerCwd] : undefined,
+        });
+        if (!spec) return { ok: true, skipped: true };
+        branchForLog = spec.meta.branch;
+        const add = deps.queueInboxCard
+          ?? ((body: any, scope: any) => addInboxCardsAsync({ ...body, baseHome: baseDir() }, REPO_ROOT, scope));
+        const res = await add(
+          {
+            ideas: [spec.text],
+            requestId: spec.requestId,
+            teamId: args.teamId,
+            laneId: args.lane,
+            source: "review-mediums",
+          },
+          {
+            teamId: args.teamId,
+            laneId: args.lane,
+            source: "review-mediums",
+            title: spec.title,
+            exactTitle: spec.title,
+            preserveText: true,
+            skipRelated: true,
+            meta: { reviewMediums: spec.meta },
+          },
+        );
+        return { ok: true, replayed: Boolean(res?.replayed) };
+      } catch (err) {
+        const errMsg = String((err as any)?.message ?? err).slice(0, 160);
+        log(`review mediums inbox card failed for ${args.workerId} (${branchForLog}): ${errMsg}`);
+        try {
+          appendLog(args.teamId, {
+            agent: "plugin",
+            lane: args.lane,
+            type: "blocker",
+            text: `Review mediums inbox card write error for ${branchForLog} (${args.workerId}): ${errMsg}`,
+            refs: [args.workerId],
+          });
+        } catch (logErr) {
+          log(`review mediums failure blocker log failed for ${args.workerId}: ${logErr}`);
+        }
+        return { ok: false, error: errMsg };
       }
     };
 
@@ -6804,8 +7257,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         model: entry.fromModel || null,
         labels: entry.labels,
       };
-      const text = formatInlineDigest(entry.rawLast, workerDesc);
+      const isRev = isReviewerAgent(workerDesc);
+      const text = formatInlineDigest(entry.rawLast, workerDesc, isRev ? { includeFindings: true } : undefined);
       if (!text) return;
+      // H1: context-resume fallback runs on an unfinished wrap-up (`CONTINUE:`), so never record a PASS verdict
+      // or file a Mediums card here. Recording a FAIL is fine.
+      const rawVerdict = isRev ? attestedVerdict({ worker: workerDesc, workerText: entry.rawLast }) : null;
+      const verdict = rawVerdict && entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL" ? rawVerdict : null;
       const teamId = teamIdOf(entry.where.team, currentTeams());
       try {
         appendLog(teamId, {
@@ -6814,7 +7272,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           type: "done",
           text,
           refs: [entry.deadId],
-        });
+          ...(verdict ? { verdict } : {}),
+        }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
         if (tid) persistDigestedTurn(entry.deadId, tid);
       } catch (e) {
         log(`context-resume fallback digest failed for ${entry.deadId}: ${e}`);
@@ -7794,20 +8253,41 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           model: fresh?.model ?? worker.model ?? null,
           labels,
         };
-        const parts = isReviewerAgent(workerDesc) ? await lastReviewTurnParts(paseo, workerId) : null;
+        const isRev = isReviewerAgent(workerDesc);
+        const parts = isRev ? await lastReviewTurnParts(paseo, workerId) : null;
         const last = parts ? parts.full : await lastAssistantText(paseo, workerId);
-        const text = formatInlineDigest(last, workerDesc, parts ? { finalMessage: parts.final } : undefined);
+        const text = formatInlineDigest(last, workerDesc, {
+          ...(parts ? { finalMessage: parts.final } : {}),
+          ...(isRev ? { includeFindings: true } : {}),
+        });
         if (!text) {
           const reason = !last.trim() ? "empty assistant text" : "suppressed by inline digest";
           log(`inline digest skipped for ${workerId}${tid ? ` turn ${tid}` : ""}: ${reason}`);
           return;
+        }
+        if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
+        const continueStep = isRev ? (parseContinueSignal(parts?.final ?? "") || parseContinueSignal(last)) : null;
+        const rawVerdict = attestedVerdict({ worker: workerDesc, workerText: last });
+        const verdict = rawVerdict && (!continueStep || entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL")
+          ? rawVerdict
+          : null;
+        if (verdict && !continueStep) {
+          const finalHasMedium = parts?.final ? extractReviewFindings(parts.final).some((f) => f.severity === "M") : false;
+          await queueReviewMediumsCard({
+            teamId,
+            lane,
+            workerId,
+            workerLabels: labels,
+            verdict,
+            workerText: finalHasMedium ? parts!.final : last,
+            workerCwd: fresh?.cwd ?? worker.cwd,
+          });
         }
         // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
         // skip writing a duplicate [done] for work it already saw. Only that lead's own delivery counts (idea-450 H1).
         if (await laneLeadHasFinal(paseo, teamId, lane, workerId, last)) return;
         // Re-check after awaits: a new turn or an already-logged verdict for this turn wins.
         if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
-        const verdict = attestedVerdict({ worker: workerDesc, workerText: last });
         appendLog(teamId, {
           agent: workerId,
           lane,
@@ -7815,7 +8295,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           text,
           refs: [workerId],
           ...(verdict ? { verdict } : {}),
-        });
+        }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
         if (tid && (turnEpoch.get(workerId) ?? 0) === epoch) persistDigestedTurn(workerId, tid);
       } catch (err) {
         log(`inline digest failed for ${workerId}: ${err}`);
@@ -8268,9 +8748,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
+    function entryReportsFailure(entry: LogEntry): boolean {
+      if (entryVerdict(entry)?.verdict === "PASS") return false;
+      return reportsFailure(entry.text);
+    }
+
     function noteWorkerDone(entry: LogEntry) {
       // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
-      if (reportsFailure(entry.text)) return;
+      if (entryReportsFailure(entry)) return;
       // The subject of a final report: the author (worker's own `report`) and its refs (the digest agent files PASS/FAIL verdicts
       // against the worker). Non-agent refs and non-worker roles fall out in closeFinishedWorker.
       const ids = new Set([entry.agent, ...(entry.refs ?? [])].map((x) => String(x ?? "").trim()).filter((x) => x && x !== "plugin" && x !== "you"));
@@ -9266,7 +9751,7 @@ ${detail}` : text, refs: [d.setId] };
       // idea-3141: auto-archive clean idle workers whose [done] digest was just delivered to their lane lead (no new timers/polling).
       const deliveredWorkers = new Set<string>();
       for (const e of plainEntries) {
-        if (e.type !== "done" || reportsFailure(e.text)) continue;
+        if (e.type !== "done" || entryReportsFailure(e)) continue;
         const a = String(e.agent ?? "").trim();
         if (!a || a === "plugin" || a === "you" || a === "vibesquad-server") continue;
         if (!Array.isArray(e.refs) || e.refs.length !== 1 || String(e.refs[0] ?? "").trim() !== a) continue;
@@ -9570,7 +10055,29 @@ ${detail}` : text, refs: [d.setId] };
             body += b.text;
             wakeFinals.push({ worker: b.worker, hash: b.hash });
           }
-          parts.push(`New team log event in lane ${last.lane}: [${last.type}] ${last.text}${more}.${body} Run 'vs log --since-me' if more context is needed.`);
+          let isReviewerDone = false;
+          if (last.type === "done") {
+            if (entryVerdict(last) || /^(?:UNVERIFIED\b[^:\n]*:\s*)?NO-VERDICT:/.test(String(last.text ?? ""))) {
+              isReviewerDone = true;
+            } else if (last.text.includes("\n")) {
+              const subjectId = String(last.refs?.[0] ?? last.agent ?? "").trim();
+              if (subjectId && subjectId !== "plugin" && subjectId !== "you" && subjectId !== "vibesquad-server") {
+                const subject = await snap(paseo, subjectId).catch(() => null);
+                if (subject && isReviewerAgent(subject)) isReviewerDone = true;
+              }
+            }
+          }
+          let wakeSummary = last.text;
+          if (isReviewerDone) {
+            const wakeLines = last.text.split(/\r?\n/);
+            const wakeHead = wakeLines[0] ?? last.text;
+            const findingLineCount = wakeLines.slice(1).filter((l) => l.trim() && !/^\(\.{3}\s/.test(l.trim())).length;
+            const findingHint = findingLineCount > 0
+              ? ` (${findingLineCount} finding${findingLineCount === 1 ? "" : "s"} in log)`
+              : "";
+            wakeSummary = `${wakeHead}${findingHint}`;
+          }
+          parts.push(`New team log event in lane ${last.lane}: [${last.type}] ${wakeSummary}${more}.${body} Run 'vs log --since-me' if more context is needed.`);
         }
         // idea-419: the whole wake is redacted at the send: the relayed [done]/log line (last.text) is raw worker text too.
         const text = (await redactReportText(parts.join("\n\n"), [liveLead.cwd])) || REDACTION_WITHHELD;
@@ -9941,9 +10448,14 @@ ${detail}` : text, refs: [d.setId] };
               const parts = await lastReviewTurnParts(paseo, worker.id, true);
               if (!parts.full) return { kind: "interrupted", raw: parts.final || "" };
               if (isInterruptedMessage(parts.full)) return { kind: "interrupted", raw: parts.full };
-              const digest = formatInlineDigest(parts.full, worker, { finalMessage: parts.final });
+              const digest = formatInlineDigest(parts.full, worker, { finalMessage: parts.final, includeFindings: true });
               if (!digest) return { kind: "no-work", raw: parts.full };
-              return { kind: "completed", raw: parts.full, digest, verdict: attestedVerdict({ worker, workerText: parts.full }) ?? undefined };
+              const continueStep = parseContinueSignal(parts.final) || parseContinueSignal(parts.full);
+              const rawVerdict = attestedVerdict({ worker, workerText: parts.full });
+              const verdict = rawVerdict && (!continueStep || entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL")
+                ? rawVerdict
+                : undefined;
+              return { kind: "completed", raw: parts.full, digest, verdict };
             }
             const page = await timeline.refetch({ direction: "tail", limit: 20 });
             const entries = page?.entries;
@@ -10297,7 +10809,18 @@ ${detail}` : text, refs: [d.setId] };
                     ...(inspected.verdict ? { verdict: inspected.verdict } : {}),
                     ...completedField,
                   };
-                  appendLog(teamId, entry);
+                  appendLog(teamId, entry, isReviewerAgent(a) ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
+                  if (inspected.verdict) {
+                    await queueReviewMediumsCard({
+                      teamId,
+                      lane: where.lane,
+                      workerId: a.id,
+                      workerLabels: a.labels,
+                      verdict: inspected.verdict,
+                      workerText: inspected.raw,
+                      workerCwd: a.cwd,
+                    });
+                  }
                   logIndex.get(where.team)?.set(a.id, entry);
                   if (!deps.startWatcher) queueWake(teamId, entry);
                   keep("in-grace"); // flushWake delivers first and archives only on send success (never FAIL)
@@ -10321,7 +10844,18 @@ ${detail}` : text, refs: [d.setId] };
                   ...completedField,
                   silent: true,
                 };
-                appendLog(teamId, entry);
+                appendLog(teamId, entry, isReviewerAgent(a) ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
+                if (inspected.verdict) {
+                  await queueReviewMediumsCard({
+                    teamId,
+                    lane: where.lane,
+                    workerId: a.id,
+                    workerLabels: a.labels,
+                    verdict: inspected.verdict,
+                    workerText: inspected.raw,
+                    workerCwd: a.cwd,
+                  });
+                }
                 logIndex.get(where.team)?.set(a.id, entry);
                 done = entry;
                 at = completedAt;
@@ -10393,7 +10927,7 @@ ${detail}` : text, refs: [d.setId] };
             }
             // FAIL, or a reviewer with no verdict line ("NO-VERDICT: ..."): either way the worker stays for a fix round. The
             // shared rule (rn-f1a71bf4c7cd L1) also reads a lowercase compact `verdict fail crit=1 ...` as a FAIL.
-            if (reportsFailure(done.text)) {
+            if (entryReportsFailure(done)) {
               keep("fail");
               continue;
             }

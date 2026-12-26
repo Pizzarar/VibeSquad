@@ -304,7 +304,7 @@ test('idea-2804: a long review ending with both verdict formats logs one atteste
     await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
     const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
     assert.equal(entries.length, 1);
-    assert.equal(entries[0].text, `${line} reviewer=Review · claude-opus-5-5 — Two follow-ups.`);
+    assert.equal(entries[0].text, `${line} reviewer=Review · claude-opus-5-5 — Two follow-ups.\nM1 [ui] clipped.\nM2: untagged.`);
     assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line, branch: null, writer_family: null, findings: [{ severity: 'M', category: 'ui' }, { severity: 'M', category: 'other' }] });
   } finally {
     host.dispose();

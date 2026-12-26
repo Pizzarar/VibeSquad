@@ -1,0 +1,15 @@
+I'm wrapping up. The build, typecheck and all the requested tests ran in the foreground, and I have what I need for a verdict.
+
+- **Cause of the 320 px failure:** `src/featureGantt.css:40-46` and `:488-494` fix it. `.fg-subbar` and `.fg-subbar-right` now wrap, and the fixed `height: 34px` became `min-height: 34px`. At 601 px and wider the bar stays one row of the same height, so nothing visible changes there. Wrapping only starts when the row can't fit.
+- **Test coverage:** `test/timeline-mock-gantt-browser.test.mjs` ran 14 of 14 with nothing skipped, including the 320 px pane check. I didn't screenshot 601 px, 1440 px or dark mode myself. The test's own layout checks pass, and the earlier commits handled the button clipping and focus.
+- **Class names:** the `is-static` class has no other uses in `src` or `test`, so no styles or tests were left behind. The `cols-*` className change in `src/FloorView.tsx` produces the same class strings as before. `test/css-classes.test.mjs` passes.
+- **Registry test:** `src/floorLogic.ts` now gets family names from `lineageOfModel` and `familyLabel` in `server/provider-registry.mjs`, instead of hardcoded provider names. Both functions exist, and other `src` files already import from `../server/`. `test/router-registry.test.mjs` passes with its allowlist fixture unchanged, so this removed the literals instead of loosening the test.
+- **Other views:** `fg-subbar` is shared, but the change only adds wrapping and loosens the height. `test/desk-timeline.test.mjs`, `test/hub122-timeline-identity.test.mjs` and `test/floor-view-browser.test.mjs` all pass.
+- **Skips:** the 3 skipped tests in that group are screenshot-capture tests that need an env var; none of them are the three target tests.
+
+- low — `src/floorLogic.ts:328`: `formatShortModel` now returns whatever `familyLabel` gives for Codex and GPT models, where the old code returned "Codex" and "GPT". If `familyLabel` words them differently, the Floor labels change slightly. The `floor-logic` tests pass, so nothing asserts the old wording.
+- low — `src/floorLogic.ts:14`: the frontend bundle now pulls in the server's `provider-registry.mjs` (and its list-prices import). The build and typecheck pass, so this only costs bundle size.
+
+Does this fix the cause or hide the symptom? It fixes the cause. The bar can now wrap instead of overflowing, and the registry test passes without any change to its allowlist.
+
+PASS 0/0/2 ccb082f5ef1f7a93eb5e55f12e262ed4780ae3a1..c2f32c813392424674f3e1c679053e1704922fff

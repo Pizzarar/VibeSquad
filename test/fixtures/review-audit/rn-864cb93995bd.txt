@@ -1,0 +1,45 @@
+I made no commits or edits. The branch fixes the cause: plain reports now go back in the queue after a failed send instead of being dropped. No high findings; one medium and four lows below, none of which block the merge.
+
+**Checks I ran (foreground, TMPDIR and VS_TEST_TMPDIR = ~/.cache/vs-test-tmp/bug777):**
+- `npm run typecheck`: clean, no errors.
+- `node --test` on flush-wake-retry, the three runner-hooks tests, watch-sets and `server/hooks/agent-duties-e2e.test.ts`: 346 passed, 0 failed, 0 skipped, 0 cancelled.
+- I fed the real runner-client error shapes to `classifyWakeSendError`:
+  - ECONNREFUSED and EHOSTUNREACH come back "ambiguous".
+  - 409 busy, 400 "is not running" and status 0 come back "refused".
+
+**Medium**
+
+M1 [validation] `server/hooks/agent-duties.ts:2794` vs `server/backend/runner-client.mjs:233`
+- The real runner client wraps every transport error, including connect-refused, as `RunnerHttpError(504)` with the original code attached.
+- The classifier tests for status 504 first and calls it "ambiguous". So the connection-refused checks at `:2811-2816` (ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, EADDRNOTAVAIL and the ECONNREFUSED regex) never fire in production.
+- Scenario: the runner restarts on a new port while the old discovery file is still on disk. The send gets ECONNREFUSED and is treated as ambiguous. The watch ping is marked failed and the lead gets "may have been missed" instead of a retry. That is the main outage mode the change is meant to recover from.
+- It is the safe direction (no double send), but the watch-ping recovery doesn't work for this case.
+- The test at `test/flush-wake-retry.test.mjs:159` and `:180` throws a bare `{code}` error, which the real client never produces, so the tests hide this.
+- Fix: before the 504 rule, return "refused" when `transport && !timedOut` and the code is a connect-phase code. Keep ECONNRESET, EPIPE and UND_ERR_SOCKET as ambiguous. Add a test that uses the real error shape.
+
+**Low**
+
+- **L1 [race-state] `agent-duties.ts:9137`.** The sleep/hold filter drops watch pings that are waiting for a retry. Those pings were already marked attempted, so the watch engine never offers them again (`watch-sets.mjs:1695`). The ping is lost with no error recorded, and its key stays in `watchRetrying`. The comment saying "dropped WITHOUT markAttempted" is wrong for these. Scenario: a send is refused, then the Squad goes to sleep within the 2–14 s backoff. Fix: mark these failed, or keep them.
+- **L2 [race-state] `:9257` (give-up path) with `:9332`.** Reports that arrive while the last try is in flight stay in the queue. The `finally` block only flushes again after a success, while the old code always flushed again. They are delivered late (on the next report or the lead's next turn end), not lost.
+- **L3 [other] `:8896`.** After an uncertain send, the check for whether it arrived reads only the last 20 lead timeline entries. For timeouts that can run up to queueMs (10 min), a busy lead can push the message out of that window. The check then says "missing" and the plain report is sent twice. Read further back, or match on clientMsgId deeper in the timeline.
+- **L4 [other] `:9306` and `:9170-9180`.** If an earlier uncertain send is later found in the timeline, its watch pings stay marked failed and the "may have been missed" notice still goes out. Separately, the notice carries the watch set's source lane, so a rerouted notice for an Overlord can go to the wrong lane's lead.
+
+**Answers to your checklist**
+- **clientMsgId:**
+  - The id is built only from the queued entries (ts, agent, lane, type, text, watch key), so it stays the same across a plain retry and changes when entries are added.
+  - The runner dedup key is [agent, sender, id] and lasts 10 min. A receipt is stored only after the runner accepts, so a refused send never suppresses a later one.
+  - Forwarding the id for all callers only newly affects lead-handoff's compact note (`cn-<noteId>`), which was designed to rely on this dedup (`lead-handoff.mjs:3497`). I found no legitimate repeat message it would swallow.
+- **Is "refused" truly before acceptance?** Yes, except one edge: if the runner records the input and then fails to hand it to an already-running lead, it returns 400. A retry there is correct, because the lead never got the message.
+- **Order and concurrency:** retried entries go ahead of new ones. Two flushes for the same lead can't run at once (the `flushingLeads` guard). A lead archived or replaced between tries gets its plain reports rerouted through `queueWake` to the same Squad and lane, and `findLead` excludes archived agents, so this can't loop.
+- **After the last try:** one console line through `log()`, which is not the team log, so it can't wake a lead in a loop. The retry state is cleared.
+- **Timers:** cleared on dispose, `unref`'d, and the callback checks for abort.
+- **Cooldown and holds:** `lastWakeAt` is now set only on success. Quiet hours and mid-turn holds work as before.
+- **Gate and cause:** this adds no gate; the bounded backoff is the delivery fix itself, not a hold on work, and nothing is papered over with a timeout or cap bump.
+- **Do the tests drive the real flushWake?** Yes, through `createPlugin` with a fake paseo object. The file can't pass on the old code, since `classifyWakeSendError` doesn't exist there.
+
+**Not checked**
+- I didn't run the tests against the base commit (that would need a git write or a scratch copy).
+- I didn't trace the paths that run when a revive redirects to the winning lead.
+- No full suite, and nothing run against the live runner or server.
+
+PASS 0/1/4 f0f0570c983d9cf8e892e334e94e18bc20dc90ee..28397f2705c67710ea39b17fb95b4eafd7f69ab4

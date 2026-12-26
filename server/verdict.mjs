@@ -512,11 +512,26 @@ function sameTarget(a, b) {
   return pa.length === pb.length && pa.every((x, i) => x.startsWith(pb[i]) || pb[i].startsWith(x));
 }
 
+/** Exact line-start `CONTINUE: <next step>` on the last non-empty line of the final assistant message, or null. */
+export function parseContinueSignal(text) {
+  const lines = String(text ?? "").split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    if (!line.startsWith("CONTINUE:")) return null;
+    const nextStep = line.slice("CONTINUE:".length).trim();
+    return nextStep ? nextStep : null;
+  }
+  return null;
+}
+
 function effectiveVerdict(text) {
   const { entries, malformedFail } = scanVerdicts(text);
   const fail = entries.find(x => x.verdict.verdict === "FAIL");
   if (fail) return fail;
   if (malformedFail) return null;
+  // An unfinished turn ending with `CONTINUE: <next step>` must never record or accept a PASS verdict (FAIL above is kept).
+  if (parseContinueSignal(text)) return null;
   // Preserve lone legacy lines for display. Among multiple PASS attempts only
   // complete typed lines (numeric or key=value) count. Distinct spellings can fold to the same counts.
   if (entries.length === 1) return entries[0];
@@ -654,6 +669,10 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
       const tag = contradictoryPass(stripUnverifiedPrefix(failLine)) ? CONTRADICTORY_PASS_TAG : UNTYPED_FAIL_TAG;
       return { text: `NO-VERDICT: ${tag} ${failLine}${summary ? ` — ${summary}` : ""}`, verdictLine: null, mismatch: false, noVerdict: true, failLine };
     }
+    const continueStep = parseContinueSignal(workerText);
+    if (continueStep) {
+      return { text: `NO-VERDICT: unfinished review (CONTINUE: ${continueStep})${summary ? ` — ${summary}` : ""}`, verdictLine: null, mismatch: false, noVerdict: true };
+    }
     return { text: `NO-VERDICT: ${summary || "reviewer's final message has no PASS|FAIL H/M/L <hash> line"}`, verdictLine: null, mismatch: false, noVerdict: true };
   }
   // rn-50c9aed38f39 M1 / idea-3584: a non-reviewer's (plain worker, UX reviewer) FAIL attempt anywhere in the body (except a
@@ -691,7 +710,12 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
     const tipless = lines.some((l) => KV_TIPLESS_RE.test(l) || NUMERIC_TIPLESS_RE.test(l));
     // idea-3556: a PASS reporting critical or high findings (`PASS 0/3/3/0 <sha>` = 0 critical, 3 high) is contradictory.
     const contradictory = lines.find((l) => contradictoryPass(l))?.trim();
-    const why = contradictory ? ` (contradictory: ${contradictory.slice(0, 120)})` : tipless ? " (a verdict line names no tip)" : "";
+    const continueStep = parseContinueSignal(lastMessage);
+    const why = contradictory
+      ? ` (contradictory: ${contradictory.slice(0, 120)})`
+      : continueStep
+        ? ` (unfinished review: ends with CONTINUE: ${continueStep.slice(0, 80)})`
+        : tipless ? " (a verdict line names no tip)" : "";
     return out(GATE_EXIT.noVerdict, `no verdict line${why}: expected one PASS|FAIL H/M/L <tip|base..tip|plan:sha256> with numeric counts`);
   }
   const plan = planSha !== undefined;
@@ -1223,9 +1247,12 @@ export function classifyVerdict({ text, reviewed, current, resolve } = {}) {
   if (!String(text ?? "").trim()) return out("unchecked", "no review on record");
   const review = reviewVerdict(text);
   if (!review) {
+    const continueStep = parseContinueSignal(text);
     return out("unreadable", failureVerdictLine(text)
       ? "malformed FAIL attempt: no typed verdict line"
-      : "no verdict line: expected one PASS|FAIL H/M/L <tip|base..tip>");
+      : continueStep
+        ? `unfinished review: ends with CONTINUE: ${continueStep.slice(0, 80)}`
+        : "no verdict line: expected one PASS|FAIL H/M/L <tip|base..tip>");
   }
   if (review.kind !== "code") return out("stale", "stale: plan verdict cannot clear a commit", review);
   const sha = review.sha.toLowerCase();

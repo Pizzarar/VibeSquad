@@ -15,7 +15,8 @@ import { workerBranchState } from "./worker-branch.mjs";
 import { LEAD_AUTO_HANDOFF_DEFAULT, hasRecentWorkerTurn, leadUsedTokens, loadTeamsConfig, resolveTeamAndLane } from "./lead-handoff.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { ctxMetricSuffix, ctxThresholds } from "./exp14-ctx.mjs";
-import { isReviewerAgent } from "./verdict.mjs";
+import { isReviewerAgent, parseContinueSignal } from "./verdict.mjs";
+export { parseContinueSignal };
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
@@ -56,19 +57,6 @@ export function isReadOnlyReviewWorker(worker) {
   if (roles.some((r) => /^ux[\s_-]*review|^pre-check$|^audit$/.test(r))) return true;
   if (!profiles.length && /\bux\s+review/i.test(String(worker?.title ?? "")) && !/\breview\s+fix/i.test(String(worker?.title ?? ""))) return true;
   return false;
-}
-
-/** Exact line-start `CONTINUE: <next step>` on the last non-empty line of the final assistant message, or null. */
-export function parseContinueSignal(text) {
-  const lines = String(text ?? "").split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line.trim()) continue;
-    if (!line.startsWith("CONTINUE:")) return null;
-    const nextStep = line.slice("CONTINUE:".length).trim();
-    return nextStep ? nextStep : null;
-  }
-  return null;
 }
 
 /** The worker roles this guard owns. Leads, Buddies and retired agents keep their own paths (token-watch evaluate dispatches by role). */

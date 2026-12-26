@@ -1,0 +1,48 @@
+H2 high findings block this: a paid-review retry loop on a damaged inbox, and `waitForFinish` returning an old error.
+
+**Findings**
+
+H1 [race-state] A damaged `inbox.json` makes the paid usage review re-run on every poll.
+- **Where:** `routeReviewToInbox` (`server/providers-catalog.mjs:5029`) and `runUsageReview` (`:5052`), plus `maybeScheduleUsageReview` (`:5133-5145`).
+- **Cause:** `routeReviewToInbox` runs after the Opus and Gemini runs have finished. `readInboxCards` now throws on a damaged file, so `runUsageReview` rejects before it appends the record to `usage-reviews.jsonl` (`:5092`).
+- **Scenario:** `inbox.json` is damaged. `getUsage()` calls `maybeScheduleUsageReview`, which starts a review. The two provider CLI runs complete and cost money. The review throws and the `.catch(() => {})` at `:5145` swallows the error. The record is never written, so `latestUsageReview` stays old and the "due" check still passes. The next `getUsage()` poll spawns two paid CLI runs again, and this repeats until the file is fixed.
+- **Why it matters:** this is a money loop. Before the change, a damaged inbox read as `[]` and the review finished normally.
+- **Fix direction:** catch inside `routeReviewToInbox` and still write the record.
+
+H2 [race-state] `waitForFinish` returns the previous turn's error at once.
+- **Where:** `server/backend/runner-backend.mjs:3211`.
+- **Cause:** `reduceTurn` (`:926-936`) says that after a new prompt "the shown status keeps 'error' until that turn runs". `viewStatus` (`:1722`) therefore still reports "error" right after `send`.
+- **Scenario:** an agent ended in "error". The caller runs `vs send` with a new prompt, then `vs wait`, or the MCP wait tool (`server/mcp/tools.mjs:1109`; `cli/vs.mjs:2813` for the CLI). The new turn has not started yet, so the first poll sees "error" and returns `{status:"error", error:<old>}` immediately. Callers then report a failure the new turn never had.
+- **Contrast:** `server/backend/runner-hooks.mjs:40-56` already guards against this with a floor and a `sawRunning` check. The new code in `waitForFinish` has no such guard.
+- **Test gap:** the new test at `test/runner-backend.test.mjs:203` only covers an agent that is already in error. It does not cover send-then-wait on an errored agent.
+
+M1 [other] `playtestNoteCounts` (`server/return-digest.mjs:34`) now throws on a damaged inbox.
+- **Scenario:** with `portfolio=1`, `buildReturnDigest` rejects and the whole owner return digest returns an error, not only the playtest counts.
+- **Unchecked:** whether anything else is stricter than it was. `first-buddy-scan.mjs:70` is already wrapped in a try, and `usage-weekly.mjs:116` is only reached when `cards` is null.
+- **Fix direction:** wrap in a try that falls back to empty counts plus a visible warning.
+
+L1 [other] `backupDamagedJsonFile` names backups by content hash, so the count is bounded only if the damaged content stays the same. A file that keeps changing while damaged gets a new `.corrupt-<hash>` copy on every read. Nothing prunes them.
+
+L2 [other] `readJsonFileStrict` runs the BOM rewrite on read (`rewriteBom` defaults to true), so the schedules reader can write the file during a read. This is not new behaviour, since the old inbox reader did the same.
+
+L3 [other] The shared `readJsonFileWithBom` now tests for `ENOENT` instead of `existsSync`. An `ENOTDIR` or `EACCES` path that used to read as "missing" is now an error. This is minor, and the settings-home tests pass.
+
+L4 [other] The `isValidSchedulesDoc` shape check treats `{version:1}` with no `schedules` array, or a bare array, as damaged. A valid older format would be refused loudly instead of read as empty. That is fail-safe and acceptable.
+
+**Checked, no problem found**
+- **Schedules callers:** `serve.mjs:740` wraps the seed call in a try and then calls `start()` regardless. `start()` catches `recover()`. Timer ticks and `fire` are all caught. `lead-handoff.mjs:4296` is caught too. One damaged `schedules.json` cannot stop startup or other loops.
+- **API inbox handlers:** these map the `status: 500` error to HTTP 500 in all four handlers.
+- **Inbox reads in the other callers I opened:** `vibesquad-api.mjs:1442` and the other handler reads are request-scoped. I did not open `inbox-move.mjs:305` and `:411` or the `inbox.mjs` internals at `:528`, `:796`, `:1119` and `:1251`.
+- **Atomic write:** schedules save uses a tmp file plus rename. Inbox uses `updateJsonFile` and `updateJsonFileSync`, and I did not inspect their lock or atomicity.
+- **One-shot schedules:** a failed `maxRuns` schedule becomes "failed" with `nextRunAt` null, and `lastError` is cleared on success. `update()` reactivates a "failed" schedule when the limits are extended. `recover()` only touches active schedules. A manual run-once does not change status.
+- **UI:** no UI file in `src` or `cli` references the schedule status strings, so nothing displays "failed" specially.
+- **Tests and typecheck:** `npm run typecheck` is clean.
+  - Per-file counts, all with 0 failures: schedules 31, inbox-damaged 5, inbox-atomic 2, inbox-move 15, runner-backend 33, parity-agent-ops 8, settings-home 29.
+  - A combined run of 11 files (adding inbox-triage-archive, inbox-send, inbox-1206c-lows and vs-mcp) showed `# tests 192, pass 192, fail 0` in its tail. I did not break that run down per file.
+
+**Not checked**
+- Whether the new tests fail without the fix. I did not revert any code.
+- The other `readInboxCards` callers in `scripts/`, `inbox-move.mjs`, `runner-api.mjs:553` and the tester paths in `vibesquad-api.mjs`, beyond the grep.
+- Live behaviour, browser tests, the full suite.
+
+FAIL 2/1/4 f0f0570c983d9cf8e892e334e94e18bc20dc90ee..f2ca0fc73da7fe24d2f7da3771e1de8b77bb5489
