@@ -9,6 +9,10 @@ const MAX_IMPORT_BYTES = 256 * 1024;
 const MAX_LINE_CHARS = 512 * 1024;
 // Per-line match/scan cap to bound crafted lines with thousands of repeated tokens.
 export const MAX_LINE_MATCHES = 2048;
+// Per-candidate and total per-line candidate character budgets to bound long delimiter-free tokens.
+export const MAX_CANDIDATE_CHARS = 4096;
+export const MAX_LINE_CANDIDATE_CHARS = 65536;
+const MAX_PLUS_PERCENT_WS = 4096;
 const MAX_STDOUT_BUF = 2 * 1024 * 1024;
 // Separate total-output byte budget for streaming searches (keeps busy-folder scans bounded).
 const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
@@ -1099,10 +1103,16 @@ function extractPathCandidates(lineText, base, {
   caseInsensitive = false,
   deadline = Infinity,
   maxLineMatches = MAX_LINE_MATCHES,
+  maxCandidateChars = MAX_CANDIDATE_CHARS,
+  maxLineCandidateChars = MAX_LINE_CANDIDATE_CHARS,
   onIncomplete = null,
 } = {}) {
   const out = [];
   if (!base) return out;
+  if (Date.now() >= deadline) {
+    onIncomplete?.("timeout");
+    return out;
+  }
   const haystack = caseInsensitive ? toAsciiLower(lineText) : lineText;
   const needle = caseInsensitive ? toAsciiLower(base) : base;
   const checksumPrefix = /^\s*[0-9a-f]{32,128}[ \t]+/i.exec(lineText);
@@ -1115,6 +1125,7 @@ function extractPathCandidates(lineText, base, {
   let lastScanEnd = -1;
   let lastScanQuote = null;
   let matchesSeen = 0;
+  let candidateChars = 0;
 
   while (pos <= haystack.length - needle.length) {
     const idx = haystack.indexOf(needle, pos);
@@ -1135,6 +1146,10 @@ function extractPathCandidates(lineText, base, {
 
     // Advance rolling backward-delimiter state monotonically up to idx.
     while (scannedTo < idx) {
+      if ((scannedTo & 4095) === 0 && Date.now() >= deadline) {
+        onIncomplete?.("timeout");
+        return out;
+      }
       const ch = lineText[scannedTo];
       if (isQuote(ch)) {
         lastQuote[ch] = scannedTo;
@@ -1164,6 +1179,11 @@ function extractPathCandidates(lineText, base, {
     }
 
     const start = quote && lastQuote[quote] >= 0 ? lastQuote[quote] + 1 : lastDelim + 1;
+    const rawLen = endIdx - start;
+    if (rawLen > maxCandidateChars) {
+      onIncomplete?.("line-too-complex");
+      continue;
+    }
 
     let token = lineText.slice(start, endIdx).trim();
     if (token.startsWith("url(")) token = token.slice(4).trim();
@@ -1173,7 +1193,13 @@ function extractPathCandidates(lineText, base, {
     if (token.startsWith("*") && checksumEnd === start) {
       token = token.slice(1);
     }
-    if (token) out.push(token);
+    if (!token) continue;
+    candidateChars += token.length;
+    if (candidateChars > maxLineCandidateChars) {
+      onIncomplete?.("line-too-complex");
+      break;
+    }
+    out.push(token);
   }
   return out;
 }
@@ -1231,6 +1257,8 @@ function classifyMatchKind(matchFile, lineText, resolvedType) {
   return "path";
 }
 
+// Decodes a candidate path for string-only comparison (never opened on disk).
+// Encoded slashes/backslashes remain rejected; %2e/%2e%2e decode to "."/".." so posix.normalize resolves them like a browser.
 function safeDecodePathToken(token) {
   if (/%2f|%5c/i.test(token)) return null;
   const segs = token.split("/");
@@ -1239,7 +1267,6 @@ function safeDecodePathToken(token) {
     try {
       const dec = decodeURIComponent(seg);
       if (dec.includes("/") || dec.includes("\\")) return null;
-      if (dec !== seg && (dec === "." || dec === "..")) return null;
       out.push(dec);
     } catch {
       return null;
@@ -1254,15 +1281,24 @@ function verifyLineForTarget(matchFile, lineText, relPath, base, resPath, {
   caseInsensitive = false,
   deadline = Infinity,
   maxLineMatches = MAX_LINE_MATCHES,
+  maxCandidateChars = MAX_CANDIDATE_CHARS,
+  maxLineCandidateChars = MAX_LINE_CANDIDATE_CHARS,
   onIncomplete = null,
 } = {}) {
   const candidates = extractPathCandidates(lineText, base, {
     caseInsensitive,
     deadline,
     maxLineMatches,
+    maxCandidateChars,
+    maxLineCandidateChars,
     onIncomplete,
   });
-  for (const cand of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    if ((i & 15) === 0 && Date.now() >= deadline) {
+      onIncomplete?.("timeout");
+      return null;
+    }
+    const cand = candidates[i];
     if (!decodeToken) {
       const resolvedType = candidateMatchesTarget(cand, matchFile, relPath, resPath);
       if (resolvedType) return classifyMatchKind(matchFile, lineText, resolvedType);
@@ -1362,6 +1398,7 @@ function createLineScanState() {
     closeByOpen: new Map(),
     noQuoteAfter: {},
     nextCharByOpen: new Map(),
+    plusOrPercentByClose: new Map(),
     lastUnquotedEnd: -1,
     unquotedNextSlash: -1,
     unquotedNextPercent: -1,
@@ -1397,7 +1434,10 @@ const GUARD_CHECK_AFTER_RE = /^\s*(?:(?:not\s+)?in\b|===?|!==?)/;
 
 function findClosingQuote(lineText, open, startIdx, scanState, { deadline = Infinity, onIncomplete = null } = {}) {
   const cached = scanState?.closeByOpen.get(open.index);
-  if (cached !== undefined) return cached;
+  if (cached && startIdx >= cached.start) {
+    if (cached.close >= startIdx) return cached.close;
+    if (cached.close === -1 && startIdx <= cached.end) return -1;
+  }
   const noAfter = scanState?.noQuoteAfter[open.quote];
   if (noAfter !== undefined && startIdx >= noAfter) return -1;
 
@@ -1405,6 +1445,7 @@ function findClosingQuote(lineText, open, startIdx, scanState, { deadline = Infi
   let result = -1;
   let sawQuote = false;
   let hitNewline = false;
+  let end = lineText.length;
   for (let j = startIdx; j < lineText.length; j++) {
     if ((j & 4095) === 0 && Date.now() >= deadline) {
       onIncomplete?.("timeout");
@@ -1413,12 +1454,14 @@ function findClosingQuote(lineText, open, startIdx, scanState, { deadline = Infi
     const ch = lineText[j];
     if (ch === "\n" || ch === "\r") {
       hitNewline = true;
+      end = j;
       break;
     }
     if (ch === open.quote) sawQuote = true;
     if (openEscaped) {
       if (ch === open.quote && lineText[j - 1] === "\\") {
         result = j;
+        end = j;
         break;
       }
       continue;
@@ -1430,11 +1473,12 @@ function findClosingQuote(lineText, open, startIdx, scanState, { deadline = Infi
     }
     if (ch === open.quote) {
       result = j;
+      end = j;
       break;
     }
   }
   if (scanState) {
-    scanState.closeByOpen.set(open.index, result);
+    scanState.closeByOpen.set(open.index, { start: startIdx, close: result, end });
     if (result === -1 && !sawQuote && !hitNewline) {
       const prev = scanState.noQuoteAfter[open.quote];
       if (prev === undefined || startIdx < prev) scanState.noQuoteAfter[open.quote] = startIdx;
@@ -1443,10 +1487,35 @@ function findClosingQuote(lineText, open, startIdx, scanState, { deadline = Infi
   return result;
 }
 
-function isFollowedByPlusOrPercent(lineText, fromIdx) {
+function isFollowedByPlusOrPercent(lineText, fromIdx, scanState, { deadline = Infinity, onIncomplete = null } = {}) {
+  const cached = scanState?.plusOrPercentByClose.get(fromIdx);
+  if (cached !== undefined) return cached;
+  const limit = Math.min(lineText.length, fromIdx + MAX_PLUS_PERCENT_WS);
   let j = fromIdx;
-  while (j < lineText.length && /\s/.test(lineText[j])) j++;
-  return lineText[j] === "+" || lineText[j] === "%";
+  while (j < limit && /\s/.test(lineText[j])) {
+    if ((j & 4095) === 0 && Date.now() >= deadline) {
+      onIncomplete?.("timeout");
+      return false;
+    }
+    j++;
+  }
+  if (j === limit && j < lineText.length && /\s/.test(lineText[j])) {
+    onIncomplete?.("line-too-complex");
+    scanState?.plusOrPercentByClose.set(fromIdx, false);
+    return false;
+  }
+  const res = lineText[j] === "+" || lineText[j] === "%";
+  scanState?.plusOrPercentByClose.set(fromIdx, res);
+  return res;
+}
+
+function indexOfInRange(text, ch, fromIdx, endIdx) {
+  const code = ch.charCodeAt(0);
+  const limit = Math.min(text.length, endIdx);
+  for (let i = fromIdx; i < limit; i++) {
+    if (text.charCodeAt(i) === code) return i;
+  }
+  return -1;
 }
 
 function nextCharInRange(lineText, ch, fromIdx, endIdx, cache, key) {
@@ -1457,8 +1526,7 @@ function nextCharInRange(lineText, ch, fromIdx, endIdx, cache, key) {
   }
   let pos = entry[ch];
   if (pos === undefined || (pos !== -1 && pos < fromIdx)) {
-    const found = lineText.indexOf(ch, fromIdx);
-    pos = found >= 0 && found < endIdx ? found : -1;
+    pos = indexOfInRange(lineText, ch, fromIdx, endIdx);
     entry[ch] = pos;
   }
   return pos >= fromIdx && pos < endIdx ? pos : -1;
@@ -1524,27 +1592,24 @@ function isDynamicAfterSlash(lineText, idx, afterSlashIdx, targetBase, scanState
     let bracePos = -1;
     if (scanState) {
       if (scanState.unquotedNextSlash < afterSlashIdx) {
-        const f = lineText.indexOf("/", afterSlashIdx);
-        scanState.unquotedNextSlash = f >= 0 && f < endIdx ? f : endIdx;
+        const f = indexOfInRange(lineText, "/", afterSlashIdx, endIdx);
+        scanState.unquotedNextSlash = f >= 0 ? f : endIdx;
       }
       if (scanState.unquotedNextPercent < afterSlashIdx) {
-        const f = lineText.indexOf("%", afterSlashIdx);
-        scanState.unquotedNextPercent = f >= 0 && f < endIdx ? f : endIdx;
+        const f = indexOfInRange(lineText, "%", afterSlashIdx, endIdx);
+        scanState.unquotedNextPercent = f >= 0 ? f : endIdx;
       }
       if (scanState.unquotedNextBrace < afterSlashIdx) {
-        const f = lineText.indexOf("{", afterSlashIdx);
-        scanState.unquotedNextBrace = f >= 0 && f < endIdx ? f : endIdx;
+        const f = indexOfInRange(lineText, "{", afterSlashIdx, endIdx);
+        scanState.unquotedNextBrace = f >= 0 ? f : endIdx;
       }
       slashPos = scanState.unquotedNextSlash < endIdx ? scanState.unquotedNextSlash : -1;
       pctPos = scanState.unquotedNextPercent < endIdx ? scanState.unquotedNextPercent : -1;
       bracePos = scanState.unquotedNextBrace < endIdx ? scanState.unquotedNextBrace : -1;
     } else {
-      const fS = lineText.indexOf("/", afterSlashIdx);
-      const fP = lineText.indexOf("%", afterSlashIdx);
-      const fB = lineText.indexOf("{", afterSlashIdx);
-      slashPos = fS >= 0 && fS < endIdx ? fS : -1;
-      pctPos = fP >= 0 && fP < endIdx ? fP : -1;
-      bracePos = fB >= 0 && fB < endIdx ? fB : -1;
+      slashPos = indexOfInRange(lineText, "/", afterSlashIdx, endIdx);
+      pctPos = indexOfInRange(lineText, "%", afterSlashIdx, endIdx);
+      bracePos = indexOfInRange(lineText, "{", afterSlashIdx, endIdx);
     }
 
     if (slashPos >= 0) {
@@ -1573,7 +1638,7 @@ function isDynamicAfterSlash(lineText, idx, afterSlashIdx, targetBase, scanState
   }
 
   if (pctPos >= 0 || bracePos >= 0) return true;
-  if (isFollowedByPlusOrPercent(lineText, closeIdx + 1)) return true;
+  if (isFollowedByPlusOrPercent(lineText, closeIdx + 1, scanState, opts)) return true;
   if (targetBase && restLen < targetBase.length && targetBase.startsWith(lineText.slice(afterSlashIdx, closeIdx))) {
     return true;
   }
@@ -1800,15 +1865,25 @@ function getSearchableParentFolders(relPath, resRelPath, { onTruncated = null } 
   return out;
 }
 
+const USAGE_REASON_LABELS = {
+  "line-too-complex": "a line was too complex to check fully",
+  "deep-folder-subpaths": "folder nesting was too deep to check every relative path",
+};
+
+function formatUsageReason(reason) {
+  return USAGE_REASON_LABELS[reason] ?? reason;
+}
+
 function buildUsageNote(state, incompleteReasons, skipped = []) {
+  const formattedReasons = incompleteReasons.map(formatUsageReason);
   if (state === "used") {
-    if (incompleteReasons.length) {
-      return `Direct use found, but the scan did not finish completely (${incompleteReasons.join(", ")}); the reference list may be incomplete.`;
+    if (formattedReasons.length) {
+      return `Direct use found, but the scan did not finish completely (${formattedReasons.join(", ")}); the reference list may be incomplete.`;
     }
     return "Static scan of direct references and folder mentions (including top-level res:// and quoted folder paths).";
   }
   if (state === "incomplete") {
-    const detail = incompleteReasons.length ? ` (${incompleteReasons.join(", ")})` : "";
+    const detail = formattedReasons.length ? ` (${formattedReasons.join(", ")})` : "";
     return `Scan was truncated or did not finish completely${detail}; cannot confirm whether this asset is unused.`;
   }
   if (state === "maybe") {
@@ -2014,8 +2089,16 @@ export async function scanDarkroomUsage(cwd, rawPath, {
         markIncomplete("aborted");
         break;
       }
+      if (Date.now() >= deadline) {
+        markIncomplete("timeout");
+        break;
+      }
       const matches = await runSearch(targetUid);
       for (const m of matches) {
+        if (Date.now() >= deadline) {
+          markIncomplete("timeout");
+          break;
+        }
         if (hasBoundedLiteral(m.text, targetUid, { deadline, maxLineMatches, onIncomplete: markIncomplete })) {
           addMatch(m.file, m.line, "godot-uid", m.text, m.binary);
         }
@@ -2026,6 +2109,10 @@ export async function scanDarkroomUsage(cwd, rawPath, {
     if (relPath.includes("/") && !signal?.aborted) {
       const matches = await runSearch(resPath);
       for (const m of matches) {
+        if (Date.now() >= deadline) {
+          markIncomplete("timeout");
+          break;
+        }
         if (hasBoundedLiteral(m.text, resPath, { deadline, maxLineMatches, onIncomplete: markIncomplete })) {
           addMatch(m.file, m.line, "godot-res", m.text, m.binary);
         }
@@ -2039,6 +2126,10 @@ export async function scanDarkroomUsage(cwd, rawPath, {
     if (!signal?.aborted) {
       const matches = await runSearch(base);
       for (const m of matches) {
+        if (Date.now() >= deadline) {
+          markIncomplete("timeout");
+          break;
+        }
         if (isSkippedMatchFile(m.file, relPath)) continue;
         const kind = verifyLineForTarget(m.file, m.text, relPath, base, resPath, {
           tryDecode: true,
@@ -2058,6 +2149,10 @@ export async function scanDarkroomUsage(cwd, rawPath, {
     if (encodedBase !== base && !signal?.aborted) {
       const matches = await runSearch(encodedBase, { caseSensitive: false });
       for (const m of matches) {
+        if (Date.now() >= deadline) {
+          markIncomplete("timeout");
+          break;
+        }
         if (isSkippedMatchFile(m.file, relPath)) continue;
         const kind = verifyLineForTarget(m.file, m.text, relPath, encodedBase, resPath, {
           decodeToken: true,
@@ -2090,6 +2185,10 @@ export async function scanDarkroomUsage(cwd, rawPath, {
           markIncomplete("aborted");
           break;
         }
+        if (Date.now() >= deadline) {
+          markIncomplete("timeout");
+          break;
+        }
         const literal = isResPath
           ? `res://${folder}`
           : relativePrefix
@@ -2112,6 +2211,10 @@ export async function scanDarkroomUsage(cwd, rawPath, {
             }),
         });
         for (const m of matches) {
+          if (Date.now() >= deadline) {
+            markIncomplete("timeout");
+            break;
+          }
           const folderLabel = isResPath
             ? `res://${folder}`
             : relativePrefix

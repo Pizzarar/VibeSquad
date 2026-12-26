@@ -1717,6 +1717,8 @@ test("rn-d33b5c01b4cb M1: crafted 64K lines stay linear (<200ms) and mark line-t
     assert.equal(rBase.unused, false, engineMode.label);
     assert.equal(rBase.inGame, "unsure", engineMode.label);
     assert.ok(rBase.incompleteReasons.includes("line-too-complex"), `${engineMode.label}: ${JSON.stringify(rBase.incompleteReasons)}`);
+    assert.equal(rBase.note.includes("line-too-complex"), false, `${engineMode.label}: ${rBase.note}`);
+    assert.match(rBase.note, /line was too complex/i, `${engineMode.label}: ${rBase.note}`);
 
     // 2. Repeated folder/subfolder tokens (> MAX_LINE_MATCHES) in a 64K+ line hitting lineMentionsFolder/isDynamicAfterSlash
     const cwdFolder = mkdtempSync(join(temp, `r5-m1-dir-${engineMode.label}-`));
@@ -1775,6 +1777,41 @@ test("rn-d33b5c01b4cb M1: crafted 64K lines stay linear (<200ms) and mark line-t
   assert.equal(benchRes.state, "incomplete");
   assert.equal(benchRes.unused, false);
   assert.ok(benchRes.incompleteReasons.includes("line-too-complex"));
+  assert.equal(benchRes.note.includes("line-too-complex"), false);
+});
+
+test("Hub837 M1/L4: long delimiter-free prefix before repeated matches stays fast (<200ms) and marks line-too-complex", async () => {
+  const cwd = mkdtempSync(join(temp, "hub837-m1-longtok-"));
+  put(join(cwd, "art", "hero.png"));
+  const longTokenLine = "A".repeat(46_000) + "hero.png?".repeat(2_000);
+  put(join(cwd, "src", "longtok.txt"), `${longTokenLine}\n`);
+
+  const start = performance.now();
+  const res = await scanDarkroomUsage(cwd, "art/hero.png");
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 200, `long delimiter-free 64K scan must complete under 200ms, took ${elapsed.toFixed(1)}ms`);
+  assert.equal(res.ok, true);
+  assert.equal(res.state, "incomplete");
+  assert.equal(res.unused, false);
+  assert.equal(res.inGame, "unsure");
+  assert.ok(res.incompleteReasons.includes("line-too-complex"), JSON.stringify(res.incompleteReasons));
+  assert.equal(res.note.includes("line-too-complex"), false, res.note);
+  assert.match(res.note, /line was too complex/i, res.note);
+
+  const cwd400k = mkdtempSync(join(temp, "hub837-m1-400k-"));
+  put(join(cwd400k, "art", "hero.png"));
+  const line400k = "A".repeat(400_000) + "hero.png?".repeat(500);
+  put(join(cwd400k, "src", "huge.txt"), `${line400k}\n`);
+
+  const start400 = performance.now();
+  const res400 = await scanDarkroomUsage(cwd400k, "art/hero.png");
+  const elapsed400 = performance.now() - start400;
+  assert.ok(elapsed400 < 200, `400K delimiter-free scan must complete under 200ms, took ${elapsed400.toFixed(1)}ms`);
+  assert.equal(res400.ok, true);
+  assert.equal(res400.state, "incomplete");
+  assert.equal(res400.unused, false);
+  assert.ok(res400.incompleteReasons.includes("line-too-complex"), JSON.stringify(res400.incompleteReasons));
+  assert.equal(res400.note.includes("line-too-complex"), false, res400.note);
 });
 
 test("rn-d33b5c01b4cb L1: deep folders exceeding MAX_REL_SUBPATHS mark deep-folder-subpaths instead of unused", async () => {
@@ -1793,6 +1830,8 @@ test("rn-d33b5c01b4cb L1: deep folders exceeding MAX_REL_SUBPATHS mark deep-fold
     assert.equal(rDeep.inGame, "unsure", engineMode.label);
     assert.equal(rDeep.incomplete, true, engineMode.label);
     assert.ok(rDeep.incompleteReasons.includes("deep-folder-subpaths"), `${engineMode.label}: ${JSON.stringify(rDeep.incompleteReasons)}`);
+    assert.equal(rDeep.note.includes("deep-folder-subpaths"), false, `${engineMode.label}: ${rDeep.note}`);
+    assert.match(rDeep.note, /folder nesting was too deep/i, `${engineMode.label}: ${rDeep.note}`);
 
     // 5 directory segments => 10 relative subpath pairs <= MAX_REL_SUBPATHS (12)
     const cwdOk = mkdtempSync(join(temp, `r5-l1-ok-${engineMode.label}-`));
@@ -1830,6 +1869,7 @@ test("rn-d33b5c01b4cb L2: lowercase/mixed-case percent-encoding and percent-enco
     assert.deepEqual(
       res.usedBy.map((u) => [u.file, u.line, u.matchKind]),
       [
+        ["bad-traversal.html", 1, "html-attr"],
         ["lower.html", 1, "html-attr"],
         ["mixed.html", 1, "html-attr"],
       ],
@@ -1846,7 +1886,24 @@ test("rn-d33b5c01b4cb L2: lowercase/mixed-case percent-encoding and percent-enco
     const rFolder = await scanDarkroomUsage(cwdFolder, "my art/hero.png", { rg: engineMode.rg });
     assert.equal(rFolder.ok, true);
     assert.equal(rFolder.state, "used", `${engineMode.label}: ${JSON.stringify(rFolder)}`);
-    assert.deepEqual(rFolder.usedBy.map((u) => u.file), ["index.html"], engineMode.label);
+    assert.equal(rFolder.unused, false, engineMode.label);
+    assert.deepEqual(rFolder.usedBy.map((u) => u.file), ["index.html", "traversal.html"], engineMode.label);
+
+    // 2b. Hub837 M2: leading percent-encoded dot segment (%2e/...) resolves like a browser
+    const cwdDot = mkdtempSync(join(temp, `hub837-m2-dot-${engineMode.label}-`));
+    put(join(cwdDot, "art", "héro.png"));
+    put(join(cwdDot, "dot.html"), '<img src="%2e/art/h%C3%A9ro.png" />\n');
+    const rDot = await scanDarkroomUsage(cwdDot, "art/héro.png", { rg: engineMode.rg });
+    assert.equal(rDot.ok, true);
+    assert.equal(rDot.state, "used", `${engineMode.label}: ${JSON.stringify(rDot)}`);
+    assert.equal(rDot.inGame, "yes", engineMode.label);
+    assert.equal(rDot.unused, false, engineMode.label);
+    assert.equal(rDot.incomplete, false, engineMode.label);
+    assert.deepEqual(
+      rDot.usedBy.map((u) => [u.file, u.line, u.matchKind]),
+      [["dot.html", 1, "html-attr"]],
+      engineMode.label,
+    );
 
     // 3. Wrong-case decoded basename must NOT be reported as a direct match (usedBy empty).
     // (Note: the folder pass may still conservatively flag `maybe` because `%c` resembles a format specifier.)
