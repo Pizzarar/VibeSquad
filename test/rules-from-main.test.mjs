@@ -1,23 +1,29 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, it } from "node:test";
+import { performance } from "node:perf_hooks";
+import { after, beforeEach, describe, it } from "node:test";
 
-import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { RunnerBackend, _profilesCacheStatsForTest, _resetProfilesCacheForTest } from "../server/backend/runner-backend.mjs";
+import { _resetGitSpawn } from "../server/git-spawn.mjs";
 import {
+  GAME_BALANCE_RULE,
   MAX_PROJECT_RULES_CHARS,
   _resetRemoteRuleCache,
+  createPlugin,
+  injectedPrefix,
   projectRulesBlock,
   readProjectRuleWithRemote,
+  readProjectRuleWithRemoteAsync,
   remoteRuleStats,
   rolePack,
 } from "../server/hooks/agent-duties.ts";
 
 function git(cwd, ...args) {
-  return execFileSync("git", args, {
+  return execFileSync("/usr/bin/git", args, {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -103,12 +109,16 @@ function makeRepoFixture({ initialFiles = {}, remoteUpdates = {}, remoteDeletes 
   };
 }
 
-describe("readProjectRuleWithRemote / rules-from-main", () => {
+describe("readProjectRuleWithRemoteAsync / rules-from-main", () => {
   beforeEach(() => {
     _resetRemoteRuleCache();
   });
 
-  it("reads remote AGENTS.md and docs/LEAD_RULES.md in a clean main checkout behind origin/HEAD, with replacement note", () => {
+  after(() => {
+    _resetGitSpawn();
+  });
+
+  it("reads remote AGENTS.md and docs/LEAD_RULES.md in a clean main checkout behind origin/HEAD, with replacement note", async () => {
     const f = makeRepoFixture({
       initialFiles: {
         "AGENTS.md": "OLD_AGENTS_RULE\n",
@@ -123,26 +133,26 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       const expectedAgents = git(f.main, "show", "origin/main:AGENTS.md");
       const expectedLead = git(f.main, "show", "origin/main:docs/LEAD_RULES.md");
 
-      const aRes = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      const aRes = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
       assert.equal(aRes.source, "remote");
       assert.equal(aRes.ref, "origin/main");
       assert.equal(aRes.differsFromLocal, true);
       assert.equal(aRes.content, expectedAgents);
 
-      const lRes = readProjectRuleWithRemote(f.main, "docs/LEAD_RULES.md");
+      const lRes = await readProjectRuleWithRemoteAsync(f.main, "docs/LEAD_RULES.md");
       assert.equal(lRes.source, "remote");
       assert.equal(lRes.ref, "origin/main");
       assert.equal(lRes.differsFromLocal, true);
       assert.equal(lRes.content, expectedLead);
 
-      const leadText = rolePack("lead", f.main);
+      const leadText = rolePack("lead", f.main, false, false, false, lRes);
       assert.ok(leadText.includes("NEW_LEAD_RULE"));
       assert.ok(!leadText.includes("OLD_LEAD_RULE"));
       assert.ok(leadText.includes("This is the current version from origin/main and replaces the older copy in the folder."));
 
       // All providers affected by stale local AGENTS.md get the remote copy + replacement sentence.
       for (const prov of ["grok", "codex", "opencode", "antigravity-cli", "claude"]) {
-        const block = projectRulesBlock(f.main, prov);
+        const block = projectRulesBlock(f.main, prov, aRes);
         assert.ok(block.includes("NEW_AGENTS_RULE"), prov);
         assert.ok(!block.includes("OLD_AGENTS_RULE"), prov);
         assert.ok(block.includes("This is the current version from origin/main and replaces the older copy in the folder."), prov);
@@ -152,7 +162,7 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("handles claude bare @AGENTS.md shim vs real CLAUDE.md on a stale main checkout", () => {
+  it("handles claude bare @AGENTS.md shim vs real CLAUDE.md on a stale main checkout", async () => {
     const f = makeRepoFixture({
       initialFiles: {
         "AGENTS.md": "OLD_AGENTS\n",
@@ -163,19 +173,20 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       },
     });
     try {
-      const shimBlock = projectRulesBlock(f.main, "claude");
+      const aRes = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      const shimBlock = projectRulesBlock(f.main, "claude", aRes);
       assert.ok(shimBlock.includes("NEW_AGENTS"));
       assert.ok(shimBlock.includes("This is the current version from origin/main and replaces the older copy in the folder."));
 
       // Real CLAUDE.md (not a bare @AGENTS.md shim): keep existing behavior (claude loads CLAUDE.md natively).
       writeFileSync(join(f.main, "CLAUDE.md"), "# Real CLAUDE rules\n", "utf8");
-      assert.equal(projectRulesBlock(f.main, "claude"), "");
+      assert.equal(projectRulesBlock(f.main, "claude", aRes), "");
     } finally {
       f.cleanup();
     }
   });
 
-  it("handles remote-only files without replacement note, and remote-deleted files yield no rules", () => {
+  it("handles remote-only files without replacement note, and remote-deleted files yield no rules", async () => {
     const f = makeRepoFixture({
       initialFiles: {
         "docs/LEAD_RULES.md": "DELETED_LEAD_RULE\n",
@@ -186,7 +197,7 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       remoteDeletes: ["docs/LEAD_RULES.md"],
     });
     try {
-      const aRes = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      const aRes = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
       assert.equal(aRes.source, "remote");
       assert.equal(aRes.exists, true);
       assert.equal(aRes.localExists, false);
@@ -195,17 +206,17 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
 
       // Both non-native (grok) and native (codex) receive remote-only AGENTS.md with NO replacement sentence.
       for (const prov of ["grok", "codex", "opencode", "antigravity-cli", "claude"]) {
-        const block = projectRulesBlock(f.main, prov);
+        const block = projectRulesBlock(f.main, prov, aRes);
         assert.ok(block.includes("REMOTE_ONLY_AGENTS"), prov);
         assert.ok(!block.includes("replaces the older copy"), prov);
       }
 
-      const lRes = readProjectRuleWithRemote(f.main, "docs/LEAD_RULES.md");
+      const lRes = await readProjectRuleWithRemoteAsync(f.main, "docs/LEAD_RULES.md");
       assert.equal(lRes.source, "remote");
       assert.equal(lRes.exists, false);
       assert.equal(lRes.localExists, true);
       assert.equal(lRes.differsFromLocal, true);
-      const leadText = rolePack("lead", f.main);
+      const leadText = rolePack("lead", f.main, false, false, false, lRes);
       assert.ok(!leadText.includes("DELETED_LEAD_RULE"));
       assert.ok(!leadText.includes("## Project lead rules"));
     } finally {
@@ -213,21 +224,22 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("returns no rules when remote deletes AGENTS.md", () => {
+  it("returns no rules when remote deletes AGENTS.md", async () => {
     const f = makeRepoFixture({
       initialFiles: { "AGENTS.md": "STALE_DELETED_AGENTS\n" },
       remoteDeletes: ["AGENTS.md"],
     });
     try {
-      assert.equal(projectRulesBlock(f.main, "grok"), "");
-      assert.equal(projectRulesBlock(f.main, "claude"), "");
-      assert.equal(projectRulesBlock(f.main, "codex"), "");
+      const aRes = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(projectRulesBlock(f.main, "grok", aRes), "");
+      assert.equal(projectRulesBlock(f.main, "claude", aRes), "");
+      assert.equal(projectRulesBlock(f.main, "codex", aRes), "");
     } finally {
       f.cleanup();
     }
   });
 
-  it("does not add replacement note when remote and local copies are identical, and skips injection for native providers", () => {
+  it("does not add replacement note when remote and local copies are identical, and skips injection for native providers", async () => {
     const f = makeRepoFixture({
       initialFiles: {
         "AGENTS.md": "SAME_AGENTS\n",
@@ -238,19 +250,20 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       },
     });
     try {
-      const aRes = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      const aRes = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
       assert.equal(aRes.source, "remote");
       assert.equal(aRes.differsFromLocal, false);
 
-      const grokBlock = projectRulesBlock(f.main, "grok");
+      const grokBlock = projectRulesBlock(f.main, "grok", aRes);
       assert.ok(grokBlock.includes("SAME_AGENTS"));
       assert.ok(!grokBlock.includes("replaces the older copy"));
 
-      assert.equal(projectRulesBlock(f.main, "codex"), "");
-      assert.equal(projectRulesBlock(f.main, "opencode"), "");
-      assert.equal(projectRulesBlock(f.main, "antigravity-cli"), "");
+      assert.equal(projectRulesBlock(f.main, "codex", aRes), "");
+      assert.equal(projectRulesBlock(f.main, "opencode", aRes), "");
+      assert.equal(projectRulesBlock(f.main, "antigravity-cli", aRes), "");
 
-      const leadText = rolePack("lead", f.main);
+      const lRes = await readProjectRuleWithRemoteAsync(f.main, "docs/LEAD_RULES.md");
+      const leadText = rolePack("lead", f.main, false, false, false, lRes);
       assert.ok(leadText.includes("SAME_LEAD"));
       assert.ok(!leadText.includes("replaces the older copy"));
     } finally {
@@ -258,7 +271,7 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("decides each file independently and uses remote when local commits only changed other files", () => {
+  it("decides each file independently and uses remote when local commits only changed other files", async () => {
     const f = makeRepoFixture({
       initialFiles: {
         "AGENTS.md": "OLD_AGENTS\n",
@@ -272,13 +285,13 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     try {
       // Local commit touches unrelated file -> both still come from remote.
       commitFile(f.main, "other.txt", "local change\n", "local unrelated commit");
-      assert.equal(readProjectRuleWithRemote(f.main, "AGENTS.md").source, "remote");
-      assert.equal(readProjectRuleWithRemote(f.main, "docs/LEAD_RULES.md").source, "remote");
+      assert.equal((await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md")).source, "remote");
+      assert.equal((await readProjectRuleWithRemoteAsync(f.main, "docs/LEAD_RULES.md")).source, "remote");
 
       // Now edit AGENTS.md locally (unstaged): AGENTS.md stays local, LEAD_RULES.md still remote!
       writeFileSync(join(f.main, "AGENTS.md"), "LOCAL_DIRTY_AGENTS\n", "utf8");
-      const aRes = readProjectRuleWithRemote(f.main, "AGENTS.md");
-      const lRes = readProjectRuleWithRemote(f.main, "docs/LEAD_RULES.md");
+      const aRes = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      const lRes = await readProjectRuleWithRemoteAsync(f.main, "docs/LEAD_RULES.md");
       assert.equal(aRes.source, "local");
       assert.equal(aRes.content, "LOCAL_DIRTY_AGENTS\n");
       assert.equal(lRes.source, "remote");
@@ -288,7 +301,7 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("keeps local version for staged, untracked, ignored-untracked, uncommitted delete, and local-only commits", () => {
+  it("keeps local version for staged, untracked, ignored-untracked, uncommitted delete, and local-only commits", async () => {
     const f = makeRepoFixture({
       initialFiles: {
         "AGENTS.md": "BASE_AGENTS\n",
@@ -303,27 +316,28 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       // Untracked-and-ignored local docs/LEAD_RULES.md -> local
       mkdirSync(join(f.main, "docs"), { recursive: true });
       writeFileSync(join(f.main, "docs/LEAD_RULES.md"), "IGNORED_LOCAL_LEAD\n", "utf8");
-      const ignored = readProjectRuleWithRemote(f.main, "docs/LEAD_RULES.md");
+      const ignored = await readProjectRuleWithRemoteAsync(f.main, "docs/LEAD_RULES.md");
       assert.equal(ignored.source, "local");
       assert.equal(ignored.content, "IGNORED_LOCAL_LEAD\n");
 
       // Staged modification of AGENTS.md -> local
       writeFileSync(join(f.main, "AGENTS.md"), "STAGED_AGENTS\n", "utf8");
       git(f.main, "add", "AGENTS.md");
-      assert.equal(readProjectRuleWithRemote(f.main, "AGENTS.md").source, "local");
-      assert.equal(readProjectRuleWithRemote(f.main, "AGENTS.md").content, "STAGED_AGENTS\n");
+      const staged = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(staged.source, "local");
+      assert.equal(staged.content, "STAGED_AGENTS\n");
 
       // Uncommitted deletion of AGENTS.md -> local (missing)
       git(f.main, "reset", "-q", "HEAD", "--", "AGENTS.md");
       unlinkSync(join(f.main, "AGENTS.md"));
-      const deleted = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      const deleted = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
       assert.equal(deleted.source, "local");
       assert.equal(deleted.exists, false);
 
       // Restore and make a local-only commit touching AGENTS.md -> local
       git(f.main, "checkout", "-q", "--", "AGENTS.md");
       commitFile(f.main, "AGENTS.md", "LOCAL_COMMIT_AGENTS\n", "local AGENTS change");
-      const localCommit = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      const localCommit = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
       assert.equal(localCommit.source, "local");
       assert.equal(localCommit.content, "LOCAL_COMMIT_AGENTS\n");
     } finally {
@@ -331,13 +345,13 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("keeps local version for plain untracked file even when remote added it", () => {
+  it("keeps local version for plain untracked file even when remote added it", async () => {
     const f = makeRepoFixture({
       remoteUpdates: { "AGENTS.md": "REMOTE_NEW_AGENTS\n" },
     });
     try {
       writeFileSync(join(f.main, "AGENTS.md"), "UNTRACKED_LOCAL_AGENTS\n", "utf8");
-      const res = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      const res = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
       assert.equal(res.source, "local");
       assert.equal(res.content, "UNTRACKED_LOCAL_AGENTS\n");
     } finally {
@@ -345,7 +359,7 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("uses local version with zero git calls in linked worktrees", () => {
+  it("uses local version with zero git calls in linked worktrees", async () => {
     const f = makeRepoFixture({
       initialFiles: {
         "AGENTS.md": "WT_BASE_AGENTS\n",
@@ -360,8 +374,8 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     try {
       git(f.main, "worktree", "add", "-q", "-b", "feature-wt", wt, "HEAD");
       _resetRemoteRuleCache();
-      const aRes = readProjectRuleWithRemote(wt, "AGENTS.md");
-      const lRes = readProjectRuleWithRemote(wt, "docs/LEAD_RULES.md");
+      const aRes = await readProjectRuleWithRemoteAsync(wt, "AGENTS.md");
+      const lRes = await readProjectRuleWithRemoteAsync(wt, "docs/LEAD_RULES.md");
       assert.equal(aRes.source, "local");
       assert.equal(aRes.content, "WT_BASE_AGENTS\n");
       assert.equal(lRes.source, "local");
@@ -372,7 +386,7 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("falls back to local with zero git calls for non-default branch, detached HEAD, no git repo, missing origin/HEAD, and up-to-date checkout", () => {
+  it("falls back to local with zero git calls for non-default branch, detached HEAD, no git repo, missing origin/HEAD, and up-to-date checkout", async () => {
     const f = makeRepoFixture({
       initialFiles: { "AGENTS.md": "LOCAL_AGENTS\n" },
       remoteUpdates: { "AGENTS.md": "REMOTE_AGENTS\n" },
@@ -383,34 +397,35 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
 
       // Non-git folder
       _resetRemoteRuleCache();
-      assert.equal(readProjectRuleWithRemote(nonGit, "AGENTS.md").content, "NONGIT_AGENTS\n");
+      assert.equal((await readProjectRuleWithRemoteAsync(nonGit, "AGENTS.md")).content, "NONGIT_AGENTS\n");
       assert.equal(remoteRuleStats.gitCalls, 0);
 
       // Non-default branch
       git(f.main, "checkout", "-q", "-b", "other-branch");
       _resetRemoteRuleCache();
-      assert.equal(readProjectRuleWithRemote(f.main, "AGENTS.md").content, "LOCAL_AGENTS\n");
+      assert.equal((await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md")).content, "LOCAL_AGENTS\n");
       assert.equal(remoteRuleStats.gitCalls, 0);
 
       // Detached HEAD
       git(f.main, "checkout", "-q", "--detach", "main");
       _resetRemoteRuleCache();
-      assert.equal(readProjectRuleWithRemote(f.main, "AGENTS.md").content, "LOCAL_AGENTS\n");
+      assert.equal((await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md")).content, "LOCAL_AGENTS\n");
       assert.equal(remoteRuleStats.gitCalls, 0);
 
       // Missing origin/HEAD
       git(f.main, "checkout", "-q", "main");
       git(f.main, "remote", "set-head", "origin", "-d");
       _resetRemoteRuleCache();
-      assert.equal(readProjectRuleWithRemote(f.main, "AGENTS.md").content, "LOCAL_AGENTS\n");
+      assert.equal((await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md")).content, "LOCAL_AGENTS\n");
       assert.equal(remoteRuleStats.gitCalls, 0);
 
       // Restore origin/HEAD and fast-forward to up-to-date
       git(f.main, "remote", "set-head", "origin", "main");
       git(f.main, "merge", "-q", "--ff-only", "origin/main");
       _resetRemoteRuleCache();
-      assert.equal(readProjectRuleWithRemote(f.main, "AGENTS.md").content, "REMOTE_AGENTS\n");
-      assert.equal(readProjectRuleWithRemote(f.main, "AGENTS.md").source, "local");
+      const upToDate = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(upToDate.content, "REMOTE_AGENTS\n");
+      assert.equal(upToDate.source, "local");
       assert.equal(remoteRuleStats.gitCalls, 0);
     } finally {
       f.cleanup();
@@ -418,7 +433,7 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("refuses remote symlinks (120000) and never injects symlink target text", () => {
+  it("L1: remote symlink (120000) or non-regular entry falls back to local file and never injects symlink target text", async () => {
     const f = makeRepoFixture({
       initialFiles: {
         "AGENTS.md": "OLD_SAFE_AGENTS\n",
@@ -430,24 +445,167 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       },
     });
     try {
-      const aRes = readProjectRuleWithRemote(f.main, "AGENTS.md");
-      assert.equal(aRes.source, "remote");
-      assert.equal(aRes.unsafeSymlink, true);
-      assert.equal(aRes.content, null);
-      assert.equal(projectRulesBlock(f.main, "grok"), "");
-      assert.equal(projectRulesBlock(f.main, "codex"), "");
+      const aRes = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(aRes.source, "local");
+      assert.equal(aRes.unsafeSymlink, false);
+      assert.equal(aRes.content, "OLD_SAFE_AGENTS\n");
+      // Non-native provider gets the safe local copy, never the remote symlink target.
+      const grokBlock = projectRulesBlock(f.main, "grok", aRes);
+      assert.ok(grokBlock.includes("OLD_SAFE_AGENTS"));
+      assert.ok(!grokBlock.includes("SHOULD_NOT_LOAD"));
+      // Native provider loads local natively (no injection).
+      assert.equal(projectRulesBlock(f.main, "codex", aRes), "");
 
-      const lRes = readProjectRuleWithRemote(f.main, "docs/LEAD_RULES.md");
-      assert.equal(lRes.source, "remote");
-      assert.equal(lRes.unsafeSymlink, true);
+      // No local docs/LEAD_RULES.md -> falls back to missing local (no symlink leak).
+      const lRes = await readProjectRuleWithRemoteAsync(f.main, "docs/LEAD_RULES.md");
+      assert.equal(lRes.source, "local");
+      assert.equal(lRes.exists, false);
       assert.equal(lRes.content, null);
-      assert.ok(!rolePack("lead", f.main).includes("secret.txt"));
+      assert.ok(!rolePack("lead", f.main, false, false, false, lRes).includes("secret.txt"));
+
+      // Remote turns docs/LEAD_RULES.md into a directory (tree, non-blob) -> falls back to local file.
+      const f2 = makeRepoFixture({
+        initialFiles: { "docs/LEAD_RULES.md": "LOCAL_SAFE_LEAD\n" },
+      });
+      try {
+        git(f2.base, "clone", "-q", f2.bare, f2.pusher);
+        git(f2.pusher, "rm", "-q", "docs/LEAD_RULES.md");
+        mkdirSync(join(f2.pusher, "docs/LEAD_RULES.md"), { recursive: true });
+        writeFileSync(join(f2.pusher, "docs/LEAD_RULES.md/sub.md"), "SUB_FILE\n", "utf8");
+        git(f2.pusher, "add", "docs/LEAD_RULES.md/sub.md");
+        git(f2.pusher, "commit", "-q", "-m", "turn into dir");
+        git(f2.pusher, "push", "-q", "origin", "main");
+        git(f2.main, "fetch", "-q", "origin");
+
+        const treeRes = await readProjectRuleWithRemoteAsync(f2.main, "docs/LEAD_RULES.md");
+        assert.equal(treeRes.source, "local");
+        assert.equal(treeRes.content, "LOCAL_SAFE_LEAD\n");
+        assert.ok(rolePack("lead", f2.main, false, false, false, treeRes).includes("LOCAL_SAFE_LEAD"));
+      } finally {
+        f2.cleanup();
+      }
     } finally {
       f.cleanup();
     }
   });
 
-  it("caps oversized remote AGENTS.md and neutralizes prompt markers", () => {
+  it("L2: keeps local file when hidden by --assume-unchanged or --skip-worktree", async () => {
+    const f = makeRepoFixture({
+      initialFiles: { "AGENTS.md": "LOCAL_BASE\n" },
+      remoteUpdates: { "AGENTS.md": "REMOTE_V2\n" },
+    });
+    try {
+      // assume-unchanged + local edit
+      git(f.main, "update-index", "--assume-unchanged", "AGENTS.md");
+      writeFileSync(join(f.main, "AGENTS.md"), "ASSUME_UNCHANGED_EDIT\n", "utf8");
+      const r1 = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(r1.source, "local");
+      assert.equal(r1.content, "ASSUME_UNCHANGED_EDIT\n");
+
+      // skip-worktree + local edit
+      git(f.main, "update-index", "--no-assume-unchanged", "--skip-worktree", "AGENTS.md");
+      writeFileSync(join(f.main, "AGENTS.md"), "SKIP_WORKTREE_EDIT\n", "utf8");
+      const r2 = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(r2.source, "local");
+      assert.equal(r2.content, "SKIP_WORKTREE_EDIT\n");
+
+      // Clear both flags and restore -> remote copy resumes!
+      git(f.main, "update-index", "--no-skip-worktree", "AGENTS.md");
+      git(f.main, "checkout", "-q", "--", "AGENTS.md");
+      const r3 = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(r3.source, "remote");
+      assert.equal(r3.content, "REMOTE_V2\n");
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("L2: finds tracked rule files that differ only in letter case instead of treating them as deleted", async () => {
+    const f = makeRepoFixture({
+      initialFiles: {
+        "agents.md": "OLD_LOWER_AGENTS\n",
+        "Docs/lead_rules.md": "OLD_MIXED_LEAD\n",
+      },
+      remoteUpdates: {
+        "agents.md": "NEW_LOWER_AGENTS\n",
+        "Docs/lead_rules.md": "NEW_MIXED_LEAD\n",
+      },
+    });
+    try {
+      const aRes = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(aRes.source, "remote");
+      assert.equal(aRes.exists, true);
+      assert.equal(aRes.content, "NEW_LOWER_AGENTS\n");
+      assert.equal(aRes.differsFromLocal, true);
+
+      const lRes = await readProjectRuleWithRemoteAsync(f.main, "docs/LEAD_RULES.md");
+      assert.equal(lRes.source, "remote");
+      assert.equal(lRes.exists, true);
+      assert.equal(lRes.content, "NEW_MIXED_LEAD\n");
+      assert.equal(lRes.differsFromLocal, true);
+
+      // Local edit on case-variant file keeps local (does not override with remote).
+      writeFileSync(join(f.main, "agents.md"), "DIRTY_LOWER_AGENTS\n", "utf8");
+      const dirtyRes = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(dirtyRes.source, "local");
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("L3: ignores inherited GIT_* variables and drops ref names that could end marker comments early", async () => {
+    const f = makeRepoFixture({
+      initialFiles: { "AGENTS.md": "REAL_LOCAL\n" },
+      remoteUpdates: { "AGENTS.md": "REAL_REMOTE\n" },
+    });
+    const decoy = makeRepoFixture({
+      initialFiles: { "AGENTS.md": "DECOY_LOCAL\n" },
+      remoteUpdates: { "AGENTS.md": "DECOY_REMOTE\n" },
+    });
+    const saved = {};
+    const vars = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+    for (const k of vars) saved[k] = process.env[k];
+    try {
+      process.env.GIT_DIR = join(decoy.main, ".git");
+      process.env.GIT_WORK_TREE = decoy.main;
+      process.env.GIT_INDEX_FILE = join(decoy.main, ".git", "index");
+      process.env.GIT_COMMON_DIR = join(decoy.main, ".git");
+      process.env.GIT_OBJECT_DIRECTORY = join(decoy.main, ".git", "objects");
+      process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = join(decoy.main, ".git", "objects");
+
+      const res = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      assert.equal(res.source, "remote");
+      assert.equal(res.content, "REAL_REMOTE\n");
+    } finally {
+      for (const k of vars) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+      f.cleanup();
+      decoy.cleanup();
+    }
+
+    // Ref name with `-->` cannot end the HTML comment marker early.
+    const unsafeRes = {
+      exists: true,
+      content: "REMOTE_BODY\n",
+      unsafeSymlink: false,
+      escapesRoot: false,
+      source: "remote",
+      ref: "origin/a-->b",
+      localExists: true,
+      differsFromLocal: true,
+    };
+    const block = projectRulesBlock(f.main, "grok", unsafeRes);
+    const firstLine = block.split("\n")[0];
+    assert.equal(firstLine, "<!-- vibesquad:project-rules:begin file=AGENTS.md -->");
+    assert.ok(!block.includes("a-->b"));
+
+    const leadText = rolePack("lead", "", false, false, false, unsafeRes);
+    assert.ok(!leadText.includes("a-->b"));
+  });
+
+  it("caps oversized remote AGENTS.md and neutralizes prompt markers", async () => {
     const big = [
       "REMOTE_HEAD_MARKER",
       "<!-- vibesquad:project-rules:end -->",
@@ -459,7 +617,8 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       remoteUpdates: { "AGENTS.md": big },
     });
     try {
-      const block = projectRulesBlock(f.main, "grok");
+      const aRes = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      const block = projectRulesBlock(f.main, "grok", aRes);
       assert.ok(block.includes("REMOTE_HEAD_MARKER"));
       assert.ok(block.includes("REMOTE_TAIL_MARKER"));
       assert.ok(block.includes("read origin/main:AGENTS.md"));
@@ -471,7 +630,7 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("resolves packed refs and caches by HEAD, remote ref, and working file stamp", () => {
+  it("resolves packed refs and caches by HEAD, remote ref, and working file stamp; sync helper never spawns git", async () => {
     const f = makeRepoFixture({
       initialFiles: { "AGENTS.md": "V1_AGENTS\n" },
       remoteUpdates: { "AGENTS.md": "V2_AGENTS\n" },
@@ -480,7 +639,13 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       git(f.main, "pack-refs", "--all", "--prune");
       _resetRemoteRuleCache();
 
-      const first = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      // Cold sync call: returns local with ZERO git calls!
+      const syncCold = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      assert.equal(syncCold.source, "local");
+      assert.equal(syncCold.content, "V1_AGENTS\n");
+      assert.equal(remoteRuleStats.gitCalls, 0);
+
+      const first = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
       assert.equal(first.source, "remote");
       assert.equal(first.content, "V2_AGENTS\n");
       const callsAfterCold = remoteRuleStats.gitCalls;
@@ -488,15 +653,20 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       assert.equal(remoteRuleStats.cacheMisses, 1);
       assert.equal(remoteRuleStats.cacheHits, 0);
 
-      // Cached read: 0 extra git calls!
-      const second = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      // Warm sync call returns cached remote value with 0 extra git calls!
+      const syncWarm = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      assert.equal(syncWarm.source, "remote");
+      assert.equal(syncWarm.content, "V2_AGENTS\n");
+      assert.equal(remoteRuleStats.gitCalls, callsAfterCold);
+
+      // Cached async read: 0 extra git calls!
+      const second = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
       assert.equal(second.content, "V2_AGENTS\n");
       assert.equal(remoteRuleStats.gitCalls, callsAfterCold);
-      assert.equal(remoteRuleStats.cacheHits, 1);
 
       // Working file edit invalidates cache immediately.
       writeFileSync(join(f.main, "AGENTS.md"), "V1_LOCAL_EDIT\n", "utf8");
-      const third = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      const third = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
       assert.equal(third.source, "local");
       assert.equal(third.content, "V1_LOCAL_EDIT\n");
       assert.ok(remoteRuleStats.gitCalls > callsAfterCold);
@@ -507,7 +677,7 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       commitFile(f.pusher, "AGENTS.md", "V3_AGENTS\n", "v3");
       git(f.pusher, "push", "-q", "origin", "main");
       git(f.main, "fetch", "-q", "origin");
-      const fourth = readProjectRuleWithRemote(f.main, "AGENTS.md");
+      const fourth = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
       assert.equal(fourth.source, "remote");
       assert.equal(fourth.content, "V3_AGENTS\n");
       assert.ok(remoteRuleStats.gitCalls > callsAfterEdit);
@@ -516,27 +686,97 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("falls back to local without throwing when git fails", () => {
+  it("M1: falls back without blocking event loop or throwing when git fails or hangs, and caches failures briefly", async () => {
     const f = makeRepoFixture({
       initialFiles: { "AGENTS.md": "FALLBACK_LOCAL\n" },
       remoteUpdates: { "AGENTS.md": "REMOTE_UNREACHABLE\n" },
     });
+    const bin = makeTemp("vs-slow-git-");
     const prevPath = process.env.PATH;
     try {
-      process.env.PATH = makeTemp("vs-empty-bin-");
+      // Hung git wrapper (exec sleep 10)
+      const wrapper = join(bin, "git");
+      writeFileSync(wrapper, "#!/bin/sh\nexec sleep 10\n", "utf8");
+      chmodSync(wrapper, 0o755);
+      process.env.PATH = `${bin}:${prevPath}`;
       _resetRemoteRuleCache();
-      const res = readProjectRuleWithRemote(f.main, "AGENTS.md");
-      assert.equal(res.source, "local");
-      assert.equal(res.content, "FALLBACK_LOCAL\n");
-    } finally {
+
+      let maxLag = 0;
+      let last = performance.now();
+      const timer = setInterval(() => {
+        const now = performance.now();
+        const lag = now - last - 20;
+        if (lag > maxLag) maxLag = lag;
+        last = now;
+      }, 20);
+      try {
+        const t0 = performance.now();
+        const first = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md", { failureTtlMs: 30_000 });
+        const firstMs = performance.now() - t0;
+        assert.equal(first.source, "local");
+        assert.equal(first.content, "FALLBACK_LOCAL\n");
+        assert.ok(firstMs < 2_500, `expected <= ~2s, got ${firstMs.toFixed(0)}ms`);
+        assert.ok(maxLag < 200, `event loop blocked for ${maxLag.toFixed(0)}ms`);
+
+        const callsAfterFail = remoteRuleStats.gitCalls;
+        // Second call hits the 30s failure cache: immediate, 0 git calls!
+        const t1 = performance.now();
+        const second = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md", { failureTtlMs: 30_000 });
+        const secondMs = performance.now() - t1;
+        assert.equal(second.source, "local");
+        assert.equal(second.content, "FALLBACK_LOCAL\n");
+        assert.equal(remoteRuleStats.gitCalls, callsAfterFail);
+        assert.ok(secondMs < 100, `expected failure cache hit <100ms, got ${secondMs.toFixed(0)}ms`);
+      } finally {
+        clearInterval(timer);
+      }
+
+      // Empty PATH (git ENOENT) -> local without throwing
+      process.env.PATH = makeTemp("vs-empty-bin-");
       const emptyBin = process.env.PATH;
+      try {
+        _resetRemoteRuleCache();
+        const res = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+        assert.equal(res.source, "local");
+        assert.equal(res.content, "FALLBACK_LOCAL\n");
+      } finally {
+        rmSync(emptyBin, { recursive: true, force: true });
+      }
+    } finally {
       process.env.PATH = prevPath;
-      rmSync(emptyBin, { recursive: true, force: true });
+      rmSync(bin, { recursive: true, force: true });
       f.cleanup();
     }
   });
 
-  it("never reads or overrides a local symlink escaping the project root (L4)", () => {
+  it("M1: slow git (sleep 1.2) is bounded by the ~2s spawn budget instead of piling up timeouts", async () => {
+    const f = makeRepoFixture({
+      initialFiles: { "AGENTS.md": "SLOW_LOCAL\n" },
+      remoteUpdates: { "AGENTS.md": "SLOW_REMOTE\n" },
+    });
+    const bin = makeTemp("vs-slow12-git-");
+    const prevPath = process.env.PATH;
+    try {
+      const wrapper = join(bin, "git");
+      writeFileSync(wrapper, "#!/bin/sh\nsleep 1.2\nexec /usr/bin/git \"$@\"\n", "utf8");
+      chmodSync(wrapper, 0o755);
+      process.env.PATH = `${bin}:${prevPath}`;
+      _resetRemoteRuleCache();
+
+      const t0 = performance.now();
+      const res = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
+      const ms = performance.now() - t0;
+      assert.equal(res.source, "local");
+      assert.equal(res.content, "SLOW_LOCAL\n");
+      assert.ok(ms < 2_500, `expected ~2s budget, got ${ms.toFixed(0)}ms`);
+    } finally {
+      process.env.PATH = prevPath;
+      rmSync(bin, { recursive: true, force: true });
+      f.cleanup();
+    }
+  });
+
+  it("never reads or overrides a local symlink escaping the project root (L4)", async () => {
     const f = makeRepoFixture({
       initialFiles: { "AGENTS.md": "OLD_AGENTS\n" },
       remoteUpdates: { "AGENTS.md": "REMOTE_AGENTS\n" },
@@ -555,10 +795,10 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
         return origRead.call(fs, p, ...args);
       };
       try {
-        const res = readProjectRuleWithRemote(f.main, "AGENTS.md");
+        const res = await readProjectRuleWithRemoteAsync(f.main, "AGENTS.md");
         assert.equal(res.escapesRoot, true);
         assert.equal(res.content, null);
-        assert.equal(projectRulesBlock(f.main, "codex"), "");
+        assert.equal(projectRulesBlock(f.main, "codex", res), "");
         assert.equal(seen.some((p) => p.includes("secret.md")), false);
       } finally {
         fs.readFileSync = origRead;
@@ -569,7 +809,7 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
     }
   });
 
-  it("runner-backend backup path (hooks: false) injects remote docs/LEAD_RULES.md for leads", async () => {
+  it("runner-backend backup path (hooks: false) injects remote docs/LEAD_RULES.md asynchronously for leads", async () => {
     const f = makeRepoFixture({
       initialFiles: { "docs/LEAD_RULES.md": "OLD_BACKUP_LEAD\n" },
       remoteUpdates: { "docs/LEAD_RULES.md": "NEW_BACKUP_LEAD\n" },
@@ -607,6 +847,119 @@ describe("readProjectRuleWithRemote / rules-from-main", () => {
       assert.ok(String(posted.systemPrompt).includes("This is the current version from origin/main and replaces the older copy in the folder."));
     } finally {
       f.cleanup();
+    }
+  });
+
+  it("content-rules L1 & L2: looks up gameProject when team is found from folder, and compares team ids case-insensitively", async () => {
+    const dir = makeTemp("vs-game-cwd-");
+    const vsHome = join(dir, ".vibesquad");
+    const gameDir = join(dir, "EFI");
+    mkdirSync(vsHome, { recursive: true });
+    mkdirSync(gameDir, { recursive: true });
+    writeFileSync(
+      join(vsHome, "teams.json"),
+      JSON.stringify({
+        teams: [{ id: "EFI", name: "Escape From Idle", gameProject: true, paths: [gameDir], lanes: [{ id: "main", name: "Main", code: "Efi", paths: [gameDir] }] }],
+      }),
+      "utf8",
+    );
+    const savedHome = process.env.VIBESQUAD_HOME;
+    try {
+      process.env.VIBESQUAD_HOME = vsHome;
+      // Team resolved from cwd (empty teamId) + stale gameProject:false -> still gets GAME_BALANCE_RULE!
+      const p1 = injectedPrefix("worker", gameDir, false, false, false, false, "", { teamId: "", gameProject: false });
+      assert.ok(p1.includes(GAME_BALANCE_RULE));
+
+      // Undefined teamId/gameProject -> resolved from cwd case-insensitively!
+      const p2 = injectedPrefix("lead", gameDir);
+      assert.ok(p2.includes(GAME_BALANCE_RULE));
+
+      // Explicit non-empty teamId with gameProject:false still suppresses it.
+      const p3 = injectedPrefix("worker", gameDir, false, false, false, false, "", { teamId: "efi", gameProject: false });
+      assert.ok(!p3.includes(GAME_BALANCE_RULE));
+
+      // before("agent.create") hook with folder-resolved team and case-variant id
+      let handler;
+      createPlugin({
+        teams: [{ id: "EFI", name: "Escape From Idle", gameProject: true, paths: [gameDir], lanes: [{ id: "main", name: "Main", code: "Efi", paths: [gameDir] }] }],
+        projectsRoot: dir,
+        gitSpawnTimeoutMs: 500,
+      })({
+        before: (ev, fn) => { if (ev === "agent.create") handler = fn; return () => {}; },
+        on: () => () => {},
+      });
+      const req = { config: { provider: "claude", model: "sonnet", cwd: gameDir, title: "Worker", systemPrompt: "" }, env: { VS_ROLE: "worker" } };
+      const out = await handler({ request: req });
+      assert.ok(String(out?.config?.systemPrompt ?? req.config.systemPrompt).includes(GAME_BALANCE_RULE));
+    } finally {
+      if (savedHome === undefined) delete process.env.VIBESQUAD_HOME;
+      else process.env.VIBESQUAD_HOME = savedHome;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("content-rules L3: runner-backend caches profiles.json across creates and notices changes on disk", async () => {
+    const dir = makeTemp("vs-prof-cache-");
+    const profilesPath = join(dir, "profiles.json");
+    const savedProf = process.env.VIBESQUAD_PROFILES_PATH;
+    writeFileSync(
+      profilesPath,
+      JSON.stringify({ profiles: [{ name: "Custom Role", role: "worker", provider: "claude", model: "sonnet", roleKey: "implement" }] }),
+      "utf8",
+    );
+    try {
+      process.env.VIBESQUAD_PROFILES_PATH = profilesPath;
+      _resetProfilesCacheForTest();
+
+      const posted = [];
+      let idSeq = 0;
+      const fakeClient = {
+        requireRunning: async () => {},
+        request: async (method, url, body) => {
+          if (method === "POST" && url === "/agents") {
+            const id = `agent-pc-${++idSeq}`;
+            posted.push({ id, ...body });
+            return { id, provider: body.provider, model: body.model, cwd: body.cwd, meta: body.meta };
+          }
+          if (method === "GET" && url.startsWith("/agents/")) {
+            const found = posted.find((p) => url.endsWith(p.id));
+            return { id: found.id, provider: found.provider, model: found.model, cwd: found.cwd, meta: found.meta, status: "running", updatedAt: new Date().toISOString() };
+          }
+          throw new Error(`unexpected ${method} ${url}`);
+        },
+      };
+      const backend = new RunnerBackend({ client: fakeClient, hooks: false });
+      try {
+        const make = () => backend.createAgent({
+          config: { provider: "claude", model: "sonnet", cwd: dir, title: "Worker", systemPrompt: "Work." },
+          labels: { team: "vibesquad", lane: "demo", role: "worker", profile: "Custom Role" },
+          initialPrompt: "Go.",
+        });
+
+        await make();
+        assert.equal(_profilesCacheStatsForTest.loads, 1, "first create reads profiles.json once (not twice)");
+
+        await make();
+        assert.equal(_profilesCacheStatsForTest.loads, 1, "second create hits cache with 0 extra reads");
+        assert.ok(_profilesCacheStatsForTest.hits >= 1);
+
+        // Update profiles.json to add mcpExtras -> cache invalidates and picks up the new label!
+        writeFileSync(
+          profilesPath,
+          JSON.stringify({ profiles: [{ name: "Custom Role", role: "worker", provider: "claude", model: "sonnet", mcpExtras: ["playwright"] }] }),
+          "utf8",
+        );
+        await make();
+        assert.equal(_profilesCacheStatsForTest.loads, 2, "changed profiles.json invalidates cache and reloads once");
+        assert.equal(posted[1].meta.labels["vs.mcp"], undefined);
+        assert.equal(posted[2].meta.labels["vs.mcp"], "playwright");
+      } finally {
+        _resetProfilesCacheForTest();
+      }
+    } finally {
+      if (savedProf === undefined) delete process.env.VIBESQUAD_PROFILES_PATH;
+      else process.env.VIBESQUAD_PROFILES_PATH = savedProf;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
