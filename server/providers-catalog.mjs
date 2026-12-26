@@ -6409,7 +6409,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const acctBySha = new Map(acceptedUnitAccounting.units.map((r) => [r.sha, r]));
   for (const u of merged) { // per-unit breakdown rides the unit row (legacy fields untouched)
     const r = acctBySha.get(u.sha);
-    if (r) u.acct = { v: ACCOUNTING_VERSION, status: r.status, roles: Object.fromEntries(Object.entries(r.roles).map(([k, t]) => [k, { runs: t.runs, turns: t.turns, inputTokens: t.inputTokens, outputTokens: t.outputTokens, freshInputTokens: t.freshInputTokens, cacheReadTokens: t.cacheReadTokens, cacheWriteTokens: t.cacheWriteTokens, unknownRuns: t.unknownRuns }])) };
+    if (r) u.acct = { v: ACCOUNTING_VERSION, status: r.status, reviewShared: r.reviewShared ?? 0, roles: Object.fromEntries(Object.entries(r.roles).map(([k, t]) => [k, { runs: t.runs, turns: t.turns, inputTokens: t.inputTokens, outputTokens: t.outputTokens, freshInputTokens: t.freshInputTokens, cacheReadTokens: t.cacheReadTokens, cacheWriteTokens: t.cacheWriteTokens, unknownRuns: t.unknownRuns }])) };
   }
   // ---- usa-10: durable ledger sync + fold archived entries (units/days absent from raw), then benchmark rollups.
   // Exports only read the ledger. A squad view would archive partial data.
@@ -6449,6 +6449,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
       workflowMode: r.workflowMode ?? "unattributed", unitCycleMs: r.cycleMs ?? null, fixAfterMerge: !!r.fixedAfterMerge,
       dispatchBurstSize: r.dispatchBurstSize ?? null, dispatchBurstAll: r.dispatchBurstAll ?? null,
       stageTimes: r.stageTimes ?? null, reviewerFamilyOutcome: r.reviewerFamilyOutcome ?? null, verdictFormatFails: r.verdictFormatFails ?? null,
+      ...(r.acct ? { acct: r.acct } : {}),
       fromLedger: true,
     });
   }
