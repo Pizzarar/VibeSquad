@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { browserSkipReason, findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
 import { createTryFrameStore, FRAME_CSP, isTryFrameAssetRequest, parseByteRange, rewriteCssForTryFrame, rewriteHtmlForTryFrame } from "../server/try-frame.mjs";
+import { guardHandler, redactLogUrl } from "../server/safe-handler.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { resolveTeamsFilePath } from "../server/teams-file.mjs";
 
@@ -327,7 +328,7 @@ test("isTryFrameAssetRequest matches only exact cookie-less GET/HEAD asset paths
   assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${tok}/my%20hero.png` }), true);
   assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${tok}/assets/app.js?v=3` }), true);
   assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${tok}/?screen=main` }), true);
-  assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${tok}/100%25.png` }), true);
+  assert.equal(isTryFrameAssetRequest({ method: "GET", url: `/__vibesquad/try-frame/${tok}/100%2520.png` }), true);
 
   for (const bad of [
     { method: "POST", url: `/__vibesquad/try-frame/${tok}/` },
@@ -360,6 +361,9 @@ test("isTryFrameAssetRequest matches only exact cookie-less GET/HEAD asset paths
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/a%0ab` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/%zz` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/%2` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/100%25.png` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%25zz` },
+    { method: "GET", url: `/__vibesquad/try-frame/${tok}/%252` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}?x=/` },
     { method: "GET", url: `/__vibesquad/try-frame?x=/__vibesquad/try-frame/${tok}/` },
     { method: "GET", url: `/__vibesquad/try-frame/${tok}/#frag` },
@@ -369,6 +373,35 @@ test("isTryFrameAssetRequest matches only exact cookie-less GET/HEAD asset paths
     { method: "GET", url: `//100.64.0.7:4180/__vibesquad/try-frame/${tok}/` },
   ]) {
     assert.equal(isTryFrameAssetRequest(bad), false, `expected false for ${bad.method} ${bad.url}`);
+  }
+});
+
+test("safe-handler redacts try-frame capability tokens from crash logs", async t => {
+  const tok = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+  assert.equal(redactLogUrl(`/__vibesquad/try-frame/${tok}/assets/app.js?v=1`), "/__vibesquad/try-frame/<redacted>/assets/app.js");
+  assert.equal(redactLogUrl(`/__vibesquad/try-frame/${tok}`), "/__vibesquad/try-frame/<redacted>");
+  assert.equal(redactLogUrl(`/__vibesquad/try-frame/${tok}#frag`), "/__vibesquad/try-frame/<redacted>");
+  assert.equal(redactLogUrl(`/__vibesquad/try-frame//${tok}/a.js`), "/__vibesquad/try-frame//<redacted>/a.js");
+  assert.equal(redactLogUrl(`http://100.64.0.7:4180/__vibesquad/try-frame/${tok}/index.html?x=1`), "http://100.64.0.7:4180/__vibesquad/try-frame/<redacted>/index.html");
+  assert.equal(redactLogUrl("/__vibesquad/try-frame/"), "/__vibesquad/try-frame/");
+  assert.equal(redactLogUrl("/api/teams?team=demo"), "/api/teams");
+
+  const logs = [];
+  const srv = await listen(guardHandler(async (req, _res) => {
+    if (req.url?.includes("sync")) throw new Error("sync boom");
+    await Promise.reject(new Error("async boom"));
+  }, (...args) => logs.push(args.map(a => String(a)).join(" "))));
+  t.after(() => srv.close());
+
+  for (const suffix of [`${tok}/assets/app.js?v=sync`, `${tok}/assets/app.js?v=async`]) {
+    const r = await fetch(`${srv.url}/__vibesquad/try-frame/${suffix}`);
+    assert.equal(r.status, 500);
+  }
+  assert.equal(logs.length, 2);
+  for (const line of logs) {
+    assert.ok(!line.includes(tok), `crash log leaked try-frame token: ${line}`);
+    assert.ok(line.includes("/__vibesquad/try-frame/<redacted>/assets/app.js"), `expected redacted path in: ${line}`);
+    assert.ok(!line.includes("?v="), `expected query stripped in: ${line}`);
   }
 });
 
