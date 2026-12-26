@@ -595,3 +595,41 @@ test("2067-12: spawn failure falls back to lead ping with reason", async () => {
     host.dispose();
   }
 });
+
+// ---- 8. Fix round items ----
+
+test("2067-13: scheduler-owned worker (vs.scheduler-attempt) skips auto-continue and falls back to lead ping", async () => {
+  writeTeams();
+  const w = makeWorker("rn-sched", { labels: { "vs.scheduler-attempt": "att-1" } });
+  const lead = makeLead();
+  setGuardMarks({ "rn-sched": { soft: new Date().toISOString() } });
+  const backend = makeFakeBackend({
+    agents: [lead, w],
+    timelines: { "rn-sched": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+  });
+  const host = await createRunnerHookHost(backend, { startWatcher: false });
+  try {
+    await host.emit("agent.turn_ended", { agent: w, turnId: "t1", outcome: { kind: "completed" } });
+    assert.equal(backend.created.length, 0, "scheduler-owned worker must not spawn a successor");
+    const pings = backend.sent.filter((m) => m.id === lead.id);
+    assert.equal(pings.length, 1);
+    assert.match(pings[0].text, /scheduler-owned.*spawn a fresh worker from its final note/);
+  } finally {
+    host.dispose();
+  }
+
+  // Soft-limit guard ping also uses the non-auto-resume wording for scheduler-owned workers.
+  setGuardMarks({});
+  const sent = [];
+  const guard = createWorkerContextGuard({
+    rootDir: VS_ROOT,
+    baseHome: VS_HOME,
+    sendMessage: async (id, text) => { sent.push({ id, text }); return { delivered: true }; },
+    listAgents: async () => [lead, w],
+    getAgent: async (id) => (id === lead.id ? lead : w),
+    currentWorker: async () => ({ status: "running" }),
+  });
+  await guard.evaluateWorker({ ...w, status: "running" }, { usedTokens: 155_000 });
+  const softPing = sent.find((s) => s.id === lead.id);
+  assert.match(softPing.text, /spawn a fresh worker from its final note/);
+});

@@ -328,6 +328,7 @@ const RESPAWN_DROPPED_LABELS = new Set([
   "profile", "provider", "model", "vs.model", "tier", "wf", "vs.route", "vs.profile-derived", "vs.spawn-configured", "vs.mcp", "vs.auto-archived",
   "vs.claude-cross", // CLAUDE_CROSS_LABEL (idea-1798): the hook re-judges claude-cross for the new provider
   RESPAWNED_AS_LABEL, RESUME_MODE_LABEL, RESUME_DEPTH_LABEL, "digestFor", "digestTurn", // digestTurn = DIGEST_TURN_LABEL (declared below)
+  "vs.scheduler-attempt",
   // The respawn moves to the alternate provider on purpose: an inherited caller override would pin it back on the dead one.
   ROUTE_OVERRIDE_LABEL,
   PROVIDER_PIN_LABEL,
@@ -5975,6 +5976,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           return { handled: false };
         };
         if (!where) return { handled: false };
+        if (labels["vs.scheduler-attempt"]) {
+          return await fallbackToLead("scheduler-owned");
+        }
         const profileName = String(labels.profile || (me as any)?.profile || agent?.profile || "").trim();
         if (isReviewerAgent({ id: deadId, title, profile: profileName, role: labels.role, labels }) || isReviewRole(profileName)) {
           return await fallbackToLead("reviewer");

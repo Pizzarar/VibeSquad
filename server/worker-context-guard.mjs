@@ -306,7 +306,7 @@ export function createWorkerContextGuard(deps = {}) {
       const dropped = sent?.delivered === false ? String(sent.reason ?? "dropped") : null;
       episode.softFired = true;
       lead = await findLead(worker);
-      const autoResume = !dropped && effectiveAgentRole(worker) === "worker" && !isReviewerAgent(worker) && isWorkerAutoResumeEnabled(worker, rootDir);
+      const autoResume = !dropped && effectiveAgentRole(worker) === "worker" && !isReviewerAgent(worker) && !worker?.labels?.["vs.scheduler-attempt"] && isWorkerAutoResumeEnabled(worker, rootDir);
       const pinged = await notifyLead(
         lead,
         dropped
