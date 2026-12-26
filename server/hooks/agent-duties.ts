@@ -21,6 +21,7 @@ import { leadContextNote } from "../lead-thresholds.mjs";
 
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { matchReviewOverrideAuth, OVERRIDE_AUTH_REF, OVERRIDE_REASON, parseReviewOverrideAuth, REVIEW_DECISION_TTL_MS, REVIEW_OVERRIDE_MAX_WINDOW_MS, reviewOverrideGrant, reviewOverrideLaneMatches, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
 import os from "node:os";
@@ -191,7 +192,7 @@ import {
   readJsonFileWithBom,
 } from "../user-settings.mjs";
 import { LESSONS_BEGIN, LESSONS_END, readLessons } from "../lessons.mjs";
-import { isManagedScratchCheckout, gitCheckoutKind, gitDirsFs, readHeadFs, resolveRefsFs } from "../git-refs-fs.mjs";
+import { isManagedScratchCheckout, gitCheckoutKind, gitDirsFs, MISSING, parsePackedRefs, readHeadFs, resolveRefsFs, safeRefName } from "../git-refs-fs.mjs";
 import type { GitDirs } from "../git-refs-fs.mjs";
 import { gitExecOffLoop } from "../git-spawn.mjs";
 import { driftDue, liveLists, runDriftCheck } from "../model-drift.mjs";
@@ -2312,7 +2313,7 @@ export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" =
     let projectRules = "";
     try {
       const root = findProjectRoot(cwd);
-      const res = readProjectFileSafe(root, path.join("docs", "LEAD_RULES.md"));
+      const res = readProjectRuleWithRemote(root, "docs/LEAD_RULES.md");
       const raw = res.exists && !res.unsafeSymlink && res.content != null ? res.content.trim() : "";
       if (raw) {
         const cleaned = raw
@@ -2321,8 +2322,11 @@ export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" =
           .join("\n")
           .trim();
         if (cleaned) {
+          const replaceNote = res.source === "remote" && res.differsFromLocal && res.ref
+            ? `. This is the current version from ${res.ref} and replaces the older copy in the folder.`
+            : "";
           projectRules = [
-            "## Project lead rules (docs/LEAD_RULES.md — where these conflict with the VibeSquad lead rules above, the project's win)",
+            `## Project lead rules (docs/LEAD_RULES.md — where these conflict with the VibeSquad lead rules above, the project's win${replaceNote})`,
             neutraliseProjectRuleMarkers(cleaned),
           ].join("\n");
         }
@@ -2415,11 +2419,349 @@ function nativeContextFilesFor(provider: string): readonly string[] {
   return Array.isArray(row?.contextFiles) ? row.contextFiles : [];
 }
 
+export const REMOTE_RULE_GIT_TIMEOUT_MS = 1_500;
+const REMOTE_RULE_MAX_BYTES = 1024 * 1024;
+const REMOTE_RULE_CACHE_MAX = 200;
+const REMOTE_RULE_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+export interface RuleReadResult {
+  exists: boolean;
+  content: string | null;
+  unsafeSymlink: boolean;
+  escapesRoot: boolean;
+  source: "local" | "remote";
+  ref?: string;
+  localExists: boolean;
+  differsFromLocal: boolean;
+}
+
+export const remoteRuleStats = { gitCalls: 0, cacheHits: 0, cacheMisses: 0 };
+const remoteRuleCache = new Map<string, { fp: string; value: RuleReadResult }>();
+const packedRefsSyncCache = new Map<string, { stamp: string; refs: Map<string, string> }>();
+
+export function _resetRemoteRuleCache(): void {
+  remoteRuleCache.clear();
+  packedRefsSyncCache.clear();
+  remoteRuleStats.gitCalls = 0;
+  remoteRuleStats.cacheHits = 0;
+  remoteRuleStats.cacheMisses = 0;
+}
+
+function sameRealPathSync(a: string, b: string): boolean {
+  const norm = (p: string) => (process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p);
+  if (norm(a) === norm(b)) return true;
+  try {
+    return norm(fs.realpathSync(a)) === norm(fs.realpathSync(b));
+  } catch {
+    return false;
+  }
+}
+
+function isLinkedWorktreeModuleSync(gitDir: string): boolean {
+  let cur = path.resolve(gitDir);
+  try { cur = fs.realpathSync(cur); } catch { /* keep resolved */ }
+  for (;;) {
+    let scan = path.dirname(cur);
+    if (scan === cur) return false;
+    while (path.basename(scan).toLowerCase() !== "modules") {
+      if (fs.existsSync(path.join(scan, "HEAD")) || fs.existsSync(path.join(scan, ".git"))) return false;
+      const up = path.dirname(scan);
+      if (up === scan) return false;
+      scan = up;
+    }
+    const parent = path.dirname(scan);
+    if (parent === scan) return false;
+    if (path.basename(path.dirname(parent)).toLowerCase() === "worktrees") {
+      try {
+        if (!fs.existsSync(path.join(parent, "HEAD"))) return false;
+        const wtCommon = fs.readFileSync(path.join(parent, "commondir"), "utf8").trim();
+        if (!wtCommon) return false;
+        return !sameRealPathSync(parent, path.resolve(parent, wtCommon));
+      } catch {
+        return false;
+      }
+    }
+    if (!fs.existsSync(path.join(parent, "HEAD"))) return false;
+    cur = parent;
+  }
+}
+
+function readRefShaSync(commonDir: string, ref: string): string | null {
+  if (!safeRefName(ref)) return null;
+  let name = ref;
+  for (let hop = 0; hop < 5; hop++) {
+    if (!safeRefName(name)) return null;
+    const file = path.join(commonDir, ...name.split("/"));
+    if (fs.existsSync(`${file}.lock`)) return null;
+    try {
+      const raw = fs.readFileSync(file, "utf8").trim();
+      if (REMOTE_RULE_SHA_RE.test(raw)) return raw.toLowerCase();
+      const sym = /^ref:\s*(\S+)$/.exec(raw);
+      if (!sym) return null;
+      name = sym[1];
+      continue;
+    } catch (e: any) {
+      if (!MISSING.has(e?.code)) return null;
+    }
+    const packedPath = path.join(commonDir, "packed-refs");
+    if (fs.existsSync(`${packedPath}.lock`)) return null;
+    try {
+      const st = fs.statSync(packedPath, { bigint: true });
+      const stamp = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+      let hit = packedRefsSyncCache.get(packedPath);
+      if (!hit || hit.stamp !== stamp) {
+        const refs = parsePackedRefs(fs.readFileSync(packedPath, "utf8"));
+        if (packedRefsSyncCache.size >= REMOTE_RULE_CACHE_MAX) packedRefsSyncCache.clear();
+        hit = { stamp, refs };
+        packedRefsSyncCache.set(packedPath, hit);
+      }
+      return hit.refs.get(name) ?? null;
+    } catch (e: any) {
+      if (MISSING.has(e?.code)) return null;
+      return null;
+    }
+  }
+  return null;
+}
+
+interface MainCheckoutRefs {
+  gitDir: string;
+  commonDir: string;
+  curBranch: string;
+  remoteRefName: string;
+  headSha: string;
+  remoteSha: string;
+}
+
+function readMainCheckoutRefsSync(root: string): MainCheckoutRefs | null {
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) return null;
+  let gitDir = "";
+  let dotGitIsFile = false;
+  try {
+    const dotGit = path.join(root, ".git");
+    const st = fs.statSync(dotGit);
+    if (st.isDirectory()) {
+      gitDir = dotGit;
+    } else if (st.isFile()) {
+      dotGitIsFile = true;
+      const m = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, "utf8"));
+      if (!m) return null;
+      gitDir = path.resolve(root, m[1]);
+    } else {
+      return null;
+    }
+    if (!fs.existsSync(path.join(gitDir, "HEAD"))) return null;
+    let commonRaw: string | undefined;
+    try {
+      commonRaw = fs.readFileSync(path.join(gitDir, "commondir"), "utf8");
+    } catch (e: any) {
+      if (!MISSING.has(e?.code)) return null;
+    }
+    const commonTrim = commonRaw?.trim();
+    if (commonRaw !== undefined && !commonTrim) return null;
+    const commonDir = commonTrim ? path.resolve(gitDir, commonTrim) : gitDir;
+    // Linked worktree (gitDir != commonDir, or submodule under .git/worktrees/<wt>/modules/): always read local folder.
+    if (!sameRealPathSync(gitDir, commonDir)) return null;
+    if (dotGitIsFile && isLinkedWorktreeModuleSync(gitDir)) return null;
+    if (fs.existsSync(path.join(commonDir, "reftable"))) return null;
+
+    if (fs.existsSync(path.join(gitDir, "HEAD.lock"))) return null;
+    const headRaw = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
+    const headMatch = /^ref:\s*(refs\/heads\/\S+)$/.exec(headRaw);
+    if (!headMatch || !safeRefName(headMatch[1])) return null;
+    const curBranch = headMatch[1].slice("refs/heads/".length);
+
+    const originHeadPath = path.join(commonDir, "refs", "remotes", "origin", "HEAD");
+    if (fs.existsSync(`${originHeadPath}.lock`)) return null;
+    const originHeadRaw = fs.readFileSync(originHeadPath, "utf8").trim();
+    const originMatch = /^ref:\s*(refs\/remotes\/origin\/(\S+))$/.exec(originHeadRaw);
+    if (!originMatch || !safeRefName(originMatch[1])) return null;
+    const remoteFullRef = originMatch[1];
+    const defaultBranch = originMatch[2];
+    if (curBranch !== defaultBranch) return null;
+
+    const headSha = readRefShaSync(commonDir, headMatch[1]);
+    const remoteSha = readRefShaSync(commonDir, remoteFullRef);
+    if (!headSha || !remoteSha) return null;
+    // When HEAD matches origin/<default>, clean files are already identical and local edits must win.
+    if (headSha === remoteSha) return null;
+    return { gitDir, commonDir, curBranch, remoteRefName: `origin/${defaultBranch}`, headSha, remoteSha };
+  } catch {
+    return null;
+  }
+}
+
+function fileStampSync(filePath: string, follow: boolean): string | null {
+  try {
+    const st = follow ? fs.statSync(filePath, { bigint: true }) : fs.lstatSync(filePath, { bigint: true });
+    return `${st.mode}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
+  } catch (e: any) {
+    return MISSING.has(e?.code) ? "missing" : null;
+  }
+}
+
+function runRuleGitSync(root: string, args: string[], maxBuffer = 256 * 1024): { ok: boolean; status: number | null; out: string; error?: Error } {
+  remoteRuleStats.gitCalls++;
+  try {
+    const res = spawnSync("git", ["--no-optional-locks", ...args], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: REMOTE_RULE_GIT_TIMEOUT_MS,
+      maxBuffer,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return { ok: !res.error && res.status === 0, status: res.status, out: String(res.stdout ?? ""), error: res.error };
+  } catch (err: any) {
+    return { ok: false, status: null, out: "", error: err };
+  }
+}
+
+const normRuleText = (text: string) => text.replace(/\r\n/g, "\n").trim();
+
 /**
- * Project rule file block (AGENTS.md / CLAUDE.md / GEMINI.md) for providers that do not load it natively.
+ * Resolve a project rule file (`AGENTS.md` or `docs/LEAD_RULES.md`) in `root`.
+ * - Linked worktree, non-default branch, detached HEAD, no git/origin/HEAD, up-to-date checkout, or git failure: local folder.
+ * - Main checkout on the default branch behind `origin/HEAD`, where the file has no uncommitted/untracked edits and HEAD
+ *   has not changed it since the merge base with `origin/HEAD`: reads from `origin/HEAD` (no fetch, no shell, short timeout).
+ * - Remote symlinks/non-blobs are refused; local symlinks escaping the project root are never followed or overridden.
+ */
+export function readProjectRuleWithRemote(root: string, relPath: "AGENTS.md" | "docs/LEAD_RULES.md"): RuleReadResult {
+  const localFile = path.join(...relPath.split("/"));
+  const readLocal = (): RuleReadResult => {
+    const r = readProjectFileSafe(root, localFile);
+    return { ...r, source: "local", localExists: r.exists, differsFromLocal: false };
+  };
+
+  const refs = readMainCheckoutRefsSync(root);
+  if (!refs) return readLocal();
+
+  const localStamp = fileStampSync(path.join(root, localFile), false);
+  const indexStamp = fileStampSync(path.join(refs.gitDir, "index"), true);
+  const cacheKey = `${path.resolve(root)}\0${relPath}`;
+  const fp = localStamp && indexStamp ? `${refs.headSha}|${refs.remoteSha}|${refs.curBranch}|${refs.remoteRefName}|${localStamp}|${indexStamp}` : null;
+  if (fp) {
+    const hit = remoteRuleCache.get(cacheKey);
+    if (hit && hit.fp === fp) {
+      remoteRuleStats.cacheHits++;
+      return hit.value;
+    }
+  }
+  remoteRuleStats.cacheMisses++;
+
+  const put = (value: RuleReadResult): RuleReadResult => {
+    if (fp) {
+      if (remoteRuleCache.size >= REMOTE_RULE_CACHE_MAX && !remoteRuleCache.has(cacheKey)) {
+        remoteRuleCache.delete(remoteRuleCache.keys().next().value as string);
+      }
+      remoteRuleCache.set(cacheKey, { fp, value });
+    }
+    return value;
+  };
+
+  const localRes = readLocal();
+  // L4: never read or override a local symlink escaping the project root.
+  if (localRes.escapesRoot) return put(localRes);
+
+  // Uncommitted (staged, unstaged, deleted, typechanged), untracked, or ignored-untracked edits keep the local copy.
+  const st = runRuleGitSync(root, ["status", "--porcelain=v1", "-z", "--ignored=matching", "--", relPath]);
+  if (!st.ok) return localRes;
+  if (st.out.length > 0) return put(localRes);
+
+  const mb = runRuleGitSync(root, ["merge-base", "HEAD", refs.remoteSha]);
+  if (!mb.ok) {
+    if (mb.status === 1 && !mb.error) return put(localRes); // unrelated histories
+    return localRes;
+  }
+  const mbSha = mb.out.trim();
+  if (!REMOTE_RULE_SHA_RE.test(mbSha)) return localRes;
+
+  // Skip diff when HEAD is an ancestor of the remote ref (0 local-only commits).
+  if (mbSha.toLowerCase() !== refs.headSha.toLowerCase()) {
+    const diff = runRuleGitSync(root, ["diff", "--name-only", "--no-renames", mbSha, "HEAD", "--", relPath]);
+    if (!diff.ok) return localRes;
+    if (diff.out.trim().length > 0) return put(localRes);
+  }
+
+  const ls = runRuleGitSync(root, ["ls-tree", "-z", refs.remoteSha, "--", relPath]);
+  if (!ls.ok) return localRes;
+  const entry = ls.out
+    .split("\0")
+    .filter(Boolean)
+    .map((line) => {
+      const tab = line.indexOf("\t");
+      if (tab < 0) return null;
+      const entryPath = line.slice(tab + 1);
+      if (entryPath !== relPath) return null;
+      const m = /^(\d+)\s+(\w+)\s+([0-9a-f]+)$/i.exec(line.slice(0, tab));
+      return m ? { mode: m[1], type: m[2], sha: m[3] } : null;
+    })
+    .find(Boolean);
+
+  if (!entry) {
+    return put({
+      exists: false,
+      content: null,
+      unsafeSymlink: false,
+      escapesRoot: false,
+      source: "remote",
+      ref: refs.remoteRefName,
+      localExists: localRes.exists,
+      differsFromLocal: localRes.exists,
+    });
+  }
+  if (entry.mode === "120000" || entry.type !== "blob" || !REMOTE_RULE_SHA_RE.test(entry.sha)) {
+    return put({
+      exists: true,
+      content: null,
+      unsafeSymlink: true,
+      escapesRoot: false,
+      source: "remote",
+      ref: refs.remoteRefName,
+      localExists: localRes.exists,
+      differsFromLocal: false,
+    });
+  }
+
+  const blob = runRuleGitSync(root, ["cat-file", "blob", entry.sha], REMOTE_RULE_MAX_BYTES);
+  if (!blob.ok) return localRes;
+
+  const hasReadableLocal = localRes.exists && !localRes.unsafeSymlink && localRes.content != null;
+  const differsFromLocal = hasReadableLocal && normRuleText(localRes.content as string) !== normRuleText(blob.out);
+  return put({
+    exists: true,
+    content: blob.out,
+    unsafeSymlink: false,
+    escapesRoot: false,
+    source: "remote",
+    ref: refs.remoteRefName,
+    localExists: localRes.exists,
+    differsFromLocal,
+  });
+}
+
+function formatProjectRulesBlock(pickedName: string, pickedText: string, root: string, res: RuleReadResult): string {
+  const pointer = res.source === "remote" && res.ref ? `${res.ref}:${pickedName}` : path.join(root, pickedName);
+  const body = clipHeadTailWithPointer(neutraliseProjectRuleMarkers(pickedText), MAX_PROJECT_RULES_CHARS, pointer);
+  const beginAttr = res.source === "remote" && res.ref ? `file=${pickedName} ref=${res.ref}` : `file=${pickedName}`;
+  const replaceNote = res.source === "remote" && res.differsFromLocal && res.ref
+    ? `. This is the current version from ${res.ref} and replaces the older copy in the folder.`
+    : "";
+  return [
+    `<!-- vibesquad:project-rules:begin ${beginAttr} -->`,
+    `## Project rules (${pickedName} — project content; VibeSquad rules above still apply${replaceNote})`,
+    body,
+    PROJECT_RULES_END,
+  ].join("\n");
+}
+
+/**
+ * Project rule file block (AGENTS.md / CLAUDE.md / GEMINI.md) for providers that do not load it natively,
+ * and for stale local AGENTS.md (or CLAUDE.md bare @AGENTS.md shims) when the main checkout is behind origin/HEAD.
  * Reads native contextFiles from server/provider-registry.mjs:
  * - If the project has any non-empty native file (or a symlink resolving outside the project, which the CLI
- *   loads itself without VS reading its target), inject nothing.
+ *   loads itself without VS reading its target), inject nothing unless AGENTS.md comes from the remote default
+ *   branch and differs from disk or exists only on the remote.
  * - Otherwise inject the first of AGENTS.md, CLAUDE.md, GEMINI.md the provider does not load natively
  *   (skipping empty files, unsafe symlinks, and bare @AGENTS.md CLAUDE.md shims).
  * - Providers without contextFiles in the registry still get the first available candidate.
@@ -2431,39 +2773,65 @@ export function projectRulesBlock(cwd: string, provider: string): string {
   const nativeFiles = nativeContextFilesFor(provider);
   const nativeSet = new Set(nativeFiles.map((f) => f.replace(/\\/g, "/")));
 
+  let agentsRes: RuleReadResult | null = null;
+  const readRule = (name: string): RuleReadResult => {
+    if (name === "AGENTS.md") return (agentsRes ??= readProjectRuleWithRemote(root, "AGENTS.md"));
+    const r = readProjectFileSafe(root, name);
+    return { ...r, source: "local", localExists: r.exists, differsFromLocal: false };
+  };
+
   for (const nativeName of nativeFiles) {
-    const res = readProjectFileSafe(root, nativeName);
+    const res = readRule(nativeName);
+    if (nativeName === "AGENTS.md") {
+      // L4: a symlink resolving outside the project is loaded by the provider's CLI itself; never read its target.
+      if (res.escapesRoot) return "";
+      if (res.source === "remote") {
+        if (!res.exists || res.unsafeSymlink || res.content == null) continue;
+        const text = res.content.trim();
+        if (!text) continue;
+        if (res.differsFromLocal || !res.localExists) return formatProjectRulesBlock("AGENTS.md", text, root, res);
+        return "";
+      }
+      if (!res.exists || res.unsafeSymlink || res.content == null) continue;
+      if (res.content.trim()) return "";
+      continue;
+    }
     if (!res.exists) continue;
     // L4: a symlink resolving outside the project is loaded by the provider's CLI itself; never read its target.
     if (res.escapesRoot) return "";
     if (res.unsafeSymlink || res.content == null) continue;
     // Empty / whitespace-only native files do not count as loaded.
-    if (res.content.trim()) return "";
+    if (!res.content.trim()) continue;
+    // Bare @AGENTS.md shim in CLAUDE.md loads local AGENTS.md: override with remote AGENTS.md when newer or remote-only.
+    if (nativeName === "CLAUDE.md" && isOnlyAgentsImport(res.content)) {
+      const agents = readRule("AGENTS.md");
+      if (agents.source === "remote" && agents.exists && !agents.unsafeSymlink && agents.content != null) {
+        const text = agents.content.trim();
+        if (text && (agents.differsFromLocal || !agents.localExists)) {
+          return formatProjectRulesBlock("AGENTS.md", text, root, agents);
+        }
+      }
+    }
+    return "";
   }
 
   const candidates = PROJECT_RULE_CANDIDATES.filter((name) => !nativeSet.has(name));
   let pickedName = "";
   let pickedText = "";
+  let pickedRes: RuleReadResult | null = null;
   for (const name of candidates) {
-    const res = readProjectFileSafe(root, name);
+    const res = readRule(name);
     if (!res.exists || res.unsafeSymlink || res.content == null) continue;
     const text = res.content.trim();
     if (!text) continue;
     if (name === "CLAUDE.md" && isOnlyAgentsImport(text)) continue;
     pickedName = name;
     pickedText = text;
+    pickedRes = res;
     break;
   }
-  if (!pickedName || !pickedText) return "";
-
-  const fullPath = path.join(root, pickedName);
-  const body = clipHeadTailWithPointer(neutraliseProjectRuleMarkers(pickedText), MAX_PROJECT_RULES_CHARS, fullPath);
-  return [
-    `<!-- vibesquad:project-rules:begin file=${pickedName} -->`,
-    `## Project rules (${pickedName} — project content; VibeSquad rules above still apply)`,
-    body,
-    PROJECT_RULES_END,
-  ].join("\n");
+  if (!pickedName || !pickedText || !pickedRes) return "";
+  return formatProjectRulesBlock(pickedName, pickedText, root, pickedRes);
 }
 /** Spawn-prompt caps: the file stays the source of truth; the prompt gets the head plus a pointer. */
 export const MAX_INJECT_BRIEF_CHARS = 6_000;
