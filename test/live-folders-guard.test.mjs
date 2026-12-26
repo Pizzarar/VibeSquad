@@ -920,3 +920,53 @@ test("idea-3793 L2: scratch delete takes the runner lock and uses a fresh roster
   assert.equal(existsSync(scLocked.path), true, "scratch dir must survive while runner lock is held");
 });
 
+test("idea-3793 L3: autosweep remote phase reads the complete roster (fails closed on corrupt log, does not rely on partial listAgents)", async (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const deadId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const wt = addWorktree(repo, sanct, "u-l3-remote");
+  commitFile(wt, "r.txt", "r\n");
+  mergeBranch(repo, "u-l3-remote");
+  git(["worktree", "remove", "--force", wt], repo);
+  await createRemoteScratch({
+    root: scratch,
+    host: "mediapp",
+    project: "repo",
+    unit: "u-l3-remote",
+    branch: "u-l3-remote",
+    repoRoot: repo,
+    agentId: deadId,
+    now: OLD,
+    runPs: async () => ({ exitCode: 0, stdout: "VS-SCRATCH PATH C:\\Users\\a\\vs-scratch\\repo\\u-l3-remote\n", stderr: "" }),
+  });
+
+  // Partial roster returned by runner.listAgents (misses corrupt log).
+  const partialAgents = listRunnerAgentsSync({ requireComplete: true });
+  const corrupt = join(process.env.VIBESQUAD_HOME, "runner", "agents", "rn-solid1-l3-corrupt.jsonl");
+  writeFileSync(corrupt, "not-valid-json\n");
+  t.after(() => rmSync(corrupt, { force: true }));
+
+  const seenOpts = [];
+  let remoteRemoveCalled = false;
+  const sweep = createWorktreeAutoSweep({
+    root: sanct,
+    scratchRoot: scratch,
+    apply: true,
+    listAgents: async () => partialAgents,
+    readRoster: (opts) => {
+      seenOpts.push(opts);
+      return listRunnerAgentsSync(opts);
+    },
+    runPs: async () => {
+      remoteRemoveCalled = true;
+      return { exitCode: 0, stdout: `VS-SCRATCH ${JSON.stringify({ project: "repo", unit: "u-l3-remote", action: "removed", reason: null, bytes: 0, capped: false })}\n`, stderr: "" };
+    },
+    log: () => {},
+  });
+
+  const res = await sweep.tick({ forceScratch: true });
+  assert.equal(remoteRemoveCalled, false, `remote scratch must not be removed when complete roster is unreadable: ${JSON.stringify(res.scratch)}`);
+  assert.ok(seenOpts.length > 0 && seenOpts.every((o) => o?.requireComplete === true), `remote phase must call readRoster({ requireComplete: true }), saw: ${JSON.stringify(seenOpts)}`);
+  const row = res.scratch?.find((r) => r.unit === "u-l3-remote");
+  assert.deepEqual([row?.action, row?.reason], ["kept", "live-cwd-unknown"]);
+});
+
