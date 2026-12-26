@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { opensWhen, playerKnows, questReadingOrder, routeTo } from "../src/storybookPlaythrough.ts";
-import { buildBreakFixPayload, classifyBreakFix, groupStoryBreaks, isRealProblemBreak } from "../src/storybookBreakFix.ts";
+import { buildBreakFixPayload, classifyBreakFix, groupStoryBreaks, isRealProblemBreak } from "../src/storybookBreakFixLogic.ts";
 import { indexEntities } from "../src/storybookLogic.ts";
 
 const c = (to, sets = null, needs = null) => ({ to, sets, needs });

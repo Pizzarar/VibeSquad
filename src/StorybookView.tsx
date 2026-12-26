@@ -33,7 +33,7 @@ import { entityTarget, hasSessionError } from "./storybookMarksLogic";
 import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
 import { noStorybookReason, plainBreak, taskWords } from "./storybookPlain";
 import { BreakFixPanel, BreakFixResultBanner, type ResolvedFixState } from "./StorybookBreakFix";
-import { breakMatchKey, classifyBreakFix, codeBreakReason, groupStoryBreaks, type BreakFixPlan, type BreakLike } from "./storybookBreakFix";
+import { breakMatchKey, classifyBreakFix, codeBreakReason, groupStoryBreaks, type BreakFixPlan, type BreakLike } from "./storybookBreakFixLogic";
 import { vsListProjectMedia } from "./vsFiles";
 import { TEAMS, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";

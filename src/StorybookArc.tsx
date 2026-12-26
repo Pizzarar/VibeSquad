@@ -5,7 +5,7 @@ import { cleanTodo, partitionPlayOrder, playItemLabel, type EntityIndex, type Sb
 import { AuthorResultBanner, ConfirmRemoveButton, type MarksApi } from "./StorybookMarks";
 import { deriveStepId, type AuthorTask } from "./storybookMarksLogic";
 import { BreakFixPanel, BreakFixResultBanner, type ResolvedFixState } from "./StorybookBreakFix";
-import { breakMatchKey, type BreakLike } from "./storybookBreakFix";
+import { breakMatchKey, type BreakLike } from "./storybookBreakFixLogic";
 
 export type ArcProps = {
   arc: SbArc | undefined;
