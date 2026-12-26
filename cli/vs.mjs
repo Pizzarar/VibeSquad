@@ -2203,7 +2203,196 @@ export function resolveMainCheckout(dir) {
   return start;
 }
 
-export function installVsShim({ binDirs, targetScript, baseHome, force = false, platform = process.platform } = {}) {
+function expandShimEnvVars(raw, env = process.env, homedir = os.homedir()) {
+  const vars = {
+    HOME: env.HOME || homedir,
+    USERPROFILE: env.USERPROFILE || env.HOME || homedir,
+    LOCALAPPDATA: env.LOCALAPPDATA || path.join(env.USERPROFILE || homedir, "AppData", "Local"),
+    APPDATA: env.APPDATA || path.join(env.USERPROFILE || homedir, "AppData", "Roaming"),
+    VIBESQUAD_HOME: env.VIBESQUAD_HOME || path.join(env.HOME || homedir, ".vibesquad"),
+  };
+  return String(raw)
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, k) => vars[k.toUpperCase()] ?? m)
+    .replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (m, k) => vars[k.toUpperCase()] ?? m)
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, k) => vars[k.toUpperCase()] ?? m)
+    .replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, k) => vars[k.toUpperCase()] ?? m);
+}
+
+function hasUnexpandedVar(p) {
+  return /\$(?:[A-Za-z_{])|%[A-Za-z_][A-Za-z0-9_]*%/.test(p);
+}
+
+function normalizeShimPath(p, platform = process.platform) {
+  const slash = String(p).replace(/\\/g, "/");
+  if (platform === "win32" || /^[A-Za-z]:\//.test(slash)) {
+    return path.win32.normalize(slash).replace(/\\/g, "/").toLowerCase();
+  }
+  return path.posix.normalize(slash);
+}
+
+function shimPathsEqual(a, b, platform = process.platform) {
+  if (normalizeShimPath(a, platform) === normalizeShimPath(b, platform)) return true;
+  try {
+    if (fs.existsSync(a) && fs.existsSync(b)) {
+      return normalizeShimPath(fs.realpathSync(a), platform) === normalizeShimPath(fs.realpathSync(b), platform);
+    }
+  } catch {
+    // fall through
+  }
+  return false;
+}
+
+function parseShimTargetGroups(content, kind) {
+  const lines = String(content).replace(/\r\n/g, "\n").split("\n");
+  const groups = [];
+  const fallbacks = [];
+
+  if (kind === "sh") {
+    let inElse = false;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      if (/^else\b/.test(line)) { inElse = true; continue; }
+      if (/^fi\b/.test(line)) { inElse = false; continue; }
+      if (/^(?:if|elif)\b/.test(line)) {
+        const conds = [...line.matchAll(/\[\s*-[fx]\s+(?:"([^"]+)"|'([^']+)'|([^\s\]]+))/g)]
+          .map((m) => m[1] ?? m[2] ?? m[3])
+          .filter(Boolean);
+        if (conds.length) groups.push({ primary: conds[conds.length - 1], requires: conds });
+        continue;
+      }
+      if (inElse || !groups.length) {
+        const execNode = line.match(/^exec\s+(?:"?node"?|"?[^"\s]*node(?:\.exe)?"?)\s+(?:"([^"]+)"|'([^']+)'|([^\s]+))/i);
+        if (execNode) {
+          const p = execNode[1] ?? execNode[2] ?? execNode[3];
+          if (p) fallbacks.push({ primary: p, requires: [p] });
+          continue;
+        }
+        const execAny = line.match(/^exec\s+(?:"([^"]+)"|'([^']+)'|([^\s]+))/);
+        if (execAny) {
+          const p = execAny[1] ?? execAny[2] ?? execAny[3];
+          if (p && p !== "node" && !p.startsWith("-")) fallbacks.push({ primary: p, requires: [p] });
+        }
+      }
+    }
+  } else if (kind === "cmd") {
+    let inElse = false;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || /^@(?:echo|chcp)\b/i.test(line) || /^rem\b/i.test(line) || /^::/.test(line)) continue;
+      if (/^\)?\s*else\s*\(/i.test(line)) { inElse = true; continue; }
+      if (/^(?:\)\s*else\s+)?if\s+exist\b/i.test(line)) {
+        inElse = false;
+        const conds = [...line.matchAll(/\bif\s+exist\s+(?:"([^"]+)"|([^\s(]+))/gi)]
+          .map((m) => m[1] ?? m[2])
+          .filter(Boolean);
+        if (conds.length) groups.push({ primary: conds[conds.length - 1], requires: conds });
+        continue;
+      }
+      if (inElse || !groups.length) {
+        const nodeRun = line.match(/^(?:"?node(?:\.exe)?"?)\s+(?:"([^"]+)"|([^\s]+))/i);
+        if (nodeRun) {
+          const p = nodeRun[1] ?? nodeRun[2];
+          if (p && !/^%\*/.test(p)) fallbacks.push({ primary: p, requires: [p] });
+          continue;
+        }
+        const bundledRun = line.match(/^"([^"]+)"\s+"([^"]+)"/);
+        if (bundledRun) fallbacks.push({ primary: bundledRun[2], requires: [bundledRun[1], bundledRun[2]] });
+      }
+    }
+  } else if (kind === "ps1") {
+    const vars = new Map();
+    let inElse = false;
+    const resolvePsArg = (arg) => {
+      const trimmed = arg.trim();
+      const varMatch = trimmed.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+      if (varMatch && vars.has(varMatch[1].toLowerCase())) return vars.get(varMatch[1].toLowerCase());
+      return trimmed.replace(/^["']|["']$/g, "");
+    };
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const assign = line.match(/^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/);
+      if (assign) {
+        vars.set(assign[1].toLowerCase(), assign[2] ?? assign[3]);
+        continue;
+      }
+      if (/^}?\s*else\s*\{/i.test(line)) { inElse = true; continue; }
+      if (/^(?:if|\}?\s*elseif)\b/i.test(line)) {
+        inElse = false;
+        const conds = [...line.matchAll(/Test-Path(?:\s+-(?:LiteralPath|Path))?\s+("[^"]+"|'[^']+'|\$[A-Za-z_][A-Za-z0-9_]*)/gi)]
+          .map((m) => resolvePsArg(m[1]))
+          .filter(Boolean);
+        if (conds.length) groups.push({ primary: conds[conds.length - 1], requires: conds });
+        continue;
+      }
+      if (inElse || !groups.length) {
+        const nodeRun = line.match(/^&\s+(?:"?node(?:\.exe)?"?)\s+("[^"]+"|'[^']+'|\$[A-Za-z_][A-Za-z0-9_]*)/i);
+        if (nodeRun) {
+          const p = resolvePsArg(nodeRun[1]);
+          if (p) fallbacks.push({ primary: p, requires: [p] });
+        }
+      }
+    }
+  }
+
+  return [...groups, ...fallbacks];
+}
+
+function inspectExistingShimFile(filePath, kind, ownTargets, { platform = process.platform, env = process.env } = {}) {
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return { status: "missing" };
+    return { status: "other", target: filePath, reason: `cannot inspect existing ${filePath}: ${err?.message ?? err}` };
+  }
+
+  if (st.isSymbolicLink()) {
+    let resolvedLink = filePath;
+    try { resolvedLink = path.resolve(path.dirname(filePath), fs.readlinkSync(filePath)); } catch {}
+    if (!fs.existsSync(filePath)) return { status: "broken", target: resolvedLink };
+    return ownTargets.some((t) => shimPathsEqual(filePath, t, platform))
+      ? { status: "same", target: resolvedLink }
+      : { status: "other", target: resolvedLink };
+  }
+
+  if (!st.isFile()) return { status: "other", target: filePath };
+
+  let content;
+  try {
+    content = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    return { status: "other", target: filePath, reason: `cannot read existing ${filePath}: ${err?.message ?? err}` };
+  }
+
+  if (!content.trim()) return { status: "broken", target: filePath };
+
+  const groups = parseShimTargetGroups(content, kind);
+  if (!groups.length) return { status: "other", target: filePath, reason: "unrecognized existing command" };
+
+  let sawUnexpanded = false;
+  for (const group of groups) {
+    const expandedRequires = group.requires.map((p) => expandShimEnvVars(p, env));
+    const expandedPrimary = expandShimEnvVars(group.primary, env);
+    if (expandedRequires.some(hasUnexpandedVar)) {
+      sawUnexpanded = true;
+      continue;
+    }
+    if (expandedRequires.every((p) => fs.existsSync(p))) {
+      return ownTargets.some((t) => shimPathsEqual(expandedPrimary, t, platform))
+        ? { status: "same", target: expandedPrimary }
+        : { status: "other", target: expandedPrimary };
+    }
+  }
+
+  if (sawUnexpanded) {
+    return { status: "other", target: null, reason: "uses dynamic target variable" };
+  }
+  return { status: "broken", target: expandShimEnvVars(groups[0].primary, env) };
+}
+
+export function installVsShim({ binDirs, targetScript, baseHome, force = false, repoint = true, platform = process.platform } = {}) {
   const resolvedBaseHome = path.resolve(
     baseHome || process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad"),
   );
@@ -2222,6 +2411,60 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
     const rel = path.relative(path.resolve(os.tmpdir()), runtimeDir);
     if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
       throw new Error(`refusing to write the default global shim with a runtime under the temp dir (${runtimeDir}); pass --bin-dir <dir> or --force`);
+    }
+  }
+
+  const primaryScript = path.resolve(targetScript || path.join(repoRoot, "cli", "vs.mjs"));
+  const mainRepoScript = path.join(mainRoot, "cli", "vs.mjs");
+  const fallbackScript = path.join(runtimeDir, "cli", "vs.mjs");
+  const ownTargets = targetScript ? [primaryScript] : [primaryScript, mainRepoScript];
+
+  const hasExplicitBinDirs = Array.isArray(binDirs) && binDirs.length > 0;
+  const resolvedBinDirs = hasExplicitBinDirs
+    ? binDirs.map((d) => path.resolve(String(d)))
+    : platform === "win32"
+      ? [
+          path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "npm"),
+          path.join(os.homedir(), ".local", "bin"),
+        ]
+      : [path.join(os.homedir(), ".local", "bin")];
+
+  const skipped = [];
+  let writableDirs = resolvedBinDirs;
+  if (!repoint && !force) {
+    const checkEntries = platform === "win32"
+      ? [["vs", "sh"], ["vs.cmd", "cmd"], ["vs.ps1", "ps1"]]
+      : [["vs", "sh"]];
+    writableDirs = [];
+    for (const dir of resolvedBinDirs) {
+      let dirSkip = null;
+      for (const [name, kind] of checkEntries) {
+        const filePath = path.join(dir, name);
+        const info = inspectExistingShimFile(filePath, kind, ownTargets, { platform });
+        if (info.status === "other") {
+          const who = info.target ? `points to ${info.target}` : (info.reason || "points elsewhere");
+          dirSkip = {
+            dir,
+            file: filePath,
+            target: info.target ?? null,
+            reason: `leaving existing vs command in ${dir} unchanged (${who}; this install is ${primaryScript})`,
+          };
+          break;
+        }
+      }
+      if (dirSkip) skipped.push(dirSkip);
+      else writableDirs.push(dir);
+    }
+    if (!writableDirs.length || (!hasExplicitBinDirs && skipped.length)) {
+      return {
+        ok: true,
+        runtimeDir,
+        targetScript: primaryScript,
+        fallbackScript,
+        binDirs: resolvedBinDirs,
+        files: [],
+        skipped,
+      };
     }
   }
 
@@ -2262,78 +2505,50 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
     linkNodeModules(repoRoot, runtimeDir);
   }
 
-  const primaryScript = path.resolve(targetScript || path.join(repoRoot, "cli", "vs.mjs"));
-  const mainRepoScript = path.join(mainRoot, "cli", "vs.mjs");
-  const fallbackScript = path.join(runtimeDir, "cli", "vs.mjs");
+  const uniqueScripts = [];
+  const seenScripts = new Set();
+  for (const s of [primaryScript, mainRepoScript, fallbackScript]) {
+    const key = platform === "win32" ? s.replace(/\\/g, "/").toLowerCase() : s.replace(/\\/g, "/");
+    if (seenScripts.has(key)) continue;
+    seenScripts.add(key);
+    uniqueScripts.push(s);
+  }
+  const uniquePosix = uniqueScripts.map((s) => s.replace(/\\/g, "/"));
 
-  const primaryPosix = primaryScript.replace(/\\/g, "/");
-  const mainRepoPosix = mainRepoScript.replace(/\\/g, "/");
-  const fallbackPosix = fallbackScript.replace(/\\/g, "/");
+  const shLines = ["#!/bin/sh"];
+  uniquePosix.forEach((p, i) => {
+    shLines.push(`${i === 0 ? "if" : "elif"} [ -f "${p}" ]; then`);
+    shLines.push(`  exec node "${p}" "$@"`);
+  });
+  shLines.push("else", '  exec node "$HOME/.vibesquad/runtime/cli/vs.mjs" "$@"', "fi", "");
+  const shContent = shLines.join("\n");
 
-  const resolvedBinDirs =
-    Array.isArray(binDirs) && binDirs.length
-      ? binDirs.map((d) => path.resolve(String(d)))
-      : process.platform === "win32"
-        ? [
-            path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "npm"),
-            path.join(os.homedir(), ".local", "bin"),
-          ]
-        : [path.join(os.homedir(), ".local", "bin")];
+  const cmdLines = ["@echo off", "@chcp 65001 >nul 2>nul"];
+  uniqueScripts.forEach((s, i) => {
+    cmdLines.push(`${i === 0 ? "if" : ") else if"} exist "${s}" (`);
+    cmdLines.push(`  node "${s}" %*`);
+  });
+  cmdLines.push(") else (", '  node "%USERPROFILE%\\.vibesquad\\runtime\\cli\\vs.mjs" %*', ")", "");
+  const cmdContent = cmdLines.join("\r\n");
 
-  const shContent = [
-    "#!/bin/sh",
-    `if [ -f "${primaryPosix}" ]; then`,
-    `  exec node "${primaryPosix}" "$@"`,
-    `elif [ -f "${mainRepoPosix}" ]; then`,
-    `  exec node "${mainRepoPosix}" "$@"`,
-    `elif [ -f "${fallbackPosix}" ]; then`,
-    `  exec node "${fallbackPosix}" "$@"`,
-    "else",
-    '  exec node "$HOME/.vibesquad/runtime/cli/vs.mjs" "$@"',
-    "fi",
-    "",
-  ].join("\n");
-
-  const cmdContent = [
-    "@echo off",
-    "@chcp 65001 >nul 2>nul",
-    `if exist "${primaryScript}" (`,
-    `  node "${primaryScript}" %*`,
-    `) else if exist "${mainRepoScript}" (`,
-    `  node "${mainRepoScript}" %*`,
-    `) else if exist "${fallbackScript}" (`,
-    `  node "${fallbackScript}" %*`,
-    ") else (",
-    '  node "%USERPROFILE%\\.vibesquad\\runtime\\cli\\vs.mjs" %*',
-    ")",
-    "",
-  ].join("\r\n");
-
-  const ps1Content = [
+  const ps1Vars = ["primary", "mainRepo", "fallback"];
+  const ps1Lines = [
     "#!/usr/bin/env pwsh",
     "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
     "$OutputEncoding = [System.Text.Encoding]::UTF8",
-    `$primary = "${primaryScript}"`,
-    `$mainRepo = "${mainRepoScript}"`,
-    `$fallback = "${fallbackScript}"`,
-    "if (Test-Path -LiteralPath $primary) {",
-    "  & node $primary @args",
-    "  exit $LASTEXITCODE",
-    "} elseif (Test-Path -LiteralPath $mainRepo) {",
-    "  & node $mainRepo @args",
-    "  exit $LASTEXITCODE",
-    "} elseif (Test-Path -LiteralPath $fallback) {",
-    "  & node $fallback @args",
-    "  exit $LASTEXITCODE",
-    "} else {",
-    '  & node "$HOME\\.vibesquad\\runtime\\cli\\vs.mjs" @args',
-    "  exit $LASTEXITCODE",
-    "}",
-    "",
-  ].join("\n");
+    ...uniqueScripts.map((s, i) => `$${ps1Vars[i]} = "${s}"`),
+  ];
+  uniqueScripts.forEach((_, i) => {
+    const v = `$${ps1Vars[i]}`;
+    ps1Lines.push(`${i === 0 ? "if" : "} elseif"} (Test-Path -LiteralPath ${v}) {`);
+    ps1Lines.push(`  & node ${v} @args`);
+    ps1Lines.push("  exit $LASTEXITCODE");
+  });
+  ps1Lines.push("} else {", '  & node "$HOME\\.vibesquad\\runtime\\cli\\vs.mjs" @args', "  exit $LASTEXITCODE", "}", "");
+  const ps1Content = ps1Lines.join("\n");
 
   const files = [];
-  for (const dir of resolvedBinDirs) {
+  for (const dir of writableDirs) {
     fs.mkdirSync(dir, { recursive: true });
     const shFile = path.join(dir, "vs");
     const cmdFile = path.join(dir, "vs.cmd");
@@ -2367,6 +2582,7 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
     fallbackScript,
     binDirs: resolvedBinDirs,
     files,
+    skipped,
   };
 }
 
