@@ -541,7 +541,10 @@ test("Tier A Review excludes every recorded writer family across base..tip", asy
     const out = await create({}, labels, { authorized: false });
     assert.ifError(out.refused);
     assert.deepEqual([out.config.provider, out.config.model], ["claude", "claude-opus-5-5"]);
-    assert.equal(out.labels["vs.review-base"], base);
+    // idea-3162: a valid delta narrows the stamp to its own base and keeps its range label.
+    assert.equal(out.labels["vs.review-base"], commits[0]);
+    assert.notEqual(commits[0], base);
+    assert.equal(out.labels.reviewRange, `${commits[0]}..${tip}`);
   }, caps);
   await withHook([gpt, GEM_NEON], async ({ create, base, tip }) => {
     const out = await create({}, { profile: "Review", stakes: "tierA-invariant" }, { authorized: false });

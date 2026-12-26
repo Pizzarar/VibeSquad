@@ -5358,7 +5358,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           !("vs.review-base" in reqLabels || "vs.review-tip" in reqLabels) &&
           isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
         if (normalEvidence && risk && reviewWriter) {
-          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families), "vs.review-evidence": "usage" };
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families), "vs.review-evidence": risk.narrowed ? "delta" : "usage" };
           if (config.labels) next.labels = nextReqLabels;
           changed = true;
         }
@@ -5373,7 +5373,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         if (!paired && risk?.elevated && risk.tip && reviewWriter) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families) };
-          for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
+          // idea-3162/3148: a narrowed delta keeps its range label, so verifyReview never takes it as a full-promise attestation.
+          if (!risk.narrowed) for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
+          // rn-3e2c7f16c1ab H1: range labels are not meta-protected. The hook-only delta stamp keeps any tip PASS of this run
+          // from gating a merge (verdict.mjs matchesStamp), even if the range label is later patched away.
+          if (risk.narrowed) nextReqLabels["vs.review-evidence"] = "delta";
+          else if (nextReqLabels["vs.review-evidence"] === "delta") delete nextReqLabels["vs.review-evidence"];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
           if (waived) {
@@ -5389,9 +5394,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const duty = waived ? "Owner waived reviewer independence for this Tier A"
             : sameFamily ? "Binding same-family (no independent family is up; a cross-family spot-check follows the merge) Tier A requires"
             : "Tier A requires independent";
-          next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
+          next.systemPrompt = risk.narrowed
+            ? `${next.systemPrompt ?? ""}\n${duty} review of the delta ${risk.range.join(" ")}. Review every commit in it, merges included. This is not a full-promise verdict. Report the individual tip in your verdict.`
+            : `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
+        }
+        // rn-6bb883c49166 H1: every narrowed review carries the hook-only delta stamp, whatever its stakes route, so a delta
+        // PASS never stands in for full-tip evidence (verdict.mjs matchesStamp).
+        if (risk?.narrowed && (nextReqLabels ?? reqLabels)["vs.review-evidence"] !== "delta") {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.review-evidence": "delta" };
+          if (config.labels) next.labels = nextReqLabels;
+          changed = true;
         }
         // idea-3109 r16 H4/H5: THE final Lead model chokepoint, after catalog / effort resolution, ladder writes, registry
         // fallback (admission.replaceModel) and every stamp above. The runner re-checks the same rule (leadLaunchGuard) at

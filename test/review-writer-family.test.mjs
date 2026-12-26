@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { readEarnedTrust } from "../server/earned-trust.mjs";
-import { attestedVerdict, evaluateVerdictGate } from "../server/verdict.mjs";
+import { attestedVerdict, evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
 import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
@@ -1221,6 +1221,30 @@ test("2802 L2: ambiguous branch writers exclude a family without attesting Usage
   }
 }));
 
+test("rn-6bb883c49166 H1: a narrowed normal-stakes Review carries the hook-only delta stamp and never attests a tip", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const tip = evCommit(repo, "notes.txt", EV_T0 + 30 * EV_MIN);
+  const deltaBase = evGit(repo, ["rev-parse", "HEAD~1"]);
+  for (const provider of ["opencode", "codex"]) {
+    const h = harness();
+    try {
+      await h.attachPaseo([{ ...agents[1], provider, model: "gpt-6" }]);
+      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { stakes: "normal", reviewRange: `${deltaBase}..HEAD` }),
+      });
+      assert.equal(out.labels.stakes, "normal", provider);
+      // Normal route, with (codex) or without (opencode) Usage writer evidence: always the delta stamp, never "usage".
+      assert.equal(out.labels["vs.review-evidence"], "delta", provider);
+      const agent = toAgent({ meta: { labels: out.labels } });
+      assert.equal(agent.labels["vs.review-evidence"], "delta");
+      assert.equal(evaluateVerdictGate({ agent: { ...out.config, ...agent, title: "Review" },
+        lastMessage: `PASS 0/0/0 ${tip.slice(0, 8)}`, tip }).ok, false, provider);
+    } finally {
+      h.stop?.();
+    }
+  }
+}));
+
 test("2802: non-merge authors and trailers only add exclusions, never a self-review", withEnv(async env => {
   const { repo } = evFixture(env);
   const base = evGit(repo, ["rev-parse", "HEAD"]);
@@ -2338,7 +2362,7 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
   try {
     await h.attachPaseo(agents);
     const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
-      labels: LABELS("Review", { stakes: "mechanical", "review-range": "HEAD~1..HEAD" }),
+      labels: LABELS("Review", { stakes: "mechanical" }),
     });
     const { labels } = out;
     assert.equal(labels.stakes, "tierA-security");
@@ -2374,6 +2398,21 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
     for (const writer of agents) {
       assert.match((await run({ "vs.review-writers": "" }, writer)).err, /reviewer-ineligible=/);
     }
+    // idea-3162: a caller's delta narrows admission, keeps its range label and never attests the full promise.
+    const delta = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { stakes: "mechanical", "review-range": "HEAD~1..HEAD" }),
+    });
+    assert.equal(delta.labels.stakes, "tierA-security");
+    assert.equal(delta.labels["vs.review-base"], evGit(repo, ["rev-parse", "HEAD~1"]));
+    assert.equal(delta.labels["vs.review-tip"], tip);
+    assert.equal(delta.labels["review-range"], "HEAD~1..HEAD");
+    // rn-3e2c7f16c1ab H1: the hook-only delta stamp survives losing the range label; a full-promise stamp carries none.
+    assert.equal(delta.labels["vs.review-evidence"], "delta");
+    assert.equal(labels["vs.review-evidence"], undefined);
+    assert.equal(evaluateVerdictGate({ agent: { ...delta.config, title: "Review", labels: { ...delta.labels, "review-range": "" } },
+      lastMessage: `PASS 0/0/0 ${tip.slice(0, 8)}`, tip }).code, GATE_EXIT.staleHash);
+    assert.match(delta.config.systemPrompt, /review of the delta .*not a full-promise verdict/);
+    assert.match((await run(delta.labels, delta.config)).err, /full-promise/);
   } finally { h.stop?.(); }
 }));
 
@@ -2472,7 +2511,9 @@ test("W3: a lock on a merged side branch raises stakes and counts the side paren
     });
     assert.equal(result.labels.stakes, "tierA-invariant");
     assert.equal(result.labels["vs.review-writers"], "claude+gemini");
-    assert.equal(result.labels["vs.review-base"], evGit(repo, ["rev-parse", "master"]));
+    // idea-3162: the delta HEAD~1..HEAD (merge + side parent) narrows admission; its range label stays.
+    assert.equal(result.labels["vs.review-base"], evGit(repo, ["rev-parse", "HEAD~1"]));
+    assert.equal(result.labels["review-base"], "HEAD~1");
     assert.ok(metricLines(env.vsHome).some(t => t.startsWith("risk-elevated=persistence ")));
   } finally { h.stop?.(); }
 }));

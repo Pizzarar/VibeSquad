@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
 import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../server/review-risk.mjs";
-import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, isCleanMerge, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
+import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, isCleanMerge, loadWriterEvidence, readRunActivity, reviewScope } from "../server/review-writer-evidence.mjs";
 import {
   CLAUDE_CROSS_LABEL,
   claudeCrossLabelText,
@@ -2395,4 +2395,206 @@ test("idea-3379: a tierA-security same-family review fails vs verdict, also when
   await assert.rejects(verifyReview(repo, tip, invAgent, async () => agents), /requires stakes=tierA-security/);
   // And an independent (Gemini) reviewer still passes the same tip.
   await verifyReview(repo, tip, { ...GEMINI, labels: { ...sec.reviewer.labels } }, async () => agents);
+}));
+
+// ---- idea-3162 / idea-3148: labels.reviewRange narrows Tier A admission only under the allowlist rule
+
+const windowRun = (base, cwd, fromMs, toMs, extra = {}) => ({ ...base, cwd, createdAt: new Date(fromMs).toISOString(),
+  updatedAt: new Date(toMs).toISOString(), ...extra });
+
+/** Round 1 has no writer run (unknown provenance); the fix delta is Claude's. origin/master = root. */
+function fixDeltaRepo(repo) {
+  git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const round1 = commitFile(repo, "storage.ts", T0);
+  const fix = commitFile(repo, "storage.ts", T0 + 30 * MIN);
+  return { round1, fix, claude: windowRun(CLAUDE, repo, T0 + 25 * MIN, T0 + 35 * MIN) };
+}
+
+test("idea-3146/3162 (a): a fix-delta reviewRange skips commits at or below its base", withRepo(async ({ repo }) => {
+  const { round1, fix, claude } = fixDeltaRepo(repo);
+  const full = { branch: UNIT };
+  await assert.rejects(promiseWriters(repo, full, await inspectReview(repo, full), [claude]), /Unexplained Tier A/);
+  const labels = { branch: UNIT, reviewRange: `${round1}..HEAD` };
+  const review = await inspectReview(repo, labels);
+  assert.equal(review.narrowed, true);
+  assert.equal(review.base, round1);
+  assert.equal(review.tip, fix);
+  assert.deepEqual(review.range, [`${round1}..${fix}`]);
+  assert.equal(review.elevated, true);
+  const writers = await promiseWriters(repo, labels, review, [claude]);
+  assert.deepEqual(writers, ["claude"]);
+  // The delta stamp keeps its range label: vs verdict never takes it as a full-promise attestation.
+  await assert.rejects(verifyReview(repo, fix, { ...GEMINI, labels: { ...reviewStamp(review, writers), reviewRange: labels.reviewRange } },
+    async () => [claude]), /full-promise/);
+}));
+
+test("idea-3162: a reviewRange equal to the full branch is not narrowed (full-promise stamp unchanged)", withRepo(async ({ repo, root }) => {
+  const { claude } = fixDeltaRepo(repo);
+  const review = await inspectReview(repo, { branch: UNIT, reviewRange: `${root}..HEAD` });
+  assert.equal(review.narrowed, undefined);
+  assert.equal(review.base, root);
+  await assert.rejects(promiseWriters(repo, { branch: UNIT }, review, [claude]), /Unexplained Tier A/);
+}));
+
+test("idea-3162: an unknown-provenance commit inside the range still refuses", withRepo(async ({ repo }) => {
+  const { round1, claude } = fixDeltaRepo(repo);
+  const unowned = commitFile(repo, "unowned.txt", T0 + 60 * MIN);
+  const labels = { branch: UNIT, reviewRange: `${round1}..HEAD` };
+  const review = await inspectReview(repo, labels);
+  assert.equal(review.narrowed, true);
+  await assert.rejects(promiseWriters(repo, labels, review, [claude]), error =>
+    /Unexplained Tier A/.test(error.message) && error.message.includes(unowned.slice(0, 8)));
+}));
+
+test("idea-3162: a base that is not an ancestor of the tip keeps the full-branch scope", withRepo(async ({ repo, root }) => {
+  const { claude } = fixDeltaRepo(repo);
+  git(repo, ["checkout", "-q", "-b", "side", root]);
+  const side = commitFile(repo, "side.txt", T0 + 5 * MIN);
+  git(repo, ["checkout", "-q", UNIT]);
+  for (const reviewRange of [`${side}..HEAD`, `${side}`]) {
+    const labels = { branch: UNIT, reviewRange };
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.narrowed, undefined, reviewRange);
+    assert.equal(review.base, root);
+    await assert.rejects(promiseWriters(repo, labels, review, [claude]), /Unexplained Tier A/);
+  }
+}));
+
+test("idea-3162: a tip that is neither the branch tip nor on origin/master keeps the full-branch scope", withRepo(async ({ repo, root }) => {
+  const { round1, fix, claude } = fixDeltaRepo(repo);
+  const later = commitFile(repo, "storage.ts", T0 + 40 * MIN);
+  // `fix` is an older branch commit (not the tip, not on origin).
+  for (const labels of [{ branch: UNIT, reviewRange: `${round1}..${fix}` }, { branch: UNIT, "review-range": `${root}..${round1}` }]) {
+    const review = await inspectReview(repo, labels);
+    assert.equal(review.narrowed, undefined);
+    assert.equal(review.tip, later);
+    assert.equal(review.base, root);
+    await assert.rejects(promiseWriters(repo, labels, review, [claude]), /Unexplained Tier A/);
+  }
+}));
+
+test("idea-3162: aliases that disagree, unsafe refs, unresolvable ends and empty ranges keep the full scope", withRepo(async ({ repo, root }) => {
+  const { round1 } = fixDeltaRepo(repo);
+  for (const extra of [
+    { reviewRange: `${round1}..HEAD`, reviewBase: root },
+    { reviewRange: `${round1}..HEAD..HEAD` },
+    { reviewRange: "nope..HEAD" },
+    { reviewRange: `${round1}..nope` },
+    { reviewRange: "HEAD..HEAD" },
+    { reviewRange: "$(id)..HEAD" },
+  ]) {
+    const review = await inspectReview(repo, { branch: UNIT, ...extra });
+    assert.equal(review.narrowed, undefined, JSON.stringify(extra));
+    assert.equal(review.base, root);
+  }
+}));
+
+/** A Claude unit merged into master (--no-ff) and pushed: origin/master = the merge. */
+function postMergeRepo(repo, root) {
+  git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const fix = commitFile(repo, "storage.ts", T0 + 30 * MIN);
+  git(repo, ["checkout", "-q", "master"]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", UNIT], T0 + 40 * MIN);
+  const merge = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/master", merge]);
+  return { fix, merge, base: root };
+}
+
+// Merge u3 (master a24c10305 wins on landed tips): a landed Tier A range is never narrowed by a label, in any cwd.
+test("idea-3148 (b): a post-merge Tier A delta with both ends on origin fails closed in any cwd", withRepo(async ({ repo, root }) => {
+  const { fix, merge, base } = postMergeRepo(repo, root);
+  await assert.rejects(inspectReview(repo, { stakes: "tierA-invariant" }), /verifiable full branch base/);
+  await assert.rejects(inspectReview(repo, { reviewRange: `${base}..${merge}` }), /verifiable full branch base/);
+  // From the unit checkout the label base is the proved fork: the full promise, not a delta.
+  git(repo, ["checkout", "-q", UNIT]);
+  const full = await inspectReview(repo, { reviewRange: `${base}..${merge}` });
+  assert.deepEqual([full.narrowed, full.elevated, full.base, full.range], [undefined, true, base, [`${base}..${fix}`]]);
+}));
+
+test("idea-3148: a post-merge merge committer needs provenance; a reviewer-family merge committer is a writer",
+  withRepo(async ({ repo, root }) => {
+    const { merge, base } = postMergeRepo(repo, root);
+    // Merge u3: a landed tip never narrows (a24c10305), so the merge commit cannot hide in a delta: admission fails closed.
+    await assert.rejects(inspectReview(repo, { reviewRange: `${base}..${merge}` }), /verifiable full branch base/);
+    // An unlanded unit tip with a merge in its delta: the merge commit needs its own writer run.
+    git(repo, ["update-ref", "refs/remotes/origin/master", base]);
+    git(repo, ["checkout", "-q", "-b", "u3-land", merge]);
+    const after = commitFile(repo, "notes.txt", T0 + 50 * MIN);
+    const labels = { branch: "u3-land", reviewRange: `${base}..${after}` };
+    const review = await inspectReview(repo, labels);
+    assert.deepEqual([review.base, review.tip], [base, after]);
+    const claude = windowRun(CLAUDE, repo, T0 + 25 * MIN, T0 + 35 * MIN); // wrote the fix, not the merge or notes
+    await assert.rejects(promiseWriters(repo, labels, review, [claude]), /Unexplained Tier A/);
+    const gemini = windowRun(GEMINI, repo, T0 + 39 * MIN, T0 + 55 * MIN);
+    assert.deepEqual(await promiseWriters(repo, labels, review, [claude, gemini]), ["claude", "gemini"]);
+  }));
+
+test("rn-3e2c7f16c1ab H2: a landed endpoint never stands in for a live branch with later unlanded commits", withRepo(async ({ repo, root }) => {
+  const { merge, base } = postMergeRepo(repo, root);
+  git(repo, ["checkout", "-q", UNIT]);
+  const later = commitFile(repo, "auth.ts", T0 + 60 * MIN);
+  const claude = windowRun(CLAUDE, repo, T0 + 25 * MIN, T0 + 45 * MIN); // no run explains `later`
+  const labels = { branch: UNIT, reviewRange: `${base}..${merge}` };
+  const review = await inspectReview(repo, labels);
+  assert.equal(review.narrowed, undefined);
+  assert.equal(review.tip, later);
+  assert.notEqual(review.base, base);
+  assert.equal(review.elevated, true);
+  await assert.rejects(promiseWriters(repo, labels, review, [claude]), error =>
+    /Unexplained Tier A/.test(error.message) && error.message.includes(later.slice(0, 8)));
+  // A landed endpoint never narrows (a24c10305 landed-tip rules): once everything lands the unit tip gets its full scope.
+  git(repo, ["checkout", "-q", "master"]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", UNIT], T0 + 70 * MIN);
+  const merge2 = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/master", merge2]);
+  git(repo, ["checkout", "-q", UNIT]);
+  const landed = await inspectReview(repo, { branch: UNIT, reviewRange: `${base}..${merge2}` });
+  assert.deepEqual([landed.narrowed, landed.tip, landed.elevated], [undefined, later, true]);
+}));
+
+// ---- rn-6bb883c49166 H1: a narrowed delta classifies the whole branch, and fails closed without a fork
+
+test("rn-6bb883c49166 H1 (a): an earlier auth commit + a later docs-only delta stays Tier A", withRepo(async ({ repo }) => {
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const auth = commitFile(repo, "auth.ts", T0);
+  commitFile(repo, "NOTES.md", T0 + 30 * MIN);
+  const labels = { branch: UNIT, stakes: "normal", reviewRange: `${auth}..HEAD` };
+  // No mainline at all: no fork can be resolved. The delta alone is docs-only.
+  git(repo, ["branch", "-q", "-D", "master"]);
+  assert.equal((await reviewScope(repo, git(repo, ["rev-parse", "HEAD"]))).base, "");
+  const noFork = await inspectReview(repo, labels);
+  assert.deepEqual([noFork.narrowed, noFork.elevated, noFork.base], [true, true, auth]);
+  assert.notEqual(noFork.stakes, "normal");
+  git(repo, ["update-ref", "refs/remotes/origin/master", `${auth}~1`]);
+  const withFork = await inspectReview(repo, labels);
+  assert.deepEqual([withFork.narrowed, withFork.elevated], [true, true]);
+  assert.notEqual(withFork.stakes, "normal");
+}));
+
+// Merge u3: on a landed tip master's idea-3148 rules apply (a24c10305): a label range is judged on its own only when no
+// fork can be proved (tip == origin/master) and is admission-only; a provable fork is never narrowed for Tier A.
+test("rn-6bb883c49166 H1 (b): a landed branch whose delta base hides the fork never narrows a Tier A fork", withRepo(async ({ repo }) => {
+  git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const auth = commitFile(repo, "auth.ts", T0);
+  commitFile(repo, "NOTES.md", T0 + 30 * MIN);
+  git(repo, ["checkout", "-q", "master"]);
+  git(repo, ["merge", "-q", "--no-ff", "--no-edit", UNIT], T0 + 40 * MIN);
+  const merge = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/master", merge]);
+  // The delta base (a later round) makes the historical fork check return "".
+  assert.equal(await reviewScope(repo, merge, auth).then(s => s.base), "");
+  for (const checkout of ["master", UNIT]) {
+    git(repo, ["checkout", "-q", checkout]);
+    const labels = { stakes: "normal", reviewRange: `${auth}..${merge}` };
+    if (checkout === "master") {
+      const review = await inspectReview(repo, labels);
+      assert.deepEqual([review.base, review.range, review.elevated], [auth, [`${auth}..${merge}`], false]);
+      await assert.rejects(inspectReview(repo, { ...labels, "vs.review-base": auth }, merge), /verifiable full branch base/);
+    } else {
+      await assert.rejects(inspectReview(repo, labels), /narrows the proved fork/);
+    }
+  }
 }));

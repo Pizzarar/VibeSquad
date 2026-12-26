@@ -32,6 +32,23 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
   if (!/^[0-9a-f]{40,64}$/.test(tip)) throw new Error("Cannot resolve Review tip");
   const historicalRef = expectedTip ? labels["vs.review-base"] : reviewRangeBaseOf(labels);
   const scope = await reviewScope(cwd, tip, historicalRef);
+  // idea-3162/3148: admission only. vs verdict (expectedTip) always rechecks the full promise.
+  const delta = expectedTip ? null : await deltaReviewRange(cwd, labels, tip);
+  const narrowed = Boolean(delta && (delta.base !== scope.base || delta.tip !== tip));
+  if (narrowed) {
+    const range = [`${delta.base}..${delta.tip}`];
+    let names = "";
+    if (elevateOnPaths) {
+      names = await reviewPaths(git, delta.tip, delta.base, range);
+      // A narrower delta never lowers the risk of the branch it sits on (rn-3e2c7f16c1ab H2: landed endpoints too).
+      // rn-6bb883c49166 H1: classify the whole branch, found without the delta base (on a landed branch a later-round base
+      // makes the historical fork check return ""). No fork at all: reviewPaths scans the tip's whole history, never only the delta.
+      const branchScope = historicalRef ? await reviewScope(cwd, tip, "") : scope;
+      names += await reviewPaths(git, tip, branchScope.base, branchScope.range);
+    }
+    const risk = reviewRisk(names ? names.split("\0").filter(Boolean) : [], labels);
+    return { ...risk, base: delta.base, tip: delta.tip, branch, range, narrowed: true };
+  }
   const { base, range } = scope;
   // idea-3148: a landed tip whose fork cannot be proved is judged on the label range only at Review admission. `vs verdict`
   // (expectedTip) keeps the whole-history scan, so a stamped delta base never clears a landed Tier A tip.
@@ -46,6 +63,28 @@ export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPa
     return { ...risk, base: deltaBase, tip, branch, range: [`${deltaBase}..${tip}`] };
   }
   return { ...risk, base, tip, branch, range };
+}
+
+/**
+ * idea-3162/3148: the labelled reviewRange base..tip of a branch not yet on origin/master, or null (keep the full-branch
+ * scope). Allowlist: one range value (aliases must agree), both ends resolve to commits, base is a strict ancestor of the
+ * end, and the end is the reviewed branch tip. Writer evidence then covers every commit in the range, merges included,
+ * through promiseWriterEvidence: no commit class is exempt from provenance. A landed tip keeps the reviewScope rules
+ * (idea-3148 a24c10305): there a label base narrows only a non-Tier-A review, never a Tier A one.
+ */
+export async function deltaReviewRange(cwd, labels, branchTip, git = (...args) => defaultGit(cwd, args)) {
+  const values = [...new Set(REVIEW_RANGE_LABEL_KEYS.map(key => String(labels?.[key] ?? "").trim()).filter(Boolean))];
+  if (values.length !== 1) return null;
+  const refs = values[0].split("..");
+  if (refs.length > 2 || !refs.every(ref => /^[A-Za-z0-9][A-Za-z0-9._/@~^-]{0,199}$/.test(ref))) return null;
+  const resolve = async ref => (await git("rev-parse", "--verify", "--quiet", `${ref}^{commit}`))?.trim() ?? "";
+  const base = await resolve(refs[0]);
+  const tip = refs.length === 2 ? await resolve(refs[1]) : branchTip;
+  if (![base, tip].every(sha => /^[0-9a-f]{40,64}$/.test(sha)) || base === tip || tip !== branchTip) return null;
+  if (await git("merge-base", "--is-ancestor", base, tip) !== "") return null;
+  const origin = await resolve("refs/remotes/origin/master");
+  if (origin && await git("merge-base", "--is-ancestor", tip, origin) === "") return null;
+  return { base, tip };
 }
 
 async function reviewPaths(git, tip, base, range) {
