@@ -609,3 +609,32 @@ html[data-vibe="boring"] .fx-eg-new { border-radius: 999px; }
 .fx-coming-line .chev { color: var(--text-3); font-size: 11px; }
 .fx .fx-coming-line:hover { color: var(--text-1); border-color: var(--text-3); }
 .fx-coming-line[data-unknown] { color: var(--text-3); font-style: italic; }
+
+/* Narrow viewports (390px/320px): keep small interactive links and buttons at least 44px tall (idea-3545). */
+@media (max-width: 480px) {
+  .fx .fx-linkbtn,
+  .fx .fx-btn,
+  .fx .fx-cact button,
+  .fx .fx-coming-line,
+  .fx .fx-quiet > button,
+  .fx .fx-qi,
+  .fx .fx-eg-head,
+  .fx .fx-ideas button,
+  .fx .fx-name,
+  .fx .fx-tile,
+  .fx .tb-detail-actions button {
+    min-height: 44px;
+  }
+  .fx .fx-linkbtn {
+    display: inline-flex;
+    align-items: center;
+  }
+  .fx .fx-qi {
+    display: flex;
+    align-items: center;
+  }
+  .fx .tb-detail-x {
+    min-width: 44px;
+    min-height: 44px !important;
+  }
+}

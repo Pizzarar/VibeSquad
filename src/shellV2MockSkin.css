@@ -641,11 +641,17 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-panel.mock-wi
   color: var(--mock-ink);
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-ramp-title {
+  margin: 0;
+  font-size: inherit;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
   color: var(--mock-ink);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .project-mock-frame .shell-v2-station-ramp-title:focus-visible {
+  outline: 2px solid var(--mock-ink);
+  outline-offset: 2px;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar {
   flex: none;

@@ -20,13 +20,14 @@ import { clearRightPane, closeTab, collapseSplit, featureTabId, getPanes, openAg
 import { sendMessage, usePaseo } from "./paseo";
 import { createQuickBugsPin } from "./pinActions";
 import { setBoringLandedGen, setBoringScreenKeys, setBoringShownAgent, spinUpPin } from "./pinFocus";
+import { beginOverviewBack, cancelOverviewReopen, clearOverviewHistoryFlag, deferOverviewReopen, overviewBackInFlight } from "./overviewHistory";
 import { boringDeepLinkPending, boringUrlAgent } from "./pinFocusLogic";
 import { boringLaneLabel, laneCode, laneDisplayName, laneTopicLabel } from "./boringLocation";
 import { isHubPin, isLive, liveBuddyId, perfectionPin, pinsForSquad, quickBugsChipState, type Pin } from "./pins";
 import { formatTimestamp, setPref } from "./prefs";
 import { runCheckin } from "./railCheckin";
 import { skyZonesFor } from "./skyZonesLogic";
-import { countsAsNeedsYou, isHiddenLane, isHubLane, saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
+import { countsAsNeedsYou, isHubLane, saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
 import { DeskControllerFlip } from "./DeskControllerFlip";
 import { BoringDirectionMenu, directionHoldLabel } from "./BoringDirectionMenu";
 import { UtilityIcon } from "./utilityIcons";
@@ -49,12 +50,10 @@ import { openShellStation, useBackedOutTab } from "./ShellV2StationStrip";
 import { MockWindowFrame, StationSubbar } from "./ShellV2StationFrame";
 import { BoringShellV2, CardResumeControl, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
-import { cockpitTrack, trackMode, exploringLanes, hasRecordedSpend, parseExploringLaneKey, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, spendSummary } from "./shellV2Logic";
+import { trackMode, hasRecordedSpend, resolveSelectedWork, SHELL_SELECT_CARD_EVENT, spendSummary } from "./shellV2Logic";
 import { writeSkin } from "./skin";
 import { useSkin } from "./useSkin";
-import { liveLaneState } from "./ShellV2PromiseTrack";
 import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
-import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
 import { applyFromConversation } from "./ApplyToPromiseSheet";
@@ -614,9 +613,33 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const [shellCardTitle, setShellCardTitle] = useState<{ workId: string; title: string } | null>(null);
   const [projectOverview, setProjectOverview] = useState(false);
   const [overviewRequest, setOverviewRequest] = useState(0);
+  const overviewHeadingRef = useRef<HTMLHeadingElement>(null);
+  // Keep reload consistent with initial projectOverview=false by clearing any persisted vsOverview flag on load (idea-3560).
+  useEffect(() => { clearOverviewHistoryFlag(); }, []);
+  const exitOverviewInPlace = () => {
+    setProjectOverview(false);
+    if (overviewBackInFlight()) cancelOverviewReopen();
+    else clearOverviewHistoryFlag();
+  };
+  const exitOverviewForStation = () => {
+    setOverviewTab("overview");
+    exitOverviewInPlace();
+  };
   const requestProjectOverview = () => {
+    // Push an overview-only entry so browser Back closes Project overview without copying other pages' state flags (idea-3560).
+    if (overviewBackInFlight()) {
+      deferOverviewReopen();
+    } else if (typeof history !== "undefined" && typeof location !== "undefined" && !history.state?.vsOverview) {
+      history.pushState({ vsOverview: true }, "", location.href);
+    }
     setProjectOverview(true);
     setOverviewRequest(n => n + 1);
+  };
+  const closeProjectOverview = () => {
+    setOverviewTab("overview");
+    setProjectOverview(false);
+    if (overviewBackInFlight()) cancelOverviewReopen();
+    else beginOverviewBack();
   };
 
   usePlainAttribute();
@@ -635,7 +658,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // Home in the new look reads this feed too; the new look always runs in the v2 shell (useShellMode), so it is on there.
   const schedulerFeed = useSchedulerStatus(shellV2 && owner);
   useEffect(() => { reportStationSchedulerFresh(!!schedulerFeed.status && !schedulerFeed.error); }, [schedulerFeed.status, schedulerFeed.error]);
-  const laneStages = useLaneStages(shellV2);
   const ownerName = useUserName();
   const [decisionProject, setDecisionProject] = useState<string | null>(url0?.decisionProject ?? null);
   const [askedMode, setMode] = useState<Mode>(() => {
@@ -901,12 +923,13 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     setLandedGen(navGen);
     pendingUrl0.current = null; // U1 r2: a pop names its own screen
     const rawUrl = parseUrlState(location.search);
+    const wantOverview = typeof history !== "undefined" && Boolean(history.state?.vsOverview);
     if (rawUrl.agent && resolveTabKind(rawUrl.agent) && !rawUrl.view) {
       if (rawUrl.team && rawUrl.team !== view?.team.id) {
         onSelectSquad(rawUrl.team);
         setShellCardId(undefined);
       }
-      setProjectOverview(false);
+      setProjectOverview(wantOverview);
       setMode("project");
       return;
     }
@@ -916,7 +939,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       onSelectSquad(land.teamId);
       setShellCardId(undefined);
     }
-    setProjectOverview(false);
+    setProjectOverview(land.mode === "project" ? wantOverview : false);
     if (land.mode === "chat") {
       if (mockSingleBar && land.sel?.laneId === "_overlord") {
         setProjectOverview(false);
@@ -1331,7 +1354,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   /** Open the project overview, switching projects when needed. */
   const openProject = (id: string) => {
     if (id !== activeTeamId) { onSelectSquad(id); setShellCardId(undefined); }
-    setProjectOverview(false);
+    exitOverviewInPlace();
     // Multiple projects can stay expanded: keep the one we leave open.
     setMode("project");
   };
@@ -1502,34 +1525,13 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     window.addEventListener(SHELL_SELECT_CARD_EVENT, onCard);
     return () => window.removeEventListener(SHELL_SELECT_CARD_EVENT, onCard);
   }, []);
-  const exploration = parseExploringLaneKey(shellCardId);
-  const isExploration = exploration !== null;
-  const explorationViews = liveTrack && !shellProject ? awakeViews : allViews;
-  const explorationView = exploration && (!shellProject || shellProject.id.toLowerCase() === exploration.projectId)
-    ? explorationViews.find(({ team }) => team.id.toLowerCase() === exploration.projectId) : undefined;
-  const explorationLaneView = explorationView?.lanes.find(({ lane }) => lane.id.toLowerCase() === exploration?.laneId);
-  const registeredExplorationLane = explorationView?.team.lanes.find(lane => lane.id.toLowerCase() === exploration?.laneId);
-  const explorationLane = registeredExplorationLane ?? explorationLaneView?.lane;
-  const explorationMembers = explorationLaneView?.members ?? [];
-  const laneState = liveLaneState(explorationMembers);
-  const explorationLiveState = laneState === "Needs you" || (runnerUp && laneState === "Running") ? laneState : null;
-  const laneVisible = !!explorationLane && explorationLane.state !== "removed" && !!explorationView && !isHiddenLane(explorationView.team, explorationLane);
-  const inExploringList = !!(exploration && laneStages && exploringLanes(schedulerFeed.status, exploration.projectId, laneStages,
-    explorationLiveState ? [{ ...exploration, state: explorationLiveState }] : [], laneVisible ? exploration : null)
-    .some(lane => lane.laneId.toLowerCase() === exploration.laneId));
-  // A legacy inbox lane has no registry entry but the track still lists it under Exploring, so a listed row is selectable.
-  const validExploration = !!(exploration && explorationView && (laneVisible || (!explorationLane && !liveTrack && inExploringList))
-    && (liveTrack || !laneStages || inExploringList));
-  const selectedWork = exploration ? null
-    : resolveSelectedWork(schedulerFeed.status, shellProject?.id ?? null, shellCardId, cockpit);
-  const selectedCard = validExploration ? shellCardId ?? null : selectedWork?.workId ?? null;
+  const selectedWork = resolveSelectedWork(schedulerFeed.status, shellProject?.id ?? null, shellCardId, cockpit);
+  const selectedCard = selectedWork?.workId ?? null;
   useEffect(() => {
-    if (isExploration && !validExploration) {
-      setShellCardId(current => current === shellCardId ? null : current);
-    } else if (cockpit && selectedWork && shellCardId !== selectedWork.workId) {
+    if (cockpit && selectedWork && shellCardId !== selectedWork.workId) {
       setShellCardId(current => current === shellCardId ? selectedWork.workId : current);
     }
-  }, [cockpit, isExploration, validExploration, selectedWork, shellCardId]);
+  }, [cockpit, selectedWork, shellCardId]);
   const shellProjectLabel = (projectId: string) =>
     allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase())?.team.name || projectId;
   const openShellLane = (projectId: string, laneId: string) => {
@@ -1555,7 +1557,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const stoppedAgents = decideAttentionRows.filter(({ item }) => item.kind === "error");
   const openOneDecide = (projectId: string | null = null, focusHeading = true) => {
     setDecisionProject(projectId);
-    setProjectOverview(false);
+    exitOverviewInPlace();
     setMode("decisions");
     if (shellV2 && owner) schedulerFeed.refresh();
     if (focusHeading) requestDecideHeadingFocus();
@@ -1787,11 +1789,18 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const mockPage = (title: string, className: string, content: ReactNode, actions?: ReactNode) => mockSingleBar
     ? <MockWindowFrame title={title} className={`page-mock-frame ${className}`} actions={actions}>{content}</MockWindowFrame>
     : content;
+  // Move keyboard focus into the Project overview heading when it opens so focus never drops to <body> (idea-3560).
+  useEffect(() => {
+    if (!overviewRequest || !overviewOpen || typeof requestAnimationFrame !== "function") return;
+    const raf = requestAnimationFrame(() => {
+      const heading = overviewHeadingRef.current;
+      if (heading?.isConnected) heading.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [overviewRequest, overviewOpen]);
   const showProjectView = !opening && (overviewOpen || (!cockpit && (mode === "project" || ((mode === "return" || mode === "home") && !owner))));
-  const projectView = showProjectView ? (
-    <div className="boring-dashboard-wrap" data-testid="boring-project-view">
-      {overviewOpen && !mockSingleBar && <div className="boring-project-heading"><h2 data-testid="boring-overview-title">Project overview</h2></div>}
-      {mockPage(view ? `Project: ${view.team.name}` : "Project", "project-mock-frame", <>
+  const overviewBody = showProjectView ? (
+    <>
       <StationSubbar ownActions>
       <div className="boring-overview-bar">
         <div className="boring-overview-tabs" data-testid="boring-overview-tabs">
@@ -1896,12 +1905,29 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       )}
       {overviewTab === "inbox" && view && <IdeaInbox team={view.team} view={view} onOpenLane={onOpenPin} />}
       {overviewTab === "feed" && view && <TeamFeed team={view.team} />}
-      </>, overviewOpen ? (
-        <button type="button" className="mock-t boring-overview-back-cockpit" data-testid="boring-overview-back-cockpit"
-          onClick={() => { setOverviewTab("overview"); setProjectOverview(false); }}>
-          Back to Cockpit
-        </button>
-      ) : undefined)}
+    </>
+  ) : null;
+  const projectView = showProjectView ? (
+    <div className="boring-dashboard-wrap" data-testid="boring-project-view">
+      {overviewOpen && !mockSingleBar && <div className="boring-project-heading"><h2 ref={overviewHeadingRef} tabIndex={-1} data-testid="boring-overview-title">Project overview</h2></div>}
+      {mockSingleBar ? (
+        <MockWindowFrame
+          title={view ? `Project: ${view.team.name}` : "Project"}
+          className="page-mock-frame project-mock-frame"
+          heading={overviewOpen}
+          headingTestId={overviewOpen ? "boring-overview-title" : undefined}
+          headingTabIndex={overviewOpen ? -1 : undefined}
+          headingRef={overviewOpen ? overviewHeadingRef : undefined}
+          actions={overviewOpen ? (
+            <button type="button" className="mock-t boring-overview-back-cockpit" data-testid="boring-overview-back-cockpit"
+              onClick={closeProjectOverview}>
+              Back to Cockpit
+            </button>
+          ) : undefined}
+        >
+          {overviewBody}
+        </MockWindowFrame>
+      ) : overviewBody}
     </div>
   ) : null;
   return (
@@ -1952,6 +1978,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           overview: overviewOpen ? projectView : undefined,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],
           onOverview: requestProjectOverview,
+          onExitOverview: exitOverviewForStation,
           navigation: <div onClick={event => {
               if ((event.target as HTMLElement).closest("button") && !event.defaultPrevented) {
                 const details = event.currentTarget.closest("details");
@@ -1974,9 +2001,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         overview={overviewOpen}
         overviewRequest={overviewRequest}
         navGen={navGen}
-        onCockpit={overviewOpen ? () => {
-          setOverviewTab("overview"); setProjectOverview(false);
-        } : undefined}
+        onCockpit={overviewOpen ? closeProjectOverview : undefined}
         onClassic={() => {
           setShellCardId(undefined);
           focusClassic.current = true;

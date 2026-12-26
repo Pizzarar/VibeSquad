@@ -191,7 +191,6 @@ test("idea-3218: BoringHome, WorkingBar, TreeCaret, and BoringAde gate live rost
   const ade = read("BoringAde.tsx");
   assert.match(ade, /const runnerUp = useRunnerLink\(\) === "up";/);
   assert.match(ade, /const running = runnerUp \? view\.members\.filter/);
-  assert.match(ade, /runnerUp && laneState === "Running"/);
   assert.match(ade, /<BoringPanePicker key=\{view\?\.team\.id\} getData=\{\(\) => buildPickerData\(model, pickerHandlers, pickerStrip\(\), runnerUp\)\} runnerUp=\{runnerUp\}/);
 });
 

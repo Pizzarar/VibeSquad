@@ -741,6 +741,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
     navigation: ReactNode;
     exposure: ReactNode;
     onOverview?: () => void;
+    onExitOverview?: () => void;
     /** Navigate → Project overview content shown inside the cockpit grid so the rail and station stay mounted (idea-3567). */
     overview?: ReactNode;
   };
@@ -1043,7 +1044,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
     && !!activeRoute.featureKey
     && !(stationSelectionState[0] && stationSelectionState[0].routeId === activeRouteId);
   if (cockpit && project) return <><ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
-    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} mockBar={mockBar} onStationOpen={onStationOpen} renderCockpit={(tabs, station, stationId, stationHidden) => <>
+    onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} mockBar={mockBar} onStationOpen={onStationOpen} onExitOverview={cockpit.onExitOverview} renderCockpit={(tabs, station, stationId, stationHidden) => <>
     {attention.observers}
     {skinOn ? tabs : frame(<div className="shell-v2-station-bar">{tabs}{navigate}</div>)}
     <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
