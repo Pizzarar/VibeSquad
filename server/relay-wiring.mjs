@@ -32,6 +32,7 @@ import { MAX_LINEUP_SEATS, SEAT_TIMEOUT_MS } from "./conference-room.mjs";
 
 const KEY_POLL_MS = 10_000;
 const GUEST_RESPONSE_GRACE_MS = 30_000;
+export const GIT_WRITE_TIMEOUT_MS = 350_000;
 
 export function relayGuestTimeout(method, path) {
   if (method !== "POST") return;
@@ -39,6 +40,9 @@ export function relayGuestTimeout(method, path) {
   if (pathname === "/__vibesquad/council/ask") return GUEST_TIMEOUT_MS + GUEST_RESPONSE_GRACE_MS;
   if (/^\/__vibesquad\/conference\/(?:rooms\/)?[\w-]+\/round$/.test(pathname)) {
     return MAX_LINEUP_SEATS * SEAT_TIMEOUT_MS + GUEST_RESPONSE_GRACE_MS;
+  }
+  if (/^\/__vibesquad\/git\/[\w-]+(?:\/[\w-]+)*$/.test(pathname)) {
+    return GIT_WRITE_TIMEOUT_MS;
   }
 }
 // Logged tunnel events. `reconnect-scheduled` only on the first failed dial (one line when the relay goes away, not one per

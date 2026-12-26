@@ -479,3 +479,43 @@ test("relay gives guest POSTs time to finish without extending unrelated request
   t.mock.timers.tick(7 * 300_000);
   assert.equal((await round).body.toString(), "completed");
 });
+
+test("relayGuestTimeout grants 350 s only to POST /__vibesquad/git/* and leaves GETs and other POSTs on default", () => {
+  assert.equal(wiring.relayGuestTimeout("POST", "/__vibesquad/git/commit"), 350_000);
+  assert.equal(wiring.relayGuestTimeout("POST", "/__vibesquad/git/push?cwd=%2Frepo"), 350_000);
+  assert.equal(wiring.relayGuestTimeout("POST", "/__vibesquad/git/gh-clone?x=1&y=2"), 350_000);
+
+  assert.equal(wiring.relayGuestTimeout("GET", "/__vibesquad/git/status"), undefined);
+  assert.equal(wiring.relayGuestTimeout("GET", "/__vibesquad/git/commit?cwd=%2Frepo"), undefined);
+  assert.equal(wiring.relayGuestTimeout("POST", "/__vibesquad/git"), undefined);
+  assert.equal(wiring.relayGuestTimeout("POST", "/__vibesquad/git/"), undefined);
+  assert.equal(wiring.relayGuestTimeout("POST", "/__vibesquad/gitx/commit"), undefined);
+  assert.equal(wiring.relayGuestTimeout("POST", "/__vibesquad/git/../other"), undefined);
+  assert.equal(wiring.relayGuestTimeout("POST", "/__vibesquad/other"), undefined);
+  assert.equal(wiring.relayGuestTimeout("POST", "/api/sessions"), undefined);
+});
+
+test("relay dispatcher lets POST /__vibesquad/git/* finish within 350 s while GET git and other POSTs hit 60 s default", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const dispatch = tunnel.createInProcessDispatcher((req, res) => {
+    const delay = req.url.includes("slow") ? 351_000 : 349_000;
+    setTimeout(() => res.end("completed"), delay);
+  }, { timeoutForRequest: wiring.relayGuestTimeout });
+
+  const gitCommit = dispatch({ method: "POST", path: "/__vibesquad/git/commit" });
+  const gitPushQuery = dispatch({ method: "POST", path: "/__vibesquad/git/push?cwd=%2Frepo" });
+  const gitSlow = dispatch({ method: "POST", path: "/__vibesquad/git/slow" });
+  const gitGet = dispatch({ method: "GET", path: "/__vibesquad/git/status" });
+  const otherPost = dispatch({ method: "POST", path: "/__vibesquad/other" });
+
+  t.mock.timers.tick(60_000);
+  assert.equal((await gitGet).status, 504);
+  assert.equal((await otherPost).status, 504);
+
+  t.mock.timers.tick(289_000);
+  assert.equal((await gitCommit).body.toString(), "completed");
+  assert.equal((await gitPushQuery).body.toString(), "completed");
+
+  t.mock.timers.tick(1_000);
+  assert.equal((await gitSlow).status, 504);
+});
