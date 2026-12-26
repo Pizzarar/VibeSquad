@@ -1480,3 +1480,82 @@ test("idea-1420 L-b & L-c: runSyncAsync forwards res.warnings into restart state
   assert.equal(okMixed.ok, true, okMixed.reason);
   assert.equal(okMixed.commit, tipSha);
 });
+
+test("idea-1420 M1 & L2: runSyncAsync pins branch names before sync (survives mid-sync branch move, rejects wrong commit and unknown refs)", async () => {
+  const repo = tmp();
+  const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  git("init", "-q", "-b", "master");
+  git("config", "user.email", "t@t");
+  git("config", "user.name", "t");
+  git("config", "commit.gpgsign", "false");
+  mkdirSync(path.join(repo, "server"), { recursive: true });
+  writeFileSync(path.join(repo, "server", "sync-runtime.mjs"), `
+    import { execFileSync } from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    export function runSync({ repoRoot, tip, env = process.env } = {}) {
+      if (env.TEST_RAN_MARKER) writeFileSync(env.TEST_RAN_MARKER, String(tip ?? ""));
+      if (env.TEST_MOVE_BRANCH_TO) {
+        execFileSync("git", ["-C", repoRoot, "update-ref", "refs/heads/master", env.TEST_MOVE_BRANCH_TO], { stdio: "ignore" });
+      }
+      return {
+        synced: true,
+        commit: env.TEST_SYNC_RETURN || tip,
+        built: false,
+      };
+    }
+  `);
+  git("add", ".");
+  git("commit", "-qm", "tip1");
+  const tip1Sha = git("rev-parse", "HEAD");
+  git("update-ref", "refs/remotes/origin/master", tip1Sha);
+
+  // Create a newer commit on a side branch that will be moved onto `master` mid-sync.
+  git("checkout", "-qb", "next");
+  writeFileSync(path.join(repo, "server", "later.txt"), "later");
+  git("add", ".");
+  git("commit", "-qm", "tip2");
+  const tip2Sha = git("rev-parse", "HEAD");
+  git("checkout", "-q", "master");
+
+  const env = { ...process.env, ...rtEnv(tmp()), VIBESQUAD_HOME: tmp(), XDG_CACHE_HOME: tmp() };
+  mkdirSync(env.VIBESQUAD_RUNTIME_DIR, { recursive: true });
+  mkdirSync(path.join(env.VIBESQUAD_HOME, "runner", "agents"), { recursive: true });
+  writeFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), JSON.stringify({ commit: tip1Sha, repo: path.join(repo, ".git") }));
+
+  // M1: branch moves while sync is running -> restart still accepted with the original pinned commit.
+  const moved = await runSyncAsync({
+    env: { ...env, TEST_MOVE_BRANCH_TO: tip2Sha },
+    tip: "master",
+  });
+  assert.equal(git("rev-parse", "master"), tip2Sha, "fake sync moved master during the run");
+  assert.equal(moved.ok, true, moved.reason);
+  assert.equal(moved.commit, tip1Sha);
+
+  // Reset master back to tip1Sha and verify a sync returning a genuinely different commit is still refused.
+  git("update-ref", "refs/heads/master", tip1Sha);
+  const wrong = await runSyncAsync({
+    env: { ...env, TEST_SYNC_RETURN: tip2Sha },
+    tip: "master",
+  });
+  assert.equal(wrong.ok, false, "sync returning a different commit must be refused");
+  assert.match(wrong.reason, /does not match requested tip/);
+
+  // L2: unresolvable ref is refused before the sync child starts, naming the ref.
+  const marker = path.join(tmp(), "sync-ran");
+  const badTip = await runSyncAsync({
+    env: { ...env, TEST_RAN_MARKER: marker },
+    tip: "no-such-branch-xyz",
+  });
+  assert.equal(badTip.ok, false);
+  assert.match(badTip.reason, /no-such-branch-xyz/);
+  assert.equal(existsSync(marker), false, "unresolvable tip must refuse before starting sync child");
+
+  const badAnc = await runSyncAsync({
+    env: { ...env, TEST_RAN_MARKER: marker },
+    tip: "master",
+    ancestors: ["no-such-ancestor-xyz"],
+  });
+  assert.equal(badAnc.ok, false);
+  assert.match(badAnc.reason, /no-such-ancestor-xyz/);
+  assert.equal(existsSync(marker), false, "unresolvable ancestor must refuse before starting sync child");
+});

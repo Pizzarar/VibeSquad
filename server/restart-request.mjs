@@ -1213,8 +1213,8 @@ function resolveRefCommitAsync(repoRoot, ref) {
  * blocks. Never --force and never the owner's drain override: a guard that says no is reported, not bypassed.
  * Returns { ok: true, commit, built, warnings? } | { ok: false, reason }.
  */
-export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null, ancestors = [] } = {}) {
-  if (!repoRoot) return Promise.resolve({ ok: false, reason: "the live runtime has no build-stamp.json naming its source checkout" });
+export async function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null, ancestors = [] } = {}) {
+  if (!repoRoot) return { ok: false, reason: "the live runtime has no build-stamp.json naming its source checkout" };
   // The stamp names the object store and shared dependencies. Its checkout can be hundreds of commits behind.
   const script = path.join(import.meta.dirname, "restart-sync.mjs");
   const resultFile = path.join(os.tmpdir(), `vs-sync-result-${process.pid}-${randomBytes(4).toString("hex")}.json`);
@@ -1222,10 +1222,28 @@ export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), 
   for (const k of AGENT_ENV_KEYS) delete e[k];
   const wantTip = typeof tip === "string" && tip.trim() ? tip.trim() : null;
   const reqAncestors = Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [];
+  const allRequested = [wantTip, ...reqAncestors].filter(Boolean);
+  let pinnedTip = wantTip;
+  if (wantTip && !/^[0-9a-f]{7,40}$/i.test(wantTip)) {
+    const sha = await resolveRefCommitAsync(repoRoot, wantTip);
+    if (!sha) return { ok: false, reason: `refused: requested tip ${wantTip} is not a known commit` };
+    pinnedTip = sha;
+  }
+  const pinnedAncestors = [];
+  for (const a of reqAncestors) {
+    if (/^[0-9a-f]{7,40}$/i.test(a)) {
+      pinnedAncestors.push(a);
+    } else {
+      const sha = await resolveRefCommitAsync(repoRoot, a);
+      if (!sha) return { ok: false, reason: `refused: earlier folded tip ${a} is not a known commit` };
+      pinnedAncestors.push(sha);
+    }
+  }
+  const pinnedTargets = [pinnedTip, ...pinnedAncestors].filter(Boolean);
   const args = [
     script,
-    ...(wantTip ? ["--tip", wantTip] : []),
-    ...reqAncestors.flatMap((a) => ["--require-ancestor", a]),
+    ...(pinnedTip ? ["--tip", pinnedTip] : []),
+    ...pinnedAncestors.flatMap((a) => ["--require-ancestor", a]),
   ];
   return new Promise((resolve) => {
     let out = "";
@@ -1240,26 +1258,14 @@ export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), 
     child.stdout.on("data", (b) => { out = (out + b).slice(-4000); });
     child.stderr.on("data", (b) => { out = (out + b).slice(-4000); });
     child.on("error", (err) => { clearTimeout(timer); done({ ok: false, reason: `sync-runtime did not start: ${clean(err?.message ?? err, 200)}` }); });
-    child.on("close", async (code) => {
+    child.on("close", (code) => {
       clearTimeout(timer);
       let res = null;
       try { res = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
       if (res?.synced) {
-        const allRequested = [wantTip, ...reqAncestors].filter(Boolean);
-        if (allRequested.length > 0) {
-          const targets = [];
-          let anyUnresolved = false;
-          for (const t of allRequested) {
-            if (/^[0-9a-f]{7,40}$/i.test(t)) {
-              targets.push(t);
-            } else {
-              const sha = await resolveRefCommitAsync(repoRoot, t);
-              if (sha) targets.push(sha);
-              else anyUnresolved = true;
-            }
-          }
-          const matched = Boolean(res.commit) && targets.some((t) => tipMatches(t, res.commit));
-          if (!matched && (!anyUnresolved || !res.commit)) {
+        if (pinnedTargets.length > 0) {
+          const matched = Boolean(res.commit) && pinnedTargets.some((t) => tipMatches(t, res.commit));
+          if (!matched) {
             return done({ ok: false, reason: `synced commit ${String(res.commit ?? "?").slice(0, 7)} does not match requested tip(s) ${allRequested.join(", ")}` });
           }
         }
