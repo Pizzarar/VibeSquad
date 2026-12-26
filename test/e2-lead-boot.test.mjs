@@ -35,7 +35,7 @@ test("each shared lead rule appears once in the full lead request; distinct obli
     }
     // Distinct obligations (profiles.mjs LEAD_NOTE_BODY, not in the pack) still there.
     for (const frag of ["Never write source code.", "Never read sweeps, long logs or raw worker output yourself.", "Routing: spawn by role name",
-      "Durable lane state & failover", "Blocked on an owner decision", "At handoff, delete your heartbeat"]) {
+      "Durable lane state & failover", "Blocked on an owner decision", "Use `vs watch` instead of heartbeats."]) {
       assert.equal(count(req, frag), 1, `${name}: ${frag}`);
     }
     // Pack-only obligations too.

@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadProfiles, profileMcpExtras } from "../profiles.mjs";
 import { roleMcpExtras } from "../spawn-route.mjs";
+import { lookupRole } from "../role-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
 import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
@@ -891,11 +892,11 @@ export function toTimeline(events, opts = {}) {
 
 let promptModule;
 /** The Paseo plugin's own pure prompt builder (EVERYONE_LAYER + role pack), so both backends layer identically. */
-async function injectedPrefix(role, cwd) {
+async function injectedPrefix(role, cwd, opts) {
   if (!["lead", "brainstorm", "worker"].includes(role)) return "";
   try {
     promptModule ??= await import("../hooks/agent-duties.ts");
-    return promptModule.injectedPrefix(role, cwd) || "";
+    return promptModule.injectedPrefix(role, cwd, false, false, false, false, "", opts) || "";
   } catch {
     return ""; // prompt layering is best effort: an agent without it is still usable
   }
@@ -1725,7 +1726,40 @@ export class RunnerBackend {
         else meta.acpMode = config.modeId;
       }
       let prefix;
-      try { prefix = host ? "" : await this.buildPrefix(meta.role || "", config.cwd); } finally { mark("pfx"); }
+      try {
+        if (host) prefix = "";
+        else {
+          let teams;
+          try { teams = loadTeamsRegistry(); } catch { teams = undefined; }
+          const labelInput = {
+            ...meta.labels,
+            ...(meta.squad ? { squad: meta.squad } : {}),
+            ...(meta.team ? { team: meta.team } : {}),
+            ...(meta.lane ? { lane: meta.lane } : {}),
+            ...(meta.role ? { role: meta.role } : {}),
+          };
+          const idn = resolveAgentIdentity(labelInput, { cwd: config.cwd, teams });
+          const teamId = (!idn.isOrphan && idn.teamId) || "";
+          const gameProject = teamId && Array.isArray(teams)
+            ? teams.find((t) => String(t?.id ?? "").toLowerCase() === teamId.toLowerCase())?.gameProject === true
+            : undefined;
+          let storedRoleKey = "";
+          if (meta.profile) {
+            try {
+              const stored = loadProfiles(undefined, { autoSeed: false }).profiles;
+              const want = String(meta.profile).trim().toLowerCase();
+              storedRoleKey = stored?.find((p) => String(p?.name ?? "").trim().toLowerCase() === want)?.roleKey || "";
+            } catch { /* fallback to lookupRole */ }
+          }
+          const roleKey = storedRoleKey || (meta.profile ? lookupRole(meta.profile)?.key : "") || "";
+          const opts = {
+            ...(teamId ? { teamId } : {}),
+            ...(gameProject !== undefined ? { gameProject } : {}),
+            ...(roleKey ? { roleKey } : {}),
+          };
+          prefix = await this.buildPrefix(meta.role || "", config.cwd, Object.keys(opts).length ? opts : undefined);
+        }
+      } finally { mark("pfx"); }
       const systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
       let id;
       let created;

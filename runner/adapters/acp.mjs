@@ -304,7 +304,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     name,
     allowsUnlistedModel: def?.allowsUnlistedModel,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
-    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome, afterCompact = false }) {
+    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome, afterCompact, resendRules, resendPrimer }) {
       if (resume) model = migrateProviderModelId(id, model);
       // idea-2976: explicit-pin Lead evaluation on a readOnlyWorker provider (e.g. grok) runs as a normal R17-guarded Lead
       // with VS MCP and stripped provider env keys, while workers and other roles keep the strict readOnlyWorker gate.
@@ -412,6 +412,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       });
       let sessionId = null;
       let sessionReady = false;
+      const handshakeRulesPending = resume
+        ? (typeof resendRules === 'boolean' ? resendRules : (typeof afterCompact === 'boolean' ? afterCompact : undefined))
+        : undefined;
+      let rulesDecided = false;
+      let primerPending = false;
       let reportedMode;
       let wakeModeCheck;
       let promptInFlight = false;
@@ -621,7 +626,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 compactStarted = true;
                 compactReArmed = false;
               } else if (c?.status === 'completed' && !compactSeen) {
-                if (!compactStarted && !compacting && (c.reason === 'manual' || compactReArmed)) break;
+                if (!compactStarted && !compacting && (c.reason === 'manual' || compactReArmed)) {
+                  // Re-arm only for a repeated auto compaction (no start marker), never for a stale manual marker.
+                  if (compactReArmed && c.reason !== 'manual' && initialSystem && !pendingSystem) pendingSystem = initialSystem;
+                  break;
+                }
                 compactSeen = true;
                 compactStarted = false;
                 compactReArmed = true;
@@ -756,12 +765,25 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               replaying = false;
             }
           }
-          if (s) pendingSystem = ''; // the restored session already has its system prompt
-          else {
+          const keepRules = typeof resendRules === 'boolean' ? resendRules : Boolean(afterCompact);
+          const wantPrimer = !s || resendPrimer === true;
+          if (!s) {
+            postCompact = false; // the fallback starts a fresh session, which has no cached pre-compaction usage
+            primerPending = true;
             emit('resume_fallback', { sessionId: resume, reason });
-            const primer = (await history?.()) ?? ''; // async: the runner reads the log in yielding slices (idea-307)
-            if (primer) pendingSystem = `${pendingSystem ? `${pendingSystem}\n\n` : ''}${primer}`;
+          } else if (!keepRules) {
+            pendingSystem = ''; // the restored session already has its system prompt unless compaction dropped it
           }
+          if (wantPrimer) {
+            const primer = (await history?.()) ?? ''; // async: the runner reads the log in yielding slices (idea-307)
+            if (primer) {
+              pendingSystem = `${pendingSystem ? `${pendingSystem}\n\n` : ''}${primer}`;
+              primerPending = true;
+            } else {
+              primerPending = false;
+            }
+          }
+          rulesDecided = true;
         }
         if (!s) { s = await request('session/new', sessionParams); sessionId = s.sessionId; }
         // Model lists come either as `models` (opencode, agy: session/set_model) or as a `model` configOption
@@ -988,6 +1010,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const compactPrompt = COMPACT_PROMPT_RE.test(next.text);
         let text = next.text;
         const sentSystem = !compactPrompt && pendingSystem ? pendingSystem : '';
+        const sentPrimer = Boolean(sentSystem && primerPending);
         if (sentSystem) text = `${sentSystem}\n\n${text}`; // ACP has no system slot: lead the first turn (and first turn after compaction) with it
         if (!running) {
           running = true;
@@ -1031,7 +1054,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             meterId = randomUUID();
             emit('meter_start', { meterId });
           }
-          if (sentSystem) pendingSystem = '';
+          if (sentSystem) { pendingSystem = ''; primerPending = false; }
           const ctxStart = ctxPrev;
           turnRefusal = null;
           let r = await request('session/prompt', { sessionId, prompt });
@@ -1135,7 +1158,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           compacting = false;
           compactStarted = false;
           postCompactHeld = null;
-          if (sentSystem && !pendingSystem) pendingSystem = sentSystem;
+          if (sentSystem && !pendingSystem) { pendingSystem = sentSystem; if (sentPrimer) primerPending = true; }
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
         } finally {
@@ -1154,6 +1177,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         ready, // the session handshake: a prompt-less resume reads `starting` until it resolves
         steerable,
         get configPending() { return configuring || effortChanges.length > 0; },
+        get rulesPending() { return (sessionReady || rulesDecided) ? Boolean(pendingSystem) : handshakeRulesPending; },
+        get primerPending() { return (sessionReady || rulesDecided) ? primerPending : ((primerPending || (Boolean(resume) && resendPrimer === true)) ? true : undefined); },
         validateEffort(effort, targetModel) {
           if (!sessionReady || stopped || lifetime.signal.aborted) throw new Error(`${name}: no live session ready to change thinking level`);
           // A restart refreshes model-specific config options after selecting the target model.

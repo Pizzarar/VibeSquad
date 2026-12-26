@@ -656,21 +656,28 @@ test("UX Reviewer - Opus: profile wired (vision+code+playwright, no edit-source)
   assert.ok(UX_REVIEWER_NOTE_BODY.includes("End the message with one typed line on its own: `PASS|FAIL H/M/L <full tip sha>`, counting critical as high."));
   assert.ok(UX_REVIEWER_NOTE_BODY.includes("n counts per lane") && UX_REVIEWER_NOTE_BODY.includes("two lanes never pick the same file")); // idea-984
   assert.equal(new Set(DEFAULT_PACK_PROFILES.map((p) => p.id)).size, DEFAULT_PACK_PROFILES.length, "profile ids unique");
-  assert.ok(LEAD_NOTE_BODY.includes("Art Painter + Art Director duet (spawning one starts the other). Pick by best result per unit: first-try review PASS, then fix-after-merge, then fit for the job; $ only breaks ties. Normal-mode UI phases"));
-  // R1 fu: the lead note names the UX Review role, never the legacy model-named profile.
-  assert.ok(LEAD_NOTE_BODY.includes("also go to UX Review at phase end"));
+  assert.ok(LEAD_NOTE_BODY.includes("Art Painter + Art Director duet (spawning one starts the other). Pick by best result per unit: first-try review PASS, then fix-after-merge, then fit for the job; $ only breaks ties."));
+  // VS-only Normal-mode UI / UX Review specifics live in agent-duties.ts (team.id === "vibesquad"), never global notes.
+  assert.ok(!LEAD_NOTE_BODY.includes("src/Boring"));
   assert.ok(!LEAD_NOTE_BODY.includes("UX Reviewer - Opus"));
   const uiSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "profiles.ts"), "utf8");
-  assert.ok(uiSrc.includes("also go to UX Review at phase end") && !uiSrc.includes("also go to UX Reviewer - Opus"), "src/profiles.ts lead note mirrors it");
-  // The UX Review role carries the UX brief and Playwright, so a role spawn behaves like the old profile did.
+  assert.ok(!uiSrc.includes("src/Boring*.tsx") && !uiSrc.includes("also go to UX Reviewer - Opus"), "src/profiles.ts lead note stays project-agnostic");
+  // The UX Review role carries the generic UX brief and Playwright; VS-only browser/job details are injected only for VibeSquad.
   const { buildRolesFromProfiles } = await import("../server/profiles-v2.mjs");
+  const { VS_UI_UX_PHASE_RULE, VS_UX_REVIEW_RULES, injectedPrefix } = await import("../server/hooks/agent-duties.ts");
   const role = buildRolesFromProfiles([]).roles["ux-review"];
   assert.deepEqual([role.name, role.tier, role.providers], ["UX Review", "mid", ["antigravity-cli", "claude", "codex"]]);
   assert.equal(role.prompt, ux.notes);
+  assert.ok(VS_UI_UX_PHASE_RULE.includes("also go to UX Review at phase end") && !VS_UI_UX_PHASE_RULE.includes("UX Reviewer - Opus"));
   for (const instruction of ["scripts/ui-overlap/env.mjs", "withBrowserSession"]) {
-    assert.ok(role.prompt.includes(instruction), `UX Review role includes ${instruction}`);
-    assert.ok(uiSrc.includes(instruction), `frontend profile default includes ${instruction}`);
+    assert.ok(!role.prompt.includes(instruction), `global UX Review role omits VS-only ${instruction}`);
+    assert.ok(!uiSrc.includes(instruction), `frontend profile default omits VS-only ${instruction}`);
+    assert.ok(VS_UX_REVIEW_RULES.includes(instruction), `VS_UX_REVIEW_RULES includes ${instruction}`);
   }
+  const vsUx = injectedPrefix("worker", "", false, false, false, false, "", { teamId: "vibesquad", roleKey: "ux-review" });
+  const efiUx = injectedPrefix("worker", "", false, false, false, false, "", { teamId: "efi", roleKey: "ux-review" });
+  assert.ok(vsUx.includes("scripts/ui-overlap/env.mjs") && vsUx.includes("docs/UX_REVIEW.md"));
+  assert.ok(!efiUx.includes("scripts/ui-overlap/env.mjs") && !efiUx.includes("docs/UX_REVIEW.md"));
   assert.deepEqual(role.mcpExtras, ["playwright"]);
   assert.equal(role.modes["antigravity-cli"].prompt, undefined, "Gemini hop keeps the UX brief");
   assert.ok(ART_DIRECTOR_NOTE_BODY.startsWith("Art Director in the standard Painter + Director artwork loop"));
