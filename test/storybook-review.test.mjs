@@ -9,6 +9,7 @@ import { efiAdapter, renderTemplates } from "../server/storybook/adapters/efi.mj
 
 const L = await import("../src/storybookLogic.ts");
 const R = await import("../src/storybookReview.ts");
+const Q = await import("../src/storybookReviewQueue.ts");
 const snap = JSON.parse(readFileSync(new URL("./fixtures/storybook/efi-mini.json", import.meta.url), "utf8"));
 const idx = L.indexEntities(snap.entities);
 
@@ -135,6 +136,9 @@ describe("StorybookText behavior: focus consumption & group collapse during sear
       const same = prev && deps && prev.deps?.length === deps.length && prev.deps.every((d, k) => Object.is(d, deps[k]));
       if (!same) inst.pending.push({ i, fn, deps });
     },
+    useSyncExternalStore(_sub, getSnap) {
+      return getSnap();
+    },
   };
 
   writeFileSync(
@@ -143,9 +147,11 @@ describe("StorybookText behavior: focus consumption & group collapse during sear
 export const useState = (...a) => globalThis.__sbTextReact.useState(...a);
 export const useMemo = (...a) => globalThis.__sbTextReact.useMemo(...a);
 export const useRef = (...a) => globalThis.__sbTextReact.useRef(...a);
-export const useEffect = (...a) => globalThis.__sbTextReact.useEffect(...a);`,
+export const useEffect = (...a) => globalThis.__sbTextReact.useEffect(...a);
+export const useSyncExternalStore = (...a) => globalThis.__sbTextReact.useSyncExternalStore(...a);`,
   );
   const reviewUrl = pathToFileURL(join(process.cwd(), "src/storybookReview.ts")).href;
+  const queueUrl = pathToFileURL(join(process.cwd(), "src/storybookReviewQueue.ts")).href;
   const logicUrl = pathToFileURL(join(process.cwd(), "src/storybookLogic.ts")).href;
   const progressUrl = pathToFileURL(join(process.cwd(), "src/storybookProgressLogic.ts")).href;
   const suggestionsUrl = pathToFileURL(join(process.cwd(), "src/storybookSuggestionsLogic.ts")).href;
@@ -160,6 +166,7 @@ export function StorybookFocusReview(props) {
     .code.replace(/^/, `import React from "./react.mjs";\n`)
     .replace(/from "react"/g, `from "./react.mjs"`)
     .replace(/from "\.\/storybookReview"/g, `from "${reviewUrl}"`)
+    .replace(/from "\.\/storybookReviewQueue"/g, `from "${queueUrl}"`)
     .replace(/from "\.\/storybookLogic"/g, `from "${logicUrl}"`)
     .replace(/from "\.\/storybookProgressLogic"/g, `from "${progressUrl}"`)
     .replace(/from "\.\/storybookSuggestionsLogic"/g, `from "${suggestionsUrl}"`)
@@ -174,6 +181,7 @@ export function StorybookFocusReview(props) {
     for (const c of node.children ?? []) findAll(c, pred, out);
     return out;
   };
+  // In test stubs, rows have no owner_rewrite/OWNER-OK so pass hasAnyMarks via mock/switch if needed:
   const mount = (Comp) => {
     const inst = { states: [], effects: [], pending: [], cursor: 0 };
     const render = (props) => {
@@ -315,6 +323,8 @@ export function StorybookFocusReview(props) {
     const m = mount(StorybookText);
     const props = { rows, idx: localIdx, focus: null, renderChip: (e, label) => ({ type: "chip", props: { id: `${e.kind}:${e.id}` }, children: [label ?? e.display] }) };
     let tree = m.render(props);
+    findAll(tree, (n) => n.props?.["data-testid"] === "sb-mode-list")[0].props.onClick();
+    tree = m.render(props);
     const search = findAll(tree, (n) => n.props?.["data-testid"] === "sb-text-search")[0];
     search.props.onChange({ target: { value: "Saint" } });
     tree = m.render(props);
@@ -357,6 +367,8 @@ export function StorybookFocusReview(props) {
     const m = mount(StorybookText);
     const props = { rows, idx: localIdx, focus: null, renderChip: (e, label) => label ?? e.display };
     let tree = m.render(props);
+    findAll(tree, (n) => n.props?.["data-testid"] === "sb-mode-list")[0].props.onClick();
+    tree = m.render(props);
     assert.equal(findAll(tree, (n) => n.props?.["data-testid"] === "sb-text-class-contracts").length, 0, "no duplicate class chip for contracts");
     const chipCount = (t) => {
       const btn = findAll(t, (n) => n.props?.["data-testid"] === "sb-text-contracts")[0];
@@ -398,6 +410,8 @@ export function StorybookFocusReview(props) {
     const props = { rows, idx: localIdx, focus: null, renderChip: (e, label) => label ?? e.display };
     let tree = m.render(props);
     const byId = (t, id) => findAll(t, (n) => n.props?.["data-testid"] === id)[0];
+    byId(tree, "sb-mode-list").props.onClick();
+    tree = m.render(props);
     const chipCount = (t) => { const btn = byId(t, "sb-text-contracts"); return btn ? findAll(btn, (n) => n.props?.className === "sb-count")[0]?.children[0] : null; };
     assert.equal(chipCount(tree), 2);
     byId(tree, "sb-text-class-story").props.onClick();
@@ -459,6 +473,8 @@ export function StorybookFocusReview(props) {
 
     // Before Flagged: Contracts shows 2 (all contracts).
     let tree = m.render(props);
+    byId(tree, "sb-mode-list").props.onClick();
+    tree = m.render(props);
     assert.equal(chipCount(tree, "sb-text-contracts"), 2);
 
     // Turn Flagged on: Contracts counts only flagged contracts (1, not 2), Story counts 1.
@@ -507,7 +523,7 @@ export function StorybookFocusReview(props) {
     const mkLine = (id, cls, text, unreviewed = true, group = cls) => ({
       id, kind: "line", display: id, aliases: [], source: { path: `data/${cls}.json`, line: 1 },
       links: [], production: null,
-      data: { text, rowClass: cls, speakerKind: "system", speakerId: group, group, status: unreviewed ? "DRAFT" : "OWNER-OK" },
+      data: { origin: "csv", file: `data/${cls}.json`, text, rowClass: cls, speakerKind: "system", speakerId: group, group, status: unreviewed ? "DRAFT" : "OWNER-OK" },
     });
     const ents = [
       mkLine("s1", "story", "Harbor patrol log", false, "alpha"),
@@ -542,7 +558,7 @@ export function StorybookFocusReview(props) {
     showBtn.props.onClick();
     tree = m.render(props);
     assert.equal(byId(tree, "sb-hidden-matches"), undefined, "banner clears after showing hidden matches");
-    assert.match(textOf(byId(tree, "sb-text-n")), /3 rows/);
+    assert.match(textOf(byId(tree, "sb-text-n")), /3 lines/);
 
     // Clear search so ui/flavor groups default closed; clicking Next not checked opens the group with u1/f1
     byId(tree, "sb-text-search").props.onChange({ target: { value: "" } });
@@ -641,9 +657,140 @@ describe("sb-review-speed pure helpers", () => {
     assert.equal(R.readAutoAdvance(store), false);
     R.writeAutoAdvance(true, store);
     assert.equal(R.readAutoAdvance(store), true);
-    assert.equal(R.readReviewMode(store), "list");
+    assert.equal(R.readSavedReviewMode(store), null);
+    assert.equal(R.readReviewMode(store), "focus", "default is One at a time when nothing is marked yet");
+    assert.equal(R.readReviewMode(store, { hasAnyMarks: true }), "list", "list when marks exist and no preference saved");
     R.writeReviewMode("focus", store);
-    assert.equal(R.readReviewMode(store), "focus");
+    assert.equal(R.readReviewMode(store, { hasAnyMarks: true }), "focus", "saved choice overrides default");
+    R.writeReviewMode("list", store);
+    assert.equal(R.readReviewMode(store, { hasAnyMarks: false }), "list", "saved choice overrides default");
+  });
+});
+
+describe("sb-review-flow: planning docs, locations, counts, and mark queue", () => {
+  test("isPlanningDocPath excludes docs/ except docs/review/", () => {
+    assert.equal(R.isPlanningDocPath("docs/PLAN_MAP_VIBES.md"), true);
+    assert.equal(R.isPlanningDocPath("./docs/CONTENT_BREADTH_SPEC.md"), true);
+    assert.equal(R.isPlanningDocPath("DOCS\\narrative\\BIBLE.md"), true);
+    assert.equal(R.isPlanningDocPath("docs/review/text_review.csv"), false);
+    assert.equal(R.isPlanningDocPath("docs/review/TEXT_REVIEW.md"), false);
+    assert.equal(R.isPlanningDocPath("data/questlines.json"), false);
+    assert.equal(R.isPlanningDocPath("scenes/raids/raids_view.gd"), false);
+    assert.equal(R.isPlanningDocPath(""), false);
+  });
+
+  test("buildReviewRows excludes planning docs and flags markable accurately", () => {
+    const ents = [
+      { id: "doc_vibe", kind: "lore", display: "Vibe", aliases: [], source: { path: "docs/PLAN_MAP_VIBES.md", line: 3 }, links: [], production: null, data: { lore_kind: "map_vibe", text: "planning doc" } },
+      { id: "doc_look", kind: "lore", display: "Look", aliases: [], source: { path: "docs/CONTENT_BREADTH_SPEC.md", line: 8 }, links: [], production: null, data: { lore_kind: "enemy_look", text: "planning spec" } },
+      { id: "rev_pack", kind: "line", display: "Pack", aliases: [], source: { path: "docs/review/text_review.csv", line: 2 }, links: [], production: null, data: { origin: "csv", file: "docs/review/text_review.csv", data_path: '["x"]', text: "kept", rowClass: "story", status: "DRAFT" } },
+      { id: "noncsv", kind: "line", display: "Raid", aliases: [], source: { path: "scenes/raid_story.gd", line: 10 }, links: [], production: null, data: { origin: "raid_story", file: "scenes/raid_story.gd", text: "read only", rowClass: "story", status: "DRAFT" } },
+      { id: "game_ok", kind: "line", display: "Game", aliases: [], source: { path: "data/items.json", line: 5 }, links: [], production: null, data: { origin: "csv", file: "data/items.json", data_path: '["items",0,"description"]', text: "a real item", rowClass: "flavor", status: "DRAFT" } },
+    ];
+    const localIdx = L.indexEntities(ents);
+    const rows = R.buildReviewRows(ents, localIdx, []);
+    assert.deepEqual(rows.map((r) => r.entityId).sort(), ["game_ok", "noncsv", "rev_pack"]);
+    assert.equal(rows.find((r) => r.entityId === "game_ok")?.markable, true);
+    assert.equal(rows.find((r) => r.entityId === "noncsv")?.markable, false);
+    assert.match(R.readOnlyReason(rows.find((r) => r.entityId === "noncsv")), /not in the review sheet/i);
+    assert.match(R.readOnlyReason({ kind: "lore", file: "docs/PLAN_MAP_VIBES.md" }), /not in the game/i);
+  });
+
+  test("formatReviewCountSummary clearly states lines and contracts", () => {
+    assert.equal(
+      R.formatReviewCountSummary({ total: 3941, lines: 3835, contracts: 106, filteredTotal: 3941, filteredLines: 3835, filteredContracts: 106 }),
+      "3,835 lines · 106 contracts",
+    );
+    assert.equal(
+      R.formatReviewCountSummary({ total: 3941, lines: 3835, contracts: 106, filteredTotal: 12, filteredLines: 10, filteredContracts: 2 }),
+      "12 of 3,941 (10 lines, 2 contracts)",
+    );
+    assert.equal(
+      R.formatReviewCountSummary({ total: 3835, lines: 3835, contracts: 106, filteredTotal: 50, filteredLines: 50, filteredContracts: 0, lineFiltered: true }),
+      "50 of 3,835 lines",
+    );
+  });
+
+  test("describeRowLocation renders plain words from data_path with raw tooltip and falls back honestly", () => {
+    const localIdx = L.indexEntities([
+      { id: "builder", kind: "trader", display: "Builder", aliases: [], source: { path: "data/traders.json", line: 1 }, links: [], production: null, data: {} },
+    ]);
+    const q = R.describeRowLocation({ kind: "line", file: "data/questlines.json", keyPath: '["questlines","builder","steps",1,"story"]', line: 12, speaker: "Builder", title: null }, localIdx);
+    assert.equal(q.label, 'Quest "Builder" · step 2 · story text');
+    assert.equal(q.title, 'data/questlines.json · ["questlines","builder","steps",1,"story"]');
+
+    const tr = R.describeRowLocation({ kind: "line", file: "data/trader_relations.json", keyPath: '["traders","builder","lines","sore"]', line: 4, speaker: "Builder", title: null }, localIdx);
+    assert.equal(tr.label, 'Trader Builder · line "sore"');
+
+    const it = R.describeRowLocation({ kind: "line", file: "data/items.json", keyPath: '["items",0,"description"]', line: 1, speaker: "", title: null }, localIdx);
+    assert.equal(it.label, "Item #1 · description");
+
+    const fb = R.describeRowLocation({ kind: "line", file: "scenes/raids/raids_view.gd", keyPath: "line 99", line: 99, speaker: "", title: null }, localIdx);
+    assert.equal(fb.label, "scenes/raids/raids_view.gd · line 99");
+    assert.equal(fb.title, "scenes/raids/raids_view.gd · line 99");
+  });
+
+  test("findNextUncheckedIndex skips unmarkable read-only rows", () => {
+    const mk = (id, unreviewed, markable) => ({
+      row: {
+        id, kind: "line", entityId: id, cls: "story", group: "g", groupId: "g",
+        speaker: "", speakerRef: null, text: id, title: null, file: "a.json", keyPath: id, line: 1,
+        status: unreviewed ? "DRAFT" : "OWNER-OK", unreviewed, placeholder: false, tooLong: null, haystack: id, markable,
+      },
+      cls: "story", groupId: "g", groupLabel: "g", indexInGroup: 0, groupSize: 3,
+    });
+    const entries = [mk("a", false, true), mk("ro", true, false), mk("b", true, true)];
+    assert.equal(R.findNextUncheckedIndex(entries, 0, (r) => !r.unreviewed, (r) => r.markable), 2);
+  });
+
+  test("ReviewMarkQueue runs FIFO, coalesces unstarted same-row marks, isolates failures, retries, and guards undo", async () => {
+    const sent = [];
+    const resolvers = [];
+    let failRow = null;
+    const queue = new Q.ReviewMarkQueue((item) => new Promise((resolve) => {
+      sent.push({ rowId: item.rowId, kind: item.kind, action: item.mark.action, note: item.mark.note });
+      resolvers.push(() => {
+        if (failRow === item.rowId) { failRow = null; resolve({ ok: false, error: "boom" }); }
+        else resolve({ ok: true });
+      });
+    }));
+    const none = { kind: "none", note: "", rewrite: "", contractNote: "" };
+    const target = (id) => ({ file: "a.json", data_path: `["${id}"]`, where_seen: "", line: "1", seen: id });
+
+    // Enqueue r1 (starts immediately), then r2 ok, then r2 redo (coalesces unstarted r2 ok!)
+    queue.enqueue({ rowId: "r1", snippet: "one", kind: "ok", mark: { target: target("r1"), action: "ok" }, recordUndo: true, prevMark: none, nextMark: { ...none, kind: "ok" } });
+    queue.enqueue({ rowId: "r2", snippet: "two", kind: "ok", mark: { target: target("r2"), action: "ok" }, recordUndo: true, prevMark: none, nextMark: { ...none, kind: "ok" } });
+    queue.enqueue({ rowId: "r2", snippet: "two", kind: "redo", mark: { target: target("r2"), action: "redo", note: "fix it" }, recordUndo: true, prevMark: { ...none, kind: "ok" }, nextMark: { ...none, kind: "redo", note: "fix it" } });
+    assert.equal(queue.getSnapshot().pendingCount, 2, "r1 in flight + coalesced r2 queued");
+    assert.equal(queue.getSnapshot().undoStack.length, 2, "coalesced undo keeps single entry for r2");
+
+    // Fail r1; queue MUST continue to r2 and keep r1 in failed list
+    failRow = "r1";
+    resolvers.shift()();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(queue.getSnapshot().failed.length, 1);
+    assert.equal(queue.getSnapshot().failed[0].rowId, "r1");
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].kind, "redo", "r2 ended with the later redo mark");
+
+    // Finish r2
+    resolvers.shift()();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(queue.getSnapshot().pendingCount, 0);
+
+    // Retry r1 succeeds and clears failed list
+    assert.equal(queue.retry("r1"), true);
+    resolvers.shift()();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(queue.getSnapshot().failed.length, 0);
+
+    // Undo refuses to overwrite when mark changed since
+    const changedMark = { kind: "edit", note: "", rewrite: "newer", contractNote: "" };
+    const blocked = queue.popUndo(() => changedMark);
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, "changed");
+    assert.match(blocked.message, /two/);
+    assert.match(blocked.message, /changed since/);
   });
 });
 
