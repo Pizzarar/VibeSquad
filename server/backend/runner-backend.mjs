@@ -31,7 +31,9 @@ import { effectiveAgentRole, isLiveAgent, isRetiredRole, loadTeamsRegistry, reso
 import { tokenFlagClearOps } from "../token-flag.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
-import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline } from "../../runner/seat-transcript.mjs";
+import { maskCommandSecrets } from "../../runner/mask-cmd.mjs";
+import { redactHostPathTokens } from "../redact-host-paths.mjs";
+import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline, seatLabelsKnown } from "../../runner/seat-transcript.mjs";
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -1271,6 +1273,269 @@ export function scanLogProgress(file) {
   }
 }
 
+/** Hard cap for agent.lastMessage sent on the roster feed so blocked cards have a reason without bloating the roster. */
+export const ROSTER_LAST_MESSAGE_CAP = 240;
+const ROSTER_REDACT_INPUT_CAP = 4096;
+const ROSTER_LAST_MESSAGE_MAX_SCAN_BYTES = 256 * 1024;
+const ROSTER_MSG_BREAK_EVENTS = new Set(["input", "tool", "error", "turn_done", "exit"]);
+const ROSTER_MSG_CHANGING_EVENTS = new Set(["created", "input", "output", "tool", "error", "turn_done", "exit", "archive", "unarchive"]);
+
+// Prose secret redactor for agent.lastMessage (kept separate from maskCommandSecrets so shell-command masking stays unchanged).
+// Prefers masking too much over too little while keeping every regex linear and avoiding prose over-masking.
+const PROSE_PEM_BEGIN_RE = /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----/g;
+const PROSE_TOKEN_RE = /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_-]{8,}|glpat-[A-Za-z0-9_.-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}|(?:sk|pk|rk)[-_](?:live|test)[-_][A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|(?:AKIA|ASIA)[0-9A-Za-z]{16,}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)/g;
+const PROSE_AUTH_RE = /\b(Bearer|Basic)(\s+)(?!\*\*\*)([^\s"'`\],;)}]+)/gi;
+const PROSE_QUERY_RE = /([?&])([A-Za-z_][A-Za-z0-9_-]{0,40})=([^&#\s"'`\],;)}]+)/g;
+const PROSE_KV_KEY_RE = /(["'`]?)\b([A-Za-z_][A-Za-z0-9_-]{0,63})(["'`]?[ \t]*(?:[:=]|->|→)[ \t]*)/g;
+const PROSE_KV_VAL_RE = /"[^"]*"|'[^']*'|`[^`]*`|["'`]?[^\s"'`\],;)}]+/y;
+const PROSE_PHRASE_RE = /\b((?:the\s+(?:password|passwd|passphrase|api[- ]?key|secret|key)\s+is|use\s+(?:password|passwd|passphrase|api[- ]?key|secret|key))\s+)("[^"]*"|'[^']*'|`[^`]*`|[^\s"'`\],;)}]+)/gi;
+const PROSE_EXPLICIT_SECRET_EXACT_RE = /^(?:api[-_]?key|private[-_]?key|secret[-_]?key|access[-_]?key|signing[-_]?key|secret|password|passwd|passphrase|token|credentials?)$/i;
+const PROSE_EXPLICIT_SECRET_SUFFIX_RE = /(?:^|[_-])(?:api[-_]?key|private[-_]?key|secret[-_]?key|access[-_]?key|signing[-_]?key|secret|password|passwd|passphrase|token|credentials?)$/i;
+const PROSE_EXPLICIT_SECRET_CAMEL_RE = /[a-z0-9](?:ApiKey|PrivateKey|SecretKey|AccessKey|SigningKey|Secret|Password|Passwd|Passphrase|Token|Credentials?)$/;
+const PROSE_SHORT_SECRET_KEY_RE = /^(?:pass|pwd|auth|sig|code|sid)$/i;
+const PROSE_QUERY_SHORT_KEY_RE = /^(?:pass|pwd|auth|sig|code|sid|key)$/i;
+const PROSE_NUMERIC_TOKEN_RE = /(?:^|[_-])(?:max|min|num|count|limit|size|length|total|input|output|context|cache|prompt|completion)[_-]tokens$|^tokens$/i;
+const NON_CREDENTIAL_WORDS = new Set([
+  "a", "an", "the", "to", "in", "on", "at", "of", "for", "from", "with", "by", "as", "is", "are", "was", "were", "be", "been",
+  "or", "and", "not", "no", "yes", "true", "false", "null", "none", "nil", "empty", "blank", "unset", "set", "unknown", "redacted",
+  "ok", "okay", "pass", "passed", "fail", "failed", "failure", "error", "err", "denied", "rejected", "refused", "accepted",
+  "missing", "invalid", "valid", "expired", "revoked", "required", "optional", "needed", "enabled", "disabled", "active", "inactive",
+  "locked", "unlocked", "wrong", "incorrect", "correct", "bad", "good", "old", "new", "reset", "changed", "updated", "rotated",
+  "unauthorized", "unauthenticated", "authenticated", "authorization", "authentication", "forbidden", "mismatch", "configured",
+  "available", "unavailable", "found", "lost", "stored", "saved", "loaded", "read", "written", "sent", "used", "kept", "dropped",
+  "blocked", "pending", "done", "ready", "setup", "idea", "basic", "bearer", "token", "tokens", "auth", "oauth", "saml", "oidc",
+  "sso", "mfa", "totp", "jwt", "api", "key", "keys", "password", "passphrase", "secret", "user", "admin", "retry", "split",
+  "check", "test", "debug", "manager", "resets", "also", "already", "http", "https", "tls", "ssl", "ssh", "utf8", "json", "text",
+  "string", "number", "bool", "boolean", "object", "array", "timeout", "canceled", "cancelled", "aborted", "closed", "open",
+  "idle", "running", "starting", "stopped", "here", "there", "this", "that", "these", "those", "it", "its", "your", "our",
+  "my", "his", "her", "their", "you", "we", "they", "not-set", "not_set", "n/a", "na", "tbd", "todo", "xxx",
+]);
+
+function isExplicitSecretKey(key) {
+  return PROSE_EXPLICIT_SECRET_EXACT_RE.test(key)
+    || PROSE_EXPLICIT_SECRET_SUFFIX_RE.test(key)
+    || PROSE_EXPLICIT_SECRET_CAMEL_RE.test(key);
+}
+
+function unwrapProseValue(val) {
+  const quoted = val.length >= 2 && (val[0] === '"' || val[0] === "'" || val[0] === "`") && val[val.length - 1] === val[0];
+  return { inner: quoted ? val.slice(1, -1) : val, quoted };
+}
+
+function isPlaceholderValue(s) {
+  return !s || s === "***" || s === "..." || /^<[^>]*>$/.test(s);
+}
+
+function isAuthCredential(scheme, raw) {
+  const val = raw.replace(/[.,;:!?]+$/, "");
+  if (isPlaceholderValue(val) || NON_CREDENTIAL_WORDS.has(val.toLowerCase())) return false;
+  if (/^[A-Za-z][a-z]*$/.test(val)) return false;
+  const hasLower = /[a-z]/.test(val);
+  const hasUpper = /[A-Z]/.test(val);
+  const hasDigit = /\d/.test(val);
+  const hasSym = /[-._~+/=]/.test(val);
+  const classes = (hasLower ? 1 : 0) + (hasUpper ? 1 : 0) + (hasDigit ? 1 : 0) + (hasSym ? 1 : 0);
+  if (scheme.toLowerCase() === "basic") {
+    if (val.length >= 4 && /^[A-Za-z0-9+/]+={1,2}$/.test(val)) return true;
+    return val.length >= 6 && classes >= 2 && /^[A-Za-z0-9+/=._-]+$/.test(val);
+  }
+  return (val.length >= 6 && classes >= 2) || (val.length >= 8 && /^\d+$/.test(val)) || val.length >= 16;
+}
+
+function isCredentialLikeValue(raw, { quoted = false } = {}) {
+  const val = raw.trim();
+  if (isPlaceholderValue(val) || NON_CREDENTIAL_WORDS.has(val.toLowerCase())) return false;
+  // Keep 1-3 digit codes (exit code 1, HTTP status 404) and POSIX errno names readable.
+  if (/^\d{1,3}$/.test(val)) return false;
+  if (/^E[A-Z][A-Z0-9_]*$/.test(val) && !/\d/.test(val)) return false;
+  if (/^\d{4,}$/.test(val)) return true;
+  if (/^[0-9a-f]{8,}$/i.test(val)) return true;
+  const hasLower = /[a-z]/.test(val);
+  const hasUpper = /[A-Z]/.test(val);
+  const hasDigit = /\d/.test(val);
+  const hasSym = /[^A-Za-z0-9]/.test(val);
+  const classes = (hasLower ? 1 : 0) + (hasUpper ? 1 : 0) + (hasDigit ? 1 : 0) + (hasSym ? 1 : 0);
+  if (classes >= 2) return true;
+  return quoted && val.length >= 4 && !/^[A-Z_]+$/.test(val);
+}
+
+/** Linear-time PEM private key masker that runs before newlines are collapsed or the input is bounded. */
+function maskPemBlocks(text) {
+  const s = String(text ?? "");
+  if (!s.includes("-----BEGIN ")) return s;
+  let nextEnd = s.indexOf("-----END ");
+  let out = "";
+  let cursor = 0;
+  PROSE_PEM_BEGIN_RE.lastIndex = 0;
+  let m;
+  while ((m = PROSE_PEM_BEGIN_RE.exec(s)) !== null) {
+    if (m.index < cursor) continue;
+    const bodyStart = m.index + m[0].length;
+    let quoteIdx = -1;
+    for (let i = bodyStart; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === '"' || ch === "'" || ch === "`") { quoteIdx = i; break; }
+    }
+    while (nextEnd >= 0 && nextEnd < bodyStart) {
+      nextEnd = s.indexOf("-----END ", nextEnd + 9);
+    }
+    let maskEnd = quoteIdx >= 0 ? quoteIdx : s.length;
+    if (nextEnd >= bodyStart && (quoteIdx < 0 || nextEnd < quoteIdx)) {
+      const closeIdx = s.indexOf("-----", nextEnd + 9);
+      if (closeIdx >= 0 && closeIdx - nextEnd <= 64) {
+        maskEnd = closeIdx + 5;
+        nextEnd = s.indexOf("-----END ", maskEnd);
+      }
+    }
+    out += s.slice(cursor, m.index) + "***";
+    cursor = maskEnd;
+    PROSE_PEM_BEGIN_RE.lastIndex = cursor;
+  }
+  return cursor === 0 ? s : out + s.slice(cursor);
+}
+
+/** Collapse whitespace and bound to ~4 KB, dropping any trailing partial token cut by the bound. */
+function boundRosterInput(text, cap = ROSTER_REDACT_INPUT_CAP) {
+  const collapsed = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (collapsed.length <= cap) return collapsed;
+  const sliced = collapsed.slice(0, cap);
+  const lastSpace = sliced.lastIndexOf(" ");
+  return lastSpace > 0 ? sliced.slice(0, lastSpace) : "";
+}
+
+function maskProseValue(val) {
+  if (val.length >= 2 && (val[0] === '"' || val[0] === "'" || val[0] === "`") && val[val.length - 1] === val[0]) {
+    return `${val[0]}***${val[0]}`;
+  }
+  if (val[0] === '"' || val[0] === "'" || val[0] === "`") return `${val[0]}***`;
+  return "***";
+}
+
+function redactKeyValuePairs(text) {
+  let out = "";
+  let cursor = 0;
+  PROSE_KV_KEY_RE.lastIndex = 0;
+  let m;
+  while ((m = PROSE_KV_KEY_RE.exec(text)) !== null) {
+    const [prefix, open, key, sep] = m;
+    const isExplicit = isExplicitSecretKey(key);
+    const isShort = !isExplicit && PROSE_SHORT_SECRET_KEY_RE.test(key);
+    // Only scan for a value when the key itself can be a secret, keeping non-secret keys strictly O(n).
+    if (!isExplicit && !isShort) continue;
+    const valStart = m.index + prefix.length;
+    PROSE_KV_VAL_RE.lastIndex = valStart;
+    const vm = PROSE_KV_VAL_RE.exec(text);
+    if (!vm) continue;
+    const val = vm[0];
+    const { inner, quoted } = unwrapProseValue(val);
+    if (isPlaceholderValue(inner)) continue;
+    if (isExplicit && PROSE_NUMERIC_TOKEN_RE.test(key) && /^\d+$/.test(inner)) continue;
+    if (isShort && !isCredentialLikeValue(inner, { quoted })) continue;
+    out += text.slice(cursor, m.index) + `${open}${key}${sep}${maskProseValue(val)}`;
+    cursor = valStart + val.length;
+    PROSE_KV_KEY_RE.lastIndex = cursor;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function redactProseSecrets(text) {
+  const step = maskCommandSecrets(String(text ?? ""))
+    .replace(PROSE_AUTH_RE, (all, scheme, ws, val) => (isAuthCredential(scheme, val) ? `${scheme}${ws}***` : all))
+    .replace(PROSE_TOKEN_RE, "***")
+    .replace(PROSE_QUERY_RE, (all, sep, key, val) => {
+      if (isExplicitSecretKey(key)) {
+        if (PROSE_NUMERIC_TOKEN_RE.test(key) && /^\d+$/.test(val)) return all;
+        return `${sep}${key}=***`;
+      }
+      if (PROSE_QUERY_SHORT_KEY_RE.test(key) && isCredentialLikeValue(val)) return `${sep}${key}=***`;
+      return all;
+    });
+  return redactKeyValuePairs(step).replace(PROSE_PHRASE_RE, (all, prefix, val) => {
+    const { inner, quoted } = unwrapProseValue(val);
+    const core = quoted ? val : val.replace(/[.,;:]+$/, "");
+    const trail = quoted ? "" : val.slice(core.length);
+    const check = quoted ? inner : core;
+    if (!isCredentialLikeValue(check, { quoted })) return all;
+    return `${prefix}${maskProseValue(core)}${trail}`;
+  });
+}
+
+/** Mask PEM blocks, bound input to ~4 KB, then redact secrets and host paths before clipping. */
+export function redactRosterText(text) {
+  const bounded = boundRosterInput(maskPemBlocks(text));
+  return redactHostPathTokens(redactProseSecrets(bounded)).replace(/\s+/g, " ").trim();
+}
+
+export function clipRosterMessage(text, cap = ROSTER_LAST_MESSAGE_CAP) {
+  const s = String(text ?? "");
+  if (!s || s.length <= cap) return s;
+  return `${s.slice(0, cap - 1).trimEnd()}…`;
+}
+
+/** True only when a roster card can show lastMessage (never closed/archived, never running/idle without attention). */
+export function needsLastMessage(agent) {
+  if (!agent || agent.archivedAt || agent.status === "closed") return false;
+  if (agent.status === "error") return true;
+  if (agent.requiresAttention === true || (agent.pendingPermissions?.length ?? 0) > 0) return true;
+  return Boolean(String(agent.labels?.["needs-you"] ?? "").trim());
+}
+
+/**
+ * Tail-scan a runner JSONL log for the latest assistant message (joining contiguous `output` chunks like toTimeline),
+ * falling back to the latest `error`/`exit` message in the current turn. Bounded to 256 KB.
+ */
+export function scanLastMessage(file, { cap = ROSTER_LAST_MESSAGE_CAP, preferError = false } = {}) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const size = fs.fstatSync(fd).size;
+    let outputChunks = [];
+    let collectingOutput = false;
+    let failure = "";
+    let done = false;
+    let len = 0;
+    for (let want = 64 * 1024; ; want *= 4) {
+      len = Math.min(size, want);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      let lines = buf.toString("utf8").split("\n");
+      if (len < size) lines = lines.slice(1); // first line is cut
+      outputChunks = [];
+      collectingOutput = false;
+      failure = "";
+      done = false;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        if (!line) continue;
+        let e;
+        try { e = JSON.parse(line); } catch { continue; }
+        if (e.type === "output" && typeof e.text === "string" && e.text) {
+          outputChunks.push(e.text);
+          collectingOutput = true;
+          continue;
+        }
+        if (collectingOutput) {
+          if (e.type === "thought" || e.type === "stderr" || e.type === "raw" || e.type === "meta") continue;
+          if (ROSTER_MSG_BREAK_EVENTS.has(e.type)) { done = true; break; }
+          continue;
+        }
+        if (e.type === "input" || e.type === "created") { done = true; break; }
+        if (!failure && e.type === "error" && e.message) failure = String(e.message);
+        else if (!failure && e.type === "exit" && e.error) failure = String(e.error);
+        // For an agent in error, a failure newer than any collected output wins immediately.
+        if (preferError && failure) { done = true; break; }
+      }
+      if (done || len >= size || want >= ROSTER_LAST_MESSAGE_MAX_SCAN_BYTES) break;
+    }
+    // If the tail window ended mid-message, drop the partial leading output so a secret split across the window start cannot leak unmasked.
+    if (!done && len < size) outputChunks = [];
+    const raw = outputChunks.length ? outputChunks.reverse().join("") : failure;
+    const redacted = redactRosterText(raw);
+    return redacted ? clipRosterMessage(redacted, cap) : "";
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Shown status of a tracked agent: "error" while an errored turn has not been followed by a new one. */
 const viewStatus = (t) => (t.errored && t.status !== "running" ? "error" : t.status);
 /**
@@ -1304,6 +1569,7 @@ export class RunnerBackend {
     Object.defineProperty(this, "rosterCache", { value: new Map() }); // route -> { clientSeq, runnerSeq, recs, at }: short-lived cache while live stream invalidates
     Object.defineProperty(this, "rosterCacheState", { value: { gen: 0 } }); // bumped on every invalidation so an in-flight read cannot repopulate stale data
     Object.defineProperty(this, "agentCache", { value: new Map() }); // rec.id -> { key, entry }: memoized toAgent() entry keyed on lastSeq + volatile fields
+    Object.defineProperty(this, "lastMessageCache", { value: new Map() }); // id -> { key, text }: clipped, redacted lastMessage for blocked/error agents only
     Object.defineProperty(this, "rosterSeqOf", { value: new WeakMap() }); // roster recs / listAgents() result -> the runner { boot, seq } its read saw
     Object.defineProperty(this, "live", { value: { stream: null, chain: Promise.resolve(), turn: new Map(), gen: 0, retry: { timer: null, n: 0 }, seedTimers: new Map(), seeded: new Set(), hwm: null, known: new Map(), archived: new Set(), emitted: new WeakSet(), tools: new Map() } });
   }
@@ -2133,6 +2399,7 @@ export class RunnerBackend {
         this.live.gen++; // work already queued on the chain belongs to the closed stream: drop its results
         this.live.turn.clear();
         this.live.tools.clear();
+        this.lastMessageCache.clear();
       }
     };
   }
@@ -2158,10 +2425,35 @@ export class RunnerBackend {
   /** Sink for per-listener seed retry lines (server log + team-log metric under the backend home); tests may replace it. */
   seedLog(msg) { logRunnerMetric(msg, path.dirname(this.rc.home)); } // rc.home is <vibesquad home>/runner
 
+  /** Attach clipped, redacted lastMessage only for agents whose card can show it (never seat transcripts; fail closed if labels unknown). */
+  _withLastMessage(agent, fallbackError) {
+    if (!agent || isSeatTranscript(agent) || isSeatTranscript(this.live.known.get(agent.id)) || !seatLabelsKnown(agent) || !needsLastMessage(agent)) return agent;
+    if (typeof agent.lastMessage === "string" && agent.lastMessage) return agent;
+    // While the live stream is open, handleLogEvent invalidates lastMessageCache on message-changing events,
+    // so usage/meta/status events do not trigger a synchronous 64-320 KB log read. Without a stream, include updatedAt.
+    const key = `${agent.status ?? ""}|${agent.errorTurnId ?? ""}|${agent.turns ?? ""}|${agent.lastPromptAt ?? ""}|${fallbackError ?? ""}${this.live.stream ? "" : `|${agent.updatedAt ?? ""}`}`;
+    let text;
+    const hit = this.lastMessageCache.get(agent.id);
+    if (hit && hit.key === key) {
+      text = hit.text;
+    } else {
+      text = "";
+      try {
+        const file = path.join(this.rc.home, "agents", `${agent.id}.jsonl`);
+        text = scanLastMessage(file, { preferError: agent.status === "error" });
+      } catch { /* missing/unreadable log: fall through to in-memory error */ }
+      if (!text && fallbackError) text = clipRosterMessage(redactRosterText(fallbackError));
+      if (this.lastMessageCache.size >= AGENT_CACHE_MAX) this.lastMessageCache.clear();
+      this.lastMessageCache.set(agent.id, { key, text });
+    }
+    return text ? { ...agent, lastMessage: text } : agent;
+  }
+
   /** A listed agent with the in-memory "error" overlay (the runner log itself only knows running/idle). */
   overlay(agent) {
     const t = this.live.turn.get(agent.id);
-    return t?.errored && agent.status !== "running" ? { ...agent, status: "error", ...(t.failedTurn ? { errorTurnId: t.failedTurn } : {}) } : agent;
+    const overlaid = t?.errored && agent.status !== "running" ? { ...agent, status: "error", ...(t.failedTurn ? { errorTurnId: t.failedTurn } : {}) } : agent;
+    return this._withLastMessage(overlaid, t?.error);
   }
 
   /** Initial roster for one new listener (the stream's shared status map is seeded by seedRoster on open).
@@ -2363,6 +2655,7 @@ export class RunnerBackend {
     this.live.archived = archived;
     this.live.known = new Map();
     this.live.tools = new Map(); // history is never replayed: every agent's open-tool tracker starts unknown
+    this.lastMessageCache.clear();
     const seen = typeof this.rc?.home === "string" ? readSeen(this.rc.home) : null;
     const cutoff = seen && seen.aliveAt <= now && now - seen.aliveAt <= maxGapMs ? seen.ts : null;
     this.live.seenTs = cutoff ?? 0;
@@ -2471,6 +2764,7 @@ export class RunnerBackend {
       this.noteSeen(e.ts, { sync: TURN_EDGE_EVENTS.has(e.type) });
     }
     this.emitTimeline({ id, event: e });
+    if (ROSTER_MSG_CHANGING_EVENTS.has(e.type)) this.lastMessageCache.delete(id);
     if (e.type === "compacted") logRunnerMetric(`compacted agent=${id} before=${e.before ?? "?"} after=${e.after ?? "?"}${e.trigger ? ` trigger=${e.trigger}` : ""}`); // once per event: the hwm gate above drops replays
     const t0 = this.live.turn.get(id);
     const from = t0 && viewStatus(t0);
@@ -2550,7 +2844,10 @@ export class RunnerBackend {
     const tracked = this.live.tools.get(id);
     const toolFields = to !== "running" ? openToolFields(null) : tracked ? openToolFields(oldestOpenTool(tracked)) : null;
     const { errorTurnId: _fetchedErrTurn, ...agentNoErrTurn } = agentNoQueue; // the turn fold, never a fetch, names the failed turn
-    const shown = { ...agentNoErrTurn, status: to, ...(t.queued ? { queued: t.queued } : {}), ...(toolFields ?? {}), ...errorTurnFields(t) };
+    const shown = this._withLastMessage(
+      { ...agentNoErrTurn, status: to, ...(t.queued ? { queued: t.queued } : {}), ...(toolFields ?? {}), ...errorTurnFields(t) },
+      t.error,
+    );
     this.emitEvent({ kind: "agent", agent: shown });
     if (e.type === "created") this.emitEvent({ kind: "created", agentId: id, agent: shown });
     const failedError = lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed" ? lifecycle.outcome.error : null;

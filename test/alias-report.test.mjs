@@ -66,7 +66,7 @@ test('vs mcp alias-report reads team logs under VIBESQUAD_HOME (text + --json)',
 
 test('shared prompt text names only vs / VS MCP tools, never the Paseo ones', () => {
   assert.match(WORKER_PACK, /use `send` \(VS MCP or `vs send`\)/);
-  assert.match(LEAD_FALLBACK_PACK, /`spawn_worker` \(VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `\{job, ord\}`; the profile supplies provider\/model\/mode\)\. Pass the `profile`/);
+  assert.match(LEAD_FALLBACK_PACK, /`spawn_worker` \(VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `\{job, ord, feature\}`; the profile supplies provider\/model\/mode\)\. Pass the `profile`/);
   assert.match(ART_PAINTER_NOTE_BODY, /via `send` \(VS MCP or `vs send`\)/);
   for (const text of [WORKER_PACK, LEAD_FALLBACK_PACK, ART_PAINTER_NOTE_BODY]) {
     assert.ok(!/paseo (wait|ls|la|--help|agent|inspect)|Paseo MCP|create_agent|send_agent_prompt/.test(text), text.slice(0, 80));

@@ -304,7 +304,7 @@ test("spawn_worker validates labels.part without blocking on unknown id, missing
       title: "Good part",
       profile: "Implement",
       prompt: "go",
-      labels: { part: "demo/alpha" },
+      labels: { part: "demo/alpha", feature: "Demo" },
     });
     assert.equal(creates.length, 2);
     assert.equal(okRes.warning, undefined);

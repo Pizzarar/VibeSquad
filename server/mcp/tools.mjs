@@ -554,6 +554,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const profileRole = await requestedSpawnRole(profileName, profiles);
   const asLead = requestedRole === LEAD_ROLE || profileRole === LEAD_ROLE;
   let partWarning = "";
+  let featureWarning = "";
   if (asLead) {
     const callerRole = clean(ctx.identity.role).toLowerCase();
     if (callerRole !== "brainstorm" && callerRole !== LEAD_ROLE) throw new Error(`cannot spawn a lead: caller role is "${callerRole || "none"}", only a brainstorm (Buddy) or the Squad's hub lead may`);
@@ -601,6 +602,9 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       labels.part = labels.part.trim();
       const partCheck = checkTimelinePromisePartLabel(clean(labels.team), labels.part, { homeDir: homeOf(ctx.env) });
       if (!partCheck.ok) partWarning = partCheck.warning;
+    }
+    if (clean(ctx.identity.role).toLowerCase() === LEAD_ROLE && !clean(labels.feature)) {
+      featureWarning = 'missing labels.feature="<plain title>" (Timeline groups workers by it)';
     }
   }
   let spawn = {};
@@ -857,7 +861,8 @@ ${NON_CLAUDE_LEAD_CAP_RULES}` : initialPrompt,
   );
   const agent = agentOf(created);
   const result = { id: agent?.id ?? created?.agentId ?? created?.id, title: agent?.title || title };
-  if (partWarning) result.warning = partWarning;
+  const spawnWarnings = [featureWarning, partWarning].filter(Boolean);
+  if (spawnWarnings.length) result.warning = spawnWarnings.join("; ");
   // R2 (PLAN_PER_ROLES_LADDER_1125): `Role · model · reason`, read back from the created agent (the runner returns it after
   // the spawn hook ran), so the result names what actually runs: the agent's model, else the hook's `vs.model`. The reason is
   // the hook's `why=` on `vs.route`. Only when the hook did not run (no `why=`) does this tool fall back to its own pre-hook
@@ -1541,6 +1546,10 @@ const SPAWN_LABELS = obj({
   part: {
     ...S,
     description: 'Optional Timeline promise part link ("<promiseId>/<partId>"). Unknown ids still spawn and return a warning.',
+  },
+  feature: {
+    ...S,
+    description: 'Plain feature title for Timeline grouping (lead worker spawns warn, never refuse, when omitted).',
   },
 });
 const KIND_PARAM = { type: "string", description: "Work kind; sets labels.kind (an explicit labels.kind wins). docs | audit | spike | pre-check are interruptible: they may still run on a pool past its soft quota line." };

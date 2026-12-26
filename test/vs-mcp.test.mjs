@@ -230,7 +230,7 @@ test('MCP: handleMessage ignores notifications and lists every tool', async () =
 test('spawn_worker: profile -> provider/model/mode, inherits team+lane, role=worker, routes to the runner lane', async () => {
   const runnerBackend = fakeBackend('rn');
   const ctx = fakeCtx({ runnerBackend, paseoBackend: fakeBackend('ps') });
-  const out = await callTool(ctx, 'spawn_worker', { title: 'Do it', profile: 'Implement - Sonnet', prompt: 'go', labels: { role: 'brainstorm', lane: 'evil' } });
+  const out = await callTool(ctx, 'spawn_worker', { title: 'Do it', profile: 'Implement - Sonnet', prompt: 'go', labels: { role: 'brainstorm', lane: 'evil', feature: 'Do it' } });
   assert.deepEqual({ ...out, ab: undefined, route: undefined, spawned: undefined }, { id: 'rn-new', title: 'Do it', ab: undefined, route: undefined, spawned: undefined });
   assert.match(out.spawned, /^Implement · \S+ · arm$/, 'R2: Role · model · reason');
   const [, req] = runnerBackend.calls[0];
@@ -522,7 +522,8 @@ test('vs spawn / send / status run the shared tools against a fake backend', asy
   const runnerBackend = fakeBackend('rn');
   const ctx = fakeCtx({ runnerBackend, paseoBackend: fakeBackend('ps') });
   const spawned = await runAgentVerb('spawn', { _: [], title: 'CLI job', profile: 'Implement - Sonnet', prompt: 'do x' }, ctx);
-  assert.deepEqual({ ...spawned, ab: undefined, route: undefined, spawned: undefined }, { id: 'rn-new', title: 'CLI job', ab: undefined, route: undefined, spawned: undefined });
+  assert.deepEqual({ ...spawned, ab: undefined, route: undefined, spawned: undefined, warning: undefined }, { id: 'rn-new', title: 'CLI job', ab: undefined, route: undefined, spawned: undefined, warning: undefined });
+  assert.match(spawned.warning ?? '', /labels\.feature/);
   assert.match(spawned.spawned, /^Implement · \S+ · arm$/, 'R2: Role · model · reason');
   assert.equal(runnerBackend.calls[0][1].labels.role, 'worker');
   assert.deepEqual(await runAgentVerb('send', { _: ['rn-1', 'hello', 'there'] }, ctx), { id: 'rn-1', sent: true });
@@ -537,7 +538,8 @@ test('vs spawn --stakes parses and the stakes value reaches the spawn request (i
   const runnerBackend = fakeBackend('rn');
   const ctx = fakeCtx({ runnerBackend, paseoBackend: fakeBackend('ps') });
   const spawned = await runAgentVerb('spawn', { _: [], title: 'CLI job', profile: 'Implement - Sonnet', prompt: 'do x', stakes: 'mechanical' }, ctx);
-  assert.deepEqual(spawned, { id: 'rn-new', title: 'CLI job', spawned: 'Implement · claude-sonnet-5-5 · legacy-name' }); // mechanical is never EXP6-picked: no ab
+  assert.deepEqual({ ...spawned, warning: undefined }, { id: 'rn-new', title: 'CLI job', spawned: 'Implement · claude-sonnet-5-5 · legacy-name', warning: undefined }); // mechanical is never EXP6-picked: no ab
+  assert.match(spawned.warning ?? '', /labels\.feature/);
   assert.equal(runnerBackend.calls[0][1].labels.stakes, 'mechanical');
   await assert.rejects(runAgentVerb('spawn', { _: [], title: 't', profile: 'Implement - Sonnet', prompt: 'p', stakes: 'bogus' }, ctx), /unknown stakes/);
 });

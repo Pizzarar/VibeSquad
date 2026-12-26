@@ -1541,6 +1541,7 @@ export function resetWaveUnitEpoch(project, unitId, input = {}, opts = {}) {
  * Deliver slot: `merged` -> state done, `parked` / `needs-owner` -> state parked (the owner's reset makes a fresh record).
  * Server-only (no route); the dispatch record and checkpoints stay for audit.
  */
+const RETIRE_REASON_CODE_RE = /^([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?::\s|$)/;
 export function retireWork(workId, { outcome, verificationSha = null, reason = null } = {}, opts = {}) {
   if (!["merged", "parked", "needs-owner"].includes(outcome)) fail("invalid retire outcome");
   return mutate("retire", { workId }, opts, (state, cfg, ts) => {
@@ -1550,7 +1551,8 @@ export function retireWork(workId, { outcome, verificationSha = null, reason = n
       ...(outcome === "merged" && { verificationSha }) }, ts);
     w.state = outcome === "merged" ? "done" : "parked";
     if (w.state === "parked") w.parkedAt = ts;
-    w.retired = { outcome, reason, ts };
+    const reasonCode = typeof reason === "string" ? RETIRE_REASON_CODE_RE.exec(reason.trim())?.[1] ?? null : null;
+    w.retired = { outcome, reason, ...(reasonCode ? { reasonCode } : {}), ts };
     emit(state, "retire", ts, w.project, w);
     return w;
   });
