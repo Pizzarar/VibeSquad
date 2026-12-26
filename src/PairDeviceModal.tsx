@@ -678,6 +678,7 @@ export function PairDeviceModal({
       const res = await fetchPairStartWithTimeout<PairStartResponse>(fetch, mintRole, mintTeams, {
         timeoutMs: PAIR_START_TIMEOUT_MS,
         parentSignal: controller.signal,
+        init: pairStartInit(mintRole, mintTeams),
       });
       if (res.aborted || seq !== mintSeqRef.current) return;
       if (res.timedOut) {

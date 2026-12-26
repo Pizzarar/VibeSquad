@@ -117,7 +117,7 @@ export async function fetchPairStartWithTimeout<T>(
   fetchFn: typeof fetch,
   role: DeviceRole,
   allowedTeams: string[] = [],
-  { timeoutMs = PAIR_START_TIMEOUT_MS, parentSignal }: { timeoutMs?: number; parentSignal?: AbortSignal } = {},
+  { timeoutMs = PAIR_START_TIMEOUT_MS, parentSignal, init }: { timeoutMs?: number; parentSignal?: AbortSignal; init?: RequestInit } = {},
 ): Promise<{ ok: boolean; status: number; data: T | null; timedOut: boolean; aborted: boolean }> {
   const controller = new AbortController();
   let timedOut = false;
@@ -133,7 +133,8 @@ export async function fetchPairStartWithTimeout<T>(
     controller.abort();
   }, timeoutMs);
   try {
-    const r = await fetchFn("/__vibesquad/pair/start", pairStartInit(role, allowedTeams, controller.signal));
+    const reqInit = init ? { ...init, signal: controller.signal } : pairStartInit(role, allowedTeams, controller.signal);
+    const r = await fetchFn("/__vibesquad/pair/start", reqInit);
     const data = (await r.json().catch(() => null)) as T | null;
     return { ok: r.ok, status: r.status, data, timedOut: false, aborted: Boolean(parentSignal?.aborted) };
   } catch (err) {
