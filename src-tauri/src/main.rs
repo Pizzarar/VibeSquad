@@ -2681,30 +2681,43 @@ async fn proxy_http_handler(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
+        let try_frame_asset = is_try_frame_asset(&method, &path);
+
         // Cookie upstream: the client's cookies minus vs_desktop/vs_local (loopback-only, never forwarded),
-        // plus the paired vs_device for a remote server.
-        let existing_cookie = strip_local_cookies(
-            req_headers
-                .get(axum::http::header::COOKIE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or(""),
-        );
-        let merged_cookie = if cfg.device_token.is_empty() || existing_cookie.contains("vs_device=") {
-            existing_cookie
-        } else if existing_cookie.is_empty() {
-            format!("vs_device={}", cfg.device_token)
+        // plus the paired vs_device for a remote server. Never sent on try-frame asset requests (unreviewed build code).
+        let merged_cookie = if try_frame_asset {
+            None
         } else {
-            format!("{}; vs_device={}", existing_cookie, cfg.device_token)
+            let existing_cookie = strip_local_cookies(
+                req_headers
+                    .get(axum::http::header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or(""),
+            );
+            let merged = if cfg.device_token.is_empty() || existing_cookie.contains("vs_device=") {
+                existing_cookie
+            } else if existing_cookie.is_empty() {
+                format!("vs_device={}", cfg.device_token)
+            } else {
+                format!("{}; vs_device={}", existing_cookie, cfg.device_token)
+            };
+            (!merged.is_empty()).then_some(merged)
         };
-        let merged_cookie = (!merged_cookie.is_empty()).then_some(merged_cookie);
 
         // X1 origin-check I2: the server's same-origin proof for cookie-authenticated writes (auth.mjs
         // cookieWriteRefusal) wants Origin == its own scheme://Host, so the proxy states it for local (http)
         // and remote (https) upstreams alike instead of leaning on the webview's Sec-Fetch-Site for its page.
+        // For try-frame assets, never forge the server's origin: forward Origin: null only if the sandboxed frame sent it.
         let upstream_origin = format!("{}://{}", scheme, host);
+        let client_null_origin = try_frame_asset
+            && req_headers
+                .get(axum::http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .map(|o| o.eq_ignore_ascii_case("null"))
+                .unwrap_or(false);
 
         let send_upstream = || async {
-            if host_is_local {
+            if host_is_local && !try_frame_asset {
                 if let Some(token) = state.local_token() {
                     // X1 prove-local: the listener proves it holds the token on this very socket before the
                     // header goes out, and the request rides that socket (local_proof.rs). A pooled reqwest
@@ -2729,7 +2742,13 @@ async fn proxy_http_handler(
             if host_is_local {
                 builder = builder.header("Host", &host);
             }
-            builder = builder.header("Origin", &upstream_origin);
+            if try_frame_asset {
+                if client_null_origin {
+                    builder = builder.header("Origin", "null");
+                }
+            } else {
+                builder = builder.header("Origin", &upstream_origin);
+            }
             if let Some(c) = merged_cookie.as_deref() {
                 builder = builder.header("Cookie", c);
             }
@@ -3033,6 +3052,48 @@ fn check_local_request(headers: &HeaderMap, port: usize) -> Result<(), &'static 
     }
 }
 
+/// True for read-only (GET/HEAD) asset requests inside a sandboxed try-frame (`/ __vibesquad/try-frame/<token>/…`).
+/// Token-minting (`POST /__vibesquad/try-frame`) is NOT matched and stays behind full desktop cookie + origin checks.
+fn is_try_frame_asset(method: &Method, path: &str) -> bool {
+    if method != Method::GET && method != Method::HEAD {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/__vibesquad/try-frame/") else {
+        return false;
+    };
+    if rest.contains('\\') {
+        return false;
+    }
+    let token = rest.split('/').next().unwrap_or("");
+    let len = token.len();
+    (24..=64).contains(&len)
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Host/Origin check for sandboxed try-frame assets: requires loopback Host and rejects foreign origins,
+/// while allowing Origin: null and Sec-Fetch-Site: cross-site sent by the sandboxed iframe (which carries no cookies).
+fn check_local_try_frame_request(headers: &HeaderMap, port: usize) -> Result<(), &'static str> {
+    for name in ["host", "origin", "sec-fetch-site", "referer"] {
+        if headers.get_all(name).iter().nth(1).is_some() {
+            return Err("duplicate header");
+        }
+    }
+    let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or(""));
+    let host_ok = header("host")
+        .map(|h| h.eq_ignore_ascii_case(&format!("127.0.0.1:{}", port)) || h.eq_ignore_ascii_case(&format!("localhost:{}", port)))
+        .unwrap_or(false);
+    if !host_ok {
+        return Err("forbidden host");
+    }
+    if let Some(origin) = header("origin") {
+        let allowed = allowed_local_origins(port);
+        if !origin.eq_ignore_ascii_case("null") && !allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+            return Err("forbidden origin");
+        }
+    }
+    Ok(())
+}
+
 /// Rejects DNS-rebinding (foreign Host) and cross-site browser calls (foreign Origin, cross-site
 /// Sec-Fetch-Site) before any handler runs, so a random web page cannot hit /__desktop/*, /ws, or the
 /// token-bearing /api/* and /__vibesquad/* passthrough.
@@ -3044,6 +3105,12 @@ async fn guard_local_request(
     next: Next,
 ) -> Response {
     let port = state.local_port.load(Ordering::SeqCst);
+    if is_try_frame_asset(req.method(), req.uri().path()) {
+        if let Err(reason) = check_local_try_frame_request(req.headers(), port) {
+            return (StatusCode::FORBIDDEN, reason).into_response();
+        }
+        return next.run(req).await;
+    }
     if let Err(reason) = check_local_request(req.headers(), port) {
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
@@ -4520,5 +4587,39 @@ nG0dzSgf1FU=
         let u = url::Url::parse(&link).unwrap();
         let fp = u.query_pairs().find(|(k, _)| k == "fp").map(|(_, v)| v.into_owned()).unwrap();
         assert_eq!(normalize_ca_fp(&fp).as_deref(), Some(CA_FP));
+    }
+}
+
+#[cfg(test)]
+mod try_frame_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn try_frame_asset_matcher_allows_only_get_head_with_valid_token() {
+        let tok = "abcdefghijklmnopqrstuvwxyz012345";
+        assert!(is_try_frame_asset(&Method::GET, &format!("/__vibesquad/try-frame/{tok}/")));
+        assert!(is_try_frame_asset(&Method::HEAD, &format!("/__vibesquad/try-frame/{tok}/assets/app.js")));
+        assert!(!is_try_frame_asset(&Method::POST, &format!("/__vibesquad/try-frame/{tok}/")));
+        assert!(!is_try_frame_asset(&Method::POST, "/__vibesquad/try-frame"));
+        assert!(!is_try_frame_asset(&Method::GET, "/__vibesquad/try-frame"));
+        assert!(!is_try_frame_asset(&Method::GET, "/__vibesquad/try-frame/short/"));
+        assert!(!is_try_frame_asset(&Method::GET, &format!("/__vibesquad/try-frame/{tok}\\evil")));
+        assert!(!is_try_frame_asset(&Method::GET, "/__vibesquad/try-builds"));
+    }
+
+    #[test]
+    fn try_frame_local_check_allows_null_origin_and_blocks_foreign_origin() {
+        let mut h = HeaderMap::new();
+        h.insert("host", "127.0.0.1:41234".parse().unwrap());
+        h.insert("origin", "null".parse().unwrap());
+        h.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(check_local_try_frame_request(&h, 41234).is_ok());
+
+        h.insert("origin", "https://evil.example".parse().unwrap());
+        assert!(check_local_try_frame_request(&h, 41234).is_err());
+
+        h.insert("origin", "null".parse().unwrap());
+        h.insert("host", "evil.example:41234".parse().unwrap());
+        assert!(check_local_try_frame_request(&h, 41234).is_err());
     }
 }

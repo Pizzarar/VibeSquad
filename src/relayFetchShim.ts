@@ -407,8 +407,16 @@ function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
+const activeRelayWindows = new WeakMap<object, number>();
+
+/** True while a browser relay fetch shim is active on `win` (API calls go over E2EE; host-only routes like try-frame 404 on the relay host). */
+export function isRelaySessionActive(win: object | undefined = globalThis): boolean {
+  return Boolean(win && (activeRelayWindows.get(win) ?? 0) > 0);
+}
+
 export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
   const win = (opts.win ?? globalThis) as { fetch: typeof fetch; EventSource?: unknown; location: { href: string } };
+  activeRelayWindows.set(win, (activeRelayWindows.get(win) ?? 0) + 1);
   const nativeFetch = win.fetch;
   const hadEventSource = Object.prototype.hasOwnProperty.call(win, "EventSource");
   const NativeEventSource = win.EventSource as (new (url: string | URL, init?: EventSourceInit) => EventSource) | undefined;
@@ -746,6 +754,9 @@ export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
     uninstall() {
       if (ended) return;
       ended = true;
+      const count = (activeRelayWindows.get(win) ?? 1) - 1;
+      if (count > 0) activeRelayWindows.set(win, count);
+      else activeRelayWindows.delete(win);
       if (win.fetch === relayFetch) win.fetch = nativeFetch;
       if ((win as { EventSource?: unknown }).EventSource === ShimEventSource) {
         if (hadEventSource) (win as { EventSource?: unknown }).EventSource = NativeEventSource;
