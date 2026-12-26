@@ -1854,3 +1854,23 @@ test("idea-1587: digestLogRecord includes safe structured cause when worker repo
   const unvFail = await verbatimDigestText(caller, "done", "FAIL 1/0/0 44bb2dc1", failing(http404));
   assert.equal(itemVerdict({ kind: "agent", ref: "rn-w", state: "done", labels: { role: "worker", profile: "Review" }, report: unvFail }), "FAIL 1/0/0 44bb2dc1");
 });
+
+test("idea-2719 / idea-3175: vs.review-evidence=non-code refuses code PASS (digest, runner record, vs verdict) while allowing plan PASS", () => {
+  const tip = "ed4da6e6".padEnd(40, "0");
+  const planSha = "a".repeat(64);
+  const baseLabels = { role: "worker", profile: "Review", stakes: "normal", "vs.review-evidence": "non-code" };
+  const nonCode = { id: "rn-noncode", provider: "gemini", title: "Review · plan", labels: baseLabels };
+  const codePass = `PASS 0/0/0 ${tip.slice(0, 8)}`;
+  const gate = evaluateVerdictGate({ agent: nonCode, lastMessage: codePass, tip });
+  assert.equal(gate.code, GATE_EXIT.staleHash);
+  assert.match(gate.reason, /non-code review/);
+  assert.equal(attestedVerdict({ worker: nonCode, workerText: codePass }), null);
+  assert.equal(runnerRecordVerdict({ agent: nonCode, lastMessage: codePass, tip }), null);
+  // A code FAIL still blocks (fail closed).
+  assert.equal(runnerRecordVerdict({ agent: nonCode, lastMessage: `FAIL 1/0/0 ${tip.slice(0, 8)}`, tip })?.verdict, "FAIL");
+  assert.equal(attestedVerdict({ worker: nonCode, workerText: `FAIL 1/0/0 ${tip.slice(0, 8)}` })?.line, `FAIL 1/0/0 ${tip.slice(0, 8)}`);
+  // Plan PASS still works on a non-code review.
+  const planPass = `PASS 0/0/0 plan:${planSha}`;
+  assert.equal(evaluateVerdictGate({ agent: nonCode, lastMessage: planPass, planSha }).code, GATE_EXIT.pass);
+  assert.ok(attestedVerdict({ worker: nonCode, workerText: planPass }));
+});

@@ -2326,8 +2326,11 @@ test("idea-3148: no provable fork (linear landing): label range judged only at a
   const safe = commitFile(repo, "a.txt", T0 + 1 * MIN);
   const tip = commitFile(repo, "b.txt", T0 + 2 * MIN);
   git(repo, ["update-ref", "refs/remotes/origin/master", tip]);
-  // Whole-history scan finds auth.ts: refused, as before.
-  await assert.rejects(inspectReview(repo, { stakes: "normal" }), /verifiable full branch base/);
+  // idea-2719 / idea-3175: at tip === origin/master with no range, admission returns the non-code scope;
+  // expectedTip (verdict) still runs the whole-history scan and refuses.
+  const atHead = await inspectReview(repo, { stakes: "normal" });
+  assert.deepEqual([atHead.nonCode, atHead.base, atHead.tip, atHead.elevated], [true, "", "", false]);
+  await assert.rejects(inspectReview(repo, { stakes: "normal" }, tip), /verifiable full branch base/);
   // The label range (both ends on origin) holds no Tier A path: admitted at normal stakes with that base.
   const delta = await inspectReview(repo, { stakes: "normal", reviewRange: `${safe}..${tip}` });
   assert.deepEqual([delta.base, delta.elevated, delta.range], [safe, false, [`${safe}..${tip}`]]);
@@ -2335,6 +2338,11 @@ test("idea-3148: no provable fork (linear landing): label range judged only at a
   await assert.rejects(inspectReview(repo, { stakes: "normal", reviewRange: `${root}..${tip}` }), /verifiable full branch base/);
   await assert.rejects(inspectReview(repo, { stakes: "tierA-security", reviewRange: `${safe}..${tip}` }), /verifiable full branch base/);
   await assert.rejects(inspectReview(repo, { stakes: "normal", "vs.review-base": safe }, tip), /verifiable full branch base/);
+  // Once origin/master moves past tip (tip !== upstream), whole-history scan finds auth.ts and refuses admission too.
+  const later = commitFile(repo, "c.txt", T0 + 3 * MIN);
+  git(repo, ["update-ref", "refs/remotes/origin/master", later]);
+  git(repo, ["checkout", "-q", tip]);
+  await assert.rejects(inspectReview(repo, { stakes: "normal" }), /verifiable full branch base/);
 }));
 
 // idea-3379 (owner rule ny-4313066e, Hub54 12-22): `vs verdict` accepts a binding same-family Tier A review only when the
@@ -3013,5 +3021,53 @@ test(
     assert.equal(await checkCone(), null, "regular file for sparse-index directory entry");
     rmSync(join(coneWt.path, "artifacts"));
     assert.equal((await checkCone())?.clean, true);
+  }),
+);
+
+test("idea-2719 / idea-3175: zero-commit atUpstream worktree gets non-code scope at normal stakes; Tier A and verifyReview still refuse",
+  withRepo(async ({ dir, repo }) => {
+    commitFile(repo, "tokens.ts", T0);
+    git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+    const tip = git(repo, ["rev-parse", "HEAD"]);
+    const wt = join(dir, "wt-plan");
+    git(repo, ["worktree", "add", "-q", "-b", "unit-plan-review", wt, "origin/master"]);
+
+    const scope = await reviewScope(wt, tip);
+    assert.equal(scope.base, "");
+    assert.deepEqual(scope.range, []);
+    assert.equal(scope.atUpstream, true);
+
+    // Admission (!expectedTip) at stakes=normal: no-diff non-code scope instead of whole-history Tier A scan.
+    const normal = await inspectReview(wt, { stakes: "normal", kind: "docs" });
+    assert.equal(normal.elevated, false);
+    assert.equal(normal.stakes, "normal");
+    assert.equal(normal.base, "");
+    assert.equal(normal.tip, "");
+    assert.deepEqual(normal.range, []);
+    assert.equal(normal.nonCode, true);
+
+    // Explicit Tier A stakes still throw even at 0 commits ahead.
+    await assert.rejects(() => inspectReview(wt, { stakes: "tierA-security" }), /Tier A requires a verifiable full branch base/);
+    await assert.rejects(() => inspectReview(wt, { stakes: "normal", "vs.min-stakes": "tierA-security" }), /Tier A requires a verifiable full branch base/);
+
+    // verifyReview (expectedTip set) must NEVER take the atUpstream shortcut on a mainline tip with Tier A paths.
+    await assert.rejects(() => inspectReview(wt, { stakes: "normal" }, tip), /Tier A requires a verifiable full branch base/);
+    const nonCodeAgent = {
+      id: "rn-plan",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      cwd: wt,
+      labels: { stakes: "normal", "vs.review-tip": tip, "vs.review-base": "", "vs.review-branch": "unit-plan-review", "vs.review-evidence": "non-code" },
+    };
+    await assert.rejects(() => verifyReview(wt, tip, nonCodeAgent, async () => []), /Non-code review cannot attest a code tip|Tier A requires/);
+    // Even without the non-code stamp, expectedTip prevents atUpstream from bypassing Tier A at the mainline tip.
+    const unstampedAgent = { ...nonCodeAgent, labels: { ...nonCodeAgent.labels, "vs.review-evidence": undefined } };
+    await assert.rejects(() => verifyReview(wt, tip, unstampedAgent, async () => []), /Tier A requires a verifiable full branch base/);
+
+    // No kind=docs bypass: an unpushed lead commit touching Tier A paths still elevates to Tier A.
+    commitFile(repo, "auth.ts", T0 + MIN);
+    const leadCommitReview = await inspectReview(repo, { stakes: "normal", kind: "docs" });
+    assert.equal(leadCommitReview.elevated, true);
+    assert.equal(leadCommitReview.stakes, "tierA-security");
   }),
 );

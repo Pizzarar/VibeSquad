@@ -3260,3 +3260,50 @@ test("3427: a Claude run corroborated by its own credit is cross-resolved; credi
   evGit(repo, ["commit", "--amend", "-m", "Change", "-m", "Co-Authored-By: Claude Sonnet 5.5 <bot@x>\nCo-Authored-By: Gemini <bot@x>"], EV_T0 + 30 * EV_MIN);
   assert.equal((await run(claudeRun)).crossUnresolved, true, "a credit naming another family is not corroborated");
 }));
+
+test("idea-2719 / idea-3175: Review spawn at origin/master (0 commits ahead) stamps vs.review-evidence=non-code and refuses code verdict", withEnv(async env => {
+  const { repo } = evFixture(env);
+  evCommit(repo, "tokens.ts", EV_T0 + 40 * EV_MIN);
+  evGit(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  const tip = evGit(repo, ["rev-parse", "HEAD"]);
+  const wt = join(env.dir, "wt-at-upstream");
+  evGit(repo, ["worktree", "add", "-q", "-b", "unit-plan-2719", wt, "origin/master"]);
+  const h = harness();
+  try {
+    await h.attachPaseo([]);
+    const out = await h.spawn({ provider: "antigravity-cli", cwd: wt }, {
+      labels: LABELS("Review", { stakes: "normal", kind: "docs", writer: "claude" }),
+    });
+    assert.equal(out.labels.stakes, "normal");
+    assert.equal(out.labels["vs.review-evidence"], "non-code");
+    assert.equal(toAgent({ meta: { labels: out.labels } }).labels["vs.review-evidence"], "non-code");
+    // Code PASS is refused by evaluateVerdictGate and verifyReview; plan PASS is accepted by evaluateVerdictGate.
+    const agent = { ...out.config, id: "rn-plan-2719", title: "Review · plan", labels: out.labels };
+    assert.equal(evaluateVerdictGate({ agent, lastMessage: `PASS 0/0/0 ${tip.slice(0, 8)}`, tip }).code, GATE_EXIT.staleHash);
+    await assert.rejects(() => verifyReview(wt, tip, agent, async () => []), /Non-code review cannot attest a code tip/);
+    const planSha = "b".repeat(64);
+    assert.equal(evaluateVerdictGate({ agent, lastMessage: `PASS 0/0/0 plan:${planSha}`, planSha }).code, GATE_EXIT.pass);
+    // Explicit Tier A stakes at 0 commits ahead still refuse.
+    await assert.rejects(
+      () => h.spawn({ provider: "antigravity-cli", cwd: wt }, {
+        labels: LABELS("Review", { stakes: "tierA-security", writer: "claude" }),
+      }),
+      /Tier A requires a verifiable full branch base/,
+    );
+    // Unknown writer still refuses (invariant: unknown writer never counts as independent).
+    await assert.rejects(
+      () => h.spawn({ provider: "antigravity-cli", cwd: wt }, {
+        labels: LABELS("Review", { stakes: "normal", kind: "docs" }),
+      }),
+      e => e?.code === "REVIEW_WAITS_WRITER_FAMILY",
+    );
+    // Main checkout with an unpushed lead commit touching Tier A paths stays refused (no kind=docs bypass).
+    evCommit(repo, "auth.ts", EV_T0 + 50 * EV_MIN);
+    await assert.rejects(
+      () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { stakes: "normal", kind: "docs", writer: "claude" }),
+      }),
+      /Unexplained Tier A/,
+    );
+  } finally { h.stop?.(); }
+}));
