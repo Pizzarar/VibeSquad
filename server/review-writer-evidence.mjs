@@ -24,17 +24,18 @@ export const UPSTREAM_MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/ori
 const MAINLINES = [...UPSTREAM_MAINLINES, "refs/heads/master", "refs/heads/main"];
 
 const GIT_TIMEOUT_MS = 5000;
+const LS_FILES_MAX_BUFFER = 16 * 1024 * 1024;
 
 /**
  * Run git off-loop with a single 5s budget (no module-wide retry).
  * Returns { ok, out, code } (`code` is null on timeout / spawn error / wedged worker, numeric on normal git exit).
  */
-export async function defaultGitResult(cwd, args) {
-  const r = await gitExecOffLoop(cwd, args, GIT_TIMEOUT_MS).catch(() => null);
+export async function defaultGitResult(cwd, args, opts) {
+  const r = await gitExecOffLoop(cwd, args, GIT_TIMEOUT_MS, opts).catch(() => null);
   return { ok: Boolean(r?.ok), out: r?.ok ? String(r.out ?? "") : null, code: r ? r.code : null };
 }
 
-export const defaultGit = async (cwd, args) => (await defaultGitResult(cwd, args)).out;
+export const defaultGit = async (cwd, args, opts) => (await defaultGitResult(cwd, args, opts)).out;
 
 // A Hub can review a different worktree's range. Only this exclusion-only
 // fallback reads the explicit tip. It never scopes runner evidence or Tier A.
@@ -626,16 +627,84 @@ function statusIsClean(out) {
   return recs.every((r) => r.startsWith("# "));
 }
 
+function validSkippedPath(p) {
+  if (!p || p.startsWith("/") || p.includes("\\")) return false;
+  const clean = p.endsWith("/") ? p.slice(0, -1) : p;
+  if (!clean || clean.endsWith("/")) return false;
+  for (const seg of clean.split("/")) {
+    if (!seg || seg === "." || seg === "..") return false;
+  }
+  return true;
+}
+
 /**
- * `git ls-files -v` output: true when no entry is hidden from `git status` (a lowercase tag = assume-unchanged, `S` =
- * skip-worktree: edits there never show; rn-1db3cb58c13a H3); null when it is not ls-files output.
+ * `git ls-files -v -z --sparse` output: returns `{ skipped }` (the `S` paths, empty when none) when no entry is hidden
+ * by a lowercase assume-unchanged tag and every record is well-formed (rn-1db3cb58c13a H3); `false` on any lowercase
+ * assume-unchanged tag; `null` when it is not ls-files output or a record is malformed.
  */
-function indexShowsAll(out) {
+function parseIndexVisibility(out) {
   if (typeof out !== "string") return null;
+  const skipped = [];
   for (const rec of out.split("\0")) {
     if (!rec) continue;
     if (!/^[A-Za-z?] /.test(rec)) return null;
-    if (rec[0] === "S" || /[a-z]/.test(rec[0])) return false;
+    const tag = rec[0];
+    const file = rec.slice(2);
+    if (!file) return null;
+    if (/[a-z]/.test(tag)) return false;
+    if (tag === "S") {
+      if (!validSkippedPath(file)) return null;
+      skipped.push(file);
+    }
+  }
+  return { skipped };
+}
+
+/**
+ * Solid151 M1: an `S` (skip-worktree) entry cannot hide a working-tree edit only when sparse checkout is active for
+ * this worktree (`core.sparseCheckout=true`) AND git's own matcher (`sparse-checkout check-rules -z`) reports none of
+ * the skipped paths match the sparse patterns. Fail closed on any git error or match.
+ */
+async function skippedOutsideSparse(dir, skipped, git) {
+  const cfg = await git(dir, ["config", "--bool", "--get", "core.sparseCheckout"]);
+  if (typeof cfg !== "string" || cfg.trim() !== "true") return false;
+  const input = `${skipped.join("\0")}\0`;
+  const matched = await git(dir, ["sparse-checkout", "check-rules", "-z"], { input, maxBuffer: LS_FILES_MAX_BUFFER });
+  return matched === "";
+}
+
+/**
+ * Solid151 M1: true only when nothing exists on disk at any skipped path (`lstat`, so dangling symlinks count as
+ * existing) and no parent directory along the path was replaced by a file or symlink. Caches ancestor `lstat` results
+ * so thousands of excluded paths under a few absent directories require only a handful of syscalls.
+ */
+async function allSkippedAbsentOnDisk(dir, skipped) {
+  const cache = new Map(); // rel -> "absent" | "dir" | "bad"
+  for (const raw of skipped) {
+    const clean = raw.endsWith("/") ? raw.slice(0, -1) : raw;
+    const parts = clean.split("/");
+    let cur = "";
+    let absent = false;
+    for (let i = 0; i < parts.length; i++) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i];
+      const isLast = i === parts.length - 1;
+      let state = cache.get(cur);
+      if (state === undefined) {
+        try {
+          const st = await fs.promises.lstat(path.join(dir, cur));
+          state = st.isDirectory() ? "dir" : "bad";
+        } catch (err) {
+          state = err?.code === "ENOENT" ? "absent" : "bad";
+        }
+        cache.set(cur, state);
+      }
+      if (state === "absent") {
+        absent = true;
+        break;
+      }
+      if (isLast || state !== "dir") return false;
+    }
+    if (!absent) return false;
   }
   return true;
 }
@@ -662,11 +731,14 @@ export async function observeWorktree(dir, git = defaultGit, { branch = "" } = {
   const indexFile = path.join(dirs.gitDir, "index");
   const stampBefore = await indexStamp(indexFile);
   if (!stampBefore) return null;
-  const shown = indexShowsAll(await git(dir, ["-c", "core.fsmonitor=false", "ls-files", "-v", "-z"]));
-  if (shown !== true) return null;
+  const vis = parseIndexVisibility(await git(dir, ["-c", "core.fsmonitor=false", "ls-files", "-v", "-z", "--sparse"],
+    { maxBuffer: LS_FILES_MAX_BUFFER }));
+  if (!vis) return null;
+  if (vis.skipped.length > 0 && !(await skippedOutsideSparse(dir, vis.skipped, git))) return null;
   const clean = statusIsClean(await git(dir, ["-c", "core.fsmonitor=false", "status", "--porcelain=v2",
     "--branch", "-z", "--untracked-files=all", "--ignore-submodules=none"]));
   if (clean === null) return null;
+  if (vis.skipped.length > 0 && !(await allSkippedAbsentOnDisk(dir, vis.skipped))) return null;
   if ((await indexStamp(indexFile)) !== stampBefore) return null;
   if (!clean) return { clean: false };
   const branchRef = `refs/heads/${b}`;
