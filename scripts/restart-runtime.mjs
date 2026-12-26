@@ -1378,7 +1378,8 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       }
     };
     const startServerAndWait = async () => {
-      const healthy = async () => { for (const s of ['http', 'https']) { try { if ((await d.httpCall(`${s}://127.0.0.1:${det.port}/api/health`, { timeoutMs: 3000 })).status === 200) return true; } catch { /* next */ } } return false; };
+      const probeHealthStatus = async () => { for (const s of ['http', 'https']) { try { const r = await d.httpCall(`${s}://127.0.0.1:${det.port}/api/health`, { timeoutMs: 3000 }); if (typeof r?.status === 'number') return r.status; } catch { /* next */ } } return null; };
+      const healthy = async () => (await probeHealthStatus()) === 200;
       let spawnedServerPid = null;
       let serverLogFile = null;
       let serverLogOffset = 0;
@@ -1512,14 +1513,54 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       };
       let sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
       if (sres !== true && result.relaunch?.mode === 'systemd') {
+        // Never stop a unit server that is actually serving on det.port (e.g. became 200 right at the deadline, or answers
+        // HTTP 503 degraded while dist/ builds): falling back would tear down a live unit for a detached server with no Restart=.
+        const finalStatus = await probeHealthStatus();
+        if (finalStatus === 200) {
+          sres = true;
+        } else if (finalStatus !== null) {
+          const lp = d.listenerPid(det.port);
+          const li = lp != null ? d.procInfo(lp) : null;
+          const nowShow = systemdShow(d.systemd, sysd.unit);
+          const unitActive = nowShow.ok && ACTIVE_STATES.has(nowShow.props.ActiveState);
+          if (unitActive && lp != null && li && /serve\.mjs/.test(li.cmd ?? '')) {
+            result.relaunch.keptServingUnit = { status: finalStatus, pid: lp, activeState: nowShow.props.ActiveState };
+            step('unit server is serving (non-200 health), keeping unit up without fallback', result.relaunch.keptServingUnit);
+            fail('server start', `systemd unit ${sysd.unit}.service is serving on port ${det.port} (pid ${lp}, /api/health HTTP ${finalStatus}) after ${Math.round(serverBootMs / 1000)}s; kept unit running instead of stopping it for a detached fallback`);
+            throw new Error('server not healthy');
+          }
+        }
+      }
+      if (sres !== true && result.relaunch?.mode === 'systemd') {
         const what = sres === 'died'
           ? `systemd-started server${spawnedServerPid != null ? ` ${spawnedServerPid}` : ''} died during start${serverDeathReason ? ` (${serverDeathReason})` : ''}`
           : `systemd-started server not healthy after ${Math.round(serverBootMs / 1000)}s`;
         const unitMain = spawnedServerPid;
         spawnedServerPid = null; adoptedListener = false;
-        await fallBackFreed(what, {}, unitMain);
-        serverT0 = d.now();
-        sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
+        let fallbackSpawnError = null;
+        try {
+          await fallBackFreed(what, {}, unitMain);
+        } catch (err) {
+          if (err?.message === 'abort') throw err;
+          fallbackSpawnError = err?.message ?? String(err);
+        }
+        if (fallbackSpawnError) {
+          sres = 'died';
+          serverDeathReason = fallbackSpawnError;
+        } else {
+          serverT0 = d.now();
+          sres = await bootWait('server', serverT0 + serverBootMs, async () => ((await healthy()) ? true : null), serverDead);
+        }
+        // If the detached fallback failed after we stopped the unit, never leave the unit stopped and nothing serving:
+        // stop any unhealthy detached child we spawned, start the unit again so systemd supervision resumes, and still fail the restart.
+        if (sres !== true && sysd?.use) {
+          if (spawnedServerPid != null && d.pidAlive(spawnedServerPid)) {
+            await stopProc('failed detached fallback', spawnedServerPid, () => d.termGracefully(spawnedServerPid));
+          }
+          const rec = await ctlLong(['start', `${sysd.unit}.service`]);
+          result.relaunch.recovery = { attempted: true, unit: sysd.unit, status: rec.status, ...(rec.stderr ? { error: rec.stderr } : {}) };
+          step('detached fallback failed, restarted systemd unit', result.relaunch.recovery);
+        }
       }
       if (sres !== true) {
         fail('server start', sres === 'died'

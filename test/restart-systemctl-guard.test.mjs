@@ -469,3 +469,156 @@ test("real non-test restart from matching home (including agent-shell env) succe
     spawnSync(fakeCtl, ["--user", "stop", "vibesquad-fake-guard.service"], { env: liveEnv, encoding: "utf8" });
   }
 });
+
+// ---- 5. Hub78: failed start wait never leaves the systemd unit stopped and nothing serving --------------------------
+
+test("startServerAndWait: never stops an active unit server that is serving HTTP (e.g. 503 degraded) when boot wait times out", async () => {
+  const outDir = tmp("vs-hub78-serving-");
+  const cfgDir = tmp("vs-hub78-cfg-");
+  const liveHome = "/fake/hub78-live-home";
+  const unitPid = 4001;
+  const alive = new Set();
+  const sdCalls = [];
+  let unitActive = false;
+  let detachedSpawns = 0;
+
+  const sd = {
+    ctl: (args) => {
+      sdCalls.push(args.join(" "));
+      const [verb] = args;
+      if (verb === "show") {
+        return {
+          status: 0,
+          stderr: "",
+          stdout: [
+            "LoadState=loaded",
+            `ActiveState=${unitActive ? "active" : "inactive"}`,
+            `SubState=${unitActive ? "running" : "dead"}`,
+            "UnitFileState=enabled",
+            `MainPID=${unitActive ? unitPid : 0}`,
+            "ControlGroup=/user.slice/vibesquad.service",
+            `Environment=VIBESQUAD_PORT=49301 VIBESQUAD_START_RUNNER=0 VIBESQUAD_HOME=${liveHome}`,
+            "EnvironmentFiles=",
+            `WorkingDirectory=${outDir}`,
+            "KillMode=process",
+          ].join("\n") + "\n",
+        };
+      }
+      if (verb === "start") { unitActive = true; alive.add(unitPid); return { status: 0, stdout: "", stderr: "" }; }
+      if (verb === "stop") { unitActive = false; alive.delete(unitPid); return { status: 0, stdout: "", stderr: "" }; }
+      return { status: 1, stdout: "", stderr: "unexpected" };
+    },
+    cgroup: (pid) => (pid === unitPid ? "0::/user.slice/vibesquad.service\n" : ""),
+  };
+
+  let nowMs = 1_700_000_000_000;
+  const r = await restartRuntime(
+    { home: path.join(outDir, "runner"), outDir, vsHome: liveHome, configDir: cfgDir, port: 49301, wait: false, resume: false, stopTimeoutSec: 1, serverBootMs: 500 },
+    {
+      platform: "linux",
+      systemd: sd,
+      now: () => nowMs,
+      sleep: async (ms) => { nowMs += ms; },
+      pidAlive: (p) => alive.has(p),
+      procInfo: (p) => (alive.has(p) ? { pid: p, ppid: 1, cmd: "node server/serve.mjs" } : null),
+      procEnv: (p) => (alive.has(p) ? { VIBESQUAD_HOME: liveHome } : null),
+      listenerPid: () => (unitActive ? unitPid : null),
+      httpCall: async () => (unitActive ? { status: 503, body: { ok: false, distReady: false } } : Promise.reject(new Error("ECONNREFUSED"))),
+      spawnDetached: () => { detachedSpawns++; return 4002; },
+    },
+    { PATH: process.env.PATH, VIBESQUAD_HOME: liveHome, VIBESQUAD_DESKTOP_CONFIG_DIR: cfgDir },
+    () => {},
+  );
+
+  assert.equal(r.ok, false, "restart must report failure when /api/health stays 503");
+  assert.equal(unitActive, true, "serving unit must remain active (never stopped)");
+  assert.equal(detachedSpawns, 0, "must not launch detached fallback when unit is serving");
+  assert.deepEqual(sdCalls.filter((c) => !c.startsWith("show")), ["start vibesquad.service"], "no systemctl stop of serving unit");
+  assert.equal(r.relaunch.keptServingUnit?.status, 503);
+  assert.equal(r.relaunch.keptServingUnit?.pid, unitPid);
+  assert.match(r.errors.join("\n"), /kept unit running instead of stopping it for a detached fallback/);
+});
+
+test("startServerAndWait: when detached fallback dies or times out after stopping unit, restarts the unit and reports restart failed", async () => {
+  for (const mode of ["fallback-dies", "fallback-times-out", "fallback-spawn-throws"]) {
+    const outDir = tmp(`vs-hub78-${mode}-`);
+    const cfgDir = tmp(`vs-hub78-cfg-`);
+    const liveHome = "/fake/hub78-live-home";
+    const unitPid = 4101;
+    const fallbackPid = 4102;
+    const alive = new Set();
+    const sdCalls = [];
+    const termed = [];
+    let unitActive = false;
+
+    const sd = {
+      ctl: (args) => {
+        sdCalls.push(args.join(" "));
+        const [verb] = args;
+        if (verb === "show") {
+          return {
+            status: 0,
+            stderr: "",
+            stdout: [
+              "LoadState=loaded",
+              `ActiveState=${unitActive ? "active" : "inactive"}`,
+              `SubState=${unitActive ? "running" : "dead"}`,
+              "UnitFileState=enabled",
+              `MainPID=${unitActive ? unitPid : 0}`,
+              "ControlGroup=/user.slice/vibesquad.service",
+              `Environment=VIBESQUAD_PORT=49302 VIBESQUAD_START_RUNNER=0 VIBESQUAD_HOME=${liveHome}`,
+              "EnvironmentFiles=",
+              `WorkingDirectory=${outDir}`,
+              "KillMode=process",
+            ].join("\n") + "\n",
+          };
+        }
+        if (verb === "start") { unitActive = true; alive.add(unitPid); return { status: 0, stdout: "", stderr: "" }; }
+        if (verb === "stop") { unitActive = false; alive.delete(unitPid); return { status: 0, stdout: "", stderr: "" }; }
+        return { status: 1, stdout: "", stderr: "unexpected" };
+      },
+      cgroup: (pid) => (pid === unitPid ? "0::/user.slice/vibesquad.service\n" : ""),
+    };
+
+    let nowMs = 1_700_000_000_000;
+    const r = await restartRuntime(
+      { home: path.join(outDir, "runner"), outDir, vsHome: liveHome, configDir: cfgDir, port: 49302, wait: false, resume: false, stopTimeoutSec: 1, serverBootMs: 500 },
+      {
+        platform: "linux",
+        systemd: sd,
+        now: () => nowMs,
+        sleep: async (ms) => { nowMs += ms; },
+        pidAlive: (p) => alive.has(p),
+        procInfo: (p) => (alive.has(p) ? { pid: p, ppid: 1, cmd: "node server/serve.mjs" } : null),
+        procEnv: (p) => (alive.has(p) ? { VIBESQUAD_HOME: liveHome } : null),
+        listenerPid: () => null,
+        httpCall: async () => { throw new Error("ECONNREFUSED"); },
+        termGracefully: (p) => { termed.push(p); alive.delete(p); },
+        spawnDetached: (_cmd, _args, o) => {
+          if (mode === "fallback-spawn-throws") throw new Error("spawn ENOENT");
+          if (mode === "fallback-dies") {
+            o?.onExit?.({ code: 1, signal: null });
+            return fallbackPid;
+          }
+          alive.add(fallbackPid);
+          return fallbackPid;
+        },
+      },
+      { PATH: process.env.PATH, VIBESQUAD_HOME: liveHome, VIBESQUAD_DESKTOP_CONFIG_DIR: cfgDir },
+      () => {},
+    );
+
+    assert.equal(r.ok, false, `${mode}: restart must still report failure`);
+    assert.equal(unitActive, true, `${mode}: unit must be restarted, never left stopped`);
+    assert.deepEqual(
+      sdCalls.filter((c) => !c.startsWith("show")),
+      ["start vibesquad.service", "stop vibesquad.service", "start vibesquad.service"],
+      `${mode}: expected start -> stop (for fallback) -> start (recovery)`,
+    );
+    assert.equal(r.relaunch.recovery?.attempted, true, mode);
+    assert.equal(r.relaunch.recovery?.status, 0, mode);
+    if (mode === "fallback-times-out") {
+      assert.deepEqual(termed, [fallbackPid], "still-alive unhealthy detached fallback stopped before restarting unit");
+    }
+  }
+});
