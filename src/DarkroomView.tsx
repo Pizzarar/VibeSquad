@@ -29,8 +29,8 @@ import {
 } from "./darkroomBoard";
 import { DarkroomEditOverlay, DarkroomEditToolbar, createInitialEditState, type DarkroomEditState } from "./DarkroomEditTools";
 import { mapServerTakeToAsset, type EditTakeResponse } from "./darkroomEditLogic";
-import { applyDarkroomToBranch, DarkroomApiError, fetchAllBoardAssets, fetchDarkroomTrash, formatBatchFailures, isRawSystemError, mutateBoardStatusBatch, unsortableReason, type BatchFailure, type BoardAction, type BoardChange, type TrashEntry, type VerdictValue } from "./darkroomClient";
-import { DarkroomTrashDrawer, DarkroomUsePanel, type ApplyJobState } from "./DarkroomUsePanel";
+import { applyDarkroomToBranch, DarkroomApiError, fetchAllBoardAssets, fetchDarkroomTrash, formatBatchFailures, isRawSystemError, isTechnicalErrorMessage, mutateBoardStatusBatch, unsortableReason, type BatchFailure, type BoardAction, type BoardChange, type TrashEntry, type TrashListResult, type VerdictValue } from "./darkroomClient";
+import { DarkroomTrashDrawer, DarkroomUsePanel, type ApplyJobState, type TrashListStatus } from "./DarkroomUsePanel";
 import { DarkroomBrowseView, pickDefaultSortFilter } from "./DarkroomBrowseView";
 import { DarkroomSortMode } from "./DarkroomSortMode";
 import {
@@ -546,7 +546,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   sortBusy, sortNotice, sortError, lastUndo, onBatchKeep, onBatchRemove, onBatchRestore, onBatchRedo, onUndo, onStartSort,
   activeBrowseKey, browseScrollRef, initialModePicked,
   activeRedos = [], highlightedTakeKeys = new Set<string>(), allAssetPaths = [], onRedoSent, onOpenTake,
-  trashCount = null, onOpenTrash }: {
+  trashCount = null, onOpenTrash, onTrashChanged }: {
   projectId: string;
   projectName: string;
   cwd?: string;
@@ -598,6 +598,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   onOpenTake?: (key: string) => void;
   trashCount?: number | null;
   onOpenTrash?: () => void;
+  onTrashChanged?: () => void;
 }) {
   const canSend = useCanSend();
   const [search, setSearch] = useState("");
@@ -931,6 +932,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           return next;
         });
         setNotice("Moved " + formatFileSize(result.reclaimedBytes) + " to trash.");
+        onTrashChanged?.();
       } else setNotice(action === "status" ? "Marked Good." : change.pinned ? "Pinned." : "Unpinned.");
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not update this asset.");
@@ -1112,14 +1114,14 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         <button type="button" disabled={!canSend || !askAgent || !!sending || DEMO}
           title={!canSend ? SEND_BLOCKED : !askAgent ? "Nobody is working in this project to ask" : undefined}
           onClick={() => void generate(slot)}>{sending === slot.id ? "Sending…" : mockSkin && asked[slot.id] ? "Ask again" : "Generate"}</button>
-        {local.some((item) => item.id === slot.id) && <button type="button" onClick={() => {
+        {local.some((item) => item.id === slot.id) && <button type="button" title="Removes this slot from the checklist only. No files are deleted." onClick={() => {
           try {
             setLocal(removeMissingSlot(projectId, localStorage, slot.id));
             setActionError("");
           } catch {
             setActionError("Could not remove the art slot.");
           }
-        }}>Remove</button>}
+        }}>Remove slot</button>}
       </div>
     </article>)}
     {cwd && visible.map(({ card, asset, eligible }) => {
@@ -1649,7 +1651,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                 <button type="button" className={asked[selectedSlot.id] ? "mock-b2" : "mock-b1"} disabled={!canSend || !askAgent || !!sending || DEMO}
                   title={!canSend ? SEND_BLOCKED : !askAgent ? "Nobody is working in this project to ask" : undefined}
                   onClick={() => void generate(selectedSlot)}>{sending === selectedSlot.id ? "Sending…" : asked[selectedSlot.id] ? "Ask again" : "Make it"}</button>
-                {local.some((item) => item.id === selectedSlot.id) && <button type="button" className="mock-b2" onClick={() => {
+                {local.some((item) => item.id === selectedSlot.id) && <button type="button" className="mock-b2" title="Removes this slot from the checklist only. No files are deleted." onClick={() => {
                   try {
                     setLocal(removeMissingSlot(projectId, localStorage, selectedSlot.id));
                     setMockSelection(undefined);
@@ -1657,7 +1659,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                   } catch {
                     setActionError("Could not remove the art slot.");
                   }
-                }}>Remove</button>}
+                }}>Remove slot</button>}
               </div>
             </>}
             {!selectedCard && !selectedSlot && <p className="dr-mock-aside-muted">Pick a piece to compare its takes.</p>}
@@ -1915,7 +1917,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [pending, setPending] = useState<{ action: BoardAction; key: string }>();
   const [sendingTake, setSendingTake] = useState(false);
   const [tweak, setTweak] = useState("");
-  const [feedback, setFeedback] = useState<{ message: string; error?: boolean }>();
+  const [feedback, setFeedback] = useState<{ message: string; error?: boolean; title?: string }>();
   const [browseFilter, setBrowseFilter] = useState<SortFilter>("review");
   const [browseSearch, setBrowseSearch] = useState("");
   const [browseFolder, setBrowseFolder] = useState("");
@@ -1943,8 +1945,11 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [trashOpen, setTrashOpen] = useState(false);
   const [trashCount, setTrashCount] = useState<number | null>(null);
   const [trashedEntries, setTrashedEntries] = useState<ReadonlyMap<string, { entry: TrashEntry; asset: BoardAsset }>>(() => new Map());
+  const [serverTrashByKey, setServerTrashByKey] = useState<ReadonlyMap<string, TrashEntry>>(() => new Map());
+  const [serverTrashStatus, setServerTrashStatus] = useState<TrashListStatus>("idle");
+  const serverTrashSeqRef = useRef(0);
   const [useDetailsOpen, setUseDetailsOpen] = useState(false);
-  const [applyJob, setApplyJob] = useState<ApplyJobState | null>(null);
+  const [applyJobs, setApplyJobs] = useState<ReadonlyMap<string, ApplyJobState>>(() => new Map());
   const applyInFlightRef = useRef(new Set<string>());
   const currentCwdRef = useRef<string | undefined>(undefined);
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
@@ -2074,18 +2079,43 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       return changed ? next : current;
     });
   }, []);
+  const applyServerTrashList = useCallback((res: TrashListResult) => {
+    const next = new Map<string, TrashEntry>();
+    for (const item of res.items) {
+      next.set(`${item.source}:${item.originalRelPath}`, item);
+    }
+    setServerTrashByKey(next);
+    setTrashCount(res.count);
+    setServerTrashStatus("loaded");
+  }, []);
+  const syncServerTrash = useCallback((reqCwd: string, signal?: AbortSignal) => {
+    const reqId = ++serverTrashSeqRef.current;
+    setServerTrashStatus("loading");
+    fetchDarkroomTrash(reqCwd, signal)
+      .then((res) => {
+        if (signal?.aborted || serverTrashSeqRef.current !== reqId || currentCwdRef.current !== reqCwd) return;
+        applyServerTrashList(res);
+      })
+      .catch(() => {
+        if (signal?.aborted || serverTrashSeqRef.current !== reqId || currentCwdRef.current !== reqCwd) return;
+        setServerTrashStatus("error");
+      });
+  }, [applyServerTrashList]);
   currentCwdRef.current = cwd;
   useEffect(() => {
+    serverTrashSeqRef.current += 1;
     setTrashCount(null);
     setTrashedEntries(new Map());
-    setApplyJob(null);
-    if (!cwd || !canSend || DEMO) return;
+    setServerTrashByKey(new Map());
+    setApplyJobs(new Map());
+    if (!cwd || !canSend || DEMO) {
+      setServerTrashStatus("idle");
+      return;
+    }
     const ac = new AbortController();
-    fetchDarkroomTrash(cwd, ac.signal)
-      .then((res) => { if (!ac.signal.aborted && currentCwdRef.current === cwd) setTrashCount(res.count); })
-      .catch(() => { /* Keep badge silent when trash endpoint is unavailable or non-owner. */ });
+    syncServerTrash(cwd, ac.signal);
     return () => ac.abort();
-  }, [cwd, canSend]);
+  }, [cwd, canSend, syncServerTrash]);
   useEffect(() => {
     if (!activeRedos.length) return;
     const { waiting, arrived } = resolveActiveRedos(activeRedos, assets, redoSubjects);
@@ -2166,7 +2196,9 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const assetsByKey = useMemo(() => new Map(visual.map((item) => [assetKey(item), item])), [visual]);
   const trashedStageRecord = selected ? trashedEntries.get(selected) : undefined;
   const asset = assetsByKey.get(selected) ?? trashedStageRecord?.asset;
-  const isStageAssetTrashed = Boolean(asset && (asset.manifest?.pruned || trashedEntries.has(assetKey(asset))));
+  const isStageAssetTrashed = Boolean(
+    asset && (asset.manifest?.pruned || trashedEntries.has(assetKey(asset)) || serverTrashByKey.has(assetKey(asset))),
+  );
   const takes = useMemo(() => (subject?.keys ?? []).flatMap((key) => {
     const item = assetsByKey.get(key) ?? trashedEntries.get(key)?.asset;
     return item ? [item] : [];
@@ -2476,23 +2508,38 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     if (applyInFlightRef.current.has(key)) return;
     applyInFlightRef.current.add(key);
     const reqCwd = cwd;
-    setApplyJob({ key, targetPath, status: "saving" });
+    setApplyJobs((current) => {
+      const next = new Map(current);
+      next.set(key, { key, targetPath, status: "saving" });
+      return next;
+    });
     applyDarkroomToBranch(reqCwd, source, assetPath, targetPath)
       .then((res) => {
         if (currentCwdRef.current !== reqCwd) return;
-        setApplyJob({ key, targetPath, status: "done", result: res });
-        setFeedback({ message: `Saved to branch ${res.branch}.` });
+        setApplyJobs((current) => {
+          const next = new Map(current);
+          next.set(key, { key, targetPath, status: "done", result: res });
+          return next;
+        });
+        const savedName = assetPath.split("/").pop() || assetPath;
+        setFeedback({ message: `${savedName}: Saved to a side copy.`, title: res.branch });
         void refreshArt().catch(() => { /* Keep branch result visible. */ });
       })
       .catch((err) => {
         if (currentCwdRef.current !== reqCwd) return;
-        const message = err instanceof Error && (!isRawSystemError(err.message) || err instanceof DarkroomApiError)
-          ? err.message
-          : "Could not save this picture to a branch. Try again.";
+        const message = err instanceof DarkroomApiError
+          ? (err.message || "Could not save this picture to a branch. Try again.")
+          : err instanceof Error && err.message && !isRawSystemError(err.message) && !isTechnicalErrorMessage(err.message)
+            ? err.message
+            : "Could not save this picture to a branch. Try again.";
         const rawError = err instanceof DarkroomApiError && err.code && err.code !== err.message
           ? err.code
           : err instanceof Error && err.message !== message ? err.message : undefined;
-        setApplyJob({ key, targetPath, status: "error", error: message, rawError });
+        setApplyJobs((current) => {
+          const next = new Map(current);
+          next.set(key, { key, targetPath, status: "error", error: message, rawError });
+          return next;
+        });
       })
       .finally(() => {
         applyInFlightRef.current.delete(key);
@@ -2519,6 +2566,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         : action === "status" ? (mockSkin ? "Keeping this take." : "Marked Good.") : change.pinned ? "Pinned." : "Unpinned.";
       if (action === "prune") {
         setTrashCount((current) => current === null ? items.length : current + items.length);
+        syncServerTrash(cwd);
       }
       setFeedback({ message });
     } catch (error) {
@@ -2704,7 +2752,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         sortError={sortError}
         lastUndo={lastUndo}
         onBatchKeep={(entries) => void applyVerdictBatch(entries, "PASS", "Kept")}
-        onBatchRemove={(entries) => void applyVerdictBatch(entries, "REMOVED", "Removed")}
+        onBatchRemove={(entries) => void applyVerdictBatch(entries, "REMOVED", "Hidden")}
         onBatchRestore={(entries) => void applyVerdictBatch(entries, "NEEDS_REVIEW", "Restored")}
         onBatchRedo={async (entries, note) => {
           await applyVerdictBatch(entries, "REDO", note ? `Redo (${note})` : "Redo");
@@ -2720,7 +2768,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         onRedoSent={registerRedo}
         onOpenTake={clearHighlightedKey}
         trashCount={trashCount}
-        onOpenTrash={() => setTrashOpen(true)} />
+        onOpenTrash={() => setTrashOpen(true)}
+        onTrashChanged={() => { if (cwd) syncServerTrash(cwd); }} />
       {sortOpen && !stageOpen && cwd && (
         <DarkroomSortMode
           cwd={cwd}
@@ -2735,7 +2784,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           notice={sortNotice}
           lastUndo={lastUndo}
           onKeep={(entry) => applyVerdictBatch([entry], "PASS", "Kept", true)}
-          onRemove={(entry) => applyVerdictBatch([entry], "REMOVED", "Removed", true)}
+          onRemove={(entry) => applyVerdictBatch([entry], "REMOVED", "Hidden", true)}
           onRestore={(entry) => applyVerdictBatch([entry], "NEEDS_REVIEW", "Restored", true)}
           onRedoNote={(entry, note) => applyVerdictBatch([entry], "REDO", note ? `Redo: ${note}` : "Redo", true)}
           onAnnotate={openRedoFromSort}
@@ -2788,7 +2837,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {!!pruneOthers.length && <DeleteButton key={JSON.stringify([selected, ...pruneOthers.map(assetKey)])}
               disabled={!canSend || !!pending || DEMO} onDelete={() => void mutateStage("prune", pruneOthers)}
               label={`Delete Other ${pruneOthers.length} ${pruneOthers.length === 1 ? "Take" : "Takes"} (${formatFileSize(pruneBytes)})`} />}
-            {feedback && <span role={feedback.error ? "alert" : "status"}>{feedback.message}</span>}
+            {feedback && <span role={feedback.error ? "alert" : "status"} title={feedback.title}>{feedback.message}</span>}
           </div>
         </header>
         {activeEdit && image && cwd && (
@@ -2836,28 +2885,55 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                 canSend={canSend}
                 demo={DEMO}
                 trashCount={trashCount}
+                trashListStatus={serverTrashStatus}
                 isTrashed={isStageAssetTrashed}
-                trashedEntry={trashedEntries.get(assetKey(asset))?.entry ?? null}
-                applyJob={applyJob}
+                trashedEntry={trashedEntries.get(assetKey(asset))?.entry ?? serverTrashByKey.get(assetKey(asset)) ?? null}
+                applyJob={applyJobs.get(`${cwd}\0${asset.manifest?.source ?? "project"}\0${asset.path}`) ?? null}
                 onStartApply={startApplyJob}
-                onClearApplyResult={(key) => setApplyJob((cur) => cur?.key === key && cur.status !== "saving" ? null : cur)}
+                onClearApplyResult={(key) => setApplyJobs((cur) => {
+                  const existing = cur.get(key);
+                  if (!existing || existing.status === "saving") return cur;
+                  const next = new Map(cur);
+                  next.delete(key);
+                  return next;
+                })}
                 onOpenTrash={() => setTrashOpen(true)}
+                onTrashListLoaded={applyServerTrashList}
                 onDetailsOpenChange={setUseDetailsOpen}
-                onTrashMoved={(entry, trashedAsset, message) => {
+                onTrashUnknown={() => {
+                  if (!cwd) return;
+                  syncServerTrash(cwd);
+                  void refreshArt().catch(() => { /* Keep honest error visible. */ });
+                  setLoadAttempt((n) => n + 1);
+                }}
+                onTrashMoved={(entry, trashedAsset, _msg, opts) => {
                   const key = assetKey(trashedAsset);
                   setTrashedEntries((current) => {
                     const next = new Map(current);
                     next.set(key, { entry, asset: trashedAsset });
                     return next;
                   });
+                  setServerTrashByKey((current) => {
+                    const next = new Map(current);
+                    next.set(key, entry);
+                    return next;
+                  });
                   if (trashedAsset.manifest) applyChange([trashedAsset], { pruned: true });
-                  setTrashCount((current) => current === null ? 1 : current + 1);
-                  setFeedback({ message });
+                  if (!opts?.fromRefresh) {
+                    setTrashCount((current) => current === null ? 1 : current + 1);
+                  }
+                  setFeedback(undefined);
                   void refreshArt().catch(() => { /* Keep optimistic trashed state. */ });
                 }}
-                onTrashRestored={(source, path, message) => {
+                onTrashRestored={(source, path, message, opts) => {
                   const key = `${source}:${path}`;
                   setTrashedEntries((current) => {
+                    if (!current.has(key)) return current;
+                    const next = new Map(current);
+                    next.delete(key);
+                    return next;
+                  });
+                  setServerTrashByKey((current) => {
                     if (!current.has(key)) return current;
                     const next = new Map(current);
                     next.delete(key);
@@ -2869,7 +2945,9 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                     next.set(key, { ...next.get(key), pruned: false });
                     return next;
                   });
-                  setTrashCount((current) => current === null ? 0 : Math.max(0, current - 1));
+                  if (!opts?.fromRefresh) {
+                    setTrashCount((current) => current === null ? 0 : Math.max(0, current - 1));
+                  }
                   setFeedback({ message });
                   void refreshArt().catch(() => { /* Keep restored state visible. */ });
                   setLoadAttempt((n) => n + 1);
@@ -2914,13 +2992,29 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           canSend={canSend && !DEMO}
           onClose={() => setTrashOpen(false)}
           onCountChange={setTrashCount}
-          onEmptied={(ids) => {
-            const idSet = new Set(ids);
+          onListLoaded={applyServerTrashList}
+          onUnknownRefresh={() => {
+            void refreshArt().catch(() => { /* Keep honest error visible. */ });
+            setLoadAttempt((n) => n + 1);
+          }}
+          onEmptied={(emptied) => {
+            const keySet = new Set(emptied.map((e) => `${e.source}:${e.id}`));
             setTrashedEntries((current) => {
               let changed = false;
               const next = new Map(current);
               for (const [k, v] of next) {
-                if (idSet.has(v.entry.id)) {
+                if (keySet.has(`${v.entry.source}:${v.entry.id}`)) {
+                  next.delete(k);
+                  changed = true;
+                }
+              }
+              return changed ? next : current;
+            });
+            setServerTrashByKey((current) => {
+              let changed = false;
+              const next = new Map(current);
+              for (const [k, v] of next) {
+                if (keySet.has(`${v.source}:${v.id}`)) {
                   next.delete(k);
                   changed = true;
                 }
@@ -2928,10 +3022,16 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
               return changed ? next : current;
             });
           }}
-          onChanged={(message, restored) => {
+          onChanged={(message, restored, opts) => {
             if (restored) {
               const restoredKey = `${restored.source}:${restored.path}`;
               setTrashedEntries((current) => {
+                if (!current.has(restoredKey)) return current;
+                const next = new Map(current);
+                next.delete(restoredKey);
+                return next;
+              });
+              setServerTrashByKey((current) => {
                 if (!current.has(restoredKey)) return current;
                 const next = new Map(current);
                 next.delete(restoredKey);
@@ -2944,7 +3044,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                 return next;
               });
             }
-            if (stageOpen) setFeedback({ message });
+            if (stageOpen && !opts?.skipBanner) setFeedback({ message });
             void refreshArt().catch(() => { /* Keep drawer result visible. */ });
             setLoadAttempt((n) => n + 1);
           }}

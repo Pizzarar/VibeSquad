@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fchmodSync, fstat as fsFstat, fstatSync, fsync as fsFsync,
+  closeSync, constants, createReadStream, fchmodSync, fstat as fsFstat, fstatSync, fsync as fsFsync,
   fsyncSync, futimesSync, linkSync, lstatSync, mkdirSync, openSync, read as fsRead, readdirSync,
   readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, write as fsWrite, writeSync,
 } from "node:fs";
 import { dirname, join, posix, sep } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import {
   commitJson, confinedStat, darkroomHome, manifestFor, openFile, resetDarkroomCache,
@@ -12,7 +13,7 @@ import {
   withUnitManifestLocks,
 } from "./darkroom-assets.mjs";
 import { isFileLockError, withFileLock } from "./file-lock.mjs";
-import { confineReq } from "./file-search.mjs";
+import { confineReq, fsMime, setFileReadHeaders } from "./file-search.mjs";
 
 const fstatAsync = promisify(fsFstat);
 const fsyncAsync = promisify(fsFsync);
@@ -27,6 +28,8 @@ const defaultFsOps = {
   fchmodSync,
   futimesSync,
   writeAsync,
+  fsyncAsync,
+  fsyncDirAsync,
   commitJson,
   withFileLock,
 };
@@ -49,18 +52,29 @@ const META_FILE_NAME = "meta.json";
 const MAX_META_BYTES = 64 * 1024;
 const MAX_BATCH_ITEMS = 2000;
 const MAX_HASH_CHUNK = 64 * 1024;
+const MAX_TRASH_THUMB_BYTES = 5 * 1024 * 1024;
 const SAFE_TRASH_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const TRASH_THUMB_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/svg+xml",
+  "image/x-icon",
+  "image/bmp",
+]);
 
 export class DarkroomTrashError extends Error {
-  constructor(status, message) {
+  constructor(status, message, { stateUnknown = false } = {}) {
     super(message);
     this.status = status;
+    this.stateUnknown = stateUnknown;
   }
 }
 
-function failTrash(status, message) {
-  throw new DarkroomTrashError(status, message);
+function failTrash(status, message, opts) {
+  throw new DarkroomTrashError(status, message, opts);
 }
 
 function isSafeTrashId(id) {
@@ -405,7 +419,7 @@ async function fsyncDirAsync(dir) {
   let fd;
   try {
     fd = openSync(dir, constants.O_RDONLY);
-    await fsyncAsync(fd);
+    await fsOps.fsyncAsync(fd);
   } catch {
     // Best-effort directory fsync (unsupported on some platforms/filesystems).
   } finally {
@@ -441,12 +455,12 @@ async function writeMetaDurable(entryDir, meta) {
   let committed = false;
   try {
     await writeAllAsync(fd, payload);
-    await fsyncAsync(fd);
+    await fsOps.fsyncAsync(fd);
     closeSync(fd);
     fdClosed = true;
     renameSync(tmp, target);
     committed = true;
-    await fsyncDirAsync(entryDir);
+    await fsOps.fsyncDirAsync(entryDir);
   } finally {
     if (!fdClosed) {
       try { closeSync(fd); } catch { /* best effort */ }
@@ -478,10 +492,13 @@ function isHardLinkFallbackCode(error) {
 function undoLinkedDest(destPath, expectedStat) {
   try {
     const cur = lstatSync(destPath, { throwIfNoEntry: false });
-    if (!cur || cur.isSymbolicLink() || !cur.isFile()) return;
-    if (expectedStat && (cur.dev !== expectedStat.dev || cur.ino !== expectedStat.ino)) return;
+    if (!cur || cur.isSymbolicLink() || !cur.isFile()) return true;
+    if (expectedStat && (cur.dev !== expectedStat.dev || cur.ino !== expectedStat.ino)) return true;
     fsOps.unlinkSync(destPath);
-  } catch { /* best effort */ }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function safeTimestampsSeconds(stat) {
@@ -528,6 +545,7 @@ async function copyFileExclusiveAsync(srcFd, srcPath, destPath, expectedStat, {
   let tmpCreated = false;
   let tmpClosed = false;
   let linked = false;
+  let srcUnlinked = false;
   let tmpStat;
   try {
     tmpFd = openSync(
@@ -552,7 +570,7 @@ async function copyFileExclusiveAsync(srcFd, srcPath, destPath, expectedStat, {
     if (preserveMetadata) {
       applySafeMetadataToFd(tmpFd, expectedStat);
     }
-    await fsyncAsync(tmpFd);
+    await fsOps.fsyncAsync(tmpFd);
     tmpStat = await fstatAsync(tmpFd);
     if (!tmpStat.isFile() || tmpStat.size !== expectedStat.size || pos !== expectedStat.size) {
       failTrash(403, "Source file changed during move.");
@@ -602,9 +620,13 @@ async function copyFileExclusiveAsync(srcFd, srcPath, destPath, expectedStat, {
     }
     fsOps.unlinkSync(srcPath);
     linked = false;
+    srcUnlinked = true;
   } catch (error) {
     if (linked) {
-      undoLinkedDest(destPath, tmpStat);
+      const undone = undoLinkedDest(destPath, tmpStat);
+      if (!undone) {
+        failTrash(500, "Could not finish moving file; current state is unknown.", { stateUnknown: true });
+      }
     }
     throw error;
   } finally {
@@ -615,7 +637,14 @@ async function copyFileExclusiveAsync(srcFd, srcPath, destPath, expectedStat, {
       discardTemp(tmpPath);
     }
   }
-  await fsyncDirAsync(destDir);
+  try {
+    await fsOps.fsyncDirAsync(destDir);
+  } catch {
+    if (srcUnlinked) {
+      failTrash(500, "Could not finish syncing moved file; current state is unknown.", { stateUnknown: true });
+    }
+    failTrash(500, "Could not finish moving file; current state is unknown.", { stateUnknown: true });
+  }
 }
 
 async function moveFileNoOverwriteAsync(srcPath, destPath, expectedStat, {
@@ -650,7 +679,10 @@ async function moveFileNoOverwriteAsync(srcPath, destPath, expectedStat, {
       fsOps.unlinkSync(srcPath);
     } catch (error) {
       // Never treat unlink failure (including EPERM) as "cannot hard-link".
-      undoLinkedDest(destPath, expectedStat);
+      const undone = undoLinkedDest(destPath, expectedStat);
+      if (!undone) {
+        failTrash(500, "Could not finish moving file; current state is unknown.", { stateUnknown: true });
+      }
       throw error;
     }
     if (preserveMetadata) {
@@ -757,10 +789,19 @@ function unlinkEntryContents(entryDir, payloadName) {
   // Unlink payload BEFORE meta.json so a failure never leaves an orphaned payload.
   const ordered = names.filter((n) => n !== META_FILE_NAME);
   if (names.includes(META_FILE_NAME)) ordered.push(META_FILE_NAME);
-  for (const name of ordered) {
-    fsOps.unlinkSync(join(entryDir, name));
+  let unlinkedAny = false;
+  try {
+    for (const name of ordered) {
+      fsOps.unlinkSync(join(entryDir, name));
+      unlinkedAny = true;
+    }
+    rmdirSync(entryDir);
+  } catch (error) {
+    if (unlinkedAny) {
+      failTrash(500, "Could not finish removing trash entry; current state is unknown.", { stateUnknown: true });
+    }
+    throw error;
   }
-  rmdirSync(entryDir);
 }
 
 /**
@@ -825,6 +866,7 @@ export async function moveToTrashEntry(root, relPath, { source, expectedStat } =
     }
     const destPath = join(entryDir, payloadName);
     let metaWritten = false;
+    let payloadMoved = false;
 
     try {
       // Commit durable metadata BEFORE moving payload so a crash never leaves
@@ -839,6 +881,7 @@ export async function moveToTrashEntry(root, relPath, { source, expectedStat } =
       }
       try {
         fsOps.renameSync(latest.fullPath, destPath);
+        payloadMoved = true;
       } catch (error) {
         if (error?.code !== "EXDEV") throw error;
         await moveFileNoOverwriteAsync(latest.fullPath, destPath, fileStat, {
@@ -851,8 +894,9 @@ export async function moveToTrashEntry(root, relPath, { source, expectedStat } =
             }
           },
         });
+        payloadMoved = true;
       }
-      await fsyncDirAsync(entryDir);
+      await fsOps.fsyncDirAsync(entryDir);
       return meta;
     } catch (error) {
       if (metaWritten) {
@@ -867,6 +911,9 @@ export async function moveToTrashEntry(root, relPath, { source, expectedStat } =
       try {
         if (readdirSync(entryDir).length === 0) rmdirSync(entryDir);
       } catch { /* best effort */ }
+      if (payloadMoved) {
+        failTrash(500, "Could not confirm whether the file finished moving to trash.", { stateUnknown: true });
+      }
       throw error;
     }
   }, { create: true });
@@ -1197,7 +1244,7 @@ export async function moveToTrash({ home = darkroomHome(), cwd, project, source,
         try {
           await restoreFromTrashEntry(root, meta.id, { expectedSource: source });
         } catch {
-          failTrash(500, "Could not update manifest and failed to restore trashed file; it remains safe in .trash.");
+          failTrash(500, "Could not update manifest and failed to restore trashed file; it remains safe in .trash.", { stateUnknown: true });
         }
       }
       throw error;
@@ -1259,9 +1306,9 @@ export async function restoreFromTrash({ home = darkroomHome(), cwd, project, so
         clearGeneratedPrunedFlagLocked(targetRoot, gen.dir, gen.file);
       } catch (error) {
         if (isFileLockError(error)) {
-          failTrash(503, "File was restored, but its manifest is busy; please retry.");
+          failTrash(503, "File was restored, but its manifest is busy; please retry.", { stateUnknown: true });
         }
-        failTrash(500, "File was restored, but its manifest could not be updated to clear the pruned flag.");
+        failTrash(500, "File was restored, but its manifest could not be updated to clear the pruned flag.", { stateUnknown: true });
       }
     }
     return { ok: true, ...meta };
@@ -1364,23 +1411,117 @@ export async function emptyTrash({ home = darkroomHome(), cwd, project, source, 
 
     let reclaimedCount = 0;
     let reclaimedBytes = 0;
-    for (const target of targets) {
-      unlinkEntryContents(target.entryDir, target.payloadName);
-      reclaimedCount += 1;
-      reclaimedBytes += target.bytes;
+    try {
+      for (const target of targets) {
+        unlinkEntryContents(target.entryDir, target.payloadName);
+        reclaimedCount += 1;
+        reclaimedBytes += target.bytes;
+      }
+    } catch (error) {
+      if (error instanceof DarkroomTrashError && error.stateUnknown) throw error;
+      if (
+        reclaimedCount === 0
+        && error instanceof DarkroomTrashError
+        && error.status >= 400
+        && error.status < 500
+      ) {
+        throw error;
+      }
+      failTrash(500, "Could not confirm whether all trash items were deleted.", { stateUnknown: true });
     }
     return { ok: true, reclaimedCount, reclaimedBytes, ...(unreadable.length ? { unreadable } : {}) };
   });
 }
 
+export function openTrashThumb({ home = darkroomHome(), cwd, project, source, id } = {}) {
+  if (!safeProject(project)) failTrash(400, "Invalid project.");
+  if (!isSafeTrashId(id)) failTrash(400, "Invalid trash entry id.");
+
+  let targetRoot;
+  let targetSource;
+  if (source !== undefined && source !== null && source !== "") {
+    targetSource = validateSource(source);
+    targetRoot = requireRoot(home, cwd, project, targetSource);
+  } else {
+    const matches = [];
+    for (const src of ALLOWED_SOURCES) {
+      const root = resolveExistingRoot(home, cwd, project, src);
+      if (!root) continue;
+      const trashDir = ensureTrashDir(root, false);
+      if (!trashDir) continue;
+      const st = confinedStat(trashDir, id, true);
+      if (st === null) failTrash(403, "Trash entry is a symlink or invalid.");
+      if (st !== undefined) matches.push({ root, source: src });
+    }
+    if (matches.length === 0) failTrash(404, "Trash entry not found.");
+    if (matches.length > 1) failTrash(400, "Trash entry id is ambiguous; specify source.");
+    targetRoot = matches[0].root;
+    targetSource = matches[0].source;
+  }
+
+  const trashDir = ensureTrashDir(targetRoot, false);
+  if (!trashDir) failTrash(404, "Trash entry not found.");
+  const entryStat = confinedStat(trashDir, id, true);
+  if (entryStat === undefined) failTrash(404, "Trash entry not found.");
+  if (!entryStat?.isDirectory()) failTrash(403, "Trash entry is a symlink or invalid.");
+  const entryDir = join(trashDir, id);
+  const meta = readTrashMeta(entryDir, id);
+  if (meta.source !== targetSource) failTrash(403, "Trash entry source mismatch.");
+  const payloadName = posix.basename(meta.originalRelPath);
+  if (!safeSegment(payloadName)) failTrash(403, "Trash entry payload name is invalid.");
+  const mime = fsMime(payloadName);
+  if (!TRASH_THUMB_MIMES.has(mime)) failTrash(415, "Only image previews are supported.");
+
+  let opened;
+  try {
+    opened = openFile(entryDir, payloadName);
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") failTrash(404, "Trash entry payload not found.");
+    failTrash(403, "Trash entry payload is a symlink or invalid.");
+  }
+  if (!opened) failTrash(403, "Trash entry payload is a symlink or invalid.");
+  if (opened.stat.size > MAX_TRASH_THUMB_BYTES) {
+    closeSync(opened.fd);
+    failTrash(413, "Trash preview is too large.");
+  }
+  return {
+    fd: opened.fd,
+    stat: opened.stat,
+    mime,
+    modifiedAt: meta.deletedAt || opened.stat.mtime.toISOString(),
+  };
+}
+
 export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, owner, {
   vibesquadHome = darkroomHome(),
 } = {}) {
-  const fail = (status, error) => sendJson(res, status, { ok: false, error });
+  const fail = (status, error, extra) => sendJson(res, status, extra ? { ok: false, error, ...extra } : { ok: false, error });
   if (!owner) return fail(403, "owner-only");
 
   const url = new URL(req.url, "http://x");
   const action = url.pathname.split("/").at(-1);
+
+  if (action === "trash-thumb") {
+    if (req.method !== "GET") return fail(405, "method not allowed");
+    try {
+      const params = url.searchParams;
+      if (params.has("path")) return fail(400, "path parameter is not allowed");
+      const project = params.get("project");
+      if (!safeProject(project)) return fail(400, "invalid project");
+      const c = await confineReq(params.get("cwd"), roots);
+      if (c.error) return fail(c.status ?? 400, c.error);
+      const id = params.get("id");
+      const source = params.get("source") || undefined;
+      const thumb = openTrashThumb({ home: vibesquadHome, cwd: c.cwd, project, source, id });
+      setFileReadHeaders(res, { mime: thumb.mime, modifiedAt: thumb.modifiedAt, size: thumb.stat.size });
+      await pipeline(createReadStream(null, { fd: thumb.fd }), res).catch(() => {});
+      return;
+    } catch (error) {
+      if (error instanceof DarkroomTrashError) return fail(error.status, error.message);
+      if (isFileLockError(error)) return fail(503, "Darkroom is busy; please try again.");
+      return fail(403, "Trash preview is unavailable.");
+    }
+  }
 
   if (action === "trash" && req.method === "GET") {
     try {
@@ -1401,6 +1542,7 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
 
   if (req.method !== "POST") return fail(405, "method not allowed");
 
+  let mutationStarted = false;
   try {
     const body = await readBody(req);
     if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -1465,6 +1607,7 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
               }
             }
             for (const entry of prepared) {
+              mutationStarted = true;
               const meta = await moveToTrashEntry(entry.root, entry.path, {
                 source: entry.source,
                 expectedStat: entry.stat,
@@ -1495,7 +1638,7 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
               }
             }
             if (rollbackErrors.length > 0) {
-              failTrash(500, "Trash batch failed and rollback was incomplete; some files or manifests may need review.");
+              failTrash(500, "Trash batch failed and rollback was incomplete; some files or manifests may need review.", { stateUnknown: true });
             }
             throw error;
           }
@@ -1503,6 +1646,7 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
         const totalBytes = items.reduce((sum, item) => sum + item.bytes, 0);
         return sendJson(res, 200, { ok: true, items, count: items.length, totalBytes });
       }
+      mutationStarted = true;
       const item = await moveToTrash({
         home: vibesquadHome,
         cwd: c.cwd,
@@ -1514,6 +1658,7 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
     }
 
     if (action === "restore") {
+      mutationStarted = true;
       const result = await restoreFromTrash({
         home: vibesquadHome,
         cwd: c.cwd,
@@ -1525,6 +1670,7 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
     }
 
     if (action === "empty-trash") {
+      mutationStarted = true;
       const result = await emptyTrash({
         home: vibesquadHome,
         cwd: c.cwd,
@@ -1537,9 +1683,14 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
 
     return fail(404, "unknown darkroom trash action");
   } catch (error) {
-    if (error instanceof DarkroomTrashError) return fail(error.status, error.message);
+    if (error instanceof DarkroomTrashError) {
+      return fail(error.status, error.message, error.stateUnknown ? { stateUnknown: true } : undefined);
+    }
     if (isFileLockError(error)) return fail(503, "Darkroom is busy; please try again.");
     if (error?.status === 413) return fail(413, "Request payload too large.");
+    if (mutationStarted) {
+      return fail(500, "Could not finish the trash action; current state is unknown.", { stateUnknown: true });
+    }
     if (error?.code === "EPERM" || error?.code === "EACCES") {
       return fail(500, "Could not finish moving file; original copy was kept intact.");
     }

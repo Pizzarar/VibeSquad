@@ -303,16 +303,34 @@ export type EmptyTrashResult = {
 
 export type DarkroomApiAction = "usage" | "apply" | "trash" | "restore" | "empty-trash";
 
+export const TRASH_REFUSED_MSG = "Could not move it to trash. The picture is still where it was.";
+export const TRASH_UNKNOWN_MSG = "Could not confirm whether this picture moved to trash. Refreshing to check what is really there.";
+export const RESTORE_REFUSED_MSG = "Could not restore that item. It is still in Trash.";
+export const RESTORE_UNKNOWN_MSG = "Could not confirm whether that item was restored. Refreshing to check what is really there.";
+export const EMPTY_TRASH_REFUSED_MSG = "Could not empty Trash. Your items are still there.";
+export const EMPTY_TRASH_UNKNOWN_MSG = "Could not confirm whether Trash was emptied. Refreshing to check what is left.";
+export const MAX_TRASH_THUMB_BYTES = 5 * 1024 * 1024;
+
 export class DarkroomApiError extends Error {
   status: number;
   code: string;
+  stateUnknown: boolean;
 
-  constructor(message: string, status: number, code = "") {
+  constructor(message: string, status: number, code = "", stateUnknown = false) {
     super(message);
     this.name = "DarkroomApiError";
     this.status = status;
     this.code = code;
+    this.stateUnknown = stateUnknown;
   }
+}
+
+/** True only when the server explicitly refused with a 4xx status before changing files. */
+export function isConfirmedDarkroomRefusal(err: unknown): boolean {
+  return err instanceof DarkroomApiError
+    && !err.stateUnknown
+    && err.status >= 400
+    && err.status < 500;
 }
 
 export function projectFromCwd(cwd: string): string {
@@ -320,9 +338,14 @@ export function projectFromCwd(cwd: string): string {
 }
 
 const RAW_SYSTEM_ERROR_RE = /\b(EACCES|EPERM|ENOENT|ENOSPC|EROFS|EBUSY|EEXIST|EISDIR|ENOTDIR|EINVAL|EXDEV|EMFILE|ENFILE|EIO|ENOTEMPTY|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EPIPE)\b|\b(rename|unlink|stat|lstat|fstat|mkdir|rmdir|chmod|chown|opendir|scandir|readlink|symlink|copyfile)\b|\bstack\b|\/(?:home|Users|tmp|var|etc|root|proc|sys|opt|usr)\/|[A-Za-z]:\\/i;
+const TECHNICAL_ERROR_RE = /\b(failed to fetch|networkerror|load failed|fetch failed|unexpected token|unexpected end of json|json\.parse|aborterror|typeerror|syntaxerror)\b/i;
 
 export function isRawSystemError(rawError: string): boolean {
   return RAW_SYSTEM_ERROR_RE.test(rawError || "");
+}
+
+export function isTechnicalErrorMessage(rawError: string): boolean {
+  return isRawSystemError(rawError) || TECHNICAL_ERROR_RE.test(rawError || "");
 }
 
 /** Turns server status codes and raw errors into plain sentences with a next step. */
@@ -336,6 +359,9 @@ export function plainDarkroomError(status: number, rawError: string, action: Dar
     return "This server version does not support that action yet. Update or restart VibeSquad, then try again.";
   }
   if (status === 503) {
+    if (action === "trash") return TRASH_UNKNOWN_MSG;
+    if (action === "restore") return RESTORE_UNKNOWN_MSG;
+    if (action === "empty-trash") return EMPTY_TRASH_UNKNOWN_MSG;
     if (lower.includes("busy") || lower.includes("lock")) {
       return "Darkroom is busy right now. Wait a moment and try again.";
     }
@@ -345,6 +371,9 @@ export function plainDarkroomError(status: number, rawError: string, action: Dar
     return "Darkroom could not reach that service right now. Wait a moment and try again.";
   }
   if (status === 504) {
+    if (action === "trash") return TRASH_UNKNOWN_MSG;
+    if (action === "restore") return RESTORE_UNKNOWN_MSG;
+    if (action === "empty-trash") return EMPTY_TRASH_UNKNOWN_MSG;
     return "That took too long and stopped. Try again in a moment.";
   }
   if (status === 409) {
@@ -373,7 +402,9 @@ export function plainDarkroomError(status: number, rawError: string, action: Dar
   }
   if (status === 403) {
     if (action === "apply") return "That path isn't allowed. Use a folder and file name, like assets/hero.png.";
-    if (action === "trash") return "Could not move it to trash. The picture is still where it was.";
+    if (action === "trash") return TRASH_REFUSED_MSG;
+    if (action === "restore") return RESTORE_REFUSED_MSG;
+    if (action === "empty-trash") return EMPTY_TRASH_REFUSED_MSG;
     return "Permission was refused for that file. Check the folder and try again.";
   }
   if (status === 413) {
@@ -388,23 +419,37 @@ export function plainDarkroomError(status: number, rawError: string, action: Dar
     }
   }
   if (action === "trash") {
-    if (!rawError || isRawSystemError(rawError) || status >= 500) {
-      return "Could not move it to trash. The picture is still where it was.";
-    }
-    if (lower.includes("selection") || lower.includes("invalid items") || lower.includes("select")) {
+    if (status >= 500 || status < 400) return TRASH_UNKNOWN_MSG;
+    if (rawError && !isTechnicalErrorMessage(rawError) && (lower.includes("selection") || lower.includes("invalid items") || lower.includes("select"))) {
       return `${rawError.replace(/\.$/, "")}. Check your selection and try again.`;
     }
-    return "Could not move it to trash. The picture is still where it was.";
+    return TRASH_REFUSED_MSG;
   }
-  if (rawError && !isRawSystemError(rawError) && rawError.length < 180) {
+  if (action === "restore") {
+    if (status >= 500 || status < 400) return RESTORE_UNKNOWN_MSG;
+    if (rawError && !isTechnicalErrorMessage(rawError) && rawError.length < 180) {
+      return `${rawError.replace(/\.$/, "")}.`;
+    }
+    return RESTORE_REFUSED_MSG;
+  }
+  if (action === "empty-trash") {
+    if (status >= 500 || status < 400) return EMPTY_TRASH_UNKNOWN_MSG;
+    if (rawError && !isTechnicalErrorMessage(rawError) && rawError.length < 180) {
+      const cleaned = rawError.replace(/\.$/, "");
+      if (status === 400 && (lower.includes("selection") || lower.includes("select") || lower.includes("items list"))) {
+        return `${cleaned}. Check your selection and try again.`;
+      }
+      return `${cleaned}.`;
+    }
+    return EMPTY_TRASH_REFUSED_MSG;
+  }
+  if (rawError && !isTechnicalErrorMessage(rawError) && rawError.length < 180) {
     const cleaned = rawError.replace(/\.$/, "");
     if (status === 400 && (lower.includes("selection") || lower.includes("select") || lower.includes("items list"))) {
       return `${cleaned}. Check your selection and try again.`;
     }
     return `${cleaned}.`;
   }
-  if (action === "restore") return "Could not restore that item. It is still in Trash.";
-  if (action === "empty-trash") return "Could not empty Trash. Your items are still there.";
   if (action === "apply") return "Could not save this picture to a branch. Try again.";
   if (action === "usage") return "Could not check where this picture is used. Try again.";
   return "That did not finish. Refresh and try again.";
@@ -421,7 +466,9 @@ async function readJsonSafe(response: Response): Promise<Record<string, unknown>
 
 function throwApiError(response: Response, payload: Record<string, unknown>, action: DarkroomApiAction): never {
   const raw = typeof payload.error === "string" ? payload.error : "";
-  throw new DarkroomApiError(plainDarkroomError(response.status, raw, action), response.status, raw);
+  const stateUnknown = payload.stateUnknown === true;
+  const status = stateUnknown ? 500 : response.status;
+  throw new DarkroomApiError(plainDarkroomError(status, raw, action), response.status, raw, stateUnknown);
 }
 
 /** Checks where a project picture is referenced in the game folder. */
@@ -480,6 +527,17 @@ export async function applyDarkroomToBranch(
   const payload = await readJsonSafe(response);
   if (!response.ok || !payload.ok) throwApiError(response, payload, "apply");
   return payload as unknown as ApplyResult;
+}
+
+/** Owner-only URL for a trashed image preview, keyed by trash entry id (never a path). */
+export function trashThumbUrl(cwd: string, source: string, id: string): string {
+  const params = new URLSearchParams({
+    project: projectFromCwd(cwd),
+    cwd,
+    source,
+    id,
+  });
+  return `/__vibesquad/darkroom/trash-thumb?${params.toString()}`;
 }
 
 /** Lists entries currently sitting inside Darkroom's confined .trash/ folders. */

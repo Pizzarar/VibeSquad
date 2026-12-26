@@ -178,7 +178,7 @@ function VirtualFolderGrid({
                   <strong>{entry.asset.name}</strong>
                   <span className="dr-browse-meta">
                     <span className="dr-browse-status" data-status={status}>
-                      {status === "kept" ? "Kept" : status === "removed" ? "Removed" : status === "redo" ? "Redo" : "To review"}
+                      {status === "kept" ? "Kept" : status === "removed" ? "Hidden" : status === "redo" ? "Redo" : "To review"}
                     </span>
                     {entry.duplicateCount > 1 && (
                       <span className="dr-browse-copies">{entry.duplicateCount} copies</span>
@@ -198,8 +198,8 @@ function VirtualFolderGrid({
                       Restore
                     </button>
                   ) : (
-                    <button type="button" disabled={busy || DEMO} onClick={() => onQuickRemove(entry)}>
-                      Remove
+                    <button type="button" title="Hides it from the board only. Files stay." disabled={busy || DEMO} onClick={() => onQuickRemove(entry)}>
+                      Hide
                     </button>
                   )}
                 </div>
@@ -462,7 +462,7 @@ export function DarkroomBrowseView({
   };
 
   const anyExpanded = allGroups.some((g) => !isCollapsed(g));
-  const redundantRemovedNotice = filter === "removed" && /^Removed:\s*\d+\.?$/.test(notice.trim());
+  const redundantRemovedNotice = filter === "removed" && /^(Removed|Hidden):\s*\d+\.?$/.test(notice.trim());
 
   return (
     <div className="dr-browse" data-testid="dr-browse">
@@ -572,7 +572,7 @@ export function DarkroomBrowseView({
       {filter === "removed" && (
         <div className="dr-browse-removed-banner" data-testid="dr-removed-banner">
           <span>
-            {counts.removed} removed — hidden here only. No files are deleted yet.
+            {counts.removed} hidden — hidden here only. No files are deleted yet.
           </span>
           <button
             type="button"
@@ -651,17 +651,21 @@ export function DarkroomBrowseView({
             </button>
           )}
           {filter !== "removed" && selectedHasNonRemoved && (
-            <button
-              type="button"
-              className="mock-b2 dr-bulk-remove"
-              disabled={!canSend || busy || DEMO}
-              onClick={() => {
-                onBatchRemove(selectedEntries);
-                setSelection(emptySelection());
-              }}
-            >
-              Remove
-            </button>
+            <>
+              <button
+                type="button"
+                className="mock-b2 dr-bulk-remove"
+                title="Hides selected items from the board only. Files stay."
+                disabled={!canSend || busy || DEMO}
+                onClick={() => {
+                  onBatchRemove(selectedEntries);
+                  setSelection(emptySelection());
+                }}
+              >
+                Hide
+              </button>
+              <span className="dr-bulk-hide-hint" data-testid="dr-bulk-hide-hint">Hides only. Files stay.</span>
+            </>
           )}
           <button
             type="button"
@@ -746,7 +750,7 @@ export function DarkroomBrowseView({
         <div className="dr-browse-scroll" ref={setCombinedScrollRef} data-testid="dr-browse-scroll">
           {!groups.length ? (
             <p className="dr-browse-empty">
-              {search ? "No matching pictures." : filter === "removed" ? "Nothing removed." : filter === "redo" ? "Nothing marked for redo." : filter === "kept" ? "Nothing kept yet." : filter === "review" ? "Nothing left to review." : "No pictures found."}
+              {search ? "No matching pictures." : filter === "removed" ? "Nothing hidden." : filter === "redo" ? "Nothing marked for redo." : filter === "kept" ? "Nothing kept yet." : filter === "review" ? "Nothing left to review." : "No pictures found."}
             </p>
           ) : (
             groups.map((group) => {

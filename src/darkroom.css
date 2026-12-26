@@ -2219,10 +2219,65 @@ html:root .dr-root .dr-use-close {
   border-radius: 8px;
   background: var(--dr-bg);
 }
+.dr-trash-item-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.dr-trash-thumb {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  border-radius: 6px;
+  border: 1px solid var(--dr-line);
+  object-fit: cover;
+  background: repeating-conic-gradient(rgba(128, 128, 128, 0.16) 0% 25%, transparent 0% 50%) 50% / 10px 10px;
+}
+.dr-trash-thumb-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dr-muted);
+  background: var(--dr-panel);
+}
+.dr-trash-item-skipped {
+  font-size: 12px;
+  color: #eab308;
+  font-weight: 500;
+}
+.dr-bulk-hide-hint {
+  font-size: 12px;
+  color: var(--dr-muted);
+  white-space: nowrap;
+}
+.dr-use-checked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--dr-line);
+  background: var(--dr-panel);
+  font-size: 12px;
+  color: var(--dr-fg);
+}
+.dr-use-checked button {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+}
 .dr-trash-item-info {
   display: grid;
   gap: 2px;
   min-width: 0;
+}
+.dr-use-runtime-note {
+  margin-top: 4px;
 }
 .dr-trash-item-info strong {
   font-size: 13px;

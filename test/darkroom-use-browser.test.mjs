@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { PNG } from "pngjs";
 import { handleDarkroomTrash } from "../server/darkroom-trash.mjs";
@@ -187,6 +188,7 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
   let applyMode = "ok"; // "ok" | "409" | "501" | "503"
   let applyDelayMs = 120;
   let trashMode = "ok"; // "ok" | "eacces"
+  let trashGetFail = false;
   let failFilesRefresh = false;
   let injectedNewItemOnEmptyConfirm = false;
 
@@ -370,6 +372,7 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
             });
           }
           if (url.pathname === "/__vibesquad/darkroom/trash" && req.method() === "GET") {
+            if (trashGetFail) return route.fulfill({ status: 500, json: { ok: false, error: "trash list unavailable" } });
             const totalBytes = trashItems.reduce((sum, item) => sum + item.bytes, 0);
             return route.fulfill({ json: { ok: true, items: trashItems, totalBytes, count: trashItems.length } });
           }
@@ -582,16 +585,25 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
       await warnDialog.waitFor({ state: "visible" });
       assert.match(await warnDialog.innerText(), /used in 2 places/i);
       assert.match(await warnDialog.innerText(), /final_room\.tscn\s*:14/);
+      assert.match(await warnDialog.getByTestId("dr-usage-runtime-note").innerText(), /names built while the game runs/i);
       trashMode = "eacces";
+      trashGetFail = true;
       await warnDialog.getByTestId("dr-trash-warn-confirm").click();
       const warnErr = warnDialog.getByTestId("dr-trash-warn-error");
       await warnErr.waitFor({ state: "visible" });
-      assert.match(await warnErr.innerText(), /Could not move it to trash\. The picture is still where it was\./);
+      assert.match(await warnErr.innerText(), /Could not confirm whether this picture moved to trash\./);
+      assert.doesNotMatch(await warnErr.innerText(), /still where it was/i, "5xx must never claim the picture is still where it was");
       assert.doesNotMatch(await warnErr.innerText(), /EACCES|rename/i, "raw system error must stay collapsed under Details");
       assert.doesNotMatch(await warnErr.innerText(), /Check your selection/i);
       assert.equal(await page.locator(".dr-stage-triage [role='alert']").count(), 0, "trash failure must NOT appear in top toolbar");
       await warnErr.locator("summary", { hasText: "Details" }).click();
       assert.match(await warnErr.innerText(), /EACCES/);
+      // Now allow GET /trash to succeed -> red alert is replaced with "Still in the folder." and "Try again"
+      trashGetFail = false;
+      await warnDialog.getByTestId("dr-trash-warn-confirm").click();
+      await warnDialog.getByTestId("dr-trash-warn-checked").filter({ hasText: "Still in the folder." }).waitFor({ state: "visible" });
+      assert.equal(await warnDialog.getByTestId("dr-trash-warn-error").count(), 0, "red alert must be replaced after checked refresh");
+      assert.equal(await warnDialog.getByTestId("dr-trash-warn-confirm").innerText(), "Try again");
       trashMode = "ok";
       trashPosts.length = 0;
 
@@ -664,12 +676,15 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
       assert.match(unusedText, /\.godot/);
       await closeDetailsIfPhone();
 
-      // Failed trash inline inside panel/bar (NOT top toolbar)
+      // Failed trash inline inside panel/bar (NOT top toolbar): 500 must say unconfirmed when Trash can't be checked,
+      // then replace the red alert with "Still in the folder." + "Try again" once Trash refresh succeeds.
       trashMode = "eacces";
+      trashGetFail = true;
       await container.getByTestId("dr-move-to-trash-btn").click();
       const inlineTrashErr = isPhone ? container.getByTestId("dr-mobile-trash-error") : container.getByTestId("dr-trash-error");
       await inlineTrashErr.waitFor({ state: "visible" });
-      assert.match(await inlineTrashErr.innerText(), /Could not move it to trash\. The picture is still where it was\./);
+      assert.match(await inlineTrashErr.innerText(), /Could not confirm whether this picture moved to trash\./);
+      assert.doesNotMatch(await inlineTrashErr.innerText(), /still where it was/i, "5xx must never claim the picture is still where it was");
       assert.doesNotMatch(await inlineTrashErr.innerText(), /EACCES|rename/i);
       assert.equal(await page.locator(".dr-stage-triage [role='alert']").count(), 0, "trash failure must NOT appear in top toolbar");
       await assertOnScreen(inlineTrashErr, "inline trash failure alert");
@@ -680,6 +695,11 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
         await page.screenshot({ path: join(shotsDir, `${label}-trash-fail-light.png`) });
         await setTheme(page, "dark");
       }
+      trashGetFail = false;
+      await container.getByTestId("dr-move-to-trash-btn").click();
+      await container.getByTestId("dr-trash-checked").filter({ hasText: "Still in the folder." }).waitFor({ state: "visible" });
+      assert.equal(await inlineTrashErr.count(), 0, "red alert must be replaced after checked refresh");
+      assert.equal(await container.getByTestId("dr-trash-checked").getByRole("button", { name: "Try again" }).isVisible(), true);
 
       // Now succeed at Move to trash on a PROJECT file even while /__vibesquad/files refresh fails!
       trashMode = "ok";
@@ -689,6 +709,7 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
       const movedBanner = container.getByTestId("dr-trash-moved-banner");
       await movedBanner.waitFor({ state: "visible" });
       assert.match(await movedBanner.innerText(), /Moved unused_crate\.png to trash\./);
+      assert.equal(await page.locator(".dr-stage-triage").getByText(/Moved unused_crate\.png to trash\./).count(), 0, "trash moved message must not duplicate in stage header");
       assert.doesNotMatch(await page.locator(".dr-root").innerText(), /Reclaimed/i, "moving to trash must never claim Reclaimed");
       // Must be on screen at 390px WITHOUT scrolling!
       await assertOnScreen(movedBanner, "after-trash banner");
@@ -1105,11 +1126,23 @@ test("Darkroom real trash server round trip: Move to trash, Undo, Move to trash,
   async function callRealTrash(reqUrl, method, bodyObj) {
     let status = 200;
     let payload = null;
+    const headers = {};
     const req = { url: reqUrl, method };
-    const res = {};
+    const isThumb = reqUrl.startsWith("/__vibesquad/darkroom/trash-thumb");
+    const res = isThumb
+      ? Object.assign(new PassThrough(), {
+          statusCode: 200,
+          setHeader(k, v) { headers[k.toLowerCase()] = v; },
+        })
+      : {};
     const sendJson = (_r, s, p) => { status = s; payload = p; };
     const readBody = async () => bodyObj;
+    const chunks = [];
+    if (isThumb) res.on("data", (c) => chunks.push(c));
     await handleDarkroomTrash(req, res, [projRoot], sendJson, readBody, true, { vibesquadHome: vsHome });
+    if (isThumb && payload === null) {
+      return { status: res.statusCode, headers, body: Buffer.concat(chunks) };
+    }
     return { status, payload };
   }
 
@@ -1166,6 +1199,17 @@ test("Darkroom real trash server round trip: Move to trash, Undo, Move to trash,
               json: { ok: true, path: "assets/unused_crate.png", uid: null, state: "none-found", inGame: "no", usedBy: [], possibleUses: [], unused: true, truncated: false, incomplete: false, incompleteReasons: [], skipped: [], note: "" },
             });
           }
+          if (url.pathname === "/__vibesquad/darkroom/trash-thumb") {
+            const out = await callRealTrash(`${url.pathname}${url.search}`, req.method(), undefined);
+            if (out.body) {
+              return route.fulfill({
+                status: out.status,
+                contentType: out.headers["content-type"] || "image/png",
+                body: out.body,
+              });
+            }
+            return route.fulfill({ status: out.status, json: out.payload });
+          }
           if (url.pathname === "/__vibesquad/darkroom/trash" || url.pathname === "/__vibesquad/darkroom/restore" || url.pathname === "/__vibesquad/darkroom/empty-trash") {
             const body = req.method() === "POST" ? req.postDataJSON() : undefined;
             const out = await callRealTrash(`${url.pathname}${url.search}`, req.method(), body);
@@ -1206,12 +1250,657 @@ test("Darkroom real trash server round trip: Move to trash, Undo, Move to trash,
       const drawer = page.getByTestId("dr-trash-drawer");
       const item = drawer.getByTestId("dr-trash-item").filter({ hasText: "unused_crate.png" });
       await item.waitFor({ state: "visible" });
+      // Real thumbnail route serves the trashed PNG bytes without exposing a path param
+      const thumbImg = item.getByTestId("dr-trash-thumb");
+      await thumbImg.waitFor({ state: "visible" });
+      const thumbSrc = (await thumbImg.getAttribute("src")) ?? "";
+      assert.match(thumbSrc, /\/__vibesquad\/darkroom\/trash-thumb\?/);
+      assert.doesNotMatch(thumbSrc, /[?&]path=/);
+      await page.waitForFunction((el) => el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0, await thumbImg.elementHandle());
       await item.getByRole("button", { name: "Restore" }).click();
       await drawer.getByRole("status").filter({ hasText: /Restored unused_crate\.png/i }).waitFor({ state: "visible" });
       assert.equal(existsSync(cratePath), true, "real drawer Restore must bring file back on disk");
       assert.deepEqual(readFileSync(cratePath), unusedPng);
       await page.keyboard.press("Escape");
       await panel.getByTestId("dr-put-in-game-btn").waitFor({ state: "visible" });
+    },
+  );
+});
+
+test("Darkroom honest states (items 1-5): 4xx vs 5xx/network, per-picture apply & trash, ghost pruned, skipped empty-trash", { skip }, async (t) => {
+  const now = new Date().toISOString();
+  const agents = [
+    {
+      id: "hs-lead",
+      title: "Overlord",
+      provider: "fixture",
+      model: null,
+      status: "idle",
+      labels: { team: project.id, lane: project.id, role: "lead" },
+      cwd: FIXTURE_CWD,
+      createdAt: now,
+      updatedAt: now,
+      pendingPermissions: [],
+      requiresAttention: false,
+    },
+  ];
+  let trashListCalls = 0;
+  let trashItems = [
+    {
+      id: "trash-keep-1",
+      originalRelPath: "laneA/unit/keep_me.png",
+      source: "generated",
+      sha256: "a".repeat(64),
+      bytes: 1024,
+      deletedAt: now,
+    },
+    {
+      id: "trash-skip-2",
+      originalRelPath: "laneA/unit/skip_me.png",
+      source: "generated",
+      sha256: "b".repeat(64),
+      bytes: 6 * 1024 * 1024,
+      deletedAt: now,
+    },
+  ];
+  const thumbRequestedIds = [];
+  const generatedItems = [
+    {
+      source: "generated",
+      path: "laneA/unit/alpha_pic.png",
+      name: "alpha_pic.png",
+      ext: "png",
+      size: usedPng.length,
+      modifiedAt: now,
+      lane: "laneA",
+      unit: "unit",
+      file: "alpha_pic.png",
+      verdict: "NEEDS_REVIEW",
+    },
+    {
+      source: "generated",
+      path: "laneA/unit/beta_pic.png",
+      name: "beta_pic.png",
+      ext: "png",
+      size: unusedPng.length,
+      modifiedAt: now,
+      lane: "laneA",
+      unit: "unit",
+      file: "beta_pic.png",
+      verdict: "NEEDS_REVIEW",
+    },
+    {
+      source: "generated",
+      path: "laneA/unit/ghost_old.png",
+      name: "ghost_old.png",
+      ext: "png",
+      size: 0,
+      modifiedAt: now,
+      lane: "laneA",
+      unit: "unit",
+      file: "ghost_old.png",
+      pruned: true,
+      verdict: "NEEDS_REVIEW",
+    },
+  ];
+
+  let trashPostBehavior = "403"; // "403" | "500-moved" | "network" | "hold"
+  let restorePostBehavior = "500"; // "500" | "403" | "network"
+  let emptyPostBehavior = "500"; // "500" | "403" | "skip-one"
+  let holdTrashRelease;
+  const applyResolvers = new Map();
+
+  await withBrowserSession(
+    { signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        label: "darkroom-honest-states",
+        url: null,
+        contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+        initScript: `localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.shell", "v2");
+          localStorage.setItem("vs.skin", "final-mock");
+          localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+        routes: (context) => context.route("**/*", async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (url.pathname === "/api/teams") return route.fulfill({ json: TEAMS_REGISTRY });
+          if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+          if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+          if (url.pathname === "/__vibesquad/runner/events") {
+            return route.fulfill({
+              contentType: "text/event-stream",
+              body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n`,
+            });
+          }
+          if (url.pathname === "/__vibesquad/files") {
+            return route.fulfill({ json: { cwd: FIXTURE_CWD, files: [], truncated: false } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/generated") {
+            return route.fulfill({
+              json: {
+                items: generatedItems,
+                total: generatedItems.length,
+                offset: 0,
+                limit: 1000,
+                hasMore: false,
+                nextOffset: null,
+                counts: { generated: generatedItems.length, scratch: 0, repoScratch: 0 },
+                verdicts: {},
+                truncated: false,
+                skippedFolders: [],
+              },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/asset") {
+            return route.fulfill({ contentType: "image/png", body: usedPng });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/usage") {
+            return route.fulfill({
+              json: {
+                ok: true,
+                path: url.searchParams.get("path"),
+                uid: null,
+                state: "none-found",
+                inGame: "no",
+                usedBy: [],
+                possibleUses: [],
+                unused: true,
+                truncated: false,
+                incomplete: false,
+                incompleteReasons: [],
+                skipped: [],
+                note: "",
+              },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/apply" && req.method() === "POST") {
+            const body = req.postDataJSON();
+            const action = await new Promise((resolve) => {
+              applyResolvers.set(body.path, resolve);
+            });
+            if (action === "network-fail") return route.abort("failed");
+            return route.fulfill({
+              json: {
+                ok: true,
+                branch: `darkroom/${body.path.split("/").pop().replace(".png", "")}`,
+                commit: "1234567890abcdef",
+                baseBranch: "main",
+                baseRef: "refs/heads/main",
+                baseCommit: "fedcba0987654321",
+                targetPath: body.targetPath,
+                alreadyApplied: false,
+                summary: {
+                  action: "new",
+                  oldDimensions: null,
+                  newDimensions: { width: 64, height: 64 },
+                  oldBytes: null,
+                  newBytes: 1200,
+                  sha256: "d".repeat(64),
+                  preservedImport: false,
+                },
+                manifestUpdated: true,
+              },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/trash-thumb") {
+            thumbRequestedIds.push(url.searchParams.get("id"));
+            return route.fulfill({ contentType: "image/png", body: usedPng });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/trash" && req.method() === "GET") {
+            trashListCalls += 1;
+            const totalBytes = trashItems.reduce((sum, item) => sum + item.bytes, 0);
+            return route.fulfill({ json: { ok: true, items: trashItems, totalBytes, count: trashItems.length } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/trash" && req.method() === "POST") {
+            const body = req.postDataJSON();
+            if (trashPostBehavior === "403") {
+              return route.fulfill({ status: 403, json: { ok: false, error: "forbidden" } });
+            }
+            if (trashPostBehavior === "500-moved") {
+              trashItems = [
+                { id: "trash-moved-500", originalRelPath: body.path, source: body.source, sha256: "e".repeat(64), bytes: 512, deletedAt: new Date().toISOString() },
+                ...trashItems,
+              ];
+              return route.fulfill({ status: 500, json: { ok: false, error: "server exploded" } });
+            }
+            if (trashPostBehavior === "network") {
+              return route.abort("failed");
+            }
+            if (trashPostBehavior === "hold" && body.path.includes("alpha_pic")) {
+              await new Promise((resolve) => { holdTrashRelease = resolve; });
+              return route.fulfill({ status: 403, json: { ok: false, error: "held refused" } });
+            }
+            const entry = {
+              id: `trash-ok-${body.path}`,
+              originalRelPath: body.path,
+              source: body.source,
+              sha256: "f".repeat(64),
+              bytes: 512,
+              deletedAt: new Date().toISOString(),
+            };
+            trashItems = [entry, ...trashItems];
+            return route.fulfill({ json: { ok: true, item: entry } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/restore" && req.method() === "POST") {
+            const body = req.postDataJSON();
+            if (restorePostBehavior === "ok") {
+              trashItems = trashItems.filter((item) => item.id !== body.id);
+              return route.fulfill({ json: { ok: true, id: body.id, source: body.source, originalRelPath: "laneA/unit/alpha_pic.png", sha256: "e".repeat(64), bytes: 512, deletedAt: now } });
+            }
+            if (restorePostBehavior === "403") {
+              return route.fulfill({ status: 403, json: { ok: false, error: "refused" } });
+            }
+            if (restorePostBehavior === "network") {
+              return route.abort("failed");
+            }
+            return route.fulfill({ status: 500, json: { ok: false, error: "internal restore failure" } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/empty-trash" && req.method() === "POST") {
+            if (emptyPostBehavior === "403") {
+              return route.fulfill({ status: 403, json: { ok: false, error: "refused" } });
+            }
+            if (emptyPostBehavior === "skip-one") {
+              trashItems = trashItems.filter((item) => item.id === "trash-skip-2");
+              return route.fulfill({
+                json: {
+                  ok: true,
+                  reclaimedCount: 1,
+                  reclaimedBytes: 1024,
+                  unreadable: [{ source: "generated", id: "trash-skip-2", reason: "unreadable entry" }],
+                },
+              });
+            }
+            return route.fulfill({ status: 500, json: { ok: false, error: "internal empty failure" } });
+          }
+          if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+          if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+          return route.continue();
+        }),
+      });
+
+      await openProjectDarkroom(page, baseUrl);
+
+      // Item 4a: ghost pruned entry with no trash record must NOT offer Restore or Undo
+      await ensureStageOpenFor(page, "ghost_old.png");
+      const ghostPanel = page.getByTestId("dr-use-panel");
+      await ghostPanel.getByTestId("dr-usage-badge").filter({ hasText: "Removed earlier" }).waitFor({ state: "visible" });
+      await ghostPanel.getByTestId("dr-ghost-pruned-note").waitFor({ state: "visible" });
+      assert.equal(await ghostPanel.getByTestId("dr-trash-restore-btn").count(), 0, "ghost pruned entry must not offer Restore");
+      assert.equal(await ghostPanel.getByTestId("dr-trash-undo-btn").count(), 0, "ghost pruned entry must not offer Undo");
+
+      // Item 4: 403 says still where it was; 500-moved replaces red alert with "Checked: it is in Trash." (with Undo);
+      // network when still in folder replaces red alert with "Still in the folder." (with Try again).
+      await closeStageIfOpen(page);
+      await ensureStageOpenFor(page, "alpha_pic.png");
+      const panel = page.getByTestId("dr-use-panel");
+      const callsBefore403 = trashListCalls;
+      trashPostBehavior = "403";
+      await panel.getByTestId("dr-move-to-trash-btn").click();
+      const errEl = panel.getByTestId("dr-trash-error");
+      await errEl.waitFor({ state: "visible" });
+      assert.match(await errEl.innerText(), /The picture is still where it was\./);
+      assert.equal(trashListCalls, callsBefore403, "403 refusal need not re-fetch trash");
+
+      trashPostBehavior = "500-moved";
+      await panel.getByTestId("dr-move-to-trash-btn").click();
+      await panel.getByTestId("dr-trash-moved-banner").filter({ hasText: "Checked: it is in Trash." }).waitFor({ state: "visible" });
+      assert.equal(await panel.getByTestId("dr-trash-error").count(), 0, "red alert must be replaced after checked refresh");
+      assert.equal(await panel.getByTestId("dr-trash-undo-btn").isVisible(), true, "Undo must be offered");
+      await page.waitForFunction(() => Boolean(document.querySelector('[data-testid="dr-open-trash-btn"]')?.textContent?.includes("Trash (3)")), null, { timeout: 5_000 });
+
+      // Undo alpha_pic so we can test network failure leaving it in the folder
+      restorePostBehavior = "ok";
+      await panel.getByTestId("dr-trash-undo-btn").click();
+      await panel.getByTestId("dr-move-to-trash-btn").waitFor({ state: "visible" });
+
+      trashPostBehavior = "network";
+      const callsBeforeNet = trashListCalls;
+      await panel.getByTestId("dr-move-to-trash-btn").click();
+      await panel.getByTestId("dr-trash-checked").filter({ hasText: "Still in the folder." }).waitFor({ state: "visible" });
+      assert.equal(await panel.getByTestId("dr-trash-error").count(), 0, "red alert replaced by checked status after refresh");
+      assert.equal(await panel.getByTestId("dr-trash-checked").getByRole("button", { name: "Try again" }).isVisible(), true);
+      assert.ok(trashListCalls > callsBeforeNet, "lost connection on trash must refresh trash list");
+
+      // Item 3: per-picture applyJobs (saving B while A is in flight) + Failed to fetch under Details
+      await panel.getByTestId("dr-put-in-game-btn").click();
+      const applyDialog = page.getByTestId("dr-apply-dialog");
+      await applyDialog.getByLabel("Target path").fill("assets/alpha_pic.png");
+      await applyDialog.getByTestId("dr-apply-confirm").click();
+      await applyDialog.getByTestId("dr-apply-saving").waitFor({ state: "visible" });
+      await page.keyboard.press("Escape");
+
+      await closeStageIfOpen(page);
+      await ensureStageOpenFor(page, "beta_pic.png");
+      await panel.getByTestId("dr-put-in-game-btn").click();
+      await applyDialog.getByLabel("Target path").fill("assets/beta_pic.png");
+      await applyDialog.getByTestId("dr-apply-confirm").click();
+      await applyDialog.getByTestId("dr-apply-saving").waitFor({ state: "visible" });
+
+      // Resolve A while B is still saving -> B MUST still show saving!
+      // Item 6: toolbar save result starts with picture name and says "Saved to a side copy." with raw branch in tooltip.
+      applyResolvers.get("laneA/unit/alpha_pic.png")?.("ok");
+      await waitForUi(page);
+      assert.equal(await applyDialog.getByTestId("dr-apply-saving").isVisible(), true, "A finishing must not overwrite B's saving state");
+      const toolbarSaved = page.locator('.dr-stage-triage [role="status"]').filter({ hasText: "alpha_pic.png: Saved to a side copy." });
+      await toolbarSaved.waitFor({ state: "visible" });
+      assert.equal(await toolbarSaved.getAttribute("title"), "darkroom/alpha_pic");
+
+      // Fail B with a network error -> plain headline + Failed to fetch under Details
+      applyResolvers.get("laneA/unit/beta_pic.png")?.("network-fail");
+      const applyErr = applyDialog.locator(".dr-use-error");
+      await applyErr.waitFor({ state: "visible" });
+      assert.match(await applyErr.innerText(), /Could not save this picture to a branch\. Try again\./);
+      assert.doesNotMatch(await applyErr.innerText(), /Failed to fetch/i);
+      await applyErr.locator("summary", { hasText: "Details" }).click();
+      assert.match(await applyErr.innerText(), /Failed to fetch/i);
+      await page.keyboard.press("Escape");
+
+      // Switch back to A -> A must still show its completed side branch result!
+      await closeStageIfOpen(page);
+      await ensureStageOpenFor(page, "alpha_pic.png");
+      await panel.getByTestId("dr-put-in-game-btn").click();
+      await applyDialog.getByTestId("dr-apply-result").waitFor({ state: "visible" });
+      assert.match(await applyDialog.getByTestId("dr-apply-branch").innerText(), /darkroom\/alpha_pic/);
+      await applyDialog.getByRole("button", { name: "Done" }).click();
+
+      // Item 4b: trashing A in flight does NOT block trashing B
+      trashPostBehavior = "hold";
+      await panel.getByTestId("dr-move-to-trash-btn").click();
+      await panel.getByTestId("dr-move-to-trash-btn").filter({ hasText: "Moving…" }).waitFor({ state: "visible" });
+      await closeStageIfOpen(page);
+      await ensureStageOpenFor(page, "beta_pic.png");
+      assert.match(await panel.getByTestId("dr-move-to-trash-btn").innerText(), /Move to trash/);
+      trashPostBehavior = "ok";
+      await panel.getByTestId("dr-move-to-trash-btn").click();
+      await panel.getByTestId("dr-trash-moved-banner").filter({ hasText: "Moved beta_pic.png to trash." }).waitFor({ state: "visible" });
+      holdTrashRelease?.();
+
+      // Item 2 & Item 5: Restore/Empty trash 500/403 honest messages + skipped item stays listed
+      await panel.getByTestId("dr-open-trash-btn").click();
+      const drawer = page.getByTestId("dr-trash-drawer");
+      await drawer.getByTestId("dr-trash-item").first().waitFor({ state: "visible" });
+
+      restorePostBehavior = "500";
+      const callsBeforeRestore500 = trashListCalls;
+      await drawer.getByTestId("dr-trash-item").filter({ hasText: "keep_me.png" }).getByRole("button", { name: "Restore" }).click();
+      const drawerErr = drawer.locator(".dr-use-error");
+      await drawer.getByTestId("dr-trash-drawer-checked").filter({ hasText: "Checked: still in Trash." }).waitFor({ state: "visible" });
+      assert.equal(await drawerErr.count(), 0, "red alert replaced by checked outcome after refresh");
+      assert.equal(await drawer.getByTestId("dr-trash-drawer-checked").getByRole("button", { name: "Try again" }).isVisible(), true);
+      assert.ok(trashListCalls > callsBeforeRestore500, "500 on restore must refresh trash list");
+
+      // Item 8: oversized skip_me.png shows SVG fallback glyph without fetching /trash-thumb
+      const skipRow = drawer.getByTestId("dr-trash-item").filter({ hasText: "skip_me.png" });
+      assert.equal(await skipRow.getByTestId("dr-trash-thumb-fallback").locator("svg").count(), 1, "fallback thumbnail must show SVG picture glyph");
+      assert.equal(thumbRequestedIds.includes("trash-skip-2"), false, "oversized trash item must not request trash-thumb");
+
+      restorePostBehavior = "403";
+      await drawer.getByTestId("dr-trash-item").filter({ hasText: "keep_me.png" }).getByRole("button", { name: "Restore" }).click();
+      await drawerErr.filter({ hasText: /It is still in Trash\./ }).waitFor({ state: "visible" });
+
+      emptyPostBehavior = "500";
+      const callsBeforeEmpty500 = trashListCalls;
+      await drawer.getByTestId("dr-empty-trash-btn").click();
+      await drawer.getByTestId("dr-empty-trash-confirm-btn").click();
+      await drawer.getByTestId("dr-trash-drawer-checked").filter({ hasText: /Checked: still in Trash/ }).waitFor({ state: "visible" });
+      assert.equal(await drawerErr.count(), 0, "red alert replaced by checked outcome after refresh");
+      assert.equal(await drawer.getByTestId("dr-trash-drawer-checked").getByRole("button", { name: "Try again" }).isVisible(), true);
+      assert.ok(trashListCalls > callsBeforeEmpty500, "500 on empty-trash must refresh trash list");
+
+      emptyPostBehavior = "403";
+      await drawer.getByTestId("dr-empty-trash-btn").click();
+      await drawer.getByTestId("dr-empty-trash-confirm-btn").click();
+      await drawerErr.filter({ hasText: /Your items are still there\./ }).waitFor({ state: "visible" });
+
+      // Item 7: Skipped item stays listed, marked "Couldn't read. Still here.", and ONLY ONE message in drawer (not stage toolbar)
+      emptyPostBehavior = "skip-one";
+      await drawer.getByTestId("dr-empty-trash-btn").click();
+      await drawer.getByTestId("dr-empty-trash-confirm-btn").click();
+      await drawer.getByRole("status").filter({ hasText: /skipped/i }).waitFor({ state: "visible" });
+      assert.equal(await drawer.getByTestId("dr-trash-item").filter({ hasText: "skip_me.png" }).count(), 1, "skipped item must remain listed in drawer");
+      assert.equal(await drawer.getByTestId("dr-trash-item").filter({ hasText: "skip_me.png" }).getByTestId("dr-trash-item-skipped").innerText(), "Couldn't read. Still here.");
+      assert.equal(await drawer.getByTestId("dr-trash-item").filter({ hasText: "keep_me.png" }).count(), 0, "emptied item must be removed from drawer");
+      assert.equal(await page.locator(".dr-stage-triage").filter({ hasText: /skipped/i }).count(), 0, "skipped message must only appear in drawer");
+    },
+  );
+});
+
+test("Darkroom items 1 & 5: Checking Trash, failed-load Restore lookup, reload after Delete Others, and serverTrashByKey blocks Put in game", { skip }, async (t) => {
+  const now = new Date().toISOString();
+  const agents = [
+    {
+      id: "t15-lead",
+      title: "Overlord",
+      provider: "fixture",
+      model: null,
+      status: "idle",
+      labels: { team: project.id, lane: project.id, role: "lead" },
+      cwd: FIXTURE_CWD,
+      createdAt: now,
+      updatedAt: now,
+      pendingPermissions: [],
+      requiresAttention: false,
+    },
+  ];
+  let generatedItems = [
+    {
+      source: "generated",
+      path: "laneA/unit/hero_v1.png",
+      name: "hero_v1.png",
+      ext: "png",
+      size: usedPng.length,
+      modifiedAt: now,
+      lane: "laneA",
+      unit: "unit",
+      file: "hero_v1.png",
+      pruned: true,
+      verdict: "NEEDS_REVIEW",
+    },
+    {
+      source: "generated",
+      path: "laneA/unit/hero_v2.png",
+      name: "hero_v2.png",
+      ext: "png",
+      size: unusedPng.length,
+      modifiedAt: now,
+      lane: "laneA",
+      unit: "unit",
+      file: "hero_v2.png",
+      verdict: "NEEDS_REVIEW",
+    },
+    {
+      source: "generated",
+      path: "laneA/unit/hero_v3.png",
+      name: "hero_v3.png",
+      ext: "png",
+      size: unusedPng.length,
+      modifiedAt: now,
+      lane: "laneA",
+      unit: "unit",
+      file: "hero_v3.png",
+      verdict: "NEEDS_REVIEW",
+    },
+    {
+      source: "generated",
+      path: "laneA/unit/stale_in_trash.png",
+      name: "stale_in_trash.png",
+      ext: "png",
+      size: unusedPng.length,
+      modifiedAt: now,
+      lane: "laneA",
+      unit: "unit",
+      file: "stale_in_trash.png",
+      verdict: "NEEDS_REVIEW",
+    },
+  ];
+  let trashItems = [
+    {
+      id: "trash-take-1",
+      originalRelPath: "laneA/unit/hero_v1.png",
+      source: "generated",
+      sha256: "1".repeat(64),
+      bytes: 1024,
+      deletedAt: now,
+    },
+    {
+      id: "trash-stale-1",
+      originalRelPath: "laneA/unit/stale_in_trash.png",
+      source: "generated",
+      sha256: "2".repeat(64),
+      bytes: 1024,
+      deletedAt: now,
+    },
+  ];
+  let trashGetMode = "hold"; // "hold" | "fail" | "ok"
+  let releaseTrashGet;
+  let trashGetCount = 0;
+
+  await withBrowserSession(
+    { signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        label: "darkroom-items-1-and-5",
+        url: null,
+        contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+        initScript: `localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.shell", "v2");
+          localStorage.setItem("vs.skin", "final-mock");
+          localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+        routes: (context) => context.route("**/*", async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (url.pathname === "/api/teams") return route.fulfill({ json: TEAMS_REGISTRY });
+          if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+          if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+          if (url.pathname === "/__vibesquad/runner/events") {
+            return route.fulfill({
+              contentType: "text/event-stream",
+              body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n`,
+            });
+          }
+          if (url.pathname === "/__vibesquad/files") {
+            return route.fulfill({ json: { cwd: FIXTURE_CWD, files: [], truncated: false } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/generated") {
+            return route.fulfill({
+              json: {
+                items: generatedItems,
+                total: generatedItems.length,
+                offset: 0,
+                limit: 1000,
+                hasMore: false,
+                nextOffset: null,
+                counts: { generated: generatedItems.length, scratch: 0, repoScratch: 0 },
+                verdicts: {},
+                truncated: false,
+                skippedFolders: [],
+              },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/asset") {
+            return route.fulfill({ contentType: "image/png", body: usedPng });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/usage") {
+            return route.fulfill({
+              json: { ok: true, path: url.searchParams.get("path"), uid: null, state: "none-found", inGame: "no", usedBy: [], possibleUses: [], unused: true, truncated: false, incomplete: false, incompleteReasons: [], skipped: [], note: "" },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/trash" && req.method() === "GET") {
+            trashGetCount += 1;
+            if (trashGetMode === "hold") {
+              await new Promise((resolve) => { releaseTrashGet = resolve; });
+              return route.fulfill({ status: 500, json: { ok: false, error: "trash list failed" } });
+            }
+            if (trashGetMode === "fail") {
+              return route.fulfill({ status: 500, json: { ok: false, error: "trash list failed" } });
+            }
+            const totalBytes = trashItems.reduce((sum, item) => sum + item.bytes, 0);
+            return route.fulfill({ json: { ok: true, items: trashItems, totalBytes, count: trashItems.length } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/prune" && req.method() === "POST") {
+            const body = req.postDataJSON();
+            const items = body.items ?? [];
+            let reclaimedBytes = 0;
+            for (const entry of items) {
+              const target = generatedItems.find((g) => g.path === entry.path);
+              if (target) {
+                target.pruned = true;
+                reclaimedBytes += target.size || 512;
+              }
+              trashItems = [
+                { id: `trash-pruned-${entry.path.split("/").pop()}`, originalRelPath: entry.path, source: entry.source, sha256: "3".repeat(64), bytes: 512, deletedAt: new Date().toISOString() },
+                ...trashItems,
+              ];
+            }
+            return route.fulfill({ json: { ok: true, reclaimedBytes } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/restore" && req.method() === "POST") {
+            const body = req.postDataJSON();
+            const entry = trashItems.find((i) => i.id === body.id);
+            if (entry) {
+              trashItems = trashItems.filter((i) => i.id !== body.id);
+              const g = generatedItems.find((it) => it.path === entry.originalRelPath);
+              if (g) g.pruned = false;
+            }
+            return route.fulfill({ json: { ok: true, ...(entry ?? {}) } });
+          }
+          if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+          if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+          return route.continue();
+        }),
+      });
+
+      await openProjectDarkroom(page, baseUrl);
+      await ensureStageOpenFor(page, "hero_v1.png");
+      const panel = page.getByTestId("dr-use-panel");
+
+      // Item 1a: While GET /trash is still loading -> shows "Checking Trash…", never "No copy is in Trash"
+      await panel.getByTestId("dr-trash-checking-note").filter({ hasText: "Checking Trash…" }).waitFor({ state: "visible" });
+      assert.equal(await panel.getByTestId("dr-ghost-pruned-note").count(), 0);
+
+      // Release held GET /trash as 500 -> shows "Couldn't check Trash right now." AND Restore button
+      trashGetMode = "fail";
+      releaseTrashGet?.();
+      await panel.getByTestId("dr-trash-lookup-failed-note").filter({ hasText: "Couldn't check Trash right now." }).waitFor({ state: "visible" });
+      assert.equal(await panel.getByTestId("dr-ghost-pruned-note").count(), 0);
+      assert.equal(await panel.getByTestId("dr-trash-restore-btn").isVisible(), true);
+
+      // Item 1b: Now server recovers -> clicking Restore looks up the record from server and restores hero_v1.png!
+      trashGetMode = "ok";
+      await panel.getByTestId("dr-trash-restore-btn").click();
+      await panel.getByTestId("dr-trash-restored-banner").filter({ hasText: "Restored hero_v1.png." }).waitFor({ state: "visible" });
+
+      // Item 5: stale_in_trash.png is NOT marked pruned in index, yet IS in server trash list -> MUST count as trashed, no Put in game!
+      await closeStageIfOpen(page);
+      await ensureStageOpenFor(page, "stale_in_trash.png");
+      await panel.getByTestId("dr-usage-badge").filter({ hasText: "In trash" }).waitFor({ state: "visible" });
+      assert.equal(await panel.getByTestId("dr-put-in-game-btn").count(), 0, "trashed picture must NEVER offer Put in game");
+      assert.equal(await panel.getByTestId("dr-trash-restore-btn").isVisible(), true);
+
+      // Item 1c: Delete Other Takes (opened via overview unit card so all takes share the strip) reloads GET /trash
+      // so the pruned take has a Restore record (never "No copy is in Trash")
+      await closeStageIfOpen(page);
+      const backToViews = page.getByRole("button", { name: "← Views" });
+      if (await backToViews.isVisible().catch(() => false)) {
+        await backToViews.click();
+        await waitForUi(page);
+      }
+      await page.locator('.dr-mock-tile[title*="hero_v2.png"]').dblclick();
+      await page.locator(".dr-stage-header").waitFor({ state: "visible", timeout: 10_000 });
+      await page.locator('.dr-take-strip button[title*="hero_v2.png"]').click();
+      const getCountBeforePrune = trashGetCount;
+      await page.locator(".dr-stage-triage").getByRole("button", { name: /Delete Other/ }).click();
+      await page.locator(".dr-stage-triage [data-confirm-delete]").click();
+      await page.locator(".dr-stage-triage [role='status']").filter({ hasText: /Moved .* to trash\./ }).waitFor({ state: "visible" });
+      await page.waitForTimeout(300);
+      assert.ok(trashGetCount > getCountBeforePrune, "Delete Other Takes must reload trash records");
+
+      // Switch to hero_v3.png (deleted by Delete Other Takes) -> must show Restore, NOT "No copy is in Trash"
+      await page.locator('.dr-take-strip button[title*="hero_v3.png"]').click();
+      await panel.getByTestId("dr-usage-badge").filter({ hasText: "In trash" }).waitFor({ state: "visible" });
+      assert.equal(await panel.getByTestId("dr-trash-restore-btn").isVisible(), true, "pruned take must offer Restore after trash reload");
+      assert.equal(await panel.getByTestId("dr-ghost-pruned-note").count(), 0, "must not say No copy is in Trash");
     },
   );
 });

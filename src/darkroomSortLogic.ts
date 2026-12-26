@@ -5,7 +5,7 @@ export type SortFilter = "review" | "kept" | "removed" | "redo" | "all";
 export const SORT_FILTER_OPTIONS: ReadonlyArray<{ id: SortFilter; label: string }> = [
   { id: "review", label: "To review" },
   { id: "kept", label: "Kept" },
-  { id: "removed", label: "Removed" },
+  { id: "removed", label: "Hidden" },
   { id: "redo", label: "Redo" },
   { id: "all", label: "Everything" },
 ];
