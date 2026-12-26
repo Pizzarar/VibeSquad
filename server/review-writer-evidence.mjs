@@ -10,7 +10,7 @@ import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { resolveManagedWorktreePath, resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
 import { gitDirsFs, readHeadFs, resolveRefsFs } from "./git-refs-fs.mjs";
-import { COMMIT_SLACK_AFTER_MS, REVIEW_RANGE_LABEL_KEYS, isCommitCapableNonWriter, isWriterRun, reviewFamilyOf, runActivityFromLog, worktreeNameOfCwd } from "./review-writer.mjs";
+import { COMMIT_SLACK_AFTER_MS, REVIEW_RANGE_LABEL_KEYS, isCommitCapableNonWriter, isWriterRun, reviewFamilyOf, runActivityFromLog, shellMayWrite, worktreeNameOfCwd } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
 export const MAX_BRANCH_COMMITS = 1000;
@@ -242,6 +242,50 @@ function logMayHaveCommitted(text, times) {
     return false;
   });
   return times.some((c) => calls.some((t) => t >= c - COMMIT_CALL_LEAD_MS && t <= c + COMMIT_SLACK_AFTER_MS));
+}
+
+const GIT_COMMIT_CMD_RE = /\bgit\b[^;\n]*\b(?:commit|commit-tree|cherry-pick|revert|am)\b/;
+
+/**
+ * Solid277 L4: true when a run's own runner log shows a non-read-only shell tool call executing a git commit
+ * subcommand (commit, commit-tree, cherry-pick, revert, am) near any commit in `commits`. Additive check only:
+ * returns false on missing/unreadable logs (never drops a writer).
+ */
+export async function runLogShowsGitCommit(id, commits, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = {}) {
+  if (!RUNNER_ID_RE.test(String(id ?? ""))) return false;
+  const times = (Array.isArray(commits) ? commits : [])
+    .flatMap((c) => [c?.authorMs, c?.commitMs])
+    .filter(Number.isFinite);
+  if (!times.length) return false;
+  for (const dir of LOG_DIRS) {
+    const file = path.join(home, dir, `${id}.jsonl`);
+    let text;
+    try {
+      const st = await fs.promises.stat(file);
+      if (!st.isFile() || st.size > maxBytes) return false;
+      text = await fs.promises.readFile(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let e;
+      try { e = JSON.parse(line); } catch { return false; }
+      if (!e || typeof e !== "object" || e.type !== "tool" || e.phase !== "call") continue;
+      const ts = Number(e.ts);
+      if (!Number.isFinite(ts)) continue;
+      if (!times.some((c) => ts >= c - COMMIT_CALL_LEAD_MS && ts <= c + COMMIT_SLACK_AFTER_MS)) continue;
+      const kind = String(e.kind ?? "").trim();
+      const name = String(e.name ?? "").trim();
+      const cmd = kind === "execute"
+        ? e.command
+        : (name === "Bash" || name === "bash" || name === "PowerShell") ? e.input?.command : null;
+      if (typeof cmd !== "string" || !cmd.trim() || !GIT_COMMIT_CMD_RE.test(cmd)) continue;
+      if (shellMayWrite(cmd)) return true;
+    }
+    return false;
+  }
+  return false;
 }
 
 /**

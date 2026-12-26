@@ -454,3 +454,120 @@ test("idea-3269 edge cases: rebased/amended commit in UX worktree, stale UX life
   });
   assert.deepEqual(await promiseWriters(wtBuilder.path, labels, review, [gemLong, ux]), ["claude", "gemini"]);
 }));
+
+test("Solid277 H1 / P1: UX Review sharing builder worktree must NOT explain an unrecorded lead commit", withTempEnv(async ({ dir, runnerHome, env }) => {
+  const branch = "p1-shared-wt";
+  const repo = initRepoWithOrigin(dir, "VibeSquad");
+  const wtB = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
+  commitFile(wtB.path, "auth.ts", T0);
+  writeRunnerLog(runnerHome, "rn-p1-gem", wtB.path, T0 - 5 * MIN, T0 + 5 * MIN);
+  commitFile(wtB.path, "lead-edit.ts", T0 + 30 * MIN); // unrecorded lead commit in wtB
+  writeRunnerLog(runnerHome, "rn-p1-ux", wtB.path, T0 + 25 * MIN, T0 + 35 * MIN);
+
+  const agents = [
+    makeAgent("rn-p1-gem", "antigravity-cli", "gemini-4-neon", wtB.path, { startMs: T0 - 5 * MIN, endMs: T0 + 5 * MIN, branch }),
+    makeAgent("rn-p1-ux", "claude", "claude-haiku-4-5", wtB.path, { startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review" }),
+  ];
+  const labels = { branch, stakes: "tierA-security" };
+  const review = await inspectReview(wtB.path, labels);
+  await assert.rejects(() => promiseWriters(wtB.path, labels, review, agents), /Unexplained Tier A commit/);
+}));
+
+test("Solid277 H1 variants: symlinked review worktree disqualifies non-code run", withTempEnv(async ({ dir, runnerHome, env }) => {
+  const branch = "h1-sym-review";
+  const repo = initRepoWithOrigin(dir, "VibeSquad");
+  const wtB = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
+  commitFile(wtB.path, "auth.ts", T0);
+  writeRunnerLog(runnerHome, "rn-h1v-gem", wtB.path, T0 - 5 * MIN, T0 + 5 * MIN);
+  const gem = makeAgent("rn-h1v-gem", "antigravity-cli", "gemini-4-neon", wtB.path, { startMs: T0 - 5 * MIN, endMs: T0 + 5 * MIN, branch });
+
+  // Place the symlink inside the managed worktrees dir so loadRunWorktrees indexes it with st.made.
+  const wtBSym = join(path.dirname(wtB.path), "wtb-symlink");
+  symlinkSync(wtB.path, wtBSym);
+  commitFile(wtB.path, "lead-a.ts", T0 + 30 * MIN);
+  writeRunnerLog(runnerHome, "rn-h1v-ux-sym", wtBSym, T0 + 25 * MIN, T0 + 35 * MIN);
+  const uxSym = makeAgent("rn-h1v-ux-sym", "claude", "claude-haiku-4-5", wtBSym, { startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review" });
+  const labels = { branch, stakes: "tierA-security" };
+  const reviewA = await inspectReview(wtB.path, labels);
+  await assert.rejects(() => promiseWriters(wtB.path, labels, reviewA, [gem, uxSym]), /Unexplained Tier A commit/, "symlink to review worktree");
+}));
+
+test("Solid277 H1 variants: archived symlink co-tenant, subdir agent, and unknown cwd disqualify non-code run", withTempEnv(async ({ dir, runnerHome, env }) => {
+  const branch = "h1-variants";
+  const repo = initRepoWithOrigin(dir, "VibeSquad");
+  const wtB = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
+  commitFile(wtB.path, "auth.ts", T0);
+  writeRunnerLog(runnerHome, "rn-h1v-gem", wtB.path, T0 - 5 * MIN, T0 + 5 * MIN);
+  const gem = makeAgent("rn-h1v-gem", "antigravity-cli", "gemini-4-neon", wtB.path, { startMs: T0 - 5 * MIN, endMs: T0 + 5 * MIN, branch });
+
+  // UX Review in its own wtUx, with a commit in wtUx's st.made.
+  const wtUx = createManagedWorktree(repo, "h1-variants-ux", { env, baseRef: branch, full: true, warn: () => {} });
+  const subDir = join(wtUx.path, "sub");
+  mkdirSync(subDir, { recursive: true });
+  commitFile(wtUx.path, "ux-or-lead.ts", T0 + 40 * MIN);
+  git(wtB.path, ["merge", "--ff-only", "-q", git(wtUx.path, ["rev-parse", "HEAD"])]);
+  writeRunnerLog(runnerHome, "rn-h1v-ux-own", wtUx.path, T0 + 36 * MIN, T0 + 45 * MIN);
+  const uxOwn = makeAgent("rn-h1v-ux-own", "claude", "claude-haiku-4-5", wtUx.path, { startMs: T0 + 36 * MIN, endMs: T0 + 45 * MIN, branch, profile: "UX Review" });
+  const labels = { branch, stakes: "tierA-security" };
+  const reviewB = await inspectReview(wtB.path, labels);
+
+  // Control: exclusive wtUx succeeds (explains commit and counts claude).
+  assert.deepEqual(await promiseWriters(wtB.path, labels, reviewB, [gem, uxOwn]), ["claude", "gemini"], "exclusive wtUx control");
+
+  // Variant B: archived earlier agent used wtUx (via a symlink!) -> disqualified.
+  const wtUxSym = join(dir, "wtux-symlink");
+  symlinkSync(wtUx.path, wtUxSym);
+  const archivedCotenant = makeAgent("rn-h1v-old", "codex", "gpt-5.4", wtUxSym, {
+    startMs: T0 - 2 * HOUR, endMs: T0 - HOUR, status: "closed", labels: { archived: "true" },
+  });
+  await assert.rejects(() => promiseWriters(wtB.path, labels, reviewB, [gem, uxOwn, archivedCotenant]), /Unexplained Tier A commit/, "archived symlink co-tenant");
+
+  // Variant C: another agent record with unknown/missing cwd -> unknown = shared -> disqualified.
+  const unknownCwdAgent = makeAgent("rn-h1v-unk", "codex", "gpt-5.4", "", {
+    startMs: T0 - 2 * HOUR, endMs: T0 - HOUR, status: "closed",
+  });
+  await assert.rejects(() => promiseWriters(wtB.path, labels, reviewB, [gem, uxOwn, unknownCwdAgent]), /Unexplained Tier A commit/, "unknown cwd agent");
+
+  // Variant D: another agent ran inside a subdirectory of wtUx -> disqualified.
+  const subdirAgent = makeAgent("rn-h1v-sub", "codex", "gpt-5.4", subDir, {
+    startMs: T0 - 2 * HOUR, endMs: T0 - HOUR, status: "closed",
+  });
+  await assert.rejects(() => promiseWriters(wtB.path, labels, reviewB, [gem, uxOwn, subdirAgent]), /Unexplained Tier A commit/, "subdir co-tenant");
+}));
+
+test("Solid277 L4: non-code run committing in shared builder worktree counts when its log shows a git commit", withTempEnv(async ({ dir, runnerHome, env }) => {
+  const branch = "l4-shared-commit";
+  const repo = initRepoWithOrigin(dir, "VibeSquad");
+  const wtB = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
+  commitFile(wtB.path, "auth.ts", T0);
+  commitFile(wtB.path, "ux-fix.ts", T0 + 30 * MIN);
+  writeRunnerLog(runnerHome, "rn-l4-gem", wtB.path, T0 - 5 * MIN, T0 + 60 * MIN);
+  const gem = makeAgent("rn-l4-gem", "antigravity-cli", "gemini-4-neon", wtB.path, { startMs: T0 - 5 * MIN, endMs: T0 + 60 * MIN, branch });
+  const labels = { branch, stakes: "tierA-security" };
+  const review = await inspectReview(wtB.path, labels);
+
+  // UX Review ran `git add && git commit` inside the commit window -> claude MUST be counted.
+  writeRunnerLog(runnerHome, "rn-l4-ux-commit", wtB.path, T0 + 25 * MIN, T0 + 35 * MIN, [
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command: "git add ux-fix.ts && git commit -m ux-fix" } },
+  ]);
+  const uxCommit = makeAgent("rn-l4-ux-commit", "claude", "claude-haiku-4-5", wtB.path, {
+    startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review",
+  });
+  assert.deepEqual(await promiseWriters(wtB.path, labels, review, [gem, uxCommit]), ["claude", "gemini"]);
+
+  // Read-only `git log --grep=commit` does NOT count as committing.
+  writeRunnerLog(runnerHome, "rn-l4-ux-ro", wtB.path, T0 + 25 * MIN, T0 + 35 * MIN, [
+    { type: "tool", phase: "call", ts: T0 + 30 * MIN, name: "Bash", input: { command: "git log --grep=commit" } },
+  ]);
+  const uxRo = makeAgent("rn-l4-ux-ro", "claude", "claude-haiku-4-5", wtB.path, {
+    startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review",
+  });
+  assert.deepEqual(await promiseWriters(wtB.path, labels, review, [gem, uxRo]), ["gemini"]);
+
+  // Plain P5 with no git commit call in log stays ["gemini"].
+  writeRunnerLog(runnerHome, "rn-l4-ux-silent", wtB.path, T0 + 25 * MIN, T0 + 35 * MIN);
+  const uxSilent = makeAgent("rn-l4-ux-silent", "claude", "claude-haiku-4-5", wtB.path, {
+    startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch, profile: "UX Review",
+  });
+  assert.deepEqual(await promiseWriters(wtB.path, labels, review, [gem, uxSilent]), ["gemini"]);
+}));

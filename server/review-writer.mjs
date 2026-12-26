@@ -2099,7 +2099,46 @@ function otherRepoRunOverlapsCommits(run, act, commits) {
   return false;
 }
 
-export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null, partitionRuns = null }) {
+const realPathOrNull = (p) => {
+  const s = clean(p);
+  if (!s || !path.isAbsolute(s)) return null;
+  try {
+    return fs.realpathSync(s);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * idea-3269 / Solid277 H1: st.made is the HEAD reflog history of a whole worktree, not of one run. A non-code-profile
+ * run may explain a commit ONLY when its worktree is not the reviewed branch's worktree and no other agent record
+ * (any time, live or archived) used that worktree. All comparisons use real paths; any unknown/unresolvable path is
+ * treated as shared (fail closed).
+ */
+function isExclusiveNonCodeWorktree(run, reviewCwd, agents) {
+  const runReal = realPathOrNull(run?.cwd);
+  const reviewReal = realPathOrNull(reviewCwd);
+  if (!runReal || !reviewReal || runReal === reviewReal || isUnderRoot(reviewReal, runReal)) return false;
+  const runId = clean(run?.id);
+  for (const raw of Array.isArray(agents) ? agents : []) {
+    const other = raw?.agent ?? raw;
+    if (!other || other === run) continue;
+    const otherCwd = clean(other?.cwd);
+    if (!otherCwd || !path.isAbsolute(otherCwd)) return false;
+    let otherReal = realPathOrNull(otherCwd);
+    if (!otherReal) {
+      // Swept/deleted worktree under a readable parent is distinct only if its resolved path is not runReal.
+      // An unreadable or dangling path returns null (unknown = shared).
+      otherReal = resolveRealTargetPath(otherCwd);
+      if (!otherReal) return false;
+    }
+    if (runId && clean(other?.id) === runId && otherReal === runReal) continue;
+    if (otherReal === runReal || isUnderRoot(otherReal, runReal)) return false;
+  }
+  return true;
+}
+
+export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null, partitionRuns = null, logCommitted = null }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   let runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents, worktrees)))];
   let extras = [];
@@ -2116,14 +2155,16 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
   }
   const unexplained = [];
   let judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
-  // idea-3269 / Solid223 H3: if in-scope commits remain unexplained, allow non-code-profile runs (UX Review, audit,
-  // check, scout) to explain ONLY commits explicitly present in their own worktree's HEAD reflog (`st.made`).
+  // idea-3269 / Solid223 H3 / Solid277 H1: if in-scope commits remain unexplained, allow non-code-profile runs (UX Review,
+  // audit, check, scout) to explain ONLY commits explicitly present in their own exclusive worktree's HEAD reflog
+  // (`st.made`) — never when sharing the reviewed branch's worktree or any worktree used by another agent record.
   if (judged.unexplained && worktrees?.get && Array.isArray(agents)) {
     const unexplainedShas = new Set(unexplained.map(c => clean(c.sha).toLowerCase()).filter(Boolean));
     const nonCodeCandidates = [];
     for (const raw of agents) {
       const a = raw?.agent ?? raw;
       if (runs.includes(a) || !isCommitCapableNonWriter(a)) continue;
+      if (!isExclusiveNonCodeWorktree(a, cwd, agents)) continue;
       const st = worktrees.get(clean(a.cwd));
       if (!st || st.unreadable || !st.made?.size) continue;
       if ([...st.made].some(sha => unexplainedShas.has(sha))) nonCodeCandidates.push(a);
@@ -2148,20 +2189,31 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
     throw new Error(`Unexplained Tier A commit or missing writer history\n${detail}`);
   }
   // Also include as extra any non-code-profile run in its own distinct worktree whose st.made contains an in-scope commit
-  // whose time falls inside that run's window (even if another worktree's builder happened to be alive at the same time).
+  // whose time falls inside that run's window (even if another worktree's builder happened to be alive at the same time),
+  // and (Solid277 L4) any non-code-profile run in a shared builder worktree whose own log shows a git commit call.
   if (worktrees?.get && Array.isArray(agents)) {
     const scopeCommits = (Array.isArray(commits) ? commits : []).filter(c => c?.inScope);
-    const writerCwds = new Set(runs.map(r => clean(r?.cwd)).filter(Boolean));
+    const reviewReal = realPathOrNull(cwd);
+    const writerRealCwds = new Set(runs.map(r => realPathOrNull(r?.cwd)).filter(Boolean));
     for (const raw of agents) {
       const a = raw?.agent ?? raw;
       if (judged.runs.includes(a) || extras.includes(a) || !isCommitCapableNonWriter(a)) continue;
       const runCwd = clean(a.cwd);
-      if (!runCwd || writerCwds.has(runCwd)) continue;
+      if (!runCwd) continue;
       const st = worktrees.get(runCwd);
       if (!st || st.unreadable || !st.made?.size) continue;
       const madeCommits = scopeCommits.filter(c => st.made.has(clean(c.sha).toLowerCase()));
       if (!madeCommits.length) continue;
-      if (otherRepoRunOverlapsCommits(a, activity[a.id] ?? null, madeCommits)) extras.push(a);
+      if (!otherRepoRunOverlapsCommits(a, activity[a.id] ?? null, madeCommits)) continue;
+      const runReal = realPathOrNull(runCwd);
+      const sharedWithWriter = !runReal || !reviewReal || runReal === reviewReal || writerRealCwds.has(runReal);
+      if (!sharedWithWriter) {
+        extras.push(a);
+        continue;
+      }
+      if (typeof logCommitted === "function" && await logCommitted(a, madeCommits)) {
+        extras.push(a);
+      }
     }
   }
   const families = new Set(explicitWriterFamilies(labels));
