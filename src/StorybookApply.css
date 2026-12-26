@@ -12,17 +12,20 @@
 }
 
 .sb-root .sb-apply-result {
-  flex: 1 1 100%;
+  flex: 1 0 100%;
+  width: 100%;
+  box-sizing: border-box;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 8px 10px;
   border-radius: 6px;
-  background: rgba(107, 227, 168, 0.12);
-  border: 1px solid rgba(107, 227, 168, 0.35);
-  color: #a9f0cc;
+  background: rgba(22, 138, 84, 0.14);
+  border: 1px solid rgba(22, 138, 84, 0.45);
+  color: var(--sb-text, inherit);
   font-size: 13px;
+  font-weight: 500;
   line-height: 1.4;
 }
 
@@ -214,19 +217,43 @@
 .sb-apply-foot .sb-btn {
   min-height: 36px;
   padding: 6px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--sb-line, #3a4258);
+  background: rgba(255, 255, 255, 0.06);
+  color: #eceff6;
   font-size: 13px;
+  cursor: pointer;
 }
 
-.sb-apply-confirm {
+.sb-apply-foot .sb-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sb-apply-foot .sb-apply-confirm {
   font-weight: 600;
+  background: #2f8f63;
+  border-color: #3da976;
+  color: #ffffff;
+}
+
+.sb-apply-foot .sb-apply-confirm:hover:not(:disabled) {
+  background: #36a070;
 }
 
 @media (max-width: 640px) {
-  .sb-root .sb-marksbar {
+  .sb-root .sb-marksbar.sb-marksbar {
     flex-wrap: wrap;
+    padding: 6px 8px;
+    gap: 6px;
   }
 
-  .sb-root .sb-marksbar .sb-mbtn-apply {
+  .sb-root .sb-marksbar.sb-marksbar .sb-marksbar-txt {
+    flex: 1 0 100%;
+    white-space: normal;
+  }
+
+  .sb-root .sb-marksbar.sb-marksbar .sb-mbtn-apply {
     min-height: 44px;
     padding: 0 10px;
     font-size: 13px;
