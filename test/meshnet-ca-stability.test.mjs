@@ -2659,3 +2659,53 @@ describe("PhonePairSheet prefers the Meshnet IP link and QR", () => {
     assert.doesNotMatch(sheet, /pair\?\.lanPairUrl \|\| pair\?\.pairUrl/, "negative: the old LAN-first pick is gone");
   });
 });
+
+describe("idea-3780: fsync staged TLS files and directory before renames", () => {
+  test("buildAndSwapTls and writeLeafFilesStaged fsync every staged file before rename and fsync tls dir", async () => {
+    const { fsyncSync, renameSync } = await import("node:fs");
+    const subHome = mkdtempSync(join(tmpdir(), "vs-fsync-"));
+    const prev = process.env.VIBESQUAD_HOME;
+    process.env.VIBESQUAD_HOME = subHome;
+    try {
+      const events = [];
+      const fsyncFn = (fd, targetPath) => {
+        events.push({ op: "fsync", path: targetPath });
+        fsyncSync(fd);
+      };
+      const renameFn = (src, dst) => {
+        events.push({ op: "rename", src, dst });
+        renameSync(src, dst);
+      };
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }, { fsyncFn, renameFn });
+      const dir = join(subHome, "tls");
+      for (const name of ["ca.crt", "ca.key", "server.crt", "server.key", "meta.json"]) {
+        const renIdx = events.findIndex((e) => e.op === "rename" && e.dst === join(dir, name));
+        assert.ok(renIdx >= 0, `expected rename for ${name}`);
+        const src = events[renIdx].src;
+        const syncIdx = events.findIndex((e) => e.op === "fsync" && e.path === src);
+        assert.ok(syncIdx >= 0 && syncIdx < renIdx, `expected fsync of staged ${name} before rename`);
+      }
+      if (process.platform !== "win32") {
+        const lastRenIdx = events.map((e, i) => (e.op === "rename" ? i : -1)).filter((i) => i >= 0).pop();
+        const dirSyncIdx = events.findIndex((e, i) => i > lastRenIdx && e.op === "fsync" && e.path === dir);
+        assert.ok(dirSyncIdx > lastRenIdx, "expected fsync of tls dir after renames");
+      }
+
+      // Now trigger staged leaf rebuild (writeLeafFilesStaged) by removing server.crt.
+      events.length = 0;
+      rmSync(join(dir, "server.crt"));
+      auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A }, { fsyncFn, renameFn });
+      for (const name of ["server.key", "server.crt"]) {
+        const renIdx = events.findIndex((e) => e.op === "rename" && e.dst === join(dir, name));
+        assert.ok(renIdx >= 0, `expected leaf rename for ${name}`);
+        const src = events[renIdx].src;
+        const syncIdx = events.findIndex((e) => e.op === "fsync" && e.path === src);
+        assert.ok(syncIdx >= 0 && syncIdx < renIdx, `expected fsync of staged leaf ${name} before rename`);
+      }
+    } finally {
+      if (prev === undefined) delete process.env.VIBESQUAD_HOME;
+      else process.env.VIBESQUAD_HOME = prev;
+      rmSync(subHome, { recursive: true, force: true });
+    }
+  });
+});

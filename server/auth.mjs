@@ -1,6 +1,6 @@
 import { createHash, createHmac, createPrivateKey, createPublicKey, randomBytes, randomInt, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { isIP } from "node:net";
 import { join, resolve } from "node:path";
@@ -536,14 +536,60 @@ function checkCompleteUsableSet(targetDir) {
   return { complete: res.complete, unreadable: res.unreadable };
 }
 
-function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync) {
+const FSYNC_IGNORE_CODES = new Set(["EINVAL", "ENOSYS", "EROFS", "EBADF", "EPERM", "EISDIR"]);
+
+function fsyncFile(filePath, fsyncFn = fsyncSync) {
+  let fd;
+  try {
+    fd = openSync(filePath, "r+");
+  } catch (err) {
+    if (err?.code === "EACCES" || err?.code === "EPERM" || err?.code === "EROFS") {
+      try {
+        fd = openSync(filePath, "r");
+      } catch {
+        return;
+      }
+    } else {
+      throw err;
+    }
+  }
+  try {
+    fsyncFn(fd, filePath);
+  } catch (err) {
+    if (!FSYNC_IGNORE_CODES.has(err?.code)) throw err;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function fsyncDir(dirPath, fsyncFn = fsyncSync) {
+  if (process.platform === "win32") return;
+  let fd;
+  try {
+    fd = openSync(dirPath, "r");
+  } catch (err) {
+    if (FSYNC_IGNORE_CODES.has(err?.code) || err?.code === "ENOENT") return;
+    throw err;
+  }
+  try {
+    fsyncFn(fd, dirPath);
+  } catch (err) {
+    if (!FSYNC_IGNORE_CODES.has(err?.code)) throw err;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync, fsyncFn = fsyncSync) {
   const tmpPath = `${dstPath}.restore-tmp`;
   try {
     copyFileSync(srcPath, tmpPath);
     if (process.platform !== "win32" && dstPath.endsWith(".key")) chmodSync(tmpPath, 0o600);
+    fsyncFile(tmpPath, fsyncFn);
     // On Windows, renaming over an existing file can fail; remove only after the copy succeeded.
     if (process.platform === "win32" && tlsFileExists(dstPath, resolve(dstPath, ".."))) rmSync(dstPath, { force: true });
     renameFn(tmpPath, dstPath);
+    fsyncDir(resolve(dstPath, ".."), fsyncFn);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -552,13 +598,15 @@ function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync) {
   }
 }
 
-function writeMetaAtomic(metaPath, value, renameFn = renameSync) {
+function writeMetaAtomic(metaPath, value, renameFn = renameSync, fsyncFn = fsyncSync) {
   const tmpPath = `${metaPath}.restore-tmp`;
   try {
     writeFileSync(tmpPath, JSON.stringify(value));
+    fsyncFile(tmpPath, fsyncFn);
     // On Windows, renaming over an existing file can fail; remove only after the temp write succeeded.
     if (process.platform === "win32" && tlsFileExists(metaPath, resolve(metaPath, ".."))) rmSync(metaPath, { force: true });
     renameFn(tmpPath, metaPath);
+    fsyncDir(resolve(metaPath, ".."), fsyncFn);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -1045,7 +1093,7 @@ function writeLeafFiles(dir, { okHost, okMeshIp, okLanIp }, opensslFn = openssl,
  * Builds and verifies a new server certificate and key inside a staging dir before moving them into `dir`.
  * Never modifies `ca.crt` or `ca.key`, so a failure or kill cannot leave a half-written leaf or damage the CA.
  */
-function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = renameSync, caCert = null } = {}) {
+function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = renameSync, fsyncFn = fsyncSync, caCert = null } = {}) {
   const stageDir = mkdtempSync(join(dir, ".renew-"));
   try {
     lockDown(stageDir);
@@ -1058,14 +1106,20 @@ function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = rena
     if (stagedLeaf.status !== "ok" || (caCert && !certSignedByCa(stagedLeaf.cert, caCert))) {
       throw new Error("The new server certificate failed its safety check, so your existing certificate files were kept untouched.");
     }
-    for (const name of ["leaf.cnf", "ca.srl", "server.key", "server.crt"]) {
+    const stagedNames = ["leaf.cnf", "ca.srl", "server.key", "server.crt"].filter((name) => tlsFileExists(join(stageDir, name), stageDir));
+    for (const name of stagedNames) {
       const src = join(stageDir, name);
-      if (!tlsFileExists(src, stageDir)) continue;
-      const dst = join(dir, name);
       if (process.platform !== "win32" && name.endsWith(".key")) chmodSync(src, 0o600);
+      fsyncFile(src, fsyncFn);
+    }
+    fsyncDir(stageDir, fsyncFn);
+    for (const name of stagedNames) {
+      const src = join(stageDir, name);
+      const dst = join(dir, name);
       if (process.platform === "win32" && tlsFileExists(dst, dir)) rmSync(dst, { force: true });
       renameFn(src, dst);
     }
+    fsyncDir(dir, fsyncFn);
   } finally {
     try {
       rmSync(stageDir, { recursive: true, force: true });
@@ -1077,7 +1131,7 @@ function writeLeafFilesStaged(dir, addrs, { opensslFn = openssl, renameFn = rena
  * Builds a complete CA + leaf + meta.json inside a staging dir, verifies everything with node:crypto + openssl,
  * then swaps into `dir` with a backup dir. Caller must already hold the TLS file lock.
  */
-function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn = renameSync, rotateReason = "" } = {}) {
+function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn = renameSync, fsyncFn = fsyncSync, rotateReason = "" } = {}) {
   const stageDir = mkdtempSync(join(dir, ".renew-"));
   let backupDir = null;
   let backedUp = [];
@@ -1104,6 +1158,10 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
     backupDir = mkdtempSync(join(dir, ".backup-"));
     lockDown(backupDir);
     const toSwap = TLS_SWAP_FILES.filter((n) => tlsFileExists(join(stageDir, n), stageDir));
+    for (const name of toSwap) {
+      fsyncFile(join(stageDir, name), fsyncFn);
+    }
+    fsyncDir(stageDir, fsyncFn);
     const installed = [];
     try {
       for (const name of toSwap) {
@@ -1113,10 +1171,12 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
           backedUp.push(name);
         }
       }
+      if (backedUp.length > 0) fsyncDir(backupDir, fsyncFn);
       for (const name of toSwap) {
         renameFn(join(stageDir, name), join(dir, name));
         installed.push(name);
       }
+      fsyncDir(dir, fsyncFn);
     } catch (swapErr) {
       let rollbackFailed = false;
       for (const name of [...installed].reverse()) {
@@ -1172,7 +1232,7 @@ function buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn = openssl, renameFn 
  * pair matches, is signed by `ca.crt`, and both certs are within their validity dates, it keeps serving with no file
  * writes and logs one warning per process start; otherwise it throws a plain error without modifying any file.
  */
-export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync } = {}) {
+export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync, fsyncFn = fsyncSync } = {}) {
   const { okHost, okMeshIp, okLanIp } = validateTlsConfig(cfg);
   const dir = tlsDir();
   lockDownVibesquadHome();
@@ -1310,12 +1370,12 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
       let metaDirty = metaRebuilt;
       if (!keepCa) {
         const wantLeaf = { host: okHost, ip: okMeshIp, lanIp: okLanIp };
-        buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn, rotateReason });
+        buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn, fsyncFn, rotateReason });
         meta = { ca: wantCa, leaf: wantLeaf };
         metaDirty = false;
         if (rotateReason) {
           logCaReplaced(rotateReason);
-          writeMetaAtomic(metaFile, meta, renameFn);
+          writeMetaAtomic(metaFile, meta, renameFn, fsyncFn);
         }
       } else {
         const leafPair = checkCertKeyPair(f("server.crt"), f("server.key"));
@@ -1352,7 +1412,7 @@ export function ensureTls(cfg = netConfig(), { opensslFn = openssl, renameFn = r
             writeLeafFilesStaged(
               dir,
               { okHost: effectiveLeafHost, okMeshIp: effectiveLeafMeshIp, okLanIp: effectiveLeafLanIp },
-              { opensslFn, renameFn, caCert: caPair.cert },
+              { opensslFn, renameFn, fsyncFn, caCert: caPair.cert },
             );
             meta.leaf = wantLeaf;
             metaDirty = true;
@@ -1475,7 +1535,7 @@ export function inspectTls(cfg = netConfig(), { opensslFn = openssl } = {}) {
  * Explicit CA renewal (`vs tls renew`). Builds the entire new CA + leaf in a staging dir inside tlsDir() and verifies
  * them before swapping into place, with backup rollback on swap failure. Refuses when no Meshnet or LAN IP is detected.
  */
-export function renewTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync } = {}) {
+export function renewTls(cfg = netConfig(), { opensslFn = openssl, renameFn = renameSync, fsyncFn = fsyncSync } = {}) {
   const { okHost, okMeshIp, okLanIp } = validateTlsConfig(cfg);
   if (!okMeshIp && !okLanIp) {
     throw new Error("Cannot replace the phone security certificate right now: no Meshnet or home-network address was detected. Connect to Meshnet or Wi-Fi and try again.");
@@ -1490,7 +1550,7 @@ export function renewTls(cfg = netConfig(), { opensslFn = openssl, renameFn = re
       recoverTlsLeftovers(dir, { renameFn });
       const wantCa = { host: okHost, ip: okMeshIp, lanIp: okLanIp, v: CA_VERSION };
       const wantLeaf = { host: okHost, ip: okMeshIp, lanIp: okLanIp };
-      buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn });
+      buildAndSwapTls(dir, wantCa, wantLeaf, { opensslFn, renameFn, fsyncFn });
     },
     TLS_LOCK_OPTS,
   );
