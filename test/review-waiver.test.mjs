@@ -902,12 +902,22 @@ test("idea-2909: owner-only per-commit writer-history waiver CLI + store isolati
   const indep = book.grant(owner, input);
   assert.equal(book.active({ ...scope, branch: input.branch }), indep);
   book.revoke(owner, { id: matched.id });
+  assert.match(log.at(-1).text, /^review-history-waiver revoked status=pending branch=desk-apply-a2 /);
   assert.equal(book.active({ kind: "writer-history", ...scope, branch: input.branch, commits: [sha1] }), null);
 
   // Non-owner cannot grant.
-  assert.throws(() => book.grant(lead, { kind: "writer-history", ...scope, branch: input.branch, commits: [sha1], reason: "x" }), /owner/);
+  assert.throws(() => book.grant(lead, { kind: "writer-history", ...scope, branch: input.branch, commits: [sha1], writers: ["claude"], reason: "x" }), /owner/);
+  // Solid444 H1: --writer is REQUIRED on writer-history grants (CLI + store + stamp).
+  const noWriterFlags = parseArgs(["review-waiver", "--team", scope.team, "--lane", scope.lane, "--branch", input.branch,
+    "--commit", sha1, "--reason", "missing writer"]);
+  noWriterFlags._.shift();
+  await assert.rejects(commandReviewWaiver(noWriterFlags, () => {}, request), /--writer/);
+  assert.throws(() => book.grant(owner, { kind: "writer-history", ...scope, branch: input.branch, commits: [sha1], reason: "x" }), /Name 1 to 10 known writer families/);
+  assert.throws(() => book.grant(owner, { kind: "writer-history", ...scope, branch: input.branch, commits: [sha1], writers: [], reason: "x" }), /Name 1 to 10 known writer families/);
+  assert.throws(() => formatHistoryWaiverStamp({ id: matched.id, commits: [sha1], writers: [], branch: input.branch, tip: sha1 }), /known writer family/);
+  assert.equal(parseHistoryWaiverStamp(`id=${matched.id} commits=${sha1} writers=none branch=${input.branch} tip=${sha1}`), null);
   // Invalid commit OID or unknown writer refused.
-  assert.throws(() => book.grant(owner, { kind: "writer-history", ...scope, branch: input.branch, commits: ["not-a-sha"], reason: "x" }), /OIDs/);
+  assert.throws(() => book.grant(owner, { kind: "writer-history", ...scope, branch: input.branch, commits: ["not-a-sha"], writers: ["claude"], reason: "x" }), /OIDs/);
   assert.throws(() => book.grant(owner, { kind: "writer-history", ...scope, branch: input.branch, commits: [sha1], writers: ["mystery"], reason: "x" }), /Unknown writer/);
 });
 
@@ -1015,9 +1025,119 @@ test("idea-2909: end-to-end unexplained Tier A commit waived by owner passes ind
     /Unverified Tier A writer-history waiver/,
   );
 
+  // Solid444 H1: stamp with writers=none is REFUSED by verifyReview even if audit returns true.
+  const noneStamp = `id=${matched.id} commits=${tip} writers=none branch=${input.branch} tip=${tip}`;
+  await assert.rejects(
+    verifyReview(repo, tip, {
+      id: "rn-rev-gemini", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo,
+      labels: { ...reviewerLabels, "vs.review-history-waiver": noneStamp },
+    }, async () => [], undefined, { historyWaiverAudit: () => true }),
+    /Unverified Tier A writer-history waiver/,
+  );
+
   // Waiver with empty writers on a branch with no writer runs still fails closed (no 0-writer Tier A review).
   await assert.rejects(
     promiseWriterEvidence(repo, labels, review, [], repo, { waivedCommits: [tip], waivedWriters: [] }),
     /Unknown Tier A writer family/,
   );
+});
+
+test("Solid444 H1: Gemini cherry-pick + Claude run refuses empty waivedWriters and refuses Gemini reviewer", async () => {
+  const dir = mkdtempSync(join(process.env.VIBESQUAD_HOME, "waiver-history-h1-"));
+  const repo = join(dir, "worktrees", input.branch);
+  mkdirSync(repo, { recursive: true });
+  const gitEnv = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+  const g = (args, date = "2026-12-23T06:00:00Z") =>
+    execFileSync("git", args, {
+      cwd: repo,
+      env: { ...gitEnv, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+      encoding: "utf8",
+    }).trim();
+  g(["init", "-q", "-b", "master"]);
+  writeFileSync(join(repo, "base.txt"), "base\n");
+  g(["add", "base.txt"]);
+  g(["commit", "-q", "-m", "base"]);
+  g(["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  g(["checkout", "-q", "-b", input.branch]);
+  // Commit 1: unexplained Gemini cherry-pick at 06:10Z (outside Claude's window).
+  writeFileSync(join(repo, "auth.ts"), "export const cherryPickedByGemini = 1;\n");
+  g(["add", "auth.ts"]);
+  g(["commit", "-q", "-m", "gemini cherry-pick"], "2026-12-23T06:10:00Z");
+  const cherrySha = g(["rev-parse", "HEAD"]);
+  // Commit 2: Claude run commit at 08:00Z.
+  writeFileSync(join(repo, "auth.ts"), "export const cherryPickedByGemini = 1;\nexport const claudeEdit = 2;\n");
+  g(["add", "auth.ts"]);
+  g(["commit", "-q", "-m", "claude follow-up"], "2026-12-23T08:00:00Z");
+  const tip = g(["rev-parse", "HEAD"]);
+
+  const claudeRun = {
+    id: "rn-claude-writer", provider: "claude", model: "claude-opus-5-5",
+    cwd: repo, status: "idle",
+    createdAt: "2026-12-23T07:55:00Z", updatedAt: "2026-12-23T08:05:00Z",
+    labels: { ...scope, role: "worker", profile: "Implement - Opus", branch: input.branch },
+  };
+  const labels = { ...scope, branch: input.branch, stakes: "tierA-security" };
+  const review = await inspectReview(repo, labels);
+
+  // Empty waivedWriters MUST be refused even when a Claude run explains the other commit.
+  await assert.rejects(
+    promiseWriterEvidence(repo, labels, review, [claudeRun], repo, { waivedCommits: [cherrySha], waivedWriters: [] }),
+    /Unknown Tier A writer family/,
+  );
+
+  // Grant naming gemini as the waived commit's writer excludes BOTH claude and gemini.
+  const { book, log } = fixture();
+  const grant = book.grant(owner, {
+    kind: "writer-history", ...scope, branch: input.branch,
+    commits: [cherrySha], writers: ["gemini"], reason: "cherry-picked Gemini commit",
+  });
+  const ev = await promiseWriterEvidence(repo, labels, review, [claudeRun], repo, {
+    waivedCommits: grant.commits, waivedWriters: grant.writers,
+  });
+  assert.deepEqual(ev.families, ["claude", "gemini"]);
+  assert.deepEqual(ev.usedWaivedCommits, [cherrySha]);
+
+  const settle = book.reserve(grant, {
+    kind: "writer-history", ...scope, branch: input.branch,
+    base: review.base, tip: review.tip, commits: ev.usedWaivedCommits, writers: grant.writers,
+  });
+  settle("rn-rev-codex");
+  const stamp = formatHistoryWaiverStamp({
+    id: grant.id, commits: ev.usedWaivedCommits, writers: grant.writers, branch: review.branch, tip: review.tip,
+  });
+  const reviewerLabels = { ...scope, ...reviewStamp(review, ev.families), "vs.review-history-waiver": stamp };
+  const auditFn = (hw, rev) => historyWaiverAudited(log, {
+    id: hw.id, reviewerId: "rn-rev-codex", review: rev, branch: input.branch,
+    labels: reviewerLabels, ...scope, commits: hw.commits, writers: hw.writers,
+  });
+
+  // Gemini reviewer MUST be refused (was the waived cherry-pick's writer).
+  await assert.rejects(
+    verifyReview(repo, tip, {
+      id: "rn-rev-codex", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, labels: reviewerLabels,
+    }, async () => [claudeRun], undefined, { historyWaiverAudit: auditFn }),
+    /reviewer-ineligible=gemini/,
+  );
+
+  // Claude reviewer MUST also be refused (wrote commit 2).
+  await assert.rejects(
+    verifyReview(repo, tip, {
+      id: "rn-rev-codex", provider: "claude", model: "claude-opus-5-5", cwd: repo, labels: reviewerLabels,
+    }, async () => [claudeRun], undefined, { historyWaiverAudit: auditFn }),
+    /reviewer-ineligible=claude/,
+  );
+
+  // Independent Codex reviewer PASSES.
+  await verifyReview(repo, tip, {
+    id: "rn-rev-codex", provider: "codex", model: "gpt-6.3-astra", cwd: repo, labels: reviewerLabels,
+  }, async () => [claudeRun], undefined, { historyWaiverAudit: auditFn });
 });

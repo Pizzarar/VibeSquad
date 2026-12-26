@@ -50,25 +50,22 @@ export function reviewWaiverDecision(input) {
     const commits = Object.freeze([...rawCommits]);
     if (input.writer !== undefined && input.writers !== undefined) refuse("Ambiguous writer list");
     const rawWriters = input.writer === undefined ? input.writers : [input.writer];
-    let writers = Object.freeze([]);
-    if (rawWriters !== undefined) {
-      if (!Array.isArray(rawWriters) || !rawWriters.length || rawWriters.length > 10)
-        refuse("Name 1 to 10 known writer families");
-      const parsed = [];
-      for (const w of rawWriters) {
-        const fam = typeof w === "string" ? canonicalFamily(w.trim().toLowerCase()) : "";
-        if (!fam) refuse("Unknown writer family");
-        if (!parsed.includes(fam)) parsed.push(fam);
-      }
-      writers = Object.freeze(parsed);
+    if (!Array.isArray(rawWriters) || !rawWriters.length || rawWriters.length > 10)
+      refuse("Name 1 to 10 known writer families");
+    const parsed = [];
+    for (const w of rawWriters) {
+      const fam = typeof w === "string" ? canonicalFamily(w.trim().toLowerCase()) : "";
+      if (!fam) refuse("Unknown writer family");
+      if (!parsed.includes(fam)) parsed.push(fam);
     }
+    const writers = Object.freeze(parsed);
     const { expiresInMs = REVIEW_WAIVER_TTL_MS, maxUses = 1 } = input;
     if (!Number.isSafeInteger(expiresInMs) || expiresInMs < 3_600_000 || expiresInMs > REVIEW_WAIVER_TTL_MS)
       refuse("expiresInMs must be between 1 hour and 7 days");
     if (!Number.isSafeInteger(maxUses) || maxUses < 1 || maxUses > 10) refuse("maxUses must be an integer from 1 to 10");
     if (typeof reason !== "string" || !reason.trim() || /[\r\n]/.test(reason)) refuse("Give a single-line reason");
     const shortCommits = commits.map(c => c.slice(0, 12)).join(",");
-    const target = `branch=${b} commits=${shortCommits}${writers.length ? ` writers=${writers.join("+")}` : ""}`;
+    const target = `branch=${b} commits=${shortCommits} writers=${writers.join("+")}`;
     const text = `review-history-waiver owner=owner ${target} reason=${reason.trim()}`;
     if (text.length > 240) refuse("Waiver decision exceeds 240 characters");
     return {
@@ -116,6 +113,7 @@ function covers(grant, { branch, team, lane, promiseRef, writerLabels, kind, com
   if (grant.kind === "writer-history") {
     if (kind !== "writer-history") return false;
     if (!branchName(branch) || branch !== grant.branch || team !== grant.team || lane !== grant.lane) return false;
+    if (!Array.isArray(grant.writers) || !grant.writers.length) return false;
     if (!Array.isArray(commits) || !commits.length || !commits.every(oid)) return false;
     return commits.every(c => grant.commits.includes(c));
   }
@@ -247,9 +245,10 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
         if (single ? row.id !== id : lane !== undefined && row.lane !== lane) continue;
         next.delete(slot);
         revoked.push(row.id);
+        const prefix = row.kind === "writer-history" ? "review-history-waiver" : "review-waiver";
         audit(row.team, {
           agent: "owner", lane: row.lane, type: "decision", refs: [row.id],
-          text: `review-waiver revoked status=${row.reserved ? "reserved" : "pending"} ${row.target}`,
+          text: `${prefix} revoked status=${row.reserved ? "reserved" : "pending"} ${row.target}`,
         });
       }
       if (single && !revoked.length) refuse("Unknown or expired review waiver", 404);
@@ -339,8 +338,10 @@ export function waiverAudited(rows, { id, reviewerId, review, family, branch, la
 }
 
 export function formatHistoryWaiverStamp({ id, commits, writers = [], branch, tip }) {
-  const w = Array.isArray(writers) && writers.length ? writers.join("+") : "none";
-  return `id=${id} commits=${commits.join(",")} writers=${w} branch=${branch} tip=${tip}`;
+  if (!Array.isArray(writers) || !writers.length || writers.some(w => !canonicalFamily(w))) {
+    throw new Error("Writer-history waiver requires at least one known writer family");
+  }
+  return `id=${id} commits=${commits.join(",")} writers=${writers.join("+")} branch=${branch} tip=${tip}`;
 }
 
 export function parseHistoryWaiverStamp(raw) {
@@ -351,8 +352,9 @@ export function parseHistoryWaiverStamp(raw) {
   if (!uuid(id) || !branchName(branch)) return null;
   const commits = commitsRaw.split(",");
   if (!commits.length || commits.length > 20 || !commits.every(oid) || new Set(commits).size !== commits.length) return null;
-  const writers = writersRaw === "none" ? [] : writersRaw.split("+");
-  if (writers.some(w => !canonicalFamily(w))) return null;
+  if (writersRaw === "none") return null;
+  const writers = writersRaw.split("+");
+  if (!writers.length || writers.some(w => !canonicalFamily(w))) return null;
   return { id, commits, writers, branch, tip };
 }
 
@@ -361,10 +363,11 @@ export function parseHistoryWaiverStamp(raw) {
 // Preserves Tier A security review independence (never waives reviewer family).
 export function historyWaiverAudited(rows, { id, reviewerId, review, branch, labels, team, lane, commits, writers = [] }) {
   if (!id || !reviewerId || labels?.team !== team || labels?.lane !== lane ||
-      branch.replace(/^origin\//, "") !== review.branch || !Array.isArray(commits) || !commits.length || !commits.every(oid)) {
+      branch.replace(/^origin\//, "") !== review.branch || !Array.isArray(commits) || !commits.length || !commits.every(oid) ||
+      !Array.isArray(writers) || !writers.length || writers.some(w => !canonicalFamily(w))) {
     return false;
   }
-  const writersKey = Array.isArray(writers) ? writers.join("+") : "";
+  const writersKey = writers.join("+");
   const records = rows.filter(r => r?.lane === lane && (r.team === undefined || r.team === team) && r.refs?.[0] === id);
   const metric = `review-history-waiver used branch=${review.branch}`.slice(0, 240);
   const used = records.find(r =>
@@ -377,11 +380,7 @@ export function historyWaiverAudited(rows, { id, reviewerId, review, branch, lab
   return records.some(r => {
     if (r.type !== "decision" || r.agent !== "owner") return false;
     if (!r.text?.startsWith(`review-history-waiver owner=owner branch=${review.branch} commits=`)) return false;
-    if (writersKey) {
-      if (!r.text.includes(` writers=${writersKey} reason=`)) return false;
-    } else if (r.text.includes(" writers=")) {
-      return false;
-    }
+    if (!r.text.includes(` writers=${writersKey} reason=`)) return false;
     return commits.every(c => r.refs.slice(1).includes(c));
   });
 }

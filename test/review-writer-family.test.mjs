@@ -3496,3 +3496,147 @@ test("idea-3606 step 4: Tier A writer-family refusal prints a shell-safe review-
     );
   } finally { h.stop?.(); }
 }));
+
+test("Solid444 M1+L2: beforeAgentCreate writer-history waiver flow, UX Review exclusion, settlement chaining & rollback", t => withEnv(async env => {
+  const { parseHistoryWaiverStamp } = await import("../server/review-waiver.mjs");
+  const { repo, agents } = evFixture(env);
+  // Add an unexplained cherry-picked commit far outside the Claude writer run's window.
+  const oldDate = "2026-12-20T01:00:00Z";
+  writeFileSync(join(repo, "server-auth.mjs"), "export const cherryPicked = true;\n");
+  evGit(repo, ["add", "server-auth.mjs"]);
+  execFileSync("git", ["commit", "-q", "-m", "unexplained gemini cherry-pick"], {
+    cwd: repo,
+    env: {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0",
+      GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_AUTHOR_DATE: oldDate, GIT_COMMITTER_DATE: oldDate,
+    },
+  });
+  const cherrySha = evGit(repo, ["rev-parse", "HEAD"]);
+
+  let now = Date.now() + 5_000;
+  let expireAfterReservedCount = Infinity;
+  let expireOffsetMs = 0;
+  t.mock.method(Date, "now", () => {
+    if (expireAfterReservedCount !== Infinity &&
+        metricLines(env.vsHome).filter(t => t.includes("review-history-waiver reserved")).length > expireAfterReservedCount) {
+      return now + expireOffsetMs;
+    }
+    return now;
+  });
+
+  const scope = { team: "vibesquad", lane: "vibesquad" };
+  const caller = { ...scope, kind: "agent", role: "lead", id: "rn-lead-m1" };
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  try {
+    await h.attachPaseo(agents);
+    const reviewReq = (profile = "Review", extra = {}) => ({
+      config: { title: profile, cwd: repo, provider: "claude" },
+      prompt: "review this diff",
+      labels: LABELS(profile, {
+        stakes: "tierA-security",
+        "vs.profile-derived": "provider",
+        ...extra,
+      }),
+    });
+    const spawn = (profile = "Review", extra = {}, failure) =>
+      waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => caller }), reviewReq(profile, extra), failure);
+
+    // 1. Without a history waiver, beforeAgentCreate refuses with unexplained commit.
+    await assert.rejects(spawn("Review"), /Unexplained Tier A commit/);
+
+    // 2. Owner grants a single-use writer-history waiver naming gemini for cherrySha.
+    const histGrant = h.stop.grantReviewWaiver({ kind: "owner" }, {
+      kind: "writer-history", ...scope, branch: EV_UNIT,
+      commits: [cherrySha], writers: ["gemini"], reason: "cherry-picked Gemini commit",
+    });
+
+    // 3. L2: UX Review MUST NOT match or consume the code-review writer-history waiver.
+    await assert.rejects(spawn("UX Review"), /Unexplained Tier A commit/);
+    assert.deepEqual(
+      h.stop.listReviewWaivers({ kind: "owner" }).map(g => ({ id: g.id, status: g.status, usesLeft: g.usesLeft })),
+      [{ id: histGrant.id, status: "pending", usesLeft: 1 }],
+    );
+
+    // 4. Grant an independence waiver too (1h TTL) so both waivers chain via addWaiverSettlement.
+    const indepGrant = h.stop.grantReviewWaiver({ kind: "owner" }, {
+      ...scope, branch: EV_UNIT, expiresInMs: 3_600_000, reason: "independent families capped",
+    });
+
+    // 5. If runner dispatch fails ("post"), chained addWaiverSettlement releases BOTH reservations.
+    await assert.rejects(spawn("Review", {}, "post"), /runner refused create/);
+    assert.ok(metricLines(env.vsHome).some(t => t.includes("review-history-waiver released")));
+    assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver released mode=waived")));
+    assert.deepEqual(
+      h.stop.listReviewWaivers({ kind: "owner" }).map(g => ({ id: g.id, status: g.status, usesLeft: g.usesLeft })),
+      [
+        { id: histGrant.id, status: "pending", usesLeft: 1 },
+        { id: indepGrant.id, status: "pending", usesLeft: 1 },
+      ],
+    );
+
+    // 6. If a later admission step throws (missing onDispatch after both reserve), BOTH reservations release.
+    await assert.rejects(
+      h.before({ request: reviewReq("Review"), reviewCaller: async () => caller }),
+      /Review waiver requires runner dispatch confirmation/,
+    );
+    assert.deepEqual(
+      h.stop.listReviewWaivers({ kind: "owner" }).map(g => ({ id: g.id, status: g.status, usesLeft: g.usesLeft })),
+      [
+        { id: histGrant.id, status: "pending", usesLeft: 1 },
+        { id: indepGrant.id, status: "pending", usesLeft: 1 },
+      ],
+    );
+
+    // 7. If the later independence reserve throws (e.g. independence waiver expires right after history reserve),
+    //    the catch handler releases the already-reserved history waiver.
+    const prevReserved = metricLines(env.vsHome).filter(t => t.includes("review-history-waiver reserved")).length;
+    const prevReleased = metricLines(env.vsHome).filter(t => t.includes("review-history-waiver released")).length;
+    expireAfterReservedCount = prevReserved;
+    expireOffsetMs = 3_600_000;
+    try {
+      await assert.rejects(spawn("Review"), /Expired, unknown or already used review waiver/);
+    } finally {
+      expireAfterReservedCount = Infinity;
+      expireOffsetMs = 0;
+    }
+    assert.equal(
+      metricLines(env.vsHome).filter(t => t.includes("review-history-waiver reserved")).length,
+      prevReserved + 1,
+      "history waiver must have been reserved before independence reserve threw",
+    );
+    assert.equal(
+      metricLines(env.vsHome).filter(t => t.includes("review-history-waiver released")).length,
+      prevReleased + 1,
+      "catch handler must release history waiver when independence reserve throws",
+    );
+    // History waiver must still be pending with 1 use left (released on rollback).
+    const afterThrow = h.stop.listReviewWaivers({ kind: "owner" }).filter(g => g.id === histGrant.id);
+    assert.deepEqual(afterThrow.map(g => ({ id: g.id, status: g.status, usesLeft: g.usesLeft })),
+      [{ id: histGrant.id, status: "pending", usesLeft: 1 }]);
+
+    // Re-grant independence waiver (the 1h one was pruned on expiry above).
+    const indepGrant2 = h.stop.grantReviewWaiver({ kind: "owner" }, {
+      ...scope, branch: EV_UNIT, reason: "independent families capped",
+    });
+
+    // 8. Happy path: catches unexplainedCommits -> matchHistoryWaiver -> re-runs evidence -> reserves both ->
+    //    stamps vs.review-history-waiver -> settles both on dispatch.
+    const out = await spawn("Review");
+    const parsedStamp = parseHistoryWaiverStamp(out.labels["vs.review-history-waiver"]);
+    assert.deepEqual(parsedStamp, {
+      id: histGrant.id,
+      commits: [cherrySha],
+      writers: ["gemini"],
+      branch: EV_UNIT,
+      tip: cherrySha,
+    });
+    assert.equal(out.labels["vs.review-writers"], "claude+gemini");
+    assert.match(out.labels[CLAUDE_CROSS_LABEL], new RegExp("mode=waived .*scope=waiver:" + indepGrant2.id));
+    assert.ok(metricLines(env.vsHome).some(t => t.includes("review-history-waiver used")));
+    assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver used mode=waived family=claude")));
+    assert.deepEqual(h.stop.listReviewWaivers({ kind: "owner" }), []);
+  } finally { h.stop?.(); }
+})());

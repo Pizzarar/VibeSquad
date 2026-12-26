@@ -430,7 +430,7 @@ export async function matchHistoryWaiver(book, { reviewCaller, labels, env, cwd,
   if ((env?.VS_TEAM && env.VS_TEAM !== team) || (env?.VS_LANE && env.VS_LANE !== lane)) return null;
   const lookup = { kind: "writer-history", team, lane, branch: review.branch, commits };
   const waiver = book.active(lookup);
-  if (!waiver) return null;
+  if (!waiver || !Array.isArray(waiver.writers) || !waiver.writers.length) return null;
   const caller = await reviewCaller?.();
   if (!(caller?.kind === "owner" || (caller?.kind === "agent" && caller.id &&
       caller.team === team && caller.lane === lane))) return null;
@@ -503,7 +503,7 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   let historyWaiverOpts = {};
   if (labels["vs.review-history-waiver"]) {
     const hw = parseHistoryWaiverStamp(labels["vs.review-history-waiver"]);
-    if (!hw || hw.branch !== review.branch || hw.tip !== reviewed ||
+    if (!hw || !hw.writers?.length || hw.branch !== review.branch || hw.tip !== reviewed ||
         historyWaiverAudit?.(hw, stamped) !== true) {
       throw new Error("Unverified Tier A writer-history waiver");
     }

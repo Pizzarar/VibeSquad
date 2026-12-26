@@ -881,9 +881,9 @@ Usage:
   vs review-waiver revoke --all [--lane <id>]   owner only, across all teams
     If an interrupted dispatch leaves a reserved grant while the server is running, check the runner, revoke the grant by ID, then grant again if needed (restarting the server also clears pending and reserved grants).
   vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
-  vs review-waiver --team <id> --lane <id> --branch <name> --commit <sha> [--commit <sha>...] [--writer <family>] --reason "<why>"
+  vs review-waiver --team <id> --lane <id> --branch <name> --commit <sha> [--commit <sha>...] --writer <family> [--writer <family>...] --reason "<why>"
     Owner shell only. Branch/promise grants allow same-family Tier A Review dispatch (1 per branch, 3 per promise).
-    With --commit, grants a per-commit writer-history waiver for unexplained/cherry-picked commits while preserving Tier A reviewer independence (optional --writer adds excluded writer families).
+    With --commit, grants a per-commit writer-history waiver for unexplained/cherry-picked commits while preserving Tier A reviewer independence (--writer names the waived commit's writer family/families to exclude from reviewers).
     Held in server memory (cleared on server restart) and expires after 7 days.
     Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
@@ -2991,11 +2991,11 @@ export async function commandReviewWaiver(flags, out = s => process.stdout.write
     const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "commits", "writers", "promise", "reason"]);
     const isHistory = Boolean(flags.commits?.length || flags.writers?.length);
     if (isHistory) {
-      if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || flags.branches?.length !== 1 || !flags.commits?.length || flags.promise)
-        throw new Error("Use --team --lane --branch <name> --commit <sha>... [--writer <family>] --reason \"<why>\"");
+      if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || flags.branches?.length !== 1 || !flags.commits?.length || !flags.writers?.length || flags.promise)
+        throw new Error("Use --team --lane --branch <name> --commit <sha>... --writer <family>... --reason \"<why>\"");
       payload = {
         kind: "writer-history", team: flags.team, lane: flags.lane, branch: flags.branches[0],
-        commits: flags.commits, ...(flags.writers?.length ? { writers: flags.writers } : {}), reason: flags.reason,
+        commits: flags.commits, writers: flags.writers, reason: flags.reason,
       };
     } else {
       if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||

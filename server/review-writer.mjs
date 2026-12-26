@@ -2542,8 +2542,17 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
     if (otherRepoRunOverlapsCommits(run, activity[run.id] ?? null, commits) || activity[run.id]?.touchedRepoRoots === true) extras.push(run);
   }
   // idea-2909: owner-authorized per-commit writer-history waiver skips only the explicitly waived commit OIDs from
-  // unexplained-commit refusal while preserving reviewer independence (waivedWriters are added to excluded families).
+  // unexplained-commit refusal while preserving reviewer independence (waivedWriters are required and added to excluded families).
   const waivedSet = waivedCommits ? new Set([...waivedCommits].map(s => clean(s).toLowerCase()).filter(Boolean)) : null;
+  const parsedWaivedWriters = [];
+  for (const raw of Array.isArray(waivedWriters) ? waivedWriters : []) {
+    const fam = canonicalFamily(clean(raw).toLowerCase());
+    if (!fam) throw new Error("Unknown Tier A writer family");
+    if (!parsedWaivedWriters.includes(fam)) parsedWaivedWriters.push(fam);
+  }
+  if (waivedSet?.size && !parsedWaivedWriters.length) {
+    throw new Error("Unknown Tier A writer family: writer-history waiver requires at least one known writer family");
+  }
   const usedWaivedCommits = [];
   const checkCommits = waivedSet?.size
     ? commits.filter(c => {
@@ -2624,9 +2633,7 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
     }
   }
   const families = new Set(explicitWriterFamilies(labels));
-  for (const raw of Array.isArray(waivedWriters) ? waivedWriters : []) {
-    const fam = canonicalFamily(clean(raw).toLowerCase());
-    if (!fam) throw new Error("Unknown Tier A writer family");
+  for (const fam of parsedWaivedWriters) {
     families.add(fam);
   }
   const writers = [...judged.runs, ...extras.filter(run => !judged.runs.includes(run))];

@@ -3862,13 +3862,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const uxReview = requestedProfileName && matchedReview && (!rawRole || rawRole === "worker") &&
                 [requestedProfileName, reqLabels.profile, env?.VS_PROFILE].filter(Boolean)
                   .every(name => roleNameHit(name, spawnRoles)?.key === "ux-review");
-              const waiverEligible = Boolean(uxReview || isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name }));
+              const codeReviewWaiverEligible = !uxReview && isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
+              const waiverEligible = Boolean(uxReview || codeReviewWaiverEligible);
               let evidence;
               try {
                 evidence = await promiseWriterEvidence(cwd, writerLabels, risk, agents);
               } catch (firstErr: any) {
                 const missing = Array.isArray(firstErr?.unexplainedCommits) ? firstErr.unexplainedCommits : [];
-                const matchedHistory = missing.length && waiverEligible
+                const matchedHistory = missing.length && codeReviewWaiverEligible
                   ? await matchHistoryWaiver(reviewWaivers, {
                       reviewCaller, labels: reqLabels, env, cwd, review: risk, commits: missing,
                     })
