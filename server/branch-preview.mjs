@@ -30,7 +30,7 @@ import { storePath } from "./playable-store.mjs";
 import { upsertProposal } from "./proposals.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
-import { pruneWorktreeEntry } from "./team-worktrees.mjs";
+import { guardScratchWorktreeRemoval, pruneWorktreeEntry } from "./team-worktrees.mjs";
 
 const SERVE = new URL("./branch-preview-serve.mjs", import.meta.url).pathname;
 export { PreviewError, checkRef, previewSlug, readPreview };
@@ -493,7 +493,7 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
     // Never prune it when a restart fails; only newly registered versions are rolled back above.
     rmSync(stateFile(project, ref, home), { force: true });
     rmSync(cfg, { force: true });
-    cleanupScratch(repoRoot, sc.path);
+    cleanupScratch(repoRoot, sc.path, { home });
     throw e;
   } finally {
     if (activeRegistered && activeBuilds.get(bKey) === activeEntry) activeBuilds.delete(bKey);
@@ -541,11 +541,19 @@ async function defaultBuild(cwd, ctx) {
   if (r.code !== 0) throw new PreviewError("BUILD_FAILED", r.timedOut ? "vite build timed out" : `vite build failed (exit ${r.code})`);
 }
 
-function cleanupScratch(repoRoot, scratchPath) {
-  try { git(repoRoot, "worktree", "remove", "--force", scratchPath); } catch { /* not a registered worktree */ }
-  rmSync(join(scratchPath, "node_modules"), { force: true }); // symlink only; never recurse into the repo's modules
-  rmSync(scratchPath, { recursive: true, force: true });
-  pruneWorktreeEntry(repoRoot, scratchPath);
+function cleanupScratch(repoRoot, scratchPath, { home } = {}) {
+  const env = home ? { ...process.env, VIBESQUAD_HOME: home } : process.env;
+  const guard = guardScratchWorktreeRemoval(scratchPath, { env });
+  if (!guard.ok) return { removed: false, reason: guard.reason, holdingAgentIds: guard.holdingAgentIds };
+  try {
+    try { git(repoRoot, "worktree", "remove", "--force", scratchPath); } catch { /* not a registered worktree */ }
+    rmSync(join(scratchPath, "node_modules"), { force: true }); // symlink only; never recurse into the repo's modules
+    rmSync(scratchPath, { recursive: true, force: true });
+    pruneWorktreeEntry(repoRoot, scratchPath);
+    return { removed: true };
+  } finally {
+    guard.release();
+  }
 }
 
 function samePreviewIdentity(current, expected) {
@@ -599,7 +607,7 @@ async function _stopPreview({ project, ref, repoRoot, home, root = resolveManage
     prunedVersionId = rec.versionId;
   }
   if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
-  if (scratchOk) cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch);
+  if (scratchOk) cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch, { home });
   if (rec.versionId && !prunedVersionId && !versionStoreLock) {
     // Keep the persistent version (and any judging undo pin) intact, but clear its dead port/url/runnablePath
     // without changing status or judging session state.

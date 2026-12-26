@@ -673,8 +673,8 @@ test("R3 H1 TOCTOU: a build-output dir swapped for a junction mid-walk aborts th
     // After dist is listed (a_file.js, z_sub) and before the walk descends into z_sub: dist -> junction to victim.
     const onListed = (abs) => {
       if (swapped || !/[\\/]dist$/i.test(abs)) return;
-      renameSync(dist, join(wt, "dist-aside"));
-      symlinkSync(victim, dist, "junction");
+      renameSync(abs, join(dirname(abs), "dist-aside"));
+      symlinkSync(victim, abs, "junction");
       swapped = true;
     };
     const res = removeSweptWorktree(repo, wt, { buildOutput: ["dist/"], onListed });
@@ -694,8 +694,8 @@ test("R3 H1 TOCTOU: a build-output dir swapped for a junction mid-walk aborts th
       buildOutput: ["dist/"],
       onListed: (abs) => {
         if (swapped2 || !/[\\/]z_sub$/i.test(abs)) return;
-        renameSync(sub, join(wt2, "z_sub-aside"));
-        symlinkSync(victim, sub, "junction");
+        renameSync(abs, join(dirname(abs), "z_sub-aside"));
+        symlinkSync(victim, abs, "junction");
         swapped2 = true;
       },
     });
@@ -897,8 +897,9 @@ test("idea-544 TOCTOU: a dir swapped for a junction during the untracked-link wa
     const res = removeSweptWorktree(repo, wt, {
       onLinkWalkListed: (dir) => {
         if (swapped || !/[\\/]deps$/i.test(dir)) return;
-        renameSync(sub, join(wt, "sub-aside"));
-        symlinkSync(victim, sub, "junction");
+        const target = join(dir, "sub");
+        renameSync(target, join(dirname(dir), "sub-aside"));
+        symlinkSync(victim, target, "junction");
         swapped = true;
       },
     });
@@ -917,8 +918,9 @@ test("idea-544 TOCTOU: a dir swapped for a junction during the untracked-link wa
     const res2 = removeSweptWorktree(repo, wt2, {
       onLinkWalkListed: (dir) => {
         if (swapped2 || !/[\\/]deps[\\/]sub$/i.test(dir)) return; // the last folder the walk reads
-        renameSync(deps, join(wt2, "deps-aside"));
-        symlinkSync(victim, deps, "junction");
+        const target = dirname(dir);
+        renameSync(target, join(dirname(target), "deps-aside"));
+        symlinkSync(victim, target, "junction");
         swapped2 = true;
       },
     });

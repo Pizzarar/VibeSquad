@@ -431,20 +431,26 @@ test("idea-3482 L1: inUseProbe re-runs inside the runner lock after build-output
   merge(repo, "unit-busy-direct");
   writeFile(wt1, "dist/out.js", "built");
   let busy = false;
-  let lockHeldDuringProbe = false;
+  let lockHeldOnFirstProbe = false;
+  let lockHeldOnSecondProbe = null;
+  let probeCalls = 0;
   const r1 = removeSweptWorktree(repo, wt1, {
     buildOutput: ["dist/"],
     onListed: () => { busy = true; },
     inUseProbe: () => {
+      probeCalls++;
       const tryLock = acquireWorktreeRunLock(join(runnerHome(process.env), "agents"));
-      lockHeldDuringProbe = tryLock === null;
+      const held = tryLock === null;
       tryLock?.();
+      if (probeCalls === 1) lockHeldOnFirstProbe = held;
+      else lockHeldOnSecondProbe = held;
       return busy ? "live-process" : null;
     },
   });
   assert.deepEqual(r1, { removed: false, reason: "live-process" });
-  assert.equal(lockHeldDuringProbe, true, "inUseProbe must run while the runner lock is held");
-  assert.ok(existsSync(wt1), "worktree that became busy during build-output delete must be kept");
+  assert.equal(lockHeldOnFirstProbe, true, "first inUseProbe must run while the runner lock is held (before atomic move)");
+  assert.equal(lockHeldOnSecondProbe, false, "idea-2785 M1: runner lock must be released before slow build-output delete");
+  assert.ok(existsSync(wt1), "worktree that became busy during build-output delete must be restored and kept");
 
   // Throwing inUseProbe fails closed ("in-use-unknown").
   const rErr = removeSweptWorktree(repo, wt1, {
