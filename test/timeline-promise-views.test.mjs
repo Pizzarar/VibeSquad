@@ -223,6 +223,21 @@ test("promiseGroupsWithParts preserves order and buckets orphans into Other", ()
 });
 
 test("buildDonutSlices handles zero, one, and 40+ parts and switches to list labels past threshold", () => {
+  const angleDiff = (a, b) => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
+  const assertArc = (path, { cx, cy, rInner, rOuter, startAngle, endAngle, expectedLargeArc }, label) => {
+    const m = /^M ([-\d.]+) ([-\d.]+) A ([-\d.]+) ([-\d.]+) 0 ([01]) 1 ([-\d.]+) ([-\d.]+) L ([-\d.]+) ([-\d.]+) A ([-\d.]+) ([-\d.]+) 0 ([01]) 0 ([-\d.]+) ([-\d.]+) Z$/.exec(path);
+    assert.ok(m, `${label}: unexpected arc path: ${path}`);
+    const [, x0, y0, rxOut, ryOut, largeOut, x1, y1, , , rxIn, ryIn, largeIn] = m.map(Number);
+    assert.equal(rxOut, rOuter, `${label}: outer rx`);
+    assert.equal(ryOut, rOuter, `${label}: outer ry`);
+    assert.equal(rxIn, rInner, `${label}: inner rx`);
+    assert.equal(ryIn, rInner, `${label}: inner ry`);
+    assert.equal(largeOut, expectedLargeArc, `${label}: outer largeArc`);
+    assert.equal(largeIn, expectedLargeArc, `${label}: inner largeArc`);
+    assert.ok(angleDiff(Math.atan2(y0 - cy, x0 - cx), startAngle) < 0.002, `${label}: start point angle`);
+    assert.ok(angleDiff(Math.atan2(y1 - cy, x1 - cx), endAngle) < 0.002, `${label}: end point angle`);
+  };
+
   const zero = buildDonutSlices([], { cx: 300, cy: 250, rInner: 80, rOuter: 150, labelRadius: 180 });
   assert.deepEqual(zero, []);
 
@@ -233,12 +248,21 @@ test("buildDonutSlices handles zero, one, and 40+ parts and switches to list lab
   const slices = buildDonutSlices(parts, { cx: 300, cy: 250, rInner: 80, rOuter: 150, labelRadius: 180 });
   assert.equal(slices.length, 2);
   assert.equal(slices[0].fillPath, "");
-  assert.match(slices[0].outerPath, /^M /);
-  assert.match(slices[1].fillPath, /^M /);
+  assert.equal(slices[1].fillPath, slices[1].outerPath);
+  const twoSweep = Math.PI - 0.045;
+  for (const [i, s] of slices.entries()) {
+    assert.ok(Math.abs((s.endAngle - s.startAngle) - twoSweep) < 1e-9, `slice ${i} sweep`);
+    assert.ok(Math.abs(s.midAngle - (s.startAngle + s.endAngle) / 2) < 1e-9, `slice ${i} midAngle`);
+    assertArc(s.outerPath, { cx: 300, cy: 250, rInner: 80, rOuter: 150, startAngle: s.startAngle, endAngle: s.endAngle, expectedLargeArc: 0 }, `slice ${i}`);
+  }
+  assert.ok(Math.abs((slices[1].startAngle - slices[0].endAngle) - 0.045) < 1e-9, "gap between 2 slices");
+  assert.ok(Math.abs(((slices[1].endAngle - slices[0].startAngle) + 0.045) - Math.PI * 2) < 1e-9, "total span of 2 slices");
 
   const single = buildDonutSlices([parts[1]], { cx: 300, cy: 250, rInner: 80, rOuter: 150, labelRadius: 180 });
   assert.equal(single.length, 1);
-  assert.match(single[0].outerPath, /A 150 150 0 1 1/);
+  assert.ok(Math.abs(single[0].startAngle - (-Math.PI / 2)) < 1e-9);
+  assert.ok(Math.abs((single[0].endAngle - single[0].startAngle) - Math.PI * 2) < 1e-9);
+  assertArc(single[0].outerPath, { cx: 300, cy: 250, rInner: 80, rOuter: 150, startAngle: single[0].startAngle, endAngle: single[0].endAngle - 0.0001, expectedLargeArc: 1 }, "single slice");
 
   const many = Array.from({ length: 42 }, (_, i) => ({
     id: `p-${i}`,
@@ -249,9 +273,20 @@ test("buildDonutSlices handles zero, one, and 40+ parts and switches to list lab
     ready: i % 2 === 0,
     working: [],
   }));
-  const manySlices = buildDonutSlices(many, { cx: 350, cy: 250, rInner: 94, rOuter: 172, labelRadius: 202, gapRad: 0.025 });
+  const manyGap = 0.025;
+  const manySlices = buildDonutSlices(many, { cx: 350, cy: 250, rInner: 94, rOuter: 172, labelRadius: 202, gapRad: manyGap });
   assert.equal(manySlices.length, 42);
-  assert.ok(manySlices.every((s) => s.outerPath.startsWith("M ")));
+  const expectedSweep = (Math.PI * 2) / 42 - manyGap;
+  for (let i = 0; i < manySlices.length; i += 1) {
+    const s = manySlices[i];
+    assert.ok(s.endAngle > s.startAngle, `many[${i}] positive sweep`);
+    assert.ok(Math.abs((s.endAngle - s.startAngle) - expectedSweep) < 1e-9, `many[${i}] expected sweep`);
+    assertArc(s.outerPath, { cx: 350, cy: 250, rInner: 94, rOuter: 172, startAngle: s.startAngle, endAngle: s.endAngle, expectedLargeArc: 0 }, `many[${i}]`);
+    if (i > 0) {
+      assert.ok(Math.abs((s.startAngle - manySlices[i - 1].endAngle) - manyGap) < 1e-9, `many[${i}] gap`);
+    }
+  }
+  assert.ok(Math.abs(((manySlices[41].endAngle - manySlices[0].startAngle) + manyGap) - Math.PI * 2) < 1e-9, "many total span");
   assert.equal(donutUsesListLabels(15), false);
   assert.equal(donutUsesListLabels(DONUT_LIST_THRESHOLD), false);
   assert.equal(donutUsesListLabels(42), true);
