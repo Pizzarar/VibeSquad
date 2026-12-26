@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   formatSkipUntil,
   OwnerActionCard,
-  parseCardExpiryMs,
   refreshDecisions,
   useDecideOwnsAction,
   type DecisionItem,
@@ -18,8 +17,7 @@ const SETTLE_MS = 2_500;
 export type RetainedWaiverOutcome =
   | { kind: "done"; result: WaiverResult }
   | { kind: "audit"; result: WaiverResult }
-  | { kind: "gone" }
-  | { kind: "expired" };
+  | { kind: "gone" };
 
 /** Extract unique lowercase server-format ny-... decision card IDs mentioned in message text. */
 export function extractWaiverCardIds(text: string): string[] {
@@ -104,6 +102,41 @@ function formatSettledDoneLine(result: WaiverResult, fallbackLabel: string): str
   return ["Review skip allowed", what, uses, until].filter(Boolean).join(" · ");
 }
 
+function ensureCardVisible(el: HTMLElement | null, onScrollUp?: () => void, alwaysUnpin = false) {
+  if (alwaysUnpin) onScrollUp?.();
+  if (!el) return;
+  const tl = el.closest(".timeline") as HTMLElement | null;
+  if (!tl) {
+    el.scrollIntoView?.({ block: "nearest" });
+    return;
+  }
+  const tr = tl.getBoundingClientRect();
+  const er = el.getBoundingClientRect();
+  const pad = 8;
+  if (er.top < tr.top + pad) {
+    // Disengage auto-follow before Timeline's MutationObserver runs stickToBottom().
+    onScrollUp?.();
+    tl.scrollTop = Math.max(0, tl.scrollTop - ((tr.top + pad) - er.top));
+  } else if (er.bottom > tr.bottom - pad) {
+    tl.scrollTop += er.bottom - (tr.bottom - pad);
+  }
+}
+
+/** Non-interactive notice for read-only viewers so an inline ny- reference is never unexplained. */
+export function ChatReviewWaiverReadOnly() {
+  return (
+    <div className="tl-waiver-slot">
+      <div
+        className="tl-waiver-card tl-waiver-card-readonly"
+        data-testid="tl-waiver-card-readonly"
+        aria-label="Review skip request"
+      >
+        <p className="tl-waiver-card-status">Only the owner device can allow this.</p>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Inline chat card for a live, server-validated review-waiver decision item.
  * Never displays raw card IDs, never constructs fields from message prose,
@@ -114,11 +147,13 @@ export function ChatReviewWaiverCard({
   phoneChat = false,
   outcome,
   onOutcome,
+  onRevealResult,
 }: {
   item: DecisionItem;
   phoneChat?: boolean;
   outcome?: RetainedWaiverOutcome;
   onOutcome?: (next: RetainedWaiverOutcome) => void;
+  onRevealResult?: () => void;
 }) {
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
@@ -130,10 +165,16 @@ export function ChatReviewWaiverCard({
   const branch = typeof item.action?.args?.branch === "string" ? item.action.args.branch : "";
   const workLabel = [teamLabel, laneLabel, branch].filter(Boolean).join(" · ");
 
+  const slotRef = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  const resultFocusRef = useRef<HTMLParagraphElement>(null);
   const liveHeightRef = useRef(0);
+  const collapseAnchorRef = useRef<{ prevSlotHeight: number; slotAboveViewport: boolean; prevScrollTop: number } | null>(null);
+  const recordedLocallyRef = useRef(false);
+  const prevOutcomeRef = useRef<RetainedWaiverOutcome | undefined>(outcome);
+  const shouldFocusOutcomeRef = useRef(false);
   const [reservedHeight, setReservedHeight] = useState<number | null>(null);
-  const [settled, setSettled] = useState(false);
+  const [settled, setSettled] = useState(() => Boolean(outcome && outcome.kind !== "audit"));
 
   const captureLiveHeight = useCallback(() => {
     if (outcome) return;
@@ -160,59 +201,193 @@ export function ChatReviewWaiverCard({
     const el = sectionRef.current;
     if (!el) return;
     captureLiveHeight();
-    if (typeof ResizeObserver === "undefined") return;
+    let active = true;
+    void document.fonts?.ready?.then(() => { if (active) captureLiveHeight(); });
+    if (typeof ResizeObserver === "undefined") return () => { active = false; };
     const ro = new ResizeObserver(() => captureLiveHeight());
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => { active = false; ro.disconnect(); };
   }, [outcome, captureLiveHeight]);
 
   const recordOutcome = useCallback((next: RetainedWaiverOutcome) => {
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    shouldFocusOutcomeRef.current = !active
+      || active === document.body
+      || active === document.documentElement
+      || Boolean(sectionRef.current?.contains(active));
+    recordedLocallyRef.current = true;
     captureLiveHeight();
     setReservedHeight((prev) => prev ?? (liveHeightRef.current > 0 ? liveHeightRef.current : null));
     setSettled(false);
     onOutcome?.(next);
   }, [captureLiveHeight, onOutcome]);
 
+  const releaseReserve = useCallback(() => {
+    const slot = slotRef.current;
+    const tl = slot?.closest(".timeline") as HTMLElement | null;
+    if (slot && tl) {
+      const tr = tl.getBoundingClientRect();
+      const sr = slot.getBoundingClientRect();
+      collapseAnchorRef.current = {
+        prevSlotHeight: sr.height,
+        slotAboveViewport: sr.bottom <= tr.top + 1,
+        prevScrollTop: tl.scrollTop,
+      };
+    }
+    setReservedHeight(null);
+  }, []);
+
   useEffect(() => {
-    if (!outcome || outcome.kind === "audit") {
+    if (!outcome) {
       setSettled(false);
       return;
     }
-    const timer = window.setTimeout(() => setSettled(true), SETTLE_MS);
+    // Remounted cards with a retained outcome start settled/unreserved so they never show a blank gap or buttons.
+    if (!recordedLocallyRef.current) {
+      if (outcome.kind !== "audit") setSettled(true);
+      setReservedHeight(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (outcome.kind !== "audit") setSettled(true);
+      releaseReserve();
+    }, SETTLE_MS);
     return () => window.clearTimeout(timer);
+  }, [outcome, releaseReserve]);
+
+  const onRevealResultRef = useRef(onRevealResult);
+  onRevealResultRef.current = onRevealResult;
+
+  // Compensate scroll when the temporary height reserve collapses so reading below is never yanked.
+  useLayoutEffect(() => {
+    const anchor = collapseAnchorRef.current;
+    if (!anchor || reservedHeight !== null) return;
+    collapseAnchorRef.current = null;
+    const slot = slotRef.current;
+    const tl = slot?.closest(".timeline") as HTMLElement | null;
+    if (!slot || !tl) return;
+    if (anchor.slotAboveViewport) {
+      const nextSlotHeight = slot.getBoundingClientRect().height;
+      const delta = anchor.prevSlotHeight - nextSlotHeight;
+      if (delta > 0) tl.scrollTop = Math.max(0, anchor.prevScrollTop - delta);
+    } else {
+      ensureCardVisible(sectionRef.current, onRevealResultRef.current, true);
+    }
+  }, [reservedHeight]);
+
+  // Immediately after a local action resolves, move focus to the result (never stealing from the composer)
+  // and scroll the entire result card into view inside the timeline scroller.
+  useLayoutEffect(() => {
+    const hadOutcome = Boolean(prevOutcomeRef.current);
+    prevOutcomeRef.current = outcome;
+    if (!outcome || hadOutcome || !recordedLocallyRef.current) return;
+    const shouldFocus = shouldFocusOutcomeRef.current;
+    shouldFocusOutcomeRef.current = false;
+    if (shouldFocus) {
+      const active = document.activeElement;
+      const safeToFocus = !active
+        || active === document.body
+        || active === document.documentElement
+        || Boolean(sectionRef.current?.contains(active));
+      if (safeToFocus) resultFocusRef.current?.focus({ preventScroll: true });
+    }
+    ensureCardVisible(sectionRef.current, onRevealResultRef.current, true);
   }, [outcome]);
+
+  const outcomeLine = useMemo(() => {
+    if (!outcome) return "";
+    if (outcome.kind === "done") {
+      return settled
+        ? formatSettledDoneLine(outcome.result, laneLabel || teamLabel)
+        : "Review skip allowed.";
+    }
+    if (outcome.kind === "gone") {
+      return settled
+        ? ["Review skip no longer open", branch || workLabel].filter(Boolean).join(" · ")
+        : "This request is no longer open. It may already be answered, expired, or withdrawn.";
+    }
+    return "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this.";
+  }, [outcome, settled, laneLabel, teamLabel, branch, workLabel]);
+
+  const liveAnnouncement = useMemo(() => {
+    if (!outcome) return "";
+    if (outcome.kind === "done") return formatSettledDoneLine(outcome.result, laneLabel || teamLabel);
+    if (outcome.kind === "gone") return "This request is no longer open. It may already be answered, expired, or withdrawn.";
+    return "This ran, but the result was not saved. Ask the Overlord to check it before you dismiss this.";
+  }, [outcome, laneLabel, teamLabel]);
 
   if (!canDecide) return null;
 
   const reservedStyle = reservedHeight !== null ? { minHeight: `${reservedHeight}px` } : undefined;
-  const expiresAtMs = parseCardExpiryMs(item);
-  const alreadyExpired = !outcome && expiresAtMs !== null && expiresAtMs <= Date.now();
+  const liveRegion = (
+    <div
+      className="tl-waiver-live"
+      data-testid="tl-waiver-live"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+    >
+      {liveAnnouncement}
+    </div>
+  );
 
-  if (outcome && settled && outcome.kind !== "audit") {
-    const line = outcome.kind === "done"
-      ? formatSettledDoneLine(outcome.result, laneLabel || teamLabel)
-      : outcome.kind === "gone"
-      ? ["Review skip no longer open", branch || workLabel].filter(Boolean).join(" · ")
-      : ["Review skip request ended", branch || workLabel].filter(Boolean).join(" · ");
+  // Never mount interactive OwnerActionCard once an outcome (done, gone, or audit) is recorded —
+  // including after remounts caused by backstage folding, chat collapse, or history shifts.
+  if (outcome) {
+    const isSettled = settled && outcome.kind !== "audit";
+    const className = isSettled
+      ? "tl-waiver-card tl-waiver-card-settled"
+      : outcome.kind === "done"
+        ? "tl-waiver-card tl-waiver-card-settled"
+        : "tl-waiver-card";
     return (
-      <div className="tl-waiver-slot" style={reservedStyle}>
+      <div className="tl-waiver-slot" ref={slotRef} style={reservedStyle}>
+        {liveRegion}
         <section
           ref={sectionRef}
-          className="tl-waiver-card tl-waiver-card-settled"
+          className={className}
           data-testid="tl-waiver-card"
-          data-waiver-state="settled"
+          data-waiver-state={isSettled ? "settled" : outcome.kind}
           data-waiver-outcome={outcome.kind}
           aria-label="Review skip result"
         >
-          <p className="tl-waiver-card-status" role="status">{line}</p>
+          {!isSettled && outcome.kind !== "done" && (
+            <div className="tl-waiver-card-head">
+              <strong className="tl-waiver-card-title">
+                {outcome.kind === "audit" ? "Review skip ran — result not saved" : "Review skip no longer open"}
+              </strong>
+              {workLabel && <span className="tl-waiver-card-meta">{workLabel}</span>}
+            </div>
+          )}
+          <p
+            ref={resultFocusRef}
+            tabIndex={-1}
+            className={outcome.kind === "done" ? "tl-waiver-card-status" : "boring-owner-alert tl-waiver-result-alert"}
+            role={outcome.kind === "done" ? undefined : "alert"}
+          >
+            {outcomeLine}
+          </p>
+          {outcome.kind === "audit" && (
+            <div className="boring-decision-choices">
+              <button
+                type="button"
+                className="tl-waiver-open-decide"
+                data-testid="tl-waiver-open-decide"
+                onClick={() => openInDecide(item.id, item.squad)}
+              >
+                Open in Decide
+              </button>
+            </div>
+          )}
         </section>
       </div>
     );
   }
 
-  if ((decideOwns && !outcome && !alreadyExpired)) {
+  if (decideOwns) {
     return (
-      <div className="tl-waiver-slot">
+      <div className="tl-waiver-slot" ref={slotRef}>
+        {liveRegion}
         <section
           ref={sectionRef}
           className="tl-waiver-card tl-waiver-card-linked"
@@ -237,12 +412,12 @@ export function ChatReviewWaiverCard({
   }
 
   return (
-    <div className="tl-waiver-slot" style={reservedStyle}>
+    <div className="tl-waiver-slot" ref={slotRef} style={reservedStyle}>
+      {liveRegion}
       <section
         ref={sectionRef}
         className="tl-waiver-card"
         data-testid="tl-waiver-card"
-        data-waiver-state={outcome?.kind ?? (alreadyExpired ? "expired" : undefined)}
         aria-label="Review skip request"
         onPointerDownCapture={(ev) => {
           const btn = (ev.target as HTMLElement | null)?.closest?.("button");
@@ -280,9 +455,6 @@ export function ChatReviewWaiverCard({
           }}
           onWaiverGone={() => {
             recordOutcome({ kind: "gone" });
-          }}
-          onWaiverExpired={() => {
-            recordOutcome({ kind: "expired" });
           }}
         />
       </section>

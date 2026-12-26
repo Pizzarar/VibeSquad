@@ -55,7 +55,7 @@ import { LooksDoneCard } from "./PinDone";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./ChatProposalApplyCard";
 import { refreshDecisions, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
-import { ChatReviewWaiverCard, extractWaiverCardIds, indexOpenWaiverDecisions, type RetainedWaiverOutcome } from "./ChatReviewWaiverCard";
+import { ChatReviewWaiverCard, ChatReviewWaiverReadOnly, extractWaiverCardIds, indexOpenWaiverDecisions, type RetainedWaiverOutcome } from "./ChatReviewWaiverCard";
 import { ProposalName } from "./ProposalName";
 import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
 import { chatAskDismissKey, decisionCardId, parseDecision, scopedChatAskId } from "./decisionLogic";
@@ -3353,10 +3353,15 @@ export function Timeline({
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
   const canDecide = role === "owner" && !readOnly;
-  const [retainedWaivers, setRetainedWaivers] = useState<ReadonlyMap<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>>(() => new Map());
-  useEffect(() => {
-    setRetainedWaivers((prev) => (prev.size === 0 ? prev : new Map()));
-  }, [scopeKey]);
+  const isReadOnlyViewer = (role === "owner" && readOnly) || role === "read-only";
+  const [retainedWaiversState, setRetainedWaiversState] = useState<{
+    scope: string;
+    map: ReadonlyMap<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>;
+  }>(() => ({ scope: scopeKey, map: new Map() }));
+  const retainedWaivers = useMemo(
+    () => (retainedWaiversState.scope === scopeKey ? retainedWaiversState.map : new Map<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>()),
+    [retainedWaiversState, scopeKey],
+  );
   const hasCandidateWaiverId = useMemo(() => shown.some((row) => {
     if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") return false;
     return row.entry.item.text.includes("ny-") && extractWaiverCardIds(row.entry.item.text).length > 0;
@@ -3390,7 +3395,24 @@ export function Timeline({
     }
     return out;
   }, [canDecide, openDecisions, retainedWaivers, proposalTeam, shown, backstage, expandedBackstage]);
-  const hasWaiverCard = waiverByEntry.size > 0;
+  const readOnlyWaiverEntries = useMemo(() => {
+    const out = new Set<Entry>();
+    if (!isReadOnlyViewer) return out;
+    const claimed = new Set<string>();
+    for (const row of shown) {
+      if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") continue;
+      const run = backstage?.get(row.entry);
+      if (run && !expandedBackstage.has(run.key)) continue;
+      const text = row.entry.item.text;
+      if (!text.includes("ny-")) continue;
+      const ids = extractWaiverCardIds(text).filter((id) => !claimed.has(id));
+      if (ids.length === 0) continue;
+      for (const id of ids) claimed.add(id);
+      out.add(row.entry);
+    }
+    return out;
+  }, [isReadOnlyViewer, shown, backstage, expandedBackstage]);
+  const hasWaiverCard = waiverByEntry.size > 0 || readOnlyWaiverEntries.size > 0;
   const [openChips, setOpenChips] = useState<ReadonlyMap<string, string>>(() => new Map());
   const setChip = (message: string, id?: string) => setOpenChips(previous => {
     const next = new Map(previous);
@@ -3839,15 +3861,21 @@ export function Timeline({
             item={item}
             phoneChat={phoneChat}
             outcome={retainedWaivers.get(item.id)?.outcome}
+            onRevealResult={() => {
+              pinned.current = false;
+              setIsPinned((p) => (p ? false : p));
+            }}
             onOutcome={(outcome) => {
-              setRetainedWaivers((prev) => {
-                const next = new Map(prev);
+              setRetainedWaiversState((prev) => {
+                const baseMap = prev.scope === scopeKey ? prev.map : new Map<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>();
+                const next = new Map(baseMap);
                 next.set(item.id, { item, outcome });
-                return next;
+                return { scope: scopeKey, map: next };
               });
             }}
           />
         ))}
+        {e.kind === "entry" && readOnlyWaiverEntries.has(e.entry) && <ChatReviewWaiverReadOnly />}
       </Fragment>
     ));
     let promptInfo: (BackstagePromptInfo & { showSender: boolean }) | null = null;
