@@ -44,8 +44,12 @@ async function serveDist() {
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   return {
+    server,
     baseUrl: `http://127.0.0.1:${server.address().port}`,
-    close: () => new Promise((r) => server.close(() => r())),
+    close: () => new Promise((r) => {
+      server.closeAllConnections?.();
+      server.close(() => r());
+    }),
   };
 }
 
@@ -106,16 +110,20 @@ function makeFixtures(mode) {
     costsPending: true,
     providers: [
       {
-        provider: "claude",
+        id: "claude",
         label: "Claude",
         status: "ok",
-        limits: [{ window: "5h", leftPct: 64, resetAt: new Date(now + 2 * 3600_000).toISOString() }],
+        spendTodayUsd: 0,
+        spend7dUsd: 0,
+        limits: [{ provider: "claude", window: "5h", usedPct: 36, resetsAt: new Date(now + 2 * 3600_000).toISOString() }],
       },
       {
-        provider: "gemini",
+        id: "gemini",
         label: "Gemini",
         status: "ok",
-        limits: [{ window: "daily", leftPct: 78, resetAt: new Date(now + 5 * 3600_000).toISOString() }],
+        spendTodayUsd: 0,
+        spend7dUsd: 0,
+        limits: [{ provider: "gemini", window: "daily", usedPct: 22, resetsAt: new Date(now + 5 * 3600_000).toISOString() }],
       },
     ],
   };
@@ -149,9 +157,9 @@ function makeFixtures(mode) {
           publish: { state: "published", finishedAt: min(15 + i * 12) },
         })),
         promises: [
-          { proposalId: "prop-horn", project: P, title: "Fog Horn", state: "awaiting-start", workIds: [] },
-          { proposalId: "prop-winch", project: P, title: "Anchor Winch", state: "awaiting-start", workIds: [] },
-          { proposalId: "prop-drydock", project: P, title: "Dry Dock", state: "awaiting-start", workIds: [] },
+          { proposalId: "prop-horn", project: P, lane: "dock", title: "Fog Horn", state: "awaiting-start", workIds: [] },
+          { proposalId: "prop-winch", project: P, lane: "dock", title: "Anchor Winch", state: "awaiting-start", workIds: [] },
+          { proposalId: "prop-drydock", project: P, lane: "dock", title: "Dry Dock", state: "awaiting-start", workIds: [] },
         ],
         laneNext: {
           [`${P}/dock`]: [
@@ -232,6 +240,7 @@ function makeFixtures(mode) {
       title: "Worker",
       status: "idle",
       cwd: `/home/u/.vibesquad/worktrees/${P}/u-toll`,
+      pendingPermissions: [{ id: "perm-1", toolName: "bash", title: "Pick harbor toll rule: flat fee or tonnage band" }],
       requiresAttention: true,
       attentionReason: "permission",
       lastActivityAt: min(14),
@@ -306,7 +315,7 @@ function makeFixtures(mode) {
         })),
       ],
       promises: [
-        { proposalId: "prop-horn", project: P, title: "Fog Horn", state: "awaiting-start", workIds: [] },
+        { proposalId: "prop-horn", project: P, lane: "dock", title: "Fog Horn", state: "awaiting-start", workIds: [] },
       ],
       laneNext: {
         [`${P}/dock`]: [
@@ -393,24 +402,28 @@ function routeListOnly(routes) {
   return routes.filter(Array.isArray);
 }
 
-test("Floor view: switch, persist across reload, switch back, default unchanged, no page scroll, screenshots", { skip }, async () => {
-  fs.mkdirSync(SHOTS_DIR, { recursive: true });
-  const srv = await serveDist();
-  const url = `${srv.baseUrl}/?project=${P}&station=timeline`;
+test("Floor view: switch, persist across reload, switch back, default unchanged, no page scroll, screenshots", { skip }, async (t) => {
+  if (SHOTS_DIR) fs.mkdirSync(SHOTS_DIR, { recursive: true });
 
-  await withBrowserSession({ pw, exe }, async (openPage) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     // 1. Default unchanged (map when promises exist), switch to Floor, reload remembers, switch back
     {
       const fx = makeFixtures("normal");
       const routes = routeListOnly(makeRoutes(fx));
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
-        initScript: makeInitScript(fx.agents, `localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});`),
+        initScript: makeInitScript(
+          fx.agents,
+          `if (!sessionStorage.getItem("__floor_init")) { sessionStorage.setItem("__floor_init", "1"); localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)}); }`,
+        ),
         routeHandlers: routes,
         url,
       });
 
       // Default stays Map
+      page.on("pageerror", (err) => console.error("[floor-browser pageerror]", err.stack || err.message));
+      page.on("console", (msg) => { if (msg.type() === "error") console.error("[floor-browser console.error]", msg.text()); });
       await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
       assert.equal(await page.getByTestId("floor-view").count(), 0);
 
@@ -536,6 +549,4 @@ test("Floor view: switch, persist across reload, switch back, default unchanged,
       await context.close();
     }
   });
-
-  await srv.close();
 });

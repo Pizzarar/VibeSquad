@@ -165,10 +165,17 @@ export function FloorView({
     [timing, groupsExtra, status, projectId, views, promises, now, disconnected, lastSyncedMs],
   );
 
-  // Brief highlight on real state change ONLY — never on first load.
+  // Brief highlight on real state change ONLY — never on first load or project switch.
   const prevSigsRef = useRef<Record<string, string> | null>(null);
+  const prevProjectRef = useRef<string>(projectId);
   const [changedKeys, setChangedKeys] = useState<ReadonlySet<string>>(() => new Set());
   useEffect(() => {
+    if (prevProjectRef.current !== projectId) {
+      prevProjectRef.current = projectId;
+      prevSigsRef.current = model.stateSignatures;
+      setChangedKeys(new Set());
+      return;
+    }
     const prev = prevSigsRef.current;
     prevSigsRef.current = model.stateSignatures;
     if (!prev) return;
@@ -177,13 +184,12 @@ export function FloorView({
     setChangedKeys(new Set(diff));
     const timer = window.setTimeout(() => setChangedKeys(new Set()), 900);
     return () => window.clearTimeout(timer);
-  }, [model.stateSignatures]);
+  }, [projectId, model.stateSignatures]);
 
   // Clear selection when project changes.
   useEffect(() => {
     setSelectedKey(null);
     setFeedOpen(false);
-    prevSigsRef.current = null;
   }, [projectId]);
 
   // Escape closes Inspector or Feed drawer.
@@ -367,8 +373,14 @@ export function FloorView({
         {/* Empty state when project has zero tracked items */}
         {model.isEmpty && (
           <div className="floor-empty-box" data-testid="floor-empty">
-            <span className="floor-empty-title">Nothing on the floor yet</span>
-            <span>No active, blocked, queued, or finished features are recorded for this project.</span>
+            <span className="floor-empty-title">
+              {model.disconnected ? "Waiting for the feed" : "Nothing on the floor yet"}
+            </span>
+            <span>
+              {model.disconnected
+                ? "No cached project state is loaded yet. Floor will fill in once the feed reconnects."
+                : "No active, blocked, queued, or finished features are recorded for this project."}
+            </span>
           </div>
         )}
 
@@ -787,7 +799,7 @@ export function FloorView({
               <span className="floor-insp-lbl">Status</span>
               <span>{inspector.badge}</span>
               {inspector.workerLabel && <span>{inspector.workerLabel}</span>}
-              {inspector.stepText && <span>{inspector.stepText}</span>}
+              {inspector.stepText && inspector.stepText !== inspector.reason && <span>{inspector.stepText}</span>}
               {inspector.elapsedText && <span>{`Elapsed: ${inspector.elapsedText}`}</span>}
             </div>
 
@@ -907,24 +919,32 @@ export function FloorView({
           </div>
           <div className="floor-feed-list">
             {model.feed.length > 0 ? (
-              model.feed.map(entry => (
-                <button
-                  type="button"
-                  key={entry.key}
-                  className="floor-feed-row"
-                  onClick={() => {
-                    if (entry.targetKey && model.inspectors[entry.targetKey]) {
-                      openInspector(entry.targetKey);
-                    }
-                  }}
-                >
-                  <span className="floor-feed-top">
-                    <span>{entry.title}</span>
-                    {entry.timeLabel && <span className="floor-feed-time">{entry.timeLabel}</span>}
-                  </span>
-                  {entry.detail && <span className="floor-feed-detail">{entry.detail}</span>}
-                </button>
-              ))
+              model.feed.map(entry => {
+                const canOpen = Boolean(entry.targetKey && model.inspectors[entry.targetKey]);
+                const inner = (
+                  <>
+                    <span className="floor-feed-top">
+                      <span>{entry.title}</span>
+                      {entry.timeLabel && <span className="floor-feed-time">{entry.timeLabel}</span>}
+                    </span>
+                    {entry.detail && <span className="floor-feed-detail">{entry.detail}</span>}
+                  </>
+                );
+                return canOpen ? (
+                  <button
+                    type="button"
+                    key={entry.key}
+                    className="floor-feed-row"
+                    onClick={() => openInspector(entry.targetKey!)}
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <div key={entry.key} className="floor-feed-row is-static">
+                    {inner}
+                  </div>
+                );
+              })
             ) : (
               <div className="floor-empty-box">
                 <span>No activity recorded yet.</span>

@@ -424,14 +424,20 @@ function tileToneOf(
   return "planned";
 }
 
-function tileStatusText(tone: FloorTileTone, group: Pick<FeatureGroup, "pieces" | "live">, reworkCount: number | null): string {
+function tileStatusText(
+  tone: FloorTileTone,
+  group: Pick<FeatureGroup, "pieces" | "live">,
+  reworkCount: number | null,
+  flags: { hasErrored?: boolean; hasStalled?: boolean } = {},
+): string {
   const total = group.pieces.length;
   const built = group.pieces.filter(p => p.state === "built" || p.state === "live").length;
   if (tone === "live") return reworkCount ? `r${reworkCount} pass` : "Live";
   if (tone === "needs") return "Needs you";
   if (tone === "blocked") {
-    const failed = group.pieces.some(p => p.state === "neverStarted");
-    return failed ? "Blocked" : "Stalled";
+    if (flags.hasErrored) return "Failed";
+    if (flags.hasStalled) return "Stalled";
+    return "Blocked";
   }
   if (tone === "checking") return total >= 2 ? `Checking · ${built}/${total}` : "Checking";
   if (tone === "rework") return reworkCount ? `Rework r${reworkCount}` : "Rework";
@@ -490,6 +496,10 @@ function pickFeatureKeyForGroup(g: FeatureGroup): string | null {
 
 export function buildFloorModel(input: FloorModelInput): FloorModel {
   const { timing, status, projectId, views, now, disconnected, lastSyncedMs } = input;
+  // Freeze elapsed/age cues at the last known sync time while disconnected; lastSyncedLabel still uses real `now`.
+  const activityNow = disconnected && lastSyncedMs !== null && Number.isFinite(lastSyncedMs)
+    ? lastSyncedMs
+    : now;
   const promises = input.promises ?? [];
   const projectLow = low(projectId);
   const view = views.find(v => low(v.team.id) === projectLow);
@@ -611,8 +621,13 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const reworkCount = reworkCountForWorks(workIds, worksById);
     const hasApproved = rowKeys.some(rk => approvedRowKeys.has(rk))
       || (g.groupedBy === "promise" && approvedPromiseIds.has(normPromiseKey(g.key)));
+    const hasErrored = rowKeys.some(rk => {
+      const r = rowByKey.get(rk);
+      return !!r && (r.state === "errored" || r.stopped);
+    });
+    const hasStalled = !disconnected && rowKeys.some(rk => typeof timing.rows[rk]?.frozenMs === "number");
     const tone = tileToneOf(g, reworkCount, hasApproved);
-    const statusText = tileStatusText(tone, g, reworkCount);
+    const statusText = tileStatusText(tone, g, reworkCount, { hasErrored, hasStalled });
     const total = g.pieces.length;
     const builtCount = g.builtCount;
     const stepRatio = total >= 2 && !g.live ? `Step ${Math.min(total, builtCount + 1)}/${total}` : null;
@@ -642,7 +657,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const workerLabel = primaryAgent ? workerLabelForAgent(primaryAgent, firstTiming?.providers ?? []) : null;
     const lastLine = firstRow ? lastMeaningfulLineForRow(firstRow, agentsById, worksById) : null;
     const elapsedText = firstTiming?.startedAt && (tone === "building" || tone === "checking" || tone === "rework")
-      ? formatDurationShort(Math.max(0, now - firstTiming.startedAt))
+      ? formatDurationShort(Math.max(0, activityNow - firstTiming.startedAt))
       : null;
 
     const waitsOn = (firstTiming?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
@@ -716,7 +731,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       const reason = isHumanText(firstAction?.text)
         ?? isHumanText(row.ask?.text)
         ?? (plainOwnerReason(row.reason, row.reasonCode, { askOpen: true }) || null);
-      const ageMs = rt?.lastSignAt ? Math.max(0, now - rt.lastSignAt) : null;
+      const ageMs = rt?.lastSignAt ? Math.max(0, activityNow - rt.lastSignAt) : null;
       const key = `ub:${row.key}`;
       if (!seenUnblockKeys.has(key)) {
         seenUnblockKeys.add(key);
@@ -773,7 +788,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       const ageMs = isStalled
         ? rt!.frozenMs!
         : rt?.lastSignAt
-          ? Math.max(0, now - rt.lastSignAt)
+          ? Math.max(0, activityNow - rt.lastSignAt)
           : null;
       const key = `ub:${row.key}`;
       if (!seenUnblockKeys.has(key)) {
@@ -802,7 +817,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           tone: "blocked",
           workerLabel: workerLabelForAgent(agentsById.get(row.agentIds[0] ?? ""), rt?.providers ?? []),
           stepText: clean(row.tool?.name) || null,
-          elapsedText: rt?.startedAt ? formatDurationShort(Math.max(0, now - rt.startedAt)) : null,
+          elapsedText: rt?.startedAt ? formatDurationShort(Math.max(0, activityNow - rt.startedAt)) : null,
           lastLine: lastMeaningfulLineForRow(row, agentsById, worksById),
           reason,
           detail: null,
@@ -905,7 +920,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       .sort((a, b) => Number(b.agent.status === "running") - Number(a.agent.status === "running"))[0];
     const workerLabel = workerLabelForAgent(primaryAgent, rt?.providers ?? []);
     const startedAt = typeof rt?.startedAt === "number" && Number.isFinite(rt.startedAt) ? rt.startedAt : null;
-    const elapsedText = startedAt !== null ? formatDurationShort(Math.max(0, now - startedAt)) : null;
+    const elapsedText = startedAt !== null ? formatDurationShort(Math.max(0, activityNow - startedAt)) : null;
     const stepText = stepTextForRow(row, chunks);
     const lastLine = lastMeaningfulLineForRow(row, agentsById, worksById);
     const key = `mv:${row.key}`;
@@ -1047,9 +1062,9 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     } else if (depNames.length > 0) {
       waitKind = "after";
       waitLabel = `after ${depNames[0]}`;
-    } else if (rawState === "queued" || rawState === "todo" || rawState === "planned") {
+    } else if (rawState === "queued") {
       waitKind = "slot";
-      waitLabel = "needs a free slot";
+      waitLabel = "queued";
     }
 
     const key = `nx:${c.key}`;
@@ -1232,7 +1247,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     tickerTone = "system";
   }
 
-  // Counts come directly from groupFeatures + floor tiles so Floor and Timeline agree.
+  // Counts reflect the rendered project map & queued items without double-counting blocked/unblock rows.
+  const unblockRowKeys = new Set(unblock.map(u => u.rowKey).filter((k): k is string => !!k));
   const counts: FloorCounts = {
     total: mapTiles.length,
     live: mapTiles.filter(t => t.isLive).length,
@@ -1240,7 +1256,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     blocked: grouped.counts.frozen,
     needs: grouped.counts.waiting,
     builtNotLive: grouped.counts.builtNotLive,
-    next: nextUp.length + approved.length,
+    next: nextUp.filter(n => !unblockRowKeys.has(n.rowKey)).length + approved.length,
     unmapped: unmappedGroup ? unmappedGroup.pieces.length : 0,
   };
 

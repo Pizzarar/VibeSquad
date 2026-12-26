@@ -208,7 +208,7 @@ test("blocked day separates needs-you, failed, and stalled; rework shows r2 when
           makeMember(stalledAgent),
           makeMember(reworkAgent),
           makeMember(erroredAgent, { attention: { tone: "error", reason: "Counterweight solver exited non-zero" } }),
-          makeMember(askAgent, { attention: { tone: "finished", reason: "permission" } }),
+          makeMember(askAgent, { attention: { tone: "permission", reason: "permission" } }),
         ],
       },
     ]),
@@ -217,6 +217,9 @@ test("blocked day separates needs-you, failed, and stalled; rework shows r2 when
   assert.ok(m.unblock.some((u) => u.tag === "NEEDS YOU"));
   assert.ok(m.unblock.some((u) => u.tag === "FAILED"));
   assert.ok(m.unblock.some((u) => u.tag === "STALLED"));
+  const failedTile = m.mapTiles.find((t) => t.title === "Crane Swing");
+  assert.ok(failedTile, "failed tile present");
+  assert.equal(failedTile.statusText, "Failed");
 
   const rw = m.moving.find((c) => c.title.includes("Porch plank"));
   assert.ok(rw, "rework card present");
@@ -260,14 +263,16 @@ test("disconnected freezes cues and suppresses new stall markings", () => {
   const m = build({ status, views, disconnected: true, lastSyncedMs: NOW - 120_000 });
   assert.equal(m.disconnected, true);
   assert.equal(m.cuesFrozen, true);
-  assert.equal(m.lastSyncedLabel, "Last synced 2m ago");
+  assert.equal(m.lastSyncedLabel, "Last synced 2 min ago");
   assert.match(m.tickerText, /disconnected/i);
   assert.equal(m.unblock.some((u) => u.tag === "STALLED"), false);
   const mv = m.moving.find((c) => c.title.includes("Quiet worker"));
   assert.ok(mv);
   assert.equal(mv.stalled, false);
   assert.notEqual(mv.pillLabel, "STALLED");
-  assert.equal(formatSyncAge(NOW - 120_000, NOW, true), "Last synced 2m ago");
+  // Elapsed freezes at lastSyncedMs (20 min ago -> 2 min ago = 18 min), while lastSyncedLabel ticks live.
+  assert.equal(mv.elapsedText, "18 min");
+  assert.equal(formatSyncAge(NOW - 120_000, NOW, true), "Last synced 2 min ago");
   assert.equal(formatSyncAge(NOW - 2_000, NOW, false), "Synced just now");
 });
 

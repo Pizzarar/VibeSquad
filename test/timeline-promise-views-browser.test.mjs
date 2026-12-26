@@ -1536,7 +1536,7 @@ test("Map drawer Tab trap ignores chat, top bar, rail, and wide layout while blo
       assert.equal(afterComposerShiftTab.isTextarea, false, "Shift+Tab from chat composer did not move focus");
 
       // Covered map content behind backdrop is not reachable by Tab from either side.
-      await page.getByTestId("pv-switch-timeline").focus();
+      await page.getByTestId("pv-switch-floor").focus();
       await page.keyboard.press("Tab");
       const fromBeforeMap = await page.evaluate(() => {
         const sc = document.querySelector(".pv-map-scroll");
