@@ -2182,7 +2182,7 @@ test("idea-2880: a non-Claude lead with no compact path (no-compact skip) still 
   }
 });
 
-test("idea-3051: lead turn-rotation threshold default (80), VS_LEAD_TURN_HANDOFF env override, and disable via 0", (t) => {
+test("idea-3051 / idea-3850: lead turn-rotation threshold defaults to 0 (off), with top-level, Squad-level, and VS_LEAD_TURN_HANDOFF overrides", (t) => {
   const env = makeTempEnv();
   const prev = process.env.VS_LEAD_TURN_HANDOFF;
   t.after(() => {
@@ -2191,8 +2191,29 @@ test("idea-3051: lead turn-rotation threshold default (80), VS_LEAD_TURN_HANDOFF
     env.cleanup();
   });
   delete process.env.VS_LEAD_TURN_HANDOFF;
-  assert.equal(LEAD_TURN_HANDOFF_DEFAULT, 80);
+  assert.equal(LEAD_TURN_HANDOFF_DEFAULT, 0);
+  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 0);
+
+  // Top-level leadTurnHandoff turns it on for Squads without a team override.
+  const teamsFile = join(env.dir, "teams.json");
+  const baseCfg = JSON.parse(readFileSync(teamsFile, "utf8"));
+  writeFileSync(teamsFile, JSON.stringify({ ...baseCfg, leadTurnHandoff: 80 }), "utf8");
   assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 80);
+
+  // Squad-level leadTurnHandoff overrides top-level (both positive and 0 = off).
+  writeFileSync(teamsFile, JSON.stringify({
+    ...baseCfg,
+    leadTurnHandoff: 80,
+    teams: baseCfg.teams.map((tm) => tm.id === "vibesquad" ? { ...tm, leadTurnHandoff: 60 } : tm),
+  }), "utf8");
+  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 60);
+
+  writeFileSync(teamsFile, JSON.stringify({
+    ...baseCfg,
+    leadTurnHandoff: 80,
+    teams: baseCfg.teams.map((tm) => tm.id === "vibesquad" ? { ...tm, leadTurnHandoff: 0 } : tm),
+  }), "utf8");
+  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 0);
 
   process.env.VS_LEAD_TURN_HANDOFF = "45";
   assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 45);
@@ -2205,12 +2226,36 @@ test("idea-3051: lead turn-rotation threshold default (80), VS_LEAD_TURN_HANDOFF
   assert.equal(leadTurns({ turns: 12 }, 90), 90);
 });
 
-test("idea-3051: classic lead at 79 turns does not rotate; at >= 80 turns prompts for packet, rotates once idle, and never double-triggers", async (t) => {
+test("idea-3850: classic lead at 80+ turns does NOT rotate when leadTurnHandoff is unset (default 0)", async (t) => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   const prevTurns = process.env.VS_LEAD_TURN_HANDOFF;
   process.env.VIBESQUAD_HOME = env.vsHome;
   delete process.env.VS_LEAD_TURN_HANDOFF;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevTurns === undefined) delete process.env.VS_LEAD_TURN_HANDOFF; else process.env.VS_LEAD_TURN_HANDOFF = prevTurns;
+    env.cleanup();
+  });
+
+  const h = compactFirstCoordinator(env, async () => ({ outcome: "ok", after: 40_000 }));
+  const lead = h.addLead("lead-turn-default-off", {}, "claude");
+  lead.status = "idle";
+  lead.turns = 200;
+
+  const r = await h.coordinator.evaluateLead(lead, { usedTokens: 45_000 });
+  assert.equal(r.stage, "none");
+  assert.equal(r.triggered, false);
+  assert.equal(h.messages.length, 0);
+  assert.equal(h.created.length, 0);
+});
+
+test("idea-3051: classic lead with explicit leadTurnHandoff=80 does not rotate at 79; at >= 80 prompts for packet, rotates once idle, and never double-triggers", async (t) => {
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevTurns = process.env.VS_LEAD_TURN_HANDOFF;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  process.env.VS_LEAD_TURN_HANDOFF = "80";
   t.after(() => {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
     if (prevTurns === undefined) delete process.env.VS_LEAD_TURN_HANDOFF; else process.env.VS_LEAD_TURN_HANDOFF = prevTurns;

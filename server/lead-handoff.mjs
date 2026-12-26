@@ -66,7 +66,7 @@ const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirn
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT } from "./lead-thresholds.mjs";
 // idea-2880: one source for the lead thresholds (server/lead-thresholds.mjs; flag 150k = the installed registry).
 export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT };
-// idea-3051: stamp of a lead rotated at the turn-count threshold (default 80, env VS_LEAD_TURN_HANDOFF).
+// idea-3051 / idea-3850: stamp of a lead rotated at the turn-count threshold (default 0 = off, env VS_LEAD_TURN_HANDOFF).
 export const TURN_ROTATION_LABEL = "handoff-turn-rotation";
 // idea-3849: healthy leads (all lanes, not just pilot lanes) compact indefinitely in place with no life cap.
 // Crossing hysteresis, one-attempt-per-crossing, 300k hard cap, failed/still-over compaction, dead leads and capped providers still hand off.
@@ -4015,7 +4015,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    // idea-3051: >= turnHandoff (default 80) completed turns -> clean lead rotation alongside token triggers.
+    // idea-3051 / idea-3850: >= turnHandoff (default 0 = off; opt-in via leadTurnHandoff / VS_LEAD_TURN_HANDOFF) completed turns -> clean lead rotation alongside token triggers.
     // Respects in-flight / already-handed-off guards and never interrupts a running turn.
     // One Chat M3: turnRotationDue is always false for one-chat leads (never swapped for length).
     if (!pilotLane && turnRotationDue) {
