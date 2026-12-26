@@ -15,6 +15,7 @@ import {
   createLocalScratch,
   createRemoteScratch,
   judgeRemoteScratch,
+  SCRATCH_REGISTRY_DIR,
   sweepRemoteScratchPhase,
   sweepScratch,
 } from "../server/managed-scratch.mjs";
@@ -519,5 +520,220 @@ test("Case (a) cleanup still works once creator is archived and no live agent ho
   const row = res.results.find((r) => r.unit === "u-dead-creator");
   assert.equal(row?.action, "removed");
   assert.equal(existsSync(sc.path), false);
+});
+
+test("Case (a) autosweep scratch refresh passes requireComplete: true so a partial roster fails closed", async (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const deadId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const sc = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-auto-partial", agentId: deadId });
+  // Initial listAgents snapshot sees only the archived creator (so scratch would be removed unless refresh fails closed).
+  const initialAgents = listRunnerAgentsSync({ requireComplete: true });
+  // A corrupt runner log now exists on disk: without requireComplete: true, listRunnerAgentsSync would skip it and
+  // return a partial roster (missing any live agent in that log), letting the sweep delete the scratch dir.
+  const corrupt = join(process.env.VIBESQUAD_HOME, "runner", "agents", "rn-solid1-partial.jsonl");
+  writeFileSync(corrupt, "not-valid-json\n");
+  t.after(() => rmSync(corrupt, { force: true }));
+
+  const seenOpts = [];
+  const sweep = createWorktreeAutoSweep({
+    root: sanct,
+    scratchRoot: scratch,
+    apply: true,
+    listAgents: async () => initialAgents,
+    readRoster: (opts) => {
+      seenOpts.push(opts);
+      return listRunnerAgentsSync(opts);
+    },
+    log: () => {},
+  });
+  const res = await sweep.tick({ forceScratch: true });
+  assert.ok(seenOpts.length > 0, "readRoster was called during scratch apply refresh");
+  assert.ok(
+    seenOpts.every((o) => o?.requireComplete === true),
+    `every readRoster call must pass requireComplete: true, saw: ${JSON.stringify(seenOpts)}`,
+  );
+  assert.equal(existsSync(sc.path), true, `partial roster must fail closed and keep scratch: ${JSON.stringify(res.scratch)}`);
+  const row = res.scratch?.find((r) => r.unit === "u-auto-partial");
+  assert.equal(row?.action, "kept");
+  assert.ok(
+    row?.reason === "live-cwd-unknown" || row?.reason === "live-creator-unknown",
+    `expected fail-closed unknown reason, got: ${JSON.stringify(row)}`,
+  );
+});
+
+test("Case (a) sweepOwnerProject apply protects a holder that comes alive between preview and removal", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const prevWt = process.env.VIBESQUAD_WORKTREES_DIR;
+  const prevSc = process.env.VIBESQUAD_SCRATCH_DIR;
+  process.env.VIBESQUAD_WORKTREES_DIR = sanct;
+  process.env.VIBESQUAD_SCRATCH_DIR = scratch;
+  t.after(() => {
+    if (prevWt === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
+    else process.env.VIBESQUAD_WORKTREES_DIR = prevWt;
+    if (prevSc === undefined) delete process.env.VIBESQUAD_SCRATCH_DIR;
+    else process.env.VIBESQUAD_SCRATCH_DIR = prevSc;
+  });
+
+  // Creator is archived at preview time; keep one unrelated live agent so rosterSnapshot is non-empty.
+  writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+  const holderId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const sc = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-owner-revive", agentId: holderId });
+
+  const plan = sweepOwnerProject({ project: "repo", approved: null, readRoster: (o) => listRunnerAgentsSync(o) });
+  const target = plan.targets.find((x) => x.path === sc.path);
+  assert.ok(target, `preview should target scratch with archived creator: ${JSON.stringify(plan)}`);
+
+  // Holder comes back to life (unarchived / running) between preview and apply.
+  const staleAgents = listRunnerAgentsSync({ requireComplete: true });
+  writeRunnerAgent(t, { id: holderId, cwd: elsewhere, status: "running" });
+
+  // 1. Apply with fresh roster -> kept by sweepScratch as live-creator.
+  const applyFresh = sweepOwnerProject({
+    project: "repo",
+    approved: [target],
+    readRoster: (o) => listRunnerAgentsSync(o),
+  });
+  assert.deepEqual(applyFresh.outcomes, [{ path: sc.path, action: "kept", reason: "live-creator" }]);
+  assert.equal(existsSync(sc.path), true, "scratch dir must survive when holder revived before apply");
+
+  // 2. Apply with stale readRoster (simulating revival mid-apply, after rosterSnapshot) -> kept by guardRemoval's lockUnusedWorktree.
+  const applyRace = sweepOwnerProject({
+    project: "repo",
+    approved: [target],
+    readRoster: () => staleAgents,
+  });
+  assert.deepEqual(applyRace.outcomes, [{ path: sc.path, action: "kept", reason: "live-creator" }]);
+  assert.equal(existsSync(sc.path), true, "scratch dir must survive when holder revives mid-apply");
+});
+
+test("Case (a) folder is cleaned once all holders (createdBy + usedBy) are archived", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const c1 = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const u1 = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 4 * DAY_MS });
+  const u2 = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 3 * DAY_MS });
+  const sc = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-all-archived", agentId: c1 });
+  createLocalScratch({ root: scratch, project: "repo", unit: "u-all-archived", branch: "u-all-archived", repoRoot: repo, agentId: u1, now: NOW });
+  createLocalScratch({ root: scratch, project: "repo", unit: "u-all-archived", branch: "u-all-archived", repoRoot: repo, agentId: u2, now: NOW });
+
+  const agents = listRunnerAgentsSync({ requireComplete: true });
+  const res = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agents),
+    holdersOf: () => [],
+    now: NOW,
+  });
+  const row = res.results.find((r) => r.unit === "u-all-archived");
+  assert.equal(row?.action, "removed", `expected removal once all holders archived: ${JSON.stringify(row)}`);
+  assert.equal(existsSync(sc.path), false);
+});
+
+test("Case (a) legacy scratch records without usedBy still work (live, archived, and null createdBy)", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const liveId = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+  const deadId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+
+  const scLive = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-legacy-live", agentId: liveId });
+  const scDead = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-legacy-dead", agentId: deadId });
+  const scNull = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-legacy-null", agentId: null });
+
+  // Strip usedBy from each registry JSON to match pre-idea-2463 on-disk format.
+  for (const unit of ["u-legacy-live", "u-legacy-dead", "u-legacy-null"]) {
+    const recPath = join(scratch, SCRATCH_REGISTRY_DIR, "local", "repo", `${unit}.json`);
+    const rec = JSON.parse(readFileSync(recPath, "utf8"));
+    delete rec.usedBy;
+    writeFileSync(recPath, JSON.stringify(rec, null, 2) + "\n");
+  }
+
+  const agents = listRunnerAgentsSync({ requireComplete: true });
+  const res = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agents),
+    holdersOf: () => [],
+    now: NOW,
+  });
+  assert.deepEqual(
+    [res.results.find((r) => r.unit === "u-legacy-live")?.action, res.results.find((r) => r.unit === "u-legacy-live")?.reason],
+    ["kept", "live-creator"],
+  );
+  assert.equal(existsSync(scLive.path), true);
+
+  assert.equal(res.results.find((r) => r.unit === "u-legacy-dead")?.action, "removed");
+  assert.equal(existsSync(scDead.path), false);
+
+  assert.equal(res.results.find((r) => r.unit === "u-legacy-null")?.action, "removed");
+  assert.equal(existsSync(scNull.path), false);
+});
+
+test("Case (a) usedBy cap of 20 never drops a live holder", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const creatorId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const liveId = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+  const sc = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-usedby-cap", agentId: creatorId });
+
+  // First reuser is still live.
+  createLocalScratch({ root: scratch, project: "repo", unit: "u-usedby-cap", branch: "u-usedby-cap", repoRoot: repo, agentId: liveId, now: NOW });
+
+  // 25 subsequent archived agents reuse the same scratch dir, pushing usedBy past the cap of 20.
+  for (let i = 0; i < 25; i++) {
+    const deadId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 2 * DAY_MS });
+    createLocalScratch({ root: scratch, project: "repo", unit: "u-usedby-cap", branch: "u-usedby-cap", repoRoot: repo, agentId: deadId, now: NOW });
+  }
+
+  const recPath = join(scratch, SCRATCH_REGISTRY_DIR, "local", "repo", "u-usedby-cap.json");
+  const rec = JSON.parse(readFileSync(recPath, "utf8"));
+  assert.equal(rec.usedBy.length, 20, `usedBy should stay capped at 20 when <20 holders are live: ${rec.usedBy.length}`);
+  assert.ok(rec.usedBy.includes(liveId), `live holder ${liveId} was dropped from usedBy when cap hit 20`);
+
+  // Sweep must still protect the scratch dir for liveId.
+  const agents = listRunnerAgentsSync({ requireComplete: true });
+  const kept = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agents),
+    holdersOf: () => [],
+    now: NOW,
+  });
+  assert.deepEqual(
+    [kept.results.find((r) => r.unit === "u-usedby-cap")?.action, kept.results.find((r) => r.unit === "u-usedby-cap")?.reason],
+    ["kept", "live-creator"],
+  );
+  assert.equal(existsSync(sc.path), true);
+
+  // Once liveId is archived too, the folder is cleaned.
+  writeRunnerAgent(t, { id: liveId, cwd: elsewhere, status: "parked", archived: true, ageMs: 2 * DAY_MS });
+  const agentsAfter = listRunnerAgentsSync({ requireComplete: true });
+  const removed = sweepScratch({
+    root: scratch,
+    worktreeRoot: sanct,
+    apply: true,
+    liveCwds: liveAgentCwds(agentsAfter),
+    holdersOf: () => [],
+    now: NOW,
+  });
+  assert.equal(removed.results.find((r) => r.unit === "u-usedby-cap")?.action, "removed");
+  assert.equal(existsSync(sc.path), false);
+});
+
+test("Case (a) usedBy retains all live holders even when >20 live holders share a scratch dir", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const creatorId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-usedby-22live", agentId: creatorId });
+
+  const liveIds = [];
+  for (let i = 0; i < 22; i++) {
+    const id = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+    liveIds.push(id);
+    createLocalScratch({ root: scratch, project: "repo", unit: "u-usedby-22live", branch: "u-usedby-22live", repoRoot: repo, agentId: id, now: NOW });
+  }
+  const recPath = join(scratch, SCRATCH_REGISTRY_DIR, "local", "repo", "u-usedby-22live.json");
+  const rec = JSON.parse(readFileSync(recPath, "utf8"));
+  for (const id of liveIds) {
+    assert.ok(rec.usedBy.includes(id), `live holder ${id} must not be dropped from usedBy`);
+  }
 });
 

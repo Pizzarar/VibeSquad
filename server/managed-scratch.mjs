@@ -193,9 +193,10 @@ export function recordScratch(root, { host = LOCAL_HOST, project, unit, branch, 
   const changed = Boolean(prev?.branch && prev.branch !== b);
   if (changed && onBranchChange !== "update") throw new Error(`scratch ${p}/${u} on ${h} already records branch ${prev.branch} (asked ${b})`);
   const createdBy = prev?.createdBy ?? (agentId || null);
-  const prevUsedBy = Array.isArray(prev?.usedBy) ? prev.usedBy.filter((x) => typeof x === "string" && x.trim()) : [];
-  const extraUsedBy = typeof agentId === "string" && agentId.trim() && agentId.trim() !== createdBy ? [agentId.trim()] : [];
-  const usedBy = [...new Set([...prevUsedBy, ...extraUsedBy])].slice(-20);
+  const prevUsedBy = Array.isArray(prev?.usedBy) ? prev.usedBy.map((x) => (typeof x === "string" ? x.trim() : "")).filter(Boolean) : [];
+  const extraId = typeof agentId === "string" && agentId.trim() && agentId.trim() !== createdBy ? agentId.trim() : null;
+  const mergedUsedBy = extraId ? [...new Set(prevUsedBy.filter((x) => x !== extraId)), extraId] : [...new Set(prevUsedBy)];
+  const usedBy = trimUsedBy(mergedUsedBy, { now });
   const rec = {
     host: h,
     project: p,
@@ -1018,6 +1019,28 @@ function pruneGeneratedUnit(dir, apply) {
   }
   if (!pruned.size) return { action: "kept", reason: "no-prunable-files" };
   return { action: apply ? "pruned" : "would-prune", reason: null, files: pruned.size };
+}
+
+const SCRATCH_USED_BY_MAX = 20;
+
+/** Cap `usedBy` at `max` entries without dropping any live/revivable holder (idea-2463). Fails closed if the roster is unreadable. */
+function trimUsedBy(ids, { now = Date.now(), max = SCRATCH_USED_BY_MAX } = {}) {
+  if (ids.length <= max) return ids;
+  let live = null;
+  try {
+    const home = runnerHome();
+    if (!isForbiddenRealHome(home)) {
+      live = new Set(liveAgentIds(listRunnerAgentsSync({ requireComplete: true }), { now }));
+    }
+  } catch {
+    live = null;
+  }
+  if (!live) return ids;
+  const keepLive = ids.filter((id) => live.has(id));
+  if (keepLive.length >= max) return keepLive;
+  const dead = ids.filter((id) => !live.has(id));
+  const keepDead = new Set(dead.slice(-(max - keepLive.length)));
+  return ids.filter((id) => live.has(id) || keepDead.has(id));
 }
 
 /** Agent IDs recorded as creator or subsequent users of a scratch unit (idea-2463). */

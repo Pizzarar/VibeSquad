@@ -197,6 +197,7 @@ export const AUTOSWEEP_HEAVY = {
       }
       if (!scratchRoot || (!scratchFilters.length && !pendingScratch.length && !forceScratch)) return { results };
       const retry = new Set(pendingScratch);
+      const completeRoster = typeof readRoster === "function" ? () => readRoster({ requireComplete: true }) : null;
       let scratch;
       try {
         const s = sweepScratch({
@@ -207,8 +208,8 @@ export const AUTOSWEEP_HEAVY = {
           git,
           now,
           heartbeat: apply ? release.beat : null,
-          refreshLiveCwds: apply && refreshRoster ? (typeof readRoster === "function" ? throttledLiveCwds(readRoster) : () => null) : null,
-          refreshLiveAgentIds: apply && refreshRoster ? (typeof readRoster === "function" ? throttledLiveAgentIds(readRoster) : () => null) : null,
+          refreshLiveCwds: apply && refreshRoster ? (completeRoster ? throttledLiveCwds(completeRoster) : () => null) : null,
+          refreshLiveAgentIds: apply && refreshRoster ? (completeRoster ? throttledLiveAgentIds(completeRoster) : () => null) : null,
           // forceScratch (disk alarm): inspect every local record; the per-unit judge keeps all .vs-keep / live-cwd / dirty / unmerged guards.
           only: (rec) => forceScratch || (rec.lane === undefined && retry.has(scratchKey(rec))) || scratchFilters.some((f) => f(rec)),
           // TTL inventory walks the whole scratch root. Leave it to the manual sweep to keep merge lock holds scoped.
