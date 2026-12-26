@@ -832,7 +832,7 @@ test("phone top bar does not double-pay status-bar inset when limits strip is vi
     quotaAlerts: [{
       provider: "claude",
       window: "5h",
-      usedPct: 92,
+      usedPct: 100,
       resetsAt: new Date(Date.now() + 2 * 3600_000).toISOString(),
     }],
     tripwireAlerts: [],

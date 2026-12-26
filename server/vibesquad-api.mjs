@@ -121,7 +121,7 @@ import { readRawBody, refuseBody } from "./request-body.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
 import { handleChatGrantAsk } from "./chat-grant.mjs";
-import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
+import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, lanCertCoverage, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
 import {
   appendVsLogEntry,
   authorizeBuddyRestartRequest,
@@ -3848,9 +3848,22 @@ export function handleDesktopUpdateJson(req, res, rootDir = REPO_ROOT) {
     return res.end();
   }
   const { port, meshnetIp, lanIp } = netConfig();
+  const lanUsableIp = lanIp && lanCertCoverage(lanIp, meshnetIp).covered ? lanIp : null;
   const reqHost = String(req.headers.host || "").split(":")[0];
-  const ip = reqHost && (reqHost === lanIp || reqHost === meshnetIp) ? reqHost : lanIp || meshnetIp || "127.0.0.1";
+  const remoteHost = reqHost && (reqHost === lanUsableIp || reqHost === meshnetIp) ? reqHost : lanUsableIp || meshnetIp || null;
   const version = readDesktopVersion(rootDir);
+  if (!remoteHost && !(req?.socket && isLocal(req))) {
+    return sendJson(res, 200, {
+      version,
+      notes: "VibeSquad Desktop App (Tauri 2)",
+      pub_date: new Date().toISOString(),
+      available: false,
+      size: 0,
+      url: null,
+      platforms: {},
+    });
+  }
+  const ip = remoteHost || "127.0.0.1";
   const file = resolveDesktopInstallerPath(rootDir);
   const exists = existsSync(file);
   const stat = exists ? statSync(file) : null;

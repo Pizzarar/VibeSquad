@@ -287,11 +287,13 @@ test("P6 pair window: 390px readability check using built dist CSS and real Pair
       `import React from ${JSON.stringify(reactUrl)};\nexport function Ago({ iso }) { return React.createElement("span", null, iso); }\n`,
     );
     const src = readFileSync(resolve(repoRoot, "src", "PairDeviceModal.tsx"), "utf8");
+    const phonePairLogicUrl = pathToFileURL(resolve(repoRoot, "src", "phonePairLogic.ts")).href;
     const transpiled = transformSync("PairDeviceModal.tsx", src, { lang: "tsx", jsx: { runtime: "classic" } })
       .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
       .replace('"react"', JSON.stringify(reactUrl))
       .replace('"./TeamActions"', '"./TeamActions.mjs"')
-      .replace('"./ui"', '"./ui.mjs"');
+      .replace('"./ui"', '"./ui.mjs"')
+      .replace('"./phonePairLogic"', JSON.stringify(phonePairLogicUrl));
     const modFile = join(tmp, "PairDeviceModal.mjs");
     writeFileSync(modFile, transpiled);
     const { PairDeviceModal } = await import(pathToFileURL(modFile).href);

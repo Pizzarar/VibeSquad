@@ -619,7 +619,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat
   gap: 4px 8px;
   margin-top: 6px;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user-failed [role="alert"] > button {
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat .timeline .tl-user-failed [role="alert"] > button,
+html[data-vibe="boring"][data-skin="final-mock"] .phone-cockpit .phone-mock-chat :is(.send-error, .late-send-notice) > button {
   display: inline-flex;
   align-items: center;
   justify-content: center;

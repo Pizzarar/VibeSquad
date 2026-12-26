@@ -458,6 +458,7 @@ export function parseArgs(argv) {
     "all",
     "restart",
     "keepDevices",
+    "yes",
     "sizes",
     "keeps",
     "here",
@@ -795,12 +796,12 @@ Usage:
     preview <branch> [--stop|--refresh|--status|--hit "<text>" [--repro-json '["node","x"]']|--verify]: pinned preview (advances only on --refresh; badge N commits behind, M hits resolved); build the branch in a managed scratch worktree and serve it on its own 127.0.0.1 port (no live restart), registered as a playable version at its SHA. NOTE: building a branch runs that branch's own vite config (same trust as running its tests); the build env is scrubbed (no VIBESQUAD_*/tokens, HOME/TMPDIR in the scratch) and sync-runtime is never run. Hit repros are limited to node <script in the branch> or npm test|run <script>
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
-  vs task list [--lane <lane>] [--json]
-  vs task add <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+  vs task list [@<lane>] [--lane <lane>] [--json]
+  vs task add [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
     A new unit; refuses an id that exists.
-  vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+  vs task set [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
     --feature: the feature this unit is a piece of. Units with the same title share one Timeline row. --feature "" clears it.
-    vs task @<lane> list|add|set ... is short for --lane <lane>.
+    vs task @<lane> list|add|set ... and vs task list|add|set @<lane> ... are short for --lane <lane>.
   vs promise list [--team <team>] [--repo <dir>] [--json]
   vs promise import <file.json> [--replace] [--team <team>] [--json]
   vs promise part <promiseId>/<partId> [--features "<a>,<b>"] [--paths "<p>,<q>"] [--team <team>] [--json]
@@ -886,6 +887,7 @@ Usage:
   vs pair [--role <owner|bug-tester>] [--team <id[,id]>] [--json]   mint a pairing code on the running local server (headless/SSH): prints the link, 6-digit code, CA fingerprint and an ASCII QR; --role bug-tester --team <squad> mints a scoped alpha-tester invite (Log Bug + Bug Desk chat only)
   vs devices list [--json] | vs devices revoke <id|--all>   paired devices in ~/.vibesquad/devices.json; revoke drops the token (lost phone)
   vs host-key show [--json] | vs host-key rotate [--keep-devices]   E5 relay host key (~/.vibesquad/host-keypair.json): show id + fingerprint; rotate replaces it (relay clients need a new link) and revokes every paired device unless --keep-devices
+  vs tls show [--json] | vs tls renew [--yes]   local TLS CA (~/.vibesquad/tls/ca.crt): show fingerprint, constraints, stored vs live addresses; renew replaces it for current addresses (paired phones must pair again; restart required)
 
 Types: ${LOG_TYPES.join(", ")} (text 1..${MAX_TEXT} chars)
 
@@ -3194,6 +3196,7 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
   if (p.role === "bug-tester") lines.push(`Role:           bug-tester [${(p.allowedTeams ?? []).join(", ")}]  (Log Bug + Bug Desk chat only)`);
   lines.push(`Pairing link:   ${p.pairUrl}`);
   if (p.lanPairUrl && p.lanPairUrl !== p.pairUrl) lines.push(`LAN link:       ${p.lanPairUrl}`);
+  if (p.lanCertCovered === false && p.lanCertReason) lines.push(`Home LAN:       unavailable — ${p.lanCertReason}`);
   if (p.pairIpUrl && p.pairIpUrl !== p.pairUrl && p.pairIpUrl !== p.lanPairUrl) lines.push(`IP link:        ${p.pairIpUrl}`);
   lines.push(`CA fingerprint: ${p.caFingerprint?.full || p.caFingerprint?.short || "(no CA yet)"}`);
   if (p.hostId) lines.push(`Host id:        ${p.hostId}`);
@@ -3355,6 +3358,87 @@ async function commandHostKey(flags) {
   throw new Error(HOST_KEY_USAGE);
 }
 
+// vs tls — owner-only inspection and explicit renewal of ~/.vibesquad/tls/{ca,server}.{crt,key} (idea-3775).
+// Never prints key material.
+const TLS_USAGE = "usage: vs tls show [--json] | vs tls renew [--yes]";
+
+/** Pure formatter for `vs tls show|renew`; never includes private key material. */
+export function formatTlsInfo(info, { renewed = false } = {}) {
+  const fmt = (v) => (v ? String(v) : "-");
+  if (!info.exists) {
+    return `No TLS CA yet at ${info.caFile}. VibeSquad creates one when LAN/Meshnet is enabled, or run: vs tls renew\n`;
+  }
+  const lines = [];
+  if (renewed) {
+    lines.push("TLS CA renewed.");
+    lines.push("Every phone paired over Meshnet or home Wi-Fi must pair again (vs pair).");
+    lines.push("Restart VibeSquad so listeners pick up the new certificate.");
+  }
+  lines.push(`CA fingerprint: ${info.fingerprint?.full ?? "(unreadable)"}`);
+  lines.push(`Short:          ${info.fingerprint?.short ?? "(unreadable)"}`);
+  lines.push(`Status:         ${info.drift?.length ? info.drift.join(", ") : "ok"}`);
+  lines.push(`Stored (${info.metaStatus}): host=${fmt(info.stored?.host)} ip=${fmt(info.stored?.ip)} lanIp=${fmt(info.stored?.lanIp)} v=${info.stored?.v ?? "-"}`);
+  lines.push(`Live now:       host=${fmt(info.live?.host)} ip=${fmt(info.live?.ip)} lanIp=${fmt(info.live?.lanIp)}`);
+  if (info.constraints) {
+    const entries = [...info.constraints.dns.map((d) => `DNS:${d}`), ...info.constraints.ips.map((i) => `IP:${i}/32`)];
+    lines.push(`Constraints:    ${entries.join(", ")}`);
+  }
+  if (info.validTo) lines.push(`Valid until:    ${info.validTo}`);
+  if (info.leaf?.san) lines.push(`Leaf SAN:       ${info.leaf.san}`);
+  lines.push(`File:           ${info.caFile}`);
+  return lines.join("\n") + "\n";
+}
+
+async function commandTls(flags) {
+  const sub = String(flags._.shift() ?? "");
+  if (flags._.length) throw new Error(TLS_USAGE);
+  const auth = await import("../server/auth.mjs");
+  if (sub === "show" || sub === "") {
+    const info = auth.inspectTls();
+    process.stdout.write(flags.json ? JSON.stringify(info, null, 2) + "\n" : formatTlsInfo(info));
+    return 0;
+  }
+  if (sub === "renew") {
+    const before = auth.inspectTls();
+    const { host, ip, lanIp } = before.live;
+    if (!ip && !lanIp) {
+      throw new Error("Cannot replace the phone security certificate right now: no Meshnet or home-network address was detected. Connect to Meshnet or Wi-Fi and try again.");
+    }
+    const fmt = (v) => (v ? String(v) : "-");
+    process.stderr.write(
+      [
+        "WARNING: Renewing the TLS CA replaces ca.crt and ca.key.",
+        "Every phone paired over Meshnet or home Wi-Fi must pair again (vs pair).",
+        "VibeSquad must be restarted after renewing so listeners serve the new certificate.",
+        `New addresses: host=${fmt(host)} ip=${fmt(ip)} lanIp=${fmt(lanIp)}`,
+        before.fingerprint?.short ? `Current CA:    ${before.fingerprint.short}` : "Current CA:    (none)",
+        "",
+      ].join("\n"),
+    );
+    if (!flags.yes) {
+      if (!process.stdin.isTTY) {
+        throw new Error("vs tls renew replaces the pinned CA and breaks paired phones; re-run interactively or pass --yes");
+      }
+      const { createInterface } = await import("node:readline/promises");
+      const rl = createInterface({ input: process.stdin, output: process.stderr });
+      let answer = "";
+      try {
+        answer = (await rl.question("Type 'yes' to renew the TLS CA: ")).trim().toLowerCase();
+      } finally {
+        rl.close();
+      }
+      if (answer !== "yes" && answer !== "y") {
+        process.stderr.write("Cancelled. Existing TLS CA was not changed.\n");
+        return 1;
+      }
+    }
+    const info = auth.renewTls();
+    process.stdout.write(formatTlsInfo(info, { renewed: true }));
+    return 0;
+  }
+  throw new Error(TLS_USAGE);
+}
+
 // ---------------------------------------------------------------------------
 // vs spec / vs task / vs cap — durable lane artifacts (docs/lanes/<lane>/)
 // ---------------------------------------------------------------------------
@@ -3401,15 +3485,44 @@ function commandSpec(flags) {
   throw new Error(`unknown spec subcommand "${sub}". Use: vs spec show | write`);
 }
 
+const TASK_UNIT_OPTS = '[--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]';
+
+function sameTaskLane(a, b, preferTeamId = "") {
+  const hitA = findLane(a, preferTeamId);
+  const hitB = findLane(b, preferTeamId);
+  if (hitA && hitB) return hitA.team.id === hitB.team.id && hitA.lane.id === hitB.lane.id;
+  if (hitA || hitB) return false;
+  return String(a).trim().replace(/^@+/, "").toLowerCase() === String(b).trim().replace(/^@+/, "").toLowerCase();
+}
+
 function commandTask(flags) {
-  const [handle, ...rest] = flags._;
-  if (/^@./.test(handle ?? "")) flags = { ...flags, _: rest, lane: flags.lane ?? handle };
-  const identity = resolveIdentity(flags);
-  const rootDir = LANE_SPEC_ROOT;
-  const baseDir = laneArtifactBase(identity, rootDir);
-  const sub = String(flags._[0] ?? "list").toLowerCase();
+  let args = flags._;
+  let laneHandle;
+  if (/^@./.test(args[0] ?? "")) {
+    [laneHandle, ...args] = args;
+  }
+  const sub = String(args[0] ?? "list").toLowerCase();
+  if (!laneHandle && ["list", "ls", "set", "add"].includes(sub) && /^@./.test(args[1] ?? "")) {
+    laneHandle = args[1];
+    args = [args[0], ...args.slice(2)];
+  }
+  if (laneHandle !== undefined) {
+    if (flags.lane !== undefined && !sameTaskLane(laneHandle, flags.lane, flags.team || "")) {
+      throw new Error(`conflicting lane "${laneHandle}" and --lane "${flags.lane}". Use only one.`);
+    }
+    flags = { ...flags, _: args, lane: laneHandle };
+  } else {
+    flags = { ...flags, _: args };
+  }
 
   if (sub === "list" || sub === "ls") {
+    const extra = args.slice(1);
+    if (extra.length) {
+      throw new Error(`unexpected argument(s) for task ${sub}: ${extra.join(" ")}. Use: vs task [@<lane>] list [--lane <lane>] [--json]`);
+    }
+    const identity = resolveIdentity(flags);
+    const rootDir = LANE_SPEC_ROOT;
+    const baseDir = laneArtifactBase(identity, rootDir);
     const board = readLaneTasks(identity.team.id, identity.lane, rootDir, baseDir);
     if (flags.json) {
       process.stdout.write(JSON.stringify(board, null, 2) + "\n");
@@ -3424,8 +3537,12 @@ function commandTask(flags) {
   }
 
   if (sub === "set" || sub === "add") {
-    const id = String(flags._[1] ?? "").trim();
-    if (!id) throw new Error(`task ${sub} needs a unit id: vs task ${sub} <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]`);
+    const id = String(args[1] ?? "").trim();
+    if (!id) throw new Error(`task ${sub} needs a unit id: vs task ${sub} [@<lane>] <unit-id> ${TASK_UNIT_OPTS}`);
+    const extra = args.slice(2);
+    if (extra.length) {
+      throw new Error(`unexpected argument(s) for task ${sub}: ${extra.join(" ")}. Use: vs task ${sub} [@<lane>] <unit-id> ${TASK_UNIT_OPTS}`);
+    }
     const status = flags.status !== undefined ? String(flags.status) : undefined;
     if (status && !["todo", "running", "done", "blocked"].includes(status)) {
       throw new Error(`--status must be todo|running|done|blocked (got "${status}")`);
@@ -3439,6 +3556,9 @@ function commandTask(flags) {
     if (flags.commit !== undefined) patch.commit = String(flags.commit);
     if (flags.feature !== undefined) patch.feature = String(flags.feature);
 
+    const identity = resolveIdentity(flags);
+    const rootDir = LANE_SPEC_ROOT;
+    const baseDir = laneArtifactBase(identity, rootDir);
     const res = upsertLaneTask(identity.team.id, identity.lane, patch, rootDir, baseDir, { create: sub === "add" });
     if (flags.json) {
       process.stdout.write(JSON.stringify(res.unit, null, 2) + "\n");
@@ -3449,7 +3569,7 @@ function commandTask(flags) {
     return 0;
   }
 
-  throw new Error(`unknown task subcommand "${sub}". Use: vs task list | add | set`);
+  throw new Error(`unknown task subcommand "${sub}". Use: vs task [@<lane>] list | add | set`);
 }
 
 const PROMISE_USAGE = [
@@ -5570,6 +5690,7 @@ export const KNOWN_VERBS = [
   "story",
   "storybook",
   "open",
+  "tls",
   "help",
 ];
 
@@ -5990,11 +6111,12 @@ export function main(argv) {
     if (command === "mcp") return commandMcp(flags);
     if (command === "install-shim") return commandInstallShim(flags);
     // X1b: owner verbs present the local token to the server; they never run from an agent shell.
-    if (command === "open" || command === "pair" || command === "devices" || command === "host-key") assertOwnerShell(`vs ${command}`); // host-key: R2 L1
+    if (command === "open" || command === "pair" || command === "devices" || command === "host-key" || command === "tls") assertOwnerShell(`vs ${command}`); // host-key: R2 L1
     if (command === "open") return commandOpen(flags);
     if (command === "pair") return commandPair(flags);
     if (command === "devices") return commandDevices(flags);
     if (command === "host-key") return commandHostKey(flags);
+    if (command === "tls") return commandTls(flags);
     const hint = suggestVerb(command);
     const didYouMean = hint ? `, did you mean "${hint}"?` : ".";
     process.stderr.write(`Error: unknown verb "${command}"${didYouMean} Try "vs --help".\n`);

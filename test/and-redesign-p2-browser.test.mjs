@@ -262,16 +262,17 @@ test("P2 phone opens on Home with order Needs you -> Ready to try -> Projects, c
     const { page } = await openPhone(openPage, baseUrl);
     await page.getByTestId("phone-home").waitFor();
 
-    // First tab is Home, no Projects tab
+    // First tab is Home, then Chat, Timeline, Try, Needs you; no Projects tab
     const tabs = await page.getByRole("tablist", { name: "Cockpit", exact: true }).getByRole("tab")
       .evaluateAll(els => els.map(el => ({ id: el.id, text: el.firstChild.textContent, selected: el.getAttribute("aria-selected") })));
     assert.deepEqual(tabs.map(x => [x.id, x.selected]), [
       ["shell-v2-phone-tab-home", "true"],
       ["shell-v2-phone-tab-chat", "false"],
+      ["shell-v2-phone-tab-timeline", "false"],
       ["shell-v2-phone-tab-try", "false"],
       ["shell-v2-phone-tab-needs", "false"],
     ]);
-    assert.deepEqual(tabs.map(x => x.text), ["Home", "Chat", "Try", "Needs you"]);
+    assert.deepEqual(tabs.map(x => x.text), ["Home", "Chat", "Timeline", "Try", "Needs you"]);
 
     // Order of sections on Home: Needs you -> Ready to try -> Projects
     await page.getByTestId("phone-home-try").getByText("HUD layout pass").waitFor();
@@ -405,28 +406,18 @@ test("P2 Try cards open on phone with Back to Try, confirm verdicts, prevent dou
   });
 });
 
-test("P2 360x640 tab bar fits 5 tabs (with simulated Timeline), all >= 44px targets, zero overflow", { skip }, async (t) => {
+test("P2 360x640 tab bar fits 5 real tabs (Home, Chat, Timeline, Try, Needs you), all >= 44px targets, zero overflow", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPhone(openPage, baseUrl, { viewport: { width: 360, height: 640 } });
     await page.getByTestId("phone-home").waitFor();
 
-    // Check 4 real tabs first
-    const fourOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-    assert.equal(fourOverflow, 0);
-
-    // Simulate adding the 5th tab (Timeline) between Chat and Try without changing product code
     const result = await page.evaluate(() => {
       const nav = document.querySelector(".shell-v2-phone-tabs");
-      const tryTab = document.querySelector("#shell-v2-phone-tab-try");
-      const timeline = document.createElement("button");
-      timeline.type = "button";
-      timeline.setAttribute("role", "tab");
-      timeline.textContent = "Timeline";
-      nav.insertBefore(timeline, tryTab);
       const navRect = nav.getBoundingClientRect();
       const buttons = [...nav.querySelectorAll("button")].map(btn => {
         const r = btn.getBoundingClientRect();
         return {
+          id: btn.id,
           text: btn.textContent?.trim(),
           w: r.width,
           h: r.height,
@@ -445,7 +436,13 @@ test("P2 360x640 tab bar fits 5 tabs (with simulated Timeline), all >= 44px targ
 
     assert.equal(result.scrollOverflow, 0, "no horizontal page overflow with 5 tabs at 360px");
     assert.equal(result.navOverflow, 0, "no tab bar overflow with 5 tabs at 360px");
-    assert.equal(result.buttons.length, 5);
+    assert.deepEqual(result.buttons.map(b => b.id), [
+      "shell-v2-phone-tab-home",
+      "shell-v2-phone-tab-chat",
+      "shell-v2-phone-tab-timeline",
+      "shell-v2-phone-tab-try",
+      "shell-v2-phone-tab-needs",
+    ]);
     for (const btn of result.buttons) {
       assert.ok(btn.w >= 44 && btn.h >= 44, `tab "${btn.text}" too small: ${btn.w}x${btn.h}`);
       assert.ok(btn.right <= result.navRight + 1, `tab "${btn.text}" extends past viewport: ${btn.right} > ${result.navRight}`);
@@ -928,6 +925,12 @@ test("P2 item 1: Try list keeps scroll place and restores focus on Back button, 
     await page.waitForFunction(() => true);
     for (let i = 0; i < 50 && !refreshRequested; i++) await page.waitForTimeout(20);
     assert.equal(refreshRequested, true, "delayed refresh should be in flight");
+    // Refresh sits at the top of the list so tapping it scrolls to 0; return to scrollBefore before tapping card 6.
+    const scrollBeforeRemoved = await list.evaluate(el => {
+      el.querySelector('[data-try-key="pv_scroll06"]')?.scrollIntoView({ block: "center" });
+      return el.scrollTop;
+    });
+    assert.ok(Math.abs(scrollBeforeRemoved - scrollBefore) <= 2, `re-centered card 6 moved: before=${scrollBefore}, got=${scrollBeforeRemoved}`);
     await card6.getByRole("button", { name: "Try Build 6 preview" }).tap();
     await viewer.waitFor();
     releaseDelayedRefresh();

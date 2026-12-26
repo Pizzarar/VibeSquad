@@ -20,6 +20,8 @@ export function useDictation(
 ) {
   const [listening, setListening] = useState(false);
   const rec = useRef<Recognizer | null>(null);
+  const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stopping = useRef(false);
   const said = useRef(onSaid);
   const failed = useRef(onError);
   const flushRef = useRef(Boolean(opts?.flushInterim));
@@ -34,30 +36,55 @@ export function useDictation(
     interimRef.current = "";
     said.current(text);
   };
-  const stopNow = () => {
+  const clearStopTimer = () => {
+    if (stopTimer.current !== null) {
+      clearTimeout(stopTimer.current);
+      stopTimer.current = null;
+    }
+  };
+  const detachNow = () => {
+    clearStopTimer();
+    stopping.current = false;
     const r = rec.current;
     if (!r) return;
-    if (flushRef.current) flushInterim();
     rec.current = null;
     committedIdxRef.current = 0;
+    if (flushRef.current) flushInterim();
     interimRef.current = "";
     r.onresult = r.onend = r.onerror = null;
     setListening(false);
     try { r.stop(); } catch { /* already stopped */ }
   };
-  useEffect(() => stopNow, []);
+  // Keep handlers attached while stop() flushes final recognized words (e.g. on phone tab switch).
+  const stopGracefully = () => {
+    const r = rec.current;
+    if (!r || stopping.current) return;
+    stopping.current = true;
+    setListening(false);
+    clearStopTimer();
+    stopTimer.current = setTimeout(() => {
+      if (rec.current === r) detachNow();
+    }, 1500);
+    try {
+      r.stop();
+    } catch {
+      detachNow();
+    }
+  };
+  useEffect(() => detachNow, []);
   useEffect(() => {
-    if (!active) stopNow();
+    if (!active) stopGracefully();
   }, [active]);
   useEffect(() => {
     if (typeof document === "undefined") return;
-    const onVis = () => { if (document.hidden) stopNow(); };
+    const onVis = () => { if (document.hidden) stopGracefully(); };
     document.addEventListener("visibilitychange", onVis);
     return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
   const toggle = () => {
-    if (listening) return rec.current?.stop();
+    if (listening) return stopGracefully();
     if (!active) return;
+    if (stopping.current) detachNow();
     const C = speechCtor();
     if (!C) return;
     const r = new C();
@@ -90,28 +117,31 @@ export function useDictation(
       if (finals.length) said.current(finals.join(" "));
     };
     r.onend = () => {
-      if (rec.current === r) {
-        if (flushRef.current) flushInterim();
-        rec.current = null;
-        committedIdxRef.current = 0;
-        interimRef.current = "";
-      }
+      if (rec.current !== r) return;
+      clearStopTimer();
+      stopping.current = false;
+      rec.current = null;
+      committedIdxRef.current = 0;
+      if (flushRef.current) flushInterim();
+      interimRef.current = "";
       setListening(false);
     };
     r.onerror = (e) => {
-      if (rec.current === r) {
-        if (flushRef.current) flushInterim();
-        rec.current = null;
-        committedIdxRef.current = 0;
-        interimRef.current = "";
-      }
+      if (rec.current !== r) return;
+      clearStopTimer();
+      stopping.current = false;
+      rec.current = null;
+      committedIdxRef.current = 0;
+      if (flushRef.current) flushInterim();
+      interimRef.current = "";
       setListening(false);
       if (e?.error === "aborted" || e?.error === "no-speech") return;
       failed.current?.(e?.error === "not-allowed" || e?.error === "service-not-allowed" ? "Dictation needs permission to use the microphone." : "Dictation isn't working on this device right now.");
     };
     rec.current = r;
+    stopping.current = false;
     setListening(true);
-    try { r.start(); } catch { rec.current = null; interimRef.current = ""; committedIdxRef.current = 0; setListening(false); failed.current?.("Dictation isn't working on this device right now."); }
+    try { r.start(); } catch { rec.current = null; stopping.current = false; interimRef.current = ""; committedIdxRef.current = 0; setListening(false); failed.current?.("Dictation isn't working on this device right now."); }
   };
   return { supported: speechCtor() !== null, listening, toggle };
 }

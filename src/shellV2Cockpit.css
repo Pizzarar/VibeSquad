@@ -102,7 +102,7 @@ html[data-vibe="boring"] .shell-v2-decide-body .boring-decision-bar:has(.boring-
 @media (max-width: 390px) {
   .shell-v2-phone-tabs button {
     padding: 2px 4px;
-    font-size: 11px;
+    font-size: 12px;
     gap: 2px;
   }
 }
@@ -136,6 +136,8 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-card {
 }
 .shell-v2-phone-chat-content:not([hidden]) { display: flex; flex-direction: column; min-width: 0; }
 .shell-v2-phone-chat-content > * { flex: 1; min-height: 0; min-width: 0; }
+.shell-v2-phone-timeline-content { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; min-width: 0; overflow: hidden; }
+.shell-v2-phone-timeline-content > * { flex: 1 1 0; min-height: 0; min-width: 0; }
 .shell-v2-phone-needs-panel:not([hidden]) {
   display: flex;
   flex-direction: column;
@@ -234,12 +236,12 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-card {
   height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
-  padding-bottom: 16px;
+  padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
   box-sizing: border-box;
   color: var(--text, var(--text-1));
 }
 .phone-try {
-  padding: 12px 12px 18px;
+  padding: 12px 12px calc(64px + env(safe-area-inset-bottom, 0px));
   gap: 12px;
 }
 .phone-try[hidden] {

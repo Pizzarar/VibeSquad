@@ -27,11 +27,13 @@ writeFileSync(
   join(dir, "ui.mjs"),
   `import React from ${JSON.stringify(reactUrl)};\nexport function Ago({ iso }) { return React.createElement("span", null, iso); }\n`,
 );
+const phonePairLogicUrl = pathToFileURL(resolve(import.meta.dirname, "..", "src", "phonePairLogic.ts")).href;
 const transpiled = transformSync("PairDeviceModal.tsx", src, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace('"react"', JSON.stringify(reactUrl))
   .replace('"./TeamActions"', '"./TeamActions.mjs"')
   .replace('"./ui"', '"./ui.mjs"')
+  .replace('"./phonePairLogic"', JSON.stringify(phonePairLogicUrl))
   // Inline helpers are module-private; expose them from the transpiled copy only (no source change).
   .concat("\nexport { formatDeviceRoleBadge, pairStartInit };\n");
 const modFile = join(dir, "PairDeviceModal.mjs");
@@ -84,7 +86,7 @@ describe("PairDeviceModal rendered APK download & gating", () => {
 
   test("idea-69: Home LAN is the default only when there is no Meshnet IP", () => {
     const html = renderModal(basePair({ meshnetIp: "", meshnetHost: "", pairUrl: "https://192.0.2.10:4180/pair?code=123456", pairIpUrl: "https://192.0.2.10:4180/pair?code=123456" }));
-    assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home LAN<\/b>/);
+    assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home Wi-Fi<\/b>/);
     assert.match(html, /href="https:\/\/192\.0\.2\.10:4180\/VibeSquad\.apk"/);
     assert.match(html, /id='lan-qr'/);
   });
@@ -92,7 +94,7 @@ describe("PairDeviceModal rendered APK download & gating", () => {
   test("renders Download VibeSquad.apk button with LAN URL when androidApkAvailable=true on LAN (Home LAN picked)", () => {
     const html = renderModal(basePair(), undefined, "lan");
     assert.match(html, /data-title="Pair a device"/);
-    assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home LAN<\/b>/);
+    assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?<b>Home Wi-Fi<\/b>/);
     assert.match(html, /data-testid="pair-summary-text"[^>]*>.*?Owner \(full access\)/);
     assert.match(html, /id='lan-qr'/);
     assert.match(html, /data-testid="download-android-apk"/);

@@ -128,6 +128,47 @@
   background: color-mix(in srgb, var(--pink, #f06090) 8%, var(--panel));
 }
 
+.pair-lan-unavailable {
+  margin-bottom: 0;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-color: var(--pink, #f06090);
+  background: color-mix(in srgb, var(--pink, #f06090) 8%, var(--panel));
+  min-width: 0;
+}
+
+.pair-lan-unavailable.is-info {
+  border-color: var(--line);
+  background: color-mix(in srgb, var(--cyan, #4fd6cf) 7%, var(--panel));
+}
+
+.pair-option-seg button.is-unavailable,
+.pair-option-seg button:disabled {
+  opacity: 1;
+  color: var(--muted);
+  background: var(--navy);
+  border-color: var(--line);
+  cursor: not-allowed;
+  text-decoration: line-through;
+}
+
+.phone-pair-lan-notice {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--pink, #f06090);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--pink, #f06090) 8%, var(--panel));
+  color: var(--text);
+  line-height: 1.4;
+}
+
+.phone-pair-lan-notice.is-info {
+  border-color: var(--line);
+  background: color-mix(in srgb, var(--cyan, #4fd6cf) 7%, var(--panel));
+}
+
 .pair-summary-text {
   font-size: 12px;
   line-height: 1.3;
@@ -170,6 +211,33 @@
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
+}
+
+.pair-relay-row {
+  flex-wrap: wrap;
+}
+
+.pair-relay-body {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.pair-relay-body > span {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .pair-relay-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .pair-relay-qr-wrap {
+    align-self: center;
+  }
+  .pair-relay-body {
+    flex: 1 1 auto;
+    width: 100%;
+  }
 }
 
 .pair-modal code,
@@ -495,9 +563,17 @@
   border-color: #1f6b46;
 }
 
-:root[data-theme="light"] .pair-summary-bar.is-attention {
+:root[data-theme="light"] .pair-summary-bar.is-attention,
+:root[data-theme="light"] .pair-lan-unavailable,
+:root[data-theme="light"] .phone-pair-lan-notice {
   border-color: color-mix(in srgb, var(--pink-t, #9d174d) 55%, var(--line));
   background: color-mix(in srgb, var(--pink-t, #9d174d) 7%, var(--panel, #fff));
+}
+
+:root[data-theme="light"] .pair-lan-unavailable.is-info,
+:root[data-theme="light"] .phone-pair-lan-notice.is-info {
+  border-color: var(--line);
+  background: color-mix(in srgb, var(--cyan, #3fa3a6) 8%, var(--panel, #fff));
 }
 
 .pair-phone-qr-row {

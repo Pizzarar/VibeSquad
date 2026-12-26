@@ -8,12 +8,14 @@ import {
   defaultTesterTeams,
   descendantsOf,
   formatDeviceRoleBadge,
+  formatLanCertNotice,
   formatPairCode,
   mintedByLabel,
   pairStartInit,
   phonePairLinkAndQr,
   secondsLeft,
   type DeviceRole,
+  type LanCertAction,
   type PendingPair,
   type PhoneDevice,
 } from "./phonePairLogic";
@@ -24,16 +26,24 @@ import {
 
 type PairStart = {
   code: string;
-  pairUrl: string;
+  pairUrl: string | null;
   pairIpUrl?: string | null;
+  meshnetIp?: string | null;
+  lanIp?: string | null;
+  lanCertCovered?: boolean | null;
+  lanCertReason?: string | null;
+  lanCertOldIp?: string | null;
+  lanCertAction?: LanCertAction | null;
+  lanCertNextStep?: string | null;
+  lanCertDirectRefused?: boolean | null;
   lanPairUrl?: string | null;
-  qrSvg: string;
+  qrSvg: string | null;
   qrSvgIp?: string | null;
   lanQrSvg?: string | null;
   expiresAt: number;
   requiresApproval?: boolean;
   /** E5-R2: present while the PC's relay runs; `browserLink` only for a relay at wss://<host>/ws (it serves the browser page). */
-  relay?: { link: string; browserLink?: string } | null;
+  relay?: { link: string; browserLink?: string; qrSvg?: string } | null;
   error?: string;
 };
 
@@ -45,6 +55,7 @@ export function PhonePairSheet() {
   const [pair, setPair] = useState<PairStart | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [lanNotice, setLanNotice] = useState<{ lanCertAction: LanCertAction | null; lanCertNextStep: string | null; directRefused?: boolean; hasMeshnet: boolean; hasRelay: boolean } | null>(null);
   const [devices, setDevices] = useState<PhoneDevice[]>([]);
   const [pending, setPending] = useState<PendingPair[]>([]);
   const [confirm, setConfirm] = useState<string | null>(null);
@@ -80,6 +91,7 @@ export function PhonePairSheet() {
     setRole(next);
     setPair(null);
     setErr("");
+    setLanNotice(null);
   };
 
   const toggleSquad = (id: string) => {
@@ -87,6 +99,7 @@ export function PhonePairSheet() {
     setBusy(false);
     setTesterTeams((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
     setPair(null);
+    setLanNotice(null);
   };
 
   const loadDevices = useCallback(async () => {
@@ -135,8 +148,30 @@ export function PhonePairSheet() {
       const data = await json<PairStart>(r);
       if (seq !== mintSeqRef.current) return;
       if (!r.ok) {
-        setErr(data.error ?? `HTTP ${r.status}`);
+        if (data.lanCertCovered === false) {
+          setLanNotice({
+            lanCertAction: data.lanCertAction ?? null,
+            lanCertNextStep: data.lanCertNextStep ?? null,
+            directRefused: Boolean(data.lanCertDirectRefused),
+            hasMeshnet: Boolean((data.meshnetIp ?? "").trim()),
+            hasRelay: false,
+          });
+          setPair(null);
+        } else {
+          setErr(data.error ?? `HTTP ${r.status}`);
+        }
         return;
+      }
+      if (data.lanCertCovered === false) {
+        setLanNotice({
+          lanCertAction: data.lanCertAction ?? null,
+          lanCertNextStep: data.lanCertNextStep ?? null,
+          directRefused: Boolean(data.lanCertDirectRefused),
+          hasMeshnet: Boolean((data.meshnetIp ?? "").trim()),
+          hasRelay: Boolean(data.relay?.link),
+        });
+      } else {
+        setLanNotice(null);
       }
       setPair(data);
     } catch (e) {
@@ -199,6 +234,7 @@ export function PhonePairSheet() {
   const share = (url: string) => void navigator.share({ title: "VibeSquad pairing link", url }).catch(() => {});
 
   const expired = pair ? secondsLeft(pair.expiresAt, now) === 0 : false;
+  const retryLabel = pair ? "New code" : role === "bug-tester" ? "Generate tester invite" : "Pair another device";
   const { link, qr } = phonePairLinkAndQr(pair); // idea-69: Meshnet IP first, then pairUrl, then Home LAN
 
   return (
@@ -232,15 +268,24 @@ export function PhonePairSheet() {
             )}
           </div>
           <button type="button" className="btn phone-pair-mint" data-testid="phone-pair-mint" disabled={busy || testerBlocked} onClick={() => void mint()}>
-            {busy ? "Minting…" : pair ? "New code" : role === "bug-tester" ? "Generate tester invite" : "Pair another device"}
+            {busy ? "Minting…" : retryLabel}
           </button>
+          {lanNotice && (
+            <div
+              className={`small phone-pair-lan-notice${lanNotice.hasMeshnet || lanNotice.hasRelay ? " is-info" : ""}`}
+              role="status"
+              data-testid="phone-pair-lan-unavailable"
+            >
+              {formatLanCertNotice({ ...lanNotice, surface: "phone", retryLabel })}
+            </div>
+          )}
           {pair && !expired && (
             <div className="phone-pair-code-card" data-testid="phone-pair-code-card">
               <div className="phone-pair-code" data-testid="phone-pair-code">{formatPairCode(pair.code)}</div>
               <div className="muted small">
                 Expires in {secondsLeft(pair.expiresAt, now)} s. Scan or open the link on the new device, then tap <b>Approve</b> here when it appears.
               </div>
-              {qr && <div className="phone-pair-qr" data-testid="phone-pair-qr" dangerouslySetInnerHTML={{ __html: qr }} />}
+              {(qr || pair.relay?.qrSvg) && <div className="phone-pair-qr" data-testid="phone-pair-qr" dangerouslySetInnerHTML={{ __html: qr || pair.relay!.qrSvg! }} />}
               {/* UX R1 #4: the computer link comes first with the primary Copy; both links are labeled by what they are for. */}
               {pair.relay?.browserLink && (
                 <div data-testid="phone-pair-browser">
@@ -260,16 +305,37 @@ export function PhonePairSheet() {
                   {copied === "!browser" && <div className="phone-pair-copy-fail">Couldn&apos;t copy. Long-press the link to select it.</div>}
                 </div>
               )}
-              <div className="phone-pair-link-label" data-testid="phone-pair-link-label">
-                Same network / phone app
-              </div>
-              <div className="phone-pair-link-row">
-                <code className="phone-pair-link" data-testid="phone-pair-link">{link}</code>
-                <button type="button" className="btn ghost small" onClick={() => void copy(link)}>
-                  {copied === "link" ? "Copied" : "Copy"}
-                </button>
-              </div>
-              {copied === "!link" && <div className="phone-pair-copy-fail">Couldn&apos;t copy. Long-press the link to select it.</div>}
+              {link ? (
+                <>
+                  <div className="phone-pair-link-label" data-testid="phone-pair-link-label">
+                    {pair.lanCertCovered === false ? "Meshnet / phone app" : "Same network / phone app"}
+                  </div>
+                  <div className="phone-pair-link-row">
+                    <code className="phone-pair-link" data-testid="phone-pair-link">{link}</code>
+                    <button type="button" className="btn ghost small" onClick={() => void copy(link)}>
+                      {copied === "link" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  {copied === "!link" && <div className="phone-pair-copy-fail">Couldn&apos;t copy. Long-press the link to select it.</div>}
+                </>
+              ) : pair.relay?.link ? (
+                <>
+                  <div className="phone-pair-link-label" data-testid="phone-pair-link-label">
+                    Relay / phone app
+                  </div>
+                  <div className="phone-pair-link-row">
+                    <code className="phone-pair-link" data-testid="phone-pair-link">{pair.relay.link}</code>
+                    <button type="button" className="btn ghost small" onClick={() => void copy(pair.relay!.link)}>
+                      {copied === "link" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  {copied === "!link" && <div className="phone-pair-copy-fail">Couldn&apos;t copy. Long-press the link to select it.</div>}
+                </>
+              ) : (
+                <div className="muted small" data-testid="phone-pair-no-link">
+                  Phone pairing isn&apos;t available right now.
+                </div>
+              )}
             </div>
           )}
           {pair && expired && (

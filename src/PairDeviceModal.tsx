@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal } from "./TeamActions";
 import { Ago } from "./ui";
-import type { DeviceRole } from "./phonePairLogic";
+import { formatLanCertNotice, type DeviceRole, type LanCertAction } from "./phonePairLogic";
+export { formatLanCertNotice };
 
 // E6c: same rules as defaultTesterTeams / formatDeviceRoleBadge / pairStartInit in phonePairLogic.ts (which PhonePairSheet imports).
 // Kept inline because test/pair-modal-apk.test.mjs transpiles this file alone and only stubs ./TeamActions and ./ui.
@@ -60,9 +61,15 @@ type PairedDevice = {
 
 type PairStartResponse = {
   code: string;
-  pairUrl: string;
-  pairIpUrl: string;
+  pairUrl: string | null;
+  pairIpUrl: string | null;
   lanIp?: string | null;
+  lanCertCovered?: boolean | null;
+  lanCertReason?: string | null;
+  lanCertOldIp?: string | null;
+  lanCertAction?: LanCertAction | null;
+  lanCertNextStep?: string | null;
+  lanCertDirectRefused?: boolean | null;
   lanHttpsUrl?: string | null;
   lanCaUrl?: string | null;
   lanDesktopInstallerUrl?: string | null;
@@ -71,8 +78,8 @@ type PairStartResponse = {
   lanAndroidApkUrl?: string | null;
   androidApkHttpUrl?: string | null;
   androidApkAvailable?: boolean;
-  caHttpUrl: string;
-  desktopSetupHttpUrl?: string;
+  caHttpUrl: string | null;
+  desktopSetupHttpUrl?: string | null;
   caFingerprint: Fingerprint;
   /** idea-384: SHA-256 of the file each download link serves (null until hashed / not built). */
   desktopInstallerSha256?: Fingerprint | null;
@@ -80,8 +87,8 @@ type PairStartResponse = {
   meshnetHost: string;
   meshnetIp: string;
   expiresAt: number;
-  qrSvg: string;
-  qrSvgIp: string;
+  qrSvg: string | null;
+  qrSvgIp: string | null;
   /** E4b: true when this browser is itself a remote paired device, so the redeem waits for Approve below. */
   requiresApproval?: boolean;
   /** E5 §7 item 8: present only while the PC's outbound relay is running (settings.json relay.endpoint, wss://). The same code redeems inside the E2EE channel. */
@@ -97,6 +104,12 @@ type DevicesResponse = {
   meshnetHost: string;
   meshnetIp: string | null;
   lanIp?: string | null;
+  lanCertCovered?: boolean | null;
+  lanCertReason?: string | null;
+  lanCertOldIp?: string | null;
+  lanCertAction?: LanCertAction | null;
+  lanCertNextStep?: string | null;
+  lanCertDirectRefused?: boolean | null;
   port: number;
   caHttpUrl: string | null;
   desktopSetupHttpUrl?: string | null;
@@ -120,8 +133,84 @@ export const httpsArtifactUrl = (u?: string | null) => (u ? u.trim().replace(/^h
  * idea-69: Meshnet-IP-first default. Its CA survives LAN-IP changes, so pairing over it never forces a re-pair; Home LAN is
  * the default only when no Meshnet IP is available. The user can still pick Home LAN explicitly.
  */
-export function defaultPairNetworkMode(meshnetIp?: string | null, lanIp?: string | null): "lan" | "meshnet" {
-  return !(meshnetIp ?? "").trim() && (lanIp ?? "").trim() ? "lan" : "meshnet";
+export function defaultPairNetworkMode(
+  meshnetIp?: string | null,
+  lanIp?: string | null,
+  lanCertCovered?: boolean | null,
+): "lan" | "meshnet" {
+  return !(meshnetIp ?? "").trim() && (lanIp ?? "").trim() && lanCertCovered !== false ? "lan" : "meshnet";
+}
+
+export type LanCertMeta = {
+  lanIp: string | null;
+  lanCertCovered: boolean | null;
+  lanCertReason: string | null;
+  lanCertOldIp: string | null;
+  lanCertAction?: LanCertAction | null;
+  lanCertNextStep?: string | null;
+  lanCertDirectRefused?: boolean | null;
+};
+
+/**
+ * Keeps a late or pre-cert /__vibesquad/devices answer from flashing unavailable while pair/start is in flight
+ * or overriding a settled pair/start LAN certificate result. Once no mint is in flight and pair/start has not
+ * settled (network error, 500, early 503, or role switch to tester), deferred /devices coverage is applied so an
+ * uncovered address never comes back as usable.
+ */
+export function mergeDevicesLanCert({
+  pairSettled,
+  mintInFlight = false,
+  pairLanCert,
+  prevMeta,
+  devices,
+}: {
+  pairSettled: boolean;
+  mintInFlight?: boolean;
+  pairLanCert?: Partial<LanCertMeta> | null;
+  prevMeta?: Partial<LanCertMeta> | null;
+  devices: Partial<LanCertMeta>;
+}): LanCertMeta {
+  if (pairSettled) {
+    return {
+      lanIp: pairLanCert?.lanIp ?? prevMeta?.lanIp ?? devices.lanIp ?? null,
+      lanCertCovered: pairLanCert?.lanCertCovered ?? prevMeta?.lanCertCovered ?? null,
+      lanCertReason: pairLanCert ? (pairLanCert.lanCertReason ?? null) : (prevMeta?.lanCertReason ?? null),
+      lanCertOldIp: pairLanCert ? (pairLanCert.lanCertOldIp ?? null) : (prevMeta?.lanCertOldIp ?? null),
+      lanCertAction: pairLanCert ? (pairLanCert.lanCertAction ?? null) : (prevMeta?.lanCertAction ?? null),
+      lanCertNextStep: pairLanCert ? (pairLanCert.lanCertNextStep ?? null) : (prevMeta?.lanCertNextStep ?? null),
+      lanCertDirectRefused: pairLanCert ? (pairLanCert.lanCertDirectRefused ?? null) : (prevMeta?.lanCertDirectRefused ?? null),
+    };
+  }
+  const devCovered = devices.lanCertCovered ?? null;
+  if (devCovered === false && mintInFlight) {
+    return {
+      lanIp: devices.lanIp ?? prevMeta?.lanIp ?? null,
+      lanCertCovered: null,
+      lanCertReason: null,
+      lanCertOldIp: null,
+      lanCertAction: null,
+      lanCertNextStep: null,
+      lanCertDirectRefused: null,
+    };
+  }
+  return {
+    lanIp: devices.lanIp ?? prevMeta?.lanIp ?? null,
+    lanCertCovered: devCovered,
+    lanCertReason: devices.lanCertReason ?? null,
+    lanCertOldIp: devices.lanCertOldIp ?? null,
+    lanCertAction: devices.lanCertAction ?? null,
+    lanCertNextStep: devices.lanCertNextStep ?? null,
+    lanCertDirectRefused: devices.lanCertDirectRefused ?? null,
+  };
+}
+
+function urlMatchesHost(u: string | null | undefined, host: string): boolean {
+  if (!u || !host) return false;
+  try {
+    return new URL(u.trim()).hostname === host;
+  } catch {
+    return false;
+  }
 }
 
 export function resolvePairModalUrls({
@@ -135,6 +224,12 @@ export function resolvePairModalUrls({
     meshnetHost?: string | null;
     meshnetIp?: string | null;
     lanIp?: string | null;
+    lanCertCovered?: boolean | null;
+    lanCertReason?: string | null;
+    lanCertOldIp?: string | null;
+    lanCertAction?: LanCertAction | null;
+    lanCertNextStep?: string | null;
+    lanCertDirectRefused?: boolean | null;
     port?: number | null;
     caHttpUrl?: string | null;
     lanCaUrl?: string | null;
@@ -149,36 +244,47 @@ export function resolvePairModalUrls({
   const meshnetHost = (pair?.meshnetHost || meta?.meshnetHost || "").trim();
   const ip = (pair?.meshnetIp || meta?.meshnetIp || "").trim();
   const host = meshnetHost || ip;
-  const lanIp = (pair?.lanIp || meta?.lanIp || "").trim();
+  const rawLanIp = (pair?.lanIp || meta?.lanIp || "").trim();
+  const lanCertCoveredRaw = pair?.lanCertCovered ?? meta?.lanCertCovered;
+  const lanCertBlocked = Boolean(rawLanIp) && lanCertCoveredRaw === false;
+  const lanCertReason = (pair?.lanCertReason || meta?.lanCertReason || "").trim();
+  const lanCertOldIp = (pair?.lanCertOldIp || meta?.lanCertOldIp || "").trim();
+  const lanCertAction = (pair?.lanCertAction ?? meta?.lanCertAction ?? null) as LanCertAction | null;
+  const lanCertNextStep = (pair?.lanCertNextStep || meta?.lanCertNextStep || "").trim();
+  const lanCertDirectRefused = Boolean(pair?.lanCertDirectRefused ?? meta?.lanCertDirectRefused ?? false);
+  const lanIp = lanCertBlocked ? "" : rawLanIp;
   const port = meta?.port || 4180;
   const isLan = networkMode === "lan" && Boolean(lanIp);
   const effectiveIpMode = useIpMode || !meshnetHost;
 
-  const hasUsableUrlHost = (u?: string | null) => Boolean(u && !/^https?:\/\/(?=:|\s|\/|$)/i.test(u.trim()));
+  const hasUsableUrlHost = (u?: string | null) =>
+    Boolean(u && !/^https?:\/\/(?=:|\s|\/|$)/i.test(u.trim()) && !(lanCertBlocked && urlMatchesHost(u, rawLanIp)));
 
-  const caUrl = isLan
+  const rawCaUrl = isLan
     ? pair?.lanCaUrl || meta?.lanCaUrl || `http://${lanIp}:${port}/ca.crt`
     : pair?.caHttpUrl || meta?.caHttpUrl || (ip ? `http://${ip}:${port}/ca.crt` : "");
+  const caUrl = hasUsableUrlHost(rawCaUrl) ? rawCaUrl : ip ? `http://${ip}:${port}/ca.crt` : "";
 
-  const setupUrl = httpsArtifactUrl(
+  const rawSetupUrl = httpsArtifactUrl(
     isLan
       ? pair?.lanDesktopInstallerUrl || meta?.lanDesktopInstallerUrl || `https://${lanIp}:${port}/VibeSquad-setup.exe`
       : pair?.desktopSetupHttpUrl || (ip ? `https://${ip}:${port}/VibeSquad-setup.exe` : ""),
   );
+  const setupUrl = hasUsableUrlHost(rawSetupUrl) ? rawSetupUrl : ip ? `https://${ip}:${port}/VibeSquad-setup.exe` : "";
 
   const rawApkUrl = httpsArtifactUrl(
     isLan
       ? pair?.lanAndroidApkUrl || meta?.lanAndroidApkUrl || (lanIp ? `https://${lanIp}:${port}/VibeSquad.apk` : "")
       : pair?.androidApkHttpUrl || meta?.androidApkHttpUrl || (ip ? `https://${ip}:${port}/VibeSquad.apk` : ""),
   );
-  const apkUrl = hasUsableUrlHost(rawApkUrl) ? rawApkUrl : "";
+  const apkUrl = hasUsableUrlHost(rawApkUrl) ? rawApkUrl : ip ? `https://${ip}:${port}/VibeSquad.apk` : "";
   const androidApkAvailable = Boolean((pair?.androidApkAvailable || meta?.androidApkAvailable) && apkUrl);
 
   const rawFallbackPairUrl =
     pair?.pairUrl && host ? pair.pairUrl.replace(/^https:\/\/(?=:|\s|$)/, `https://${host}`) : pair?.pairUrl || "";
   const fallbackPairUrl = hasUsableUrlHost(rawFallbackPairUrl) ? rawFallbackPairUrl : "";
   const candidatePairIpUrl = hasUsableUrlHost(pair?.pairIpUrl) ? pair!.pairIpUrl! : "";
-  const candidateLanPairUrl = hasUsableUrlHost(pair?.lanPairUrl) ? pair!.lanPairUrl! : "";
+  const candidateLanPairUrl = !lanCertBlocked && hasUsableUrlHost(pair?.lanPairUrl) ? pair!.lanPairUrl! : "";
 
   const activePairUrl = pair
     ? isLan && candidateLanPairUrl
@@ -195,8 +301,8 @@ export function resolvePairModalUrls({
       ? isLan && pair.lanQrSvg
         ? pair.lanQrSvg
         : effectiveIpMode
-          ? pair.qrSvgIp || pair.qrSvg || ""
-          : pair.qrSvg || ""
+          ? (candidatePairIpUrl ? pair.qrSvgIp : pair.qrSvg) || pair.qrSvg || ""
+          : (fallbackPairUrl ? pair.qrSvg : pair.qrSvgIp) || ""
       : "";
 
   return {
@@ -204,6 +310,13 @@ export function resolvePairModalUrls({
     ip,
     host,
     lanIp,
+    rawLanIp,
+    lanCertBlocked,
+    lanCertReason,
+    lanCertOldIp,
+    lanCertAction,
+    lanCertNextStep,
+    lanCertDirectRefused,
     port,
     isLan,
     effectiveIpMode,
@@ -341,6 +454,12 @@ export function PairDeviceModal({
     meshnetHost: string;
     meshnetIp: string | null;
     lanIp: string | null;
+    lanCertCovered?: boolean | null;
+    lanCertReason?: string | null;
+    lanCertOldIp?: string | null;
+    lanCertAction?: LanCertAction | null;
+    lanCertNextStep?: string | null;
+    lanCertDirectRefused?: boolean | null;
     port: number;
     caHttpUrl: string | null;
     lanCaUrl: string | null;
@@ -351,18 +470,63 @@ export function PairDeviceModal({
     desktopInstallerSha256: Fingerprint | null;
     androidApkSha256: Fingerprint | null;
   } | null>(null);
-  const [networkMode, setNetworkModeState] = useState<"lan" | "meshnet">(
-    () => initialNetworkMode ?? defaultPairNetworkMode(initialPair?.meshnetIp, initialPair?.lanIp),
+  const [networkMode, setNetworkModeState] = useState<"lan" | "meshnet">(() =>
+    initialPair?.lanCertCovered === false
+      ? "meshnet"
+      : initialNetworkMode ?? defaultPairNetworkMode(initialPair?.meshnetIp, initialPair?.lanIp, initialPair?.lanCertCovered),
   );
   // An explicit Home LAN / Meshnet tap wins over later auto-defaults (a re-mint on role switch must not undo it).
   const modePickedRef = useRef(Boolean(initialNetworkMode));
+  // Tracks whether pair/start has settled so a late /devices read cannot override coverage or flash unavailable.
+  const pairSettledRef = useRef(Boolean(initialPair));
+  const mintInFlightRef = useRef(false);
+  const pendingDevicesLanCertRef = useRef<LanCertMeta | null>(null);
+  const [pairChecked, setPairChecked] = useState(Boolean(initialPair));
+  const pairLanCertRef = useRef<LanCertMeta | null>(
+    initialPair
+      ? {
+          lanIp: initialPair.lanIp ?? null,
+          lanCertCovered: initialPair.lanCertCovered ?? null,
+          lanCertReason: initialPair.lanCertReason ?? null,
+          lanCertOldIp: initialPair.lanCertOldIp ?? null,
+          lanCertAction: initialPair.lanCertAction ?? null,
+          lanCertNextStep: initialPair.lanCertNextStep ?? null,
+          lanCertDirectRefused: initialPair.lanCertDirectRefused ?? null,
+        }
+      : null,
+  );
+  const flushPendingDevicesLanCert = useCallback(() => {
+    const pendingDev = pendingDevicesLanCertRef.current;
+    if (!pendingDev || pairSettledRef.current || mintInFlightRef.current) return;
+    pendingDevicesLanCertRef.current = null;
+    setMeta((prev) =>
+      prev
+        ? {
+            ...prev,
+            lanIp: pendingDev.lanIp ?? prev.lanIp,
+            lanCertCovered: pendingDev.lanCertCovered,
+            lanCertReason: pendingDev.lanCertReason,
+            lanCertOldIp: pendingDev.lanCertOldIp,
+            lanCertAction: pendingDev.lanCertAction ?? null,
+            lanCertNextStep: pendingDev.lanCertNextStep ?? null,
+            lanCertDirectRefused: pendingDev.lanCertDirectRefused ?? null,
+            lanCaUrl: pendingDev.lanCertCovered === false ? null : prev.lanCaUrl,
+            lanDesktopInstallerUrl: pendingDev.lanCertCovered === false ? null : prev.lanDesktopInstallerUrl,
+            lanAndroidApkUrl: pendingDev.lanCertCovered === false ? null : prev.lanAndroidApkUrl,
+          }
+        : prev,
+    );
+    if (pendingDev.lanCertCovered === false) {
+      setNetworkModeState("meshnet");
+    }
+  }, []);
   const pickNetworkMode = useCallback((mode: "lan" | "meshnet") => {
     modePickedRef.current = true;
     setNetworkModeState(mode);
   }, []);
-  const applyDefaultNetworkMode = useCallback((meshnetIp?: string | null, lanIp?: string | null) => {
-    if (!lanIp) setNetworkModeState("meshnet");
-    else if (!modePickedRef.current) setNetworkModeState(defaultPairNetworkMode(meshnetIp, lanIp));
+  const applyDefaultNetworkMode = useCallback((meshnetIp?: string | null, lanIp?: string | null, lanCertCovered?: boolean | null) => {
+    if (!lanIp || lanCertCovered === false) setNetworkModeState("meshnet");
+    else if (!modePickedRef.current) setNetworkModeState(defaultPairNetworkMode(meshnetIp, lanIp, lanCertCovered));
   }, []);
   // idea-69: Meshnet pairs by IP (pairIpUrl / qrSvgIp) by default, not by host name.
   const [useIpMode, setUseIpMode] = useState(true);
@@ -392,22 +556,48 @@ export function PairDeviceModal({
       if (!r.ok) return;
       const data = (await r.json()) as DevicesResponse;
       setDevices(data.devices ?? []);
-      setMeta({
-        caFingerprint: data.caFingerprint,
-        meshnetHost: data.meshnetHost,
-        meshnetIp: data.meshnetIp,
+      const devicesLan: LanCertMeta = {
         lanIp: data.lanIp ?? null,
-        port: data.port,
-        caHttpUrl: data.caHttpUrl,
-        lanCaUrl: data.lanCaUrl ?? null,
-        lanDesktopInstallerUrl: data.lanDesktopInstallerUrl ?? null,
-        lanAndroidApkUrl: data.lanAndroidApkUrl ?? null,
-        androidApkHttpUrl: data.androidApkHttpUrl ?? null,
-        androidApkAvailable: data.androidApkAvailable ?? false,
-        desktopInstallerSha256: data.desktopInstallerSha256 ?? null,
-        androidApkSha256: data.androidApkSha256 ?? null,
+        lanCertCovered: data.lanCertCovered ?? null,
+        lanCertReason: data.lanCertReason ?? null,
+        lanCertOldIp: data.lanCertOldIp ?? null,
+        lanCertAction: data.lanCertAction ?? null,
+        lanCertNextStep: data.lanCertNextStep ?? null,
+        lanCertDirectRefused: data.lanCertDirectRefused ?? null,
+      };
+      if (!pairSettledRef.current && mintInFlightRef.current && devicesLan.lanCertCovered === false) {
+        pendingDevicesLanCertRef.current = devicesLan;
+      } else if (!pairSettledRef.current && !mintInFlightRef.current) {
+        pendingDevicesLanCertRef.current = null;
+      }
+      setMeta((prev) => {
+        const mergedLan = mergeDevicesLanCert({
+          pairSettled: pairSettledRef.current,
+          mintInFlight: mintInFlightRef.current,
+          pairLanCert: pairLanCertRef.current,
+          prevMeta: prev,
+          devices: devicesLan,
+        });
+        return {
+          caFingerprint: data.caFingerprint,
+          meshnetHost: data.meshnetHost,
+          meshnetIp: data.meshnetIp,
+          ...mergedLan,
+          port: data.port,
+          caHttpUrl: data.caHttpUrl,
+          lanCaUrl: mergedLan.lanCertCovered === false ? null : data.lanCaUrl ?? null,
+          lanDesktopInstallerUrl: mergedLan.lanCertCovered === false ? null : data.lanDesktopInstallerUrl ?? null,
+          lanAndroidApkUrl: mergedLan.lanCertCovered === false ? null : data.lanAndroidApkUrl ?? null,
+          androidApkHttpUrl: data.androidApkHttpUrl ?? null,
+          androidApkAvailable: data.androidApkAvailable ?? false,
+          desktopInstallerSha256: data.desktopInstallerSha256 ?? null,
+          androidApkSha256: data.androidApkSha256 ?? null,
+        };
       });
-      applyDefaultNetworkMode(data.meshnetIp, data.lanIp);
+      // Never override a user-picked network or a settled pair/start decision from /devices, and never force Meshnet while pair/start is in flight on an unverified false.
+      if (!pairSettledRef.current && !modePickedRef.current && (!mintInFlightRef.current || data.lanCertCovered !== false)) {
+        applyDefaultNetworkMode(data.meshnetIp, data.lanIp, data.lanCertCovered);
+      }
     } catch {}
   }, [applyDefaultNetworkMode]);
 
@@ -416,6 +606,7 @@ export function PairDeviceModal({
   const mintSeqRef = useRef(0);
   const startPairing = useCallback(async (mintRole: DeviceRole = "owner", mintTeams: string[] = []) => {
     const seq = ++mintSeqRef.current;
+    mintInFlightRef.current = true;
     setBusy(true);
     setErr("");
     try {
@@ -423,17 +614,87 @@ export function PairDeviceModal({
       const data = (await r.json().catch(() => null)) as PairStartResponse | null;
       if (seq !== mintSeqRef.current) return;
       if (!r.ok || !data) {
-        setErr(friendlyPairError(data?.error || `HTTP ${r.status}`, "mint"));
+        if (data?.lanCertCovered === false) {
+          setPair(null);
+          pairSettledRef.current = true;
+          pendingDevicesLanCertRef.current = null;
+          pairLanCertRef.current = {
+            lanIp: data.lanIp ?? null,
+            lanCertCovered: false,
+            lanCertReason: data.lanCertReason ?? null,
+            lanCertOldIp: data.lanCertOldIp ?? null,
+            lanCertAction: data.lanCertAction ?? null,
+            lanCertNextStep: data.lanCertNextStep ?? null,
+            lanCertDirectRefused: data.lanCertDirectRefused ?? null,
+          };
+          setMeta((prev) => ({
+            caFingerprint: prev?.caFingerprint ?? { full: null, short: null },
+            meshnetHost: prev?.meshnetHost ?? "",
+            meshnetIp: prev?.meshnetIp ?? null,
+            lanIp: data.lanIp ?? prev?.lanIp ?? null,
+            lanCertCovered: false,
+            lanCertReason: data.lanCertReason ?? null,
+            lanCertOldIp: data.lanCertOldIp ?? null,
+            lanCertAction: data.lanCertAction ?? null,
+            lanCertNextStep: data.lanCertNextStep ?? null,
+            lanCertDirectRefused: data.lanCertDirectRefused ?? null,
+            port: prev?.port ?? 4180,
+            caHttpUrl: prev?.caHttpUrl ?? null,
+            lanCaUrl: null,
+            lanDesktopInstallerUrl: null,
+            lanAndroidApkUrl: null,
+            androidApkHttpUrl: prev?.androidApkHttpUrl ?? null,
+            androidApkAvailable: prev?.androidApkAvailable ?? false,
+            desktopInstallerSha256: prev?.desktopInstallerSha256 ?? null,
+            androidApkSha256: prev?.androidApkSha256 ?? null,
+          }));
+          setNetworkModeState("meshnet");
+        }
+        setErr(
+          data?.lanCertCovered === false && data?.error
+            ? data.error
+            : friendlyPairError(data?.error || `HTTP ${r.status}`, "mint"),
+        );
         return;
       }
+      pairSettledRef.current = true;
+      pendingDevicesLanCertRef.current = null;
+      pairLanCertRef.current = {
+        lanIp: data.lanIp ?? null,
+        lanCertCovered: data.lanCertCovered ?? null,
+        lanCertReason: data.lanCertReason ?? null,
+        lanCertOldIp: data.lanCertOldIp ?? null,
+        lanCertAction: data.lanCertAction ?? null,
+        lanCertNextStep: data.lanCertNextStep ?? null,
+        lanCertDirectRefused: data.lanCertDirectRefused ?? null,
+      };
       setPair(data);
-      applyDefaultNetworkMode(data.meshnetIp, data.lanIp);
+      setMeta((prev) =>
+        prev
+          ? {
+              ...prev,
+              lanIp: data.lanIp ?? prev.lanIp,
+              lanCertCovered: data.lanCertCovered ?? prev.lanCertCovered,
+              lanCertReason: data.lanCertReason ?? null,
+              lanCertOldIp: data.lanCertOldIp ?? null,
+              lanCertAction: data.lanCertAction ?? null,
+              lanCertNextStep: data.lanCertNextStep ?? null,
+              lanCertDirectRefused: data.lanCertDirectRefused ?? null,
+            }
+          : prev,
+      );
+      applyDefaultNetworkMode(data.meshnetIp, data.lanIp, data.lanCertCovered);
     } catch (e) {
       if (seq === mintSeqRef.current) setErr(friendlyPairError(String((e as Error)?.message ?? e), "mint"));
     } finally {
-      if (seq === mintSeqRef.current) setBusy(false);
+      if (seq === mintSeqRef.current) {
+        mintInFlightRef.current = false;
+        setBusy(false);
+        setPairChecked(true);
+        flushPendingDevicesLanCert();
+      }
     }
-  }, [applyDefaultNetworkMode]);
+  }, [applyDefaultNetworkMode, flushPendingDevicesLanCert]);
 
   useEffect(() => {
     void loadDevices();
@@ -483,12 +744,21 @@ export function PairDeviceModal({
     setRole(next);
     setPair(null); // never leave the other role's code on screen
     setErr("");
-    if (next === "owner" || next === "owner-playtest") void startPairing(next);
+    if (next === "owner" || next === "owner-playtest") {
+      void startPairing(next);
+    } else {
+      mintInFlightRef.current = false;
+      setPairChecked(true);
+      flushPendingDevicesLanCert();
+    }
   };
 
   const toggleSquad = (id: string) => {
     mintSeqRef.current++;
+    mintInFlightRef.current = false;
     setBusy(false);
+    setPairChecked(true);
+    flushPendingDevicesLanCert();
     setTesterTeams((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
     setPair(null); // the old invite carried a different Squad scope
   };
@@ -604,6 +874,13 @@ export function PairDeviceModal({
     host,
     ip,
     lanIp,
+    rawLanIp,
+    lanCertBlocked,
+    lanCertReason,
+    lanCertOldIp,
+    lanCertAction,
+    lanCertNextStep,
+    lanCertDirectRefused,
     port,
     isLan,
     effectiveIpMode,
@@ -616,7 +893,7 @@ export function PairDeviceModal({
   } = resolvePairModalUrls({ pair, meta, networkMode, useIpMode });
 
   // P1 (pto v1.2b): the Godot dock's server URL. Prefer the Meshnet host for remote;
-  // fall back to LAN only when no Meshnet host/IP exists. Same host/port data the rest of the dialog uses.
+  // fall back to LAN only when no Meshnet host/IP exists (and LAN is covered by the leaf certificate).
   const playtestServerUrl = host ? `https://${host}:${port}` : lanIp ? `https://${lanIp}:${port}` : "";
 
   const fp = pair?.caFingerprint?.short ? pair.caFingerprint : meta?.caFingerprint;
@@ -624,12 +901,41 @@ export function PairDeviceModal({
   const apkSha = pair?.androidApkSha256?.short ? pair.androidApkSha256 : meta?.androidApkSha256;
   const ghRelease = validGithubRelease(release);
   const hasAnyApkDownload = Boolean(ghRelease || (androidApkAvailable && apkUrl));
-  const hasAnyNetwork = Boolean(lanIp || host || ip);
+  const hasMeshnet = Boolean(host || ip);
+  const hasAnyNetwork = Boolean(lanIp || hasMeshnet);
+  const remainingSec = pair ? Math.max(0, Math.floor((pair.expiresAt - now) / 1000)) : 0;
+  const mins = Math.floor(remainingSec / 60);
+  const secs = remainingSec % 60;
+  const hasRelayOffer = Boolean(pair?.relay?.link && remainingSec > 0);
+  const nothingUsable = lanCertBlocked && !hasAnyNetwork && !hasRelayOffer;
+  const relayOnlyLanBlocked = lanCertBlocked && !hasAnyNetwork && hasRelayOffer;
+  const lanBannerNeutral = hasMeshnet || hasRelayOffer;
+  const lanCertMessage = formatLanCertNotice({
+    lanCertAction,
+    lanCertNextStep,
+    hasMeshnet,
+    hasRelay: hasRelayOffer,
+    directRefused: lanCertDirectRefused,
+    surface: "modal",
+  });
   const roleSummaryLabel = isPlaytestRole ? PLAYTEST_ROLE_LABEL : isTesterRole ? TESTER_ROLE_LABEL : OWNER_ROLE_LABEL;
-  const networkSummaryLabel = !hasAnyNetwork ? "No network available" : isLan ? "Home LAN" : "NordVPN Meshnet";
-  const summaryAttention = !hasAnyNetwork || Boolean(err) || !isOwnerRole || testerBlocked;
+  const networkSummaryLabel = !pairChecked
+    ? "Checking…"
+    : !hasAnyNetwork
+      ? hasRelayOffer
+        ? "Relay only"
+        : lanCertBlocked
+          ? "Phone pairing unavailable"
+          : "No network available"
+      : isLan
+        ? "Home Wi-Fi"
+        : "NordVPN Meshnet";
+  const summaryAttention = pairChecked && ((!hasAnyNetwork && !hasRelayOffer && !lanCertBlocked) || (Boolean(err) && !nothingUsable) || !isOwnerRole || testerBlocked);
   const optionsOpen = showOptions || testerBlocked;
   const showPairingQrBlock = hasAnyApkDownload || showQrWithoutApp;
+  const lanUnavailable = lanCertBlocked || !lanIp;
+  const meshnetUnavailable = !hasMeshnet;
+  const showFooterErr = Boolean(err) && !nothingUsable && !relayOnlyLanBlocked;
 
   const openBrowserSection = () => {
     const el = browserDetailsRef.current;
@@ -637,10 +943,6 @@ export function PairDeviceModal({
     el.open = true;
     el.scrollIntoView({ behavior: "smooth", block: "start" });
   };
-
-  const remainingSec = pair ? Math.max(0, Math.floor((pair.expiresAt - now) / 1000)) : 0;
-  const mins = Math.floor(remainingSec / 60);
-  const secs = remainingSec % 60;
 
   const psCmd = `Invoke-WebRequest ${caUrl} -OutFile $env:TEMP\\vs-ca.crt; Import-Certificate -FilePath $env:TEMP\\vs-ca.crt -CertStoreLocation Cert:\\CurrentUser\\Root`;
 
@@ -667,7 +969,7 @@ export function PairDeviceModal({
       className="pair-modal-dialog"
       footer={
         <>
-          {err && <span className="stat-alert small" role="alert" data-testid="pair-error">{err}</span>}
+          {showFooterErr && <span className="stat-alert small" role="alert" data-testid="pair-error">{err}</span>}
           <button className="btn ghost" onClick={onClose}>
             Close
           </button>
@@ -685,8 +987,10 @@ export function PairDeviceModal({
             <span className="muted" aria-hidden="true"> · </span>
             <span className={!isOwnerRole ? "pair-summary-role-highlight" : ""}>{roleSummaryLabel}</span>
             {testerBlocked && <span className="stat-alert small"> — pick a project</span>}
-            {!hasAnyNetwork && <span className="stat-alert small"> — check Wi-Fi or Meshnet</span>}
-            {err && <span className="stat-alert small"> — error</span>}
+            {pairChecked && !hasAnyNetwork && !lanCertBlocked && (
+              <span className="stat-alert small"> — check Wi-Fi or Meshnet</span>
+            )}
+            {pairChecked && showFooterErr && <span className="stat-alert small"> — error</span>}
           </span>
           <button
             type="button"
@@ -700,35 +1004,64 @@ export function PairDeviceModal({
           </button>
         </div>
 
+        {lanCertBlocked && (
+          <div
+            className={`preview pair-lan-unavailable${lanBannerNeutral ? " is-info" : ""}`}
+            role="status"
+            data-testid="pair-lan-unavailable"
+          >
+            <div className="field-label">
+              {hasMeshnet || hasRelayOffer
+                ? "HOME WI-FI UNAVAILABLE"
+                : "PHONE PAIRING UNAVAILABLE"}
+            </div>
+            <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
+              {lanCertMessage}
+            </div>
+          </div>
+        )}
+
         {optionsOpen && (
           <div className="pair-options-panel" id="pair-options-panel" data-testid="pair-options-panel">
-            {/* Network Mode Switcher: Home LAN vs NordVPN Meshnet */}
+            {/* Network Mode Switcher: Home Wi-Fi vs NordVPN Meshnet */}
             <div className="preview pair-option-box" data-testid="pair-network-mode-bar">
               <div>
                 <div className="field-label">HOW TO CONNECT (same 6-digit code works either way)</div>
-                <div className="muted small" style={{ marginTop: 2 }}>
-                  Use <b>Home LAN</b> on the same Wi-Fi/Ethernet ({lanIp ? `${lanIp}:${port}` : "unavailable"}), or <b>NordVPN Meshnet</b> when away ({host ? `${host}:${port}` : "unavailable"}).
-                </div>
+                {!lanCertBlocked && (
+                  <div className="muted small" style={{ marginTop: 2 }}>
+                    Use <b>Home Wi-Fi</b> on the same Wi-Fi/Ethernet ({lanIp ? `${lanIp}:${port}` : "unavailable"}), or <b>NordVPN Meshnet</b> when away ({hasMeshnet ? `${host}:${port}` : "unavailable"}).
+                  </div>
+                )}
               </div>
               <div className="seg pair-option-seg">
                 <button
                   type="button"
-                  className={isLan ? "on" : ""}
-                  onClick={() => pickNetworkMode("lan")}
+                  className={isLan ? "on" : lanUnavailable ? "is-unavailable" : ""}
+                  disabled={lanUnavailable}
+                  aria-disabled={lanUnavailable || undefined}
+                  aria-describedby={lanUnavailable && lanCertBlocked ? "pair-lan-unavailable-text" : undefined}
+                  onClick={() => {
+                    if (!lanUnavailable) pickNetworkMode("lan");
+                  }}
                   data-testid="mode-home-lan"
                 >
-                  Home LAN ({lanIp ? `${lanIp}:${port}` : "unavailable"})
+                  Home Wi-Fi ({lanCertBlocked ? "unavailable" : lanIp ? `${lanIp}:${port}` : "unavailable"})
                 </button>
                 <button
                   type="button"
-                  className={!isLan ? "on" : ""}
-                  onClick={() => pickNetworkMode("meshnet")}
+                  className={!isLan && hasMeshnet ? "on" : meshnetUnavailable ? "is-unavailable" : ""}
+                  disabled={meshnetUnavailable}
+                  aria-disabled={meshnetUnavailable || undefined}
+                  aria-describedby={meshnetUnavailable && lanCertBlocked ? "pair-lan-unavailable-text" : undefined}
+                  onClick={() => {
+                    if (!meshnetUnavailable) pickNetworkMode("meshnet");
+                  }}
                   data-testid="mode-meshnet"
                 >
-                  NordVPN Meshnet ({host ? `${host}:${port}` : "unavailable"})
+                  NordVPN Meshnet ({hasMeshnet ? `${host}:${port}` : "unavailable"})
                 </button>
               </div>
-              {!isLan && (
+              {!isLan && hasMeshnet && (
                 <div className="seg pair-option-seg" data-testid="pair-meshnet-addr-mode">
                   <button type="button" className={!effectiveIpMode ? "on" : ""} onClick={() => setUseIpMode(false)}>
                     Meshnet Host
@@ -773,7 +1106,13 @@ export function PairDeviceModal({
           </div>
         )}
 
-        {isPlaytestRole && (
+        {!pairChecked && (
+          <div className="preview" role="status" data-testid="pair-checking">
+            <span className="muted small">Checking available connections…</span>
+          </div>
+        )}
+
+        {pairChecked && isPlaytestRole && (
           <div
             className="preview"
             style={{ marginBottom: 0, border: "1px solid var(--cyan)" }}
@@ -792,7 +1131,9 @@ export function PairDeviceModal({
                 </button>
               </div>
             ) : (
-              <div className="muted small" style={{ marginTop: 2 }}>No LAN or Meshnet address detected.</div>
+              <div className="muted small" style={{ marginTop: 2 }}>
+                {lanCertBlocked ? lanCertMessage : "No LAN or Meshnet address detected."}
+              </div>
             )}
 
             <div className="field-label" style={{ marginTop: 10 }}>SECURITY CODE</div>
@@ -868,8 +1209,9 @@ export function PairDeviceModal({
           </div>
         )}
 
-        {!isPlaytestRole && (
+        {pairChecked && !isPlaytestRole && (
         <div className="pair-phone-stack">
+          {!nothingUsable && !relayOnlyLanBlocked && (
           <div className="preview pair-phone-card" data-testid="pair-phone-card">
             <div className="muted small pair-phone-lead" data-testid="pair-no-cert-note">
               The VibeSquad app needs no security certificate — it checks automatically when you scan.
@@ -1048,7 +1390,9 @@ export function PairDeviceModal({
                               : isTesterRole && !pair
                                 ? "Pick at least one project, then create a tester invite."
                                 : pair && remainingSec > 0 && !activePairUrl
-                                  ? "No LAN or Meshnet address available for pairing."
+                                  ? lanCertBlocked
+                                    ? lanCertMessage
+                                    : "No LAN or Meshnet address available for pairing."
                                   : "QR code expired"}
                           </span>
                           <button type="button" className="btn ok small" data-testid={isTesterRole && !pair ? "pair-generate" : undefined} disabled={busy || testerBlocked} onClick={mintCurrent}>
@@ -1073,15 +1417,16 @@ export function PairDeviceModal({
 
             {!showPairingQrBlock && securityCodeNode}
           </div>
+          )}
 
           {pair?.relay?.link && remainingSec > 0 && (
             <div className="preview pair-relay-card" data-testid="relay-pair-card">
-              <div className="field-label">RELAY PAIRING LINK (AWAY FROM LAN &amp; MESHNET · END-TO-END ENCRYPTED)</div>
+              <div className="field-label">RELAY PAIRING LINK (WORKS ANYWHERE · END-TO-END ENCRYPTED)</div>
               <div className="muted small pair-relay-help">
-                For the VibeSquad app on your phone, away from home Wi-Fi and Meshnet. Same one-time code; it never reaches a server log.
+                For the VibeSquad app on your phone — works anywhere, on or off home Wi-Fi. Same one-time code; it never reaches a server log.
               </div>
               <div className="pair-relay-row">
-                <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "center" }}>
+                <div className="pair-relay-qr-wrap">
                   <div className="pair-relay-qr" dangerouslySetInnerHTML={{ __html: pair.relay.qrSvg }} />
                   <span className="muted small" data-testid="relay-qr-caption">
                     Scan with the VibeSquad app
@@ -1119,7 +1464,7 @@ export function PairDeviceModal({
             </div>
           )}
 
-          {isOwnerRole && (
+          {isOwnerRole && !nothingUsable && !relayOnlyLanBlocked && (
             <details className="preview pair-browser-details" data-testid="pair-browser-details" ref={browserDetailsRef}>
               <summary className="pair-browser-summary" data-testid="pair-browser-toggle">
                 Use a browser instead
@@ -1127,18 +1472,30 @@ export function PairDeviceModal({
               <div className="pair-browser-body" data-testid="pair-browser-body">
                 <div className="field-label">BROWSER OR iPHONE — TRUST THIS COMPUTER FIRST (ONE-TIME)</div>
                 <div className="muted small" style={{ margin: "4px 0 8px" }}>
-                  On {isLan ? "Home LAN" : "Meshnet"}, download the security certificate first so your browser trusts VibeSquad. App installers always download securely. If you installed an older certificate before LAN mode, install it again once.
+                  {lanCertBlocked ? (
+                    hasAnyNetwork ? (
+                      <>On Meshnet, download the security certificate first so your browser trusts VibeSquad. Home Wi-Fi is unavailable right now.</>
+                    ) : (
+                      <>Home Wi-Fi is unavailable right now, and no Meshnet address is set up.</>
+                    )
+                  ) : (
+                    <>On {isLan ? "Home Wi-Fi" : "Meshnet"}, download the security certificate first so your browser trusts VibeSquad. App installers always download securely. If you installed an older certificate before Home Wi-Fi mode, install it again once.</>
+                  )}
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 8 }}>
                   <a className="btn ok small" href="/ca.crt" download="vibesquad-ca.crt">
                     ⬇ Download security certificate
                   </a>
-                  <a className="btn ghost small" href={caUrl} target="_blank" rel="noreferrer" data-testid="ca-http-link">
-                    {caUrl}
-                  </a>
-                  <button type="button" className="btn ghost small" onClick={() => copyText("ca", caUrl)}>
-                    {copied === "ca" ? "✓ Copied" : "Copy URL"}
-                  </button>
+                  {caUrl && (
+                    <>
+                      <a className="btn ghost small" href={caUrl} target="_blank" rel="noreferrer" data-testid="ca-http-link">
+                        {caUrl}
+                      </a>
+                      <button type="button" className="btn ghost small" onClick={() => copyText("ca", caUrl)}>
+                        {copied === "ca" ? "✓ Copied" : "Copy URL"}
+                      </button>
+                    </>
+                  )}
                 </div>
                 <div className="muted small" style={{ marginBottom: 8 }}>
                   Verify the certificate matches the security code above (<code>{fp?.short ?? "generating…"}</code>).
@@ -1166,7 +1523,7 @@ export function PairDeviceModal({
                   )}
 
                   <button type="button" className="btn ghost small" onClick={() => setShowAndroidHelp((v) => !v)}>
-                    {showAndroidHelp ? "▾" : "▸"} Android / iPhone install steps ({isLan ? "Home LAN" : "Meshnet"})
+                    {showAndroidHelp ? "▾" : "▸"} Android / iPhone install steps ({isLan ? "Home Wi-Fi" : "Meshnet"})
                   </button>
                   {showAndroidHelp && (
                     <div className="muted small" style={{ padding: "6px 8px", background: "var(--navy)", border: "1px solid var(--line)" }}>
@@ -1182,37 +1539,57 @@ export function PairDeviceModal({
         </div>
         )}
 
-        {isOwnerRole && (
+        {pairChecked && isOwnerRole && (
         <details className="preview pair-browser-details pair-desktop-details" data-testid="desktop-pair-hero">
           <summary className="pair-browser-summary pair-desktop-summary" data-testid="desktop-pair-toggle">
             <span>Windows Desktop App</span>
-            <span className="badge">Found automatically on your network</span>
+            <span className="badge">
+              {lanCertBlocked
+                ? hasAnyNetwork
+                  ? "Meshnet only right now"
+                  : "Unavailable right now"
+                : "Found automatically on your network"}
+            </span>
           </summary>
           <div className="pair-browser-body" data-testid="desktop-pair-body">
             <div className="muted small" style={{ marginBottom: 10 }}>
-              Install the app, open it, and enter this 6-digit code — auto-discovers Home LAN first, then falls back to Meshnet.
+              {lanCertBlocked
+                ? hasAnyNetwork
+                  ? "Install the app, open it, and enter this 6-digit code over Meshnet (Home Wi-Fi is unavailable right now)."
+                  : "Home Wi-Fi is unavailable right now, and no Meshnet address is set up."
+                : "Install the app, open it, and enter this 6-digit code — auto-discovers Home Wi-Fi first, then falls back to Meshnet."}
             </div>
             <div className="na-grid" style={{ alignItems: "stretch" }}>
               <div className="pair-desktop-card">
                 <div>
                   <div className="field-label">DOWNLOAD INSTALLER</div>
                   <div className="muted small" style={{ marginTop: 4 }}>
-                    Single installer file with the security certificate built in (Home LAN + Meshnet), tray icon, and notifications.
+                    {lanCertBlocked
+                      ? hasAnyNetwork
+                        ? "Single installer file with the security certificate built in (Meshnet; Home Wi-Fi is unavailable right now), tray icon, and notifications."
+                        : "Single installer file with the security certificate built in, tray icon, and notifications. Download links are unavailable until a covered network address is active."
+                      : "Single installer file with the security certificate built in (Home Wi-Fi + Meshnet), tray icon, and notifications."}
                   </div>
                 </div>
-                <div className="pair-phone-apk-actions">
-                  <a
-                    className="btn ok"
-                    href={setupUrl}
-                    download="VibeSquad-setup.exe"
-                    data-testid="download-desktop-app"
-                  >
-                    ⬇ Download VibeSquad Desktop App (Windows)
-                  </a>
-                  <button type="button" className="btn ghost small" onClick={() => copyText("setup", setupUrl)}>
-                    {copied === "setup" ? "✓ Copied URL" : "Copy Installer URL"}
-                  </button>
-                </div>
+                {setupUrl ? (
+                  <div className="pair-phone-apk-actions">
+                    <a
+                      className="btn ok"
+                      href={setupUrl}
+                      download="VibeSquad-setup.exe"
+                      data-testid="download-desktop-app"
+                    >
+                      ⬇ Download VibeSquad Desktop App (Windows)
+                    </a>
+                    <button type="button" className="btn ghost small" onClick={() => copyText("setup", setupUrl)}>
+                      {copied === "setup" ? "✓ Copied URL" : "Copy Installer URL"}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="muted small" data-testid="desktop-installer-unavailable">
+                    Installer download isn&apos;t available right now without a covered network address.
+                  </div>
+                )}
                 <ArtifactSha label="Installer" sha={installerSha} testId="desktop-installer-sha256" />
               </div>
 
@@ -1263,15 +1640,27 @@ export function PairDeviceModal({
                       </div>
                     </div>
                     <div className="muted small">
-                      Server address in app: <code>{lanIp}:{port}</code> (Home LAN) or <code>{host}:{port}</code> (Meshnet)
+                      {lanCertBlocked ? (
+                        hasAnyNetwork ? (
+                          <>Server address in app: <code>{host}:{port}</code> (Meshnet — Home Wi-Fi is unavailable right now)</>
+                        ) : (
+                          <>No usable server address right now (Home Wi-Fi is unavailable, and no Meshnet address is set up).</>
+                        )
+                      ) : (
+                        <>Server address in app: <code>{lanIp}:{port}</code> (Home Wi-Fi) or <code>{host}:{port}</code> (Meshnet)</>
+                      )}
                     </div>
                   </>
                 ) : (
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                     <span className="muted small">
-                      {busy ? "Generating 6-digit pairing code…" : "Pairing code expired."}
+                      {busy
+                        ? "Generating 6-digit pairing code…"
+                        : lanCertBlocked && !hasAnyNetwork
+                          ? "Pairing isn't available right now without a covered network address."
+                          : "Pairing code expired."}
                     </span>
-                    <button type="button" className="btn ok small" data-testid="pair-generate" disabled={busy || testerBlocked} onClick={mintCurrent}>
+                    <button type="button" className="btn ok small" data-testid="pair-generate" disabled={busy || testerBlocked || (lanCertBlocked && !hasAnyNetwork)} onClick={mintCurrent}>
                       ↻ New Code
                     </button>
                   </div>
@@ -1282,29 +1671,56 @@ export function PairDeviceModal({
             <div className="pair-server-addresses-row" data-testid="pair-server-addresses">
               <div className="field-label">SERVER ADDRESSES</div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", marginTop: 4 }}>
-                {lanIp && (
+                {lanCertBlocked ? (
                   <>
-                    <code>{lanIp}:{port}</code>
-                    <span className="muted">(Home LAN)</span>
-                  </>
-                )}
-                {(host || ip) && (
-                  <>
-                    {lanIp && <span className="muted">·</span>}
-                    <code>{host}:{port}</code>
-                    {ip && ip !== host && (
+                    {(host || ip) && (
                       <>
-                        <span className="muted">or</span>
-                        <code>{ip}:{port}</code>
+                        <code>{host}:{port}</code>
+                        {ip && ip !== host && (
+                          <>
+                            <span className="muted">or</span>
+                            <code>{ip}:{port}</code>
+                          </>
+                        )}
+                        <span className="muted">(Meshnet)</span>
+                        <span className="muted">·</span>
                       </>
                     )}
-                    <span className="muted">(Meshnet)</span>
+                    <span className="muted small" data-testid="pair-server-lan-unavailable">
+                      Home Wi-Fi ({rawLanIp}:{port}) — unavailable (certificate doesn&apos;t cover it)
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    {lanIp && (
+                      <>
+                        <code>{lanIp}:{port}</code>
+                        <span className="muted">(Home Wi-Fi)</span>
+                      </>
+                    )}
+                    {(host || ip) && (
+                      <>
+                        {lanIp && <span className="muted">·</span>}
+                        <code>{host}:{port}</code>
+                        {ip && ip !== host && (
+                          <>
+                            <span className="muted">or</span>
+                            <code>{ip}:{port}</code>
+                          </>
+                        )}
+                        <span className="muted">(Meshnet)</span>
+                      </>
+                    )}
+                    {!lanIp && !host && !ip && <span className="muted small">No LAN or Meshnet address detected.</span>}
                   </>
                 )}
-                {!lanIp && !host && !ip && <span className="muted small">No LAN or Meshnet address detected.</span>}
               </div>
               <div className="muted small" style={{ marginTop: 4 }}>
-                Type either address into the Desktop App&apos;s Server Address field along with the 6-digit code above.
+                {lanCertBlocked
+                  ? hasAnyNetwork
+                    ? "Use the Meshnet address above in the Desktop App's Server Address field along with the 6-digit code."
+                    : "Phone and Desktop pairing aren't available right now without a covered network address."
+                  : "Type either address into the Desktop App's Server Address field along with the 6-digit code above."}
               </div>
             </div>
           </div>

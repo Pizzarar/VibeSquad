@@ -991,7 +991,13 @@ export function Composer({
             <span>{dictation.listening ? "Stop" : "Dictate"}</span>
           </button>
         )}
-        <button className={compactOverlordChat ? "btn shell-v2-chat-send" : "btn"} disabled={busy || draftEmpty || sendOff} onClick={send} title={sendBlocked ? sendBlocked : running ? "Queue for after current turn (or click Send this now to steer)" : undefined}>
+        <button
+          className={compactOverlordChat ? "btn shell-v2-chat-send" : "btn"}
+          disabled={busy || draftEmpty || sendOff}
+          aria-label={switching ? "Switching…" : running && (!compactOverlordChat || phoneChat) ? "Queue" : "Send"}
+          onClick={send}
+          title={sendBlocked ? sendBlocked : running ? (phoneChat ? "Queue for after current turn" : "Queue for after current turn (or click Send this now to steer)") : undefined}
+        >
           {switching ? "Switching…" : running && (!compactOverlordChat || phoneChat) ? "Queue" : "Send"}
         </button>
         {!compactOverlordChat && turnButtons}
