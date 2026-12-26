@@ -1,5 +1,5 @@
 import { spawn, execFile } from "node:child_process";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { extname, join, posix, sep } from "node:path";
 import { confineReq, findRg, gitGrepArgs, SEARCH_MAX_LINE, SEARCH_MAX_MATCHES, SEARCH_TIMEOUT_MS } from "./file-search.mjs";
 
@@ -9,8 +9,117 @@ const MAX_LINE_CHARS = 512 * 1024;
 const MAX_STDOUT_BUF = 2 * 1024 * 1024;
 // Separate total-output byte budget for streaming searches (keeps busy-folder scans bounded).
 const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
+// Small concurrency cap for scans (2 running, short queue, then 429).
+export const MAX_ACTIVE_SCANS = 2;
+export const MAX_QUEUED_SCANS = 4;
 const BLOCKED_SEGMENTS = new Set([".git", ".trash", ".registry", "node_modules"]);
-const SKIP_MATCH_DIRS = new Set([".git", ".trash", ".registry", ".godot", ".vibesquad", "node_modules"]);
+// Explicit short list of regenerated folders skipped without marking the scan incomplete.
+const SKIP_MATCH_DIRS = new Set([".git", ".godot", ".import", "node_modules"]);
+const BINARY_RESOURCE_EXTS = new Set([".scn", ".res"]);
+const RSCC_MAGIC = Buffer.from("RSCC", "ascii");
+const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
+const GIT_ENV_ALLOWLIST = [
+  "PATH", "Path",
+  "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+  "SystemRoot", "SYSTEMROOT", "WINDIR", "ComSpec", "COMSPEC",
+  "TMPDIR", "TMP", "TEMP",
+  "LANG", "LC_ALL", "LC_CTYPE",
+];
+
+/** Allowlisted env for git child processes: passes no GIT_* variables from the server env. */
+export function safeGitEnv(baseEnv = process.env) {
+  const env = {};
+  for (const key of GIT_ENV_ALLOWLIST) {
+    if (baseEnv[key] !== undefined) env[key] = baseEnv[key];
+  }
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = NULL_DEVICE;
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_OPTIONAL_LOCKS = "0";
+  env.GIT_NO_LAZY_FETCH = "1";
+  return env;
+}
+
+/** Safe git -c overrides preventing repo hooks, fsmonitor, pagers, and filters from executing. */
+export const SAFE_GIT_CONFIG_ARGS = [
+  "-c", "core.quotepath=off",
+  "-c", "core.fsmonitor=false",
+  "-c", `core.hooksPath=${NULL_DEVICE}`,
+  "-c", "core.pager=cat",
+  "-c", "diff.external=",
+  "-c", "core.attributesFile=",
+  "-c", "filter.lfs.smudge=",
+  "-c", "filter.lfs.clean=",
+  "-c", "filter.lfs.process=",
+];
+
+const FATAL_UTF8 = new TextDecoder("utf-8", { fatal: true });
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const BINARY_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f]/;
+
+function hasBinaryBytes(buf) {
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    if (b === 0 || (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d)) return true;
+  }
+  try {
+    FATAL_UTF8.decode(buf);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+let activeScans = 0;
+const scanWaitQueue = [];
+
+function makeSlotRelease() {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeScans = Math.max(0, activeScans - 1);
+    while (scanWaitQueue.length > 0 && activeScans < scanWaitQueue[0].maxActive) {
+      const next = scanWaitQueue.shift();
+      if (next.signal) next.signal.removeEventListener("abort", next.onAbort);
+      if (next.signal?.aborted) {
+        next.resolve({ ok: false, aborted: true });
+        continue;
+      }
+      activeScans++;
+      next.resolve({ ok: true, release: makeSlotRelease() });
+    }
+  };
+}
+
+function acquireScanSlot(signal, { maxActive = MAX_ACTIVE_SCANS, maxQueued = MAX_QUEUED_SCANS } = {}) {
+  if (signal?.aborted) return Promise.resolve({ ok: false, aborted: true });
+  if (activeScans < maxActive) {
+    activeScans++;
+    return Promise.resolve({ ok: true, release: makeSlotRelease() });
+  }
+  if (scanWaitQueue.length >= maxQueued) {
+    return Promise.resolve({
+      ok: false,
+      status: 429,
+      error: "Too many usage scans in flight; try again shortly.",
+    });
+  }
+  return new Promise((resolve) => {
+    const entry = { resolve, signal, maxActive, onAbort: null };
+    entry.onAbort = () => {
+      const idx = scanWaitQueue.indexOf(entry);
+      if (idx >= 0) scanWaitQueue.splice(idx, 1);
+      resolve({ ok: false, aborted: true });
+    };
+    scanWaitQueue.push(entry);
+    signal?.addEventListener("abort", entry.onAbort, { once: true });
+  });
+}
+
+export function _getScanQueueState() {
+  return { active: activeScans, queued: scanWaitQueue.length };
+}
 
 const CREDENTIAL_DIRS = new Set([".ssh", ".gnupg", ".aws", ".kube", "credentials"]);
 const CREDENTIAL_EXTS = new Set([".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".ovpn"]);
@@ -180,27 +289,37 @@ function isSameAssetFile(realCwd, relPath, expectedStat) {
   );
 }
 
-/** Read a confined non-symlink UTF-8 file up to `maxBytes`; returns null if missing or unsafe. */
-function readConfinedText(realCwd, absPath, maxBytes = MAX_IMPORT_BYTES) {
-  const st = lstatSync(absPath, { throwIfNoEntry: false });
-  if (!st || st.isSymbolicLink() || !st.isFile() || st.size > maxBytes) return null;
+/** Read a confined non-symlink UTF-8 file up to `maxBytes`; distinguishes missing from error/unsafe. */
+function readConfinedTextState(realCwd, absPath, maxBytes = MAX_IMPORT_BYTES) {
+  let st;
+  try {
+    st = lstatSync(absPath, { throwIfNoEntry: false });
+  } catch {
+    return { status: "error", reason: "unreadable" };
+  }
+  if (!st) return { status: "missing" };
+  if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes) {
+    return { status: "error", reason: st.isSymbolicLink() ? "symlink" : st.size > maxBytes ? "too-large" : "not-file" };
+  }
   let real;
   try {
     real = realpathSync(absPath);
   } catch {
-    return null;
+    return { status: "error", reason: "unreadable" };
   }
-  if (!insideDir(real, realCwd) || normPath(real) !== normPath(absPath)) return null;
+  if (!insideDir(real, realCwd) || normPath(real) !== normPath(absPath)) {
+    return { status: "error", reason: "outside" };
+  }
   let fd;
   try {
     fd = openSync(absPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const opened = fstatSync(fd);
     if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino || opened.size > maxBytes) {
-      return null;
+      return { status: "error", reason: "changed" };
     }
-    return readFileSync(fd, "utf8");
+    return { status: "ok", text: readFileSync(fd, "utf8") };
   } catch {
-    return null;
+    return { status: "error", reason: "unreadable" };
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch {}
@@ -213,6 +332,197 @@ export function parseGodotImportUid(text) {
   if (typeof text !== "string") return null;
   const match = text.match(/^\s*uid\s*=\s*"(uid:\/\/[A-Za-z0-9_-]{3,128})"/m);
   return match ? match[1] : null;
+}
+
+/** Parse `uid://...` from a Godot `.uid` sidecar file. */
+export function parseGodotUidSidecar(text) {
+  if (typeof text !== "string") return null;
+  const match = text.match(/^\s*(uid:\/\/[A-Za-z0-9_-]{3,128})\s*$/m);
+  return match ? match[1] : null;
+}
+
+/** Parse submodule `path = ...` entries from `.gitmodules`. */
+function parseGitmodulesPaths(text) {
+  const paths = [];
+  if (typeof text !== "string") return paths;
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*path\s*=\s*(.+?)\s*$/);
+    if (m && m[1]) paths.push(m[1].replaceAll("\\", "/"));
+  }
+  return paths;
+}
+
+/** Read the first 4 bytes of a confined non-symlink file to check for compressed RSCC header. */
+function isCompressedResourceHeader(realCwd, absPath) {
+  let st;
+  try {
+    st = lstatSync(absPath, { throwIfNoEntry: false });
+  } catch {
+    return "unreadable-resource";
+  }
+  if (!st || st.isSymbolicLink() || !st.isFile()) return "unreadable-resource";
+  let real;
+  try {
+    real = realpathSync(absPath);
+  } catch {
+    return "unreadable-resource";
+  }
+  if (!insideDir(real, realCwd) || normPath(real) !== normPath(absPath)) return "unreadable-resource";
+  let fd;
+  try {
+    fd = openSync(absPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino) return "unreadable-resource";
+    const buf = Buffer.alloc(4);
+    const n = readSync(fd, buf, 0, 4, 0);
+    if (n === 4 && buf.equals(RSCC_MAGIC)) return "compressed-resource";
+    return null;
+  } catch {
+    return "unreadable-resource";
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+/**
+ * Walk `realCwd` (skipping only regenerated SKIP_MATCH_DIRS) to detect:
+ * - compressed (.scn/.res with RSCC header) or unreadable binary resources
+ * - nested .gitmodules files
+ * - unreadable or symlinked directories
+ */
+function inspectProjectGuards(realCwd, markIncomplete) {
+  const stack = [""];
+  while (stack.length > 0) {
+    const rel = stack.pop();
+    const absDir = rel ? join(realCwd, ...rel.split("/")) : realCwd;
+    let entries;
+    try {
+      entries = readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      markIncomplete("unreadable-dir");
+      continue;
+    }
+    for (const entry of entries) {
+      const name = entry.name;
+      const lower = name.toLowerCase();
+      if (SKIP_MATCH_DIRS.has(lower)) continue;
+      const childRel = rel ? `${rel}/${name}` : name;
+      const childAbs = join(absDir, name);
+      if (entry.isSymbolicLink()) {
+        if (rel !== "" && lower === ".gitmodules") {
+          markIncomplete("submodule");
+          continue;
+        }
+        if (BINARY_RESOURCE_EXTS.has(posix.extname(lower))) {
+          markIncomplete("unreadable-resource");
+          continue;
+        }
+        // Symlinked directory cannot be safely traversed; mark incomplete.
+        let targetIsDir = false;
+        try {
+          targetIsDir = statSync(childAbs).isDirectory();
+        } catch {
+          targetIsDir = false;
+        }
+        if (targetIsDir) markIncomplete("symlink-dir");
+        continue;
+      }
+      if (entry.isDirectory()) {
+        stack.push(childRel);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (rel !== "" && lower === ".gitmodules") {
+        markIncomplete("submodule");
+        continue;
+      }
+      const ext = posix.extname(lower);
+      if (BINARY_RESOURCE_EXTS.has(ext)) {
+        const issue = isCompressedResourceHeader(realCwd, childAbs);
+        if (issue) markIncomplete(issue);
+      }
+    }
+  }
+}
+
+/** Check submodule status via .gitmodules and git ls-files (mode 160000). */
+async function inspectSubmodules(realCwd, inGit, env, markIncomplete) {
+  const subPaths = new Set();
+  const gmState = readConfinedTextState(realCwd, join(realCwd, ".gitmodules"));
+  if (gmState.status === "error") {
+    markIncomplete("submodule");
+    return;
+  }
+  if (gmState.status === "ok") {
+    for (const p of parseGitmodulesPaths(gmState.text)) subPaths.add(p);
+  }
+  if (inGit) {
+    const gitlinks = await new Promise((ok) => {
+      try {
+        execFile("git", [...SAFE_GIT_CONFIG_ARGS, "ls-files", "-s", "-z"], {
+          cwd: realCwd,
+          env,
+          windowsHide: true,
+          timeout: 5000,
+          encoding: "utf8",
+          maxBuffer: 8 * 1024 * 1024,
+        }, (err, out) => {
+          if (err) return ok(null);
+          const found = [];
+          for (const rec of String(out ?? "").split("\0")) {
+            if (!rec.startsWith("160000 ")) continue;
+            const tab = rec.indexOf("\t");
+            if (tab > 0) found.push(rec.slice(tab + 1).replaceAll("\\", "/"));
+          }
+          ok(found);
+        });
+      } catch {
+        ok(null);
+      }
+    });
+    if (gitlinks === null) {
+      markIncomplete("submodule");
+      return;
+    }
+    for (const p of gitlinks) subPaths.add(p);
+  }
+  for (const subRel of subPaths) {
+    const segs = subRel.split("/");
+    if (!segs.length || !segs.every(safeSegment)) {
+      markIncomplete("submodule");
+      continue;
+    }
+    let cur = realCwd;
+    let valid = true;
+    for (const seg of segs) {
+      cur = join(cur, seg);
+      const st = lstatSync(cur, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) {
+      markIncomplete("submodule");
+      continue;
+    }
+    try {
+      const real = realpathSync(cur);
+      if (!insideDir(real, realCwd) || normPath(real) !== normPath(cur)) {
+        markIncomplete("submodule");
+        continue;
+      }
+      const entries = readdirSync(cur).filter((n) => n !== ".git");
+      if (entries.length === 0) {
+        // Uninitialized submodule directory.
+        markIncomplete("submodule");
+      }
+    } catch {
+      markIncomplete("submodule");
+    }
+  }
 }
 
 /** Find the nearest ancestor (within `realCwd`) containing `project.godot`. Returns repo-relative dir or null. */
@@ -229,9 +539,15 @@ function findGodotRootRel(realCwd, relPath) {
   return null;
 }
 
-const isGitRepo = (cwd) => new Promise((ok) => {
+const isGitRepo = (cwd, env = safeGitEnv()) => new Promise((ok) => {
   try {
-    execFile("git", ["rev-parse", "--is-inside-work-tree"], { cwd, windowsHide: true, timeout: 5000, encoding: "utf8" }, (err, out) =>
+    execFile("git", [...SAFE_GIT_CONFIG_ARGS, "rev-parse", "--is-inside-work-tree"], {
+      cwd,
+      env,
+      windowsHide: true,
+      timeout: 5000,
+      encoding: "utf8",
+    }, (err, out) =>
       ok(!err && String(out).trim() === "true"),
     );
   } catch {
@@ -240,11 +556,12 @@ const isGitRepo = (cwd) => new Promise((ok) => {
 });
 
 function usageRgArgs(literal) {
-  // Omit --max-columns so long lines are verified in full; include --hidden (minus SKIP_MATCH_DIRS)
-  // so unignored dotfiles like .env are still scanned (and counted without preview).
+  // Omit --max-columns so long lines are verified in full; include --hidden, --no-ignore, and --text
+  // (minus the explicit short regenerated SKIP_MATCH_DIRS list) so ignored, hidden, and binary files
+  // (.scn, .res, .env) are still scanned.
   const args = [
     "--json", "--no-config", "--line-number", "--column",
-    "--case-sensitive", "--fixed-strings", "--hidden",
+    "--case-sensitive", "--fixed-strings", "--hidden", "--no-ignore", "--text",
   ];
   for (const dir of SKIP_MATCH_DIRS) {
     args.push("--glob", `!${dir}`, "--glob", `!${dir}/**`);
@@ -253,16 +570,27 @@ function usageRgArgs(literal) {
   return args;
 }
 
-function parseGitGrepRaw(line) {
-  const a = line.indexOf("\0");
-  const b = a < 0 ? -1 : line.indexOf("\0", a + 1);
-  const c = b < 0 ? -1 : line.indexOf("\0", b + 1);
+function parseGitGrepRawBuffer(lineBuf) {
+  const a = lineBuf.indexOf(0x00);
+  const b = a < 0 ? -1 : lineBuf.indexOf(0x00, a + 1);
+  const c = b < 0 ? -1 : lineBuf.indexOf(0x00, b + 1);
   if (c < 0) return null;
-  const lineNo = Number(line.slice(a + 1, b));
-  const col = Number(line.slice(b + 1, c));
+  let file;
+  try {
+    file = slash(FATAL_UTF8.decode(lineBuf.subarray(0, a)));
+  } catch {
+    return { unparseable: true };
+  }
+  const lineNo = Number(lineBuf.subarray(a + 1, b).toString("ascii"));
+  const col = Number(lineBuf.subarray(b + 1, c).toString("ascii"));
   if (!Number.isInteger(lineNo) || lineNo < 1) return null;
-  const text = line.slice(c + 1).replace(/\r$/, "");
-  return { file: slash(line.slice(0, a)), line: lineNo, col: Number.isInteger(col) && col > 0 ? col : 1, text };
+  let rest = lineBuf.subarray(c + 1);
+  if (rest.length > 0 && rest[rest.length - 1] === 0x0d) {
+    rest = rest.subarray(0, rest.length - 1);
+  }
+  const binary = hasBinaryBytes(rest);
+  const text = rest.toString("utf8");
+  return { file, line: lineNo, col: Number.isInteger(col) && col > 0 ? col : 1, text, binary };
 }
 
 function parseRgRaw(line) {
@@ -277,8 +605,23 @@ function parseRgRaw(line) {
   const d = j.data ?? {};
   const file = d.path?.text;
   const lineNo = d.line_number;
-  const text = d.lines?.text;
-  if (typeof file !== "string" || !Number.isInteger(lineNo) || typeof text !== "string") {
+  if (typeof file !== "string" || !Number.isInteger(lineNo)) {
+    return { unparseable: true };
+  }
+  let text;
+  let binary = false;
+  if (typeof d.lines?.text === "string") {
+    text = d.lines.text.replace(/\r?\n$/, "");
+    binary = BINARY_CTRL_RE.test(text);
+  } else if (typeof d.lines?.bytes === "string") {
+    const b64 = d.lines.bytes;
+    if (!b64 || b64.length % 4 !== 0 || !BASE64_RE.test(b64)) {
+      return { unparseable: true };
+    }
+    const buf = Buffer.from(b64, "base64");
+    text = buf.toString("utf8").replace(/\r?\n$/, "");
+    binary = true;
+  } else {
     return { unparseable: true };
   }
   const start = d.submatches?.[0]?.start;
@@ -286,7 +629,8 @@ function parseRgRaw(line) {
     file: slash(file),
     line: lineNo,
     col: Number.isInteger(start) ? start + 1 : 1,
-    text: text.replace(/\r?\n$/, ""),
+    text,
+    binary,
   };
 }
 
@@ -299,7 +643,7 @@ async function runLiteralSearch(cwd, literal, {
   timeoutMs,
   max,
   rg,
-  inGit,
+  gitEnv,
   maxLineChars = MAX_LINE_CHARS,
   maxStdoutBuf = MAX_STDOUT_BUF,
   maxStdoutBytes = MAX_STDOUT_BYTES,
@@ -320,8 +664,17 @@ async function runLiteralSearch(cwd, literal, {
   }
   const cmd = rg ?? "git";
   const opts = { q: literal, regex: false, caseSensitive: true };
-  const args = rg ? usageRgArgs(literal) : gitGrepArgs(opts, { noIndex: !inGit });
-  const parse = rg ? parseRgRaw : parseGitGrepRaw;
+  const args = rg
+    ? usageRgArgs(literal)
+    : [
+        ...SAFE_GIT_CONFIG_ARGS,
+        ...gitGrepArgs(opts, {
+          noIndex: true,
+          includeIgnored: true,
+          text: true,
+          excludeDirs: [...SKIP_MATCH_DIRS],
+        }),
+      ];
 
   return new Promise((done) => {
     const matches = [];
@@ -330,7 +683,7 @@ async function runLiteralSearch(cwd, literal, {
     let incomplete = false;
     let timedOut = false;
     let stopped = false;
-    let buf = "";
+    let buf = rg ? "" : Buffer.alloc(0);
     let bytesRead = 0;
     let settled = false;
     let killTimer = null;
@@ -339,7 +692,9 @@ async function runLiteralSearch(cwd, literal, {
       incomplete = true;
       if (reason) reasons.add(reason);
     };
-    const child = spawn(cmd, args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const spawnOpts = { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] };
+    if (!rg) spawnOpts.env = gitEnv ?? safeGitEnv();
+    const child = spawn(cmd, args, spawnOpts);
     const stop = () => {
       stopped = true;
       try { child.kill(); } catch {}
@@ -368,70 +723,111 @@ async function runLiteralSearch(cwd, literal, {
       signal?.removeEventListener("abort", onAbort);
       done({ matches, truncated, incomplete, timedOut, reasons: Array.from(reasons), engine });
     };
+    const handleParsed = (m) => {
+      if (!m) return true;
+      if (m.unparseable) {
+        addIncomplete("unreadable-match");
+        return true;
+      }
+      if (filter && !filter(m)) return true;
+      if (matches.length >= max) {
+        addIncomplete("cap");
+        buf = rg ? "" : Buffer.alloc(0);
+        stop();
+        return false;
+      }
+      matches.push(m);
+      if (stopAfterMatch && matches.length >= max) {
+        buf = rg ? "" : Buffer.alloc(0);
+        stop();
+        return false;
+      }
+      return true;
+    };
     child.stderr.on("data", () => {});
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      if (stopped) return;
-      bytesRead += Buffer.byteLength(chunk, "utf8");
-      if (bytesRead > maxStdoutBytes) {
-        addIncomplete("bytes-limit");
-        buf = "";
-        stop();
-        return;
-      }
-      if (!chunk.includes("\n") && buf.length + chunk.length > maxStdoutBuf) {
-        addIncomplete("overflow");
-        buf = "";
-        stop();
-        return;
-      }
-      buf += chunk;
-      let nl;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const rawLine = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        if (rawLine.length > maxLineChars) {
-          addIncomplete("line-too-long");
+    if (rg) {
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        if (stopped) return;
+        bytesRead += Buffer.byteLength(chunk, "utf8");
+        if (bytesRead > maxStdoutBytes) {
+          addIncomplete("bytes-limit");
           buf = "";
           stop();
           return;
         }
-        const m = parse(rawLine);
-        if (!m) continue;
-        if (m.unparseable) {
-          addIncomplete("unreadable-match");
-          continue;
-        }
-        if (filter && !filter(m)) continue;
-        if (matches.length >= max) {
-          addIncomplete("cap");
+        if (!chunk.includes("\n") && buf.length + chunk.length > maxStdoutBuf) {
+          addIncomplete("overflow");
           buf = "";
           stop();
           return;
         }
-        matches.push(m);
-        if (stopAfterMatch && matches.length >= max) {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const rawLine = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (rawLine.length > maxLineChars) {
+            addIncomplete("line-too-long");
+            buf = "";
+            stop();
+            return;
+          }
+          if (!handleParsed(parseRgRaw(rawLine))) return;
+        }
+        if (buf.length > maxStdoutBuf || buf.length > maxLineChars) {
+          addIncomplete(buf.length > maxLineChars ? "line-too-long" : "overflow");
           buf = "";
+          stop();
+        }
+      });
+    } else {
+      child.stdout.on("data", (chunk) => {
+        if (stopped) return;
+        bytesRead += chunk.length;
+        if (bytesRead > maxStdoutBytes) {
+          addIncomplete("bytes-limit");
+          buf = Buffer.alloc(0);
           stop();
           return;
         }
-      }
-      if (buf.length > maxStdoutBuf || buf.length > maxLineChars) {
-        addIncomplete(buf.length > maxLineChars ? "line-too-long" : "overflow");
-        buf = "";
-        stop();
-      }
-    });
+        const firstNl = chunk.indexOf(0x0a);
+        if (firstNl < 0 && buf.length + chunk.length > maxStdoutBuf) {
+          addIncomplete("overflow");
+          buf = Buffer.alloc(0);
+          stop();
+          return;
+        }
+        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+        let nl;
+        while ((nl = buf.indexOf(0x0a)) >= 0) {
+          const rawLine = buf.subarray(0, nl);
+          buf = buf.subarray(nl + 1);
+          if (rawLine.length > maxLineChars) {
+            addIncomplete("line-too-long");
+            buf = Buffer.alloc(0);
+            stop();
+            return;
+          }
+          if (!handleParsed(parseGitGrepRawBuffer(rawLine))) return;
+        }
+        if (buf.length > maxStdoutBuf || buf.length > maxLineChars) {
+          addIncomplete(buf.length > maxLineChars ? "line-too-long" : "overflow");
+          buf = Buffer.alloc(0);
+          stop();
+        }
+      });
+    }
     child.on("error", () => {
       addIncomplete("search-error");
       finish();
     });
     child.on("close", (code) => {
-      if (!stopped && buf) {
+      if (!stopped && buf.length > 0) {
         if (buf.length > maxLineChars) {
           addIncomplete("line-too-long");
         } else {
-          const m = parse(buf);
+          const m = rg ? parseRgRaw(buf) : parseGitGrepRawBuffer(buf);
           if (m?.unparseable) {
             addIncomplete("unreadable-match");
           } else if (m && (!filter || filter(m))) {
@@ -453,10 +849,10 @@ async function runLiteralSearch(cwd, literal, {
 }
 
 const isBoundaryAfter = (ch) =>
-  ch === undefined || /[\s"'`)\]}?,;>]/u.test(ch);
+  ch === undefined || /[\s"'`)\]}?,;>\x00-\x1f\ufffd]/u.test(ch);
 
 const isBoundaryBeforeFileName = (ch) =>
-  ch === undefined || /[\s"'`()[\]{},;=<>:/\\+$%]/u.test(ch);
+  ch === undefined || /[\s"'`()[\]{},;=<>:/\\+$%\x00-\x1f\ufffd]/u.test(ch);
 
 function hasBoundedFileName(text, fileName) {
   let pos = 0;
@@ -511,7 +907,7 @@ export function classifyFileRole(relPath) {
 }
 
 function isSkippedMatchFile(file, relPath) {
-  if (!file || file === relPath || file === `${relPath}.import`) return true;
+  if (!file || file === relPath || file === `${relPath}.import` || file === `${relPath}.uid`) return true;
   if (file.endsWith(".import")) return true;
   const segs = file.split("/");
   return segs.some((s) => SKIP_MATCH_DIRS.has(s.toLowerCase()));
@@ -561,7 +957,7 @@ function extractPathCandidates(lineText, base) {
     let endIdx = idx + base.length;
     let quote = null;
     let scan = endIdx;
-    while (scan < lineText.length && !/[\s"'`)\]}]/u.test(lineText[scan])) scan++;
+    while (scan < lineText.length && !/[\s"'`)\]}\x00-\x1f\ufffd]/u.test(lineText[scan])) scan++;
     if (scan < lineText.length && (lineText[scan] === '"' || lineText[scan] === "'" || lineText[scan] === "`")) {
       quote = lineText[scan];
     }
@@ -665,10 +1061,10 @@ function hasBoundedLiteral(text, literal) {
 }
 
 const isFolderPrefixBoundary = (ch) =>
-  ch === undefined || /[\s"'`()[\]{},;=<>:]/u.test(ch);
+  ch === undefined || /[\s"'`()[\]{},;=<>:\x00-\x1f\ufffd]/u.test(ch);
 
 const isFolderAfterSlash = (ch) =>
-  ch === undefined || /[\s"'`()[\]{},;>*<$%+]/u.test(ch);
+  ch === undefined || /[\s"'`()[\]{},;>*<$%+\x00-\x1f\ufffd]/u.test(ch);
 
 function hasValidFolderPrefix(lineText, idx, isResPath) {
   const before = lineText.slice(0, idx);
@@ -724,11 +1120,11 @@ function lineMentionsFolder(lineText, folder, isResPath) {
 function getSearchableParentFolders(relPath, resRelPath) {
   const seen = new Set();
   const out = [];
-  const addAncestors = (p, isResPath) => {
+  const addAncestors = (p, isResPath, minDepth) => {
     const dir = posix.dirname(p);
     if (!dir || dir === ".") return;
     const parts = dir.split("/").filter(Boolean);
-    for (let d = parts.length; d >= 2; d--) {
+    for (let d = parts.length; d >= minDepth; d--) {
       const folder = parts.slice(0, d).join("/");
       const key = `${isResPath ? "res:" : "rel:"}${folder}`;
       if (seen.has(key)) continue;
@@ -736,9 +1132,22 @@ function getSearchableParentFolders(relPath, resRelPath) {
       out.push({ folder, isResPath });
     }
   };
-  addAncestors(relPath, false);
+  addAncestors(relPath, false, 2);
   if (resRelPath && resRelPath !== relPath) {
-    addAncestors(resRelPath, true);
+    addAncestors(resRelPath, true, 2);
+  }
+  // L1: For depth-1 folders, also check res://<top>/ so dynamic loads like "res://art/" + name
+  // yield maybe/unsure rather than unused (without matching unrelated prose mentions of "art/").
+  const resDir = posix.dirname(resRelPath || relPath);
+  if (resDir && resDir !== ".") {
+    const top = resDir.split("/").filter(Boolean)[0];
+    if (top) {
+      const key = `res:${top}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({ folder: top, isResPath: true });
+      }
+    }
   }
   return out;
 }
@@ -748,7 +1157,7 @@ function buildUsageNote(state, incompleteReasons) {
     if (incompleteReasons.length) {
       return `Direct use found, but the scan did not finish completely (${incompleteReasons.join(", ")}); the reference list may be incomplete.`;
     }
-    return 'Static scan of direct references only; names built at runtime (for example, "res://art/" + name) cannot be found by a scan.';
+    return "Static scan of direct references and folder mentions (including top-level res:// folder paths).";
   }
   if (state === "incomplete") {
     const detail = incompleteReasons.length ? ` (${incompleteReasons.join(", ")})` : "";
@@ -757,7 +1166,7 @@ function buildUsageNote(state, incompleteReasons) {
   if (state === "maybe") {
     return "No direct file reference found, but a parent folder of this asset is mentioned; treat it as possibly used.";
   }
-  return 'No direct use or parent-folder mention found. Names built at runtime from top-level folders (for example, "res://art/" + name) cannot be found by a static scan.';
+  return "No direct use or parent-folder mention found. Runtime names built without a folder literal cannot be found by a static scan.";
 }
 
 /**
@@ -772,296 +1181,359 @@ export async function scanDarkroomUsage(cwd, rawPath, {
   maxStdoutBuf = MAX_STDOUT_BUF,
   maxStdoutBytes = MAX_STDOUT_BYTES,
   onBeforeFinalCheck,
+  maxActive = MAX_ACTIVE_SCANS,
+  maxQueued = MAX_QUEUED_SCANS,
+  gitEnv: customGitEnv,
 } = {}) {
   const confined = confineAssetPath(cwd, rawPath);
   if (confined.error) return confined;
   const { relPath, absPath, realCwd, stat: initialStat } = confined;
 
-  const base = posix.basename(relPath);
-  const godotRootRel = findGodotRootRel(realCwd, relPath);
-  const resRelPath = godotRootRel === null || godotRootRel === ""
-    ? relPath
-    : relPath.slice(godotRootRel.length + 1);
-  const resPath = `res://${resRelPath}`;
+  const slot = await acquireScanSlot(signal, { maxActive, maxQueued });
+  if (!slot.ok) {
+    if (slot.aborted) {
+      return {
+        ok: true,
+        path: relPath,
+        uid: null,
+        state: "incomplete",
+        inGame: "unsure",
+        usedBy: [],
+        possibleUses: [],
+        unused: false,
+        truncated: true,
+        incomplete: true,
+        incompleteReasons: ["aborted"],
+        note: buildUsageNote("incomplete", ["aborted"]),
+      };
+    }
+    return { error: slot.error, status: slot.status };
+  }
 
-  const importText = readConfinedText(realCwd, `${absPath}.import`);
-  const uid = parseGodotImportUid(importText);
+  try {
+    const base = posix.basename(relPath);
+    const godotRootRel = findGodotRootRel(realCwd, relPath);
+    const resRelPath = godotRootRel === null || godotRootRel === ""
+      ? relPath
+      : relPath.slice(godotRootRel.length + 1);
+    const resPath = `res://${resRelPath}`;
 
-  const inGit = rg ? false : await isGitRepo(realCwd);
-  const deadline = Date.now() + timeoutMs;
-  const remaining = () => Math.max(0, deadline - Date.now());
+    const byKey = new Map();
+    const possibleByKey = new Map();
+    const fileSafetyCache = new Map();
+    const dataLookupCache = new Map();
+    const incompleteReasonsSet = new Set();
+    let truncated = false;
+    let incomplete = false;
 
-  const byKey = new Map();
-  const possibleByKey = new Map();
-  const fileSafetyCache = new Map();
-  const dataLookupCache = new Map();
-  const incompleteReasonsSet = new Set();
-  let truncated = false;
-  let incomplete = false;
-
-  const markIncomplete = (reason) => {
-    truncated = true;
-    incomplete = true;
-    if (reason) incompleteReasonsSet.add(reason);
-  };
-
-  const absorbSearchMeta = (r) => {
-    if (r.incomplete || r.truncated) {
+    const markIncomplete = (reason) => {
       truncated = true;
       incomplete = true;
-      for (const reason of r.reasons ?? []) incompleteReasonsSet.add(reason);
-      if (!(r.reasons?.length)) incompleteReasonsSet.add("truncated");
-    }
-  };
-
-  const formatEntry = (file, line, matchKind, text, extra = {}) => {
-    const redacted = isCredentialFile(file);
-    return {
-      file,
-      line,
-      matchKind,
-      ...extra,
-      preview: redacted ? null : clipPreview(text),
-      ...(redacted ? { redacted: true } : {}),
+      if (reason) incompleteReasonsSet.add(reason);
     };
-  };
 
-  const addMatch = (file, line, matchKind, text) => {
-    if (isSkippedMatchFile(file, relPath)) return;
-    if (!isSafeMatchFile(realCwd, file, fileSafetyCache)) return;
-    const key = `${file}:${line}`;
-    possibleByKey.delete(key);
-    const existing = byKey.get(key);
-    if (!existing) {
-      byKey.set(key, formatEntry(file, line, matchKind, text));
-    } else if (matchKind === "godot-uid" && existing.matchKind !== "godot-uid") {
-      existing.matchKind = "godot-uid";
+    const importRes = readConfinedTextState(realCwd, `${absPath}.import`);
+    let importUid = null;
+    if (importRes.status === "ok") {
+      importUid = parseGodotImportUid(importRes.text);
+    } else if (importRes.status === "error") {
+      markIncomplete("unreadable-sidecar");
     }
-  };
 
-  const addPossible = (file, line, folder, text) => {
-    if (isSkippedMatchFile(file, relPath)) return;
-    if (!isSafeMatchFile(realCwd, file, fileSafetyCache)) return;
-    const key = `${file}:${line}`;
-    if (byKey.has(key) || possibleByKey.has(key)) return;
-    possibleByKey.set(key, formatEntry(file, line, "folder", text, { folder }));
-  };
-
-  const runSearch = async (literal, { filter } = {}) => {
-    if (signal?.aborted) {
-      markIncomplete("aborted");
-      return [];
+    const uidRes = readConfinedTextState(realCwd, `${absPath}.uid`);
+    let sidecarUid = null;
+    if (uidRes.status === "ok") {
+      sidecarUid = parseGodotUidSidecar(uidRes.text);
+      if (!sidecarUid) markIncomplete("uid-unresolved");
+    } else if (uidRes.status === "error") {
+      markIncomplete("uid-unresolved");
     }
-    const left = remaining();
-    if (left <= 0) {
-      markIncomplete("timeout");
-      return [];
-    }
-    const r = await runLiteralSearch(realCwd, literal, {
-      signal,
-      timeoutMs: left,
-      max,
-      rg,
-      inGit,
-      maxLineChars,
-      maxStdoutBuf,
-      maxStdoutBytes,
-      filter,
-    });
-    absorbSearchMeta(r);
-    return r.matches;
-  };
 
-  // 1. Godot uid:// references (if .import sidecar declares one)
-  if (uid) {
-    const matches = await runSearch(uid);
-    for (const m of matches) {
-      if (hasBoundedLiteral(m.text, uid)) {
-        addMatch(m.file, m.line, "godot-uid", m.text);
+    const uids = [...new Set([importUid, sidecarUid].filter(Boolean))];
+    const uid = uids[0] ?? null;
+
+    const gitEnv = customGitEnv ?? safeGitEnv();
+    const inGit = await isGitRepo(realCwd, gitEnv);
+    inspectProjectGuards(realCwd, markIncomplete);
+    await inspectSubmodules(realCwd, inGit, gitEnv, markIncomplete);
+
+    const deadline = Date.now() + timeoutMs;
+    const remaining = () => Math.max(0, deadline - Date.now());
+
+    const absorbSearchMeta = (r) => {
+      if (r.incomplete || r.truncated) {
+        truncated = true;
+        incomplete = true;
+        for (const reason of r.reasons ?? []) incompleteReasonsSet.add(reason);
+        if (!(r.reasons?.length)) incompleteReasonsSet.add("truncated");
       }
-    }
-  }
+    };
 
-  // 2. Direct Godot res:// path search when in a subdirectory (avoids drowning under common basenames)
-  if (relPath.includes("/") && !signal?.aborted) {
-    const matches = await runSearch(resPath);
-    for (const m of matches) {
-      if (hasBoundedLiteral(m.text, resPath)) {
-        addMatch(m.file, m.line, "godot-res", m.text);
+    const formatEntry = (file, line, matchKind, text, extra = {}) => {
+      const redacted = isCredentialFile(file);
+      const binary = Boolean(extra.binary) || BINARY_RESOURCE_EXTS.has(posix.extname(file.toLowerCase()));
+      const rest = { ...extra };
+      delete rest.binary;
+      return {
+        file,
+        line,
+        matchKind,
+        ...rest,
+        preview: redacted || binary ? null : clipPreview(text),
+        ...(redacted ? { redacted: true } : {}),
+        ...(binary ? { binary: true } : {}),
+      };
+    };
+
+    const addMatch = (file, line, matchKind, text, binary = false) => {
+      if (isSkippedMatchFile(file, relPath)) return;
+      if (!isSafeMatchFile(realCwd, file, fileSafetyCache)) {
+        markIncomplete("unsafe-match-file");
+        return;
       }
-    }
-  }
+      const key = `${file}:${line}`;
+      possibleByKey.delete(key);
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, formatEntry(file, line, matchKind, text, { binary }));
+      } else if (matchKind === "godot-uid" && existing.matchKind !== "godot-uid") {
+        existing.matchKind = "godot-uid";
+      }
+    };
 
-  // 3. Basename search + path resolution against relPath (catches relative, root-relative, alias, CSS, HTML, JSON, Godot)
-  if (!signal?.aborted) {
-    const matches = await runSearch(base);
-    for (const m of matches) {
-      if (isSkippedMatchFile(m.file, relPath)) continue;
-      const kind = verifyLineForTarget(m.file, m.text, relPath, base, resPath);
-      if (kind) addMatch(m.file, m.line, kind, m.text);
-    }
-  } else {
-    markIncomplete("aborted");
-  }
+    const addPossible = (file, line, folder, text, binary = false) => {
+      if (isSkippedMatchFile(file, relPath)) return;
+      if (!isSafeMatchFile(realCwd, file, fileSafetyCache)) {
+        markIncomplete("unsafe-match-file");
+        return;
+      }
+      const key = `${file}:${line}`;
+      if (byKey.has(key) || possibleByKey.has(key)) return;
+      possibleByKey.set(key, formatEntry(file, line, "folder", text, { folder, binary }));
+    };
 
-  // 4. Parent-folder mention search (depth >= 2) to flag folder-only / runtime-built loads as possible uses.
-  // Filter while streaming so concrete sibling paths do not consume the match cap.
-  if (!signal?.aborted) {
-    const parentFolders = getSearchableParentFolders(relPath, resRelPath);
-    for (const { folder, isResPath } of parentFolders) {
+    const runSearch = async (literal, { filter } = {}) => {
+      if (signal?.aborted) {
+        markIncomplete("aborted");
+        return [];
+      }
+      const left = remaining();
+      if (left <= 0) {
+        markIncomplete("timeout");
+        return [];
+      }
+      const r = await runLiteralSearch(realCwd, literal, {
+        signal,
+        timeoutMs: left,
+        max,
+        rg,
+        gitEnv,
+        maxLineChars,
+        maxStdoutBuf,
+        maxStdoutBytes,
+        filter,
+      });
+      absorbSearchMeta(r);
+      return r.matches;
+    };
+
+    // 1. Godot uid:// references (from .import and/or .uid sidecars)
+    for (const targetUid of uids) {
       if (signal?.aborted) {
         markIncomplete("aborted");
         break;
       }
-      const matches = await runSearch(isResPath ? `res://${folder}` : folder, {
-        filter: (m) => !isSkippedMatchFile(m.file, relPath) && lineMentionsFolder(m.text, folder, isResPath),
-      });
+      const matches = await runSearch(targetUid);
       for (const m of matches) {
-        addPossible(m.file, m.line, isResPath ? `res://${folder}` : folder, m.text);
-      }
-    }
-  }
-
-  let usedBy = Array.from(byKey.values()).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
-  if (usedBy.length > max) {
-    usedBy = usedBy.slice(0, max);
-    markIncomplete("cap");
-  }
-
-  let possibleUses = Array.from(possibleByKey.values()).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
-  if (possibleUses.length > max) {
-    possibleUses = possibleUses.slice(0, max);
-    markIncomplete("cap");
-  }
-
-  // One-step lookup: a data file counts as "game" only when game code mentions it by path or name.
-  // Cached per scan; if the lookup is cut short, treat the entry as "game" (cautious side).
-  const isDataFileReferencedByGame = async (dataFile) => {
-    if (dataLookupCache.has(dataFile)) return dataLookupCache.get(dataFile);
-    if (signal?.aborted) {
-      markIncomplete("aborted");
-      const res = { kind: "game", confirmed: false, incomplete: true };
-      dataLookupCache.set(dataFile, res);
-      return res;
-    }
-    const left = remaining();
-    if (left <= 0) {
-      markIncomplete("timeout");
-      const res = { kind: "game", confirmed: false, incomplete: true };
-      dataLookupCache.set(dataFile, res);
-      return res;
-    }
-    const dataBase = posix.basename(dataFile);
-    const r = await runLiteralSearch(realCwd, dataBase, {
-      signal,
-      timeoutMs: left,
-      max: 1,
-      rg,
-      inGit,
-      maxLineChars,
-      maxStdoutBuf,
-      maxStdoutBytes,
-      stopAfterMatch: true,
-      filter: (m) =>
-        m.file !== dataFile &&
-        !isSkippedMatchFile(m.file, dataFile) &&
-        classifyFileRole(m.file) === "game" &&
-        hasBoundedFileName(m.text, dataBase),
-    });
-    if (r.matches.length > 0) {
-      const res = { kind: "game", confirmed: true, incomplete: false };
-      dataLookupCache.set(dataFile, res);
-      return res;
-    }
-    if (r.incomplete || r.truncated) {
-      absorbSearchMeta(r);
-      const res = { kind: "game", confirmed: false, incomplete: true };
-      dataLookupCache.set(dataFile, res);
-      return res;
-    }
-    const res = { kind: "listed", confirmed: true, incomplete: false };
-    dataLookupCache.set(dataFile, res);
-    return res;
-  };
-
-  let hasConfirmedGameUse = false;
-  let hasUnconfirmedGameUse = false;
-  for (const entry of usedBy) {
-    const role = classifyFileRole(entry.file);
-    if (role === "game") {
-      entry.kind = "game";
-      hasConfirmedGameUse = true;
-    } else if (role === "listed") {
-      entry.kind = "listed";
-    } else {
-      const lookup = await isDataFileReferencedByGame(entry.file);
-      entry.kind = lookup.kind;
-      if (lookup.kind === "game") {
-        if (lookup.confirmed) hasConfirmedGameUse = true;
-        else hasUnconfirmedGameUse = true;
-      }
-    }
-  }
-
-  let hasGameMaybe = false;
-  if (!hasConfirmedGameUse && !hasUnconfirmedGameUse && !incomplete) {
-    const possibleDataFiles = [];
-    for (const entry of possibleUses) {
-      const role = classifyFileRole(entry.file);
-      if (role === "game") {
-        hasGameMaybe = true;
-        break;
-      }
-      if (role === "data") possibleDataFiles.push(entry.file);
-    }
-    if (!hasGameMaybe) {
-      for (const dataFile of possibleDataFiles) {
-        const lookup = await isDataFileReferencedByGame(dataFile);
-        if (lookup.kind === "game") {
-          hasGameMaybe = true;
-          break;
+        if (hasBoundedLiteral(m.text, targetUid)) {
+          addMatch(m.file, m.line, "godot-uid", m.text, m.binary);
         }
       }
     }
-  }
 
-  // L3: Re-check target picture just before returning unused: true.
-  if (onBeforeFinalCheck) {
-    await onBeforeFinalCheck({ absPath, relPath, realCwd });
-  }
-  if (!isSameAssetFile(realCwd, relPath, initialStat)) {
-    markIncomplete("asset-changed");
-  }
+    // 2. Direct Godot res:// path search when in a subdirectory (avoids drowning under common basenames)
+    if (relPath.includes("/") && !signal?.aborted) {
+      const matches = await runSearch(resPath);
+      for (const m of matches) {
+        if (hasBoundedLiteral(m.text, resPath)) {
+          addMatch(m.file, m.line, "godot-res", m.text, m.binary);
+        }
+      }
+    }
 
-  const incompleteReasons = Array.from(incompleteReasonsSet);
-  const state = usedBy.length > 0
-    ? "used"
-    : incomplete
-      ? "incomplete"
-      : possibleUses.length > 0
-        ? "maybe"
-        : "none-found";
-  const unused = !incomplete && usedBy.length === 0 && possibleUses.length === 0;
-  const inGame = hasConfirmedGameUse
-    ? "yes"
-    : (incomplete || hasUnconfirmedGameUse || hasGameMaybe)
-      ? "unsure"
-      : "no";
+    // 3. Basename search + path resolution against relPath (catches relative, root-relative, alias, CSS, HTML, JSON, Godot)
+    if (!signal?.aborted) {
+      const matches = await runSearch(base);
+      for (const m of matches) {
+        if (isSkippedMatchFile(m.file, relPath)) continue;
+        const kind = verifyLineForTarget(m.file, m.text, relPath, base, resPath);
+        if (kind) addMatch(m.file, m.line, kind, m.text, m.binary);
+      }
+    } else {
+      markIncomplete("aborted");
+    }
 
-  return {
-    ok: true,
-    path: relPath,
-    uid: uid ?? null,
-    state,
-    inGame,
-    usedBy,
-    possibleUses,
-    unused,
-    truncated,
-    incomplete,
-    incompleteReasons,
-    note: buildUsageNote(state, incompleteReasons),
-  };
+    // 4. Parent-folder mention search (depth >= 2, plus depth 1 res://) to flag folder-only / runtime-built loads.
+    // Filter while streaming so concrete sibling paths do not consume the match cap.
+    if (!signal?.aborted) {
+      const parentFolders = getSearchableParentFolders(relPath, resRelPath);
+      for (const { folder, isResPath } of parentFolders) {
+        if (signal?.aborted) {
+          markIncomplete("aborted");
+          break;
+        }
+        const matches = await runSearch(isResPath ? `res://${folder}` : folder, {
+          filter: (m) => !isSkippedMatchFile(m.file, relPath) && lineMentionsFolder(m.text, folder, isResPath),
+        });
+        for (const m of matches) {
+          addPossible(m.file, m.line, isResPath ? `res://${folder}` : folder, m.text, m.binary);
+        }
+      }
+    }
+
+    let usedBy = Array.from(byKey.values()).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+    if (usedBy.length > max) {
+      usedBy = usedBy.slice(0, max);
+      markIncomplete("cap");
+    }
+
+    let possibleUses = Array.from(possibleByKey.values()).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+    if (possibleUses.length > max) {
+      possibleUses = possibleUses.slice(0, max);
+      markIncomplete("cap");
+    }
+
+    // One-step lookup: a data file counts as "game" only when game code mentions it by path or name.
+    // Cached per scan; if the lookup is cut short, treat the entry as "game" (cautious side).
+    const isDataFileReferencedByGame = async (dataFile) => {
+      if (dataLookupCache.has(dataFile)) return dataLookupCache.get(dataFile);
+      if (signal?.aborted) {
+        markIncomplete("aborted");
+        const res = { kind: "game", confirmed: false, incomplete: true };
+        dataLookupCache.set(dataFile, res);
+        return res;
+      }
+      const left = remaining();
+      if (left <= 0) {
+        markIncomplete("timeout");
+        const res = { kind: "game", confirmed: false, incomplete: true };
+        dataLookupCache.set(dataFile, res);
+        return res;
+      }
+      const dataBase = posix.basename(dataFile);
+      const r = await runLiteralSearch(realCwd, dataBase, {
+        signal,
+        timeoutMs: left,
+        max: 1,
+        rg,
+        gitEnv,
+        maxLineChars,
+        maxStdoutBuf,
+        maxStdoutBytes,
+        stopAfterMatch: true,
+        filter: (m) =>
+          m.file !== dataFile &&
+          !isSkippedMatchFile(m.file, dataFile) &&
+          classifyFileRole(m.file) === "game" &&
+          hasBoundedFileName(m.text, dataBase),
+      });
+      if (r.matches.length > 0) {
+        const res = { kind: "game", confirmed: true, incomplete: false };
+        dataLookupCache.set(dataFile, res);
+        return res;
+      }
+      if (r.incomplete || r.truncated) {
+        absorbSearchMeta(r);
+        const res = { kind: "game", confirmed: false, incomplete: true };
+        dataLookupCache.set(dataFile, res);
+        return res;
+      }
+      const res = { kind: "listed", confirmed: true, incomplete: false };
+      dataLookupCache.set(dataFile, res);
+      return res;
+    };
+
+    let hasConfirmedGameUse = false;
+    let hasUnconfirmedGameUse = false;
+    for (const entry of usedBy) {
+      const role = classifyFileRole(entry.file);
+      if (role === "game") {
+        entry.kind = "game";
+        hasConfirmedGameUse = true;
+      } else if (role === "listed") {
+        entry.kind = "listed";
+      } else {
+        const lookup = await isDataFileReferencedByGame(entry.file);
+        entry.kind = lookup.kind;
+        if (lookup.kind === "game") {
+          if (lookup.confirmed) hasConfirmedGameUse = true;
+          else hasUnconfirmedGameUse = true;
+        }
+      }
+    }
+
+    let hasGameMaybe = false;
+    if (!hasConfirmedGameUse && !hasUnconfirmedGameUse && !incomplete) {
+      const possibleDataFiles = [];
+      for (const entry of possibleUses) {
+        const role = classifyFileRole(entry.file);
+        if (role === "game") {
+          hasGameMaybe = true;
+          break;
+        }
+        if (role === "data") possibleDataFiles.push(entry.file);
+      }
+      if (!hasGameMaybe) {
+        for (const dataFile of possibleDataFiles) {
+          const lookup = await isDataFileReferencedByGame(dataFile);
+          if (lookup.kind === "game") {
+            hasGameMaybe = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // L3: Re-check target picture just before returning unused: true.
+    if (onBeforeFinalCheck) {
+      await onBeforeFinalCheck({ absPath, relPath, realCwd });
+    }
+    if (!isSameAssetFile(realCwd, relPath, initialStat)) {
+      markIncomplete("asset-changed");
+    }
+
+    const incompleteReasons = Array.from(incompleteReasonsSet);
+    const state = usedBy.length > 0
+      ? "used"
+      : incomplete
+        ? "incomplete"
+        : possibleUses.length > 0
+          ? "maybe"
+          : "none-found";
+    const unused = !incomplete && usedBy.length === 0 && possibleUses.length === 0;
+    const inGame = hasConfirmedGameUse
+      ? "yes"
+      : (incomplete || hasUnconfirmedGameUse || hasGameMaybe)
+        ? "unsure"
+        : "no";
+
+    return {
+      ok: true,
+      path: relPath,
+      uid,
+      state,
+      inGame,
+      usedBy,
+      possibleUses,
+      unused,
+      truncated,
+      incomplete,
+      incompleteReasons,
+      note: buildUsageNote(state, incompleteReasons),
+    };
+  } finally {
+    slot.release();
+  }
 }
 
 /** GET /__vibesquad/darkroom/usage?project=&cwd=&path= */

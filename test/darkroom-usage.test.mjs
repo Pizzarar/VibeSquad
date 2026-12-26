@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { handleDarkroomUsage, scanDarkroomUsage } from "../server/darkroom-usage.mjs";
-import { findRg } from "../server/file-search.mjs";
+import {
+  _getScanQueueState,
+  handleDarkroomUsage,
+  MAX_ACTIVE_SCANS,
+  MAX_QUEUED_SCANS,
+  parseGodotUidSidecar,
+  SAFE_GIT_CONFIG_ARGS,
+  safeGitEnv,
+  scanDarkroomUsage,
+} from "../server/darkroom-usage.mjs";
+import { findRg, gitGrepArgs } from "../server/file-search.mjs";
 
 const tmpRoot = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp");
 mkdirSync(tmpRoot, { recursive: true });
@@ -193,15 +203,16 @@ for (const engineMode of [
   });
 }
 
-test("unused asset reports state:none-found, unused:true and ignores depth-1 top-level folder mentions", async () => {
+test("unused asset reports state:none-found, unused:true when no direct or folder ref exists", async () => {
   const cwd = mkdtempSync(join(temp, "unused-"));
   put(join(cwd, "art", "orphan.png"));
-  put(join(cwd, "scripts", "dynamic.gd"), 'var p = "res://art/" + name\n');
+  put(join(cwd, "scripts", "other.gd"), 'var p = "res://art/different.png"\n');
 
   const res = await scanDarkroomUsage(cwd, "art/orphan.png");
   assert.equal(res.ok, true);
   assert.equal(res.state, "none-found");
   assert.equal(res.unused, true);
+  assert.equal(res.inGame, "no");
   assert.equal(res.truncated, false);
   assert.equal(res.incomplete, false);
   assert.deepEqual(res.incompleteReasons, []);
@@ -209,6 +220,27 @@ test("unused asset reports state:none-found, unused:true and ignores depth-1 top
   assert.deepEqual(res.possibleUses, []);
   assert.match(res.note, /no direct use/i);
   assert.match(res.note, /runtime/i);
+});
+
+test("L1: depth-1 res:// folder concatenation ('res://art/' + name) reports maybe/unsure, not unused", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    const cwd = mkdtempSync(join(temp, `depth1-${engineMode.label}-`));
+    put(join(cwd, "project.godot"), "[application]\n");
+    put(join(cwd, "art", "orphan.png"));
+    put(join(cwd, "scripts", "dynamic.gd"), 'var p = "res://art/" + name\n');
+
+    const res = await scanDarkroomUsage(cwd, "art/orphan.png", { rg: engineMode.rg });
+    assert.equal(res.ok, true);
+    assert.equal(res.state, "maybe", engineMode.label);
+    assert.equal(res.inGame, "unsure", engineMode.label);
+    assert.equal(res.unused, false, engineMode.label);
+    assert.equal(res.incomplete, false, engineMode.label);
+    assert.deepEqual(res.possibleUses.map((u) => [u.file, u.line, u.folder]), [["scripts/dynamic.gd", 1, "res://art"]]);
+  }
 });
 
 test("truncated scan returns state:incomplete, truncated:true and NEVER claims unused:true even when filtered matches are empty", async () => {
@@ -526,7 +558,8 @@ test("inGame classification across both search engines: catalogue, scene, read/u
     // 1. Catalogue-only picture -> inGame: no, state: used, unused: false, kind: listed
     const cwdCat = mkdtempSync(join(temp, `ig-cat-${engineMode.label}-`));
     put(join(cwdCat, "art", "concept", "sheet.png"));
-    put(join(cwdCat, "art", "concept", "sheet.png.uid"), 'uid://abc123 "art/concept/sheet.png"\n');
+    put(join(cwdCat, "art", "concept", "sheet.png.uid"), "uid://abc123\n");
+    put(join(cwdCat, "art", "concept", "catalogue.uid"), 'uid://other99 "art/concept/sheet.png"\n');
     put(join(cwdCat, "docs", "CATALOG.md"), "Preview: art/concept/sheet.png\n");
     put(join(cwdCat, "README.md"), "- art/concept/sheet.png\n");
     put(join(cwdCat, "tools", "prep.py"), 'SRC = "art/concept/sheet.png"\n');
@@ -704,9 +737,333 @@ test("refuses path traversal, outside-project paths, .git, symlink escapes, and 
   assert.equal((await get({ project: "", path: "art/ok.png" })).status, 400);
   assert.equal((await getRaw({ path: "art/ok.png" })).status, 400);
 
-  // Symlinked .import sidecar pointing outside must be ignored (uid stays null).
+  // Symlinked .import sidecar pointing outside must be ignored (uid stays null) and mark incomplete.
   const okRes = await get({ path: "art/ok.png" });
   assert.equal(okRes.status, 200);
   const body = await okRes.json();
   assert.equal(body.uid, null);
+  assert.equal(body.incomplete, true);
+  assert.equal(body.unused, false);
+});
+
+function gitRun(cwd, args) {
+  execFileSync("git", args, {
+    cwd,
+    env: { ...safeGitEnv(), GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t.invalid" },
+    stdio: "pipe",
+  });
+}
+
+test("file-search.mjs gitGrepArgs defaults stay unchanged for existing callers", () => {
+  assert.deepEqual(
+    gitGrepArgs({ q: "needle", regex: false, caseSensitive: false }),
+    ["-c", "core.quotepath=off", "grep", "-n", "-I", "--column", "-z", "--no-color", "--untracked", "-i", "-F", "-e", "needle", "--"],
+  );
+  assert.deepEqual(
+    gitGrepArgs({ q: "needle", regex: true, caseSensitive: true }, { noIndex: true }),
+    ["-c", "core.quotepath=off", "grep", "-n", "-I", "--column", "-z", "--no-color", "--no-index", "--exclude-standard", "-E", "-e", "needle", "--"],
+  );
+});
+
+test("H1: searches ignored files in both engines while skipping only .git/.godot/.import/node_modules without marking incomplete", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // 1. Ignored directory contains a real reference -> must be found!
+    const cwdIgnored = mkdtempSync(join(temp, `h1-ign-${engineMode.label}-`));
+    gitRun(cwdIgnored, ["init", "-q"]);
+    put(join(cwdIgnored, ".gitignore"), "build/\nlocal_ignored/\n");
+    put(join(cwdIgnored, "art", "hero.png"));
+    put(join(cwdIgnored, "local_ignored", "scene.tscn"), '[ext_resource type="Texture2D" path="res://art/hero.png" id="1"]\n');
+    gitRun(cwdIgnored, ["add", ".gitignore", "art/hero.png"]);
+    gitRun(cwdIgnored, ["commit", "-q", "-m", "init"]);
+
+    const rIgn = await scanDarkroomUsage(cwdIgnored, "art/hero.png", { rg: engineMode.rg });
+    assert.equal(rIgn.ok, true);
+    assert.equal(rIgn.state, "used", engineMode.label);
+    assert.equal(rIgn.unused, false, engineMode.label);
+    assert.equal(rIgn.inGame, "yes", engineMode.label);
+    assert.ok(rIgn.usedBy.some((u) => u.file === "local_ignored/scene.tscn"), `${engineMode.label}: ${JSON.stringify(rIgn.usedBy)}`);
+
+    // 2. Regenerated folders (.git, .godot, .import, node_modules) are skipped WITHOUT marking incomplete.
+    const cwdRegen = mkdtempSync(join(temp, `h1-regen-${engineMode.label}-`));
+    gitRun(cwdRegen, ["init", "-q"]);
+    put(join(cwdRegen, "art", "unused.png"));
+    put(join(cwdRegen, ".godot", "cache.txt"), "res://art/unused.png\n");
+    put(join(cwdRegen, ".import", "cache.txt"), "res://art/unused.png\n");
+    put(join(cwdRegen, "node_modules", "pkg", "index.js"), '"art/unused.png"\n');
+    put(join(cwdRegen, "nested", ".godot", "x.txt"), "res://art/unused.png\n");
+    put(join(cwdRegen, "nested", "node_modules", "x.js"), '"art/unused.png"\n');
+    gitRun(cwdRegen, ["add", "art/unused.png"]);
+    gitRun(cwdRegen, ["commit", "-q", "-m", "init"]);
+
+    const rRegen = await scanDarkroomUsage(cwdRegen, "art/unused.png", { rg: engineMode.rg });
+    assert.equal(rRegen.ok, true);
+    assert.equal(rRegen.state, "none-found", `${engineMode.label}: ${JSON.stringify(rRegen)}`);
+    assert.equal(rRegen.unused, true, engineMode.label);
+    assert.equal(rRegen.incomplete, false, engineMode.label);
+    assert.equal(rRegen.inGame, "no", engineMode.label);
+  }
+});
+
+test("H2: searches binary/non-UTF-8 .scn/.res as text without returning binary previews; RSCC marks incomplete/unsure", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // 1. Uncompressed binary RSRC .scn and non-UTF-8 .res containing literal path
+    const cwdBin = mkdtempSync(join(temp, `h2-bin-${engineMode.label}-`));
+    put(join(cwdBin, "project.godot"), "[application]\n");
+    put(join(cwdBin, "art", "sprite.png"));
+    put(
+      join(cwdBin, "scenes", "level.scn"),
+      Buffer.concat([Buffer.from("RSRC\x00\x00\x00\x01\xff\xfe"), Buffer.from("res://art/sprite.png"), Buffer.from("\x00\x02SECRET_BIN_MARKER\n")]),
+    );
+    put(
+      join(cwdBin, "resources", "data.res"),
+      Buffer.concat([Buffer.from([0x80, 0x81, 0x00]), Buffer.from("res://art/sprite.png"), Buffer.from([0x00, 0xff, 0x0a])]),
+    );
+
+    const rBin = await scanDarkroomUsage(cwdBin, "art/sprite.png", { rg: engineMode.rg });
+    assert.equal(rBin.ok, true);
+    assert.equal(rBin.state, "used", `${engineMode.label}: ${JSON.stringify(rBin)}`);
+    assert.equal(rBin.unused, false, engineMode.label);
+    assert.equal(rBin.inGame, "yes", engineMode.label);
+    assert.equal(rBin.incomplete, false, engineMode.label);
+    const scn = rBin.usedBy.find((u) => u.file === "scenes/level.scn");
+    const res = rBin.usedBy.find((u) => u.file === "resources/data.res");
+    assert.ok(scn, `${engineMode.label}: expected scenes/level.scn`);
+    assert.ok(res, `${engineMode.label}: expected resources/data.res`);
+    assert.equal(scn.preview, null, "binary preview must be suppressed");
+    assert.equal(scn.binary, true);
+    assert.equal(res.preview, null, "binary preview must be suppressed");
+    assert.equal(res.binary, true);
+    assert.equal(JSON.stringify(rBin).includes("SECRET_BIN_MARKER"), false);
+
+    // 2. Compressed RSCC .scn marks scan incomplete/unsure, never unused:true
+    const cwdComp = mkdtempSync(join(temp, `h2-rscc-${engineMode.label}-`));
+    put(join(cwdComp, "project.godot"), "[application]\n");
+    put(join(cwdComp, "art", "maybe_used.png"));
+    put(join(cwdComp, "scenes", "packed.scn"), Buffer.concat([Buffer.from("RSCC"), Buffer.from([0x00, 0x01, 0x02, 0x78, 0x9c])]));
+
+    const rComp = await scanDarkroomUsage(cwdComp, "art/maybe_used.png", { rg: engineMode.rg });
+    assert.equal(rComp.ok, true);
+    assert.equal(rComp.state, "incomplete", engineMode.label);
+    assert.equal(rComp.unused, false, engineMode.label);
+    assert.equal(rComp.inGame, "unsure", engineMode.label);
+    assert.equal(rComp.incomplete, true, engineMode.label);
+    assert.ok(rComp.incompleteReasons.includes("compressed-resource"), `${engineMode.label}: ${JSON.stringify(rComp.incompleteReasons)}`);
+  }
+});
+
+test("M1: safeGitEnv strips all GIT_* vars from base env and sets safe -c args; spoofed GIT_DIR cannot hijack scan", async () => {
+  const polluted = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    GIT_DIR: "/nonexistent/evil.git",
+    GIT_WORK_TREE: "/nonexistent/evil-tree",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.fsmonitor",
+    GIT_CONFIG_VALUE_0: "touch /tmp/pwned",
+    GIT_EXEC_PATH: "/nonexistent",
+    CUSTOM_SECRET: "should-not-leak",
+  };
+  const clean = safeGitEnv(polluted);
+  assert.equal(clean.PATH, process.env.PATH);
+  assert.equal(clean.GIT_DIR, undefined);
+  assert.equal(clean.GIT_WORK_TREE, undefined);
+  assert.equal(clean.GIT_CONFIG_COUNT, undefined);
+  assert.equal(clean.GIT_CONFIG_KEY_0, undefined);
+  assert.equal(clean.GIT_CONFIG_VALUE_0, undefined);
+  assert.equal(clean.GIT_EXEC_PATH, undefined);
+  assert.equal(clean.CUSTOM_SECRET, undefined);
+  assert.equal(clean.GIT_CONFIG_NOSYSTEM, "1");
+  assert.equal(clean.GIT_TERMINAL_PROMPT, "0");
+  assert.equal(clean.GIT_OPTIONAL_LOCKS, "0");
+  assert.ok(SAFE_GIT_CONFIG_ARGS.includes("core.fsmonitor=false"));
+  assert.ok(SAFE_GIT_CONFIG_ARGS.some((a) => a.startsWith("core.hooksPath=")));
+
+  const cwd = mkdtempSync(join(temp, "m1-spoof-"));
+  const evil = mkdtempSync(join(temp, "m1-evil-"));
+  gitRun(cwd, ["init", "-q"]);
+  put(join(cwd, "art", "hero.png"));
+  put(join(cwd, "scripts", "a.gd"), 'preload("res://art/hero.png")\n');
+  put(join(evil, "spoof.gd"), 'preload("res://art/hero.png")\n');
+  gitRun(cwd, ["add", "."]);
+  gitRun(cwd, ["commit", "-q", "-m", "init"]);
+
+  const savedDir = process.env.GIT_DIR;
+  const savedTree = process.env.GIT_WORK_TREE;
+  process.env.GIT_DIR = join(evil, ".git");
+  process.env.GIT_WORK_TREE = evil;
+  try {
+    const res = await scanDarkroomUsage(cwd, "art/hero.png", { rg: null });
+    assert.equal(res.ok, true);
+    assert.equal(res.state, "used");
+    assert.equal(res.incomplete, false);
+    assert.deepEqual(res.usedBy.map((u) => u.file), ["scripts/a.gd"]);
+  } finally {
+    if (savedDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = savedDir;
+    if (savedTree === undefined) delete process.env.GIT_WORK_TREE;
+    else process.env.GIT_WORK_TREE = savedTree;
+  }
+});
+
+test("M2: reads confined <picture>.uid sidecar and marks unreadable/invalid/symlinked .uid incomplete/unsure", async () => {
+  assert.equal(parseGodotUidSidecar("uid://abc12345\n"), "uid://abc12345");
+  assert.equal(parseGodotUidSidecar("not a uid\n"), null);
+
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // Valid .uid sidecar finds uid-only reference
+    const cwdOk = mkdtempSync(join(temp, `m2-ok-${engineMode.label}-`));
+    put(join(cwdOk, "project.godot"), "[application]\n");
+    put(join(cwdOk, "art", "item.png"));
+    put(join(cwdOk, "art", "item.png.uid"), "uid://sidecar789xyz\n");
+    put(join(cwdOk, "scenes", "bag.tscn"), '[ext_resource type="Texture2D" uid="uid://sidecar789xyz" id="1"]\n');
+
+    const rOk = await scanDarkroomUsage(cwdOk, "art/item.png", { rg: engineMode.rg });
+    assert.equal(rOk.ok, true);
+    assert.equal(rOk.uid, "uid://sidecar789xyz", engineMode.label);
+    assert.equal(rOk.state, "used", engineMode.label);
+    assert.equal(rOk.inGame, "yes", engineMode.label);
+    assert.equal(rOk.incomplete, false, engineMode.label);
+    assert.deepEqual(rOk.usedBy.map((u) => [u.file, u.matchKind]), [["scenes/bag.tscn", "godot-uid"]]);
+
+    // Unparseable .uid sidecar -> incomplete / unsure (never unused)
+    const cwdBad = mkdtempSync(join(temp, `m2-bad-${engineMode.label}-`));
+    put(join(cwdBad, "project.godot"), "[application]\n");
+    put(join(cwdBad, "art", "item.png"));
+    put(join(cwdBad, "art", "item.png.uid"), "corrupted-uid-data\n");
+
+    const rBad = await scanDarkroomUsage(cwdBad, "art/item.png", { rg: engineMode.rg });
+    assert.equal(rBad.ok, true);
+    assert.equal(rBad.state, "incomplete", engineMode.label);
+    assert.equal(rBad.unused, false, engineMode.label);
+    assert.equal(rBad.inGame, "unsure", engineMode.label);
+    assert.ok(rBad.incompleteReasons.includes("uid-unresolved"), engineMode.label);
+
+    // Symlinked .uid sidecar -> incomplete / unsure
+    const cwdSym = mkdtempSync(join(temp, `m2-sym-${engineMode.label}-`));
+    const outsideUid = put(join(temp, `outside-${engineMode.label}.uid`), "uid://secret999\n");
+    put(join(cwdSym, "project.godot"), "[application]\n");
+    put(join(cwdSym, "art", "item.png"));
+    symlinkSync(outsideUid, join(cwdSym, "art", "item.png.uid"));
+
+    const rSym = await scanDarkroomUsage(cwdSym, "art/item.png", { rg: engineMode.rg });
+    assert.equal(rSym.ok, true);
+    assert.equal(rSym.uid, null, engineMode.label);
+    assert.equal(rSym.state, "incomplete", engineMode.label);
+    assert.equal(rSym.unused, false, engineMode.label);
+    assert.equal(rSym.inGame, "unsure", engineMode.label);
+    assert.ok(rSym.incompleteReasons.includes("uid-unresolved"), engineMode.label);
+  }
+});
+
+test("M3: initialized submodule is searched; uninitialized submodule marks scan incomplete/unsure", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // Uninitialized submodule (.gitmodules points to empty dir)
+    const cwdUninit = mkdtempSync(join(temp, `m3-uninit-${engineMode.label}-`));
+    gitRun(cwdUninit, ["init", "-q"]);
+    put(join(cwdUninit, "art", "orphan.png"));
+    put(join(cwdUninit, ".gitmodules"), '[submodule "deps/ext"]\n\tpath = deps/ext\n\turl = https://example.invalid/ext.git\n');
+    mkdirSync(join(cwdUninit, "deps", "ext"), { recursive: true });
+    gitRun(cwdUninit, ["add", ".gitmodules", "art/orphan.png"]);
+    gitRun(cwdUninit, ["commit", "-q", "-m", "init"]);
+
+    const rUninit = await scanDarkroomUsage(cwdUninit, "art/orphan.png", { rg: engineMode.rg });
+    assert.equal(rUninit.ok, true);
+    assert.equal(rUninit.state, "incomplete", engineMode.label);
+    assert.equal(rUninit.unused, false, engineMode.label);
+    assert.equal(rUninit.inGame, "unsure", engineMode.label);
+    assert.ok(rUninit.incompleteReasons.includes("submodule"), engineMode.label);
+
+    // Initialized submodule directory with real files is searched
+    const cwdInit = mkdtempSync(join(temp, `m3-init-${engineMode.label}-`));
+    gitRun(cwdInit, ["init", "-q"]);
+    put(join(cwdInit, "art", "shared.png"));
+    put(join(cwdInit, ".gitmodules"), '[submodule "deps/ext"]\n\tpath = deps/ext\n\turl = https://example.invalid/ext.git\n');
+    put(join(cwdInit, "deps", "ext", "use.gd"), 'preload("res://art/shared.png")\n');
+    gitRun(cwdInit, ["add", ".gitmodules", "art/shared.png"]);
+    gitRun(cwdInit, ["commit", "-q", "-m", "init"]);
+
+    const rInit = await scanDarkroomUsage(cwdInit, "art/shared.png", { rg: engineMode.rg });
+    assert.equal(rInit.ok, true);
+    assert.equal(rInit.state, "used", engineMode.label);
+    assert.equal(rInit.unused, false, engineMode.label);
+    assert.equal(rInit.inGame, "yes", engineMode.label);
+    assert.equal(rInit.incomplete, false, engineMode.label);
+    assert.deepEqual(rInit.usedBy.map((u) => u.file), ["deps/ext/use.gd"]);
+  }
+});
+
+test("M4: dropping a match because isSafeMatchFile fails marks the scan incomplete/unsure", async () => {
+  const cwd = mkdtempSync(join(temp, "m4-unsafe-"));
+  put(join(cwd, "art", "hero.png"));
+  const outside = mkdtempSync(join(temp, "m4-outside-"));
+  const outsideFile = put(join(outside, "ref.gd"), 'preload("res://art/hero.png")\n');
+  symlinkSync(outsideFile, join(cwd, "ref.gd"));
+
+  const fakeRg = makeFakeRg(
+    "fake-rg-unsafe-hit",
+    'console.log(JSON.stringify({ type: "match", data: { path: { text: "ref.gd" }, line_number: 1, lines: { text: "preload(\\"res://art/hero.png\\")\\n" }, submatches: [{ start: 9 }] } }));\nprocess.exit(0);\n',
+  );
+  const res = await scanDarkroomUsage(cwd, "art/hero.png", { rg: fakeRg });
+  assert.equal(res.ok, true);
+  assert.equal(res.state, "incomplete");
+  assert.equal(res.unused, false);
+  assert.equal(res.inGame, "unsure");
+  assert.deepEqual(res.usedBy, []);
+  assert.ok(res.incompleteReasons.includes("unsafe-match-file"));
+});
+
+test("L2: in-flight concurrency cap (2 running, short queue, then 429) releases slots on error, timeout, and abort", async (t) => {
+  const { dir, get } = await httpFixture(t);
+  put(join(dir, "art", "slow.png"));
+
+  const slowRg = makeFakeRg("fake-rg-cap-slow", "setTimeout(() => process.exit(1), 250);");
+  const total = MAX_ACTIVE_SCANS + MAX_QUEUED_SCANS + 2;
+  const results = await Promise.all(
+    Array.from({ length: total }, () => scanDarkroomUsage(dir, "art/slow.png", { rg: slowRg })),
+  );
+  const statuses429 = results.filter((r) => r.status === 429);
+  const completed = results.filter((r) => r.ok === true);
+  assert.equal(statuses429.length, 2, "excess requests past 2 active + queue must return 429");
+  assert.equal(completed.length, MAX_ACTIVE_SCANS + MAX_QUEUED_SCANS);
+  assert.deepEqual(_getScanQueueState(), { active: 0, queued: 0 });
+
+  // Verify release on error, timeout, and abort (including queued abort).
+  const errRg = makeFakeRg("fake-rg-cap-err", "process.exit(2);");
+  await scanDarkroomUsage(dir, "art/slow.png", { rg: errRg });
+  assert.deepEqual(_getScanQueueState(), { active: 0, queued: 0 });
+
+  const hangRg = makeFakeRg("fake-rg-cap-hang", "setTimeout(() => {}, 10_000);");
+  const timed = await scanDarkroomUsage(dir, "art/slow.png", { rg: hangRg, timeoutMs: 80 });
+  assert.equal(timed.incomplete, true);
+  assert.ok(timed.incompleteReasons.includes("timeout"));
+  assert.deepEqual(_getScanQueueState(), { active: 0, queued: 0 });
+
+  const acRun = new AbortController();
+  const runningPromise = scanDarkroomUsage(dir, "art/slow.png", { rg: hangRg, signal: acRun.signal });
+  setTimeout(() => acRun.abort(), 50);
+  const abortedRun = await runningPromise;
+  assert.equal(abortedRun.incomplete, true);
+  assert.ok(abortedRun.incompleteReasons.includes("aborted"));
+  assert.deepEqual(_getScanQueueState(), { active: 0, queued: 0 });
+
+  // HTTP handler still responds cleanly after errors/timeouts/aborts.
+  const okResp = await get({ path: "art/slow.png" });
+  assert.equal(okResp.status, 200);
+  assert.deepEqual(_getScanQueueState(), { active: 0, queued: 0 });
 });
