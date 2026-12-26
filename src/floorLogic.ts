@@ -11,6 +11,8 @@
 // - A landed promise with no open work never reappears as waiting to start.
 // - Disconnected freezes activity cues and suppresses new stall markings.
 
+// @ts-expect-error The shared JS module has no declarations.
+import { familyLabel, lineageOfModel } from "../server/provider-registry.mjs";
 import {
   groupCategory,
   groupFeatures,
@@ -323,11 +325,8 @@ function formatShortModel(raw: string): string {
   if (/opus/i.test(s)) return "Opus";
   if (/sonnet/i.test(s)) return "Sonnet";
   if (/haiku/i.test(s)) return "Haiku";
-  if (/gemini/i.test(s)) return "Gemini";
-  if (/deepseek/i.test(s)) return "DeepSeek";
-  if (/grok/i.test(s)) return "Grok";
-  if (/gpt-5|codex/i.test(s)) return "Codex";
-  if (/gpt/i.test(s)) return "GPT";
+  const family = lineageOfModel(s) || lineageOfModel(s.slice(s.lastIndexOf("/") + 1));
+  if (family) return familyLabel(family);
   return s.length > 18 ? s.slice(0, 18) : s;
 }
 
