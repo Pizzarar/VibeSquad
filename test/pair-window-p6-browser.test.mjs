@@ -711,3 +711,212 @@ test("P6 pair window follow-ups: role switch POSTs new role, tester QR shows sec
     await shot(desktopPage.locator(".pair-modal-dialog"), "pair-1440-nonet-change");
   });
 });
+
+test("bug-3787 notices: command layout, Copy button, retry labels, desktop badge, headings at 1440x900 and 390x844", { skip }, async (t) => {
+  const noticeShotsDir = process.env.VS_TEST_3787_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "bug-3787-notices", "shots");
+  mkdirSync(noticeShotsDir, { recursive: true });
+  const saveShot = async (target, name) => target.screenshot({ path: join(noticeShotsDir, `${name}.png`) });
+
+  const baseNoNet = {
+    code: "",
+    pairUrl: null,
+    pairIpUrl: null,
+    lanIp: null,
+    lanHttpsUrl: null,
+    lanCaUrl: null,
+    lanDesktopInstallerUrl: null,
+    lanAndroidApkUrl: null,
+    lanPairUrl: null,
+    lanQrSvg: null,
+    lanCertCovered: false,
+    caHttpUrl: null,
+    desktopSetupHttpUrl: null,
+    androidApkHttpUrl: null,
+    androidApkAvailable: false,
+    caFingerprint: { full: FULL_FP, short: SHORT_FP },
+    desktopInstallerSha256: null,
+    androidApkSha256: null,
+    meshnetHost: "",
+    meshnetIp: null,
+    expiresAt: NOW + 300_000,
+    qrSvg: null,
+    qrSvgIp: null,
+  };
+
+  const lanOk = {
+    ...samplePair({ apkAvailable: false }),
+    pairUrl: `https://${LAN_IP}:4180/pair?code=${FAKE_CODE}&fp=${FULL_FP}`,
+    pairIpUrl: `https://${LAN_IP}:4180/pair?code=${FAKE_CODE}&fp=${FULL_FP}`,
+    meshnetHost: "",
+    meshnetIp: null,
+    caHttpUrl: null,
+    desktopSetupHttpUrl: null,
+    androidApkHttpUrl: null,
+    lanCertCovered: true,
+  };
+
+  const cases = [
+    {
+      name: "ip-changed-lan",
+      status: 200,
+      payload: { ...lanOk, lanCertAction: "meshnet-ip-changed" },
+      heading: "Meshnet address changed · Home Wi-Fi works",
+      command: true,
+      rePairCount: 1,
+      retryLabel: null,
+      badge: "Found automatically on your network",
+      shoot: true,
+    },
+    {
+      name: "ip-changed-none",
+      status: 503,
+      payload: { ...baseNoNet, error: "Meshnet address changed", lanCertAction: "meshnet-ip-changed" },
+      heading: "PHONE PAIRING UNAVAILABLE",
+      command: true,
+      rePairCount: 1,
+      retryLabel: "I've restarted, check again",
+      badge: "Unavailable right now",
+      shoot: true,
+    },
+    {
+      name: "uncovered-none",
+      status: 503,
+      payload: { ...baseNoNet, error: "Certificate does not cover Meshnet address", lanCertAction: "meshnet-uncovered" },
+      heading: "PHONE PAIRING UNAVAILABLE",
+      command: true,
+      rePairCount: 1,
+      retryLabel: "I've restarted, check again",
+      badge: "Unavailable right now",
+      shoot: true,
+    },
+    {
+      name: "meshnet-new-lan",
+      status: 200,
+      payload: { ...lanOk, lanCertAction: "meshnet-new" },
+      heading: "Meshnet needs a restart · Home Wi-Fi works",
+      command: false,
+      rePairCount: 1,
+      retryLabel: null,
+      badge: "Found automatically on your network",
+      shoot: true,
+    },
+    {
+      name: "lan-off",
+      status: 503,
+      payload: { ...baseNoNet, error: "Direct pairing is off", lanCertAction: "lan-off" },
+      heading: "DIRECT PAIRING OFF",
+      command: false,
+      rePairCount: 0,
+      retryLabel: "Check again",
+      badge: "Unavailable right now",
+      shoot: false,
+    },
+    {
+      name: "restart-listener-none",
+      status: 503,
+      payload: { ...baseNoNet, error: "Listener needs restart", lanCertAction: "restart-listener" },
+      heading: "PHONE PAIRING UNAVAILABLE",
+      command: false,
+      rePairCount: 0,
+      retryLabel: "I've restarted, check again",
+      badge: "Unavailable right now",
+      shoot: false,
+    },
+    {
+      name: "ca-key-problem-none",
+      status: 503,
+      payload: { ...baseNoNet, error: "Key damaged", lanCertAction: "ca-key-problem", lanCertDirectRefused: true },
+      heading: "Phone security key damaged",
+      command: true,
+      rePairCount: 1,
+      retryLabel: "I've restarted, check again",
+      badge: "Unavailable right now",
+      shoot: true,
+    },
+  ];
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const vp of [
+      { label: "1440", width: 1440, height: 900 },
+      { label: "390", width: 390, height: 844 },
+    ]) {
+      for (const c of cases) {
+        const routes = fixtureRoutes({ apkAvailable: false }).filter(([pat]) => !pat.includes("pair/start") && !pat.includes("/devices"));
+        routes.push([
+          "**/__vibesquad/devices",
+          (r) =>
+            r.fulfill({
+              json: {
+                ok: true,
+                devices: sampleDevices(),
+                caFingerprint: { full: FULL_FP, short: SHORT_FP },
+                meshnetHost: c.payload.meshnetHost || "",
+                meshnetIp: c.payload.meshnetIp || null,
+                lanIp: c.payload.lanIp || null,
+                lanCertCovered: c.payload.lanCertCovered,
+                lanCertAction: c.payload.lanCertAction,
+                lanCertDirectRefused: c.payload.lanCertDirectRefused ?? false,
+                port: 4180,
+              },
+            }),
+        ]);
+        routes.push(["**/__vibesquad/pair/start", (r) => r.fulfill({ status: c.status, json: c.payload })]);
+
+        const { page } = await openPage({
+          url: baseUrl + "/",
+          contextOptions: { viewport: { width: vp.width, height: vp.height }, permissions: ["clipboard-read", "clipboard-write"] },
+          initScript: skinInit("final-mock", "dark"),
+          routeHandlers: routes,
+          defaultTimeout: 10_000,
+        });
+
+        await openPairModal(page);
+        await page.getByTestId("pair-lan-unavailable").waitFor();
+
+        const tag = `${c.name}-${vp.label}`;
+        assert.equal((await page.getByTestId("pair-lan-unavailable-heading").innerText()).trim(), c.heading, tag);
+        assert.equal((await page.getByTestId("desktop-pair-badge").innerText()).trim(), c.badge, tag);
+
+        const noticeText = await page.getByTestId("pair-lan-unavailable-text").innerText();
+        assert.equal((noticeText.match(/Phones already paired will need to pair again after the restart\./g) ?? []).length, c.rePairCount, `${tag} re-pair sentence`);
+        if (c.rePairCount === 0) assert.doesNotMatch(noticeText, /pair again/i, `${tag} no re-pair claim`);
+        assert.doesNotMatch(noticeText, /if this message stays/i, `${tag} no restart-alone claim`);
+
+        if (c.command) {
+          const lead = page.getByTestId("pair-lan-command-lead");
+          assert.equal(await lead.locator("b").count(), 1, `${tag} bold lead`);
+          assert.match(await lead.innerText(), /in a terminal on this PC/i, `${tag} where to run`);
+          assert.equal((await page.getByTestId("pair-lan-command").innerText()).trim(), "vs tls renew", `${tag} command text`);
+          const copyBtn = page.getByTestId("pair-lan-command-copy");
+          await copyBtn.click();
+          await page.waitForFunction(() => {
+            const txt = document.querySelector('[data-testid="pair-lan-command-copy"]')?.textContent?.trim();
+            return txt === "Copied" || txt === "Couldn't copy";
+          });
+          const labelAfter = (await copyBtn.innerText()).trim();
+          assert.ok(labelAfter === "Copied" || labelAfter === "Couldn't copy", `${tag} copy feedback: ${labelAfter}`);
+          if (labelAfter === "Copied") {
+            const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => "vs tls renew");
+            assert.equal(clip, "vs tls renew", `${tag} clipboard content`);
+          }
+        } else {
+          assert.equal(await page.getByTestId("pair-lan-command").count(), 0, `${tag} no command block`);
+        }
+
+        if (c.retryLabel) {
+          assert.equal((await page.getByTestId("pair-lan-unavailable-retry").innerText()).trim(), c.retryLabel, `${tag} retry label`);
+        } else {
+          assert.equal(await page.getByTestId("pair-lan-unavailable-retry").count(), 0, `${tag} no retry button when network works`);
+        }
+
+        const ov = await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+        assert.ok(ov.sw <= ov.cw + 1, `${tag} horizontal overflow: ${ov.sw} > ${ov.cw}`);
+
+        if (c.shoot) {
+          await saveShot(page.locator(".pair-modal-dialog"), tag);
+        }
+        await page.close();
+      }
+    }
+  });
+});

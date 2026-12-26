@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal } from "./TeamActions";
 import { Ago } from "./ui";
-import { formatLanCertNotice, type DeviceRole, type LanCertAction } from "./phonePairLogic";
+import { formatLanCertNotice, lanCertHeading, lanCertNoticeParts, lanCertRetryLabel, type DeviceRole, type LanCertAction } from "./phonePairLogic";
 export { formatLanCertNotice };
 
 // E6c: same rules as defaultTesterTeams / formatDeviceRoleBadge / pairStartInit in phonePairLogic.ts (which PhonePairSheet imports).
@@ -960,15 +960,17 @@ export function PairDeviceModal({
       lanCertAction === "meshnet-uncovered" ||
       lanCertAction === "restart-listener") &&
       Boolean(lanIp));
-  const lanCertMessage = formatLanCertNotice({
+  const lanCertInput = {
     lanCertAction,
     lanCertNextStep,
     hasMeshnet,
     hasLan: Boolean(lanIp),
     hasRelay: hasRelayOffer,
     directRefused: lanCertDirectRefused,
-    surface: "modal",
-  });
+    surface: "modal" as const,
+  };
+  const lanCertParts = lanCertNoticeParts(lanCertInput);
+  const lanCertMessage = formatLanCertNotice(lanCertInput);
   const roleSummaryLabel = isPlaytestRole ? PLAYTEST_ROLE_LABEL : isTesterRole ? TESTER_ROLE_LABEL : OWNER_ROLE_LABEL;
   const networkSummaryLabel = !pairChecked
     ? "Checking…"
@@ -1078,31 +1080,43 @@ export function PairDeviceModal({
           >
             <div className="pair-lan-unavailable-row">
               <div className="pair-lan-unavailable-copy">
-                <div className="field-label">
-                  {lanCertAction === "ca-key-problem"
-                    ? "Phone security key damaged"
-                    : lanCertAction === "lan-off"
-                      ? "DIRECT PAIRING OFF"
-                      : lanCertAction === "meshnet-new"
-                        ? hasAnyNetwork || hasRelayOffer
-                          ? "MESHNET NOT READY YET"
-                          : "PHONE PAIRING UNAVAILABLE"
-                        : lanCertAction === "meshnet-ip-changed" || lanCertAction === "meshnet-uncovered"
-                          ? hasAnyNetwork || hasRelayOffer
-                            ? "MESHNET UNAVAILABLE"
-                            : "PHONE PAIRING UNAVAILABLE"
-                          : lanCertAction === "restart-listener" && !hasMeshnet && Boolean(lanIp)
-                            ? "MESHNET UNAVAILABLE"
-                            : lanCertBlocked
-                              ? hasMeshnet || hasRelayOffer
-                                ? "HOME WI-FI UNAVAILABLE"
-                                : "PHONE PAIRING UNAVAILABLE"
-                              : "NO NETWORK AVAILABLE"}
+                <div className="field-label" data-testid="pair-lan-unavailable-heading">
+                  {lanCertHeading({
+                    lanCertAction: showCertNotice ? lanCertAction : null,
+                    lanCertBlocked,
+                    hasLan: Boolean(lanIp),
+                    hasMeshnet,
+                    hasRelay: hasRelayOffer,
+                  })}
                 </div>
                 <div className="small" id="pair-lan-unavailable-text" data-testid="pair-lan-unavailable-text">
-                  {showCertNotice
-                    ? lanCertMessage
-                    : "No LAN or Meshnet address detected. Connect to Wi-Fi or NordVPN Meshnet, then try again."}
+                  {showCertNotice ? (
+                    lanCertParts.command ? (
+                      <div className="pair-lan-cmd-notice">
+                        <div className="pair-lan-cmd-lead" data-testid="pair-lan-command-lead">
+                          <b>{lanCertParts.lead}</b>
+                        </div>
+                        <div className="pair-lan-cmd-row">
+                          <code className="pair-lan-cmd" data-testid="pair-lan-command">{lanCertParts.command}</code>
+                          <button
+                            type="button"
+                            className="btn ghost small"
+                            data-testid="pair-lan-command-copy"
+                            onClick={() => copyText("tls-renew", lanCertParts.command!)}
+                          >
+                            {copied === "tls-renew" ? "Copied" : copied === "!tls-renew" ? "Couldn't copy" : "Copy"}
+                          </button>
+                        </div>
+                        <div className="pair-lan-cmd-detail">
+                          {[lanCertParts.detail, lanCertParts.rePairNote, lanCertParts.alt, lanCertParts.backupNote].filter(Boolean).join(" ")}
+                        </div>
+                      </div>
+                    ) : (
+                      lanCertMessage
+                    )
+                  ) : (
+                    "No LAN or Meshnet address detected. Connect to Wi-Fi or NordVPN Meshnet, then try again."
+                  )}
                 </div>
               </div>
               {!hasAnyNetwork && (
@@ -1116,7 +1130,7 @@ export function PairDeviceModal({
                     if (!testerBlocked) mintCurrent();
                   }}
                 >
-                  {busy ? "Checking…" : "Retry"}
+                  {busy ? "Checking…" : lanCertRetryLabel(showCertNotice ? lanCertAction : null)}
                 </button>
               )}
             </div>
@@ -1654,12 +1668,12 @@ export function PairDeviceModal({
         <details className="preview pair-browser-details pair-desktop-details" data-testid="desktop-pair-hero">
           <summary className="pair-browser-summary pair-desktop-summary" data-testid="desktop-pair-toggle">
             <span>Windows Desktop App</span>
-            <span className="badge">
-              {lanCertBlocked
-                ? hasAnyNetwork
-                  ? "Meshnet only right now"
-                  : "Unavailable right now"
-                : "Found automatically on your network"}
+            <span className="badge" data-testid="desktop-pair-badge">
+              {lanCertBlocked && hasAnyNetwork
+                ? "Meshnet only right now"
+                : !hasAnyNetwork
+                  ? "Unavailable right now"
+                  : "Found automatically on your network"}
             </span>
           </summary>
           <div className="pair-browser-body" data-testid="desktop-pair-body">
@@ -1668,7 +1682,9 @@ export function PairDeviceModal({
                 ? hasAnyNetwork
                   ? "Install the app, open it, and enter this 6-digit code over Meshnet (Home Wi-Fi is unavailable right now)."
                   : "Home Wi-Fi is unavailable right now, and no Meshnet address is set up."
-                : "Install the app, open it, and enter this 6-digit code — auto-discovers Home Wi-Fi first, then falls back to Meshnet."}
+                : !hasAnyNetwork
+                  ? "No covered Home Wi-Fi or Meshnet address is available right now."
+                  : "Install the app, open it, and enter this 6-digit code — auto-discovers Home Wi-Fi first, then falls back to Meshnet."}
             </div>
             <div className="na-grid" style={{ alignItems: "stretch" }}>
               <div className="pair-desktop-card">
@@ -1679,7 +1695,9 @@ export function PairDeviceModal({
                       ? hasAnyNetwork
                         ? "Single installer file with the security certificate built in (Meshnet; Home Wi-Fi is unavailable right now), tray icon, and notifications."
                         : "Single installer file with the security certificate built in, tray icon, and notifications. Download links are unavailable until a covered network address is active."
-                      : "Single installer file with the security certificate built in (Home Wi-Fi + Meshnet), tray icon, and notifications."}
+                      : !hasAnyNetwork
+                        ? "Single installer file with the security certificate built in, tray icon, and notifications. Download links are unavailable until a covered network address is active."
+                        : "Single installer file with the security certificate built in (Home Wi-Fi + Meshnet), tray icon, and notifications."}
                   </div>
                 </div>
                 {setupUrl ? (
@@ -1757,6 +1775,8 @@ export function PairDeviceModal({
                         ) : (
                           <>No usable server address right now (Home Wi-Fi is unavailable, and no Meshnet address is set up).</>
                         )
+                      ) : !hasAnyNetwork ? (
+                        <>No usable server address right now (no covered Home Wi-Fi or Meshnet address is active).</>
                       ) : (
                         <>Server address in app: <code>{lanIp}:{port}</code> (Home Wi-Fi) or <code>{host}:{port}</code> (Meshnet)</>
                       )}
@@ -1767,11 +1787,11 @@ export function PairDeviceModal({
                     <span className="muted small">
                       {busy
                         ? "Generating 6-digit pairing code…"
-                        : lanCertBlocked && !hasAnyNetwork
+                        : !hasAnyNetwork
                           ? "Pairing isn't available right now without a covered network address."
                           : "Pairing code expired."}
                     </span>
-                    <button type="button" className="btn ok small" data-testid="pair-generate" disabled={busy || testerBlocked || (lanCertBlocked && !hasAnyNetwork)} onClick={mintCurrent}>
+                    <button type="button" className="btn ok small" data-testid="pair-generate" disabled={busy || testerBlocked || !hasAnyNetwork} onClick={mintCurrent}>
                       ↻ New Code
                     </button>
                   </div>
@@ -1831,7 +1851,9 @@ export function PairDeviceModal({
                   ? hasAnyNetwork
                     ? "Use the Meshnet address above in the Desktop App's Server Address field along with the 6-digit code."
                     : "Phone and Desktop pairing aren't available right now without a covered network address."
-                  : "Type either address into the Desktop App's Server Address field along with the 6-digit code above."}
+                  : !hasAnyNetwork
+                    ? "Phone and Desktop pairing aren't available right now without a covered network address."
+                    : "Type either address into the Desktop App's Server Address field along with the 6-digit code above."}
               </div>
             </div>
           </div>

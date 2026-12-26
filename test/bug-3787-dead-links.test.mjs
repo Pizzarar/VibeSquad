@@ -264,8 +264,11 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
     const html = renderModal(r.body, "owner", "lan");
     assert.match(html, /data-testid="pair-lan-unavailable"/);
     assert.match(html, /pair-lan-unavailable is-info/);
-    assert.match(html, /Meshnet address changed/i);
-    assert.match(html, /vs tls renew/i);
+    assert.match(html, /Meshnet address changed · Home Wi-Fi works/);
+    assert.match(html, /data-testid="pair-lan-command-lead"><b>Run this command in a terminal on this PC, then restart VibeSquad:<\/b>/);
+    assert.match(html, /data-testid="pair-lan-command">vs tls renew<\/code>/);
+    assert.match(html, /data-testid="pair-lan-command-copy"/);
+    assert.match(html, /Phones already paired will need to pair again after the restart\./);
     assert.doesNotMatch(html, /100\.64\.0\.(10|20)/);
     assert.doesNotMatch(html, /`vs tls renew`/);
     assert.equal(formatLanCertNotice({ lanCertAction: "meshnet-ip-changed", hasMeshnet: false, hasRelay: false, surface: "phone" }).includes("this PC"), false);
@@ -297,7 +300,8 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
     const html = renderModal(r.body, "owner", "lan");
     assert.equal((html.match(/data-testid="pair-lan-unavailable"/g) ?? []).length, 1);
     assert.match(html, /pair-lan-unavailable is-info/);
-    assert.match(html, /MESHNET NOT READY YET/);
+    assert.match(html, /Meshnet needs a restart · Home Wi-Fi works/);
+    assert.match(html, /Phones already paired will need to pair again after the restart\./);
     assert.doesNotMatch(html, /vs tls renew/i);
     assert.doesNotMatch(html, /changed/i);
     assert.doesNotMatch(html, /`/);
@@ -327,7 +331,7 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
     const html = renderModal(r.body, "owner", "meshnet");
     assert.equal((html.match(/data-testid="pair-lan-unavailable"/g) ?? []).length, 1);
     assert.match(html, /pair-lan-unavailable is-info/);
-    assert.match(html, /MESHNET NOT READY YET/);
+    assert.match(html, /Meshnet needs a restart · Relay works/);
   });
 
   test("first Meshnet with nothing working: returns 503 with meshnet-new, no code minted, heading 'PHONE PAIRING UNAVAILABLE'", async () => {
@@ -430,7 +434,10 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
         const html = renderModal(r.body, "owner", "lan");
         assert.equal((html.match(/data-testid="pair-lan-unavailable"/g) ?? []).length, 1, corrupt);
         assert.match(html, /pair-lan-unavailable is-info/, corrupt);
-        assert.match(html, /MESHNET UNAVAILABLE/, corrupt);
+        assert.match(html, /Meshnet needs renewal · Home Wi-Fi works/, corrupt);
+        assert.doesNotMatch(html, /if this message stays/i, corrupt);
+        assert.match(html, /data-testid="pair-lan-command">vs tls renew<\/code>/, corrupt);
+        assert.match(html, /data-testid="pair-lan-command-copy"/, corrupt);
 
         // No LAN -> 503 with no code minted.
         setNetEnv({ meshnetIp: MESH_NEW, meshnetHost: MESH_HOST, lanIp: "" });
@@ -463,7 +470,7 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
           assert.doesNotMatch(mNew, /changed/i);
           assert.doesNotMatch(mNew, /vs tls renew/i);
           assert.doesNotMatch(mNew, /`/);
-          assert.match(mNew, /home Wi-Fi must then pair again/i);
+          assert.equal((mNew.match(/Phones already paired will need to pair again after the restart\./g) ?? []).length, 1);
           assert.match(mNew, /restart/i);
           if (hasLan && hasRelay) assert.match(mNew, /Use Home Wi-Fi or the relay link below for now\./);
           else if (hasLan) assert.match(mNew, /Use Home Wi-Fi for now\./);
@@ -476,16 +483,16 @@ describe("idea-3787: Meshnet IP coverage against served leaf", () => {
           const mUnk = formatLanCertNotice({ lanCertAction: "meshnet-uncovered", hasMeshnet: false, hasLan, hasRelay, surface, retryLabel });
           assert.doesNotMatch(mUnk, /changed/i);
           assert.doesNotMatch(mUnk, /`/);
+          assert.doesNotMatch(mUnk, /if this message stays/i);
           assert.match(mUnk, /doesn't cover its Meshnet address/i);
+          assert.match(mUnk, /in a terminal on (?:this|your) PC/i);
           assert.match(mUnk, /restart VibeSquad/i);
-          assert.match(mUnk, /if this message stays/i);
           assert.match(mUnk, /vs tls renew/i);
-          assert.match(mUnk, /phones must pair again/i);
+          assert.equal((mUnk.match(/Phones already paired will need to pair again after the restart\./g) ?? []).length, 1);
           if (hasLan && hasRelay) assert.match(mUnk, /Use Home Wi-Fi or the relay link below for now\./);
           else if (hasLan) assert.match(mUnk, /Use Home Wi-Fi for now\./);
           else if (hasRelay) assert.match(mUnk, /Use the relay link below for now\./);
           if (surface === "phone") {
-            assert.match(mUnk, /On your PC,/);
             assert.doesNotMatch(mUnk, /\bthis PC\b/i);
           }
         }
@@ -794,12 +801,82 @@ describe("idea-3786: pairing UI wording and real-start env isolation", () => {
     const banners = html.match(/data-testid="pair-lan-unavailable"/g) ?? [];
     assert.equal(banners.length, 1, "one notice per screen");
     assert.match(html, /Phone security key damaged/);
-    assert.match(html, /data-testid="pair-lan-unavailable-retry"/, "And711 Retry button preserved");
+    assert.match(html, /data-testid="pair-lan-unavailable-retry"[^>]*>I(?:&#x27;|')ve restarted, check again</, "restart state retry button relabeled");
     assert.doesNotMatch(html, /check Wi-Fi or Meshnet/i, "summary strip must not repeat Wi-Fi/Meshnet advice while banner shows");
-    const text = html.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)?.[1] ?? "";
+    assert.match(html, /data-testid="pair-lan-command-lead"><b>Run this command in a terminal on this PC, then restart VibeSquad:<\/b>/);
+    assert.match(html, /data-testid="pair-lan-command">vs tls renew<\/code>/);
+    assert.match(html, /data-testid="pair-lan-command-copy"/);
+    const rawBlock = html.match(/id="pair-lan-unavailable-text"[^>]*>([\s\S]*?)<\/div><\/div><\/div>/)?.[1] ?? html;
+    const text = rawBlock.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").replace(/&#x27;/g, "'").trim();
     assert.doesNotMatch(text, /`/, "no raw backticks on screen");
-    assert.match(text, /Run vs tls renew on this PC, restart VibeSquad, then pair your phones again\./);
+    assert.match(text, /Run this command in a terminal on this PC, then restart VibeSquad: vs tls renew/);
+    assert.match(text, /Phones already paired will need to pair again after the restart\./);
     assert.match(text, /\(If you have a backup of ca\.key, restore it instead and restart VibeSquad; your phones may stay paired\.\)$/);
+  });
+
+  test("window notice UX fixes: command layout, retry labels, desktop badge, single re-pairing sentence, partial headings", () => {
+    const emptyPairBase = {
+      code: "",
+      pairUrl: null,
+      pairIpUrl: null,
+      meshnetHost: "",
+      meshnetIp: "",
+      lanIp: "",
+      lanCertCovered: false,
+      caHttpUrl: null,
+      caFingerprint: { full: "aa".repeat(32), short: "aaaa:aaaa" },
+      expiresAt: Date.now() + 300_000,
+      qrSvg: null,
+      qrSvgIp: null,
+    };
+
+    // 1. Command states lead with bold next step, code line, Copy button, and "in a terminal on this PC".
+    for (const action of ["meshnet-ip-changed", "meshnet-uncovered", "ca-key-problem"]) {
+      const html = renderModal({ ...emptyPairBase, lanCertAction: action });
+      assert.match(html, /data-testid="pair-lan-command-lead"><b>Run this command in a terminal on this PC, then restart VibeSquad:<\/b>/, action);
+      assert.match(html, /data-testid="pair-lan-command">vs tls renew<\/code>/, action);
+      assert.match(html, /data-testid="pair-lan-command-copy"/, action);
+      assert.doesNotMatch(html, /if this message stays/i, `${action} must not say restart alone is enough`);
+    }
+
+    // 2. Retry button label matches restart states vs lan-off vs plain no-network.
+    for (const action of ["restart-listener", "meshnet-new", "meshnet-ip-changed", "meshnet-uncovered", "restart", "turn-on-meshnet", "ca-key-problem"]) {
+      const payload =
+        action === "restart" || action === "turn-on-meshnet"
+          ? { ...emptyPairBase, lanIp: LAN_IP, lanCertCovered: false, lanCertAction: action }
+          : { ...emptyPairBase, lanCertAction: action };
+      const html = renderModal(payload);
+      assert.match(html, /data-testid="pair-lan-unavailable-retry"[^>]*>I(?:&#x27;|')ve restarted, check again</, action);
+    }
+    const lanOffHtml = renderModal({ ...emptyPairBase, lanCertAction: "lan-off" });
+    assert.match(lanOffHtml, /data-testid="pair-lan-unavailable-retry"[^>]*>Check again</);
+    const plainNoNetHtml = renderModal({ ...emptyPairBase, lanCertCovered: null, lanCertAction: null });
+    assert.match(plainNoNetHtml, /data-testid="pair-lan-unavailable-retry"[^>]*>Retry</);
+
+    // 3. Windows Desktop App row shows "Unavailable right now" even when rawLanIp is empty.
+    for (const action of ["meshnet-ip-changed", "meshnet-uncovered", "meshnet-new", "lan-off", "restart-listener", "ca-key-problem", null]) {
+      const html = renderModal({ ...emptyPairBase, lanCertAction: action, lanCertCovered: action ? false : null });
+      assert.match(html, /data-testid="desktop-pair-badge">Unavailable right now</, `badge for ${action}`);
+      assert.doesNotMatch(html, /Found automatically on your network/, `no false badge for ${action}`);
+      assert.doesNotMatch(html, /Server address in app: <code>:4180<\/code>/, `no empty port URL for ${action}`);
+    }
+
+    // 4. Exact re-pairing sentence once only where CA really changes; never on restart-listener, turn-on-meshnet, lan-off, unverified.
+    for (const action of ["meshnet-new", "meshnet-ip-changed", "meshnet-uncovered", "ca-key-problem", "restart"]) {
+      const msg = formatLanCertNotice({ lanCertAction: action, hasMeshnet: false, hasRelay: false, surface: "modal" });
+      assert.equal((msg.match(/Phones already paired will need to pair again after the restart\./g) ?? []).length, 1, action);
+    }
+    for (const action of ["restart-listener", "turn-on-meshnet", "lan-off", "unverified"]) {
+      const msg = formatLanCertNotice({ lanCertAction: action, hasMeshnet: false, hasRelay: false, surface: "modal" });
+      assert.doesNotMatch(msg, /pair again/i, `${action} must not claim re-pairing`);
+    }
+
+    // 5. Headings when Home Wi-Fi works must not read as total failure.
+    const lanOk = { ...emptyPairBase, code: "123456", lanIp: LAN_IP, lanCertCovered: true, lanPairUrl: `https://${LAN_IP}:4180/pair?code=123456` };
+    assert.match(renderModal({ ...lanOk, lanCertAction: "meshnet-new" }), /data-testid="pair-lan-unavailable-heading">Meshnet needs a restart · Home Wi-Fi works</);
+    assert.match(renderModal({ ...lanOk, lanCertAction: "meshnet-ip-changed" }), /data-testid="pair-lan-unavailable-heading">Meshnet address changed · Home Wi-Fi works</);
+    assert.match(renderModal({ ...lanOk, lanCertAction: "meshnet-uncovered" }), /data-testid="pair-lan-unavailable-heading">Meshnet needs renewal · Home Wi-Fi works</);
+    assert.match(renderModal({ ...lanOk, lanCertAction: "restart-listener" }), /data-testid="pair-lan-unavailable-heading">Meshnet needs a restart · Home Wi-Fi works</);
   });
 
   test("formatLanCertNotice ca-key-problem puts main step first and backup exception last in brackets with no backticks", () => {
