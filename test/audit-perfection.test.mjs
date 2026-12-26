@@ -71,8 +71,14 @@ test('trust deadline stops the audit process and its detached model subprocess',
   ]);
   assert.ok(Date.now() - started < 5000);
   const pid = Number(fs.readFileSync(pidFile, 'utf8'));
-  if (process.platform === 'linux' && fs.existsSync(`/proc/${pid}/stat`)) {
-    assert.match(fs.readFileSync(`/proc/${pid}/stat`, 'utf8'), /^\d+ \(.+\) Z /);
+  let stat = null;
+  if (process.platform === 'linux') {
+    try { stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
+  if (stat !== null) {
+    assert.match(stat, /^\d+ \(.+\) Z /);
   } else {
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   }
