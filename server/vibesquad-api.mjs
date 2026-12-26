@@ -118,6 +118,7 @@ import {
 } from "./preferences.mjs";
 import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { handlePushAct, handlePushPending } from "./push-actions.mjs";
+import { nativePushEnabled } from "./push-flag.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
@@ -4751,6 +4752,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     // Verified agents reach the refusal logger. The handler rejects them before preparing an action.
     if (ownerActionPath && caller.kind === "agent") return handleOwnerAction(req, res, caller, rootDir, opts, path.endsWith("/run"));
     if (path === "/__vibesquad/tester/report" || path === "/__vibesquad/tester/thread") return ownerPlaytestGated(req, res, path, caller);
+    if ((path === "/__vibesquad/push/pending" || path === "/__vibesquad/push/act") && !nativePushEnabled()) {
+      return sendJson(res, 404, { error: "NATIVE_PUSH_OFF" });
+    }
     if (isApi && !owner && (write || isGatedRead(path, req.url))) {
       if (caller.kind !== "agent" && originRefusal(req)) return sendCrossSiteRefused(req, res); // X1-E4b L4 (never for an agent caller)
       if (write && (/^\/__vibesquad\/evidence\/[^/]+\/(protect|unprotect)$/.test(path)

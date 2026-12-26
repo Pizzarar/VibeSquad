@@ -179,6 +179,7 @@ async function invoke({ method = "GET", url = "/", headers = {}, body = undefine
 const LOCAL_OWNER = { "x-vibesquad-token": auth.getLocalToken() };
 const OWNER_A = { "x-vs-device-token": TOK_OWNER_A };
 const OWNER_B = { "x-vs-device-token": TOK_OWNER_B };
+const PUSH_HDR = { "x-vs-push": "1" };
 const remoteOpts = { remoteAddress: "100.64.0.20", localAddress: "100.64.0.10" };
 
 beforeEach(() => {
@@ -221,7 +222,7 @@ test("flag off by default returns 404 NATIVE_PUSH_OFF on both routes", async () 
   assert.equal(nativePushEnabled({ VS_NATIVE_PUSH: "true" }), false);
   assert.equal(nativePushEnabled({ VS_NATIVE_PUSH: "1" }), true);
 
-  const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: LOCAL_OWNER });
+  const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...LOCAL_OWNER, ...PUSH_HDR } });
   assert.equal(g.status, 404);
   assert.deepEqual(g.body, { error: "NATIVE_PUSH_OFF" });
 
@@ -236,9 +237,44 @@ test("flag off by default returns 404 NATIVE_PUSH_OFF on both routes", async () 
   assert.deepEqual(p.body, { error: "NATIVE_PUSH_OFF" });
 
   process.env.VS_NATIVE_PUSH = "0";
-  const g0 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
+  const g0 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
   assert.equal(g0.status, 404);
   assert.deepEqual(g0.body, { error: "NATIVE_PUSH_OFF" });
+
+  // L1: flag-off returns 404 NATIVE_PUSH_OFF before owner check in direct handler calls.
+  const dg = mkRes();
+  await pa.handlePushPending(mkReq("GET", PUSH_HDR), dg, {
+    owner: false, sendJson: dg.sendJson, backend, rootDir: ROOT, homeDir: HOME, env: { VS_NATIVE_PUSH: "0" },
+  });
+  assert.equal(dg.out.status, 404);
+  assert.deepEqual(dg.out.body, { error: "NATIVE_PUSH_OFF" });
+
+  const dp = mkRes();
+  await pa.handlePushAct(mkReq("POST", { "content-type": "application/json" }), dp, {
+    owner: false, sendJson: dp.sendJson, readBody: async () => ({}), backend, rootDir: ROOT, homeDir: HOME, env: { VS_NATIVE_PUSH: "0" },
+  });
+  assert.equal(dp.out.status, 404);
+  assert.deepEqual(dp.out.body, { error: "NATIVE_PUSH_OFF" });
+
+  // L1: flag-off returns 404 NATIVE_PUSH_OFF before gated() 403 in middleware (read-only loopback + verified agent).
+  const roPending = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: PUSH_HDR });
+  assert.equal(roPending.status, 404);
+  assert.deepEqual(roPending.body, { error: "NATIVE_PUSH_OFF" });
+  const roAct = await invoke({ method: "POST", url: "/__vibesquad/push/act", body: {} });
+  assert.equal(roAct.status, 404);
+  assert.deepEqual(roAct.body, { error: "NATIVE_PUSH_OFF" });
+
+  const agentHdr = { "x-vs-agent-id": "rn-uilead", "x-vs-agent-token": "good-agent-token" };
+  const agPending = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...agentHdr, ...PUSH_HDR } });
+  assert.equal(agPending.status, 404);
+  assert.deepEqual(agPending.body, { error: "NATIVE_PUSH_OFF" });
+  const agAct = await invoke({ method: "POST", url: "/__vibesquad/push/act", headers: agentHdr, body: {} });
+  assert.equal(agAct.status, 404);
+  assert.deepEqual(agAct.body, { error: "NATIVE_PUSH_OFF" });
+
+  // Tester/playtest allowlists remain 403 even when flag is off.
+  assert.equal((await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { "x-vs-device-token": TOK_TESTER, ...PUSH_HDR }, ...remoteOpts })).status, 403);
+  assert.equal((await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { "x-vs-device-token": TOK_PLAYTEST, ...PUSH_HDR }, ...remoteOpts })).status, 403);
 });
 
 test("routes are owner/paired only (isGatedRead, agent, read-only, tester, playtest, unpaired)", async () => {
@@ -269,16 +305,53 @@ test("routes are owner/paired only (isGatedRead, agent, read-only, tester, playt
   assert.equal((await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: playtestHdr, ...remoteOpts })).status, 403);
   assert.equal((await invoke({ method: "POST", url: "/__vibesquad/push/act", headers: playtestHdr, body: {}, ...remoteOpts })).status, 403);
 
-  // Local owner + paired owner device -> 200
-  assert.equal((await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: LOCAL_OWNER })).status, 200);
-  const rA = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
+  // Local owner + paired owner device -> 200 (with X-VS-Push: 1)
+  assert.equal((await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...LOCAL_OWNER, ...PUSH_HDR } })).status, 200);
+  const rA = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
   assert.equal(rA.status, 200);
   assert.match(rA.headers["cache-control"], /no-store/);
   assert.deepEqual(rA.body, { items: [] });
 
   // Authorization: Bearer paired owner token -> 200
-  const rBearer = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { authorization: `Bearer ${TOK_OWNER_B}` }, ...remoteOpts });
+  const rBearer = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { authorization: `Bearer ${TOK_OWNER_B}`, ...PUSH_HDR }, ...remoteOpts });
   assert.equal(rBearer.status, 200);
+});
+
+test("L2: GET /__vibesquad/push/pending requires X-VS-Push: 1; rejects missing/invalid with 403 before rate limit or nonce mint", async () => {
+  process.env.VS_NATIVE_PUSH = "1";
+  writeLog([ny("Enable compact mode?", { summary: "Enable compact mode?", do: "enable", alt: ["keep current"], kind: "yesno" })]);
+  const store = pa.createPushNonceStore({ pendingPerMin: 1, now: () => NOW });
+
+  for (const hdrs of [{}, { "x-vs-push": "" }, { "x-vs-push": "0" }, { "x-vs-push": "true" }]) {
+    const r = mkRes();
+    await pa.handlePushPending(mkReq("GET", hdrs), r, {
+      owner: true, deviceId: "device:a", sendJson: r.sendJson, backend, rootDir: ROOT, homeDir: HOME,
+      env: { VS_NATIVE_PUSH: "1" }, store, now: () => NOW,
+    });
+    assert.equal(r.out.status, 403, `headers ${JSON.stringify(hdrs)} must be rejected with 403`);
+    assert.equal(store.size(), 0, "rejected GET must not mint nonces");
+  }
+
+  // Real fetch with X-VS-Push: 1 still gets its full quota (1/min) and mints the nonce.
+  const ok = mkRes();
+  await pa.handlePushPending(mkReq("GET", PUSH_HDR), ok, {
+    owner: true, deviceId: "device:a", sendJson: ok.sendJson, backend, rootDir: ROOT, homeDir: HOME,
+    env: { VS_NATIVE_PUSH: "1" }, store, now: () => NOW,
+  });
+  assert.equal(ok.out.status, 200);
+  assert.equal(ok.out.body.items.length, 1);
+  assert.equal(store.size(), 1);
+
+  // Middleware check: cross-site cookie GET without X-VS-Push: 1 -> 403.
+  const cookieGet = await invoke({
+    method: "GET",
+    url: "/__vibesquad/push/pending",
+    headers: { cookie: `vs_device=${TOK_OWNER_A}`, origin: "https://evil.example" },
+    ...remoteOpts,
+  });
+  assert.equal(cookieGet.status, 403);
+  const headerGet = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
+  assert.equal(headerGet.status, 403);
 });
 
 test("rate limit on GET /__vibesquad/push/pending is per device", async () => {
@@ -286,7 +359,7 @@ test("rate limit on GET /__vibesquad/push/pending is per device", async () => {
   const store = pa.createPushNonceStore({ pendingPerMin: 2, now: () => NOW });
   const callPending = async (deviceId) => {
     const r = mkRes();
-    await pa.handlePushPending(mkReq("GET"), r, {
+    await pa.handlePushPending(mkReq("GET", PUSH_HDR), r, {
       owner: true, deviceId, sendJson: r.sendJson, backend, rootDir: ROOT, homeDir: HOME,
       env: { VS_NATIVE_PUSH: "1" }, store, now: () => NOW,
     });
@@ -302,9 +375,9 @@ test("one live nonce per (cardId, deviceId); no mint per GET; distinct across de
   process.env.VS_NATIVE_PUSH = "1";
   writeLog([ny("Enable compact mode?", { summary: "Enable compact mode?", do: "enable", alt: ["keep current"], kind: "yesno" })]);
 
-  const g1 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
-  const g2 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
-  const g3 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_B, ...remoteOpts });
+  const g1 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
+  const g2 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
+  const g3 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_B, ...PUSH_HDR }, ...remoteOpts });
   assert.equal(g1.status, 200);
   assert.equal(g1.body.items.length, 1);
   const itemA = g1.body.items[0];
@@ -336,7 +409,7 @@ test("idempotent retry returns exact first result; mismatch/device/card/revision
 
   const getPending = async (deviceId) => {
     const r = mkRes();
-    await pa.handlePushPending(mkReq("GET"), r, {
+    await pa.handlePushPending(mkReq("GET", PUSH_HDR), r, {
       owner: true, deviceId, sendJson: r.sendJson, backend, rootDir: ROOT, homeDir: HOME,
       env: { VS_NATIVE_PUSH: "1" }, store, now: () => clock.now,
     });
@@ -401,7 +474,7 @@ test("reply idempotency rejects changed reply text with 409; changed card invali
 
   const getPending = async () => {
     const r = mkRes();
-    await pa.handlePushPending(mkReq("GET"), r, {
+    await pa.handlePushPending(mkReq("GET", PUSH_HDR), r, {
       owner: true, deviceId: "device:a", sendJson: r.sendJson, backend, rootDir: ROOT, homeDir: HOME,
       env: { VS_NATIVE_PUSH: "1" }, store, now: () => clock.now,
     });
@@ -471,7 +544,7 @@ test("allowlist and protected cards: secrets, master push, deletes, money, butto
   ];
   writeLog(cases.map((c) => c.entry));
 
-  const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
+  const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
   assert.equal(g.status, 200);
   assert.equal(g.body.items.length, cases.length);
 
@@ -490,7 +563,7 @@ test("allowlist and protected cards: secrets, master push, deletes, money, butto
   // Check all 11 blocked cards × 3 actions = 33 POSTs through handlePushAct (with a high-cap store so we test 403, not 429).
   const matrixStore = pa.createPushNonceStore({ pendingPerMin: 100, actPerMin: 100, now: () => NOW });
   const gp = mkRes();
-  await pa.handlePushPending(mkReq("GET"), gp, {
+  await pa.handlePushPending(mkReq("GET", PUSH_HDR), gp, {
     owner: true, deviceId: "device:dev-owner-a", sendJson: gp.sendJson, backend, rootDir: ROOT, homeDir: HOME,
     env: { VS_NATIVE_PUSH: "1" }, store: matrixStore, now: () => NOW,
   });
@@ -555,7 +628,7 @@ test("proposal authorize path dispatches cleanly; money proposal is protected 40
     spendingLimit: { maxUsd: 25 },
   }, actor, ROOT);
 
-  const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
+  const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
   assert.equal(g.status, 200);
   const safeItem = g.body.items.find((x) => x.cardId === "proposal:alpha:ui:prop-safe1");
   const moneyItem = g.body.items.find((x) => x.cardId === "proposal:alpha:ui:prop-money1");
@@ -606,7 +679,7 @@ test("proposal authorize path dispatches cleanly; money proposal is protected 40
   proposals.setProposalPromise("alpha", "ui", defer.proposal.id, {
     kind: "explore", curiosity: "Cleaner look?", experiment: "Render preview.", spendingLimit: { maxUnits: 1 },
   }, actor, ROOT);
-  const g2 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
+  const g2 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
   const deferItem = g2.body.items.find((x) => x.cardId === "proposal:alpha:ui:prop-defer1");
   const dRes = await invoke({
     method: "POST", url: "/__vibesquad/push/act", headers: OWNER_A, ...remoteOpts,
@@ -616,7 +689,7 @@ test("proposal authorize path dispatches cleanly; money proposal is protected 40
   assert.equal(dRes.body.result.status, "deferred");
   const savedDefer = proposals.readLaneProposals("alpha", "ui", ROOT).proposals.find((p) => p.id === "prop-defer1");
   assert.equal(proposals.proposalBuildAuthState(savedDefer), "none");
-  const g3 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
+  const g3 = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
   assert.equal(g3.body.items.some((x) => x.cardId === deferItem.cardId), false);
 });
 
@@ -636,7 +709,7 @@ test("bodies are short, redacted of secrets, diffs, control chars, and host path
 
   const longAsk = `Switch card layout to compact mode ${"word ".repeat(60)}`.trim();
   writeLog([ny(longAsk, { summary: longAsk, do: "switch", kind: "yesno" })]);
-  const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
+  const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
   assert.equal(g.status, 200);
   assert.ok(g.body.items[0].body.length <= pa.PUSH_BODY_MAX);
   assert.ok(g.body.items[0].body.endsWith("…"));
@@ -655,7 +728,7 @@ test("bodies are short, redacted of secrets, diffs, control chars, and host path
 test("concurrent in-flight POST rejects second call with 409 and sends only once", async () => {
   process.env.VS_NATIVE_PUSH = "1";
   writeLog([ny("Use rounded corners?", { summary: "Use rounded corners?", do: "yes", kind: "yesno" })]);
-  const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: OWNER_A, ...remoteOpts });
+  const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
   const item = g.body.items[0];
   sendDelayMs = 40;
   const [r1, r2] = await Promise.all([
@@ -665,4 +738,108 @@ test("concurrent in-flight POST rejects second call with 409 and sends only once
   const statuses = [r1.status, r2.status].sort();
   assert.deepEqual(statuses, [200, 409]);
   assert.equal(sends.length, 1);
+});
+
+test("H1: grouping Decision Assistant never fans a phone approve out to a protected sibling card", async () => {
+  process.env.VS_NATIVE_PUSH = "1";
+  const safe = ny("Use spacing 16px?", { summary: "Use spacing 16px?", do: "yes", alt: ["no"], kind: "yesno" }, 20);
+  const del = {
+    ts: iso(10),
+    agent: "rn-overlord",
+    lane: "alpha",
+    type: "needs-you",
+    text: "Delete old branch?",
+    summary: "Delete old branch?",
+    do: "yes",
+    alt: ["no"],
+    kind: "yesno",
+    refs: [],
+  };
+  writeLog([safe, del]);
+
+  const groupingAssistant = {
+    enrich: async (items) => items,
+    applyCached(items) {
+      if (items.length < 2) return items;
+      const [head, ...rest] = items;
+      return [{
+        ...head,
+        sourceIds: items.map((i) => i.id),
+        sources: items.map((i) => ({
+          id: i.id,
+          squad: i.squad,
+          lane: i.lane,
+          askerId: i.askerId,
+          supersedes: rest.map((r) => r.id),
+        })),
+      }];
+    },
+    reset() {},
+  };
+
+  // Case 1: grouping assistant installed as process-wide decisionAssistant (production path).
+  dec.setDecisionAssistantForTest(groupingAssistant);
+  try {
+    const g = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
+    assert.equal(g.status, 200);
+    assert.equal(g.body.items.length, 2);
+    const safeItem = g.body.items.find((i) => i.allowQuickApprove);
+    const delItem = g.body.items.find((i) => !i.allowQuickApprove);
+    assert.ok(safeItem, "safe card is quick-approvable");
+    assert.ok(delItem, "protected delete card is NOT quick-approvable");
+    assert.equal(delItem.title, "VibeSquad · Needs you");
+
+    const act = await invoke({
+      method: "POST",
+      url: "/__vibesquad/push/act",
+      headers: OWNER_A,
+      body: { cardId: safeItem.cardId, revision: safeItem.revision, nonce: safeItem.nonce, action: "approve" },
+      ...remoteOpts,
+    });
+    assert.equal(act.status, 200);
+    assert.equal(act.body.result.status, "delivered");
+    assert.equal(sends.length, 1, "only the exact safe card receives the answer");
+    assert.equal(sends[0].id, "rn-uilead");
+
+    // Protected sibling must remain open and untouched.
+    const after = await invoke({ method: "GET", url: "/__vibesquad/push/pending", headers: { ...OWNER_A, ...PUSH_HDR }, ...remoteOpts });
+    assert.equal(after.status, 200);
+    assert.equal(after.body.items.length, 1);
+    assert.equal(after.body.items[0].cardId, delItem.cardId);
+  } finally {
+    dec.setDecisionAssistantForTest();
+  }
+
+  // Case 2: grouping assistant passed directly in ctx.assistant (reviewer PoC shape) is also ignored.
+  sends = [];
+  dec.resetDecisionStateForTest();
+  writeLog([safe, del]);
+  const store = pa.createPushNonceStore({ now: () => NOW });
+  const gp = mkRes();
+  const ctx = {
+    owner: true,
+    deviceId: "device:x",
+    backend,
+    rootDir: ROOT,
+    homeDir: HOME,
+    env: { VS_NATIVE_PUSH: "1" },
+    store,
+    assistant: groupingAssistant,
+    appendLog: () => {},
+    now: () => NOW,
+  };
+  await pa.handlePushPending(mkReq("GET", PUSH_HDR), gp, { ...ctx, sendJson: gp.sendJson });
+  assert.equal(gp.out.status, 200);
+  const head = gp.out.body.items.find((i) => i.allowQuickApprove);
+  const prot = gp.out.body.items.find((i) => !i.allowQuickApprove);
+  assert.ok(head && prot);
+  const rp = mkRes();
+  await pa.handlePushAct(mkReq("POST", { "content-type": "application/json" }), rp, {
+    ...ctx,
+    sendJson: rp.sendJson,
+    readBody: async () => ({ cardId: head.cardId, revision: head.revision, nonce: head.nonce, action: "approve" }),
+  });
+  assert.equal(rp.out.status, 200);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].id, "rn-uilead");
 });
