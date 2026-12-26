@@ -126,6 +126,28 @@ export async function loadRepoRedirectRoots(cwd, git = defaultGit, env = process
     if (!p || !path.isAbsolute(p)) return null;
     roots.push(path.resolve(p));
   }
+  // L1 (Solid299): also protect absolute paths git reads/executes outside the repo (core.fsmonitor, core.hooksPath,
+  // core.attributesFile, core.excludesFile). Exit code 1 (null) means no matching keys.
+  const cfg = await git(raw, ["config", "--get-regexp", "^core\\.(fsmonitor|hookspath|attributesfile|excludesfile)$"]);
+  if (typeof cfg === "string" && cfg) {
+    const home = env?.HOME || env?.USERPROFILE || "";
+    for (const line of cfg.split("\n")) {
+      const sp = line.indexOf(" ");
+      if (sp < 0) continue;
+      const key = line.slice(0, sp).trim().toLowerCase();
+      const val = line.slice(sp + 1).trim();
+      if (!val || /^(?:true|false)$/i.test(val)) continue;
+      let candidate = val;
+      if (key === "core.fsmonitor") {
+        const m = /^"([^"]+)"|^'([^']+)'|^(\S+)/.exec(val);
+        candidate = m ? (m[1] ?? m[2] ?? m[3] ?? "") : "";
+      } else if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        candidate = val.slice(1, -1);
+      }
+      if (candidate.startsWith("~/") && home) candidate = path.join(home, candidate.slice(2));
+      if (candidate && path.isAbsolute(candidate)) roots.push(path.resolve(candidate));
+    }
+  }
   return [...new Set(roots)];
 }
 
