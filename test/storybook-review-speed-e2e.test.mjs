@@ -17,11 +17,10 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createReadStream, existsSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { findBrowser } from "../scripts/ui-overlap/env.mjs";
+import { findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_DIR = path.join(REPO_ROOT, "dist");
@@ -29,22 +28,6 @@ const MIME = {
   ".html": "text/html", ".js": "text/javascript", ".css": "text/css",
   ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml",
 };
-
-function loadPlaywrightAndExe() {
-  const req = createRequire(import.meta.url);
-  const candidates = [
-    process.env.PLAYWRIGHT_DIR && path.join(process.env.PLAYWRIGHT_DIR, "node_modules", "playwright-core"),
-    path.join(process.env.HOME || "", ".vibesquad", "tools", "playwright", "node_modules", "playwright-core"),
-    "playwright-core",
-    "playwright",
-  ].filter(Boolean);
-  let pw = null;
-  for (const c of candidates) {
-    try { pw = req(c); break; } catch { /* try next */ }
-  }
-  const exe = process.env.CHROME_PATH || findBrowser();
-  return { pw, exe };
-}
 
 function makeFixtureSnapshot({ allUnmarked = false } = {}) {
   const entities = [
@@ -131,7 +114,8 @@ function resetServer({ allUnmarked = false } = {}) {
 }
 
 before(async () => {
-  const { pw, exe } = loadPlaywrightAndExe();
+  const pw = resolvePlaywright({ npx: false });
+  const exe = process.env.CHROME_PATH || findBrowser();
   assert.ok(pw?.chromium, "Playwright must be available (a skip is not a pass)");
   assert.ok(existsSync(DIST_DIR), "dist/ must be built before running this test");
 
