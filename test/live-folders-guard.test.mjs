@@ -1015,3 +1015,75 @@ test("idea-3793 H1: trimUsedBy keeps idle finished workers so waking them later 
   assert.equal(existsSync(sc.path), true);
 });
 
+test("idea-3793 M1 (owner sweep): re-reads scratch record under runner lock and keeps folder on late claim, unreadable record, or changed branch", (t) => {
+  const { repo, sanct, scratch, elsewhere } = makeFixture(t);
+  const prevWt = process.env.VIBESQUAD_WORKTREES_DIR;
+  const prevSc = process.env.VIBESQUAD_SCRATCH_DIR;
+  process.env.VIBESQUAD_WORKTREES_DIR = sanct;
+  process.env.VIBESQUAD_SCRATCH_DIR = scratch;
+  t.after(() => {
+    if (prevWt === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
+    else process.env.VIBESQUAD_WORKTREES_DIR = prevWt;
+    if (prevSc === undefined) delete process.env.VIBESQUAD_SCRATCH_DIR;
+    else process.env.VIBESQUAD_SCRATCH_DIR = prevSc;
+  });
+
+  const deadId = writeRunnerAgent(t, { cwd: elsewhere, status: "parked", archived: true, ageMs: 5 * DAY_MS });
+  const lateLiveId = writeRunnerAgent(t, { cwd: elsewhere, status: "running" });
+
+  const scClaim = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-owner-claim", agentId: deadId });
+  const scCorrupt = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-owner-corrupt", agentId: deadId });
+  const scChanged = setupMergedScratchUnit({ repo, sanct, scratch, unit: "u-m1-owner-changed", agentId: deadId });
+
+  const plan = sweepOwnerProject({ project: "repo", approved: null, readRoster: (o) => listRunnerAgentsSync(o) });
+  const withLateMutation = (target, mutate) => {
+    const origIdentity = target.identity;
+    let reads = 0;
+    const wrapped = { ...target };
+    Object.defineProperty(wrapped, "identity", {
+      enumerable: true,
+      get() {
+        reads++;
+        // 1st read is in sweepScratch's only() before the first record re-read;
+        // 2nd read is inside guardRemoval after lockUnusedWorktree, right before removal.
+        if (reads === 2) mutate();
+        return origIdentity;
+      },
+    });
+    return wrapped;
+  };
+
+  const tClaim = plan.targets.find((x) => x.path === scClaim.path);
+  const tCorrupt = plan.targets.find((x) => x.path === scCorrupt.path);
+  const tChanged = plan.targets.find((x) => x.path === scChanged.path);
+  assert.ok(tClaim && tCorrupt && tChanged, `owner sweep must plan all three scratch units: ${JSON.stringify(plan.targets)}`);
+
+  const corruptFile = join(scratch, SCRATCH_REGISTRY_DIR, "local", "repo", "u-m1-owner-corrupt.json");
+  const changedFile = join(scratch, SCRATCH_REGISTRY_DIR, "local", "repo", "u-m1-owner-changed.json");
+
+  const applied = sweepOwnerProject({
+    project: "repo",
+    approved: [
+      withLateMutation(tClaim, () => {
+        createLocalScratch({ root: scratch, project: "repo", unit: "u-m1-owner-claim", branch: "u-m1-owner-claim", repoRoot: repo, agentId: lateLiveId, now: NOW });
+      }),
+      withLateMutation(tCorrupt, () => {
+        writeFileSync(corruptFile, "{not-valid-json");
+      }),
+      withLateMutation(tChanged, () => {
+        const cur = JSON.parse(readFileSync(changedFile, "utf8"));
+        writeFileSync(changedFile, JSON.stringify({ ...cur, branch: "other-branch" }));
+      }),
+    ],
+    readRoster: (o) => listRunnerAgentsSync(o),
+  });
+
+  const byPath = new Map(applied.outcomes.map((o) => [o.path, o]));
+  assert.deepEqual(byPath.get(scClaim.path), { path: scClaim.path, action: "kept", reason: "live-creator" });
+  assert.deepEqual(byPath.get(scCorrupt.path), { path: scCorrupt.path, action: "kept", reason: "record-unreadable" });
+  assert.deepEqual(byPath.get(scChanged.path), { path: scChanged.path, action: "kept", reason: "record-changed" });
+  assert.equal(existsSync(scClaim.path), true, "late-claimed scratch dir must survive");
+  assert.equal(existsSync(scCorrupt.path), true, "unreadable-record scratch dir must survive");
+  assert.equal(existsSync(scChanged.path), true, "changed-record scratch dir must survive");
+});
+

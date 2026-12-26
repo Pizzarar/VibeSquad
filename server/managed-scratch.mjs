@@ -1065,6 +1065,44 @@ export function scratchHolderIds(rec) {
 }
 
 /**
+ * idea-3793 M1: re-read a scratch record under the runner lock right before removal so a late holder claim
+ * (createLocalScratch does not take the runner lock) or an unreadable/changed record keeps the folder.
+ * Returns a keep reason string, or null when safe to remove.
+ */
+export function recheckScratchRecordForRemoval(
+  rec,
+  { knownHolderIds = scratchHolderIds(rec), readLiveIds = null, now = Date.now(), idleMs = sweepIdleWorkerMs() } = {},
+) {
+  if (!rec?.file) return null;
+  const lockedRec = readScratchRecordFile(rec.file, rec);
+  if (lockedRec.error) return "record-unreadable";
+  if (lockedRec.branch !== rec.branch) return "record-changed";
+  const added = scratchHolderIds(lockedRec).filter((id) => !knownHolderIds.includes(id));
+  if (!added.length) return null;
+  let idsNow = null;
+  if (typeof readLiveIds === "function") {
+    try {
+      const raw = readLiveIds();
+      idsNow = raw instanceof Set ? raw : Array.isArray(raw) ? new Set(raw) : null;
+    } catch {
+      idsNow = null;
+    }
+  } else {
+    try {
+      const home = runnerHome();
+      if (!isForbiddenRealHome(home)) {
+        idsNow = new Set(sweepLiveAgentIds(listRunnerAgentsSync({ requireComplete: true }), { now, idleMs }));
+      }
+    } catch {
+      idsNow = null;
+    }
+  }
+  if (!idsNow) return "live-creator-unknown";
+  if (added.some((id) => idsNow.has(id))) return "live-creator";
+  return null;
+}
+
+/**
  * Sweep managed scratch (idea-2040). The caller holds the sanctuary sweep lock on apply. Options:
  *   root            scratch root (resolveManagedScratchRoot()).
  *   apply           false (default): report only.
@@ -1410,15 +1448,11 @@ export function sweepScratch({
         if (guard.reason) return { action: "kept", reason: guard.reason };
         try {
           if (!unregistered && rec.file) {
-            const lockedRec = readScratchRecordFile(rec.file, rec);
-            if (lockedRec.error) return { action: "kept", reason: "record-unreadable" };
-            if (lockedRec.branch !== rec.branch) return { action: "kept", reason: "record-changed" };
-            const added = scratchHolderIds(lockedRec).filter((id) => !latestHolderIds.includes(id));
-            if (added.length) {
-              const idsNow = readLiveIdsFromRunner();
-              if (!idsNow) return { action: "kept", reason: "live-creator-unknown" };
-              if (added.some((id) => idsNow.has(id))) return { action: "kept", reason: "live-creator" };
-            }
+            const recReason = recheckScratchRecordForRemoval(rec, {
+              knownHolderIds: latestHolderIds,
+              readLiveIds: readLiveIdsFromRunner,
+            });
+            if (recReason) return { action: "kept", reason: recReason };
           }
           return remove();
         } finally {

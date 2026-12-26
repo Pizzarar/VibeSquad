@@ -4,7 +4,7 @@ import {
   acquireSweepLock, cwdHoldsWorktree, discoverSanctuaryRepos, holdAgentCwds,
   listRepoWorktrees, liveAgentCwds, lockUnusedWorktree, sweepLiveAgentCwds, sweepLiveAgentIds, sweepMergedWorktrees, worktreeInUse,
 } from "./team-worktrees.mjs";
-import { assertManagedScratchPath, LOCAL_HOST, scratchHolderIds, sweepScratch } from "./managed-scratch.mjs";
+import { assertManagedScratchPath, LOCAL_HOST, recheckScratchRecordForRemoval, scratchHolderIds, sweepScratch } from "./managed-scratch.mjs";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 
 function rosterSnapshot(readRoster) {
@@ -116,7 +116,8 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
         return true;
       },
       guardRemoval(row, rec, remove) {
-        const guard = lockUnusedWorktree(row.path, { alsoHold: [join(worktreeRoot, project, rec.unit)], alsoHoldAgentIds: scratchHolderIds(rec) });
+        const knownHolderIds = scratchHolderIds(rec);
+        const guard = lockUnusedWorktree(row.path, { alsoHold: [join(worktreeRoot, project, rec.unit)], alsoHoldAgentIds: knownHolderIds });
         if (guard.reason) return { action: "kept", reason: guard.reason };
         try {
           const target = approvedPaths.get(row.path);
@@ -124,6 +125,11 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
           if (identity?.key !== target.identity || row.head !== target.head) {
             return { action: "kept", reason: "target-changed" };
           }
+          const recReason = recheckScratchRecordForRemoval(rec, {
+            knownHolderIds,
+            readLiveIds: () => rosterSnapshot(readRoster).liveIds,
+          });
+          if (recReason) return { action: "kept", reason: recReason };
           return remove();
         } finally {
           guard.release();
