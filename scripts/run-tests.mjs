@@ -1,16 +1,22 @@
-// `npm test` entry: only one suite may run at a time machine-wide (parallel suites each spawn runners/MCP servers and flood the box).
-// Holds <lockdir>/vibesquad-npm-test.lock {pid, agentId, startedAt, full, files} for the run; a dead owner or a lock older than 2h is stale
-// and taken over (the dead run gets a {died:true} record). On exit it writes <lockdir>/vibesquad-npm-test-last.json with the
-// counts and failing files. Files and fields: scripts/suite-lock.mjs.
-//   npm test                     refuse (exit 1) if another suite holds the slot
-//   npm test -- --queue [files]  wait FIFO for the slot instead, printing the queue position
+// `npm test` entry: full-suite and larger runs share one machine-wide slot so parallel suites do not flood the box, while
+// small targeted runs (1..SMALL_MAX_FILES explicit test files, no globs/dirs/flags; classifyTestRun) use a separate bounded
+// small lane (SMALL_SLOT_MAX=2 concurrent slots, SMALL_CONCURRENCY=2 each) without blocking behind full suites or touching the
+// shared last-run record. Full-suite concurrency lowers while small slots are busy (computeTestConcurrency).
+//   Full/large slot: <lockdir>/vibesquad-npm-test.lock {pid, agentId, startedAt, full, files}
+//   Small lane:      <lockdir>/vibesquad-npm-test-small-<i>.lock {pid, agentId, startedAt, full:false, lane:"small", slotIndex, files}
+// A dead owner or a lock older than 2h is stale and taken over (a dead full-slot run gets a {died:true} record). On exit a
+// full/large run writes <lockdir>/vibesquad-npm-test-last.json with the counts and failing files; small-lane runs never touch it.
+// Files and fields: scripts/suite-lock.mjs.
+//   npm test                     refuse (exit 1) if another full/large suite holds the slot
+//   npm test -- --queue [files]  wait FIFO for the full or small-lane slot, printing the queue position
 // While a `vs restart` waits on a coordinated drain (idea-197, the D2 window in server/restart-coord.mjs) a full run is
 // refused, and a queued full run leaves the queue; targeted runs (file args) still go. Owner override, logged:
 //   npm test -- --ignore-drain   (or VIBESQUAD_IGNORE_DRAIN=1), the owner's shell only
 // Other args are forwarded as test files (default: DEFAULT_SUITE_GLOBS — test/*.test.mjs, server/hooks/*.test.ts).
 // idea-577: if the shell that launched this run dies (TaskStop kills the shell only), the run is orphaned but its pid stays live,
 // so nothing would ever take the slot over. scripts/orphan-guard.mjs notices; a queued run leaves the queue, a holder kills its
-// test process tree and writes a last record with orphaned:true, then exits 1. Off with VS_TEST_ORPHAN_GUARD=0.
+// test process tree and releases its slot (full-slot runs also write a last record with orphaned:true), then exits 1.
+// Off with VS_TEST_ORPHAN_GUARD=0.
 import { spawn } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -20,7 +26,7 @@ import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "..
 import { suiteStartBlocker } from "../server/restart-request.mjs";
 import { checkTestTmp, childEnv, sweepTestScratch, testTmpdirEnv, testTmpdirOverride } from "./test-child-env.mjs";
 import { startWatchdog, DEFAULT_FILE_IDLE_MS } from "./test-watchdog.mjs";
-import { cancelSlot, classifyTestRun, finishSlot, slotHolder, SMALL_CONCURRENCY, SMALL_SLOT_MAX, smallSlotHolders, suitePaths, tryAcquireSlot, tryAcquireSmallSlot, waitForSlot, waitForSmallSlot } from "./suite-lock.mjs";
+import { cancelSlot, classifyTestRun, computeTestConcurrency, finishSlot, slotHolder, SMALL_SLOT_MAX, smallSlotHolders, suitePaths, tryAcquireSlot, tryAcquireSmallSlot, waitForSlot, waitForSmallSlot } from "./suite-lock.mjs";
 import { DEFAULT_SUITE_GLOBS } from "./suite-globs.mjs";
 import { ensureTestLockDir } from "../cli/fifo-queue.mjs";
 import { readLock } from "../runner/lock.mjs";
@@ -173,9 +179,8 @@ const fileIdleMs = Number(process.env.VS_TEST_FILE_TIMEOUT_MS) || DEFAULT_FILE_I
 // Measured on 150 files + those 4: concurrency 19 = identity-v2 #3 27.5s, file-lock M1 15.4s, total 113s; concurrency 8 = 12.4s, 7.8s, 97s.
 // Cap at 8 (VS_TEST_CONCURRENCY overrides).
 function testConcurrency(env = process.env, cpus = os.availableParallelism?.() ?? os.cpus().length) {
-  const n = Math.floor(Number(env.VS_TEST_CONCURRENCY));
-  if (n >= 1) return n;
-  return run.small ? Math.max(1, Math.min(SMALL_CONCURRENCY, cpus - 1)) : Math.max(1, Math.min(8, cpus - 1));
+  const busySmallSlots = run.small ? 0 : smallSlotHolders(paths).filter((h) => h.fresh).length;
+  return computeTestConcurrency({ env, cpus, small: run.small, busySmallSlots });
 }
 const childSpawnedAt = Date.now(); // lower bound for the child's start time (orphan killTree fallback)
 child = spawn(

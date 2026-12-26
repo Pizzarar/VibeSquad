@@ -22,6 +22,22 @@ import { appendQueue, mirrorLegacyLock, QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEU
 export const SMALL_MAX_FILES = 4;
 export const SMALL_SLOT_MAX = 2;
 export const SMALL_CONCURRENCY = 2;
+export const FULL_CONCURRENCY_MAX = 8;
+
+/**
+ * Compute `--test-concurrency` for `scripts/run-tests.mjs`. Explicit `VS_TEST_CONCURRENCY` wins; small-lane runs cap at
+ * SMALL_CONCURRENCY; full-suite runs cap at FULL_CONCURRENCY_MAX and lower by SMALL_CONCURRENCY per busy small slot
+ * (down to 2, or 1 on 1-2 CPU boxes) so full + small runs stay within the box's concurrency budget.
+ */
+export function computeTestConcurrency({ env = process.env, cpus = 4, small = false, busySmallSlots = 0 } = {}) {
+  const n = Math.floor(Number(env?.VS_TEST_CONCURRENCY));
+  if (n >= 1) return n;
+  const avail = Math.max(1, Math.floor(Number(cpus) || 1) - 1);
+  if (small) return Math.max(1, Math.min(SMALL_CONCURRENCY, avail));
+  const base = Math.max(1, Math.min(FULL_CONCURRENCY_MAX, avail));
+  const busy = Math.max(0, Math.floor(Number(busySmallSlots) || 0));
+  return Math.min(base, Math.max(2, base - busy * SMALL_CONCURRENCY));
+}
 const SMALL_LOCK_PREFIX = "vibesquad-npm-test-small-";
 const SMALL_QUEUE_NAME = "vibesquad-npm-test-small.queue";
 const GLOB_CHAR_RE = /[*?[\]{}]/;
