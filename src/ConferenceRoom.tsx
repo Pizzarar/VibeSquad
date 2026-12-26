@@ -2,7 +2,7 @@ import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
-import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type CreatedInboxCard, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type CreatedInboxCard, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type RoomSummary, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import { watchSeats } from "./seatWatch";
 import { clearDraft, clearDraftTouched, draftEditGen, getDraft, isDraftTouched, markDraftTouched, setDraft, useDraft } from "./drafts";
 import { seedConferenceDraft } from "./conferenceDraftSeed";
@@ -11,7 +11,7 @@ import { prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { canRetryFinalizer, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, filterRooms, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./ConferenceRoom.css";
@@ -139,12 +139,14 @@ function StandaloneBar({ standalone, squad }: { standalone: StandaloneNav; squad
   );
 }
 
-type RoomRow = { id: string; title: string; lineup?: Seat[]; status?: Round["status"] };
+type RoomRow = { id: string; title: string; slate?: string; archived?: boolean; lineup?: Seat[]; status?: Round["status"] };
 
 export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomId?: string | null; standalone?: StandaloneNav }) {
   const skinOn = useSkin();
   const inMockFrame = useStationMockFrame();
   const [rooms, setRooms] = useState<RoomRow[] | null>(null);
+  const [allRooms, setAllRooms] = useState<RoomSummary[] | null>(null);
+  const [roomSearch, setRoomSearch] = useState("");
   const [reload, setReload] = useState(0);
   const [selected, setSelected] = useState("");
   const [title, setTitle] = useState("");
@@ -156,12 +158,22 @@ export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomI
   useEffect(() => {
     const abort = new AbortController();
     setError("");
+    setAllRooms(null);
     conference.list(squad, abort.signal).then(({ rooms }) => {
       setRooms(rooms);
       setSelected(rooms.find(room => room.id === roomId)?.id ?? rooms[0]?.id ?? "");
     }).catch(error => { if (!abort.signal.aborted) setError(errorText(error)); });
     return () => abort.abort();
   }, [squad, roomId, reload]);
+
+  useEffect(() => {
+    if (skinOn || !roomSearch.trim() || allRooms !== null) return;
+    const abort = new AbortController();
+    conference.list(squad, abort.signal, true)
+      .then(({ rooms }) => setAllRooms(rooms))
+      .catch(() => { /* active rooms remain searchable */ });
+    return () => abort.abort();
+  }, [skinOn, roomSearch, allRooms, squad]);
 
   async function create() {
     setCreating(true);
@@ -177,11 +189,19 @@ export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomI
   }
 
   function update(room: Room) {
+    setAllRooms(null);
     if (room.archived) {
       const remaining = rooms?.filter(item => item.id !== room.id) ?? [];
       setRooms(remaining);
       setSelected(current => current === room.id ? remaining[0]?.id ?? "" : current);
-    } else setRooms(old => old?.map(item => item.id === room.id ? { ...item, title: room.title } : item) ?? null);
+    } else {
+      setRooms(old => {
+        if (!old) return [room];
+        return old.some(item => item.id === room.id)
+          ? old.map(item => item.id === room.id ? { ...item, title: room.title, slate: room.slate, archived: false } : item)
+          : [...old, room];
+      });
+    }
   }
 
   function opened(room: Room, problem = "") {
@@ -236,12 +256,19 @@ export function SquadRooms({ squad, roomId, standalone }: { squad: string; roomI
     );
   }
 
+  const classicListSource: RoomRow[] = roomSearch.trim() ? (allRooms ?? rooms ?? []) : (rooms ?? []);
+  const classicVisibleRooms = filterRooms(classicListSource, roomSearch);
+
   return (
     <>
       <nav className="conf-rooms" aria-label="Squad rooms">
-        <label>Room <select value={selected} disabled={!rooms?.length} onChange={e => setSelected(e.target.value)}>
-          {!rooms?.length && <option value="">{rooms ? "No rooms" : "Loading rooms…"}</option>}
-          {rooms?.map(room => <option key={room.id} value={room.id}>{room.title}</option>)}
+        <input type="search" className="conf-room-search" data-testid="conf-room-search" aria-label="Search rooms"
+          placeholder="Search rooms (incl. archived)…" value={roomSearch} onChange={e => setRoomSearch(e.target.value)} />
+        <label>Room <select value={selected} disabled={!classicVisibleRooms.length} onChange={e => setSelected(e.target.value)}>
+          {!classicVisibleRooms.length && <option value="">{rooms ? (roomSearch.trim() ? "No rooms match" : "No rooms") : "Loading rooms…"}</option>}
+          {classicVisibleRooms.map(room => (
+            <option key={room.id} value={room.id}>{room.title}{room.archived ? " (archived)" : ""}</option>
+          ))}
         </select></label>
         <form onSubmit={e => { e.preventDefault(); void create(); }}>
           <input aria-label="New room name" placeholder="New room name" value={title} maxLength={200} onChange={e => setTitle(e.target.value)} />
@@ -813,6 +840,18 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [createdCards, setCreatedCards] = useState<{ cards: CreatedInboxCard[]; replayed: boolean; fallback: boolean } | null>(null);
   const [cardsError, setCardsError] = useState("");
   const [retryingFinalizer, setRetryingFinalizer] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [roomSearch, setRoomSearch] = useState("");
+  const [allMenuRooms, setAllMenuRooms] = useState<RoomSummary[] | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen || !skinOn) return;
+    const abort = new AbortController();
+    conference.list(squad, abort.signal, true)
+      .then(({ rooms }) => setAllMenuRooms(rooms))
+      .catch(() => { /* active rooms remain searchable */ });
+    return () => abort.abort();
+  }, [menuOpen, skinOn, squad, room?.archived, room?.title]);
 
   // idea-2923 round 4 M1: re-fetch while a seat's availability check is pending, so it turns into a verdict on its own.
   useEffect(() => watchSeats(signal => conference.seats(signal), {
@@ -1381,7 +1420,10 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     const slateSummary = slateSummaryLines(slateText);
     const finalizerSeat = latest?.replies.find(r => r.seatIndex === finalizer)?.seat;
     const finalizerName = finalizerSeat ? modelName(finalizerSeat) : "the last model";
-    const closeRoomMenu = () => { if (roomMenuRef.current) roomMenuRef.current.open = false; };
+    const closeRoomMenu = () => { if (roomMenuRef.current) roomMenuRef.current.open = false; setMenuOpen(false); };
+    const menuSearchTrimmed = roomSearch.trim();
+    const menuSearchPool: RoomRow[] = menuSearchTrimmed ? (allMenuRooms ?? mockNav.rooms ?? []) : (mockNav.rooms ?? []);
+    const menuMatchedRooms = menuSearchTrimmed ? filterRooms(menuSearchPool, menuSearchTrimmed) : menuSearchPool;
     const latestTotals = room.rounds.length > 0 ? summarizeUsage(room.rounds) : null;
     const roomCostText = latestTotals && latestTotals.priced > 0
       ? latestTotals.cost.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 })
@@ -1391,28 +1433,41 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       <>
         {mockNav.standalone && <StandaloneBar standalone={mockNav.standalone} squad={squad} />}
         <details ref={roomMenuRef} className="conf-mock-menu"
-          onToggle={e => { if (e.target === e.currentTarget) e.currentTarget.toggleAttribute("data-owns-escape", e.currentTarget.open); }}>
+          onToggle={e => {
+            if (e.target === e.currentTarget) {
+              e.currentTarget.toggleAttribute("data-owns-escape", e.currentTarget.open);
+              setMenuOpen(e.currentTarget.open);
+            }
+          }}>
           {/* Set before the async toggle event, so an Esc right after opening closes the menu and not the page. */}
           <summary className="mock-t" data-testid="conf-room-menu-btn"
             onClick={() => roomMenuRef.current?.toggleAttribute("data-owns-escape", !roomMenuRef.current.open)}>Room ▾</summary>
           <div className="mock-win conf-mock-menu-pop" role="group" aria-label="Room actions">
-            {mockNav.rooms && mockNav.rooms.length > 1 && (
+            <input type="search" className="conf-room-search" data-testid="conf-room-search"
+              aria-label="Search rooms" placeholder="Search rooms (incl. archived)…"
+              value={roomSearch} onChange={e => setRoomSearch(e.target.value)} />
+            {(menuSearchTrimmed || menuMatchedRooms.length > 1) && (
               <div className="conf-mock-menu-rooms">
-                {mockNav.rooms.map(item => (
-                  <button key={item.id} type="button" className="mock-t" aria-pressed={item.id === mockNav.selected}
-                    onClick={() => { closeRoomMenu(); mockNav.onSelect(item.id); }}>
-                    {item.title}
+                {menuMatchedRooms.length > 0 ? menuMatchedRooms.map(item => (
+                  <button key={item.id} type="button" className="mock-t conf-mock-menu-room-btn" aria-pressed={item.id === mockNav.selected}
+                    onClick={() => { closeRoomMenu(); setRoomSearch(""); mockNav.onSelect(item.id); }}>
+                    <span className="conf-mock-menu-room-title">{item.title}</span>
+                    {item.archived && <span className="conf-room-archived-tag">Archived</span>}
                   </button>
-                ))}
+                )) : <p className="conf-room-search-empty">No rooms match.</p>}
               </div>
             )}
             <button type="button" className="mock-t" onClick={() => { closeRoomMenu(); mockNav.onToggleNewRoom(true); }}>New conference…</button>
             <button type="button" className="mock-t" disabled={locked} onClick={() => { closeRoomMenu(); setRename(room.title); }}>Rename</button>
-            <button type="button" className="mock-t" disabled={locked} onClick={() => {
-              closeRoomMenu();
-              askedFrom.current = roomMenuRef.current?.querySelector("summary") ?? null;
-              setAsking("archive");
-            }}>Archive</button>
+            {room.archived ? (
+              <button type="button" className="mock-t" disabled={locked} onClick={() => { closeRoomMenu(); void edit({ archived: false }); }}>Bring back</button>
+            ) : (
+              <button type="button" className="mock-t" disabled={locked} onClick={() => {
+                closeRoomMenu();
+                askedFrom.current = roomMenuRef.current?.querySelector("summary") ?? null;
+                setAsking("archive");
+              }}>Archive</button>
+            )}
             <button type="button" className="mock-t" disabled={!room.rounds.length} onClick={() => { closeRoomMenu(); void copyTranscript(); }}>Copy the whole conference</button>
             <button type="button" className="mock-t" disabled={!room.rounds.length} onClick={() => { closeRoomMenu(); downloadTranscript(); }}>Download as Markdown</button>
             <button type="button" className="mock-t" data-testid="conf-graduate-btn" disabled={!canGraduate}
@@ -1705,7 +1760,11 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             <button disabled={locked || !rename.trim()}>Save name</button>
             <button type="button" onClick={() => setRename(null)}>Cancel</button>
           </form>}
-        <button disabled={locked} onClick={event => { askedFrom.current = event.currentTarget; setAsking("archive"); }}>Archive room</button>
+        {room.archived ? (
+          <button disabled={locked} onClick={() => void edit({ archived: false })}>Restore room</button>
+        ) : (
+          <button disabled={locked} onClick={event => { askedFrom.current = event.currentTarget; setAsking("archive"); }}>Archive room</button>
+        )}
         {showRetryFinalizer && (
           <button type="button" data-testid="conf-retry-finalizer-btn" disabled={locked} onClick={() => void retryFinalizer()}>Try the last seat again</button>
         )}

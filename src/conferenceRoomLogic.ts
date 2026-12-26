@@ -196,5 +196,15 @@ export function canRetryFinalizer(room: Pick<Room, "lineup" | "finalizer" | "sla
   return Boolean(room.slateFlagged || !room.slate.trim() || !reply || reply.status !== "ok");
 }
 
+/** Filter rooms by case-insensitive whitespace-separated terms across title and Slate text. */
+export function filterRooms<T extends { title: string; slate?: string }>(rooms: readonly T[], query: string): T[] {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return [...rooms];
+  return rooms.filter(room => {
+    const haystack = `${room.title}\n${room.slate ?? ""}`.toLowerCase();
+    return terms.every(term => haystack.includes(term));
+  });
+}
+
 export const transcriptFileName = (title: string) =>
   `${title.toLowerCase().normalize("NFKD").replace(/\p{M}+/gu, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "conference"}.md`;

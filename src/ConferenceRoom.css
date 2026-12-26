@@ -1440,3 +1440,55 @@ html[data-skin="final-mock"] .conf-cards-list code {
   font-size: 12px;
   opacity: 0.85;
 }
+
+.conf-room-search {
+  width: 100%;
+  min-width: 0;
+  max-width: 260px;
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 13px;
+  border: 1px solid var(--border, #3a3f4b);
+  border-radius: 4px;
+  background: var(--surface, rgba(255, 255, 255, 0.04));
+  color: inherit;
+  box-sizing: border-box;
+}
+html[data-skin="final-mock"] .conf-mock-menu-pop .conf-room-search {
+  max-width: none;
+  margin-bottom: 4px;
+  background: var(--mock-well, rgba(0, 0, 0, 0.18));
+  border-color: var(--mock-edge, rgba(255, 255, 255, 0.14));
+  color: var(--mock-body);
+}
+html[data-skin="final-mock"] .conf-archived .conf-room-search {
+  margin-top: 6px;
+  background: var(--mock-well, rgba(0, 0, 0, 0.18));
+  border-color: var(--mock-edge, rgba(255, 255, 255, 0.14));
+  color: var(--mock-body);
+}
+.conf-room-search-empty {
+  margin: 4px 8px;
+  font-size: 12px;
+  color: var(--muted, #9aa4b2);
+}
+html[data-skin="final-mock"] .conf-mock-menu-room-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.conf-mock-menu-room-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conf-room-archived-tag {
+  flex: none;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid currentColor;
+  opacity: 0.75;
+}

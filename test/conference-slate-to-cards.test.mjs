@@ -8,7 +8,7 @@ import test from "node:test";
 import { createConferenceRoom, handleConference, parseSlateItems, slateToInboxRequestId } from "../server/conference-room.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
 import { readInboxCards } from "../server/inbox.mjs";
-import { canRetryFinalizer } from "../src/conferenceRoomLogic.ts";
+import { canRetryFinalizer, filterRooms } from "../src/conferenceRoomLogic.ts";
 
 const tmpRoot = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp");
 
@@ -299,4 +299,18 @@ test("retry-finalizer is refused (409) while a round is running and works after 
   } finally {
     rmSync(baseHome, { recursive: true, force: true });
   }
+});
+
+test("filterRooms searches active and archived rooms across title and Slate text", () => {
+  const rooms = [
+    { id: "r1", title: "Header Polish", slate: "- Compact timer badge", archived: false },
+    { id: "r2", title: "Audio Cue Timing", slate: "- Keep chime soft on retry", archived: true },
+    { id: "r3", title: "Save Slot Layout", slate: "- Show three slots side by side", archived: true },
+  ];
+
+  assert.equal(filterRooms(rooms, "").length, 3);
+  assert.deepEqual(filterRooms(rooms, "audio").map(r => r.id), ["r2"]);
+  assert.deepEqual(filterRooms(rooms, "chime retry").map(r => r.id), ["r2"]);
+  assert.deepEqual(filterRooms(rooms, "TIMER").map(r => r.id), ["r1"]);
+  assert.deepEqual(filterRooms(rooms, "nonexistent").map(r => r.id), []);
 });
