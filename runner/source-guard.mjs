@@ -104,6 +104,26 @@ function applyRefusal(root, dir, args, files) {
   return null;
 }
 
+function gitOutputTargets(g) {
+  const targets = [];
+  for (let i = 0; i < g.args.length; i++) {
+    const arg = g.args[i];
+    if (arg === '--') break;
+    if (arg === '--output') { targets.push(g.args[++i]); continue; }
+    if (arg.startsWith('--output=')) { targets.push(arg.slice('--output='.length)); continue; }
+    if (g.sub === 'format-patch' || g.sub === 'archive') {
+      if (arg === '-o' || arg === '--output-directory') { targets.push(g.args[++i]); continue; }
+      if (arg.startsWith('--output-directory=')) { targets.push(arg.slice('--output-directory='.length)); continue; }
+      if (arg.startsWith('-o') && arg.length > 2) { targets.push(arg.slice(2)); continue; }
+    }
+    if (g.sub === 'config') {
+      if (arg === '-f' || arg === '--file') { targets.push(g.args[++i]); continue; }
+      if (arg.startsWith('--file=')) { targets.push(arg.slice('--file='.length)); continue; }
+    }
+  }
+  return targets;
+}
+
 function gitRefusal(args, cwd, env, fromPath = false) {
   const { g, label, unsafeAlias } = classifyGit(args.map(text => ({ text })), cwd,
     { workTree: env.GIT_WORK_TREE, gitDir: env.GIT_DIR },
@@ -111,6 +131,13 @@ function gitRefusal(args, cwd, env, fromPath = false) {
   if (fromPath) {
     const v = mainCommitViolation(label, g);
     if (v) return v.root && isScratchRepo(v.root, env) ? null : gitGuardRefusalText(v);
+  }
+  // idea-2997: explicit output files/dirs (--output, format-patch -o/--output-directory, archive -o, config -f)
+  // can point into main's source dirs even from a linked worktree or on a read-only subcommand.
+  const outTargets = gitOutputTargets(g);
+  if (outTargets.length) {
+    const outWhy = checkSource(typeof g.dir === 'string' ? g.dir : cwd, outTargets);
+    if (outWhy) return outWhy;
   }
   // A lead can merge in a clean main checkout they own. Check the rest of
   // the shell command (including redirects) independently of this exemption.
@@ -201,9 +228,39 @@ export function readOnlyProtectedPaths(env = process.env, { execPath = process.e
     .flatMap(p => [path.resolve(p), physical(path.resolve(p))]);
 }
 
+export function workerKillRefusalText(what) {
+  return `vs rule-gate: refused \`${what}\` (pattern/name process kill can terminate other agents' processes). Stop only processes you started, by pid (\`kill <pid>\`).`;
+}
+
+function containsProcessLookup(script, env, powershell, depth = 0) {
+  if (depth > 4 || typeof script !== 'string' || !script.trim()) return null;
+  const { tokens } = tokenize(script, { env, powershell });
+  let words = [];
+  for (const token of [...tokens, { type: 'op' }]) {
+    if (token.type === 'word') {
+      for (const sub of token.subs) {
+        const hit = containsProcessLookup(sub, env, powershell, depth + 1);
+        if (hit) return hit;
+      }
+      words.push(token);
+      continue;
+    }
+    const { ws } = unwrapCommand(words, process.cwd(), { env, powershell });
+    words = [];
+    const cmd = path.basename(ws[0]?.text ?? '').toLowerCase().replace(/\.exe$/, '');
+    if (cmd === 'pgrep' || cmd === 'pidof') return cmd;
+    if (cmd === 'eval' || SHELLS.includes(cmd)) {
+      const inner = cmd === 'eval' ? ws.slice(ws[1]?.text === '--' ? 2 : 1).map(w => w.text).join(' ') : shellScript(ws)?.text;
+      const hit = inner && containsProcessLookup(inner, env, powershell, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
 function recordChecker(env) {
   let protectedPaths;
-  return (cwd, targets) => {
+  const fn = (cwd, targets) => {
     for (const target of targets) {
       if (typeof target !== 'string' || !target) continue;
       if (!protectedPaths) {
@@ -218,6 +275,8 @@ function recordChecker(env) {
     }
     return null;
   };
+  fn.worker = true;
+  return fn;
 }
 
 export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = process.env, check = checkSource, words } = {}) {
@@ -234,13 +293,7 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
       }
       // R17 guards checkouts. Explicit file targets can point outside one.
       const { g } = classifyGit(args.map(text => ({ text })), cwd, {});
-      const targets = [];
-      for (const [i, arg] of g.args.entries()) {
-        if (arg === '--') break;
-        if (arg === '--output' || (g.sub === 'config' && ['-f', '--file'].includes(arg))) targets.push(g.args[i + 1]);
-        if (arg.startsWith('--output=') || (g.sub === 'config' && arg.startsWith('--file='))) targets.push(arg.slice(arg.indexOf('=') + 1));
-      }
-      return check(typeof g.dir === 'string' ? g.dir : cwd, targets);
+      return check(typeof g.dir === 'string' ? g.dir : cwd, gitOutputTargets(g));
     }
     case 'cp': case 'install': case 'ln': case 'mv': case 'copy-item': case 'copy': {
       // 1219C-G grok r4 H1: a hard link shares the inode, so a later write through it edits its source. A policy with
@@ -307,6 +360,11 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
       if (!args.some(a => /^-[a-zA-Z]*i|^--in-place/.test(a))) return null;
       break;
     case 'dd': return check(cwd, args.filter(a => a.startsWith('of=')).map(a => a.slice(3)));
+    case 'pkill': case 'killall': {
+      if (!check.worker) return null;
+      if (args.length === 1 && ['--help', '-h', '--version', '-V'].includes(args[0])) return null;
+      return workerKillRefusalText(cmd);
+    }
     case 'touch': case 'tee': case 'rm': case 'mkdir': case 'rmdir':
     case 'truncate': case 'unlink': case 'vim': case 'vi': case 'nano':
     case 'link': case 'chmod': case 'chown': case 'chgrp': case 'shred':
@@ -703,6 +761,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
   let words = [];
   let redirect = false;
   let bare = null; // r11: a bare NAME=value refusal, returned when nothing more specific is found
+  let prevPipeLookup = null; // idea-3011: tracks `pgrep`/`pidof` feeding a downstream `xargs kill` in a pipeline
   for (const token of [...tokens, { type: 'op' }]) {
     if (check.dynamic && !['word', 'output', 'op'].includes(token.type)) return 'vs review read-only: refused a shell form this check cannot parse.';
     // idea-2900: a read-only Review skips `2>&1` / `>&-` (a descriptor, not a file); other policies judge it as before.
@@ -780,12 +839,23 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, argv, { cwd: at, env, check, words: ws.slice(1) });
       if (why) return why;
     }
+    // idea-3011: refuse `kill $(pgrep/pidof ...)` and `pgrep/pidof ... | xargs kill` for workers.
+    if (check.worker && cmd === 'kill') {
+      if (prevPipeLookup && appended) return workerKillRefusalText(`${prevPipeLookup} | xargs kill`);
+      for (const w of ws.slice(1)) {
+        for (const sub of w.subs ?? []) {
+          const hit = containsProcessLookup(sub, env, powershell);
+          if (hit) return workerKillRefusalText(`kill $(${hit} ...)`);
+        }
+      }
+    }
     // idea-2900: past the write checks (their messages are more specific), a read-only Review runs only REVIEW_COMMANDS.
     if (check.dynamic) {
       const why = reviewAllowRefusal(cmd, args, ws, unwrapped, check, at, env);
       if (why?.startsWith(BARE_ASSIGN)) bare ??= why.slice(BARE_ASSIGN.length);
       else if (why) return why;
     }
+    prevPipeLookup = token.op === '|' ? (prevPipeLookup || (cmd === 'pgrep' || cmd === 'pidof' ? cmd : null)) : null;
     if (token.op === ')') cwd = subshells.pop() ?? cwd;
   }
   return bare;

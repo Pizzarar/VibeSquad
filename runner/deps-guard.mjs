@@ -9,22 +9,31 @@ import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import path from 'node:path';
 import { repoKind } from './git-guard.mjs';
 
-const NPM_MUTATING = new Set([
+const NPM_CI_SUBS = new Set([
   'ci', 'clean-install', 'ic', 'install-clean', 'isntall-clean',
+  'install-ci-test', 'cit', 'clean-install-test',
+]);
+
+const NPM_MUTATING = new Set([
+  ...NPM_CI_SUBS,
   'install', 'i', 'in', 'ins', 'inst', 'insta', 'instal', 'isnt', 'isnta', 'isntal', 'isntall', 'add',
-  'install-ci-test', 'cit', 'clean-install-test', 'install-test', 'it',
-  'uninstall', 'un', 'unlink', 'remove', 'rm', 'r',
-  'update', 'up', 'upgrade', 'udpate',
-  'prune',
-  'dedupe', 'ddp',
+  'install-test', 'it',
+  'uninstall', 'un', 'uni', 'unin', 'unins', 'uninst', 'uninsta', 'uninstal', 'unlink', 'remove', 'rm', 'r',
+  'update', 'up', 'upd', 'upda', 'updat', 'upgrade', 'udpate',
+  'prune', 'pru', 'prun',
+  'dedupe', 'ddp', 'ded', 'dedu', 'dedup',
+  'rebuild', 'rb', 'reb', 'rebu', 'rebui', 'rebuil',
+  'link', 'ln', 'lin',
 ]);
 
 const PNPM_MUTATING = new Set([
   'install', 'i', 'add', 'remove', 'rm', 'uninstall', 'un', 'update', 'up', 'upgrade', 'prune', 'dedupe', 'ci',
+  'rebuild', 'rb', 'link', 'ln', 'unlink',
 ]);
 
 const YARN_MUTATING = new Set([
   'install', 'add', 'remove', 'rm', 'uninstall', 'upgrade', 'up', 'update', 'upgrade-interactive', 'prune', 'dedupe', 'ci',
+  'link', 'unlink',
 ]);
 
 const MUTATING_BY_CMD = Object.freeze({
@@ -75,36 +84,52 @@ const VALUE_FLAGS_BY_CMD = Object.freeze({
 
 const DIR_FLAGS = new Set(['--prefix', '-C', '--dir', '--cwd']);
 
-/** Read npm's global/location flags from env (matching @npmcli/config loadEnv).
+function isNpmEnvTrue(val) {
+  const s = String(val).trim().toLowerCase();
+  return s === 'true' || s === '1';
+}
+
+/** Read npm's global/location/package-lock-only flags from env (matching @npmcli/config loadEnv).
  *  Note: npm_config_prefix sets globalPrefix only, never localPrefix (npm only reads CLI --prefix/-C for localPrefix). */
 function readNpmEnvConfig(env) {
   let global = false;
   let location = null;
-  if (!env || typeof env !== 'object') return { global, location };
+  let packageLockOnly = false;
+  if (!env || typeof env !== 'object') return { global, location, packageLockOnly };
   for (const [k, v] of Object.entries(env)) {
     if (v == null || v === '' || !/^npm_config_/i.test(k)) continue;
     const key = k.slice('npm_config_'.length).replace(/(?!^)_/g, '-').toLowerCase();
     const val = String(v).trim();
-    if (key === 'global') global = val === 'true';
+    if (key === 'global') global = isNpmEnvTrue(val);
     else if (key === 'location') location = val;
+    else if (key === 'package-lock-only') packageLockOnly = isNpmEnvTrue(val);
   }
-  return { global, location };
+  return { global, location, packageLockOnly };
 }
 
-/** Parse npm/pnpm/yarn argv into { sub, dir, global, dryRun, fix, helpOrVersion }. */
+/** Parse npm/pnpm/yarn argv into { sub, dir, global, dryRun, packageLockOnly, fix, helpOrVersion }. */
 export function parseDepsArgv(cmd, args = [], { env } = {}) {
   let sub = null;
   let dir = null;
   let cliGlobal = null;
   let cliLocation = null;
+  let cliPackageLockOnly = null;
   let dryRun = false;
   let fix = false;
   let helpOrVersion = false;
+  let afterDash = false;
   const valueFlags = VALUE_FLAGS_BY_CMD[cmd] ?? NPM_VALUE_FLAGS;
 
   for (let i = 0; i < args.length; i++) {
     const a = String(args[i] ?? '');
-    if (a === '--') break;
+    if (afterDash) {
+      if (sub === null) sub = a;
+      break;
+    }
+    if (a === '--') {
+      afterDash = true;
+      continue;
+    }
 
     if (a === '-h' || a === '--help' || a === '-v' || a === '--version') {
       helpOrVersion = true;
@@ -116,6 +141,14 @@ export function parseDepsArgv(cmd, args = [], { env } = {}) {
     }
     if (a === '--no-global' || a === '--local' || a === '--global=false') {
       cliGlobal = false;
+      continue;
+    }
+    if (a === '--package-lock-only' || a === '--package-lock-only=true') {
+      cliPackageLockOnly = true;
+      continue;
+    }
+    if (a === '--no-package-lock-only' || a === '--package-lock-only=false') {
+      cliPackageLockOnly = false;
       continue;
     }
     if (a.startsWith('--location=')) {
@@ -165,18 +198,20 @@ export function parseDepsArgv(cmd, args = [], { env } = {}) {
   // Bare `yarn` (with no subcommand) runs `yarn install`.
   if (cmd === 'yarn' && sub === null && !helpOrVersion) sub = 'install';
 
-  const envCfg = cmd === 'npm' ? readNpmEnvConfig(env) : { global: false, location: null };
+  const envCfg = cmd === 'npm' ? readNpmEnvConfig(env) : { global: false, location: null, packageLockOnly: false };
   const effectiveGlobal = cliGlobal ?? envCfg.global;
   const effectiveLocation = cliLocation ?? envCfg.location;
   const global = Boolean(effectiveGlobal || effectiveLocation === 'global');
+  const packageLockOnly = Boolean(cliPackageLockOnly ?? envCfg.packageLockOnly);
 
-  return { sub, dir, global, dryRun, fix, helpOrVersion };
+  return { sub, dir, global, dryRun, packageLockOnly, fix, helpOrVersion };
 }
 
 /** True if `cmd` + parsed argv mutates a project's node_modules. */
 function isMutatingDepsCommand(cmd, parsed) {
   if (parsed.helpOrVersion || parsed.global || parsed.dryRun) return false;
   if (!parsed.sub) return false;
+  if (cmd === 'npm' && parsed.packageLockOnly && !NPM_CI_SUBS.has(parsed.sub)) return false;
   if (cmd === 'yarn' && parsed.sub === 'global') return false;
   if (parsed.sub === 'audit') return parsed.fix;
   const set = MUTATING_BY_CMD[cmd];
@@ -234,10 +269,10 @@ function matchesWorkspace(workspaces, relPosix) {
  * Returns { projectDir, nmPath, target } when that root's `node_modules` is a symlink/junction
  * outside a main checkout, else null.
  */
-export function findLinkedNodeModules(startDir, { lstat = lstatSync, readFile = readFileSync, readlink = readlinkSync, kindOf = repoKind } = {}) {
+export function findLinkedNodeModules(startDir, { walkUp = true, lstat = lstatSync, readFile = readFileSync, readlink = readlinkSync, kindOf = repoKind } = {}) {
   let d = path.resolve(startDir);
-  let projectDir = null;
-  for (;;) {
+  let projectDir = walkUp ? null : d;
+  if (walkUp) for (;;) {
     let hasPackageJson = false;
     let hasNodeModules = false;
     try {
@@ -317,7 +352,8 @@ export function depsArgvRefusal(cmd, args = [], { cwd = process.cwd(), env = pro
   if (!isMutatingDepsCommand(cmd, parsed)) return null;
   const baseCwd = path.resolve(cwd);
   const targetDir = parsed.dir ? path.resolve(baseCwd, parsed.dir) : baseCwd;
-  const linked = findLinkedNodeModules(targetDir);
+  // npm --prefix / -C sets localPrefix directly without walking up parent directories (idea-3762 L3).
+  const linked = findLinkedNodeModules(targetDir, { walkUp: !(cmd === 'npm' && parsed.dir) });
   if (!linked) return null;
   return depsRefusalText(cmd, args, linked, baseCwd);
 }
