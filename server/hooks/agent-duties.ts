@@ -3522,8 +3522,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             matchedProfile = { ...matchedProfile, model: m.includes("/") ? `${m.split("/").slice(0, -1).join("/")}/${cur}` : cur };
           }
         }
-        const bareCoordinatorAlias = /^(?:lead|brainstorm)$/i.test(requestedProfileName);
-        const hasCoordinatorOverride = bareCoordinatorAlias && Boolean(routeOverride?.provider || routeOverride?.model);
+        const bareLeadAlias = /^lead$/i.test(requestedProfileName);
+        const bareBrainstormAlias = /^brainstorm$/i.test(requestedProfileName);
+        // idea-3109 r16 H1: only trusted callers (owner or Overlord) may pin a bare Lead alias via route override.
+        const hasCoordinatorOverride = Boolean(routeOverride?.provider || routeOverride?.model) && (
+          bareBrainstormAlias || (bareLeadAlias && await leadPinTrustedNow())
+        );
         const spawnRoles = requestedProfileName && (!profileMatch?.explicit || hasCoordinatorOverride) ? liveRoles(loadStoredProfiles()) : undefined;
         // idea-3109 r13 H2: Lead / One Chat routes like normal stakes on stakes=mechanical. The cheap tier walk
         // (role-route, stakes ladder, failover cheapOnly) would land on gemini-helium / gemini-4-hydrogen-low or Haiku.
@@ -3950,8 +3954,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           ? await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: null }) : null;
         if (spawnRoles) {
           const roles = spawnRoles;
-          const found = roleNameHit(requestedProfileName, roles, { override: routeOverride });
+          const effectiveRoleOverride = bareLeadAlias && !await leadPinTrustedNow() ? null : routeOverride;
+          const found = roleNameHit(requestedProfileName, roles, { override: effectiveRoleOverride });
           if (found) {
+            const leadRolePinAllowed = found.key !== "lead" || await leadPinTrustedNow();
             const args = {
               lane: routeLane,
               writerFamilies: reviewWriter?.families ?? [],
@@ -3966,12 +3972,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               usageList,
               slots, modality: config.modality ?? reqLabels.modality,
               roles,
-              explicitModel: rawCallerModel,
+              explicitModel: leadRolePinAllowed ? rawCallerModel : "",
               authorizedReviewPins,
-              callerModel: rawCallerModel && !unavailableCallerModel && !isForeignModel(callerSelection.provider, rawCallerModel)
+              callerModel: leadRolePinAllowed && rawCallerModel && !unavailableCallerModel && !isForeignModel(callerSelection.provider, rawCallerModel)
                 ? { provider: callerSelection.provider, model: rawCallerModel, effort: callerEffortRaw }
                 : undefined,
-              override: routeOverride ?? (unavailableCallerModel ? { provider: callerSelection.provider, model: rawCallerModel } : null),
+              override: leadRolePinAllowed
+                ? (routeOverride ?? (unavailableCallerModel ? { provider: callerSelection.provider, model: rawCallerModel } : null))
+                : null,
               disallowOverrideHop: isContextResume,
               // R1: an R0 implementer arm pick (spawn_worker stamps vs.arm) routes the role onto that arm's provider first.
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),
@@ -4119,10 +4127,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // when it equals the saved model; admit it here (owner / Overlord caller only, as the final guard) so failover
           // judges it by explicit eligibility (manual-only allowed, off refused) instead of dropping it for another family.
           const overridePm = routeOverride?.model ? splitProviderModel(routeOverride.provider || callerPm.provider, routeOverride.model) : null;
-          const overrideOnMatched = matchedProfile.role === "lead" && !reviewSpawn && overridePm?.model &&
-            (!overridePm.provider || overridePm.provider === matchedPm.provider) && await leadPinTrustedNow()
+          const trustedLeadPin = matchedProfile.role === "lead" && !reviewSpawn && await leadPinTrustedNow();
+          const overrideOnMatched = trustedLeadPin && overridePm?.model &&
+            (!overridePm.provider || overridePm.provider === matchedPm.provider)
             ? migrateProviderModelId(matchedPm.provider, overridePm.model) : "";
-          const leadPinModel = ownerCallerModel || overrideOnMatched;
+          const leadPinModel = trustedLeadPin ? (ownerCallerModel || overrideOnMatched) : "";
           const callerModelOnMatched = matchedProfile.role === "lead" && leadPinModel && (callerPm.provider === matchedPm.provider || overrideOnMatched) &&
             spawnFamily(matchedProfile.provider, leadPinModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
             !isForeignModel(matchedProfile.provider, leadPinModel) ? leadPinModel : "";
@@ -4621,7 +4630,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             (finalFamily === runner && modelFamily === direct) || (finalFamily === direct && modelFamily === id));
           // idea-3109 r16 M1: the ladder keeps only an owner pin (r15 H2 echo rule): an echo of the saved profile's model (an
           // effort-edited, unmigrated Astra Lead - Codex) resolves like omission. rawModel still names the caller's family.
-          const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute ? "" : ownerCallerModel;
+          const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute || (leadGuardOn && !leadPinTrusted) ? "" : ownerCallerModel;
           const callerEffort = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
           // Role routes: the tier ladder applies at every stakes value (normal = the role's default tier), so an explicit
           // caller model/effort beats it at normal too (Decided "explicit beats everything", resolveRoute). A caller value
@@ -5441,7 +5450,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Check the canonical launch target again after every override and
         // stakes rewrite. Profile-derived fields and failover hops are automatic.
         const routingMode = effectiveModelMode(admission.provider, finalModel);
-        const directPick = !wasExplicit && Boolean(rawCallerModel || routeOverride || provider.includes("/"));
+        const directPick = !wasExplicit && !(leadGuardOn && !leadPinTrusted) && Boolean(rawCallerModel || routeOverride || provider.includes("/"));
         // idea-3109 r7 M1: the explicit model pin failover judged by explicit eligibility is explicit here too.
         const pinnedModel = !legacyFailedOver && Boolean(explicitModelPin) &&
           migrateProviderModelId(admission.provider, finalModel) === explicitModelPin;

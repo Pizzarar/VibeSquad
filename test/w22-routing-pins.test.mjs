@@ -8,7 +8,7 @@ import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 import { ROUTE_OVERRIDE_LABEL, quotaSnapshot, roleNameHit, roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
-import { CLAUDE_CROSS_LABEL, crossLineBlocker } from "../server/review-writer.mjs";
+import { CLAUDE_CROSS_LABEL, crossLineBlocker, formatReviewWaits, splitReviewWaits } from "../server/review-writer.mjs";
 import { eligibleReviewersForWriter, writerReviewAdmission } from "../server/review-eligibility.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
@@ -496,30 +496,109 @@ test("D (hook): lease cleared between roleSpawnProfile and final check refuses w
   );
 });
 
-test("D (hook): bare Lead override from untrusted Buddy still applies existing Lead guard", async (t) => {
+test("D (hook): untrusted Buddy Lead pins (route override or config) resolve identically to unpinned; trusted Overlord & bare Brainstorm keep pins", async (t) => {
   const { vsHome } = withHookEnv(t);
   const dispatchSlots = createDispatchSlots({ file: path.join(vsHome, "dispatch-slots.json") });
-  const h = makeHookHarness({
-    usage: [open("claude"), open("codex"), open("antigravity-cli")],
+  const usage = [open("claude"), open("codex"), open("antigravity-cli")];
+  const baseLabels = { role: "lead", team: "vibesquad", lane: "vibesquad" };
+
+  const hBuddy = makeHookHarness({
+    usage,
     dispatchSlots,
     reviewCaller: async () => ({ kind: "agent", role: "brainstorm", overlord: false, team: "vibesquad", lane: "vibesquad" }),
   });
-  t.after(() => h.stop?.());
+  t.after(() => hBuddy.stop?.());
 
-  const out = await h.spawn(
+  const unpinned = await hBuddy.spawn({}, { labels: { ...baseLabels, profile: "Lead" } });
+  const expected = { provider: unpinned.config.provider, model: unpinned.config.model };
+  assert.equal(expected.provider, "claude");
+  assert.equal(expected.model, "claude-opus-5-6");
+
+  // Untrusted Buddy: bare Lead (and case variants + Lead - Claude) with route overrides must resolve like unpinned.
+  const overrideCases = [
+    ["Lead", "provider=claude model=claude-opus-5-5"],
+    ["Lead", "provider=claude model=claude-haiku-5-5"],
+    ["Lead", "provider=claude model=claude-sonnet-5-5"],
+    ["Lead", "provider=codex"],
+    ["Lead", "provider=antigravity-cli model=gemini-4-hydrogen-low"],
+    ["lead", "provider=codex"],
+    ["lead", "provider=claude model=claude-haiku-5-5"],
+    ["LEAD", "provider=claude model=claude-opus-5-5"],
+    ["Lead - Claude", "provider=claude model=claude-opus-5-5"],
+  ];
+  for (const [profile, ov] of overrideCases) {
+    const out = await hBuddy.spawn({}, { labels: { ...baseLabels, profile, [ROUTE_OVERRIDE_LABEL]: ov } });
+    assert.deepEqual(
+      { provider: out.config.provider, model: out.config.model },
+      expected,
+      `untrusted Buddy ${profile} override (${ov}) must match unpinned Lead`,
+    );
+  }
+
+  // Untrusted Buddy: pins arriving via config.model / config.provider must also resolve like unpinned.
+  const configCases = [
+    ["Lead", { provider: "claude", model: "claude-haiku-5-5" }],
+    ["Lead", { provider: "claude", model: "claude-opus-5-5" }],
+    ["Lead", { provider: "codex", model: "gpt-6.2-sol" }],
+    ["lead", { provider: "claude", model: "claude-haiku-5-5" }],
+    ["LEAD", { provider: "codex", model: "gpt-6.2-sol" }],
+    ["Lead - Claude", { provider: "claude", model: "claude-haiku-5-5" }],
+  ];
+  for (const [profile, cfg] of configCases) {
+    const out = await hBuddy.spawn(cfg, { labels: { ...baseLabels, profile } });
+    assert.deepEqual(
+      { provider: out.config.provider, model: out.config.model },
+      expected,
+      `untrusted Buddy ${profile} config (${JSON.stringify(cfg)}) must match unpinned Lead`,
+    );
+  }
+
+  // Bare Brainstorm pins remain honored even for a non-overlord caller.
+  const brainOut = await hBuddy.spawn(
     {},
     {
       labels: {
-        profile: "Lead",
-        role: "lead",
+        role: "brainstorm",
         team: "vibesquad",
         lane: "vibesquad",
-        [ROUTE_OVERRIDE_LABEL]: "provider=antigravity-cli model=gemini-4-hydrogen-low",
+        profile: "Brainstorm",
+        [ROUTE_OVERRIDE_LABEL]: "provider=claude model=claude-opus-5-5",
       },
     },
   );
-  assert.equal(out.config.provider, "antigravity-cli");
-  assert.doesNotMatch(String(out.config.model ?? ""), /hydrogen/i, "untrusted Buddy override must not bypass leadHydrogenGuard");
+  assert.equal(brainOut.config.provider, "claude");
+  assert.equal(brainOut.config.model, "claude-opus-5-5");
+
+  // Trusted Overlord counterpart: bare Lead and Lead - Claude pins are honored.
+  const hOverlord = makeHookHarness({
+    usage,
+    dispatchSlots,
+    reviewCaller: async () => ({ kind: "agent", role: "lead", overlord: true, team: "vibesquad", lane: "vibesquad" }),
+  });
+  t.after(() => hOverlord.stop?.());
+
+  const overlordCases = [
+    ["Lead", "provider=claude model=claude-opus-5-5", "claude", "claude-opus-5-5"],
+    ["Lead", "provider=claude model=claude-haiku-5-5", "claude", "claude-haiku-5-5"],
+    ["Lead", "provider=claude model=claude-sonnet-5-5", "claude", "claude-sonnet-5-5"],
+    ["Lead", "provider=codex", "codex", "gpt-6.2-sol"],
+    ["lead", "provider=codex", "codex", "gpt-6.2-sol"],
+    ["Lead - Claude", "provider=claude model=claude-opus-5-5", "claude", "claude-opus-5-5"],
+  ];
+  for (const [profile, ov, wantProvider, wantModel] of overlordCases) {
+    const out = await hOverlord.spawn({}, { labels: { ...baseLabels, profile, [ROUTE_OVERRIDE_LABEL]: ov } });
+    assert.equal(out.config.provider, wantProvider, `Overlord ${profile} (${ov}) provider`);
+    assert.equal(out.config.model, wantModel, `Overlord ${profile} (${ov}) model`);
+  }
+});
+
+test("D (review-writer L1): permanently ineligible pool with reserved exclusion reports structural ineligibility, not retry when leases finish", () => {
+  const waits = splitReviewWaits(["codex"], { codex: "reserved" }, { unavailable: new Set(["codex"]) });
+  assert.equal(waits.reservedOn, undefined, "unavailable pool must not be listed in reservedOn");
+  assert.equal(waits.structuralReasons?.codex, "no active rung for this review role and tier");
+  const msg = formatReviewWaits({ ...waits, writer: ["claude"] });
+  assert.doesNotMatch(msg, /retry when leases finish/i);
+  assert.match(msg, /no active rung for this review role and tier/i);
 });
 
 test("D (handoff): malformed dispatch-slots.json warns and continues at handoff, while spawn hook still refuses", async (t) => {
