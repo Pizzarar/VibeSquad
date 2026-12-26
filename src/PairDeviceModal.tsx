@@ -1680,12 +1680,12 @@ export function PairDeviceModal({
         <details className="preview pair-browser-details pair-desktop-details" data-testid="desktop-pair-hero">
           <summary className="pair-browser-summary pair-desktop-summary" data-testid="desktop-pair-toggle">
             <span>Windows Desktop App</span>
-            <span className="badge">
-              {lanCertBlocked
-                ? hasAnyNetwork
-                  ? "Meshnet only right now"
-                  : "Unavailable right now"
-                : "Found automatically on your network"}
+            <span className="badge" data-testid="desktop-pair-badge">
+              {lanCertBlocked && hasAnyNetwork
+                ? "Meshnet only right now"
+                : !hasAnyNetwork
+                  ? "Unavailable right now"
+                  : "Found automatically on your network"}
             </span>
           </summary>
           <div className="pair-browser-body" data-testid="desktop-pair-body">
@@ -1694,7 +1694,9 @@ export function PairDeviceModal({
                 ? hasAnyNetwork
                   ? "Install the app, open it, and enter this 6-digit code over Meshnet (Home Wi-Fi is unavailable right now)."
                   : "Home Wi-Fi is unavailable right now, and no Meshnet address is set up."
-                : "Install the app, open it, and enter this 6-digit code — auto-discovers Home Wi-Fi first, then falls back to Meshnet."}
+                : !hasAnyNetwork
+                  ? "No covered Home Wi-Fi or Meshnet address is available right now."
+                  : "Install the app, open it, and enter this 6-digit code — auto-discovers Home Wi-Fi first, then falls back to Meshnet."}
             </div>
             <div className="na-grid" style={{ alignItems: "stretch" }}>
               <div className="pair-desktop-card">
@@ -1705,7 +1707,9 @@ export function PairDeviceModal({
                       ? hasAnyNetwork
                         ? "Single installer file with the security certificate built in (Meshnet; Home Wi-Fi is unavailable right now), tray icon, and notifications."
                         : "Single installer file with the security certificate built in, tray icon, and notifications. Download links are unavailable until a covered network address is active."
-                      : "Single installer file with the security certificate built in (Home Wi-Fi + Meshnet), tray icon, and notifications."}
+                      : !hasAnyNetwork
+                        ? "Single installer file with the security certificate built in, tray icon, and notifications. Download links are unavailable until a covered network address is active."
+                        : "Single installer file with the security certificate built in (Home Wi-Fi + Meshnet), tray icon, and notifications."}
                   </div>
                 </div>
                 {setupUrl ? (
@@ -1783,6 +1787,8 @@ export function PairDeviceModal({
                         ) : (
                           <>No usable server address right now (Home Wi-Fi is unavailable, and no Meshnet address is set up).</>
                         )
+                      ) : !hasAnyNetwork ? (
+                        <>No usable server address right now (no covered Home Wi-Fi or Meshnet address is active).</>
                       ) : (
                         <>Server address in app: <code>{lanIp}:{port}</code> (Home Wi-Fi) or <code>{host}:{port}</code> (Meshnet)</>
                       )}
@@ -1793,11 +1799,11 @@ export function PairDeviceModal({
                     <span className="muted small">
                       {busy
                         ? "Generating 6-digit pairing code…"
-                        : lanCertBlocked && !hasAnyNetwork
+                        : !hasAnyNetwork
                           ? "Pairing isn't available right now without a covered network address."
                           : "Pairing code expired."}
                     </span>
-                    <button type="button" className="btn ok small" data-testid="pair-generate" disabled={busy || testerBlocked || (lanCertBlocked && !hasAnyNetwork)} onClick={mintCurrent}>
+                    <button type="button" className="btn ok small" data-testid="pair-generate" disabled={busy || testerBlocked || !hasAnyNetwork} onClick={mintCurrent}>
                       ↻ New Code
                     </button>
                   </div>
@@ -1857,7 +1863,9 @@ export function PairDeviceModal({
                   ? hasAnyNetwork
                     ? "Use the Meshnet address above in the Desktop App's Server Address field along with the 6-digit code."
                     : "Phone and Desktop pairing aren't available right now without a covered network address."
-                  : "Type either address into the Desktop App's Server Address field along with the 6-digit code above."}
+                  : !hasAnyNetwork
+                    ? "Phone and Desktop pairing aren't available right now without a covered network address."
+                    : "Type either address into the Desktop App's Server Address field along with the 6-digit code above."}
               </div>
             </div>
           </div>
