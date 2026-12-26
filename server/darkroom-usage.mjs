@@ -1123,10 +1123,28 @@ function classifyMatchKind(matchFile, lineText, resolvedType) {
   return "path";
 }
 
-function verifyLineForTarget(matchFile, lineText, relPath, base, resPath) {
+function safeDecodePathToken(token) {
+  if (/%2f|%5c/i.test(token)) return null;
+  const segs = token.split("/");
+  const out = [];
+  for (const seg of segs) {
+    try {
+      const dec = decodeURIComponent(seg);
+      if (dec.includes("/") || dec.includes("\\")) return null;
+      out.push(dec);
+    } catch {
+      return null;
+    }
+  }
+  return out.join("/");
+}
+
+function verifyLineForTarget(matchFile, lineText, relPath, base, resPath, { decodeToken = false } = {}) {
   const candidates = extractPathCandidates(lineText, base);
   for (const cand of candidates) {
-    const resolvedType = candidateMatchesTarget(cand, matchFile, relPath, resPath);
+    const token = decodeToken ? safeDecodePathToken(cand) : cand;
+    if (!token) continue;
+    const resolvedType = candidateMatchesTarget(token, matchFile, relPath, resPath);
     if (resolvedType) return classifyMatchKind(matchFile, lineText, resolvedType);
   }
   return null;
@@ -1189,14 +1207,122 @@ function hasValidFolderPrefix(lineText, idx, isResPath) {
   return false;
 }
 
+function findOpeningQuote(lineText, idx) {
+  for (let i = idx - 1; i >= 0; i--) {
+    const ch = lineText[i];
+    if (isQuote(ch)) return { quote: ch, index: i };
+    if (/[\s()[\]{},;=<>]/u.test(ch)) return null;
+  }
+  return null;
+}
+
+/**
+ * True when text after `folder/` on the same line represents a dynamic/partial filename load:
+ * immediately a delimiter/template/wildcard marker, OR up to the closing quote contains `%`/`{`,
+ * OR the closing quote is followed by `+`/`%` (allowing whitespace), OR it is a strict prefix
+ * of `targetBase` (e.g. `"hero_"` for `hero_1.png`). Subfolder literals like `"art/sub/"` only
+ * count when the immediate child segment itself contains `%` or `{`.
+ */
+function isDynamicAfterSlash(lineText, idx, afterSlashIdx, targetBase) {
+  if (isFolderAfterSlash(lineText[afterSlashIdx])) return true;
+
+  const open = findOpeningQuote(lineText, idx);
+  if (!open) return false;
+  const openEscaped = open.index > 0 && lineText[open.index - 1] === "\\";
+
+  let closeIdx = -1;
+  for (let j = afterSlashIdx; j < lineText.length; j++) {
+    const ch = lineText[j];
+    if (ch === "\n" || ch === "\r") break;
+    if (openEscaped) {
+      if (ch === open.quote && lineText[j - 1] === "\\") {
+        closeIdx = j;
+        break;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      j++;
+      continue;
+    }
+    if (ch === open.quote) {
+      closeIdx = j;
+      break;
+    }
+  }
+  if (closeIdx < 0) return false;
+
+  const rest = lineText.slice(afterSlashIdx, closeIdx);
+  if (!rest) return true;
+
+  const slashPos = rest.indexOf("/");
+  if (slashPos >= 0) {
+    const firstSeg = rest.slice(0, slashPos);
+    return firstSeg.includes("%") || firstSeg.includes("{");
+  }
+
+  if (rest.includes("%") || rest.includes("{")) return true;
+  if (/^\s*[+%]/.test(lineText.slice(closeIdx + 1))) return true;
+  if (targetBase && rest.length < targetBase.length && targetBase.startsWith(rest)) return true;
+
+  return false;
+}
+
+function extractRelativePrefix(lineText, idx) {
+  const before = lineText.slice(0, idx);
+  let p = before.length;
+  if (before.endsWith("./") && !before.endsWith("../")) {
+    p -= 2;
+    return isQuote(before[p - 1]) ? "./" : null;
+  }
+  if (before.endsWith("../")) {
+    while (p >= 3 && before.slice(p - 3, p) === "../") p -= 3;
+    return isQuote(before[p - 1]) ? before.slice(p) : null;
+  }
+  return null;
+}
+
+/**
+ * Find the resolved repo-relative ancestor folder when `lineText` references `folder`
+ * via a quote-anchored `./` or `../` relative path resolved against `matchFile`.
+ */
+function findRelativeFolderMatch(lineText, folder, targetBase, matchFile, targetAncestors) {
+  const matchDir = matchFile ? posix.dirname(matchFile) : ".";
+  const dirPrefix = matchDir === "." ? "" : matchDir;
+  let pos = 0;
+  while (pos <= lineText.length - folder.length) {
+    const idx = lineText.indexOf(folder, pos);
+    if (idx < 0) return null;
+    pos = idx + folder.length;
+    const prefix = extractRelativePrefix(lineText, idx);
+    if (!prefix) continue;
+    if (lineText[idx + folder.length] !== "/") continue;
+    if (!isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)) continue;
+    const resolved = posix.normalize(dirPrefix ? posix.join(dirPrefix, `${prefix}${folder}`) : `${prefix}${folder}`);
+    if (matchFile && targetAncestors && !targetAncestors.has(resolved)) continue;
+    return resolved;
+  }
+  return null;
+}
+
 /**
  * True when `lineText` mentions `folder` as a directory (no trailing slash or a trailing slash
- * followed by a delimiter or template/wildcard marker), rather than a concrete sibling file like
- * `docs/art_templates/other.png`.
+ * followed by a delimiter, template/wildcard marker, or dynamic/partial filename), rather than
+ * a concrete sibling file like `docs/art_templates/other.png`.
  * When `quotedPathStart` is true (depth-1 non-res:// folders), require a quote-anchored path start
  * and a trailing `/` so ordinary prose mentions of words like "art" do not trigger maybe/unsure.
+ * When `relativePrefix` is set, require a quote-anchored `./` or `../` prefix that resolves to
+ * an ancestor directory of the target asset relative to `matchFile`.
  */
-function lineMentionsFolder(lineText, folder, isResPath, { quotedPathStart = false } = {}) {
+function lineMentionsFolder(
+  lineText,
+  folder,
+  isResPath,
+  { quotedPathStart = false, targetBase = null, matchFile = null, targetAncestors = null, relativePrefix = null } = {},
+) {
+  if (relativePrefix) {
+    return findRelativeFolderMatch(lineText, folder, targetBase, matchFile, targetAncestors) !== null;
+  }
   let pos = 0;
   while (pos <= lineText.length - folder.length) {
     const idx = lineText.indexOf(folder, pos);
@@ -1205,12 +1331,12 @@ function lineMentionsFolder(lineText, folder, isResPath, { quotedPathStart = fal
     const after = lineText[idx + folder.length];
     if (quotedPathStart) {
       if (!hasValidQuotedPathStart(lineText, idx)) continue;
-      if (after === "/" && isFolderAfterSlash(lineText[idx + folder.length + 1])) return true;
+      if (after === "/" && isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)) return true;
       continue;
     }
     if (!hasValidFolderPrefix(lineText, idx, isResPath)) continue;
     if (isBoundaryAfter(after)) return true;
-    if (after === "/" && isFolderAfterSlash(lineText[idx + folder.length + 1])) return true;
+    if (after === "/" && isDynamicAfterSlash(lineText, idx, idx + folder.length + 1, targetBase)) return true;
   }
   return false;
 }
@@ -1223,7 +1349,8 @@ function lineMentionsFolder(lineText, folder, isResPath, { quotedPathStart = fal
  * "docs/art_templates/boards/customs_depot", "docs/art_templates/boards", and
  * "docs/art_templates"). For depth 1 (for example, "art/", "assets/"), check both
  * `res://<top>/` and quote-anchored `<top>/` (such as `"art/" + name` or `'assets/' + file`)
- * without matching ordinary prose words.
+ * without matching ordinary prose words. Also check `public/` and `static/` stripped folders
+ * (matching direct-reference rules) and `./<subpath>/` or `../<subpath>/` relative folder literals.
  */
 function getSearchableParentFolders(relPath, resRelPath) {
   const seen = new Set();
@@ -1240,27 +1367,65 @@ function getSearchableParentFolders(relPath, resRelPath) {
       out.push({ folder, isResPath, quotedPathStart: false });
     }
   };
-  addAncestors(relPath, false, 2);
-  if (resRelPath && resRelPath !== relPath) {
-    addAncestors(resRelPath, true, 2);
-  }
-  // Depth-1 folder checks: res://<top>/ and quoted path start "<top>/" (no bare word matching).
-  const resDir = posix.dirname(resRelPath || relPath);
-  if (resDir && resDir !== ".") {
-    const top = resDir.split("/").filter(Boolean)[0];
-    if (top) {
+  const addDepthOne = (p, { includeRes = true } = {}) => {
+    const dir = posix.dirname(p);
+    if (!dir || dir === ".") return;
+    const top = dir.split("/").filter(Boolean)[0];
+    if (!top) return;
+    if (includeRes) {
       const resKey = `res:${top}`;
       if (!seen.has(resKey)) {
         seen.add(resKey);
         out.push({ folder: top, isResPath: true, quotedPathStart: false });
       }
-      const quotedKey = `quoted:${top}`;
-      if (!seen.has(quotedKey)) {
-        seen.add(quotedKey);
-        out.push({ folder: top, isResPath: false, quotedPathStart: true });
+    }
+    const quotedKey = `quoted:${top}`;
+    if (!seen.has(quotedKey)) {
+      seen.add(quotedKey);
+      out.push({ folder: top, isResPath: false, quotedPathStart: true });
+    }
+  };
+  addAncestors(relPath, false, 2);
+  if (resRelPath && resRelPath !== relPath) {
+    addAncestors(resRelPath, true, 2);
+  }
+  // Depth-1 folder checks: res://<top>/ and quoted path start "<top>/" (no bare word matching).
+  addDepthOne(resRelPath || relPath, { includeRes: true });
+
+  // Web-root stripped folders (public/, static/) match direct-reference rules.
+  for (const webRoot of ["public/", "static/"]) {
+    if (relPath.startsWith(webRoot)) {
+      const stripped = relPath.slice(webRoot.length);
+      if (stripped.includes("/")) {
+        addAncestors(stripped, false, 2);
+        addDepthOne(stripped, { includeRes: false });
       }
     }
   }
+
+  // Relative subpath folder literals (./<subpath>/ and ../<subpath>/) verified against matchFile's dir.
+  const dir = posix.dirname(relPath);
+  if (dir && dir !== ".") {
+    const parts = dir.split("/").filter(Boolean);
+    if (parts.length >= 2) {
+      const MAX_REL_SUBPATHS = 12;
+      let added = 0;
+      outer: for (let end = parts.length; end >= 2; end--) {
+        for (let start = 1; start < end; start++) {
+          if (added >= MAX_REL_SUBPATHS) break outer;
+          const folder = parts.slice(start, end).join("/");
+          for (const relativePrefix of ["./", "../"]) {
+            const key = `relpfx:${relativePrefix}${folder}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push({ folder, isResPath: false, quotedPathStart: false, relativePrefix });
+          }
+          added++;
+        }
+      }
+    }
+  }
+
   return out;
 }
 
@@ -1508,23 +1673,60 @@ export async function scanDarkroomUsage(cwd, rawPath, {
       markIncomplete("aborted");
     }
 
-    // 4. Parent-folder mention search (depth >= 2, plus depth 1 res:// and quoted path starts) to flag
-    // folder-only / runtime-built loads. Filter while streaming so concrete sibling paths do not consume the match cap.
+    // 3b. URL-encoded basename search (e.g. "my%20hero.png" for "my hero.png")
+    const encodedBase = encodeURIComponent(base);
+    if (encodedBase !== base && !signal?.aborted) {
+      const matches = await runSearch(encodedBase);
+      for (const m of matches) {
+        if (isSkippedMatchFile(m.file, relPath)) continue;
+        const kind = verifyLineForTarget(m.file, m.text, relPath, encodedBase, resPath, { decodeToken: true });
+        if (kind) addMatch(m.file, m.line, kind, m.text, m.binary);
+      }
+    }
+
+    // 4. Parent-folder mention search (depth >= 2, depth 1 res:// and quoted path starts,
+    // public/static stripped folders, and ./ or ../ relative subpaths) to flag folder-only /
+    // runtime-built loads. Filter while streaming so concrete sibling paths do not consume the match cap.
     if (!signal?.aborted) {
+      const targetAncestors = new Set();
+      const targetDir = posix.dirname(relPath);
+      if (targetDir && targetDir !== ".") {
+        const dirParts = targetDir.split("/").filter(Boolean);
+        for (let d = dirParts.length; d >= 1; d--) {
+          targetAncestors.add(dirParts.slice(0, d).join("/"));
+        }
+      }
       const parentFolders = getSearchableParentFolders(relPath, resRelPath);
-      for (const { folder, isResPath, quotedPathStart } of parentFolders) {
+      for (const { folder, isResPath, quotedPathStart, relativePrefix = null } of parentFolders) {
         if (signal?.aborted) {
           markIncomplete("aborted");
           break;
         }
-        const literal = isResPath ? `res://${folder}` : quotedPathStart ? `${folder}/` : folder;
+        const literal = isResPath
+          ? `res://${folder}`
+          : relativePrefix
+            ? `${relativePrefix}${folder}/`
+            : quotedPathStart
+              ? `${folder}/`
+              : folder;
         const matches = await runSearch(literal, {
           filter: (m) =>
             !isSkippedMatchFile(m.file, relPath) &&
-            lineMentionsFolder(m.text, folder, isResPath, { quotedPathStart }),
+            lineMentionsFolder(m.text, folder, isResPath, {
+              quotedPathStart,
+              targetBase: base,
+              matchFile: m.file,
+              targetAncestors,
+              relativePrefix,
+            }),
         });
         for (const m of matches) {
-          addPossible(m.file, m.line, isResPath ? `res://${folder}` : folder, m.text, m.binary);
+          const folderLabel = isResPath
+            ? `res://${folder}`
+            : relativePrefix
+              ? findRelativeFolderMatch(m.text, folder, base, m.file, targetAncestors) ?? folder
+              : folder;
+          addPossible(m.file, m.line, folderLabel, m.text, m.binary);
         }
       }
     } else {

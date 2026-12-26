@@ -1358,3 +1358,161 @@ test("Round 3 audit: unreadable file marks incomplete/unsure in both rg and git-
     assert.ok(res.incompleteReasons.includes("unreadable-file"), `${engineMode.label}: ${JSON.stringify(res.incompleteReasons)}`);
   }
 });
+
+test("Round 4 H1: partially runtime-built filenames read as maybe/unsure without matching unrelated static siblings", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    const cases = [
+      {
+        label: "gdscript printf format",
+        asset: "art/walk_01.png",
+        file: "scripts/anim.gd",
+        code: 'var t = load("res://art/walk_%02d.png" % 1)\n',
+      },
+      {
+        label: "gdscript concat prefix",
+        asset: "art/chars/hero_1.png",
+        file: "scripts/hero.gd",
+        code: 'var t = load("res://art/chars/hero_" + str(i) + ".png")\n',
+      },
+      {
+        label: "template interpolation inside filename",
+        asset: "art/chars/hero_2.png",
+        file: "src/load.ts",
+        code: "const p = `res://art/chars/hero_${i}.png`;\n",
+      },
+      {
+        label: "prefix literal of target filename",
+        asset: "art/walk_01.png",
+        file: "scripts/prefix.gd",
+        code: 'const PREFIX = "res://art/walk_"\n',
+      },
+      {
+        label: "dynamic child segment format",
+        asset: "art/hero/walk.png",
+        file: "scripts/theme.gd",
+        code: 'var t = load("res://art/%s/walk.png" % theme)\n',
+      },
+    ];
+    for (const c of cases) {
+      const cwd = mkdtempSync(join(temp, `r4-h1-hit-${engineMode.label}-`));
+      put(join(cwd, "project.godot"), "[application]\n");
+      put(join(cwd, c.asset));
+      put(join(cwd, c.file), c.code);
+      const res = await scanDarkroomUsage(cwd, c.asset, { rg: engineMode.rg });
+      assert.equal(res.ok, true);
+      assert.equal(res.state, "maybe", `${engineMode.label} [${c.label}]: ${JSON.stringify(res)}`);
+      assert.equal(res.inGame, "unsure", `${engineMode.label} [${c.label}]`);
+      assert.equal(res.unused, false, `${engineMode.label} [${c.label}]`);
+      assert.equal(res.incomplete, false, `${engineMode.label} [${c.label}]`);
+      assert.ok(res.possibleUses.length >= 1, `${engineMode.label} [${c.label}]`);
+    }
+
+    // Negative: unrelated static files in the same folder or subfolder must NOT trigger a folder mention.
+    const cwdNeg = mkdtempSync(join(temp, `r4-h1-neg-${engineMode.label}-`));
+    put(join(cwdNeg, "project.godot"), "[application]\n");
+    put(join(cwdNeg, "art", "walk_01.png"));
+    put(join(cwdNeg, "scripts", "other.gd"), [
+      'var a = load("res://art/other.png")',
+      'var b = "art/different.png"',
+      'var c = "res://art/sub/" + name',
+      'var d = "res://art/other.png"',
+    ].join("\n") + "\n");
+    const rNeg = await scanDarkroomUsage(cwdNeg, "art/walk_01.png", { rg: engineMode.rg });
+    assert.equal(rNeg.ok, true);
+    assert.equal(rNeg.state, "none-found", `${engineMode.label}: ${JSON.stringify(rNeg.possibleUses)}`);
+    assert.equal(rNeg.unused, true, engineMode.label);
+    assert.equal(rNeg.inGame, "no", engineMode.label);
+    assert.deepEqual(rNeg.possibleUses, []);
+  }
+});
+
+test("Round 4 M1: folder checks handle public/, static/, and relative ./ and ../ folder literals", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    // 1. public/assets/sprites/hero.png with "assets/sprites/" + key + ".png"
+    const cwdPub = mkdtempSync(join(temp, `r4-m1-pub-${engineMode.label}-`));
+    put(join(cwdPub, "public", "assets", "sprites", "hero.png"));
+    put(join(cwdPub, "src", "game.ts"), 'this.load.image(key, "assets/sprites/" + key + ".png");\n');
+    const rPub = await scanDarkroomUsage(cwdPub, "public/assets/sprites/hero.png", { rg: engineMode.rg });
+    assert.equal(rPub.ok, true);
+    assert.equal(rPub.state, "maybe", `${engineMode.label} public/: ${JSON.stringify(rPub)}`);
+    assert.equal(rPub.unused, false, engineMode.label);
+    assert.equal(rPub.inGame, "unsure", engineMode.label);
+    assert.equal(rPub.possibleUses[0]?.file, "src/game.ts");
+
+    // 1b. static/assets/sprites/hero.png with "assets/sprites/" + key + ".png"
+    const cwdStatic = mkdtempSync(join(temp, `r4-m1-static-${engineMode.label}-`));
+    put(join(cwdStatic, "static", "assets", "sprites", "hero.png"));
+    put(join(cwdStatic, "src", "game.ts"), 'this.load.image(key, "assets/sprites/" + key + ".png");\n');
+    const rStatic = await scanDarkroomUsage(cwdStatic, "static/assets/sprites/hero.png", { rg: engineMode.rg });
+    assert.equal(rStatic.ok, true);
+    assert.equal(rStatic.state, "maybe", `${engineMode.label} static/: ${JSON.stringify(rStatic)}`);
+    assert.equal(rStatic.unused, false, engineMode.label);
+    assert.equal(rStatic.inGame, "unsure", engineMode.label);
+
+    // 2. src/assets/icons/a.png with import.meta.glob("./assets/icons/*.png")
+    const cwdGlob = mkdtempSync(join(temp, `r4-m1-glob-${engineMode.label}-`));
+    put(join(cwdGlob, "src", "assets", "icons", "a.png"));
+    put(join(cwdGlob, "src", "main.ts"), 'const icons = import.meta.glob("./assets/icons/*.png");\n');
+    const rGlob = await scanDarkroomUsage(cwdGlob, "src/assets/icons/a.png", { rg: engineMode.rg });
+    assert.equal(rGlob.ok, true);
+    assert.equal(rGlob.state, "maybe", `${engineMode.label} glob: ${JSON.stringify(rGlob)}`);
+    assert.equal(rGlob.unused, false, engineMode.label);
+    assert.equal(rGlob.inGame, "unsure", engineMode.label);
+    assert.deepEqual(rGlob.possibleUses.map((u) => [u.file, u.line, u.folder]), [["src/main.ts", 1, "src/assets/icons"]]);
+
+    // 3. src/assets/hero.png with new URL(`./assets/${name}.png`, import.meta.url)
+    const cwdUrl = mkdtempSync(join(temp, `r4-m1-url-${engineMode.label}-`));
+    put(join(cwdUrl, "src", "assets", "hero.png"));
+    put(join(cwdUrl, "src", "main.ts"), "const u = new URL(`./assets/${name}.png`, import.meta.url);\n");
+    const rUrl = await scanDarkroomUsage(cwdUrl, "src/assets/hero.png", { rg: engineMode.rg });
+    assert.equal(rUrl.ok, true);
+    assert.equal(rUrl.state, "maybe", `${engineMode.label} url: ${JSON.stringify(rUrl)}`);
+    assert.equal(rUrl.unused, false, engineMode.label);
+    assert.equal(rUrl.inGame, "unsure", engineMode.label);
+    assert.deepEqual(rUrl.possibleUses.map((u) => [u.file, u.line, u.folder]), [["src/main.ts", 1, "src/assets"]]);
+
+    // Negative: relative ./assets/ from an unrelated directory must NOT match src/assets/hero.png
+    const cwdRelNeg = mkdtempSync(join(temp, `r4-m1-neg-${engineMode.label}-`));
+    put(join(cwdRelNeg, "src", "assets", "hero.png"));
+    put(join(cwdRelNeg, "other", "main.ts"), "const u = new URL(`./assets/${name}.png`, import.meta.url);\n");
+    put(join(cwdRelNeg, "src", "sub", "main.ts"), "const u = new URL(`./assets/${name}.png`, import.meta.url);\n");
+    const rRelNeg = await scanDarkroomUsage(cwdRelNeg, "src/assets/hero.png", { rg: engineMode.rg });
+    assert.equal(rRelNeg.ok, true);
+    assert.equal(rRelNeg.state, "none-found", `${engineMode.label}: ${JSON.stringify(rRelNeg.possibleUses)}`);
+    assert.equal(rRelNeg.unused, true, engineMode.label);
+    assert.deepEqual(rRelNeg.possibleUses, []);
+  }
+});
+
+test("Round 4 L1: URL-encoded asset filenames match direct references with path disambiguation", async () => {
+  const engines = [
+    ...(findRg() ? [{ label: "rg", rg: findRg() }] : []),
+    { label: "git-grep", rg: null },
+  ];
+  for (const engineMode of engines) {
+    const cwd = mkdtempSync(join(temp, `r4-l1-${engineMode.label}-`));
+    put(join(cwd, "art", "my hero.png"));
+    put(join(cwd, "index.html"), '<img src="art/my%20hero.png" />\n');
+    put(join(cwd, "other.html"), '<img src="other/my%20hero.png" />\n');
+    put(join(cwd, "traversal.html"), '<img src="art/..%2fmy%20hero.png" />\n');
+
+    const res = await scanDarkroomUsage(cwd, "art/my hero.png", { rg: engineMode.rg });
+    assert.equal(res.ok, true);
+    assert.equal(res.state, "used", `${engineMode.label}: ${JSON.stringify(res)}`);
+    assert.equal(res.inGame, "yes", engineMode.label);
+    assert.equal(res.unused, false, engineMode.label);
+    assert.equal(res.incomplete, false, engineMode.label);
+    assert.deepEqual(
+      res.usedBy.map((u) => [u.file, u.line, u.matchKind, u.kind]),
+      [["index.html", 1, "html-attr", "game"]],
+    );
+  }
+});
