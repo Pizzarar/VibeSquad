@@ -370,6 +370,18 @@ export function selectedOverride(value: string, groups: ReturnType<typeof overri
 
 export type RoleSpawn = { provider: string; model?: string; profile: string; labels: Record<string, string> };
 
+/** Labels written for a New Agent / Add Buddy spawn (and preview): merges role-row labels for ladder spawns, or stamps
+ *  `vs.profile-derived=model` when a legacy/profile pick supplies a concrete model. */
+export function spawnLabelsWithRoute(
+  baseLabels: Record<string, string>,
+  roleSpawn: Pick<RoleSpawn, "labels"> | null,
+  profileModel?: string,
+): Record<string, string> {
+  return roleSpawn
+    ? { ...baseLabels, ...roleSpawn.labels }
+    : { ...baseLabels, ...(profileModel ? { "vs.profile-derived": "model" } : {}) };
+}
+
 /** Request fields for a role-row spawn. `roleKey` is the role key ("implement", "pre-check", "lead"): lowercase on purpose,
  *  capitalised "Lead"/"Brainstorm" are old-profile aliases in the hook. */
 export function buildRoleSpawn(opts: { roleKey: string; role: RoleLike; ladder?: LadderLike; stakes?: string; override?: Override | null }): RoleSpawn {
