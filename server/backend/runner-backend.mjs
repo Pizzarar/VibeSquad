@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadProfiles, profileMcpExtras } from "../profiles.mjs";
+import { getProfilesPath, loadProfiles, profileMcpExtras } from "../profiles.mjs";
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { lookupRole } from "../role-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
@@ -890,13 +890,54 @@ export function toTimeline(events, opts = {}) {
   return entries;
 }
 
+let profilesCache = { key: "", profiles: undefined };
+export const _profilesCacheStatsForTest = { loads: 0, hits: 0 };
+/** Cached read-only profiles lookup keyed by path + stat stamp (ino/size/mtimeNs/ctimeNs). */
+async function loadProfilesCached() {
+  let targetPath;
+  try {
+    targetPath = getProfilesPath();
+  } catch {
+    return undefined;
+  }
+  let stamp = "missing";
+  try {
+    const st = await fs.promises.stat(targetPath, { bigint: true });
+    stamp = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch (e) {
+    if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") return undefined;
+  }
+  const key = `${targetPath}\0${stamp}`;
+  if (profilesCache.key === key) {
+    _profilesCacheStatsForTest.hits++;
+    return profilesCache.profiles;
+  }
+  _profilesCacheStatsForTest.loads++;
+  const profiles = loadProfiles(targetPath, { autoSeed: false, readOnly: true }).profiles;
+  profilesCache = { key, profiles };
+  return profiles;
+}
+
+/** Test seam: drop the cached profiles lookup in runner-backend. */
+export function _resetProfilesCacheForTest() {
+  profilesCache = { key: "", profiles: undefined };
+  _profilesCacheStatsForTest.loads = 0;
+  _profilesCacheStatsForTest.hits = 0;
+}
+
 let promptModule;
 /** The Paseo plugin's own pure prompt builder (EVERYONE_LAYER + role pack), so both backends layer identically. */
 async function injectedPrefix(role, cwd, opts) {
   if (!["lead", "brainstorm", "worker"].includes(role)) return "";
   try {
     promptModule ??= await import("../hooks/agent-duties.ts");
-    return promptModule.injectedPrefix(role, cwd, false, false, false, false, "", opts) || "";
+    let nextOpts = opts;
+    if (role === "lead" && cwd && !opts?.preloadedLeadRule && typeof promptModule.readProjectRuleWithRemoteAsync === "function") {
+      const root = typeof promptModule.findProjectRoot === "function" ? promptModule.findProjectRoot(cwd) : cwd;
+      const preloadedLeadRule = await promptModule.readProjectRuleWithRemoteAsync(root, "docs/LEAD_RULES.md");
+      nextOpts = { ...(opts ?? {}), preloadedLeadRule };
+    }
+    return promptModule.injectedPrefix(role, cwd, false, false, false, false, "", nextOpts) || "";
   } catch {
     return ""; // prompt layering is best effort: an agent without it is still usable
   }
@@ -1709,8 +1750,17 @@ export class RunnerBackend {
       }
       for (const [k, v] of Object.entries(labels)) if (!FIRST_CLASS.includes(k) && v !== undefined) meta.labels[k] = String(v);
       // Opt-in MCP extras (e.g. playwright for UI live checks) come from the profile; an explicit vs.mcp label wins.
+      let storedProfiles;
+      let storedProfilesLoaded = false;
+      const readStoredProfiles = async () => {
+        if (!storedProfilesLoaded) {
+          storedProfilesLoaded = true;
+          try { storedProfiles = await loadProfilesCached(); } catch { storedProfiles = undefined; }
+        }
+        return storedProfiles;
+      };
       if (meta.profile && meta.labels["vs.mcp"] === undefined) {
-        let stored; try { stored = loadProfiles(undefined, { autoSeed: false }).profiles; } catch { /* defaults only */ }
+        const stored = await readStoredProfiles();
         let extras = profileMcpExtras(meta.profile, stored);
         // P5c (idea-77): a ROLE-name spawn (profile=Implement / Review / Art Director, no stored profile of that name)
         // takes the role's tools for the provider it landed on.
@@ -1746,7 +1796,7 @@ export class RunnerBackend {
           let storedRoleKey = "";
           if (meta.profile) {
             try {
-              const stored = loadProfiles(undefined, { autoSeed: false }).profiles;
+              const stored = await readStoredProfiles();
               const want = String(meta.profile).trim().toLowerCase();
               storedRoleKey = stored?.find((p) => String(p?.name ?? "").trim().toLowerCase() === want)?.roleKey || "";
             } catch { /* fallback to lookupRole */ }
