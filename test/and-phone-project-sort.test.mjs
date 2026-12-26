@@ -812,6 +812,41 @@ test("phone project menu: move into folder, back to top level, sleep (closed by 
       await page.locator("#shell-v2-phone-tab-chat").tap();
       await page.getByTestId("phone-squad-pill").tap();
       await page.getByTestId("phone-squad-menu").waitFor({ timeout: 10_000 });
+      // Action buttons at 320px: "Move…" fits without truncation; disabled text colour dims below enabled (no opacity).
+      const actionBtnCheck = await page.evaluate(() => {
+        const moveBtn = document.querySelector('[data-testid="phone-squad-move-folder-proj-act-1"]');
+        const sleepBtn = document.querySelector('[data-testid="phone-squad-sleep-toggle-proj-act-1"]');
+        const measure = (btn) => {
+          const cs = getComputedStyle(btn);
+          return {
+            color: cs.color,
+            opacity: cs.opacity,
+            fontWeight: cs.fontWeight,
+            overflowX: btn.scrollWidth - btn.clientWidth,
+          };
+        };
+        const enabled = { move: measure(moveBtn), sleep: measure(sleepBtn) };
+        moveBtn.setAttribute("disabled", "");
+        sleepBtn.setAttribute("disabled", "");
+        const disabled = { move: measure(moveBtn), sleep: measure(sleepBtn) };
+        moveBtn.removeAttribute("disabled");
+        sleepBtn.removeAttribute("disabled");
+        return {
+          moveText: moveBtn.textContent?.trim(),
+          moveTitle: moveBtn.getAttribute("title"),
+          moveAria: moveBtn.getAttribute("aria-label"),
+          enabled,
+          disabled,
+        };
+      });
+      assert.equal(actionBtnCheck.moveText, "Move…");
+      assert.equal(actionBtnCheck.moveTitle, "Move to folder…");
+      assert.match(actionBtnCheck.moveAria ?? "", /Move .* to folder…/);
+      assert.ok(actionBtnCheck.enabled.move.overflowX <= 0, `Move… button truncated at 320px (overflow ${actionBtnCheck.enabled.move.overflowX}px)`);
+      assert.notEqual(actionBtnCheck.disabled.move.color, actionBtnCheck.enabled.move.color, "disabled Move… colour must differ from enabled");
+      assert.notEqual(actionBtnCheck.disabled.sleep.color, actionBtnCheck.enabled.sleep.color, "disabled Sleep colour must differ from enabled");
+      assert.equal(actionBtnCheck.disabled.move.opacity, "1", "disabled Move… must dim by colour, not opacity");
+      assert.equal(actionBtnCheck.disabled.sleep.opacity, "1", "disabled Sleep must dim by colour, not opacity");
       await page.getByTestId("phone-squad-move-folder-proj-act-1").tap();
       await page.getByTestId("phone-squad-move-picker").waitFor({ timeout: 5_000 });
 

@@ -3218,6 +3218,8 @@ export function Timeline({
   const liveEntriesForMatch = entries.filter((entry) => (!entry.sourceAgentId || entry.sourceAgentId === agentId) && (!compactOverlordChat || !agentTrafficSender(entry)));
   const matches = reconcile(pendingHere, liveEntriesForMatch);
   const covered = matches.map((m) => m.id);
+  const visiblePending = pendingHere.filter((p) => !covered.includes(p.id));
+  const pendingSig = visiblePending.map((p) => `${p.id}:${p.state}`).join(",");
   useEffect(() => {
     dropMatched(matches);
   }, [covered.join(",")]);
@@ -3245,6 +3247,7 @@ export function Timeline({
   const handoffSpotRef = useRef<ChatScrollSpot>(null);
   const prevScrollAgentRef = useRef(agentId);
   const prevScrollScopeRef = useRef(scopeKey);
+  const seenPendingRef = useRef<{ scope: string; states: Map<string, string> }>({ scope: scopeKey, states: new Map() });
   const entryIdentity = (e: Entry | undefined, fallback: number | string = "none") =>
     e ? (e.sourceAgentId ? `${e.sourceAgentId}:${e.seqStart ?? fallback}:${e.item?.type ?? ""}` : `${e.seqStart ?? fallback}:${e.item?.type ?? ""}`) : "none";
   const firstEntryKey = entryIdentity(entries[0], 0);
@@ -3280,6 +3283,29 @@ export function Timeline({
     }
     stickToBottom();
   }, [tailSig, firstEntryKey]);
+  // Always reveal the user's own new pending or newly failed send, even if scrolled up.
+  useLayoutEffect(() => {
+    if (seenPendingRef.current.scope !== scopeKey) {
+      seenPendingRef.current = { scope: scopeKey, states: new Map(visiblePending.map((p) => [p.id, p.state])) };
+      return;
+    }
+    const prev = seenPendingRef.current.states;
+    const shouldReveal = visiblePending.some((p) => {
+      const was = prev.get(p.id);
+      return was === undefined || (was !== "failed" && p.state === "failed");
+    });
+    if (!shouldReveal) {
+      seenPendingRef.current.states = new Map(visiblePending.map((p) => [p.id, p.state]));
+      return;
+    }
+    const el = timelineRef.current;
+    if (!el || !el.offsetParent) return;
+    seenPendingRef.current.states = new Map(visiblePending.map((p) => [p.id, p.state]));
+    pinned.current = true;
+    setIsPinned((p) => (p ? p : true));
+    seenHeight.current = el.clientHeight;
+    el.scrollTop = el.scrollHeight;
+  }, [scopeKey, pendingSig]);
   // Live handoff within the same conversation: snapshot scroll spot before the new lead's rows settle.
   useLayoutEffect(() => {
     if (prevScrollScopeRef.current !== scopeKey) {
@@ -3755,8 +3781,7 @@ export function Timeline({
           <Spinner label={`Queued, ${queuedAhead} ahead — starts when a slot frees`} />
         </div>
       )}
-      {pendingHere
-        .filter((p) => !covered.includes(p.id))
+      {visiblePending
         .map((p) => (
           <div
             key={p.id}

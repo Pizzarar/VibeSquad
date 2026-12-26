@@ -1357,13 +1357,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                     type="button"
                     className="phone-squad-action-btn"
                     data-testid={`phone-squad-move-folder-${v.team.id}`}
+                    aria-label={`Move ${v.team.name} to folder…`}
+                    title="Move to folder…"
                     disabled={folderPending}
                     onClick={() => {
                       setFolderError("");
                       setMoveTarget(v.team.id);
                     }}
                   >
-                    Move to folder…
+                    Move…
                   </button>
                   <button
                     type="button"

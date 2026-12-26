@@ -316,6 +316,49 @@ test("phone chat polish (idea-3743): spacing, accessible names, failed-send doub
         await plain.page.close();
       });
 
+      await t.test("320x640 failed send scrolls Retry button fully into view even when scrolled up", async () => {
+        const { page } = await openPage(makeOptions({
+          agents: [makeAgent("idle")],
+          viewport: { width: 320, height: 640 },
+        }));
+        await page.goto(`${baseUrl}/?team=vibesquad&demo=1&idle=1&demoFailSend=1`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
+        const frame = page.getByTestId("phone-mock-chat");
+        await frame.waitFor();
+        await page.waitForFunction(() => {
+          const tl = document.querySelector('[data-testid="phone-mock-chat"] .timeline');
+          return Boolean(tl && tl.scrollHeight > tl.clientHeight + 20);
+        });
+        await frame.locator(".timeline").evaluate((el) => {
+          el.scrollTop = 0;
+          el.dispatchEvent(new Event("scroll"));
+        });
+        await frame.getByTestId("tl-jump-bottom").waitFor({ timeout: 5_000 });
+
+        await frame.locator("textarea").fill("Demo fail at 320");
+        await frame.locator(".shell-v2-chat-send").tap();
+        const failed = frame.getByTestId("tl-pending-failed");
+        await failed.waitFor({ timeout: 5_000 });
+        await page.waitForTimeout(150);
+
+        const metrics = await failed.getByRole("button", { name: "Retry", exact: true }).evaluate((btn) => {
+          const r = btn.getBoundingClientRect();
+          const c = document.querySelector(".composer").getBoundingClientRect();
+          return {
+            top: r.top,
+            bottom: r.bottom,
+            composerTop: c.top,
+            vh: window.innerHeight,
+            jumpCount: document.querySelectorAll('[data-testid="tl-jump-bottom"]').length,
+          };
+        });
+        assert.ok(metrics.top >= 0, `Retry top (${metrics.top}) must be >= 0`);
+        assert.ok(metrics.bottom <= metrics.vh, `Retry bottom (${metrics.bottom}) must be inside ${metrics.vh}px viewport`);
+        assert.ok(metrics.bottom <= metrics.composerTop, `Retry bottom (${metrics.bottom}) must sit above composer (${metrics.composerTop})`);
+        assert.equal(metrics.jumpCount, 0, "Follow output pill must hide after user's own send scrolls into view");
+        await page.close();
+      });
+
       await t.test("dictation: interimResults enabled on phone, interim words flushed on tab switch and onend, late results ignored", async () => {
         const { page } = await openPage(makeOptions({ agents: [makeAgent("idle")] }));
         await page.goto(`${baseUrl}/?team=vibesquad`);

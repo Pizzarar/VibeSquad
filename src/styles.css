@@ -6991,7 +6991,7 @@ html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
   border: 1px solid var(--line);
   border-radius: 10px;
   background: transparent;
-  color: var(--muted);
+  color: var(--text);
   font: inherit;
   font-size: 0.82rem;
   font-weight: 600;
@@ -7004,7 +7004,7 @@ html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
   border-color: var(--violet);
   color: var(--text);
 }
-.phone-squad-action-btn:disabled { opacity: 1; background: var(--panel); border-color: var(--u4-edge); border-style: dashed; color: var(--muted); cursor: default; }
+.phone-squad-action-btn:disabled { opacity: 1; background: var(--panel); border-color: var(--u4-edge); border-style: dashed; color: var(--muted); font-weight: 400; cursor: default; }
 .phone-squad-folder-error {
   margin: 0;
   padding: 6px 10px;
