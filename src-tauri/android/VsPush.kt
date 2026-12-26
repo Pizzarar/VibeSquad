@@ -34,7 +34,6 @@ import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.net.IDN
 import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -67,6 +66,7 @@ object VsPush {
     private val UP_TOPIC_SEGMENT_REGEX = Regex("^/up[A-Za-z0-9_-]{1,126}$")
     private val DISALLOWED_ENDPOINT_CHARS_REGEX = Regex("[\\s\\u0000-\\u001f\\u007f\\\\#%]")
     private val AUTHORITY_USERINFO_REGEX = Regex("^https://[^/]*@", RegexOption.IGNORE_CASE)
+    private val STRICT_PING_REGEX = Regex("""^\{\s*(?:"v"\s*:\s*1\s*,\s*"type"\s*:\s*"ping"|"type"\s*:\s*"ping"\s*,\s*"v"\s*:\s*1)\s*\}$""")
 
     // UnifiedPush connector & distributor intent actions (zero-dependency pure Intent protocol).
     const val UP_ACTION_REGISTER = "org.unifiedpush.android.distributor.REGISTER"
@@ -110,11 +110,17 @@ object VsPush {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    /** Strict content-free ping check: accepts ONLY {"v":1,"type":"ping"} (int 1, string "ping", no other keys). */
+    /**
+     * Strict content-free ping check: accepts ONLY {"v":1,"type":"ping"} (int 1, string "ping", no other keys).
+     * Per BUILD_CONTRACT.md, STRICT_PING_REGEX runs before org.json.JSONObject because Android's org.json silently
+     * overwrites duplicate keys (e.g. {"v":1,"type":"secret","type":"ping"}) and stops at the first '}' on trailing
+     * tokens (e.g. {"v":1,"type":"ping"}{"x":"secret"}).
+     */
     fun parsePing(raw: String): Boolean {
         return try {
             val trimmed = raw.trim()
             if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+            if (!STRICT_PING_REGEX.matches(trimmed)) return false
             val obj = JSONObject(trimmed)
             val v = obj.opt("v")
             val type = obj.opt("type")
@@ -147,14 +153,18 @@ object VsPush {
         return out
     }
 
+    private fun isPrintableAscii(raw: String): Boolean =
+        raw.isNotEmpty() && raw.all { it.code in 0x21..0x7e }
+
     private fun parseHttpsOrigin(raw: String): String? {
+        // Refuse any non-ASCII / whitespace / control char before URL parsing (IDNA2003 vs UTS46 mismatch).
+        if (!isPrintableAscii(raw)) return null
         return try {
             val u = URL(raw)
             if (u.protocol != "https" || u.host.isNullOrBlank()) return null
             if (!u.userInfo.isNullOrEmpty() || u.query != null || u.ref != null) return null
-            val host = if (u.host.any { it.code > 0x7f }) IDN.toASCII(u.host) else u.host
             val port = if (u.port == -1 || u.port == 443) 443 else u.port
-            "https://${host.lowercase()}:$port"
+            "https://${u.host.lowercase()}:$port"
         } catch (_: Exception) {
             null
         }
@@ -163,12 +173,14 @@ object VsPush {
     private fun isValidNtfyBase(raw: String): Boolean = parseHttpsOrigin(raw) != null
 
     /**
-     * Addendum B defense-in-depth: https:, ASCII/punycode host matching configured ntfyBase origin, single `up*` topic
-     * segment (^/up[A-Za-z0-9_-]{1,126}$), no query or exact query `up=1`, no userinfo/fragment/percent-encoding/
-     * whitespace/control chars/backslash, raw string strictly equals canonical form (incl. `?up=1`), length cap.
+     * Addendum B defense-in-depth: https:, printable ASCII only (refused before URL parsing), ASCII host matching
+     * configured ntfyBase origin, single `up*` topic segment (^/up[A-Za-z0-9_-]{1,126}$), no query or exact query
+     * `up=1`, no userinfo/fragment/percent-encoding/whitespace/control chars/backslash, raw string strictly equals
+     * canonical form (incl. `?up=1`), length cap.
      */
     internal fun isValidEndpoint(raw: String, ntfyBase: String?): Boolean {
         if (raw.isEmpty() || raw.length > MAX_ENDPOINT_LEN) return false
+        if (!isPrintableAscii(raw)) return false
         if (DISALLOWED_ENDPOINT_CHARS_REGEX.containsMatchIn(raw)) return false
         if (AUTHORITY_USERINFO_REGEX.containsMatchIn(raw)) return false
         val expectedOrigin = ntfyBase?.let { parseHttpsOrigin(it) } ?: return false
@@ -178,7 +190,7 @@ object VsPush {
             return false
         }
         if (u.protocol != "https" || u.host.isNullOrBlank()) return false
-        if (u.host.any { it.code > 0x7f }) return false
+        if (!isPrintableAscii(u.host)) return false
         if (!u.userInfo.isNullOrEmpty() || u.ref != null) return false
         val query = u.query
         if (query != null && query != "up=1") return false
