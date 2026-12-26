@@ -1167,3 +1167,179 @@ test("2067-20: real before(agent.create) hook pins same provider/model when heal
     writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, prevProfiles);
   }
 });
+
+test("2067-21: H1 — superseded worker has no vs.auto-archived=1 (normal, window, recovery), fallback keeps it reachable, and guarded respawnedAs worker still gets [done]", async () => {
+  writeTeams();
+  const lead = makeLead();
+
+  // (a) Normal path: during the archive->create window and after create, vs.auto-archived must NOT be "1".
+  let labelDuringWindow = null;
+  const w1 = makeWorker("rn-h1-norm", { labels: { job: "unit-2067-demo" } });
+  setGuardMarks({ "rn-h1-norm": { soft: new Date().toISOString() } });
+  const backend1 = makeFakeBackend({
+    agents: [lead, w1],
+    timelines: { "rn-h1-norm": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    onArchive: (b, id) => {
+      labelDuringWindow = b.agents.get(id)?.labels?.["vs.auto-archived"];
+    },
+  });
+  const host1 = await createRunnerHookHost(backend1, { startWatcher: false });
+  try {
+    await host1.emit("agent.turn_ended", { agent: w1, turnId: "t-h1-1", outcome: { kind: "completed" } });
+    assert.equal(backend1.created.length, 1);
+    assert.notEqual(labelDuringWindow, "1", "old worker must not carry vs.auto-archived=1 during archive->create window");
+    assert.notEqual(backend1.agents.get("rn-h1-norm").labels["vs.auto-archived"], "1", "superseded worker must not carry vs.auto-archived=1 after create");
+    assert.equal(backend1.agents.get("rn-h1-norm").labels[RESPAWNED_AS_LABEL], backend1.created[0].id);
+  } finally {
+    host1.dispose();
+  }
+
+  // (b) Recovery path when successor already exists AND old worker had vs.auto-archived=1 -> clears vs.auto-archived.
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+  const wRec = makeWorker("rn-h1-rec", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  const succRec = makeWorker("rn-h1-rec-succ", { status: "running", labels: { [RESPAWN_OF_LABEL]: "rn-h1-rec" } });
+  writeFileSync(pendingPath, JSON.stringify({
+    "rn-h1-rec": {
+      deadId: "rn-h1-rec",
+      turnId: "t-h1-rec",
+      where: { team: "vibesquad", lane: "bug-chaser" },
+      title: "Worker-rn-h1-rec",
+      cwd: LINKED_WT,
+      worktreePath: LINKED_WT,
+      profileName: "Implement",
+      fromProvider: "claude",
+      fromModel: "claude-opus-5-5",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", profile: "Implement", "vs.parent": "rn-lead" },
+      depth: 0,
+      nextStep: "finish",
+      rawLast: HANDOFF_NOTE,
+      originalPrompt: ORIG_PROMPT,
+      createdAt: Date.now(),
+    },
+  }));
+  const backend2 = makeFakeBackend({ agents: [lead, wRec, succRec] });
+  const host2 = await createRunnerHookHost(backend2, { startWatcher: false });
+  try {
+    await host2.dispose.recoverPendingContextResumes();
+    assert.equal(backend2.created.length, 0);
+    assert.equal(backend2.agents.get("rn-h1-rec").labels[RESPAWNED_AS_LABEL], "rn-h1-rec-succ");
+    assert.notEqual(backend2.agents.get("rn-h1-rec").labels["vs.auto-archived"], "1", "recovery must clear vs.auto-archived when successor exists");
+  } finally {
+    host2.dispose();
+  }
+
+  // (c) Fallback after archive (spawn failed): re-marks vs.auto-archived=1 so old worker remains reachable.
+  const wFail = makeWorker("rn-h1-fail", { labels: { job: "unit-2067-demo" } });
+  setGuardMarks({ "rn-h1-fail": { soft: new Date().toISOString() } });
+  const backend3 = makeFakeBackend({
+    agents: [lead, wFail],
+    timelines: { "rn-h1-fail": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    failCreate: true,
+  });
+  const host3 = await createRunnerHookHost(backend3, { startWatcher: false });
+  try {
+    await host3.emit("agent.turn_ended", { agent: wFail, turnId: "t-h1-fail", outcome: { kind: "completed" } });
+    assert.equal(backend3.created.length, 0);
+    assert.equal(backend3.agents.get("rn-h1-fail").labels["vs.auto-archived"], "1", "fallback after archive must leave old worker reachable via vs.auto-archived=1");
+  } finally {
+    host3.dispose();
+  }
+
+  // (d) Guarded worker with respawnedAs that somehow finishes a turn still gets its [done] digest.
+  const wRev = makeWorker("rn-h1-revived-guarded", { labels: { job: "unit-2067-demo", [RESPAWNED_AS_LABEL]: "rn-h1-old-succ" } });
+  setGuardMarks({ "rn-h1-revived-guarded": { soft: new Date().toISOString() } });
+  const backend4 = makeFakeBackend({
+    agents: [lead, wRev],
+    timelines: { "rn-h1-revived-guarded": mkTimeline(ORIG_PROMPT, "PASS: guarded worker with respawnedAs finished.") },
+  });
+  const host4 = await createRunnerHookHost(backend4, { startWatcher: false });
+  try {
+    await host4.emit("agent.turn_ended", { agent: wRev, turnId: "t-h1-rev", outcome: { kind: "completed" } });
+    assert.equal(backend4.created.length, 0);
+    const doneEntries = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-h1-revived-guarded");
+    assert.equal(doneEntries.length, 1, "worker with guard mark + respawnedAs must still receive [done] digest");
+    assert.match(doneEntries[0].text, /guarded worker with respawnedAs finished/);
+  } finally {
+    host4.dispose();
+  }
+});
+
+test("2067-22: H1 — RunnerBackend.sendAgentPrompt refuses to wake superseded worker and names successor id", async () => {
+  const { RunnerBackend, isAutoArchivedAgent, isAutoArchivedWorker } = await import("../server/backend/runner-backend.mjs");
+  const agents = new Map([
+    ["rn-sup-1", { id: "rn-sup-1", archivedAt: "2026-12-26T00:00:00Z", status: "closed", labels: { role: "worker", "vs.auto-archived": "1", [RESPAWNED_AS_LABEL]: "rn-succ-99" } }],
+    ["rn-sup-2", { id: "rn-sup-2", archivedAt: "2026-12-26T00:00:00Z", status: "closed", labels: { role: "worker", [RESPAWNED_AS_LABEL]: "rn-succ-100" } }],
+    ["rn-sup-race", { id: "rn-sup-race", archivedAt: "2026-12-26T00:00:00Z", status: "closed", labels: { role: "worker", "vs.auto-archived": "1" } }],
+    ["rn-succ-race", { id: "rn-succ-race", status: "running", labels: { role: "worker", [RESPAWN_OF_LABEL]: "rn-sup-race" } }],
+    ["rn-window", { id: "rn-window", archivedAt: "2026-12-26T00:00:00Z", status: "closed", labels: { role: "worker" } }],
+    ["rn-fallback", { id: "rn-fallback", archivedAt: "2026-12-26T00:00:00Z", status: "closed", labels: { role: "worker", "vs.auto-archived": "1" } }],
+  ]);
+  const toRec = (a) => ({
+    ...a,
+    archivedAt: a.archivedAt ? Date.parse(a.archivedAt) : null,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    meta: { labels: a.labels },
+  });
+  const unarchived = [];
+  const rc = {
+    async request(method, reqPath, body) {
+      if (method === "GET" && reqPath.startsWith("/agents") && !reqPath.startsWith("/agents/")) {
+        return { agents: [...agents.values()].map(toRec) };
+      }
+      const mGet = reqPath.match(/^\/agents\/([^/?]+)$/);
+      if (method === "GET" && mGet) {
+        return toRec(agents.get(decodeURIComponent(mGet[1])));
+      }
+      const mInput = reqPath.match(/^\/agents\/([^/?]+)\/input$/);
+      if (method === "POST" && mInput) {
+        const a = agents.get(decodeURIComponent(mInput[1]));
+        if (a.archivedAt) throw new Error("agent is not running");
+        return { ok: true, delivered: body?.text };
+      }
+      const mUnarch = reqPath.match(/^\/agents\/([^/?]+)\/unarchive$/);
+      if (method === "POST" && mUnarch) {
+        const id = decodeURIComponent(mUnarch[1]);
+        unarchived.push(id);
+        agents.get(id).archivedAt = null;
+        agents.get(id).status = "idle";
+        return { ok: true };
+      }
+      const mPatch = reqPath.match(/^\/agents\/([^/?]+)$/);
+      if (method === "PATCH" && mPatch) {
+        const a = agents.get(decodeURIComponent(mPatch[1]));
+        if (body?.labels) a.labels = { ...a.labels, ...body.labels };
+        return { agent: a };
+      }
+      throw new Error(`unexpected ${method} ${reqPath}`);
+    },
+  };
+  const backend = new RunnerBackend({ client: rc, buildPrefix: async () => "" });
+
+  assert.equal(isAutoArchivedAgent(agents.get("rn-sup-1")), false, "superseded worker is not auto-archived");
+  assert.equal(isAutoArchivedWorker(agents.get("rn-sup-1")), false, "superseded worker is not auto-archived worker");
+
+  // Superseded worker with vs.auto-archived=1 still present: refused with successor id, never unarchived.
+  await assert.rejects(
+    () => backend.sendAgentPrompt("rn-sup-1", "hello"),
+    (err) => err?.code === "WORKER_SUPERSEDED" && err?.successorId === "rn-succ-99" && /rn-succ-99/.test(err.message),
+  );
+  // Superseded worker archived without vs.auto-archived=1: refused with successor id, never unarchived.
+  await assert.rejects(
+    () => backend.sendAgentPrompt("rn-sup-2", "hello"),
+    (err) => err?.code === "WORKER_SUPERSEDED" && err?.successorId === "rn-succ-100" && /rn-succ-100/.test(err.message),
+  );
+  // Race where successor exists (respawnOf) before respawnedAs was written: refused with successor id.
+  await assert.rejects(
+    () => backend.sendAgentPrompt("rn-sup-race", "hello"),
+    (err) => err?.code === "WORKER_SUPERSEDED" && err?.successorId === "rn-succ-race" && /rn-succ-race/.test(err.message),
+  );
+  // Short archive->create window (no vs.auto-archived=1, no successor yet): not unarchived.
+  await assert.rejects(() => backend.sendAgentPrompt("rn-window", "hello"), /not running/);
+  assert.deepEqual(unarchived, [], "none of the superseded or in-window workers may be unarchived");
+
+  // Fallback worker (no successor, vs.auto-archived=1): still wakes and receives message.
+  const res = await backend.sendAgentPrompt("rn-fallback", "still reachable");
+  assert.equal(res.ok, true);
+  assert.deepEqual(unarchived, ["rn-fallback"]);
+});

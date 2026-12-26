@@ -6036,8 +6036,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
-    async function fallbackAfterArchive(paseo: Paseo, entry: PendingContextResume, reason: string): Promise<{ handled: boolean }> {
+    async function fallbackAfterArchive(
+      paseo: Paseo,
+      entry: PendingContextResume,
+      reason: string,
+      { markAutoArchived = true }: { markAutoArchived?: boolean } = {},
+    ): Promise<{ handled: boolean }> {
       setPendingContextResume(entry.deadId, null);
+      if (markAutoArchived) {
+        await deps.setLabels(entry.deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((e: unknown) => log(`context-resume fallback auto-archive label failed for ${entry.deadId}: ${e}`));
+      }
       logContextResumeMetric(entry.where, `result=skipped reason=${reason} agent=${entry.deadId}`);
       writeArchivedContextDigest(entry);
       const noteSnippet = defangPromptFences(String(entry.rawLast ?? "").slice(-2000)).trim();
@@ -6091,7 +6099,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const priorNow = curAll.find((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
         if (priorNow?.id) {
           contextResumeDone.add(deadId);
-          await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: priorNow.id }).catch(() => {});
+          await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: priorNow.id, [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
           setPendingContextResume(deadId, null);
           logContextResumeMetric(where, `result=skipped reason=already-resumed(${priorNow.id}) agent=${deadId}`);
           return { handled: true };
@@ -6125,7 +6133,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (!newId) return await fallbackAfterArchive(paseo, entry, "spawn-no-id");
       contextResumeDone.add(deadId);
       if (contextResumeDone.size > 500) contextResumeDone.delete(contextResumeDone.values().next().value as string);
-      await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: newId }).catch((e: unknown) => log(`context-resume respawnedAs failed for ${deadId}: ${e}`));
+      await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: newId, [AUTO_ARCHIVED_LABEL]: "" }).catch((e: unknown) => log(`context-resume respawnedAs failed for ${deadId}: ${e}`));
       setPendingContextResume(deadId, null);
       if (watch) {
         const { retargeted } = await watch.retarget(deadId, newId, "context-limit resume");
@@ -6183,11 +6191,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const existingId = String(prior?.id ?? deadSnap?.labels?.[RESPAWNED_AS_LABEL] ?? "").trim();
           if (existingId) {
             contextResumeDone.add(deadId);
-            if (deadSnap?.labels?.[RESPAWNED_AS_LABEL] !== existingId) {
-              await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: existingId }).catch(() => {});
+            if (deadSnap?.labels?.[RESPAWNED_AS_LABEL] !== existingId || deadSnap?.labels?.[AUTO_ARCHIVED_LABEL] === "1") {
+              await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: existingId, [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
             }
             if (deadSnap && !deadSnap.archivedAt) {
-              await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch(() => {});
               await Promise.resolve().then(() => paseo.agents.ref(deadId).archive()).catch(() => deps.archiveAgent(deadId)).catch(() => {});
             }
             setPendingContextResume(deadId, null);
@@ -6199,7 +6206,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             continue;
           }
           if (deadSnap && !deadSnap.archivedAt) {
-            await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch(() => {});
             let archived = false;
             try {
               await paseo.agents.ref(deadId).archive();
@@ -6208,8 +6214,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               try { await deps.archiveAgent(deadId); archived = true; } catch (e) { log(`context-resume recovery archive failed for ${deadId}: ${e}`); }
             }
             if (!archived) {
-              await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
-              await fallbackAfterArchive(paseo, entry, "archive-failed");
+              await fallbackAfterArchive(paseo, entry, "archive-failed", { markAutoArchived: false });
               continue;
             }
           }
@@ -6263,7 +6268,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (me?.status === "cancelled" || me?.status === "closed" || agent?.status === "cancelled" || agent?.status === "closed") return { handled: false };
       if (isWorkerBusy(agent) || isWorkerBusy(me)) return { handled: false };
       if (!hasWorkerContextMark(deadId, baseDir())) return { handled: false };
-      if (contextResumeDone.has(deadId) || labels[RESPAWNED_AS_LABEL]) return { handled: true };
+      if (contextResumeDone.has(deadId) || labels[RESPAWNED_AS_LABEL]) return { handled: false };
 
       contextResumeInFlight.add(deadId);
       try {
@@ -6313,9 +6318,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const prior = all.find((a) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
         if (prior) {
           contextResumeDone.add(deadId);
-          if (labels[RESPAWNED_AS_LABEL] !== prior.id) await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: prior.id }).catch(() => {});
+          if (labels[RESPAWNED_AS_LABEL] !== prior.id || labels[AUTO_ARCHIVED_LABEL] === "1") {
+            await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: prior.id, [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
+          }
           if (!me?.archivedAt) {
-            await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch(() => {});
             await Promise.resolve().then(() => paseo.agents.ref(deadId).archive()).catch(() => deps.archiveAgent(deadId)).catch(() => {});
           }
           setPendingContextResume(deadId, null);
@@ -6335,7 +6341,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (busyOther) return await fallbackToLead(`worktree-busy(${busyOther.id})`);
 
         const fresh = await snap(paseo, deadId);
-        if (fresh?.archivedAt || fresh?.labels?.[RESPAWNED_AS_LABEL]) return { handled: true };
+        if (fresh?.archivedAt) return { handled: true };
+        if (fresh?.labels?.[RESPAWNED_AS_LABEL]) return { handled: false };
         if (isWorkerBusy(fresh) || fresh?.status === "cancelled" || fresh?.status === "closed") return { handled: false };
         const fromProvider = String(fresh?.provider ?? me?.provider ?? agent?.provider ?? "").trim();
         const fromModel = String(fresh?.model ?? me?.model ?? agent?.model ?? "").trim();
@@ -6368,8 +6375,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         };
         // Persist the pending mark BEFORE archiving so a crash/restart between archive and create finishes the one spawn or falls back to digest + ping.
         setPendingContextResume(deadId, pendingEntry);
-        // Archive the finished worker BEFORE spawning the successor so the old worker is archived before the new one can write.
-        await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((e: unknown) => log(`context-resume auto-archive label failed for ${deadId}: ${e}`));
+        // Archive the finished worker BEFORE spawning the successor (without vs.auto-archived=1 so it cannot be woken
+        // in the window before create; fallbackAfterArchive re-adds vs.auto-archived=1 if no successor is created).
         let archived = false;
         try {
           await paseo.agents.ref(deadId).archive();
@@ -6379,7 +6386,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         if (!archived) {
           setPendingContextResume(deadId, null);
-          await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "" }).catch((e: unknown) => log(`context-resume auto-archive rollback failed for ${deadId}: ${e}`));
           return await fallbackToLead("archive-failed");
         }
 
