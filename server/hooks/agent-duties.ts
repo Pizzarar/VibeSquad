@@ -2485,6 +2485,7 @@ export interface Deps {
   digestStaleMs?: number;
   /** The worker's unit branch (its cwd's HEAD) and whether it is merged into master. Unknown => merged:false (keep). */
   unitBranchState?(cwd: string | undefined): Promise<{ unit: string; merged: boolean }>;
+  isWorktreeDirty?(cwd: string | undefined): Promise<boolean>;
   /** Watch sets (server/watch-sets.mjs): engine options, or false for off. Default: on in the watcher host that has runner events. */
   watchSets?: false | Omit<WatchEngineOptions, "getAgent" | "deliver" | "log">;
   /** B11a: true when the Squad is in an asleep folder (tests inject; default reads teams.json, mtime-cached). */
@@ -2504,6 +2505,16 @@ export function gitUnitBranchState(cwd: string | undefined): Promise<{ unit: str
   if (!cwd || !fs.existsSync(cwd)) return Promise.resolve({ unit: "", merged: false });
   const key = cwdKey(cwd);
   return singleFlight(unitBranchInflight, key, () => unitBranchStateCached(cwd, key));
+}
+
+/** idea-3141: true when `cwd` is a git worktree with uncommitted changes (fails closed on git error inside a repo). */
+export async function gitWorktreeDirty(cwd: string | undefined): Promise<boolean> {
+  if (!cwd || !fs.existsSync(cwd)) return false;
+  const dirs = await gitDirsFs(cwd).catch(() => null);
+  if (!dirs) return false;
+  const r = await unitBranchGit(cwd, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]);
+  if (!r.ok) return true;
+  return Boolean(r.out);
 }
 
 /**
@@ -2672,6 +2683,7 @@ interface AgentSnap {
   lastUserMessageAt?: string;
   lastTurnAt?: string;
   requiresAttention?: boolean;
+  errorTurnId?: string | null;
   bgHeld?: boolean;
   pendingPermissions?: unknown[];
   archivedAt?: string | null;
@@ -7451,51 +7463,106 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return !!lead?.id && isFinalForwarded(String(lead.id), worker, finalHashOf(last), now);
     }
 
-    async function closeFinishedWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean } = {}) {
-      if (!doneReported.has(agentId)) return;
-      const s = await snap(paseo, agentId);
-      if (!s) {
-        doneReported.delete(agentId); // a ref that is not an agent
-        return;
+    const archivingWorkers = new Set<string>();
+
+    async function workerHasOpenAsk(paseo: Paseo, worker: AgentSnap, now = Date.now()): Promise<boolean> {
+      if (ownerNeedsYouOf(worker, now)) return true;
+      const where = teamOf(worker.labels, worker.cwd);
+      if (!where?.team) return false;
+      const teams = currentTeams();
+      const teamKey = where.team.toLowerCase();
+      const teamDef = teams.find((t) => String(t.id ?? "").toLowerCase() === teamKey) ?? { id: where.team, name: where.team };
+      try {
+        const roster = [...(await workerRoster(paseo)).values()];
+        const items = await openAskIndex.collectOpenDecisions({
+          teams,
+          selectedTeams: [teamDef],
+          agents: roster,
+          now,
+          homeDir: baseDir(),
+          strict: true,
+        });
+        return items.some((it: any) => String(it?.askerId ?? "") === worker.id);
+      } catch {
+        return true; // fail closed: never archive when open asks cannot be verified
       }
-      const labels = s.labels ?? {};
-      if (isDigestAgent(labels) || String(labels.role ?? "").trim().toLowerCase() !== "worker") {
-        doneReported.delete(agentId); // lead / Buddy / digest: never auto-closed
-        return;
+    }
+
+    async function checkWorkerDirty(cwd: string | undefined): Promise<boolean> {
+      try {
+        return Boolean(await (deps.isWorktreeDirty ?? gitWorktreeDirty)(cwd));
+      } catch {
+        return true; // fail closed
       }
-      // Re-read right before archiving (the digest await above can outlast a fast follow-up send): never close a busy agent or
-      // one waiting on a permission. It stays marked, so its next turn_ended retries.
-      const fresh = (await snap(paseo, agentId)) ?? s;
-      const status = String((fresh as any).status ?? "");
-      if (status === "running" || status === "initializing") return;
-      if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return;
-      doneReported.delete(agentId);
-      // idea-783: an Art Director's every turn gets a digest `done`, but it is mid-duet while its Painter is live. Archived, it
-      // left `vs who` and its Painter's next send failed "not running" (a worker may not unarchive a peer it did not spawn).
-      // It stays parked instead; the Painter's send resumes it. Unknown (list failed) keeps it too: never close on a guess.
-      if (isDuetDirector(fresh.labels)) {
-        const painter = await liveDuetPainter(paseo, fresh);
-        if (painter !== null) {
-          log(`worker auto-close skipped: ${agentId} is the Art Director of live Painter ${painter || "(roster unreadable)"}`);
+    }
+
+    async function archiveDeliveredWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean; requireDoneMark?: boolean } = {}) {
+      if (opts.requireDoneMark && !doneReported.has(agentId)) return;
+      if (archivingWorkers.has(agentId)) return;
+      archivingWorkers.add(agentId);
+      try {
+        const s = await snap(paseo, agentId);
+        if (!s || s.archivedAt) {
+          doneReported.delete(agentId);
           return;
         }
-      }
-      // Marker: only an auto-archived worker is revived by a later send (never a retired lead/Buddy) and is not a "retired holder".
-      await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((e: unknown) => log(`auto-archive marker failed for ${agentId}: ${e}`));
-      let archived = false;
-      await deps
-        .archiveAgent(agentId)
-        .then(() => {
+        const labels = s.labels ?? {};
+        if (isDigestAgent(labels) || String(labels.role ?? "").trim().toLowerCase() !== "worker") {
+          doneReported.delete(agentId);
+          return;
+        }
+        const status = String((s as any).status ?? "").toLowerCase();
+        if (ACTIVE_STATUSES.has(status) || s.bgHeld === true) return;
+        if (status === "error") return; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
+        if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return;
+        if (isDuetDirector(s.labels)) {
+          const painter = await liveDuetPainter(paseo, s);
+          if (painter !== null) {
+            doneReported.delete(agentId);
+            log(`worker auto-close skipped: ${agentId} is the Art Director of live Painter ${painter || "(roster unreadable)"}`);
+            return;
+          }
+        }
+        if (await workerHasOpenAsk(paseo, s)) return;
+        if (await checkWorkerDirty(s.cwd)) return;
+        // Re-read right before archiving (awaits above can outlast a fast follow-up send).
+        const fresh = await snap(paseo, agentId);
+        if (!fresh || fresh.archivedAt) {
+          doneReported.delete(agentId);
+          return;
+        }
+        const freshStatus = String((fresh as any).status ?? "").toLowerCase();
+        if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return;
+        if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return;
+        doneReported.delete(agentId);
+        try {
+          await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" });
+        } catch (e) {
+          log(`auto-archive marker failed for ${agentId}: ${e}`);
+          return;
+        }
+        let archived = false;
+        try {
+          await deps.archiveAgent(agentId);
           archived = true;
-        })
-        .catch((e: unknown) => log(`worker auto-close failed for ${agentId}: ${e}`));
-      if (archived) {
-        const prev = digested.get(agentId);
-        if (prev !== undefined) digested.set(agentId, `0:${prev.replace(/^\d+:/, "")}`);
-        turnEpoch.delete(agentId);
-        if (!opts.turnEnded) inflightDigests.delete(agentId);
+        } catch (e) {
+          log(`worker auto-close failed for ${agentId}: ${e}`);
+          await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
+        }
+        if (archived) {
+          const prev = digested.get(agentId);
+          if (prev !== undefined) digested.set(agentId, `0:${prev.replace(/^\d+:/, "")}`);
+          turnEpoch.delete(agentId);
+          if (!opts.turnEnded) inflightDigests.delete(agentId);
+          log(`worker auto-closed after done report: ${agentId}`);
+        }
+      } finally {
+        archivingWorkers.delete(agentId);
       }
-      log(`worker auto-closed after done report: ${agentId}`);
+    }
+
+    async function closeFinishedWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean } = {}) {
+      return archiveDeliveredWorker(paseo, agentId, { ...opts, requireDoneMark: true });
     }
 
     // Runner returns the whole roster without pageInfo. Cursor hosts need every page before
@@ -8612,6 +8679,18 @@ ${detail}` : text, refs: [d.setId] };
           if (watchKeys.length) await watch?.markDelivered(watchKeys, leadId);
           // idea-450: mark on delivery — only after the send succeeded is a final "forwarded" (a failed send must not suppress it).
           for (const f of wakeFinals) markFinalForwarded(leadId, f.worker, f.hash);
+          // idea-3141: auto-archive clean idle workers whose [done] digest was just delivered to their lane lead (no new timers/polling).
+          const deliveredWorkers = new Set<string>();
+          for (const e of plain) {
+            if (e.type !== "done") continue;
+            for (const id of [e.agent, ...(e.refs ?? [])]) {
+              const s = String(id ?? "").trim();
+              if (s && s !== "plugin" && s !== "you" && s !== "vibesquad-server") deliveredWorkers.add(s);
+            }
+          }
+          if (deliveredWorkers.size) {
+            await Promise.allSettled([...deliveredWorkers].map((wid) => archiveDeliveredWorker(paseo, wid)));
+          }
         } catch (e) {
           log(`wakeup send failed: ${e}`);
           if (watchKeys.length) await watch?.markFailed(watchKeys, String(e));
@@ -8825,11 +8904,26 @@ ${detail}` : text, refs: [d.setId] };
           return k;
         };
         const branchState = new Map<string, Promise<{ unit: string; merged: boolean }>>(); // once per cwd per sweep
+        const dirtyState = new Map<string, Promise<boolean>>(); // once per cwd per sweep
+        const checkDirty = (cwd: string | undefined): Promise<boolean> => {
+          const key = cwd ?? "";
+          let p = dirtyState.get(key);
+          if (!p) {
+            p = checkWorkerDirty(cwd);
+            dirtyState.set(key, p);
+          }
+          return p;
+        };
         const cutoff = now - WORKER_AGE_OUT_MS;
         const retiredCutoff = now - RETIRED_AGE_OUT_MS;
         const leadBuddyCutoff = now - LEAD_BUDDY_AGE_OUT_MS;
         const roleOf = (labels: Labels) => String(labels.role ?? "").trim().toLowerCase();
         const idle = (a: AgentSnap) => ["idle", "closed"].includes(String(a.status ?? "").toLowerCase()) && a.bgHeld !== true;
+        const isErrored = (a: AgentSnap) => String(a.status ?? "").toLowerCase() === "error" && a.bgHeld !== true;
+        const isErrRelayed = (a: AgentSnap) => {
+          const stamp = String(a.labels[ERR_RELAYED_LABEL] ?? "").trim();
+          return Boolean(stamp && (!a.errorTurnId || stamp === String(a.errorTurnId).trim()));
+        };
         const isActive = (a: AgentSnap) => ACTIVE_STATUSES.has(String(a.status ?? "").toLowerCase()) || a.bgHeld === true;
         const hasPendingPermission = (a: AgentSnap) => Boolean(a.pendingPermissions?.length);
         const blocked = (a: AgentSnap) => a.requiresAttention || a.pendingPermissions?.length;
@@ -8902,7 +8996,7 @@ ${detail}` : text, refs: [d.setId] };
           if (kind === "lead" && isProtectedLeadOrBuddyLane(teamOf(fresh.labels, fresh.cwd), teams)) return false;
           return fresh.cwd === listed.cwd && ["team", "lane", "branch", "unit", AUTO_ARCHIVED_LABEL].every((k) => fresh.labels[k] === listed.labels[k]);
         };
-        type SweepCandidate = { a: AgentSnap; item: SweepItem; where: { team: string; lane: string } | null; kind: SweepKind; aged: boolean; at: number; unit: string };
+        type SweepCandidate = { a: AgentSnap; item: SweepItem; where: { team: string; lane: string } | null; kind: SweepKind; aged: boolean; errored?: boolean; at: number; unit: string };
         const candidates: SweepCandidate[] = [];
         let scanned = 0;
         for (const listed of agents) {
@@ -9034,8 +9128,9 @@ ${detail}` : text, refs: [d.setId] };
           // marked forever, so only archivedAt proves an aged worker is already archived.
           if (!aged && a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
           let unit = "";
+          let errored = false;
           if (aged) {
-            if (!idle(a)) {
+            if (!idle(a) && !isErrored(a)) {
               keep("not-idle");
               continue;
             }
@@ -9049,6 +9144,31 @@ ${detail}` : text, refs: [d.setId] };
             }
             // Git/folder state no longer holds back aged workers; archiving never deletes or modifies folders, branches or files.
             unit = String(a.labels.unit || a.labels.branch || "");
+            errored = isErrored(a);
+          } else if (isErrored(a)) {
+            if (!where) {
+              keep("no-squad");
+              continue;
+            }
+            if (hasPendingPermission(a)) {
+              keep("needs-attention");
+              continue;
+            }
+            if (!isErrRelayed(a) && !done) {
+              keep("no-done-report");
+              continue;
+            }
+            const errAt = Math.max(Number.isFinite(at) ? at : 0, workerActivityAt(a));
+            if (!Number.isFinite(errAt) || now - errAt < grace) {
+              keep("in-grace");
+              continue;
+            }
+            if (await checkDirty(a.cwd)) {
+              keep("dirty");
+              continue;
+            }
+            unit = String(a.labels.unit || a.labels.branch || "");
+            errored = true;
           } else {
             if (!where) {
               keep("no-squad");
@@ -9080,6 +9200,10 @@ ${detail}` : text, refs: [d.setId] };
               keep("recent-turn"); // a stale PASS cannot close a fresh fix round
               continue;
             }
+            if (await checkDirty(a.cwd)) {
+              keep("dirty");
+              continue;
+            }
             const key = a.cwd ?? "";
             let pending = branchState.get(key);
             if (!pending) {
@@ -9093,7 +9217,7 @@ ${detail}` : text, refs: [d.setId] };
             }
             unit = state.unit;
           }
-          candidates.push({ a, item, where, kind: "worker", aged, at, unit });
+          candidates.push({ a, item, where, kind: "worker", aged, errored, at, unit });
         }
         if (!apply) {
           for (const c of candidates) {
@@ -9174,9 +9298,19 @@ ${detail}` : text, refs: [d.setId] };
               } else if (c.kind === "retired") {
                 if (!(workerActivityAt(fresh) < retiredCutoff) || !idle(fresh) || hasPendingPermission(fresh)) continue;
               } else if (c.aged) {
-                if (!(workerActivityAt(fresh) < cutoff) || !idle(fresh) || hasPendingPermission(fresh)) continue;
+                if (!(workerActivityAt(fresh) < cutoff) || (!idle(fresh) && !isErrored(fresh)) || hasPendingPermission(fresh)) continue;
+              } else if (c.errored) {
+                if (!isErrored(fresh) || (!isErrRelayed(fresh) && !Number.isFinite(c.at)) || hasPendingPermission(fresh)) continue;
+                if (await checkDirty(fresh.cwd)) {
+                  report.kept.dirty.push(c.item);
+                  continue;
+                }
               } else {
                 if (!idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > c.at) continue;
+                if (await checkDirty(fresh.cwd)) {
+                  report.kept.dirty.push(c.item);
+                  continue;
+                }
               }
               if (!c.where?.team) {
                 report.kept["unverified-snapshot"].push(c.item);

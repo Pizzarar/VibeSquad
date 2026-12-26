@@ -225,6 +225,7 @@ function harness(
     firstPromptRedeliverMs: 60_000,
     leadWakeCooldownMs: opts.leadWakeCooldownMs ?? 40,
     ...(opts.unitBranchState ? { unitBranchState: opts.unitBranchState } : {}),
+    ...(opts.isWorktreeDirty ? { isWorktreeDirty: opts.isWorktreeDirty } : {}),
     ...(opts.cappedProviders !== undefined ? { cappedProviders: opts.cappedProviders } : {}),
     ...(opts.usageProviders !== undefined ? { usageProviders: opts.usageProviders } : {}),
     ...(opts.sweepArchiveBatchSize !== undefined ? { sweepArchiveBatchSize: opts.sweepArchiveBatchSize } : {}),
@@ -275,8 +276,9 @@ function harness(
             }
             return a ? { agent: a } : null;
           },
-          async send(text: string, opts?: { serverPing?: boolean }) {
-            sent.push({ to: id, text, ...opts });
+          async send(text: string, sendOpts?: { serverPing?: boolean }) {
+            if (opts.onSend) await opts.onSend(id, text, sendOpts);
+            sent.push({ to: id, text, ...sendOpts });
           },
           async detach() {
             detachedIds.push(id);
@@ -4163,6 +4165,161 @@ test(
       assert.equal(idx.stats(vsHome, "alpha")?.overflowed, false);
     } finally {
       console.warn = origWarn;
+    }
+  }),
+);
+
+test(
+  "idea-3141: errored and idle finished workers whose lead got the digest auto-archive; running, open-ask, dirty, and undelivered stay live",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.parse("2026-12-26T12:00:00Z");
+    const pastGrace = new Date(now - 45 * 60_000).toISOString();
+    const mk = (id: string, extra: any = {}) => {
+      const { labels: extraLabels, ...rest } = extra;
+      return {
+        id,
+        title: id,
+        cwd: join(briefRoot, id),
+        status: "error",
+        createdAt: pastGrace,
+        updatedAt: pastGrace,
+        lastActivityAt: pastGrace,
+        errorTurnId: "t1",
+        ...rest,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "worker", ...(extraLabels ?? {}) },
+      };
+    };
+    const dirtyCwds = new Set([join(briefRoot, "w-err-dirty"), join(briefRoot, "w-idle-dirty")]);
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      // Errored, failure relayed to lead, clean, no open ask -> MUST archive
+      ["w-err-ok", mk("w-err-ok", { labels: { "vs.err-relayed": "t1" } })],
+      // Errored, failure NOT relayed (no vs.err-relayed) -> MUST stay
+      ["w-err-unrelayed", mk("w-err-unrelayed")],
+      // Errored, stale relay stamp (doesn't match errorTurnId) -> MUST stay
+      ["w-err-stale-stamp", mk("w-err-stale-stamp", { errorTurnId: "t2", labels: { "vs.err-relayed": "t1" } })],
+      // Errored, relayed, but dirty worktree (uncommitted work) -> MUST stay
+      ["w-err-dirty", mk("w-err-dirty", { labels: { "vs.err-relayed": "t1" } })],
+      // Errored, relayed, but open ask -> MUST stay
+      ["w-err-ask", mk("w-err-ask", { labels: { "vs.err-relayed": "t1" } })],
+      // Running worker -> MUST stay
+      ["w-running", mk("w-running", { status: "running", labels: { "vs.err-relayed": "t1" } })],
+      // Idle done worker, merged, clean -> MUST archive
+      ["w-idle-ok", mk("w-idle-ok", { status: "idle" })],
+      // Idle done worker, merged, dirty worktree -> MUST stay
+      ["w-idle-dirty", mk("w-idle-dirty", { status: "idle" })],
+    ]);
+    const logDir = join(vsHome, "teams", "vibesquad");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, "log.jsonl"),
+      [
+        JSON.stringify({ ts: pastGrace, agent: "w-err-ask", lane: "vibesquad", type: "needs-you", text: "Need owner answer?" }),
+        JSON.stringify({ ts: pastGrace, agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 abcdef1", refs: ["w-idle-ok"] }),
+        JSON.stringify({ ts: pastGrace, agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 abcdef2", refs: ["w-idle-dirty"] }),
+      ].join("\n") + "\n",
+    );
+    const h = harness(agents, {
+      briefRoot,
+      unitBranchState: async () => ({ unit: "u-ok", merged: true }),
+      isWorktreeDirty: async (cwd?: string) => Boolean(cwd && dirtyCwds.has(cwd)),
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1")); // hand paseo handle to plugin
+      const dry = await h.sweepDoneWorkersReport({ apply: false, now });
+      assert.deepEqual(dry.archive.map((x: any) => x.id).sort(), ["w-err-ok", "w-idle-ok"]);
+      assert.deepEqual(dry.kept.dirty.map((x: any) => x.id).sort(), ["w-err-dirty", "w-idle-dirty"]);
+      assert.ok(dry.kept["no-done-report"].some((x: any) => x.id === "w-err-unrelayed"));
+      assert.ok(dry.kept["no-done-report"].some((x: any) => x.id === "w-err-stale-stamp"));
+      assert.ok(dry.kept["needs-attention"].some((x: any) => x.id === "w-err-ask"));
+      assert.ok(dry.kept["not-idle"].some((x: any) => x.id === "w-running"));
+
+      // Server restart in the middle: fresh harness sees persisted vs.err-relayed + [done] and archives cleanly.
+      h.stop?.();
+      const h2 = harness(agents, {
+        briefRoot,
+        unitBranchState: async () => ({ unit: "u-ok", merged: true }),
+        isWorktreeDirty: async (cwd?: string) => Boolean(cwd && dirtyCwds.has(cwd)),
+      });
+      try {
+        await h2.onTurnEnded(agents.get("lead-1"));
+        const applied = await h2.sweepDoneWorkers(now);
+        assert.deepEqual(applied.sort(), ["w-err-ok", "w-idle-ok"]);
+        assert.equal(agents.get("w-err-ok").labels["vs.auto-archived"], "1");
+        assert.equal(agents.get("w-idle-ok").labels["vs.auto-archived"], "1");
+      } finally {
+        h2.stop?.();
+      }
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-3141 races: failed wake does not archive; delivered wake archives clean idle worker once, skips dirty and open-ask",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const mk = (id: string, extra: any = {}) => ({
+      id,
+      title: id,
+      cwd: join(briefRoot, id),
+      status: "idle",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker", ...(extra.labels ?? {}) },
+      ...extra,
+    });
+    const dirtyCwds = new Set([join(briefRoot, "w-dirty")]);
+    let failLeadSend = true;
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-clean", mk("w-clean")],
+      ["w-dirty", mk("w-dirty")],
+      ["w-ask", mk("w-ask")],
+    ]);
+    const h = harness(agents, {
+      briefRoot,
+      leadWakeCooldownMs: 10,
+      isWorktreeDirty: async (cwd?: string) => Boolean(cwd && dirtyCwds.has(cwd)),
+      onSend: async (id: string) => {
+        if (id === "lead-1" && failLeadSend) throw new Error("simulated lead wake failure");
+      },
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1"));
+      const logDir = join(vsHome, "teams", "vibesquad");
+      mkdirSync(logDir, { recursive: true });
+      const file = join(logDir, "log.jsonl");
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-ask", lane: "vibesquad", type: "needs-you", text: "Open ask?" }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 1111111", refs: ["w-clean"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 2222222", refs: ["w-dirty"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-1", lane: "vibesquad", type: "done", text: "PASS 0/0/0 3333333", refs: ["w-ask"] }),
+        ].join("\n") + "\n",
+      );
+      h.scanLogs(false);
+      await wait(120);
+      // Wake to lead failed: w-clean must NOT be archived yet.
+      assert.deepEqual(h.archivedIds, [], "failed wake must not archive worker");
+
+      // Now wake succeeds (delivering digest for all 3): only w-clean archives; w-dirty and w-ask stay live.
+      failLeadSend = false;
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-2", lane: "vibesquad", type: "done", text: "PASS 0/0/0 1111112", refs: ["w-clean"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-2", lane: "vibesquad", type: "done", text: "PASS 0/0/0 2222223", refs: ["w-dirty"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "digest-2", lane: "vibesquad", type: "done", text: "PASS 0/0/0 3333334", refs: ["w-ask"] }),
+        ].join("\n") + "\n",
+        { flag: "a" },
+      );
+      h.scanLogs(false);
+      await wait(150);
+      assert.deepEqual(h.archivedIds, ["w-clean"], "only clean, no-open-ask worker archives on delivered wake");
+      assert.equal(agents.get("w-dirty").archivedAt, undefined, "dirty worker stays live");
+      assert.equal(agents.get("w-ask").archivedAt, undefined, "open-ask worker stays live");
+    } finally {
+      h.stop?.();
     }
   }),
 );
