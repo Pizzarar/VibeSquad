@@ -102,7 +102,7 @@ export function startQueueFlusher(deps: FlushDeps): () => void {
     if (r?.loaded) pruneQueued(r.has);
     for (const agentId of Object.keys(queues)) {
       const status = deps.getStatus(agentId);
-      if (!status || status === "running" || status === "closed" || inflight.has(agentId)) continue;
+      if (!status || status === "running" || status === "initializing" || status === "closed" || inflight.has(agentId)) continue;
       const items = takeQueued(agentId);
       if (!items.length) continue;
       inflight.add(agentId);

@@ -500,11 +500,13 @@ test("describeQueueWait explains active tool, running turn, restart, provider qu
   assert.equal(serverWait.next, "Sends right after CI reports back");
   assert.equal(serverWait.steerEffect, "Pauses CI wait and steers Overlord immediately");
 
-  // Truthful fallback when idle/unknown status still has a queued item
+  // Truthful fallback when idle/unknown status still has a queued item (never invent a running turn)
   const fallbackWait = describeQueueWait({ status: "idle" }, item);
   assert.ok(fallbackWait);
-  assert.equal(fallbackWait.why, "Waiting for the current turn to finish");
-  assert.equal(fallbackWait.next, "Sends automatically when this turn finishes");
+  assert.equal(fallbackWait.why, "Waiting for the chat to be ready");
+  assert.equal(fallbackWait.next, "Sends automatically");
+  assert.equal(fallbackWait.steerEffect, "Sends right now instead of waiting");
+  assert.equal(fallbackWait.canSteerNow, true);
 });
 
 test("describeQueueWait translates locked steerEffect enums and honors explicit deliveryBlocked === false", () => {
@@ -583,8 +585,19 @@ test("composerSendTitle reflects truthful wait/steer state and Composer renders 
   const composerSrc = readSrc("Composer.tsx");
   assert.match(composerSrc, /queuedItems && queuedItems\.length > 0 && queueWait/);
   assert.match(composerSrc, /data-testid="composer-queue-wait"/);
+  assert.match(composerSrc, /disabled=\{!queueWait\.canSteerNow\}/);
+  assert.match(composerSrc, /aria-describedby=\{queueSteerId\}/);
+  assert.match(composerSrc, /id=\{queueSteerId\} className="one-chat-queue-steer"/);
+  assert.match(composerSrc, /role="status"/);
+  assert.match(composerSrc, /aria-live="polite"/);
+  assert.match(composerSrc, /aria-label="Remove queued message and restore to draft"/);
+  assert.match(composerSrc, /Send now unavailable:/);
   assert.match(composerSrc, /title=\{queueWait\.steerEffect\}/);
   assert.match(composerSrc, /sendTitle=\{sendTitle\}/);
+  const oneChatCss = readSrc("oneChat.css");
+  assert.match(oneChatCss, /\.btn\.ok\.composer-send-now-btn:disabled\s*\{[^}]*cursor:\s*not-allowed;/);
+  assert.match(oneChatCss, /\.composer-send-now-btn\s*\{[^}]*min-height:\s*44px;/);
+  assert.match(oneChatCss, /\.composer-queued-cancel-btn\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/);
 });
 
 // ── 3. Expandable backstage summary (src/Timeline.tsx + oneChatBackstage.ts) ──

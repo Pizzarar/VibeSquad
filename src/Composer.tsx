@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, useContext } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, useContext } from "react";
 import { MockChatContext } from "./mockChat";
 import { appendSaid, useDictation } from "./useDictation";
 import type { PaseoAgent } from "./agentTypes";
@@ -233,6 +233,7 @@ export function Composer({
   prompts,
   onAskSecondModel,
 }: ComposerProps) {
+  const queueSteerId = useId();
   // Classic is the default shell (readShell) and has no docked One Chat, so an empty Park drafts `/idea ` in this composer; shell v2 drafts it in One Chat.
   const parkEmpty = !draft.trim();
   const parkBusy = inboxParking;
@@ -650,6 +651,8 @@ export function Composer({
                     type="button"
                     className="btn small ok composer-send-now-btn"
                     data-testid="composer-send-now-btn"
+                    disabled={!queueWait.canSteerNow}
+                    aria-describedby={queueSteerId}
                     title={queueWait.steerEffect}
                     onClick={onSendQueuedNow}
                   >
@@ -661,6 +664,7 @@ export function Composer({
                     type="button"
                     className="btn ghost small composer-queued-cancel-btn"
                     data-testid="composer-queued-cancel-btn"
+                    aria-label="Remove queued message and restore to draft"
                     title="Remove queued message and restore to draft"
                     onClick={() => onCancelQueued()}
                   >
@@ -670,12 +674,20 @@ export function Composer({
               </div>
             )}
           </div>
-          <div className="one-chat-queue-meta" data-testid="composer-queue-wait">
+          <div
+            className="one-chat-queue-meta"
+            data-testid="composer-queue-wait"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
             <span className="one-chat-queue-why" data-testid="composer-queue-why">{queueWait.why}</span>
             <span className="one-chat-queue-next" data-testid="composer-queue-next">{queueWait.next}</span>
             {onSendQueuedNow && (
-              <span className="one-chat-queue-steer" data-testid="composer-queue-steer">
-                Send this now: {queueWait.steerEffect}
+              <span id={queueSteerId} className="one-chat-queue-steer" data-testid="composer-queue-steer">
+                {queueWait.canSteerNow
+                  ? `Send this now: ${queueWait.steerEffect}`
+                  : `Send now unavailable: ${queueWait.steerEffect}`}
               </span>
             )}
           </div>

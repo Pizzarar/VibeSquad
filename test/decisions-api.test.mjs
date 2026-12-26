@@ -453,3 +453,135 @@ test("idea-3134: old daemon Disk low / Scratch budget needs-you entries never op
   const items = dec.openDecisions({ squads: [{ id: "alpha", entries }], teams: TEAMS, now: NOW });
   assert.deepEqual(items.map((i) => i.ask), ["Merge it?"]);
 });
+
+test("idea-3055: refused restart-request needs-you closes only after a later successful restart-done", () => {
+  const refused = (hoursAgo, id = "rr-1") => ({
+    ts: iso(hoursAgo),
+    agent: "you",
+    lane: "hub",
+    type: "needs-you",
+    text: `restart-request ${id} refused before restart (old runtime kept): runtime NOT updated. Fix the reason, request again.`,
+    refs: [],
+  });
+  const doneMetric = (hoursAgo, text, who = "you") => ({
+    ts: iso(hoursAgo),
+    agent: who,
+    lane: "hub",
+    type: "metric",
+    text,
+    refs: [],
+  });
+  const otherAsk = ny("rn-lead", "ui", 5, "Should we rename the tab?");
+  const buttonCard = {
+    ts: iso(5),
+    agent: "you",
+    lane: "hub",
+    type: "needs-you",
+    text: "restart-request rr-btn refused before restart (old runtime kept): confirm?",
+    cardType: "owner-confirm",
+    refs: [],
+  };
+
+  // No later restart -> stays open
+  assert.equal(
+    dec.openDecisions({ squads: [{ id: "alpha", entries: [refused(5), otherAsk] }], teams: TEAMS, now: NOW }).length,
+    2,
+  );
+  // Later FAILED restart-done -> stays open
+  assert.equal(
+    dec.openDecisions({
+      squads: [{ id: "alpha", entries: [refused(5), doneMetric(2, "restart-feedback: restart-done FAILED (build-stamp mismatch)")] }],
+      teams: TEAMS,
+      now: NOW,
+    }).length,
+    1,
+  );
+  // Later spoofed agent-written restart-done -> stays open
+  assert.equal(
+    dec.openDecisions({
+      squads: [{ id: "alpha", entries: [refused(5), doneMetric(2, "restart-feedback: restart-done abc1234 (restart-request rr-2)", "rn-spoof")] }],
+      teams: TEAMS,
+      now: NOW,
+    }).length,
+    1,
+  );
+  // Later valid restart-done closes ONLY the older refused-restart card, not other asks, button-only cards, or newer refusals
+  const after = dec.openDecisions({
+    squads: [
+      { id: "alpha", entries: [refused(5, "rr-old"), otherAsk, buttonCard, refused(1, "rr-new")] },
+      { id: "beta", entries: [doneMetric(2, "restart-feedback: restart-done abc1234 (restart-request rr-2) [woken 1, skipped 0]")] },
+    ],
+    teams: TEAMS,
+    now: NOW,
+  });
+  assert.deepEqual(
+    after.map((i) => i.ask),
+    [
+      "Should we rename the tab?",
+      "restart-request rr-btn refused before restart (old runtime kept): confirm?",
+      "restart-request rr-new refused before restart (old runtime kept): runtime NOT updated. Fix the reason, request again.",
+    ],
+  );
+});
+
+test("idea-3055: createOpenAskIndex matches openDecisions for refused restart-request cards", async () => {
+  const oaiHome = tmp("vs-dec-oai-");
+  const writeOaiLog = (team, entries) => {
+    const d = path.join(oaiHome, "teams", team);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(path.join(d, "log.jsonl"), entries.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  };
+  const appendOaiLog = (team, entries) => {
+    const d = path.join(oaiHome, "teams", team);
+    mkdirSync(d, { recursive: true });
+    const file = path.join(d, "log.jsonl");
+    const prev = (() => { try { return readFileSync(file, "utf8"); } catch { return ""; } })();
+    writeFileSync(file, prev + entries.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  };
+  const refused = (hoursAgo, id) => ({
+    ts: iso(hoursAgo),
+    agent: "you",
+    lane: "hub",
+    type: "needs-you",
+    text: `restart-request ${id} refused before restart (old runtime kept): runtime NOT updated. Fix the reason, request again.`,
+    refs: [],
+  });
+  const doneMetric = (hoursAgo, text, who = "you") => ({
+    ts: iso(hoursAgo),
+    agent: who,
+    lane: "hub",
+    type: "metric",
+    text,
+    refs: [],
+  });
+  const idx = dec.createOpenAskIndex();
+  const collect = () => idx.collectOpenDecisions({ teams: TEAMS, agents: [], now: NOW, homeDir: oaiHome });
+  const asks = async () => (await collect()).map((i) => i.ask);
+
+  // Start with a refused card, a FAILED restart-done, an rn- spoofed restart-done, and an equal-timestamp success.
+  writeOaiLog("alpha", [
+    refused(5, "rr-old"),
+    doneMetric(5, "restart-feedback: restart-done eq1234 (restart-request rr-eq)"),
+    doneMetric(2, "restart-feedback: restart-done FAILED (build-stamp mismatch)"),
+    doneMetric(1.5, "restart-feedback: restart-done spoof123 (restart-request rr-spoof)", "rn-spoof"),
+  ]);
+  writeOaiLog("beta", []);
+  assert.deepEqual(await asks(), [
+    "restart-request rr-old refused before restart (old runtime kept): runtime NOT updated. Fix the reason, request again.",
+  ]);
+
+  // A newer valid success in another squad closes the older refused card.
+  appendOaiLog("beta", [
+    doneMetric(2, "restart-feedback: restart-done ok1234 (restart-request rr-ok) [woken 1, skipped 0]"),
+  ]);
+  assert.deepEqual(await asks(), []);
+
+  // A refusal newer than that success stays open; an older refusal arriving out of order is closed.
+  appendOaiLog("alpha", [
+    refused(1, "rr-new"),
+    refused(4, "rr-ooo"),
+  ]);
+  assert.deepEqual(await asks(), [
+    "restart-request rr-new refused before restart (old runtime kept): runtime NOT updated. Fix the reason, request again.",
+  ]);
+});

@@ -92,6 +92,17 @@ export function isOwnerYouEntry(e, { ownerNames = [], agentIds = new Set() } = {
 const ownerNamesOf = (userName) => [...new Set([String(userName ?? "").trim(), "you"].filter(Boolean))];
 /** G2: the ids a `decision` entry closes (`closes`, written by the VS server only after resolveLogClose). */
 const closesOf = (e) => (e?.type === "decision" && Array.isArray(e.closes) ? e.closes.map(String).filter((id) => DECISION_ID_RE.test(id)) : []);
+/** Narrow match for refused pre-restart needs-you cards emitted by server/restart-request.mjs notUpdatedNeedsYouText(). */
+const REFUSED_RESTART_ASK_RE = /^restart-request\s+\S+\s+refused before restart \(old runtime kept\):/;
+/** Successful restart completion logged via `vs log restart-feedback "restart-done <tip> ..."`. Never matches `restart-done FAILED`. */
+const RESTART_DONE_RE = /^restart-feedback:\s*restart-done\s+(?!FAILED\b)/;
+function isSuccessfulRestartDoneEntry(e, { ownerNames = [], agentIds = new Set() } = {}) {
+  if (e?.type !== "metric") return false;
+  if (!RESTART_DONE_RE.test(String(e.text ?? ""))) return false;
+  const who = String(e.agent ?? "");
+  if (!who || agentIds.has(who)) return false;
+  return ownerNames.some((n) => n && n.toLowerCase() === who.toLowerCase()) || !isRunnerAgentId(who);
+}
 const CLOSER_ROLES = new Set(["lead", "brainstorm", "former-lead", "former-brainstorm"]);
 const sameText = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
 /**
@@ -182,6 +193,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
   const closeCtx = { byId, teams };
   const items = [];
   const squadInfo = new Map();
+  let latestRestartDoneTs = -Infinity;
   const cutoff = now - lookbackMs;
   // A label that repeats a logged needs-you (same asker, same text) is that log item, open or closed: answering the log item
   // closes it, so it must not resurface as a fresh label item.
@@ -215,6 +227,9 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       }
       if (e.type === "metric" && e.actionAudit?.status === "failed") {
         for (const id of decisionRefsOf(e)) failedActions.add(id);
+      }
+      if (isSuccessfulRestartDoneEntry(e, ownerCtx)) {
+        latestRestartDoneTs = Math.max(latestRestartDoneTs, tsOf(e.ts));
       }
       if (!isNeedsYouType(e.type) || tsOf(e.ts) < cutoff) continue;
       if (e.agent === "vibesquad-server" && /^(?:Scratch budget exceeded|Disk low on)\b/.test(String(e.text ?? ""))) continue; // idea-3134: retired cards; the autosweep handles it
@@ -300,8 +315,11 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
 
   // Oldest first. Ties keep insertion order (Array.prototype.sort is stable): log position within a Squad, Squads in registry
   // order, then labels. A hash-id tiebreak would reorder same-second asks unpredictably.
-  items.sort((x, y) => x.ts - y.ts);
-  return items.slice(0, maxItems).map((i) => {
+  const openItems = Number.isFinite(latestRestartDoneTs)
+    ? items.filter((i) => !(!i.buttonOnly && REFUSED_RESTART_ASK_RE.test(i.rawText) && latestRestartDoneTs > i.ts))
+    : items;
+  openItems.sort((x, y) => x.ts - y.ts);
+  return openItems.slice(0, maxItems).map((i) => {
     const asker = byId.get(i.askerId);
     return {
       ...i,
@@ -404,6 +422,7 @@ function createEmptyOpenAskState(file = "") {
     laneYou: new Map(), // `${type}\0${agent}\0${lane.toLowerCase()}` -> { type, agent, lane, ts, tsMs }
     youRefs: new Map(), // `${type}\0${agent}\0${refId}` -> { type, agent, refId, ts, tsMs }
     closes: new Map(),  // `${agent}\0${closeId}` -> { agent, closeId, ts, tsMs }
+    restartDone: null,  // { agent, ts, tsMs, text } | null — newest successful restart-done metric entry
     lastBytesRead: 0,
     bytesBehind: 0,
     caughtUp: true,
@@ -467,13 +486,17 @@ function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }) 
     const lk = v.lane.toLowerCase();
     ownerLaneTs.set(lk, Math.max(ownerLaneTs.get(lk) ?? -Infinity, v.tsMs));
   }
+  const restartDoneTs = state.restartDone && isSuccessfulRestartDoneEntry({ type: "metric", agent: state.restartDone.agent, text: state.restartDone.text }, ownerCtx)
+    ? state.restartDone.tsMs
+    : -Infinity;
   for (const [id, item] of state.needsYou) {
     const lk = item.entry.lane.toLowerCase();
     const sc = state.closes.get(`${item.entry.agent}\u0000${id}`);
     const closed =
       ownerClosedIds.has(id) ||
       (ownerLaneTs.get(lk) ?? -Infinity) > item.tsMs ||
-      Boolean(sc && !(sc.tsMs < item.tsMs));
+      Boolean(sc && !(sc.tsMs < item.tsMs)) ||
+      (REFUSED_RESTART_ASK_RE.test(norm(item.entry.text)) && restartDoneTs > item.tsMs);
     if (closed) {
       state.needsYou.delete(id);
       state.needsYouBytes = Math.max(0, state.needsYouBytes - item.bytes);
@@ -503,7 +526,7 @@ function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }) 
   }
 }
 
-function ingestOpenAskLine(squadId, state, line) {
+function ingestOpenAskLine(squadId, state, line, ownerCtx = null) {
   let e;
   try {
     e = JSON.parse(line);
@@ -540,6 +563,15 @@ function ingestOpenAskLine(squadId, state, line) {
     }
     return;
   }
+  if (e.type === "metric" && RESTART_DONE_RE.test(String(e.text ?? ""))) {
+    const allowed = ownerCtx ? isSuccessfulRestartDoneEntry(e, ownerCtx) : !isRunnerAgentId(String(e.agent ?? ""));
+    if (!allowed) return;
+    const prev = state.restartDone;
+    if (!prev || tsMs > prev.tsMs) {
+      state.restartDone = { agent: String(e.agent ?? ""), ts: e.ts, tsMs, text: String(e.text ?? "") };
+    }
+    return;
+  }
   const cids = closesOf(e);
   if (cids.length) {
     const agent = String(e.agent ?? "");
@@ -551,7 +583,7 @@ function ingestOpenAskLine(squadId, state, line) {
   }
 }
 
-function materializeOpenAskEntries(squadId, state, extraLines = []) {
+function materializeOpenAskEntries(squadId, state, extraLines = [], ownerCtx = null) {
   const view = extraLines.length
     ? {
         needsYou: new Map(state.needsYou),
@@ -559,14 +591,16 @@ function materializeOpenAskEntries(squadId, state, extraLines = []) {
         laneYou: new Map(state.laneYou),
         youRefs: new Map(state.youRefs),
         closes: new Map(state.closes),
+        restartDone: state.restartDone,
       }
     : state;
-  for (const line of extraLines) ingestOpenAskLine(squadId, view, line);
+  for (const line of extraLines) ingestOpenAskLine(squadId, view, line, ownerCtx);
   const out = [];
   for (const v of view.needsYou.values()) out.push(v.entry);
   for (const v of view.laneYou.values()) out.push({ type: v.type, agent: v.agent, lane: v.lane, ts: v.ts });
   for (const v of view.youRefs.values()) out.push({ type: v.type, agent: v.agent, lane: "", ts: v.ts, refs: [`${DECISION_REF_PREFIX}${v.refId}`] });
   for (const v of view.closes.values()) out.push({ type: "decision", agent: v.agent, lane: "", ts: v.ts, closes: [v.closeId] });
+  if (view.restartDone) out.push({ type: "metric", agent: view.restartDone.agent, lane: "", ts: view.restartDone.ts, text: view.restartDone.text });
   return out;
 }
 
@@ -704,7 +738,7 @@ export function createOpenAskIndex({
             raw = buf.toString("utf8", start, nl);
           }
           const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-          if (line) ingestOpenAskLine(id, next, line);
+          if (line) ingestOpenAskLine(id, next, line, ownerCtx);
           start = nl + 1;
           lastNewlineOffset = pos - (got - start);
         }
@@ -778,7 +812,7 @@ export function createOpenAskIndex({
           { offset: next.offset, size: st.size, bytesBehind: next.bytesBehind },
         );
       }
-      return materializeOpenAskEntries(id, next, provisional);
+      return materializeOpenAskEntries(id, next, provisional, ownerCtx);
     } finally {
       await fh.close();
     }

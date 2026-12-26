@@ -95,7 +95,7 @@ export function describeQueueWait(
   } else if (disconnected) {
     why = "Waiting for the connection to reconnect";
   } else if (ahead > 0) {
-    why = `Waiting behind ${ahead} earlier ${ahead === 1 ? "turn" : "turns"} on the provider queue`;
+    why = `Waiting behind ${ahead} earlier ${ahead === 1 ? "turn" : "turns"}`;
   } else if (openTool) {
     why = target
       ? `Waiting for ${openTool} to finish on ${target}`
@@ -105,7 +105,7 @@ export function describeQueueWait(
       ? `Waiting for ${target}'s current turn to finish`
       : "Waiting for the current turn to finish";
   } else {
-    why = "Waiting for the current turn to finish";
+    why = "Waiting for the chat to be ready";
   }
 
   let next: string;
@@ -117,8 +117,10 @@ export function describeQueueWait(
     next = "Sends automatically once reconnected";
   } else if (ahead > 0) {
     next = "Sends automatically when a turn slot opens";
-  } else {
+  } else if (running || openTool) {
     next = "Sends automatically when this turn finishes";
+  } else {
+    next = "Sends automatically";
   }
 
   const canSteerNow = !restarting && !disconnected;
@@ -129,8 +131,10 @@ export function describeQueueWait(
     steerEffect = "Waits until the session is back online before steering";
   } else if (openTool) {
     steerEffect = `Interrupts ${openTool} and steers the current turn right now`;
-  } else {
+  } else if (running) {
     steerEffect = "Interrupts and steers the current turn right now instead of waiting";
+  } else {
+    steerEffect = "Sends right now instead of waiting";
   }
 
   return { why, next, steerEffect, canSteerNow };
@@ -164,7 +168,7 @@ export function composerSendTitle(
     return "Queues until the connection reconnects";
   }
   if (ahead > 0) {
-    return `Queues behind ${ahead} earlier ${ahead === 1 ? "turn" : "turns"} on the provider queue`;
+    return `Queues behind ${ahead} earlier ${ahead === 1 ? "turn" : "turns"}`;
   }
   if (agent.status === "running") {
     if (openTool) {

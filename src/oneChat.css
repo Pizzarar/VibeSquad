@@ -78,6 +78,18 @@ html[data-vibe="boring"] .one-chat-queue-steer {
   word-break: normal;
 }
 
+/* Override boring.css .btn.ok:disabled and styles.css .btn:disabled so a disabled button looks muted. */
+html[data-vibe="boring"] .composer-queued-banner .btn.ok.composer-send-now-btn:disabled {
+  background: var(--surface-3);
+  background-image: none;
+  border: 1px solid var(--border-strong);
+  color: var(--text-2);
+  opacity: 1;
+  box-shadow: none;
+  text-shadow: none;
+  cursor: not-allowed;
+}
+
 /* ── Mixed-intent acknowledgment card ─────────────────────────────────────── */
 
 html[data-vibe="boring"] .one-chat-ack {
@@ -474,14 +486,14 @@ html[data-vibe="boring"] .one-chat-ack-try:hover {
     flex: 1 1 auto;
     min-width: 0;
     max-width: 100%;
-    min-height: 40px;
+    min-height: 44px;
     white-space: normal;
   }
 
   html[data-vibe="boring"] .composer-queued-banner .composer-queued-cancel-btn {
     flex: 0 0 auto;
-    min-width: 40px;
-    min-height: 40px;
+    min-width: 44px;
+    min-height: 44px;
   }
 
   html[data-vibe="boring"] .one-chat-queue-meta {
