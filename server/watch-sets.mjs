@@ -51,6 +51,7 @@ export const FINAL_CAP = 1200;
 export const FINAL_TOTAL_CAP = 4000;
 const REPORTS_PER_AGENT = 20;
 const SNAP_REFRESH_MS = 60_000; // re-read a watched agent this often, so a missed runner event cannot hang the set
+const SNAP_RETRY_MS = 5_000; // idea-3467: after a mid-read event discards a snapshot, retry soon without a tight loop
 const LOSS_CONFIRM_MS = 10_000; // allow an in-place resume to get past the runner's transient lost state
 const BACKFILL_TAIL_BYTES = 4 * 1024 * 1024;
 /** A suite item with one of these refs (or none) matches any run; any other ref must equal the run's agentId. */
@@ -276,10 +277,23 @@ function openRestartRequest(raw) {
   } catch {
     return null;
   }
-  const cur = doc && typeof doc === "object" ? doc.current : null;
-  if (!cur || typeof cur !== "object" || typeof cur.id !== "string" || !OPEN_REQUEST_STATES.has(cur.state)) return null;
-  const at = timeOf(cur.createdAt) || timeOf(cur.requestedAt) || timeOf(cur.windowAt);
-  return { id: cur.id, at: Number.isFinite(at) && at ? iso(at) : null };
+  let target = doc && typeof doc === "object" ? doc.current : null;
+  if (!target || typeof target !== "object" || typeof target.id !== "string" || !OPEN_REQUEST_STATES.has(target.state)) return null;
+  // idea-2529: when a restart request is chained on current.next, bind to the latest open/chained successor.
+  // "chained" is accepted on the next hop only (doc.current must still be in OPEN_REQUEST_STATES).
+  const seen = new Set([target]);
+  while (
+    target.next &&
+    typeof target.next === "object" &&
+    !seen.has(target.next) &&
+    typeof target.next.id === "string" &&
+    (target.next.state === "chained" || OPEN_REQUEST_STATES.has(target.next.state))
+  ) {
+    seen.add(target.next);
+    target = target.next;
+  }
+  const at = timeOf(target.createdAt) || timeOf(target.requestedAt) || timeOf(target.windowAt);
+  return { id: target.id, at: Number.isFinite(at) && at ? iso(at) : null };
 }
 const restartRequestPath = (home) => path.join(vsHome(home), "restart-request.json");
 function readOpenRestartRequest(home) {
@@ -1469,11 +1483,20 @@ export function createWatchEngine({
     return out.sort((a, b) => timeOf(a.rec.finishedAt ?? a.rec.startedAt) - timeOf(b.rec.finishedAt ?? b.rec.startedAt));
   }
 
-  /** restart-request.json (current + history) as a flat list; [] when absent or mid-write. */
+  /** restart-request.json (current + chained next + history) as a flat list; [] when absent or mid-write. */
   function readRestartRequests() {
     const doc = readJson(path.join(vsHome(home), "restart-request.json"));
     if (!doc || typeof doc !== "object") return [];
-    return [doc.current, ...(Array.isArray(doc.history) ? doc.history : [])].filter((r) => r && typeof r === "object");
+    const out = [];
+    const seen = new Set();
+    for (let r = doc.current; r && typeof r === "object" && !seen.has(r); r = r.next) {
+      seen.add(r);
+      out.push(r);
+    }
+    if (Array.isArray(doc.history)) {
+      for (const r of doc.history) if (r && typeof r === "object") out.push(r);
+    }
+    return out;
   }
 
   /** Async inputs for one evaluation: re-read stale watched agents, resolve report authors. */
@@ -1493,7 +1516,15 @@ export function createWatchEngine({
           const a = await getAgent(ref);
           const readAt = now();
           const current = agents.get(ref);
-          if (current?.lastEventAt !== lastEventAt) continue; // a runner event arrived during the read
+          if (current?.lastEventAt !== lastEventAt) {
+            // idea-3467: a runner event arrived during the read, discarding this snapshot. Pull the refresh timer back so we
+            // reread soon instead of waiting SNAP_REFRESH_MS, without tight-looping; leave an entry cleared by an input event deleted.
+            if (lastSnap.has(ref) && refreshMs > SNAP_RETRY_MS) {
+              const retryStamp = readAt - refreshMs + SNAP_RETRY_MS;
+              if (retryStamp < (lastSnap.get(ref) ?? Infinity)) lastSnap.set(ref, retryStamp);
+            }
+            continue;
+          }
           // Only an authoritative not-found counts as missing. Preserve archive events so completed archived turns
           // still get their final-message read even if the runner has removed the record.
           const snapshot = a === null && !current?.archived ? { id: ref, status: "closed", lost: true } : a;

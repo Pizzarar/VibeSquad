@@ -854,3 +854,61 @@ test("idea-3680: vs who shows ASLEEP (exit 1) for wakeable auto-archived lead/Bu
     env.cleanup();
   }
 });
+
+test("idea-2678: vs who piped to a closed reader handles EPIPE cleanly without hiding other errors or changing exit codes", async () => {
+  const { spawn } = await import("node:child_process");
+  const { EventEmitter } = await import("node:events");
+  const env = makeMockEnv();
+  try {
+    for (let i = 0; i < 40; i++) {
+      env.writeAgent({
+        id: `rn-worker-epipe-${String(i).padStart(2, "0")}`,
+        title: `Worker ${i} with a long enough title to fill output lines cleanly`,
+        lastStatus: "idle",
+        cwd: REPO_ROOT,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+        lastUsage: { contextWindowUsedTokens: 1000 + i },
+      });
+    }
+    const runClosedStdout = (args) => new Promise((resolve) => {
+      const child = spawn(process.execPath, [CLI_PATH, ...args], {
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+          VIBESQUAD_HOME: env.vsHome,
+          VIBESQUAD_ROOT: env.dir,
+          VIBESQUAD_IGNORE_HOME_TEAMS: "1",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      child.stdout.destroy();
+      let stderr = "";
+      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+      child.on("close", (code, signal) => resolve({ code, signal, stderr }));
+    });
+    // Exit 0 command: stays 0, no EPIPE stack trace.
+    const ok = await runClosedStdout(["who", "workers", "--team", "vibesquad", "--lane", "vibesquad"]);
+    assert.equal(ok.signal, null);
+    assert.equal(ok.code, 0, `expected exit 0, got ${ok.code}; stderr:\n${ok.stderr}`);
+    assert.doesNotMatch(ok.stderr, /EPIPE/i);
+    // Exit 1 command (NONE): keeps exit code 1, no EPIPE stack trace.
+    const miss = await runClosedStdout(["who", "lead", "--team", "vibesquad", "--lane", "vibesquad"]);
+    assert.equal(miss.signal, null);
+    assert.equal(miss.code, 1, `expected exit 1 for NONE, got ${miss.code}; stderr:\n${miss.stderr}`);
+    assert.doesNotMatch(miss.stderr, /EPIPE/i);
+    // Non-EPIPE stdout errors are still thrown, never swallowed.
+    const { installStdoutEpipeGuard } = await import("../cli/vs.mjs");
+    const fakeStream = new EventEmitter();
+    installStdoutEpipeGuard(fakeStream);
+    assert.doesNotThrow(() => fakeStream.emit("error", Object.assign(new Error("broken pipe"), { code: "EPIPE" })));
+    const enospc = Object.assign(new Error("no space"), { code: "ENOSPC" });
+    const origStack = enospc.stack;
+    assert.throws(
+      () => fakeStream.emit("error", enospc),
+      (err) => err === enospc && err.stack === origStack,
+    );
+    assert.equal(fakeStream.listenerCount("error"), 1, "guard remains installed after re-emitting non-EPIPE error");
+  } finally {
+    env.cleanup();
+  }
+});

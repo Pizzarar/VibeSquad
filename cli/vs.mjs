@@ -6356,10 +6356,31 @@ export function main(argv) {
   }
 }
 
+/** idea-2678: ignore EPIPE when a downstream reader closes early; keep all other stdout errors visible. */
+export function installStdoutEpipeGuard(stream = process.stdout) {
+  if (typeof stream?.on !== "function") return;
+  const onError = (err) => {
+    if (err?.code === "EPIPE") return;
+    // Remove and re-emit when we are the sole listener so Node preserves the original error object, stack, and unhandled-error trace.
+    if (typeof stream.removeListener === "function" && typeof stream.emit === "function" && stream.listenerCount?.("error") === 1) {
+      stream.removeListener("error", onError);
+      try {
+        stream.emit("error", err);
+      } finally {
+        stream.on("error", onError);
+      }
+      return;
+    }
+    throw err;
+  };
+  stream.on("error", onError);
+}
+
 const invokedArg = process.argv[1] ? path.resolve(process.argv[1]) : "";
 const selfFile = path.resolve(import.meta.filename);
 const invokedBase = path.basename(invokedArg, path.extname(invokedArg)).toLowerCase();
 if (invokedArg === selfFile || invokedBase === "vs") {
+  installStdoutEpipeGuard(process.stdout);
   const warning = staleWarning();
   if (warning) process.stderr.write(`${warning}
 `);

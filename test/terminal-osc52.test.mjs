@@ -2,23 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { decodeOsc52Write } from "../src/terminalIo.ts";
 
-test("OSC 52 decodes UTF-8 for clipboard, primary, and default selections", () => {
+test("OSC 52 decodes UTF-8 for clipboard, primary, default, and combined c/p selections", () => {
   const text = "\uFEFFcafé 日本語 🐈\n";
   const payload = Buffer.from(text).toString("base64");
-  for (const selection of ["c", "p", ""]) {
-    assert.equal(decodeOsc52Write(`${selection};${payload}`), text);
+  for (const selection of ["c", "p", "cp", "pc", "cs", "p0", ""]) {
+    assert.equal(decodeOsc52Write(`${selection};${payload}`), text, selection);
   }
   assert.equal(decodeOsc52Write("c;"), "");
 });
 
 test("OSC 52 ignores clipboard read queries", () => {
-  for (const selection of ["c", "p", ""]) {
-    assert.equal(decodeOsc52Write(`${selection};?`), null);
+  for (const selection of ["c", "p", "cp", "pc", ""]) {
+    assert.equal(decodeOsc52Write(`${selection};?`), null, selection);
   }
 });
 
 test("OSC 52 rejects unsupported selections, malformed base64, and invalid UTF-8", () => {
-  for (const data of ["c", "s;YQ==", "cp;YQ==", "c;YQ==;YQ==", "c;!!!", "c;/w=="]) {
+  for (const data of ["c", "s;YQ==", "q;YQ==", "0;YQ==", "c\n;YQ==", "C;YQ==", "c;YQ==;YQ==", "c;!!!", "c;/w=="]) {
     assert.equal(decodeOsc52Write(data), null, data);
   }
 });

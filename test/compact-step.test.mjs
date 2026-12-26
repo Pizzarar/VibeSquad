@@ -947,3 +947,68 @@ test("direct /compact whose own turn fails or is cancelled (after its own turn_s
     assert.ok(elapsed < 120, `${kind}: should fail promptly without waiting for timeoutMs, got ${elapsed}ms`);
   }
 });
+
+test("idea-2845: compact-step pins label write to role via updateLabelsIf and skips compaction if lead was retired", async () => {
+  const a = lead("rn-retire-race");
+  const ifCalls = [];
+  const plainCalls = [];
+  const sends = [];
+  const listeners = new Set();
+  const runner = {
+    subscribeEvents: (l) => { listeners.add(l); return () => listeners.delete(l); },
+    async fetchAgent() { return { agent: a }; },
+    async updateAgent(id, body) { plainCalls.push({ id, body }); },
+    async updateLabelsIf(id, op) {
+      ifCalls.push({ id, op });
+      // Lead retired before the label write landed.
+      return { applied: false };
+    },
+    async sendAgentPrompt(id, text) { sends.push({ id, text }); return { ok: true, queued: false }; },
+  };
+  const c = createCompactor({ runner, timeoutMs: 120, settleMs: 40 });
+  const res = await c.run(a, {
+    focus: LEAD_COMPACT_FOCUS,
+    cap: 150_000,
+    kind: "lead",
+    armed: true,
+    labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" },
+  });
+  assert.equal(ifCalls.length, 1, "must route compaction label write through updateLabelsIf");
+  assert.deepEqual(ifCalls[0].op.ifLabels, { role: ["lead"] });
+  assert.equal(ifCalls[0].op.ifArchived, false);
+  assert.equal(plainCalls.length, 0, "must not fall back to unpinned updateAgent when updateLabelsIf rejects");
+  assert.equal(sends.length, 0, "must not send /compact to a lead whose role changed");
+  assert.equal(res.outcome, "skipped");
+  assert.equal(res.reason, "role-changed");
+  assert.equal(compactNotAttempted(res), true);
+});
+
+test("idea-2845 L2: default label write without patch sends only vs.compacted-at, never first-class labels", async () => {
+  const FIRST_CLASS = ["squad", "team", "lane", "role", "ord", "profile"];
+  const a = { ...lead("rn-no-patch"), labels: { squad: "vibesquad", team: "vibesquad", lane: "solid", role: "lead", ord: "1", profile: "default" } };
+  const ifCalls = [];
+  const listeners = new Set();
+  const runner = {
+    subscribeEvents: (l) => { listeners.add(l); return () => listeners.delete(l); },
+    async fetchAgent() { return { agent: a }; },
+    async updateAgent() { throw new Error("unexpected plain updateAgent"); },
+    async updateLabelsIf(id, op) {
+      const bad = Object.keys(op.labels ?? {}).filter((k) => FIRST_CLASS.includes(k));
+      if (bad.length) throw new Error(`labels-if may not write ${bad.join(", ")}`);
+      ifCalls.push({ id, op });
+      return { applied: true };
+    },
+    async sendAgentPrompt(_id, _text) {
+      queueMicrotask(() => {
+        for (const l of listeners) l({ kind: "turn_started", agentId: a.id });
+        for (const l of listeners) l({ kind: "timeline", type: "compacted", agentId: a.id });
+      });
+      return { ok: true, queued: false };
+    },
+  };
+  const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20 });
+  const res = await c.run(a, { focus: LEAD_COMPACT_FOCUS, cap: 150_000, kind: "lead" });
+  assert.equal(ifCalls.length, 1);
+  assert.deepEqual(Object.keys(ifCalls[0].op.labels), [COMPACTED_AT_LABEL]);
+  assert.equal(res.outcome, "ok");
+});

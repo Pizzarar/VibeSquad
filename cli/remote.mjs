@@ -18,7 +18,8 @@ import { projectOfCwd } from "../server/build-caches.mjs";
 
 export const REMOTE_USAGE =
   "usage: vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch [--unit <u>] [--project <p>]] [--build-clone --ref <sha|branch> [--project <p>]] [--status] [--max-bytes <n>] [--json] -- <cmd>\n" +
-  "       vs remote <host> --gui [--timeout <s>] [--approve-wait <dur>] [--screenshot <s>] [--wait <s>] [--gui-dry-run] -- <program> [args...]";
+  "       vs remote <host> --gui [--timeout <s>] [--approve-wait <dur>] [--screenshot <s>] [--wait <s>] [--gui-dry-run] -- <program> [args...]\n" +
+  "       --gui secrets: keep secrets in an env var or file on the target (the launch card's hiding is best effort).";
 
 // 0.4.1-beta.1 H1: no built-in hosts. Every remote host comes from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS,
 // so a fresh install never resolves (or ssh-probes) a host it was not told about.

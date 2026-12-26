@@ -2802,6 +2802,100 @@ test(
 );
 
 test(
+  "idea-2458: a reworded 4-count duplicate [done] is deduped via parseVerdictLine (relayed once)",
+  withPluginEnv(async (sb) => {
+    const agents = new Map([
+      ["lead-1", mk("lead-1", "lead")],
+      ["w-1", mk("w-1", "worker")],
+    ]);
+    const h = await pluginHarness(sb, agents, {
+      timelineFor: (aid) => (aid === "w-1" ? [{ item: { type: "assistant_message", text: "PASS 0/0/1/2 deadbeef: w1 body" } }] : []),
+    });
+    try {
+      const now = Date.now();
+      writeLog(sb, [
+        { ts: iso(now), agent: "dig-1", lane: "vibesquad", type: "done", text: "PASS 0/0/1/2 deadbeef: first summary", refs: ["w-1"] },
+        { ts: iso(now + 10), agent: "dig-2", lane: "vibesquad", type: "done", text: "PASS 0/0/1/2 deadbeef: reworded retry", refs: ["w-1"] },
+        { ts: iso(now + 20), agent: "dig-3", lane: "vibesquad", type: "done", text: "PASS 0/1/2 deadbeef: canonical 3-count retry", refs: ["w-1"] },
+      ]);
+      h.scanLogs(false);
+      await wait(250);
+      const toLead = h.sent.filter((s) => s.to === "lead-1");
+      const relays = toLead.filter((s) => s.text.startsWith("New team log event"));
+      assert.equal(relays.length, 1, JSON.stringify(toLead));
+      assert.doesNotMatch(relays[0].text, /reworded retry/, "4-count reworded duplicate must be dropped");
+      assert.doesNotMatch(relays[0].text, /canonical 3-count retry/, "3-count equivalent duplicate must be dropped");
+    } finally {
+      h.stop();
+    }
+  }),
+);
+
+test(
+  "idea-2458 M1: quoted PASS before a real FAIL never hides the FAIL in either order",
+  withPluginEnv(async (sb) => {
+    const quoted = "- PASS 0/0/0 abc1234 (round 1)";
+    const quotedThenFail = `${quoted}\nFAIL 0/1/0 abc1234`;
+    for (const [label, entries] of [
+      ["quoted-then-fail", [quoted, quotedThenFail]],
+      ["fail-then-quoted", [quotedThenFail, quoted]],
+    ]) {
+      const agents = new Map([
+        ["lead-1", mk("lead-1", "lead")],
+        ["w-1", mk("w-1", "worker")],
+      ]);
+      const h = await pluginHarness(sb, agents, {
+        timelineFor: (aid) => (aid === "w-1" ? [{ item: { type: "assistant_message", text: quotedThenFail } }] : []),
+      });
+      try {
+        const now = Date.now();
+        writeLog(
+          sb,
+          entries.map((text, i) => ({ ts: iso(now + i * 10), agent: `dig-${i + 1}`, lane: "vibesquad", type: "done", text, refs: ["w-1"] })),
+        );
+        h.scanLogs(false);
+        await wait(250);
+        const toLead = h.sent.filter((s) => s.to === "lead-1");
+        const forwards = toLead.map((s) => s.text).join("\n").split("auto-forwarded report").length - 1;
+        assert.equal(forwards, 2, `${label}: both entries must relay, got ${JSON.stringify(toLead)}`);
+        assert.match(toLead.map((s) => s.text).join("\n"), /FAIL 0\/1\/0 abc1234/, `${label}: FAIL relay must never be dropped`);
+      } finally {
+        h.stop();
+      }
+    }
+  }),
+);
+
+test(
+  "idea-2458 L1: distinct 4-count severities and contradictory twin PASS shas never merge in duplicateDoneRelay",
+  withPluginEnv(async (sb) => {
+    const agents = new Map([
+      ["lead-1", mk("lead-1", "lead")],
+      ["w-1", mk("w-1", "worker")],
+    ]);
+    const h = await pluginHarness(sb, agents, {
+      timelineFor: (aid) => (aid === "w-1" ? [{ item: { type: "assistant_message", text: "FAIL 1/0/0/0 abc1234" } }] : []),
+    });
+    try {
+      const now = Date.now();
+      writeLog(sb, [
+        { ts: iso(now), agent: "dig-1", lane: "vibesquad", type: "done", text: "FAIL 1/0/0/0 abc1234", refs: ["w-1"] },
+        { ts: iso(now + 10), agent: "dig-2", lane: "vibesquad", type: "done", text: "FAIL 0/1/0/0 abc1234", refs: ["w-1"] },
+        { ts: iso(now + 20), agent: "dig-3", lane: "vibesquad", type: "done", text: "PASS 0/0/0 abc1234 def5678", refs: ["w-1"] },
+        { ts: iso(now + 30), agent: "dig-4", lane: "vibesquad", type: "done", text: "PASS 0/0/0 abc1234 9999999", refs: ["w-1"] },
+      ]);
+      h.scanLogs(false);
+      await wait(250);
+      const toLead = h.sent.filter((s) => s.to === "lead-1");
+      const forwards = toLead.map((s) => s.text).join("\n").split("auto-forwarded report").length - 1;
+      assert.equal(forwards, 4, JSON.stringify(toLead));
+    } finally {
+      h.stop();
+    }
+  }),
+);
+
+test(
   "idea-450 H1: an Overlord's watch ping and the lane lead's [done] relay each get the final (keyed by recipient, not worker)",
   withPluginEnv(async (sb) => {
     const agents = new Map([
@@ -4718,6 +4812,87 @@ test("H1: watchedRefs and watchedScope return null on corrupt watches.json (even
     rmSync(file);
     assert.deepEqual([...engine.watchedRefs()], []);
     assert.deepEqual([...engine.watchedScope().lanes], []);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-3467: a snapshot discarded when an event arrives mid-read is retried soon (not 60s), without a tight loop", async () => {
+  const sb = sandbox();
+  try {
+    const clock = { t: T0 };
+    let reads = 0;
+    let engine;
+    const getAgent = async (ref) => {
+      reads++;
+      if (reads === 1) {
+        // Simulate a runner event arriving mid-read so the first snapshot is discarded.
+        clock.t += 100;
+        engine.onRunnerEvent(agentEv(ref, "running"));
+        return { id: ref, status: "running", labels: { role: "worker" } };
+      }
+      return { id: ref, status: "idle", labels: { role: "worker" } };
+    };
+    engine = createWatchEngine({
+      home: sb.home,
+      tmpdir: sb.tmp,
+      now: () => clock.t,
+      getAgent,
+      alive: () => false,
+      deliver: () => true,
+      retryMs: 0,
+    });
+    engine.start();
+    addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "rn-mid" }] }, { home: sb.home, now: clock.t });
+    await engine.tick();
+    assert.equal(reads, 1, "first read ran and was discarded due to mid-read event");
+
+    // Immediate next tick (1s later) must NOT tight-loop.
+    clock.t += 1_000;
+    await engine.tick();
+    assert.equal(reads, 1, "must not tight-loop immediately after mid-read discard");
+
+    // Soon after (well under SNAP_REFRESH_MS = 60s), it retries.
+    clock.t += 5_000;
+    await engine.tick();
+    assert.equal(reads, 2, "discarded snapshot must be retried well before 60s");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-3467: a mid-read input event that cleared lastSnap is not re-throttled on discard", async () => {
+  const sb = sandbox();
+  try {
+    const clock = { t: T0 };
+    let reads = 0;
+    let engine;
+    const getAgent = async (ref) => {
+      reads++;
+      if (reads === 1) {
+        clock.t += 100;
+        engine.onRunnerEvent({ kind: "timeline", type: "input", agentId: ref, ts: clock.t });
+        return { id: ref, status: "running", labels: { role: "worker" } };
+      }
+      return { id: ref, status: "idle", labels: { role: "worker" } };
+    };
+    engine = createWatchEngine({
+      home: sb.home,
+      tmpdir: sb.tmp,
+      now: () => clock.t,
+      getAgent,
+      alive: () => false,
+      deliver: () => true,
+      retryMs: 0,
+    });
+    engine.start();
+    addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "rn-mid-in" }] }, { home: sb.home, now: clock.t });
+    await engine.tick();
+    assert.equal(reads, 1);
+
+    clock.t += 100;
+    await engine.tick();
+    assert.equal(reads, 2, "input-cleared lastSnap must stay deleted for immediate reread");
   } finally {
     sb.cleanup();
   }

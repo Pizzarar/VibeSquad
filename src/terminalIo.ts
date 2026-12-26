@@ -42,7 +42,7 @@ export function decodeOsc52Write(data: string): string | null {
   const separator = data.indexOf(";");
   if (separator === -1) return null;
   const selection = data.slice(0, separator);
-  if (selection !== "c" && selection !== "p" && selection !== "") return null;
+  if (selection !== "" && (!/^[a-z0-7]*$/.test(selection) || !/[cp]/.test(selection))) return null;
 
   const payload = data.slice(separator + 1);
   if (payload === "?" || payload.length > Math.ceil(OSC_52_MAX_BYTES / 3) * 4) return null;

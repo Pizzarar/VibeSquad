@@ -280,7 +280,7 @@ export function createCompactor({
   /**
    * opts: focus, cap (soft: still-over at or above it), kind, teamId, laneId, plus (K2c) armed: the caller's crossing tracker is
    * the loop guard, so the once-per-life guards (vs.compacted-at label, `tried`) are not checked; labels: the label PATCH written
-   * with vs.compacted-at (default: the agent's labels, pre-K2c); hardCap: the raw meter at which a running /compact turn stops
+   * with vs.compacted-at (default: only vs.compacted-at, never first-class keys); hardCap: the raw meter at which a running /compact turn stops
    * (reason=hard-cap) so the caller's forced handoff is not held behind the compaction.
    */
   async function run(agent, opts = {}) {
@@ -330,8 +330,36 @@ export function createCompactor({
       } catch { /* logging never blocks the ladder */ }
       return res;
     };
+    // idea-2845: pin compaction label writes (and rollbacks) to the snapshot's role and archived state via labels-if,
+    // so a lead retired while compaction is starting never gets compacted or overwritten.
+    const writeLabels = async (labelPatch) => {
+      if (typeof runner.updateLabelsIf !== "function") {
+        await runner.updateAgent(id, { labels: labelPatch });
+        return { applied: true };
+      }
+      let r;
+      try {
+        r = await runner.updateLabelsIf(id, {
+          labels: labelPatch,
+          ifLabels: { role: [String(labels.role ?? "").trim()] },
+          ifArchived: Boolean(agent.archivedAt),
+        });
+      } catch (e) {
+        if (e?.status !== 404) throw e;
+        r = { applied: false, unsupported: true };
+      }
+      if (r?.unsupported === true) {
+        await runner.updateAgent(id, { labels: labelPatch });
+        return { applied: true };
+      }
+      return { applied: r?.applied === true };
+    };
     try {
-      await runner.updateAgent(id, { labels: { ...(patch ?? labels), [COMPACTED_AT_LABEL]: new Date().toISOString() } });
+      const wrote = await writeLabels({ ...(patch ?? {}), [COMPACTED_AT_LABEL]: new Date().toISOString() });
+      if (!wrote.applied) {
+        tried.delete(id);
+        return { outcome: "skipped", reason: "role-changed" };
+      }
     } catch {
       return finish("failed", { reason: "label-write" }); // without the label a replay could loop: do not compact
     }
@@ -348,7 +376,7 @@ export function createCompactor({
         ...(Number.isFinite(n) && n > 0 ? { [COMPACT_COUNT_LABEL]: n > 1 ? String(n - 1) : "" } : {}),
       };
       let rolledBack = true;
-      try { await runner.updateAgent(id, { labels: rollback }); } catch { rolledBack = false; }
+      try { rolledBack = (await writeLabels(rollback)).applied; } catch { rolledBack = false; }
       // A rollback that did not land leaves the attempt counted (fails safe: one life-cap slot, never a retry loop).
       return finish("failed", { reason, ...extra, ...(rolledBack ? { uncounted: true, rollback } : {}) });
     };
