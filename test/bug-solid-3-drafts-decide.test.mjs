@@ -137,3 +137,54 @@ test("idea-3578: storage errors are treated as no draft and never throw", async 
     d.setDecisionNote("");
   });
 });
+
+test("idea-3578: persisted decision and chat drafts are bounded and prune stale index entries", async () => {
+  const storage = makeStorage(new Map([
+    ["vs.draft:decide.draft-keys", JSON.stringify(["missing-1", "corrupt-1", "keep-1"])],
+    ["vs.draft:decide.draft:corrupt-1", "{bad-json"],
+    ["vs.draft:decide.draft:keep-1", JSON.stringify({ choice: "reply", text: "Kept" })],
+  ]));
+  const win1 = makeWindow();
+  const d1 = await loadDecisionDrafts(storage, win1);
+
+  assert.deepEqual(d1.getDecisionDrafts().drafts, { "keep-1": { choice: "reply", text: "Kept" } });
+  win1.emit("pagehide");
+  assert.deepEqual(JSON.parse(storage.getItem("vs.draft:decide.draft-keys")), ["keep-1"]);
+  assert.equal(storage.getItem("vs.draft:decide.draft:corrupt-1"), null);
+
+  for (let i = 0; i < 120; i++) {
+    d1.updateDecisionDrafts((cur) => ({ ...cur, [`ask-${i}`]: { choice: "reply", text: `r${i}` } }));
+    d1.setChatAskDraft(`chat-${i}`, `c${i}`);
+  }
+  win1.emit("pagehide");
+
+  const draftKeys = JSON.parse(storage.getItem("vs.draft:decide.draft-keys"));
+  const chatKeys = JSON.parse(storage.getItem("vs.draft:decide.chat-keys"));
+  assert.equal(draftKeys.length, 100, "decision draft storage must be capped at 100 entries");
+  assert.equal(chatKeys.length, 100, "chat draft storage must be capped at 100 entries");
+  assert.equal(storage.getItem("vs.draft:decide.draft:ask-0"), null, "oldest decision draft evicted");
+  assert.equal(storage.getItem("vs.draft:decide.chat:chat-0"), null, "oldest chat draft evicted");
+  assert.ok(storage.getItem("vs.draft:decide.draft:ask-119"), "newest decision draft kept");
+  assert.ok(storage.getItem("vs.draft:decide.chat:chat-119"), "newest chat draft kept");
+});
+
+test("idea-3578: pruneDecisionDrafts removes closed pick-only drafts and orphaned typed drafts clear on notice dismiss", async () => {
+  const storage = makeStorage();
+  const win1 = makeWindow();
+  const d1 = await loadDecisionDrafts(storage, win1);
+
+  d1.updateDecisionDrafts(() => ({
+    "open-1": { choice: "reply", text: "Still open" },
+    "closed-pick": { choice: "alt:1" },
+    "closed-typed": { choice: "reply", text: "Typed before close" },
+  }));
+  win1.emit("pagehide");
+
+  d1.pruneDecisionDrafts(new Set(["open-1"]));
+  assert.equal(storage.getItem("vs.draft:decide.draft:closed-pick"), null, "closed pick-only draft dropped from storage");
+  const goneNotice = d1.getAnswerNotices().find((n) => n.id === "gone:closed-typed");
+  assert.ok(goneNotice, "closed typed draft keeps notice");
+  d1.dismissAnswerNotice(goneNotice.key);
+  assert.equal(storage.getItem("vs.draft:decide.draft:closed-typed"), null, "dismissing gone notice clears stored draft");
+  assert.ok(storage.getItem("vs.draft:decide.draft:open-1"), "open draft stays stored");
+});

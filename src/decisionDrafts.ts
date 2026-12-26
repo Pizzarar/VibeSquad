@@ -11,9 +11,23 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { clearDraft, getDraft, setDraft } from "./drafts.ts";
 
 const DRAFT_INDEX_KEY = "decide.draft-keys";
+const CHAT_INDEX_KEY = "decide.chat-keys";
 const NOTE_KEY = "decide.note";
+const MAX_PERSISTED_DRAFTS = 100;
 const draftKey = (id: string) => `decide.draft:${id}`;
 const chatKey = (id: string) => `decide.chat:${id}`;
+
+function trimIndex(ids: Set<string>, keyOf: (id: string) => string): boolean {
+  let trimmed = false;
+  while (ids.size > MAX_PERSISTED_DRAFTS) {
+    const oldest = ids.values().next().value;
+    if (oldest === undefined) break;
+    ids.delete(oldest);
+    clearDraft(keyOf(oldest));
+    trimmed = true;
+  }
+  return trimmed;
+}
 
 function parseStagedChoice(raw: string): StagedChoice | null {
   if (!raw) return null;
@@ -47,18 +61,22 @@ function ensureDraftsLoaded(): void {
   const rawIndex = getDraft(DRAFT_INDEX_KEY);
   if (!rawIndex) return;
   let ids: unknown;
-  try { ids = JSON.parse(rawIndex); } catch { return; }
-  if (!Array.isArray(ids)) return;
+  try { ids = JSON.parse(rawIndex); } catch { clearDraft(DRAFT_INDEX_KEY); return; }
+  if (!Array.isArray(ids)) { clearDraft(DRAFT_INDEX_KEY); return; }
   const loaded: Record<string, StagedChoice> = {};
   let any = false;
+  let indexDirty = false;
   for (const id of ids) {
-    if (typeof id !== "string" || !id || id in draftState.drafts) continue;
+    if (typeof id !== "string" || !id) { indexDirty = true; continue; }
+    if (id in draftState.drafts) continue;
     const parsed = parseStagedChoice(getDraft(draftKey(id)));
-    if (!parsed) continue;
+    if (!parsed) { clearDraft(draftKey(id)); indexDirty = true; continue; }
     loaded[id] = parsed;
+    persistedDraftIds.delete(id);
     persistedDraftIds.add(id);
     any = true;
   }
+  if (trimIndex(persistedDraftIds, draftKey) || indexDirty) syncDraftIndex();
   if (any) draftState = { ...draftState, drafts: { ...loaded, ...draftState.drafts } };
 }
 
@@ -110,7 +128,9 @@ export function updateDecisionDrafts(
     } else {
       autoDrafts.delete(id);
       if (next[id]) {
-        if (!persistedDraftIds.has(id)) { persistedDraftIds.add(id); indexChanged = true; }
+        persistedDraftIds.delete(id);
+        persistedDraftIds.add(id);
+        indexChanged = true;
         setDraft(draftKey(id), JSON.stringify(next[id]));
       } else if (persistedDraftIds.delete(id)) {
         clearDraft(draftKey(id));
@@ -120,6 +140,7 @@ export function updateDecisionDrafts(
       }
     }
   }
+  if (trimIndex(persistedDraftIds, draftKey)) indexChanged = true;
   if (indexChanged) syncDraftIndex();
   setDraftState({ drafts: next });
 }
@@ -393,10 +414,33 @@ export function useDecisionNote(): string {
 // ---- Chat ask reply drafts (canonical ask id, persisted via ./drafts; never pruned by logged-decision refresh) --------
 let chatDrafts: Record<string, string> = {};
 const hydratedChatIds = new Set<string>();
+const persistedChatIds = new Set<string>();
+let chatIndexHydrated = false;
 const chatDraftSubs = new Set<() => void>();
 const emitChatDrafts = () => chatDraftSubs.forEach((f) => f());
 const subscribeChatDrafts = (f: () => void) => { chatDraftSubs.add(f); return () => void chatDraftSubs.delete(f); };
+function syncChatIndex(): void {
+  if (persistedChatIds.size === 0) clearDraft(CHAT_INDEX_KEY);
+  else setDraft(CHAT_INDEX_KEY, JSON.stringify([...persistedChatIds]));
+}
+function ensureChatIndexLoaded(): void {
+  if (chatIndexHydrated) return;
+  chatIndexHydrated = true;
+  const rawIndex = getDraft(CHAT_INDEX_KEY);
+  if (!rawIndex) return;
+  let ids: unknown;
+  try { ids = JSON.parse(rawIndex); } catch { clearDraft(CHAT_INDEX_KEY); return; }
+  if (!Array.isArray(ids)) { clearDraft(CHAT_INDEX_KEY); return; }
+  let dirty = false;
+  for (const id of ids) {
+    if (typeof id !== "string" || !id || !getDraft(chatKey(id))) { dirty = true; continue; }
+    persistedChatIds.delete(id);
+    persistedChatIds.add(id);
+  }
+  if (trimIndex(persistedChatIds, chatKey) || dirty) syncChatIndex();
+}
 function ensureChatDraftLoaded(id: string): void {
+  ensureChatIndexLoaded();
   if (!id || hydratedChatIds.has(id)) return;
   hydratedChatIds.add(id);
   const v = getDraft(chatKey(id));
@@ -413,13 +457,24 @@ export function setChatAskDraft(id: string, text: string): void {
   const prev = chatDrafts[id] ?? "";
   if (prev === text) return;
   const next = { ...chatDrafts };
-  if (text) { next[id] = text; setDraft(chatKey(id), text); }
-  else { delete next[id]; clearDraft(chatKey(id)); }
+  if (text) {
+    next[id] = text;
+    persistedChatIds.delete(id);
+    persistedChatIds.add(id);
+    setDraft(chatKey(id), text);
+    trimIndex(persistedChatIds, chatKey);
+    syncChatIndex();
+  } else {
+    delete next[id];
+    if (persistedChatIds.delete(id)) syncChatIndex();
+    clearDraft(chatKey(id));
+  }
   chatDrafts = next;
   emitChatDrafts();
 }
 export function clearChatAskDraft(id: string): void {
   ensureChatDraftLoaded(id);
+  if (persistedChatIds.delete(id)) syncChatIndex();
   clearDraft(chatKey(id));
   if (!(id in chatDrafts)) return;
   const next = { ...chatDrafts };
@@ -443,15 +498,24 @@ export function migrateLegacyChatAskDrafts(openAsks: readonly { id: string; lega
     byLegacy.set(ask.legacyId, set);
   }
   let next: Record<string, string> | null = null;
+  let indexChanged = false;
   for (const [legacyId, matches] of byLegacy) {
     if (!(legacyId in chatDrafts) || matches.size !== 1) continue;
     const [canonicalId] = matches;
     if (canonicalId in chatDrafts) continue;
     next ??= { ...chatDrafts };
     next[canonicalId] = next[legacyId];
+    persistedChatIds.delete(legacyId);
+    persistedChatIds.delete(canonicalId);
+    persistedChatIds.add(canonicalId);
+    indexChanged = true;
     setDraft(chatKey(canonicalId), next[canonicalId]);
     delete next[legacyId];
     clearDraft(chatKey(legacyId));
+  }
+  if (indexChanged) {
+    trimIndex(persistedChatIds, chatKey);
+    syncChatIndex();
   }
   if (next) {
     chatDrafts = next;
@@ -461,12 +525,15 @@ export function migrateLegacyChatAskDrafts(openAsks: readonly { id: string; lega
 
 export function resetDecisionDraftsForTest(): void {
   for (const id of new Set([...persistedDraftIds, ...Object.keys(draftState.drafts)])) clearDraft(draftKey(id));
-  for (const id of new Set([...hydratedChatIds, ...Object.keys(chatDrafts)])) clearDraft(chatKey(id));
+  for (const id of new Set([...persistedChatIds, ...hydratedChatIds, ...Object.keys(chatDrafts)])) clearDraft(chatKey(id));
   clearDraft(DRAFT_INDEX_KEY);
+  clearDraft(CHAT_INDEX_KEY);
   clearDraft(NOTE_KEY);
   persistedDraftIds.clear();
+  persistedChatIds.clear();
   hydratedChatIds.clear();
   draftsHydrated = false;
+  chatIndexHydrated = false;
   noteHydrated = false;
   draftState = { drafts: {}, locked: new Set(), undoable: new Set() };
   lockHolders.clear();
