@@ -613,7 +613,7 @@ const WAKE_TOOL_ID_RE = /^[\w-]{1,128}$/;
  * and carries a tool-use id that resolves, inside the loaded window, to exactly one non-owner turn.
  * Anything malformed, missing, unresolved, ambiguous, mixed, invalidated, or outside the window returns undefined (stays visible).
  */
-export function resolveWakeTurnOwner(event, toolTurns) {
+export function resolveWakeTurnOwner(event, toolTurns, invalidatedBefore = 0) {
   if (!event || typeof event !== "object" || event.malformed === true) return undefined;
   const hasNotices = event.notices !== undefined;
   const hasIds = event.toolUseIds !== undefined;
@@ -650,7 +650,7 @@ export function resolveWakeTurnOwner(event, toolTurns) {
     const matches = toolTurns.get(id);
     if (!matches || matches.length !== 1) return undefined;
     const hit = matches[0];
-    if (!hit || hit.invalidated === true || hit.untrusted === true || hit.mixed === true || !hit.owner || hit.owner === "owner") {
+    if (!hit || hit.invalidated === true || hit.index < invalidatedBefore || hit.untrusted === true || hit.mixed === true || !hit.owner || hit.owner === "owner") {
       return undefined;
     }
     if (resolvedTurn === undefined) {
@@ -670,15 +670,12 @@ export function toTimeline(events, opts = {}) {
   // idea-3155: tool_use id -> array of turn records seen inside this loaded window.
   // Storing every call (including owner/unowned/untrusted/invalidated) ensures reused ids stay ambiguous and visible.
   const toolTurns = new Map();
-  const allTurns = [];
+  let nextTurnIdx = 0;
+  let invalidatedBefore = 0;
   const wakeTrustedFromSeq = opts?.windowStart > 0
     ? (events.find((e) => endsTurn(e) && !(e.type === "status" && e.status === "lost"))?.seq ?? Infinity)
     : -Infinity;
-  const newTurn = (owner = undefined, untrusted = false) => {
-    const t = { owner, mixed: false, invalidated: false, untrusted };
-    allTurns.push(t);
-    return t;
-  };
+  const newTurn = (owner = undefined, untrusted = false) => ({ index: nextTurnIdx++, owner, mixed: false, untrusted });
   let currentTurn = newTurn(undefined, wakeTrustedFromSeq > -Infinity);
   let turnOwner;
   let lostOwner; // owner of a turn cut by status: "lost", inherited by a following resume: true Continue input
@@ -692,14 +689,14 @@ export function toTimeline(events, opts = {}) {
     let rowOwner;
     if (e.type === "wake") {
       if (turnOwner === undefined) {
-        const resolved = resolveWakeTurnOwner(e, toolTurns);
+        const resolved = resolveWakeTurnOwner(e, toolTurns, invalidatedBefore);
         if (resolved) {
           turnOwner = resolved;
           currentTurn.owner = resolved;
         }
       } else if (turnOwner !== "owner") {
         // A malformed, unresolved, or conflicting wake mid-turn makes ownership ambiguous: fail open.
-        if (resolveWakeTurnOwner(e, toolTurns) !== turnOwner) {
+        if (resolveWakeTurnOwner(e, toolTurns, invalidatedBefore) !== turnOwner) {
           turnOwner = undefined;
           currentTurn.mixed = true;
         }
@@ -741,7 +738,7 @@ export function toTimeline(events, opts = {}) {
     if (turnEnds) {
       lostOwner = e.type === "status" && e.status === "lost" ? turnOwner : undefined;
       if (e.type === "exit" || (e.type === "status" && (e.status === "parked" || e.status === "lost"))) {
-        for (const t of allTurns) t.invalidated = true;
+        invalidatedBefore = nextTurnIdx;
       }
       turnOwner = undefined; // every turn-ending boundary hands the next turn back (this row keeps its owner: base is already built)
       currentTurn = newTurn(undefined, e.seq < wakeTrustedFromSeq);

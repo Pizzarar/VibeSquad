@@ -173,7 +173,7 @@ test("Overlord chat stays populated across 60+ agent turns, auto-pages back to o
     assert.doesNotMatch(initialText, /Earliest owner question from page 1/);
     assert.doesNotMatch(initialText, /Hidden older agent reply 21\./);
     assert.doesNotMatch(initialText, /Agent check-in 22/);
-    assert.match(initialText, /backstage check-ins? handled/);
+    assert.match(initialText, /agent updates?/);
     assert.match(initialText, /1 tool, 1 still running/);
 
     // Draft survives everything below.

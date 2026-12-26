@@ -641,11 +641,11 @@ test("backstage folds routine handoffs, restarts, routing, and check-ins while k
   assert.deepEqual(firstRun.categories, ["handoffs", "restarts", "routing", "status"]);
   assert.equal(
     formatBackstageSummary(firstRun, false),
-    "⚙ 4 backstage check-ins handled (handoffs, restarts, routing, status) · Expand",
+    "4 agent updates (handoffs, restarts, routing, status) · Show",
   );
   assert.equal(
     formatBackstageSummary(firstRun, true),
-    "⚙ 4 backstage check-ins handled (handoffs, restarts, routing, status) · Collapse",
+    "4 agent updates (handoffs, restarts, routing, status) · Hide",
   );
 
   // Plain routine check-in preserves concise label compatible with desk-backstage-e2e
@@ -653,8 +653,8 @@ test("backstage folds routine handoffs, restarts, routing, and check-ins while k
   assert.ok(secondRun);
   assert.notEqual(secondRun, firstRun);
   assert.equal(secondRun.count, 1);
-  assert.equal(formatBackstageSummary(secondRun, false), "⚙ 1 backstage check-in handled · Expand");
-  assert.equal(formatBackstageSummary(secondRun, true), "⚙ 1 backstage check-in handled · Collapse");
+  assert.equal(formatBackstageSummary(secondRun, false), "1 agent update · Show");
+  assert.equal(formatBackstageSummary(secondRun, true), "1 agent update · Hide");
 });
 
 test("idea-3107: non-owner turns running vs log decision (including review-override-auth) stay collapsed in backstageRuns while needs-you & vs: callouts stay visible", () => {

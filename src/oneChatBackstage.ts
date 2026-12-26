@@ -351,9 +351,9 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
 }
 
 export function formatBackstageSummary(run: BackstageRun, expanded: boolean): string {
-  const noun = run.count === 1 ? "check-in" : "check-ins";
+  const noun = run.count === 1 ? "agent update" : "agent updates";
   const nonStatus = run.categories.filter((c) => c !== "status");
   const detail = nonStatus.length > 0 ? ` (${run.categories.join(", ")})` : "";
-  const action = expanded ? "Collapse" : "Expand";
-  return `⚙ ${run.count} backstage ${noun} handled${detail} · ${action}`;
+  const action = expanded ? "Hide" : "Show";
+  return `${run.count} ${noun}${detail} · ${action}`;
 }

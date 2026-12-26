@@ -122,6 +122,15 @@ html[data-vibe="boring"] .shell-v2-right-chat .timeline .tl-user {
   border-radius: 9px 9px 3px 9px;
   background: color-mix(in srgb, var(--accent) 16%, var(--surface-2));
 }
+html[data-vibe="boring"] .shell-v2-right-chat .timeline .tl-user.tl-user-agent {
+  align-self: flex-start;
+  margin-left: 0;
+  margin-right: auto;
+  border-color: var(--border-strong, var(--border));
+  border-left: 2px solid var(--border-strong, var(--border));
+  border-radius: 9px 9px 9px 3px;
+  background: var(--surface-1);
+}
 
 .shell-v2-right-chat .tl-assistant p {
   margin-block: 0 0.5em;
@@ -764,6 +773,12 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
   font-size: 14px;
   line-height: 1.5;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat .timeline .tl-user.tl-user-agent {
+  align-self: flex-start;
+  margin: 0 62px 0 0;
+  border-left: 2px solid var(--border-strong, var(--line));
+  background: var(--panel);
+}
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat .timeline .tl-assistant {
   position: relative;
   display: flex;
@@ -1054,6 +1069,10 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack[data-chat
   align-self: center;
   margin-inline: auto;
   box-sizing: border-box;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack[data-chat-full="true"] .shell-v2-right-chat .timeline .tl-user.tl-user-agent {
+  border-left: 2px solid var(--border-strong, var(--line));
+  background: var(--panel);
 }
 /* The side chat sizes a tool row to its text; full size keeps it on the 820px column. */
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-stack[data-chat-full="true"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat .timeline button.tl-tool[aria-expanded] {

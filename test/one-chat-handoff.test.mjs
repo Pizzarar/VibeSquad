@@ -280,7 +280,7 @@ test("backstage folding works independently per lead across a 3-lead chain with 
     assert.ok(entry, `missing ${text}`);
     const run = runs.get(entry);
     assert.ok(run, `${text} must fold into backstage`);
-    assert.equal(formatBackstageSummary(run, false), "⚙ 1 backstage check-in handled · Expand");
+    assert.equal(formatBackstageSummary(run, false), "1 agent update · Show");
     return run;
   });
 

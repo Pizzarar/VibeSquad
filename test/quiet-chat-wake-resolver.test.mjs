@@ -250,6 +250,29 @@ test("out-of-window wake stays visible without widening the window scan", async 
   const cutWake = cutPage.entries.find((e) => e.item.text === "wake reply");
   assert.ok(cutWake);
   assert.equal(cutWake.turnOwner, undefined, "pre-boundary cut-off call must never trust a rogue steer owner");
+
+  // Real `before`-window read whose wake's originating tool call lies before the window must stay visible.
+  const beforeEvents = ev([
+    { type: "input", text: "ping", senderId: "rn-agent" },
+    call("t-before-win"), result("t-before-win"),
+    { type: "output", text: "started" }, ...done,
+    ...Array.from({ length: 500 }, (_, i) => ({ type: "error", message: `spacer-b-${i}` })),
+    ...done,
+    ...ownerTurns(3, "mid"),
+    ...wake({ toolUseIds: ["t-before-win"] }),
+    ...ownerTurns(20, "after-b"),
+  ]);
+  const cursorSeq = beforeEvents.find((e) => e.type === "output" && e.text === "after-b-reply-2").seq;
+  const bBefore = backendFor(beforeEvents);
+  const beforePage = await bBefore.fetchAgentTimeline("a", {
+    direction: "before",
+    cursor: { epoch: "runner", seq: cursorSeq },
+    limit: 10,
+  });
+  const beforeWake = beforePage.entries.find((e) => e.item.text === "wake reply");
+  assert.ok(beforeWake, "wake reply must be in before page");
+  assert.equal(beforeWake.turnOwner, undefined, "before-window wake whose tool call lies before the window must stay visible");
+  assert.equal(bBefore.calls.length, 1, "before-window read must not widen the scan to chase wake provenance");
 });
 
 test("both read paths (unwindowed and windowed tail/before) give the same answer via the shared resolver", async () => {

@@ -64,6 +64,7 @@ import { hydrateOneChatAck, useLiveCommitments } from "./oneChatLiveAdapter";
 import { computeBackstageRuns, formatBackstageSummary, hasOwnerReadableMessage, isOwnerCalloutEntry, type BackstageRun } from "./oneChatBackstage";
 import {
   handoffMountKey,
+  isConversationBoundary,
   isSameLeadLane,
   joinHandoffSegments,
   leadPredecessorLinkOf,
@@ -1092,6 +1093,40 @@ export function agentTrafficSender({ item }: Entry): string | undefined {
   if (owner === false) return "server";
 }
 
+type BackstagePromptInfo = { key: string; sender: string; text: string | null };
+
+function findBackstagePrompt(
+  base: readonly Entry[],
+  indexByEntry: ReadonlyMap<Entry, number>,
+  target: Entry,
+): BackstagePromptInfo | null {
+  const idx = indexByEntry.get(target);
+  if (idx === undefined) return null;
+  for (let i = idx - 1; i >= 0; i--) {
+    const prev = base[i];
+    if (!prev || isConversationBoundary(prev) || prev.turnEnd || prev.ownerBoundary) break;
+    const sender = agentTrafficSender(prev);
+    if (sender) {
+      const text = stripBootPreamble(typeof prev.item?.text === "string" ? prev.item.text : "").trim();
+      return {
+        key: `${prev.sourceAgentId ?? "live"}:${prev.seqStart ?? i}`,
+        sender,
+        text: text || null,
+      };
+    }
+    if (prev.item?.type === "user_message") break;
+  }
+  const owner = target.turnOwner;
+  if (owner && owner !== "owner") {
+    return {
+      key: `turn:${target.sourceAgentId ?? "live"}:${owner}:${target.seqStart ?? idx}`,
+      sender: owner,
+      text: null,
+    };
+  }
+  return null;
+}
+
 type PhoneMsgMenuRequest = {
   speaker: string;
   text: string;
@@ -1335,9 +1370,20 @@ export function TimelineItem({
         >
           {phoneChat && !compactOverlordChat && (
             <div className="tl-msg-head">
-              {trafficSender && <span className="tl-agent-sender" data-testid="tl-agent-sender">{trafficSender}</span>}
+              {trafficSender && (
+                <span className="tl-agent-sender" data-testid="tl-agent-sender" title={trafficSender} aria-label={trafficSender}>
+                  {trafficSender}
+                </span>
+              )}
               <Stamp iso={e.timestamp} />
               {menuBtn}
+            </div>
+          )}
+          {trafficSender && !phoneChat && !compactOverlordChat && (
+            <div className="tl-agent-head">
+              <span className="tl-agent-sender" data-testid="tl-agent-sender" title={trafficSender} aria-label={trafficSender}>
+                {trafficSender}
+              </span>
             </div>
           )}
           {urls.length > 0 && (
@@ -1349,11 +1395,7 @@ export function TimelineItem({
           )}
           {transfer && <span className="vs-context-transfer"><SourceChatChip {...transfer} /></span>}
           {sent.body}
-          {compactOverlordChat ? <ChatBubbleMeta speaker={trafficSender ?? "You"} timestamp={e.timestamp} trailing={menuBtn} /> : (!phoneChat && (
-            trafficSender
-              ? <><span className="tl-agent-sender" data-testid="tl-agent-sender">{trafficSender}</span><Stamp iso={e.timestamp} /></>
-              : <Stamp iso={e.timestamp} />
-          ))}
+          {compactOverlordChat ? <ChatBubbleMeta speaker={trafficSender ?? "You"} timestamp={e.timestamp} trailing={menuBtn} /> : (!phoneChat && <Stamp iso={e.timestamp} />)}
           {sent.chips.length > 0 && (
             <div className="tl-file-chips">
               {sent.chips.map((c, i) =>
@@ -3142,7 +3184,23 @@ export function Timeline({
   const [selectedEntryKey, setSelectedEntryKey] = useState<string | null>(null);
   const [expandedRunKeys, setExpandedRunKeys] = useState<Set<string>>(() => new Set());
   const [expandedBackstage, setExpandedBackstage] = useState<Set<string>>(() => new Set());
+  const pendingBackstageAnchorRef = useRef<{ key: string; offset: number } | null>(null);
   useEffect(() => setExpandedBackstage(new Set()), [scopeKey]);
+  useLayoutEffect(() => {
+    const anchor = pendingBackstageAnchorRef.current;
+    const el = timelineRef.current;
+    if (!anchor || !el) return;
+    pendingBackstageAnchorRef.current = null;
+    const btn = Array.from(el.querySelectorAll<HTMLElement>("[data-backstage-key]"))
+      .find((node) => node.dataset.backstageKey === anchor.key);
+    if (btn) {
+      const nextTop = btn.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      el.scrollTop += nextTop - anchor.offset;
+    }
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    pinned.current = near;
+    setIsPinned((p) => (p === near ? p : near));
+  }, [expandedBackstage]);
   const [agentTrafficOpen, setAgentTrafficOpen] = useState(false);
   const mock = useContext(MockChatContext);
   const mockOn = mock !== null;
@@ -3183,6 +3241,12 @@ export function Timeline({
     compactOverlordChat && row.kind === "entry" && agentTrafficSender(row.entry) ? [index] : [],
   );
   const agentTrafficRows = new Set(agentTraffic);
+  const baseIndexMap = useMemo(() => {
+    if (!backstageEnabled || !compactOverlordChat) return null;
+    const map = new Map<Entry, number>();
+    base.forEach((entry, idx) => map.set(entry, idx));
+    return map;
+  }, [backstageEnabled, compactOverlordChat, base]);
   const backstageRows = new Map<BackstageRun, { first: number; last: number }>();
   shown.forEach((row, index) => {
     const run = backstage?.get(row.kind === "run" ? row.entries[0] : row.entry);
@@ -3635,25 +3699,60 @@ export function Timeline({
         </TimelineErrorBoundary>
       </Fragment>
     ));
+    let promptInfo: BackstagePromptInfo | null = null;
+    if (run && expanded && compactOverlordChat && baseIndexMap) {
+      const curEntry = e.kind === "run" ? e.entries[0] : e.entry;
+      const curPrompt = curEntry ? findBackstagePrompt(base, baseIndexMap, curEntry) : null;
+      if (curPrompt) {
+        const prevRow = i > 0 ? shown[i - 1] : undefined;
+        const prevEntry = prevRow ? (prevRow.kind === "run" ? prevRow.entries[0] : prevRow.entry) : undefined;
+        const sameRunPrev = prevEntry && backstage?.get(prevEntry) === run;
+        const prevPrompt = sameRunPrev && prevEntry ? findBackstagePrompt(base, baseIndexMap, prevEntry) : null;
+        if (!prevPrompt || prevPrompt.key !== curPrompt.key) promptInfo = curPrompt;
+      }
+    }
+    const summaryLabel = run ? formatBackstageSummary(run, expanded) : "";
     return (
       <Fragment key={`g-${rowKey}`}>
         {run && rows?.first === i && (
           <div className="tl tl-compaction tl-backstage">
-            <button type="button" className="tl-backstage-toggle" aria-expanded={expanded} onClick={() => {
-              pinned.current = false;
-              setExpandedBackstage((prev) => {
-                const next = new Set(prev);
-                if (next.has(run.key)) next.delete(run.key);
-                else next.add(run.key);
-                return next;
-              });
-            }}>
-              {formatBackstageSummary(run, expanded)}
+            <button
+              type="button"
+              className="tl-backstage-toggle"
+              data-backstage-key={run.key}
+              aria-expanded={expanded}
+              aria-label={summaryLabel}
+              onClick={(ev) => {
+                const el = timelineRef.current;
+                if (el) {
+                  const btnTop = ev.currentTarget.getBoundingClientRect().top - el.getBoundingClientRect().top;
+                  pendingBackstageAnchorRef.current = { key: run.key, offset: btnTop };
+                }
+                pinned.current = false;
+                setExpandedBackstage((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(run.key)) next.delete(run.key);
+                  else next.add(run.key);
+                  return next;
+                });
+              }}
+            >
+              {summaryLabel}
             </button>
           </div>
         )}
         {run && expanded ? (
           <div className={rows?.last === i ? "tl-backstage-item tl-backstage-item-last" : "tl-backstage-item"}>
+            {promptInfo && (
+              <div className="tl-backstage-prompt" data-testid="tl-backstage-prompt">
+                <span className="tl-agent-sender" title={promptInfo.sender} aria-label={promptInfo.sender}>
+                  {promptInfo.sender}
+                </span>
+                <span className="tl-backstage-prompt-text">
+                  {promptInfo.text ?? "No prompt in loaded chat"}
+                </span>
+              </div>
+            )}
             {content}
           </div>
         ) : content}

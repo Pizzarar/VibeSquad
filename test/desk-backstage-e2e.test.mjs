@@ -92,13 +92,13 @@ for (const theme of ["dark", "light"]) {
       page.on("pageerror", (error) => errors.push(error.message));
       const timeline = page.locator(".timeline");
       await page.goto(`${baseUrl}/?team=project&agent=rn-overlord`);
-      const strip = timeline.getByRole("button", { name: /3 backstage check-ins handled/ });
+      const strip = timeline.getByRole("button", { name: /3 agent updates/ });
       await strip.waitFor();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       assert.equal(await strip.count(), 1);
       assert.equal(await strip.evaluate((button) => button.scrollWidth <= button.clientWidth), true);
       assert.equal(await strip.getAttribute("aria-expanded"), "false");
-      assert.equal(await timeline.getByRole("button", { name: /1 backstage check-in handled/ }).count(), 1);
+      assert.equal(await timeline.getByRole("button", { name: /1 agent update/ }).count(), 1);
       for (const text of [
         "Owner opening prompt", "Opening reply", "Legacy owner reply", "Decision source", "Review needed",
         "Promise reply", "Looks-done reply", "Structured reply needs-you", "Structured reply needs_you",
@@ -128,10 +128,10 @@ for (const theme of ["dark", "light"]) {
 
       turn({ senderId: "rn-lane-5" }, "Live report", "Live reply");
       await page.evaluate(() => window.emitRunner({ kind: "timeline", agentId: "rn-overlord" }));
-      const singleStrips = timeline.getByRole("button", { name: /1 backstage check-in handled/ });
+      const singleStrips = timeline.getByRole("button", { name: /1 agent update/ });
       await singleStrips.nth(1).waitFor();
       assert.equal(await singleStrips.count(), 2);
-      assert.match(await timeline.innerText(), /1 backstage check-in handled[\s\S]*Review needed[\s\S]*1 backstage check-in handled/);
+      assert.match(await timeline.innerText(), /1 agent update[\s\S]*Review needed[\s\S]*1 agent update/);
       assert.equal(await timeline.getByText("Live reply", { exact: true }).count(), 0);
       await page.getByTestId("decision-card-inline").or(page.getByTestId("decision-card-pin"))
         .getByText("Approve the change?").waitFor();
