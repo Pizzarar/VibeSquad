@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { createServer as createRunnerServer } from "../runner/server.mjs";
 import { Runner } from "../runner/runner.mjs";
-import { parseArgs, bootDefault, restartRuntime, httpCall, drainTtlMs, procInfo, readLiveServerPid, detectSystemd, inUnitCgroup, systemdUnitName, systemctlUser, systemctlUserAsync, realSystemd, healthHeldTruth } from "../scripts/restart-runtime.mjs";
+import { parseArgs, bootDefault, restartRuntime, httpCall, drainTtlMs, procInfo, readLiveServerPid, detectSystemd, inUnitCgroup, systemdUnitName, systemctlUser, systemctlUserAsync, realSystemd, healthHeldTruth, spawnDetached } from "../scripts/restart-runtime.mjs";
 
 // idea-471: the vs-rs- runner scratch dirs are created inline and never removed by the Runner. Collect and remove them
 // after the file runs, even when a test fails (rmSync recursive+force with maxRetries covers Windows EBUSY).
@@ -108,7 +108,7 @@ test("runner POST /shutdown keeps agents resumable: cut agent reads lost, idle r
 });
 
 /** Fake machine: a stub runner + stub server, a fake process table, and deps for restartRuntime. */
-async function world({ running = [0], held = null, supportsShutdown = true, serverBootsRunner = true, serveCmd = true, treeKill = false, strayAfterServerStop = false, swapRunnerOnFirstSleep = false, spoofAfterVerify = false, runnerRecycled = null, agentStatus = null, envExtra = {}, extraAgents = [], teams = null, supportsDrain = true, runnerInfo = null, oldRunnerHealthDown = false, heldWork = null } = {}) {
+async function world({ running = [0], held = null, liveAgents = null, supportsShutdown = true, serverBootsRunner = true, serveCmd = true, treeKill = false, strayAfterServerStop = false, swapRunnerOnFirstSleep = false, spoofAfterVerify = false, runnerRecycled = null, agentStatus = null, envExtra = {}, extraAgents = [], teams = null, supportsDrain = true, runnerInfo = null, oldRunnerHealthDown = false, heldWork = null } = {}) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "vs-restart-"));
   const home = path.join(tmp, "runner");
   const configDir = path.join(tmp, "config");
@@ -141,7 +141,8 @@ async function world({ running = [0], held = null, supportsShutdown = true, serv
         if (e?.bare) return json(200, { ok: true, running: runNow, pid, hash });
         const h = Array.isArray(e) ? e : e?.ids;
         const hw = Array.isArray(e) ? heldWork : e?.work;
-        return json(200, { ok: true, running: runNow, ...(h ? { held: h.length, heldAgents: h, ...(hw ? { heldWork: Object.fromEntries(h.filter((id) => hw[id]).map((id) => [id, hw[id]])) } : {}) } : {}), pid, hash });
+        const la = typeof liveAgents === "function" ? liveAgents() : liveAgents;
+        return json(200, { ok: true, running: runNow, ...(Array.isArray(la) ? { liveAgents: la } : {}), ...(h ? { held: h.length, heldAgents: h, ...(hw ? { heldWork: Object.fromEntries(h.filter((id) => hw[id]).map((id) => [id, hw[id]])) } : {}) } : {}), pid, hash });
       }
       const one = /^\/agents\/([^/]+)$/.exec(url);
       if (one && req.method === "GET" && agentStatus) { // agentStatus(id) -> the agent's status right now (per-id GET)
@@ -254,6 +255,7 @@ async function world({ running = [0], held = null, supportsShutdown = true, serv
     },
   };
   w.deps = deps;
+  w.agents = agents;
   const env = { ...process.env, VIBESQUAD_HOME: outDir, VIBESQUAD_DESKTOP_CONFIG_DIR: configDir, ...envExtra };
   w.opts = (extra = {}) => ({ ...parseArgs(["--stop-timeout", "2", "--wait-timeout", "5"]), home, port: serverPort, configDir, outDir, runtimeDir: tmp, node: process.execPath, ...extra });
   w.run = (extra, logs = [], depsOver = {}) => restartRuntime(w.opts(extra), { ...deps, ...depsOver }, env, (l) => logs.push(l));
@@ -2906,6 +2908,159 @@ test("idea-2626: healthy idle runner waits on a foreground suite, resumes on rel
         assert.equal(r.ok, true, JSON.stringify(r.errors));
         assert.equal(w.shutdownAuth.length, 1);
       }
+    } finally { await w.cleanup(); }
+  }
+});
+
+test("idea-2961: restart wait only waits for turns running when the wait started, not turns spawned mid-wait", async () => {
+  const clock = fakeClock();
+  const w = await world({
+    running: [1, 1, 1, 1, 1], // health.running stays 1 because rn-new starts mid-wait
+    extraAgents: [
+      { id: "rn-initial", status: "running", title: "Initial", provider: "claude", cwd: "/tmp", meta: { labels: { role: "worker" } } },
+    ],
+  });
+  let polls = 0;
+  try {
+    const r = await w.run({ waitTimeoutSec: 60 }, [], {
+      now: clock.now,
+      sleep: async (ms) => {
+        if (ms === 2000 && !w.shutdownAuth.length) {
+          polls++;
+          if (polls === 1) {
+            // Both pre-existing running turns finish, while a newly spawned rn-new is now running
+            w.agents.current = w.agents.current.map((a) => (a.status === "running" ? { ...a, status: "idle" } : a));
+            w.agents.current.push({ id: "rn-new", status: "running", title: "New mid-wait", provider: "claude", cwd: "/tmp", meta: { labels: { role: "worker" } } });
+          }
+        }
+        await clock.sleep(ms);
+      },
+    });
+    assert.equal(r.ok, true, JSON.stringify(r.errors));
+    assert.equal(polls, 1, "wait should end on the poll rn-initial finishes, not wait out 60s for rn-new");
+  } finally { await w.cleanup(); }
+});
+
+test("idea-2961 L2: turn already in flight via /health liveAgents is waited on even if /agents status still lags at idle", async () => {
+  const clock = fakeClock();
+  // rn-lag has inflight>0 (reported as state:'running' in /health liveAgents) while /agents status still lags at 'idle'.
+  // rn-busy also starts running and finishes on poll 1; rn-lag finishes on poll 2 while rn-new starts mid-wait.
+  let healthLiveAgents = [
+    { id: "rn-busy", provider: "claude", state: "running", procCount: 1 },
+    { id: "rn-lag", provider: "claude", state: "running", procCount: 1 },
+  ];
+  const w = await world({
+    running: [2, 1, 1, 1],
+    liveAgents: () => healthLiveAgents,
+    extraAgents: [
+      { id: "rn-lag", status: "idle", title: "Lagging status", provider: "claude", cwd: "/tmp", meta: { labels: { role: "worker" } } },
+    ],
+  });
+  let polls = 0;
+  try {
+    const r = await w.run({ waitTimeoutSec: 60 }, [], {
+      now: clock.now,
+      sleep: async (ms) => {
+        if (ms === 2000 && !w.shutdownAuth.length) {
+          polls++;
+          if (polls === 1) {
+            // rn-busy finishes, rn-lag is still in flight in /health liveAgents (still lagging 'idle' in /agents)
+            w.agents.current = w.agents.current.map((a) => (a.id === "rn-busy" ? { ...a, status: "idle" } : a));
+            healthLiveAgents = [
+              { id: "rn-busy", provider: "claude", state: "idle-unparked", procCount: 1 },
+              { id: "rn-lag", provider: "claude", state: "running", procCount: 1 },
+            ];
+          } else if (polls === 2) {
+            // rn-lag finishes, while rn-new starts mid-wait
+            healthLiveAgents = [
+              { id: "rn-busy", provider: "claude", state: "idle-unparked", procCount: 1 },
+              { id: "rn-lag", provider: "claude", state: "idle-unparked", procCount: 1 },
+              { id: "rn-new", provider: "claude", state: "running", procCount: 1 },
+            ];
+          }
+        }
+        await clock.sleep(ms);
+      },
+    });
+    assert.equal(r.ok, true, JSON.stringify(r.errors));
+    assert.equal(polls, 2, "must wait for rn-lag (poll 2) despite status:'idle' lag, then stop without waiting for rn-new");
+  } finally { await w.cleanup(); }
+});
+
+test("idea-3651: replacement server exiting pre-listen (SERVER_LOCK_HELD / SERVER_LOCK_REAP_TIMEOUT) fails fast with exit code and stderr reason", async () => {
+  // 1) Real detached child exits 1 pre-listen with SERVER_LOCK_HELD on stderr -> fails immediately, surfaces exit code + reason.
+  {
+    const clock = fakeClock();
+    const w = await world({ running: [0] });
+    try {
+      const t0 = clock.now();
+      const r = await w.run({ serverBootMs: 60_000 }, [], {
+        now: clock.now,
+        sleep: async (ms) => {
+          await new Promise((res) => setTimeout(res, 15));
+          await clock.sleep(ms);
+        },
+        pidAlive: (pid) => (w.alive.has(pid) ? true : (() => { try { process.kill(pid, 0); return true; } catch { return false; } })()),
+        spawnDetached: (_cmd, _args, o) => {
+          return spawnDetached(
+            process.execPath,
+            ["-e", "console.error('SERVER_LOCK_HELD: server lock /tmp/server.lock is held by live process pid=4242'); process.exit(1);"],
+            { cwd: o.cwd, env: o.env, logFile: o.logFile, onExit: o.onExit },
+          );
+        },
+      });
+      assert.equal(r.ok, false);
+      const elapsed = clock.now() - t0;
+      assert.ok(elapsed < 10_000, `expected fail-fast well under 60s boot timeout, elapsed=${elapsed}ms`);
+      assert.match(r.errors.join(" "), /exit code 1/i, JSON.stringify(r.errors));
+      assert.match(r.errors.join(" "), /SERVER_LOCK_HELD/, JSON.stringify(r.errors));
+      assert.doesNotMatch(r.errors.join(" "), /not healthy after 60s/);
+    } finally { await w.cleanup(); }
+  }
+
+  // 2) Fake spawnDetached (no onExit) writes SERVER_LOCK_REAP_TIMEOUT to logFile and pid is dead -> still fails fast with reason.
+  {
+    const clock = fakeClock();
+    const w = await world({ running: [0] });
+    try {
+      const t0 = clock.now();
+      const r = await w.run({ serverBootMs: 60_000 }, [], {
+        now: clock.now,
+        sleep: clock.sleep,
+        spawnDetached: (_cmd, _args, o) => {
+          mkdirSync(path.dirname(o.logFile), { recursive: true });
+          writeFileSync(o.logFile, "Failed to acquire server.lock: SERVER_LOCK_REAP_TIMEOUT: timed out reaping stale lock\n");
+          return 777651; // not in w.alive -> dead
+        },
+      });
+      assert.equal(r.ok, false);
+      const elapsed = clock.now() - t0;
+      assert.ok(elapsed < 10_000, `expected fail-fast well under 60s boot timeout, elapsed=${elapsed}ms`);
+      assert.match(r.errors.join(" "), /SERVER_LOCK_REAP_TIMEOUT/, JSON.stringify(r.errors));
+      assert.doesNotMatch(r.errors.join(" "), /not healthy after 60s/);
+    } finally { await w.cleanup(); }
+  }
+
+  // 3) L5: a handoff launcher that exits cleanly (code 0) before its child listens still waits and succeeds when healthy.
+  {
+    const clock = fakeClock();
+    const w = await world({ running: [0] });
+    try {
+      const r = await w.run({ serverBootMs: 60_000 }, [], {
+        now: clock.now,
+        sleep: async (ms) => {
+          await new Promise((res) => setTimeout(res, 15));
+          await clock.sleep(ms);
+        },
+        pidAlive: (pid) => (w.alive.has(pid) ? true : (() => { try { process.kill(pid, 0); return true; } catch { return false; } })()),
+        httpCall: gated(w, clock, 10_000, (u) => u.includes("api/health")),
+        spawnDetached: (cmd, args, o) => {
+          w.deps.spawnDetached(cmd, args, o);
+          return spawnDetached(process.execPath, ["-e", "process.exit(0);"], { cwd: o.cwd, env: o.env, logFile: o.logFile, onExit: o.onExit });
+        },
+      });
+      assert.equal(r.ok, true, JSON.stringify(r.errors));
+      assert.ok(!r.errors.some((e) => /died during start/.test(e)), JSON.stringify(r.errors));
     } finally { await w.cleanup(); }
   }
 });
