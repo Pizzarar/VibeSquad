@@ -809,6 +809,35 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
     await inspector.getByRole("heading", { name: "Timeline" }).waitFor();
     assert.equal(await node("Timeline").getAttribute("aria-pressed"), "true");
 
+    // 4b. Picking an edge clears the saved selection; leaving via tab (not Back) does not restore saved node
+    const edgeTarget = root.locator(".bp-edge-target:not(.bp-folder-edge)").first();
+    if (await edgeTarget.count()) {
+      await edgeTarget.dispatchEvent("click");
+      const savedAfterEdge = await page.evaluate((id) => sessionStorage.getItem(`vs.blueprint.selected.v1:${id}`), project.id);
+      assert.equal(savedAfterEdge, null, "picking an edge clears saved Blueprint selection");
+    }
+
+    // 4c. While composing a change, double-click and Enter on a screen node must NOT open it
+    await node("Conference").click();
+    await inspector.getByRole("heading", { name: "Conference" }).waitFor();
+    const changeBtn = inspector.getByRole("button", { name: /Change this|Rewire/i }).first();
+    if (await changeBtn.count() && await changeBtn.isVisible()) {
+      await changeBtn.click();
+      await node("Conference").dblclick({ force: true });
+      await node("Conference").dispatchEvent("keydown", { key: "Enter", bubbles: true });
+      assert.match(page.url(), /station%3Ablueprint|station:blueprint/, "double-click/Enter must be ignored while composing");
+      await page.keyboard.press("Escape");
+    }
+
+    // 4d. Non-Back revisit (switching to Usage tab then back to Blueprint) must NOT restore saved node
+    await node("Conference").click();
+    await inspector.getByRole("heading", { name: "Conference" }).waitFor();
+    await strip.getByRole("button", { name: "Usage", exact: true }).click();
+    await page.waitForURL((u) => u.searchParams.get("agent") === "station:usage");
+    await strip.getByRole("button", { name: "Blueprint", exact: true }).click();
+    await node("Conference").waitFor();
+    assert.equal(await node("Conference").getAttribute("aria-pressed"), "false", "non-Back revisit must not restore saved Blueprint selection");
+
     // 5. Opening Decide and Home, then Back restores selection
     await node("Decide").click();
     await inspector.getByRole("button", { name: "Open screen", exact: true }).click();

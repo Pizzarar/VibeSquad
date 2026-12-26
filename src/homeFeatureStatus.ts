@@ -32,6 +32,7 @@ export function useHomeProjectStatuses(projectIds: readonly string[]) {
     setByProject(current => pruneByProject(current, allowed));
     const controller = new AbortController();
     const revisions = new Map<string, number>();
+    const applied = new Map<string, number>();
     const pending = new Map<string, { at: number; entry: HomeProjectStatus | null }>();
     let rafId: number | null = null;
     let timerId: number | null = null;
@@ -53,7 +54,10 @@ export function useHomeProjectStatuses(projectIds: readonly string[]) {
       }
       const updates: [string, HomeProjectStatus | null][] = [];
       for (const [id, item] of pending) {
-        if (revisions.get(id) === item.at) updates.push([id, item.entry]);
+        if (item.at > (applied.get(id) ?? 0)) {
+          applied.set(id, item.at);
+          updates.push([id, item.entry]);
+        }
       }
       pending.clear();
       if (!updates.length) return;
@@ -79,13 +83,14 @@ export function useHomeProjectStatuses(projectIds: readonly string[]) {
     const loadOne = async (id: string) => {
       const at = (revisions.get(id) ?? 0) + 1;
       revisions.set(id, at);
-      if (pending.delete(id) && pending.size === 0) cancelFlush();
       const status = await fetch(`${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(id)}`, { cache: "no-store", signal: controller.signal })
         .then(async response => (response.ok ? parseSchedulerStatus(await response.json()) : null))
         .catch(() => null);
       if (controller.signal.aborted || revisions.get(id) !== at) return;
-      pending.set(id, { at, entry: status ? { status, error: false } : null });
-      scheduleFlush();
+      if ((pending.get(id)?.at ?? 0) < at && (applied.get(id) ?? 0) < at) {
+        pending.set(id, { at, entry: status ? { status, error: false } : null });
+        scheduleFlush();
+      }
     };
     const load = async () => { await Promise.all(ids.map(loadOne)); };
     reload.current = () => void load();

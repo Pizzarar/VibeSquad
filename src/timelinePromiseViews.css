@@ -516,6 +516,19 @@ html[data-theme="light"] .pv-lightbox-close:hover {
   cursor: default;
 }
 
+.pv-lightbox-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 28px;
+  border: 1px solid var(--pv-line, rgba(255, 255, 255, 0.16));
+  border-radius: 6px;
+  background: var(--pv-panel, rgba(16, 18, 28, 0.92));
+  color: var(--pv-ink-dim, rgba(235, 238, 248, 0.85));
+  font-size: 14px;
+  cursor: default;
+}
+
 .pv-thumb-placeholder {
   position: relative;
   display: flex;
