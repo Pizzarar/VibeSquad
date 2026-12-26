@@ -23,6 +23,7 @@ import {
   registerVersion,
   restoreJudgingPinIfMatch,
   rollbackVersionRegistration,
+  clearVersionLaunch,
   updateVersionLaunch,
 } from "./playable-versions.mjs";
 import { storePath } from "./playable-store.mjs";
@@ -585,11 +586,11 @@ async function _stopPreview({ project, ref, repoRoot, home, root = resolveManage
   if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
   if (scratchOk) cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch);
   if (rec.versionId && !prunedVersionId && !versionStoreLock) {
-    // Keep the persistent version (and any judging undo pin) intact, but clear its dead port/url/runnablePath.
-    await updateVersionLaunch(
+    // Keep the persistent version (and any judging undo pin) intact, but clear its dead port/url/runnablePath
+    // without changing status or judging session state.
+    await clearVersionLaunch(
       project,
       rec.versionId,
-      { runnablePath: null, launchScript: null, meta: { port: null, url: null } },
       registerOpts ?? (home ? { homeDir: home } : {}),
     );
   }

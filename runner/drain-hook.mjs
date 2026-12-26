@@ -14,7 +14,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { classifyTestRun } from '../scripts/suite-lock.mjs';
+import { classifyTestRun } from './suite-classify.mjs';
 
 export const DRAIN_TOOLS = new Set(['Bash', 'PowerShell']);
 
@@ -72,7 +72,7 @@ export function drainDetachRefusalText(drain) {
 }
 
 // idea-3396 / idea-3522: a background Bash/PowerShell suite run the harness kills at its default 30 min timeout loses the suite slot (Bug59).
-// Fails toward refusal (Bug128): only runs that `classifyTestRun` (scripts/suite-lock.mjs) places in the small lane (1..4 explicit
+// Fails toward refusal (Bug128): only runs that `classifyTestRun` (runner/suite-classify.mjs) places in the small lane (1..4 explicit
 // test files, no globs/dirs/flags, and no --queue) are exempted. Over-refusal costs one retry with `timeout: 7200000`.
 export const SUITE_BG_MIN_TIMEOUT_MS = 7200000;
 const SUITE_WORDS = /\b(?:(?:npm|pnpm|yarn)\s+(?:run\s+)?test|npm\s+t)\b|run-tests\.mjs|--queue/;
