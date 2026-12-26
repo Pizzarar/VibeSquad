@@ -18,7 +18,7 @@ import {
 import { listWatches } from "./watch-sets.mjs";
 import { BUDDY_RESTART_DEDUPE_COOLDOWN_MS, appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
 import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact, readAgentLogTail } from "./compact-step.mjs";
-import { COMPACTED_AT, compactBusy, compactNotAttempted, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_COUNT_LABEL, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
 import { createWorkerContextGuard, lastAssistantMessage } from "./worker-context-guard.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -54,6 +54,7 @@ export function startTokenWatcher({
   getBuddyThresholds = (agent) => loadBrainstormThresholds(agent, rootDir),
   compactor,
   compactCrossing,
+  hardCapCompactWaitMs,
   briefWaitMs = BRIEF_WAIT_MS,
   cooldownRetryMs = BUDDY_RESTART_DEDUPE_COOLDOWN_MS,
   restartRetryMs = 5_000,
@@ -156,6 +157,7 @@ export function startTokenWatcher({
         }),
       compactStep: runCompact,
       compactCrossing,
+      ...(hardCapCompactWaitMs !== undefined ? { hardCapCompactWaitMs } : {}),
       getWorkerTurn: async (id) => (await runner.fetchAgent(id))?.agent,
       listAgents: async () => [...live.values()],
       // idea-2910 r3 (M1): `live` is a cache of upserts; successor lookups (capped stamp, adoption) also read the runner's roster.
@@ -372,6 +374,9 @@ export function startTokenWatcher({
       // idea-2910 r3 (H1): a capped stamp claimed elsewhere (another process, or this one before a restart) is kept while its spawn
       // may still create. A capped lead sends no upserts of its own, so it is re-checked once that claim window is up.
       if (result?.claimPending && Number.isFinite(result.recheckInMs)) armClaimTimer(agent.id, result.recheckInMs);
+      // bug-3849b: Stage 4 (hard-300) deferred while a compaction is actively running; re-check when the wait bound expires.
+      if (result?.hardCapWaiting && Number.isFinite(result.recheckInMs)) armHardCapTimer(agent.id, result.recheckInMs);
+      else clearHardCapTimer(agent.id);
       return { role, result };
     }
     if (role === "brainstorm") return { role, result: await evaluateBuddy(agent) };
@@ -462,6 +467,94 @@ export function startTokenWatcher({
     if (busy.has(fromId)) { recheck.add(fromId); leadRecheck.add(fromId); return; }
     runEvaluate(pred, "agent");
   }
+  // bug-3849b: bounded wait timer when Stage 4 (hard-300) defers for an active compaction.
+  const hardCapTimers = new Map();
+  function clearHardCapTimer(id) {
+    const t = hardCapTimers.get(id);
+    if (t) {
+      clearTimeout(t);
+      hardCapTimers.delete(id);
+    }
+  }
+  function armHardCapTimer(id, ms) {
+    if (hardCapTimers.has(id)) return;
+    const t = setTimeout(() => {
+      hardCapTimers.delete(id);
+      const a = live.get(id);
+      if (!a || a.archivedAt) return;
+      if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); } else runEvaluate(a, "agent");
+    }, Math.max(10, ms));
+    t.unref?.();
+    hardCapTimers.set(id, t);
+  }
+  const recordedBuddyAutoCompactSeq = new Map();
+  async function onAutoCompactEvent(id, ev, { failed = false } = {}) {
+    const seen = live.get(id);
+    const fresh = seen ?? (typeof runner.fetchAgent === "function" ? (await runner.fetchAgent(id).catch(() => null))?.agent : null);
+    if (!fresh || fresh.archivedAt || fresh.status === "closed") return;
+    const role = effectiveAgentRole(fresh);
+    if (role === "lead" && typeof coord.recordAutoCompact === "function") {
+      const rec = await coord.recordAutoCompact(fresh, {
+        before: ev.before,
+        after: ev.after,
+        trigger: ev.trigger,
+        durationMs: ev.durationMs,
+        seq: ev.seq,
+        failed,
+        error: ev.error,
+      });
+      if (rec?.labels) {
+        const cur = live.get(id) ?? fresh;
+        live.set(id, { ...cur, labels: { ...(cur.labels ?? {}), ...rec.labels } });
+      }
+      if (failed || rec?.outcome === "still-over") {
+        const next = live.get(id) ?? fresh;
+        if (busy.has(id)) { leadRecheck.add(id); recheck.add(id); }
+        else runEvaluate(next, "agent");
+      }
+      return;
+    }
+    if (role === "brainstorm" && !failed) {
+      if (Number.isInteger(ev.seq)) {
+        const prev = recordedBuddyAutoCompactSeq.get(id);
+        if (prev !== undefined && ev.seq <= prev) return;
+        recordedBuddyAutoCompactSeq.set(id, ev.seq);
+      }
+      const { restartTokens } = getBuddyThresholds(fresh);
+      const beforeTokens = Number.isFinite(ev.before) ? ev.before : leadUsedTokens(fresh);
+      const afterTokens = Number.isFinite(ev.after) ? ev.after : undefined;
+      const outcome = afterTokens !== undefined && afterTokens >= restartTokens ? "still-over" : "ok";
+      const st = buddyCrossing.state(fresh, [restartTokens]);
+      const nextCount = st.count + 1;
+      buddyCrossing.record(id, restartTokens, nextCount);
+      const patch = {
+        [COMPACTED_AT]: new Date().toISOString(),
+        [COMPACT_STAGE_LABEL]: String(restartTokens),
+        [COMPACT_COUNT_LABEL]: String(nextCount),
+        ...(outcome === "ok" ? { [WARN_LABEL]: "" } : {}),
+      };
+      if (outcome === "ok") {
+        warned.delete(id);
+        briefPending.delete(id);
+        restartWaiting.delete(id);
+      }
+      const cur = live.get(id) ?? fresh;
+      live.set(id, { ...cur, labels: { ...(cur.labels ?? {}), ...patch } });
+      await runner.updateAgent(id, { labels: patch }).catch((e) => console.warn(`[vibesquad] buddy auto-compact ${id}: ${e?.message ?? e}`));
+      const { teamId, laneId } = resolveTeamAndLane(fresh, rootDir);
+      const ms = Number.isFinite(ev.durationMs) && ev.durationMs >= 0 ? Math.round(ev.durationMs) : 0;
+      const trig = String(ev.trigger || "auto").replace(/\s+/g, "_").slice(0, 32);
+      try {
+        appendVsLogEntry({
+          teamId,
+          laneId,
+          agent: id,
+          type: "metric",
+          text: `compact-step buddy agent=${id} outcome=${outcome} before=${beforeTokens || "?"} after=${afterTokens ?? "?"} cap=${restartTokens} ms=${ms} reason=${trig} attempts=1${outcome === "ok" ? "" : " -> falling through to handoff"}`,
+        }, baseHome);
+      } catch { /* logging never blocks */ }
+    }
+  }
   // idea-2910 r3 (H1): re-evaluate a capped lead whose stamp was claimed elsewhere once the claim window is up.
   const claimTimers = new Map();
   function armClaimTimer(id, ms) {
@@ -545,15 +638,36 @@ export function startTokenWatcher({
       const gone = live.get(ev.agentId);
       live.delete(ev.agentId);
       restartWaiting.delete(ev.agentId);
+      autoCompactPending.delete(ev.agentId);
+      clearHardCapTimer(ev.agentId);
       clearCooldownTimer(ev.agentId);
       clearRetryTimer(ev.agentId);
       if (gone) reviveCappedPredecessor(gone, true);
+    }
+    if (ev.kind === "timeline" && ev.type === "compacting" && ev.agentId) {
+      if (ev.active === true) {
+        autoCompactPending.set(ev.agentId, Date.now());
+      } else {
+        autoCompactPending.delete(ev.agentId);
+        clearHardCapTimer(ev.agentId);
+        if (ev.result === "failed" && !compactPending.has(ev.agentId)) {
+          onAutoCompactEvent(ev.agentId, ev, { failed: true }).catch((e) => console.warn(`[vibesquad] auto-compact failed ${ev.agentId}: ${e?.message ?? e}`));
+        }
+      }
+    }
+    if (ev.kind === "timeline" && ev.type === "compacted" && ev.agentId) {
+      autoCompactPending.delete(ev.agentId);
+      clearHardCapTimer(ev.agentId);
+      if (!compactPending.has(ev.agentId)) {
+        onAutoCompactEvent(ev.agentId, ev).catch((e) => console.warn(`[vibesquad] auto-compact record ${ev.agentId}: ${e?.message ?? e}`));
+      }
     }
     if (ev.kind === "timeline" && ev.type === "steer_dropped" && ev.agentId) {
       onSteerDropped(ev.agentId, ev.seq).catch((e) => console.warn(`[vibesquad] dropped nudge ${ev.agentId}: ${e?.message ?? e}`));
     }
     if (ev.kind === "turn_ended" && ev.agentId) {
       briefPending.delete(ev.agentId);
+      autoCompactPending.delete(ev.agentId);
       workers.endEpisode(ev.agentId); // not gated by `busy`: a dropped idle upsert must not carry the soft rung into the next turn
     }
     const source = ev.kind === "roster" ? "roster" : "agent";
@@ -580,6 +694,8 @@ export function startTokenWatcher({
   const stopAll = () => {
     for (const t of claimTimers.values()) clearTimeout(t);
     claimTimers.clear();
+    for (const t of hardCapTimers.values()) clearTimeout(t);
+    hardCapTimers.clear();
     for (const t of noticeTimers.values()) clearTimeout(t);
     noticeTimers.clear();
     for (const t of briefTimers.values()) clearTimeout(t);
