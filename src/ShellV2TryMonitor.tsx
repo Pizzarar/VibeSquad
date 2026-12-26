@@ -456,7 +456,7 @@ function SessionStrip({ session, marks, draft, onShow }: {
     <div className="try-mock-track">
       <span className="try-mock-track-fill" style={{ width: left(played) }} />
       <span className="try-mock-track-head" style={{ left: left(played) }} />
-      {marks.map(({ cardId, n, bucket, mark }) => <button key={cardId} type="button" className="try-mock-flag" data-bucket={bucket ?? undefined}
+      {marks.map(({ cardId, n, bucket, mark }) => mark && <button key={cardId} type="button" className="try-mock-flag" data-bucket={bucket ?? undefined}
         style={{ left: left(mark.at ?? 0) }} aria-label={`Show mark ${n}, made at ${formatPlayed(mark.at ?? 0)}`} onClick={() => onShow(cardId)}>{n}</button>)}
       {draft && <span className="try-mock-flag" data-bucket="draft" style={{ left: left(draft.at) }} aria-hidden="true">{draft.n}</span>}
     </div>
@@ -674,7 +674,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const landed = landedInBuild(changes, build, previous);
   const keptRefs = [...(builds[index]?.keptRefs ?? build.keptRefs), ...kept];
   const nextNumber = (marks?.length ?? 0) + 1;
-  const sessionMarks = (marks ?? []).filter(item => item.mark.session === session.id);
+  const sessionMarks = (marks ?? []).filter(item => item.mark?.session === session.id);
   const shown = marks?.find(item => item.cardId === shownCard) ?? null;
   const listed = showAll ? marks ?? [] : (marks ?? []).slice(-MARKS_SHOWN);
   const option = options.find(item => build.branch ? item.ref === build.branch : item.versionId === build.versionId);
@@ -684,8 +684,8 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const frameTarget = useTryFrameHref(projectId, build);
   const previousTarget = useTryFrameHref(projectId, previous, compare);
   const loads = frameTarget.pending || Boolean(frameTarget.href);
-  const shiftOf = (mark: TryMark["mark"]): [number, number] | undefined => here && mark.scroll ? [mark.scroll[0] - here.scroll[0], mark.scroll[1] - here.scroll[1]] : undefined;
-  const onThisPage = (mark: TryMark["mark"]) => !here || !mark.place || mark.place === here.place;
+  const shiftOf = (mark: NonNullable<TryMark["mark"]>): [number, number] | undefined => here && mark.scroll ? [mark.scroll[0] - here.scroll[0], mark.scroll[1] - here.scroll[1]] : undefined;
+  const onThisPage = (mark: TryMark["mark"]) => Boolean(mark) && (!here || !mark!.place || mark!.place === here.place);
   const locked = drafting || sending;
   const lockTitle = drafting ? "Send or discard your mark first" : undefined;
 
@@ -708,6 +708,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     setCompare(false);
     setPicking(false);
     setShownCard(item.cardId);
+    if (!item.mark) return;
     const spot = readTryPlace(item.mark);
     if (!spot || !here) return;
     if (spot.place !== here.place) visit(spot);
@@ -947,8 +948,8 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
                 onPointerCancel={() => setDrag(null)}
                 onClick={event => { if (event.detail === 0 && tool !== "play") place(tool, { x: 0.5, y: 0.5 }, { x: 0.5, y: 0.5 }); }}
                 onKeyDown={event => { if (event.key === "Escape" && !drafting) { event.preventDefault(); event.stopPropagation(); setTool("play"); play.current?.focus(); } }} />}
-              {!compare && sessionMarks.filter(item => item !== shown && onThisPage(item.mark)).map(item => <StageMark key={item.cardId} shift={shiftOf(item.mark)} n={item.n} label={item.text} mark={item.mark} size={size} bucket={item.bucket} />)}
-              {shown && !drafting && onThisPage(shown.mark) && <StageMark shift={shiftOf(shown.mark)} n={shown.n} label={shown.text} mark={shown.mark} size={size} bucket={shown.bucket} ghost />}
+              {!compare && sessionMarks.filter(item => item !== shown && item.mark && onThisPage(item.mark)).map(item => <StageMark key={item.cardId} shift={shiftOf(item.mark!)} n={item.n} label={item.text} mark={item.mark!} size={size} bucket={item.bucket} />)}
+              {shown?.mark && !drafting && onThisPage(shown.mark) && <StageMark shift={shiftOf(shown.mark)} n={shown.n} label={shown.text} mark={shown.mark} size={size} bucket={shown.bucket} ghost />}
               {drawing && <StageMark n={nextNumber} mark={drawing} size={size} bucket="draft" />}
               {composer && draft && <>
                 {composer.line && <span className="try-mock-line" style={composer.line} />}
@@ -981,7 +982,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
               <span className="try-mock-side">Last build</span>
             </div>}
             {!compare && !capturing && <span className="try-mock-badge" data-tone={drafting || tool !== "play" ? "marking" : shown ? "shown" : undefined}>
-              {drafting ? `Marking ${formatPlayed(draft.at)}` : tool !== "play" ? "Draw on the build" : shown ? shown.mark.place && talks ? `Back where you made mark ${shown.n}` : `Mark ${shown.n} was here. Play to it yourself` : "Running"}
+              {drafting ? `Marking ${formatPlayed(draft.at)}` : tool !== "play" ? "Draw on the build" : shown ? !shown.mark ? `Mark ${shown.n} has no spot` : shown.mark.place && talks ? `Back where you made mark ${shown.n}` : `Mark ${shown.n} was here. Play to it yourself` : "Running"}
             </span>}
           </div>
         </div>
@@ -1007,20 +1008,28 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
           const showing = shownCard === item.cardId;
           const from = item.versionId && item.versionId !== build.versionId ? builds.find(other => other.versionId === item.versionId)?.label : null;
           return <article key={item.cardId} aria-label={`Mark ${item.n}`}>
-            <button type="button" className="try-mock-thumb" data-bucket={item.bucket ?? undefined} aria-pressed={showing} disabled={locked}
-              aria-label={`Show where mark ${item.n} is`} onClick={() => showing ? setShownCard(null) : showMark(item)}>
-              <svg aria-hidden="true" width="84" height="66"><MarkDrawing mark={item.mark} size={{ w: 84, h: 66 }} ring={9} /></svg>
-              <span className="mock-chip">{item.n}</span>
-            </button>
+            {item.mark ? (
+              <button type="button" className="try-mock-thumb" data-bucket={item.bucket ?? undefined} aria-pressed={showing} disabled={locked}
+                aria-label={`Show where mark ${item.n} is`} onClick={() => showing ? setShownCard(null) : showMark(item)}>
+                <svg aria-hidden="true" width="84" height="66"><MarkDrawing mark={item.mark} size={{ w: 84, h: 66 }} ring={9} /></svg>
+                <span className="mock-chip">{item.n}</span>
+              </button>
+            ) : (
+              <button type="button" className="try-mock-thumb try-mock-thumb-nospot" data-bucket={item.bucket ?? undefined} aria-pressed={showing} disabled={locked}
+                aria-label={`Mark ${item.n} has no spot`} onClick={() => showing ? setShownCard(null) : showMark(item)}>
+                <span className="mock-chip">{item.n}</span>
+                <span>No spot</span>
+              </button>
+            )}
             <div>
-              <p>“{item.text}” {item.mark.at !== null && <span>{formatPlayed(item.mark.at)}</span>}{from && <span> on {from}</span>}</p>
+              <p>“{item.text}” {!item.mark && <span>· No spot</span>}{item.mark?.at !== null && item.mark?.at !== undefined && <span> {formatPlayed(item.mark.at)}</span>}{from && <span> on {from}</span>}</p>
               <b data-status={keptHere ? "Kept" : fixed ? "Closed" : item.status}>{keptHere ? "Kept in this build" : retry ? showing ? `${word}. Feel right?` : `${word}, try it again`
                 : newBuild?.fixes.includes(item.cardId) ? "Fixed in the new build" : nextFixes.includes(item.cardId) ? "Fixed, not built yet" : item.status}</b>
               {retry && <div className="try-mock-actions">
                 {showing ? <>
                   <button type="button" className="mock-b1" disabled={saving !== null} onClick={() => void keep(ref, `Mark ${item.n} kept.`)}>Keep it</button>
                   <button type="button" className="mock-t" disabled={saving !== null} onClick={() => void stillOff(item)}>Still off</button>
-                </> : <button type="button" className="mock-b1" disabled={locked} onClick={() => showMark(item)}>{item.mark.place && talks ? "Go back to it" : "Show the spot"}</button>}
+                </> : <button type="button" className="mock-b1" disabled={locked} onClick={() => showMark(item)}>{!item.mark ? "Review note" : item.mark.place && talks ? "Go back to it" : "Show the spot"}</button>}
               </div>}
             </div>
           </article>;

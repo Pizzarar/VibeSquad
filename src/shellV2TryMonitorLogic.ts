@@ -93,9 +93,11 @@ export type TryBucket = "keep" | "change" | "next";
 export type TryPoint = { x: number; y: number };
 /** Travels in telemetry.mark. versionId is repeated here because intake drops one it cannot resolve to a commit. */
 export type TryMarkShape = { shape: TryShape; from: TryPoint; to: TryPoint; at: number; session: string; versionId: string } & Partial<TryPlace>;
+export type TryMarkSpot = { shape: TryShape; from: TryPoint; to: TryPoint; at: number | null; session: string | null } & Partial<TryPlace>;
 export type TryMark = {
   cardId: string; n: number; text: string; bucket: TryBucket | null; status: TryMarkStatus; versionId: string | null;
-  mark: { shape: TryShape; from: TryPoint; to: TryPoint; at: number | null; session: string | null } & Partial<TryPlace>;
+  /** Null for in-game notes sent without a screen spot (e.g. dock/note-only reports). Never invent a pin. */
+  mark: TryMarkSpot | null;
 };
 export type TryMarkStatus = "Kept" | "Saved for next" | "Saved" | "Waiting for Bugs" | "With Bugs" | "Handed off" | "Closed" | "Turned down";
 
@@ -221,7 +223,7 @@ function readPoint(point?: Partial<TryPoint>): TryPoint | null {
   return Number.isFinite(point?.x) && Number.isFinite(point?.y) ? { x: fraction(point!.x!), y: fraction(point!.y!) } : null;
 }
 
-function readShape(telemetry: NonNullable<InboxCard["telemetry"]>): TryMark["mark"] | null {
+function readShape(telemetry: NonNullable<InboxCard["telemetry"]>): TryMarkSpot | null {
   const { mark, clickedPoint, viewport } = telemetry;
   const from = readPoint(mark?.from);
   const to = readPoint(mark?.to);
@@ -238,14 +240,15 @@ function readShape(telemetry: NonNullable<InboxCard["telemetry"]>): TryMark["mar
   return spot && { shape: "mark", from: spot, to: spot, at: null, session: null };
 }
 
-/** Every preview mark on the project, oldest first and numbered in that order, so a mark keeps its number when it closes. */
+/** Every preview mark on the project, oldest first and numbered in that order, so a mark keeps its number when it closes.
+ *  In-game playtest notes without a clicked screen spot are kept with `mark: null` (never given a fake pin). */
 export function readTryMarks(cards: (InboxCard | null)[], projectId: string): TryMark[] {
   const found = cards.flatMap(card => {
     if (!card?.id || card.teamId?.toLowerCase() !== projectId.toLowerCase() || !card.telemetry
       || (card.source !== "owner-playtest" && card.source !== "alpha-tester")
       || !Number.isFinite(Date.parse(card.createdAt ?? ""))) return [];
     const mark = readShape(card.telemetry);
-    return mark ? [{ card, mark, telemetry: card.telemetry }] : [];
+    return [{ card, mark, telemetry: card.telemetry }];
   });
   found.sort((a, b) => Date.parse(a.card.createdAt!) - Date.parse(b.card.createdAt!));
   return found.map(({ card, mark, telemetry }, index) => {

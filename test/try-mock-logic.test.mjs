@@ -95,19 +95,30 @@ test("statuses say what the inbox proves and never claim a fix", () => {
   assert.equal(status({ intent: "note", telemetry: {} }), "Saved");
 });
 
-test("marks keep closed cards and notes, number oldest first, and read older pins", () => {
+test("marks keep closed cards, older pins, and point-free in-game notes without fake pins", () => {
   const pin = {
     ...card, id: "idea-0", createdAt: "2026-12-21T00:00:00Z", status: "archived", text: "[owner playtest]\nPinned",
     telemetry: { clickedPoint: { x: 30, y: 80 }, viewport: { w: 120, h: 100 } },
   };
+  const noSpot = {
+    ...card, id: "idea-7", createdAt: "2026-12-22T14:00:00Z", text: "[owner playtest]\nMenu button feels cramped",
+    telemetry: { versionId: "pv_older01" },
+  };
   const marks = readTryMarks([
     card, pin, null, { ...card, id: "idea-9", teamId: "other" }, { ...card, id: "idea-8", source: "agent" },
-    { ...card, id: "idea-7", telemetry: { versionId: "pv_older01" } }, { ...card, id: "idea-6", createdAt: "nope" },
+    noSpot, { ...card, id: "idea-6", createdAt: "nope" }, { ...card, id: "idea-5", telemetry: undefined },
   ], "Studio");
-  assert.deepEqual(marks.map(({ cardId, n, status }) => [cardId, n, status]), [["idea-0", 1, "Closed"], ["idea-1", 2, "Waiting for Bugs"]]);
+  assert.deepEqual(marks.map(({ cardId, n, status }) => [cardId, n, status]), [
+    ["idea-0", 1, "Closed"],
+    ["idea-1", 2, "Waiting for Bugs"],
+    ["idea-7", 3, "Waiting for Bugs"],
+  ]);
   assert.deepEqual(marks[0].mark, { shape: "mark", from: { x: 0.25, y: 0.8 }, to: { x: 0.25, y: 0.8 }, at: null, session: null });
   assert.equal(marks[1].text, "wind-up is fast\nsecond line");
   assert.equal(marks[1].mark.at, 31);
+  assert.equal(marks[2].text, "Menu button feels cramped");
+  assert.equal(marks[2].mark, null, "point-free in-game note must not invent a fake pin");
+  assert.equal(marks[2].versionId, "pv_older01");
   // Intake drops a version it cannot resolve to a commit. The mark still knows its build.
   assert.equal(readTryMarks([{ ...card, telemetry: { mark } }], "studio")[0].versionId, "pv_older01");
 });

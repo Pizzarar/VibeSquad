@@ -762,6 +762,17 @@ html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-thumb .mock
   left: 0;
   top: 0;
 }
+html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-thumb-nospot {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .try-mock .try-mock-thumb-nospot > span:last-child {
+  padding-top: 12px;
+}
 html[data-vibe="boring"][data-skin="final-mock"] .try-mock b[data-status] {
   color: var(--muted);
   font-size: 13px;
