@@ -562,6 +562,8 @@ export function formatMidRunResumeBrief(spec: {
   diff: string;
   lastReport: string;
   originalPrompt: string;
+  droppedInputs?: string[];
+  interruptedTurn?: boolean;
 }): string {
   const orig = spec.originalPrompt.length > MIDRUN_PROMPT_MAX_CHARS
     ? `${spec.originalPrompt.slice(0, MIDRUN_PROMPT_MAX_CHARS)}\n...(original prompt truncated)`
@@ -599,6 +601,14 @@ export function formatMidRunResumeBrief(spec: {
   if (spec.diff) sections.push("### Diff so far", "```diff", spec.diff, "```");
   if (!spec.commits && !spec.status && !spec.diff) sections.push("(no commits or uncommitted diff yet)");
   if (spec.lastReport) sections.push("", "## Previous worker's last message", spec.lastReport);
+  if (spec.droppedInputs?.length) {
+    const joined = spec.droppedInputs
+      .map((m, i) => (spec.droppedInputs!.length > 1 ? `${i + 1}. ${m}` : m))
+      .join("\n\n");
+    sections.push("", `## Late message(s) sent to ${spec.deadId} during archive (handle these too)`, clampHeadTail(joined, 4_000));
+  } else if (spec.interruptedTurn) {
+    sections.push("", `## Note: ${spec.deadId} had an in-flight turn interrupted during archive; check with the lead if any follow-up was sent.`);
+  }
   const prefix = sections.join("\n").replaceAll(ORIGINAL_PROMPT_MARKER, "<!-- vs:orig-prompt (quoted) -->");
   const brief = `${prefix}\n\n${ORIGINAL_PROMPT_MARKER}\n## Original task prompt\n${orig}`;
   return brief.length > MIDRUN_BRIEF_MAX_CHARS ? `${brief.slice(0, MIDRUN_BRIEF_MAX_CHARS)}\n...(resume brief truncated)` : brief;
@@ -5947,6 +5957,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       nextStep: string;
       rawLast: string;
       originalPrompt: string;
+      droppedInputs?: string[];
+      interruptedTurn?: boolean;
       createdAt: number;
     }
 
@@ -6098,8 +6110,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       logContextResumeMetric(entry.where, `result=skipped reason=${reason} agent=${entry.deadId}`);
       writeArchivedContextDigest(entry);
       const noteSnippet = defangPromptFences(String(entry.rawLast ?? "").slice(-2000)).trim();
+      const droppedSnippet = entry.droppedInputs?.length
+        ? defangPromptFences(entry.droppedInputs.join("\n\n").slice(0, 2000)).trim()
+        : "";
+      const droppedPart = droppedSnippet
+        ? `\n\nLate message(s) sent to ${entry.deadId} during archive (not delivered):\n${droppedSnippet}`
+        : (entry.interruptedTurn ? `\n\nNote: ${entry.deadId} had an in-flight turn interrupted during archive.` : "");
       const pingText =
         `${entry.title} (${entry.deadId}) wrapped up (not auto-resumed: ${reason}); spawn a fresh worker from its final note.` +
+        droppedPart +
         (noteSnippet ? `\n\nFinal note:\n${noteSnippet}` : "");
       await notifyContextResumeLead(paseo, entry.where, entry.labels, pingText);
       return { handled: true };
@@ -6122,6 +6141,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         ...gitState,
         lastReport: rawLast,
         originalPrompt,
+        ...(entry.droppedInputs?.length ? { droppedInputs: entry.droppedInputs } : {}),
+        ...(entry.interruptedTurn ? { interruptedTurn: true } : {}),
       });
       const baseRespawn = respawnLabels(labels, profileName, deadId);
       if (!profileName) delete baseRespawn.profile;
@@ -6150,6 +6171,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           contextResumeDone.add(deadId);
           await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: priorNow.id, [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
           setPendingContextResume(deadId, null);
+          if (entry.droppedInputs?.length) {
+            const fwdText = `[Forwarded late message(s) sent to ${deadId} during archive]\n${entry.droppedInputs.join("\n\n").slice(0, 4000)}`;
+            try {
+              await paseo.agents.ref(priorNow.id).send(fwdText, { serverPing: true });
+            } catch {
+              await notifyContextResumeLead(paseo, where, labels, `${title} (${deadId}) was already continued on ${priorNow.id}, but late message(s) arrived during archive and could not be forwarded:\n${defangPromptFences(entry.droppedInputs.join("\n\n").slice(0, 2000))}`);
+            }
+          }
           logContextResumeMetric(where, `result=skipped reason=already-resumed(${priorNow.id}) agent=${deadId}`);
           return { handled: true };
         }
@@ -6383,6 +6412,41 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return run;
     }
 
+    function extractMessagesAfterWrapUp(
+      tlEntries: any[],
+      afterSeq: number | null,
+      wrapUpText: string,
+    ): string[] {
+      if (!Array.isArray(tlEntries) || !tlEntries.length) return [];
+      const msgs: string[] = [];
+      if (afterSeq !== null) {
+        for (const e of tlEntries) {
+          const seq = e?.seqStart ?? e?.seqEnd;
+          if (typeof seq === "number" && Number.isFinite(seq) && seq > afterSeq && e?.item?.type === "user_message") {
+            const t = typeof e.item.text === "string" ? e.item.text.trim() : "";
+            if (t) msgs.push(t);
+          }
+        }
+        return msgs;
+      }
+      let cut = -1;
+      for (let i = tlEntries.length - 1; i >= 0; i--) {
+        const it = tlEntries[i]?.item;
+        if (it?.type === "assistant_message" && typeof it.text === "string" && it.text.trim() === wrapUpText) {
+          cut = i;
+          break;
+        }
+      }
+      if (cut < 0) return [];
+      for (let i = cut + 1; i < tlEntries.length; i++) {
+        const it = tlEntries[i]?.item;
+        if (it?.type === "user_message" && typeof it.text === "string" && it.text.trim()) {
+          msgs.push(it.text.trim());
+        }
+      }
+      return msgs;
+    }
+
     async function maybeResumeAfterWrapUp(paseo: Paseo, agent: any, labels: Labels, me: AgentSnap | null, turnId: string | null = null): Promise<{ handled: boolean }> {
       const deadId = String(agent?.id ?? "").trim();
       if (!deadId) return { handled: false };
@@ -6406,15 +6470,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           return { handled: false };
         }
         let rawLast = "";
+        let wrapUpSeq: number | null = null;
         for (let i = entries.length - 1; i >= 0; i--) {
           const it = entries[i]?.item;
           if (it?.type === "assistant_message" && typeof it.text === "string" && it.text.trim()) {
             rawLast = it.text.trim();
+            const s = entries[i]?.seqEnd ?? entries[i]?.seqStart;
+            wrapUpSeq = typeof s === "number" && Number.isFinite(s) ? s : null;
             break;
           }
         }
         const nextStep = parseContinueSignal(rawLast);
         if (!nextStep) return { handled: false };
+        if (extractMessagesAfterWrapUp(entries, wrapUpSeq, rawLast).length > 0) return { handled: false };
 
         const cwd = String(me?.cwd ?? agent?.cwd ?? "").trim();
         const where = teamOf(labels, cwd || undefined);
@@ -6467,6 +6535,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const busyOther = findBusyWorktreeAgent(all, deadId, wt.path);
         if (busyOther) return await fallbackToLead(`worktree-busy(${busyOther.id})`);
 
+        // Bug703 M1: gather git state BEFORE the final fresh check so slow git subprocesses never sit between check and archive.
+        const gitState = await gatherWorktreeResumeState(wt.path, wt.dirs);
+
         const fresh = await snap(paseo, deadId);
         if (fresh?.archivedAt) return { handled: true };
         if (fresh?.labels?.[RESPAWNED_AS_LABEL]) return { handled: false };
@@ -6475,7 +6546,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const fromModel = String(fresh?.model ?? me?.model ?? agent?.model ?? "").trim();
         if (!fromProvider) return await fallbackToLead("no-provider");
 
-        const gitState = await gatherWorktreeResumeState(wt.path, wt.dirs);
         const srcCfg = (fresh as any)?.config ?? (me as any)?.config ?? (agent as any)?.config ?? {};
         const modeId = (fresh as any)?.modeId ?? (me as any)?.modeId ?? srcCfg.modeId;
         const thinkingOptionId = (fresh as any)?.thinkingOptionId ?? (me as any)?.thinkingOptionId ?? srcCfg.thinkingOptionId;
@@ -6517,6 +6587,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (!archived) {
           setPendingContextResume(deadId, null);
           return await fallbackToLead("archive-failed");
+        }
+
+        // Bug703 M1: re-check after archive for any input accepted or turn started in the remaining window between fresh check and archive.
+        const postSnap = await snap(paseo, deadId).catch(() => null);
+        const interruptedTurn = isWorkerBusy(postSnap);
+        const postTl = (await paseo.agents.ref(deadId).timeline.refetch({ direction: "tail", limit: 20 }).catch(() => ({ entries: [] }))).entries ?? [];
+        const droppedInputs = extractMessagesAfterWrapUp(postTl, wrapUpSeq, rawLast);
+        if (droppedInputs.length > 0 || interruptedTurn) {
+          if (droppedInputs.length > 0) pendingEntry.droppedInputs = droppedInputs;
+          if (interruptedTurn) pendingEntry.interruptedTurn = true;
+          setPendingContextResume(deadId, pendingEntry);
         }
 
         return await finishArchivedContextResume(paseo, pendingEntry, gitState);

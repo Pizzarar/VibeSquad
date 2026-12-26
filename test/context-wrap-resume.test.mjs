@@ -1677,3 +1677,59 @@ test("2067-28: Bug703 L1 — failed pending mark write aborts before archive and
     try { rmSync(blockerTmpDir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test("2067-29: Bug703 M1 — late message arriving right before archive is carried to successor or lead ping, never lost silently", async () => {
+  writeTeams();
+  const lead = makeLead();
+  const lateMsg = "Hold on — also include the retry header in app.js before finishing.";
+
+  // (a) Late message arrives in the tiny window before archive -> handed to successor in its brief.
+  const wA = makeWorker("rn-b703-m1-a");
+  setGuardMarks({ "rn-b703-m1-a": { soft: new Date().toISOString() } });
+  const tlA = mkTimeline(ORIG_PROMPT, HANDOFF_NOTE);
+  const backendA = makeFakeBackend({
+    agents: [lead, wA],
+    timelines: { "rn-b703-m1-a": tlA },
+    onArchive: () => {
+      // Simulate a message accepted by the runner right before archive dropped/cancelled it.
+      tlA.push({ seqStart: 4, seqEnd: 4, item: { type: "user_message", text: lateMsg, senderId: lead.id } });
+    },
+  });
+  const hostA = await createRunnerHookHost(backendA, { startWatcher: false });
+  try {
+    await hostA.emit("agent.turn_ended", { agent: wA, turnId: "t-m1-a", outcome: { kind: "completed" } });
+    assert.equal(backendA.created.length, 1, "successor must still be spawned");
+    assert.ok(
+      backendA.created[0].prompt.includes(lateMsg),
+      `successor brief must carry the dropped late message, got:\n${backendA.created[0].prompt.slice(0, 600)}`,
+    );
+  } finally {
+    hostA.dispose();
+  }
+
+  // (b) Same race when successor create fails -> fallback lead ping must include the dropped late message.
+  const wB = makeWorker("rn-b703-m1-b", { labels: { job: "unit-2067-demo" } });
+  setGuardMarks({ "rn-b703-m1-b": { soft: new Date().toISOString() } });
+  const tlB = mkTimeline(ORIG_PROMPT, HANDOFF_NOTE);
+  const backendB = makeFakeBackend({
+    agents: [lead, wB],
+    timelines: { "rn-b703-m1-b": tlB },
+    failCreate: true,
+    onArchive: () => {
+      tlB.push({ seqStart: 4, seqEnd: 4, item: { type: "user_message", text: lateMsg, senderId: lead.id } });
+    },
+  });
+  const hostB = await createRunnerHookHost(backendB, { startWatcher: false });
+  try {
+    await hostB.emit("agent.turn_ended", { agent: wB, turnId: "t-m1-b", outcome: { kind: "completed" } });
+    assert.equal(backendB.created.length, 0);
+    const ping = backendB.sent.find((m) => m.id === lead.id);
+    assert.ok(ping, "lead must receive fallback ping");
+    assert.ok(
+      ping.text.includes(lateMsg),
+      `fallback lead ping must carry the dropped late message, got:\n${ping.text}`,
+    );
+  } finally {
+    hostB.dispose();
+  }
+});
