@@ -422,7 +422,7 @@ test("enforces input size cap before decode, slice count cap, and total output s
   assert.equal(rInput.status, 413);
   assert.match((await rInput.json()).error, /maximum input size/i);
 
-  // 2. Slice count cap
+  // 2. Slice count cap (both skipEmpty=false and skipEmpty=true early-stop inside loop)
   const fxSlices = await directFixture(t, { maxSlices: 3 });
   put(join(fxSlices.generated, "art/caps/sheet.png"), makePng(4, 4, () => [10, 20, 30, 255]));
   const rSlices = await fxSlices.post("slice", {
@@ -431,6 +431,17 @@ test("enforces input size cap before decode, slice count cap, and total output s
   assert.equal(rSlices.status, 400);
   assert.match((await rSlices.json()).error, /max 3/i);
   assert.deepEqual(readdirSync(join(fxSlices.generated, "art/caps")), ["sheet.png"]);
+
+  // M1: skipEmpty=true with 4096 non-empty cells stops as soon as maxSlices is passed
+  put(join(fxSlices.generated, "art/caps/grid4096.png"), makePng(64, 64, () => [10, 20, 30, 255]));
+  const t0 = performance.now();
+  const rSkipCap = await fxSlices.post("slice", {
+    source: "generated", path: "art/caps/grid4096.png", cols: 64, rows: 64, skipEmpty: true,
+  });
+  assert.equal(rSkipCap.status, 400);
+  assert.match((await rSkipCap.json()).error, /max 3/i);
+  assert.ok(performance.now() - t0 < 2000, "skipEmpty slice cap should stop before encoding 4096 cells");
+  assert.deepEqual(readdirSync(join(fxSlices.generated, "art/caps")).sort(), ["grid4096.png", "sheet.png"]);
 
   // 3. Total output size cap
   const fxOut = await directFixture(t, { maxTotalOutputBytes: 100 });

@@ -379,7 +379,7 @@ function executeWorkerTask(data) {
   }
 
   if (kind === "slice") {
-    const slices = sliceSpriteSheetPng(input, params);
+    const slices = sliceSpriteSheetPng(input, { ...params, maxSlices: limits.maxSlices });
     if (slices.length === 0) {
       throw new DarkroomEditError(400, "Sprite sheet has no non-empty slices.");
     }

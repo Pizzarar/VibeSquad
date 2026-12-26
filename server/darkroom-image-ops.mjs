@@ -464,7 +464,7 @@ export function cutoutBackgroundPng(input, options = {}) {
  * Provide either `{ cellWidth, cellHeight }` or `{ cols, rows }`.
  *
  * @param {Buffer | Uint8Array} input
- * @param {{ cellWidth?: number, cellHeight?: number, cols?: number, rows?: number, skipEmpty?: boolean }} options
+ * @param {{ cellWidth?: number, cellHeight?: number, cols?: number, rows?: number, skipEmpty?: boolean, maxSlices?: number }} options
  * @returns {Array<{ index: number, row: number, col: number, x: number, y: number, width: number, height: number, data: Buffer }>}
  */
 export function sliceSpriteSheetPng(input, options) {
@@ -479,6 +479,10 @@ export function sliceSpriteSheetPng(input, options) {
   const skipEmpty = options.skipEmpty === undefined ? false : options.skipEmpty;
   if (typeof skipEmpty !== "boolean") {
     throw new TypeError("skipEmpty must be a boolean.");
+  }
+  const maxSlices = options.maxSlices;
+  if (maxSlices !== undefined && (!Number.isInteger(maxSlices) || maxSlices < 1)) {
+    throw new RangeError(`maxSlices must be a positive integer (got ${maxSlices}).`);
   }
 
   let cols;
@@ -522,6 +526,9 @@ export function sliceSpriteSheetPng(input, options) {
       const y = row * cellHeight;
       if (skipEmpty && isRegionEmpty(src, x, y, cellWidth, cellHeight)) {
         continue;
+      }
+      if (maxSlices !== undefined && slices.length >= maxSlices) {
+        throw new RangeError(`Sprite sheet produced more than ${maxSlices} slices (max ${maxSlices}).`);
       }
       const data = PNG.sync.write(copyRegion(src, x, y, cellWidth, cellHeight));
       slices.push({

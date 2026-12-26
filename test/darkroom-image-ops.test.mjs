@@ -564,3 +564,27 @@ test("L3: legitimate 16-bit PNGs decode across ops while oversized 16-bit header
   assert.throws(() => cropPng(huge16, { x: 0, y: 0, width: 1, height: 1 }), /pixel memory budget/i);
   assert.throws(() => sliceSpriteSheetPng(huge16, { cols: 1, rows: 1 }), /pixel memory budget/i);
 });
+
+test("M1: sliceSpriteSheetPng stops inside the loop as soon as maxSlices is passed with skipEmpty", () => {
+  // 64x64 grid (4096 non-empty 1x1 cells): should stop immediately at the 4th non-empty cell, not encode 4096 PNGs.
+  const png = new PNG({ width: 64, height: 64 });
+  png.data.fill(255);
+  const sheet = PNG.sync.write(png);
+
+  const t0 = performance.now();
+  assert.throws(
+    () => sliceSpriteSheetPng(sheet, { cols: 64, rows: 64, skipEmpty: true, maxSlices: 3 }),
+    /max 3/i,
+  );
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 200, `early-stop slice cap took too long: ${elapsedMs.toFixed(1)} ms`);
+
+  // Exactly maxSlices non-empty cells still succeeds.
+  const exact = makePng(4, 2, [
+    [R, T, G, T],
+    [T, B, T, T],
+  ]);
+  const res = sliceSpriteSheetPng(exact, { cols: 4, rows: 2, skipEmpty: true, maxSlices: 3 });
+  assert.equal(res.length, 3);
+  assert.throws(() => sliceSpriteSheetPng(exact, { cols: 4, rows: 2, skipEmpty: true, maxSlices: 0 }), RangeError);
+});
