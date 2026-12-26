@@ -12,6 +12,7 @@ const skip = browserSkipReason({ pw, exe });
 const shotsDir = process.env.VS_TEST_HUB399_SHOTS && process.env.VS_TEST_HUB399_SHOTS !== "1" ? process.env.VS_TEST_HUB399_SHOTS : join(homedir(), ".cache", "vs-test-tmp", "hub404", "shots");
 const NOW = Date.now();
 const FULL_FP = "ab".repeat(32);
+const APK_SHA = "cd".repeat(32);
 
 const skinInit = (theme, extra = "") =>
   `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.removeItem("vs.plain"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"})); ${extra}`;
@@ -109,6 +110,7 @@ const samplePairStart = () => ({
   lanAndroidApkUrl: "https://192.168.1.5:4180/VibeSquad.apk",
   androidApkHttpUrl: "https://100.64.0.10:4180/VibeSquad.apk",
   androidApkAvailable: true,
+  androidApkSha256: { full: APK_SHA, short: APK_SHA.slice(0, 16) },
   caHttpUrl: "http://100.64.0.10:4180/ca.crt",
   caFingerprint: { full: FULL_FP, short: "abab:abab" },
   meshnetHost: "home-pc.example",
@@ -159,7 +161,7 @@ function baseRoutes(overrides = {}) {
       profiles: [{ name: "Lead - Claude", role: "lead", provider: "claude", model: "claude-sonnet", modeId: "accept-edits", thinkingOptionId: "high", notes: "" }],
     } })],
     ["**/__vibesquad/devices/revoke", overrides.revoke ?? (route => route.fulfill({ json: { ok: true, devices: sampleDevices().slice(1) } }))],
-    ["**/__vibesquad/devices", overrides.devices ?? (route => route.fulfill({ json: { ok: true, devices: sampleDevices(), caFingerprint: { full: FULL_FP, short: "abab:abab" }, meshnetHost: "home-pc.example", meshnetIp: "100.64.0.10", lanIp: "192.168.1.5", port: 4180, caHttpUrl: "http://100.64.0.10:4180/ca.crt", androidApkAvailable: true, androidApkHttpUrl: "https://100.64.0.10:4180/VibeSquad.apk" } }))],
+    ["**/__vibesquad/devices", overrides.devices ?? (route => route.fulfill({ json: { ok: true, devices: sampleDevices(), caFingerprint: { full: FULL_FP, short: "abab:abab" }, meshnetHost: "home-pc.example", meshnetIp: "100.64.0.10", lanIp: "192.168.1.5", port: 4180, caHttpUrl: "http://100.64.0.10:4180/ca.crt", androidApkAvailable: true, androidApkHttpUrl: "https://100.64.0.10:4180/VibeSquad.apk", androidApkSha256: { full: APK_SHA, short: APK_SHA.slice(0, 16) } } }))],
     ["**/__vibesquad/pair/start", overrides.pairStart ?? (route => route.fulfill({ json: samplePairStart() }))],
     ["**/__vibesquad/conference*", route => route.fulfill({ json: { ok: true, rooms: [] } })],
   ];
@@ -389,7 +391,7 @@ test("Must-fix 3, 4, 5 & Minor: Pair modal badge contrast, plain wording, no 700
         let failMint = false;
         const { page } = await openPage({
           routeHandlers: baseRoutes({
-            devices: route => route.fulfill({ json: { ok: true, devices, caFingerprint: { full: FULL_FP, short: "abab:abab" }, meshnetHost: "home-pc.example", meshnetIp: "100.64.0.10", lanIp: "192.168.1.5", port: 4180, caHttpUrl: "http://100.64.0.10:4180/ca.crt", androidApkAvailable: true, androidApkHttpUrl: "https://100.64.0.10:4180/VibeSquad.apk" } }),
+            devices: route => route.fulfill({ json: { ok: true, devices, caFingerprint: { full: FULL_FP, short: "abab:abab" }, meshnetHost: "home-pc.example", meshnetIp: "100.64.0.10", lanIp: "192.168.1.5", port: 4180, caHttpUrl: "http://100.64.0.10:4180/ca.crt", androidApkAvailable: true, androidApkHttpUrl: "https://100.64.0.10:4180/VibeSquad.apk", androidApkSha256: { full: APK_SHA, short: APK_SHA.slice(0, 16) } } }),
             pairStart: route => failMint ? route.fulfill({ status: 500, json: { error: "REMOTE_PAIR_FAILED: ca missing" } }) : route.fulfill({ json: samplePairStart() }),
             revoke: async route => {
               const body = JSON.parse(route.request().postData() || "{}");
