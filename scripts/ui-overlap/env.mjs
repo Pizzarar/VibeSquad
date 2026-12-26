@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   findBrowser,
+  isSnapBrowser,
   isStageDirOwnerAlive,
   SNAP_OWNER_PID_FILE,
   SNAP_RUN_MAX_AGE_MS,
@@ -139,7 +140,246 @@ function applySnapSafeTmpdir(exe = findBrowser()) {
 
 const RAW_BROWSER = Symbol("vsRawBrowser");
 const MARK_BROWSER_CLOSED = Symbol("vsMarkBrowserClosed");
+const CLEANUP_BROWSER_ISOLATION = Symbol("vsCleanupBrowserIsolation");
+const CONSUME_BROWSER_CRASH_LOG = Symbol("vsConsumeBrowserCrashLog");
 export const MAX_CRASH_RELAUNCHES = 2;
+export const BROWSER_LOG_TAIL_LINES = 40;
+export const BROWSER_LOG_TAIL_BYTES = 8192;
+const INITIAL_TMPDIR = process.env.TMPDIR || "";
+const activeIsolationDirs = new Set();
+let isolationExitHookInstalled = false;
+let cachedSnapRunDir = null;
+
+function ensureIsolationExitHook() {
+  if (isolationExitHookInstalled) return;
+  isolationExitHookInstalled = true;
+  process.on("exit", () => {
+    for (const dir of activeIsolationDirs) {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+    }
+    activeIsolationDirs.clear();
+  });
+}
+
+function getProcessSnapRunDir(commonDir) {
+  if (cachedSnapRunDir && fs.existsSync(cachedSnapRunDir)) return cachedSnapRunDir;
+  cachedSnapRunDir = snapRunDir(commonDir);
+  return cachedSnapRunDir;
+}
+
+function shSingleQuote(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+function readFileHeadSafe(p, n = 4096) {
+  try {
+    const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      if (!fs.fstatSync(fd).isFile()) return "";
+      const buf = Buffer.alloc(n);
+      return buf.subarray(0, fs.readSync(fd, buf, 0, n, 0)).toString("latin1");
+    } finally { fs.closeSync(fd); }
+  } catch { return ""; }
+}
+
+/** Detect snap name from `/snap/<name>/...` or a wrapper script referencing `/snap/bin/<name>`. */
+export function resolveSnapName(exe, { readHead = readFileHeadSafe } = {}) {
+  const fromPath = String(exe ?? "").match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\/|$)/);
+  if (fromPath && fromPath[1] !== "bin") return fromPath[1];
+  const head = readHead(exe);
+  const fromHead = String(head ?? "").match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)/);
+  if (fromHead) return fromHead[1];
+  return "chromium";
+}
+
+/**
+ * True when `exe` points to an installed Linux snap Chromium that can run via `snap run --shell <name>`.
+ * Guards against non-existent fake paths (e.g. unit test stubs like `/snap/safe/chromium-browser`).
+ */
+export function isRealSnapChromium(
+  exe,
+  { platform = process.platform, snapBin = "/usr/bin/snap", exists = fs.existsSync, readHead = readFileHeadSafe } = {},
+) {
+  if (platform !== "linux" || !exe) return false;
+  if (!isSnapBrowser(exe, { readHead })) return false;
+  if (!exists(exe) || !exists(snapBin)) return false;
+  const snapName = resolveSnapName(exe, { readHead });
+  return exists(`/snap/${snapName}/current/bin/chromium.launcher`);
+}
+
+/**
+ * Shell wrapper that invokes `snap run --shell <snapName>` so per-browser `HOME` / `XDG_*` survive
+ * snap-confine (which otherwise resets them to `~/snap/chromium/<rev>` and shares `pki/nssdb` across
+ * parallel browsers, causing `FATAL nss_util.cc:146 nss_error=-8023`). Preserves PID and CDP pipe fds via `exec`.
+ */
+export function buildSnapIsolationWrapper({ isoDir, snapName = "chromium", snapBin = "/usr/bin/snap" }) {
+  const safeSnap = /^[a-z0-9][a-z0-9-]*$/.test(snapName) ? snapName : "chromium";
+  return [
+    "#!/bin/sh",
+    `export VS_ISO_DIR=${shSingleQuote(isoDir)}`,
+    `exec ${shSingleQuote(snapBin)} run --shell ${safeSnap} -c '`,
+    '  export HOME="$VS_ISO_DIR/home"',
+    '  export XDG_DATA_HOME="$VS_ISO_DIR/data"',
+    '  export XDG_CONFIG_HOME="$VS_ISO_DIR/config"',
+    '  export XDG_CACHE_HOME="$VS_ISO_DIR/cache"',
+    '  mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"',
+    '  exec "$SNAP/bin/chromium.launcher" "$@"',
+    "' -- \"$@\"",
+    "",
+  ].join("\n");
+}
+
+function testTempRoot(env = process.env) {
+  return env.VS_TEST_TMPDIR || env.TMPDIR || os.tmpdir();
+}
+
+/** True when an error indicates the browser/page died unexpectedly. */
+export function isBrowserClosedError(err) {
+  return /Target page, context or browser has been closed|Target crashed|browser has been closed|Browser closed|disconnected/i.test(
+    String(err?.message ?? err ?? ""),
+  );
+}
+
+/** Append `--enable-logging` and `--log-file=<logFile>` unless already set or default args are disabled. */
+export function withBrowserLogArgs(args, logFile, { ignoreDefaultArgs = false } = {}) {
+  const out = Array.isArray(args) ? [...args] : [];
+  if (!logFile || ignoreDefaultArgs === true) return out;
+  if (!out.some((a) => /^--enable-logging(?:=|$)/.test(String(a)))) out.push("--enable-logging");
+  if (!out.some((a) => /^--log-file(?:=|$)/.test(String(a)))) out.push(`--log-file=${logFile}`);
+  return out;
+}
+
+/**
+ * Create an isolated per-browser profile/NSS dir (`home`, `data`, `config`, `cache`, `browser.log`) and return
+ * `{ isoDir, logFile, isSnap, applyOptions, cleanup }`.
+ * - For real snap Chromium on Linux, places `isoDir` under `snapSafeTmpdir` (`~/snap/chromium/common/vs-pw-*`)
+ *   so snap AppArmor allows writes, and wraps launch via `snap run --shell` so `HOME`/`XDG_*` survive snap-confine.
+ * - For non-snap Linux Chromium, places `isoDir` under `VS_TEST_TMPDIR || TMPDIR || os.tmpdir()` and injects
+ *   `HOME`/`XDG_*` in `options.env` (preserving any keys the caller explicitly passed in `options.env`).
+ */
+export function createBrowserIsolation({
+  exe,
+  baseDir,
+  env = process.env,
+  platform = process.platform,
+  snapBin = "/usr/bin/snap",
+  exists = fs.existsSync,
+  readHead = readFileHeadSafe,
+  isSnap,
+} = {}) {
+  const snap = isSnap ?? isRealSnapChromium(exe, { platform, snapBin, exists, readHead });
+  let parent = baseDir;
+  if (!parent) {
+    if (snap) {
+      const safe = snapSafeTmpdir({ exe, platform, exists, readHead, snap: true });
+      parent = safe && safe !== "/tmp" ? getProcessSnapRunDir(safe) : (safe || testTempRoot(env));
+    } else {
+      parent = testTempRoot(env);
+    }
+  }
+  fs.mkdirSync(parent, { recursive: true });
+  const isoDir = fs.mkdtempSync(path.join(parent, "vs-b-"));
+  const subdirs = {
+    home: path.join(isoDir, "home"),
+    data: path.join(isoDir, "data"),
+    config: path.join(isoDir, "config"),
+    cache: path.join(isoDir, "cache"),
+  };
+  for (const d of Object.values(subdirs)) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  const logFile = path.join(isoDir, "browser.log");
+  let wrapperPath = null;
+  if (snap) {
+    const snapName = resolveSnapName(exe, { readHead });
+    wrapperPath = path.join(isoDir, "launch.sh");
+    fs.writeFileSync(wrapperPath, buildSnapIsolationWrapper({ isoDir, snapName, snapBin }), { mode: 0o700 });
+  }
+  ensureIsolationExitHook();
+  activeIsolationDirs.add(isoDir);
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    activeIsolationDirs.delete(isoDir);
+    try { fs.rmSync(isoDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+  };
+  const applyOptions = (options = {}) => {
+    const opts = { ...options };
+    if (wrapperPath) {
+      opts.executablePath = wrapperPath;
+    } else {
+      const baseEnv = options.env ?? process.env;
+      opts.env = {
+        ...baseEnv,
+        ...(options.env?.HOME === undefined ? { HOME: subdirs.home } : {}),
+        ...(options.env?.XDG_DATA_HOME === undefined ? { XDG_DATA_HOME: subdirs.data } : {}),
+        ...(options.env?.XDG_CONFIG_HOME === undefined ? { XDG_CONFIG_HOME: subdirs.config } : {}),
+        ...(options.env?.XDG_CACHE_HOME === undefined ? { XDG_CACHE_HOME: subdirs.cache } : {}),
+      };
+    }
+    opts.args = withBrowserLogArgs(opts.args, logFile, { ignoreDefaultArgs: opts.ignoreDefaultArgs });
+    return opts;
+  };
+  return { isoDir, logFile, wrapperPath, isSnap: snap, subdirs, applyOptions, cleanup };
+}
+
+function readLogTail(logFile, maxBytes = BROWSER_LOG_TAIL_BYTES) {
+  if (!logFile) return "";
+  let fd;
+  try {
+    fd = fs.openSync(logFile, fs.constants.O_RDONLY);
+    const size = fs.fstatSync(fd).size;
+    if (size <= 0) return "";
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.allocUnsafe(len);
+    const n = fs.readSync(fd, buf, 0, len, size - len);
+    return buf.subarray(0, n).toString("utf8");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+/** Combine Chromium `--log-file` tail and Playwright `browserLogsCollector.recentLogs()` into a compact diagnostic tail. */
+export function formatBrowserCrashLog({ logFile, recentLogs = [], maxLines = BROWSER_LOG_TAIL_LINES, maxBytes = BROWSER_LOG_TAIL_BYTES } = {}) {
+  const sections = [];
+  const fileTail = readLogTail(logFile, maxBytes).trim();
+  if (fileTail) {
+    const lines = fileTail.split(/\r?\n/).filter(Boolean).slice(-maxLines);
+    if (lines.length) sections.push(`-- chromium log --\n${lines.join("\n")}`);
+  }
+  const filteredRecent = (Array.isArray(recentLogs) ? recentLogs : [])
+    .map((l) => String(l))
+    .filter((l) => l && !l.startsWith("<launching> "))
+    .slice(-maxLines);
+  if (filteredRecent.length) {
+    sections.push(`-- playwright browser stderr --\n${filteredRecent.join("\n")}`);
+  }
+  return sections.join("\n");
+}
+
+/** Save a crash log file under the test temp root (`VS_TEST_TMPDIR || INITIAL_TMPDIR || TMPDIR || os.tmpdir()`). */
+export function persistBrowserCrashLog(text, { env = process.env, pid = process.pid, now = Date.now(), dir } = {}) {
+  if (!text || !String(text).trim()) return null;
+  try {
+    const targetDir = dir || env.VS_TEST_TMPDIR || INITIAL_TMPDIR || env.TMPDIR || os.tmpdir();
+    fs.mkdirSync(targetDir, { recursive: true });
+    const file = path.join(targetDir, `vs-browser-crash-${pid}-${now}-${Math.random().toString(36).slice(2, 8)}.log`);
+    fs.writeFileSync(file, String(text) + "\n", { mode: 0o600 });
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+function getPlaywrightRecentLogs(browser) {
+  try {
+    const impl = browser?._connection?.toImpl?.(browser);
+    return impl?.options?.browserLogsCollector?.recentLogs?.() ?? [];
+  } catch {
+    return [];
+  }
+}
 
 /**
  * idea-3395: append --disable-gpu for headless launches unless the caller already picked a GPU flag,
@@ -160,9 +400,13 @@ export function withHeadlessGpuFlag(options) {
  * idea-3395 / idea-2924: headless launches also get `--disable-gpu`, and a shared `Browser` that disconnects unexpectedly
  * (not via `browser.close()`) relaunches once for the next `newContext()` call (capped at MAX_CRASH_RELAUNCHES), so one
  * crash or wedged page does not cascade into every remaining test in the file while the failing test still surfaces.
+ * idea-3897: real Linux Chromium launches also get an isolated per-browser `HOME`/`XDG_*` + `--log-file` (for snap
+ * Chromium, via `snap run --shell` under `~/snap/chromium/common`), cleaned up on close, with crash log tails surfaced
+ * and saved on unexpected disconnect or launch failure.
  */
-export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTmpdir = applySnapSafeTmpdir, maxCrashRelaunches = MAX_CRASH_RELAUNCHES } = {}) {
+export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTmpdir = applySnapSafeTmpdir, maxCrashRelaunches = MAX_CRASH_RELAUNCHES, isolateBrowser } = {}) {
   if (!exe || !mod?.chromium || typeof mod.chromium.launch !== "function") return mod;
+  const defaultIsolate = isolateBrowser ?? (process.platform === "linux" && typeof mod.chromium.name === "function");
   // idea-3277: plain chromium.launch() callers occupy a browser slot when one is free (frees when the browser disconnects) so
   // withBrowserSession queuers see them, but never wait: their launch sits inside the caller's own step/hook deadline.
   const withSlot = async (launch, closeEvent = "disconnected") => {
@@ -178,34 +422,95 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
       throw err;
     }
   };
-  const injectExe = (options) => {
+  const prepareLaunch = (options) => {
     const opts = options ?? {};
     const resolvedExe = opts.executablePath ?? (opts.channel ? undefined : exe);
     if (resolvedExe && applyTmpdir) applyTmpdir(resolvedExe);
     const withExe = resolvedExe && opts.executablePath === undefined ? { ...opts, executablePath: resolvedExe } : options;
-    return withHeadlessGpuFlag(withExe);
+    const withGpu = withHeadlessGpuFlag(withExe);
+    if (!defaultIsolate || !resolvedExe || opts.channel) {
+      return { launchOpts: withGpu, iso: null };
+    }
+    const iso = createBrowserIsolation({ exe: resolvedExe });
+    return { launchOpts: iso.applyOptions(withGpu), iso };
   };
-  const wrapBrowser = (initial, target, options) => {
+  const surfaceCrash = (iso, browser) => {
+    const text = formatBrowserCrashLog({ logFile: iso?.logFile, recentLogs: getPlaywrightRecentLogs(browser) });
+    if (!text) return null;
+    const saved = persistBrowserCrashLog(text);
+    const header = saved
+      ? `[browser-env] browser disconnected unexpectedly (log: ${saved})`
+      : "[browser-env] browser disconnected unexpectedly";
+    const full = `${header}\n${text}`;
+    console.warn(full);
+    return { text, saved, full };
+  };
+  const attachLaunchFailureLog = (err, iso) => {
+    const text = formatBrowserCrashLog({ logFile: iso?.logFile });
+    if (!text) return err;
+    const saved = persistBrowserCrashLog(text);
+    if (err && typeof err === "object" && typeof err.message === "string" && !err.message.includes("-- chromium log --")) {
+      err.message += `\n${saved ? `[browser-env] browser log (${saved}):` : "[browser-env] browser log:"}\n${text}`;
+    }
+    return err;
+  };
+  const launchWithIso = async (fn, options, closeEvent = "disconnected") => {
+    const { launchOpts, iso } = prepareLaunch(options);
+    try {
+      const b = await withSlot(() => fn(launchOpts), closeEvent);
+      return { browser: b, iso };
+    } catch (err) {
+      attachLaunchFailureLog(err, iso);
+      iso?.cleanup();
+      throw err;
+    }
+  };
+  const wrapBrowser = (initial, initialIso, target, options) => {
     if (!initial || typeof initial.newContext !== "function" || typeof initial.isConnected !== "function" || typeof initial.close !== "function") {
+      initialIso?.cleanup();
       return initial;
     }
     let current = initial;
+    let currentIso = initialIso;
     let callerClosed = false;
+    let crashHandledForCurrent = false;
+    let lastCrashInfo = null;
     let relaunches = 0;
     let relaunching = null;
+    const handleDisconnect = (b, iso) => {
+      if (callerClosed || b !== current) {
+        iso?.cleanup();
+        return;
+      }
+      if (!crashHandledForCurrent) {
+        crashHandledForCurrent = true;
+        lastCrashInfo = surfaceCrash(iso, b);
+      }
+      iso?.cleanup();
+    };
+    const bindDisconnect = (b, iso) => {
+      if (typeof b?.on === "function") b.on("disconnected", () => handleDisconnect(b, iso));
+    };
+    bindDisconnect(initial, initialIso);
     const ensureConnected = async () => {
       if (callerClosed || current.isConnected()) return current;
       if (relaunches >= maxCrashRelaunches) return current;
       if (!relaunching) {
         relaunches++;
         console.warn(`[browser-env] browser disconnected unexpectedly; relaunching (${relaunches}/${maxCrashRelaunches})`);
-        relaunching = withSlot(() => target.launch(injectExe(options)))
-          .then((next) => {
+        relaunching = launchWithIso((o) => target.launch(o), options)
+          .then(({ browser: next, iso: nextIso }) => {
             if (callerClosed) {
               void next.close?.().catch(() => {});
+              nextIso?.cleanup();
               return current;
             }
+            const oldIso = currentIso;
             current = next;
+            currentIso = nextIso;
+            crashHandledForCurrent = false;
+            bindDisconnect(next, nextIso);
+            oldIso?.cleanup();
             return next;
           })
           .finally(() => { relaunching = null; });
@@ -226,7 +531,32 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
       get(_t, p) {
         if (p === RAW_BROWSER) return current;
         if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; };
-        if (p === "close") return (...a) => { callerClosed = true; return current.close(...a); };
+        if (p === CLEANUP_BROWSER_ISOLATION) return () => { currentIso?.cleanup(); };
+        if (p === CONSUME_BROWSER_CRASH_LOG) return () => {
+          if (lastCrashInfo) {
+            const info = lastCrashInfo;
+            lastCrashInfo = null;
+            return info;
+          }
+          if (!crashHandledForCurrent && currentIso) {
+            const text = formatBrowserCrashLog({ logFile: currentIso.logFile, recentLogs: getPlaywrightRecentLogs(current) });
+            if (text) {
+              crashHandledForCurrent = true;
+              const saved = persistBrowserCrashLog(text);
+              const full = `${saved ? `[browser-env] browser log (${saved}):` : "[browser-env] browser log:"}\n${text}`;
+              return { text, saved, full };
+            }
+          }
+          return null;
+        };
+        if (p === "close") return async (...a) => {
+          callerClosed = true;
+          try {
+            return await current.close(...a);
+          } finally {
+            currentIso?.cleanup();
+          }
+        };
         if (p === "newContext") return async (...a) => {
           const active = await ensureConnected();
           return wrapContext(await active.newContext(...a));
@@ -237,12 +567,28 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     });
     return proxy;
   };
+  const bindIsolatedClose = (res, iso) => {
+    if (iso) {
+      if (typeof res?.on === "function") res.on("close", () => iso.cleanup());
+      else iso.cleanup();
+    }
+    return res;
+  };
   const wrappedChromium = new Proxy(mod.chromium, {
     get(target, prop) {
       if (prop === "executablePath") return () => exe;
-      if (prop === "launch") return async (options) => wrapBrowser(await withSlot(() => target.launch(injectExe(options))), target, options);
-      if (prop === "launchPersistentContext") return (userDataDir, options) => withSlot(() => target.launchPersistentContext(userDataDir, injectExe(options)), "close");
-      if (prop === "launchServer") return (options) => withSlot(() => target.launchServer(injectExe(options)), "close");
+      if (prop === "launch") return async (options) => {
+        const { browser, iso } = await launchWithIso((o) => target.launch(o), options, "disconnected");
+        return wrapBrowser(browser, iso, target, options);
+      };
+      if (prop === "launchPersistentContext") return async (userDataDir, options) => {
+        const { browser, iso } = await launchWithIso((o) => target.launchPersistentContext(userDataDir, o), options, "close");
+        return bindIsolatedClose(browser, iso);
+      };
+      if (prop === "launchServer") return async (options) => {
+        const { browser, iso } = await launchWithIso((o) => target.launchServer(o), options, "close");
+        return bindIsolatedClose(browser, iso);
+      };
       const v = Reflect.get(target, prop, target);
       return typeof v === "function" ? v.bind(target) : v;
     },
@@ -580,17 +926,21 @@ export async function closeBrowser(browser, { timeoutMs = DEFAULT_CLOSE_TIMEOUT_
   try { proc = target?.process?.(); } catch {}
   const direct = [proc, bp?.process].filter(Boolean);
   const procs = [...new Set(direct.length ? direct : extraProcs.filter(Boolean))];
-  if ((!force || (!bp && !procs.length)) && target?.close) {
-    try {
-      await withStepTimeout("browser.close", () => target.close(), force ? Math.min(timeoutMs, 250) : timeoutMs);
-      for (const p of procs) { try { p.unref?.(); } catch {} }
-      return;
-    } catch {}
+  try {
+    if ((!force || (!bp && !procs.length)) && target?.close) {
+      try {
+        await withStepTimeout("browser.close", () => target.close(), force ? Math.min(timeoutMs, 250) : timeoutMs);
+        for (const p of procs) { try { p.unref?.(); } catch {} }
+        return;
+      } catch {}
+    }
+    if (bp?.kill) {
+      await withStepTimeout("browserProcess.kill", () => bp.kill(), Math.min(timeoutMs, 1000)).catch(() => {});
+    }
+    for (const p of procs) forceKillProc(p);
+  } finally {
+    browser?.[CLEANUP_BROWSER_ISOLATION]?.();
   }
-  if (bp?.kill) {
-    await withStepTimeout("browserProcess.kill", () => bp.kill(), Math.min(timeoutMs, 1000)).catch(() => {});
-  }
-  for (const p of procs) forceKillProc(p);
 }
 
 /**
@@ -757,6 +1107,14 @@ export async function withBrowserSession({
         (e) => { workController.signal.removeEventListener("abort", onWorkAbort); reject(e); },
       );
     });
+  } catch (err) {
+    if (browser && isBrowserClosedError(err)) {
+      const info = browser?.[CONSUME_BROWSER_CRASH_LOG]?.();
+      if (info?.full && err && typeof err === "object" && typeof err.message === "string" && !err.message.includes("-- chromium log --") && !err.message.includes("-- playwright browser stderr --")) {
+        err.message += `\n${info.full}`;
+      }
+    }
+    throw err;
   } finally {
     if (workTimer) clearTimeout(workTimer);
     if (workController) workController.signal.removeEventListener("abort", onAbort);
