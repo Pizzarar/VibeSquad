@@ -1266,6 +1266,19 @@ const INLINE_STILL_RUNNING_RE = /^(?:still\s+)?(?:running|working|in\s+progress|
 const INTERRUPTED_SESSION_RE = /^(?:this\s+)?session\s+stopped\s+unexpectedly\b/i;
 const PROGRESS_NOTE_LINE_RE = /^(?:(?:still|now|currently)\s+)?(?:running|working|in\s+progress|thinking|queued|waiting|checking|investigating|reading|building|testing|exploring|looking|fetching|scanning|re-?running|compiling|editing|writing|updating|installing|starting|launching|searching|grepping|inspecting|analyzing|parsing|reviewing)\b/i;
 const PROGRESS_LEAD_IN_RE = /^(?:let\s+me|i['’]?ll|i\s+will|i['’]?m\s+(?:going\s+to|now|still|currently|checking|reading|running|working|looking|testing|building|investigating|waiting))\b/i;
+// Completion/result clauses starting with a progress verb (e.g. "Testing done: 12/12 pass") are final reports, not cut-off notes.
+const COMPLETED_PROGRESS_VERB_RE =
+  /^(?:running|working|checking|investigating|reading|building|testing|exploring|looking|fetching|scanning|re-?running|compiling|editing|writing|updating|installing|starting|launching|searching|grepping|inspecting|analyzing|parsing|reviewing)\s+(?:is\s+)?(?:done|complete[d]?|finished|succeeded|passed|failed)\b/i;
+const COMPLETED_PROGRESS_COLON_RE =
+  /:\s*(?:\d+\s*\/\s*\d+\s*(?:pass(?:ed)?|fail(?:ed)?)\b|all\s+(?:\w+\s+){0,2}pass(?:ed)?\b|\d+\s+(?:tests?\s+)?(?:passed|failed|failing|failures?)\b|done\b|complete[d]?\b|finished\b|succeeded\b|ok\b|green\b)/i;
+
+function isCompletedProgressLine(line: string): boolean {
+  return COMPLETED_PROGRESS_VERB_RE.test(line) || COMPLETED_PROGRESS_COLON_RE.test(line);
+}
+
+function isStillRunningLine(line: string): boolean {
+  return INLINE_STILL_RUNNING_RE.test(line) && !isCompletedProgressLine(line);
+}
 
 function isInterruptedMessage(raw: string): boolean {
   const trimmed = String(raw ?? "").trim();
@@ -1277,7 +1290,9 @@ function isInterruptedMessage(raw: string): boolean {
     .map((l) => l.trim())
     .filter((l) => l && !INLINE_PURE_HEADING_RE.test(l));
   if (!substantive.length) return true;
-  return substantive.every((l) => INLINE_STILL_RUNNING_RE.test(l) || PROGRESS_NOTE_LINE_RE.test(l) || PROGRESS_LEAD_IN_RE.test(l));
+  return substantive.every(
+    (l) => !isCompletedProgressLine(l) && (INLINE_STILL_RUNNING_RE.test(l) || PROGRESS_NOTE_LINE_RE.test(l) || PROGRESS_LEAD_IN_RE.test(l)),
+  );
 }
 const INLINE_PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
 // idea-2856: `PASS.` / `PASS!` lead too (trailing punctuation), not only `PASS:` / `PASS —`.
@@ -1426,7 +1441,7 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
 
   // Non-reviewer: skip messages that look like mid-turn status or unexpected session stop with no final report or verdict.
   if (!statesVerdict(raw) && INTERRUPTED_SESSION_RE.test(raw)) return null;
-  if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(lines[0]) && lines.length === 1) return null;
+  if (!statesVerdict(raw) && isStillRunningLine(lines[0]) && lines.length === 1) return null;
 
   const substantive = lines.filter((l) => !INLINE_PURE_HEADING_RE.test(l));
   const bodyLines = substantive.length
@@ -1434,7 +1449,7 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
     : [lines[0].replace(/^#{1,6}\s*/, "").trim() || lines[0]];
   const first = bodyLines[0];
 
-  if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
+  if (!statesVerdict(raw) && isStillRunningLine(first) && bodyLines.length === 1) return null;
 
   // idea-3584: scan the full body for non-reviewers, excluding only strictly interior quoted audit rows of the typed
   // `FAIL H/M/L <sha-or-range>` shape. Any other FAIL attempt anywhere in the body still wins over a PASS head.
@@ -1515,6 +1530,8 @@ export interface LogEntry {
   reviewOverride?: Record<string, string>;
   verdict?: { reviewer: string; profile: string | null; line: string };
   silent?: boolean;
+  /** Original turn completion time when a recovered [done] entry is appended later (keeps `ts` monotonic). */
+  completedAt?: string;
 }
 
 function logPath(team: string): string {
@@ -9191,7 +9208,17 @@ ${detail}` : text, refs: [d.setId] };
           }
           return k;
         };
-        const branchState = new Map<string, Promise<{ unit: string; merged: boolean }>>(); // once per cwd per sweep
+        const branchState = new Map<string, Promise<{ unit: string; merged: boolean; error?: boolean }>>(); // once per cwd per sweep
+        const getBranchState = (cwd: string | undefined): Promise<{ unit: string; merged: boolean; error?: boolean }> => {
+          const key = cwd ?? "";
+          let pending = branchState.get(key);
+          if (!pending) {
+            pending = Promise.resolve((deps.unitBranchState ?? gitUnitBranchState)(cwd)).catch(() => ({ unit: "", merged: false, error: true }));
+            branchState.set(key, pending);
+          }
+          return pending;
+        };
+        const doneAtOf = (e: LogEntry | undefined): number => Date.parse(e?.completedAt ?? e?.ts ?? "");
         const dirtyState = new Map<string, Promise<boolean>>(); // once per cwd per sweep
         const checkDirty = (cwd: string | undefined): Promise<boolean> => {
           const key = cwd ?? "";
@@ -9234,6 +9261,8 @@ ${detail}` : text, refs: [d.setId] };
           }
           return false;
         };
+        const workerDigestOrWakePending = (id: string): boolean =>
+          inflightDigests.has(id) || inflightDigestIds.has(id) || workerHasPendingWake(id);
         type TimelineInspection =
           | { kind: "unknown" }
           | { kind: "interrupted"; raw: string }
@@ -9474,7 +9503,7 @@ ${detail}` : text, refs: [d.setId] };
           }
           if (where && !logIndex.has(where.team)) logIndex.set(where.team, await indexDoneEntries(where.team, authorKind));
           let done = where ? logIndex.get(where.team)?.get(a.id) : undefined;
-          let at = Date.parse(done?.ts ?? "");
+          let at = doneAtOf(done);
           // Runner lists omit turn clocks. An old worker recently re-labelled by handoff
           // needs its single-agent clocks to distinguish that write from a real turn.
           if (Date.parse(a.createdAt ?? "") < cutoff && workerActivityAt(a) >= cutoff &&
@@ -9549,12 +9578,19 @@ ${detail}` : text, refs: [d.setId] };
             }
             const teamId = teamIdOf(where.team, teams);
             const promptAtMs = Date.parse(a.lastPromptAt ?? "");
-            const doneStale = Boolean(done && Number.isFinite(at) && Number.isFinite(promptAtMs) && promptAtMs > at);
+            const doneLoggedAt = Date.parse(done?.ts ?? "");
+            const doneRefAt = Number.isFinite(doneLoggedAt) && Number.isFinite(at) ? Math.max(at, doneLoggedAt) : at;
+            const doneStale = Boolean(done && Number.isFinite(doneRefAt) && Number.isFinite(promptAtMs) && promptAtMs > doneRefAt);
             // idea-3141 A/B: when a worker has no [done] entry (or a stale one from an earlier turn),
             // inspect its completed timeline so finished reports missed across a restart are delivered once,
             // and interrupted workers idle >= 48 h can be archived when all safety checks hold.
             let inspected: TimelineInspection | undefined;
             if (apply && (!done || doneStale)) {
+              // M1: skip Rule A while a digest is in flight or a wake is pending so we never emit two [done] entries.
+              if (workerDigestOrWakePending(a.id)) {
+                keep("not-idle");
+                continue;
+              }
               inspected = await inspectWorkerTimeline(a);
               if (inspected.kind === "completed") {
                 const rawAct = workerActivityAt(a);
@@ -9568,12 +9604,18 @@ ${detail}` : text, refs: [d.setId] };
                 const memHit = await laneLeadHasFinal(paseo, teamId, where.lane, a.id, inspected.raw, now);
                 const ownHit = !doneStale && await workerSentOwnReport(paseo, a.id, teamId, completedAt);
                 const alreadyDelivered = watchHit || memHit || ownHit;
-                const ts = new Date(completedAt).toISOString();
+                // L3: keep log timestamps monotonic (`ts` = sweep `now`); record the original turn time in `completedAt`.
+                const ts = new Date(now).toISOString();
+                const completedField = completedAt < now ? { completedAt: new Date(completedAt).toISOString() } : {};
                 if (!alreadyDelivered && !isOldReport) {
                   const asleep = teamAsleep(teamId, where.lane, "lead");
                   const liveLead = asleep ? null : await findLead(paseo, teamId, where.lane).catch(() => null);
                   if (!liveLead || liveLead.id === a.id) {
                     keep(doneStale ? "recent-turn" : "no-done-report");
+                    continue;
+                  }
+                  if (workerDigestOrWakePending(a.id)) {
+                    keep("not-idle");
                     continue;
                   }
                   const entry: LogEntry = {
@@ -9584,6 +9626,7 @@ ${detail}` : text, refs: [d.setId] };
                     text: inspected.digest,
                     refs: [a.id],
                     ...(inspected.verdict ? { verdict: inspected.verdict } : {}),
+                    ...completedField,
                   };
                   appendLog(teamId, entry);
                   logIndex.get(where.team)?.set(a.id, entry);
@@ -9591,7 +9634,13 @@ ${detail}` : text, refs: [d.setId] };
                   keep("in-grace"); // flushWake delivers first and archives only on send success (never FAIL)
                   continue;
                 }
+                if (workerDigestOrWakePending(a.id)) {
+                  keep("not-idle");
+                  continue;
+                }
                 // Old (> 4 h) or already-delivered report: log silently once (never flood leads or wake retired ones).
+                // L1 (intentional): old FAILs are also silent on burst recovery so stale backlogs do not flood leads;
+                // they remain recorded in log.jsonl and are kept unarchived in `kept.fail` below.
                 const entry: LogEntry = {
                   ts,
                   agent: a.id,
@@ -9600,12 +9649,13 @@ ${detail}` : text, refs: [d.setId] };
                   text: inspected.digest,
                   refs: [a.id],
                   ...(inspected.verdict ? { verdict: inspected.verdict } : {}),
+                  ...completedField,
                   silent: true,
                 };
                 appendLog(teamId, entry);
                 logIndex.get(where.team)?.set(a.id, entry);
                 done = entry;
-                at = Date.parse(entry.ts);
+                at = completedAt;
               }
             }
             if (!done) {
@@ -9628,7 +9678,7 @@ ${detail}` : text, refs: [d.setId] };
                   continue;
                 }
                 if (inspected.kind === "interrupted" || inspected.kind === "no-work") {
-                  if (inflightDigests.has(a.id) || inflightDigestIds.has(a.id) || workerHasPendingWake(a.id)) {
+                  if (workerDigestOrWakePending(a.id)) {
                     keep("not-idle");
                     continue;
                   }
@@ -9653,7 +9703,13 @@ ${detail}` : text, refs: [d.setId] };
                     keep("dirty");
                     continue;
                   }
-                  unit = String(a.labels.unit || a.labels.branch || "");
+                  // M3: never silently archive an interrupted worker whose named unit branch is unmerged (or unreadable).
+                  const state = await getBranchState(a.cwd);
+                  if (state.error || (state.unit && !state.merged)) {
+                    keep(state.unit ? "unmerged" : "unknown-branch");
+                    continue;
+                  }
+                  unit = String(a.labels.unit || a.labels.branch || state.unit || "");
                   interruptedAged = true;
                   candidates.push({ a, item, where, kind: "worker", aged: false, interruptedAged, at: NaN, unit });
                   continue;
@@ -9680,13 +9736,7 @@ ${detail}` : text, refs: [d.setId] };
               keep("dirty");
               continue;
             }
-            const key = a.cwd ?? "";
-            let pending = branchState.get(key);
-            if (!pending) {
-              pending = Promise.resolve((deps.unitBranchState ?? gitUnitBranchState)(a.cwd)).catch(() => ({ unit: "", merged: false }));
-              branchState.set(key, pending);
-            }
-            const state = await pending;
+            const state = await getBranchState(a.cwd);
             if (!state.merged) {
               keep(state.unit ? "unmerged" : "unknown-branch");
               continue;
@@ -9778,7 +9828,7 @@ ${detail}` : text, refs: [d.setId] };
               } else if (c.interruptedAged) {
                 const freshAct = workerActivityAt(fresh);
                 if (!(Number.isFinite(freshAct) && freshAct < interruptedCutoff) || !idle(fresh) || isWorkerBusy(fresh) || blocked(fresh)) continue;
-                if (inflightDigests.has(c.a.id) || inflightDigestIds.has(c.a.id) || workerHasPendingWake(c.a.id)) {
+                if (workerDigestOrWakePending(c.a.id)) {
                   report.kept["not-idle"].push(c.item);
                   continue;
                 }
@@ -9795,6 +9845,12 @@ ${detail}` : text, refs: [d.setId] };
                   report.kept.dirty.push(c.item);
                   continue;
                 }
+                const state = await getBranchState(fresh.cwd);
+                if (state.error || (state.unit && !state.merged)) {
+                  report.kept[state.unit ? "unmerged" : "unknown-branch"].push(c.item);
+                  continue;
+                }
+                if (!c.unit && state.unit) c.unit = state.unit;
               } else if (c.errored) {
                 const freshDoneOk = Number.isFinite(c.at) && c.at >= cutoff && !(Date.parse(fresh.lastPromptAt ?? "") > c.at);
                 if (!isErrored(fresh) || (!isErrRelayed(fresh) && !freshDoneOk) || hasPendingPermission(fresh)) continue;
