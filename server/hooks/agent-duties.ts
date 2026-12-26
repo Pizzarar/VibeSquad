@@ -6088,7 +6088,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       try {
         const { entries: curEntries } = await paseo.agents.list({ filter: { includeArchived: true } });
         const curAll = (curEntries ?? []).map((e: any) => e?.agent ?? e).filter(Boolean);
-        const priorNow = curAll.find((a) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
+        const priorNow = curAll.find((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
         if (priorNow?.id) {
           contextResumeDone.add(deadId);
           await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: priorNow.id }).catch(() => {});
