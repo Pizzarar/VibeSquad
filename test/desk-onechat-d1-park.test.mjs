@@ -224,3 +224,17 @@ test("focused once, user returns to where they started, draft commits before nex
   assert.equal(box.sel, null);
   assert.equal(globalThis.document.activeElement, start);
 });
+
+test("narrow chat: hiding chat after it was shown never snaps it back over the page", async () => {
+  let shown = 0;
+  fakeDom({ withChat: true, value: "" });
+  const box = globalThis.__box;
+  let chatVisible = true;
+  box.checkVisibility = () => chatVisible;
+  globalThis.window.dispatchEvent = (e) => { if (e?.type === "vs:one-chat-show") shown++; return true; };
+  focusOneChat("ovl-1", { minLen: 6, atEnd: true }); // tick 1: chat is visible, waits for draft commit
+  assert.equal(shown, 0);
+  chatVisible = false; // user pressed Enter (cleared draft) and clicked Back to page
+  await sleep(80);
+  assert.equal(shown, 0, "must not re-show chat once it was already visible and then hidden");
+});
