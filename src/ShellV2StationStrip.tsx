@@ -196,7 +196,6 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const skinOn = useSkin();
   const isMock = !!mockBar;
   const cockpit = !!renderCockpit;
-  const tryOpensPanel = !cockpit || skinOn || !!overview;
   const collapsed = cockpit && narrow && !isMock;
   const defaultStationOrder = isMock ? mockDefaultOrder(catalogOrder) : cockpit ? cockpitDefaultOrder(catalogOrder) : catalogOrder;
   const [order, setOrder] = useState<string[]>(() => readStationOrder(defaultStationOrder));
@@ -271,11 +270,13 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   // In the new look, every station goes into the URL via the existing pane route so reload, Back/Forward and pasted addresses work.
   const timelineInUrl = isMock && cockpit;
   const [overviewStation, setOverviewStation] = useState(false);
+  const [tryPanelFromOverview, setTryPanelFromOverview] = useState(false);
   const [seenOverviewRequest, setSeenOverviewRequest] = useState(overviewRequest);
   if (!overview && overviewStation) setOverviewStation(false);
   if (overviewRequest !== seenOverviewRequest) {
     setSeenOverviewRequest(overviewRequest);
     if (overviewStation) setOverviewStation(false);
+    if (tryPanelFromOverview) setTryPanelFromOverview(false);
   }
   const hiddenByOverview = !!overview && !overviewStation;
   const activeRouteStation = !selection || selection.routeId !== routeId ? (route?.stationId ?? route?.kind ?? null) : null;
@@ -290,10 +291,12 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
     } else {
       commitSelection({ id: stationId, routeId });
     }
+    // Keep the plain Try monitor open when Try is launched from overview/inbox/feed with skin off, even as onExitOverview clears overview.
+    setTryPanelFromOverview(prev => cockpit && !skinOn && !isMock && stationId === "try" && (hiddenByOverview || prev));
     setHiddenByDecide(false);
     setOverviewStation(true);
     if (hiddenByOverview) onExitOverview?.();
-  }, [isMock, project, onNeedsProject, onStationOpen, onExitOverview, routeId, activeRouteStation, hiddenByOverview, commitSelection, setHiddenByDecide]);
+  }, [isMock, cockpit, skinOn, project, onNeedsProject, onStationOpen, onExitOverview, routeId, activeRouteStation, hiddenByOverview, commitSelection, setHiddenByDecide]);
   useEffect(() => {
     const onOpenStation = (event: Event) => {
       const stationId = (event as CustomEvent<{ stationId?: unknown }>).detail?.stationId;
@@ -325,6 +328,9 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const [host, setHost] = useState<Element | null>(null);
   const [dismissedMissingStation, setDismissedMissingStation] = useState<string | null>(null);
   const chosen = selection && selection.routeId === routeId ? selection.id : route?.stationId ?? route?.kind;
+  const activeTryPanelFromOverview = tryPanelFromOverview && cockpit && !skinOn && !overview && selection?.id === "try" && selection.routeId === routeId;
+  if (tryPanelFromOverview && !activeTryPanelFromOverview) setTryPanelFromOverview(false);
+  const tryOpensPanel = !cockpit || skinOn || !!overview || activeTryPanelFromOverview;
   const unknownStationId = isMock && cockpit && route?.kind === "station" && route.stationId && !selection && !orderedTabs.some(item => item.id === route.stationId)
     ? route.stationId
     : null;
