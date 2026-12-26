@@ -552,12 +552,12 @@ test("M3: withDefaultBrowserExecutable wires resolved executable into plain chro
   await wrapped.chromium.launchServer();
 
   assert.deepEqual(calls, [
-    ["launch", { executablePath: "/snap/safe/chromium-browser" }],
-    ["launch", { headless: true, executablePath: "/snap/safe/chromium-browser" }],
-    ["launch", { executablePath: "/explicit/chrome" }],
-    ["launch", { channel: "msedge" }],
-    ["persistent", "/tmp/prof", { executablePath: "/snap/safe/chromium-browser" }],
-    ["server", { executablePath: "/snap/safe/chromium-browser" }],
+    ["launch", { executablePath: "/snap/safe/chromium-browser", args: ["--disable-gpu"] }],
+    ["launch", { headless: true, executablePath: "/snap/safe/chromium-browser", args: ["--disable-gpu"] }],
+    ["launch", { executablePath: "/explicit/chrome", args: ["--disable-gpu"] }],
+    ["launch", { channel: "msedge", args: ["--disable-gpu"] }],
+    ["persistent", "/tmp/prof", { executablePath: "/snap/safe/chromium-browser", args: ["--disable-gpu"] }],
+    ["server", { executablePath: "/snap/safe/chromium-browser", args: ["--disable-gpu"] }],
   ]);
 });
 
