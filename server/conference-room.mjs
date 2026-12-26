@@ -12,6 +12,7 @@ import { spawnFamily } from "./provider-failover.mjs";
 import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
 import { formatSlateCardText, formatSlateCardTitle, parseSlateItems, SLATE_BATCH_SIZE } from "./conference-slate-items.mjs";
+import { suiteStartBlocker } from "./restart-request.mjs";
 
 export { parseSlateItems };
 
@@ -554,6 +555,7 @@ export function createConferenceRoom(opts = {}) {
       const round = current.rounds.at(-1);
       if (running(current) && (!expectedRoundId || round.roundId === expectedRoundId)) {
         round.status = "stopped";
+        delete round.serverPid;
         current.slateFlagged = !round.slateParseOk;
       }
       return current;
@@ -588,6 +590,7 @@ export function createConferenceRoom(opts = {}) {
         if (!running(room)) throw new RoomError(409, "round is not running, nothing to mark interrupted");
         if (controllers.has(round.roundId)) throw new RoomError(409, "round is live, use Stop");
         round.status = "interrupted";
+        delete round.serverPid;
         round.interruptedLabel = INTERRUPTED_LABEL;
         changed = true;
         return room;
@@ -598,8 +601,16 @@ export function createConferenceRoom(opts = {}) {
     return { room: current, changed };
   }
 
+  function assertNoRestartDrain() {
+    const blocker = suiteStartBlocker(home);
+    if (blocker) {
+      throw new RoomError(409, `restart in progress (${blocker}); wait for the restart to finish before starting a conference round`);
+    }
+  }
+
   async function startRound(id, input) {
     const owner = required(input.message ?? input.owner, "message", MAX_MESSAGE_CHARS, { trim: false });
+    assertNoRestartDrain();
     const roundId = randomUUID();
     const controller = new AbortController();
     controllers.set(roundId, controller);
@@ -609,6 +620,7 @@ export function createConferenceRoom(opts = {}) {
       const capOpts = council.withLastQuota(opts.capOpts);
       await council.warmGuestSeats(capOpts);
       room = await write(rooms => {
+        assertNoRestartDrain();
         const current = roomById(rooms, id);
         if (running(current)) throw new RoomError(409, "round in progress");
         current.lineup = validateLineup(current.lineup, capOpts);
@@ -621,7 +633,7 @@ export function createConferenceRoom(opts = {}) {
           .filter(d => d.enabled && (d.pinned || d.sentInRound == null))
           .map(d => d.id);
         current.rounds.push({
-          roundId, ts, seatStartedAt: ts, owner, status: "running", replies: [],
+          roundId, ts, seatStartedAt: ts, serverPid: process.pid, owner, status: "running", replies: [],
           docIds: roundDocIds,
           slateBefore: current.slate, slateAfter: current.slate, slateParseOk: false, ...(images.length ? { images } : {}),
         });
@@ -653,6 +665,7 @@ export function createConferenceRoom(opts = {}) {
   }
 
   async function startRetryFinalizer(id) {
+    assertNoRestartDrain();
     const capOpts = council.withLastQuota(opts.capOpts);
     await council.warmGuestSeats(capOpts);
     const controller = new AbortController();
@@ -661,6 +674,7 @@ export function createConferenceRoom(opts = {}) {
     let room;
     try {
       room = await write(rooms => {
+        assertNoRestartDrain();
         const current = roomById(rooms, id);
         if (running(current)) throw new RoomError(409, "round in progress");
         const latest = current.rounds.at(-1);
@@ -685,6 +699,7 @@ export function createConferenceRoom(opts = {}) {
         latest.replies = latest.replies.filter(r => r.seatIndex !== seatIndex);
         latest.status = "running";
         latest.seatStartedAt = timestamp();
+        latest.serverPid = process.pid;
         latest.slateParseOk = false;
         roundId = latest.roundId;
         controllers.set(roundId, controller);
@@ -749,6 +764,7 @@ export function createConferenceRoom(opts = {}) {
                 active.slateAfter = current.slate;
               }
               active.status = "done";
+              delete active.serverPid;
               const included = new Set(activeDocs.map(d => d.id));
               for (const doc of current.docs) {
                 if (included.has(doc.id)) doc.sentInRound ??= roundId;
@@ -823,6 +839,7 @@ export function createConferenceRoom(opts = {}) {
           }
           if (i === current.lineup.length - 1) {
             active.status = "done";
+            delete active.serverPid;
             const included = new Set(activeDocs.map(d => d.id));
             for (const doc of current.docs) {
               if (included.has(doc.id)) doc.sentInRound ??= roundId;
