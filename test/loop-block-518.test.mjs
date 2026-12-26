@@ -552,3 +552,146 @@ test("idea-2787/2671/2681: detached HEAD still follows origin/master, and getUsa
     assert.match(md, new RegExp(`refs/remotes/origin/master@${tip.slice(0, 12)}`));
   });
 });
+
+test("w18-followups M1/M2: async and sync numstat failures preserve last-good LOC and back off until expiry or HEAD move", async () => {
+  const L = (sha, parents, ct, subject) => [sha, parents, ct, subject].join("\x1f");
+  const M1 = "a".repeat(40), M2 = "e".repeat(40), M3 = "1".repeat(40);
+  const A1 = "b".repeat(40), B1 = "c".repeat(40), B2 = "f".repeat(40), B3 = "2".repeat(40), ROOT = "d".repeat(40);
+  const logFor = (head) => {
+    const base = [
+      L(M1, `${A1} ${B1}`, "1793000000", "Merge branch 'unit-x' (@usa)"),
+      L(B1, A1, "1793000050", "feat x (@usa)"),
+      L(A1, ROOT, "1793000010", "mainline"),
+      L(ROOT, "", "1793000000", "init"),
+    ];
+    if (head === M1) return base.join("\n");
+    const m2 = [L(M2, `${M1} ${B2}`, "1793000100", "Merge branch 'unit-y' (@usa)"), L(B2, M1, "1793000090", "feat y (@usa)"), ...base];
+    if (head === M2) return m2.join("\n");
+    return [L(M3, `${M2} ${B3}`, "1793000200", "Merge branch 'unit-z' (@usa)"), L(B3, M2, "1793000190", "feat z (@usa)"), ...m2].join("\n");
+  };
+  const numstatFor = (head) => {
+    if (head === M1) return [M1, "10\t2\tsrc/a.ts", ""].join("\n");
+    if (head === M2) return [M2, "7\t3\tsrc/b.ts", "", M1, "10\t2\tsrc/a.ts", ""].join("\n");
+    return [M3, "4\t1\tsrc/c.ts", "", M2, "7\t3\tsrc/b.ts", "", M1, "10\t2\tsrc/a.ts", ""].join("\n");
+  };
+
+  // Async path (warmPooledMergedUnits / refreshRepoMergedUnits)
+  {
+    const repo = mkRepo();
+    const home = tmp();
+    let t = 50_000_000;
+    const now = () => t;
+    let head = M1;
+    let numstatFails = false;
+    let numstatCalls = 0;
+    const gitAsync = async (args) => {
+      if (args[0] === "rev-parse") return `${head}\n`;
+      if (args.includes("--numstat")) {
+        numstatCalls += 1;
+        if (numstatFails) throw new Error("ETIMEDOUT");
+        return numstatFor(head);
+      }
+      return logFor(head);
+    };
+    await withRoot(repo, async () => {
+      clearUsageCache();
+      await hooks.warm(home, now, { readHead: () => head, gitAsync });
+      let units = hooks.read(home, now, { spawn: false });
+      assert.equal(units.find((x) => x.sha === M1).locAdded, 10);
+      assert.equal(units.find((x) => x.sha === M1).locIncomplete, undefined);
+      assert.equal(numstatCalls, 1);
+
+      // HEAD moves to M2 and numstat fails: M1 keeps LOC, M2 is locIncomplete.
+      head = M2;
+      numstatFails = true;
+      await hooks.warm(home, now, { readHead: () => head, gitAsync });
+      units = hooks.read(home, now, { spawn: false });
+      assert.equal(units.find((x) => x.sha === M1).locAdded, 10);
+      assert.equal(units.find((x) => x.sha === M1).locDeleted, 2);
+      assert.equal(units.find((x) => x.sha === M1).locIncomplete, undefined);
+      assert.equal(units.find((x) => x.sha === M2).locIncomplete, true);
+      assert.equal(units.gitSource[0].locIncomplete, true);
+      assert.equal(numstatCalls, 2);
+
+      // Past HEAD_CHECK_TTL_MS (15s) but inside NUMSTAT_BACKOFF_MS at the SAME HEAD: backs off.
+      t += 60_000;
+      await hooks.warm(home, now, { readHead: () => head, gitAsync });
+      assert.equal(numstatCalls, 2, "async warm backs off during numstat backoff window");
+
+      // Past NUMSTAT_BACKOFF_MS at the same HEAD: retries and recovers M2.
+      numstatFails = false;
+      t += catalog.NUMSTAT_BACKOFF_MS;
+      await hooks.warm(home, now, { readHead: () => head, gitAsync });
+      units = hooks.read(home, now, { spawn: false });
+      assert.equal(numstatCalls, 3, "async warm retries after backoff expires");
+      assert.equal(units.find((x) => x.sha === M2).locAdded, 7);
+      assert.equal(units.find((x) => x.sha === M2).locDeleted, 3);
+      assert.equal(units.find((x) => x.sha === M2).locIncomplete, undefined);
+      assert.equal(units.gitSource[0].locIncomplete, false);
+
+      // Verify moving HEAD breaks out of async numstat backoff immediately.
+      const r2 = mkRepo();
+      await withRoot(r2, async () => {
+        clearUsageCache();
+        head = M2;
+        numstatFails = true;
+        const callsBefore = numstatCalls;
+        await hooks.warm(home, now, { readHead: () => head, gitAsync });
+        assert.equal(numstatCalls, callsBefore + 1);
+        head = M3;
+        numstatFails = false;
+        t += 1_000; // still well inside backoff window, but HEAD moved
+        await hooks.warm(home, now, { readHead: () => head, gitAsync });
+        assert.equal(numstatCalls, callsBefore + 2, "moving HEAD breaks async numstat backoff immediately");
+        assert.equal(hooks.read(home, now, { spawn: false }).find((x) => x.sha === M3).locAdded, 4);
+      });
+    });
+  }
+
+  // Sync path (readPooledMergedUnits with spawn: true)
+  {
+    const repo = mkRepo();
+    const home = tmp();
+    let t = 80_000_000;
+    const now = () => t;
+    let head = M1;
+    let numstatFails = false;
+    let numstatCalls = 0;
+    const git = (args) => {
+      if (args[0] === "rev-parse") return `${head}\n`;
+      if (args.includes("--numstat")) {
+        numstatCalls += 1;
+        if (numstatFails) throw new Error("ETIMEDOUT");
+        return numstatFor(head);
+      }
+      return logFor(head);
+    };
+    await withRoot(repo, async () => {
+      clearUsageCache();
+      let units = hooks.read(home, now, { spawn: true, git, readHead: () => head });
+      assert.equal(units.find((x) => x.sha === M1).locAdded, 10);
+      assert.equal(numstatCalls, 1);
+
+      head = M2;
+      numstatFails = true;
+      t += 60_000;
+      units = hooks.read(home, now, { spawn: true, git, readHead: () => head });
+      assert.equal(units.find((x) => x.sha === M1).locAdded, 10);
+      assert.equal(units.find((x) => x.sha === M2).locIncomplete, true);
+      assert.equal(numstatCalls, 2);
+
+      // Past HEAD_CHECK_TTL_MS but inside NUMSTAT_BACKOFF_MS at the same HEAD: backs off.
+      t += 60_000;
+      hooks.read(home, now, { spawn: true, git, readHead: () => head });
+      assert.equal(numstatCalls, 2, "sync reader backs off during numstat backoff window");
+
+      // Past NUMSTAT_BACKOFF_MS: retries and fills in M2.
+      numstatFails = false;
+      t += catalog.NUMSTAT_BACKOFF_MS;
+      units = hooks.read(home, now, { spawn: true, git, readHead: () => head });
+      assert.equal(numstatCalls, 3, "sync reader retries after backoff expires");
+      assert.equal(units.find((x) => x.sha === M2).locAdded, 7);
+      assert.equal(units.find((x) => x.sha === M2).locIncomplete, undefined);
+    });
+  }
+});
