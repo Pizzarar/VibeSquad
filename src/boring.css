@@ -2751,6 +2751,10 @@ html[data-vibe="boring"] .boring-decision-undo-msg {
   font-weight: 600;
   color: var(--text-1);
 }
+html[data-vibe="boring"] .boring-decision-undo-head {
+  flex: none;
+  white-space: pre;
+}
 html[data-vibe="boring"] .boring-decision-undo-fix {
   flex: none;
   white-space: pre;
@@ -2762,6 +2766,9 @@ html[data-vibe="boring"] .boring-decision-undo-ans {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-decision-undo-msg[data-undo-multi="1"] .boring-decision-undo-ans {
+  max-width: none;
 }
 html[data-vibe="boring"] .boring-decision-undo-ask {
   flex: 0 1 auto;

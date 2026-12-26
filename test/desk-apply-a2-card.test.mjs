@@ -582,3 +582,51 @@ test("new look: the card's buttons and state use everyday words, with no id, rev
   const words = ready.replace(/<[^>]*>/g, " ");
   assert.doesNotMatch(words, /prop-fixture1|\br2\b|Caps|Authoriz/);
 });
+
+test("phoneApproval: hides raw prop id/revision, shortens commit SHA, passes plain title to renderConfirm, and keeps full id/SHA in attributes", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const seenLabels = [];
+  const phoneApproval = {
+    undoHost: null,
+    renderConfirm: (label) => {
+      seenLabels.push(label);
+      return `CONFIRM:${label}`;
+    },
+  };
+  const out = html({
+    item: item("none", { targetSha: sha }),
+    phoneApproval,
+    onApply: () => {},
+    onNotNow: () => {},
+  });
+  // Visible text hides raw prop id/revision and full commit hash.
+  const visible = out.replace(/<[^>]*>/g, " ");
+  assert.doesNotMatch(visible, /prop-fixture1/);
+  assert.doesNotMatch(visible, new RegExp(sha));
+  assert.ok(visible.includes("Fixture proposal"));
+  assert.ok(visible.includes("01234567"));
+  assert.deepEqual(seenLabels, ["“Fixture proposal”"]);
+  // Full id, revision, and full SHA are preserved in attributes for tests/a11y.
+  assert.match(out, /data-proposal-id="prop-fixture1"/);
+  assert.match(out, /data-revision="2"/);
+  assert.match(out, /aria-label="Proposal prop-fixture1 revision 2"/);
+  assert.match(out, /title="prop-fixture1 r2"/);
+  assert.match(out, new RegExp(`title="${sha}"`));
+  assert.match(out, new RegExp(`data-full-sha="${sha}"`));
+  // Stale header on phone also uses an 8-char short commit hash.
+  const staleOut = html({
+    item: item("none", { revision: 3, targetSha: sha }),
+    reviewed: prop({ revision: 2, targetSha: "fedcba9876543210fedcba9876543210fedcba98" }),
+    phoneApproval,
+  });
+  assert.match(staleOut, /target fedcba98 → 01234567/);
+  // Blank title falls back to "this proposal" in renderConfirm.
+  const blankLabels = [];
+  html({
+    item: item("none", { title: "   " }),
+    phoneApproval: { undoHost: null, renderConfirm: (label) => { blankLabels.push(label); return label; } },
+    onApply: () => {},
+    onNotNow: () => {},
+  });
+  assert.deepEqual(blankLabels, ["this proposal"]);
+});

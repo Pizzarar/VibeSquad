@@ -82,6 +82,9 @@ const PLAIN_FIELD_LABEL: Record<string, string> = {
 const plainFieldLabel = (f: string) => f.startsWith("cap:") ? plainCapLabel(f.slice(4)) : PLAIN_FIELD_LABEL[f] ?? f;
 const fieldLabel = (f: string) => f.startsWith("cap:") ? `Cap ${f.slice(4)}` : FIELD_LABEL[f] ?? f;
 
+const isShaTerm = (label: string) => label === "Target SHA" || label === "Exact code version";
+const shortSha = (value: string) => (/^[0-9a-f]{10,64}$/i.test(value.trim()) ? value.trim().slice(0, 8) : value);
+
 /** Presentational card: all states render from props so they can be tested with fixtures. */
 export function ProposalApplyView(props: ProposalApplyViewProps) {
   const { item, owner, phase = "idle", remainingSec = 0, error, failure = "apply", reviewed, phoneApproval, plain = false, cancelledByReadOnly = false } = props;
@@ -104,9 +107,11 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
   const phoneConfirm = phoneApproval && controls.apply && !busy && !cut;
   const undo = <button type="button" className={`${plain ? "mock-b2" : "btn warn"} proposal-apply-undo`} data-testid="proposal-apply-undo" onClick={props.onUndo}>Undo</button>;
   const waitTitle = proposal.title?.trim();
+  const phoneTitle = waitTitle ? `“${waitTitle}”` : "this proposal";
+  const shaLen = phoneApproval ? 8 : 12;
   const undoStatus = <p role="status" className="proposal-apply-wait" data-testid="proposal-apply-wait">
     {plain ? <>Going ahead in {remainingSec}s.</>
-      : phoneApproval ? <>Approving {waitTitle ? `“${waitTitle}”` : "this proposal"} in {remainingSec}s.</>
+      : phoneApproval ? <>Approving {phoneTitle} in {remainingSec}s.</>
         : <>Authorizing {proposal.id} r{proposal.revision} in {remainingSec}s.</>} Undo, or closing this tab, sends nothing.
   </p>;
   const toastHost = owner && waiting ? phoneApproval?.undoHost : null;
@@ -117,8 +122,8 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
     <section className={`proposal-apply-card state-${stale ? "stale" : state}`} data-testid="proposal-apply-card" data-proposal-id={proposal.id}
       data-revision={proposal.revision} aria-label={plain ? `Proposal: ${proposal.title}` : `Proposal ${proposal.id} revision ${proposal.revision}`}>
       <header className="proposal-apply-head">
-        <h4 className="proposal-apply-title">{proposal.title}</h4>
-        {!plain && <code className="proposal-apply-id" data-testid="proposal-apply-id">{proposal.id} r{proposal.revision}</code>}
+        <h4 className="proposal-apply-title" title={phoneApproval ? `${proposal.id} r${proposal.revision}` : undefined}>{proposal.title}</h4>
+        {!plain && !phoneApproval && <code className="proposal-apply-id" data-testid="proposal-apply-id">{proposal.id} r{proposal.revision}</code>}
       </header>
       {plain ? <p className="proposal-apply-meta muted"><span data-testid="proposal-apply-state">{plainStateLabel(proposal.status, state)}</span></p>
         : <p className="proposal-apply-meta muted">{proposal.status} · <span data-testid="proposal-apply-state">{stateLabel}</span> · lane {item.laneId}</p>}
@@ -130,13 +135,18 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
       {caps.length > 0 && <p className="proposal-apply-caps" data-testid="proposal-apply-caps">{plain ? "Limits" : "Caps"}: {caps.join(" · ")}</p>}
       {terms.length > 0 && (
         <dl className="proposal-apply-terms" data-testid="proposal-apply-terms">
-          {terms.map((t, i) => <div key={`${i}:${t.label}`}><dt>{t.label}</dt><dd>{t.value}</dd></div>)}
+          {terms.map((t, i) => {
+            const full = phoneApproval && isShaTerm(t.label) ? t.value : "";
+            const shown = full ? shortSha(full) : t.value;
+            const shortened = Boolean(full && shown !== full);
+            return <div key={`${i}:${t.label}`}><dt>{t.label}</dt><dd title={shortened ? full : undefined} data-full-sha={shortened ? full : undefined}>{shown}</dd></div>;
+          })}
         </dl>
       )}
       {stale && (
         <div className="proposal-apply-diff" role="alert" data-testid="proposal-apply-diff">
           {plain ? <strong>This changed after you opened it. Read what changed first.</strong>
-            : <strong>Changed to r{proposal.revision}, review again (you saw r{reviewed!.revision}{(reviewed!.targetSha ?? "") !== (proposal.targetSha ?? "") ? `, target ${reviewed!.targetSha?.slice(0, 12) ?? "none"} → ${proposal.targetSha?.slice(0, 12) ?? "none"}` : reviewed!.targetSha ? `, target ${reviewed!.targetSha.slice(0, 12)}` : ""}).</strong>}
+            : <strong>Changed to r{proposal.revision}, review again (you saw r{reviewed!.revision}{(reviewed!.targetSha ?? "") !== (proposal.targetSha ?? "") ? `, target ${reviewed!.targetSha?.slice(0, shaLen) ?? "none"} → ${proposal.targetSha?.slice(0, shaLen) ?? "none"}` : reviewed!.targetSha ? `, target ${reviewed!.targetSha.slice(0, shaLen)}` : ""}).</strong>}
           {changes.length > 0 ? (
             <ul>{changes.map((c) => (
               <li key={c.field}>{labelOf(c.field)}:
@@ -175,8 +185,9 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
           {waiting ? (!toastHost && undo) : (
             <>
               {phoneConfirm && props.onApply && props.onNotNow && (
-                <div key={`${proposal.id}:${proposal.revision}:${proposal.targetSha ?? ""}`} tabIndex={-1} data-testid="proposal-apply-btn" className="shell-v2-phone-approval">
-                  {phoneApproval.renderConfirm(`${proposal.id} r${proposal.revision}`, props.onApply, props.onNotNow)}
+                <div key={`${proposal.id}:${proposal.revision}:${proposal.targetSha ?? ""}`} tabIndex={-1} data-testid="proposal-apply-btn"
+                  className="shell-v2-phone-approval" title={`${proposal.id} r${proposal.revision}`}>
+                  {phoneApproval.renderConfirm(phoneTitle, props.onApply, props.onNotNow)}
                 </div>
               )}
               {!phoneApproval && controls.apply && <button type="button" className={main} data-testid="proposal-apply-btn" disabled={busy || cut}
@@ -260,7 +271,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
 
   if (dismissed) return null;
   if (!item) return <section className="proposal-apply-card" data-testid="proposal-apply-card" data-proposal-id={proposalId} aria-busy={!error}>
-    {error ? <ApplyError plain={plain} failure="load" error={error} /> : <p className="muted" role="status">{plain ? "Loading this proposal…" : <>Loading {proposalId}…</>}</p>}
+    {error ? <ApplyError plain={plain} failure="load" error={error} /> : <p className="muted" role="status">{plain || phoneApproval ? "Loading this proposal…" : <>Loading {proposalId}…</>}</p>}
   </section>;
 
   const apply = () => {

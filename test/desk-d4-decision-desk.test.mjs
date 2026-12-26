@@ -108,6 +108,7 @@ writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
   isRecentStop, plainStopReason, plainBlockedWork, blockedWorkFullText,
+  undoStatusParts,
   decisionEmptyState: f, unknownCopy, hiddenCopy,
   BoringDecisionDesk,
   DecisionDeskWorkspace,
@@ -319,6 +320,43 @@ test("1206E E3: sending status text matches the button progress", () => {
   assert.equal(sendingStatusText({ sent: 0, total: 42 }), "Sending 0 of 42 answers…");
   assert.equal(sendingStatusText(null), "Sending answers…");
   assert.equal(sendingStatusText({ sent: 3, total: 10 }), "Sending answers…");
+});
+
+test("idea-3751: multi-answer undoStatusParts names chosen answers, clips long labels, and keeps full list in title", () => {
+  const items = new Map([
+    ["ny-1", { id: "ny-1", kind: "yesno", ask: "First?", lean: "Yes", alts: ["No"] }],
+    ["ny-2", { id: "ny-2", kind: "pick", ask: "Second?", lean: "Option A", alts: ["Option B"] }],
+    ["ny-3", { id: "ny-3", kind: "answer", ask: "Third?", lean: "", alts: [] }],
+  ]);
+  const three = undoStatusParts({
+    batch: [
+      { id: "ny-1", choice: "lean" },
+      { id: "ny-2", choice: "alt:0" },
+      { id: "ny-3", choice: "reply", text: "Hold until Friday" },
+    ],
+    note: "",
+    remainingSec: 5,
+  }, items);
+  assert.equal(three.head, "Sending 3 answers in 5s…");
+  assert.equal(three.answer, "Yes, Option B, …");
+  assert.deepEqual(three.answerItems, ["Yes", "Option B", "…"]);
+  assert.equal(three.sub, "Yes, Option B, …");
+  assert.equal(three.lead + three.answer + three.join + three.ask + three.tail, "Sending 3 answers in 5s… · Yes, Option B, …");
+  assert.equal(three.title, "Sending 3 answers in 5s… · Yes, Option B, Hold until Friday");
+
+  const long = undoStatusParts({
+    batch: [
+      { id: "ny-3", choice: "reply", text: "Keep the compact top bar with a subtle pulse" },
+      { id: "ny-1", choice: "alt:0" },
+    ],
+    note: "note",
+    remainingSec: 4,
+  }, items);
+  assert.equal(long.head, "Sending 2 answers + note in 4s…");
+  assert.equal(long.answer, "Keep the compact top…, No");
+  assert.deepEqual(long.answerItems, ["Keep the compact top…", "No"]);
+  assert.ok(long.answer.includes("…"));
+  assert.equal(long.title, "Sending 2 answers + note in 4s… · Keep the compact top bar with a subtle pulse, No");
 });
 
 test("1206E E3: 42 answers go out as 2 requests (25 + 17) in feed order and all land", async () => {

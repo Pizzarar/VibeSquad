@@ -1877,7 +1877,6 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 <span className="shell-v2-phone-undo-head">{decisionUndo.head}</span>
                 {(decisionUndo.answer || decisionUndo.ask) && (
                   <span className="shell-v2-phone-undo-sub">
-                    {decisionUndo.multi ? <span className="shell-v2-phone-undo-fix">First: </span> : null}
                     {decisionUndo.answer && <span className="shell-v2-phone-undo-ans">{decisionUndo.answer}</span>}
                     {!decisionUndo.multi && decisionUndo.join && <span className="shell-v2-phone-undo-fix">{decisionUndo.join}</span>}
                     {decisionUndo.ask && <span className="shell-v2-phone-undo-ask">{decisionUndo.ask}</span>}
