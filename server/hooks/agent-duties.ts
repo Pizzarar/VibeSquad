@@ -1350,6 +1350,10 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null, opts
   return capDigestLine(`${prefix}${cleanedFirst}`);
 }
 
+/** idea-2999: the Review spawn names the full tip SHA, so a reviewer never guesses or pads a short one. */
+export const TIP_TARGET_NOTE = (tip: string): string =>
+  `Report the individual tip in your verdict: use the full tip SHA ${tip} as the target (or <base>..${tip}).`;
+
 /** Role label to stamp on a spawn: a digest is labelled `worker` (digestFor/profile mark it), never `digest`. */
 export function spawnRoleLabel(role: string): string {
   return role === "digest" ? "worker" : role;
@@ -5360,6 +5364,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (normalEvidence && risk && reviewWriter) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families), "vs.review-evidence": risk.narrowed ? "delta" : "usage" };
           if (config.labels) next.labels = nextReqLabels;
+          next.systemPrompt = `${next.systemPrompt ?? ""}\n${TIP_TARGET_NOTE(risk.tip)}`;
           changed = true;
         }
         if (paired && risk?.tip && reviewWriter) {
@@ -5367,7 +5372,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
-          next.systemPrompt = `${next.systemPrompt ?? ""}\nPair cross-review (mode=pair; writers=${reviewWriter.families.join("+")}): review the FULL ${risk.range.join(" ")} range, including every commit. Report the individual tip in your verdict.`;
+          next.systemPrompt = `${next.systemPrompt ?? ""}\nPair cross-review (mode=pair; writers=${reviewWriter.families.join("+")}): review the FULL ${risk.range.join(" ")} range, including every commit. ${TIP_TARGET_NOTE(risk.tip)}`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           changed = true;
         }
@@ -5395,8 +5400,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             : sameFamily ? "Binding same-family (no independent family is up; a cross-family spot-check follows the merge) Tier A requires"
             : "Tier A requires independent";
           next.systemPrompt = risk.narrowed
-            ? `${next.systemPrompt ?? ""}\n${duty} review of the delta ${risk.range.join(" ")}. Review every commit in it, merges included. This is not a full-promise verdict. Report the individual tip in your verdict.`
-            : `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
+            ? `${next.systemPrompt ?? ""}\n${duty} review of the delta ${risk.range.join(" ")}. Review every commit in it, merges included. This is not a full-promise verdict. ${TIP_TARGET_NOTE(risk.tip)}`
+            : `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. ${TIP_TARGET_NOTE(risk.tip)}`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
         }
