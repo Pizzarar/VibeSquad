@@ -11,21 +11,22 @@ import { prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { canRetryFinalizer, filterRooms, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, clipWords, filterRooms, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, slateCardTitle, slatePoints, transcriptFileName, withModelNames } from "./conferenceRoomLogic";
+import { openAgent } from "./panes";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
 const errorText = (error: unknown) => plainRoomError(error instanceof Error ? error.message : String(error));
-const normSingleLine = (text: string, max: number) => text.replace(/\s+/g, " ").trim().slice(0, max);
+const normSingleLine = (text: string, max: number) => clipWords(text, max);
 
 function slateSummaryLines(slate: string): { title: string; subtitle: string } {
   const lines = slate.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   if (!lines.length) return { title: "", subtitle: "" };
   return {
-    title: plainLine(lines[0]).slice(0, 80),
-    subtitle: plainLine(lines[1] ?? "").replace(/^status:\s*/i, "").slice(0, 120),
+    title: clipWords(plainLine(lines[0]), 80),
+    subtitle: clipWords(plainLine(lines[1] ?? "").replace(/^status:\s*/i, ""), 120),
   };
 }
 
@@ -836,9 +837,13 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [pinnedQuote, setPinnedQuote] = useState("");
   const [parking, setParking] = useState(false);
   const [inboxPreview, setInboxPreview] = useState(false);
+  const [showPreviewList, setShowPreviewList] = useState(false);
   const [creatingCards, setCreatingCards] = useState(false);
-  const [createdCards, setCreatedCards] = useState<{ cards: CreatedInboxCard[]; replayed: boolean; fallback: boolean } | null>(null);
+  const [createdCards, setCreatedCards] = useState<{ cards: CreatedInboxCard[]; replayed: boolean; fallback: boolean; omitted?: number } | null>(null);
   const [cardsError, setCardsError] = useState("");
+  const toInboxBtnRef = useRef<HTMLButtonElement>(null);
+  const toInboxConfirmRef = useRef<HTMLButtonElement>(null);
+  const toInboxPreviewRef = useRef<HTMLDivElement>(null);
   const [retryingFinalizer, setRetryingFinalizer] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [roomSearch, setRoomSearch] = useState("");
@@ -866,6 +871,26 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     window.addEventListener("focus", recheck);
     return () => window.removeEventListener("focus", recheck);
   }, []);
+
+  // Escape closes the Make Inbox to-dos preview, moving focus back to the trigger; opening moves focus to Create and scrolls into view on phone.
+  useEffect(() => {
+    if (!inboxPreview) return;
+    toInboxConfirmRef.current?.focus();
+    if (typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches) {
+      toInboxPreviewRef.current?.scrollIntoView({ block: "nearest" });
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setInboxPreview(false);
+      setShowPreviewList(false);
+      setCardsError("");
+      toInboxBtnRef.current?.focus();
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [inboxPreview]);
 
   // Esc leaves pinning, and a click elsewhere or Esc closes the Room menu.
   useEffect(() => {
@@ -1040,7 +1065,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       const { room } = await conference.edit(id, patch);
       roomGen.current += 1;
       setRoom(room);
-      if (patch.title !== undefined || patch.archived) onEdit(room);
+      if (patch.title !== undefined || patch.archived !== undefined) onEdit(room);
       if (patch.slate !== undefined) { setSlateDraft(null); setInboxPreview(false); setCreatedCards(null); setCardsError(""); }
       if (patch.title !== undefined || patch.slate !== undefined) setGraduated(false);
       if (patch.title !== undefined) setRename(null);
@@ -1242,7 +1267,22 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const pending = room.pendingImages ?? [];
   const thinking = running && latest && !(skinOn && room.relayActive === false) ? lineup[latest.replies.length] : undefined;
 
-  const slateCardPreview = canGraduate ? previewSlateCards(room.slate) : { items: [], fallback: false };
+  const slateCardPreview = canGraduate ? previewSlateCards(room.slate) : { items: [], fallback: false, omitted: 0 };
+
+  function closeInboxPreview(restoreFocus = false) {
+    setInboxPreview(false);
+    setShowPreviewList(false);
+    setCardsError("");
+    if (restoreFocus) toInboxBtnRef.current?.focus();
+  }
+
+  function openInbox() {
+    if (inMockFrame) {
+      openAgent("station:inbox");
+    } else if (typeof window !== "undefined") {
+      window.location.assign(`/?team=${encodeURIComponent(squad)}&view=inbox`);
+    }
+  }
 
   async function confirmToInbox() {
     if (!room || !canGraduate || creatingCards || lock.current) return;
@@ -1253,12 +1293,13 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     try {
       const result = await conference.toInbox(id);
       setInboxPreview(false);
-      setCreatedCards({ cards: result.cards, replayed: result.replayed, fallback: result.fallback });
+      setShowPreviewList(false);
+      setCreatedCards({ cards: result.cards, replayed: result.replayed, fallback: result.fallback, omitted: result.omitted });
       const count = result.cards.length;
       setActionNotice({
         text: result.replayed
-          ? `Already in Inbox (${count} ${count === 1 ? "card" : "cards"}).`
-          : `Created ${count} Inbox ${count === 1 ? "card" : "cards"}.`,
+          ? `Already in Inbox (${count} ${count === 1 ? "to-do" : "to-dos"}).`
+          : `Created ${count} Inbox ${count === 1 ? "to-do" : "to-dos"}.`,
       });
     } catch (err) {
       setCardsError(errorText(err));
@@ -1268,35 +1309,46 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     }
   }
 
+  const previewCount = slateCardPreview.items.length;
   const inboxCardsPanel = (
     <>
       {inboxPreview && canGraduate && (
-        <div className="conf-cards-panel" data-testid="conf-to-inbox-preview" role="region" aria-label="Preview Inbox cards">
-          <div className="conf-cards-panel-head">
-            <strong>
-              Will create {slateCardPreview.items.length} Inbox {slateCardPreview.items.length === 1 ? "card" : "cards"}
-            </strong>
-            {slateCardPreview.fallback && (
-              <span className="conf-cards-note">No separate items found — making 1 card from the whole outcome.</span>
-            )}
+        <div ref={toInboxPreviewRef} className="conf-cards-panel" data-testid="conf-to-inbox-preview" data-owns-escape="true" role="region" aria-label="Make Inbox to-dos preview">
+          <div className="conf-cards-bar">
+            <span className="conf-cards-summary">
+              <strong>Will create {previewCount} {previewCount === 1 ? "to-do" : "to-dos"}</strong>
+              <span aria-hidden="true"> · </span>
+              <button type="button" className={skinOn ? "mock-t conf-cards-toggle" : "conf-cards-toggle"} data-testid="conf-to-inbox-toggle-list"
+                aria-expanded={showPreviewList} onClick={() => setShowPreviewList(open => !open)}>
+                {showPreviewList ? "Hide list" : "Show list"}
+              </button>
+            </span>
+            <span className="conf-cards-actions">
+              <button ref={toInboxConfirmRef} type="button" className={skinOn ? "mock-b1" : undefined} data-testid="conf-to-inbox-confirm" disabled={creatingCards} onClick={() => void confirmToInbox()}>
+                {creatingCards ? "Creating…" : `Create ${previewCount} ${previewCount === 1 ? "to-do" : "to-dos"}`}
+              </button>
+              <button type="button" className={skinOn ? "mock-t" : undefined} data-testid="conf-to-inbox-cancel" disabled={creatingCards} onClick={() => closeInboxPreview(true)}>
+                Cancel
+              </button>
+            </span>
           </div>
-          <ol className="conf-cards-list">
-            {slateCardPreview.items.map((item, idx) => (
-              <li key={idx}>
-                {item.section && <span className="conf-cards-sec">{item.section}: </span>}
-                <span>{normSingleLine(plainLine(item.text), 140) || normSingleLine(item.text, 140)}</span>
-              </li>
-            ))}
-          </ol>
+          <p className="conf-cards-desc">
+            {slateCardPreview.fallback
+              ? "No separate items found — makes 1 to-do from the whole outcome."
+              : "Adds each item to this project’s Inbox so you can sort or assign them later."}
+            {slateCardPreview.omitted > 0 && ` Showing the first ${previewCount} items (${slateCardPreview.omitted} more left out).`}
+          </p>
+          {showPreviewList && (
+            <ol className="conf-cards-list" data-testid="conf-to-inbox-list">
+              {slateCardPreview.items.map((item, idx) => (
+                <li key={idx}>
+                  {item.section && <span className="conf-cards-sec">{item.section}: </span>}
+                  <span>{slateCardTitle(item.text)}</span>
+                </li>
+              ))}
+            </ol>
+          )}
           {cardsError && <p className="conf-warning" role="alert">{cardsError}</p>}
-          <div className="conf-cards-actions">
-            <button type="button" className={skinOn ? "mock-b1" : undefined} data-testid="conf-to-inbox-confirm" disabled={creatingCards} onClick={() => void confirmToInbox()}>
-              {creatingCards ? "Creating…" : `Create ${slateCardPreview.items.length} ${slateCardPreview.items.length === 1 ? "card" : "cards"}`}
-            </button>
-            <button type="button" className={skinOn ? "mock-t" : undefined} disabled={creatingCards} onClick={() => { setInboxPreview(false); setCardsError(""); }}>
-              Cancel
-            </button>
-          </div>
         </div>
       )}
       {createdCards && !inboxPreview && (
@@ -1304,15 +1356,22 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
           <div className="conf-cards-panel-head">
             <strong>
               {createdCards.replayed
-                ? `Already in Inbox (${createdCards.cards.length} ${createdCards.cards.length === 1 ? "card" : "cards"})`
-                : `Created ${createdCards.cards.length} Inbox ${createdCards.cards.length === 1 ? "card" : "cards"}`}
+                ? `Already in Inbox (${createdCards.cards.length} ${createdCards.cards.length === 1 ? "to-do" : "to-dos"})`
+                : `Created ${createdCards.cards.length} Inbox ${createdCards.cards.length === 1 ? "to-do" : "to-dos"}`}
             </strong>
-            <button type="button" className={skinOn ? "mock-t" : undefined} onClick={() => setCreatedCards(null)}>Dismiss</button>
+            <span className="conf-cards-actions">
+              <button type="button" className={skinOn ? "mock-b1" : undefined} data-testid="conf-open-inbox-btn" onClick={openInbox}>Open Inbox</button>
+              <button type="button" className={skinOn ? "mock-t" : undefined} onClick={() => setCreatedCards(null)}>Dismiss</button>
+            </span>
           </div>
+          <p className="conf-cards-desc">
+            Saved to this project’s Inbox — open Inbox to sort or send them.
+            {createdCards.omitted ? ` (${createdCards.omitted} more items beyond 50 were left out.)` : ""}
+          </p>
           <ul className="conf-cards-list">
             {createdCards.cards.map(card => (
               <li key={card.id}>
-                <code>{card.id}</code> <span>{card.title}</span>
+                <span>{card.title}</span>
               </li>
             ))}
           </ul>
@@ -1497,8 +1556,15 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
           ? <StationSubbar ownActions>{subbarItems}</StationSubbar>
           : <div className="conf-mock-subbar">{subbarItems}</div>}
 
-        {(archiveAsk || rename !== null || pinning || pinnedTag || graduated || actionNotice || error || mockNav.roomError) && (
+        {(room.archived || archiveAsk || rename !== null || pinning || pinnedTag || graduated || actionNotice || error || mockNav.roomError) && (
           <div className="conf-mock-banners">
+            {room.archived && (
+              <div className="conf-mock-banner-note" data-testid="conf-archived-banner" role="status">
+                <span>Archived room</span>
+                <span aria-hidden="true">·</span>
+                <button type="button" className="mock-b2" data-testid="conf-bring-back-btn" disabled={locked} onClick={() => void edit({ archived: false })}>Bring back</button>
+              </div>
+            )}
             {archiveAsk}
             {rename !== null && (
               <form className="conf-mock-inline-form" onSubmit={e => { e.preventDefault(); void edit({ title: rename.trim() }); }}>
@@ -1636,17 +1702,21 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
                     Try the last seat again
                   </button>
                 )}
-                <button type="button" className="mock-b2 conf-mock-decide-btn" data-testid="conf-to-inbox-btn"
+                <button ref={toInboxBtnRef} type="button" className="mock-b2 conf-mock-decide-btn" data-testid="conf-to-inbox-btn"
                   disabled={!canGraduate || creatingCards}
-                  title={!room.slate.trim() ? "No outcome yet" : slateDraft !== null && slateDraft !== room.slate ? "Save the outcome first" : "Turn this outcome into Inbox cards"}
-                  onClick={() => { setInboxPreview(open => !open); setCardsError(""); }}>
-                  To Inbox cards
+                  aria-expanded={inboxPreview}
+                  title={!room.slate.trim() ? "No outcome yet" : slateDraft !== null && slateDraft !== room.slate ? "Save the outcome first" : "Turn this outcome into Inbox to-dos"}
+                  onClick={() => {
+                    if (inboxPreview) closeInboxPreview(false);
+                    else { setInboxPreview(true); setShowPreviewList(false); setCardsError(""); }
+                  }}>
+                  Make Inbox to-dos
                 </button>
                 <button type="button" className="mock-b2 conf-mock-decide-btn" data-testid="conf-take-to-decide"
                   disabled={!canGraduate || takingToDecide}
                   title={!room.slate.trim() ? "No outcome yet" : slateDraft !== null && slateDraft !== room.slate ? "Save the outcome first" : "Put this outcome on the Decide page and open it"}
                   onClick={() => void takeToDecide()}>
-                  Take to Decide
+                  Ask me to decide
                 </button>
               </div>
               {inboxCardsPanel}
@@ -1768,10 +1838,20 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
         {showRetryFinalizer && (
           <button type="button" data-testid="conf-retry-finalizer-btn" disabled={locked} onClick={() => void retryFinalizer()}>Try the last seat again</button>
         )}
-        <button type="button" data-testid="conf-to-inbox-btn" disabled={!canGraduate || creatingCards} onClick={() => { setInboxPreview(open => !open); setCardsError(""); }}>To Inbox cards</button>
+        <button ref={toInboxBtnRef} type="button" data-testid="conf-to-inbox-btn" disabled={!canGraduate || creatingCards} aria-expanded={inboxPreview} onClick={() => {
+          if (inboxPreview) closeInboxPreview(false);
+          else { setInboxPreview(true); setShowPreviewList(false); setCardsError(""); }
+        }}>Make Inbox to-dos</button>
         <button type="button" data-testid="conf-graduate-btn" disabled={!canGraduate} onClick={graduate}>Graduate to RiffBot</button>
         {graduated && canGraduate && <span role="status" data-testid="conf-graduate-status">Sent to RiffBot</span>}
       </div>
+      {room.archived && (
+        <div className="conf-archived-banner" data-testid="conf-archived-banner" role="status">
+          <span>Archived room</span>
+          <span aria-hidden="true">·</span>
+          <button type="button" data-testid="conf-bring-back-btn" disabled={locked} onClick={() => void edit({ archived: false })}>Bring back</button>
+        </div>
+      )}
       {inboxCardsPanel}
       {archiveAsk}
       {error && <p className="conf-warning" role="alert">{error}</p>}

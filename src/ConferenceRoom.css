@@ -1159,8 +1159,14 @@ html[data-skin="final-mock"][data-theme="light"] .conf-mock-subbar-desc,
 html[data-skin="final-mock"][data-theme="light"] .conf-mock-slate-sub,
 html[data-skin="final-mock"][data-theme="light"] .conf-mock-unavail-sum,
 html[data-skin="final-mock"][data-theme="light"] .conf-mock-unavail-list,
-html[data-skin="final-mock"][data-theme="light"] .conf-mock-unavail-name {
+html[data-skin="final-mock"][data-theme="light"] .conf-mock-unavail-name,
+html[data-skin="final-mock"][data-theme="light"] .conf-cards-sec,
+html[data-skin="final-mock"][data-theme="light"] .conf-cards-desc,
+html[data-skin="final-mock"][data-theme="light"] .conf-cards-note,
+html[data-skin="final-mock"][data-theme="light"] .conf-room-search-empty,
+html[data-skin="final-mock"][data-theme="light"] .conf-room-archived-tag {
   color: #3f2a52;
+  opacity: 1;
 }
 html[data-skin="final-mock"][data-theme="light"] .conf-mock-add-cue,
 html[data-skin="final-mock"][data-theme="light"] .conf-mock-round-status[data-status="running"] {
@@ -1383,20 +1389,44 @@ html[data-skin="final-mock"] .conf-mock-relay .conf-jump {
   html[data-skin="final-mock"] .conf-mock-slate-sub { display: none; }
   html[data-skin="final-mock"] .conf-mock-token-note { flex-wrap: wrap; }
   html[data-skin="final-mock"] .conf-mock-empty-wrap { padding: 14px; }
+  html[data-skin="final-mock"] .conf-mock-menu-pop {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    top: auto;
+    width: auto;
+    max-width: calc(100vw - 24px);
+    max-height: 70vh;
+    overflow: auto;
+  }
 }
 
 html[data-skin="final-mock"] div.conf-mock-reply-row[data-testid="conf-closed-reply"] { cursor: pointer; }
 
+.conf-archived-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border, #3a3f4b);
+  border-radius: 6px;
+  background: var(--surface, rgba(255, 255, 255, 0.04));
+  font-size: 13px;
+}
+
 .conf-cards-panel {
   margin-top: 8px;
-  padding: 10px 12px;
+  padding: 8px 12px;
   border: 1px solid var(--border, #3a3f4b);
   border-radius: 6px;
   background: var(--surface, rgba(255, 255, 255, 0.03));
   display: grid;
-  gap: 8px;
+  gap: 6px;
   font-size: 13px;
 }
+.conf-cards-bar,
 .conf-cards-panel-head {
   display: flex;
   flex-wrap: wrap;
@@ -1404,9 +1434,23 @@ html[data-skin="final-mock"] div.conf-mock-reply-row[data-testid="conf-closed-re
   justify-content: space-between;
   gap: 6px 12px;
 }
+.conf-cards-summary {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.conf-cards-toggle {
+  padding: 2px 6px;
+  font-size: 13px;
+  text-decoration: underline;
+}
+.conf-cards-desc,
 .conf-cards-note {
+  margin: 0;
   color: var(--muted, #9aa4b2);
   font-size: 12px;
+  line-height: 1.35;
 }
 .conf-cards-list {
   margin: 0;
@@ -1415,6 +1459,12 @@ html[data-skin="final-mock"] div.conf-mock-reply-row[data-testid="conf-closed-re
   gap: 4px;
   max-height: 180px;
   overflow: auto;
+}
+@media (max-width: 680px) {
+  .conf-cards-list {
+    max-height: none;
+    overflow: visible;
+  }
 }
 .conf-cards-list li {
   line-height: 1.35;
@@ -1436,9 +1486,13 @@ html[data-skin="final-mock"] .conf-cards-panel {
   border-color: var(--mock-edge, rgba(255, 255, 255, 0.12));
   color: var(--mock-body);
 }
-html[data-skin="final-mock"] .conf-cards-list code {
-  font-size: 12px;
-  opacity: 0.85;
+@media (prefers-color-scheme: light) {
+  .conf-cards-sec,
+  .conf-cards-desc,
+  .conf-cards-note,
+  .conf-room-search-empty {
+    color: #3f2a52;
+  }
 }
 
 .conf-room-search {
