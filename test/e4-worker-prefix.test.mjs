@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "3f6a0a6826eb5f4ec42acd4952a41530a40fc83cbd9c40dccd82a0ae008e2aad"); // idea-3789: 5727484bc (vs task list|add|set). Before: ae88e6fd (idea-3761: 921b6d204 (drop review round-cap asks, add never-ask-owner review rule, trim two leadFallbackPack clauses for e2-lead-boot) + 476d8d8e4 (restore '; touch nothing else there.' in ## In flight rule). Before: c8cbaabc (idea-3396: lead-pack Full-suite slot line names the 2h background timeout. Before: e8205c3d (idea-3138 fu2 fix: lane-lead Routing note gets the vs.ui-phase=1 sentence; Overlord HUB line dropped. Before: d24d3604 (idea-3109: pack order only; per-profile prompts byte-identical to 94202ef7))))
+  assert.equal(hash.digest("hex"), "99451e63bd17feff7cb9f645f3ffb53d3432389cc4fd25fc951d18256a219462"); // idea-3497: feature=<plain title> in leadFallbackPack spawn rule (trimmed Hub5 example + plugin-defaults parenthetical to stay under e2-lead-boot budget). Before: 3f6a0a68 (idea-3789: 5727484bc (vs task list|add|set). Before: ae88e6fd (idea-3761: 921b6d204 (drop review round-cap asks, add never-ask-owner review rule, trim two leadFallbackPack clauses for e2-lead-boot) + 476d8d8e4 (restore '; touch nothing else there.' in ## In flight rule). Before: c8cbaabc (idea-3396: lead-pack Full-suite slot line names the 2h background timeout. Before: e8205c3d (idea-3138 fu2 fix: lane-lead Routing note gets the vs.ui-phase=1 sentence; Overlord HUB line dropped. Before: d24d3604 (idea-3109: pack order only; per-profile prompts byte-identical to 94202ef7)))))
 });
 
 const eligible = {

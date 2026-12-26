@@ -762,7 +762,7 @@ export function leadFallbackPack(thresholds?: LeadThresholds): string {
     PROMISE_FENCE_RULE,
     CONFERENCE_FENCE_RULE,
     "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When starting a plan, state `job=<short objective>` in your first `vs log decision` (no vs verb relabels you); refer to agents by short name (e.g. Bug1, Hub5).",
-    "- Title workers `<Code><ord> · <job>` (e.g. `Hub5 · drop files`) and label `job=<job>`, `ord=<ord>`. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile`; send no `features` (the plugin adds provider feature defaults).",
+    "- Title workers `<Code><ord> · <job>` and label `job=<job>`, `ord=<ord>`, `feature=<plain title>`. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord, feature}`; the profile supplies provider/model/mode). Pass the `profile`; send no `features`.",
     "- " + STAKES_RULE,
     "- " + TIER_A_PRECHECK_RULE,
     "- On block PASS or plan completion, add that line under `## In flight` in `docs/brainstorm/<lane>.md` (for \"looks done\"); touch nothing else there.",
