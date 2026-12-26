@@ -79,7 +79,6 @@ import {
   resolveWorktreeRootPath,
   whoCandidate,
 } from "../server/identity.mjs";
-import { drainGuard as restartDrainGuard, drainGuardMessage, drainSkippedNote } from "../server/restart-coord.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles, providerModesView } from "../server/profiles.mjs";
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
@@ -4336,25 +4335,6 @@ function assertSafeLaunchArg(a) {
  * (Win32_Process.Create: parented to the WMI service, hidden, and it does NOT inherit our env, so the relevant
  * VIBESQUAD_* values are passed as flags); elsewhere a detached child.
  */
-/**
- * The runner's held list as the drain guard's truth (ideas 228 + 229): GET /health { heldAgents, heldWork }, already checked
- * against live pids by the runner. Null when the runner is unreachable or predates heldAgents (the guard then keeps the
- * self-report rule). Agent shells send their own headers, never the admin bearer (authHeadersFor).
- */
-async function heldViaRunner(env = process.env, { timeoutMs = 5000 } = {}) {
-  try {
-    const { readDiscovery, runnerHome, authHeadersFor, agentCallerFromEnv } = await import("../server/backend/runner-client.mjs");
-    const disc = readDiscovery(runnerHome(env));
-    if (!disc) return null;
-    const r = await fetch(`http://127.0.0.1:${disc.port}/health`, { headers: authHeadersFor(agentCallerFromEnv(env), disc.token), signal: AbortSignal.timeout(timeoutMs) });
-    if (!r.ok) return null;
-    const h = await r.json();
-    return Array.isArray(h?.heldAgents) ? { ids: h.heldAgents, work: h.heldWork && typeof h.heldWork === "object" ? h.heldWork : {} } : null;
-  } catch {
-    return null;
-  }
-}
-
 /** First line restart-runtime appends to its --log (mirrors scripts/restart-runtime.mjs STARTED_LINE; not imported, see above). */
 export const RESTART_STARTED_LINE = "restart-runtime started";
 
@@ -4495,7 +4475,7 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
   return 0;
 }
 
-export async function commandRestart(flags, { spawnFn = null, identity = null, teams = TEAM_DEFS, env = process.env, hasOwnerProof, verify, drainGuard = restartDrainGuard, listAgents = listAgentsViaRunner, heldList = heldViaRunner, now = Date.now, confirmStart = spawnFn ? null : confirmRestartStarted } = {}) {
+export async function commandRestart(flags, { spawnFn = null, identity = null, teams = TEAM_DEFS, env = process.env, hasOwnerProof, verify, confirmStart = spawnFn ? null : confirmRestartStarted } = {}) {
   if (flags.timeout !== undefined && !/^[1-9]\d{0,6}$/.test(String(flags.timeout))) throw new Error("vs restart: --timeout must be a positive integer (seconds)");
   const caller = flags.dryRun ? null : await assertRestartCaller(identity, teams, env, { ...(hasOwnerProof ? { hasOwnerProof } : {}), ...(verify ? { verify } : {}) });
   if (flags.killBackground && !flags.dryRun) assertKillBackgroundOwner(env, hasOwnerProof ?? ownerProofFromEnv);
@@ -4515,20 +4495,7 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   const homeDir = (() => { try { return os.homedir(); } catch { return ""; } })();
   if (!env.VIBESQUAD_HOME && !homeDir) throw new Error("vs restart: no home directory (USERPROFILE/HOME unset) and no VIBESQUAD_HOME: cannot find ~/.vibesquad");
   const vsHome = env.VIBESQUAD_HOME || path.join(homeDir, ".vibesquad");
-  // D2 retry guard (docs/PLAN_COORDINATED_DRAIN.md): within 30 min of a deferral, every lead it named must have logged
-  // restart-feedback 'drained restart' first. --kill-background (owner only, above) is the owner's override.
-  if (!flags.dryRun && !flags.killBackground) {
-    // R2 M2: the runner's agent list (the `vs who lead` source) lets a drain by the lane's current lead count, and skips
-    // a lane with no live lead any more; read lazily, only when a named lead has not drained.
-    // Ideas 228 + 229: the runner's held list (pid-checked) is the truth; a 'drained' log alone does not settle a lead.
-    let held = null;
-    try { held = await heldList(env); } catch { held = null; }
-    const g = drainGuard(vsHome, { now: now(), agents: () => listAgents(env), held });
-    if (g.pending.length) throw new Error(drainGuardMessage(g, now()));
-    const skip = drainSkippedNote(g.skipped);
-    if (skip) process.stdout.write(`vs restart: drain guard ${skip}
-`);
-  }
+  // Calm Restarts S4 (RC5): D2 drainGuard is enforced once inside scripts/restart-runtime.mjs under restart-runtime.lock.
   // idea-370: a plain `vs restart` while a server-side request is open (requested/draining/ready) is not blocked, only flagged:
   // the request's drain asks and its single fire are the intended path (vs restart status / vs restart abort).
   if (!flags.dryRun) {

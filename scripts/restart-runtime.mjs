@@ -562,27 +562,23 @@ export async function detect(opts, d = defaultDeps, env = process.env) {
 
 const isRunnerCmd = (cmd) => /runner[\\/]server\.mjs/.test(cmd ?? '');
 
-/** The runner as discovery files + a live probe describe it right now (re-run before acting on it). */
+/** The runner as discovery files (runner.json + runner.lock) + a live probe describe it right now (re-run before acting on it). */
 export async function detectRunner(home, d = defaultDeps) {
-  const disc = readJson(path.join(home, 'runner.json'));
-  let token = null;
-  try { token = readFileSync(path.join(home, 'token'), 'utf8').trim(); } catch { /* no runner token */ }
-  const runner = { home, port: disc?.port ?? null, pid: disc?.pid ?? null, token, alive: false, health: null, parent: null, cmd: null };
-  if (runner.pid) {
-    // A pid from runner.json may have been recycled by an unrelated process: alive only if it is the runner. Only a command
-    // line that positively is something else counts as recycled; an unreadable one is confirmed through /health (idea-328).
-    const id = await runnerIdentity(runner, d);
-    runner.identity = id.state;
-    runner.isRunner = id.state === 'runner';
-    runner.alive = runner.isRunner;
-    runner.staleDiscovery = id.state === 'recycled';
-    runner.parent = id.pi?.ppid ?? null;
-    runner.cmd = id.pi?.cmd ?? null;
-    if (id.health) runner.health = id.health;
-    if (id.state === 'unknown') { runner.portClosed = !!id.portClosed; runner.healthOutcomes = id.healthOutcomes ?? []; }
-  }
-  if (runner.alive && !runner.health) runner.health = (await probeRunnerHealth(runner, d)).body;
-  return runner;
+  let coord = null;
+  try { coord = await d.coord(); } catch { coord = null; }
+  const detectFn = coord?.detectRunnerState ?? (await loadCoord()).detectRunnerState;
+  let bootMaxMs;
+  try {
+    const lockLib = await d.lock();
+    if (Number.isFinite(lockLib?.RUNNER_BOOT_MAX_MS)) bootMaxMs = lockLib.RUNNER_BOOT_MAX_MS;
+  } catch { /* use detectRunnerState default */ }
+  return detectFn(home, {
+    alive: d.pidAlive,
+    procInfo: d.procInfo,
+    probeHealth: (r) => probeRunnerHealth(r, d),
+    now: d.now(),
+    ...(bootMaxMs !== undefined ? { bootMaxMs } : {}),
+  });
 }
 
 // idea-344 (2be31012 restart): with loop lag at lagMax 1981ms a single 3s /health window missed a live runner, which was
@@ -968,7 +964,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     } catch { /* best effort */ }
     result.plan = {
       detected: {
-        runner: { pid: det.runner.pid, alive: det.runner.alive, identity: det.runner.identity ?? null, port: det.runner.port, parentPid: det.runner.parent, cmd: det.runner.cmd, health: det.runner.health, hasToken: !!det.runner.token },
+        runner: { pid: det.runner.pid, alive: det.runner.alive, state: det.runner.state ?? null, booting: !!det.runner.booting, ...(det.runner.lockPid ? { lockPid: det.runner.lockPid } : {}), identity: det.runner.identity ?? null, port: det.runner.port, parentPid: det.runner.parent, cmd: det.runner.cmd, health: det.runner.health, hasToken: !!det.runner.token },
         server: { pid: det.server.pid, port: det.server.port, cmd: det.server.cmd, isServe: det.server.isServe, parentPid: det.server.parent, health: det.server.health },
         runningAgents: agents.filter((a) => a.status === 'running').map(brief),
         heldAgents: det.runner.health?.heldAgents ?? [],
@@ -982,7 +978,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         `touch ${path.join(det.configDir, 'server.restarting')} (refreshed every 30s)`,
         ...(opts.wait ? [`drain: runner POST /drain (ttl ${Math.round(drainTtlMs(opts) / 1000)}s): new background work is refused while waiting; cleared at the end`] : []),
         opts.wait ? `wait for runner /health running:0 and held:0${opts.requester ? ` (not counting requester ${opts.requester}'s own held work)` : ''} (timeout ${opts.waitTimeoutSec}s; then running turns are cut and recorded, and held background work ${opts.killBackground ? 'is killed (--kill-background)' : 'defers the restart (nothing stopped, exit 4)'})` : 'skip waiting (--no-wait)',
-        det.runner.alive ? `stop runner pid ${det.runner.pid} via POST /shutdown (token-authed, keeps agents resumable: no exit events), force after ${opts.stopTimeoutSec}s${opts.force ? '' : ' (disabled: --no-force)'}` : det.runner.identity === 'unknown' && det.runner.pid ? `runner pid ${det.runner.pid} alive, identity unknown: stop only via token /shutdown (never killed by pid)` : 'runner not running: nothing to stop',
+        det.runner.alive ? `stop runner pid ${det.runner.pid} via POST /shutdown (token-authed, keeps agents resumable: no exit events), force after ${opts.stopTimeoutSec}s${opts.force ? '' : ' (disabled: --no-force)'}` : det.runner.booting ? `runner pid ${det.runner.lockPid} booting (holds runner.lock, runner.json not yet published)` : det.runner.identity === 'unknown' && det.runner.pid ? `runner pid ${det.runner.pid} alive, identity unknown: stop only via token /shutdown (never killed by pid)` : 'runner not running: nothing to stop',
         det.systemd?.refuse ? `REFUSE: ${det.systemd.refuse}` : det.server.pid ? (det.server.isServe ? `stop server pid ${det.server.pid}: ${d.serverStopMode === 'tree-kill' ? 'taskkill /T /F (serve.mjs has no state to flush)' : det.systemd?.use && det.systemd.mainPid === det.server.pid ? `systemctl --user stop ${det.systemd.unit} (KillMode=process: the main pid only); a failed stop aborts the restart (no SIGTERM: Restart= would race the relaunch)` : `SIGTERM, force after ${opts.stopTimeoutSec}s`}; then sweep any runner it respawned` : `REFUSE: pid ${det.server.pid} on port ${det.server.port} is not a serve.mjs process`) : `server not running on port ${det.server.port}: nothing to stop`,
         det.systemd?.use
           ? `start server: systemctl --user start ${det.systemd.unit} (systemd user unit, ${det.systemd.reason}; unit env + drop-ins apply, code from the unit WorkingDirectory ${det.systemd.workingDirectory ?? '(unset)'}${det.systemd.serverStartsRunner ? '; it boots the runner' : '; unit sets VIBESQUAD_START_RUNNER off: runner started directly below'}); if systemctl fails or the server is not healthy in time: systemctl --user stop ${det.systemd.unit}, free the port (a serve.mjs is stopped, anything else aborts), then detached ${det.serverLaunch.node} ${det.serverLaunch.args.join(' ')} (cwd ${det.serverLaunch.cwd}), logged loudly`
@@ -1114,6 +1110,51 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       if (!matched) {
         fail('expected-commit', new Error(`build-stamp.json mismatch: runtime has ${got ? got.slice(0, 7) : 'none'}, expected ${want.slice(0, 7)}; nothing was stopped`));
         throw new Error('abort');
+      }
+    }
+    // Calm Restarts S4 (RC5): single D2 retry guard enforced under restart-runtime.lock (deleted from cli/vs.mjs).
+    // Within DRAIN_WINDOW_MS (30 min) of a deferral, every lead it named must have cleared (per live runner /health
+    // heldAgents) or logged `restart-feedback: drained restart`. --kill-background (owner-only) overrides.
+    if (!opts.killBackground) {
+      let guardCoord = null;
+      try { guardCoord = await d.coord(); } catch { guardCoord = null; }
+      if (!guardCoord?.drainGuard) {
+        try { guardCoord = await loadCoord(); } catch { guardCoord = null; }
+      }
+      if (guardCoord?.drainGuard) {
+        const h = det.runner.health;
+        // Fail closed (minimal r3 M3): missing or inconsistent heldAgents is NEVER treated as empty.
+        const held = (h && typeof h === 'object' && Array.isArray(h.heldAgents)
+          && (typeof h.held !== 'number' || h.held === h.heldAgents.length))
+          ? { ids: h.heldAgents, work: h.heldWork && typeof h.heldWork === 'object' && !Array.isArray(h.heldWork) ? h.heldWork : {} }
+          : null;
+        // Fetch GET /agents?full=1 lazily only when an active deferral exists within DRAIN_WINDOW_MS.
+        let guardAgents = null;
+        const activeDeferral = guardCoord.deferralChain?.(confHome, { now: d.now(), maxAgeMs: guardCoord.DRAIN_WINDOW_MS });
+        if (activeDeferral && det.runner.health) {
+          try {
+            const r = await runnerCall(det, d, 'GET', '/agents?full=1', 10000);
+            if (r.status === 200) guardAgents = agentList(r.body);
+          } catch { guardAgents = null; }
+        }
+        const g = guardCoord.drainGuard(confHome, {
+          now: d.now(),
+          agents: guardAgents,
+          held,
+          ...(opts.teams ? { teams: opts.teams } : {}),
+        });
+        if (g.pending.length) {
+          const msg = guardCoord.drainGuardMessage(g, d.now());
+          result.drainGuardRefused = { pending: g.pending, skipped: g.skipped, cleared: g.cleared, since: g.since ?? null };
+          step('refused: drain guard', { pending: g.pending.map((l) => l.leadId), skipped: g.skipped.map((l) => l.leadId) });
+          result.errors.push(msg);
+          throw new Error('abort');
+        }
+        const skip = guardCoord.drainSkippedNote?.(g.skipped);
+        if (skip) {
+          step('drain guard skipped', { note: skip, skipped: g.skipped.map((l) => `${l.team}/${l.lane}`) });
+          log(`vs restart: drain guard ${skip}`);
+        }
       }
     }
     // 1. marker
@@ -1393,7 +1434,11 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       let lockLib = null;
       try { lockLib = await d.lock(); } catch { /* no booting-holder check: the short window only */ }
       const bootMax = lockLib?.RUNNER_BOOT_MAX_MS ?? 0;
-      const bootingReplacement = () => { const b = lockLib?.bootingHolder(det.home, { alive: d.pidAlive, now: d.now(), bootMaxMs: bootMax }); return b && b.pid !== waited ? b : null; };
+      const bootingReplacement = () => {
+        if (det.runner.booting && det.runner.lock && det.runner.lock.pid !== waited) return det.runner.lock;
+        const b = lockLib?.bootingHolder(det.home, { alive: d.pidAlive, now: d.now(), bootMaxMs: bootMax });
+        return b && b.pid !== waited ? b : null;
+      };
       const waitMs = opts.replacementWaitMs ?? REPLACEMENT_WAIT_MS;
       let end = d.now() + waitMs;
       let bootingPid = null;
@@ -1419,8 +1464,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         step('runner exited before stop', { pid: waited, reason, replacement: det.runner.alive ? det.runner.pid : null });
         if (det.runner.alive) { step('runner replaced during restart, adopting', { oldPid: waited, pid: det.runner.pid }); await moveDrain(waited); }
         else {
-          const h = lockLib?.readLock(path.join(det.home, 'runner.lock'));
-          const stuck = h && Number.isInteger(h.pid) && h.pid !== waited && d.pidAlive(h.pid) ? h.pid : null;
+          const stuck = det.runner.lockPid && det.runner.lockPid !== waited ? det.runner.lockPid : null;
           det.runner.goneNote = stuck
             ? `the runner this restart waited on (pid ${waited}) exited on its own; replacement pid ${stuck} holds runner.lock but did not publish within its boot max (${Math.round(bootMax / 1000)}s): the server tree-kill takes it down`
             : `the runner this restart waited on (pid ${waited}) exited on its own; no replacement published within ${waitMs / 1000}s`;
@@ -1468,7 +1512,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         if (info && info.pid === pid) rmSync(path.join(det.home, f), { force: true }); // only that dead runner's files
       }
     };
-    const notRunningNote = (r) => (r.goneNote ? { note: r.goneNote } : r.staleDiscovery ? { note: `runner.json names pid ${r.pid}, which is not a runner (recycled); left alone` } : {});
+    const notRunningNote = (r) => (r.goneNote ? { note: r.goneNote } : r.booting ? { note: `runner.lock holder pid ${r.lockPid} is booting (runner.json not yet published)` } : r.staleDiscovery ? { note: `runner.json names pid ${r.pid}, which is not a runner (recycled); left alone` } : {});
     // idea-344: runner.json names a LIVE pid whose command line cannot be read and whose /health stayed silent through the
     // lag-tolerant retries. That used to be "treated as gone", and the server tree-kill then took a lagging runner down hard.
     // Safe path, never a kill by pid: (a) nothing listens on the runner's port -> it is not serving as the runner (a lagging
@@ -1822,10 +1866,22 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     // wait it out up to RUNNER_BOOT_MAX_MS from its lock time, never start another; start one directly only with no live holder.
     let lockLib = null;
     try { lockLib = await d.lock(); } catch (e) { step('runner lock helpers unavailable', { error: e.message, note: 'no booting-holder check: direct start after the grace window' }); }
+    let lockStateReader = null;
+    try { lockStateReader = (await d.coord())?.readRunnerLockState ?? (await loadCoord()).readRunnerLockState; } catch { lockStateReader = null; }
     const runnerLockFile = path.join(det.home, 'runner.lock');
     const bootMaxMs = lockLib?.RUNNER_BOOT_MAX_MS ?? 0;
-    const booting = () => (lockLib ? lockLib.bootingHolder(det.home, { alive: d.pidAlive, now: d.now() }) : null);
-    const liveHolder = () => { const h = lockLib?.readLock(runnerLockFile); return h && Number.isInteger(h.pid) && d.pidAlive(h.pid) ? h : null; };
+    const readLockState = () => (lockStateReader ? lockStateReader(det.home, { alive: d.pidAlive, now: d.now(), bootMaxMs }) : null);
+    const booting = () => {
+      const s = readLockState();
+      if (s) return s.booting ? s : null;
+      return lockLib ? lockLib.bootingHolder(det.home, { alive: d.pidAlive, now: d.now() }) : null;
+    };
+    const liveHolder = () => {
+      const s = readLockState();
+      if (s) return s.alive && !s.recycled ? s : null;
+      const h = lockLib?.readLock(runnerLockFile);
+      return h && Number.isInteger(h.pid) && d.pidAlive(h.pid) ? h : null;
+    };
     const secsSince = (t) => Math.max(0, Math.round((d.now() - (t ?? d.now())) / 1000));
     const runnerNote = (el) => {
       const b = booting();
