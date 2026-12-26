@@ -256,6 +256,9 @@ const UX_REVIEWER_NOTE_BODY = [
 
 const note = (body: string) => `${SHARED_NOTE_PREFIX}\n\n${body}`;
 
+const CONTENT_GUARD_NOTE =
+  "Cross-lane structural/data clash -> owning lane (leads: `vs inbox add --lane <lane>`; workers: final-msg blocker); rewording never closes it. Game/story drafts (STORY-TODO/BALANCE-TODO): test schema/logic/format only, not literal text or unapproved counts, until OWNER-OK.";
+
 export const DEFAULT_PROFILES: Profile[] = [
   ...COORDINATOR_PROFILES.map(p => ({
     ...p,
@@ -305,7 +308,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.\n" + WRITER_BLOCK + "\n" + renderReviewRule(),
+      "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.\n" + WRITER_BLOCK + "\n" + renderReviewRule() + "\n" + CONTENT_GUARD_NOTE,
     ),
     brief: defaultBriefFor("Implement - Sonnet", "worker"),
   },
@@ -320,7 +323,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.\n" + WRITER_BLOCK + "\n" + renderReviewRule(),
+      "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.\n" + WRITER_BLOCK + "\n" + renderReviewRule() + "\n" + CONTENT_GUARD_NOTE,
     ),
     brief: defaultBriefFor("Implement - Opus", "worker"),
   },
@@ -368,7 +371,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     thinkingOptionId: "default",
     featureValues: { auto_accept: true },
     notes: note(
-      "Read-only census and audits: enumerate usages, map dependencies, inventory files, find dead code. The DeepSeek hop of the Pre-check role. Never edit files. Report raw findings with file:line, not prose summaries. Mark anything unverifiable UNVERIFIED. Runs that need to execute tools go to Implement at stakes=mechanical (this profile is in plan mode).",
+      "Read-only census and audits: enumerate usages, map dependencies, inventory files, find dead code. The DeepSeek hop of the Pre-check role. Never edit files. Report raw findings with file:line, not prose summaries. Mark anything unverifiable UNVERIFIED. Runs that need to execute tools go to Implement at stakes=mechanical (this profile is in plan mode).\n" + CONTENT_GUARD_NOTE,
     ),
     brief: defaultBriefFor("Audit - DSF", "worker"),
   },
@@ -383,7 +386,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      `Claude-family reviewer (Review with provider=${PROVIDERS.claude.id}). ` + reviewerDutyText(PROVIDERS.claude.family) + "\nRead-only: verify the diff, invariants and scope, confirm the verification output is real and matches the claims, and rerun the tests yourself. Gates merges.\nContext budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn.\n" + VERDICT_LINE_NOTE + "\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL." + "\n" + SECURITY_REVIEW_LINE,
+      `Claude-family reviewer (Review with provider=${PROVIDERS.claude.id}). ` + reviewerDutyText(PROVIDERS.claude.family) + "\nRead-only: verify the diff, invariants and scope, confirm the verification output is real and matches the claims, and rerun the tests yourself. Gates merges.\nContext budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn.\n" + VERDICT_LINE_NOTE + "\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL." + "\n" + SECURITY_REVIEW_LINE + "\n" + CONTENT_GUARD_NOTE,
     ),
     brief: REVIEW_BRIEF,
   },
@@ -399,7 +402,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     thinkingOptionId: "medium",
     featureValues: { approvalPolicy: "skip" },
     notes: note(
-      reviewerDutyText(PROVIDERS[ANTIGRAVITY_PROVIDER_ID].family) + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. Context budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn. " + VERDICT_LINE_NOTE + " Cause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL." + " " + SECURITY_REVIEW_LINE,
+      reviewerDutyText(PROVIDERS[ANTIGRAVITY_PROVIDER_ID].family) + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. Context budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn. " + VERDICT_LINE_NOTE + " Cause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL." + " " + SECURITY_REVIEW_LINE + " " + CONTENT_GUARD_NOTE,
     ),
     brief: REVIEW_BRIEF,
   },
@@ -412,7 +415,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "low",
     notes: note(
-      `${PRE_CHECK_ROUTING_TEXT}\n\nRead-only. Output PASS or FAIL with file:line evidence. On FAIL or doubt, the lead escalates to Review. Never a Tier A gate.\nContext budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn.\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.`,
+      `${PRE_CHECK_ROUTING_TEXT}\n\nRead-only. Output PASS or FAIL with file:line evidence. On FAIL or doubt, the lead escalates to Review. Never a Tier A gate.\nContext budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn.\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.\n` + CONTENT_GUARD_NOTE,
     ),
     brief: REVIEW_BRIEF,
   },
@@ -428,7 +431,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     thinkingOptionId: "low",
     featureValues: { approvalPolicy: "skip" },
     notes: note(
-      "Checks a worker's report before the lead reads it. Read-only. In the worker's worktree, check that:\n1. Raw output is present for every claimed command.\n2. `git diff --stat` is present and matches the brief's scope, with nothing extra.\n3. The claimed commits exist on the branch.\n4. Test counts are present with 0 failures and meet any floor the repo defines.\n5. Every stop condition the worker hit was reported, not worked around.\n\nOutput exactly PASS or FAIL, one evidence line per check, then ≤5 summary lines. Apply the cause-vs-symptom gate below; otherwise don't judge design. On provider caps, Pre-check follows the configured role chain.\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.",
+      "Checks a worker's report before the lead reads it. Read-only. In the worker's worktree, check that:\n1. Raw output is present for every claimed command.\n2. `git diff --stat` is present and matches the brief's scope, with nothing extra.\n3. The claimed commits exist on the branch.\n4. Test counts are present with 0 failures and meet any floor the repo defines.\n5. Every stop condition the worker hit was reported, not worked around.\n\nOutput exactly PASS or FAIL, one evidence line per check, then ≤5 summary lines. Apply the cause-vs-symptom gate below; otherwise don't judge design. On provider caps, Pre-check follows the configured role chain.\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.\n" + CONTENT_GUARD_NOTE,
     ),
     brief: defaultBriefFor("Pre-check - Flash", "worker"),
   },

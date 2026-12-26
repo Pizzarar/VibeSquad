@@ -181,6 +181,8 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
     const stripRuleLines = (notes) =>
       String(notes)
         .split(` ${GATE_JUSTIFICATION_NOTE}`).join("") // the gate-justification note is newer than the snapshot
+        .split(`\n${CONTENT_GUARD_NOTE}`).join("") // B4 content-guard rule is newer than the snapshot
+        .split(` ${CONTENT_GUARD_NOTE}`).join("")
         .split("\n")
         .filter((line) => !/^- (R\d+|Process:)/.test(line) && !line.startsWith("To find your current lead:"))
         .join("\n");
@@ -566,6 +568,28 @@ test("7c. every reviewer/checker profile note carries the cause-vs-symptom gate,
   }
 });
 
+test("B4: CONTENT_GUARD_NOTE is on Implement, Review, Audit, Check and Pre-check profiles only, and documented in WORKFLOWS.md", () => {
+  const included = [
+    "Implement - Sonnet",
+    "Implement - Opus",
+    "Review - Sonnet",
+    "Review - Gemini",
+    "Audit - DSF",
+    "Check - Haiku",
+    "Pre-check - Flash",
+  ];
+  for (const name of included) {
+    const p = DEFAULT_PACK_PROFILES.find((x) => x.name === name);
+    assert.ok(p?.notes.includes(CONTENT_GUARD_NOTE), `${name} includes CONTENT_GUARD_NOTE`);
+  }
+  for (const p of DEFAULT_PACK_PROFILES.filter((x) => !included.includes(x.name))) {
+    assert.ok(!p.notes.includes(CONTENT_GUARD_NOTE), `${p.name} omits CONTENT_GUARD_NOTE`);
+  }
+  const wf = readFileSync(resolve(import.meta.dirname, "..", "docs", "WORKFLOWS.md"), "utf8");
+  assert.ok(wf.includes("Cross-lane structural/data clash") && wf.includes("vs inbox add --lane <lane>"));
+  assert.ok(wf.includes("STORY-TODO") && wf.includes("BALANCE-TODO") && wf.includes("OWNER-OK"));
+});
+
 test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles matching DEFAULT_PACK_PROFILES and TeamSettingsModal renders visible profile roster", async () => {
   const { stripTypeScriptTypes } = await import("node:module");
   const tsPath = resolve(import.meta.dirname, "..", "src", "profiles.ts");
@@ -673,7 +697,7 @@ test("defaultBriefFor gives UX Reviewer the review brief, so hydration keeps it 
 });
 
 // Root cause: stored built-in notes that still equal an older default must follow default changes.
-import { DEFAULT_PACK_PROFILES as PACK, isKnownDefaultNote, loadProfiles as loadProfilesDirect } from "../server/profiles.mjs";
+import { CONTENT_GUARD_NOTE, DEFAULT_PACK_PROFILES as PACK, isKnownDefaultNote, loadProfiles as loadProfilesDirect } from "../server/profiles.mjs";
 
 const STALE_NOTE = readFileSync(resolve(import.meta.dirname, "fixtures", "stale-review-gemini-note.txt"), "utf8");
 

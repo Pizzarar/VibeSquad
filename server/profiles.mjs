@@ -158,6 +158,9 @@ const REVIEW_CONTEXT_BUDGET_NOTE =
 const CAUSE_GATE_NOTE =
   'Cause-vs-symptom gate: your verdict must answer "Does this fix the cause or hide the symptom?" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.';
 
+export const CONTENT_GUARD_NOTE =
+  "Cross-lane structural/data clash -> owning lane (leads: `vs inbox add --lane <lane>`; workers: final-msg blocker); rewording never closes it. Game/story drafts (STORY-TODO/BALANCE-TODO): test schema/logic/format only, not literal text or unapproved counts, until OWNER-OK.";
+
 // Reviewer bodies use the family and provider of the shipped profile.
 const NOTE_BODIES = {
   "Spec - Opus": [
@@ -170,11 +173,13 @@ const NOTE_BODIES = {
     "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.",
     WRITER_BLOCK,
     renderReviewRule(),
+    CONTENT_GUARD_NOTE,
   ].join("\n"),
   "Implement - Opus": [
     "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.",
     WRITER_BLOCK,
     renderReviewRule(),
+    CONTENT_GUARD_NOTE,
   ].join("\n"),
   "Work Order - DSP": [
     "Executes a Planner work order exactly, on its own task branch. Do only the listed steps, in the listed files. If a quoted line isn't where the order says, a file outside the list seems needed, or a test fails for a reason the order doesn't explain: STOP and report with raw output. Never improvise. Never touch Tier A areas unless the order names them.",
@@ -186,7 +191,8 @@ const NOTE_BODIES = {
     "Review: same as a work order. If the result is procedurally fine but the reasoning is thin, the lead respawns it as Implement at normal stakes or higher.",
   ].join("\n"),
   "Audit - DSF":
-    "Read-only census and audits: enumerate usages, map dependencies, inventory files, find dead code. The DeepSeek hop of the Pre-check role. Never edit files. Report raw findings with file:line, not prose summaries. Mark anything unverifiable UNVERIFIED. Runs that need to execute tools go to Implement at stakes=mechanical (this profile is in plan mode).",
+    "Read-only census and audits: enumerate usages, map dependencies, inventory files, find dead code. The DeepSeek hop of the Pre-check role. Never edit files. Report raw findings with file:line, not prose summaries. Mark anything unverifiable UNVERIFIED. Runs that need to execute tools go to Implement at stakes=mechanical (this profile is in plan mode).\n" +
+    CONTENT_GUARD_NOTE,
   "Review - Sonnet": ({ id, family }) => [
     `${MODEL_FAMILIES[family].label}-family reviewer (Review with provider=${id}). ` + reviewerDutyText(family),
     "Read-only: verify the diff, invariants and scope, confirm the verification output is real and matches the claims, and rerun the tests yourself. Gates merges.",
@@ -194,15 +200,17 @@ const NOTE_BODIES = {
     VERDICT_LINE_NOTE,
     CAUSE_GATE_NOTE,
     SECURITY_REVIEW_LINE,
+    CONTENT_GUARD_NOTE,
   ].join("\n"),
   "Review - Gemini": ({ family }) =>
-    reviewerDutyText(family) + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. " + REVIEW_CONTEXT_BUDGET_NOTE + " " + VERDICT_LINE_NOTE + " " + CAUSE_GATE_NOTE + " " + SECURITY_REVIEW_LINE,
+    reviewerDutyText(family) + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. " + REVIEW_CONTEXT_BUDGET_NOTE + " " + VERDICT_LINE_NOTE + " " + CAUSE_GATE_NOTE + " " + SECURITY_REVIEW_LINE + " " + CONTENT_GUARD_NOTE,
   "Check - Haiku": [
     PRE_CHECK_ROUTING_TEXT,
     "",
     "Read-only. Output PASS or FAIL with file:line evidence. On FAIL or doubt, the lead escalates to Review. Never a Tier A gate.",
     REVIEW_CONTEXT_BUDGET_NOTE,
     CAUSE_GATE_NOTE,
+    CONTENT_GUARD_NOTE,
   ].join("\n"),
   "Pre-check - Flash": [
     "Checks a worker's report before the lead reads it. Read-only. In the worker's worktree, check that:",
@@ -214,6 +222,7 @@ const NOTE_BODIES = {
     "",
     "Output exactly PASS or FAIL, one evidence line per check, then ≤5 summary lines. Apply the cause-vs-symptom gate below; otherwise don't judge design. On provider caps, Pre-check follows the configured role chain.",
     CAUSE_GATE_NOTE,
+    CONTENT_GUARD_NOTE,
   ].join("\n"),
   "Scout - Flash":
     'Answers one lookup question for a lead ("where is X used", "what does Y return"). Reply in ≤20 lines: the answer first, then file:line citations. No opinions or fixes. Read-only. If it isn\'t in the code, say NOT FOUND and list where you looked. One question per session. If Gemini is down, Pre-check fails over to DeepSeek.',
