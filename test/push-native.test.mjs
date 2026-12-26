@@ -253,11 +253,23 @@ test("L1: ntfy base URL requires https except strict loopback", () => {
   assert.equal(existsSync(getPushNativePath()), false);
 });
 
-test("Addendum A: validateNativePushEndpoint enforces strict URL rules", () => {
+test("Addendum A & B: validateNativePushEndpoint enforces strict UP topic, optional ?up=1, and canonical form", () => {
   const baseUrl = "https://100.64.9.9:8443";
   assert.deepEqual(validateNativePushEndpoint("https://100.64.9.9:8443/upAbc_123-xyz", { baseUrl }), {
     ok: true,
     endpoint: "https://100.64.9.9:8443/upAbc_123-xyz",
+  });
+  assert.deepEqual(validateNativePushEndpoint("https://100.64.9.9:8443/upAbc_123-xyz?up=1", { baseUrl }), {
+    ok: true,
+    endpoint: "https://100.64.9.9:8443/upAbc_123-xyz?up=1",
+  });
+  assert.deepEqual(validateNativePushEndpoint(`https://100.64.9.9:8443/up${"a".repeat(126)}?up=1`, { baseUrl }), {
+    ok: true,
+    endpoint: `https://100.64.9.9:8443/up${"a".repeat(126)}?up=1`,
+  });
+  assert.deepEqual(validateNativePushEndpoint("https://100.64.9.9/upMin1?up=1", { baseUrl: "https://100.64.9.9:443" }), {
+    ok: true,
+    endpoint: "https://100.64.9.9/upMin1?up=1",
   });
 
   const invalid = [
@@ -276,26 +288,69 @@ test("Addendum A: validateNativePushEndpoint enforces strict URL rules", () => {
     "https://100.64.9.9:8443//upabc", // double slash
     "https://100.64.9.9:8443/../upabc", // dot-segment
     "https://100.64.9.9:8443/up%2fabc", // percent encoding
-    "https://100.64.9.9:8443/upabc?poll=1", // query
-    "https://100.64.9.9:8443/upabc?", // bare ?
+    "https://100.64.9.9:8443/notup123", // non-up topic
+    "https://100.64.9.9:8443/UPabc123", // uppercase UP prefix
+    "https://100.64.9.9:8443/up", // too short (must have >= 1 char after up)
+    "https://100.64.9.9:8443/up?up=1", // too short with ?up=1
+    "https://100.64.9.9:8443/upabc?poll=1", // other query
+    "https://100.64.9.9:8443/upabc?up=2", // wrong up value
+    "https://100.64.9.9:8443/upabc?up=1&poll=1", // extra query param
+    "https://100.64.9.9:8443/upabc?up=1&", // trailing ampersand
+    "https://100.64.9.9:8443/upabc?up=1?up=1", // double query
+    "https://100.64.9.9:8443/upabc?", // bare ? (non-canonical)
     "https://100.64.9.9:8443/upabc#frag", // fragment
+    "https://100.64.9.9:8443/upabc?up=1#frag", // fragment after ?up=1
     "https://100.64.9.9:8443/upabc#", // bare #
+    "HTTPS://100.64.9.9:8443/upabc", // non-canonical uppercase scheme
+    "https://100.64.9.9:8443/upabc?UP=1", // wrong case query key
+    "https://100.64.9.9:8443/up%31", // percent-encoded topic char
+    "https://100.64.9.9:8443/upabc?%75p=1", // percent-encoded query
     "https://user:pass@100.64.9.9:8443/upabc", // userinfo
     "https://@100.64.9.9:8443/upabc", // empty userinfo
     "https://100.64.9.9:8443/up abc", // whitespace
     " https://100.64.9.9:8443/upabc", // leading space
+    "https://100.64.9.9:8443/upabc?up=1 ", // trailing space
     "https://100.64.9.9:8443/upabc\n", // control char
     "https://100.64.9.9:8443/up\\abc", // backslash
-    `https://100.64.9.9:8443/${"a".repeat(129)}`, // topic > 128 chars
-    `https://100.64.9.9:8443/${"a".repeat(MAX_ENDPOINT_LENGTH)}`, // over length cap
+    `https://100.64.9.9:8443/up${"a".repeat(127)}`, // topic > 128 chars
+    `https://100.64.9.9:8443/up${"a".repeat(MAX_ENDPOINT_LENGTH)}`, // over length cap
   ];
   for (const url of invalid) {
     const res = validateNativePushEndpoint(url, { baseUrl });
     assert.equal(res.ok, false, `expected reject for ${JSON.stringify(url)}`);
   }
 
+  // Non-canonical explicit default port 443 and uppercase host refused.
+  assert.equal(validateNativePushEndpoint("https://100.64.9.9:443/upabc?up=1", { baseUrl: "https://100.64.9.9" }).ok, false);
+  assert.equal(validateNativePushEndpoint("https://NTFY.EXAMPLE/upabc?up=1", { baseUrl: "https://ntfy.example" }).ok, false);
+
   // Loopback http base still rejects http endpoint (strict https requirement on endpoint).
   assert.equal(validateNativePushEndpoint("http://127.0.0.1:8080/upabc", { baseUrl: "http://127.0.0.1:8080" }).ok, false);
+});
+
+test("Addendum B: endpoint with ?up=1 is stored and published canonically including ?up=1", async () => {
+  const env = { VS_NATIVE_PUSH: "1", VS_NTFY_URL: "https://100.64.9.9:8443", VS_NTFY_PUBLISH_TOKEN: "tk_pub_up1" };
+  const epWithUp = "https://100.64.9.9:8443/upQueryTest01?up=1";
+  assert.deepEqual(setNativePushEndpoint("dev-up1", epWithUp, { env }), { ok: true, status: 200 });
+  assert.equal(readNativePushState().devices["dev-up1"].endpoint, epWithUp);
+
+  const calls = [];
+  const out = await publishNativePushPing({
+    env,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return { ok: true, status: 200 };
+    },
+  });
+  assert.deepEqual(out, { ok: true, sent: 1, failed: 0, total: 1, transport: "ntfy" });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, epWithUp);
+  assert.equal(calls[0].init.body, '{"v":1,"type":"ping"}');
+
+  // Non-up topic and extra query refused by setNativePushEndpoint.
+  assert.equal(setNativePushEndpoint("dev-bad", "https://100.64.9.9:8443/otherTopic", { env }).status, 400);
+  assert.equal(setNativePushEndpoint("dev-bad", "https://100.64.9.9:8443/upTopic?foo=1", { env }).status, 400);
+  assert.equal(setNativePushEndpoint("dev-bad", "https://100.64.9.9:8443/upTopic?", { env }).status, 400);
 });
 
 test("Addendum A: config returns {enabled, ntfyBase} with no topic/readToken and stores endpoint mode 0600", () => {

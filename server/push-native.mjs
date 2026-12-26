@@ -1,11 +1,13 @@
 // Native Android push transport (ntfy today behind a small PushTransport interface so FCM can plug in later
 // with no card/action/watch changes). Off by default via server/push-flag.mjs (unit-and-native-push / U2).
 //
-// Security invariants (Addendum A):
+// Security invariants (Addenda A & B):
 // - Server does NOT mint topics or read tokens; the Android app registers its UnifiedPush distributor endpoint
 //   over paired owner TLS via POST /__vibesquad/push/native/endpoint (cleared on DELETE or device revoke).
-// - Endpoint URLs must be https:, exact origin match with configured ntfy base, single topic path segment,
-//   no query/userinfo/fragment, no encodings/dot-segments, bounded length.
+// - Endpoint URLs must be https:, exact origin match with configured ntfy base, single `up*` topic path segment
+//   matching ^/up[A-Za-z0-9_-]{1,126}$, no query or exact query `?up=1`, no userinfo/fragment, no encodings/
+//   dot-segments, raw string must equal canonical form, bounded length. Canonical form (incl. `?up=1`) is
+//   stored and published.
 // - Server-only publish token and per-device endpoints stored outside git under VIBESQUAD_HOME (mode 0600).
 // - Publish tokens and endpoint URLs are NEVER logged and NEVER included in push payloads.
 // - Push body is strictly content-free: {"v":1,"type":"ping"}.
@@ -22,7 +24,7 @@ export const DEFAULT_NATIVE_PUSH_TIMEOUT_MS = 5_000;
 export const MAX_ENDPOINT_LENGTH = 512;
 const MIN_TIMEOUT_MS = 500;
 const MAX_TIMEOUT_MS = 30_000;
-const SINGLE_TOPIC_SEGMENT_RE = /^\/[A-Za-z0-9_-]{1,128}$/;
+const UP_TOPIC_SEGMENT_RE = /^\/up[A-Za-z0-9_-]{1,126}$/;
 const STATE_UNREADABLE_CODE = "PUSH_NATIVE_STATE_UNREADABLE";
 
 export function getPushNativePath() {
@@ -55,9 +57,10 @@ function normalizeBaseUrl(raw) {
 }
 
 /**
- * Strictly validates a UnifiedPush distributor endpoint URL against the configured ntfy base URL.
- * Requires: https:, origin === base origin, single path segment, no query/userinfo/fragment,
- * no percent-encoding/whitespace/control chars/backslash, length <= MAX_ENDPOINT_LENGTH.
+ * Strictly validates a UnifiedPush distributor endpoint URL against the configured ntfy base URL (Addendum B).
+ * Requires: https:, origin === base origin, single `up*` path segment (^/up[A-Za-z0-9_-]{1,126}$),
+ * no query or exactly `?up=1`, no userinfo/fragment, no percent-encoding/whitespace/control chars/backslash,
+ * raw string strictly equal to its canonical form (incl. `?up=1` when present), length <= MAX_ENDPOINT_LENGTH.
  */
 export function validateNativePushEndpoint(raw, { baseUrl } = {}) {
   const normalizedBase = normalizeBaseUrl(baseUrl);
@@ -71,7 +74,7 @@ export function validateNativePushEndpoint(raw, { baseUrl } = {}) {
 
   if (typeof raw !== "string") return { ok: false, error: "INVALID_ENDPOINT" };
   if (!raw.length || raw.length > MAX_ENDPOINT_LENGTH) return { ok: false, error: "INVALID_ENDPOINT" };
-  if (/[\s\x00-\x1f\x7f\\?#%]/.test(raw)) return { ok: false, error: "INVALID_ENDPOINT" };
+  if (/[\s\x00-\x1f\x7f\\#%]/.test(raw)) return { ok: false, error: "INVALID_ENDPOINT" };
   if (/^https:\/\/[^/]*@/i.test(raw)) return { ok: false, error: "INVALID_ENDPOINT" };
 
   let parsed;
@@ -81,17 +84,15 @@ export function validateNativePushEndpoint(raw, { baseUrl } = {}) {
     return { ok: false, error: "INVALID_ENDPOINT" };
   }
   if (parsed.protocol !== "https:") return { ok: false, error: "INVALID_ENDPOINT" };
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) return { ok: false, error: "INVALID_ENDPOINT" };
+  if (parsed.username || parsed.password || parsed.hash) return { ok: false, error: "INVALID_ENDPOINT" };
+  if (parsed.search !== "" && parsed.search !== "?up=1") return { ok: false, error: "INVALID_ENDPOINT" };
   if (parsed.origin !== baseParsed.origin) return { ok: false, error: "INVALID_ENDPOINT" };
-  if (!SINGLE_TOPIC_SEGMENT_RE.test(parsed.pathname)) return { ok: false, error: "INVALID_ENDPOINT" };
+  if (!UP_TOPIC_SEGMENT_RE.test(parsed.pathname)) return { ok: false, error: "INVALID_ENDPOINT" };
 
-  const slashIdx = raw.indexOf("/", parsed.protocol.length + 2);
-  if (slashIdx < 0 || raw.slice(slashIdx) !== parsed.pathname) {
+  const endpoint = `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  if (raw !== endpoint || endpoint.length > MAX_ENDPOINT_LENGTH) {
     return { ok: false, error: "INVALID_ENDPOINT" };
   }
-
-  const endpoint = `${parsed.origin}${parsed.pathname}`;
-  if (endpoint.length > MAX_ENDPOINT_LENGTH) return { ok: false, error: "INVALID_ENDPOINT" };
   return { ok: true, endpoint };
 }
 

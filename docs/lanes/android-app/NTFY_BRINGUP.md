@@ -1,6 +1,6 @@
 # ntfy Bring-Up Runbook (`unit-and-native-push` / U2)
 
-Owner/host bring-up steps for self-hosted `ntfy` over Meshnet (updated for Addendum A UnifiedPush endpoint flow).
+Owner/host bring-up steps for self-hosted `ntfy` over Meshnet (updated for Addenda A & B UnifiedPush endpoint flow).
 **Nothing in this document has been executed yet** — native push stays off (`VS_NATIVE_PUSH` unset) until the owner brings up `ntfy` and installs a signed APK.
 
 Limits: no public ports, no new cloud accounts, no secrets/tokens/endpoints in git or logs.
@@ -33,6 +33,7 @@ Limits: no public ports, no new cloud accounts, no secrets/tokens/endpoints in g
      ntfy access vs-publisher "up*" write-only
      ntfy token add vs-publisher
      ```
+   - `ntfy` ACLs match the topic path (`up*`); the `?up=1` UnifiedPush query parameter on endpoint URLs only flags UnifiedPush publish handling (disabling Firebase forwarding and enabling binary/base64 auto-detection per `docs.ntfy.sh`) and does not require separate ACL rules.
    - Keep this token **server-only**. Never copy it to phones, git, logs, or issue cards.
 
 4. **Create `ntfy` app subscriber user & token (read-only on `up*`)** — **not run yet**
@@ -81,7 +82,7 @@ Limits: no public ports, no new cloud accounts, no secrets/tokens/endpoints in g
 
 9. **End-to-end smoke check (after release-signed APK exists)** — **not run yet**
    - Verify `GET /__vibesquad/push/native/config` returns `401` unpaired, `403` loopback/read-only/tester, and `200 { enabled: true, ntfyBase }` for a paired owner phone (with `Cache-Control: no-store`, no `topic` or `readToken`).
-   - Verify `POST /__vibesquad/push/native/endpoint` rejects wrong origin, `http:`, multi-segment paths, query/userinfo/fragment, and stores valid `https://<ntfyBase-origin>/up...` in `~/.vibesquad/push-native.json` (mode `0600`).
+   - Verify `POST /__vibesquad/push/native/endpoint` accepts canonical `https://<ntfyBase-origin>/up<id>` and `https://<ntfyBase-origin>/up<id>?up=1` (topic matching `^/up[A-Za-z0-9_-]{1,126}$`, storing and publishing the canonical form including `?up=1` if present), and rejects wrong origin, `http:`, multi-segment paths, non-`up*` topics, queries other than `up=1`, userinfo, fragment, and non-canonical raw URLs (e.g. trailing `?`, uppercase scheme/host, explicit `:443`).
    - Verify `DELETE /__vibesquad/push/native/endpoint` (and `POST` `{ endpoint: null }`) clears the calling device's endpoint.
    - Trigger an agent `needs-you` / permission transition and confirm `ntfy` delivers only `{"v":1,"type":"ping"}` (no `cardId`, title, or body).
    - Confirm locking/waking phone + Galaxy Watch 5 mirroring, Approve auth prompt, Not now, Reply, and `setDismissalId` sync on hardware.

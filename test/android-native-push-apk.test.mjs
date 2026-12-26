@@ -247,6 +247,28 @@ describe("Kotlin native push security and Wear OS contract (U3)", () => {
     const forgetBody = trustCode.slice(trustCode.indexOf("fun forget("), trustCode.indexOf("fun probe("));
     assert.ok(forgetBody.indexOf("VsPush.unregister(c, key, deleteRemote = true)") < forgetBody.indexOf('.remove("ca:$key")'));
 
+    // Addendum B: strict ^/up[A-Za-z0-9_-]{1,126}$, optional exact ?up=1, raw === canonical, no silent trim
+    assert.match(pushCode, /UP_TOPIC_SEGMENT_REGEX = Regex\("\^\/up\[A-Za-z0-9_-\]\{1,126\}\$"\)/);
+    assert.match(pushCode, /DISALLOWED_ENDPOINT_CHARS_REGEX/);
+    assert.match(pushCode, /AUTHORITY_USERINFO_REGEX/);
+    assert.match(pushCode, /if \(query != null && query != "up=1"\) return false/);
+    assert.match(pushCode, /val search = if \(query == "up=1"\) "\?up=1" else ""/);
+    assert.match(pushCode, /return raw == canonical && canonical\.length <= MAX_ENDPOINT_LEN/);
+    assert.doesNotMatch(pushCode, /rawEndpoint\.trim\(\)/);
+    assert.doesNotMatch(pushCode, /getStringExtra\("endpoint"\)\?\.trim\(\)/);
+
+    // Review rn-a96f33838dab L1: when host/distributor changes, unregister old token & DELETE old host endpoint
+    assert.match(pushCode, /if \(!sameBinding && \(prevHost != null \|\| prevDistributor != null \|\| prevToken != null\)\) \{[\s\S]*?sendUnregisterBroadcast\(app, prevDistributor, prevToken\)[\s\S]*?deleteEndpoint\(app, prevHost\)/);
+
+    // Review rn-a96f33838dab L3: unregister only on 404/403/disabled config; keep registration on transient 5xx/network errors
+    const syncBody = pushCode.slice(pushCode.indexOf("fun syncRegistration("), pushCode.indexOf("fun handleNewEndpoint("));
+    assert.match(syncBody, /if \(code == 404 \|\| code == 403\) \{[\s\S]*?unregister\(app, host\)/);
+    assert.match(syncBody, /if \(code != 200 \|\| body\.isEmpty\(\)\) \{\s*return false\s*\}/);
+    assert.match(syncBody, /if \(postCode == 404 \|\| postCode == 403\) \{[\s\S]*?unregister\(app, host\)/);
+    const newEpBody = pushCode.slice(pushCode.indexOf("fun handleNewEndpoint("), pushCode.indexOf("fun syncRegistrationAsync("));
+    assert.match(newEpBody, /if \(code == 404 \|\| code == 403\) \{[\s\S]*?unregister\(app, host\)/);
+    assert.match(pushCode, /404, 403 -> \{[\s\S]*?unregister\(app, authority\)/);
+
     // L3: strict parsePing (int 1, string "ping", no other keys)
     assert.match(pushCode, /obj\.length\(\) == 2/);
     assert.match(pushCode, /v is Int && v == 1/);
