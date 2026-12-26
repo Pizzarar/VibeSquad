@@ -19,6 +19,7 @@ import {
   createManagedWorktree,
   createManagedWorktreeAsync,
   defaultGit,
+  defaultGitAsync,
   detachDependencyLinks,
   linkNodeModules,
   linkNodeModulesAsync,
@@ -654,15 +655,73 @@ test("w27-l4: linkNodeModulesAsync and createManagedWorktreeAsync wait for the d
     assert.ok(warnings.some((w) => /timed out|dependency lock/i.test(w)), JSON.stringify(warnings));
 
     // 2. createManagedWorktreeAsync waits asynchronously and succeeds as soon as the lock is released mid-wait.
-    let wtTicks = 0;
-    const iv2 = setInterval(() => { wtTicks++; }, 10);
-    const releaseTimer = setTimeout(() => { rmSync(`${lockTarget}.lock`, { force: true }); }, 250);
-    const wt = await createManagedWorktreeAsync(repo, "unit-l4-async", { env, lockDir, lockTimeoutMs: 2000, warn: () => {} });
-    clearTimeout(releaseTimer);
-    clearInterval(iv2);
+    // Release only after the worktree checkout exists AND >= 5 separate 10ms timer turns have fired after it,
+    // so heavy CPU load cannot release the lock prematurely while a blocking lock wait still times out.
+    const expectedWtGit = join(resolveManagedWorktreePath(repo, "unit-l4-async", env), ".git");
+    let wtCreatedSeen = false;
+    let postCreateTicks = 0;
+    let released = false;
+    const iv2 = setInterval(() => {
+      if (!wtCreatedSeen) {
+        if (existsSync(expectedWtGit)) wtCreatedSeen = true;
+        return;
+      }
+      postCreateTicks++;
+      if (postCreateTicks >= 5 && !released) {
+        released = true;
+        rmSync(`${lockTarget}.lock`, { force: true });
+        clearInterval(iv2);
+      }
+    }, 10);
+    let wt;
+    try {
+      wt = await createManagedWorktreeAsync(repo, "unit-l4-async", { env, lockDir, lockTimeoutMs: 5000, warn: () => {} });
+    } finally {
+      clearInterval(iv2);
+    }
+    assert.equal(released, true, `expected lock to stay held until >= 5 post-checkout ticks fired, got ${postCreateTicks}`);
     assert.equal(wt.nodeModules, "hardlinked");
-    assert.ok(wtTicks >= 5, `expected event loop to tick while createManagedWorktreeAsync waited for lock, got ${wtTicks} ticks`);
+    assert.ok(postCreateTicks >= 5, `expected event loop to tick while createManagedWorktreeAsync waited for lock, got ${postCreateTicks} ticks`);
     assert.equal(readFileSync(join(wt.path, "node_modules", "pkg", "index.js"), "utf8"), "v1");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("defaultGitAsync supports text, buffer, stdin input, error status, and timeout", async () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-git-async-"));
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    assert.equal(await defaultGitAsync(["rev-parse", "--abbrev-ref", "HEAD"], repo), "master");
+    const raw = await defaultGitAsync(["rev-parse", "--abbrev-ref", "HEAD"], repo, { buffer: true });
+    assert.ok(Buffer.isBuffer(raw));
+    assert.equal(raw.toString("utf8"), "master\n");
+    const oid = await defaultGitAsync(["hash-object", "--stdin"], repo, { input: "hello\n" });
+    assert.match(oid, /^[0-9a-f]{40}$/);
+    await assert.rejects(
+      () => defaultGitAsync(["rev-parse", "--verify", "refs/heads/does-not-exist"], repo),
+      (err) => err.status !== 0 && typeof err.stderr === "string",
+    );
+    const { EventEmitter } = await import("node:events");
+    let killed = [];
+    const fakeSpawn = () => {
+      const child = new EventEmitter();
+      child.pid = 424242;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      return child;
+    };
+    await assert.rejects(
+      () => defaultGitAsync(["status"], repo, {
+        platform: "linux",
+        timeoutMs: 30,
+        spawnImpl: fakeSpawn,
+        kill: (pids) => { killed = pids; },
+      }),
+      (err) => err.code === "ETIMEDOUT" && err.killed === true,
+    );
+    assert.deepEqual(killed, [424242]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
