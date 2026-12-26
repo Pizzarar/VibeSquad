@@ -1359,6 +1359,59 @@ describe("idea-3787: served vs disk CA mismatch checks", () => {
     assert.deepEqual(upd.body.platforms, {});
   });
 
+  test("disk CA damaged while old CA is served: returns mismatch with re-pair warning", async () => {
+    setupHealthyListening();
+    writeFileSync(join(home, "tls", "ca.crt"), "corrupt-not-a-cert\n");
+
+    const state = auth.checkServedCa();
+    assert.equal(state.status, "mismatch");
+    assert.match(state.reason ?? "", /pair again/i);
+    assert.equal(auth.isServedCaCurrent(), false);
+    assert.equal(callCaCrt("GET").status, 503);
+    assert.equal(auth.pairFpQuery(), "");
+
+    const dev = callDevices();
+    assert.equal(dev.status, 200);
+    assert.equal(dev.body.lanCertAction, "restart-listener");
+    assert.equal(dev.body.lanCertCaMismatch, true);
+    assert.match(dev.body.lanCertNextStep ?? "", /pair again/i);
+
+    const ps = await callPairStart();
+    assert.equal(ps.status, 503);
+    assert.equal(ps.body.lanCertAction, "restart-listener");
+    assert.equal(ps.body.lanCertCaMismatch, true);
+    assert.match(ps.body.lanCertNextStep ?? "", /pair again/i);
+  });
+
+  test("disk CA unreadable while old CA is served: fails closed without advising restart", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    setupHealthyListening();
+    const caPath = join(home, "tls", "ca.crt");
+    const { chmodSync } = await import("node:fs");
+    chmodSync(caPath, 0o000);
+    try {
+      const state = auth.checkServedCa();
+      assert.equal(state.status, "unknown");
+      assert.equal(state.diskUnreadable, true);
+      assert.equal(auth.isServedCaCurrent(), false);
+      assert.equal(callCaCrt("GET").status, 503);
+
+      const dev = callDevices();
+      assert.equal(dev.status, 200);
+      assert.equal(dev.body.lanCertAction, "unverified");
+      assert.equal(dev.body.lanCertCaMismatch, undefined);
+      assert.doesNotMatch(dev.body.lanCertNextStep ?? "", /restart VibeSquad/i);
+
+      const ps = await callPairStart();
+      assert.equal(ps.status, 503);
+      assert.equal(ps.body.lanCertAction, "unverified");
+      assert.equal(ps.body.lanCertCaMismatch, undefined);
+      assert.doesNotMatch(ps.body.lanCertNextStep ?? "", /restart VibeSquad/i);
+    } finally {
+      chmodSync(caPath, 0o600);
+    }
+  });
+
   test("served CA missing or corrupt: fails closed with unknown, 503, empty fp, no direct links", async () => {
     for (const [label, caPem, resetCache] of [
       ["explicit null", null, false],

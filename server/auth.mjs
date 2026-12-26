@@ -1637,7 +1637,12 @@ export function checkServedCa() {
   try {
     diskPem = caCrtPem();
   } catch (err) {
-    return { status: "unknown", reason: err?.message || "Could not read phone security certificate.", fp: null };
+    return {
+      status: "unknown",
+      diskUnreadable: true,
+      reason: err?.message || "Could not read phone security certificate.",
+      fp: null,
+    };
   }
   if (!diskPem) {
     return { status: "mismatch", reason: CA_MISMATCH_REASON, fp: null };
@@ -1647,7 +1652,11 @@ export function checkServedCa() {
     diskFp = fingerprintFromPem(diskPem);
     if (!diskFp.full) throw new Error("empty disk CA");
   } catch {
-    return { status: "unknown", reason: "Could not verify the phone security certificate on disk.", fp: null };
+    return {
+      status: "mismatch",
+      reason: "The phone security certificate on disk is damaged. Restart VibeSquad to replace it. Phones already paired will need to pair again after the restart.",
+      fp: null,
+    };
   }
   if (servedFp.full !== diskFp.full) {
     return { status: "mismatch", reason: CA_MISMATCH_REASON, fp: null };
@@ -1794,6 +1803,7 @@ function resolveLanCertAction({
   lanNotListening = false,
   meshnetNotListening = false,
   caMismatch = false,
+  caDiskUnreadable = false,
   lanOff = false,
   starting = false,
   lanIp = "",
@@ -1810,6 +1820,9 @@ function resolveLanCertAction({
   }
   if (mode === "ca-key-problem") return "ca-key-problem";
   if (mode === "listener-down-files-ok") return "restart-listener";
+  // When disk ca.crt is only unreadable while a listener is already serving, do not advise restarting (a restart
+  // would fail startup TLS setup and lose the working listener).
+  if (caDiskUnreadable && !tlsRefused) return "unverified";
   if (caMismatch && !tlsRefused) return "restart-listener";
   if (meshnetUncovered && !tlsRefused) {
     if (mode === "meshnet") return "meshnet-ip-changed";
@@ -3261,6 +3274,7 @@ export async function handlePairStart(req, res, readBody) {
     caState = checkServedCa();
   }
   const caChanged = !tlsRefused && !lanOff && !lanStarting && Boolean(caState && caState.status === "mismatch");
+  const caDiskUnreadable = !tlsRefused && !lanOff && !lanStarting && Boolean(caState?.diskUnreadable);
   const caMismatch = !tlsRefused && !lanOff && !lanStarting && Boolean(caState && (caState.status === "mismatch" || caState.status === "unknown"));
   const lanCert = tlsRefused
     ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
@@ -3288,7 +3302,7 @@ export async function handlePairStart(req, res, readBody) {
     const why = (lanOff ? LAN_DISABLED_REASON : null) || (lanStarting ? STARTING_REASON : null) || (caMismatch ? caState.reason : null) || (meshnetUncovered ? meshnetCert.reason : null) || effectiveLanReason || "No home network or Meshnet address was detected (check Wi-Fi/Ethernet or NordVPN Meshnet).";
     const ownerAction =
       scope.role === "owner"
-        ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, lanOff, starting: lanStarting, lanIp, tlsRefused })
+        ? resolveLanCertAction({ covered: false, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, caDiskUnreadable, lanOff, starting: lanStarting, lanIp, tlsRefused })
         : null;
     const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasMeshnet: false, hasLan: false, hasRelay: false, tlsRefused, caMismatch: caChanged }) : null;
     return sendJson(res, 503, {
@@ -3331,7 +3345,7 @@ export async function handlePairStart(req, res, readBody) {
   const caHttpUrl = directMeshnetIp ? `http://${directMeshnetIp}:${port}/ca.crt` : null;
   const ownerAction =
     scope.role === "owner" && (lanOff || lanStarting || caMismatch || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && !directMeshnetIp))
-      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, lanOff, starting: lanStarting, lanIp, tlsRefused })
+      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, caDiskUnreadable, lanOff, starting: lanStarting, lanIp, tlsRefused })
       : null;
   const ownerStep = ownerAction
     ? buildLanCertNextStep({ action: ownerAction, hasMeshnet: Boolean(directMeshnetIp), hasLan: Boolean(lanUsableIp), hasRelay: Boolean(relayOffer), tlsRefused, caMismatch: caChanged })
@@ -3650,6 +3664,7 @@ export function handleDevices(req, res) {
   const meshnetListening = !meshnetIp || isIpListening(meshnetIp);
   const caState = checkServedCa();
   const caChanged = !tlsRefused && !lanOff && !lanStarting && caState.status === "mismatch";
+  const caDiskUnreadable = !tlsRefused && !lanOff && !lanStarting && Boolean(caState?.diskUnreadable);
   const caMismatch = !tlsRefused && !lanOff && !lanStarting && (caState.status === "mismatch" || caState.status === "unknown");
   const lanCert = tlsRefused
     ? { covered: false, reason: TLS_UNAVAILABLE_REASON, oldIp: null }
@@ -3675,7 +3690,7 @@ export function handleDevices(req, res) {
   const effectiveLanReason = caMismatch ? caState.reason : lanStarting ? STARTING_REASON : lanNotListening ? NOT_LISTENING_REASON : lanCert.reason;
   const ownerAction =
     lanOff || lanStarting || caMismatch || meshnetUncovered || lanNotListening || meshnetNotListening || (!lanCert.covered && !directMeshnetIp)
-      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, lanOff, starting: lanStarting, lanIp, tlsRefused })
+      ? resolveLanCertAction({ covered: lanCert.covered, meshnetIp: directMeshnetIp, meshnetUncovered, lanNotListening, meshnetNotListening, caMismatch, caDiskUnreadable, lanOff, starting: lanStarting, lanIp, tlsRefused })
       : null;
   const ownerStep = ownerAction ? buildLanCertNextStep({ action: ownerAction, hasMeshnet: Boolean(directMeshnetIp), hasLan: Boolean(lanUsableIp), hasRelay: false, tlsRefused, caMismatch: caChanged }) : null;
   sendJson(res, 200, {
