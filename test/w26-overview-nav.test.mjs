@@ -619,3 +619,37 @@ test("idea-3545 (4): FeatureTimelineView interactive links and buttons are >= 44
     });
   }
 });
+
+test("skin off: Try launched from Project overview exits overview, stays open on re-click, and Escape returns to Build flow", { skip, timeout: 60_000 }, async t => {
+  const agents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+  ];
+  await withApp(t, { skin: "off", agents, url: "/?team=vibesquad&focus=1" }, async page => {
+    await page.locator("#station-tab-try").waitFor();
+    await page.locator(".shell-v2-cockpit-menu > summary").click();
+    await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+
+    // Clicking Try from overview exits overview and opens the plain Try monitor.
+    await page.locator("#station-tab-try").click();
+    const monitor = page.getByTestId("shell-v2-try-monitor");
+    await monitor.waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "overview exited when Try opened");
+    assert.equal(await page.locator("#station-tab-try").getAttribute("aria-pressed"), "true");
+
+    // Clicking Try again while open keeps the monitor open instead of collapsing to Build flow.
+    await page.locator("#station-tab-try").click();
+    assert.equal(await monitor.isVisible(), true, "re-clicking Try keeps plain monitor open");
+
+    // Escape closes the plain monitor back to Build flow with focus on #station-tab-try.
+    await page.keyboard.press("Escape");
+    await monitor.waitFor({ state: "detached" });
+    await page.getByRole("heading", { name: "Build flow" }).waitFor({ state: "visible" });
+    assert.equal(await page.locator("#station-tab-try").evaluate(node => document.activeElement === node), true);
+
+    // Clicking Try directly from Build flow does not open the panel when skin is off.
+    await page.locator("#station-tab-try").click();
+    assert.equal(await monitor.count(), 0, "Try from Build flow stays on Build flow with skin off");
+    assert.equal(await page.getByRole("heading", { name: "Build flow" }).isVisible(), true);
+  });
+});
