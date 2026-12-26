@@ -2034,7 +2034,8 @@ test('usage export keeps the W1 baseline, exclusive cutoff and cached windows se
   check(await getUsageExport({ ...opts, since: '2026-11-30' }), start - 86400_000, now + 1, 4);
   const through = await getUsageExport({ ...opts, until: '2026-12-01' });
   check(through, start, end, 2);
-  checkScope(through, 'all Squads · through 2026-12-01 (UTC, inclusive)', '2026-11-25 through 2026-12-01');
+  const throughMd = checkScope(through, 'all Squads · through 2026-12-01 (UTC, inclusive)', '2026-11-25 through 2026-12-01');
+  assert.match(throughMd, /Totals count usage by activity date[^\n]*\n\nFor until dates before the scorecard baseline/);
   const from = await getUsageExport({ ...opts, since: '2026-12-02' });
   check(from, end, now + 1, 1);
   checkScope(from, 'all Squads · since 2026-12-02 (UTC, inclusive)', '2026-11-26 through 2026-12-02');
@@ -2046,7 +2047,7 @@ test('usage export keeps the W1 baseline, exclusive cutoff and cached windows se
   assert.match(md, /## Workflow #1 scorecard \(all Squads\)/);
   assert.match(md, /Parallel speedup uses all history/);
   assert.match(md, /Totals count usage by activity date/);
-  assert.match(md, /2026-12-01.*explicit since/);
+  assert.doesNotMatch(md, /2026-12-01.*explicit since/, 'idea-2646: omit historical hint in markdown when since is provided');
   assert.match(scoped.note, /Totals and Savings cover Squad other · 2026-11-30 \(UTC\)/);
   assert.match(scoped.note, /2026-12-01.*explicit since/);
   assert.match(scoped.note, /paidWeek and actualCostByPool cover all Squads even with a Squad filter/);

@@ -6804,7 +6804,10 @@ export function usageToMarkdown(u) {
     const refs = u.gitSource.filter((g) => g?.sha).map((g) => `${g.repo ? `${g.repo}: ` : ""}${g.ref ?? "HEAD"}@${String(g.sha).slice(0, 12)}${g.locIncomplete ? " (LOC incomplete)" : ""}`);
     if (refs.length) lines.push(`- git refs: ${refs.join("; ")}`);
   }
-  if (u[EXPORT_SCOPE]) lines.push("", TOTALS_NOTE, HISTORICAL_EXPORT_NOTE);
+  if (u[EXPORT_SCOPE]) {
+    lines.push("", TOTALS_NOTE);
+    if (!since) lines.push("", HISTORICAL_EXPORT_NOTE);
+  }
   if (u.ledgerCoverage?.hasGap) {
     lines.push("", "## Coverage gaps");
     lines.push(`- ${u.ledgerCoverage.note}`);
