@@ -407,8 +407,8 @@ export function handleStorybookRoute(req, res, deps = {}) {
   return true;
 }
 
-// ── V6 owner marks: GET/POST /api/storybook/:p/marks, POST .../commit, .../apply-preview, .../apply ──
-const MARKS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/marks(\/(?:commit|apply-preview|apply))?\/?$/;
+// ── V6 owner marks: GET/POST /api/storybook/:p/marks, POST .../commit, .../apply-preview, .../apply, .../dismiss-stale ──
+const MARKS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/marks(\/(?:commit|apply-preview|apply|dismiss-stale))?\/?$/;
 const AUTHOR_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/author\/?$/;
 const MARKS_BODY_MAX = 2 * 1024 * 1024;
 const AUTHOR_BODY_MAX = 64 * 1024;
@@ -494,12 +494,18 @@ export function handleStorybookMarksRoute(req, res, deps = {}) {
       const body = await readJsonBody(req, 16384);
       return api.apply(body?.digest);
     }
+    if (sub === "/dismiss-stale") {
+      const body = await readJsonBody(req, 16384);
+      return api.dismissStale(body);
+    }
     const body = await readJsonBody(req);
     return api.set(body?.marks);
   })().then((out) => send(200, out), (e) => {
     const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
     if (status >= 500) console.warn(`[storybook] marks ${m[1]}: ${e?.message ?? e}`);
-    send(status, { error: scrubPaths(e?.message ?? e, repoPath) });
+    const payload = { error: scrubPaths(e?.message ?? e, repoPath) };
+    if (typeof e?.details === "string" && e.details) payload.details = scrubPaths(e.details, repoPath);
+    send(status, payload);
   });
   return true;
 }
@@ -627,6 +633,7 @@ export function handleStorybookVaultRoute(req, res, deps = {}) {
     const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
     if (status >= 500) console.warn(`[storybook] vault ${m[1]}: ${e?.message ?? e}`);
     const payload = { error: scrubPaths(e?.message ?? e, repoPath) };
+    if (typeof e?.details === "string" && e.details) payload.details = scrubPaths(e.details, repoPath);
     if (typeof e?.code === "string" && e.code) payload.code = e.code;
     if (Array.isArray(e?.changedIds)) payload.changedIds = e.changedIds;
     if (Array.isArray(e?.changedItems)) {

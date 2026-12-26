@@ -6,7 +6,36 @@ export type MarkAction = "ok" | "redo" | "edit" | "clear";
 export type MarkTarget = { file: string; data_path: string; where_seen: string; line: string; seen: string };
 export type Mark = { target: MarkTarget; action: MarkAction; note?: string; text?: string; contract?: string };
 export type ServerMark = { key: string; file: string; line: string; data_path: string; where_seen: string; status: string; note: string; contracts: Record<string, string>; rewrite: string; text: string; hashOk: boolean };
-export type MarksState = { exists: boolean; branch: string | null; pending: number; marks: ServerMark[]; head?: string | null; autoCommitError?: string; hasApplyTool?: boolean; applyableCount?: number };
+export type StaleMark = {
+  key: string;
+  id: string;
+  file: string;
+  line: string;
+  data_path: string;
+  where_seen: string;
+  status: string;
+  note: string;
+  contracts: Record<string, string>;
+  rewrite: string;
+  oldText: string | null;
+  newText: string | null;
+  reason: "text-changed" | "row-missing" | "ambiguous" | "edit-needs-look";
+  sourceBranch?: string;
+};
+export type MarksState = {
+  exists: boolean;
+  branch: string | null;
+  pending: number;
+  marks: ServerMark[];
+  head?: string | null;
+  autoCommitError?: string;
+  hasApplyTool?: boolean;
+  applyableCount?: number;
+  staleMarks?: StaleMark[];
+  behindMain?: number;
+  compareKind?: "main" | "main-plus-carry" | "open-review" | "open-review-behind";
+  sourceReviewBranch?: string | null;
+};
 export type ApplyPreviewChange = { file: string; line: string; dataPath: string; id: string; speaker: string; before: string; after: string };
 export type ApplyPreviewSkipped = ApplyPreviewChange & { reason: string };
 export type ApplyPreview = {

@@ -103,7 +103,7 @@ export type VaultStaleMark = {
   rewrite: string;
   oldText: string | null;
   newText: string | null;
-  reason: "text-changed" | "row-missing" | "ambiguous";
+  reason: "text-changed" | "row-missing" | "ambiguous" | "edit-needs-look";
   sourceBranch?: string;
 };
 
@@ -495,8 +495,10 @@ export function StorybookVault({
   const [status, setStatus] = useState<VaultStatus | null>(initialStatus);
   const [loading, setLoading] = useState(!initialStatus);
   const [busy, setBusy] = useState<"refresh" | "apply" | "undo" | null>(null);
-  const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string; branch?: string | null } | null>(null);
+  const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string; details?: string | null; branch?: string | null } | null>(null);
   const [showErrorDetails, setShowErrorDetails] = useState(false);
+  const [showMsgDetails, setShowMsgDetails] = useState(false);
+  const [dismissingKey, setDismissingKey] = useState<string | null>(null);
   const [localUi, setLocalUi] = useState<VaultUiState>(() => createDefaultVaultUiState());
   const rootRef = useRef<HTMLDivElement>(null);
   const restoredScrollRef = useRef(false);
@@ -702,7 +704,12 @@ export function StorybookVault({
         return;
       }
       if (r.status >= 400) {
-        setMessage({ kind: "err", text: String(r.body?.error ?? "Could not apply changes.") });
+        setShowMsgDetails(false);
+        setMessage({
+          kind: "err",
+          text: String(r.body?.error ?? "Could not apply changes."),
+          details: typeof r.body?.details === "string" && r.body.details ? r.body.details : null,
+        });
         return;
       }
       updateUi((prev) => ({
@@ -760,6 +767,35 @@ export function StorybookVault({
       setMessage({ kind: "err", text: errorMessage(e, "Could not undo the last apply.") });
     } finally {
       setBusy(null);
+    }
+  };
+
+  const dismissStaleMark = async (m: VaultStaleMark) => {
+    const sb = m.sourceBranch ?? status?.sourceReviewBranch ?? "";
+    if (!sb || dismissingKey) return;
+    const rowKey = `${sb}:${m.key}`;
+    setDismissingKey(rowKey);
+    try {
+      const r = await fetchJson(
+        `/api/storybook/${encodeURIComponent(projectId)}/marks/dismiss-stale`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sourceBranch: sb, key: m.key }),
+        },
+        VAULT_WRITE_TIMEOUT_MS,
+      );
+      if (r.status >= 400) {
+        setShowMsgDetails(false);
+        setMessage({ kind: "err", text: String(r.body?.error ?? "Could not dismiss that mark.") });
+        return;
+      }
+      await load(false, { keepMessage: true });
+    } catch (e) {
+      setShowMsgDetails(false);
+      setMessage({ kind: "err", text: errorMessage(e, "Could not dismiss that mark.") });
+    } finally {
+      setDismissingKey(null);
     }
   };
 
@@ -872,7 +908,25 @@ export function StorybookVault({
             data-testid="sb-vault-message"
             title={message.branch ? `Review branch: ${message.branch}` : undefined}
           >
-            <span className="sb-vault-banner-text">{message.text}</span>
+            <div className="sb-vault-banner-text">
+              <div>{message.text}</div>
+              {showMsgDetails && message.details && (
+                <div className="sb-vault-error-detail" data-testid="sb-vault-message-detail-text">
+                  {message.details}
+                </div>
+              )}
+            </div>
+            {message.kind === "err" && message.details && (
+              <button
+                type="button"
+                className="sb-vault-link-btn"
+                data-testid="sb-vault-message-details"
+                aria-expanded={showMsgDetails}
+                onClick={() => setShowMsgDetails((v) => !v)}
+              >
+                {showMsgDetails ? "Hide details" : "Details"}
+              </button>
+            )}
             {message.kind === "ok" && showUndo && (
               <button
                 type="button"
@@ -1188,15 +1242,35 @@ export function StorybookVault({
                   ? "line changed in the latest game"
                   : m.reason === "ambiguous"
                     ? "matches more than one line now"
-                    : "line no longer in the latest game";
-                const statusLabel = m.status === "OWNER-OK" ? "OK" : m.status === "NEEDS-REWRITE" ? "Redo" : m.status;
+                    : m.reason === "edit-needs-look"
+                      ? "also changed in the latest game"
+                      : "line no longer in the latest game";
+                const statusLabel = m.status === "OWNER-OK"
+                  ? "OK"
+                  : m.status === "NEEDS-REWRITE"
+                    ? "Redo"
+                    : m.status === "APPLIED"
+                      ? "Edit"
+                      : m.status;
                 const contractNotes = Object.entries(m.contracts ?? {}).map(([k, v]) => `${k}: ${v}`).join("; ");
+                const rowKey = `${m.sourceBranch ?? "old"}:${m.key}`;
                 return (
-                  <li key={`${m.sourceBranch ?? "old"}:${m.key}`} className="sb-vault-row" data-testid="sb-vault-stale-mark-row">
+                  <li key={rowKey} className="sb-vault-row" data-testid="sb-vault-stale-mark-row">
                     <div className="sb-vault-row-label">
                       <span>{m.id || m.file}</span>
                       <span className="sb-vault-row-tag">{statusLabel}</span>
                       <span className="sb-vault-row-tag sb-vault-row-tag-warn">{reasonLabel}</span>
+                      {m.sourceBranch && (
+                        <button
+                          type="button"
+                          className="sb-vault-link-btn"
+                          data-testid="sb-vault-stale-mark-dismiss"
+                          disabled={dismissingKey === rowKey}
+                          onClick={() => void dismissStaleMark(m)}
+                        >
+                          {dismissingKey === rowKey ? "Dismissing…" : "Dismiss"}
+                        </button>
+                      )}
                     </div>
                     {m.oldText && m.newText ? (
                       <VaultTextDiff oldText={m.oldText} newText={m.newText} />

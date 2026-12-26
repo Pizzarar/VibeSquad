@@ -37,11 +37,13 @@ export type MarksApi = {
   applyBusy: boolean;
   applyPreview: ApplyPreview | null;
   applyError: string | null;
+  applyErrorDetails?: string | null;
   lastApply: ApplyResult | null;
   previewApply: () => Promise<ApplyPreview | null>;
   confirmApply: (digest: string) => Promise<ApplyResult | null>;
   clearApplyPreview: () => void;
   dismissApplyResult: () => void;
+  dismissStale?: (sourceBranch: string, key: string) => Promise<boolean>;
   author?: (payload: AuthorPayload, slot?: string, meta?: AuthorDisplayMeta) => Promise<(AuthorResult & { refreshFailed?: boolean }) | null>;
   undoAuthor?: () => Promise<(AuthorResult & { refreshFailed?: boolean }) | null>;
   authorBusy?: boolean;
@@ -80,6 +82,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   const applyBusyRef = useRef(false);
   const [applyPreview, setApplyPreview] = useState<ApplyPreview | null>(null);
   const [applyError, setApplyError] = useState<string | null>(null);
+  const [applyErrorDetails, setApplyErrorDetails] = useState<string | null>(null);
   const [lastApply, setLastApply] = useState<ApplyResult | null>(null);
   const [authorBusy, setAuthorBusy] = useState(false);
   const authorBusyRef = useRef(false);
@@ -134,7 +137,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
   useEffect(() => {
     // project switch: nothing of the previous project's session may show while this one loads
     setState(EMPTY); setError(null); setLastCommit(null); setBusy(false); setStarting(false); setSiblingOks(new Set());
-    setApplyBusy(false); applyBusyRef.current = false; setApplyPreview(null); setApplyError(null); setLastApply(null);
+    setApplyBusy(false); applyBusyRef.current = false; setApplyPreview(null); setApplyError(null); setApplyErrorDetails(null); setLastApply(null);
     setAuthorBusy(false); authorBusyRef.current = false; setAuthorUndoing(false); setAuthorStale(false); setAuthorRefreshError(null); setAuthorUndoBlockedReason(null);
     setAuthorError(null); setAuthorSlot(null); setLastAuthor(null); setLastAuthorMeta(null); setAuthorSwitchedNotice(false);
     void reload(url);
@@ -155,6 +158,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
         ...s, exists: true, branch: b.branch, pending: b.pending, marks: b.marks, autoCommitError: undefined,
         ...(typeof b.hasApplyTool === "boolean" ? { hasApplyTool: b.hasApplyTool } : {}),
         ...(typeof b.applyableCount === "number" ? { applyableCount: b.applyableCount } : {}),
+        staleMarks: Array.isArray(b.staleMarks) ? b.staleMarks : [],
       }));
       setSiblingOks((prev) => nextSiblingOks(prev, marks, b.results));
       const bad = (b.results as { ok: boolean; error?: string }[]).filter((x) => !x.ok);
@@ -186,12 +190,16 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     if (applyBusyRef.current) return null;
     const forUrl = url;
     applyBusyRef.current = true;
-    setApplyBusy(true); setApplyError(null);
+    setApplyBusy(true); setApplyError(null); setApplyErrorDetails(null);
     try {
       const r = await fetch(`${forUrl}/apply-preview`, { method: "POST" });
       const b = await r.json().catch(() => null);
       if (cur.current !== forUrl) return null;
-      if (!r.ok) { setApplyError(b?.error ?? `preview failed (${r.status})`); return null; }
+      if (!r.ok) {
+        setApplyError(b?.error ?? `preview failed (${r.status})`);
+        setApplyErrorDetails(typeof b?.details === "string" && b.details ? b.details : null);
+        return null;
+      }
       setApplyPreview(b as ApplyPreview);
       return b as ApplyPreview;
     } catch (e) {
@@ -208,12 +216,17 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     if (applyBusyRef.current) return null;
     const forUrl = url;
     applyBusyRef.current = true;
-    setApplyBusy(true); setApplyError(null);
+    setApplyBusy(true); setApplyError(null); setApplyErrorDetails(null);
     try {
       const r = await fetch(`${forUrl}/apply`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ digest }) });
       const b = await r.json().catch(() => null);
       if (cur.current !== forUrl) return null;
-      if (!r.ok) { setApplyError(b?.error ?? `apply failed (${r.status})`); await reload(forUrl); return null; }
+      if (!r.ok) {
+        setApplyError(b?.error ?? `apply failed (${r.status})`);
+        setApplyErrorDetails(typeof b?.details === "string" && b.details ? b.details : null);
+        await reload(forUrl);
+        return null;
+      }
       const res = b as ApplyResult;
       setLastApply(res);
       setApplyPreview(null);
@@ -229,8 +242,26 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
       }
     }
   }, [url, reload]);
-  const clearApplyPreview = useCallback(() => { setApplyPreview(null); setApplyError(null); }, []);
+  const clearApplyPreview = useCallback(() => { setApplyPreview(null); setApplyError(null); setApplyErrorDetails(null); }, []);
   const dismissApplyResult = useCallback(() => setLastApply(null), []);
+  const dismissStale = useCallback(async (sourceBranch: string, key: string) => {
+    const forUrl = url;
+    try {
+      const r = await fetch(`${forUrl}/dismiss-stale`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sourceBranch, key }),
+      });
+      const b = await r.json().catch(() => null);
+      if (cur.current !== forUrl) return false;
+      if (!r.ok) { setError(b?.error ?? `dismiss failed (${r.status})`); return false; }
+      setState((s) => ({ ...s, staleMarks: Array.isArray(b?.staleMarks) ? b.staleMarks : [] }));
+      return true;
+    } catch (e) {
+      if (cur.current === forUrl) setError(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  }, [url]);
   const clearAuthorStale = useCallback(() => {
     setAuthorStale(false);
     setAuthorRefreshError(null);
@@ -324,7 +355,7 @@ export function useMarks(projectId: string, idx: EntityIndex, opts?: UseMarksOpt
     setBusy(true);
     try { await reload(url); } finally { if (cur.current === url) setBusy(false); }
   }, [url, reload]);
-  return { scope: projectId, state, busy, starting, error, dismissError, retrySession, lines, byKey, stateOf, mark, commit, lastCommit, applyBusy, applyPreview, applyError, lastApply, previewApply, confirmApply, clearApplyPreview, dismissApplyResult, author, undoAuthor, authorBusy, authorUndoing, authorStale, authorRefreshError, authorUndoBlockedReason: effectiveAuthorUndoBlockedReason, clearAuthorStale, authorError, authorSlot, lastAuthor, lastAuthorMeta, authorSwitchedNotice, refreshSnapshot, authorRefreshBusy: Boolean(opts?.refreshBusy), dismissAuthorStatus, entityIndex: idx };
+  return { scope: projectId, state, busy, starting, error, dismissError, retrySession, lines, byKey, stateOf, mark, commit, lastCommit, applyBusy, applyPreview, applyError, applyErrorDetails, lastApply, previewApply, confirmApply, clearApplyPreview, dismissApplyResult, dismissStale, author, undoAuthor, authorBusy, authorUndoing, authorStale, authorRefreshError, authorUndoBlockedReason: effectiveAuthorUndoBlockedReason, clearAuthorStale, authorError, authorSlot, lastAuthor, lastAuthorMeta, authorSwitchedNotice, refreshSnapshot, authorRefreshBusy: Boolean(opts?.refreshBusy), dismissAuthorStatus, entityIndex: idx };
 }
 
 
@@ -611,23 +642,38 @@ export function AuthorAddLineForm({ defaultSpeaker = "", lockSpeaker = false, bu
 export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = false }: { m: MarksApi; onMarkSeen?: () => void; seenBusy?: boolean; canMarkSeen?: boolean; focusFolded?: boolean }) {
   const [applyOpen, setApplyOpen] = useState(false);
   const [addLineOpen, setAddLineOpen] = useState(false);
+  const [showApplyErrDetails, setShowApplyErrDetails] = useState(false);
+  const [dismissingStaleKey, setDismissingStaleKey] = useState<string | null>(null);
   const applyOpenBtnRef = useRef<HTMLButtonElement | null>(null);
   const applyModalRef = useRef<HTMLDivElement | null>(null);
   const applyCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const wasApplyOpenRef = useRef(false);
   const n = m.state.marks.length;
+  const staleMarks = m.state.staleMarks ?? [];
   const saved = m.state.pending ? `${m.state.pending} not saved yet` : "all saved";
   const errBlocked = hasSessionError(m.error, m.state);
   const applyBtn = applyButtonState(m.state, m.busy || m.applyBusy, errBlocked);
 
   const openApply = () => {
+    setShowApplyErrDetails(false);
     setApplyOpen(true);
     void m.previewApply();
   };
   const closeApply = () => {
     if (m.applyBusy) return;
+    setShowApplyErrDetails(false);
     setApplyOpen(false);
     m.clearApplyPreview();
+  };
+  const handleDismissStale = async (sourceBranch: string, key: string) => {
+    if (!m.dismissStale || dismissingStaleKey) return;
+    const rk = `${sourceBranch}:${key}`;
+    setDismissingStaleKey(rk);
+    try {
+      await m.dismissStale(sourceBranch, key);
+    } finally {
+      setDismissingStaleKey(null);
+    }
   };
   const runApply = async () => {
     const digest = m.applyPreview?.digest;
@@ -678,6 +724,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
     m.lastApply ||
     m.error ||
     m.state.autoCommitError ||
+    staleMarks.length > 0 ||
     applyOpen ||
     addLineOpen,
   );
@@ -771,6 +818,67 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
             aria-label={m.error.session ? "Retry review session" : "Dismiss error"} onClick={m.dismissError}>{m.error.session ? "Retry" : "×"}</button>
         </span>
       )}
+      {staleMarks.length > 0 && (
+        <div className="sb-stale-marks" data-testid="sb-stale-marks" role="region" aria-label="Older marks needing a look">
+          <div className="sb-stale-marks-head">
+            <span>Older marks needing a look</span>
+            <span className="sb-stale-marks-count">{staleMarks.length}</span>
+          </div>
+          <ul className="sb-stale-marks-list">
+            {staleMarks.map((sm) => {
+              const reasonLabel = sm.reason === "text-changed"
+                ? "line changed in the latest game"
+                : sm.reason === "ambiguous"
+                  ? "matches more than one line now"
+                  : sm.reason === "edit-needs-look"
+                    ? "also changed in the latest game"
+                    : "line no longer in the latest game";
+              const statusLabel = sm.status === "OWNER-OK"
+                ? "OK"
+                : sm.status === "NEEDS-REWRITE"
+                  ? "Redo"
+                  : sm.status === "APPLIED"
+                    ? "Edit"
+                    : sm.status;
+              const contractNotes = Object.entries(sm.contracts ?? {}).map(([k, v]) => `${k}: ${v}`).join("; ");
+              const rk = `${sm.sourceBranch ?? "old"}:${sm.key}`;
+              return (
+                <li key={rk} className="sb-stale-mark-row" data-testid="sb-stale-mark-row">
+                  <div className="sb-stale-mark-top">
+                    <span className="sb-stale-mark-id">{sm.id || sm.file}</span>
+                    <span className="sb-stale-mark-tag">{statusLabel}</span>
+                    <span className="sb-stale-mark-tag sb-stale-mark-tag-warn">{reasonLabel}</span>
+                    {sm.sourceBranch && m.dismissStale && (
+                      <button
+                        type="button"
+                        className="sb-mbtn sb-stale-mark-dismiss"
+                        data-testid="sb-stale-mark-dismiss"
+                        disabled={dismissingStaleKey === rk}
+                        onClick={() => void handleDismissStale(sm.sourceBranch!, sm.key)}
+                      >
+                        {dismissingStaleKey === rk ? "Dismissing…" : "Dismiss"}
+                      </button>
+                    )}
+                  </div>
+                  {(sm.oldText || sm.newText) && (
+                    <div className="sb-stale-mark-diff">
+                      {sm.oldText && <span className="sb-stale-mark-old">{sm.oldText}</span>}
+                      {sm.newText && <span className="sb-stale-mark-new">{sm.newText}</span>}
+                    </div>
+                  )}
+                  {sm.rewrite && <div className="sb-stale-mark-meta">Saved rewrite: {sm.rewrite}</div>}
+                  {(sm.note || contractNotes) && (
+                    <div className="sb-stale-mark-meta">Note: {[sm.note, contractNotes].filter(Boolean).join(" · ")}</div>
+                  )}
+                  <div className="sb-stale-mark-meta" title={sm.sourceBranch ? `From ${sm.sourceBranch}` : undefined}>
+                    {sm.file}{sm.line ? `:${sm.line}` : ""}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
       {applyOpen && typeof document !== "undefined" && createPortal(
         <div className="sb-apply-backdrop" data-testid="sb-apply-backdrop" onClick={(ev) => { if (ev.target === ev.currentTarget) closeApply(); }}>
           <div ref={applyModalRef} tabIndex={-1} className="sb-apply-modal" data-testid="sb-apply-modal" role="dialog" aria-modal="true" aria-label="Save edits to your review copy">
@@ -785,7 +893,21 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
               {m.applyError && (
                 <div className="sb-apply-err" role="alert" data-testid="sb-apply-error">
                   <span>{m.applyError}</span>
+                  {m.applyErrorDetails && (
+                    <button
+                      type="button"
+                      className="sb-mbtn"
+                      data-testid="sb-apply-error-details"
+                      aria-expanded={showApplyErrDetails}
+                      onClick={() => setShowApplyErrDetails((v) => !v)}
+                    >
+                      {showApplyErrDetails ? "Hide details" : "Details"}
+                    </button>
+                  )}
                   <button type="button" className="sb-mbtn" data-testid="sb-apply-retry" disabled={m.applyBusy} onClick={() => void m.previewApply()}>Preview again</button>
+                  {showApplyErrDetails && m.applyErrorDetails && (
+                    <div className="sb-apply-error-detail" data-testid="sb-apply-error-detail-text">{m.applyErrorDetails}</div>
+                  )}
                 </div>
               )}
               {m.applyPreview && !m.applyPreview.hasTool && (

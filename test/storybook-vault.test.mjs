@@ -1470,7 +1470,10 @@ test("M1/L2: staged, untracked, and uncommitted-mark files survive failed Apply 
     const st = await getVaultStatus("harbor", o);
     await assert.rejects(
       () => applyVaultChanges("harbor", payloadFor(st, ["bram_1"]), o),
-      (err) => err.status >= 400 && /git commit failed|empty ident/i.test(err.message),
+      (err) => err.status >= 400
+        && /Could not save this change\. Nothing was recorded\./i.test(err.message)
+        && !/empty ident|Author identity unknown/i.test(err.message)
+        && /empty ident|Author identity unknown/i.test(String(err.details ?? "")),
     );
     assert.equal(git(wt, "rev-parse", "HEAD").trim(), headBefore, "HEAD unchanged after commit failure");
     assert.equal(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8"), origQl, "game data rolled back");
@@ -1596,4 +1599,99 @@ test("vault-fresh-base: finished old review branch produces no false three_way w
   assert.equal(app2.ok, true);
   const finalQl = JSON.parse(git(work, "show", `${app2.branch}:data/questlines.json`));
   assert.equal(finalQl.questlines.bram.steps[0].story, "Fresh vault edit.");
+});
+
+test("M1/M2/L5: vault keeps stale marks after Apply/Undo, skips squash-merged branch, and excludes unrelated staged files", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "m125-base");
+  const liveDir = path.join(tmp, "m125-live");
+  const home = path.join(tmp, "m125-home");
+  const wtRoot = path.join(tmp, "m125-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m125-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  // Old 11-27 branch was squash-merged into main, then main edited the same file later.
+  const bOld = "storybook/review-2026-11-27";
+  const oldWt = path.join(wtRoot, "old-11-27");
+  git(work, "worktree", "add", "-b", bOld, oldWt, "origin/main");
+  fs.writeFileSync(path.join(oldWt, "README.md"), "old edit\n");
+  git(oldWt, "add", "README.md");
+  git(oldWt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "old branch readme edit");
+  git(work, "merge", "--squash", bOld);
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "squash old branch");
+  fs.writeFileSync(path.join(work, "README.md"), "later main readme edit\n");
+  git(work, "add", "README.md");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "later main edit");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  // 12-20 branch has a stale mark on bram.wary (row text will change on main).
+  const bPrev = "storybook/review-2026-12-20";
+  const prevWt = path.join(wtRoot, "old-12-20");
+  git(work, "worktree", "add", "-b", bPrev, prevWt, "origin/main");
+  const prevCsv = fs.readFileSync(path.join(prevWt, "docs/review/text_review.csv"), "utf8");
+  fs.writeFileSync(
+    path.join(prevWt, "docs/review/text_review.csv"),
+    prevCsv.replace(",STORY-TODO,,,\n", ",NEEDS-REWRITE,old note,,\n"),
+  );
+  // Make sure the marked row is bram_1's sibling or wary row by marking the exact row via applyMarks.
+  const M = await import("../server/storybook/marks.mjs");
+  const { header, records } = M.splitRecords(prevCsv);
+  const waryRow = records.map((r) => M.toObj(header, r.cells)).find((r) => r.id === "traders.bram.lines.wary");
+  assert.ok(waryRow, "wary row found");
+  const marked = M.applyMarks(prevCsv, [{
+    target: { file: waryRow.file, data_path: waryRow.data_path, where_seen: waryRow.where_seen, line: waryRow.line, seen: M.csvUnsafe(waryRow.current_text) },
+    action: "redo",
+    note: "check tone",
+  }]);
+  fs.writeFileSync(path.join(prevWt, "docs/review/text_review.csv"), marked.text);
+  git(prevWt, "add", "docs/review/text_review.csv");
+  git(prevWt, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "12-20 mark");
+
+  // Advance main on bram.wary so the 12-20 mark becomes stale.
+  const mainCsv = fs.readFileSync(path.join(work, "docs/review/text_review.csv"), "utf8");
+  fs.writeFileSync(path.join(work, "docs/review/text_review.csv"), mainCsv.replace(M.csvUnsafe(waryRow.current_text), "Newer wary line."));
+  git(work, "add", "docs/review/text_review.csv");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main edits wary");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Twenty coils at dawn."),
+  });
+  seedVaultBaseline("harbor", baseDir, { home });
+  const o = { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: { transport: "local", path: liveDir, format: "export-v1" }, now: new Date("2026-12-26T12:00:00Z"), marksOpts: { managedPath: mp } };
+
+  const st0 = await getVaultStatus("harbor", o);
+  assert.equal(st0.staleMarks.length, 1);
+  assert.equal(st0.staleMarks[0].note, "check tone");
+  assert.equal(st0.gameRef, "origin/main", "squash-merged 11-27 skipped, comparing with origin/main");
+
+  const payload = (st) => ({
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st.ready[0].beforeHash, afterHash: st.ready[0].afterHash } },
+  });
+  const app1 = await applyVaultChanges("harbor", payload(st0), o);
+  assert.equal(app1.ok, true);
+
+  // M1: stale mark stays visible after Apply!
+  const st1 = await getVaultStatus("harbor", o);
+  assert.equal(st1.staleMarks.length, 1, "stale mark remains visible after Apply");
+  assert.equal(st1.staleMarks[0].note, "check tone");
+
+  // L5: Undo, stage an unrelated file on the review worktree, Apply again -> unrelated file stays out of commit!
+  await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp], now: o.now });
+  const st2 = await getVaultStatus("harbor", o);
+  assert.equal(st2.staleMarks.length, 1, "stale mark remains visible after Undo");
+  const todayWt = mp(work, app1.branch);
+  fs.writeFileSync(path.join(todayWt, "unrelated-staged.txt"), "keep out\n");
+  git(todayWt, "add", "unrelated-staged.txt");
+  const app2 = await applyVaultChanges("harbor", payload(st2), o);
+  const committed = git(todayWt, "diff-tree", "--no-commit-id", "--name-only", "-r", app2.committed).split("\n").filter(Boolean);
+  assert.equal(committed.includes("unrelated-staged.txt"), false, "unrelated staged file excluded from Apply commit");
+  assert.equal(git(todayWt, "show", ":unrelated-staged.txt").trim(), "keep out", "unrelated staged file stays staged");
 });
