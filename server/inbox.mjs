@@ -628,6 +628,9 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
   if (rawReqId && !/^[A-Za-z0-9._:-]{1,80}$/.test(rawReqId)) {
     throw new Error("requestId must be 1-80 chars of letters, digits, . _ : -");
   }
+  if (rawReqId && /^move:/i.test(rawReqId) && !scope?.allowReservedRequestId) {
+    throw Object.assign(new Error('requestId prefix "move:" is reserved for cross-Squad card moves'), { status: 400 });
+  }
   const requestId = rawReqId || `req-${randomBytes(6).toString("hex")}`;
 
   const typed = normalizeCardType(body);
