@@ -5,26 +5,28 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { parseSync } from "vite";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const CONFIG_PATH = path.join(ROOT, ".oxlintrc.json");
 const OXLINT_PKG = path.join(ROOT, "node_modules", "oxlint", "package.json");
 const OXLINT_BIN = path.join(ROOT, "node_modules", "oxlint", "bin", "oxlint");
 const DEPS_SYNC_URL = pathToFileURL(path.join(ROOT, "server", "deps-sync.mjs")).href;
-const COMMENT_RE = /\/\*([\s\S]*?)\*\/|(?<!:)\/\/([^\n]*)/g;
 const DISABLE_DIRECTIVE_RE = /^((?:eslint|oxlint)-disable(?:-next-line|-line)?)(?=$|\s|--|:)([\s\S]*)$/;
 const SOURCE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/i;
+// Exact rule tokens flagged conservatively alongside RULES_OF_HOOKS_RULE_RE.
+// Verified against oxlint@1.99.0: bare `rules-of-hooks` and any `<prefix>/rules-of-hooks`
+// are honoured; `react-hooks`, `react-hooks/*`, `react/*`, `*`, `all`, and
+// `prefix(rules-of-hooks)` (without spaces inside parens) are kept as extra guards.
 const RULES_OF_HOOKS_MATCHERS = new Set([
   "rules-of-hooks",
-  "react-hooks/rules-of-hooks",
-  "react/rules-of-hooks",
-  "react-hooks(rules-of-hooks)",
   "react-hooks",
   "react-hooks/*",
   "react/*",
   "*",
   "all",
 ]);
+const RULES_OF_HOOKS_RULE_RE = /^(?:.*\/)?rules-of-hooks$|^[^()\s]+\(\s*rules-of-hooks\s*\)$/;
 
 function getExpectedOxlintVersion() {
   const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
@@ -129,7 +131,11 @@ function matchDisallowedDirective(rawCommentBody) {
   if (!match) return null;
   const directive = match[1];
   const rest = (match[2] ?? "").replace(/^:\s*/, "").trim();
-  const rulesPart = rest.split(/(?:^|\s)-{2,}/)[0].trim();
+  // oxlint@1.99.0 treats `--` without leading whitespace (e.g. `rule--why`) and
+  // ` - ` (including a leading `- reason`) as description delimiters.
+  const rulesPart = /^\s*-\s/.test(rest)
+    ? ""
+    : rest.split(/-{2,}|\s+-\s+/)[0].trim();
   if (!rulesPart) {
     return `${directive} (blanket disable with no rule)`;
   }
@@ -141,11 +147,19 @@ function matchDisallowedDirective(rawCommentBody) {
     return `${directive} (blanket disable with no rule)`;
   }
   for (const rule of rules) {
-    if (RULES_OF_HOOKS_MATCHERS.has(rule)) {
+    if (RULES_OF_HOOKS_MATCHERS.has(rule) || RULES_OF_HOOKS_RULE_RE.test(rule)) {
       return `${directive} ${rule}`;
     }
   }
   return null;
+}
+
+function parseLangForFile(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".tsx") return "tsx";
+  if (ext === ".ts" || ext === ".mts" || ext === ".cts") return "ts";
+  if (ext === ".jsx") return "jsx";
+  return "js";
 }
 
 function findRulesOfHooksDisableComments(targets, baseDir = ROOT) {
@@ -153,16 +167,19 @@ function findRulesOfHooksDisableComments(targets, baseDir = ROOT) {
   for (const filePath of listSourceFiles(targets, baseDir)) {
     const text = readFileSync(filePath, "utf8");
     const rel = path.relative(baseDir, filePath).split(path.sep).join("/");
+    const { comments } = parseSync(filePath, text, { lang: parseLangForFile(filePath) });
     let line = 1;
     let cursor = 0;
-    COMMENT_RE.lastIndex = 0;
-    let match;
-    while ((match = COMMENT_RE.exec(text)) !== null) {
-      for (let i = cursor; i < match.index; i++) {
+    for (const comment of comments) {
+      if (comment.start < cursor) {
+        line = 1;
+        cursor = 0;
+      }
+      for (let i = cursor; i < comment.start; i++) {
         if (text.charCodeAt(i) === 10) line++;
       }
-      cursor = match.index;
-      const reason = matchDisallowedDirective(match[1] ?? match[2] ?? "");
+      cursor = comment.start;
+      const reason = matchDisallowedDirective(comment.value);
       if (reason) {
         hits.push(`${rel}:${line} ${reason}`);
       }
@@ -203,11 +220,13 @@ function formatDiagnostics(diagnostics, baseDir) {
 
 function runOxlint(targets, { baseDir = ROOT, noIgnore = false } = {}) {
   const bin = requireOxlintBin();
-  const args = [bin, "-c", CONFIG_PATH, "-f", "json", ...(noIgnore ? ["--no-ignore"] : []), ...targets];
+  const args = [bin, "-c", CONFIG_PATH, "-f", "json", ...(noIgnore ? ["--no-ignore"] : []), "--", ...targets];
   const res = spawnSync(process.execPath, args, {
     cwd: ROOT,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
+    shell: false,
+    windowsHide: true,
   });
   if (res.error) {
     assert.fail(buildInstallHint(`Failed to run oxlint: ${res.error.message}.`));
@@ -322,12 +341,26 @@ test("disable-comment guard flags rules-of-hooks and blanket disables with file 
       "// eslint-disable-next-line *", // line 27
       "// oxlint-disable-next-line all", // line 28
       "const [x] = useState(0); // eslint-disable-line react-hooks/rules-of-hooks", // line 29
+      "// eslint-disable-next-line foo/rules-of-hooks", // line 30
+      "// oxlint-disable-next-line @scope/pkg/rules-of-hooks", // line 31
+      "// eslint-disable-next-line a/b/c/rules-of-hooks", // line 32
+      "// eslint-disable-next-line /rules-of-hooks", // line 33
+      "// oxlint-disable-next-line REACT-HOOKS/rules-of-hooks", // line 34
+      "// eslint-disable-next-line no-unused-vars,foo/rules-of-hooks", // line 35
+      "// eslint-disable-next-line foo(rules-of-hooks)", // line 36
+      "// oxlint-disable-next-line react(rules-of-hooks)", // line 37
+      "// eslint-disable-next-line react-hooks( rules-of-hooks )", // line 38
+      "// eslint-disable-next-line react-hooks/rules-of-hooks--why", // line 39
+      "// eslint-disable-next-line rules-of-hooks--why", // line 40
+      "// eslint-disable-next-line - reason", // line 41
+      "// eslint-disable-next-line react-hooks/rules-of-hooks - reason", // line 42
     ];
     writeFileSync(badFile, badLines.join("\n") + "\n");
     const hits = findRulesOfHooksDisableComments([badFile], dir);
     const expectedLineNumbers = [
       2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
       15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+      30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
     ];
     assert.deepEqual(
       hits.map((h) => h.split(" ")[0]),
@@ -343,21 +376,214 @@ test("disable-comment guard flags rules-of-hooks and blanket disables with file 
         "// eslint-disable-next-line no-control-regex",
         "// eslint-disable-next-line @typescript-eslint/no-explicit-any",
         "// eslint-disable-next-line react-hooks/exhaustive-deps -- mentions rules-of-hooks",
+        "// eslint-disable-next-line no-unused-vars -- foo/rules-of-hooks",
+        "// eslint-disable-next-line no-unused-vars -- react-hooks(rules-of-hooks)",
+        "// eslint-disable-next-line no-unused-vars - rules-of-hooks",
+        "// eslint-disable-next-line my-rules-of-hooks",
+        "// eslint-disable-next-line rules-of-hooks-extra",
+        "// eslint-disable-next-line react-hooks/rules-of-hooks/extra",
         "/* eslint-disable no-control-regex */",
         "// oxlint-disable-next-line no-unused-vars",
         "// Note: never add eslint-disable-next-line here",
         'const url = "https://eslint-disable.example.com";',
+        'const msg1 = "// eslint-disable-next-line react-hooks/rules-of-hooks";',
+        'const msg2 = "/* eslint-disable */";',
+        "const msg3 = `// oxlint-disable-next-line rules-of-hooks`;",
+        'const msg4 = "foo: // eslint-disable-next-line react-hooks/rules-of-hooks";',
         "export function Ok() {",
         "  useEffect(() => {",
         "    // eslint-disable-next-line react-hooks/exhaustive-deps",
         "  }, []); // eslint-disable-line react-hooks/exhaustive-deps",
-        "  return null;",
+        "  return <div>{url}{msg1}{msg2}{msg3}{msg4}</div>;",
         "}",
         "",
       ].join("\n"),
     );
     const allowedHits = findRulesOfHooksDisableComments([allowedFile], dir);
     assert.deepEqual(allowedHits, [], `Expected allowed comments to pass, got:\n${allowedHits.join("\n")}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("disable-comment guard catches real comments hidden by strings, templates, regexes, colons, and JSX", () => {
+  const dir = makeFixtureDir();
+  try {
+    const cases = [
+      {
+        name: "string-open-close.tsx",
+        expectedLine: 5,
+        source: [
+          'import { useState } from "react";',
+          "export function Bad({ show }: { show: boolean }) {",
+          '  const open = "/*";',
+          "  if (show) {",
+          "    // eslint-disable-next-line react-hooks/rules-of-hooks",
+          "    const [x] = useState(0);",
+          '    return <div>{open}{x}{"*/"}</div>;',
+          "  }",
+          "  return null;",
+          "}",
+          "",
+        ].join("\n"),
+      },
+      {
+        name: "template-open-close.tsx",
+        expectedLine: 5,
+        source: [
+          'import { useState } from "react";',
+          "export function Bad({ show }: { show: boolean }) {",
+          "  const open = `/*`;",
+          "  if (show) {",
+          "    // eslint-disable-next-line react-hooks/rules-of-hooks",
+          "    const [x] = useState(0);",
+          "    return <div>{open}{x}{`*/`}</div>;",
+          "  }",
+          "  return null;",
+          "}",
+          "",
+        ].join("\n"),
+      },
+      {
+        name: "regex-charclass.tsx",
+        expectedLine: 5,
+        source: [
+          'import { useState } from "react";',
+          "export function Bad({ show }: { show: boolean }) {",
+          "  const re = /[/*]/;",
+          "  if (show) {",
+          "    // eslint-disable-next-line react-hooks/rules-of-hooks",
+          "    const [x] = useState(0);",
+          '    return <div>{String(re)}{x}{"*/"}</div>;',
+          "  }",
+          "  return null;",
+          "}",
+          "",
+        ].join("\n"),
+      },
+      {
+        name: "ternary-regex.tsx",
+        expectedLine: 5,
+        source: [
+          'import { useState } from "react";',
+          "export function Bad({ show }: { show: boolean }) {",
+          "  const re = show ? /[/*]/ : /x/;",
+          "  if (show) {",
+          "    // eslint-disable-next-line react-hooks/rules-of-hooks",
+          "    const [x] = useState(0);",
+          '    return <div>{String(re)}{x}{"*/"}</div>;',
+          "  }",
+          "  return null;",
+          "}",
+          "",
+        ].join("\n"),
+      },
+      {
+        name: "ternary-colon.tsx",
+        expectedLine: 3,
+        source: [
+          'import { useState } from "react";',
+          "export function Bad({ show }: { show: boolean }) {",
+          "  const v = show ? 1 :// eslint-disable-next-line react-hooks/rules-of-hooks",
+          "    useState(0);",
+          "  return <div>{String(v)}</div>;",
+          "}",
+          "",
+        ].join("\n"),
+      },
+      {
+        name: "object-colon.tsx",
+        expectedLine: 4,
+        source: [
+          'import { useState } from "react";',
+          "export function Bad({ show }: { show: boolean }) {",
+          "  if (show) {",
+          "    const o = { a:// eslint-disable-next-line react-hooks/rules-of-hooks",
+          "      useState(0)[0],",
+          "    };",
+          "    return <div>{o.a}</div>;",
+          "  }",
+          "  return null;",
+          "}",
+          "",
+        ].join("\n"),
+      },
+      {
+        name: "case-colon.tsx",
+        expectedLine: 4,
+        source: [
+          'import { useState } from "react";',
+          "export function Bad({ show }: { show: boolean }) {",
+          "  switch (show) {",
+          "    case true:// eslint-disable-next-line react-hooks/rules-of-hooks",
+          "      return <div>{useState(0)[0]}</div>;",
+          "  }",
+          "  return null;",
+          "}",
+          "",
+        ].join("\n"),
+      },
+      {
+        name: "jsx-text.tsx",
+        expectedLine: 5,
+        source: [
+          'import { useState } from "react";',
+          "export function Bad({ show }: { show: boolean }) {",
+          "  if (show) {",
+          "    return <div>/*{",
+          "      // eslint-disable-next-line react-hooks/rules-of-hooks",
+          "      useState(0)[0]",
+          "    }*/</div>;",
+          "  }",
+          "  return null;",
+          "}",
+          "",
+        ].join("\n"),
+      },
+    ];
+
+    for (const c of cases) {
+      const file = path.join(dir, c.name);
+      writeFileSync(file, c.source);
+      const lint = runOxlint([file], { baseDir: dir, noIgnore: true });
+      assert.equal(
+        lint.status,
+        0,
+        `Expected oxlint to honour disable comment in ${c.name}, got:\n${lint.formatted.join("\n") || lint.stderr}`,
+      );
+      const hits = findRulesOfHooksDisableComments([file], dir);
+      assert.deepEqual(
+        hits.map((h) => h.split(" ")[0]),
+        [`${c.name}:${c.expectedLine}`],
+        `Expected guard to catch ${c.name}:${c.expectedLine}, got:\n${hits.join("\n")}`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runOxlint handles paths with spaces and shell metacharacters without a shell", () => {
+  const dir = makeFixtureDir();
+  try {
+    const spacedDir = path.join(dir, "dir with spaces (1) & more");
+    mkdirSync(spacedDir, { recursive: true });
+    const badFile = path.join(spacedDir, "bad file with spaces.tsx");
+    writeFileSync(
+      badFile,
+      [
+        'import { useState } from "react";',
+        "export function Bad({ show }: { show: boolean }) {",
+        "  if (show) return <div>{useState(0)[0]}</div>;",
+        "  return null;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const result = runOxlint([badFile], { baseDir: dir, noIgnore: true });
+    assert.notEqual(result.status, 0, "Expected non-zero exit for spaced path fixture");
+    assert.equal(result.formatted.length, 1, `Expected 1 diagnostic, got:\n${result.formatted.join("\n") || result.stderr}`);
+    assert.match(result.formatted[0], /^dir with spaces \(1\) & more\/bad file with spaces\.tsx:3:\d+ react-hooks\(rules-of-hooks\):/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
