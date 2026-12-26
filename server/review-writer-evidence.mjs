@@ -10,7 +10,7 @@ import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { resolveManagedWorktreePath, resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
 import { gitDirsFs, readHeadFs, resolveRefsFs } from "./git-refs-fs.mjs";
-import { COMMIT_SLACK_AFTER_MS, REVIEW_RANGE_LABEL_KEYS, isWriterRun, reviewFamilyOf, runActivityFromLog, worktreeNameOfCwd } from "./review-writer.mjs";
+import { COMMIT_SLACK_AFTER_MS, REVIEW_RANGE_LABEL_KEYS, isCommitCapableNonWriter, isWriterRun, reviewFamilyOf, runActivityFromLog, worktreeNameOfCwd } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
 export const MAX_BRANCH_COMMITS = 1000;
@@ -207,7 +207,7 @@ export async function loadRunWorktrees(repoCwd, agents) {
   const cwds = new Set();
   for (const raw of Array.isArray(agents) ? agents : []) {
     const a = raw?.agent ?? raw;
-    if (!isWriterRun(a)) continue;
+    if (!isWriterRun(a) && !isCommitCapableNonWriter(a)) continue;
     const cwd = typeof a.cwd === "string" ? a.cwd.trim() : "";
     if (cwd && path.isAbsolute(cwd) && worktreeNameOfCwd(cwd)) cwds.add(cwd);
   }

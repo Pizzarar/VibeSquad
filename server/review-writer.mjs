@@ -256,6 +256,8 @@ export function reviewBranchesOf(labels, cwd) {
   return out;
 }
 
+const NON_CODE_PROFILE_RE = /^(?:pre-check|check|audit|scout|ux[\s_-]*review)/i;
+
 /** True when an agent record is an implementer-side run for writer-family purposes (a worker that is not a reviewer). */
 export function isWriterRun(a) {
   if (!a || typeof a !== "object") return false;
@@ -266,8 +268,24 @@ export function isWriterRun(a) {
   if (isReviewerAgent(a)) return false;
   const profile = clean(labels.profile || a.profile);
   // Pre-checks / scouts / audits verify, they don't write the unit.
-  if (/^(?:pre-check|check|audit|scout|ux[\s_-]*review)/i.test(profile)) return false;
+  if (NON_CODE_PROFILE_RE.test(profile)) return false;
   return true;
+}
+
+/**
+ * idea-3269: worker runs excluded from isWriterRun solely by a non-code profile name (UX Review, audit, check, scout).
+ * They never enter normal writer candidates, and can explain a commit ONLY when their own worktree's HEAD reflog
+ * (`st.made`) explicitly contains that commit SHA (lifetime alone never explains a commit: Solid223 H3).
+ */
+export function isCommitCapableNonWriter(a) {
+  if (!a || typeof a !== "object") return false;
+  const labels = a.labels ?? {};
+  const role = clean(labels.role || a.role).toLowerCase();
+  if (role && role !== "worker") return false;
+  if (labels.digestFor) return false;
+  if (isReviewerAgent(a)) return false;
+  const profile = clean(labels.profile || a.profile);
+  return NON_CODE_PROFILE_RE.test(profile);
 }
 
 /**
@@ -1042,9 +1060,14 @@ export function writerRunsByEvidence(runs, evidence, unexplainedCommits) {
     return [start - COMMIT_SLACK_BEFORE_MS, end + COMMIT_SLACK_AFTER_MS];
   });
   // Times of a commit that fall inside run i's lifetime ([] = not this run's commit).
+  const madeByRun = evidence?.madeByRun instanceof Map ? evidence.madeByRun : null;
   const hits = (c, i) => {
     const w = windows[i];
     if (!w) return [];
+    // idea-3269 / Solid223 H3: a non-code-profile run explains a commit ONLY if its own worktree history (`st.made`)
+    // contains that commit SHA. Lifetime alone never explains a commit for it.
+    const made = madeByRun?.get(list[i]);
+    if (made && !made.has(clean(c.sha).toLowerCase())) return [];
     // idea-1782: a reflog own-commit entry (review-writer-evidence.mjs reflogOwnCommits) is only a run's own when it was made
     // in that run's worktree: `cwds` lists the run cwds whose HEAD reflog made it.
     if (Array.isArray(c.cwds) && !c.cwds.includes(clean(list[i]?.cwd))) return [];
@@ -2092,10 +2115,54 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
     if (otherRepoRunOverlapsCommits(run, activity[run.id] ?? null, commits)) extras.push(run);
   }
   const unexplained = [];
-  const judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
+  let judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
+  // idea-3269 / Solid223 H3: if in-scope commits remain unexplained, allow non-code-profile runs (UX Review, audit,
+  // check, scout) to explain ONLY commits explicitly present in their own worktree's HEAD reflog (`st.made`).
+  if (judged.unexplained && worktrees?.get && Array.isArray(agents)) {
+    const unexplainedShas = new Set(unexplained.map(c => clean(c.sha).toLowerCase()).filter(Boolean));
+    const nonCodeCandidates = [];
+    for (const raw of agents) {
+      const a = raw?.agent ?? raw;
+      if (runs.includes(a) || !isCommitCapableNonWriter(a)) continue;
+      const st = worktrees.get(clean(a.cwd));
+      if (!st || st.unreadable || !st.made?.size) continue;
+      if ([...st.made].some(sha => unexplainedShas.has(sha))) nonCodeCandidates.push(a);
+    }
+    if (nonCodeCandidates.length) {
+      let verified = nonCodeCandidates;
+      if (typeof partitionRuns === "function") {
+        const ncPart = await partitionRuns(nonCodeCandidates);
+        verified = ncPart.sameRepo;
+      }
+      if (verified.length) {
+        const ncActivity = await activityFor(verified);
+        Object.assign(activity, ncActivity);
+        const madeByRun = new Map(verified.map(a => [a, worktrees.get(clean(a.cwd)).made]));
+        unexplained.length = 0;
+        judged = writerRunsByEvidence([...runs, ...verified], { commits, activity, madeByRun }, unexplained);
+      }
+    }
+  }
   if (judged.fallback || !judged.runs.length) {
     const detail = await describeUnexplained(unexplained, runs);
     throw new Error(`Unexplained Tier A commit or missing writer history\n${detail}`);
+  }
+  // Also include as extra any non-code-profile run in its own distinct worktree whose st.made contains an in-scope commit
+  // whose time falls inside that run's window (even if another worktree's builder happened to be alive at the same time).
+  if (worktrees?.get && Array.isArray(agents)) {
+    const scopeCommits = (Array.isArray(commits) ? commits : []).filter(c => c?.inScope);
+    const writerCwds = new Set(runs.map(r => clean(r?.cwd)).filter(Boolean));
+    for (const raw of agents) {
+      const a = raw?.agent ?? raw;
+      if (judged.runs.includes(a) || extras.includes(a) || !isCommitCapableNonWriter(a)) continue;
+      const runCwd = clean(a.cwd);
+      if (!runCwd || writerCwds.has(runCwd)) continue;
+      const st = worktrees.get(runCwd);
+      if (!st || st.unreadable || !st.made?.size) continue;
+      const madeCommits = scopeCommits.filter(c => st.made.has(clean(c.sha).toLowerCase()));
+      if (!madeCommits.length) continue;
+      if (otherRepoRunOverlapsCommits(a, activity[a.id] ?? null, madeCommits)) extras.push(a);
+    }
   }
   const families = new Set(explicitWriterFamilies(labels));
   const writers = [...judged.runs, ...extras.filter(run => !judged.runs.includes(run))];
