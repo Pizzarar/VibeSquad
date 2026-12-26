@@ -83,6 +83,8 @@ const {
   RESUME_MODE_LABEL,
   RESUME_DEPTH_LABEL,
   CONTEXT_RESUME_MAX_DEPTH,
+  MIDRUN_BRIEF_MAX_CHARS,
+  formatMidRunResumeBrief,
   unwrapOriginalPrompt,
 } = await import("../server/hooks/agent-duties.ts");
 const { addWatch, listWatches } = await import("../server/watch-sets.mjs");
@@ -701,4 +703,58 @@ test("2067-15: archive failure clears vs.auto-archived and string 'false' disabl
   } finally {
     host.dispose();
   }
+});
+
+test("2067-16: long handoff note + big diff stay under 32k backstop and preserve original prompt across two chained resumes", () => {
+  const sentinel = "END_OF_ORIGINAL_PROMPT_SENTINEL_2067";
+  const longPrompt = `${"Task requirement line.\n".repeat(450)}${sentinel}`;
+  assert.ok(longPrompt.length > 10_000 && longPrompt.length < 12_000);
+  const bigCommits = Array.from({ length: 200 }, (_, i) => `abc${String(i).padStart(4, "0")} commit message ${i}`).join("\n");
+  const bigStatus = Array.from({ length: 300 }, (_, i) => ` M src/file-${i}.ts`).join("\n");
+  const bigDiffStat = Array.from({ length: 300 }, (_, i) => ` src/file-${i}.ts | 42 ++++++++++++++++++++++--------------------`).join("\n");
+  const bigDiff = `+${"x".repeat(15_000)}\n`;
+  const longNote1 = `${"Handoff detail 1.\n".repeat(1000)}\nCONTINUE: step 2`;
+
+  const brief1 = formatMidRunResumeBrief({
+    mode: "context",
+    deadId: "rn-chain-1",
+    fromFam: "claude",
+    toFam: "claude",
+    why: "step 2",
+    worktreeCwd: LINKED_WT,
+    branch: "unit-2067-demo",
+    commits: bigCommits,
+    status: bigStatus,
+    diffStat: bigDiffStat,
+    diff: bigDiff,
+    lastReport: longNote1,
+    originalPrompt: longPrompt,
+  });
+  assert.ok(brief1.length <= MIDRUN_BRIEF_MAX_CHARS, `brief1 length ${brief1.length} <= ${MIDRUN_BRIEF_MAX_CHARS}`);
+  assert.ok(!brief1.endsWith("...(resume brief truncated)"), "brief1 must not hit 32k backstop");
+  assert.ok(brief1.includes(sentinel), "brief1 must preserve the end of the original task prompt");
+
+  // Chained resume 2: unwrap brief1 and format another context resume with another long note and big diff.
+  const unwrapped = unwrapOriginalPrompt(brief1);
+  assert.equal(unwrapped, longPrompt, "unwrapOriginalPrompt recovers the full original prompt intact");
+  const longNote2 = `${"Handoff detail 2.\n".repeat(1000)}\nCONTINUE: step 3`;
+  const brief2 = formatMidRunResumeBrief({
+    mode: "context",
+    deadId: "rn-chain-2",
+    fromFam: "claude",
+    toFam: "claude",
+    why: "step 3",
+    worktreeCwd: LINKED_WT,
+    branch: "unit-2067-demo",
+    commits: bigCommits,
+    status: bigStatus,
+    diffStat: bigDiffStat,
+    diff: bigDiff,
+    lastReport: longNote2,
+    originalPrompt: unwrapped,
+  });
+  assert.ok(brief2.length <= MIDRUN_BRIEF_MAX_CHARS, `brief2 length ${brief2.length} <= ${MIDRUN_BRIEF_MAX_CHARS}`);
+  assert.ok(!brief2.endsWith("...(resume brief truncated)"), "brief2 must not hit 32k backstop");
+  assert.ok(brief2.includes(sentinel), "brief2 must preserve the end of the original task prompt");
+  assert.equal(brief2.split("## Original task prompt").length - 1, 1, "no nested original prompt headers");
 });

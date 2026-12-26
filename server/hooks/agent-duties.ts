@@ -380,6 +380,8 @@ export function respawnLabels(labels: Labels, profile: string, deadId: string): 
 const MIDRUN_DIFF_MAX_CHARS = 6000;
 const MIDRUN_PROMPT_MAX_CHARS = 12000;
 const MIDRUN_REPORT_MAX_CHARS = 2500;
+/** Context-limit wrap-up handoff note cap: keeps all capped sections + headers under MIDRUN_BRIEF_MAX_CHARS so the original task prompt is never truncated. */
+const MIDRUN_CONTEXT_REPORT_MAX_CHARS = 4000;
 /** idea-1101 M2: `git status --short`, `diff --stat` and the commit list are line-capped too (thousands of untracked files). */
 const MIDRUN_STATUS_MAX_CHARS = 3000;
 const MIDRUN_DIFFSTAT_MAX_CHARS = 3000;
@@ -542,7 +544,7 @@ export function formatMidRunResumeBrief(spec: {
   const orig = spec.originalPrompt.length > MIDRUN_PROMPT_MAX_CHARS
     ? `${spec.originalPrompt.slice(0, MIDRUN_PROMPT_MAX_CHARS)}\n...(original prompt truncated)`
     : spec.originalPrompt;
-  const reportMax = spec.mode === "context" ? MIDRUN_PROMPT_MAX_CHARS : MIDRUN_REPORT_MAX_CHARS;
+  const reportMax = spec.mode === "context" ? MIDRUN_CONTEXT_REPORT_MAX_CHARS : MIDRUN_REPORT_MAX_CHARS;
   // idea-1101 M2: every section is bounded here too (the formatter is exported; callers may pass raw git output).
   spec = {
     ...spec,
