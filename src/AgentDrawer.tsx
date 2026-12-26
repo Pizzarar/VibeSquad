@@ -874,9 +874,12 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
                 title: agent.title ?? agent.id,
               },
               initialPrompt: recentTurnsAndMessage,
-              labels: providerSwitchLabels(nextLabels, agent.id),
+              labels: providerSwitchLabels(nextLabels, agent.id, { modelDerived: Boolean(switchTarget.model && !switchTarget.modelPicked) }),
               // Keep the staged model/mode/thinking against the plugin's profile enforcement.
-              env: { VS_PROFILE_OVERRIDE: "1" },
+              env: {
+                VS_PROFILE_OVERRIDE: "1",
+                ...(switchTarget.model && !switchTarget.modelPicked ? { VS_PROFILE_DERIVED: "model" } : {}),
+              },
             });
             const newId = spawned.id;
             if (spawned) upsertLocalAgent(spawned);

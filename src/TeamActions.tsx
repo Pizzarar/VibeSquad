@@ -342,7 +342,9 @@ export function NewAgentModal({ view, onClose, onCreated }: { view: TeamView; on
   });
   const spawnProvider = roleSpawn ? roleSpawn.provider : profile.provider;
   // What gets written: the preview shows it all (stakes, route override), same as Add Buddy.
-  const labels = roleSpawn ? { ...baseLabels, ...roleSpawn.labels } : baseLabels;
+  const labels: Record<string, string> = roleSpawn
+    ? { ...baseLabels, ...roleSpawn.labels }
+    : { ...baseLabels, ...(profile.model ? { "vs.profile-derived": "model" } : {}) };
   const defaults = defaultSpawnConfigFor(spawnProvider);
   const modeId = roleSpawn ? undefined : (profile.modeId ?? defaults.modeId);
   const isProviderInstalled = installedProviders.includes(spawnProvider);
@@ -852,7 +854,7 @@ export function AddBuddyModal({
     role: "brainstorm",
     profile: roleSpawn ? roleSpawn.profile : profile.name,
     ...(topic.trim() ? { topic: topic.trim() } : {}),
-    ...(roleSpawn ? roleSpawn.labels : {}),
+    ...(roleSpawn ? roleSpawn.labels : profile.model ? { "vs.profile-derived": "model" } : {}),
   };
 
   const spawnProvider = roleSpawn ? roleSpawn.provider : profile.provider;

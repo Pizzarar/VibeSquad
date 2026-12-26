@@ -257,6 +257,8 @@ test("U11: live click-through of the 5 core UI flows", { skip }, async (t) => {
           await provider.selectOption("antigravity-cli");
           await waitFor(async () => (await provider.inputValue()) === "antigravity-cli", 10000, "re-stage Gemini");
 
+          const restartCountBefore = restartBodies.length;
+
           const model = page.locator('[data-testid="drawer-model-select"]');
           await model.waitFor({ timeout: 15000 });
           assert.equal(await model.inputValue(), "gemini-4-neon", "staged model should default to gemini-4-neon");
@@ -275,9 +277,9 @@ test("U11: live click-through of the 5 core UI flows", { skip }, async (t) => {
           await waitFor(async () => (await thinking.inputValue()) === "high", 10000, "thinking to update to high");
           assert.equal(await thinking.inputValue(), "high", "selected Think effort should update in place");
           assert.equal(await model.inputValue(), "gemini-4-carbon", "base line should stay selected after Think change");
+          assert.equal(restartBodies.length, restartCountBefore, "staging Model + Think must not fire /__vibesquad/brainstorm-restart");
 
           // Commit the staged switch and verify the restart payload resolves line + effort.
-          const restartCountBefore = restartBodies.length;
           const msg = "smoke-test-gemini-line-effort-43";
           const composer = page.locator('textarea[placeholder^="Message"]');
           await composer.waitFor({ timeout: 15000 });
@@ -287,11 +289,12 @@ test("U11: live click-through of the 5 core UI flows", { skip }, async (t) => {
           await waitFor(() => restartBodies.length > restartCountBefore, 15000, "/__vibesquad/brainstorm-restart for line+effort");
           const body = restartBodies[restartBodies.length - 1];
           assert.equal(body.reason, "provider-switch");
-          assert.ok(
-            body.model === "gemini-4-carbon" || body.model === "gemini-4-carbon-high",
-            `staged model should resolve to gemini-4-carbon (or suffixed high); got: ${JSON.stringify(body.model)}`,
-          );
+          assert.equal(body.model, "gemini-4-carbon", "staged model should resolve to base line gemini-4-carbon in demo mode");
           assert.equal(body.thinkingOptionId, "high", "staged switch should carry Think effort 'high'");
+          assert.ok(
+            typeof body.pendingPrompt === "string" && body.pendingPrompt.includes(msg),
+            `pendingPrompt should contain the typed message; got: ${JSON.stringify(body.pendingPrompt)}`,
+          );
 
           await sleep(400);
           assertNoErrors();
