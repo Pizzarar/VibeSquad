@@ -2218,6 +2218,34 @@ export function createLeadHandoffCoordinator(deps = {}) {
           // Only after the role write landed, and only while the role is still the one written.
           if (retired) await clearTokenFlag(succ.id, succ, { always: true, ifRole: "former-lead", what: "evicted successor token-flag clear" });
         }
+        // idea-3186 Race 5 (L1): roll back workers and watches transferred to the dead pending successor so the next handoff
+        // (and the still-live old lead) do not lose them. Only relabel workers whose vs.parent is still the dead successor.
+        const rollbackTo = oldLeadId ?? prev.oldLeadId;
+        if (rollbackTo) {
+          try {
+            const roster = await listAgents().catch(() => []);
+            const rosterById = new Map();
+            const workerIds = new Set();
+            for (const item of roster) {
+              const a = item?.agent ?? item;
+              if (!a?.id) continue;
+              rosterById.set(a.id, a);
+              if (!a.archivedAt && a.labels?.["vs.parent"] === prev.successorId) workerIds.add(a.id);
+            }
+            for (const wid of (Array.isArray(prev.repointedWorkers) ? prev.repointedWorkers : [])) {
+              if (!wid || workerIds.has(wid)) continue;
+              const a = rosterById.has(wid) ? rosterById.get(wid) : await getAgent(wid).catch(() => null);
+              if (a && !a.archivedAt && a.labels?.["vs.parent"] === prev.successorId) workerIds.add(wid);
+            }
+            await Promise.all([...workerIds].map((wid) => setLabels(wid, { "vs.parent": rollbackTo }).catch(() => {})));
+          } catch {}
+          if (deps.reownWatches !== false) {
+            try {
+              const reown = typeof deps.reownWatches === "function" ? deps.reownWatches : (spec) => reownWatchesAsync(spec, { home: getBase() });
+              await reown({ from: prev.successorId, to: rollbackTo, reason: "evict dead pending successor" });
+            } catch {}
+          }
+        }
         return null;
       }
     }
@@ -3062,6 +3090,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
   }
 
   async function triggerSelfHandoff(leadOrId, options = {}) {
+    // idea-3186 Race 6: validate explicit profile BEFORE settleDeduped can retire/evict an existing handoff slot.
+    if (String(options.profile ?? "").trim()) validateLeadProfile(options.profile, deps.profilesPath);
     const lead = typeof leadOrId === "string" ? await getAgent(leadOrId) : leadOrId;
     if (!lead || !lead.id) throw new Error("lead agent not found");
     const { teamId, laneId } = resolveTeamAndLane(lead, rootDir);
@@ -3604,16 +3634,26 @@ export function createLeadHandoffCoordinator(deps = {}) {
         forced300.delete(lead.id);
         return { stage: "changed", triggered: false, usedTokens: rawUsed };
       }
-      const spawned = await spawnSuccessor({
-        oldLead: {
-          ...lead,
-          labels: { ...labels, "handoff-flagged": "1", "handoff-hard-300": "1" },
-        },
-        trigger: "hard-300",
-        retireImmediately: false,
-        forceSynthesize: needsSynthesis,
-      });
-      return { stage: "hard-300", triggered: true, usedTokens: rawUsed, ...spawned };
+      try {
+        const spawned = await spawnSuccessor({
+          oldLead: {
+            ...lead,
+            labels: { ...labels, "handoff-flagged": "1", "handoff-hard-300": "1" },
+          },
+          trigger: "hard-300",
+          retireImmediately: false,
+          forceSynthesize: needsSynthesis,
+        });
+        return { stage: "hard-300", triggered: true, usedTokens: rawUsed, ...spawned };
+      } catch (err) {
+        // idea-3186 Race 3 (M2): clear the label stamp before releasing the in-memory claim so a concurrent tick cannot re-claim and get wiped.
+        try {
+          await patchLeadLabels(lead, { "handoff-hard-300": "" }, { pin: { "handoff-hard-300": ["1"] }, what: "hard-300 rollback" }).catch(() => {});
+        } finally {
+          forced300.delete(lead.id);
+        }
+        throw err;
+      }
     }
 
     // Stage 3: >= 250k and < 300k VS Auto-Handoff.
@@ -3664,16 +3704,26 @@ export function createLeadHandoffCoordinator(deps = {}) {
         autoHandedOff250.delete(lead.id);
         return { stage: "changed", triggered: false, usedTokens: used };
       }
-      const spawned = await spawnSuccessor({
-        oldLead: {
-          ...lead,
-          labels: { ...labels, "handoff-flagged": "1", "handoff-auto-250": "1" },
-        },
-        trigger: "auto-250",
-        retireImmediately: false,
-        forceSynthesize: false,
-      });
-      return { stage: "auto-250", triggered: true, usedTokens: used, ...spawned };
+      try {
+        const spawned = await spawnSuccessor({
+          oldLead: {
+            ...lead,
+            labels: { ...labels, "handoff-flagged": "1", "handoff-auto-250": "1" },
+          },
+          trigger: "auto-250",
+          retireImmediately: false,
+          forceSynthesize: false,
+        });
+        return { stage: "auto-250", triggered: true, usedTokens: used, ...spawned };
+      } catch (err) {
+        // idea-3186 Race 3 (M2): clear the label stamp before releasing the in-memory claim so a concurrent tick cannot re-claim and get wiped.
+        try {
+          await patchLeadLabels(lead, { "handoff-auto-250": "" }, { pin: { "handoff-auto-250": ["1"] }, what: "auto-250 rollback" }).catch(() => {});
+        } finally {
+          autoHandedOff250.delete(lead.id);
+        }
+        throw err;
+      }
     }
 
     // idea-3051: >= turnHandoff (default 80) completed turns -> clean lead rotation alongside token triggers.
@@ -3743,16 +3793,26 @@ export function createLeadHandoffCoordinator(deps = {}) {
         turnRotated.delete(lead.id);
         return { stage: "changed", triggered: false, usedTokens: used, turns };
       }
-      const spawned = await spawnSuccessor({
-        oldLead: {
-          ...lead,
-          labels: { ...labels, "handoff-flagged": "1", [TURN_ROTATION_LABEL]: "1" },
-        },
-        trigger: "turn-rotation",
-        retireImmediately: false,
-        forceSynthesize: false,
-      });
-      return { stage: "turn-rotation", triggered: true, usedTokens: used, turns, ...spawned };
+      try {
+        const spawned = await spawnSuccessor({
+          oldLead: {
+            ...lead,
+            labels: { ...labels, "handoff-flagged": "1", [TURN_ROTATION_LABEL]: "1" },
+          },
+          trigger: "turn-rotation",
+          retireImmediately: false,
+          forceSynthesize: false,
+        });
+        return { stage: "turn-rotation", triggered: true, usedTokens: used, turns, ...spawned };
+      } catch (err) {
+        // idea-3186 Race 3 (M2): clear the label stamp before releasing the in-memory claim so a concurrent tick cannot re-claim and get wiped.
+        try {
+          await patchLeadLabels(lead, { [TURN_ROTATION_LABEL]: "" }, { pin: { [TURN_ROTATION_LABEL]: ["1"] }, what: "turn-rotation rollback" }).catch(() => {});
+        } finally {
+          turnRotated.delete(lead.id);
+        }
+        throw err;
+      }
     }
 
     // Stage 1: >= flagTokens (LEAD_FLAG_DEFAULT unless configured), after this crossing's compaction fell through; once per lead. The result retains the legacy stage ID.
