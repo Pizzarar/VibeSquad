@@ -127,7 +127,7 @@ test("r3/r4: Start Brainstorm from the right pane keeps the split; right card is
   const rh = ade.slice(ade.indexOf("const rightHandlers:"), ade.indexOf("const rightCtx"));
   for (const k of ["openAgent:", "openCore:", "openBugs:", "openRole:"]) assert.ok(rh.includes(k), `rightHandlers wraps ${k}`);
   assert.doesNotMatch(rh, /pickCore|pickBugs|pickRoleIn/);
-  assert.match(ade, /buildQuickJumps\(model, c\.laneId, c\.right \? rightHandlers : pickerHandlers\)/);
+  assert.match(ade, /buildQuickJumps\(model, c\.laneId, c\.right \? rightHandlers : pickerHandlers, runnerUp\)/);
   // Gemini M2: the picker's card target is pane-local state, a dormant pill never selects the lane in the host
   assert.match(ade, /const \[rightCard, setRightCard\] = useState<CardTarget \| null>/);
   assert.match(ade, /renderEmpty=\{\(t\) => emptyCard\(t\)\}/);

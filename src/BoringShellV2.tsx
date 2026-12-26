@@ -882,7 +882,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
   const railNeeds = usePublishedRailNeeds();
   const decideCount: number | null = attention.total;
   const mockStateText = railProject ? (statusUnknown ? "status unknown" : liveProjectState(link, railProject.state).text) : undefined;
-  const mockWaveLine = [waveNumber ? `Wave ${waveNumber}` : "", mockStateText ?? ""].filter(Boolean).join(", ");
+  const mockWaveLine = [!statusUnknown && waveNumber ? `Wave ${waveNumber}` : "", mockStateText ?? ""].filter(Boolean).join(", ");
   const mockSpendRecorded = owner && hasRecordedSpend(feed.status, project?.id ?? null);
   const mockSpend = mockSpendRecorded ? spendSummary(feed.status, project?.id ?? null) : null;
   const resolvedExposure = exposure ?? cockpit?.exposure;
@@ -990,7 +990,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
           : laneName ? `Lane: ${laneName}` : "Shell v2 preview"}
       </span>
       {cockpit && <>
-        <span className="shell-v2-sub">Wave {waveNumber ?? "—"}</span>
+        <span className="shell-v2-sub">Wave {!statusUnknown && waveNumber ? waveNumber : "—"}</span>
         {railProject && (statusUnknown
           ? <StatusUnknownState className="shell-v2-project-state" running={railProject.running} />
           : <LiveProjectState className="shell-v2-project-state" state={railProject.state} />)}

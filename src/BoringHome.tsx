@@ -67,6 +67,7 @@ const HOME_DIGEST_TIMEOUT_MS = 15_000;
 
 export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decideCount, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
   const skinOn = useSkin();
+  const runnerLink = useRunnerLink();
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [history, setHistory] = useState(() => readTryHistory(owner));
   const [error, setError] = useState(false);
@@ -208,7 +209,7 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
         </section>
       </div>
       <HomeProjects {...{ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }}
-        decideCountsByProject={countsByProject} watch={watch} />
+        decideCountsByProject={countsByProject} watch={watch} runnerKnown={runnerLink === "up"} />
     </div>
   );
 }
@@ -393,7 +394,7 @@ function HomeMockView({
                   }}
                 >
                   <span>{view.team.name}</span>
-                  {view.running > 0 && <span className="home-mock-lane-state">{view.running} active</span>}
+                  {runnerLink === "up" && view.running > 0 && <span className="home-mock-lane-state">{view.running} active</span>}
                 </button>
               )) : <div className="home-mock-projects-menu-empty">No projects</div>}
             </div>
@@ -1131,7 +1132,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
         </div>
         <div className="home-project-status">
           {renderDirection(team)}
-          {(cardView.running > 0 || status?.running) && <span className="home-badge" data-status="running">Running</span>}
+          {runnerKnown && (cardView.running > 0 || status?.running) && <span className="home-badge" data-status="running">Running</span>}
           {status?.held && !heldByDirection && <span className="home-badge" data-status="held">Held</span>}
           {projectDecideCount > 0 && <button type="button" className="home-badge home-attention"
             data-status={projectErr ? "error" : "needs you"} aria-label={`${projectDecideCount} ${projectDecideCount === 1 ? "needs" : "need"} you in ${team.name}`}
@@ -1139,7 +1140,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
         </div>
         <ul className="home-list" aria-label={`${team.name} lanes`}>
           {(expanded ? sortedLanes : sortedLanes.slice(0, laneLimit)).map(lane => {
-            const status = lane.err ? "Error" : lane.needsYou ? "Needs you" : lane.running ? "Running"
+            const status = lane.err ? "Error" : lane.needsYou ? "Needs you" : !runnerKnown ? "Status unknown" : lane.running ? "Running"
               : lane.brainstormStatus === "none" && lane.leadStatus === "none" ? "Ready to start" : "Idle";
             return <li className="home-row" key={lane.laneId}>
               <button type="button" className="home-row-main home-lane-link" onClick={() => onOpenLane(view, lane.laneId, model)}>

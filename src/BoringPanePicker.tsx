@@ -31,25 +31,27 @@ export type PickerHandlers = {
   openRole: (laneId: string, role: "brainstorm" | "lead") => void;
 };
 
-const word = (status: string, needs: boolean, err: boolean) => (err ? "Error" : needs ? "Needs you" : status === "running" ? "Working" : status === "none" ? "No agent" : "Idle");
+const word = (status: string, needs: boolean, err: boolean, runnerUp = true) => (err ? "Error" : needs ? "Needs you" : status === "none" ? "No agent" : !runnerUp ? "Status unknown" : status === "running" ? "Working" : "Idle");
 
 /** Desk + lanes + the Needs-you / Active-now strip for one project. Pure: same model in, same cards out. */
 /** Desk + lanes for one project, plus the Needs-you / Active-now strip from `strip` (same source as the sidebar Needs-you section). */
-export function buildPickerData(m: ModelLike, h: PickerHandlers, strip: StripItem[] = []): PickerData {
+export function buildPickerData(m: ModelLike, h: PickerHandlers, strip: StripItem[] = [], runnerUp = true): PickerData {
   const lanes: PickerLane[] = [];
   const core = (key: "overlord" | "riffbot", laneId: "_overlord" | "_riffbot", name: string) => {
     const r = m.core[key];
-    lanes.push({ key: laneId, name, code: "Desk", dot: `boring-dot ${r.status} ${h.glyphCls(r.status, r.err ? "error" : r.needsYou > 0 ? "needs-you" : null)}`, needs: r.needsYou > 0 || r.err, needsCount: r.needsYou, working: r.status === "running", sub: word(r.status, r.needsYou > 0, r.err), pills: [{ key: "open", label: "Open", live: Boolean(r.agentId), onOpen: () => h.openCore(laneId, r.agentId) }] });
+    const dotStatus = runnerUp ? r.status : r.status === "running" ? "idle" : r.status;
+    lanes.push({ key: laneId, name, code: "Desk", dot: `boring-dot ${dotStatus} ${h.glyphCls(dotStatus, r.err ? "error" : r.needsYou > 0 ? "needs-you" : null)}`, needs: r.needsYou > 0 || r.err, needsCount: r.needsYou, working: runnerUp && r.status === "running", sub: word(r.status, r.needsYou > 0, r.err, runnerUp), pills: [{ key: "open", label: "Open", live: Boolean(r.agentId), onOpen: () => h.openCore(laneId, r.agentId) }] });
   };
   core("overlord", "_overlord", "★ Overlord");
   core("riffbot", "_riffbot", "RiffBot");
   const b = m.core.bugs;
-  lanes.push({ key: "_bugs", name: "Bugs", code: "@bug", dot: `boring-dot ${b.agentId ? "running" : "none"} ${h.glyphCls(b.agentId ? "idle" : "none", b.err ? "error" : b.needsYou > 0 ? "needs-you" : null)}`, needs: b.needsYou > 0 || b.err, needsCount: b.needsYou, working: false, sub: b.needsYou > 0 ? "Needs you" : b.agentId ? "Buddy live" : "No agent", pills: [{ key: "open", label: "Open", live: Boolean(b.agentId), onOpen: () => h.openBugs() }] });
+  lanes.push({ key: "_bugs", name: "Bugs", code: "@bug", dot: `boring-dot ${b.agentId ? (runnerUp ? "running" : "idle") : "none"} ${h.glyphCls(b.agentId ? "idle" : "none", b.err ? "error" : b.needsYou > 0 ? "needs-you" : null)}`, needs: b.needsYou > 0 || b.err, needsCount: b.needsYou, working: false, sub: b.needsYou > 0 ? "Needs you" : b.agentId ? (runnerUp ? "Buddy live" : "Buddy") : "No agent", pills: [{ key: "open", label: "Open", live: Boolean(b.agentId), onOpen: () => h.openBugs() }] });
   for (const c of m.conversations) {
     const needs = c.needsYou > 0 || c.err;
-    const run = (c.running ?? 0) > 0;
-    const status = run ? "running" : c.leadId ? c.leadStatus : c.brainstormStatus;
-    const roles = [c.leadId && `Lead ${word(c.leadStatus, false, false).toLowerCase()}`, c.brainstormId && `Buddy ${word(c.brainstormStatus, false, false).toLowerCase()}`].filter(Boolean).join(" · ");
+    const run = runnerUp && (c.running ?? 0) > 0;
+    const rawStatus = run ? "running" : c.leadId ? c.leadStatus : c.brainstormStatus;
+    const status = runnerUp ? rawStatus : rawStatus === "running" ? "idle" : rawStatus;
+    const roles = [c.leadId && `Lead ${word(c.leadStatus, false, false, runnerUp).toLowerCase()}`, c.brainstormId && `Buddy ${word(c.brainstormStatus, false, false, runnerUp).toLowerCase()}`].filter(Boolean).join(" · ");
     lanes.push({
       key: c.laneId, name: c.name, code: c.code,
       dot: `boring-dot ${status} ${h.glyphCls(status, c.err ? "error" : c.needsYou > 0 ? "needs-you" : null)}`,
@@ -60,7 +62,7 @@ export function buildPickerData(m: ModelLike, h: PickerHandlers, strip: StripIte
       ],
     });
   }
-  const active: PickerAgent[] = strip.map((i) => ({ key: i.id, title: i.title, sub: i.sub, dot: `boring-dot ${i.needs ? "idle" : "running"} ${h.glyphCls(i.needs ? "idle" : "running", i.err ? "error" : i.needs ? "needs-you" : null)}`, needs: i.needs, onOpen: () => h.openAgent(i.id) }));
+  const active: PickerAgent[] = (runnerUp ? strip : strip.filter((i) => i.needs)).map((i) => ({ key: i.id, title: i.title, sub: i.sub, dot: `boring-dot ${i.needs || !runnerUp ? "idle" : "running"} ${h.glyphCls(i.needs || !runnerUp ? "idle" : "running", i.err ? "error" : i.needs ? "needs-you" : null)}`, needs: i.needs, onOpen: () => h.openAgent(i.id) }));
   active.sort((a, z) => Number(z.needs) - Number(a.needs));
   return { active, lanes };
 }
@@ -70,7 +72,7 @@ export function buildPickerData(m: ModelLike, h: PickerHandlers, strip: StripIte
  * `getData` runs only while the picker is mounted (the host's split tree is built every render). A dormant pill selects the lane in the host, then
  * `renderEmpty` shows that lane's empty card here with a Back link. Keyboard: filter autofocuses, Enter opens the first match, Esc backs out / clears / closes.
  */
-export function BoringPanePicker({ getData, renderEmpty, emptyTarget, onEmptyTarget, onClose, focusOnMount = true, otherProjects, children }: { focusOnMount?: boolean; otherProjects?: OtherProject[]; getData: () => PickerData; renderEmpty?: (t: CardTarget) => ReactNode; emptyTarget?: CardTarget | null; onEmptyTarget?: (t: CardTarget | null) => void; onClose?: () => void; children?: ReactNode }) {
+export function BoringPanePicker({ getData, renderEmpty, emptyTarget, onEmptyTarget, onClose, focusOnMount = true, otherProjects, runnerUp = true, children }: { focusOnMount?: boolean; otherProjects?: OtherProject[]; runnerUp?: boolean; getData: () => PickerData; renderEmpty?: (t: CardTarget) => ReactNode; emptyTarget?: CardTarget | null; onEmptyTarget?: (t: CardTarget | null) => void; onClose?: () => void; children?: ReactNode }) {
   const [q, setQ] = useState("");
   const [localEmpty, setLocalEmpty] = useState<CardTarget | null>(null);
   // Controlled when the host passes emptyTarget (so its breadcrumb can name the lane); local otherwise.
@@ -131,8 +133,8 @@ export function BoringPanePicker({ getData, renderEmpty, emptyTarget, onEmptyTar
       ) : (
         <div className="boring-pp-body">
           {activeShown.length > 0 && (
-            <section className="boring-pp-sec" data-testid="boring-pp-active" aria-label="Needs you and active now">
-              <h3 className="boring-pp-h">Needs you · Active now</h3>
+            <section className="boring-pp-sec" data-testid="boring-pp-active" aria-label={runnerUp ? "Needs you and active now" : "Needs you"}>
+              <h3 className="boring-pp-h">{runnerUp ? "Needs you · Active now" : "Needs you"}</h3>
               <div className="boring-pp-strip">
                 {activeShown.map((a) => (
                   <button key={a.key} type="button" className={`boring-pp-agent${a.needs ? " attn" : ""}`} data-testid={`boring-pp-agent-${a.key}`} onClick={a.onOpen} title={`${a.title} · ${a.sub}`}>
@@ -196,23 +198,24 @@ export function BoringPanePicker({ getData, renderEmpty, emptyTarget, onEmptyTar
 
 export type QuickJump = { key: string; label: string; sub: string; dot: string; onOpen: () => void };
 /** Empty-lane card quick-jumps: sibling role, live workers in this lane, then other active lanes (never the lane itself). */
-export function buildQuickJumps(m: ModelLike, selectedLaneId: string | null, h: PickerHandlers): { here: QuickJump[]; others: QuickJump[] } {
+export function buildQuickJumps(m: ModelLike, selectedLaneId: string | null, h: PickerHandlers, runnerUp = true): { here: QuickJump[]; others: QuickJump[] } {
   const here: QuickJump[] = [];
   const c = m.conversations.find((x) => x.laneId === selectedLaneId);
   if (c) {
-    if (c.leadId) here.push({ key: "lead", label: "Lead", sub: word(c.leadStatus, false, false), dot: `boring-dot ${c.leadStatus} ${h.glyphCls(c.leadStatus)}`, onOpen: () => h.openAgent(c.leadId!) });
-    if (c.brainstormId) here.push({ key: "brainstorm", label: "Brainstorm", sub: word(c.brainstormStatus, false, false), dot: `boring-dot ${c.brainstormStatus} ${h.glyphCls(c.brainstormStatus)}`, onOpen: () => h.openAgent(c.brainstormId!) });
-    for (const w of c.pin.workers ?? []) if (w && w.agent.status === "running") here.push({ key: `w:${w.agent.id}`, label: w.agent.title ?? w.agent.id.slice(0, 8), sub: "Working", dot: `boring-dot running ${h.glyphCls("running")}`, onOpen: () => h.openAgent(w.agent.id) });
+    if (c.leadId) here.push({ key: "lead", label: "Lead", sub: word(c.leadStatus, false, false, runnerUp), dot: `boring-dot ${runnerUp || c.leadStatus !== "running" ? c.leadStatus : "idle"} ${h.glyphCls(runnerUp || c.leadStatus !== "running" ? c.leadStatus : "idle")}`, onOpen: () => h.openAgent(c.leadId!) });
+    if (c.brainstormId) here.push({ key: "brainstorm", label: "Brainstorm", sub: word(c.brainstormStatus, false, false, runnerUp), dot: `boring-dot ${runnerUp || c.brainstormStatus !== "running" ? c.brainstormStatus : "idle"} ${h.glyphCls(runnerUp || c.brainstormStatus !== "running" ? c.brainstormStatus : "idle")}`, onOpen: () => h.openAgent(c.brainstormId!) });
+    if (runnerUp) for (const w of c.pin.workers ?? []) if (w && w.agent.status === "running") here.push({ key: `w:${w.agent.id}`, label: w.agent.title ?? w.agent.id.slice(0, 8), sub: "Working", dot: `boring-dot running ${h.glyphCls("running")}`, onOpen: () => h.openAgent(w.agent.id) });
   }
-  const d = buildPickerData(m, h);
+  const d = buildPickerData(m, h, [], runnerUp);
   const others = d.lanes
-    .filter((l) => l.key !== selectedLaneId && l.code !== "Desk" && (l.needs || l.working))
+    .filter((l) => l.key !== selectedLaneId && l.code !== "Desk" && (l.needs || (runnerUp && l.working)))
     .slice(0, 6)
     .map((l) => ({ key: l.key, label: l.name, sub: l.sub, dot: l.dot, onOpen: l.pills.find((p) => p.live)?.onOpen ?? l.pills[0].onOpen }));
   return { here, others };
 }
 
-export function BoringEmptyJumps({ here, others }: { here: QuickJump[]; others: QuickJump[] }) {
+export function BoringEmptyJumps({ here, others, runnerUp = true }: { here: QuickJump[]; others: QuickJump[]; runnerUp?: boolean }) {
+  const live = runnerUp;
   if (here.length === 0 && others.length === 0) return null;
   const row = (j: QuickJump) => (
     <button key={j.key} type="button" className="boring-pp-agent" data-testid={`boring-empty-jump-${j.key}`} onClick={j.onOpen}>
@@ -224,7 +227,7 @@ export function BoringEmptyJumps({ here, others }: { here: QuickJump[]; others: 
   return (
     <div className="boring-empty-jumps" data-testid="boring-empty-jumps">
       {here.length > 0 && (<section data-testid="boring-empty-here"><h3 className="boring-pp-h">Available in this lane</h3><div className="boring-pp-strip">{here.map(row)}</div></section>)}
-      {others.length > 0 && (<section data-testid="boring-empty-others"><h3 className="boring-pp-h">Other active lanes</h3><div className="boring-pp-strip">{others.map(row)}</div></section>)}
+      {others.length > 0 && (<section data-testid="boring-empty-others"><h3 className="boring-pp-h">{live ? "Other active lanes" : "Other lanes"}</h3><div className="boring-pp-strip">{others.map(row)}</div></section>)}
     </div>
   );
 }

@@ -3,6 +3,7 @@ import type { PaseoAgent } from "./agentTypes";
 import { archiveAgent, getPaseoState, stopAgent, subscribePaseo } from "./paseo";
 import { auditAntigravityAgent } from "./antigravity";
 import { useUserName } from "./userName";
+import { useRunnerLink } from "./WorkingSignal";
 import {
   AGENT_TYPE_LABEL,
   alertLabel,
@@ -521,18 +522,20 @@ const NONE: Member[] = [];
 
 /** Expand/collapse caret. Its own click target: never opens the drawer. Null when there are no children. */
 export function TreeCaret({ id }: { id: string }) {
+  const runnerUp = useRunnerLink() === "up";
   const key = useSyncExternalStore(subscribeTree, () => {
     const { tree } = derived();
     const total = tree.totalDescendants(id, snap.showClosed);
     return total ? `${total}|${tree.runningDescendants(id)}|${snap.open.has(id) ? 1 : 0}` : "";
   });
   if (!key) return null;
-  const [total, running, open] = key.split("|").map(Number);
+  const [total, rawRunning, open] = key.split("|").map(Number);
+  const running = runnerUp ? rawRunning : 0;
   const isOpen = open === 1;
   return (
     <button
       className={`tree-caret ${isOpen ? "open" : ""} ${running ? "live" : ""}`}
-      title={`${total} below (${running} running)`}
+      title={runnerUp ? `${total} below (${running} running)` : `${total} below (status unknown)`}
       aria-expanded={isOpen}
       onClick={(e) => {
         e.stopPropagation();

@@ -359,17 +359,18 @@ test("unknown gate: Waves empty Shipped column says 'Status unknown' under unkno
 });
 test("unknown gate: Waves lens counts and fact tiles show a dash, not zero, under unknown", { skip }, async t => {
   await visit(t, { sched: "up", link: "none", width: 1440, height: 900, url: BOARD, wait: "shell-v2-timeline", extraInit: WAVES }, async page => {
-    const lens = page.locator(".tl-lens:not([data-lens='all']) b");
+    const lens = page.locator(".tl-lens b");
     assert.ok(await lens.count() > 0, "lens counts render");
     for (const text of await lens.allInnerTexts()) assert.equal(text.trim(), "—");
     const heads = page.locator(".tl-column-head small");
     assert.ok(await heads.count() > 0, "Waves column heads render");
     for (const text of await heads.allInnerTexts()) assert.equal(text.trim(), "—", "column head counts are dashes, never 0");
+    assert.doesNotMatch(await page.locator(".tl-column-head").nth(1).innerText(), /Wave \d/, "no stale Wave number under unknown");
     const facts = page.locator(".tl-fact");
     assert.ok(await facts.count() > 0, "project fact tiles render");
     for (const fact of await facts.all()) {
       const label = (await fact.locator("span").innerText()).trim();
-      if (["Shipped", "Built", "Agents building"].includes(label)) assert.equal((await fact.locator("b").innerText()).trim(), "—", `${label} tile is a dash`);
+      if (["Cards", "Shipped", "Built", "Agents building"].includes(label)) assert.equal((await fact.locator("b").innerText()).trim(), "—", `${label} tile is a dash`);
     }
   });
 });

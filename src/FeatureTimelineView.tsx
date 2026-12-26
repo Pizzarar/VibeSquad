@@ -12,6 +12,7 @@ import { bustUrl } from "./boringBusts";
 import { openAgent, featureTabId } from "./panes";
 import { useSkin } from "./useSkin";
 import { useNeedsChip } from "./shellV2NeedsChip";
+import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
 import { openDecideAt } from "./decideLink";
 
 export type FeatureList = "now" | "needs" | "coming" | "done";
@@ -258,8 +259,9 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     const v = which === "now" ? counts.now : which === "needs" ? counts.needsYou : counts.done;
     return v === null ? "—" : String(v);
   };
+  const published = usePublishedAttention();
   const chip = useNeedsChip();
-  const openAsks = chip ? chip.count + chip.hidden : null;
+  const openAsks = decideBadgeCount(published, projectId, chip ? chip.count + chip.hidden : null);
   const tileKeys = (e: KeyboardEvent<HTMLButtonElement>, which: FeatureList) => {
     const i = FEATURE_LISTS.indexOf(which);
     const next = e.key === "ArrowRight" ? FEATURE_LISTS[(i + 1) % 4] : e.key === "ArrowLeft" ? FEATURE_LISTS[(i + 3) % 4] : e.key === "Home" ? FEATURE_LISTS[0] : e.key === "End" ? FEATURE_LISTS[3] : null;
