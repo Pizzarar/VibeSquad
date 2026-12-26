@@ -1,0 +1,795 @@
+// Storybook Obsidian vault round-trip unit & integration tests (Block B1).
+// Uses invented fictional fixtures only — never real game data or repos.
+import test, { after } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+
+const BASE_TMP = process.env.VS_TEST_TMPDIR || path.join(os.homedir(), ".cache", "vs-test-tmp", "hub875");
+fs.mkdirSync(BASE_TMP, { recursive: true });
+const tmp = fs.mkdtempSync(path.join(BASE_TMP, "sb-vault-"));
+const origHome = process.env.VIBESQUAD_HOME;
+const origWorktreesDir = process.env.VIBESQUAD_WORKTREES_DIR;
+process.env.VIBESQUAD_HOME = path.join(tmp, "vs-home");
+process.env.VIBESQUAD_WORKTREES_DIR = path.join(tmp, "worktrees");
+process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
+delete process.env.VIBESQUAD_TEAMS_FILE;
+
+after(() => {
+  if (origHome === undefined) delete process.env.VIBESQUAD_HOME;
+  else process.env.VIBESQUAD_HOME = origHome;
+  if (origWorktreesDir === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
+  else process.env.VIBESQUAD_WORKTREES_DIR = origWorktreesDir;
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const { parseVaultFiles, registerVaultFormat, getVaultFormat, listVaultFormats, sanitizeVaultRelPath } = await import("../server/storybook/vault-format.mjs");
+await import("../server/storybook/vault-formats/export-v1.mjs");
+const { buildWindowsReadCommand, isValidSshHost, normalizeVaultConfig, parseRemoteReadPayload, readLocalVault, readSshVault } = await import("../server/storybook/vault-dropoff.mjs");
+const { applyVaultChanges, computeVaultDiff, getVaultStatus, resolveVaultConfig, seedVaultBaseline, undoVaultApply } = await import("../server/storybook/vault.mjs");
+const { handleStorybookVaultRoute } = await import("../server/storybook/api.mjs");
+
+// Invented fictional vault pages matching the 29-page export format contract
+const FIXTURE_FILES = {
+  "Start here.md": "# Harbor Watch: Storybook\n\nIntro notes.\n",
+  "Quests - all in order.md": [
+    "# All quests",
+    "",
+    "## Bram",
+    "",
+    "### 1. Salt Rope",
+    "`bram_1`",
+    "",
+    "> Bring thirty coils of dry salt rope to the slipway.",
+    "",
+    "**Objective:** Deliver 30 x Salt Rope",
+    "",
+    "**My notes:**",
+    "",
+    "### 2. Lantern Count",
+    "`bram_2`",
+    "",
+    "> Count the red lanterns along the breakwater before fog rolls in.",
+    "",
+    "**Objective:** Extract from [[Slipway]] 2 times",
+    "",
+    "**My notes:**",
+    "",
+  ].join("\n"),
+  "Characters/Traders/Bram.md": [
+    "# Bram",
+    "",
+    "Trader. In-game description: *Rope and lantern seller by the north quay.*",
+    "",
+    "## Who",
+    "Keeps dry hemp and tallow lamps ready for night boats.",
+    "",
+    "## Questline",
+    "",
+    "### 1. Salt Rope",
+    "`bram_1`",
+    "",
+    "> Bring thirty coils of dry salt rope to the slipway.",
+    "",
+    "**Objective:** Deliver 30 x Salt Rope",
+    "",
+    "**My notes:**",
+    "",
+    "### 2. Lantern Count",
+    "`bram_2`",
+    "",
+    "> Count the red lanterns along the breakwater before fog rolls in.",
+    "",
+    "**Objective:** Extract from [[Slipway]] 2 times",
+    "",
+    "**My notes:**",
+    "",
+    "## Reaction lines",
+    "",
+    "- **Getting suspicious** (`bram.wary`): 'Saw you hauling lamp oil for the clerk.'",
+    "- **Angry with you** (`bram.sore`): 'Try tying a knot with wet twine instead.'",
+    "",
+    "## Make-up jobs",
+    "",
+    "- **Dry the Pier** (12 x Rope Coil): 'Bring me {qty} dry coils and we are square.'",
+    "",
+  ].join("\n"),
+  "Locations/Slipway.md": [
+    "# Slipway",
+    "",
+    "`slipway` | Danger: Low",
+    "",
+    "**Long-raid event:** A timber barge drifted onto the slipway. The crew secured the hatch.",
+    "",
+    "**My notes:**",
+    "",
+  ].join("\n"),
+  "Lines/System voice.md": [
+    "# System voice",
+    "",
+    "## Data: locations",
+    "",
+    "- A timber barge drifted onto the slipway. The crew secured the hatch. `locations.json:slipway.text`",
+    "",
+    "## Screen: Pier",
+    "",
+    "- Boat is already away. `pier_view.gd:42`",
+    "",
+  ].join("\n"),
+  "Characters/Squad/Nora.md": "# Nora\n\n## Who\nDeckhand.\n\n**My notes:**\n",
+};
+
+function writeVault(dir, files) {
+  fs.rmSync(dir, { recursive: true, force: true });
+  for (const [rel, content] of Object.entries(files)) {
+    const full = path.join(dir, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, "utf8");
+  }
+}
+
+// Minimal invented git repo with a stubbed tools/review_pack.py that applies owner_rewrite to data/*.json
+function makeStubGameRepo(root) {
+  const origin = path.join(root, "origin.git");
+  const work = path.join(root, path.basename(root) + "-work");
+  fs.mkdirSync(work, { recursive: true });
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@local", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@local" } });
+
+  const questData = {
+    questlines: {
+      bram: {
+        steps: [
+          { id: "bram_1", title: "Salt Rope", story: "STORY-TODO: Bring thirty coils of dry salt rope to the slipway." },
+          { id: "bram_2", title: "Lantern Count", story: "STORY-TODO: Count the red lanterns along the breakwater before fog rolls in." },
+        ],
+      },
+    },
+  };
+  const relData = {
+    traders: {
+      bram: {
+        lines: {
+          wary: "STORY-TODO: 'Saw you hauling lamp oil for the clerk.'",
+          sore: "STORY-TODO: 'Try tying a knot with wet twine instead.'",
+        },
+      },
+    },
+  };
+  const locData = [
+    { id: "slipway", display_name: "Slipway", long_haul: { text: "STORY-TODO: A timber barge drifted onto the slipway. The crew secured the hatch." } },
+  ];
+
+  const csvRows = [
+    ["group", "source", "file", "line", "data_path", "id", "current_text", "where_seen", "length_budget", "tags", "confidence", "appendix", "owner_rewrite", "status", "speaker", "owner_note", "reviewed_hash"],
+    ["Data: questlines", "data", "data/questlines.json", "5", JSON.stringify(["questlines", "bram", "steps", 0, "story"]), "bram_1.story", questData.questlines.bram.steps[0].story, "quests", "", "", "", "", "", "DRAFT", "Bram", "", ""],
+    ["Data: questlines", "data", "data/questlines.json", "6", JSON.stringify(["questlines", "bram", "steps", 1, "story"]), "bram_2.story", questData.questlines.bram.steps[1].story, "quests", "", "", "", "", "", "DRAFT", "Bram", "", ""],
+    ["Data: trader_relations", "data", "data/trader_relations.json", "5", JSON.stringify(["traders", "bram", "lines", "wary"]), "traders.bram.lines.wary", relData.traders.bram.lines.wary, "relations", "", "", "", "", "", "DRAFT", "Bram", "", ""],
+    ["Data: trader_relations", "data", "data/trader_relations.json", "6", JSON.stringify(["traders", "bram", "lines", "sore"]), "traders.bram.lines.sore", relData.traders.bram.lines.sore, "relations", "", "", "", "", "", "DRAFT", "Bram", "", ""],
+    ["Data: locations", "data", "data/locations.json", "3", JSON.stringify([0, "long_haul", "text"]), "slipway.text", locData[0].long_haul.text, "locations", "", "", "", "", "", "DRAFT", "", "", ""],
+  ];
+  const pyCell = (v) => (/[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+  const csvText = "\uFEFF" + csvRows.map((r) => r.map(pyCell).join(",")).join("\n") + "\n";
+
+  const stubReviewPack = `#!/usr/bin/env python3
+import csv, json, os, sys
+SHEET = "docs/review/text_review.csv"
+
+def get_at(doc, path):
+    cur = doc
+    for p in path: cur = cur[p]
+    return cur
+
+def set_at(doc, path, val):
+    cur = doc
+    for p in path[:-1]: cur = cur[p]
+    cur[path[-1]] = val
+
+def read_rows():
+    with open(SHEET, encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f)), csv.DictReader(open(SHEET, encoding="utf-8-sig", newline="")).fieldnames
+
+def write_rows(fieldnames, rows):
+    with open(SHEET, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames, lineterminator="\\n")
+        w.writeheader()
+        w.writerows(rows)
+
+args = sys.argv[1:]
+if "--check" in args:
+    sys.exit(0)
+if "--apply" in args:
+    dry = "--yes" not in args
+    rows, fieldnames = read_rows()
+    applied = 0
+    for r in rows:
+        rw = (r.get("owner_rewrite") or "").strip()
+        if r.get("status") == "OWNER-OK" and rw and r.get("source") == "data":
+            fp = r["file"]
+            dp = json.loads(r["data_path"])
+            if not dry:
+                doc = json.load(open(fp, encoding="utf-8"))
+                set_at(doc, dp, rw)
+                json.dump(doc, open(fp, "w", encoding="utf-8"), indent=2)
+                r["current_text"] = rw
+                r["owner_rewrite"] = ""
+            print(f"UPDATE {fp} {r['id']}")
+            applied += 1
+    if not dry and applied:
+        write_rows(fieldnames, rows)
+    print(f"applied={applied}")
+    sys.exit(0)
+if "--write" in args:
+    rows, fieldnames = read_rows()
+    for r in rows:
+        if r.get("source") == "data":
+            doc = json.load(open(r["file"], encoding="utf-8"))
+            r["current_text"] = get_at(doc, json.loads(r["data_path"]))
+    write_rows(fieldnames, rows)
+    sys.exit(0)
+sys.exit(0)
+`;
+
+  fs.mkdirSync(path.join(work, "data"), { recursive: true });
+  fs.mkdirSync(path.join(work, "docs", "review"), { recursive: true });
+  fs.mkdirSync(path.join(work, "tools"), { recursive: true });
+  fs.writeFileSync(path.join(work, "data", "questlines.json"), JSON.stringify(questData, null, 2));
+  fs.writeFileSync(path.join(work, "data", "trader_relations.json"), JSON.stringify(relData, null, 2));
+  fs.writeFileSync(path.join(work, "data", "locations.json"), JSON.stringify(locData, null, 2));
+  fs.writeFileSync(path.join(work, "docs", "review", "text_review.csv"), csvText);
+  fs.writeFileSync(path.join(work, "tools", "review_pack.py"), stubReviewPack);
+
+  git(work, "init", "-q", "-b", "main");
+  git(work, "config", "commit.gpgsign", "false");
+  git(work, "add", "-A");
+  git(work, "commit", "-q", "-m", "init harbor fixture");
+  execFileSync("git", ["clone", "-q", "--bare", work, origin]);
+  git(work, "remote", "add", "origin", origin);
+  git(work, "fetch", "-q", "origin");
+  return { origin, work };
+}
+
+test("vault format registry allows registering additional formats", () => {
+  registerVaultFormat({
+    id: "custom-test-v1",
+    label: "Custom test format",
+    parseFile: (rel, raw) => ({ role: "canonical", title: rel, fileHash: String(raw.length), residualHash: "0", blocks: [], tracked: [] }),
+  });
+  assert.ok(getVaultFormat("custom-test-v1"));
+  assert.ok(listVaultFormats().some((f) => f.id === "export-v1"));
+  assert.ok(listVaultFormats().some((f) => f.id === "custom-test-v1"));
+  const res = parseVaultFiles({ "page.md": "hello", "skip.txt": "nope", "../bad.md": "x", ".obsidian/a.md": "y" }, { formatId: "custom-test-v1" });
+  assert.deepEqual(Object.keys(res.files), ["page.md"]);
+});
+
+test("export-v1 unchanged round trip produces zero changes even with CRLF and BOM", () => {
+  const baseDir = path.join(tmp, "rt-base");
+  const liveDir = path.join(tmp, "rt-live");
+  writeVault(baseDir, FIXTURE_FILES);
+  const crlfBom = Object.fromEntries(Object.entries(FIXTURE_FILES).map(([k, v]) => [k, "\uFEFF" + v.replace(/\n/g, "\r\n")]));
+  crlfBom["ignore-me.png"] = "not markdown";
+  crlfBom[".obsidian/workspace.json"] = "{}";
+  writeVault(liveDir, crlfBom);
+
+  const home = path.join(tmp, "rt-home");
+  seedVaultBaseline("harbor", baseDir, { home });
+  const parsedBase = parseVaultFiles(readLocalVault(baseDir).files, { formatId: "export-v1" });
+  const parsedLive = parseVaultFiles(readLocalVault(liveDir).files, { formatId: "export-v1" });
+  assert.equal(Object.keys(parsedLive.files).length, Object.keys(FIXTURE_FILES).length);
+
+  const diff = computeVaultDiff({
+    baselineFiles: Object.fromEntries(Object.entries(parsedBase.files).map(([k, v]) => [k, { ...v, blocks: Object.fromEntries(v.blocks.map((b) => [b.id, b])), tracked: Object.fromEntries(v.tracked.map((t) => [t.key, t])) }])),
+    parsedFiles: parsedLive.files,
+    rowsById: new Map(),
+  });
+  assert.equal(diff.ready.length, 0);
+  assert.equal(diff.conflicts.length, 0);
+  assert.equal(diff.seen.length, 0);
+});
+
+test("diff detects every change type without silently dropping anything", () => {
+  const baseDir = path.join(tmp, "types-base");
+  const liveDir = path.join(tmp, "types-live");
+  const home = path.join(tmp, "types-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "types-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  const modified = { ...FIXTURE_FILES };
+  // Quest edit, reaction edit, objective edit, note edit, unkeyed line edit, prose edit
+  modified["Characters/Traders/Bram.md"] = FIXTURE_FILES["Characters/Traders/Bram.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", "Bring twenty coils of dry salt rope before high tide.")
+    .replace("'Saw you hauling lamp oil for the clerk.'", "'Saw you hauling lamp oil down by the clerk's shed.'")
+    .replace("**Objective:** Deliver 30 x Salt Rope", "**Objective:** Deliver 20 x Salt Rope")
+    .replace("**My notes:**", "**My notes:** Maybe raise the reward later.")
+    .replace("- **Dry the Pier** (12 x Rope Coil): 'Bring me {qty} dry coils and we are square.'", "- **Dry the Pier** (12 x Rope Coil): 'Bring me {qty} dry coils and I'll forget it.'")
+    .replace("Keeps dry hemp and tallow lamps ready for night boats.", "Keeps dry hemp, oakum, and tallow lamps ready.");
+  // Location long-haul edit
+  modified["Locations/Slipway.md"] = FIXTURE_FILES["Locations/Slipway.md"]
+    .replace("A timber barge drifted onto the slipway. The crew secured the hatch.", "A timber barge grounded on the slipway. The crew forced the hatch.");
+  // Code line edit + unkeyed line
+  modified["Lines/System voice.md"] = FIXTURE_FILES["Lines/System voice.md"]
+    .replace("Boat is already away.", "Your boat is already at sea.")
+    + "- Brand new line without an ID.\n";
+  // New page
+  modified["Characters/Squad/Newbie.md"] = "# Newbie\n\nFresh draft.\n";
+  // Deleted page
+  delete modified["Characters/Squad/Nora.md"];
+
+  writeVault(liveDir, modified);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  return getVaultStatus("harbor", {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  }).then((st) => {
+    assert.equal(st.reachable, true);
+    assert.deepEqual(st.ready.map((r) => r.id).sort(), ["bram.wary", "bram_1", "locations.json:slipway.text"]);
+    assert.equal(st.conflicts.length, 0);
+    const kinds = new Set(st.seen.map((s) => s.kind));
+    assert.ok(kinds.has("objective_edit"), "missing objective_edit");
+    assert.ok(kinds.has("note"), "missing note");
+    assert.ok(kinds.has("unkeyed_line"), "missing unkeyed_line");
+    assert.ok(kinds.has("code_line"), "missing code_line");
+    assert.ok(kinds.has("new_page"), "missing new_page");
+    assert.ok(kinds.has("deleted_page"), "missing deleted_page");
+    // History snapshot saved on forge
+    const histDir = path.join(home, "storybook", "harbor", "vault-history");
+    const log = execFileSync("git", ["log", "--oneline"], { cwd: histDir, encoding: "utf8" }).trim().split("\n");
+    assert.equal(log.length, 2, "expected baseline + changed-read history commits");
+  });
+});
+
+test("duplicate ID edited differently on two pages triggers picker and refuses auto-apply", async () => {
+  const baseDir = path.join(tmp, "dup-base");
+  const liveDir = path.join(tmp, "dup-live");
+  const home = path.join(tmp, "dup-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "dup-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = { ...FIXTURE_FILES };
+  edited["Characters/Traders/Bram.md"] = FIXTURE_FILES["Characters/Traders/Bram.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", "Version from Bram page.");
+  edited["Quests - all in order.md"] = FIXTURE_FILES["Quests - all in order.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", "Version from overview page.");
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const st = await getVaultStatus("harbor", {
+    repoPath: work, home, allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  });
+  assert.equal(st.ready.length, 0);
+  assert.equal(st.conflicts.length, 1);
+  assert.equal(st.conflicts[0].kind, "duplicate");
+  assert.equal(st.conflicts[0].options.length, 2);
+
+  // Applying without picking fails cleanly
+  await assert.rejects(() => applyVaultChanges("harbor", {}, {
+    repoPath: work, home, allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  }), /Nothing selected/);
+
+  // Picking one option applies ONLY that text
+  const chosen = st.conflicts[0].options.find((o) => o.relPath === "Quests - all in order.md");
+  const res = await applyVaultChanges("harbor", { picks: { bram_1: { source: chosen.source } } }, {
+    repoPath: work, home, allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  });
+  assert.equal(res.appliedCount, 1);
+  assert.equal(res.inMainGame, false);
+});
+
+test("three-way conflict blocks automatic apply when game text also changed", async () => {
+  const baseDir = path.join(tmp, "3w-base");
+  const liveDir = path.join(tmp, "3w-live");
+  const home = path.join(tmp, "3w-home");
+  const { work, origin } = makeStubGameRepo(path.join(tmp, "3w-repo"));
+  // Change game text for bram_1 on origin/main after baseline
+  const qlPath = path.join(work, "data", "questlines.json");
+  const ql = JSON.parse(fs.readFileSync(qlPath, "utf8"));
+  ql.questlines.bram.steps[0].story = "STORY-TODO: New wording from the game repo.";
+  fs.writeFileSync(qlPath, JSON.stringify(ql, null, 2));
+  execFileSync("python3", ["tools/review_pack.py", "--write"], { cwd: work });
+  execFileSync("git", ["add", "-A"], { cwd: work });
+  execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "game moved"], { cwd: work, env: { ...process.env, GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@l" } });
+  execFileSync("git", ["push", "-q", "origin", "main"], { cwd: work });
+  execFileSync("git", ["fetch", "-q", "origin"], { cwd: work });
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = { ...FIXTURE_FILES };
+  edited["Characters/Traders/Bram.md"] = FIXTURE_FILES["Characters/Traders/Bram.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", "Owner wording from Obsidian.");
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const st = await getVaultStatus("harbor", {
+    repoPath: work, home, allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  });
+  assert.equal(st.ready.length, 0);
+  assert.equal(st.conflicts.length, 1);
+  assert.equal(st.conflicts[0].kind, "three_way");
+  assert.equal(st.conflicts[0].liveText, "New wording from the game repo.");
+  assert.equal(st.conflicts[0].text, "Owner wording from Obsidian.");
+  // Unpicked 3-way conflict must not auto-apply
+  await assert.rejects(() => applyVaultChanges("harbor", {}, {
+    repoPath: work, home, allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  }), /Nothing selected/);
+  // keep-game intentionally skips applying
+  await assert.rejects(() => applyVaultChanges("harbor", { picks: { bram_1: { action: "keep-game" } } }, {
+    repoPath: work, home, allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  }), /Nothing selected/);
+  // keep-mine applies owner wording intentionally
+  const res = await applyVaultChanges("harbor", { picks: { bram_1: { action: "keep-mine" } } }, {
+    repoPath: work, home, allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  });
+  assert.equal(res.appliedCount, 1);
+  const revQuest = JSON.parse(execFileSync("git", ["show", `${res.branch}:data/questlines.json`], { cwd: work, encoding: "utf8" }));
+  assert.equal(revQuest.questlines.bram.steps[0].story, "Owner wording from Obsidian.");
+  assert.ok(origin);
+});
+
+test("duplicate ID edited identically on two pages collapses cleanly to one ready change", async () => {
+  const baseDir = path.join(tmp, "dup-same-base");
+  const liveDir = path.join(tmp, "dup-same-live");
+  const home = path.join(tmp, "dup-same-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "dup-same-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = { ...FIXTURE_FILES };
+  const nextLine = "Bring twenty coils of dry hemp before sunrise.";
+  edited["Characters/Traders/Bram.md"] = FIXTURE_FILES["Characters/Traders/Bram.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", nextLine);
+  edited["Quests - all in order.md"] = FIXTURE_FILES["Quests - all in order.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", nextLine);
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const st = await getVaultStatus("harbor", {
+    repoPath: work, home, allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  });
+  assert.equal(st.conflicts.length, 0);
+  assert.equal(st.ready.length, 1);
+  assert.equal(st.ready[0].id, "bram_1");
+  assert.equal(st.ready[0].text, nextLine);
+});
+
+test("unreachable SSH host falls back to cached last read with no hang", async () => {
+  const baseDir = path.join(tmp, "unreach-base");
+  const home = path.join(tmp, "unreach-home");
+  writeVault(baseDir, FIXTURE_FILES);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const st = await getVaultStatus("harbor", {
+    repoPath: null,
+    home,
+    vaultConfig: { transport: "ssh", host: "vault-host", path: "C:\\Vaults\\Harbor Watch" },
+    execFileFn: (_cmd, _args, _opts, cb) => cb(Object.assign(new Error("connect failed"), { killed: true }), "", "timeout"),
+  });
+  assert.equal(st.configured, true);
+  assert.equal(st.reachable, false);
+  assert.equal(st.cached, true);
+  assert.match(st.error, /Timed out/);
+  assert.equal(st.ready.length, 0);
+});
+
+test("hostile file names, quotes, Unicode, caps, and SSH command escaping are safe", () => {
+  assert.equal(isValidSshHost("vault-host"), true);
+  assert.equal(isValidSshHost("-oProxyCommand=bad"), false);
+  assert.equal(isValidSshHost("host;id"), false);
+  assert.equal(sanitizeVaultRelPath("../secret.md"), null);
+  assert.equal(sanitizeVaultRelPath(".obsidian/notes.md"), null);
+  assert.equal(sanitizeVaultRelPath("C:\\Windows\\a.md"), null);
+  assert.equal(sanitizeVaultRelPath("Characters/Café 'quote' $(id) `x`.md"), "Characters/Café 'quote' $(id) `x`.md");
+
+  const hostilePath = "C:\\Vaults\\Bob's \"Notes\" $(whoami) `test` — Café";
+  const encoded = buildWindowsReadCommand(hostilePath);
+  const decodedScript = Buffer.from(encoded, "base64").toString("utf16le");
+  assert.ok(!decodedScript.includes("$(whoami)"), "raw hostile path must never appear in PowerShell script");
+  assert.ok(decodedScript.includes(Buffer.from(hostilePath, "utf8").toString("base64")));
+
+  const rel = "Characters/Café 'n' $(id).md";
+  const content = "\uFEFFLine 1\r\nLine 2 — naïve\r\n";
+  const payload = JSON.stringify({
+    ok: true,
+    files: [
+      { relB64: Buffer.from(rel, "utf8").toString("base64"), contentB64: Buffer.from(content, "utf8").toString("base64"), size: Buffer.byteLength(content) },
+      { relB64: Buffer.from("../evil.md", "utf8").toString("base64"), contentB64: Buffer.from("nope", "utf8").toString("base64"), size: 4 },
+    ],
+    skipped: [],
+    truncated: false,
+    totalBytes: Buffer.byteLength(content),
+  });
+  const parsed = parseRemoteReadPayload(`** SSH banner **\n${payload}`);
+  assert.deepEqual(Object.keys(parsed.files), [rel]);
+  assert.equal(parsed.files[rel], content);
+  assert.ok(parsed.skipped.some((s) => s.reason === "unsafe-path"));
+
+  // Local caps + symlink + hostile filename
+  const capDir = path.join(tmp, "cap-vault");
+  writeVault(capDir, {
+    "a 'quote' $(id).md": "one",
+    "b — café.md": "two",
+    "c.md": "three",
+    "huge.md": "x".repeat(200),
+    "notes.txt": "ignored",
+  });
+  const capped = readLocalVault(capDir, { maxFiles: 2, maxFileBytes: 100 });
+  assert.equal(capped.fileCount, 2);
+  assert.equal(capped.truncated, true);
+  assert.ok(capped.files["a 'quote' $(id).md"]);
+});
+
+test("unconfigured project returns configured=false cleanly", async () => {
+  assert.equal(await resolveVaultConfig("demo", { teams: [{ id: "demo" }], settings: {} }), null);
+  assert.equal(normalizeVaultConfig(null), null);
+  const st = await getVaultStatus("demo", { teams: [{ id: "demo" }], settings: {} });
+  assert.deepEqual(st, { configured: false, project: "demo" });
+});
+
+test("Apply then Undo round-trip on a temp repo updates only the edited line and cleanly reverts", async () => {
+  const baseDir = path.join(tmp, "apply-base");
+  const liveDir = path.join(tmp, "apply-live");
+  const home = path.join(tmp, "apply-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "apply-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = { ...FIXTURE_FILES };
+  edited["Characters/Traders/Bram.md"] = FIXTURE_FILES["Characters/Traders/Bram.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", "Bring twelve clean coils of salt rope tonight.");
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const cfg = { transport: "local", path: liveDir, format: "export-v1" };
+  const before = await getVaultStatus("harbor", { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
+  assert.equal(before.ready.length, 1);
+
+  const applied = await applyVaultChanges("harbor", {}, { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.appliedCount, 1);
+  assert.equal(applied.canUndo, true);
+  assert.equal(applied.inMainGame, false);
+  assert.match(applied.message, /not in the main game/i);
+
+  // Main checkout stays untouched
+  const mainQuest = JSON.parse(fs.readFileSync(path.join(work, "data", "questlines.json"), "utf8"));
+  assert.match(mainQuest.questlines.bram.steps[0].story, /thirty coils/);
+
+  // Review branch holds the exact new line
+  const revQuest = JSON.parse(execFileSync("git", ["show", `${applied.branch}:data/questlines.json`], { cwd: work, encoding: "utf8" }));
+  assert.equal(revQuest.questlines.bram.steps[0].story, "Bring twelve clean coils of salt rope tonight.");
+  assert.equal(revQuest.questlines.bram.steps[1].story, mainQuest.questlines.bram.steps[1].story);
+
+  // Re-reading vault shows 0 pending changes (and Undo available!)
+  const afterApply = await getVaultStatus("harbor", { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
+  assert.equal(afterApply.ready.length, 0);
+  assert.equal(afterApply.lastApply.canUndo, true);
+
+  // Undo restores the original line on the review branch in a clean commit
+  const undone = await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp] });
+  assert.equal(undone.ok, true);
+  assert.equal(undone.undoneCount, 1);
+  const restored = JSON.parse(execFileSync("git", ["show", `${applied.branch}:data/questlines.json`], { cwd: work, encoding: "utf8" }));
+  assert.equal(restored.questlines.bram.steps[0].story, mainQuest.questlines.bram.steps[0].story);
+});
+
+test("HTTP vault write routes enforce owner-only access", async () => {
+  const { work } = makeStubGameRepo(path.join(tmp, "http-repo"));
+  const home = path.join(tmp, "http-home");
+  const req = (method, url, caller, body) =>
+    new Promise((resolve) => {
+      let status = 200;
+      let raw = "";
+      const fakeReq = Object.assign(new http.IncomingMessage(null), { method, url, headers: {}, body });
+      const fakeRes = {
+        setHeader() {},
+        get statusCode() { return status; },
+        set statusCode(v) { status = v; },
+        end(d) { raw = String(d ?? ""); resolve({ status, body: JSON.parse(raw || "{}") }); },
+      };
+      const handled = handleStorybookVaultRoute(fakeReq, fakeRes, {
+        caller,
+        vaultHome: home,
+        allowedGitRoots: [tmp],
+        resolveProject: async (k) => (k === "harbor" ? { key: "harbor", repoPath: work, adapter: {} } : null),
+        vaultConfig: null,
+      });
+      assert.equal(handled, true);
+    });
+
+  const agentApply = await req("POST", "/api/storybook/harbor/vault/apply", { kind: "agent", id: "a1" }, {});
+  assert.equal(agentApply.status, 403);
+  const agentUndo = await req("POST", "/api/storybook/harbor/vault/undo", { kind: "agent", id: "a1" }, {});
+  assert.equal(agentUndo.status, 403);
+  const agentSeed = await req("POST", "/api/storybook/harbor/vault/seed", { kind: "agent", id: "a1" }, { path: tmp });
+  assert.equal(agentSeed.status, 403);
+  const ownerGet = await req("GET", "/api/storybook/harbor/vault", { kind: "owner" });
+  assert.equal(ownerGet.status, 200);
+  assert.equal(ownerGet.body.configured, false);
+});
+
+test("M2: /vault/seed rejects request paths and uses only configured vault or baselinePath", async () => {
+  const { work } = makeStubGameRepo(path.join(tmp, "m2-repo"));
+  const baseDir = path.join(tmp, "m2-base");
+  const liveDir = path.join(tmp, "m2-live");
+  const home = path.join(tmp, "m2-home");
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, FIXTURE_FILES);
+
+  const makeReq = (body, vaultConfig) =>
+    new Promise((resolve) => {
+      let status = 200;
+      let raw = "";
+      const fakeReq = Object.assign(new http.IncomingMessage(null), { method: "POST", url: "/api/storybook/harbor/vault/seed", headers: {}, body });
+      const fakeRes = {
+        setHeader() {},
+        get statusCode() { return status; },
+        set statusCode(v) { status = v; },
+        end(d) { raw = String(d ?? ""); resolve({ status, body: JSON.parse(raw || "{}") }); },
+      };
+      const handled = handleStorybookVaultRoute(fakeReq, fakeRes, {
+        caller: { kind: "owner" },
+        vaultHome: home,
+        allowedGitRoots: [tmp],
+        resolveProject: async (k) => (k === "harbor" ? { key: "harbor", repoPath: work, adapter: {} } : null),
+        vaultConfig,
+      });
+      assert.equal(handled, true);
+    });
+
+  // Request-supplied path must be refused even for owner
+  const withPath = await makeReq({ path: baseDir }, { transport: "local", path: liveDir });
+  assert.equal(withPath.status, 400);
+  assert.match(withPath.body.error, /cannot be provided/i);
+
+  // Remote SSH vault with no configured baselinePath refuses to seed
+  const remoteNoBase = await makeReq({}, { transport: "ssh", host: "vault-host", path: "C:\\Vaults\\Harbor" });
+  assert.equal(remoteNoBase.status, 400);
+  assert.match(remoteNoBase.body.error, /baselinePath/i);
+
+  // Configured baselinePath seeds cleanly with empty body
+  const withBase = await makeReq({}, { transport: "ssh", host: "vault-host", path: "C:\\Vaults\\Harbor", baselinePath: baseDir });
+  assert.equal(withBase.status, 200);
+  assert.equal(withBase.body.ok, true);
+  assert.equal(withBase.body.fileCount, Object.keys(FIXTURE_FILES).length);
+
+  // Configured local vault seeds from cfg.path when baselinePath is absent
+  const withLocal = await makeReq({}, { transport: "local", path: liveDir });
+  assert.equal(withLocal.status, 200);
+  assert.equal(withLocal.body.ok, true);
+  assert.equal(withLocal.body.fileCount, Object.keys(FIXTURE_FILES).length);
+});
+
+test("L1: remote PowerShell walk skips ReparsePoint directories without -Recurse", () => {
+  const encoded = buildWindowsReadCommand("C:\\Vaults\\Harbor Watch");
+  const script = Buffer.from(encoded, "base64").toString("utf16le");
+  assert.ok(!/-Recurse\b/i.test(script), "PowerShell script must not use Get-ChildItem -Recurse");
+  assert.ok(script.includes("FileAttributes]::ReparsePoint"), "must check ReparsePoint attribute");
+  assert.ok(script.includes("reason = 'reparse-point'"), "must record skipped reparse points");
+  assert.ok(script.includes("reason = 'unreadable'"), "must catch locked/unreadable files individually");
+  assert.ok(script.includes("$item.PSIsContainer") && script.includes("$queue.Enqueue($full)"), "must only enqueue non-reparse directories");
+});
+
+test("L2: after another commit on review branch, status explains why Undo is unavailable and Undo still refuses", async () => {
+  const baseDir = path.join(tmp, "l2-base");
+  const liveDir = path.join(tmp, "l2-live");
+  const home = path.join(tmp, "l2-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "l2-repo"));
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = { ...FIXTURE_FILES };
+  edited["Characters/Traders/Bram.md"] = FIXTURE_FILES["Characters/Traders/Bram.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", "Bring ten dry coils to the dock.");
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const cfg = { transport: "local", path: liveDir, format: "export-v1" };
+  const applied = await applyVaultChanges("harbor", {}, { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
+  assert.equal(applied.canUndo, true);
+
+  // Simulate someone else committing on the review branch worktree
+  const wtList = execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: work, encoding: "utf8" });
+  const wtPath = wtList.split("\n\n").find((blk) => blk.includes(`refs/heads/${applied.branch}`))?.match(/^worktree (.+)$/m)?.[1];
+  assert.ok(wtPath, "expected review worktree");
+  fs.writeFileSync(path.join(wtPath, "OTHER.txt"), "external commit\n", "utf8");
+  execFileSync("git", ["add", "OTHER.txt"], { cwd: wtPath });
+  execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "external"], {
+    cwd: wtPath,
+    env: { ...process.env, GIT_AUTHOR_NAME: "Other", GIT_AUTHOR_EMAIL: "o@l", GIT_COMMITTER_NAME: "Other", GIT_COMMITTER_EMAIL: "o@l" },
+  });
+
+  const st = await getVaultStatus("harbor", { repoPath: work, home, allowedGitRoots: [tmp], vaultConfig: cfg });
+  assert.equal(st.lastApply.canUndo, false);
+  assert.match(st.lastApply.undoUnavailableReason, /someone else committed/i);
+
+  await assert.rejects(
+    () => undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp] }),
+    /Something else changed/,
+  );
+});
+
+test("L3: renamed or copied page that was also edited shows the changed text", () => {
+  const baseDir = path.join(tmp, "l3-base");
+  const copiedDir = path.join(tmp, "l3-copy");
+  const renamedDir = path.join(tmp, "l3-rename");
+  const home = path.join(tmp, "l3-home");
+  writeVault(baseDir, FIXTURE_FILES);
+  const editedBram = FIXTURE_FILES["Characters/Traders/Bram.md"]
+    .replace("Bring thirty coils of dry salt rope to the slipway.", "Bring nine coils of braided hemp at dusk.");
+
+  // Copied & edited
+  writeVault(copiedDir, { ...FIXTURE_FILES, "Characters/Traders/Bram copy.md": editedBram });
+  seedVaultBaseline("harbor", baseDir, { home });
+  const parsedBase = parseVaultFiles(readLocalVault(baseDir).files, { formatId: "export-v1" });
+  const baseStateFiles = Object.fromEntries(
+    Object.entries(parsedBase.files).map(([k, v]) => [k, { ...v, blocks: Object.fromEntries(v.blocks.map((b) => [b.id, b])), tracked: Object.fromEntries(v.tracked.map((t) => [t.key, t])) }]),
+  );
+  const copyDiff = computeVaultDiff({ baselineFiles: baseStateFiles, parsedFiles: parseVaultFiles(readLocalVault(copiedDir).files, { formatId: "export-v1" }).files });
+  const copyEntry = copyDiff.seen.find((s) => s.kind === "new_page" && s.relPath === "Characters/Traders/Bram copy.md");
+  assert.ok(copyEntry, "expected new_page entry for copied page");
+  assert.equal(copyEntry.edits?.length, 1);
+  assert.equal(copyEntry.edits[0].before, "Bring thirty coils of dry salt rope to the slipway.");
+  assert.equal(copyEntry.edits[0].after, "Bring nine coils of braided hemp at dusk.");
+  assert.match(copyEntry.detail, /1 edited line/);
+  assert.match(copyEntry.detail, /Bram\.md/);
+
+  // Renamed & edited
+  const renamed = { ...FIXTURE_FILES, "Characters/Traders/Bram v2.md": editedBram };
+  delete renamed["Characters/Traders/Bram.md"];
+  writeVault(renamedDir, renamed);
+  const renameDiff = computeVaultDiff({ baselineFiles: baseStateFiles, parsedFiles: parseVaultFiles(readLocalVault(renamedDir).files, { formatId: "export-v1" }).files });
+  const renameEntry = renameDiff.seen.find((s) => s.kind === "new_page" && s.relPath === "Characters/Traders/Bram v2.md");
+  assert.ok(renameEntry, "expected new_page entry for renamed page");
+  assert.equal(renameEntry.edits?.length, 1);
+  assert.equal(renameEntry.edits[0].after, "Bring nine coils of braided hemp at dusk.");
+});
+
+test("L4: unreadable/locked file never fails whole read and is never treated as deleted", async () => {
+  const baseDir = path.join(tmp, "l4-base");
+  const home = path.join(tmp, "l4-home");
+  writeVault(baseDir, FIXTURE_FILES);
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const remaining = { ...FIXTURE_FILES };
+  delete remaining["Characters/Squad/Nora.md"];
+
+  const st = await getVaultStatus("harbor", {
+    repoPath: null,
+    home,
+    vaultConfig: { transport: "local", path: baseDir, format: "export-v1" },
+    readVaultFn: async () => ({
+      files: remaining,
+      skipped: [{ rel: "Characters/Squad/Nora.md", reason: "unreadable" }],
+      truncated: false,
+      totalBytes: 100,
+      fileCount: Object.keys(remaining).length,
+    }),
+  });
+  assert.equal(st.reachable, true);
+  assert.ok(st.warnings.some((w) => /Could not read 1 file/i.test(w)));
+  assert.ok(!st.seen.some((s) => s.kind === "deleted_page" && s.relPath === "Characters/Squad/Nora.md"), "must never treat unreadable file as deleted");
+  const unred = st.seen.find((s) => s.kind === "unreadable" && s.relPath === "Characters/Squad/Nora.md");
+  assert.ok(unred, "must show unreadable entry");
+  assert.equal(unred.label, "Could not be read");
+
+  // Previous cache copy of unreadable file is preserved
+  const cachedNora = path.join(home, "storybook", "harbor", "vault-cache", "Characters", "Squad", "Nora.md");
+  assert.ok(fs.existsSync(cachedNora), "cached copy of unreadable file must be preserved");
+  // Local read also skips unreadable files without throwing when not running as root
+  if (typeof process.getuid === "function" && process.getuid() !== 0) {
+    const lockedDir = path.join(tmp, "l4-local");
+    writeVault(lockedDir, FIXTURE_FILES);
+    const target = path.join(lockedDir, "Characters", "Squad", "Nora.md");
+    fs.chmodSync(target, 0o000);
+    try {
+      const localRes = readLocalVault(lockedDir);
+      assert.ok(localRes.skipped.some((s) => s.rel === "Characters/Squad/Nora.md" && s.reason === "unreadable"));
+      assert.ok(localRes.files["Start here.md"]);
+    } finally {
+      fs.chmodSync(target, 0o644);
+    }
+  }
+});

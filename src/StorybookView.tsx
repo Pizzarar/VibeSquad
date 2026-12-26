@@ -18,6 +18,7 @@ import { closeBlueprint, getBlueprintTarget, takeBlueprintReplace } from "./blue
 import { closeDarkroom, getDarkroomTarget, takeDarkroomReplace } from "./darkroomNavigation";
 import { ProjectTabs } from "./ProjectTabs";
 import { StorybookHome } from "./StorybookHome";
+import { createDefaultVaultUiState, StorybookVault, type VaultStatus, type VaultUiState } from "./StorybookVault";
 import type { TextChanges, TextPreset } from "./StorybookText";
 import { StorybookText, type TextFocus } from "./StorybookText";
 import { buildReviewRows } from "./storybookReview";
@@ -2084,6 +2085,33 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const [preset, setPreset] = useState<TextPreset>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const guideCheckedFor = useRef<string | null>(null);
+  // Vault landing state: when a project has an Obsidian vault configured, land on StorybookVault first
+  // and keep the existing views one click behind "Checks & browse".
+  const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const [vaultResolved, setVaultResolved] = useState(false);
+  const [showBrowse, setShowBrowse] = useState(false);
+  const [vaultUi, setVaultUi] = useState<VaultUiState>(() => createDefaultVaultUiState());
+  useEffect(() => {
+    setVaultStatus(null);
+    setVaultResolved(Boolean(initial));
+    setShowBrowse(false);
+    setVaultUi(createDefaultVaultUiState());
+    if (initial) return;
+    let cancelled = false;
+    fetch(`${api(projectId)}/vault`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        if (cancelled) return;
+        if (body && typeof body === "object" && body.configured === true) {
+          setVaultStatus(body as VaultStatus);
+        }
+        setVaultResolved(true);
+      })
+      .catch(() => { if (!cancelled) setVaultResolved(true); });
+    return () => { cancelled = true; };
+  }, [projectId, initial]);
+  const vaultConfigured = Boolean(vaultStatus?.configured);
+  const showVaultLanding = vaultConfigured && !showBrowse;
 
   // V7 minor 2 (idea-1172): real history entries for in-Storybook tab/sheet navigation + scroll restoration.
   const rootRef = useRef<HTMLDivElement>(null);
@@ -2613,10 +2641,13 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const renderChip: ChipRenderer = useCallback((e, label) => <Chip e={e} card={card} onGo={goTo} label={label} />, [card, goTo]);
 
   useEffect(() => {
-    if (!snap || guideCheckedFor.current === projectId) return;
+    if (vaultConfigured) setGuideOpen(false);
+  }, [vaultConfigured]);
+  useEffect(() => {
+    if (!snap || !vaultResolved || guideCheckedFor.current === projectId) return;
     guideCheckedFor.current = projectId;
-    if (!finalMock && shouldAutoOpenGuide(projectId)) setGuideOpen(true);
-  }, [snap, projectId, finalMock]);
+    if (!finalMock && !vaultConfigured && shouldAutoOpenGuide(projectId)) setGuideOpen(true);
+  }, [snap, vaultResolved, vaultConfigured, projectId, finalMock]);
   const closeGuide = useCallback(() => {
     setGuideOpen(false);
     setGuideDismissed(projectId);
@@ -2868,6 +2899,9 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
           {!inMockFrame && (
             <button type="button" className="mock-t sb-mock-standalone-only" data-testid="sb-back" onClick={() => onClose()}>← Back</button>
           )}
+          {vaultConfigured && (
+            <button type="button" className="sb-vault-back-pill" data-testid="sb-vault-back" onClick={() => setShowBrowse(false)}>← Vault</button>
+          )}
           {mockView === "map" ? (
             <>
               <button type="button" className="mock-t" data-testid="sb-mock-restart" disabled={!storyMap?.startId || (playPath.length === 1 && playPath[0] === storyMap.startId)} onClick={handleRestart}>Play from the start</button>
@@ -2957,6 +2991,35 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       </div>
     );
 
+    if (showVaultLanding) {
+      return (
+        <section ref={rootRef} className={inMockFrame ? "sb-root sb-mock-win" : "sb-root sb-mock-win mock-win"} data-testid="storybook-view" data-skin-view="final-mock" aria-label={`Storybook: ${name}`}
+          data-owns-escape={ownsEscape ? "storybook" : undefined} tabIndex={inStation ? -1 : undefined} style={inStation ? { outline: "none" } : undefined}>
+          {!inMockFrame && (
+            <header className="mock-ramp sb-mock-ramp">
+              <span className="mock-px sb-mock-ramp-title">{name ? `Storybook: ${name}` : "Storybook"}</span>
+              <span className="mock-win-btns" aria-hidden="true">
+                <i className="mock-win-btn-min" />
+                <i className="mock-win-btn-max" />
+                <i className="mock-win-btn-close" />
+              </span>
+            </header>
+          )}
+          <StorybookVault
+            projectId={projectId}
+            name={name || projectId}
+            initialStatus={vaultStatus}
+            onStatusChange={setVaultStatus}
+            uiState={vaultUi}
+            onUiStateChange={setVaultUi}
+            onBrowse={() => setShowBrowse(true)}
+            onClose={!inMockFrame ? onClose : undefined}
+            onAfterMutate={() => setLoadTry((n) => n + 1)}
+          />
+        </section>
+      );
+    }
+
     return (
       <section ref={rootRef} className={inMockFrame ? "sb-root sb-mock-win" : "sb-root sb-mock-win mock-win"} data-testid="storybook-view" data-skin-view="final-mock" aria-label={`Storybook: ${name}`}
         data-owns-escape={ownsEscape ? "storybook" : undefined} tabIndex={inStation ? -1 : undefined} style={inStation ? { outline: "none" } : undefined}>
@@ -3037,10 +3100,31 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     );
   }
 
+  if (showVaultLanding) {
+    return (
+      <div ref={rootRef} className="sb-root" data-testid="storybook-view">
+        <StorybookVault
+          projectId={projectId}
+          name={name || projectId}
+          initialStatus={vaultStatus}
+          onStatusChange={setVaultStatus}
+          uiState={vaultUi}
+          onUiStateChange={setVaultUi}
+          onBrowse={() => setShowBrowse(true)}
+          onClose={onClose}
+          onAfterMutate={() => setLoadTry((n) => n + 1)}
+        />
+      </div>
+    );
+  }
+
   return (
     <div ref={rootRef} className="sb-root" data-testid="storybook-view">
       <header className="sb-head">
         <button type="button" className="sb-btn sb-back" data-testid="sb-back" aria-label="Back" onClick={() => onClose()}><span className="sb-back-arrow" aria-hidden="true">←</span><span className="sb-back-text" aria-hidden="true"> Back</span></button>
+        {vaultConfigured && (
+          <button type="button" className="sb-vault-back-pill" data-testid="sb-vault-back" onClick={() => setShowBrowse(false)}>← Vault</button>
+        )}
         <div className="sb-title">
           <span className="sb-eye" aria-hidden="true">◉</span>
           <h2><span className="sb-word">Storybook </span><span className="sb-sep" aria-hidden="true">· </span><span className="sb-proj">{name}</span></h2>

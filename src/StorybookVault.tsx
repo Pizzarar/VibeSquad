@@ -1,0 +1,974 @@
+// Calm Obsidian vault landing page for Storybook (Block B1).
+// Shows only what changed, Apply, Undo, and a quiet "Checks & browse" button to reach everything else.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import "./StorybookVault.css";
+
+export type VaultReadyItem = {
+  id: string;
+  targetId: string;
+  kind: string;
+  label: string;
+  file: string;
+  relPath: string;
+  line: number;
+  canonical: boolean;
+  source: string;
+  baseText: string;
+  liveText: string;
+  text: string;
+};
+
+export type VaultConflictOption = {
+  source: string;
+  relPath: string;
+  line: number;
+  canonical: boolean;
+  text: string;
+};
+
+export type VaultConflictItem =
+  | {
+      id: string;
+      targetId: string;
+      kind: "duplicate";
+      label: string;
+      baseText: string;
+      liveText: string | null;
+      options: VaultConflictOption[];
+    }
+  | {
+      id: string;
+      targetId: string;
+      kind: "three_way";
+      label: string;
+      relPath: string;
+      line: number;
+      file: string;
+      baseText: string;
+      liveText: string;
+      text: string;
+    };
+
+export type VaultSeenEdit = {
+  id: string;
+  label: string;
+  before: string;
+  after: string;
+};
+
+export type VaultSeenItem = {
+  key: string;
+  kind: string;
+  label: string;
+  relPath: string;
+  line?: number;
+  detail?: string;
+  before?: string;
+  after?: string;
+  edits?: VaultSeenEdit[];
+};
+
+export type VaultLastApply = {
+  branch: string;
+  beforeHead: string | null;
+  afterHead: string | null;
+  committed: string | null;
+  appliedCount: number;
+  files: string[];
+  appliedIds: string[];
+  at: string;
+  undoneAt?: string | null;
+  canUndo?: boolean;
+  undoUnavailableReason?: string | null;
+};
+
+export type VaultStatus = {
+  configured: boolean;
+  project: string;
+  format?: string;
+  host?: string | null;
+  reachable?: boolean;
+  cached?: boolean;
+  seeded?: boolean;
+  error?: string | null;
+  warnings?: string[];
+  fileCount?: number;
+  lastReadAt?: string | null;
+  lastReachableAt?: string | null;
+  lastSnapshotAt?: string | null;
+  ready?: VaultReadyItem[];
+  conflicts?: VaultConflictItem[];
+  seen?: VaultSeenItem[];
+  branch?: string | null;
+  gameRef?: string | null;
+  inMainGame?: boolean;
+  lastApply?: VaultLastApply | null;
+};
+
+export type VaultPick =
+  | { source: string }
+  | { action: "keep-mine" | "keep-game" | "skip" };
+
+export type VaultOpenGroups = { ready: boolean; conflicts: boolean; seen: boolean };
+
+export type VaultUiState = {
+  unchecked: Set<string>;
+  picks: Record<string, VaultPick>;
+  openGroups: VaultOpenGroups;
+  scrollTop: number;
+};
+
+export function createDefaultVaultUiState(): VaultUiState {
+  return {
+    unchecked: new Set(),
+    picks: {},
+    openGroups: { ready: true, conflicts: true, seen: true },
+    scrollTop: 0,
+  };
+}
+
+type DiffToken = { kind: "eq" | "del" | "ins"; text: string };
+
+const LONG_DIFF_CHAR_LIMIT = 120;
+const CLAMP_CHAR_HINT = 380;
+const MAX_LCS_TOKENS = 400;
+
+function tokenizeWords(text: string): string[] {
+  return text.match(/\S+|\s+/g) ?? [];
+}
+
+/**
+ * Word-level diff using LCS for typical prose, with a fast common-prefix/suffix fallback
+ * for very long texts so rendering stays instantaneous.
+ */
+function diffWords(oldText: string, newText: string): DiffToken[] {
+  if (oldText === newText) return [{ kind: "eq", text: oldText }];
+  const a = tokenizeWords(oldText);
+  const b = tokenizeWords(newText);
+
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) {
+    suffix++;
+  }
+
+  const aMid = a.slice(prefix, a.length - suffix);
+  const bMid = b.slice(prefix, b.length - suffix);
+  const out: DiffToken[] = [];
+  const push = (kind: DiffToken["kind"], text: string) => {
+    if (!text) return;
+    if (out.length && out[out.length - 1].kind === kind) out[out.length - 1].text += text;
+    else out.push({ kind, text });
+  };
+
+  if (prefix > 0) push("eq", a.slice(0, prefix).join(""));
+
+  if (aMid.length === 0) {
+    push("ins", bMid.join(""));
+  } else if (bMid.length === 0) {
+    push("del", aMid.join(""));
+  } else if (aMid.length * bMid.length > MAX_LCS_TOKENS * MAX_LCS_TOKENS) {
+    push("del", aMid.join(""));
+    push("ins", bMid.join(""));
+  } else {
+    const m = aMid.length;
+    const n = bMid.length;
+    const dp: Int32Array[] = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = aMid[i] === bMid[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (aMid[i] === bMid[j]) {
+        push("eq", aMid[i]);
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        push("del", aMid[i]);
+        i++;
+      } else {
+        push("ins", bMid[j]);
+        j++;
+      }
+    }
+    while (i < m) push("del", aMid[i++]);
+    while (j < n) push("ins", bMid[j++]);
+  }
+
+  if (suffix > 0) push("eq", a.slice(a.length - suffix).join(""));
+  return out;
+}
+
+function isLongDiff(oldText: string, newText: string): boolean {
+  return (
+    oldText.length > LONG_DIFF_CHAR_LIMIT ||
+    newText.length > LONG_DIFF_CHAR_LIMIT ||
+    oldText.includes("\n") ||
+    newText.includes("\n")
+  );
+}
+
+function VaultTextDiff({ oldText, newText, testId }: { oldText: string; newText: string; testId?: string }) {
+  const long = isLongDiff(oldText, newText);
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  const boxRef = useRef<HTMLSpanElement>(null);
+
+  const tokens = useMemo(() => (long ? diffWords(oldText, newText) : null), [long, oldText, newText]);
+  const maybeTall = useMemo(() => {
+    if (!long) return false;
+    const total = (oldText + " " + newText).length;
+    const newlines = (oldText.match(/\n/g)?.length ?? 0) + (newText.match(/\n/g)?.length ?? 0);
+    return total > CLAMP_CHAR_HINT || newlines >= 5;
+  }, [long, oldText, newText]);
+
+  useEffect(() => {
+    if (!long || expanded) return;
+    const el = boxRef.current;
+    if (!el) return;
+    setOverflows(el.scrollHeight > el.clientHeight + 2);
+  }, [long, expanded, tokens]);
+
+  if (!long || !tokens) {
+    return (
+      <span className="sb-vault-diff" data-testid={testId}>
+        <span className="sb-vault-old">{oldText}</span>
+        <span className="sb-vault-new">{newText}</span>
+      </span>
+    );
+  }
+
+  const showToggle = expanded || overflows || maybeTall;
+  return (
+    <span className="sb-vault-diff sb-vault-diff-word" data-testid={testId}>
+      <span
+        ref={boxRef}
+        className={`sb-vault-word-body${expanded ? "" : " sb-vault-word-clamped"}`}
+      >
+        {tokens.map((tok, idx) =>
+          tok.kind === "del" ? (
+            <del key={idx} className="sb-vault-del">{tok.text}</del>
+          ) : tok.kind === "ins" ? (
+            <ins key={idx} className="sb-vault-ins">{tok.text}</ins>
+          ) : (
+            <span key={idx}>{tok.text}</span>
+          ),
+        )}
+      </span>
+      {showToggle && (
+        <button
+          type="button"
+          className="sb-vault-link-btn"
+          data-testid={testId ? `${testId}-toggle` : undefined}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setExpanded((v) => !v);
+          }}
+        >
+          {expanded ? "Show less" : "Show full"}
+        </button>
+      )}
+    </span>
+  );
+}
+
+function formatTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+function vaultApi(projectId: string, suffix = ""): string {
+  return `/api/storybook/${encodeURIComponent(projectId)}/vault${suffix}`;
+}
+
+async function fetchJson(url: string, init?: RequestInit): Promise<{ status: number; body: Record<string, unknown> }> {
+  const res = await fetch(url, { cache: "no-store", ...init });
+  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  return { status: res.status, body };
+}
+
+type Props = {
+  projectId: string;
+  name: string;
+  initialStatus?: VaultStatus | null;
+  onStatusChange?: (status: VaultStatus) => void;
+  uiState?: VaultUiState;
+  onUiStateChange?: (updater: (prev: VaultUiState) => VaultUiState) => void;
+  onBrowse: () => void;
+  onClose?: () => void;
+  onAfterMutate?: () => void;
+};
+
+export function StorybookVault({
+  projectId,
+  name,
+  initialStatus = null,
+  onStatusChange,
+  uiState,
+  onUiStateChange,
+  onBrowse,
+  onClose,
+  onAfterMutate,
+}: Props) {
+  const [status, setStatus] = useState<VaultStatus | null>(initialStatus);
+  const [loading, setLoading] = useState(!initialStatus);
+  const [busy, setBusy] = useState<"refresh" | "apply" | "undo" | null>(null);
+  const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string; branch?: string | null } | null>(null);
+  const [showErrorDetails, setShowErrorDetails] = useState(false);
+  const [localUi, setLocalUi] = useState<VaultUiState>(() => createDefaultVaultUiState());
+  const rootRef = useRef<HTMLDivElement>(null);
+  const restoredScrollRef = useRef(false);
+
+  const ui = uiState ?? localUi;
+  const updateUi = useCallback(
+    (updater: (prev: VaultUiState) => VaultUiState) => {
+      if (onUiStateChange) onUiStateChange(updater);
+      else setLocalUi(updater);
+    },
+    [onUiStateChange],
+  );
+
+  const { unchecked, picks, openGroups } = ui;
+
+  useEffect(() => {
+    if (initialStatus) {
+      setStatus(initialStatus);
+      setLoading(false);
+    }
+  }, [initialStatus]);
+
+  // Restore scroll position when returning from Checks & browse (retry briefly until layout settles).
+  useEffect(() => {
+    if (restoredScrollRef.current) return;
+    const saved = ui.scrollTop;
+    if (saved <= 0) {
+      restoredScrollRef.current = true;
+      return;
+    }
+    let cancelled = false;
+    let frames = 0;
+    let raf = 0;
+    const attempt = () => {
+      if (cancelled) return;
+      const parent = rootRef.current?.closest(".sb-root") as HTMLElement | null;
+      const target = parent && parent.scrollHeight > parent.clientHeight ? parent : rootRef.current;
+      if (target && target.scrollHeight > target.clientHeight) {
+        target.scrollTop = saved;
+        if (Math.abs(target.scrollTop - saved) <= 2 || ++frames > 15) {
+          restoredScrollRef.current = true;
+          return;
+        }
+      } else if (++frames > 15) {
+        restoredScrollRef.current = true;
+        return;
+      }
+      raf = requestAnimationFrame(attempt);
+    };
+    raf = requestAnimationFrame(attempt);
+    return () => {
+      cancelled = true;
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [ui.scrollTop, status]);
+
+  const handleBrowse = () => {
+    const parent = rootRef.current?.closest(".sb-root") as HTMLElement | null;
+    const scrollTop =
+      parent && parent.scrollHeight > parent.clientHeight
+        ? parent.scrollTop
+        : (rootRef.current?.scrollTop ?? 0);
+    updateUi((prev) => ({ ...prev, scrollTop }));
+    onBrowse();
+  };
+
+  const load = useCallback(async (isRefresh = false) => {
+    if (isRefresh) setBusy("refresh");
+    else setLoading(true);
+    try {
+      const r = await fetchJson(vaultApi(projectId));
+      if (r.status >= 400) {
+        setMessage({ kind: "err", text: String(r.body?.error ?? "Could not read vault.") });
+        return;
+      }
+      const next = r.body as unknown as VaultStatus;
+      setStatus(next);
+      onStatusChange?.(next);
+      if (isRefresh) {
+        setMessage(null);
+        setShowErrorDetails(false);
+      }
+      const readyIds = new Set((next.ready ?? []).map((x) => x.id));
+      const conflictIds = new Set((next.conflicts ?? []).map((x) => x.id));
+      updateUi((prev) => {
+        const nextUnchecked = new Set([...prev.unchecked].filter((id) => readyIds.has(id)));
+        const nextPicks: Record<string, VaultPick> = {};
+        for (const [k, v] of Object.entries(prev.picks)) {
+          if (conflictIds.has(k)) nextPicks[k] = v;
+        }
+        return { ...prev, unchecked: nextUnchecked, picks: nextPicks };
+      });
+    } catch (e) {
+      setMessage({ kind: "err", text: e instanceof Error ? e.message : "Could not read vault." });
+    } finally {
+      setLoading(false);
+      setBusy(null);
+    }
+  }, [projectId, onStatusChange, updateUi]);
+
+  useEffect(() => {
+    if (!initialStatus) void load(false);
+  }, [initialStatus, load]);
+
+  const ready = useMemo(() => status?.ready ?? [], [status]);
+  const conflicts = useMemo(() => status?.conflicts ?? [], [status]);
+  const seen = useMemo(() => status?.seen ?? [], [status]);
+
+  const selectedReadyIds = useMemo(
+    () => ready.filter((item) => !unchecked.has(item.id)).map((item) => item.id),
+    [ready, unchecked],
+  );
+
+  const pickedApplyCount = useMemo(() => {
+    let n = 0;
+    for (const c of conflicts) {
+      const p = picks[c.id];
+      if (!p) continue;
+      if (c.kind === "duplicate" && "source" in p) n++;
+      if (c.kind === "three_way" && "action" in p && p.action === "keep-mine") n++;
+    }
+    return n;
+  }, [conflicts, picks]);
+
+  const unpickedConflictCount = useMemo(
+    () => conflicts.filter((c) => !picks[c.id]).length,
+    [conflicts, picks],
+  );
+
+  const totalToApply = selectedReadyIds.length + pickedApplyCount;
+  const totalAvailable = ready.length + pickedApplyCount;
+  const hasAnything = ready.length > 0 || conflicts.length > 0 || seen.length > 0;
+
+  const toggleReady = (id: string) => {
+    updateUi((prev) => {
+      const next = new Set(prev.unchecked);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return { ...prev, unchecked: next };
+    });
+  };
+
+  const selectAllReady = () => {
+    updateUi((prev) => ({ ...prev, unchecked: new Set() }));
+  };
+
+  const selectNoneReady = () => {
+    updateUi((prev) => ({ ...prev, unchecked: new Set(ready.map((r) => r.id)) }));
+  };
+
+  const setPick = (id: string, pick: VaultPick) => {
+    updateUi((prev) => ({ ...prev, picks: { ...prev.picks, [id]: pick } }));
+  };
+
+  const toggleGroup = (key: keyof VaultOpenGroups) => {
+    updateUi((prev) => ({
+      ...prev,
+      openGroups: { ...prev.openGroups, [key]: !prev.openGroups[key] },
+    }));
+  };
+
+  const applySelected = async () => {
+    if (busy || totalToApply === 0) return;
+    setBusy("apply");
+    setMessage(null);
+    try {
+      const r = await fetchJson(vaultApi(projectId, "/apply"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ids: selectedReadyIds, picks }),
+      });
+      if (r.status >= 400) {
+        setMessage({ kind: "err", text: String(r.body?.error ?? "Could not apply changes.") });
+        return;
+      }
+      updateUi((prev) => ({ ...prev, unchecked: new Set(), picks: {} }));
+      const count = Number(r.body?.appliedCount ?? totalToApply);
+      const branch = typeof r.body?.branch === "string" ? r.body.branch : null;
+      setMessage({
+        kind: "ok",
+        text: `Saved ${count} change${count === 1 ? "" : "s"} for review. Not in the main game yet.`,
+        branch,
+      });
+      onAfterMutate?.();
+      await load(false);
+    } catch (e) {
+      setMessage({ kind: "err", text: e instanceof Error ? e.message : "Could not apply changes." });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const undoLast = async () => {
+    if (busy) return;
+    setBusy("undo");
+    setMessage(null);
+    try {
+      const r = await fetchJson(vaultApi(projectId, "/undo"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      if (r.status >= 400) {
+        setMessage({ kind: "err", text: String(r.body?.error ?? "Could not undo the last apply.") });
+        return;
+      }
+      const count = Number(r.body?.undoneCount ?? 0);
+      const branch = typeof r.body?.branch === "string" ? r.body.branch : null;
+      setMessage({
+        kind: "ok",
+        text: count > 0 ? `Undid ${count} change${count === 1 ? "" : "s"}.` : "Undid the last vault apply.",
+        branch,
+      });
+      onAfterMutate?.();
+      await load(false);
+    } catch (e) {
+      setMessage({ kind: "err", text: e instanceof Error ? e.message : "Could not undo the last apply." });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const subtitle = (() => {
+    if (loading && !status) return "Checking your vault…";
+    if (!status) return "";
+    if (!status.reachable && status.cached) {
+      const t = formatTime(status.lastReachableAt);
+      return t ? `Saved copy from ${t} — vault host unreachable.` : "Saved copy — vault host unreachable.";
+    }
+    if (!status.reachable) return "Could not reach your vault right now.";
+    const t = formatTime(status.lastReadAt);
+    if (t) return `Last read ${t}`;
+    return "Vault up to date";
+  })();
+
+  const reviewBranch = status?.lastApply?.branch ?? status?.branch ?? null;
+  const showUndo = Boolean(status?.lastApply?.canUndo);
+  const undoBlockedReason =
+    status?.lastApply && !status.lastApply.undoneAt && !status.lastApply.canUndo
+      ? (status.lastApply.undoUnavailableReason ?? null)
+      : null;
+  const unreachable = status?.reachable === false;
+  const hostLabel = status?.host || "vault host";
+
+  const applyButtonLabel = (() => {
+    if (busy === "apply") return "Applying…";
+    if (ready.length > 1 || (ready.length > 0 && selectedReadyIds.length < ready.length)) {
+      return `Apply ${totalToApply} of ${totalAvailable}`;
+    }
+    return `Apply ${totalToApply} change${totalToApply === 1 ? "" : "s"}`;
+  })();
+
+  return (
+    <div ref={rootRef} className="sb-vault-root" data-testid="sb-vault-view">
+      <div className="sb-vault-inner">
+        <header className="sb-vault-head">
+          <div className="sb-vault-title-wrap">
+            <h1 className="sb-vault-title">{name}</h1>
+            <p className="sb-vault-sub" data-testid="sb-vault-subtitle">{subtitle}</p>
+          </div>
+          <div className="sb-vault-head-actions">
+            <button
+              type="button"
+              className="sb-vault-btn-quiet"
+              data-testid="sb-vault-refresh"
+              disabled={busy !== null || loading}
+              onClick={() => void load(true)}
+            >
+              {busy === "refresh" ? "Checking…" : "Refresh"}
+            </button>
+            <button
+              type="button"
+              className="sb-vault-btn-quiet"
+              data-testid="sb-vault-browse"
+              onClick={handleBrowse}
+            >
+              Checks &amp; browse
+            </button>
+            {onClose && (
+              <button
+                type="button"
+                className="sb-vault-btn-quiet sb-vault-btn-icon"
+                data-testid="sb-vault-close"
+                aria-label="Close"
+                title="Close (Esc)"
+                onClick={onClose}
+              >
+                ×
+              </button>
+            )}
+          </div>
+        </header>
+
+        {unreachable && (
+          <div className="sb-vault-banner sb-vault-banner-warn" role="status" data-testid="sb-vault-unreachable">
+            <div className="sb-vault-banner-text">
+              <div>
+                <strong>Can&apos;t reach {hostLabel}.</strong>{" "}
+                {status?.cached && status.lastReachableAt
+                  ? `Showing the last read from ${formatTime(status.lastReachableAt)}. `
+                  : ""}
+                Nothing can be applied until it reconnects.
+              </div>
+              {showErrorDetails && status?.error && (
+                <div className="sb-vault-error-detail" data-testid="sb-vault-unreachable-detail-text">
+                  {status.error}
+                </div>
+              )}
+            </div>
+            {status?.error && (
+              <button
+                type="button"
+                className="sb-vault-link-btn"
+                data-testid="sb-vault-unreachable-details"
+                aria-expanded={showErrorDetails}
+                onClick={() => setShowErrorDetails((v) => !v)}
+              >
+                {showErrorDetails ? "Hide details" : "Details"}
+              </button>
+            )}
+          </div>
+        )}
+
+        {message && (
+          <div
+            className={`sb-vault-banner ${message.kind === "ok" ? "sb-vault-banner-ok" : "sb-vault-banner-err"}`}
+            role={message.kind === "err" ? "alert" : "status"}
+            data-testid="sb-vault-message"
+            title={message.branch ? `Review branch: ${message.branch}` : undefined}
+          >
+            <span className="sb-vault-banner-text">{message.text}</span>
+            {message.kind === "ok" && showUndo && (
+              <button
+                type="button"
+                className="sb-vault-btn-quiet"
+                data-testid="sb-vault-undo"
+                disabled={busy !== null}
+                onClick={() => void undoLast()}
+              >
+                {busy === "undo" ? "Undoing…" : "Undo"}
+              </button>
+            )}
+          </div>
+        )}
+
+        {!message && showUndo && status?.lastApply && (
+          <div
+            className="sb-vault-banner"
+            role="status"
+            data-testid="sb-vault-last-apply"
+            title={status.lastApply.branch ? `Review branch: ${status.lastApply.branch}` : undefined}
+          >
+            <span className="sb-vault-banner-text">
+              Saved {status.lastApply.appliedCount} change{status.lastApply.appliedCount === 1 ? "" : "s"} for review. Not in the main game yet.
+            </span>
+            <button
+              type="button"
+              className="sb-vault-btn-quiet"
+              data-testid="sb-vault-undo"
+              disabled={busy !== null}
+              onClick={() => void undoLast()}
+            >
+              {busy === "undo" ? "Undoing…" : "Undo"}
+            </button>
+          </div>
+        )}
+
+        {!message && undoBlockedReason && status?.lastApply && (
+          <div
+            className="sb-vault-banner"
+            role="status"
+            data-testid="sb-vault-undo-unavailable"
+            title={status.lastApply.branch ? `Review branch: ${status.lastApply.branch}` : undefined}
+          >
+            <span className="sb-vault-banner-text">
+              Saved {status.lastApply.appliedCount} change{status.lastApply.appliedCount === 1 ? "" : "s"} for review. {undoBlockedReason}
+            </span>
+          </div>
+        )}
+
+        {loading && !status && (
+          <div className="sb-vault-card">
+            <div className="sb-vault-empty">
+              <p className="sb-vault-empty-title">Checking your vault…</p>
+            </div>
+          </div>
+        )}
+
+        {status && status.seeded === false && (
+          <div className="sb-vault-card" data-testid="sb-vault-unseeded">
+            <div className="sb-vault-empty">
+              <p className="sb-vault-empty-title">No baseline export yet</p>
+              <p className="sb-vault-empty-sub">Import the initial export once so Storybook knows what changed.</p>
+              <button type="button" className="sb-vault-btn-quiet" onClick={handleBrowse}>Checks &amp; browse</button>
+            </div>
+          </div>
+        )}
+
+        {status && status.seeded !== false && !hasAnything && (status.reachable || status.cached) && (
+          <div className="sb-vault-card" data-testid="sb-vault-empty">
+            <div className="sb-vault-empty">
+              <p className="sb-vault-empty-title">No changes yet</p>
+              <p className="sb-vault-empty-sub">
+                Edit a page in Obsidian, then refresh here to review and apply it.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {ready.length > 0 && (
+          <section className="sb-vault-card" data-testid="sb-vault-group-ready">
+            <div className={`sb-vault-group-head-row${openGroups.ready ? "" : " sb-vault-group-closed"}`}>
+              <button
+                type="button"
+                className="sb-vault-group-head"
+                data-testid="sb-vault-toggle-ready"
+                aria-expanded={openGroups.ready}
+                onClick={() => toggleGroup("ready")}
+              >
+                <span>Ready to apply</span>
+                {ready.length > 1 && (
+                  <span className="sb-vault-group-meta">{selectedReadyIds.length} of {ready.length} selected</span>
+                )}
+              </button>
+              {ready.length > 1 && (
+                <div className="sb-vault-group-actions">
+                  <button
+                    type="button"
+                    className="sb-vault-link-btn"
+                    data-testid="sb-vault-select-all"
+                    disabled={unreachable || selectedReadyIds.length === ready.length}
+                    onClick={selectAllReady}
+                  >
+                    Select all
+                  </button>
+                  <button
+                    type="button"
+                    className="sb-vault-link-btn"
+                    data-testid="sb-vault-select-none"
+                    disabled={unreachable || selectedReadyIds.length === 0}
+                    onClick={selectNoneReady}
+                  >
+                    Select none
+                  </button>
+                </div>
+              )}
+            </div>
+            {openGroups.ready && (
+              <ul className="sb-vault-list">
+                {ready.map((item) => {
+                  const checked = !unchecked.has(item.id);
+                  return (
+                    <li key={item.id} className="sb-vault-row" data-testid={`sb-vault-ready-${item.id}`}>
+                      <label className="sb-vault-row-top">
+                        <input
+                          type="checkbox"
+                          className="sb-vault-check"
+                          checked={checked}
+                          disabled={unreachable}
+                          onChange={() => toggleReady(item.id)}
+                        />
+                        <span className="sb-vault-row-body">
+                          <span className="sb-vault-row-label">
+                            <span>{item.label}</span>
+                            {!item.canonical && <span className="sb-vault-row-tag">overview page</span>}
+                          </span>
+                          <VaultTextDiff
+                            oldText={item.liveText || item.baseText}
+                            newText={item.text}
+                            testId={`sb-vault-diff-${item.id}`}
+                          />
+                        </span>
+                      </label>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        )}
+
+        {conflicts.length > 0 && (
+          <section className="sb-vault-card" data-testid="sb-vault-group-conflicts">
+            <div className={`sb-vault-group-head-row${openGroups.conflicts ? "" : " sb-vault-group-closed"}`}>
+              <button
+                type="button"
+                className="sb-vault-group-head"
+                data-testid="sb-vault-toggle-conflicts"
+                aria-expanded={openGroups.conflicts}
+                onClick={() => toggleGroup("conflicts")}
+              >
+                <span>Needs a pick</span>
+                <span className="sb-vault-group-meta">{conflicts.length}</span>
+              </button>
+            </div>
+            {openGroups.conflicts && (
+              <ul className="sb-vault-list">
+                {conflicts.map((c) => {
+                  const pick = picks[c.id];
+                  if (c.kind === "duplicate") {
+                    return (
+                      <li key={c.id} className="sb-vault-row" data-testid={`sb-vault-conflict-${c.id}`}>
+                        <div className="sb-vault-row-label">
+                          <span>{c.label}</span>
+                          <span className="sb-vault-row-tag">edited on two pages</span>
+                        </div>
+                        <div className="sb-vault-options">
+                          {c.options.map((opt) => {
+                            const selected = Boolean(pick && "source" in pick && pick.source === opt.source);
+                            return (
+                              <label key={opt.source} className={`sb-vault-option${selected ? " sb-vault-option-selected" : ""}`}>
+                                <input
+                                  type="radio"
+                                  name={`pick-${c.id}`}
+                                  checked={selected}
+                                  disabled={unreachable}
+                                  onChange={() => setPick(c.id, { source: opt.source })}
+                                />
+                                <span className="sb-vault-option-body">
+                                  <span className="sb-vault-option-head">{opt.relPath}</span>
+                                  <span className="sb-vault-new">{opt.text}</span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </li>
+                    );
+                  }
+                  const mineSelected = Boolean(pick && "action" in pick && pick.action === "keep-mine");
+                  const gameSelected = Boolean(pick && "action" in pick && pick.action === "keep-game");
+                  return (
+                    <li key={c.id} className="sb-vault-row" data-testid={`sb-vault-conflict-${c.id}`}>
+                      <div className="sb-vault-row-label">
+                        <span>{c.label}</span>
+                        <span className="sb-vault-row-tag">also changed in game</span>
+                      </div>
+                      <div className="sb-vault-options">
+                        <label className={`sb-vault-option${mineSelected ? " sb-vault-option-selected" : ""}`}>
+                          <input
+                            type="radio"
+                            name={`pick-${c.id}`}
+                            checked={mineSelected}
+                            disabled={unreachable}
+                            onChange={() => setPick(c.id, { action: "keep-mine" })}
+                          />
+                          <span className="sb-vault-option-body">
+                            <span className="sb-vault-option-head">Keep yours ({c.relPath})</span>
+                            <span className="sb-vault-new">{c.text}</span>
+                          </span>
+                        </label>
+                        <label className={`sb-vault-option${gameSelected ? " sb-vault-option-selected" : ""}`}>
+                          <input
+                            type="radio"
+                            name={`pick-${c.id}`}
+                            checked={gameSelected}
+                            disabled={unreachable}
+                            onChange={() => setPick(c.id, { action: "keep-game" })}
+                          />
+                          <span className="sb-vault-option-body">
+                            <span className="sb-vault-option-head">Keep game text</span>
+                            <span className="sb-vault-new">{c.liveText}</span>
+                          </span>
+                        </label>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        )}
+
+        {seen.length > 0 && (
+          <section className="sb-vault-card" data-testid="sb-vault-group-seen">
+            <div className={`sb-vault-group-head-row${openGroups.seen ? "" : " sb-vault-group-closed"}`}>
+              <button
+                type="button"
+                className="sb-vault-group-head"
+                data-testid="sb-vault-toggle-seen"
+                aria-expanded={openGroups.seen}
+                onClick={() => toggleGroup("seen")}
+              >
+                <span>Seen, not applied yet</span>
+                <span className="sb-vault-group-meta">{seen.length}</span>
+              </button>
+            </div>
+            {openGroups.seen && (
+              <ul className="sb-vault-list">
+                {seen.map((s) => (
+                  <li key={s.key} className="sb-vault-row" data-testid="sb-vault-seen-row">
+                    <div className="sb-vault-row-label">
+                      <span>{s.label}</span>
+                    </div>
+                    {s.edits && s.edits.length > 0 ? (
+                      <div className="sb-vault-seen-edits">
+                        {s.edits.map((ed) => (
+                          <div key={ed.id} className="sb-vault-seen-edit">
+                            <div className="sb-vault-option-head">{ed.label}</div>
+                            <VaultTextDiff oldText={ed.before} newText={ed.after} />
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <>
+                        {s.after && <div className="sb-vault-new">{s.after}</div>}
+                        {!s.after && s.before && <div className="sb-vault-old">{s.before}</div>}
+                      </>
+                    )}
+                    {s.detail && <div className="sb-vault-file">{s.detail}</div>}
+                    <div className="sb-vault-file">{s.relPath}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+      </div>
+
+      {(ready.length > 0 || conflicts.length > 0) && (
+        <footer className="sb-vault-foot" data-testid="sb-vault-foot">
+          <div className="sb-vault-foot-inner">
+            <p
+              className="sb-vault-foot-note"
+              title={reviewBranch ? `Review branch: ${reviewBranch}` : undefined}
+            >
+              Saved for review, not in the main game yet
+            </p>
+            <div className="sb-vault-foot-actions">
+              {unpickedConflictCount > 0 && (
+                <span className="sb-vault-unpicked-note" data-testid="sb-vault-unpicked-note">
+                  {unpickedConflictCount} still need{unpickedConflictCount === 1 ? "s" : ""} a pick
+                </span>
+              )}
+              <button
+                type="button"
+                className="sb-vault-btn-primary"
+                data-testid="sb-vault-apply"
+                disabled={unreachable || busy !== null || totalToApply === 0}
+                onClick={() => void applySelected()}
+              >
+                {applyButtonLabel}
+              </button>
+            </div>
+          </div>
+        </footer>
+      )}
+    </div>
+  );
+}

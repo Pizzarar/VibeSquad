@@ -549,3 +549,84 @@ export function handleStorybookAuthorRoute(req, res, deps = {}) {
   });
   return true;
 }
+
+// ── Obsidian vault round trip: GET /vault, POST /vault/seed, POST /vault/apply, POST /vault/undo ──
+const VAULT_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/vault(\/(?:seed|apply|undo))?\/?$/;
+const VAULT_BODY_MAX = 256 * 1024;
+
+/**
+ * HTTP handler for Storybook Obsidian vault routes. Returns false when the path is not ours.
+ * Writes (seed, apply, undo) are strictly owner-only (deps.caller?.kind === "owner" -> 403 otherwise).
+ */
+export function handleStorybookVaultRoute(req, res, deps = {}) {
+  const p = (req.url ?? "").split("?")[0];
+  const m = VAULT_RE.exec(p);
+  if (!m) return false;
+  const send = (status, body) => {
+    res.statusCode = status;
+    res.setHeader("content-type", "application/json; charset=utf-8");
+    res.setHeader("cache-control", "no-store");
+    res.end(JSON.stringify(body));
+  };
+  const sub = m[2] ?? "";
+  const allowed = sub ? ["POST"] : ["GET"];
+  if (!allowed.includes(req.method)) {
+    res.setHeader("allow", allowed.join(", "));
+    send(405, { error: "method not allowed" });
+    return true;
+  }
+  if (sub && deps.caller?.kind !== "owner") {
+    send(403, { error: "owner-only" });
+    return true;
+  }
+  const key = m[1].toLowerCase();
+  let repoPath = null;
+  (async () => {
+    const proj = await (deps.resolveProject ?? resolveProject)(key, deps);
+    if (!proj) throw new StorybookError(404, `unknown storybook project: ${m[1]}`);
+    repoPath = proj.repoPath;
+    const allowedGitRoots = await resolveAllowedGitRoots(deps.rootDir, deps.allowedGitRoots);
+    const { applyVaultChanges, getVaultStatus, resolveVaultConfig, seedVaultBaseline, undoVaultApply } = await import("./vault.mjs");
+    const vaultOpts = {
+      repoPath,
+      home: deps.vaultHome ?? deps.seenHome,
+      rootDir: deps.rootDir,
+      teams: deps.teams,
+      settings: deps.settings,
+      vaultConfig: deps.vaultConfig,
+      allowedGitRoots,
+      ...(deps.execFileFn ? { execFileFn: deps.execFileFn } : {}),
+      ...(deps.readVaultFn ? { readVaultFn: deps.readVaultFn } : {}),
+      ...(deps.marksOpts ? { marksOpts: deps.marksOpts } : {}),
+      ...(deps.now ? { now: deps.now() } : {}),
+    };
+    if (!sub) return getVaultStatus(key, vaultOpts);
+    const body = await readJsonBody(req, VAULT_BODY_MAX, { rejectForbiddenKeys: true });
+    if (sub === "/seed") {
+      if (body?.path !== undefined) {
+        throw new StorybookError(400, "path cannot be provided in request; configure baselinePath or a local vault path on the server");
+      }
+      const cfg = await resolveVaultConfig(key, vaultOpts);
+      if (!cfg) {
+        throw new StorybookError(404, "Vault is not configured for this project.");
+      }
+      const seedSource = cfg.baselinePath ?? (cfg.transport === "local" ? cfg.path : null);
+      if (!seedSource) {
+        throw new StorybookError(400, "No baselinePath configured for this remote vault.");
+      }
+      return seedVaultBaseline(key, seedSource, {
+        home: vaultOpts.home,
+        formatId: cfg.format || "export-v1",
+        baseRef: typeof body?.baseRef === "string" ? body.baseRef : null,
+        baseSha: typeof body?.baseSha === "string" ? body.baseSha : null,
+      });
+    }
+    if (sub === "/apply") return applyVaultChanges(key, body, vaultOpts);
+    return undoVaultApply(key, vaultOpts);
+  })().then((out) => send(200, out), (e) => {
+    const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+    if (status >= 500) console.warn(`[storybook] vault ${m[1]}: ${e?.message ?? e}`);
+    send(status, { error: scrubPaths(e?.message ?? e, repoPath) });
+  });
+  return true;
+}
