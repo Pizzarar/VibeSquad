@@ -1,14 +1,13 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PNG } from "pngjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
-const shotsDir = process.env.VS_TEST_DARKROOM_EDIT_SHOTS
-  || join(homedir(), ".vibesquad", "scratch", "VibeSquad", "dr-s2-edit-ui", "shots");
+const shotsDir = process.env.VS_TEST_DARKROOM_EDIT_SHOTS || "";
+const saveShot = (page, name) => (shotsDir ? page.screenshot({ path: join(shotsDir, name) }) : Promise.resolve());
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
@@ -78,7 +77,7 @@ const spritePng = makeMagentaSprite(64, 64);
 const sheetPng = makeSpriteSheet(64, 64);
 
 test("Darkroom Fix picture toolbar: crop, resize, cutout preview + eyedropper, slice grid, non-PNG, dark & light shots", { skip }, async (t) => {
-  mkdirSync(shotsDir, { recursive: true });
+  if (shotsDir) mkdirSync(shotsDir, { recursive: true });
   const now = new Date().toISOString();
   const agents = [
     {
@@ -291,7 +290,7 @@ test("Darkroom Fix picture toolbar: crop, resize, cutout preview + eyedropper, s
     await toolbar.getByLabel("Crop Y").fill("8");
     await toolbar.getByLabel("Crop width").fill("48");
     await toolbar.getByLabel("Crop height").fill("48");
-    await page.screenshot({ path: join(shotsDir, "dark-crop-1920x1080.png") });
+    await saveShot(page, "dark-crop-1920x1080.png");
 
     // Drag bottom-right crop handle left/up slightly
     const seHandle = page.locator('.dr-edit-crop-handle[data-handle="se"]');
@@ -322,13 +321,13 @@ test("Darkroom Fix picture toolbar: crop, resize, cutout preview + eyedropper, s
     await toolbar.getByRole("tab", { name: "Cut background" }).click();
     await page.getByTestId("dr-edit-cutout-canvas").waitFor();
     assert.equal(await page.locator(".dr-stage-image").evaluate((el) => getComputedStyle(el).opacity), "0", "Base image hidden behind live cutout canvas");
-    await page.screenshot({ path: join(shotsDir, "dark-cutout-1920x1080.png") });
+    await saveShot(page, "dark-cutout-1920x1080.png");
 
     // Switch to light theme & capture Cut background screenshot
     await page.evaluate(() => {
       document.documentElement.setAttribute("data-theme", "light");
     });
-    await page.screenshot({ path: join(shotsDir, "light-cutout-1920x1080.png") });
+    await saveShot(page, "light-cutout-1920x1080.png");
     await page.evaluate(() => {
       document.documentElement.setAttribute("data-theme", "dark");
     });
@@ -381,7 +380,7 @@ test("Darkroom Fix picture toolbar: crop, resize, cutout preview + eyedropper, s
     assert.match(await page.getByTestId("dr-edit-slice-summary").textContent(), /2×2 grid · 4 slices/);
     assert.equal(await page.locator(".dr-edit-grid line:not(.dr-edit-grid-outline)").count(), 2, "2x2 grid draws 1 vertical + 1 horizontal divider");
     assert.equal(await page.locator(".dr-edit-grid line.dr-edit-grid-outline").count(), 2, "2x2 grid draws dark outline under each divider");
-    await page.screenshot({ path: join(shotsDir, "dark-slice-1920x1080.png") });
+    await saveShot(page, "dark-slice-1920x1080.png");
     await toolbar.locator(".dr-edit-save").click();
     await page.getByRole("status").filter({ hasText: "4 slices" }).waitFor();
     assert.equal(slicePosts.length, 1);
@@ -406,7 +405,7 @@ test("Darkroom Fix picture toolbar: crop, resize, cutout preview + eyedropper, s
     await openAsset("hero.png");
     await page.getByTestId("dr-fix-picture-btn").click();
     await page.getByTestId("dr-edit-toolbar").waitFor();
-    await page.screenshot({ path: join(shotsDir, "light-crop-1920x1080.png") });
+    await saveShot(page, "light-crop-1920x1080.png");
 
     assert.deepEqual(errors, [], `Unexpected page errors: ${errors.join("; ")}`);
   });
@@ -445,7 +444,7 @@ function boxesOverlap(a, b, tolerance = 0.5) {
 }
 
 test("Darkroom Fix picture 390px phone touch targets, no overflow, handle hit areas, outlines, and dark+light shots", { skip }, async (t) => {
-  mkdirSync(shotsDir, { recursive: true });
+  if (shotsDir) mkdirSync(shotsDir, { recursive: true });
   const now = new Date().toISOString();
   const agents = [
     {
@@ -581,10 +580,10 @@ test("Darkroom Fix picture 390px phone touch targets, no overflow, handle hit ar
     assert.equal(await page.locator(".dr-edit-crop-rect-outline").count(), 1, "Crop outline stroke visible on light pictures");
     const seHit = await page.locator('.dr-edit-crop-hit[data-handle-hit="se"]').boundingBox();
     assert.ok(seHit && seHit.width >= 43 && seHit.height >= 43, `Expected ~44px crop hit area, got ${JSON.stringify(seHit)}`);
-    await page.screenshot({ path: join(shotsDir, "phone-dark-crop-390x844.png") });
+    await saveShot(page, "phone-dark-crop-390x844.png");
     await setTheme("light");
     await assertPhoneFitAndTouch("crop-light");
-    await page.screenshot({ path: join(shotsDir, "phone-light-crop-390x844.png") });
+    await saveShot(page, "phone-light-crop-390x844.png");
     await setTheme("dark");
 
     // Small crop (8x8): adjacent handle hit areas must not overlap/swallow each other
@@ -609,20 +608,20 @@ test("Darkroom Fix picture 390px phone touch targets, no overflow, handle hit ar
     // Resize mode (dark + light)
     await toolbar.getByRole("tab", { name: "Resize" }).click();
     await assertPhoneFitAndTouch("resize");
-    await page.screenshot({ path: join(shotsDir, "phone-dark-resize-390x844.png") });
+    await saveShot(page, "phone-dark-resize-390x844.png");
     await setTheme("light");
     await assertPhoneFitAndTouch("resize-light");
-    await page.screenshot({ path: join(shotsDir, "phone-light-resize-390x844.png") });
+    await saveShot(page, "phone-light-resize-390x844.png");
     await setTheme("dark");
 
     // Cut background mode (dark + light)
     await toolbar.getByRole("tab", { name: "Cut background" }).click();
     await page.getByTestId("dr-edit-cutout-canvas").waitFor();
     await assertPhoneFitAndTouch("cutout");
-    await page.screenshot({ path: join(shotsDir, "phone-dark-cutout-390x844.png") });
+    await saveShot(page, "phone-dark-cutout-390x844.png");
     await setTheme("light");
     await assertPhoneFitAndTouch("cutout-light");
-    await page.screenshot({ path: join(shotsDir, "phone-light-cutout-390x844.png") });
+    await saveShot(page, "phone-light-cutout-390x844.png");
     await setTheme("dark");
 
     // Slice mode directly on the near-white light picture (demo_badge.png)
@@ -652,10 +651,10 @@ test("Darkroom Fix picture 390px phone touch targets, no overflow, handle hit ar
       assert.ok(s.strokeWidth >= 1.5, `Expected slice grid stroke >= 1.5px, got ${s.strokeWidth}`);
     }
     await assertPhoneFitAndTouch("slice-light-pic-dark-theme");
-    await page.screenshot({ path: join(shotsDir, "phone-dark-lightpic-slice-390x844.png") });
+    await saveShot(page, "phone-dark-lightpic-slice-390x844.png");
     await setTheme("light");
     await assertPhoneFitAndTouch("slice-light-pic-light-theme");
-    await page.screenshot({ path: join(shotsDir, "phone-light-lightpic-slice-390x844.png") });
+    await saveShot(page, "phone-light-lightpic-slice-390x844.png");
     await setTheme("dark");
 
     // Slice mode on sheet (dark + light), dark outline present
@@ -666,17 +665,17 @@ test("Darkroom Fix picture 390px phone touch targets, no overflow, handle hit ar
     await toolbar.getByRole("tab", { name: "Slice sheet" }).click();
     assert.ok((await page.locator(".dr-edit-grid-outline").count()) >= 3, "Slice grid outline strokes visible on light pictures");
     await assertPhoneFitAndTouch("slice");
-    await page.screenshot({ path: join(shotsDir, "phone-dark-slice-390x844.png") });
+    await saveShot(page, "phone-dark-slice-390x844.png");
     await setTheme("light");
     await assertPhoneFitAndTouch("slice-light");
-    await page.screenshot({ path: join(shotsDir, "phone-light-slice-390x844.png") });
+    await saveShot(page, "phone-light-slice-390x844.png");
 
     assert.deepEqual(errors, [], `Unexpected page errors: ${errors.join("; ")}`);
   });
 });
 
 test("Darkroom redo-arrived: New pill on board and take strip, Take N · redo N label, scroll without stealing focus, clears when opened", { skip }, async (t) => {
-  mkdirSync(shotsDir, { recursive: true });
+  if (shotsDir) mkdirSync(shotsDir, { recursive: true });
   const now = new Date().toISOString();
   const agents = [
     {
@@ -791,9 +790,9 @@ test("Darkroom redo-arrived: New pill on board and take strip, Take N · redo N 
     assert.equal(await tweakInput.evaluate((el) => document.activeElement === el), true, "New take scroll must not steal focus from text input");
     await page.locator(".dr-mock-take", { hasText: /Take \d+ · redo 2/ }).waitFor();
 
-    await page.screenshot({ path: join(shotsDir, "desktop-redo-arrived-board-1440x900.png") });
+    await saveShot(page, "desktop-redo-arrived-board-1440x900.png");
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.screenshot({ path: join(shotsDir, "phone-redo-arrived-board-390x844.png") });
+    await saveShot(page, "phone-redo-arrived-board-390x844.png");
 
     // Clicking the new take clears the New pill.
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -828,7 +827,7 @@ test("Darkroom redo-arrived: New pill on board and take strip, Take N · redo N 
     await page.locator(".dr-take-strip button[data-new-take='true'] .dr-new-take-pill", { hasText: "New" }).waitFor();
     await page.locator(".dr-take-strip button", { hasText: /Take \d+ · redo 3/ }).waitFor();
 
-    await page.screenshot({ path: join(shotsDir, "desktop-redo-arrived-strip-1440x900.png") });
+    await saveShot(page, "desktop-redo-arrived-strip-1440x900.png");
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator(".dr-take-strip button[data-new-take='true']").scrollIntoViewIfNeeded();
     const phoneStripCheck = await page.evaluate(() => {
@@ -866,7 +865,7 @@ test("Darkroom redo-arrived: New pill on board and take strip, Take N · redo N 
       `New take arrived status clipped off-screen on phone: ${JSON.stringify(phoneStripCheck.statusRect)} in ${phoneStripCheck.innerWidth}x${phoneStripCheck.innerHeight}`,
     );
     assert.deepEqual(phoneStripCheck.smallControls, [], `Phone stage controls shorter than 44px: ${JSON.stringify(phoneStripCheck.smallControls)}`);
-    await page.screenshot({ path: join(shotsDir, "phone-redo-arrived-strip-390x844.png") });
+    await saveShot(page, "phone-redo-arrived-strip-390x844.png");
 
     // Returning to board clears the New pill after viewing the arrived take on stage.
     await page.getByRole("button", { name: "← Board" }).click();
