@@ -255,10 +255,10 @@ test("sb-apply-to-game client: button gating, plain summaries, modal markup, and
   assert.equal(ready.disabled, false);
   assert.equal(ready.count, 2);
 
-  // Preview heading and post-apply summary plainly state files, side branch, and not in main game yet
+  // Preview heading omits redundant branch wording; post-apply summary plainly states files, side branch, and not in main game yet
   assert.equal(
     M.applyPreviewHeading({ branch: "storybook/review-2026-12-26", counts: { files: 1, changes: 2, skipped: 0 } }),
-    "2 edits in 1 game file on side branch storybook/review-2026-12-26",
+    "2 edits in 1 game file",
   );
   const summary = M.applyResultSummary({
     branch: "storybook/review-2026-12-26",
@@ -294,4 +294,159 @@ test("sb-apply-to-game client: button gating, plain summaries, modal markup, and
   assert.match(tsx, /applyModalRef\.current\?\.focus\(\)/);
   assert.match(tsx, /applyOpenBtnRef\.current\?\.focus\(\)/);
   assert.match(tsx, /applyCancelBtnRef\.current\?\.focus\(\)/);
+});
+
+test("sb-author-branch items 2 & 5: plain title summary, tooltip carries id+branch, marksCommitted.lost shown", () => {
+  const res = {
+    branch: "storybook/review-2026-12-26",
+    committed: "abcdef1234567890",
+    subject: "storybook author 2026-12-26: move quest step broker_2 up in broker",
+    action: "quest-step-reorder",
+    file: "data/questlines.json",
+    files: ["data/questlines.json"],
+    reviewPack: "ok",
+    result: { trader: "broker", id: "broker_2", from: 2, to: 1 },
+    marksCommitted: { committed: "1122334455667788", subject: "storybook review 2026-12-26: 1 redo", lost: 2 },
+  };
+  const meta = { label: "Pier Watch", traderName: "Broker", id: "broker_2", direction: "up" };
+  const text = M.authorResultSummary(res, meta);
+  assert.match(text, /Moved "Pier Watch" up in your review copy/);
+  assert.match(text, /2 marks lost when saving/);
+  assert.doesNotMatch(text, /broker_2/);
+  assert.doesNotMatch(text, /storybook\/review-/);
+
+  const tip = M.authorResultTooltip(res, meta);
+  assert.match(tip, /broker_2/);
+  assert.match(tip, /storybook\/review-2026-12-26/);
+  assert.match(tip, /abcdef12/);
+  assert.match(tip, /11223344 \(2 lost\)/);
+
+  const undoRes = {
+    branch: "storybook/review-2026-12-26",
+    committed: "fedcba0987654321",
+    reverted: res.committed,
+    subject: "storybook undo 2026-12-26: move quest step broker_2 up in broker",
+    action: "undo",
+    file: "data/questlines.json",
+    files: ["data/questlines.json"],
+    reviewPack: "reverted",
+    result: { reverted: res.committed, originalAction: "quest-step-reorder" },
+  };
+  const undoText = M.authorResultSummary(undoRes, meta);
+  assert.match(undoText, /Undone: moved "Pier Watch" up in your review copy/);
+  assert.doesNotMatch(undoText, /broker_2/);
+  assert.doesNotMatch(undoText, /storybook\/review-/);
+
+  // G + H: dependencyNote strips raw ids in visible banner; codeRefWarning appears; tooltip keeps raw note + files.
+  const remRes = {
+    branch: "storybook/review-2026-12-26",
+    committed: "1234567890abcdef",
+    subject: "storybook author 2026-12-26: remove quest step broker_2 from broker",
+    action: "quest-step-remove",
+    file: "data/questlines.json",
+    files: ["data/questlines.json"],
+    reviewPack: "ok",
+    result: {
+      trader: "broker",
+      id: "broker_2",
+      count: 2,
+      dependencyNote: '"Evening Ledger" (broker_3) now comes after "Lantern Parts" (broker_1) instead of "Pier Watch" (broker_2).',
+      codeRefHits: 2,
+      codeRefIncomplete: true,
+      codeRefFiles: ["scripts/hook.gd"],
+      codeRefWarning: "Heads up: also mentioned in 2 other places in game files (couldn't check everything).",
+    },
+  };
+  const remText = M.authorResultSummary(remRes, { label: "Pier Watch", id: "broker_2" });
+  assert.match(remText, /"Evening Ledger" now comes after "Lantern Parts" instead of "Pier Watch"\./);
+  assert.match(remText, /Heads up: also mentioned in 2 other places/);
+  assert.match(remText, /couldn't check everything/);
+  assert.doesNotMatch(remText, /broker_1|broker_2|broker_3/);
+  const remTip = M.authorResultTooltip(remRes, { label: "Pier Watch", id: "broker_2" });
+  assert.match(remTip, /scripts\/hook\.gd/);
+  assert.match(remTip, /broker_3/);
+});
+
+test("C: Undo button says Undoing… only while authorUndoing is true", () => {
+  const tsx = fs.readFileSync(new URL("../src/StorybookMarks.tsx", import.meta.url), "utf8");
+  assert.match(tsx, /m\.authorUndoing \? "Undoing…" : "Undo"/);
+  assert.doesNotMatch(tsx, /m\.authorBusy \? "Undoing…" : "Undo"/);
+  assert.match(tsx, /setAuthorUndoing\(payload\.action === "undo"\)/);
+});
+
+test("C9: deriveStepId builds valid, unique ids from titles", () => {
+  const re = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+  assert.equal(M.deriveStepId("Night Signal", "broker", []), "night_signal");
+  assert.equal(M.deriveStepId("  Café & Dock!  ", "broker", []), "cafe_dock");
+  assert.equal(M.deriveStepId("!!!", "broker", []), "broker_step");
+  assert.equal(M.deriveStepId("Night Signal", "broker", ["night_signal"]), "night_signal_2");
+  assert.equal(M.deriveStepId("Night Signal", "broker", ["night_signal", "night_signal_2"]), "night_signal_3");
+  const longTitle = "Very Long Harbor Watch Quest Step Title That Exceeds Sixty Four Characters Easily";
+  const long1 = M.deriveStepId(longTitle, "broker", []);
+  const long2 = M.deriveStepId(longTitle, "broker", [long1]);
+  assert.ok(re.test(long1) && long1.length <= 64, `invalid long1: ${long1}`);
+  assert.ok(re.test(long2) && long2.length <= 64 && long2 !== long1, `invalid long2: ${long2}`);
+});
+
+test("walk-fix-lows: apply dialog title & plain quest/step labels, tooltip keeps raw path/id, double-submit guard, selective stale clear", () => {
+  const tsx = fs.readFileSync(new URL("../src/StorybookMarks.tsx", import.meta.url), "utf8");
+  const bfTsx = fs.readFileSync(new URL("../src/StorybookBreakFix.tsx", import.meta.url), "utf8");
+
+  // 6: synchronous double-submit guards in useMarks and BreakFixPanel.
+  assert.match(tsx, /authorStaleRef\.current \|\| authorBusyRef\.current/);
+  assert.match(tsx, /applyBusyRef\.current = true/);
+  assert.match(bfTsx, /if \(busy\) return;/);
+
+  // 7: apply dialog title is "Save edits to your review copy" and visible rows use applyChangeLocation (not sb-apply-file).
+  assert.match(tsx, /aria-label="Save edits to your review copy"/);
+  assert.match(tsx, /<h3 className="sb-apply-title">Save edits to your review copy<\/h3>/);
+  assert.doesNotMatch(tsx, /className="sb-apply-file"/);
+
+  // 7: applyChangeLocation resolves quest and step names and puts raw path/dataPath/id in tooltip only.
+  const idx = {
+    all: [],
+    get: (k, id) => {
+      if (k === "quest_step" && id === "broker_2") return { id: "broker_2", kind: "quest_step", display: "Pier Watch", links: [], data: { trader: "broker", index: 2 } };
+      if (k === "trader" && id === "broker") return { id: "broker", kind: "trader", display: "The Broker", links: [], data: {} };
+      return null;
+    },
+    byKind: (k) => (k === "quest_step"
+      ? [{ id: "broker_2", kind: "quest_step", display: "Pier Watch", links: [], data: { trader: "broker", index: 2 } }]
+      : []),
+  };
+  const loc = M.applyChangeLocation({
+    file: "data/questlines.json",
+    line: "42",
+    dataPath: '["questlines","broker","steps",1,"story"]',
+    id: "broker_2",
+    speaker: "broker",
+  }, idx);
+  assert.equal(loc.primary, "The Broker quest");
+  assert.equal(loc.secondary, "Pier Watch");
+  assert.equal(loc.field, "Story line");
+  assert.doesNotMatch(`${loc.primary} ${loc.secondary} ${loc.field}`, /questlines\.json|broker_2/);
+  assert.match(loc.tooltip, /data\/questlines\.json:42/);
+  assert.match(loc.tooltip, /\["questlines","broker","steps",1,"story"\]/);
+  assert.match(loc.tooltip, /id: broker_2/);
+
+  // 7: matches by dataPath index when id is absent (data.index is 1-based, dataPath index is 0-based).
+  const locByPath = M.applyChangeLocation({
+    file: "data/questlines.json",
+    line: "40",
+    dataPath: '["questlines","broker","steps",1,"title"]',
+    id: "",
+    speaker: "",
+  }, idx);
+  assert.equal(locByPath.primary, "The Broker quest");
+  assert.equal(locByPath.secondary, "Pier Watch");
+  assert.equal(locByPath.field, "Title");
+
+  // 8: clearAuthorStale & refreshSnapshot clear only out-of-date errors, not unrelated refusals.
+  assert.match(tsx, /setAuthorError\(\(prev\) => \(isStaleAuthorError\(prev\) \? null : prev\)\)/);
+  assert.equal(M.isStaleAuthorError("This file changed since you opened it. Refresh and try again."), true);
+  assert.equal(M.isStaleAuthorError("Something else changed this file. Press Refresh, then try again."), true);
+  assert.equal(M.isStaleAuthorError("Can't remove line \"greet\" for \"popper\" because other parts of the story still point to it."), false);
+  assert.equal(M.isStaleAuthorError("Nothing to change."), false);
+  assert.equal(M.isStaleAuthorError("Unknown item id \"bad\"."), false);
+  assert.equal(M.isStaleAuthorError("Something else changed since, so this can't be undone here."), false);
 });

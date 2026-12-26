@@ -90,7 +90,7 @@ const SAFE_GIT_FETCH_CONFIG_ARGS = Object.freeze([
   "-c", "maintenance.auto=false",
 ]);
 
-function buildSafeGitEnv(sourceEnv = process.env) {
+function buildSafeGitEnv(sourceEnv = process.env, { literalPathspecs = false } = {}) {
   const out = {};
   if (sourceEnv && typeof sourceEnv === "object") {
     for (const [key, value] of Object.entries(sourceEnv)) {
@@ -98,7 +98,7 @@ function buildSafeGitEnv(sourceEnv = process.env) {
       if (GIT_ENV_ALLOWLIST.has(key.toUpperCase())) out[key] = value;
     }
   }
-  return { ...out, ...SAFE_GIT_ENV };
+  return { ...out, ...SAFE_GIT_ENV, ...(literalPathspecs ? { GIT_LITERAL_PATHSPECS: "1" } : {}) };
 }
 
 const normFsPath = (p) => (process.platform === "win32" ? String(p).toLowerCase() : String(p));
@@ -225,9 +225,9 @@ export function inspectGitDir(repoPath, { allowedRoots = null, expectedCommonDir
 export const isSafeGitDir = (repoPath, opts = {}) => inspectGitDir(repoPath, opts).ok;
 
 /** Run git with an args array, never a shell. Resolves {ok,out,err,code}; never rejects. */
-export function runGit(repo, args, { timeoutMs = 60_000, allowFetch = false } = {}) {
+export function runGit(repo, args, { timeoutMs = 60_000, allowFetch = false, literalPathspecs = false } = {}) {
   const cfg = allowFetch ? SAFE_GIT_FETCH_CONFIG_ARGS : SAFE_GIT_CONFIG_ARGS;
-  const env = allowFetch ? { ...process.env, ...SAFE_GIT_FETCH_ENV } : buildSafeGitEnv(process.env);
+  const env = allowFetch ? { ...process.env, ...SAFE_GIT_FETCH_ENV } : buildSafeGitEnv(process.env, { literalPathspecs });
   return new Promise((resolve) => {
     execFile("git", [...cfg, "-C", repo, ...args], { encoding: "utf8", maxBuffer: MAX_BUFFER, timeout: timeoutMs, windowsHide: true, env }, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === "number" ? err.code : null) : 0;

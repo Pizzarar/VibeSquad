@@ -324,6 +324,19 @@ export function describeRowLocation(
   if (r.kind === "contract") {
     return { label: `Contract preview · ${r.speaker || "shared template"}`, title: rawTitle };
   }
+  const qMatch = /^q:([a-z0-9_-]+):([a-z0-9_]+)$/i.exec(r.keyPath);
+  if (qMatch) {
+    const [, stepId, field] = qMatch;
+    const step = idx?.get("quest_step", stepId);
+    const name = step?.display ? step.display : "Quest step";
+    return { label: `${name} · ${humanField(field)}`, title: rawTitle };
+  }
+  const relMatch = /^rel:([a-z0-9_-]+):([a-z0-9_-]+)$/i.exec(r.keyPath);
+  if (relMatch) {
+    const [, spId, lineKey] = relMatch;
+    const who = lookupDisplay(idx, "trader", spId);
+    return { label: `${who} · ${humanField(lineKey)} line`, title: rawTitle };
+  }
   const file = r.file.replace(/\\/g, "/");
   const base = file.split("/").pop() ?? file;
   let pathArr: unknown[] | null = null;

@@ -8,9 +8,42 @@ const words = (id: string) => id.replace(/_/g, " ");
 export function plainBreak(f: Pick<SbFinding, "check" | "msg">, ent: SbEntity | null | undefined, idx: EntityIndex): { title: string; desc: string } | null {
   const name = ent ? cleanTodo(ent.display) : "";
   const enemy = (id: string) => idx.get("enemy", id)?.display ?? words(id);
+  const place = (id: string) => idx.get("location", id)?.display ?? words(id);
   let m: RegExpExecArray | null;
+  if ((m = /^(\w+) ([\w-]+): \w+ -> (\w+) "([^"]+)" does not exist$/.exec(f.msg))) {
+    const targetKind = m[3];
+    const kindWord = targetKind === "quest_step" ? "quest step" : words(targetKind);
+    const niceTarget = words(m[4]);
+    const verb = targetKind === "item" ? "asks for" : "points to";
+    return {
+      title: name ? `${name} ${verb} a missing ${kindWord}` : `Missing ${kindWord}`,
+      desc: `It ${verb} “${niceTarget}”, which isn’t in the game’s files yet.`,
+    };
+  }
+  if ((m = /^[\w-]+: kills (\w+) at (\w+), but \w+ never spawns there(?: \((spawns at: ([^)]+)|spawns nowhere)\))?$/.exec(f.msg))) {
+    const enemyName = enemy(m[1]);
+    const locName = place(m[2]);
+    const whereList = m[4] ? m[4].split(/,\s*/).map((id) => place(id)).join(", ") : "";
+    return {
+      title: `${enemyName} does not appear at ${locName}`,
+      desc: whereList
+        ? `${name || "This quest"} sends the player after ${enemyName} at ${locName}, but they only show up at ${whereList}.`
+        : `${name || "This quest"} sends the player after ${enemyName} at ${locName}, but they don’t show up anywhere yet.`,
+    };
+  }
+  if ((m = /^[\w-]+: kills (\w+) but \w+ spawns at no location$/.exec(f.msg))) {
+    const enemyName = enemy(m[1]);
+    return {
+      title: `${enemyName} does not appear anywhere`,
+      desc: `${name || "This quest"} sends the player after ${enemyName}, but they don’t show up at any place yet.`,
+    };
+  }
   if ((m = /: kill (\w+)(?: x(\d+))? cannot happen in a default-length raid/.exec(f.msg))) {
     return { title: `${name || "A quest"} can’t be done in a normal raid`, desc: `${enemy(m[1])}${m[2] ? ` (${m[2]} needed)` : ""} only turns up after a normal raid has ended. It needs a longer raid.` };
+  }
+  if ((m = /: reach (\w+) level (\d+), but the (room|skill) caps at level (\d+)$/.exec(f.msg))) {
+    const target = idx.get(m[3], m[1])?.display ?? words(m[1]);
+    return { title: `${name || "A quest"} asks for a level that’s too high`, desc: `${target} tops out at level ${m[4]}, but this step asks for level ${m[2]}.` };
   }
   if ((m = /^cross-kind id "(\w+)" is used by (.+)$/.exec(f.msg))) {
     const who = [...m[2].matchAll(/\(([^)]+)\)/g)].map((x) => x[1]);

@@ -409,15 +409,34 @@ export function handleStorybookRoute(req, res, deps = {}) {
 
 // ── V6 owner marks: GET/POST /api/storybook/:p/marks, POST .../commit, .../apply-preview, .../apply ──
 const MARKS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/marks(\/(?:commit|apply-preview|apply))?\/?$/;
+const AUTHOR_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/author\/?$/;
 const MARKS_BODY_MAX = 2 * 1024 * 1024;
+const AUTHOR_BODY_MAX = 64 * 1024;
 const marksApis = new Map(); // repoPath -> marksFor(repo)
+const authorApis = new Map(); // repoPath -> authorFor(repo)
 
-function readJsonBody(req, limit = MARKS_BODY_MAX) {
+function readJsonBody(req, limit = MARKS_BODY_MAX, { rejectForbiddenKeys = false } = {}) {
+  const parse = (raw) => {
+    const clean = String(raw || "{}").replace(/^﻿/, "");
+    return JSON.parse(clean, rejectForbiddenKeys ? (k, v) => {
+      if (k === "__proto__" || k === "prototype" || k === "constructor") {
+        throw new StorybookError(400, `forbidden key "${k}"`);
+      }
+      return v;
+    } : undefined);
+  };
   return new Promise((ok, fail) => {
-    if (req.body !== undefined) return ok(typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body);
+    if (req.body !== undefined) {
+      try {
+        ok(typeof req.body === "string" ? parse(req.body) : req.body);
+      } catch (e) {
+        fail(e instanceof StorybookError ? e : new StorybookError(400, "bad json"));
+      }
+      return;
+    }
     let body = "", size = 0, done = false;
     req.on("data", (c) => { if (done) return; size += Buffer.byteLength(c); if (size > limit) { done = true; fail(new StorybookError(413, "payload too large")); return; } body += c; });
-    req.on("end", () => { if (done) return; try { ok(JSON.parse(body.replace(/^﻿/, "") || "{}")); } catch { fail(new StorybookError(400, "bad json")); } });
+    req.on("end", () => { if (done) return; try { ok(parse(body)); } catch (e) { fail(e instanceof StorybookError ? e : new StorybookError(400, "bad json")); } });
     req.on("error", fail);
   });
 }
@@ -480,6 +499,52 @@ export function handleStorybookMarksRoute(req, res, deps = {}) {
   })().then((out) => send(200, out), (e) => {
     const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
     if (status >= 500) console.warn(`[storybook] marks ${m[1]}: ${e?.message ?? e}`);
+    send(status, { error: scrubPaths(e?.message ?? e, repoPath) });
+  });
+  return true;
+}
+
+/**
+ * HTTP handler for owner-only authoring mutations: POST /api/storybook/:project/author.
+ * Always requires deps.caller?.kind === "owner" (non-owner -> 403). Writes only to the linked review worktree.
+ */
+export function handleStorybookAuthorRoute(req, res, deps = {}) {
+  const p = (req.url ?? "").split("?")[0];
+  const m = AUTHOR_RE.exec(p);
+  if (!m) return false;
+  const send = (status, body) => {
+    res.statusCode = status;
+    res.setHeader("content-type", "application/json; charset=utf-8");
+    res.setHeader("cache-control", "no-store");
+    res.end(JSON.stringify(body));
+  };
+  if (req.method !== "POST") {
+    res.setHeader("allow", "POST");
+    send(405, { error: "method not allowed" });
+    return true;
+  }
+  if (deps.caller?.kind !== "owner") {
+    send(403, { error: "owner-only" });
+    return true;
+  }
+  let repoPath = null;
+  (async () => {
+    const proj = await resolveProject(m[1], deps);
+    if (!proj) throw new StorybookError(404, `unknown storybook project: ${m[1]}`);
+    repoPath = proj.repoPath;
+    const { authorFor } = await import("./author.mjs");
+    const make = deps.authorFor ?? authorFor;
+    const allowedGitRoots = await resolveAllowedGitRoots(deps.rootDir, deps.allowedGitRoots);
+    let api = authorApis.get(repoPath);
+    if (!api || deps.authorFor) {
+      api = make(repoPath, { allowedGitRoots });
+      if (!deps.authorFor) authorApis.set(repoPath, api);
+    }
+    const body = await readJsonBody(req, AUTHOR_BODY_MAX, { rejectForbiddenKeys: true });
+    return api.mutate(body);
+  })().then((out) => send(200, out), (e) => {
+    const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+    if (status >= 500) console.warn(`[storybook] author ${m[1]}: ${e?.message ?? e}`);
     send(status, { error: scrubPaths(e?.message ?? e, repoPath) });
   });
   return true;

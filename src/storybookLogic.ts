@@ -585,14 +585,14 @@ export function describeFreshness(
   if (stale) ariaParts.push("stale (older than 24 hours)");
   if (unfetched) ariaParts.push("not updated yet");
   else if (fetchedMs !== null) ariaParts.push(`last updated ${fetchedLabel}`);
-  if (isReviewBranch) ariaParts.push("read-only review copy");
+  if (isReviewBranch) ariaParts.push("your review copy: edits go here, not the game");
 
   const header = ref ? `${ref} @ ${snap.sha}` : shortSha(snap.sha);
   const tooltip = [
     ...(header ? [header] : []),
     `Commit: ${commitMs !== null ? `${etDateTime(commitMs)} (${ageLabel})` : "unknown"}`,
     isReviewBranch
-      ? "Source: read-only local review branch"
+      ? "Source: your local review copy (edits go here, not the game)"
       : `Last updated: ${fetchedMs !== null ? `${etDateTime(fetchedMs)} (${fetchedLabel})` : "not updated yet"}`,
     `Snapshot read: ${etDateTime(snap.generatedAt) || snap.generatedAt}`,
   ].join("\n");
@@ -650,7 +650,7 @@ export const SB_CATEGORY_HELP: Record<SbCategory, string> = {
 };
 
 export const CHECK_NAME: Record<string, string> = {
-  "#1": "dangling reference", "#2": "dangling reference", "#5": "dangling reference",
+  "#1": "dangling reference", "#2": "wrong place", "#5": "dangling reference",
   "#3": "mismatch", "#4": "mismatch", "#6": "mismatch", "#7": "mismatch", "#9": "mismatch", "#10": "mismatch", "#11": "mismatch",
   "#8": "missing piece", "#12": "lore contradiction", "#18": "too long",
   "#13": "unobtainable item", "#14": "orphan item", "#15": "item has no story",

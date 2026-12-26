@@ -714,10 +714,16 @@ describe("sb-review-flow: planning docs, locations, counts, and mark queue", () 
   test("describeRowLocation renders plain words from data_path with raw tooltip and falls back honestly", () => {
     const localIdx = L.indexEntities([
       { id: "builder", kind: "trader", display: "Builder", aliases: [], source: { path: "data/traders.json", line: 1 }, links: [], production: null, data: {} },
+      { id: "broker_2", kind: "quest_step", display: "Pier Watch", aliases: [], source: { path: "data/questlines.json", line: 1 }, links: [], production: null, data: {} },
     ]);
     const q = R.describeRowLocation({ kind: "line", file: "data/questlines.json", keyPath: '["questlines","builder","steps",1,"story"]', line: 12, speaker: "Builder", title: null }, localIdx);
     assert.equal(q.label, 'Quest "Builder" · step 2 · story text');
     assert.equal(q.title, 'data/questlines.json · ["questlines","builder","steps",1,"story"]');
+
+    const qs = R.describeRowLocation({ kind: "line", file: "data/questlines.json", keyPath: "q:broker_2:story", line: 2, speaker: "Broker", title: null }, localIdx);
+    assert.equal(qs.label, "Pier Watch · story text");
+    assert.equal(qs.title, "data/questlines.json · q:broker_2:story");
+    assert.doesNotMatch(qs.label, /questlines\.json|broker_2/);
 
     const tr = R.describeRowLocation({ kind: "line", file: "data/trader_relations.json", keyPath: '["traders","builder","lines","sore"]', line: 4, speaker: "Builder", title: null }, localIdx);
     assert.equal(tr.label, 'Trader Builder · line "sore"');

@@ -252,7 +252,7 @@ export function listMarks(text) {
 /** storybook/review-<UTC date>. */
 export const reviewBranch = (now = new Date()) => `storybook/review-${new Date(now).toISOString().slice(0, 10)}`;
 
-const git = async (cwd, args, o) => {
+export const git = async (cwd, args, o) => {
   const r = await runGit(cwd, args, o);
   if (!r.ok) throw new MarkError(`git ${args[0]} failed: ${(r.err || r.out).trim().split("\n").slice(-2).join(" ").slice(0, 240)}`, 500);
   return r.out.trim();
@@ -280,7 +280,7 @@ const sessions = new Map(); // lockKey(repo) -> {chain: Promise, timer, autoErro
 /** One lock per repo however its path is spelled (trailing slash, relative, ..). */
 export const lockKey = (repo) => path.resolve(String(repo));
 /** Serialize every write to one repo's review worktree. */
-function locked(repo, fn) {
+export function locked(repo, fn) {
   const k = lockKey(repo);
   const s = sessions.get(k) ?? { chain: Promise.resolve(), timer: null, autoError: null };
   sessions.set(k, s);
@@ -431,7 +431,7 @@ export function assertNoGitRedirections(gitDirReal, commonDirReal, branchName = 
   assertNoSymlinkPath(commonDirReal, ["logs", ...refParts], "logs");
 }
 
-function assertSafeRepo(repo, { allowedGitRoots = null, expectedCommonDir = null } = {}) {
+export function assertSafeRepo(repo, { allowedGitRoots = null, expectedCommonDir = null } = {}) {
   const info = inspectGitDir(repo, { allowedRoots: allowedGitRoots, expectedCommonDir });
   if (!info.ok) throw new MarkError(info.reason, info.status);
   return info;
@@ -542,18 +542,18 @@ async function baselinePack(wt, branch = null, expectedCommonDir = null) {
   return { ran: true, ok: true, committed: await git(wt, ["rev-parse", "HEAD"]) };
 }
 
-const readSheet = (wt) => fs.readFileSync(path.join(wt, SHEET), "utf8");
-const tail = (s) => String(s ?? "").trim().split("\n").slice(-2).join(" ").slice(0, 240);
+export const readSheet = (wt) => fs.readFileSync(path.join(wt, SHEET), "utf8");
+export const tail = (s) => String(s ?? "").trim().split("\n").slice(-2).join(" ").slice(0, 240);
 
 /** Pending (uncommitted) sheet changes in the worktree: changed row count vs HEAD. */
-async function pendingRows(wt) {
+export async function pendingRows(wt) {
   const r = await runGit(wt, ["diff", "--numstat", "--", SHEET]);
   const m = /^(\d+)\s+(\d+)/.exec(r.out.trim());
   return m ? Number(m[1]) : 0;
 }
 
 /** Commit pending marks in a worktree as one session commit (after `review_pack --write` so the branch passes --check). */
-async function commitIn(wt, branch, { reason = "", expectedCommonDir = null } = {}) {
+export async function commitIn(wt, branch, { reason = "", expectedCommonDir = null } = {}) {
   const wtInfo = assertSafeRepo(wt, { expectedCommonDir });
   assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, branch);
   const pending = await pendingRows(wt);
@@ -563,7 +563,7 @@ async function commitIn(wt, branch, { reason = "", expectedCommonDir = null } = 
   const w = await reviewPack(wt, "--write");
   if (!w.ok && !w.missing) {
     // A failed regeneration is never committed: put the owner's marked sheet back, drop the half-written pack files.
-    const dirty = (await runGit(wt, ["diff", "--name-only", "HEAD", "--", REVIEW_DIR])).out.split("\n").map((x) => x.trim()).filter((x) => x && x !== SHEET);
+    const dirty = (await runGit(wt, ["diff", "--name-only", "--no-renames", "HEAD", "--", REVIEW_DIR])).out.split("\n").map((x) => x.trim()).filter((x) => x && x !== SHEET);
     if (dirty.length) await runGit(wt, ["checkout", "HEAD", "--", ...dirty]);
     fs.writeFileSync(path.join(wt, SHEET), sheetBefore, "utf8");
     throw new MarkError(`review_pack --write failed (exit ${w.code ?? "?"}): ${tail(w.out) || "no output"}. Nothing committed; your marks are kept in the review worktree.`, 409);
@@ -691,9 +691,9 @@ export function countApplyable(text) {
   return count;
 }
 
-const hasReviewTool = (dir) => Boolean(dir && fs.existsSync(path.join(dir, "tools/review_pack.py")));
+export const hasReviewTool = (dir) => Boolean(dir && fs.existsSync(path.join(dir, "tools/review_pack.py")));
 
-function resolveInsideWorktree(wt, rel) {
+export function resolveInsideWorktree(wt, rel) {
   const relStr = String(rel ?? "").trim();
   if (!relStr || path.isAbsolute(relStr)) return null;
   const root = path.resolve(wt);
@@ -883,8 +883,8 @@ async function previewIn(wt, branch, toolOpts = {}) {
   };
 }
 
-async function statusEntries(wt) {
-  const r = await runGit(wt, ["status", "--porcelain", "-z", "-uall"]);
+export async function statusEntries(wt) {
+  const r = await runGit(wt, ["status", "--porcelain", "-z", "-uall", "--no-renames"]);
   if (!r.ok) return [];
   const entries = [];
   const parts = r.out.split("\0");
@@ -899,7 +899,7 @@ async function statusEntries(wt) {
   return entries;
 }
 
-async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers) {
+export async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers) {
   const curHead = (await runGit(wt, ["rev-parse", "HEAD"])).out.trim();
   if (curHead && headBefore && curHead !== headBefore) {
     await runGit(wt, ["reset", "--hard", "-q", headBefore]);
@@ -919,7 +919,7 @@ async function rollbackWorktree(wt, headBefore, preUntracked, savedBuffers) {
     }
   }
   if (trackedToRestore.length) {
-    await runGit(wt, ["checkout", "HEAD", "--", ...trackedToRestore]);
+    await runGit(wt, ["checkout", "HEAD", "--", ...trackedToRestore], { literalPathspecs: true });
   }
   for (const [rel, buf] of savedBuffers.entries()) {
     const root = path.resolve(wt);
@@ -956,7 +956,8 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
   for (const { xy, file } of preStatus) {
     if (xy === "??") continue;
     const full = resolveInsideWorktree(wt, file);
-    if (full && fs.statSync(full).isFile()) savedBuffers.set(file, fs.readFileSync(full));
+    const lst = full ? fs.lstatSync(full, { throwIfNoEntry: false }) : null;
+    if (lst && !lst.isSymbolicLink() && lst.isFile()) savedBuffers.set(file, fs.readFileSync(full));
   }
   const sheetFull = resolveInsideWorktree(wt, SHEET);
   if (sheetFull && !savedBuffers.has(SHEET)) savedBuffers.set(SHEET, fs.readFileSync(sheetFull));
@@ -990,7 +991,7 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
 
     await git(wt, ["add", "--", ...toCommit]);
     if ((await runGit(wt, ["diff", "--cached", "--quiet"])).ok) {
-      throw new MarkError("Nothing changed to commit. Your saved marks are kept.", 409);
+      throw new MarkError("Nothing to change. Your saved marks are kept.", 409);
     }
     const wtCommitInfo = assertSafeRepo(wt, { expectedCommonDir });
     assertNoGitRedirections(wtCommitInfo.gitDirReal, wtCommitInfo.commonDirReal, branch);

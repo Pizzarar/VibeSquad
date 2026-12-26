@@ -215,6 +215,7 @@ html[data-theme="light"] .sb-readonly-tag {
   .sb-refresh-icon { display: inline-block; }
   .sb-checked-row { display: block; margin: 6px 10px 0; }
   .sb-body { padding: 10px 10px 40px; }
+  .sb-body:has(.sb-focus) { padding-bottom: 10px; }
   .sb-notice, .sb-warn { margin-left: 10px; margin-right: 10px; }
   .sb-graph .mermaid-diagram-container { overflow: auto; -webkit-overflow-scrolling: touch; }
   .sb-graph .mermaid-diagram-container svg { max-width: none !important; } /* natural size, pan instead of shrink */
@@ -415,7 +416,10 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
 .sb-arc { background: var(--sb-panel); border: 1px solid var(--sb-line); border-radius: 10px; padding: 8px 10px 10px; min-width: 0; }
 .sb-arc-h { margin: 0 0 6px; font-size: 15px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .sb-arc-steps { list-style: none; margin: 0; padding: 0 0 0 8px; border-left: 2px solid var(--sb-line); display: flex; flex-direction: column; gap: 10px; }
-.sb-arc-step { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.sb-arc-step { display: flex; flex-direction: column; gap: 4px; min-width: 0; scroll-margin-top: 72px; }
+.sb-arc-removed-slot { list-style: none; min-width: 0; scroll-margin-top: 72px; }
+.sb-arc-removed-slot:focus-visible { outline: 2px solid var(--sb-accent); outline-offset: 2px; border-radius: 6px; }
+.sb-arc-removed-slot:focus:not(:focus-visible) { outline: none; }
 .sb-arc-stephead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .sb-arc-task, .sb-arc-gates, .sb-order-who, .sb-order-kind, .sb-arc-field { font-size: 12px; color: var(--sb-text2); }
 .sb-arc-line { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; background: var(--sb-panel2); border-radius: 8px; overflow-wrap: anywhere; }
@@ -805,18 +809,69 @@ html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-right
   overflow: hidden;
 }
 @media (max-width: 1450px) {
+  html[data-skin="final-mock"] .sb-mock-subbar,
   html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar {
     flex-wrap: wrap;
     overflow: visible;
+    padding-top: 4px;
+    padding-bottom: 4px;
+    row-gap: 4px;
   }
+  html[data-skin="final-mock"] .sb-mock-subbar-left,
   html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-left {
     flex: 1 1 auto;
     flex-wrap: wrap;
   }
+  html[data-skin="final-mock"] .sb-mock-subbar-right,
   html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-right {
     flex: 1 1 100%;
     justify-content: flex-start;
     margin-left: 0;
+    flex-wrap: wrap;
+    overflow: visible;
+    gap: 4px 6px;
+  }
+  html[data-skin="final-mock"] .sb-mock-readonly-tag {
+    flex: 0 1 auto;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 600px) {
+  html[data-skin="final-mock"] .sb-mock-subbar {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 4px 6px;
+    padding: 4px 6px;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  html[data-skin="final-mock"] .sb-mock-subbar-left,
+  html[data-skin="final-mock"] .sb-mock-subbar-right {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  html[data-skin="final-mock"] .sb-mock-ref-select {
+    flex: 1 1 140px;
+    min-width: 0;
+    max-width: 100%;
+    margin-right: 0;
+  }
+  html[data-skin="final-mock"] .sb-mock-readonly-tag,
+  html[data-skin="final-mock"] .sb-mock-freshness {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    margin-right: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 }
 
@@ -857,14 +912,12 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .sb-mo
 }
 
 html[data-skin="final-mock"] .sb-mock-summary {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
   padding-right: 6px;
   color: var(--muted);
   font-size: 13px;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 html[data-skin="final-mock"] .sb-mock-ref-select {
@@ -1113,6 +1166,11 @@ html[data-skin="final-mock"] .sb-mock-node[data-tone="current"]:hover {
   background: var(--sb-selected-bg);
   color: var(--sb-selected-ink);
   box-shadow: inset 0 0 0 2px var(--sb-selected-bg);
+}
+
+html[data-skin="final-mock"] .sb-mock-node[data-tone="current"] .sb-break-node-chip {
+  background: color-mix(in srgb, var(--sb-selected-ink) 18%, transparent);
+  color: var(--sb-selected-ink);
 }
 
 html[data-skin="final-mock"] .sb-mock-node[data-tone="visited"] {

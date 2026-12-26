@@ -237,7 +237,7 @@ export function applyButtonState(
 export function applyPreviewHeading(p: Pick<ApplyPreview, "branch" | "counts">): string {
   const nc = p.counts.changes;
   const nf = p.counts.files;
-  return `${nc} edit${nc === 1 ? "" : "s"} in ${nf} game file${nf === 1 ? "" : "s"} on side branch ${p.branch}`;
+  return `${nc} edit${nc === 1 ? "" : "s"} in ${nf} game file${nf === 1 ? "" : "s"}`;
 }
 
 /** Plain post-apply summary naming changed files, the side branch, and that the main game is untouched. */
@@ -246,4 +246,290 @@ export function applyResultSummary(r: ApplyResult | null | undefined): string {
   const fileList = r.files.length ? r.files.join(", ") : "game files";
   const edits = `${r.appliedCount} edit${r.appliedCount === 1 ? "" : "s"}`;
   return `Updated ${fileList} (${edits}) on side branch ${r.branch} (${String(r.committed).slice(0, 8)}) — not in the main game yet.`;
+}
+
+function humanizeToken(raw: string): string {
+  const cleaned = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+/**
+ * Plain-language location for a row inside the "Save edits to your review copy" preview dialog.
+ * Shows the quest/speaker and step/line name; keeps raw file path, data path, and IDs in tooltip only.
+ */
+export function applyChangeLocation(
+  ch: Pick<ApplyPreviewChange, "file" | "line" | "dataPath" | "id" | "speaker">,
+  idx?: EntityIndex | null,
+): { primary: string; secondary: string; field: string; tooltip: string } {
+  const rawLoc = `${ch.file}${ch.line ? `:${ch.line}` : ""}`;
+  const rawParts = [rawLoc];
+  if (ch.dataPath) rawParts.push(ch.dataPath);
+  if (ch.speaker) rawParts.push(`speaker: ${ch.speaker}`);
+  if (ch.id) rawParts.push(`id: ${ch.id}`);
+  const tooltip = rawParts.join("\n");
+
+  let dp: unknown[] | null = null;
+  if (ch.dataPath) {
+    try {
+      const parsed = JSON.parse(ch.dataPath);
+      if (Array.isArray(parsed)) dp = parsed;
+    } catch { /* ignore malformed dataPath */ }
+  }
+
+  const dpRoot = dp && typeof dp[0] === "string" ? dp[0] : "";
+  const dpTrader = dpRoot === "questlines" && typeof dp?.[1] === "string" ? dp[1] : "";
+  const dpStepIdx = dpRoot === "questlines" && dp?.[2] === "steps" && typeof dp?.[3] === "number" ? dp[3] : null;
+  const dpQuestField = dpRoot === "questlines" && dp?.[2] === "steps" && typeof dp?.[4] === "string" ? dp[4] : "";
+
+  let step: SbEntity | null = (ch.id && idx?.get("quest_step", ch.id)) || null;
+  if (!step && dpTrader && dpStepIdx !== null && idx) {
+    step = idx.byKind("quest_step").find((s) => s.data?.trader === dpTrader && s.data?.index === dpStepIdx + 1) ?? null;
+  }
+
+  if (step) {
+    const tid = String(step.data?.trader ?? dpTrader ?? "");
+    const traderName = (tid && idx?.get("trader", tid)?.display) || (tid ? humanizeToken(tid) : "") || (ch.speaker ? humanizeToken(ch.speaker) : "");
+    const stepName = step.display || humanizeToken(ch.id);
+    const field = dpQuestField === "title" ? "Title" : dpQuestField === "story" ? "Story line" : (dpQuestField ? humanizeToken(dpQuestField) : "");
+    return {
+      primary: traderName ? `${traderName} quest` : "Quest",
+      secondary: stepName,
+      field,
+      tooltip,
+    };
+  }
+
+  if (dpRoot === "traders" && typeof dp?.[1] === "string") {
+    const tid = dp[1];
+    const who = idx?.get("trader", tid)?.display || humanizeToken(tid);
+    if (dp[2] === "lines" && typeof dp[3] === "string") {
+      return { primary: who, secondary: `${humanizeToken(dp[3])} line`, field: "", tooltip };
+    }
+    const field = typeof dp[2] === "string" ? humanizeToken(dp[2]) : "";
+    return { primary: who, secondary: field, field: "", tooltip };
+  }
+
+  if (dpRoot === "members" && dp) {
+    const who = (ch.id && idx?.get("squad", ch.id)?.display) || (ch.speaker ? humanizeToken(ch.speaker) : "") || "Squad member";
+    const field = typeof dp[2] === "string" ? humanizeToken(dp[2]) : "";
+    return { primary: who, secondary: field, field: "", tooltip };
+  }
+
+  if (idx && ch.dataPath) {
+    const norm = normDataPath(ch.dataPath);
+    const lineEnt = idx.byKind("line").find((l) => l.data?.file === ch.file && normDataPath(l.data?.data_path) === norm) ?? null;
+    if (lineEnt) {
+      const spLink = lineEnt.links.find((lk) => lk.kind === "trader" || lk.kind === "squad");
+      const who = (spLink && idx.get(spLink.kind, spLink.id)?.display) || (ch.speaker ? humanizeToken(ch.speaker) : "") || "Dialogue";
+      return { primary: who, secondary: lineEnt.display || "", field: "", tooltip };
+    }
+  }
+
+  const who = (ch.speaker && (idx?.get("trader", ch.speaker)?.display || idx?.get("squad", ch.speaker)?.display || humanizeToken(ch.speaker))) || "";
+  const what = ch.id ? humanizeToken(ch.id) : "";
+  if (who && what) return { primary: who, secondary: what, field: "", tooltip };
+  if (who) return { primary: who, secondary: "", field: "", tooltip };
+  if (what) return { primary: what, secondary: "", field: "", tooltip };
+  return { primary: "Game text", secondary: "", field: "", tooltip };
+}
+
+/** True only when an authoring error says the file/copy is out of date and needs a refresh. */
+export function isStaleAuthorError(msg: string | null | undefined): boolean {
+  if (!msg) return false;
+  return /this file changed since you opened it|something else changed this file|file is out of date|press refresh,\s*then try again|refresh and try again/i.test(msg);
+}
+
+export type AuthorTask = {
+  type: "deliver" | "kill" | "extract" | "reach" | "other";
+  item_id?: string;
+  enemy_id?: string;
+  location?: string;
+  room?: string;
+  skill?: string;
+  qty?: number;
+  level?: number;
+};
+
+export type AuthorPayload =
+  | { action: "quest-step-add"; trader: string; id: string; title: string; story?: string; task?: AuthorTask; rep?: number; index?: number }
+  | { action: "quest-step-remove"; trader: string; id: string }
+  | { action: "quest-step-reorder"; trader: string; id: string; direction: "up" | "down" }
+  | { action: "quest-step-update"; trader: string; id: string; field: "task.item_id" | "task.enemy_id" | "task.location" | "task.room" | "task.skill" | "task.qty" | "task.level"; value: string | number; expectedSha: string; expectedValue?: string | number | null }
+  | { action: "location-roster-fix"; location: string; field: "enemy_pool.add" | "boss.enemy_id"; value: string; expectedSha: string; expectedValue?: string | number | null }
+  | { action: "character-add"; kind: "trader" | "squad"; id: string; displayName: string; description?: string }
+  | { action: "line-add"; speaker: string; key: string; text: string }
+  | { action: "line-remove"; target?: "relation"; speaker: string; key: string }
+  | { action: "line-remove"; target: "quest-story"; trader: string; id: string }
+  | { action: "undo"; commit: string };
+
+export type AuthorLostMark = {
+  file: string;
+  line: string;
+  data_path: string;
+  status: string;
+  note?: string;
+  rewrite?: string;
+};
+
+export type AuthorDisplayMeta = {
+  label?: string;
+  traderName?: string;
+  speakerName?: string;
+  id?: string;
+  kind?: "trader" | "squad";
+  direction?: "up" | "down";
+  target?: "relation" | "quest-story";
+  field?: string;
+  value?: string;
+};
+
+export type AuthorResult = {
+  branch: string;
+  committed: string;
+  reverted?: string;
+  subject: string;
+  action: AuthorPayload["action"];
+  file: string;
+  files: string[];
+  reviewPack: "ok" | "missing" | "absent" | "reverted";
+  result: Record<string, unknown>;
+  marksCommitted?: { committed: string; subject?: string; lost?: number };
+  lostMarks?: AuthorLostMark[];
+  lostCount?: number;
+};
+
+function shortBranchLabel(branch: string): string {
+  if (!branch) return "your review copy";
+  if (branch.startsWith("storybook/review-")) return "your review copy";
+  return branch;
+}
+
+function plainActionPhrase(
+  action: AuthorPayload["action"],
+  result: Record<string, unknown> | undefined,
+  meta: AuthorDisplayMeta | null | undefined,
+  subject: string,
+  pastLower = false,
+): string {
+  const lbl = meta?.label?.trim();
+  const dir = meta?.direction ?? (typeof result?.from === "number" && typeof result?.to === "number" ? (result.to < result.from ? "up" : "down") : "");
+  const cap = (upper: string, lower: string) => (pastLower ? lower : upper);
+  switch (action) {
+    case "quest-step-add":
+      return lbl ? `${cap("Added", "added")} step "${lbl}"` : `${cap("Added", "added")} a quest step`;
+    case "quest-step-remove":
+      return lbl ? `${cap("Removed", "removed")} step "${lbl}"` : `${cap("Removed", "removed")} a quest step`;
+    case "quest-step-reorder":
+      return lbl
+        ? `${cap("Moved", "moved")} "${lbl}"${dir ? ` ${dir}` : ""}`
+        : `${cap("Moved", "moved")} a quest step${dir ? ` ${dir}` : ""}`;
+    case "quest-step-update": {
+      const f = meta?.field ?? (typeof result?.field === "string" ? result.field : "field");
+      const v = meta?.value ?? (result?.after !== undefined ? String(result.after) : "");
+      const friendly = f === "task.item_id" ? "item" : f === "task.enemy_id" ? "enemy" : f === "task.location" ? "location" : f === "task.room" ? "room" : f === "task.skill" ? "skill" : f === "task.qty" ? "quantity" : f === "task.level" ? "level" : f;
+      return `${cap("Updated", "updated")} ${friendly}${v ? ` to "${v}"` : ""}`;
+    }
+    case "location-roster-fix": {
+      const f = meta?.field ?? (typeof result?.field === "string" ? result.field : "");
+      const v = meta?.value ?? (typeof result?.added === "string" ? result.added : result?.after !== undefined ? String(result.after) : "");
+      if (f === "boss.enemy_id") return `${cap("Set", "set")} boss${v ? ` to "${v}"` : ""}`;
+      return `${cap("Added", "added")} ${v ? `"${v}"` : "enemy"} to roster`;
+    }
+    case "character-add": {
+      const kind = meta?.kind ?? (result?.kind === "squad" ? "squad" : "trader");
+      const name = lbl || (typeof result?.displayName === "string" ? result.displayName : "");
+      const noun = kind === "squad" ? "squad member" : "character";
+      return name ? `${cap("Added", "added")} ${noun} "${name}"` : `${cap("Added", "added")} a ${noun}`;
+    }
+    case "line-add":
+      return lbl ? `${cap("Added", "added")} line "${lbl}"` : `${cap("Added", "added")} a dialogue line`;
+    case "line-remove": {
+      const isStory = meta?.target === "quest-story" || result?.target === "quest-story";
+      if (isStory) {
+        return lbl ? `${cap("Cleared", "cleared")} story line from "${lbl}"` : `${cap("Cleared", "cleared")} a story line`;
+      }
+      return lbl ? `${cap("Removed", "removed")} line "${lbl}"` : `${cap("Removed", "removed")} a dialogue line`;
+    }
+    default: {
+      const stripped = String(subject ?? "").replace(/^storybook (?:author|undo) [^\s:]+:\s*/, "").trim();
+      return stripped || (pastLower ? "last change" : "Saved change");
+    }
+  }
+}
+
+export function authorResultSummary(r: AuthorResult | null | undefined, meta?: AuthorDisplayMeta | null): string {
+  if (!r?.committed) return "";
+  const where = shortBranchLabel(r.branch);
+  if (r.action === "undo") {
+    const origAction = typeof r.result?.originalAction === "string" ? (r.result.originalAction as AuthorPayload["action"]) : null;
+    const what = origAction
+      ? plainActionPhrase(origAction, r.result, meta, r.subject, true)
+      : String(r.subject ?? "").replace(/^storybook undo [^\s:]+:\s*/, "").trim() || "last change";
+    return `Undone: ${what} in ${where} — main game untouched.`;
+  }
+  const phrase = plainActionPhrase(r.action, r.result, meta, r.subject, false);
+  const parts = [`${phrase} in ${where} — main game untouched.`];
+  if (typeof r.result?.dependencyNote === "string" && r.result.dependencyNote.trim()) {
+    const plainDep = r.result.dependencyNote.trim().replace(/" \([a-z0-9][a-z0-9_-]{0,63}\)/g, '"');
+    parts.push(plainDep);
+  }
+  if (typeof r.result?.codeRefWarning === "string" && r.result.codeRefWarning.trim()) {
+    parts.push(r.result.codeRefWarning.trim());
+  }
+  if (r.marksCommitted?.committed) {
+    const mcLost = r.marksCommitted.lost ?? 0;
+    if (mcLost > 0) {
+      parts.push(`Pending marks saved first (${mcLost} mark${mcLost === 1 ? "" : "s"} lost when saving).`);
+    } else {
+      parts.push("Pending marks saved first.");
+    }
+  }
+  if (r.lostCount && r.lostCount > 0) {
+    parts.push(`Warning: ${r.lostCount} mark${r.lostCount === 1 ? "" : "s"} did not survive this edit (saved in git history).`);
+  }
+  return parts.join(" ");
+}
+
+/** Derive a valid, unique lowercase step ID from a human title (max 64 chars, matches ^[a-z0-9][a-z0-9_-]{0,63}$). */
+export function deriveStepId(title: string, trader: string, existingIds: Iterable<string>): string {
+  const taken = new Set<string>();
+  for (const x of existingIds) taken.add(String(x).toLowerCase());
+  const baseTrader = trader.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "step";
+  let slug = title
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!slug) slug = `${baseTrader}_step`;
+  else if (!/^[a-z0-9]/.test(slug)) slug = `s_${slug}`;
+  slug = slug.slice(0, 64).replace(/[_-]+$/, "") || "step";
+  if (!taken.has(slug)) return slug;
+  for (let n = 2; n < 10_000; n++) {
+    const suffix = `_${n}`;
+    const candidate = `${slug.slice(0, 64 - suffix.length).replace(/[_-]+$/, "") || "step"}${suffix}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${slug.slice(0, 56)}_${Date.now().toString(36).slice(-7)}`;
+}
+
+export function authorResultTooltip(r: AuthorResult | null | undefined, meta?: AuthorDisplayMeta | null): string {
+  if (!r?.committed) return "";
+  const short = String(r.committed).slice(0, 8);
+  const lines = [r.subject, `${r.branch} (${short})`];
+  const rawId = meta?.id ?? (typeof r.result?.id === "string" ? r.result.id : "");
+  if (rawId) lines.push(`ID: ${rawId}`);
+  if (typeof r.result?.dependencyNote === "string" && r.result.dependencyNote.trim()) {
+    lines.push(r.result.dependencyNote.trim());
+  }
+  if (Array.isArray(r.result?.codeRefFiles) && r.result.codeRefFiles.length > 0) {
+    lines.push(`Also mentioned in: ${r.result.codeRefFiles.join(", ")}`);
+  }
+  if (r.reverted) lines.push(`Reverted commit: ${String(r.reverted).slice(0, 8)}`);
+  if (r.marksCommitted?.committed) {
+    const mcLost = r.marksCommitted.lost ?? 0;
+    lines.push(`Marks commit: ${String(r.marksCommitted.committed).slice(0, 8)}${mcLost > 0 ? ` (${mcLost} lost)` : ""}`);
+  }
+  return lines.filter(Boolean).join("\n");
 }
