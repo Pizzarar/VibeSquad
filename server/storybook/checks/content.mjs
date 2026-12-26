@@ -157,6 +157,12 @@ export function runDuplicateAsks({ registry }) {
   return out;
 }
 
+function normalizeTaskType(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  return trimmed === "dialogue_node" ? "dialogue-node" : trimmed;
+}
+
 // #21 Quest-chain shape homogeneity.
 // Hint only (warn, never error): >=75% of chains (when >=4 chains) share one opener type,
 // or >=2 chains (length >=2) share an identical task-type sequence.
@@ -168,7 +174,7 @@ export function runChainShapes({ registry }) {
   const distinctTypes = new Set();
   for (const s of steps) {
     const chainId = String(s.data?.trader ?? linkId(s, "trader", "trader") ?? "").trim();
-    const type = typeof s.data?.task?.type === "string" ? s.data.task.type.trim() : "";
+    const type = normalizeTaskType(s.data?.task?.type);
     if (!chainId || !type) continue;
     distinctTypes.add(type);
     (byChain.get(chainId) ?? byChain.set(chainId, []).get(chainId)).push({
@@ -199,9 +205,10 @@ export function runChainShapes({ registry }) {
     for (const [opener, group] of [...byOpener.entries()].sort(([a], [b]) => cmpStr(a, b))) {
       if (group.length * 4 < chains.length * 3) continue;
       const named = group.map((c) => `${c.chainId} (${c.steps[0].id}, ${fmtSource(c.steps[0].source)})`).join(", ");
+      const chainIds = group.map((c) => c.chainId).sort(cmpStr);
       const fewNote = distinctTypes.size <= 3 ? `; only ${distinctTypes.size} step types in use` : "";
       out.push({
-        id: `check:#21:opener:${opener}`,
+        id: `check:#21:opener:${opener}:${group.length}of${chains.length}:${chainIds.join("+")}`,
         check: "#21",
         severity: "warn",
         entityRef: null,
@@ -336,8 +343,9 @@ export function runQuestCoverage({ registry }) {
     const uncoveredSkills = allSkills.filter((s) => !coveredSkills.has(s.id));
     if (uncoveredSkills.length > 0) {
       const list = uncoveredSkills.map((s) => `${s.display} (${s.id}, ${fmtSource(s.source)})`).join(", ");
+      const skillIds = uncoveredSkills.map((s) => s.id);
       out.push({
-        id: "check:#22:uncovered-skills",
+        id: `check:#22:uncovered-skills:${skillIds.join("+")}`,
         check: "#22",
         severity: "info",
         entityRef: null,

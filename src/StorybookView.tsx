@@ -8,7 +8,8 @@ import { rootZoom } from "./pinMenuPlace";
 import {
   SB_CATEGORIES, SB_CATEGORY_LABEL, NO_STORYBOOK,
   SB_CATEGORY_HELP, signalCard, buildListItems, chainToMermaid, checkLabel, characterViews, groupCharacterViews, countByCategory, entityCard, entityNavTarget, filterItems, fmtSource,
-  FINDING_SCOPE_HELP, FINDING_SCOPE_LABEL, effectiveScope, findingCategory, isDevTodoFinding, isProblem, problemCount, scopeCounts, scopeItems, type FindingScope,
+  FINDING_SCOPE_HELP, FINDING_SCOPE_LABEL, effectiveScope, findingCategory, isDevTodoFinding, isProblem, partitionDismissedItems, problemCount, scopeCounts, scopeItems,
+  CHECK_REASON_MAX_LEN, type DismissedListEntry, type FindingScope, type SbCheckDismissal, type SbCheckDismissalsState,
   entityKey, indexEntities, auditCounts, buildTextChanges, canMarkChangesSeen, type SbChanges, interpretLoad, interpretRefresh, questChains, shortSha, describeFreshness, refDisplayLabel, snapshotUrl, toggleCategory, cleanTodo,
   speakerKeyOf,
   EMPTY_SB_SEL, initialSbNav, isSameSbNav, nextSbNav, readSbNav, sbCloseSteps, sheetBackLabel, type SbNavState, type SbQuestMode, type SbStationView, type SbTab,
@@ -36,7 +37,7 @@ import { noStorybookReason, plainBreak, taskWords } from "./storybookPlain";
 import { BreakFixPanel, BreakFixResultBanner, type ResolvedFixState } from "./StorybookBreakFix";
 import { breakMatchKey, classifyBreakFix, codeBreakReason, groupStoryBreaks, type BreakFixPlan, type BreakLike } from "./storybookBreakFixLogic";
 import { vsListProjectMedia } from "./vsFiles";
-import { TEAMS, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
+import { TEAMS, getTeams, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
 import { storybookProjectFromSearch, storybookUrlWithProject } from "./storybook/studioGraphModel";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
@@ -557,7 +558,48 @@ function Characters({ idx, findings, sel, setSel, renderChip, onReview, progress
 
 const PAGE = 200; // the text inventory is thousands of rows; render a page at a time
 
-function Findings({ items: allItems, idx, card, active, setActive, scope: scopeIn, setScope, scopes: allowed, goTo, checks = null, clearChecks }: { checks?: ReadonlySet<string> | null; clearChecks?: () => void; items: ListItem[]; idx: EntityIndex; card: CardApi; active: ReadonlySet<SbCategory>; setActive: (s: Set<SbCategory>) => void; scope: FindingScope; setScope: (s: FindingScope) => void; scopes: FindingScope[]; goTo: (e: SbEntity) => void }) {
+type LaneOption = { id: string; name: string; code: string | null };
+type ActionResult = { ok: boolean; error?: string; reused?: boolean; backupName?: string };
+
+function Findings({
+  items: allItems,
+  dismissedItems = [],
+  dismissalsDamaged = null,
+  onDismiss,
+  onUndoDismiss,
+  onResetDamaged,
+  lanes = [],
+  onSendToLane,
+  idx,
+  card,
+  active,
+  setActive,
+  scope: scopeIn,
+  setScope,
+  scopes: allowed,
+  goTo,
+  checks = null,
+  clearChecks,
+}: {
+  checks?: ReadonlySet<string> | null;
+  clearChecks?: () => void;
+  items: ListItem[];
+  dismissedItems?: DismissedListEntry[];
+  dismissalsDamaged?: string | null;
+  onDismiss?: (dismissId: string, reason: string) => Promise<ActionResult>;
+  onUndoDismiss?: (dismissId: string) => Promise<ActionResult>;
+  onResetDamaged?: () => Promise<ActionResult>;
+  lanes?: LaneOption[];
+  onSendToLane?: (dismissId: string, laneId: string) => Promise<ActionResult>;
+  idx: EntityIndex;
+  card: CardApi;
+  active: ReadonlySet<SbCategory>;
+  setActive: (s: Set<SbCategory>) => void;
+  scope: FindingScope;
+  setScope: (s: FindingScope) => void;
+  scopes: FindingScope[];
+  goTo: (e: SbEntity) => void;
+}) {
   const scope = effectiveScope(scopeIn, checks);
   const items = allItems;
   const scoped = useMemo(() => scopeItems(items, scope).filter((it) => !checks || (it.check != null && checks.has(it.check))), [items, scope, checks]);
@@ -565,11 +607,124 @@ function Findings({ items: allItems, idx, card, active, setActive, scope: scopeI
   const counts = useMemo(() => countByCategory(scoped), [scoped]);
   const filtered = useMemo(() => filterItems(scoped, active), [scoped, active]);
   const [limit, setLimit] = useState(PAGE);
+  const [showDismissed, setShowDismissed] = useState(false);
+  const [dismissKey, setDismissKey] = useState<string | null>(null);
+  const [reasonDraft, setReasonDraft] = useState("");
+  const [sendKey, setSendKey] = useState<string | null>(null);
+  const [sendLane, setSendLane] = useState<string>("");
+  const [rowBusy, setRowBusy] = useState<string | null>(null);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetNotice, setResetNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [rowNotice, setRowNotice] = useState<Record<string, { kind: "ok" | "err"; text: string }>>({});
+  const dismissBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const sendBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   useEffect(() => setLimit(PAGE), [scope, active, items]);
+  useEffect(() => {
+    if (dismissedItems.length === 0 && showDismissed) setShowDismissed(false);
+  }, [dismissedItems.length, showDismissed]);
+  const handleResetDamaged = async () => {
+    if (!onResetDamaged || resetBusy) return;
+    setResetBusy(true);
+    setResetNotice(null);
+    const res = await onResetDamaged();
+    setResetBusy(false);
+    if (res.ok) {
+      const kept = res.backupName ? ` The damaged copy was kept aside as ${res.backupName}.` : "";
+      setResetNotice({ kind: "ok", text: `Started fresh.${kept}` });
+    } else {
+      setResetNotice({ kind: "err", text: res.error ?? "Could not start fresh." });
+    }
+  };
   const shown = useMemo(() => filtered.slice(0, limit), [filtered, limit]);
   const cats = SB_CATEGORIES.filter((c) => counts[c] > 0 || active.has(c));
+  const openDismiss = (it: ListItem) => {
+    setSendKey(null);
+    setDismissKey(it.key);
+    setReasonDraft("");
+    setRowNotice((prev) => { const next = { ...prev }; delete next[it.key]; return next; });
+  };
+  const closeDismiss = (key: string) => {
+    setDismissKey(null);
+    setReasonDraft("");
+    dismissBtnRefs.current.get(key)?.focus();
+  };
+  const confirmDismiss = async (it: ListItem) => {
+    if (!onDismiss || !it.dismissId || rowBusy) return;
+    setRowBusy(it.key);
+    const res = await onDismiss(it.dismissId, reasonDraft);
+    setRowBusy(null);
+    if (res.ok) {
+      setDismissKey(null);
+      setReasonDraft("");
+      setRowNotice((prev) => { const next = { ...prev }; delete next[it.key]; return next; });
+    } else {
+      setRowNotice((prev) => ({ ...prev, [it.key]: { kind: "err", text: res.error ?? "Could not save." } }));
+    }
+  };
+  const undoDismiss = async (entry: DismissedListEntry) => {
+    if (!onUndoDismiss || !entry.item.dismissId || rowBusy) return;
+    setRowBusy(entry.item.key);
+    const res = await onUndoDismiss(entry.item.dismissId);
+    setRowBusy(null);
+    if (!res.ok) {
+      setRowNotice((prev) => ({ ...prev, [entry.item.key]: { kind: "err", text: res.error ?? "Could not undo." } }));
+    } else {
+      setRowNotice((prev) => { const next = { ...prev }; delete next[entry.item.key]; return next; });
+    }
+  };
+  const openSend = (it: ListItem) => {
+    setDismissKey(null);
+    setSendKey(it.key);
+    setSendLane((cur) => (lanes.some((l) => l.id === cur) ? cur : (lanes[0]?.id ?? "")));
+    setRowNotice((prev) => { const next = { ...prev }; delete next[it.key]; return next; });
+  };
+  const closeSend = (key: string) => {
+    setSendKey(null);
+    sendBtnRefs.current.get(key)?.focus();
+  };
+  const confirmSend = async (it: ListItem) => {
+    if (!onSendToLane || !it.dismissId || !sendLane || rowBusy) return;
+    setRowBusy(it.key);
+    const res = await onSendToLane(it.dismissId, sendLane);
+    setRowBusy(null);
+    if (res.ok) {
+      const lane = lanes.find((l) => l.id === sendLane);
+      const label = lane?.name || sendLane;
+      setSendKey(null);
+      setRowNotice((prev) => ({
+        ...prev,
+        [it.key]: { kind: "ok", text: res.reused ? `Already queued for ${label}.` : `Sent to ${label}.` },
+      }));
+    } else {
+      setRowNotice((prev) => ({ ...prev, [it.key]: { kind: "err", text: res.error ?? "Could not send." } }));
+    }
+  };
   return (
     <div>
+      {dismissalsDamaged && (
+        <div className="sb-notice sb-dismiss-damaged" role="alert" data-testid="sb-dismiss-damaged">
+          <p className="sb-dismiss-damaged-msg">{dismissalsDamaged}</p>
+          {onResetDamaged && (
+            <button
+              type="button"
+              className="sb-btn sb-finding-inline-btn"
+              data-testid="sb-dismiss-reset"
+              disabled={resetBusy}
+              onClick={() => void handleResetDamaged()}
+            >
+              {resetBusy ? "Starting fresh…" : "Keep damaged copy aside and start fresh"}
+            </button>
+          )}
+          {resetNotice?.kind === "err" && (
+            <p className="sb-finding-note sb-err" role="alert">{resetNotice.text}</p>
+          )}
+        </div>
+      )}
+      {!dismissalsDamaged && resetNotice?.kind === "ok" && (
+        <p className="sb-notice sb-dismiss-damaged" role="status" data-testid="sb-dismiss-reset-done">
+          {resetNotice.text}
+        </p>
+      )}
       {allowed.length > 1 && <div className="sb-seg" role="group" aria-label="Findings scope" data-testid="sb-scope">
         {allowed.filter((s) => s === "problems" || s === "story" || scopes[s] > 0 || scope === s).map((s) => (
           <button key={s} type="button" className="sb-seg-btn" aria-pressed={scope === s} data-testid={`sb-scope-${s}`} title={FINDING_SCOPE_HELP[s]} onClick={() => { setScope(s); setActive(new Set()); clearChecks?.(); }}>
@@ -586,6 +741,17 @@ function Findings({ items: allItems, idx, card, active, setActive, scope: scopeI
         ))}
         {checks && <button type="button" className="sb-fbtn" aria-pressed="true" data-testid="sb-checks-chip" title="Filtered to the checks behind the Home signal card (click to clear)" onClick={() => clearChecks?.()}>Checks {[...checks].join(" ")} <span className="sb-count">{scoped.length}</span></button>}
         {(active.size > 0 || checks) && <button type="button" className="sb-fbtn sb-fclear" onClick={() => { setActive(new Set()); clearChecks?.(); }}>Clear</button>}
+        {dismissedItems.length > 0 && (
+          <button
+            type="button"
+            className="sb-fbtn sb-dismiss-toggle"
+            aria-pressed={showDismissed}
+            data-testid="sb-show-dismissed"
+            onClick={() => setShowDismissed((v) => !v)}
+          >
+            {showDismissed ? "Hide dismissed" : "Show dismissed"} <span className="sb-count">{dismissedItems.length}</span>
+          </button>
+        )}
       </div>
       <dl className="sb-legend" data-testid="sb-legend">
         {cats.map((c) => <div key={c}><dt>{SB_CATEGORY_LABEL[c]}</dt><dd>{SB_CATEGORY_HELP[c]}</dd></div>)}
@@ -594,8 +760,12 @@ function Findings({ items: allItems, idx, card, active, setActive, scope: scopeI
         <ul className="sb-findings" data-testid="sb-findings">
           {shown.map((it) => {
             const ent = it.entityRef ? idx.get(it.entityRef.kind, it.entityRef.id) : null;
+            const canAct = Boolean(it.dismissId && (onDismiss || (onSendToLane && lanes.length > 0)));
+            const isDismissOpen = dismissKey === it.key;
+            const isSendOpen = sendKey === it.key;
+            const note = rowNotice[it.key];
             return (
-              <li key={it.key} className={`sb-finding sb-sev-${it.severity}`}>
+              <li key={it.key} className={`sb-finding sb-sev-${it.severity}${isDismissOpen || isSendOpen ? " sb-finding-editing" : ""}`} data-dismiss-id={it.dismissId}>
                 <div className="sb-finding-top">
                   <span className={`sb-tag sb-cat-${it.category}`}>{SB_CATEGORY_LABEL[it.category]}</span>
                   {it.check && <span className="sb-tag sb-check" title={`Check ${it.check}`}>{checkLabel(it.check)}</span>}
@@ -607,13 +777,136 @@ function Findings({ items: allItems, idx, card, active, setActive, scope: scopeI
                     : it.entityRef ? <span className="sb-dangling">{it.entityRef.kind}:{it.entityRef.id} (not in snapshot)</span> : null}
                   {ent && <Chip e={ent} card={card} label="Open card" />}
                   {it.source && <span className="sb-mono">{fmtSource(it.source)}</span>}
+                  {canAct && (
+                    <span className="sb-finding-actions">
+                      {onDismiss && (
+                        <button
+                          ref={(el) => { if (el) dismissBtnRefs.current.set(it.key, el); else dismissBtnRefs.current.delete(it.key); }}
+                          type="button"
+                          className="sb-finding-act"
+                          data-testid="sb-finding-dismiss"
+                          disabled={Boolean(dismissalsDamaged) || rowBusy === it.key}
+                          onClick={() => openDismiss(it)}
+                        >
+                          Yes, that’s intended
+                        </button>
+                      )}
+                      {onSendToLane && lanes.length > 0 && (
+                        <button
+                          ref={(el) => { if (el) sendBtnRefs.current.set(it.key, el); else sendBtnRefs.current.delete(it.key); }}
+                          type="button"
+                          className="sb-finding-act"
+                          data-testid="sb-finding-send"
+                          disabled={rowBusy === it.key}
+                          onClick={() => openSend(it)}
+                        >
+                          Send to a team
+                        </button>
+                      )}
+                    </span>
+                  )}
                 </div>
+                {isDismissOpen && (
+                  <form
+                    className="sb-finding-inline"
+                    data-testid="sb-finding-dismiss-form"
+                    onSubmit={(e) => { e.preventDefault(); void confirmDismiss(it); }}
+                    onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); closeDismiss(it.key); } }}
+                  >
+                    <input
+                      type="text"
+                      className="sb-finding-reason"
+                      aria-label="Short reason (optional)"
+                      placeholder="Short reason (optional)"
+                      maxLength={CHECK_REASON_MAX_LEN}
+                      value={reasonDraft}
+                      onChange={(e) => setReasonDraft(e.target.value)}
+                      autoFocus
+                    />
+                    <button type="submit" className="sb-btn sb-finding-inline-btn" data-testid="sb-finding-dismiss-save" disabled={rowBusy === it.key}>
+                      {rowBusy === it.key ? "Saving…" : "Mark intended"}
+                    </button>
+                    <button type="button" className="sb-btn sb-finding-inline-btn" onClick={() => closeDismiss(it.key)}>Cancel</button>
+                  </form>
+                )}
+                {isSendOpen && (
+                  <form
+                    className="sb-finding-inline"
+                    data-testid="sb-finding-send-form"
+                    onSubmit={(e) => { e.preventDefault(); void confirmSend(it); }}
+                    onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); closeSend(it.key); } }}
+                  >
+                    <select
+                      className="sb-finding-select"
+                      aria-label="Team"
+                      value={sendLane}
+                      onChange={(e) => setSendLane(e.target.value)}
+                      autoFocus
+                    >
+                      {lanes.map((l) => (
+                        <option key={l.id} value={l.id}>{l.code ? `${l.name} (@${l.code})` : l.name}</option>
+                      ))}
+                    </select>
+                    <button type="submit" className="sb-btn sb-finding-inline-btn" data-testid="sb-finding-send-confirm" disabled={!sendLane || rowBusy === it.key}>
+                      {rowBusy === it.key ? "Sending…" : "Send"}
+                    </button>
+                    <button type="button" className="sb-btn sb-finding-inline-btn" onClick={() => closeSend(it.key)}>Cancel</button>
+                  </form>
+                )}
+                {note && (
+                  <p className={`sb-finding-note${note.kind === "err" ? " sb-err" : ""}`} role={note.kind === "err" ? "alert" : "status"} data-testid="sb-finding-note">
+                    {note.text}
+                  </p>
+                )}
               </li>
             );
           })}
         </ul>
       )}
       {filtered.length > shown.length && <button type="button" className="sb-btn sb-more" data-testid="sb-more" onClick={() => setLimit((n) => n + PAGE)}>Show {Math.min(PAGE, filtered.length - shown.length)} more ({filtered.length - shown.length} left)</button>}
+      {showDismissed && dismissedItems.length > 0 && (
+        <section className="sb-dismissed-section" aria-label="Dismissed findings" data-testid="sb-dismissed-list">
+          <h3 className="sb-h">Dismissed as intended ({dismissedItems.length})</h3>
+          <ul className="sb-findings">
+            {dismissedItems.map((entry) => {
+              const { item: it, dismissal } = entry;
+              const note = rowNotice[it.key];
+              return (
+                <li key={it.key} className="sb-finding sb-finding-dismissed" data-dismiss-id={it.dismissId}>
+                  <div className="sb-finding-top">
+                    <span className="sb-tag">Intended</span>
+                    {it.check && <span className="sb-tag sb-check" title={`Check ${it.check}`}>{checkLabel(it.check)}</span>}
+                    <span className="sb-tag">{it.severity}</span>
+                  </div>
+                  <p className="sb-finding-msg">{it.msg}</p>
+                  <div className="sb-finding-foot">
+                    {dismissal.reason ? <span className="sb-dismiss-reason">Reason: {dismissal.reason}</span> : <span className="sb-dismiss-reason">No reason given</span>}
+                    {it.source && <span className="sb-mono">{fmtSource(it.source)}</span>}
+                    {onUndoDismiss && (
+                      <span className="sb-finding-actions sb-finding-actions-always">
+                        <button
+                          type="button"
+                          className="sb-finding-act"
+                          data-testid="sb-finding-undo"
+                          disabled={Boolean(dismissalsDamaged) || rowBusy === it.key}
+                          onClick={() => void undoDismiss(entry)}
+                        >
+                          Undo
+                        </button>
+                      </span>
+                    )}
+                  </div>
+                  {note && (
+                    <p className={`sb-finding-note${note.kind === "err" ? " sb-err" : ""}`} role="alert">
+                      {note.text}
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
     </div>
   );
 }
@@ -2082,6 +2375,8 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const [seenBusy, setSeenBusy] = useState(false);
   const [seenError, setSeenError] = useState<string | null>(null);
   const [suggestionsPayload, setSuggestionsPayload] = useState<SbSuggestionsPayload | null>(null); // V13a
+  const [checkDismissals, setCheckDismissals] = useState<SbCheckDismissalsState>({ exists: false, damaged: false, error: null, dismissals: [] });
+  const teamsRev = useTeams();
   const [preset, setPreset] = useState<TextPreset>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const guideCheckedFor = useRef<string | null>(null);
@@ -2367,6 +2662,29 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     } catch { if (suggestionsSeq.current === my) setSuggestionsPayload(null); }
   }, [projectId, initial]);
   useEffect(() => { if (snapSha) void loadSuggestions(); }, [snapSha, loadSuggestions]);
+  const dismissalsSeq = useRef(0);
+  useEffect(() => {
+    dismissalsSeq.current++;
+    setCheckDismissals({ exists: false, damaged: false, error: null, dismissals: [] });
+    return () => { dismissalsSeq.current++; };
+  }, [projectId, initial]);
+  const loadCheckDismissals = useCallback(async () => {
+    if (initial) return;
+    const my = ++dismissalsSeq.current;
+    try {
+      const r = await call(`${api(projectId)}/checks/dismissals`);
+      if (dismissalsSeq.current !== my) return;
+      if (r.status === 200 && r.body && typeof r.body === "object" && Array.isArray(r.body.dismissals)) {
+        setCheckDismissals({
+          exists: Boolean(r.body.exists),
+          damaged: Boolean(r.body.damaged),
+          error: typeof r.body.error === "string" ? r.body.error : null,
+          dismissals: r.body.dismissals as SbCheckDismissal[],
+        });
+      }
+    } catch { /* keep prior state */ }
+  }, [projectId, initial]);
+  useEffect(() => { if (snapSha) void loadCheckDismissals(); }, [snapSha, loadCheckDismissals]);
   // Explicit only: "I've seen up to sha X". Loading Home never marks anything seen.
   const markSeen = useCallback(async () => {
     if (!snapSha) return;
@@ -2479,8 +2797,79 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       })
       .catch(() => { /* silent background sync */ });
   }, [initial, projectId, snap, marks.authorBusy, marks.authorStale, marks.state.branch, marks.lastApply?.committed, marks.lastApply?.branch, availableRefs, selectedRef, defaultRef]);
-  const items = useMemo(() => (snap ? buildListItems(snap, (e) => marks.stateOf(e).kind) : []), [snap, marks.stateOf]);
+  const allItems = useMemo(() => (snap ? buildListItems(snap, (e) => marks.stateOf(e).kind) : []), [snap, marks.stateOf]);
+  const { active: items, dismissed: dismissedItems } = useMemo(
+    () => partitionDismissedItems(allItems, checkDismissals.dismissals),
+    [allItems, checkDismissals.dismissals],
+  );
   const problems = useMemo(() => problemCount(items), [items]);
+  const projectLanes = useMemo<LaneOption[]>(() => {
+    const team = getTeams().find((t) => t.id.toLowerCase() === projectId.toLowerCase());
+    return (team?.lanes ?? [])
+      .filter((l) => String(l.state ?? "").toLowerCase() !== "removed" && !(l as { removedAt?: unknown }).removedAt)
+      .map((l) => ({ id: l.id, name: l.name || l.id, code: l.code ?? null }));
+  }, [projectId, teamsRev]);
+  const dismissCheckFinding = useCallback(async (dismissId: string, reason: string, undo = false): Promise<ActionResult> => {
+    const my = ++dismissalsSeq.current;
+    try {
+      const r = await call(`${api(projectId)}/checks/dismiss`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: dismissId, reason, ...(undo ? { undo: true } : {}) }),
+      });
+      const ok = r.status === 200 && Array.isArray(r.body?.dismissals);
+      if (dismissalsSeq.current !== my) {
+        return ok ? { ok: true } : { ok: false, error: String(r.body?.error ?? `HTTP ${r.status}`) };
+      }
+      if (ok) {
+        setCheckDismissals({ exists: true, damaged: false, error: null, dismissals: r.body.dismissals as SbCheckDismissal[] });
+        return { ok: true };
+      }
+      if (r.body?.code === "damaged" && r.body?.error) {
+        setCheckDismissals((prev) => ({ ...prev, exists: true, damaged: true, error: String(r.body.error) }));
+      }
+      return { ok: false, error: String(r.body?.error ?? `HTTP ${r.status}`) };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }, [projectId]);
+  const undoDismissCheckFinding = useCallback((dismissId: string) => dismissCheckFinding(dismissId, "", true), [dismissCheckFinding]);
+  const resetDamagedCheckDismissals = useCallback(async (): Promise<ActionResult> => {
+    const my = ++dismissalsSeq.current;
+    try {
+      const r = await call(`${api(projectId)}/checks/reset-damaged`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      const ok = r.status === 200 && Array.isArray(r.body?.dismissals);
+      if (dismissalsSeq.current !== my) {
+        return ok ? { ok: true, backupName: typeof r.body?.backupName === "string" ? r.body.backupName : undefined } : { ok: false, error: String(r.body?.error ?? `HTTP ${r.status}`) };
+      }
+      if (ok) {
+        setCheckDismissals({ exists: true, damaged: false, error: null, dismissals: r.body.dismissals as SbCheckDismissal[] });
+        return { ok: true, backupName: typeof r.body?.backupName === "string" ? r.body.backupName : undefined };
+      }
+      return { ok: false, error: String(r.body?.error ?? `HTTP ${r.status}`) };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }, [projectId]);
+  const sendCheckFindingToLane = useCallback(async (dismissId: string, laneId: string): Promise<ActionResult> => {
+    try {
+      const r = await call(`${api(projectId)}/checks/send-to-lane`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: dismissId, laneId, ...(snap?.ref ? { ref: snap.ref } : {}) }),
+      });
+      if (r.status === 200 && r.body?.ok) {
+        return { ok: true, reused: Boolean(r.body.reused) };
+      }
+      return { ok: false, error: String(r.body?.error ?? `HTTP ${r.status}`) };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }, [projectId, snap?.ref]);
   const pick = useCallback((t: Tab) => (s: string) => pushNav({ tab: t, sel: { [t]: s } }), [pushNav]);
   const changeQuestMode = useCallback((m: QuestMode) => pushNav({ tab: "quests", questMode: m }), [pushNav]);
   const isSameCardTarget = useCallback((e: SbEntity) => {
@@ -2495,7 +2884,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   }, [inStation]);
   const goToRef = useRef<(e: SbEntity, replace?: boolean, fromCard?: boolean) => void>(() => {});
   const card = useCard(idx, (e, replace, fromCard) => goToRef.current(e, replace, fromCard), isSameCardTarget);
-  const reviewRows = useMemo(() => (snap ? buildReviewRows(snap.entities, idx, items) : []), [snap, idx, items]);
+  const reviewRows = useMemo(() => (snap ? buildReviewRows(snap.entities, idx, allItems) : []), [snap, idx, allItems]);
   const suggestionsSummary = useMemo(
     () => matchSuggestions(suggestionsPayload, reviewRows, idx, marks.lines, marks.stateOf),
     [suggestionsPayload, reviewRows, idx, marks.lines, marks.stateOf],
@@ -2708,7 +3097,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || cardOpen) return;
       const t = e.target instanceof HTMLElement ? e.target : null;
-      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.closest(".sb-finding-inline"))) return;
       if (document.querySelector(".modal-back, [role='dialog']")) return;
       if (inStation) {
         if (!ownsEscape || !t?.closest("[data-owns-escape='storybook']")) return; // the station strip closes the station
@@ -2818,7 +3207,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         {tab === "world" && <Locations idx={idx} findings={snap.findings} sel={sel.world} setSel={pick("world")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
         {tab === "cast" && <Characters idx={idx} findings={snap.findings} sel={sel.cast} setSel={pick("cast")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
         {tab === "items" && <StorybookItems idx={idx} findings={snap.findings} sel={sel.items} setSel={pick("items")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
-        {tab === "problems" && <Findings items={items} idx={idx} card={card} active={activeProblems} setActive={setActiveProblems} scope={scope} setScope={(s) => pushNav({ tab: "problems", scope: s, checks: null })} scopes={["problems", "story", "coverage", "other", "toolong", "dev"]} goTo={goTo} checks={checks} clearChecks={() => { const cur = navRef.current; pushNav({ tab: "problems", scope: effectiveScope(cur.scope, null), checks: null }); }} />}
+        {tab === "problems" && <Findings items={items} dismissedItems={dismissedItems} dismissalsDamaged={checkDismissals.damaged ? checkDismissals.error : null} onDismiss={(id, reason) => dismissCheckFinding(id, reason, false)} onUndoDismiss={undoDismissCheckFinding} onResetDamaged={resetDamagedCheckDismissals} lanes={projectLanes} onSendToLane={sendCheckFindingToLane} idx={idx} card={card} active={activeProblems} setActive={setActiveProblems} scope={scope} setScope={(s) => pushNav({ tab: "problems", scope: s, checks: null })} scopes={["problems", "story", "coverage", "other", "toolong", "dev"]} goTo={goTo} checks={checks} clearChecks={() => { const cur = navRef.current; pushNav({ tab: "problems", scope: effectiveScope(cur.scope, null), checks: null }); }} />}
         {tab === "glossary" && <StorybookGlossary snap={snap} idx={idx} onGo={goTo} onReview={openReviewRow} />}
       </main>
     </>

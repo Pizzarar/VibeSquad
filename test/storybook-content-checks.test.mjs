@@ -202,7 +202,7 @@ test("#21 quest-chain shape homogeneity: names chains on shared opener, flags id
     assert.ok(h.id.startsWith("check:#21:"));
     assert.match(h.msg, /hint, not an error/);
   }
-  const opener = hits.find((h) => h.id === "check:#21:opener:deliver");
+  const opener = hits.find((h) => h.id === "check:#21:opener:deliver:4of4:alpha+beta+delta+gamma");
   assert.ok(opener);
   for (const name of ["alpha", "beta", "gamma", "delta"]) assert.ok(opener.msg.includes(name), `should name ${name}`);
   assert.match(opener.msg, /only 3 step types in use/);
@@ -287,7 +287,7 @@ test("#22 coverage is info, collapses contiguous numbered bands, and summarizes 
   const gap = findings.find((f) => f.id === "check:#22:uncovered-location:cellar_5");
   assert.ok(gap);
 
-  const skills = findings.find((f) => f.id === "check:#22:uncovered-skills");
+  const skills = findings.find((f) => f.id === "check:#22:uncovered-skills:fishing+smithing");
   assert.ok(skills);
   assert.match(skills.msg, /2\/3 skills.*Fishing \(fishing, data\/skills\.json:10\).*Smithing \(smithing, data\/skills\.json:15\)/);
 
@@ -351,4 +351,44 @@ test("efiAdapter emits currency entities from trader stock rows and is determini
   assert.equal(clash.length, 1, clash.map((f) => f.msg).join("\n"));
   assert.match(clash[0].msg, /currency tokens "Tokens"/);
   assert.match(clash[0].msg, /squad token "Token"/);
+});
+
+test("#21 treats task types dialogue_node and dialogue-node as the same type", () => {
+  const step = (trader, index, type, line) => entity({
+    id: `${trader}_${index}`, kind: "quest_step", display: `${trader} ${index}`, source: src("data/quests.json", line),
+    data: { trader, index, task: { type } },
+  });
+  const ctx = makeCtx([
+    step("alpha", 1, "dialogue_node", 10), step("alpha", 2, "deliver", 11),
+    step("beta", 1, "dialogue-node", 20), step("beta", 2, "deliver", 21),
+    step("gamma", 1, "dialogue_node", 30), step("gamma", 2, "craft", 31),
+    step("delta", 1, "dialogue-node", 40), step("delta", 2, "explore", 41),
+  ]);
+  const hits = runChainShapes(ctx);
+  assert.equal(hits.length, 2, hits.map((f) => f.msg).join("\n"));
+  const opener = hits.find((h) => h.id === "check:#21:opener:dialogue-node:4of4:alpha+beta+delta+gamma");
+  assert.ok(opener, `expected normalized opener finding, got: ${hits.map((h) => h.id).join(", ")}`);
+  assert.match(opener.msg, /4\/4 quest chains open with "dialogue-node"/);
+  const seq = hits.find((h) => h.id === "check:#21:sequence:dialogue-node>deliver:alpha+beta");
+  assert.ok(seq, `expected normalized sequence finding, got: ${hits.map((h) => h.id).join(", ")}`);
+  assert.match(seq.msg, /"dialogue-node -> deliver"/);
+});
+
+test("#21 opener id changes when 4/4 becomes 4/5 so a dismissed opener shows again", () => {
+  const step = (trader, index, type, line) => entity({
+    id: `${trader}_${index}`, kind: "quest_step", display: `${trader} ${index}`, source: src("data/quests.json", line),
+    data: { trader, index, task: { type } },
+  });
+  const fourOfFour = [
+    step("alpha", 1, "deliver", 10),
+    step("beta", 1, "deliver", 20),
+    step("gamma", 1, "deliver", 30),
+    step("delta", 1, "deliver", 40),
+  ];
+  const h4 = runChainShapes(makeCtx(fourOfFour)).find((h) => h.id.startsWith("check:#21:opener:"));
+  const h5 = runChainShapes(makeCtx([...fourOfFour, step("epsilon", 1, "explore", 50)])).find((h) => h.id.startsWith("check:#21:opener:"));
+  assert.ok(h4 && h5);
+  assert.match(h4.msg, /^4\/4 quest chains open with "deliver"/);
+  assert.match(h5.msg, /^4\/5 quest chains open with "deliver"/);
+  assert.notEqual(h4.id, h5.id, "4/4 -> 4/5 must change id so dismissal does not hide the new ratio");
 });
