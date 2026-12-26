@@ -506,7 +506,16 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
     const agentsText = await agentsGroup.innerText();
     assert.match(agentsText, /Audit: token scout/);
     assert.match(agentsText, /Bash: rg --stats/);
-    assert.match(agentsText, /Review: retry/);
+    assert.match(agentsText, /1 agent stopped with an error/);
+    assert.doesNotMatch(agentsText, /Review: retry/, "stopped agents start collapsed by default (idea-3716)");
+    const stoppedFold = agentsGroup.getByTestId("decide-stopped-agents");
+    const stoppedSummary = stoppedFold.locator(":scope > summary");
+    assert.equal(await stoppedFold.getAttribute("open"), null, "stopped-agents fold starts collapsed");
+    await stoppedSummary.click();
+    await stoppedFold.getByText(/Review: retry/).waitFor({ state: "visible" });
+    assert.match(await agentsGroup.innerText(), /Review: retry/);
+    await stoppedSummary.click();
+    assert.equal(await stoppedFold.getAttribute("open"), null, "stopped-agents fold collapses again");
     assert.equal(await page.getByTestId("decide-mock-allow-ag-perm").count(), 0, "no Allow outside demo mode: it could only fail");
     assert.equal(await page.getByTestId("decide-mock-deny-ag-perm").count(), 0, "no Deny outside demo mode");
 
