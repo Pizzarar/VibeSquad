@@ -153,11 +153,32 @@ export async function isManagedScratchCheckout(cwd, checkout, root = resolveMana
   }
 }
 
+async function linkedWorktreeModuleCommonDirFs(gitDir) {
+  // Submodules inside a linked worktree store their gitdir at <commonDir>/worktrees/<wt>/modules/<name> (nested:
+  // .../modules/<a>/modules/<b>) with no commondir of their own. Walk up to <wt> and return its distinct commondir.
+  let cur = path.resolve(gitDir);
+  try { cur = await fsp.realpath(cur); } catch { /* keep resolved */ }
+  for (;;) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    if (path.basename(cur).toLowerCase() === "modules" && path.basename(path.dirname(parent)).toLowerCase() === "worktrees") {
+      const wtCommonRaw = await readIfPresent(path.join(parent, "commondir"));
+      const wtCommonTrim = wtCommonRaw?.trim();
+      if (wtCommonTrim) {
+        const wtCommonDir = path.resolve(parent, wtCommonTrim);
+        if (!(await sameResolvedPath(parent, wtCommonDir))) return wtCommonDir;
+      }
+    }
+    cur = parent;
+  }
+}
+
 /**
- * idea-1331: classify `cwd` as a git main checkout (`gitDir == commonDir`), a linked worktree (`gitDir != commonDir`),
- * or non-git. Walks ancestors via async fs first (zero child processes for standard checkouts, linked worktrees, and
- * non-git folders) and falls back to `opts.git(dir, ["rev-parse", "--git-dir", "--git-common-dir"])` when a `.git`
- * entry exists on disk that could not be parsed directly.
+ * idea-1331: classify `cwd` as a git main checkout (`gitDir == commonDir`), a linked worktree (`gitDir != commonDir`,
+ * or a submodule under `.git/worktrees/<wt>/modules/`), or non-git. Walks ancestors via async fs first (zero child
+ * processes for standard checkouts, linked worktrees, and non-git folders) and falls back to
+ * `opts.git(dir, ["rev-parse", "--git-dir", "--git-common-dir"])` when a `.git` entry exists on disk that could not be
+ * parsed directly.
  */
 export async function gitCheckoutKind(cwd, { git } = {}) {
   const raw = typeof cwd === "string" ? cwd.trim() : "";
@@ -192,8 +213,16 @@ export async function gitCheckoutKind(cwd, { git } = {}) {
         const commonRaw = await readIfPresent(path.join(gitDir, "commondir"));
         const commonTrim = commonRaw?.trim();
         if (commonRaw !== undefined && !commonTrim) return null;
-        const commonDir = commonTrim ? path.resolve(gitDir, commonTrim) : gitDir;
-        const isMain = await sameResolvedPath(gitDir, commonDir);
+        const rawCommonDir = commonTrim ? path.resolve(gitDir, commonTrim) : gitDir;
+        let isMain = await sameResolvedPath(gitDir, rawCommonDir);
+        let commonDir = rawCommonDir;
+        if (isMain) {
+          const wtCommonDir = await linkedWorktreeModuleCommonDirFs(gitDir);
+          if (wtCommonDir) {
+            isMain = false;
+            commonDir = wtCommonDir;
+          }
+        }
         const repoRoot = isMain
           ? dir
           : path.basename(commonDir).toLowerCase() === ".git"
@@ -216,8 +245,15 @@ export async function gitCheckoutKind(cwd, { git } = {}) {
       const lines = typeof out === "string" ? out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
       if (lines.length >= 2) {
         const gitDir = path.resolve(foundAt, lines[0]);
-        const commonDir = path.resolve(foundAt, lines[1]);
-        const isMain = await sameResolvedPath(gitDir, commonDir);
+        let commonDir = path.resolve(foundAt, lines[1]);
+        let isMain = await sameResolvedPath(gitDir, commonDir);
+        if (isMain) {
+          const wtCommonDir = await linkedWorktreeModuleCommonDirFs(gitDir);
+          if (wtCommonDir) {
+            isMain = false;
+            commonDir = wtCommonDir;
+          }
+        }
         const repoRoot = path.basename(commonDir).toLowerCase() === ".git" ? path.dirname(commonDir) : commonDir;
         return isMain
           ? { kind: "main-checkout", repoRoot, gitDir, commonDir }

@@ -298,7 +298,26 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
 
 // ---- repo kind ----
 
-/** Walk up from `dir`: the first `.git` decides. 'main' = a directory, or a gitfile whose gitdir has HEAD and no distinct commondir (submodule / --separate-git-dir, matching server/git-refs-fs.mjs gitCheckoutKind); 'linked' = a linked worktree gitfile. */
+const isLinkedWorktreeModule = (gitDir, { readFile, sameDir }) => {
+  // Submodules initialized inside a linked worktree store their gitdir at <commonDir>/worktrees/<wt>/modules/<name>
+  // (nested submodules: .../modules/<a>/modules/<b>) with no commondir of their own. Walk up to <wt> and verify its
+  // commondir points elsewhere so main-checkout submodules (<main>/.git/modules/<name>) stay 'main'.
+  let cur = path.resolve(gitDir);
+  try { cur = realpathSync.native(cur); } catch { /* keep resolved */ }
+  for (;;) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return false;
+    if (path.basename(cur).toLowerCase() === 'modules' && path.basename(path.dirname(parent)).toLowerCase() === 'worktrees') {
+      try {
+        const wtCommon = readFile(path.join(parent, 'commondir'), 'utf8').trim();
+        if (wtCommon && !sameDir(parent, path.resolve(parent, wtCommon))) return true;
+      } catch { /* not a linked worktree dir */ }
+    }
+    cur = parent;
+  }
+};
+
+/** Walk up from `dir`: the first `.git` decides. 'main' = a directory, or a gitfile whose gitdir has HEAD and no distinct commondir (main-checkout submodule / --separate-git-dir, matching server/git-refs-fs.mjs gitCheckoutKind); 'linked' = a linked worktree gitfile or a submodule whose gitdir sits under .git/worktrees/<wt>/modules/. */
 export function repoKind(dir, { stat = statSync, readFile = readFileSync } = {}) {
   const sameDir = (a, b) => {
     let ra, rb;
@@ -320,7 +339,8 @@ export function repoKind(dir, { stat = statSync, readFile = readFileSync } = {})
             let commonRaw = null;
             try { commonRaw = readFile(path.join(gitDir, 'commondir'), 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
             const commonTrim = commonRaw?.trim();
-            if (commonRaw === null || (commonTrim && sameDir(gitDir, path.resolve(gitDir, commonTrim)))) {
+            if ((commonRaw === null || (commonTrim && sameDir(gitDir, path.resolve(gitDir, commonTrim)))) &&
+                !isLinkedWorktreeModule(gitDir, { readFile, sameDir })) {
               return { kind: 'main', root: d };
             }
           }

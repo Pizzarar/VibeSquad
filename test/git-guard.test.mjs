@@ -62,6 +62,35 @@ test('idea-1423: repoKind classifies a --separate-git-dir checkout (.git file, n
   assert.deepEqual(repoKind(path.join(sepRepo, 'nested')), { kind: 'main', root: sepRepo });
 });
 
+test('idea-1423 M3: submodule of a linked worktree (.git/worktrees/<wt>/modules/...) is linked; main checkout submodule stays main', () => {
+  const libSrc = path.join(root, 'sub-lib-src');
+  mkdirSync(libSrc, { recursive: true });
+  git(libSrc, 'init', '-q', '-b', 'main');
+  git(libSrc, 'config', 'user.email', 't@example.com');
+  git(libSrc, 'config', 'user.name', 't');
+  writeFileSync(path.join(libSrc, 'lib.txt'), 'v1\n');
+  git(libSrc, 'add', '.');
+  git(libSrc, 'commit', '-q', '-m', 'lib init');
+
+  const host = path.join(root, 'sub-host');
+  const hostWt = path.join(root, 'sanctuary', 'sub-wt');
+  mkdirSync(host, { recursive: true });
+  git(host, 'init', '-q', '-b', 'main');
+  git(host, 'config', 'user.email', 't@example.com');
+  git(host, 'config', 'user.name', 't');
+  writeFileSync(path.join(host, 'app.txt'), 'app\n');
+  git(host, 'add', '.');
+  git(host, 'commit', '-q', '-m', 'host init');
+  git(host, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', libSrc, 'lib');
+  git(host, 'commit', '-q', '-m', 'add submodule');
+  git(host, 'worktree', 'add', '-q', '-b', 'sub-wt', hostWt);
+  git(hostWt, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q');
+
+  assert.deepEqual(repoKind(path.join(host, 'lib')), { kind: 'main', root: path.join(host, 'lib') });
+  assert.deepEqual(repoKind(path.join(hostWt, 'lib')), { kind: 'linked', root: path.join(hostWt, 'lib') });
+  assert.deepEqual(repoKind(hostWt), { kind: 'linked', root: hostWt });
+});
+
 test('destructive git in the main checkout is refused (cwd, subdir, every listed verb)', () => {
   for (const cmd of [
     'git reset --hard', 'git reset --hard HEAD~1', 'git reset --hard origin/master',
