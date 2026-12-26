@@ -228,7 +228,7 @@ function recentPlanHandoff(laneLogPath, entry) {
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
 // G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
 // caller; only a `decision` entry keeps it.
-export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, action, closes, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
+export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, action, closes, duplicateOf, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
   const baseHome = homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const safeTeam = safeSegment(teamId || "vibesquad");
   const safeLane = safeSegment(laneId || safeTeam || "vibesquad");
@@ -263,7 +263,13 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
           findings: verdict.findings ?? [],
         } }
       : {}),
-    ...(logType === "decision" && Array.isArray(closes) && closes.length ? { closes: closes.map(String) } : {}),
+    ...(logType === "decision" && Array.isArray(closes) && closes.length
+      ? {
+          closes: closes.map(String),
+          withdrawn: true,
+          ...(typeof duplicateOf === "string" && /^n[yl]-[0-9a-f]{20}$/.test(duplicateOf) ? { duplicateOf } : {}),
+        }
+      : {}),
     // M1 (idea-2992): server-verified issuer authority at write time ("owner" | "overlord"), stamped only on auth grant rows.
     ...(logType === "decision" && (reviewOverrideAuthority === "owner" || reviewOverrideAuthority === "overlord") && parseReviewOverrideAuth(pf.text)
       ? { reviewOverrideAuthority }

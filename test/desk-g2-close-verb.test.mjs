@@ -191,14 +191,20 @@ test("G2: --closes on a non-decision type is an error (CLI, server and MCP); the
   assert.match(srvType.body.error, /decision entries only/);
   const srvBad = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", { type: "decision", text: "x", closes: "ny-zz" });
   assert.equal(srvBad.status, 400, srvBad.text);
-  // The owner's shell (no agent identity): the owner closes cards on the Decision Desk, never via closes.
-  const owner = await post(localTokenHeaders(), "/__vibesquad/vs-log", { teamId: "sq", laneId: "art", type: "decision", text: "x", closes: id, agent: ids.lead });
-  assert.equal(owner.status, 400, owner.text);
-  assert.match(owner.body.error, /agent caller/);
+  // Verified owner withdrawal (idea-1674): owner may withdraw via local token (never counts as a `you` answer/approval,
+  // never closes other cards in the lane, never accepts a spoofed runner agent id).
+  const owner = await post(localTokenHeaders(), "/__vibesquad/vs-log", { teamId: "sq", laneId: "art", type: "decision", text: "obsolete dup", closes: id, agent: ids.lead });
+  assert.equal(owner.status, 200, owner.text);
+  assert.deepEqual(owner.body.close, { id, closed: true, as: "owner" });
+  assert.equal(owner.body.entry.type, "decision", "withdrawal is a decision entry, never an owner `you` answer");
+  assert.equal(owner.body.entry.withdrawn, true);
+  assert.notEqual(owner.body.entry.agent, ids.lead, "owner withdrawal ignores a spoofed runner agent id");
+  assert.equal((await openIds()).has(id), false, "owner withdrawal removes the card from the open list");
   // A plain worker may not log a decision at all (X1c), closes or not.
-  const worker = await post(agentHeaders(ids.worker), "/__vibesquad/vs-log", { type: "decision", text: "x", closes: id });
+  const idWorker = await ask(ids.lead, "G2 ask a worker tries to close");
+  const worker = await post(agentHeaders(ids.worker), "/__vibesquad/vs-log", { type: "decision", text: "x", closes: idWorker });
   assert.equal(worker.status, 403, worker.text);
-  assert.equal((await openIds()).has(id), true, "nothing closed it");
+  assert.equal((await openIds()).has(idWorker), true, "nothing closed it");
   // MCP report: closes only on type decision.
   const ctx = createToolContext({ env: { VS_AGENT_ID: ids.lead, VS_AGENT_TOKEN: tokenOf(ids.lead), VIBESQUAD_HOME: HOME, VIBESQUAD_PORT: String(vsPort) } });
   await assert.rejects(TOOLS.report.run(ctx, { type: "done", text: "x", closes: id }), /closes only applies to type decision/);
@@ -244,7 +250,7 @@ test("G2 pure: a closes entry counts from the asker or a lead / Buddy (current o
   assert.deepEqual(feed([closeBy(AG.uiLead.id)]), [ID0], "another lane's lead: ignored");
   assert.deepEqual(feed([closeBy(AG.artWorker.id)]), [ID0], "a worker of the lane: ignored");
   assert.deepEqual(feed([closeBy("rn-unknown0001")]), [ID0], "an agent with no record: ignored");
-  assert.deepEqual(feed([closeBy("you")]), [ID0], "an owner-named entry: ignored (the owner answers on the Desk)");
+  assert.deepEqual(feed([closeBy("you")]), [], "verified owner name may withdraw (idea-1674)");
   assert.deepEqual(feed([closeBy(AG.asker.id, 5, { type: "done" })]), [ID0], "closes on a non-decision entry: ignored");
   assert.deepEqual(feed([closeBy(AG.asker.id, -5)]), [ID0], "a close older than the ask: ignored");
   assert.deepEqual(feed([closeBy(AG.asker.id, 5, { closes: "ny-nope" })]), [ID0], "a malformed closes: ignored");
@@ -407,4 +413,102 @@ test("Sol r2 M1: a /vs-log close respects the Desk claim while an answer is in f
   assert.equal(r.status, 200, r.text);
   assert.equal(r.body.close.closed, true);
   assert.equal((await openIds()).has(id), false);
+});
+
+test("idea-1674: Overlord and owner withdraw duplicate cards with --dup-of without counting as an owner answer", async () => {
+  const existingHub = (await backend.listAgents()).find((a) => a.labels?.team === "sq" && a.labels?.lane === "sq" && a.labels?.role === "lead" && !a.archivedAt);
+  const overlord = existingHub ? existingHub.id : mk({ team: "sq", lane: "sq", role: "lead", labels: {} });
+  const otherAsk = await ask(ids.lead, "1674 original music card");
+  const dupAsk = await ask(ids.buddy, "1674 duplicate music card");
+  const r = await vs(["log", "decision", "--closes", dupAsk, "--dup-of", otherAsk], { who: overlord });
+  assert.equal(r.status, 0, r.stderr);
+  const entry = r.json();
+  assert.deepEqual(entry.close, { id: dupAsk, closed: true, as: "overlord" });
+  assert.equal(entry.type, "decision");
+  assert.equal(entry.withdrawn, true);
+  assert.equal(entry.duplicateOf, otherAsk);
+  assert.equal(entry.agent, overlord);
+  assert.ok(entry.ts);
+  assert.equal(entry.text, `duplicate of ${otherAsk}`);
+  assert.ok(r.stderr.includes(`closed ${dupAsk} (as overlord) (duplicate of ${otherAsk})`), r.stderr);
+  const openAfterOv = await openIds();
+  assert.equal(openAfterOv.has(dupAsk), false, "withdrawn duplicate leaves the open list");
+  assert.equal(openAfterOv.has(otherAsk), true, "withdrawal does not close other open cards in the lane");
+
+  // Validate stored log history keeps who, when, reason, and duplicateOf.
+  const stored = teamLog().find((e) => e.ts === entry.ts && e.closes?.includes(dupAsk));
+  assert.ok(stored);
+  assert.equal(stored.agent, overlord);
+  assert.equal(stored.withdrawn, true);
+  assert.equal(stored.duplicateOf, otherAsk);
+
+  // Owner CLI withdrawal with --dup-of also works; --closes last is refused for owner.
+  const ownerLast = await vs(["log", "decision", "x", "--closes", "last"]);
+  assert.notEqual(ownerLast.status, 0);
+  assert.match(ownerLast.stderr, /explicit decision id/);
+  const dupBad = await vs(["log", "decision", "--closes", otherAsk, "--dup-of", otherAsk], { who: overlord });
+  assert.notEqual(dupBad.status, 0);
+  assert.match(dupBad.stderr, /different card/);
+  const dupNoClose = await vs(["log", "decision", "x", "--dup-of", otherAsk], { who: overlord });
+  assert.notEqual(dupNoClose.status, 0);
+  assert.match(dupNoClose.stderr, /with --closes only/);
+
+  const actionRes = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", {
+    teamId: "sq",
+    laneId: "art",
+    type: "needs-you",
+    text: "1674 button-only dup",
+    refs: ["review-waiver:w1"],
+  });
+  assert.equal(actionRes.status, 200, actionRes.text);
+  const btnId = actionRes.body.decisionId;
+  // Overlord is STILL refused on button-only approval cards.
+  const ovBtn = await post(agentHeaders(overlord), "/__vibesquad/vs-log", {
+    teamId: "sq",
+    laneId: "sq",
+    type: "decision",
+    closes: btnId,
+    dupOf: otherAsk,
+  });
+  assert.equal(ovBtn.status, 200, ovBtn.text);
+  assert.equal(ovBtn.body.close.closed, false);
+  assert.match(ovBtn.body.close.reason, /button-only/i);
+  assert.equal((await openIds()).has(btnId), true, "agent/Overlord cannot withdraw button-only approval card");
+  // Owner may withdraw the duplicate button-only card as a decision (never approved/executed).
+  const owBtn = await vs(["log", "decision", "superseded dup", "--closes", btnId, "--dup-of", otherAsk, "--team", "sq"]);
+  assert.equal(owBtn.status, 0, owBtn.stderr);
+  assert.deepEqual(owBtn.json().close, { id: btnId, closed: true, as: "owner" });
+  assert.equal(owBtn.json().type, "decision");
+  assert.equal(owBtn.json().withdrawn, true);
+  assert.equal((await openIds()).has(btnId), false, "owner withdrawal removes duplicate button-only card");
+  assert.equal((await openIds()).has(otherAsk), true, "otherAsk still open after owner withdrawal");
+});
+
+test("idea-1674: Overlord from another Squad cannot withdraw; openDecisions matches createOpenAskIndex", async () => {
+  const { createOpenAskIndex } = await import("../server/decisions.mjs");
+  const teams2 = [
+    ...TEAMS,
+    { id: "sq2", name: "Squad2", paths: [], lanes: [{ id: "sq2", name: "Hub2", hub: true }] },
+  ];
+  const ovOther = rec("rn-ovother0001", "sq2", "lead");
+  ovOther.labels.team = "sq2";
+  const ovHere = rec("rn-ovhere00001", "sq", "lead");
+  const item = { id: ID0, squad: "sq", lane: "art", askerId: AG.asker.id, ts: T0 };
+  const all = [...Object.values(AG), ovHere, ovOther];
+  assert.equal(mayCloseItem(ovHere.id, item, { byId: new Map(all.map((a) => [a.id, a])), teams: teams2 }), true);
+  assert.equal(mayCloseItem(ovOther.id, item, { byId: new Map(all.map((a) => [a.id, a])), teams: teams2 }), false);
+  assert.equal(mayCloseItem("you", { ...item, buttonOnly: true }, { byId: new Map(all.map((a) => [a.id, a])), teams: teams2, ownerNames: ["you"] }), true);
+  assert.equal(mayCloseItem(ovHere.id, { ...item, buttonOnly: true }, { byId: new Map(all.map((a) => [a.id, a])), teams: teams2, ownerNames: ["you"] }), false);
+
+  // Overlord withdrawal reflected consistently via createOpenAskIndex.collectOpenDecisions.
+  const idxHome = tmp("vs-1674-idx-");
+  const idxDir = path.join(idxHome, "teams", "sq");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(idxDir, { recursive: true });
+  const logFile = path.join(idxDir, "log.jsonl");
+  const withdraw = closeBy(ovHere.id, 10, { withdrawn: true, duplicateOf: "ny-11111111111111111111" });
+  writeFileSync(logFile, [ask0, withdraw].map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  const idx = createOpenAskIndex();
+  const open = await idx.collectOpenDecisions({ teams: teams2, agents: all, now: T0 + 3600_000, homeDir: idxHome, ownerNames: ["you"] });
+  assert.deepEqual(open, []);
 });

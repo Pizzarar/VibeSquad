@@ -117,7 +117,7 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
 import { handlePushAct, handlePushPending } from "./push-actions.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
@@ -1876,13 +1876,23 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       }
       if (!TEAM_ID.test(String(teamId)) || !TEAM_ID.test(String(laneId))) return sendJson(res, 400, { ok: false, error: "bad team/lane" });
       const type = body.type || "metric";
-      const text = String(body.text ?? (type === "needs-you" ? body.summary : "") ?? "").trim();
+      const hasCloses = body.closes != null && body.closes !== "";
+      const rawDupOf = body.duplicateOf ?? body.dupOf;
+      const dupOf = rawDupOf != null && rawDupOf !== "" ? validateDuplicateOf(rawDupOf, body.closes) : "";
+      if (dupOf && (type !== "decision" || !hasCloses)) {
+        return sendJson(res, 400, { ok: false, error: "duplicateOf applies to decision entries with closes only" });
+      }
+      const text = String(body.text ?? (type === "needs-you" ? body.summary : "") ?? "").trim()
+        || (type === "decision" && hasCloses ? (dupOf ? `duplicate of ${dupOf}` : "withdrawn") : "");
       if (!text) return sendJson(res, 400, { ok: false, error: "empty text" });
-      const who = caller ? agentLogFields(caller, { type, refs: body.refs, closes: body.closes }) : { agent: body.agent || body.agentId || loadUserSettings().userName, type, refs: body.refs };
+      const isVerifiedOwner = caller === null && callerOf(req)?.kind === "owner";
+      const who = caller
+        ? agentLogFields(caller, { type, refs: body.refs, closes: body.closes })
+        : { agent: (hasCloses && isVerifiedOwner && (!body.agent || isRunnerId(body.agent))) ? loadUserSettings().userName : (body.agent || body.agentId || loadUserSettings().userName), type, refs: body.refs };
       const reviewOverrideAuthority = await resolveReviewOverrideAuthority(caller, req, { type: who.type, teamId, backend: opts.backend, rootDir });
-      // G2: `closes` (decision only, a verified agent only) is checked against the open items before anything is written.
-      const close = body.closes != null && body.closes !== ""
-        ? await resolveLogClose({ caller, type: who.type, closes: body.closes, teamId, backend: opts.backend ?? sharedRunnerBackend(), teams: loadTeamsRegistry(rootDir) })
+      // G2 / idea-1674: `closes` (decision only; verified agent or verified owner) is checked against the open items before anything is written.
+      const close = hasCloses
+        ? await resolveLogClose({ caller, owner: isVerifiedOwner, type: who.type, closes: body.closes, teamId, backend: opts.backend ?? sharedRunnerBackend(), teams: loadTeamsRegistry(rootDir) })
         : null;
       await drainedFeedbackGate(caller, who.type, text, opts.backend); // idea-476: a drain is only logged once the lane holds nothing
       const rec = await digestLogRecord(caller, who.type, text, opts.backend); // idea-883: text + server-attested reviewer verdict
@@ -1909,6 +1919,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
           kind: body.kind,
           action: body.action,
           closes: close?.closed ? [close.id] : undefined,
+          duplicateOf: close?.closed && dupOf ? dupOf : undefined,
           reviewOverrideAuthority,
         });
       } finally {

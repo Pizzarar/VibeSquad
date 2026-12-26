@@ -32,7 +32,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { linesFromEnd } from "./log-tail.mjs";
-import { isLiveAgent, isRetiredAgent, loadTeamsRegistry, normalizeRoleLabel, resolveAgentIdentity, whoCandidate } from "./identity.mjs";
+import { hubLeadSeat, isLiveAgent, isLiveOverlordWinner, isRetiredAgent, loadTeamsRegistry, normalizeRoleLabel, resolveAgentIdentity, whoCandidate } from "./identity.mjs";
 import { findLeanAltIndex, isNeedsYouType } from "./needs-you-fields.mjs";
 import { validateOwnerAction } from "./owner-actions.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
@@ -89,6 +89,10 @@ export function isOwnerYouEntry(e, { ownerNames = [], agentIds = new Set() } = {
   if (ownerNames.some((n) => n && n.toLowerCase() === who.toLowerCase())) return true;
   return !isRunnerAgentId(who);
 }
+function isStrictOwnerName(who, { ownerNames = [], agentIds = new Set() } = {}) {
+  if (!who || isRunnerAgentId(who) || agentIds.has(who)) return false;
+  return ownerNames.some((n) => n && n.toLowerCase() === who.toLowerCase());
+}
 const ownerNamesOf = (userName) => [...new Set([String(userName ?? "").trim(), "you"].filter(Boolean))];
 /** G2: the ids a `decision` entry closes (`closes`, written by the VS server only after resolveLogClose). */
 const closesOf = (e) => (e?.type === "decision" && Array.isArray(e.closes) ? e.closes.map(String).filter((id) => DECISION_ID_RE.test(id)) : []);
@@ -122,16 +126,21 @@ export function isButtonOnlyDecision(item, rawEntry = null) {
   return refs.some((r) => typeof r === "string" && BUTTON_ONLY_REF_RE.test(r));
 }
 
-export function mayCloseItem(agentId, item, { byId, teams = [] } = {}) {
-  if (isButtonOnlyDecision(item)) return false;
+export function mayCloseItem(agentId, item, { byId, teams = [], ownerNames = [] } = {}) {
   const who = String(agentId ?? "");
   if (!who) return false;
+  // Verified owner withdrawals (type: "decision", never "you") may retire any card, including duplicates of button-only approvals.
+  if (ownerNames.length && isStrictOwnerName(who, { ownerNames, agentIds: new Set(byId?.keys?.() ?? []) })) return true;
+  if (isButtonOnlyDecision(item)) return false;
   if (who === String(item?.askerId ?? "")) return true;
   const rec = byId?.get(who);
   if (!rec) return false;
   const id = resolveAgentIdentity(rec, { teams, cwd: rec.cwd });
-  if (id.isOrphan || !sameText(id.teamId, item.squad) || !sameText(id.laneId, item.lane)) return false;
-  return CLOSER_ROLES.has(normalizeRoleLabel(rec));
+  if (id.isOrphan || !sameText(id.teamId, item.squad)) return false;
+  const role = normalizeRoleLabel(rec);
+  if (sameText(id.laneId, item.lane)) return CLOSER_ROLES.has(role);
+  // idea-1674: the Squad's Overlord (current or former hub lead of the same Squad) may also withdraw duplicate/obsolete cards.
+  return (role === "lead" || role === "former-lead") && Boolean(hubLeadSeat({ role: "lead", team: id.teamId, lane: id.laneId }, teams));
 }
 const decisionRefsOf = (e) => (Array.isArray(e?.refs) ? e.refs.map(String).filter((r) => r.startsWith(DECISION_REF_PREFIX)).map((r) => r.slice(DECISION_REF_PREFIX.length)) : []);
 
@@ -179,7 +188,7 @@ function closedByAgent(item, closers, ctx) {
 export function openDecisions({ squads = [], agents = [], teams = [], now = Date.now(), closedIds = new Set(), lookbackMs = DECISIONS_LOOKBACK_MS, ownerNames = ["you"], maxItems = DECISIONS_MAX_ITEMS } = {}) {
   const byId = new Map((agents ?? []).map((a) => [a?.id, a]).filter(([id]) => id));
   const ownerCtx = { ownerNames, agentIds: new Set(byId.keys()) };
-  const closeCtx = { byId, teams };
+  const closeCtx = { byId, teams, ownerNames };
   const items = [];
   const squadInfo = new Map();
   const cutoff = now - lookbackMs;
@@ -271,7 +280,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       const owner = owners[c.id];
       if (owner?.askerId && sameText(owner.lane, c.lane)) c.askerId = owner.askerId;
       if (closed.has(c.id) || closedIds.has(c.id)) continue;
-      if (!c.buttonOnly && closedByAgent(c, closers, closeCtx)) continue;
+      if (closedByAgent(c, closers, closeCtx)) continue;
       if (!c.buttonOnly && (laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
       if (c.action && startedActions.has(c.id)) c.actionStarted = true;
       if (c.action && failedActions.has(c.id)) c.actionFailed = true;
@@ -950,17 +959,26 @@ export function validateClosesValue(closes) {
   return v;
 }
 
+/** Validates an optional `duplicateOf` decision id (`--dup-of`); throws a 400 if malformed or equal to `closes`. */
+export function validateDuplicateOf(dupOf, closes) {
+  if (dupOf === undefined || dupOf === null || dupOf === "") return "";
+  const v = typeof dupOf === "string" ? dupOf.trim() : "";
+  if (!DECISION_ID_RE.test(v)) throw closeError("duplicateOf must be a decision id (ny-… / nl-…)");
+  if (typeof closes === "string" && closes.trim() === v) throw closeError("duplicateOf must name a different card than closes");
+  return v;
+}
+
 /**
- * Decides whether a `decision` log write by verified agent `caller` ({ id, team? }) may close `closes` (an id, or "last" =
- * the caller's own newest open needs-you). The item must be open in the Squad the entry is written to (`teamId`), and the
- * caller must be its asker, or a live lead / Buddy of its Squad and lane (whoCandidate, as `vs who` resolves them: retired
- * and former agents are out). Returns { id, closed: true, as: "asker"|"lead"|"buddy" } or { id?, closed: false, reason }.
- * Throws a 400 for a bad value / type / non-agent caller and a 503 when the agent list cannot be read (nothing is logged).
+ * Decides whether a `decision` log write by verified agent `caller` ({ id, team? }) or verified `owner` may close `closes`
+ * (an id, or "last" = the caller's own newest open needs-you). The item must be open in the Squad the entry is written to
+ * (`teamId`), and the caller must be its asker, a live lead / Buddy of its Squad and lane, the Squad's live Overlord, or
+ * the verified owner. Returns { id, closed: true, as: "asker"|"lead"|"buddy"|"overlord"|"owner" } or { id?, closed: false, reason }.
+ * Throws a 400 for a bad value / type / non-agent non-owner caller and a 503 when the agent list cannot be read (nothing is logged).
  */
-export async function resolveLogClose({ caller, type, closes, teamId, backend, teams, now = Date.now(), collect = collectOpenDecisions }) {
+export async function resolveLogClose({ caller, owner = false, type, closes, teamId, backend, teams, now = Date.now(), collect = collectOpenDecisions }) {
   const want = validateClosesValue(closes);
   if (type !== "decision") throw closeError("closes applies to decision entries only");
-  if (!caller?.id) throw closeError("closes needs an agent caller (the owner closes cards on the Decision Desk)");
+  if (!caller?.id && !owner) throw closeError("closes needs an agent caller (the owner closes cards on the Decision Desk)");
   let agents;
   let items;
   try {
@@ -971,6 +989,13 @@ export async function resolveLogClose({ caller, type, closes, teamId, backend, t
     throw closeError("could not read the agent list or the logs to check the close; nothing was logged", 503);
   }
   const inSquad = (i) => sameText(i.squad, teamId);
+  if (owner && !caller?.id) {
+    if (want === CLOSES_LAST) throw closeError('owner withdrawal requires an explicit decision id (not "last")');
+    const item = items.find((i) => i.id === want);
+    if (!item) return { id: want, closed: false, reason: "unknown or already closed decision id" };
+    if (!inSquad(item)) return { id: want, closed: false, reason: "that decision is in another Squad" };
+    return { id: item.id, closed: true, as: "owner" };
+  }
   let item;
   if (want === CLOSES_LAST) {
     // Newest first: items come oldest first, so the last of the caller's own is its newest open needs-you.
@@ -989,7 +1014,8 @@ export async function resolveLogClose({ caller, type, closes, teamId, backend, t
   const rec = (agents ?? []).find((a) => a?.id === caller.id);
   const role = rec ? whoCandidate(rec, { teams, wantTeamId: item.squad, wantLane: item.lane })?.role : null;
   if (role === "lead" || role === "brainstorm") return { id: item.id, closed: true, as: role === "lead" ? "lead" : "buddy" };
-  return { id: item.id, closed: false, reason: `only its asker, or the live lead or Buddy of ${item.squad} › ${item.lane}, may close it` };
+  if (isLiveOverlordWinner(agents, teams, item.squad, caller.id)) return { id: item.id, closed: true, as: "overlord" };
+  return { id: item.id, closed: false, reason: `only its asker, or the live lead or Buddy of ${item.squad} › ${item.lane}, the Squad's Overlord, or the owner may close it` };
 }
 
 // ---- w2-chat-answer-names-card: annotate owner chat with open non-action needs-you cards ----

@@ -409,6 +409,7 @@ export function parseArgs(argv) {
     "verb",
     "args",
     "closes",
+    "dupOf",
     "stepTimeout",
     "hit",
     "reproJson",
@@ -732,7 +733,7 @@ Usage:
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
   vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id)
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
-  vs log decision "<why>" --closes <decision-id|last>   close a Decision Desk card that is no longer needed (last = your own newest open needs-you); the server honours it only from the card's asker or its lane's live lead or Buddy
+  vs log decision ["<why>"] --closes <decision-id|last> [--dup-of <decision-id>]   withdraw/close a Decision Desk card that is duplicate or obsolete (never counts as an owner answer/approval; last = your own newest open needs-you); the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner
   vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a 15-min caller-bound Review-pin authorization record (owner or Squad Overlord; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp
   vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]   issue a standing lane-scoped Review-pin window (owner or Squad Overlord, max 12h; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>][; <note>]" and prints the --override-auth-ref timestamp
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
@@ -948,6 +949,23 @@ async function commandLog(flags) {
     });
   }
 
+  // G2 / idea-1674: --closes <id|last> [--dup-of <id>] on `vs log decision` only; the VS server checks the verified caller or owner (no disk fallback).
+  const closes = flags.closes === undefined ? "" : flags.closes === true ? "" : String(flags.closes).trim();
+  if (flags.closes !== undefined) {
+    if (rawType !== "decision") throw new Error('--closes applies to decision entries only: vs log decision ["<why>"] --closes <decision-id|last> [--dup-of <decision-id>]');
+    if (closes !== "last" && !DECISION_ID_SHAPE.test(closes)) throw new Error('--closes needs a Decision Desk id (ny-… / nl-…) or "last"');
+    if (closes === "last" && !String(identity.agentId ?? "").trim()) throw new Error('--closes last needs an agent identity; pass an explicit decision id as the owner');
+  }
+  const dupOf = flags.dupOf === undefined ? "" : flags.dupOf === true ? "" : String(flags.dupOf).trim();
+  if (flags.dupOf !== undefined) {
+    if (rawType !== "decision" || flags.closes === undefined) throw new Error('--dup-of applies to decision entries with --closes only: vs log decision ["<why>"] --closes <id> --dup-of <other-id>');
+    if (!DECISION_ID_SHAPE.test(dupOf)) throw new Error("--dup-of needs a Decision Desk id (ny-… / nl-…)");
+    if (dupOf === closes) throw new Error("--dup-of must name a different card than --closes");
+  }
+  if (!textRaw.trim() && rawType === "decision" && flags.closes !== undefined) {
+    textRaw = dupOf ? `duplicate of ${dupOf}` : "withdrawn";
+  }
+
   if (!LOG_TYPE_SET.has(rawType)) {
     throw new Error(`unknown log type "${rawType}". Allowed: ${LOG_TYPES.join(", ")}`);
   }
@@ -961,14 +979,6 @@ async function commandLog(flags) {
   }
   if (text.length > MAX_TEXT) {
     throw new Error(`log text must be 1..${MAX_TEXT} chars (got ${text.length})`);
-  }
-
-  // G2: --closes <id|last> on `vs log decision` only; the VS server checks the verified caller (no disk fallback).
-  const closes = flags.closes === undefined ? "" : flags.closes === true ? "" : String(flags.closes).trim();
-  if (flags.closes !== undefined) {
-    if (type !== "decision") throw new Error('--closes applies to decision entries only: vs log decision "<why>" --closes <decision-id|last>');
-    if (closes !== "last" && !DECISION_ID_SHAPE.test(closes)) throw new Error('--closes needs a Decision Desk id (ny-… / nl-…) or "last"');
-    if (!String(identity.agentId ?? "").trim()) throw new Error("--closes needs an agent identity (VS_AGENT_ID + VS_AGENT_TOKEN); the owner closes cards on the Decision Desk");
   }
 
   const digestFlag = Boolean(flags.digest || flags.digestHook) || process.env.VS_DIGEST === "1";
@@ -1015,6 +1025,7 @@ async function commandLog(flags) {
     ...(flags.pass ? { pass: true } : {}),
     ...(needsYou ?? {}),
     ...(closes ? { closes } : {}),
+    ...(dupOf ? { duplicateOf: dupOf } : {}),
   });
   process.stdout.write(JSON.stringify(entry) + "\n");
   if (overrideCallerAuth && entry?.ts) process.stderr.write(`override-auth-ref: ${entry.ts} (the caller passes --override-auth-ref ${entry.ts} within 15 minutes)\n`);
@@ -1022,7 +1033,8 @@ async function commandLog(flags) {
   if (entry?.decisionId) process.stderr.write(`decision id: ${entry.decisionId} (no longer needed? vs log decision "<why>" --closes ${entry.decisionId})\n`);
   if (entry?.close) {
     const c = entry.close;
-    process.stderr.write(c.closed ? `closed ${c.id} (as ${c.as})\n` : `warning: close not honoured${c.id ? ` for ${c.id}` : ""}: ${c.reason} (decision logged anyway)\n`);
+    const dupNote = c.closed && entry.duplicateOf ? ` (duplicate of ${entry.duplicateOf})` : "";
+    process.stderr.write(c.closed ? `closed ${c.id} (as ${c.as})${dupNote}\n` : `warning: close not honoured${c.id ? ` for ${c.id}` : ""}: ${c.reason} (decision logged anyway)\n`);
   }
   return 0;
 }
