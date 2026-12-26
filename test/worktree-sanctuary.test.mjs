@@ -6,7 +6,7 @@ import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import test from "node:test";
@@ -21,6 +21,7 @@ import {
   linkNodeModules,
   linkVenv,
   listRepoWorktrees,
+  pruneWorktreeEntry,
   removeTeamWorktrees,
   resolveWorktreeBase,
   unlinkNodeModulesLink,
@@ -790,6 +791,80 @@ test("idea-1376: an existing branch is untouched (never reset to origin/<default
     assert.equal(runGit(["rev-parse", "HEAD"], wtPath), existingSha);
     assert.equal(runGit(["rev-parse", "refs/heads/unit-1376-existing"], clone), existingSha);
     assert.equal(readFileSync(join(wtPath, "unit.txt"), "utf8"), "mine-dirty\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idea-1420 A3: createManagedWorktree errors when the branch is already checked out elsewhere", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-sanctuary-1420-a3-"));
+  const wtDir = resolve(root, "sanctuary");
+  const env = { VIBESQUAD_WORKTREES_DIR: wtDir };
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo, { branch: "master" });
+    // Main checkout currently has `master` checked out; creating a managed worktree for `master` must error.
+    assert.throws(
+      () => createManagedWorktree(repo, "master", { env }),
+      /already used by worktree|already checked out/i,
+    );
+    // Also error if a branch is checked out in another linked worktree outside the target path.
+    const otherWt = join(root, "other-wt");
+    runGit(["worktree", "add", "-b", "feat-1420", otherWt, "master"], repo);
+    assert.throws(
+      () => createManagedWorktree(repo, "feat-1420", { env }),
+      /already used by worktree|already checked out/i,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idea-3150: pruneWorktreeEntry and sweepMergedWorktrees remove only target metadata and spare moved or locked worktrees", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-sanctuary-3150-"));
+  const wtDir = resolve(root, "sanctuary");
+  const env = { VIBESQUAD_WORKTREES_DIR: wtDir };
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo, { branch: "master" });
+
+    // 1. A merged worktree that will be swept.
+    const merged = createManagedWorktree(repo, "unit-merged-3150", { env });
+    // 2. An unrelated worktree that gets moved before `git worktree repair`.
+    const otherWt = join(root, "other-3150");
+    const movedWt = join(root, "other-3150-moved");
+    runGit(["worktree", "add", "-b", "other-3150", otherWt, "master"], repo);
+    writeFileSync(join(otherWt, "wip.txt"), "staged");
+    runGit(["add", "wip.txt"], otherWt);
+    rmSync(movedWt, { recursive: true, force: true });
+    renameSync(otherWt, movedWt);
+    const otherAdmin = join(repo, ".git", "worktrees", "other-3150");
+    assert.ok(existsSync(otherAdmin));
+
+    // Sweep removes `unit-merged-3150` without touching `other-3150`'s admin metadata.
+    const res = sweepMergedWorktrees(repo, { targetBranch: "master", apply: true, liveCwds: [], freshGraceMs: 0 });
+    const swept = res.results.find((r) => r.branch === "unit-merged-3150");
+    assert.equal(swept?.action, "removed");
+    assert.ok(!existsSync(merged.path));
+    assert.ok(existsSync(otherAdmin), "sweepMergedWorktrees must not prune unrelated moved worktree metadata");
+
+    // 3. pruneWorktreeEntry refuses to remove locked or still-existing entries, and removes unlocked missing entries matching target only.
+    const lockedWt = join(root, "locked-3150");
+    runGit(["worktree", "add", "--lock", "-b", "locked-3150", lockedWt, "master"], repo);
+    rmSync(lockedWt, { recursive: true, force: true });
+    const lockedAdmin = join(repo, ".git", "worktrees", "locked-3150");
+    assert.equal(pruneWorktreeEntry(repo, lockedWt), false);
+    assert.ok(existsSync(lockedAdmin), "locked worktree entry must never be pruned");
+
+    const liveWt = join(root, "live-3150");
+    runGit(["worktree", "add", "-b", "live-3150", liveWt, "master"], repo);
+    const liveAdmin = join(repo, ".git", "worktrees", "live-3150");
+    assert.equal(pruneWorktreeEntry(repo, liveWt), false);
+    assert.ok(existsSync(liveAdmin), "existing worktree entry must never be pruned");
+
+    // Repairing the moved worktree still works.
+    runGit(["worktree", "repair", movedWt], repo);
+    assert.match(runGit(["status", "--short"], movedWt), /A\s+wip\.txt/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

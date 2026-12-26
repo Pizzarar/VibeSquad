@@ -28,6 +28,7 @@ import { storePath } from "./playable-store.mjs";
 import { upsertProposal } from "./proposals.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
+import { pruneWorktreeEntry } from "./team-worktrees.mjs";
 
 const SERVE = new URL("./branch-preview-serve.mjs", import.meta.url).pathname;
 export { PreviewError, checkRef, previewSlug, readPreview };
@@ -253,8 +254,13 @@ async function _startPreview({ project, ref, repoRoot, refresh = false, expected
       return { ...reusedPreview, reused: true, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
     }
   }
-  if (prior?.scratch || running) await _stopPreview({ project, ref, repoRoot, home, root, pruneOutgoing: true });
-  if (prior?.versionId && !shasMatch(prior.pinnedSha, sha)) {
+  const shaChanged = Boolean(prior?.pinnedSha && !shasMatch(prior.pinnedSha, sha));
+  let prunedPrior = false;
+  if (prior?.scratch || running) {
+    const stopped = await _stopPreview({ project, ref, repoRoot, home, root, pruneOutgoing: shaChanged, registerOpts });
+    prunedPrior = Boolean(stopped?.prunedVersionId && stopped.prunedVersionId === prior?.versionId);
+  }
+  if (!prunedPrior && prior?.versionId && shaChanged) {
     await pruneVersion(project, prior.versionId, registerOpts ?? (home ? { homeDir: home } : {}));
   }
   const unit = previewSlug(ref);
@@ -426,7 +432,7 @@ function cleanupScratch(repoRoot, scratchPath) {
   try { git(repoRoot, "worktree", "remove", "--force", scratchPath); } catch { /* not a registered worktree */ }
   rmSync(join(scratchPath, "node_modules"), { force: true }); // symlink only; never recurse into the repo's modules
   rmSync(scratchPath, { recursive: true, force: true });
-  try { git(repoRoot, "worktree", "prune"); } catch {}
+  pruneWorktreeEntry(repoRoot, scratchPath);
 }
 
 function samePreviewIdentity(current, expected) {
@@ -464,7 +470,7 @@ export async function stopPreview(opts = {}) {
   });
 }
 
-async function _stopPreview({ project, ref, repoRoot, home, root = resolveManagedScratchRoot(), expectedPreview = null, versionStoreLock = null, pruneOutgoing = false } = {}) {
+async function _stopPreview({ project, ref, repoRoot, home, root = resolveManagedScratchRoot(), expectedPreview = null, versionStoreLock = null, pruneOutgoing = false, registerOpts = null } = {}) {
   const rec = readJson(stateFile(project, ref, home));
   if (!rec) return { stopped: false };
   if (expectedPreview && !samePreviewIdentity(rec, expectedPreview)) {
@@ -474,14 +480,16 @@ async function _stopPreview({ project, ref, repoRoot, home, root = resolveManage
   if (rec.scratch) {
     try { assertManagedScratchPath(rec.scratch, root); scratchOk = true; } catch (e) { if (e?.code !== "ENOENT") throw e; }
   }
+  let prunedVersionId = null;
   if (rec.versionId && (versionStoreLock || pruneOutgoing)) {
-    await pruneVersion(project, rec.versionId, home ? { homeDir: home } : {}, versionStoreLock);
+    await pruneVersion(project, rec.versionId, registerOpts ?? (home ? { homeDir: home } : {}), versionStoreLock);
+    prunedVersionId = rec.versionId;
   }
   if (isOurPreview(rec)) { try { process.kill(rec.pid, "SIGTERM"); } catch {} }
   if (scratchOk) cleanupScratch(repoRoot ?? rec.repoRoot, rec.scratch);
   rmSync(stateFile(project, ref, home), { force: true });
   rmSync(serveCfgFile(project, ref, home), { force: true });
-  return { stopped: true, port: rec.port, scratch: rec.scratch };
+  return { stopped: true, port: rec.port, scratch: rec.scratch, prunedVersionId };
 }
 
 function requireReadyCommitment({ teamId, laneId, commitmentId, home }) {
