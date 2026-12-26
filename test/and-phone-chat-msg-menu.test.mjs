@@ -84,7 +84,7 @@ after(async () => {
   await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]);
 });
 
-async function setupFixtureRoutes(page, { inboxPosts }) {
+async function setupFixtureRoutes(page, { inboxPosts, agent = AGENT }) {
   await page.route("**/api/teams*", (r) => r.fulfill({
     json: {
       revision: "msg-menu",
@@ -93,7 +93,7 @@ async function setupFixtureRoutes(page, { inboxPosts }) {
         name: "VibeSquad",
         color: "#b07cf5",
         lanes: [
-          { id: "vibesquad", name: "Overlord", hub: true, paths: ["VibeSquad"] },
+          { id: "vibesquad", name: agent.title, hub: true, paths: ["VibeSquad"] },
           { id: "riffbot", name: "RiffBot", hub: true, paths: ["VibeSquad"] },
           { id: "bug", name: "Bugs", kind: "bug", bug: true, paths: ["VibeSquad"] },
         ],
@@ -125,14 +125,14 @@ async function setupFixtureRoutes(page, { inboxPosts }) {
   });
 }
 
-function makeInitScript(extra = "") {
+function makeInitScript(extra = "", { agent = AGENT, skin = "final-mock", shell = "v2", vibe = "boring" } = {}) {
   return `try {
-    localStorage.setItem("vs.skin", "final-mock");
-    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.skin", ${JSON.stringify(skin)});
+    localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
     localStorage.setItem("vs.vibePicked", "1");
     localStorage.setItem("vs.firstRunDone", "1");
     const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}");
-    localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.theme": "dark", "app.vibe": "boring" }));
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.theme": "dark", "app.vibe": ${JSON.stringify(vibe)} }));
   } catch {}
   window.__copied = [];
   Object.defineProperty(navigator, "clipboard", {
@@ -143,7 +143,7 @@ function makeInitScript(extra = "") {
     constructor() {
       setTimeout(() => {
         this.onopen && this.onopen();
-        this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([AGENT])} }) });
+        this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify([agent])} }) });
       }, 0);
     }
     close() {}
@@ -275,6 +275,35 @@ for (const vp of [{ width: 390, height: 844 }, { width: 360, height: 640 }]) {
       await sheet.getByTestId("tl-msg-menu-copy").waitFor();
       await sheet.getByTestId("tl-msg-menu-apply").waitFor();
       await sheet.getByTestId("tl-msg-menu-park").waitFor();
+      const rowIcons = await sheet.evaluate((el) => {
+        const ids = ["tl-msg-menu-copy", "tl-msg-menu-apply", "tl-msg-menu-park"];
+        return ids.map((id) => {
+          const btn = el.querySelector(`[data-testid="${id}"]`);
+          const icon = btn?.querySelector(".utility-icon");
+          const img = icon?.querySelector(".utility-icon-dark");
+          const s = img ? getComputedStyle(img) : null;
+          return {
+            id,
+            kind: icon?.getAttribute("data-utility-icon") ?? null,
+            visible: Boolean(img && s?.display !== "none"),
+            width: img?.getBoundingClientRect().width ?? 0,
+            height: img?.getBoundingClientRect().height ?? 0,
+            filter: s?.filter ?? "",
+          };
+        });
+      });
+      assert.deepEqual(rowIcons.map((r) => ({ id: r.id, kind: r.kind, visible: r.visible })), [
+        { id: "tl-msg-menu-copy", kind: "copy", visible: true },
+        { id: "tl-msg-menu-apply", kind: "promise-track", visible: true },
+        { id: "tl-msg-menu-park", kind: "park", visible: true },
+      ], `${vp.width}x${vp.height}: all 3 sheet rows must show matching UtilityIcons`);
+      for (const r of rowIcons) {
+        assert.equal(r.width, 16, `${vp.width}x${vp.height}: ${r.id} icon width must be 16px, got ${r.width}`);
+        assert.equal(r.height, 16, `${vp.width}x${vp.height}: ${r.id} icon height must be 16px, got ${r.height}`);
+        assert.equal(r.filter, rowIcons[0].filter, `${vp.width}x${vp.height}: ${r.id} icon filter (${r.filter}) must match Copy (${rowIcons[0].filter})`);
+      }
+      assert.match(rowIcons[1].filter, /brightness\(0\)/, `${vp.width}x${vp.height}: Apply icon uses monochrome filter to match Copy/Park`);
+      assert.equal(await sheet.locator(".phone-msg-menu-meta > strong").textContent(), "Overlord", `${vp.width}x${vp.height}: sheet header shows sender name`);
       if (SHOTS_DIR && vp.width === 390) {
         await page.screenshot({ path: path.join(SHOTS_DIR, "msg-menu-open-390x844.png") });
       }
@@ -377,3 +406,180 @@ test("desktop 1280x800: no ⋯ menu button, hover bar and click-to-select unchan
     await context.close();
   }
 });
+
+test("non-compact phone chat: sheet header shows sender name (not 'Message') and Apply to Promise has icon", { timeout: 60_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const inboxPosts = [];
+  const namedAgent = { ...AGENT, id: "rn-phone-noncompact", title: "★ Lead · Atlas Coordinator" };
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    colorScheme: "dark",
+    hasTouch: true,
+    isMobile: true,
+    userAgent: ANDROID_UA,
+  });
+  await context.addInitScript(makeInitScript("", { agent: namedAgent, skin: "classic", shell: "classic", vibe: "boring" }));
+  const page = await context.newPage();
+  page.setDefaultTimeout(20_000);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  try {
+    await setupFixtureRoutes(page, { inboxPosts, agent: namedAgent });
+    await page.goto(`${baseUrl}/?team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-cockpit").waitFor();
+    await page.getByRole("tab", { name: /^Overlord/ }).tap();
+
+    const msg = page.locator(".tl-assistant").filter({ hasText: TARGET_TEXT }).first();
+    await msg.waitFor();
+    assert.equal(await page.locator(".shell-v2-chat-meta").count(), 0, "confirm non-compact layout is active");
+    await msg.scrollIntoViewIfNeeded();
+    await msg.getByTestId("tl-msg-menu-btn").tap();
+    const sheet = page.getByTestId("tl-msg-menu-sheet");
+    await sheet.waitFor();
+
+    const headerText = (await sheet.locator(".phone-msg-menu-meta > strong").textContent())?.trim();
+    assert.equal(headerText, "Atlas Coordinator", "non-compact sheet header shows cleaned sender name, not 'Message'");
+    assert.notEqual(headerText, "Message");
+
+    const applyIcon = await sheet.getByTestId("tl-msg-menu-apply").locator(".utility-icon").getAttribute("data-utility-icon");
+    assert.equal(applyIcon, "promise-track", "non-compact Apply to Promise row shows promise-track icon");
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+for (const vp of [{ width: 390, height: 844 }, { width: 320, height: 640 }]) {
+  test(`phone chat ${vp.width}x${vp.height}: long sender name wraps/clamps in sheet header without overflow or covered text`, { timeout: 60_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const inboxPosts = [];
+    const LONG_SENDER = "★ Lead · CoordinatorWithAnExtraLongUnbrokenSenderNameForHeaderOverflowVerification2026";
+    const EXPECTED_SENDER = "CoordinatorWithAnExtraLongUnbrokenSenderNameForHeaderOverflowVerification2026";
+    const longAgent = {
+      ...AGENT,
+      id: "rn-phone-long-sender",
+      title: LONG_SENDER,
+      labels: { team: "vibesquad", lane: "bug", role: "lead" },
+    };
+    const context = await browser.newContext({
+      viewport: vp,
+      deviceScaleFactor: 2,
+      colorScheme: "dark",
+      hasTouch: true,
+      isMobile: true,
+      userAgent: ANDROID_UA,
+    });
+    await context.addInitScript(makeInitScript("", { agent: longAgent }));
+    const page = await context.newPage();
+    page.setDefaultTimeout(20_000);
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    try {
+      await setupFixtureRoutes(page, { inboxPosts, agent: longAgent });
+      await page.goto(`${baseUrl}/?team=vibesquad&agent=rn-phone-long-sender`, { waitUntil: "domcontentloaded" });
+      await page.getByTestId("phone-cockpit").waitFor();
+
+      const msg = page.locator(".tl-assistant").filter({ hasText: TARGET_TEXT }).first();
+      await msg.waitFor();
+      await msg.scrollIntoViewIfNeeded();
+      await msg.getByTestId("tl-msg-menu-btn").tap();
+      const sheet = page.getByTestId("tl-msg-menu-sheet");
+      await sheet.waitFor();
+      await sheet.getByTestId("tl-msg-menu-apply").waitFor();
+
+      const metrics = await sheet.evaluate((el) => {
+        const head = el.querySelector(".phone-msg-menu-head");
+        const meta = el.querySelector(".phone-msg-menu-meta");
+        const strong = el.querySelector(".phone-msg-menu-meta > strong");
+        const preview = el.querySelector(".phone-msg-menu-preview");
+        const closeBtn = el.querySelector(".phone-msg-menu-close");
+        const sr = el.getBoundingClientRect();
+        const hr = head.getBoundingClientRect();
+        const mr = meta.getBoundingClientRect();
+        const tr = strong.getBoundingClientRect();
+        const pr = preview.getBoundingClientRect();
+        const cr = closeBtn.getBoundingClientRect();
+        const ss = getComputedStyle(strong);
+        const lh = parseFloat(ss.lineHeight) || parseFloat(ss.fontSize) * 1.25;
+        const nameHit = document.elementFromPoint(tr.left + 8, tr.top + Math.min(8, tr.height / 2));
+        const closeHit = document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2);
+        return {
+          text: strong.textContent?.trim(),
+          docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+          sheetOverflow: el.scrollWidth - el.clientWidth,
+          metaOverflow: meta.scrollWidth - meta.clientWidth,
+          strongRightGap: cr.left - tr.right,
+          strongVsSheetRight: sr.right - tr.right,
+          previewVsCloseGap: cr.left - pr.right,
+          metaVsHeadRight: hr.right - mr.right,
+          lineHeight: lh,
+          strongHeight: tr.height,
+          lineClamp: ss.webkitLineClamp || ss.getPropertyValue("line-clamp"),
+          overflowWrap: ss.overflowWrap,
+          nameHitOk: Boolean(nameHit && (nameHit === strong || strong.contains(nameHit))),
+          closeHitOk: Boolean(closeHit && (closeHit === closeBtn || closeBtn.contains(closeHit))),
+          closeSize: { w: cr.width, h: cr.height },
+        };
+      });
+
+      assert.equal(metrics.text, EXPECTED_SENDER, `${vp.width}x${vp.height}: sheet header renders full sender name text`);
+      assert.ok(metrics.docOverflow <= 1, `${vp.width}x${vp.height}: no horizontal doc overflow (${metrics.docOverflow})`);
+      assert.ok(metrics.sheetOverflow <= 1, `${vp.width}x${vp.height}: no horizontal sheet overflow (${metrics.sheetOverflow})`);
+      assert.ok(metrics.metaOverflow <= 1, `${vp.width}x${vp.height}: no horizontal meta overflow (${metrics.metaOverflow})`);
+      assert.ok(metrics.strongRightGap >= -1, `${vp.width}x${vp.height}: sender name must not run under Close button (gap=${metrics.strongRightGap})`);
+      assert.ok(metrics.strongVsSheetRight >= 0, `${vp.width}x${vp.height}: sender name stays inside sheet right edge (margin=${metrics.strongVsSheetRight})`);
+      assert.ok(metrics.previewVsCloseGap >= -1, `${vp.width}x${vp.height}: preview must not run under Close button (gap=${metrics.previewVsCloseGap})`);
+      assert.ok(metrics.strongHeight <= metrics.lineHeight * 2 + 2, `${vp.width}x${vp.height}: sender name clamped to <=2 lines (h=${metrics.strongHeight}, lh=${metrics.lineHeight})`);
+      assert.equal(metrics.lineClamp, "2", `${vp.width}x${vp.height}: sender name uses 2-line clamp`);
+      assert.equal(metrics.overflowWrap, "anywhere", `${vp.width}x${vp.height}: sender name wraps unbroken tokens`);
+      assert.equal(metrics.nameHitOk, true, `${vp.width}x${vp.height}: sender name is uncovered`);
+      assert.equal(metrics.closeHitOk, true, `${vp.width}x${vp.height}: Close button is uncovered`);
+      assert.ok(metrics.closeSize.w >= 44 && metrics.closeSize.h >= 44, `${vp.width}x${vp.height}: Close button keeps >=44px target`);
+
+      const rowMeta = await msg.evaluate((el) => {
+        const meta = el.querySelector(".shell-v2-chat-meta");
+        const sender = meta?.querySelector("span");
+        const time = meta?.querySelector("time");
+        const menu = meta?.querySelector(".tl-msg-menu-btn");
+        const ts = time ? getComputedStyle(time) : null;
+        const ss = sender ? getComputedStyle(sender) : null;
+        const sr = sender?.getBoundingClientRect();
+        const tr = time?.getBoundingClientRect();
+        const br = menu?.getBoundingClientRect();
+        const range = document.createRange();
+        if (time) range.selectNodeContents(time);
+        const timeRects = time ? [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5) : [];
+        const timeLines = new Set(timeRects.map((r) => Math.round(r.top / 4))).size;
+        return {
+          timeText: time?.textContent?.trim() ?? "",
+          timeWhiteSpace: ts?.whiteSpace ?? "",
+          timeFlexShrink: ts?.flexShrink ?? "",
+          timeLines,
+          timeWidth: tr?.width ?? 0,
+          senderToTimeGap: sr && tr ? tr.left - sr.right : -1,
+          timeToMenuGap: tr && br ? br.left - tr.right : -1,
+          senderTextOverflow: ss?.textOverflow ?? "",
+          senderWhiteSpace: ss?.whiteSpace ?? "",
+          docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      });
+      assert.equal(rowMeta.timeWhiteSpace, "nowrap", `${vp.width}x${vp.height}: chat row timestamp must use nowrap`);
+      assert.equal(rowMeta.timeFlexShrink, "0", `${vp.width}x${vp.height}: chat row timestamp must not shrink`);
+      assert.equal(rowMeta.timeLines, 1, `${vp.width}x${vp.height}: chat row timestamp "${rowMeta.timeText}" must stay on 1 line (got ${rowMeta.timeLines})`);
+      assert.ok(rowMeta.timeWidth >= 40, `${vp.width}x${vp.height}: chat row timestamp width looks squeezed (${rowMeta.timeWidth}px)`);
+      assert.ok(rowMeta.senderToTimeGap >= 0, `${vp.width}x${vp.height}: sender name overlaps timestamp (gap=${rowMeta.senderToTimeGap})`);
+      assert.ok(rowMeta.timeToMenuGap >= -1, `${vp.width}x${vp.height}: timestamp overlaps ⋯ button (gap=${rowMeta.timeToMenuGap})`);
+      assert.equal(rowMeta.senderTextOverflow, "ellipsis", `${vp.width}x${vp.height}: long chat row sender must ellipsize`);
+      assert.equal(rowMeta.senderWhiteSpace, "nowrap", `${vp.width}x${vp.height}: long chat row sender must stay on 1 line`);
+      assert.ok(rowMeta.docOverflow <= 1, `${vp.width}x${vp.height}: document must not overflow horizontally (${rowMeta.docOverflow}px)`);
+
+      if (SHOTS_DIR && (vp.width === 390 || vp.width === 320)) {
+        await page.screenshot({ path: path.join(SHOTS_DIR, `msg-menu-long-sender-${vp.width}x${vp.height}.png`) });
+      }
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+}

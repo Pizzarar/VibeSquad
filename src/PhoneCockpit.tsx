@@ -1,7 +1,7 @@
 import { useCockpitAttention } from "./ShellV2DirectionQueue";
 import { CardResumeControl, useSchedulerStatus } from "./BoringShellV2";
 import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
-import { filterAwakeViews, folderSlug } from "./boringFolders";
+import { filterAwakeViews, folderSlug, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { BoringInbox, needsYouRows } from "./BoringInbox";
 import { isCountedAttention } from "./attentionItems";
 import { OPEN_DECIDE_EVENT } from "./decideLink";
@@ -56,12 +56,14 @@ import {
   latestDecisionTsByProject,
   PHONE_PROJECT_SORT_OPTIONS,
   phoneProjectNeedsCount,
+  phoneSleepTargetFolder,
   readPhoneProjectSort,
   writePhoneProjectSort,
   type PhoneProjectSort,
 } from "./phoneProjectSort";
 import { DeskControllerFlip } from "./DeskControllerFlip";
-import { UNASSIGNED, brainstormUsedTokens, type FolderDef, type Member, type TeamView } from "./teams";
+import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, UNASSIGNED, brainstormUsedTokens, type FolderDef, type Member, type TeamDef, type TeamView } from "./teams";
+import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { cleanTitle } from "./ui";
 import { Modal } from "./TeamActions";
 import { HandoffModal } from "./HandoffModal";
@@ -459,7 +461,118 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [squadMenu, setSquadMenu] = useState(false);
   const [projectSort, setProjectSort] = useState<PhoneProjectSort>(readPhoneProjectSort);
   const [openSquadFolders, setOpenSquadFolders] = useState<Record<string, boolean>>({});
-  usePhoneBackLayer(squadMenu, () => setSquadMenu(false));
+  const [moveTarget, setMoveTarget] = useState<string | null>(null);
+  const [folderPending, setFolderPending] = useState(false);
+  const [folderError, setFolderError] = useState("");
+  const [folderStatus, setFolderStatus] = useState("");
+  const folderSaving = useRef(false);
+  const deviceRole = useDeviceRole();
+  const localReadOnly = useLocalReadOnly();
+  const canEditFolders = deviceRole === "owner" && !localReadOnly;
+  const moveTargetTeam = moveTarget ? (views.find((v) => v.team.id === moveTarget)?.team ?? null) : null;
+  usePhoneBackLayer(squadMenu, () => {
+    if (folderSaving.current) return false;
+    setSquadMenu(false);
+  });
+  usePhoneBackLayer(squadMenu && moveTargetTeam !== null, () => {
+    if (folderSaving.current) return false;
+    setMoveTarget(null);
+    setFolderError("");
+  });
+  useEffect(() => {
+    if (!squadMenu) {
+      setMoveTarget(null);
+      setFolderError("");
+      setFolderStatus("");
+    }
+  }, [squadMenu]);
+  const saveFolderOp = async (op: FolderOp, after?: () => void): Promise<boolean> => {
+    if (!canEditFolders || folderSaving.current) return false;
+    folderSaving.current = true;
+    setFolderPending(true);
+    setFolderError("");
+    setFolderStatus("");
+    try {
+      // Same save path and revision guard as ShellV2ProjectRail.tsx.
+      const { revision } = snapshotTeams();
+      if (revision === "unknown") {
+        await refreshTeams();
+        setFolderError("Project settings were refreshed. Try again.");
+        return false;
+      }
+      const result = await patchTeamsFolder(op, revision);
+      if (!result.ok) {
+        await refreshTeams();
+        setFolderError(result.error || "Could not update project folders.");
+        return false;
+      }
+      after?.();
+      return true;
+    } finally {
+      folderSaving.current = false;
+      setFolderPending(false);
+    }
+  };
+  const moveProjectToFolder = async (team: TeamDef, folder: string | null): Promise<boolean> => {
+    if (folderSaving.current) return false;
+    if ((team.folder ?? null) === folder) {
+      setMoveTarget(null);
+      setFolderError("");
+      return false;
+    }
+    const ok = await saveFolderOp(
+      { op: "setTeamFolder", teamId: team.id, folder },
+      () => setLastFolder(team.id, team.folder ?? null),
+    );
+    if (ok) setMoveTarget(null);
+    return ok;
+  };
+  const sleepProject = async (team: TeamDef) => {
+    if (!canEditFolders || folderSaving.current) return;
+    let target = phoneSleepTargetFolder(folders);
+    if (!target) {
+      folderSaving.current = true;
+      setFolderPending(true);
+      setFolderError("");
+      setFolderStatus("");
+      try {
+        const { revision } = snapshotTeams();
+        if (revision === "unknown") {
+          await refreshTeams();
+          setFolderError("Project settings were refreshed. Try again.");
+          return;
+        }
+        target = SLEEP_FOLDER_NAME;
+        for (let n = 2; folders.some((f) => f.name === target); n++) target = `${SLEEP_FOLDER_NAME} ${n}`;
+        const created = await patchTeamsFolder({ op: "createFolder", name: target, asleep: true }, revision);
+        if (!created.ok) {
+          await refreshTeams();
+          setFolderError(created.error || "Could not update project folders.");
+          return;
+        }
+        const moveRes = await patchTeamsFolder(
+          { op: "setTeamFolder", teamId: team.id, folder: target },
+          snapshotTeams().revision,
+        );
+        if (!moveRes.ok) {
+          await refreshTeams();
+          setFolderError(moveRes.error || "Could not update project folders.");
+          return;
+        }
+        setLastFolder(team.id, team.folder ?? null);
+        setFolderStatus(`${team.name} moved to ${target}`);
+        return;
+      } finally {
+        folderSaving.current = false;
+        setFolderPending(false);
+      }
+    }
+    const ok = await moveProjectToFolder(team, target);
+    if (ok) setFolderStatus(`${team.name} moved to ${target}`);
+  };
+  const wakeProject = async (team: TeamDef) => {
+    await moveProjectToFolder(team, null);
+  };
   const chooseProjectSort = (next: PhoneProjectSort) => {
     setProjectSort(next);
     writePhoneProjectSort(next);
@@ -1172,73 +1285,170 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           const moveUpDisabled = !canMove(orderedTeams, v.team.id, "up", knownFolders);
           const moveDownDisabled = !canMove(orderedTeams, v.team.id, "down", knownFolders);
           return (
-            <div key={v.team.id} className="phone-squad-row" data-team-id={v.team.id} data-testid={`phone-squad-row-${v.team.id}`}>
-              <button
-                type="button"
-                role="option"
-                aria-selected={v.team.id === view?.team.id}
-                className={`phone-squad-opt ${v.team.id === view?.team.id ? "on" : ""}`}
-                onClick={() => {
-                  const switching = v.team.id !== view?.team.id;
-                  if (!switching) {
-                    setSquadMenu(false);
-                    return;
-                  }
-                  navigateFromPhoneLayers((replace) => {
-                    setFinishedWorkerNote(null);
-                    if (workerAgentId) pick(shown); // an open worker chat would pull the pill back to its own squad
-                    if (replace) {
-                      const nextState = withoutPhoneLayers(history.state);
-                      if (nextState && workerAgentId) {
-                        delete nextState.phoneWorkerPushed;
-                        delete nextState.phoneWorkerFromDecide;
-                      }
-                      history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
-                      armPhoneLayerReplace();
+            <div key={v.team.id} className="phone-squad-item" data-team-id={v.team.id}>
+              <div className="phone-squad-row" data-team-id={v.team.id} data-testid={`phone-squad-row-${v.team.id}`}>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={v.team.id === view?.team.id}
+                  className={`phone-squad-opt ${v.team.id === view?.team.id ? "on" : ""}`}
+                  onClick={() => {
+                    const switching = v.team.id !== view?.team.id;
+                    if (!switching) {
+                      setSquadMenu(false);
+                      return;
                     }
-                    onSquad(v.team.id);
-                    setSquadMenu(false);
-                  });
-                }}
-              >
-                <span className="phone-squad-opt-name">{v.team.name}</span>
-                {badgeCount > 0 && <span className="phone-badge">{badgeCount}</span>}
-              </button>
-              {projectSort === "order" && (
-                <>
+                    navigateFromPhoneLayers((replace) => {
+                      setFinishedWorkerNote(null);
+                      if (workerAgentId) pick(shown); // an open worker chat would pull the pill back to its own squad
+                      if (replace) {
+                        const nextState = withoutPhoneLayers(history.state);
+                        if (nextState && workerAgentId) {
+                          delete nextState.phoneWorkerPushed;
+                          delete nextState.phoneWorkerFromDecide;
+                        }
+                        history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
+                        armPhoneLayerReplace();
+                      }
+                      onSquad(v.team.id);
+                      setSquadMenu(false);
+                    });
+                  }}
+                >
+                  <span className="phone-squad-opt-name">{v.team.name}</span>
+                  {badgeCount > 0 && <span className="phone-badge">{badgeCount}</span>}
+                </button>
+                {projectSort === "order" && (
+                  <>
+                    <button
+                      type="button"
+                      className="phone-squad-move"
+                      data-testid={`phone-squad-move-up-${v.team.id}`}
+                      aria-label={`Move ${v.team.name} up`}
+                      title="Move up"
+                      disabled={moveUpDisabled}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void projectOrder.move(v.team.id, "up", knownFolders);
+                      }}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="phone-squad-move"
+                      data-testid={`phone-squad-move-down-${v.team.id}`}
+                      aria-label={`Move ${v.team.name} down`}
+                      title="Move down"
+                      disabled={moveDownDisabled}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void projectOrder.move(v.team.id, "down", knownFolders);
+                      }}
+                    >
+                      ↓
+                    </button>
+                  </>
+                )}
+              </div>
+              {canEditFolders && (
+                <div className="phone-squad-actions" role="group" aria-label={`Actions for ${v.team.name}`}>
                   <button
                     type="button"
-                    className="phone-squad-move"
-                    data-testid={`phone-squad-move-up-${v.team.id}`}
-                    aria-label={`Move ${v.team.name} up`}
-                    title="Move up"
-                    disabled={moveUpDisabled}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void projectOrder.move(v.team.id, "up", knownFolders);
+                    className="phone-squad-action-btn"
+                    data-testid={`phone-squad-move-folder-${v.team.id}`}
+                    aria-label={`Move ${v.team.name} to folder…`}
+                    title="Move to folder…"
+                    disabled={folderPending}
+                    onClick={() => {
+                      setFolderError("");
+                      setMoveTarget(v.team.id);
                     }}
                   >
-                    ↑
+                    Move…
                   </button>
                   <button
                     type="button"
-                    className="phone-squad-move"
-                    data-testid={`phone-squad-move-down-${v.team.id}`}
-                    aria-label={`Move ${v.team.name} down`}
-                    title="Move down"
-                    disabled={moveDownDisabled}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void projectOrder.move(v.team.id, "down", knownFolders);
-                    }}
+                    className="phone-squad-action-btn"
+                    data-testid={`phone-squad-sleep-toggle-${v.team.id}`}
+                    data-action={isAsleep ? "wake" : "sleep"}
+                    disabled={folderPending}
+                    onClick={() => void (isAsleep ? wakeProject(v.team) : sleepProject(v.team))}
                   >
-                    ↓
+                    {isAsleep ? "Wake" : "Sleep"}
                   </button>
-                </>
+                </div>
               )}
             </div>
           );
         };
+        if (moveTargetTeam) {
+          const currentKnown = folders.some((f) => f.name === moveTargetTeam.folder) ? moveTargetTeam.folder : null;
+          return (
+            <div className="phone-squad-menu" data-testid="phone-squad-menu">
+              <div className="phone-squad-picker" data-testid="phone-squad-move-picker" role="region" aria-label={`Move ${moveTargetTeam.name} to folder`}>
+                <div className="phone-squad-picker-head">
+                  <button
+                    type="button"
+                    className="phone-squad-picker-back"
+                    data-testid="phone-squad-move-cancel"
+                    disabled={folderPending}
+                    onClick={() => {
+                      if (folderSaving.current) return;
+                      setMoveTarget(null);
+                      setFolderError("");
+                    }}
+                  >
+                    ← Back
+                  </button>
+                  <div className="phone-squad-picker-title">
+                    <span className="phone-squad-picker-label">Move to folder</span>
+                    <span className="phone-squad-picker-project">{moveTargetTeam.name}</span>
+                  </div>
+                </div>
+                {folderError && <p className="phone-squad-folder-error" role="alert" data-testid="phone-squad-folder-error">{folderError}</p>}
+                <div className="phone-squad-picker-list" role="listbox" aria-label="Destination folder" data-testid="phone-squad-move-options">
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={!currentKnown}
+                    className={`phone-squad-picker-opt ${!currentKnown ? "on" : ""}`}
+                    data-testid="phone-squad-move-dest-top-level"
+                    disabled={folderPending}
+                    onClick={() => void moveProjectToFolder(moveTargetTeam, null)}
+                  >
+                    <span className="phone-squad-picker-opt-name">Top level</span>
+                    {!currentKnown && <span className="phone-squad-picker-current">Current</span>}
+                  </button>
+                  {folders.map((folder) => {
+                    const slug = folderSlug(folder.name);
+                    const isCurrent = currentKnown === folder.name;
+                    return (
+                      <button
+                        key={folder.name}
+                        type="button"
+                        role="option"
+                        aria-selected={isCurrent}
+                        className={`phone-squad-picker-opt ${isCurrent ? "on" : ""}`}
+                        data-testid={`phone-squad-move-dest-${slug}`}
+                        data-folder-name={folder.name}
+                        data-asleep={folder.asleep || undefined}
+                        disabled={folderPending}
+                        onClick={() => void moveProjectToFolder(moveTargetTeam, folder.name)}
+                      >
+                        <span className="phone-squad-picker-opt-name">{folder.name}</span>
+                        <span className="phone-squad-picker-opt-meta">
+                          {folder.asleep && <span className="phone-squad-folder-tag" data-state="asleep">Asleep</span>}
+                          {isCurrent && <span className="phone-squad-picker-current">Current</span>}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          );
+        }
         return (
           <div className="phone-squad-menu" data-testid="phone-squad-menu">
             <div className="phone-squad-sort" role="group" aria-label="Sort projects" data-testid="phone-squad-sort">
@@ -1255,6 +1465,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 </button>
               ))}
             </div>
+            {folderError && <p className="phone-squad-folder-error" role="alert" data-testid="phone-squad-folder-error">{folderError}</p>}
+            {folderStatus && <p className="phone-squad-folder-status" role="status" data-testid="phone-squad-folder-status">{folderStatus}</p>}
             <div className="phone-squad-list" role="listbox" aria-label="Projects" data-testid="phone-squad-list">
               {groupedSquadViews.activeViews.length > 0 && (
                 <div className="phone-squad-active-group" data-testid="phone-squad-group-active">
@@ -1282,7 +1494,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                     >
                       <span className="phone-squad-folder-caret" aria-hidden="true">{isOpen ? "▾" : "▸"}</span>
                       <span className="phone-squad-folder-name">{group.folder.name}</span>
-                      <span className="phone-squad-folder-count">{group.count}</span>
+                      <span className="phone-squad-folder-count" data-testid={`phone-squad-folder-count-${slug}`}>{group.count}</span>
                       {group.folder.asleep && <span className="phone-squad-folder-tag" data-state="asleep">Asleep</span>}
                       {group.needsYou > 0 && <span className="phone-badge" data-testid={`phone-squad-folder-needs-${slug}`}>{group.needsYou}</span>}
                     </button>
