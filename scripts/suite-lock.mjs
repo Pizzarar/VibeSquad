@@ -187,17 +187,19 @@ export function cancelSlot(paths, slot) {
  * result and writes no died record), then drop the lock. Skips the record if another run has already taken the lock over.
  */
 export function finishSlot(paths, slot, { tests = null, pass = null, fail = null, failingFiles = [], ...extra } = {}) {
-  const lockFile = slot?.lane === "small" ? slot.lockFile : paths.lock;
+  const isSmall = slot?.lane === "small";
+  const lockFile = isSmall ? slot.lockFile : paths.lock;
   const cur = readLock(lockFile);
   const ours = sameRun(cur, slot);
-  if (ours || !cur) {
+  // Small-lane runs never touch the shared last-run record (vibesquad-npm-test-last.json), so a small run
+  // finishing right after a full suite cannot overwrite the full result before watch-sets reads it.
+  if (!isSmall && (ours || !cur)) {
     writeJsonAtomic(paths.last, {
       agentId: slot.agentId ?? null,
       pid: slot.pid,
       startedAt: slot.startedAt,
       finishedAt: Date.now(),
       full: slot.full === true,
-      ...(slot.lane === "small" ? { lane: "small" } : {}),
       files: Array.isArray(slot.files) ? slot.files : [],
       tests,
       pass,
@@ -207,7 +209,7 @@ export function finishSlot(paths, slot, { tests = null, pass = null, fail = null
     });
   }
   if (ours) rmSync(lockFile, { force: true });
-  if (slot?.lane !== "small") releaseMirror(slot.legacyLock, slot);
+  if (!isSmall) releaseMirror(slot.legacyLock, slot);
 }
 
 /**

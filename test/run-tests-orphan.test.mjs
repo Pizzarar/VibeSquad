@@ -84,16 +84,21 @@ test("holds the slot", async () => {
   await new Promise((r) => setTimeout(r, 600000));
 });
 `);
-  const wrapper = launch(ctx, ["--queue", file]);
+  // > SMALL_MAX_FILES puts the run on the main suite slot so an orphaned run writes the shared last record.
+  const extras = Array.from({ length: SMALL_MAX_FILES }, (_, i) => {
+    const f = path.join(dir, `noop-${i}.test.mjs`);
+    writeFileSync(f, 'import test from "node:test";\ntest("noop", () => {});\n');
+    return f;
+  });
+  const wrapper = launch(ctx, ["--queue", file, ...extras]);
   const rt = await runnerPid(ctx);
   let tree = null;
   await until(() => (tree = readJson(held)), "the test file to start");
   for (const pid of Object.values(tree)) ctx.pids.add(pid);
-  const smallLock = smallLockPath(paths, 0);
-  assert.equal(readLock(smallLock)?.pid, rt, "the runner holds the small-lane slot");
+  assert.equal(readLock(paths.lock)?.pid, rt, "the runner holds the suite slot");
 
   wrapper.kill("SIGKILL"); // the wrapper alone: the runner and its tree survive it, as after a TaskStop
-  await until(() => !existsSync(smallLock) && !alive(rt) && !alive(tree.runner) && !alive(tree.file) && !alive(tree.grandchild),
+  await until(() => !existsSync(paths.lock) && !alive(rt) && !alive(tree.runner) && !alive(tree.file) && !alive(tree.grandchild),
     "slot release and the runner + test tree to exit");
 
   const last = readLast(paths);
