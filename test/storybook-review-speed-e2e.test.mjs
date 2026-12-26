@@ -333,6 +333,18 @@ test("Focus flow: default mode, slow saves 15x@250ms, failing save, moving on du
   const y2 = await page.getByTestId("sb-focus-text").evaluate((el) => el.getBoundingClientRect().top);
   assert.equal(Math.round(y2), Math.round(y1), `Line Y shifted between line 1 (${y1}) and line 2 (${y2})`);
 
+  // Desktop Focus OK/Redo/Edit buttons keep >= 44px height (not squished to .sb-mbtn 32px)
+  const focusBtnHeights = await page.evaluate(() =>
+    ["sb-focus-ok", "sb-focus-redo", "sb-focus-edit"].map((id) => {
+      const el = document.querySelector(`[data-testid="${id}"]`);
+      return { id, h: el ? el.getBoundingClientRect().height : 0, fs: el ? parseFloat(getComputedStyle(el).fontSize) : 0 };
+    }),
+  );
+  for (const b of focusBtnHeights) {
+    assert.ok(b.h >= 44, `Desktop focus button ${b.id} height ${b.h}px < 44px`);
+    assert.ok(b.fs >= 15, `Desktop focus button ${b.id} font-size ${b.fs}px < 15px`);
+  }
+
   // 3. Edit form: strips STORY-TODO:, empty/Esc form does NOT claim unsaved, copy note + Ctrl+Enter visible
   await page.keyboard.press("3");
   await page.waitForSelector('[data-testid="sb-focus-textarea"]');
@@ -511,6 +523,17 @@ test("Phone 390x844 touch: top-third line start, >= 44px buttons, key hints hidd
   // Key hints hidden on touch
   const hintVisible = await page.getByTestId("sb-focus-keyhint").evaluate((el) => getComputedStyle(el).display !== "none");
   assert.equal(hintVisible, false, "Key hint must be hidden on touch devices");
+
+  // Move to line 2 so the previous-line bar is a tappable button; verify >= 44px height and no vertical shift
+  await page.getByTestId("sb-focus-skip").click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="sb-focus-prev-ctx"]')?.tagName === "BUTTON");
+  const prevCtxH = await page.getByTestId("sb-focus-prev-ctx").evaluate((el) => el.getBoundingClientRect().height);
+  assert.ok(prevCtxH >= 44, `Phone previous-line bar height ${prevCtxH}px < 44px`);
+  const nextCtxH = await page.getByTestId("sb-focus-next-ctx").evaluate((el) => el.getBoundingClientRect().height);
+  assert.ok(nextCtxH >= 44, `Phone next-line bar height ${nextCtxH}px < 44px`);
+  const yPhone2 = await page.getByTestId("sb-focus-text").evaluate((el) => el.getBoundingClientRect().top);
+  assert.equal(Math.round(yPhone2), Math.round(yPhone), `Phone zero vertical shift between lines (${yPhone} -> ${yPhone2})`);
+  assert.ok(yPhone2 <= 281, `Phone 390x844 line 2 top ${yPhone2}px must be <= 281px (top third)`);
 
   assert.equal(pageErrors.length, 0, `No page errors: ${pageErrors.join("; ")}`);
   await ctx.close();

@@ -358,7 +358,7 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
 .sb-focus-resume { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; background: var(--sb-panel); border: 1px solid var(--sb-accent); font-size: 13px; color: var(--sb-text); }
 .sb-focus-resume-btn { padding: 0 8px; }
 .sb-focus-error { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: 8px; background: color-mix(in srgb, var(--sb-bad) 14%, var(--sb-panel)); border: 1px solid var(--sb-bad); color: var(--sb-bad); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
-.sb-root .sb-focus-retry { min-height: 44px; padding: 0 12px; border-color: var(--sb-bad); color: var(--sb-bad); font-weight: 600; }
+.sb-root .sb-mbtn.sb-focus-retry { min-height: 44px; padding: 0 12px; border-color: var(--sb-bad); color: var(--sb-bad); font-weight: 600; }
 .sb-focus-status { padding: 6px 10px; border-radius: 8px; background: var(--sb-panel2); border: 1px solid var(--sb-accent); color: var(--sb-accent-text); font-size: 13px; }
 .sb-saving-pill { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; background: var(--sb-panel2); border: 1px solid var(--sb-accent); color: var(--sb-accent-text); }
 .sb-root .sb-mark-pending { color: var(--sb-accent-text); border: 1px dashed var(--sb-accent); background: var(--sb-panel2); }
@@ -374,7 +374,7 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
 .sb-failed-btns { display: inline-flex; gap: 4px; flex-shrink: 0; }
 .sb-failed-btn { white-space: nowrap; }
 .sb-focus-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.sb-root .sb-focus-act { min-height: 44px; padding: 8px 12px; font-size: 15px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
+.sb-root .sb-mbtn.sb-focus-act { min-height: 44px; padding: 8px 12px; font-size: 15px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
 .sb-focus-readonly { font-size: 13px; color: var(--sb-text2); display: flex; flex-direction: column; gap: 6px; }
 .sb-focus-form { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; border-top: 1px solid var(--sb-line); }
 .sb-focus-form-lbl { font-size: 13px; font-weight: 600; color: var(--sb-text); }
@@ -383,7 +383,7 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
 .sb-focus-save-note { font-size: 12px; color: var(--sb-text2); flex: 1 1 220px; }
 .sb-focus-ctrl-hint { font-weight: 600; color: var(--sb-text); }
 .sb-focus-formbtngrp { display: flex; gap: 8px; flex-shrink: 0; }
-.sb-focus-btn { min-height: 44px; padding: 0 14px; font-size: 14px; font-weight: 600; }
+.sb-focus-btn, .sb-root .sb-mbtn.sb-focus-btn { min-height: 44px; padding: 0 14px; font-size: 14px; font-weight: 600; }
 .sb-focus-nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .sb-focus-keyhint { text-align: center; }
 
@@ -397,7 +397,7 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
   .sb-root .sb-focus-topbtn { min-height: 44px; padding: 0 8px; font-size: 12px; }
   .sb-focus-counter { font-size: 13px; }
   .sb-focus-left { font-size: 12px; }
-  .sb-focus-ctx { height: 32px; min-height: 32px; max-height: 32px; }
+  .sb-focus-ctx { height: 44px; min-height: 44px; max-height: 44px; }
   .sb-triage-bar { gap: 6px; }
   .sb-mode-seg { width: 100%; }
   .sb-mode-seg .sb-triage-btn { flex: 1 1 0; }
@@ -407,7 +407,7 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
   .sb-focus-card { padding: 10px 12px; gap: 6px; }
   .sb-focus-text { font-size: 18px; line-height: 1.4; }
   .sb-focus-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
-  .sb-root .sb-focus-act { min-height: 48px; padding: 6px 8px; font-size: 14px; }
+  .sb-root .sb-mbtn.sb-focus-act { min-height: 48px; padding: 6px 8px; font-size: 14px; }
   .sb-kbd { display: none; }
   .sb-focus-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
   .sb-focus-formbtns { flex-direction: column; align-items: stretch; }
