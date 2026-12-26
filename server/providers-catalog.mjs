@@ -6838,10 +6838,10 @@ export function usageToMarkdown(u) {
     lines.push(`## Savings vs solo workflow — ${scope}`);
     if (since || until) lines.push(DATED_SAVINGS_NOTE);
     lines.push(`- routed usage (API-equivalent): $${round2(s.actualCostUsd)}`);
-    lines.push(`- routing saved: $${s.routingSavingsUsd} vs all-Opus $${s.soloOpusBaselineUsd}${s.routingSavingsPct === null ? "" : ` (${Math.round(s.routingSavingsPct * 100)}%)`}`);
+    lines.push(`- routing saved: $${round2(s.routingSavingsUsd ?? 0)} vs all-Opus $${round2(s.soloOpusBaselineUsd ?? 0)}${s.routingSavingsPct === null ? "" : ` (${Math.round(s.routingSavingsPct * 100)}%)`}`);
     lines.push(`- context tokens saved: ${s.contextSavingsTokens} (monolithic baseline ${s.monolithicBaselineTokens})`);
     lines.push(`- parallel speedup: ${s.parallelSpeedup === null ? "-" : `${s.parallelSpeedup}x`}`);
-    lines.push(`- $/unit: ${s.costPerMergedUnit === null ? "-" : `$${s.costPerMergedUnit}`} | $/100 LOC: ${s.costPer100Loc === null ? "-" : `$${s.costPer100Loc}`}`);
+    lines.push(`- $/unit: ${s.costPerMergedUnit === null ? "-" : `$${round2(s.costPerMergedUnit)}`} | $/100 LOC: ${s.costPer100Loc === null ? "-" : `$${round2(s.costPer100Loc)}`}`);
     if (s.ratioNote) lines.push("", s.ratioNote);
   }
   const cheap = u.cheapPool;

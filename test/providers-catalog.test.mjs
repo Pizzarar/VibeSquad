@@ -2177,6 +2177,31 @@ test('usa-112: zero LOC, out-of-window missing LOC and empty windows have distin
   assert.match(usageToMarkdown(empty), /no units merged in the window/);
 });
 
+test('idea-2649: usageToMarkdown formats Savings dollar values consistently with Totals while JSON keeps precision', () => {
+  const payload = {
+    totals: { turns: 10, costUsd: 12.3456789, inputTokens: 1000, outputTokens: 200 },
+    savings: {
+      actualCostUsd: 12.3456789,
+      routingSavingsUsd: 4.5678912,
+      soloOpusBaselineUsd: 16.9135701,
+      routingSavingsPct: 0.27007,
+      contextSavingsTokens: 5000,
+      monolithicBaselineTokens: 6000,
+      parallelSpeedup: 1.5,
+      costPerMergedUnit: 3.3333333,
+      costPer100Loc: 7.7777777,
+    },
+  };
+  assert.equal(payload.savings.routingSavingsUsd, 4.5678912);
+  assert.equal(payload.savings.costPerMergedUnit, 3.3333333);
+  assert.equal(payload.savings.costPer100Loc, 7.7777777);
+  const md = usageToMarkdown(payload);
+  assert.match(md, /- API-equivalent cost: \$12\.35\n/);
+  assert.match(md, /- routed usage \(API-equivalent\): \$12\.35\n/);
+  assert.match(md, /- routing saved: \$4\.57 vs all-Opus \$16\.91 \(27%\)\n/);
+  assert.match(md, /- \$\/unit: \$3\.33 \| \$\/100 LOC: \$7\.78\n/);
+});
+
 test('usage export returns 400 for bad windows and 503 for worker timeout', async (t) => {
   const home = tmp();
   const request = async (query) => {
