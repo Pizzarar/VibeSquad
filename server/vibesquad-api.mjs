@@ -748,6 +748,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (ADE_GATED_READ_PATHS.includes(path)) return true; // quick open / find in files: workspace file names and contents
   if (path === "/__vibesquad/darkroom/usage") return true; // Darkroom asset usage scan reads project references
   if (path === "/__vibesquad/darkroom/trash") return true; // Darkroom trash listing exposes deleted file metadata
+  if (path === "/__vibesquad/darkroom/trash-thumb") return true; // Darkroom trash thumbnails are owner-only deleted file previews
   return false;
 }
 
@@ -5053,6 +5054,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/darkroom/usage":
         return handleDarkroomUsage(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/darkroom/trash":
+      case "/__vibesquad/darkroom/trash-thumb":
       case "/__vibesquad/darkroom/restore":
       case "/__vibesquad/darkroom/empty-trash":
         return handleDarkroomTrash(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);

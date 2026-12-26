@@ -521,6 +521,17 @@ export async function applyDarkroomToBranch(
   return payload as unknown as ApplyResult;
 }
 
+/** Owner-only URL for a trashed image preview, keyed by trash entry id (never a path). */
+export function trashThumbUrl(cwd: string, source: string, id: string): string {
+  const params = new URLSearchParams({
+    project: projectFromCwd(cwd),
+    cwd,
+    source,
+    id,
+  });
+  return `/__vibesquad/darkroom/trash-thumb?${params.toString()}`;
+}
+
 /** Lists entries currently sitting inside Darkroom's confined .trash/ folders. */
 export async function fetchDarkroomTrash(cwd: string, signal?: AbortSignal): Promise<TrashListResult> {
   const params = new URLSearchParams({

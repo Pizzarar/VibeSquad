@@ -17,6 +17,7 @@ import {
   restoreTrashEntry,
   TRASH_REFUSED_MSG,
   TRASH_UNKNOWN_MSG,
+  trashThumbUrl,
   type ApplyResult,
   type TrashEntry,
   type TrashListResult,
@@ -222,6 +223,29 @@ function ErrorWithDetails({ error, testId }: { error: FriendlyError; testId?: st
         </details>
       )}
     </div>
+  );
+}
+
+const RUNTIME_NAME_NOTE = "Names built while the game runs can't be found by this search.";
+
+function TrashThumb({ cwd, entry }: { cwd: string; entry: TrashEntry }) {
+  const [broken, setBroken] = useState(false);
+  const isImage = SUPPORTED_PICTURE_EXTS.has(pathExt(entry.originalRelPath));
+  if (!isImage || broken) {
+    return <span className="dr-trash-thumb dr-trash-thumb-fallback" aria-hidden="true" data-testid="dr-trash-thumb-fallback" />;
+  }
+  return (
+    <img
+      className="dr-trash-thumb"
+      src={trashThumbUrl(cwd, entry.source, entry.id)}
+      alt=""
+      width={40}
+      height={40}
+      loading="lazy"
+      decoding="async"
+      data-testid="dr-trash-thumb"
+      onError={() => setBroken(true)}
+    />
   );
 }
 
@@ -568,6 +592,9 @@ function TrashConfirmDialog({
           <p className="dr-use-warning-text">{body}</p>
           {usage && usage.usedBy.length > 0 && <UsageMatchList items={usage.usedBy} label="Used in" max={6} />}
           {usage && usage.possibleUses.length > 0 && <UsageMatchList items={usage.possibleUses} label="Possible matches" max={4} />}
+          {usage && (usage.usedBy.length > 0 || usage.possibleUses.length > 0) && (
+            <p className="dr-use-note dr-use-runtime-note" data-testid="dr-usage-runtime-note">{RUNTIME_NAME_NOTE}</p>
+          )}
           {error && <ErrorWithDetails error={error} testId="dr-trash-warn-error" />}
           <footer className="dr-use-dialog-foot">
             <button ref={keepBtnRef} type="button" disabled={busy} onClick={onCancel}>Keep picture</button>
@@ -861,12 +888,15 @@ export function DarkroomTrashDrawer({
                 const restoring = busyKey === `restore:${entry.source}:${entry.id}`;
                 return (
                   <li key={`${entry.source}:${entry.id}`} className="dr-trash-item" data-testid="dr-trash-item">
-                    <div className="dr-trash-item-info">
-                      <strong>{name}</strong>
-                      <span className="dr-trash-item-path" title={entry.originalRelPath}>{folder || "root folder"}</span>
-                      <span className="dr-trash-item-meta">
-                        {sourcePlainLabel(entry.source)} · {formatFileSize(entry.bytes)} · {formatTrashTimeEt(entry.deletedAt)}
-                      </span>
+                    <div className="dr-trash-item-main">
+                      <TrashThumb cwd={cwd} entry={entry} />
+                      <div className="dr-trash-item-info">
+                        <strong>{name}</strong>
+                        <span className="dr-trash-item-path" title={entry.originalRelPath}>{folder || "root folder"}</span>
+                        <span className="dr-trash-item-meta">
+                          {sourcePlainLabel(entry.source)} · {formatFileSize(entry.bytes)} · {formatTrashTimeEt(entry.deletedAt)}
+                        </span>
+                      </div>
                     </div>
                     <button
                       type="button"
@@ -1280,6 +1310,9 @@ export function DarkroomUsePanel({
       {!isTrashed && usage && usage.possibleUses.length > 0 && (
         <UsageMatchList items={usage.possibleUses} label="Possible places" max={4} />
       )}
+      {!isTrashed && usage && (usage.usedBy.length > 0 || usage.possibleUses.length > 0) && (
+        <p className="dr-use-note dr-use-runtime-note" data-testid="dr-usage-runtime-note">{RUNTIME_NAME_NOTE}</p>
+      )}
     </>
   );
 
@@ -1314,7 +1347,8 @@ export function DarkroomUsePanel({
             disabled={!canTrash || trashing}
             title={asset.manifest?.pinned ? "Unpin this picture before moving it to trash"
               : source === "repo-scratch" ? "Repo scratch files are read-only here"
-                : !canSend ? "Only your own device can change art" : undefined}
+                : !canSend ? "Only your own device can change art"
+                  : "Moves the file to Trash. You can restore it later."}
             data-testid="dr-move-to-trash-btn"
             onClick={handleTrashClick}
           >

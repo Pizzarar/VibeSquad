@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fchmodSync, fstat as fsFstat, fstatSync, fsync as fsFsync,
+  closeSync, constants, createReadStream, fchmodSync, fstat as fsFstat, fstatSync, fsync as fsFsync,
   fsyncSync, futimesSync, linkSync, lstatSync, mkdirSync, openSync, read as fsRead, readdirSync,
   readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, write as fsWrite, writeSync,
 } from "node:fs";
 import { dirname, join, posix, sep } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import {
   commitJson, confinedStat, darkroomHome, manifestFor, openFile, resetDarkroomCache,
@@ -12,7 +13,7 @@ import {
   withUnitManifestLocks,
 } from "./darkroom-assets.mjs";
 import { isFileLockError, withFileLock } from "./file-lock.mjs";
-import { confineReq } from "./file-search.mjs";
+import { confineReq, fsMime, setFileReadHeaders } from "./file-search.mjs";
 
 const fstatAsync = promisify(fsFstat);
 const fsyncAsync = promisify(fsFsync);
@@ -51,6 +52,15 @@ const MAX_BATCH_ITEMS = 2000;
 const MAX_HASH_CHUNK = 64 * 1024;
 const SAFE_TRASH_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const TRASH_THUMB_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/svg+xml",
+  "image/x-icon",
+  "image/bmp",
+]);
 
 export class DarkroomTrashError extends Error {
   constructor(status, message) {
@@ -1373,6 +1383,61 @@ export async function emptyTrash({ home = darkroomHome(), cwd, project, source, 
   });
 }
 
+export function openTrashThumb({ home = darkroomHome(), cwd, project, source, id } = {}) {
+  if (!safeProject(project)) failTrash(400, "Invalid project.");
+  if (!isSafeTrashId(id)) failTrash(400, "Invalid trash entry id.");
+
+  let targetRoot;
+  let targetSource;
+  if (source !== undefined && source !== null && source !== "") {
+    targetSource = validateSource(source);
+    targetRoot = requireRoot(home, cwd, project, targetSource);
+  } else {
+    const matches = [];
+    for (const src of ALLOWED_SOURCES) {
+      const root = resolveExistingRoot(home, cwd, project, src);
+      if (!root) continue;
+      const trashDir = ensureTrashDir(root, false);
+      if (!trashDir) continue;
+      const st = confinedStat(trashDir, id, true);
+      if (st === null) failTrash(403, "Trash entry is a symlink or invalid.");
+      if (st !== undefined) matches.push({ root, source: src });
+    }
+    if (matches.length === 0) failTrash(404, "Trash entry not found.");
+    if (matches.length > 1) failTrash(400, "Trash entry id is ambiguous; specify source.");
+    targetRoot = matches[0].root;
+    targetSource = matches[0].source;
+  }
+
+  const trashDir = ensureTrashDir(targetRoot, false);
+  if (!trashDir) failTrash(404, "Trash entry not found.");
+  const entryStat = confinedStat(trashDir, id, true);
+  if (entryStat === undefined) failTrash(404, "Trash entry not found.");
+  if (!entryStat?.isDirectory()) failTrash(403, "Trash entry is a symlink or invalid.");
+  const entryDir = join(trashDir, id);
+  const meta = readTrashMeta(entryDir, id);
+  if (meta.source !== targetSource) failTrash(403, "Trash entry source mismatch.");
+  const payloadName = posix.basename(meta.originalRelPath);
+  if (!safeSegment(payloadName)) failTrash(403, "Trash entry payload name is invalid.");
+  const mime = fsMime(payloadName);
+  if (!TRASH_THUMB_MIMES.has(mime)) failTrash(415, "Only image previews are supported.");
+
+  let opened;
+  try {
+    opened = openFile(entryDir, payloadName);
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") failTrash(404, "Trash entry payload not found.");
+    failTrash(403, "Trash entry payload is a symlink or invalid.");
+  }
+  if (!opened) failTrash(403, "Trash entry payload is a symlink or invalid.");
+  return {
+    fd: opened.fd,
+    stat: opened.stat,
+    mime,
+    modifiedAt: meta.deletedAt || opened.stat.mtime.toISOString(),
+  };
+}
+
 export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, owner, {
   vibesquadHome = darkroomHome(),
 } = {}) {
@@ -1381,6 +1446,28 @@ export async function handleDarkroomTrash(req, res, roots, sendJson, readBody, o
 
   const url = new URL(req.url, "http://x");
   const action = url.pathname.split("/").at(-1);
+
+  if (action === "trash-thumb") {
+    if (req.method !== "GET") return fail(405, "method not allowed");
+    try {
+      const params = url.searchParams;
+      if (params.has("path")) return fail(400, "path parameter is not allowed");
+      const project = params.get("project");
+      if (!safeProject(project)) return fail(400, "invalid project");
+      const c = await confineReq(params.get("cwd"), roots);
+      if (c.error) return fail(c.status ?? 400, c.error);
+      const id = params.get("id");
+      const source = params.get("source") || undefined;
+      const thumb = openTrashThumb({ home: vibesquadHome, cwd: c.cwd, project, source, id });
+      setFileReadHeaders(res, { mime: thumb.mime, modifiedAt: thumb.modifiedAt, size: thumb.stat.size });
+      await pipeline(createReadStream(null, { fd: thumb.fd }), res).catch(() => {});
+      return;
+    } catch (error) {
+      if (error instanceof DarkroomTrashError) return fail(error.status, error.message);
+      if (isFileLockError(error)) return fail(503, "Darkroom is busy; please try again.");
+      return fail(403, "Trash preview is unavailable.");
+    }
+  }
 
   if (action === "trash" && req.method === "GET") {
     try {

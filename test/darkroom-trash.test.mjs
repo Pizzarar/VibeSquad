@@ -1108,3 +1108,51 @@ test("L5: restored file preserves permissions (masked to 0o777, no setuid/setgid
   assert.equal(sameStat.mode & 0o7000, 0);
   assert.ok(Math.abs(sameStat.mtimeMs - targetTime.getTime()) < 2000);
 });
+
+test("trash-thumb is owner-only, rejects path param/non-GET/non-images/symlinks, and serves exact image bytes", async (t) => {
+  const { cwd, post, get, reqFn, isGatedRead, headers } = await middlewareFixture(t);
+
+  assert.equal(isGatedRead("/__vibesquad/darkroom/trash-thumb", "/__vibesquad/darkroom/trash-thumb"), true);
+
+  // Non-owner gets 403
+  assert.equal((await get("trash-thumb", { id: "abc" }, false)).status, 403);
+  // Non-GET gets 405
+  assert.equal((await reqFn("trash-thumb", { method: "POST", headers })).status, 405);
+  // Path parameter is never accepted
+  assert.equal((await get("trash-thumb", { id: "abc", path: "art/hero.png" })).status, 400);
+  // Bad id rejected
+  assert.equal((await get("trash-thumb", { id: "../secret" })).status, 400);
+  // Missing entry returns 404
+  assert.equal((await get("trash-thumb", { source: "project", id: "missing-id" })).status, 404);
+
+  // Valid PNG trash entry serves exact bytes with safe headers
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+  put(join(cwd, "art/thumb_ok.png"), pngBytes);
+  const trashedPng = (await (await post("trash", { source: "project", path: "art/thumb_ok.png" })).json()).item;
+  const thumbRes = await get("trash-thumb", { source: "project", id: trashedPng.id });
+  assert.equal(thumbRes.status, 200);
+  assert.equal(thumbRes.headers.get("content-type"), "image/png");
+  assert.equal(thumbRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(thumbRes.headers.get("cache-control"), "no-store");
+  assert.match(thumbRes.headers.get("content-security-policy") ?? "", /sandbox/);
+  assert.deepEqual(Buffer.from(await thumbRes.arrayBuffer()), pngBytes);
+
+  // Non-image trashed entry returns 415
+  const audioBytes = Buffer.from("ID3fakeaudio");
+  put(join(cwd, "audio/clip.mp3"), audioBytes);
+  const trashedAudio = (await (await post("trash", { source: "project", path: "audio/clip.mp3" })).json()).item;
+  assert.equal((await get("trash-thumb", { source: "project", id: trashedAudio.id })).status, 415);
+
+  // Symlinked trash payload is refused with 403
+  const outsideFile = put(join(temp, "outside-secret.png"), pngBytes);
+  const symPayload = join(cwd, ".trash", trashedPng.id, "thumb_ok.png");
+  unlinkSync(symPayload);
+  symlinkSync(outsideFile, symPayload);
+  assert.equal((await get("trash-thumb", { source: "project", id: trashedPng.id })).status, 403);
+
+  // Symlinked trash entry directory is refused with 403
+  const outsideDir = mkdtempSync(join(temp, "outside-entry-"));
+  const symEntry = join(cwd, ".trash", "sym-entry-1");
+  symlinkSync(outsideDir, symEntry);
+  assert.equal((await get("trash-thumb", { source: "project", id: "sym-entry-1" })).status, 403);
+});

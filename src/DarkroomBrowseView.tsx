@@ -198,7 +198,7 @@ function VirtualFolderGrid({
                       Restore
                     </button>
                   ) : (
-                    <button type="button" disabled={busy || DEMO} onClick={() => onQuickRemove(entry)}>
+                    <button type="button" title="Hides it from the board only. No file is moved to trash." disabled={busy || DEMO} onClick={() => onQuickRemove(entry)}>
                       Remove
                     </button>
                   )}
@@ -654,6 +654,7 @@ export function DarkroomBrowseView({
             <button
               type="button"
               className="mock-b2 dr-bulk-remove"
+              title="Hides selected items from the board only. No files are moved to trash."
               disabled={!canSend || busy || DEMO}
               onClick={() => {
                 onBatchRemove(selectedEntries);

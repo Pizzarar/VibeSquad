@@ -1112,14 +1112,14 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         <button type="button" disabled={!canSend || !askAgent || !!sending || DEMO}
           title={!canSend ? SEND_BLOCKED : !askAgent ? "Nobody is working in this project to ask" : undefined}
           onClick={() => void generate(slot)}>{sending === slot.id ? "Sending…" : mockSkin && asked[slot.id] ? "Ask again" : "Generate"}</button>
-        {local.some((item) => item.id === slot.id) && <button type="button" onClick={() => {
+        {local.some((item) => item.id === slot.id) && <button type="button" title="Removes this slot from the checklist only. No files are deleted." onClick={() => {
           try {
             setLocal(removeMissingSlot(projectId, localStorage, slot.id));
             setActionError("");
           } catch {
             setActionError("Could not remove the art slot.");
           }
-        }}>Remove</button>}
+        }}>Remove slot</button>}
       </div>
     </article>)}
     {cwd && visible.map(({ card, asset, eligible }) => {
@@ -1649,7 +1649,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                 <button type="button" className={asked[selectedSlot.id] ? "mock-b2" : "mock-b1"} disabled={!canSend || !askAgent || !!sending || DEMO}
                   title={!canSend ? SEND_BLOCKED : !askAgent ? "Nobody is working in this project to ask" : undefined}
                   onClick={() => void generate(selectedSlot)}>{sending === selectedSlot.id ? "Sending…" : asked[selectedSlot.id] ? "Ask again" : "Make it"}</button>
-                {local.some((item) => item.id === selectedSlot.id) && <button type="button" className="mock-b2" onClick={() => {
+                {local.some((item) => item.id === selectedSlot.id) && <button type="button" className="mock-b2" title="Removes this slot from the checklist only. No files are deleted." onClick={() => {
                   try {
                     setLocal(removeMissingSlot(projectId, localStorage, selectedSlot.id));
                     setMockSelection(undefined);
@@ -1657,7 +1657,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                   } catch {
                     setActionError("Could not remove the art slot.");
                   }
-                }}>Remove</button>}
+                }}>Remove slot</button>}
               </div>
             </>}
             {!selectedCard && !selectedSlot && <p className="dr-mock-aside-muted">Pick a piece to compare its takes.</p>}
@@ -2885,7 +2885,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                   void refreshArt().catch(() => { /* Keep honest error visible. */ });
                   setLoadAttempt((n) => n + 1);
                 }}
-                onTrashMoved={(entry, trashedAsset, message) => {
+                onTrashMoved={(entry, trashedAsset) => {
                   const key = assetKey(trashedAsset);
                   setTrashedEntries((current) => {
                     const next = new Map(current);
@@ -2899,7 +2899,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                   });
                   if (trashedAsset.manifest) applyChange([trashedAsset], { pruned: true });
                   setTrashCount((current) => current === null ? 1 : current + 1);
-                  setFeedback({ message });
+                  setFeedback(undefined);
                   void refreshArt().catch(() => { /* Keep optimistic trashed state. */ });
                 }}
                 onTrashRestored={(source, path, message) => {

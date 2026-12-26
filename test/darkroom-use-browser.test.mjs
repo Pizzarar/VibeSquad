@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { PNG } from "pngjs";
 import { handleDarkroomTrash } from "../server/darkroom-trash.mjs";
@@ -582,6 +583,7 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
       await warnDialog.waitFor({ state: "visible" });
       assert.match(await warnDialog.innerText(), /used in 2 places/i);
       assert.match(await warnDialog.innerText(), /final_room\.tscn\s*:14/);
+      assert.match(await warnDialog.getByTestId("dr-usage-runtime-note").innerText(), /names built while the game runs/i);
       trashMode = "eacces";
       await warnDialog.getByTestId("dr-trash-warn-confirm").click();
       const warnErr = warnDialog.getByTestId("dr-trash-warn-error");
@@ -691,6 +693,7 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
       const movedBanner = container.getByTestId("dr-trash-moved-banner");
       await movedBanner.waitFor({ state: "visible" });
       assert.match(await movedBanner.innerText(), /Moved unused_crate\.png to trash\./);
+      assert.equal(await page.locator(".dr-stage-triage").getByText(/Moved unused_crate\.png to trash\./).count(), 0, "trash moved message must not duplicate in stage header");
       assert.doesNotMatch(await page.locator(".dr-root").innerText(), /Reclaimed/i, "moving to trash must never claim Reclaimed");
       // Must be on screen at 390px WITHOUT scrolling!
       await assertOnScreen(movedBanner, "after-trash banner");
@@ -1107,11 +1110,23 @@ test("Darkroom real trash server round trip: Move to trash, Undo, Move to trash,
   async function callRealTrash(reqUrl, method, bodyObj) {
     let status = 200;
     let payload = null;
+    const headers = {};
     const req = { url: reqUrl, method };
-    const res = {};
+    const isThumb = reqUrl.startsWith("/__vibesquad/darkroom/trash-thumb");
+    const res = isThumb
+      ? Object.assign(new PassThrough(), {
+          statusCode: 200,
+          setHeader(k, v) { headers[k.toLowerCase()] = v; },
+        })
+      : {};
     const sendJson = (_r, s, p) => { status = s; payload = p; };
     const readBody = async () => bodyObj;
+    const chunks = [];
+    if (isThumb) res.on("data", (c) => chunks.push(c));
     await handleDarkroomTrash(req, res, [projRoot], sendJson, readBody, true, { vibesquadHome: vsHome });
+    if (isThumb && payload === null) {
+      return { status: res.statusCode, headers, body: Buffer.concat(chunks) };
+    }
     return { status, payload };
   }
 
@@ -1168,6 +1183,17 @@ test("Darkroom real trash server round trip: Move to trash, Undo, Move to trash,
               json: { ok: true, path: "assets/unused_crate.png", uid: null, state: "none-found", inGame: "no", usedBy: [], possibleUses: [], unused: true, truncated: false, incomplete: false, incompleteReasons: [], skipped: [], note: "" },
             });
           }
+          if (url.pathname === "/__vibesquad/darkroom/trash-thumb") {
+            const out = await callRealTrash(`${url.pathname}${url.search}`, req.method(), undefined);
+            if (out.body) {
+              return route.fulfill({
+                status: out.status,
+                contentType: out.headers["content-type"] || "image/png",
+                body: out.body,
+              });
+            }
+            return route.fulfill({ status: out.status, json: out.payload });
+          }
           if (url.pathname === "/__vibesquad/darkroom/trash" || url.pathname === "/__vibesquad/darkroom/restore" || url.pathname === "/__vibesquad/darkroom/empty-trash") {
             const body = req.method() === "POST" ? req.postDataJSON() : undefined;
             const out = await callRealTrash(`${url.pathname}${url.search}`, req.method(), body);
@@ -1208,6 +1234,13 @@ test("Darkroom real trash server round trip: Move to trash, Undo, Move to trash,
       const drawer = page.getByTestId("dr-trash-drawer");
       const item = drawer.getByTestId("dr-trash-item").filter({ hasText: "unused_crate.png" });
       await item.waitFor({ state: "visible" });
+      // Real thumbnail route serves the trashed PNG bytes without exposing a path param
+      const thumbImg = item.getByTestId("dr-trash-thumb");
+      await thumbImg.waitFor({ state: "visible" });
+      const thumbSrc = (await thumbImg.getAttribute("src")) ?? "";
+      assert.match(thumbSrc, /\/__vibesquad\/darkroom\/trash-thumb\?/);
+      assert.doesNotMatch(thumbSrc, /[?&]path=/);
+      await page.waitForFunction((el) => el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0, await thumbImg.elementHandle());
       await item.getByRole("button", { name: "Restore" }).click();
       await drawer.getByRole("status").filter({ hasText: /Restored unused_crate\.png/i }).waitFor({ state: "visible" });
       assert.equal(existsSync(cratePath), true, "real drawer Restore must bring file back on disk");
