@@ -205,7 +205,7 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
 
   return {
     total,
-    byProject,
+    byProject: input.decisionsKnown ? byProject : new Map(),
     asleepCount,
     asleepOldestTs,
     awakeDecisions,

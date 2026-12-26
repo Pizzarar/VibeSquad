@@ -236,7 +236,7 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
         </section>
       </div>
       <HomeProjects {...{ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }}
-        decideCountsByProject={countsByProject} watch={watch} runnerKnown={runnerLink === "up"} />
+        decideCountsByProject={countsByProject} countsKnown={badgeCount !== null} watch={watch} runnerKnown={runnerLink === "up"} />
     </div>
   );
 }
@@ -538,6 +538,7 @@ function HomeMockView({
           onOpenAttention={onOpenAttention}
           onOpenMain={onOpenMain}
           decideCountsByProject={decideCountsByProject}
+          countsKnown={badgeCount !== null}
           watch={watch}
           mockLayout
           newFolderSignal={newFolderSignal}
@@ -694,6 +695,8 @@ type HomeFolderDialog = { folder?: FolderDef; remove?: boolean; moveIn?: TeamDef
 
 type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "attention" | "onOpenAttentionRow" | "decideCount"> & {
   decideCountsByProject: ReadonlyMap<string, number>;
+  /** False when the decisions/chat-ask total is unknown so project rows render "—". */
+  countsKnown?: boolean;
   watch: ReturnType<typeof buildHomePortfolio>["watch"];
   mockLayout?: boolean;
   newFolderSignal?: number;
@@ -706,7 +709,7 @@ type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "atten
   onRecordTry?: (row: HomeTryRow, action: "openedAt" | "restoredAt") => void;
 };
 
-function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, watch, mockLayout, newFolderSignal, statuses, runnerKnown = true, activeTryRows = [], waitingOkRows = [], onRecordTry }: ProjectsProps) {
+function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, countsKnown = true, watch, mockLayout, newFolderSignal, statuses, runnerKnown = true, activeTryRows = [], waitingOkRows = [], onRecordTry }: ProjectsProps) {
   // Only the Home cards use this roster. Project actions still receive the full view.
   const cardViews = new Map(views.map((view): [TeamView, TeamView] => {
     const lanes = view.lanes.filter(({ lane }) => !lane.id.toLowerCase().startsWith("bk-") && !isThrowawayLane(lane.id));
@@ -961,7 +964,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
         isHeld,
         runningAgents: view.running,
         hasBuildingWork,
-        decideCount: projectDecideCount,
+        decideCount: countsKnown ? projectDecideCount : 0,
         asleep: folder?.asleep,
         runnerKnown,
       });
@@ -1034,14 +1037,28 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
               <div className="home-mock-project-sub" data-state={statusLine.state}>
                 <span>
                   {statusLine.lead}
-                  {statusLine.needComma && statusLine.needCount > 0 ? "," : ""}
+                  {statusLine.needComma && countsKnown && statusLine.needCount > 0 ? "," : ""}
                 </span>
-                {statusLine.needCount > 0 && (
+                {!countsKnown ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      className="home-mock-need-btn"
+                      data-testid={`home-project-needs-${team.id}`}
+                      aria-label={`Decision count unknown in ${team.name}`}
+                      onClick={onOpenAttention}
+                    >
+                      — need you
+                    </button>
+                  </>
+                ) : statusLine.needCount > 0 && (
                   <>
                     {!statusLine.needComma && <span aria-hidden="true">·</span>}
                     <button
                       type="button"
                       className="home-mock-need-btn"
+                      data-testid={`home-project-needs-${team.id}`}
                       aria-label={`${statusLine.needCount} ${statusLine.needCount === 1 ? "needs" : "need"} you in ${team.name}`}
                       onClick={onOpenAttention}
                     >
@@ -1161,7 +1178,13 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           {renderDirection(team)}
           {runnerKnown && (cardView.running > 0 || status?.running) && <span className="home-badge" data-status="running">Running</span>}
           {status?.held && !heldByDirection && <span className="home-badge" data-status="held">Held</span>}
-          {projectDecideCount > 0 && <button type="button" className="home-badge home-attention"
+          {!countsKnown ? (
+            <button type="button" className="home-badge home-attention"
+              data-testid={`home-project-needs-${team.id}`}
+              data-status="unknown" aria-label={`Decision count unknown in ${team.name}`}
+              onClick={onOpenAttention}>— need you</button>
+          ) : projectDecideCount > 0 && <button type="button" className="home-badge home-attention"
+            data-testid={`home-project-needs-${team.id}`}
             data-status={projectErr ? "error" : "needs you"} aria-label={`${projectDecideCount} ${projectDecideCount === 1 ? "needs" : "need"} you in ${team.name}`}
             onClick={onOpenAttention}>{projectDecideCount} {projectDecideCount === 1 ? "needs" : "need"} you</button>}
         </div>

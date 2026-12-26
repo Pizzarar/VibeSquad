@@ -153,7 +153,7 @@ function makeState() {
   };
 }
 
-function makeRoutes(state) {
+function makeRoutes(state, { chatAsksOk = true } = {}) {
   return [
     ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
     ["**/api/auth/status", (r) => r.fulfill({ json: { localAccess: "owner", role: "owner" } })],
@@ -165,7 +165,7 @@ function makeRoutes(state) {
     ["**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
     ["**/__vibesquad/settings", (r) => r.fulfill({ json: { userName: "Owner", dismissedCards: [] } })],
     ["**/__vibesquad/decisions", (r) => r.fulfill({
-      json: { ok: true, items: state.decisions, count: state.decisions.length, chatAsks: state.chatAsks, chatAsksOk: true, agentsOk: true, generatedAt: new Date().toISOString() },
+      json: { ok: true, items: state.decisions, count: state.decisions.length, chatAsks: state.chatAsks, chatAsksOk, agentsOk: true, generatedAt: new Date().toISOString() },
     })],
     [/\/runner\/agents\/([^/]+)\/timeline/, (r) => {
       state.timelineHits.push(r.request().url());
@@ -182,9 +182,9 @@ function makeRoutes(state) {
   ];
 }
 
-function rosterInit(shell) {
+function rosterInit(shell, skin = "off") {
   return `
-    localStorage.setItem("vs.skin", "off");
+    localStorage.setItem("vs.skin", ${JSON.stringify(skin)});
     localStorage.setItem("vs.vibePicked", "1");
     localStorage.setItem("vs.shell", ${JSON.stringify(shell)});
     localStorage.setItem("vs.theme", "dark");
@@ -302,5 +302,91 @@ test("idea-3549/3561: phone width renders all server chat asks with matching cou
     assert.equal(state.timelineHits.length, 0);
     assert.equal(parseFirstInt(await page.getByTestId("one-decide-count").innerText()), 4);
     await maybeShot(page, "phone-decide.png");
+  });
+});
+
+test("Solid274 L3: chatAsksOk=false shows em-dash on header, menu badge, tab title, Home total and project rows in Shell v2 at 1440", { skip, timeout: 120_000 }, async (t) => {
+  const state = makeState();
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: rosterInit("v2"),
+      routeHandlers: makeRoutes(state, { chatAsksOk: false }),
+      url: `${baseUrl}/?calm=1&team=alpha&view=decisions`,
+    });
+
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => document.title.includes("(—)"), null, { timeout: 10_000 });
+
+    assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /—/, "header Decide button must show —");
+    assert.match(await page.getByTestId("boring-decisions-nav-count").innerText(), /—/, "menu/nav Decide badge must show —");
+    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /—/, "rail Decide badge must show —");
+    assert.match(await page.getByTestId("one-decide-count").innerText(), /Status unknown/, "Decide heading must show unknown");
+    assert.equal(await page.title(), "(—) VibeSquad", "tab title must show (—)");
+
+    // Open Home in Shell v2 (same session): check menu/rail badge, tab title, and project rows.
+    await page.goto(`${baseUrl}/?calm=1&view=home`);
+    await page.getByTestId("boring-home-view").waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => document.title.includes("(—)"), null, { timeout: 10_000 });
+
+    assert.match(await page.getByTestId("boring-decisions-nav-count").innerText(), /—/, "Home menu/nav badge must show —");
+    assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /—/, "Home rail badge must show —");
+    for (const id of ["alpha", "beta"]) {
+      const rowText = (await page.getByTestId(`home-project-needs-${id}`).innerText()).trim();
+      assert.match(rowText, /^—/, `Home project row for ${id} must show — (got: ${rowText})`);
+      assert.doesNotMatch(rowText, /\d/, `Home project row for ${id} must not show a numeric count (got: ${rowText})`);
+    }
+    assert.equal(await page.title(), "(—) VibeSquad", "Home tab title must show (—)");
+
+    // Default Home skin (mockLayout) also shows — on the Home KPI total and every project row.
+    const { page: mockPage } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: rosterInit("v2", "final-mock"),
+      routeHandlers: makeRoutes(state, { chatAsksOk: false }),
+      url: `${baseUrl}/?calm=1&view=home`,
+    });
+    await mockPage.getByTestId("home-kpi-decide").waitFor({ timeout: 10_000 });
+    await mockPage.waitForFunction(() => document.title.includes("(—)"), null, { timeout: 10_000 });
+    assert.match(await mockPage.getByTestId("home-kpi-decide").innerText(), /—/, "default Home KPI total must show —");
+    for (const id of ["alpha", "beta"]) {
+      const rowText = (await mockPage.getByTestId(`home-project-needs-${id}`).innerText()).trim();
+      assert.match(rowText, /^—/, `default Home project row for ${id} must show — (got: ${rowText})`);
+      assert.doesNotMatch(rowText, /\d/, `default Home project row for ${id} must not show a numeric count (got: ${rowText})`);
+    }
+    assert.equal(await mockPage.title(), "(—) VibeSquad", "default Home tab title must show (—)");
+  });
+});
+
+test("Solid274 L3: chatAsksOk=false shows em-dash on tab badge, tab title, Home total and project rows in Shell v2 at 390", { skip, timeout: 120_000 }, async (t) => {
+  const state = makeState();
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: rosterInit("v2"),
+      routeHandlers: makeRoutes(state, { chatAsksOk: false }),
+      url: `${baseUrl}/?calm=1&team=alpha&view=decisions`,
+    });
+
+    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => document.title.includes("(—)"), null, { timeout: 10_000 });
+
+    assert.match(await page.locator("#shell-v2-phone-tab-needs").innerText(), /—/, "phone Needs you tab badge must show —");
+    assert.match(await page.getByTestId("one-decide-count").innerText(), /Status unknown/, "phone Decide heading must show unknown");
+    assert.equal(await page.title(), "(—) VibeSquad", "phone tab title must show (—)");
+
+    await page.locator("#shell-v2-phone-tab-home").click();
+    await page.getByTestId("phone-home").waitFor({ timeout: 10_000 });
+
+    const kpiText = (await page.getByTestId("phone-home-kpi-decide").innerText()).trim();
+    assert.match(kpiText, /—/, `phone Home total KPI must show — (got: ${kpiText})`);
+    const projectNeeds = page.getByTestId("phone-home-project-needs");
+    const count = await projectNeeds.count();
+    assert.equal(count, 2, "expected Alpha and Beta rows on phone Home");
+    for (let i = 0; i < count; i++) {
+      const txt = (await projectNeeds.nth(i).innerText()).trim();
+      assert.match(txt, /^—/, `phone Home project row ${i} must show — (got: ${txt})`);
+      assert.doesNotMatch(txt, /\d/, `phone Home project row ${i} must not show a numeric count (got: ${txt})`);
+    }
+    assert.equal(await page.title(), "(—) VibeSquad", "phone Home tab title must show (—)");
   });
 });

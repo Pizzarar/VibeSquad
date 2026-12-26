@@ -1964,6 +1964,7 @@ export async function handleDecisionsList(req, res, ctx) {
           ...(ctx.chatAskIndex ? { index: ctx.chatAskIndex } : {}),
         });
         chatAsks = collected.asks;
+        if (collected.degraded) chatAsksOk = false;
       } catch (e) {
         chatAsksOk = false;
         console.warn(`[vibesquad] decisions chat-asks failed: ${e?.message ?? e}`);

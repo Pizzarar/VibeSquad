@@ -34,6 +34,11 @@ const DEFAULT_LOOKBACK_MS = 14 * 24 * 3600 * 1000;
 const MAX_RESTART_CHAIN_HOPS = 16;
 const PRED_CACHE_TTL_MS = 60_000;
 const PRED_MISSING_TTL_MS = 30_000;
+const PRED_FAIL_BACKOFF_BASE_MS = 5_000;
+const PRED_FAIL_MAX_BACKOFF_MS = 60_000;
+const PRED_FAIL_GIVE_UP_MS = 10 * 60_000;
+const DEFAULT_LOOKUP_CONCURRENCY = 4;
+const DEFAULT_POLL_TIMEOUT_MS = 10_000;
 const NOT_FOUND_RE = /not[ _-]?found|no such agent|unknown agent|\b404\b/i;
 
 const vsHome = () => process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
@@ -632,20 +637,37 @@ function isPredecessorNotFoundError(err) {
   return err?.status === 404 || NOT_FOUND_RE.test(String(err?.message ?? err));
 }
 
-async function resolveRestartChainIds(agent, projectId, agentById, teams, {
-  claimedPredIds = null,
+function withDeadline(promise, timeoutMs) {
+  if (!Number.isFinite(timeoutMs)) return promise.then((value) => ({ timedOut: false, value }));
+  if (timeoutMs <= 0) {
+    promise.catch(() => {});
+    return Promise.resolve({ timedOut: true, value: undefined });
+  }
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true, value: undefined }), timeoutMs);
+  });
+  const settled = promise.then((value) => ({ timedOut: false, value }));
+  return Promise.race([settled, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+async function resolveRestartChainRaw(agent, projectId, agentById, teams, {
   maxChainHops = MAX_RESTART_CHAIN_HOPS,
   lookupPredecessor = null,
+  shouldStop = null,
 } = {}) {
   const chain = [agent.id]; // newest -> oldest
   const visited = new Set([agent.id]);
   let cur = agent;
   let hops = 0;
   while (cur && hops < maxChainHops) {
+    if (shouldStop?.()) break;
     const raw = cur.labels?.["vs.restarted-from"];
     const prevId = typeof raw === "string" ? raw.trim() : "";
     if (!prevId || prevId === "start-brainstorm" || prevId === cur.id || !RUNNER_ID_RE.test(prevId)) break;
-    if (visited.has(prevId) || claimedPredIds?.has(prevId)) break;
+    if (visited.has(prevId)) break;
     let pred = agentById.get(prevId) ?? null;
     if (!pred && lookupPredecessor) {
       pred = await lookupPredecessor(prevId);
@@ -656,7 +678,6 @@ async function resolveRestartChainIds(agent, projectId, agentById, teams, {
     const hit = resolveValidReplacementTarget(cur, "vs.restarted-from", lookup, teams, projectId);
     if (!hit) break;
     visited.add(hit.prevId);
-    claimedPredIds?.add(hit.prevId);
     chain.push(hit.prevId);
     cur = hit.pred;
     hops++;
@@ -664,8 +685,8 @@ async function resolveRestartChainIds(agent, projectId, agentById, teams, {
   return chain.reverse(); // oldest -> newest
 }
 
-function mergeChainOffers(chainStates) {
-  if (chainStates.length === 1) {
+function mergeChainOffers(chainStates, siblingReplies = []) {
+  if (chainStates.length === 1 && siblingReplies.length === 0) {
     const only = chainStates[0].state;
     return only ? [...only.offers.values()].reverse() : [];
   }
@@ -689,6 +710,9 @@ function mergeChainOffers(chainStates) {
     for (const r of state.replies) replies.push({ ...r, originAgentId: id, chainIdx });
     for (const w of state.withdrawals.values()) withdrawals.push({ ...w, originAgentId: id, chainIdx });
     for (const s of state.supersedesRefs.values()) supersedesRefs.push({ ...s, originAgentId: id, chainIdx });
+  }
+  for (const r of siblingReplies) {
+    replies.push({ ...r, chainIdx: chainStates.length });
   }
   for (const w of withdrawals) {
     for (const rec of merged) {
@@ -714,6 +738,7 @@ function mergeChainOffers(chainStates) {
     const rev = [...merged].reverse();
     const target = rev.find((rec) => {
       if (rec.answered || rec.withdrawn || rec.superseded) return false;
+      if (Number.isFinite(r.maxChainIdx) && rec.chainIdx > r.maxChainIdx) return false;
       if (r.transferRef) return rec.offer.sourceRef === r.transferRef;
       if (r.tsMs > 0 && rec.tsMs > 0 && r.tsMs < rec.tsMs) return false;
       if (r.matchedOfferTsMs !== null) {
@@ -739,26 +764,64 @@ export function createChatAskIndex({
   maxChainHops = MAX_RESTART_CHAIN_HOPS,
   predecessorCacheTtlMs = PRED_CACHE_TTL_MS,
   predecessorMissingTtlMs = PRED_MISSING_TTL_MS,
+  predecessorFailBackoffBaseMs = PRED_FAIL_BACKOFF_BASE_MS,
+  predecessorFailMaxBackoffMs = PRED_FAIL_MAX_BACKOFF_MS,
+  predecessorFailGiveUpMs = PRED_FAIL_GIVE_UP_MS,
+  lookupConcurrency = DEFAULT_LOOKUP_CONCURRENCY,
+  pollTimeoutMs = DEFAULT_POLL_TIMEOUT_MS,
 } = {}) {
   const states = new Map(); // agentId -> agent incremental state
   const predCache = new Map(); // predId -> { agent | null, expiresAt }
+  const predFailures = new Map(); // predId -> { firstFailAt, lastFailAt, attempts, nextRetryAt, logged }
+  const logFailures = new Map(); // agentId -> { firstFailAt, lastFailAt, attempts, nextRetryAt, logged }
   let totalBytesRead = 0;
   let totalFileOpens = 0;
 
-  async function syncAgent(agentId, file) {
+  function isFailureDegraded(entry, now) {
+    return Boolean(entry && (now - entry.firstFailAt) < predecessorFailGiveUpMs);
+  }
+
+  function noteFailure(map, kind, id, err, now) {
+    const prev = map.get(id);
+    const attempts = prev ? prev.attempts + 1 : 1;
+    const backoff = Math.min(predecessorFailMaxBackoffMs, predecessorFailBackoffBaseMs * (2 ** (attempts - 1)));
+    const entry = prev ?? { firstFailAt: now, lastFailAt: now, attempts: 0, nextRetryAt: now, logged: false };
+    entry.attempts = attempts;
+    entry.lastFailAt = now;
+    entry.nextRetryAt = now + backoff;
+    map.set(id, entry);
+    const givenUp = (now - entry.firstFailAt) >= predecessorFailGiveUpMs;
+    if (givenUp && !entry.logged) {
+      entry.logged = true;
+      console.warn(`[vibesquad] chat-asks ${kind} ${id} failed for over ${Math.round(predecessorFailGiveUpMs / 60_000)}m; treating as unreadable: ${err?.message ?? err}`);
+    }
+    return { degraded: !givenUp, givenUp };
+  }
+
+  async function syncAgent(agentId, file, now) {
+    const prevFail = logFailures.get(agentId);
+    if (prevFail && now < prevFail.nextRetryAt) {
+      return { state: states.get(agentId) ?? null, degraded: isFailureDegraded(prevFail, now) };
+    }
     let st;
     try {
       st = await stat(file);
     } catch (e) {
       if (e?.code === "ENOENT") {
         states.delete(agentId);
-        return null;
+        logFailures.delete(agentId);
+        return { state: null, degraded: false };
       }
-      return states.get(agentId) ?? null;
+      const { degraded } = noteFailure(logFailures, "log", agentId, e, now);
+      return { state: states.get(agentId) ?? null, degraded };
     }
-    if (!st.isFile()) return null;
+    if (!st.isFile()) {
+      logFailures.delete(agentId);
+      return { state: null, degraded: false };
+    }
 
-    let state = states.get(agentId);
+    const prevState = states.get(agentId);
+    let state = prevState;
     if (
       state &&
       state.file === file &&
@@ -768,11 +831,23 @@ export function createChatAskIndex({
       state.mtimeMs === st.mtimeMs &&
       state.offset === st.size
     ) {
+      logFailures.delete(agentId);
       state.lastBytesRead = 0;
-      return state;
+      return { state, degraded: false };
     }
 
-    const fh = await open(file, "r");
+    let fh;
+    try {
+      fh = await open(file, "r");
+    } catch (e) {
+      if (e?.code === "ENOENT") {
+        states.delete(agentId);
+        logFailures.delete(agentId);
+        return { state: null, degraded: false };
+      }
+      const { degraded } = noteFailure(logFailures, "log", agentId, e, now);
+      return { state: prevState ?? null, degraded };
+    }
     totalFileOpens++;
     try {
       const headLen = Math.min(HEAD_BYTES, st.size);
@@ -857,7 +932,18 @@ export function createChatAskIndex({
       state.headHash = headHash;
       state.lastBytesRead = bytesReadTotal;
       totalBytesRead += bytesReadTotal;
-      return state;
+      logFailures.delete(agentId);
+      return { state, degraded: false };
+    } catch (e) {
+      if (prevState) states.set(agentId, prevState);
+      else states.delete(agentId);
+      if (e?.code === "ENOENT") {
+        states.delete(agentId);
+        logFailures.delete(agentId);
+        return { state: null, degraded: false };
+      }
+      const { degraded } = noteFailure(logFailures, "log", agentId, e, now);
+      return { state: prevState ?? null, degraded };
     } finally {
       await fh.close();
     }
@@ -865,9 +951,11 @@ export function createChatAskIndex({
 
   /**
    * Collect open chat asks across all eligible live agents.
-   * Returns `{ asks, scannedAgentIds }` where `asks` contains unanswered open asks plus
+   * Returns `{ asks, scannedAgentIds, degraded }` where `asks` contains unanswered open asks plus
    * `answered: true` offers ONLY when they match one of `openDecisions` (so logged mirrors
    * stay suppressed without leaking unrelated old answered chat text).
+   * `degraded` is true whenever a lookup/read failed transiently (within `predecessorFailGiveUpMs`)
+   * or the poll timed out.
    */
   async function collect({
     teams = [],
@@ -878,6 +966,10 @@ export function createChatAskIndex({
     openDecisions = [],
     resolvePredecessor = null,
   } = {}) {
+    const deadlineMs = Number.isFinite(pollTimeoutMs) ? Date.now() + Math.max(0, pollTimeoutMs) : Infinity;
+    let degraded = false;
+    let timedOut = false;
+
     const replacedIds = replacedChatAgentIds(agents, teams);
     const agentById = new Map((agents ?? []).filter((a) => a?.id).map((a) => [a.id, a]));
     const candidates = [];
@@ -893,76 +985,196 @@ export function createChatAskIndex({
     // M3: assign predecessor ownership deterministically to the newest live successor (stable id tie-break)
     // so two live agents claiming the same predecessor never duplicate or resurrect an answered ask.
     candidates.sort((a, b) => compareSuccessorPriority(a.agent, b.agent));
-    const claimedPredIds = new Set();
+
     const referencedPredIds = new Set();
-    const failedPredIds = new Set();
+    const failedKeepIds = new Set();
+    const inFlightLookups = new Map();
+
     const lookupPredecessor = typeof resolvePredecessor === "function"
-      ? async (prevId) => {
+      ? (prevId) => {
           referencedPredIds.add(prevId);
-          if (failedPredIds.has(prevId)) return null;
+          const prevFail = predFailures.get(prevId);
+          if (prevFail && now < prevFail.nextRetryAt) {
+            if (isFailureDegraded(prevFail, now)) degraded = true;
+            failedKeepIds.add(prevId);
+            return Promise.resolve(null);
+          }
           const cached = predCache.get(prevId);
-          if (cached && cached.expiresAt > now) return cached.agent;
-          let fetched;
-          try {
-            fetched = await resolvePredecessor(prevId);
-          } catch (e) {
-            failedPredIds.add(prevId);
-            if (isPredecessorNotFoundError(e)) {
-              predCache.set(prevId, { agent: null, expiresAt: now + predecessorMissingTtlMs });
+          if (cached && cached.expiresAt > now) return Promise.resolve(cached.agent);
+          const existing = inFlightLookups.get(prevId);
+          if (existing) return existing;
+          const remaining = deadlineMs - Date.now();
+          if (remaining <= 0) {
+            timedOut = true;
+            degraded = true;
+            failedKeepIds.add(prevId);
+            return Promise.resolve(null);
+          }
+          const p = (async () => {
+            let outcome;
+            try {
+              outcome = await withDeadline(Promise.resolve().then(() => resolvePredecessor(prevId)), remaining);
+            } catch (e) {
+              if (isPredecessorNotFoundError(e)) {
+                predFailures.delete(prevId);
+                predCache.set(prevId, { agent: null, expiresAt: now + predecessorMissingTtlMs });
+                return null;
+              }
+              const f = noteFailure(predFailures, "predecessor", prevId, e, now);
+              if (f.degraded) degraded = true;
+              failedKeepIds.add(prevId);
+              return null;
             }
-            return null;
-          }
-          if (fetched === null || fetched === undefined) {
-            predCache.set(prevId, { agent: null, expiresAt: now + predecessorMissingTtlMs });
-            return null;
-          }
-          if (typeof fetched !== "object" || fetched.id !== prevId) return null;
-          // Only cache non-live predecessors; live records must always be re-checked against the roster.
-          if (!isLiveAgent(fetched)) {
-            predCache.set(prevId, { agent: fetched, expiresAt: now + predecessorCacheTtlMs });
-          } else {
-            predCache.delete(prevId);
-          }
-          return fetched;
+            if (outcome.timedOut) {
+              timedOut = true;
+              const f = noteFailure(predFailures, "predecessor", prevId, new Error("predecessor lookup timed out"), now);
+              if (f.degraded) degraded = true;
+              failedKeepIds.add(prevId);
+              return null;
+            }
+            const fetched = outcome.value;
+            if (fetched === null || fetched === undefined) {
+              predFailures.delete(prevId);
+              predCache.set(prevId, { agent: null, expiresAt: now + predecessorMissingTtlMs });
+              return null;
+            }
+            if (typeof fetched !== "object" || fetched.id !== prevId) return null;
+            predFailures.delete(prevId);
+            // Only cache non-live predecessors; live records must always be re-checked against the roster.
+            if (!isLiveAgent(fetched)) {
+              predCache.set(prevId, { agent: fetched, expiresAt: now + predecessorCacheTtlMs });
+            } else {
+              predCache.delete(prevId);
+            }
+            return fetched;
+          })().finally(() => {
+            inFlightLookups.delete(prevId);
+          });
+          inFlightLookups.set(prevId, p);
+          return p;
         }
       : null;
+
+    // L4: resolve separate chains concurrently with a bounded worker pool.
+    const rawChains = new Array(candidates.length);
+    let nextIdx = 0;
+    const workerCount = Math.max(1, Math.min(lookupConcurrency, candidates.length));
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (!timedOut) {
+        const idx = nextIdx++;
+        if (idx >= candidates.length) break;
+        const entry = candidates[idx];
+        rawChains[idx] = await resolveRestartChainRaw(entry.agent, entry.projectId, agentById, teams, {
+          maxChainHops,
+          lookupPredecessor,
+          shouldStop: () => timedOut,
+        });
+      }
+    }));
+
+    // Assign predecessor ownership deterministically (newest live successor first) and record sibling links (L1).
+    const claimedPredIds = new Set();
+    const siblingChainsByPred = new Map(); // predId -> Set<siblingAgentId>
     const eligible = [];
     const keepIds = new Set();
-    for (const entry of candidates) {
-      const chainIds = await resolveRestartChainIds(entry.agent, entry.projectId, agentById, teams, {
-        claimedPredIds,
-        maxChainHops,
-        lookupPredecessor,
-      });
+    for (let i = 0; i < candidates.length; i++) {
+      const entry = candidates[i];
+      const rawChain = rawChains[i] ?? [entry.agent.id]; // oldest -> newest
+      const owned = [rawChain[rawChain.length - 1]]; // newest -> oldest
+      for (let j = rawChain.length - 2; j >= 0; j--) {
+        const cid = rawChain[j];
+        if (claimedPredIds.has(cid)) {
+          let sibs = siblingChainsByPred.get(cid);
+          if (!sibs) {
+            sibs = new Set();
+            siblingChainsByPred.set(cid, sibs);
+          }
+          for (const ownedId of owned) sibs.add(ownedId);
+          break;
+        }
+        claimedPredIds.add(cid);
+        owned.push(cid);
+      }
+      const chainIds = owned.reverse(); // oldest -> newest
       for (const cid of chainIds) keepIds.add(cid);
       eligible.push({ ...entry, chainIds });
     }
 
-    // Evict archived, closed, retired, replaced (unreferenced), or mock-seat entries immediately so they never linger.
-    for (const cachedId of [...states.keys()]) {
-      if (!keepIds.has(cachedId)) states.delete(cachedId);
+    // Preserve cached state and read positions for predecessors whose lookup failed transiently
+    // (including any already-cached ancestors behind them so recovery re-reads 0 bytes).
+    const keepStack = [...failedKeepIds];
+    const keepVisited = new Set(keepStack);
+    while (keepStack.length > 0) {
+      const id = keepStack.pop();
+      keepIds.add(id);
+      const cached = predCache.get(id)?.agent;
+      const rawParent = cached?.labels?.["vs.restarted-from"];
+      const parentId = typeof rawParent === "string" ? rawParent.trim() : "";
+      if (parentId && RUNNER_ID_RE.test(parentId) && !keepVisited.has(parentId)) {
+        keepVisited.add(parentId);
+        keepStack.push(parentId);
+      }
     }
-    if (lookupPredecessor) {
+
+    // Evict archived, closed, retired, replaced (unreferenced), or mock-seat entries immediately so they never linger.
+    // On poll timeout, keep existing cached states intact so unvisited chains don't lose their read positions.
+    if (!timedOut) {
+      for (const cachedId of [...states.keys()]) {
+        if (!keepIds.has(cachedId)) states.delete(cachedId);
+      }
       for (const [cachedId, entry] of predCache) {
-        if (!referencedPredIds.has(cachedId) || entry.expiresAt <= now) predCache.delete(cachedId);
+        if (!referencedPredIds.has(cachedId) || (entry.expiresAt <= now && !keepVisited.has(cachedId))) {
+          predCache.delete(cachedId);
+        }
+      }
+      for (const failedId of [...predFailures.keys()]) {
+        if (!referencedPredIds.has(failedId)) predFailures.delete(failedId);
+      }
+      for (const logFailId of [...logFailures.keys()]) {
+        if (!keepIds.has(logFailId)) logFailures.delete(logFailId);
       }
     }
 
     const agentsDir = join(homeDir, "runner", "agents");
+    const syncedStates = new Map();
+    const syncOnce = async (cid) => {
+      if (syncedStates.has(cid)) return syncedStates.get(cid);
+      const file = join(agentsDir, `${cid}.jsonl`);
+      const res = await syncAgent(cid, file, now);
+      if (res.degraded) degraded = true;
+      syncedStates.set(cid, res.state);
+      return res.state;
+    };
+
+    for (const entry of eligible) {
+      for (const cid of entry.chainIds) {
+        await syncOnce(cid);
+      }
+    }
+
     const rawItems = [];
     const scopeEntries = [];
     const scannedAgentIds = [];
 
     for (const entry of eligible) {
       const { agent, who, projectId, projectName, chainIds } = entry;
-      const chainStates = [];
-      for (const cid of chainIds) {
-        const file = join(agentsDir, `${cid}.jsonl`);
-        const state = await syncAgent(cid, file);
-        chainStates.push({ id: cid, state });
+      const chainStates = chainIds.map((cid) => ({ id: cid, state: syncedStates.get(cid) ?? null }));
+      const chainIdSet = new Set(chainIds);
+      const siblingReplies = [];
+      for (let idx = 0; idx < chainIds.length - 1; idx++) {
+        const sibs = siblingChainsByPred.get(chainIds[idx]);
+        if (!sibs) continue;
+        for (const sibId of sibs) {
+          if (chainIdSet.has(sibId)) continue;
+          const sibState = syncedStates.get(sibId);
+          if (!sibState) continue;
+          for (const r of sibState.replies) {
+            siblingReplies.push({ ...r, originAgentId: sibId, maxChainIdx: idx });
+          }
+        }
       }
       scannedAgentIds.push(agent.id);
-      const records = mergeChainOffers(chainStates);
+      const records = mergeChainOffers(chainStates, siblingReplies);
       if (records.length === 0) continue;
 
       const labels = agent.labels ?? {};
@@ -1030,7 +1242,7 @@ export function createChatAskIndex({
       });
     }
 
-    return { asks, scannedAgentIds };
+    return { asks, scannedAgentIds, degraded };
   }
 
   return {
@@ -1043,6 +1255,8 @@ export function createChatAskIndex({
     reset() {
       states.clear();
       predCache.clear();
+      predFailures.clear();
+      logFailures.clear();
       totalBytesRead = 0;
       totalFileOpens = 0;
     },

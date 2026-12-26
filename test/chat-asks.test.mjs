@@ -94,6 +94,7 @@ function makeAgent(id, team, lane, role, extra = {}) {
     status: extra.status ?? "idle",
     cwd: `/repo/${team}`,
     labels: { team, lane, role, backend: "runner", ...(extra.labels ?? {}) },
+    ...(extra.createdAt !== undefined ? { createdAt: extra.createdAt } : {}),
     ...(extra.archivedAt ? { archivedAt: extra.archivedAt } : {}),
     ...(extra.resumable !== undefined ? { resumable: extra.resumable } : {}),
   };
@@ -1125,7 +1126,8 @@ test("resolvePredecessor: multi-hop chain, hop limit, loop protection, caching, 
   });
   assert.deepEqual(rBad.asks, [], "every unsafe looked-up predecessor must be rejected");
 
-  // 5) Transient error is not cached (retried next poll); handleDecisionsList stays 200.
+  // 5) Transient error marks scan incomplete (chatAsksOk: false), backs off retries, keeps cached
+  // state/read position so recovery re-reads 0 bytes, and treats >10m permanent failures as unreadable.
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = home;
   t.after(() => {
@@ -1133,15 +1135,16 @@ test("resolvePredecessor: multi-hop chain, hop limit, loop protection, caching, 
     else process.env.VIBESQUAD_HOME = prevHome;
   });
   let flakyCalls = 0;
+  let fakeNow = t0 + 5000;
   writeFileSync(join(home, "teams.json"), JSON.stringify({ folders: [], teams: TEAMS }), "utf8");
   const idxFlaky = createChatAskIndex();
-  const callWithBackend = async (backend) => {
+  const callWithBackend = async (backend, index = idxFlaky) => {
     let status = 0;
     let body = null;
     await handleDecisionsList(
       { method: "GET", url: "/__vibesquad/decisions" },
       { writeHead(c) { status = c; }, end(raw) { body = JSON.parse(raw); }, setHeader() {} },
-      { owner: true, sendJson: (_r, c, d) => { status = c; body = d; }, backend, rootDir: home, homeDir: home, now: () => t0 + 5000, chatAskIndex: idxFlaky },
+      { owner: true, sendJson: (_r, c, d) => { status = c; body = d; }, backend, rootDir: home, homeDir: home, now: () => fakeNow, chatAskIndex: index },
     );
     return { status, body };
   };
@@ -1155,11 +1158,206 @@ test("resolvePredecessor: multi-hop chain, hop limit, loop protection, caching, 
   };
   const f1 = await callWithBackend(flakyBackend);
   assert.equal(f1.status, 200);
-  assert.equal(f1.body.chatAsksOk, true);
+  assert.equal(f1.body.chatAsksOk, false, "failed predecessor lookup must mark chatAsksOk false");
   assert.deepEqual(f1.body.chatAsks, []);
+  // Backoff skips immediate retry while keeping chatAsksOk false.
+  const fBackoff = await callWithBackend(flakyBackend);
+  assert.equal(fBackoff.body.chatAsksOk, false);
+  assert.equal(flakyCalls, 1, "immediate poll during backoff must not hammer failing lookup");
+  // After backoff expires, lookup recovers and returns the carried ask.
+  fakeNow += 6_000;
   const f2 = await callWithBackend(flakyBackend);
   assert.equal(f2.status, 200);
   assert.equal(f2.body.chatAsksOk, true);
   assert.equal(f2.body.chatAsks.length, 1);
   assert.equal(f2.body.chatAsks[0].offer.summary, "Two hops back?");
+
+  // Cached state and read position survive a later lookup failure after cache TTL expires (0 bytes re-read on recovery).
+  const bytesAfterWarm = idxFlaky.stats().totalBytesRead;
+  fakeNow += 61_000; // past PRED_CACHE_TTL_MS (60s)
+  let failNext = true;
+  const refreshFlakyBackend = {
+    listAgents: async () => [live],
+    fetchAgent: async (id) => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("temporary 502");
+      }
+      return { agent: store.get(id) ?? null };
+    },
+  };
+  const f3 = await callWithBackend(refreshFlakyBackend);
+  assert.equal(f3.body.chatAsksOk, false, "refresh failure must report chatAsksOk false");
+  fakeNow += 6_000;
+  const f4 = await callWithBackend(refreshFlakyBackend);
+  assert.equal(f4.body.chatAsksOk, true);
+  assert.equal(f4.body.chatAsks.length, 1);
+  assert.equal(idxFlaky.stats().totalBytesRead, bytesAfterWarm, "recovery poll must reuse kept predecessor read position (0 bytes re-read)");
+
+  // Permanent failure (> 10 min) logs once, keeps readable asks from other agents, and returns chatAsksOk: true.
+  const healthyAgent = makeAgent("rn-healthy-keep", "alpha", "feat", "worker");
+  writeAgentLog(home, healthyAgent.id, [
+    { type: "output", text: fence({ summary: "Still readable?", action: "Yes" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  const permIdx = createChatAskIndex();
+  const permBackend = {
+    listAgents: async () => [live, healthyAgent],
+    fetchAgent: async () => { throw new Error("permanent 500"); },
+  };
+  const origWarn = console.warn;
+  const warns = [];
+  console.warn = (...args) => warns.push(args.join(" "));
+  t.after(() => { console.warn = origWarn; });
+  fakeNow = t0 + 100_000;
+  const p1 = await callWithBackend(permBackend, permIdx);
+  assert.equal(p1.body.chatAsksOk, false);
+  assert.deepEqual(p1.body.chatAsks.map((a) => a.offer.summary), ["Still readable?"], "readable asks must still be returned while degraded");
+  assert.equal(warns.filter((w) => w.includes("rn-mp-2")).length, 0);
+  fakeNow += 10 * 60_000 + 1000;
+  const p2 = await callWithBackend(permBackend, permIdx);
+  assert.equal(p2.body.chatAsksOk, true, "after 10 minutes of failure, record is treated as unreadable and count returns to normal");
+  assert.deepEqual(p2.body.chatAsks.map((a) => a.offer.summary), ["Still readable?"]);
+  const p3 = await callWithBackend(permBackend, permIdx);
+  assert.equal(p3.body.chatAsksOk, true);
+  assert.equal(warns.filter((w) => w.includes("rn-mp-2")).length, 1, "permanent failure must be logged once");
+});
+
+test("Solid274 M1: non-ENOENT log stat error marks scan degraded instead of silently reporting complete", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const badLogAgent = makeAgent("rn-badlog-dir", "alpha", "feat", "worker");
+  const goodAgent = makeAgent("rn-goodlog-ok", "alpha", "feat", "worker");
+  // Place a regular file where <id>.jsonl's parent? No, simulate ENOTDIR by placing a non-dir? Easier: create a symlink loop (ELOOP).
+  const agentsDir = join(home, "runner", "agents");
+  mkdirSync(agentsDir, { recursive: true });
+  const { symlinkSync } = await import("node:fs");
+  const loopPath = join(agentsDir, `${badLogAgent.id}.jsonl`);
+  symlinkSync(loopPath, loopPath); // stat() fails with ELOOP (not ENOENT)
+  writeAgentLog(home, goodAgent.id, [
+    { type: "output", text: fence({ summary: "Good log ask?", action: "Proceed" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  const idx = createChatAskIndex();
+  const r = await idx.collect({ teams: TEAMS, agents: [badLogAgent, goodAgent], homeDir: home, now: t0 + 1000 });
+  assert.equal(r.degraded, true, "non-ENOENT stat error (ELOOP) must mark collect result degraded");
+  assert.deepEqual(r.asks.map((a) => a.offer.summary), ["Good log ask?"], "other readable logs still return their asks");
+});
+
+test("Solid274 L1: two live successors of one predecessor close the carried question when answered through either successor", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const pred = makeAgent("rn-dbl-pred", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:05.000Z" });
+  const olderSucc = makeAgent("rn-dbl-old", "alpha", "feat", "brainstorm", {
+    createdAt: "2026-12-26T08:01:00.000Z",
+    labels: { "vs.restarted-from": pred.id },
+  });
+  const newerSucc = makeAgent("rn-dbl-new", "alpha", "feat", "brainstorm", {
+    createdAt: "2026-12-26T08:02:00.000Z",
+    labels: { "vs.restarted-from": pred.id },
+  });
+  writeAgentLog(home, pred.id, [
+    { type: "output", text: fence({ summary: "Keep blue theme?", action: "Keep blue" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  // Answer sent through the OLDER live successor closes the carried ask owned by the newer successor.
+  writeAgentLog(home, olderSucc.id, [
+    { type: "input", text: "Approved: Keep blue. Go ahead.", owner: true, ts: t0 + 60_000, seq: 1 },
+  ]);
+  // Newer successor also asks a brand-new question with the same action later; older reply must NOT close it.
+  writeAgentLog(home, newerSucc.id, [
+    { type: "output", text: fence({ summary: "Keep blue theme again?", action: "Keep blue" }), ts: t0 + 180_000, seq: 1 },
+    { type: "turn_done", ts: t0 + 180_001, seq: 2 },
+  ]);
+  const r = await createChatAskIndex().collect({
+    teams: TEAMS,
+    agents: [olderSucc, newerSucc],
+    homeDir: home,
+    now: t0 + 200_000,
+    resolvePredecessor: async (id) => (id === pred.id ? pred : null),
+  });
+  assert.deepEqual(
+    r.asks.map((a) => ({ agentId: a.agentId, summary: a.offer.summary })),
+    [{ agentId: newerSucc.id, summary: "Keep blue theme again?" }],
+    "answer in older sibling must close predecessor's ask without closing newer successor's own later ask",
+  );
+
+  // Reverse case: answering through the NEWER successor also closes the carried ask.
+  const pred2 = makeAgent("rn-dbl-pred2", "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:05.000Z" });
+  const olderSucc2 = makeAgent("rn-dbl-old2", "alpha", "feat", "brainstorm", {
+    createdAt: "2026-12-26T08:01:00.000Z",
+    labels: { "vs.restarted-from": pred2.id },
+  });
+  const newerSucc2 = makeAgent("rn-dbl-new2", "alpha", "feat", "brainstorm", {
+    createdAt: "2026-12-26T08:02:00.000Z",
+    labels: { "vs.restarted-from": pred2.id },
+  });
+  writeAgentLog(home, pred2.id, [
+    { type: "output", text: fence({ summary: "Keep green theme?", action: "Keep green" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 1, seq: 2 },
+  ]);
+  writeAgentLog(home, olderSucc2.id, []);
+  writeAgentLog(home, newerSucc2.id, [
+    { type: "input", text: "Approved: Keep green. Go ahead.", owner: true, ts: t0 + 60_000, seq: 1 },
+  ]);
+  const r2 = await createChatAskIndex().collect({
+    teams: TEAMS,
+    agents: [olderSucc2, newerSucc2],
+    homeDir: home,
+    now: t0 + 200_000,
+    resolvePredecessor: async (id) => (id === pred2.id ? pred2 : null),
+  });
+  assert.deepEqual(r2.asks, [], "answer in newer sibling must close predecessor's ask too");
+});
+
+test("Solid274 L4: separate chains look up in parallel with concurrency limit, and poll timeout marks degraded", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+  const count = 6;
+  const liveAgents = [];
+  const store = new Map();
+  for (let i = 0; i < count; i++) {
+    const predId = `rn-par-p${i}`;
+    const liveId = `rn-par-l${i}`;
+    store.set(predId, makeAgent(predId, "alpha", "feat", "former-brainstorm", { archivedAt: "2026-12-26T08:00:01.000Z" }));
+    liveAgents.push(makeAgent(liveId, "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": predId } }));
+    writeAgentLog(home, predId, [
+      { type: "output", text: fence({ summary: `Ask ${i}?`, action: `Do ${i}` }), ts: t0, seq: 1 },
+      { type: "turn_done", ts: t0 + 1, seq: 2 },
+    ]);
+    writeAgentLog(home, liveId, []);
+  }
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const idx = createChatAskIndex({ lookupConcurrency: 3, pollTimeoutMs: 5_000 });
+  const r = await idx.collect({
+    teams: TEAMS,
+    agents: liveAgents,
+    homeDir: home,
+    now: t0 + 10_000,
+    resolvePredecessor: async (id) => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await new Promise((res) => setTimeout(res, 30));
+      inFlight--;
+      return store.get(id) ?? null;
+    },
+  });
+  assert.equal(r.degraded, false);
+  assert.equal(r.asks.length, count);
+  assert.ok(maxInFlight > 1, `expected parallel lookups across chains (maxInFlight=${maxInFlight})`);
+  assert.ok(maxInFlight <= 3, `expected concurrency capped at 3 (maxInFlight=${maxInFlight})`);
+
+  // Poll timeout marks degraded and returns promptly instead of hanging or reporting zero/ok.
+  const start = Date.now();
+  const idxTimeout = createChatAskIndex({ pollTimeoutMs: 40 });
+  const rt = await idxTimeout.collect({
+    teams: TEAMS,
+    agents: [liveAgents[0]],
+    homeDir: home,
+    now: t0 + 10_000,
+    resolvePredecessor: () => new Promise(() => {}), // never resolves
+  });
+  assert.equal(rt.degraded, true, "timed-out poll must be marked degraded");
+  assert.ok(Date.now() - start < 2_000, "poll timeout must return promptly");
 });

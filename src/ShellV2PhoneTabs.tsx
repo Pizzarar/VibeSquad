@@ -376,7 +376,7 @@ export function ShellV2PhoneHome({
         <div className="phone-home-list">
           {views.map(({ team, running, needsYou }) => {
             const name = team.name || team.id;
-            const projNeeds = counts.get(team.id.toLowerCase()) ?? needsYou;
+            const projNeeds = needsTotal === null ? null : counts.get(team.id.toLowerCase()) ?? needsYou;
             const tileBg = team.color || "var(--panel-hi)";
             const tileInk = team.color ? inkFor(team.color) : "var(--text)";
             const isCurrent = current === team.id;
@@ -391,7 +391,9 @@ export function ShellV2PhoneHome({
                     {live.known ? `${running} running` : <UnknownNote text={`status unknown${running > 0 ? ` · last known ${running} running` : ""}`} />}
                   </span>
                   {" · "}
-                  <span data-state={projNeeds > 0 ? "attn" : "idle"} data-testid="phone-home-project-needs">{projNeeds} need you</span>
+                  <span data-state={projNeeds === null ? "unknown" : projNeeds > 0 ? "attn" : "idle"} data-testid="phone-home-project-needs">
+                    {projNeeds === null ? "— need you" : `${projNeeds} need you`}
+                  </span>
                 </p>
               </div>
               {isCurrent

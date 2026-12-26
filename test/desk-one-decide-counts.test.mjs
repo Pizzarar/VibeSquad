@@ -37,15 +37,16 @@ test("computeDecideCounts: counts awake decisions (incl offscreen) + unanswered 
   assert.equal(counts.asleepOldestTs, 500);
 });
 
-test("computeDecideCounts: unknown data yields null total and formats as em-dash", () => {
+test("computeDecideCounts: unknown data yields null total, empty byProject, and formats as em-dash", () => {
   const counts = computeDecideCounts({
-    decisions: [],
+    decisions: [{ id: "d1", squad: "vibesquad", lane: "desk", ask: "Open?", kind: "yesno", ts: 1000 }],
     views: [makeView("vibesquad")],
     folders: [],
     chatOffersByProject: new Map(),
     decisionsKnown: false,
   });
   assert.equal(counts.total, null);
+  assert.equal(counts.byProject.size, 0, "per-project counts must be withheld when total is unknown");
   assert.equal(formatDecideCount(counts.total), "—");
   assert.equal(formatDecideCount(0), "0");
 });

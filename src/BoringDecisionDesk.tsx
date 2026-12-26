@@ -6401,7 +6401,7 @@ export function BoringDecisionDesk({
                       className={`boring-decision-pill${p.active ? " on" : ""}${hiddenCount > 0 ? " has-hidden-staged" : ""}`}
                       data-testid={`boring-decision-pill-${p.squadId}`}
                       aria-pressed={p.active}
-                      aria-label={hiddenCount > 0 ? `${p.squadName}, ${pillCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${pillCount} open`}
+                      aria-label={decideCounts.total === null ? `${p.squadName}, status unknown` : hiddenCount > 0 ? `${p.squadName}, ${pillCount} open, ${hiddenCount} staged hidden` : `${p.squadName}, ${pillCount} open`}
                       title={hiddenCount > 0 ? `${hiddenCount} staged ${hiddenCount === 1 ? "answer" : "answers"} hidden` : undefined}
                       onClick={() => updateOverrides(toggleDecisionPill(overrides, p.squadId, p.asleep))}
                     >
