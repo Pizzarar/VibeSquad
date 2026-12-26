@@ -5427,7 +5427,11 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
     }
     return fields;
   }
-  if (action === "slots" && !target) result = await getFromVsServer(ctx, base + "/slots");
+  if (action === "slots" && !target) {
+    const query = new URLSearchParams();
+    if (flags.project) query.set("project", flags.project);
+    result = await getFromVsServer(ctx, base + "/slots" + (query.size ? "?" + query : ""));
+  }
   else if (action === "allocate" && !target) result = await postToVsServer(ctx, base + "/allocate", { idempotencyKey });
   else if (action === "caps" && !target) {
     const patch = numbers(["deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd", "deadlinePreemptWindowMs"]);
