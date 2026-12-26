@@ -10,7 +10,7 @@ import test from "node:test";
 import { inspectReview, promiseWriters } from "../server/review-risk.mjs";
 import { loadRepoRedirectRoots, loadRunWorktrees, partitionRunsByRepo, defaultGit } from "../server/review-writer-evidence.mjs";
 import { createManagedWorktree } from "../server/team-worktrees.mjs";
-import { cumulativeWriters, runActivityFromLog, shellMayWrite } from "../server/review-writer.mjs";
+import { cumulativeWriters, pathOutsideCwd, runActivityFromLog, shellMayWrite, toolCallWriteEffect } from "../server/review-writer.mjs";
 
 const T0 = Date.parse("2026-12-20T12:00:00Z");
 const MIN = 60 * 1000;
@@ -786,3 +786,148 @@ test("Solid277 L3: existing redirect target with nlink > 1 fails closed", () => 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// =====================================================================================================================
+// Solid277 M1: Edit/Write/MultiEdit/NotebookEdit & ACP edit use the same roots/real-path/special-fs/nlink checks
+// =====================================================================================================================
+
+test("Solid277 M1 unit: file edit tools enforce redirect roots, real paths, /proc|/sys|/dev, and nlink>1 while allowing plans & VS scratch", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-m1-unit-"));
+  try {
+    const wtA = "/vs-m1-wt-a";
+    const wtB = "/vs-m1-wt-b";
+    const managed = "/vs-m1-worktrees";
+    const common = "/vs-m1-repo.git";
+    const single = join(dir, "single.md");
+    const target = join(dir, "target.ts");
+    const hard = join(dir, "hard.ts");
+    writeFileSync(single, "plan\n");
+    writeFileSync(target, "code\n");
+    linkSync(target, hard);
+    const mockFs = {
+      lstatSync(p) {
+        if (p === "/vs-m1-home/.claude/plans/plan.md") return fs.lstatSync(single);
+        if (p === "/vs-m1-home/hard.ts") return fs.lstatSync(hard);
+        if (p === "/vs-m1-home/link-to-wtb") return { isSymbolicLink: () => true };
+        if (p === "/vs-m1-home/link-to-proc") return { isSymbolicLink: () => true };
+        if (p === "/vs-m1-home/dangling") return { isSymbolicLink: () => true };
+        if ([wtA, wtB, managed, common, "/vs-m1-home", "/vs-m1-home/.claude", "/vs-m1-home/.claude/plans"].includes(p)) {
+          return { isSymbolicLink: () => false, isDirectory: () => true, nlink: 2 };
+        }
+        const e = new Error("ENOENT");
+        e.code = "ENOENT";
+        throw e;
+      },
+      readlinkSync(p) {
+        if (p === "/vs-m1-home/link-to-wtb") return `${wtB}/auth.ts`;
+        if (p === "/vs-m1-home/link-to-proc") return "/proc/self/cwd/auth.ts";
+        if (p === "/vs-m1-home/dangling") return "/vs-m1-home/missing";
+        throw new Error(`unexpected readlink ${p}`);
+      },
+      realpathSync(p) { return p; },
+    };
+    const opts = { redirectRoots: [wtA, wtB, managed, common], fsOps: mockFs };
+    const claude = (name, filePath) => ({ type: "tool", phase: "call", name, input: { file_path: filePath } });
+
+    // Refused (counts as "write"): other worktree, managed root, commonDir, symlinks, /proc|/sys|/dev, nlink>1, "..".
+    for (const tool of ["Edit", "Write", "MultiEdit"]) {
+      assert.equal(toolCallWriteEffect(claude(tool, `${wtB}/auth.ts`), wtA, opts), "write", `${tool} other wt`);
+      assert.equal(toolCallWriteEffect(claude(tool, `${managed}/other/a.ts`), wtA, opts), "write", `${tool} managed root`);
+      assert.equal(toolCallWriteEffect(claude(tool, `${common}/HEAD`), wtA, opts), "write", `${tool} common dir`);
+      assert.equal(toolCallWriteEffect(claude(tool, "/vs-m1-home/link-to-wtb"), wtA, opts), "write", `${tool} symlink->wtB`);
+      assert.equal(toolCallWriteEffect(claude(tool, "/vs-m1-home/link-to-proc"), wtA, opts), "write", `${tool} symlink->/proc`);
+      assert.equal(toolCallWriteEffect(claude(tool, "/vs-m1-home/dangling"), wtA, opts), "write", `${tool} dangling`);
+      assert.equal(toolCallWriteEffect(claude(tool, "/proc/self/cwd/auth.ts"), wtA, opts), "write", `${tool} /proc`);
+      assert.equal(toolCallWriteEffect(claude(tool, "/sys/kernel/x"), wtA, opts), "write", `${tool} /sys`);
+      assert.equal(toolCallWriteEffect(claude(tool, "/dev/fd/9"), wtA, opts), "write", `${tool} /dev`);
+      assert.equal(toolCallWriteEffect(claude(tool, "/vs-m1-home/hard.ts"), wtA, opts), "write", `${tool} hardlink`);
+      assert.equal(toolCallWriteEffect(claude(tool, "../wt-b/auth.ts"), wtA, opts), "write", `${tool} relative ..`);
+      assert.equal(toolCallWriteEffect(claude(tool, "/vs-m1-home/../vs-m1-wt-b/auth.ts"), wtA, opts), "write", `${tool} abs ..`);
+    }
+    assert.equal(toolCallWriteEffect({ type: "tool", phase: "call", name: "NotebookEdit", input: { notebook_path: `${wtB}/n.ipynb` } }, wtA, opts), "write", "NotebookEdit other wt");
+    assert.equal(toolCallWriteEffect({ type: "tool", phase: "call", kind: "edit", name: `File ${wtB}/auth.ts` }, wtA, opts), "write", "ACP edit other wt");
+    // Missing/failed redirectRoots fails closed when redirectRoots key is present.
+    assert.equal(toolCallWriteEffect(claude("Write", "/vs-m1-home/.claude/plans/plan.md"), wtA, { redirectRoots: null, fsOps: mockFs }), "write", "redirectRoots:null fails closed");
+    assert.equal(pathOutsideCwd(`${wtB}/auth.ts`, wtA, path, { cwd: wtA, forbiddenRoots: [wtA, wtB, managed, common], fsOps: mockFs }), false);
+
+    // Allowed (counts as "none"): ordinary plan files and VS managed scratch outside the repo.
+    for (const safePath of [
+      "/vs-m1-home/.claude/plans/plan.md",
+      "/vs-m1-home/.gemini/antigravity-cli/brain/x/plan.md",
+      "/vs-m1-home/.vibesquad/scratch/VibeSquad/unit/notes.md",
+    ]) {
+      assert.equal(toolCallWriteEffect(claude("Write", safePath), wtA, opts), "none", `Write ${safePath}`);
+      assert.equal(toolCallWriteEffect({ type: "tool", phase: "call", kind: "edit", name: `File ${safePath}` }, wtA, opts), "none", `ACP edit ${safePath}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Solid277 M1 integration: Write/Edit into sibling worktree stays writer; plan & VS scratch stay excluded", withTempEnv(async ({ dir, wtRoot, env }) => {
+  const branch = "m1-edit-other-wt";
+  const repo = initRepoWithOrigin(dir, "VibeSquad");
+  const wtB = createManagedWorktree(repo, branch, { env, baseRef: "master", full: true, warn: () => {} });
+  const wtA = createManagedWorktree(repo, "m1-planner", { env, baseRef: "master", full: true, warn: () => {} });
+  commitFile(wtB.path, "auth.ts", T0 + 30 * MIN);
+  const realDir = realpathSync(dir);
+  const V_REAL = "/vs-m1i-real";
+  const V_EXT = "/vs-m1i-ext";
+  const toReal = (p) => {
+    if (typeof p !== "string") return p;
+    if (p === V_EXT) return realDir;
+    if (p === V_REAL || p.startsWith(V_REAL + "/")) return realDir + p.slice(V_REAL.length);
+    return p;
+  };
+  const fromReal = (p) => (typeof p === "string" && (p === realDir || p.startsWith(realDir + "/")) ? V_REAL + p.slice(realDir.length) : p);
+  const fsOps = {
+    lstatSync: (p, o) => fs.lstatSync(toReal(p), o),
+    readlinkSync: (p, o) => {
+      const out = fs.readlinkSync(toReal(p), o);
+      return typeof out === "string" ? fromReal(out) : out;
+    },
+    realpathSync: (p, o) => {
+      const out = fs.realpathSync(toReal(p), o);
+      return typeof out === "string" ? fromReal(out) : out;
+    },
+  };
+  const vWtA = fromReal(realpathSync(wtA.path));
+  const vWtB = fromReal(realpathSync(wtB.path));
+  const redirectRoots = (await loadRepoRedirectRoots(wtB.path, defaultGit)).map(fromReal);
+  const commits = [{ sha: git(wtB.path, ["rev-parse", "HEAD"]), authorMs: T0 + 30 * MIN, commitMs: T0 + 30 * MIN, merge: false, inScope: true }];
+  const gemLog = [
+    JSON.stringify({ type: "created", ts: T0 + 25 * MIN, cwd: vWtB }),
+    JSON.stringify({ type: "turn_done", ts: T0 + 35 * MIN }),
+  ].join("\n");
+  const gem = makeAgent("rn-m1i-gem", "antigravity-cli", "gemini-4-neon", wtB.path, {
+    startMs: T0 + 25 * MIN, endMs: T0 + 35 * MIN, branch,
+  });
+  const runCheck = async (id, call) => {
+    const plannerLog = [
+      JSON.stringify({ type: "created", ts: T0, cwd: vWtA }),
+      JSON.stringify({ type: "tool", phase: "call", ts: T0 + 5 * MIN, ...call }),
+      JSON.stringify({ type: "turn_done", ts: T0 + 10 * MIN }),
+    ].join("\n");
+    const planner = makeAgent(id, "claude", "claude-opus-5-5", wtA.path, {
+      startMs: T0, endMs: T0 + 10 * MIN, branch, profile: "Planner", labels: { kind: "audit" },
+    });
+    const agents = [gem, planner];
+    const worktrees = await loadRunWorktrees(wtB.path, agents);
+    const res = await cumulativeWriters({
+      labels: { branch, stakes: "tierA-security" }, cwd: wtB.path, branches: [branch], agents, commits, worktrees,
+      partitionRuns: async (runs) => partitionRunsByRepo(wtB.path, runs, defaultGit, { allowSwept: true }),
+      activityFor: async (runs) => Object.fromEntries(runs.map((r) => [
+        r.id,
+        runActivityFromLog(r.id === gem.id ? gemLog : plannerLog, { redirectRoots, fsOps }),
+      ])),
+      describeUnexplained: async () => "unexplained",
+    });
+    return res.families;
+  };
+  assert.deepEqual(await runCheck("rn-m1i-wtb", { name: "Write", input: { file_path: `${vWtB}/auth.ts` } }), ["claude", "gemini"], "Write into wtB");
+  assert.deepEqual(await runCheck("rn-m1i-edit", { name: "Edit", input: { file_path: `${vWtB}/auth.ts` } }), ["claude", "gemini"], "Edit into wtB");
+  assert.deepEqual(await runCheck("rn-m1i-multi", { name: "MultiEdit", input: { file_path: `${vWtB}/auth.ts` } }), ["claude", "gemini"], "MultiEdit into wtB");
+  assert.deepEqual(await runCheck("rn-m1i-plan", { name: "Write", input: { file_path: `${V_EXT}/.claude/plans/plan.md` } }), ["gemini"], "plan outside repo excluded");
+  assert.deepEqual(await runCheck("rn-m1i-scratch", { name: "Write", input: { file_path: `${V_EXT}/.vibesquad/scratch/VibeSquad/u/note.md` } }), ["gemini"], "VS scratch outside repo excluded");
+  void wtRoot;
+}));

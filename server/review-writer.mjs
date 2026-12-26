@@ -1023,7 +1023,7 @@ function win32PathOutsideCwd(t, c, p) {
  * path some writer would place inside) is not "outside".
  * `pathApi` is node:path by default; tests pass path.win32 / path.posix to check either platform's rules on any host.
  */
-export function pathOutsideCwd(target, cwd, pathApi = path) {
+export function pathOutsideCwd(target, cwd, pathApi = path, redirectOpts = null) {
   const p = pathApi;
   const t = clean(target);
   const c = clean(cwd);
@@ -1031,11 +1031,17 @@ export function pathOutsideCwd(target, cwd, pathApi = path) {
   if (!p.isAbsolute(t) && !t.startsWith("../") && !t.startsWith("..\\")) return false;
   // rn-8226a3cc77fe M1: a scratch dir may hold a symlink into the worktree (`ln -s <worktree> /tmp/x`); no realpath (it races
   // the link's deletion): a target under /tmp, /var/tmp, /dev/shm or any .cache dir may be a branch edit.
-  if (p.sep === "\\") return win32PathOutsideCwd(t, c, p);
+  if (p.sep === "\\") {
+    if (!win32PathOutsideCwd(t, c, p)) return false;
+    return redirectOpts ? isSafeExternalRedirect(t, redirectOpts) : true;
+  }
   const abs = p.resolve(c, t);
   if (SCRATCH_PATH_RE.test(abs)) return false;
   const rel = p.relative(p.resolve(c), abs);
-  return rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel);
+  if (!(rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel))) return false;
+  // Solid277 M1: when repo roots are supplied (or explicitly requested and failed to load), apply the same
+  // roots, real-path, symlink, /proc|/sys|/dev, no-.., and nlink>1 checks as shell redirects.
+  return redirectOpts ? isSafeExternalRedirect(t, redirectOpts) : true;
 }
 
 /**
@@ -1064,9 +1070,10 @@ export function toolCallWriteEffect(e, cwd = "", opts = null) {
   const name = clean(e.name);
   const kind = clean(e.kind);
   const maybe = (mayWrite) => (mayWrite ? "maybe" : "none");
+  const hasRedirectRoots = Boolean(opts && typeof opts === "object" && Object.hasOwn(opts, "redirectRoots"));
   const redirectOpts = Array.isArray(opts?.resolvedRoots)
     ? { cwd, resolvedRoots: opts.resolvedRoots, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}) }
-    : Array.isArray(opts?.redirectRoots) && opts.redirectRoots.length
+    : hasRedirectRoots
       ? { cwd, forbiddenRoots: opts.redirectRoots, ...(opts.fsOps ? { fsOps: opts.fsOps } : {}) }
       : null;
   if (kind) {
@@ -1076,11 +1083,11 @@ export function toolCallWriteEffect(e, cwd = "", opts = null) {
     if (kind === "execute") return maybe(typeof e.command !== "string" || e.command.length >= ACP_COMMAND_MAX_CHARS || shellMayWrite(e.command, redirectOpts));
     if (kind === "other") return maybe(!ACP_READ_ONLY_OTHER_RE.test(name));
     // agy titles a file edit "File <path>" (relative to the run's cwd).
-    if (kind === "edit" && /^File /.test(name) && pathOutsideCwd(name.slice(5), cwd)) return "none";
+    if (kind === "edit" && /^File /.test(name) && pathOutsideCwd(name.slice(5), cwd, path, redirectOpts)) return "none";
     return ACP_FILE_EDIT_KINDS.has(kind) ? "write" : "maybe"; // edit, delete, move; an unknown kind
   }
   if (CLAUDE_READ_ONLY_TOOLS.has(name)) return "none";
-  if (CLAUDE_FILE_TOOLS.has(name)) return pathOutsideCwd(e.input?.file_path ?? e.input?.notebook_path, cwd) ? "none" : "write";
+  if (CLAUDE_FILE_TOOLS.has(name)) return pathOutsideCwd(e.input?.file_path ?? e.input?.notebook_path, cwd, path, redirectOpts) ? "none" : "write";
   if (PATCH_TOOL_RE.test(name)) return "write";
   if (name === "Bash" || name === "bash" || name === "PowerShell") return maybe(shellMayWrite(e.input?.command, redirectOpts)); // missing/blank: maybe
   if (name.startsWith("mcp__vibesquad__")) return "none";

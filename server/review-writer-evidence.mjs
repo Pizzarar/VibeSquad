@@ -85,8 +85,12 @@ export async function loadRangeWriterFamilies(cwd, labels, tip, git = defaultGit
 }
 
 /** A run's activity (review-writer.mjs runActivityFromLog) from its runner log; null when there is no readable log. */
-export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES, redirectRoots = null } = {}) {
+export async function readRunActivity(id, opts = {}) {
+  const { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = opts;
   if (!RUNNER_ID_RE.test(String(id ?? ""))) return null;
+  const actOpts = Object.hasOwn(opts, "redirectRoots") && opts.redirectRoots !== undefined
+    ? { redirectRoots: opts.redirectRoots }
+    : null;
   for (const dir of LOG_DIRS) {
     const file = path.join(home, dir, `${id}.jsonl`);
     let text;
@@ -98,7 +102,7 @@ export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_
     } catch {
       continue;
     }
-    return runActivityFromLog(text, redirectRoots ? { redirectRoots } : null);
+    return runActivityFromLog(text, actOpts);
   }
   return null;
 }
