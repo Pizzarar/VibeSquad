@@ -2883,7 +2883,7 @@ function clipUndoAnswerLabel(raw: string): string {
 export function undoStatusParts(
   pending: { batch: readonly AnswerPayloadItem[]; note: string; remainingSec: number },
   itemsById: ReadonlyMap<string, DecisionItem>,
-): { lead: string; answer: string; join: string; ask: string; tail: string; head: string; sub: string; title: string } {
+): { lead: string; answer: string; answerItems: string[]; join: string; ask: string; tail: string; head: string; sub: string; title: string } {
   const notePart = pending.note ? " + note" : "";
   const count = pending.batch.length;
   if (count === 1) {
@@ -2899,6 +2899,7 @@ export function undoStatusParts(
     return {
       lead,
       answer,
+      answerItems: [],
       join,
       ask: askText,
       tail,
@@ -2914,11 +2915,13 @@ export function undoStatusParts(
     })
     .filter(Boolean);
   const shown = allLabels.slice(0, MULTI_UNDO_MAX_SHOWN).map(clipUndoAnswerLabel);
-  const summary = allLabels.length > shown.length ? `${shown.join(", ")}, …` : shown.join(", ");
+  const answerItems = allLabels.length > shown.length ? [...shown, "…"] : shown;
+  const summary = answerItems.join(", ");
   const head = `Sending ${count} answers${notePart} in ${pending.remainingSec}s…`;
   return {
     lead: summary ? `${head} · ` : head,
     answer: summary,
+    answerItems,
     join: "",
     ask: "",
     tail: "",
@@ -6592,11 +6595,31 @@ export function BoringDecisionDesk({
                 data-undo-multi={pending.batch.length > 1 ? "1" : ""}
                 title={u.title}
               >
-                <span className="boring-decision-undo-fix">{u.lead}</span>
-                {u.answer && <span className="boring-decision-undo-ans">{u.answer}</span>}
-                {u.join && <span className="boring-decision-undo-fix">{u.join}</span>}
-                {u.ask && <span className="boring-decision-undo-ask">{u.ask}</span>}
-                {u.tail && <span className="boring-decision-undo-fix">{u.tail}</span>}
+                {pending.batch.length > 1 ? (
+                  <>
+                    <span className="boring-decision-undo-head">
+                      <span className="boring-decision-undo-fix">{u.head}</span>
+                      {u.answer && <span className="boring-decision-undo-sep" aria-hidden="true">{" · "}</span>}
+                    </span>
+                    {u.answer && (
+                      <span className="boring-decision-undo-ans">
+                        {u.answerItems.map((part, idx) => (
+                          <span key={idx} className="boring-decision-undo-ans-item">
+                            {part}{idx < u.answerItems.length - 1 ? ", " : ""}
+                          </span>
+                        ))}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <span className="boring-decision-undo-fix">{u.lead}</span>
+                    {u.answer && <span className="boring-decision-undo-ans">{u.answer}</span>}
+                    {u.join && <span className="boring-decision-undo-fix">{u.join}</span>}
+                    {u.ask && <span className="boring-decision-undo-ask">{u.ask}</span>}
+                    {u.tail && <span className="boring-decision-undo-fix">{u.tail}</span>}
+                  </>
+                )}
               </span>
             );
           })() : sending ? (

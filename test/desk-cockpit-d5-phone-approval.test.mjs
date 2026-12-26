@@ -445,6 +445,57 @@ test("360x640 phone decision Undo names answer and question, handles multiple an
     assert.ok(multiText.includes("Ship it"), `expected first chosen answer in multi-answer strip: ${multiText}`);
     assert.ok(multiText.includes("Ship after playtest"), `expected second chosen answer in multi-answer strip: ${multiText}`);
     assert.ok(!multiText.includes("Ship the new HUD layout?"), `expected answers, not question, in multi-answer strip: ${multiText}`);
+    for (const width of [320, 360, 390]) {
+      await mPage.setViewportSize({ width, height: 640 });
+      await mPage.waitForTimeout(60);
+      const needsMultiFit = await mPage.evaluate(() => {
+        const vw = innerWidth;
+        const bar = document.querySelector('[data-testid="boring-decision-bar"]')?.getBoundingClientRect();
+        const msg = document.querySelector('[data-testid="boring-decision-undo-msg"]');
+        const headEl = msg?.querySelector(".boring-decision-undo-head");
+        const sepEl = msg?.querySelector(".boring-decision-undo-sep");
+        const ansEl = msg?.querySelector(".boring-decision-undo-ans");
+        const headRect = headEl?.getBoundingClientRect();
+        const ansRect = ansEl?.getBoundingClientRect();
+        const items = [...(ansEl?.querySelectorAll(".boring-decision-undo-ans-item") ?? [])].map((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            text: el.textContent ?? "",
+            visible: r.width > 0 && r.height > 0 && r.right <= vw + 1 && Boolean(bar && r.right <= bar.right + 1) && Boolean(ansRect && r.right <= ansRect.right + 1),
+            clipped: el.scrollWidth > el.clientWidth + 1,
+          };
+        });
+        return {
+          overflow: document.documentElement.scrollWidth > vw,
+          stacked: Boolean(headRect && ansRect && ansRect.top >= headRect.bottom - 1),
+          sepHidden: Boolean(sepEl && getComputedStyle(sepEl).display === "none"),
+          headClipped: Boolean(!headEl || !bar || !headRect || headEl.scrollWidth > headEl.clientWidth + 1 || headRect.right > bar.right + 1),
+          ansClipped: Boolean(!ansEl || !bar || !ansRect || ansEl.scrollWidth > ansEl.clientWidth + 1 || ansRect.right > bar.right + 1),
+          items,
+        };
+      });
+      assert.equal(needsMultiFit.overflow, false, `Needs you multi-answer Undo overflowed at ${width}px`);
+      assert.equal(needsMultiFit.stacked, true, `Needs you multi-answer Undo head/answers not stacked at ${width}px`);
+      assert.equal(needsMultiFit.sepHidden, true, `Needs you multi-answer Undo separator should hide when stacked at ${width}px`);
+      assert.equal(needsMultiFit.headClipped, false, `Needs you multi-answer Undo head clipped at ${width}px`);
+      assert.equal(needsMultiFit.ansClipped, false, `Needs you multi-answer Undo answer line clipped at ${width}px`);
+      assert.equal(needsMultiFit.items.length, 2, `expected 2 answer items at ${width}px`);
+      assert.deepEqual(
+        needsMultiFit.items.map((i) => ({ text: i.text, visible: i.visible, clipped: i.clipped })),
+        [
+          { text: "Ship it, ", visible: true, clipped: false },
+          { text: "Ship after playtest", visible: true, clipped: false },
+        ],
+        `both answer names must be fully visible without clipping at ${width}px`,
+      );
+      if (process.env.UNDO_SHOTS) {
+        const { mkdirSync } = await import("node:fs");
+        const { join } = await import("node:path");
+        mkdirSync(process.env.UNDO_SHOTS, { recursive: true });
+        await mPage.screenshot({ path: join(process.env.UNDO_SHOTS, `undo-multi-needs-${width}.png`) });
+      }
+    }
+    await mPage.setViewportSize({ width: 360, height: 640 });
     await pickAndVerify(mTabs, "Home");
     const mParked = mPage.getByTestId("phone-parked-decision-undo");
     await mParked.waitFor();

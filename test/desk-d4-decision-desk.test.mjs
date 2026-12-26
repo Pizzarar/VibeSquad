@@ -339,6 +339,7 @@ test("idea-3751: multi-answer undoStatusParts names chosen answers, clips long l
   }, items);
   assert.equal(three.head, "Sending 3 answers in 5s…");
   assert.equal(three.answer, "Yes, Option B, …");
+  assert.deepEqual(three.answerItems, ["Yes", "Option B", "…"]);
   assert.equal(three.sub, "Yes, Option B, …");
   assert.equal(three.lead + three.answer + three.join + three.ask + three.tail, "Sending 3 answers in 5s… · Yes, Option B, …");
   assert.equal(three.title, "Sending 3 answers in 5s… · Yes, Option B, Hold until Friday");
@@ -353,6 +354,7 @@ test("idea-3751: multi-answer undoStatusParts names chosen answers, clips long l
   }, items);
   assert.equal(long.head, "Sending 2 answers + note in 4s…");
   assert.equal(long.answer, "Keep the compact top…, No");
+  assert.deepEqual(long.answerItems, ["Keep the compact top…", "No"]);
   assert.ok(long.answer.includes("…"));
   assert.equal(long.title, "Sending 2 answers + note in 4s… · Keep the compact top bar with a subtle pulse, No");
 });

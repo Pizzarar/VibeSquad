@@ -2720,6 +2720,10 @@ html[data-vibe="boring"] .boring-decision-undo-msg {
   font-weight: 600;
   color: var(--text-1);
 }
+html[data-vibe="boring"] .boring-decision-undo-head {
+  flex: none;
+  white-space: pre;
+}
 html[data-vibe="boring"] .boring-decision-undo-fix {
   flex: none;
   white-space: pre;
