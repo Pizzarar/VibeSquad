@@ -267,7 +267,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
     // Direct disk append only for the owner's shell (local token in hand) when the server is down. Returns the entry.
     // G2: `closes` (decision id or "last") goes to the server, which checks it against the verified caller; the returned entry
     // carries the answer's `decisionId` (needs-you) and `close` result next to the stored fields.
-    async writeLog({ type, text, refs, agent, plan, pass, team, lane, summary, decides, do: leanDo, alt, kind, action, closes }) {
+    async writeLog({ type, text, refs, agent, plan, pass, team, lane, summary, decides, do: leanDo, alt, kind, action, closes, duplicateOf }) {
       // `agent` names the owner's entry only (the CLI passes the configured user name); the server ignores it for an agent.
       const name = ctx.identity.agentId || clean(agent);
       // `team`/`lane` override the target only for the owner's shell (no lane identity); an agent always logs to its own.
@@ -280,7 +280,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         ...(kind !== undefined ? { kind } : {}),
         ...(action !== undefined ? { action } : {}),
       };
-      const body = { teamId: (owner && clean(team)) || ctx.identity.team, laneId: (owner && clean(lane)) || ctx.identity.lane, type, text, refs, ...(plan ? { plan } : {}), ...(pass ? { pass: true } : {}), ...structured, ...(closes ? { closes } : {}), ...(name ? { agent: name } : {}) };
+      const body = { teamId: (owner && clean(team)) || ctx.identity.team, laneId: (owner && clean(lane)) || ctx.identity.lane, type, text, refs, ...(plan ? { plan } : {}), ...(pass ? { pass: true } : {}), ...structured, ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}), ...(name ? { agent: name } : {}) };
       const withMeta = (r) => (r?.entry && typeof r.entry === "object" ? { ...r.entry, ...(r.decisionId ? { decisionId: r.decisionId } : {}), ...(r.close ? { close: r.close } : {}) } : r?.entry);
       if (agentCallerOf(ctx)) return withMeta(await postToVsServer(ctx, "/__vibesquad/vs-log", body));
       // R1 H1: the owner's shell must hold the local token; a scrubbed shell (no id, no token) is nobody and writes nothing.
@@ -289,7 +289,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         return withMeta(await postToVsServer(ctx, "/__vibesquad/vs-log", body));
       } catch (e) {
         if (!e?.unreachable) throw e;
-        if (closes) throw new Error("vs log --closes: the VS server is not reachable; a close is only checked and written by the server");
+        if (closes || duplicateOf) throw new Error("vs log --closes: the VS server is not reachable; a close is only checked and written by the server");
         const { appendVsLogEntry } = await import("../brainstorm.mjs");
         return appendVsLogEntry({
           teamId: ctx.identity.team, laneId: ctx.identity.lane, agent: name || "you", type, text, refs, plan, pass, ...structured,
@@ -1054,12 +1054,16 @@ async function reportTool(ctx, args = {}) {
   const given = Object.entries(structured).filter(([, v]) => v !== undefined);
   if (given.length && type !== "needs-you") throw new Error(`${given.map(([k]) => k).join(", ")} only apply to type needs-you`);
   const fields = validateNeedsYouFields(type, text, structured);
-  // G2: closes = a decision id or "last" (your own newest open needs-you), on a decision entry only; the server decides.
+  // G2 / idea-1674: closes = a decision id or "last" (your own newest open needs-you), on a decision entry only; the server decides.
   const closes = args.closes === undefined || args.closes === null ? "" : clean(args.closes);
   if (closes && type !== "decision") throw new Error("closes only applies to type decision");
   if (closes && closes !== "last" && !DECISION_ID_SHAPE.test(closes)) throw new Error('closes must be a decision id (ny-… / nl-…) or "last"');
+  const duplicateOf = args.duplicateOf === undefined || args.duplicateOf === null ? "" : clean(args.duplicateOf);
+  if (duplicateOf && (type !== "decision" || !closes)) throw new Error("duplicateOf only applies to type decision with closes");
+  if (duplicateOf && !DECISION_ID_SHAPE.test(duplicateOf)) throw new Error("duplicateOf must be a decision id (ny-… / nl-…)");
+  if (duplicateOf && duplicateOf === closes) throw new Error("duplicateOf must name a different card than closes");
   await verifyCaller(ctx); // X1b: 403 on a bad token before the server is asked; the server re-attributes the entry
-  const entry = await ctx.writeLog({ type, text, refs: args.refs, ...(fields ?? {}), ...(closes ? { closes } : {}) });
+  const entry = await ctx.writeLog({ type, text, refs: args.refs, ...(fields ?? {}), ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}) });
   const warning = needsYouWarnings(type, text, fields).join("; ");
   const meta = entry && typeof entry === "object" ? { agent: entry.agent, refs: entry.refs, ...(entry.decisionId ? { decisionId: entry.decisionId } : {}), ...(entry.close ? { close: entry.close } : {}) } : {};
   return { logged: true, type, ...meta, ...(warning ? { warning } : {}) };
@@ -1603,8 +1607,8 @@ export const VS_TOOLS = {
   },
   status: { description: "Agent status, title and its last assistant message (compact ~600 chars by default; full:true up to 64KB). To wait on many agents use watch, not repeated status.", inputSchema: obj({ id: S, full: { type: "boolean" } }, ["id"]), run: statusTool },
   report: {
-    description: "Write a done/decision/blocker/needs-you entry to your team log as yourself. needs-you (lead/Buddy only) takes optional structured fields: decides (what the answer changes), do (your lean), alt (other options, array), kind (yesno|answer|offscreen). Reviews never need the owner; do not log needs-you to repeat or approve a review. The VS server attributes it from your verified token (X1): a worker may only log done/blocker (refs forced to itself), a digest worker done (refs forced to the worker it digests), a lead/Buddy any type; decision from a worker is a 403. closes (type decision only): a Decision Desk id (ny-…/nl-…) or \"last\" (your own newest open needs-you) to close that card because it is no longer needed; the server honours it only from the card's asker or its lane's live lead or Buddy, else logs the decision and returns close.closed=false. Returns {logged, type, agent, refs} as recorded, plus decisionId on a needs-you and close on a close.",
-    inputSchema: obj({ type: { type: "string", enum: REPORT_TYPES }, text: S, decides: S, do: S, alt: { type: "array", items: S }, kind: { type: "string", enum: NEEDS_YOU_KINDS }, closes: S }, ["type", "text"]),
+    description: "Write a done/decision/blocker/needs-you entry to your team log as yourself. needs-you (lead/Buddy only) takes optional structured fields: decides (what the answer changes), do (your lean), alt (other options, array), kind (yesno|answer|offscreen). Reviews never need the owner; do not log needs-you to repeat or approve a review. The VS server attributes it from your verified token (X1): a worker may only log done/blocker (refs forced to itself), a digest worker done (refs forced to the worker it digests), a lead/Buddy any type; decision from a worker is a 403. closes (type decision only): a Decision Desk id (ny-…/nl-…) or \"last\" (your own newest open needs-you) to withdraw/close that card because it is duplicate or obsolete (never counts as an owner answer/approval); optional duplicateOf names the card it duplicates; the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner, else logs the decision and returns close.closed=false. Returns {logged, type, agent, refs} as recorded, plus decisionId on a needs-you and close on a close.",
+    inputSchema: obj({ type: { type: "string", enum: REPORT_TYPES }, text: S, decides: S, do: S, alt: { type: "array", items: S }, kind: { type: "string", enum: NEEDS_YOU_KINDS }, closes: S, duplicateOf: S }, ["type", "text"]),
     run: reportTool,
   },
   handoff_lead: {

@@ -213,7 +213,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           backend,
           HEARTBEAT_MS,
           null,
-          (write) => onCommitmentChange(({ teamId, laneId, updatedAt }) => write({ kind: "commitments", teamId, laneId, updatedAt })),
+          (write) => onCommitmentChange(({ teamId, laneId, updatedAt }) => write({ kind: "commitments", teamId, laneId, updatedAt }), homeDir ? { rootDir: homeDir } : undefined),
         );
       }
       // @Dra M3b fix5 M1: an unlabelled ev.agent (snapshotFor placeholder) falls through to the known record; neither labelled

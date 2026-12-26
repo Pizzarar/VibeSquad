@@ -2,9 +2,9 @@
 // Single source of truth for owner commitments, revision CAS, idempotent intake, holds,
 // supersession, and guarded ready_to_try transitions. Corrupt ledgers fail closed.
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { withFileLock } from "./file-lock.mjs";
 import { readReplyReceipt } from "./owner-replies.mjs";
 import { readPreview, shasMatch } from "./preview-read.mjs";
@@ -414,18 +414,155 @@ export function writeLedgerAtomic(file, text, { rename = renameSync } = {}) {
 }
 
 const commitmentListeners = new Set();
+const commitmentDirWatchers = new Map();
+const COMMITMENT_FILE_RE = /^([a-z0-9_-]+)\.([a-z0-9_-]+)\.json$/;
+const COMMITMENT_WATCH_DEBOUNCE_MS = 25;
+
+function defaultCommitmentRootDir() {
+  return process.env.VIBESQUAD_HOME ?? join(homedir(), ".vibesquad");
+}
+
+function ledgerFileSig(file, updatedAt) {
+  try {
+    const st = statSync(file);
+    return `${st.ino}:${st.mtimeMs}:${st.size}:${updatedAt}`;
+  } catch {
+    return "";
+  }
+}
+
+function checkWatchedLedgerFile(entry, rootDir, teamId, laneId) {
+  const key = `${teamId}.${laneId}`;
+  const file = join(rootDir, "commitments", `${key}.json`);
+  let updatedAt;
+  try {
+    const doc = readLedger({ teamId, laneId }, { rootDir });
+    updatedAt = doc.updatedAt;
+  } catch {
+    return;
+  }
+  if (!updatedAt) return;
+  const sig = ledgerFileSig(file, updatedAt);
+  if (sig && entry.lastSig.get(key) === sig) return;
+  if (sig) entry.lastSig.set(key, sig);
+  notifyCommitmentChange({ teamId, laneId, updatedAt });
+}
+
+function scheduleWatchedLedgerCheck(entry, rootDir, filename) {
+  const raw = filename ? String(filename) : "";
+  const names = [];
+  if (raw) {
+    const m = COMMITMENT_FILE_RE.exec(raw);
+    if (!m) return;
+    names.push([m[1], m[2]]);
+  } else {
+    try {
+      for (const f of readdirSync(join(rootDir, "commitments"))) {
+        const m = COMMITMENT_FILE_RE.exec(f);
+        if (m) names.push([m[1], m[2]]);
+      }
+    } catch {
+      return;
+    }
+  }
+  for (const [teamId, laneId] of names) {
+    const key = `${teamId}.${laneId}`;
+    clearTimeout(entry.timers.get(key));
+    const timer = setTimeout(() => {
+      entry.timers.delete(key);
+      checkWatchedLedgerFile(entry, rootDir, teamId, laneId);
+    }, COMMITMENT_WATCH_DEBOUNCE_MS);
+    timer.unref?.();
+    entry.timers.set(key, timer);
+  }
+}
+
+function attachCommitmentWatcher(entry, rootDir, { scanOnAttach = false } = {}) {
+  try { entry.watcher?.close(); } catch { /* already closed */ }
+  entry.watcher = null;
+  const dir = join(rootDir, "commitments");
+  if (existsSync(dir)) {
+    entry.watchingParent = false;
+    try {
+      const w = watch(dir, { persistent: false }, (_ev, filename) => {
+        scheduleWatchedLedgerCheck(entry, rootDir, filename);
+      });
+      w.on("error", () => {
+        if (!commitmentDirWatchers.has(rootDir)) return;
+        attachCommitmentWatcher(entry, rootDir);
+      });
+      entry.watcher = w;
+      if (scanOnAttach) scheduleWatchedLedgerCheck(entry, rootDir, "");
+    } catch {
+      // Directory vanished or fs.watch unavailable; ignore without polling loops.
+    }
+    return;
+  }
+  if (!existsSync(rootDir)) return;
+  entry.watchingParent = true;
+  try {
+    const w = watch(rootDir, { persistent: false }, (_ev, filename) => {
+      if (filename && String(filename) !== "commitments") return;
+      if (existsSync(dir)) attachCommitmentWatcher(entry, rootDir, { scanOnAttach: true });
+    });
+    w.on("error", () => {});
+    entry.watcher = w;
+  } catch {
+    // Root unavailable; ignore without polling loops.
+  }
+}
+
+function acquireCommitmentWatcher(rawRootDir) {
+  const rootDir = resolve(rawRootDir);
+  let entry = commitmentDirWatchers.get(rootDir);
+  if (entry) {
+    entry.refs += 1;
+    if (!entry.watcher) attachCommitmentWatcher(entry, rootDir);
+    return entry;
+  }
+  entry = { refs: 1, watcher: null, watchingParent: false, timers: new Map(), lastSig: new Map() };
+  commitmentDirWatchers.set(rootDir, entry);
+  attachCommitmentWatcher(entry, rootDir);
+  return entry;
+}
+
+function releaseCommitmentWatcher(rawRootDir) {
+  const rootDir = resolve(rawRootDir);
+  const entry = commitmentDirWatchers.get(rootDir);
+  if (!entry) return;
+  entry.refs -= 1;
+  if (entry.refs > 0) return;
+  for (const timer of entry.timers.values()) clearTimeout(timer);
+  entry.timers.clear();
+  try { entry.watcher?.close(); } catch { /* already closed */ }
+  commitmentDirWatchers.delete(rootDir);
+}
 
 /**
  * Subscribe to committed ledger mutations for any scope (`{ teamId, laneId, updatedAt }`).
- * Returns an unsubscribe function.
+ * Also watches `<rootDir>/commitments` (no polling) so separate-process writes such as
+ * restart reconciliation push updates to connected clients. Returns an unsubscribe function.
  */
-export function onCommitmentChange(cb) {
+export function onCommitmentChange(cb, opts = {}) {
   if (typeof cb !== "function") return () => {};
   commitmentListeners.add(cb);
-  return () => commitmentListeners.delete(cb);
+  const rawRoot = opts?.watch === false ? null : (opts?.rootDir ?? opts?.baseHome ?? defaultCommitmentRootDir());
+  const rootDir = rawRoot ? resolve(rawRoot) : null;
+  if (rootDir) acquireCommitmentWatcher(rootDir);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    commitmentListeners.delete(cb);
+    if (rootDir) releaseCommitmentWatcher(rootDir);
+  };
 }
 
-function notifyCommitmentChange(ev) {
+function notifyCommitmentChange(ev, meta = null) {
+  if (meta?.rootDir && meta?.sig) {
+    const entry = commitmentDirWatchers.get(resolve(meta.rootDir));
+    if (entry) entry.lastSig.set(`${ev.teamId}.${ev.laneId}`, meta.sig);
+  }
   for (const cb of [...commitmentListeners]) {
     try {
       cb(ev);
@@ -436,10 +573,11 @@ function notifyCommitmentChange(ev) {
 }
 
 async function mutateLedger(scope, opts, edit) {
-  const { teamId, laneId, file } = resolveScope(scope, opts);
+  const { teamId, laneId, rootDir, file } = resolveScope(scope, opts);
   checkLedgerPath(file);
   const lockOpts = opts?.lockOpts ?? {};
   let changedUpdatedAt = null;
+  let changedSig = "";
   const result = await withFileLock(file, (lock) => {
     checkLedgerPath(file);
     let raw = null;
@@ -471,11 +609,12 @@ async function mutateLedger(scope, opts, edit) {
       lock.assertOwned();
       writeLedgerAtomic(file, JSON.stringify(doc, null, 2) + "\n");
       changedUpdatedAt = now;
+      changedSig = ledgerFileSig(file, now);
     }
     return result;
   }, lockOpts);
   if (changedUpdatedAt !== null) {
-    notifyCommitmentChange({ teamId, laneId, updatedAt: changedUpdatedAt });
+    notifyCommitmentChange({ teamId, laneId, updatedAt: changedUpdatedAt }, { rootDir, sig: changedSig });
   }
   return result;
 }

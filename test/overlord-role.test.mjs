@@ -37,6 +37,7 @@ test("rolePack lead gets HUB_LEAD_RULES only for the hub", () => {
   assert.match(hub, /vs cancel <lead>/);
   assert.match(hub, /vs lead handoff --lane <x>/);
   assert.match(hub, /Never raw-archive a lead/);
+  assert.match(hub, /Owner replies: only asks, decisions, and visible changes to check; no agent status narration/);
   assert.doesNotMatch(rolePack("lead", ""), /Overlord rules/);
   assert.match(injectedPrefix("lead", "", false, true), /Overlord rules/);
   assert.doesNotMatch(injectedPrefix("lead", "", false, false), /Overlord rules/);
