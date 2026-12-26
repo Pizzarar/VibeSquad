@@ -1458,6 +1458,61 @@ test('usa-10: readMergedUnits parses --first-parent --numstat into locAdded/locD
   assert.equal(u.filesChanged, 2);
 });
 
+test('idea-3645: numstat timeout keeps last-good LOC per sha, marks new units unknown, and is not cached', () => {
+  const M1 = 'a'.repeat(40), M2 = 'e'.repeat(40), A1 = 'b'.repeat(40), B1 = 'c'.repeat(40), B2 = 'f'.repeat(40), ROOT = 'd'.repeat(40);
+  let head = M1;
+  let numstatFails = false;
+  let numstatCalls = 0;
+  const git = (args) => {
+    if (args[0] === 'rev-parse') return `${head}\n`;
+    if (args.includes('--numstat')) {
+      numstatCalls += 1;
+      if (numstatFails) throw new Error('ETIMEDOUT');
+      if (head === M1) return [M1, '10\t2\tsrc/a.ts', ''].join('\n');
+      return [M2, '7\t3\tsrc/b.ts', '', M1, '10\t2\tsrc/a.ts', ''].join('\n');
+    }
+    const base = [
+      L(M1, `${A1} ${B1}`, '1793000000', "Merge branch 'unit-x' (@usa)"),
+      L(B1, A1, '1793000050', 'feat x (@usa)'),
+      L(A1, ROOT, '1793000010', 'mainline'),
+      L(ROOT, '', '1793000000', 'init'),
+    ];
+    if (head === M1) return base.join('\n');
+    return [L(M2, `${M1} ${B2}`, '1793000100', "Merge branch 'unit-y' (@usa)"), L(B2, M1, '1793000090', 'feat y (@usa)'), ...base].join('\n');
+  };
+
+  // First call caches M1 with complete LOC.
+  const first = readMergedUnits(git);
+  assert.equal(first.find((x) => x.sha === M1).locAdded, 10);
+  assert.equal(first.find((x) => x.sha === M1).locIncomplete, undefined);
+
+  // HEAD advances to M2 and numstat times out: M1 keeps last-good LOC, M2 is unknown (locIncomplete: true).
+  head = M2;
+  numstatFails = true;
+  const failed = readMergedUnits(git);
+  const m1AfterFail = failed.find((x) => x.sha === M1);
+  const m2AfterFail = failed.find((x) => x.sha === M2);
+  assert.equal(m1AfterFail.locAdded, 10, 'M1 keeps its last-good LOC');
+  assert.equal(m1AfterFail.locDeleted, 2);
+  assert.equal(m1AfterFail.locIncomplete, undefined);
+  assert.equal(m2AfterFail.locIncomplete, true, 'M2 stays unknown rather than cached 0');
+
+  // Next call at the SAME HEAD retries numstat (failure was not cached) and fills in M2.
+  numstatFails = false;
+  const callsBeforeRetry = numstatCalls;
+  const recovered = readMergedUnits(git);
+  assert.equal(numstatCalls, callsBeforeRetry + 1, 'numstat failure must not be cached');
+  const m2Recovered = recovered.find((x) => x.sha === M2);
+  assert.equal(m2Recovered.locAdded, 7);
+  assert.equal(m2Recovered.locDeleted, 3);
+  assert.equal(m2Recovered.locIncomplete, undefined);
+
+  // Once complete, repeated calls hit cache.
+  const callsAfterCache = numstatCalls;
+  readMergedUnits(git);
+  assert.equal(numstatCalls, callsAfterCache, 'complete result is cached');
+});
+
 test('usa-94: ledger day rows carry byPool (Go vs DeepSeek API vs claude) and byProvider is unchanged; old rows without byPool read', () => {
   const row = (provider, model, o = {}) => ({ day: '2026-11-09', lane: 'usage', provider, model, turns: 2, costUsd: 1, inputTokens: 100, outputTokens: 10, agents: 1, ...o });
   const rows = [

@@ -1268,6 +1268,27 @@ function parseNumstat(raw) {
  * of a merge = commits reachable from its 2nd parent until the first-parent (mainline) chain from HEAD is hit.
  * reviewRounds = highest N among "review rN" subjects on that side. Lane code = the merge subject's `(@code)` tag,
  * else the first tag found on the merged side. */
+/** Preserve last-good complete LOC counts per sha when a numstat read fails/times out (idea-3645). */
+function preserveLocFromPrevious(units, ...prevLists) {
+  const prevBySha = new Map();
+  for (const list of prevLists) {
+    for (const prev of list ?? []) {
+      if (prev?.sha && !prevBySha.has(prev.sha) && hasCompleteLoc(prev)) prevBySha.set(prev.sha, prev);
+    }
+  }
+  if (!prevBySha.size) return units;
+  for (const u of units) {
+    if (hasCompleteLoc(u)) continue;
+    const prev = prevBySha.get(u.sha);
+    if (!prev) continue;
+    u.locAdded = prev.locAdded;
+    u.locDeleted = prev.locDeleted;
+    u.filesChanged = prev.filesChanged;
+    delete u.locIncomplete;
+  }
+  return units;
+}
+
 export function readMergedUnits(git = defaultGit, { pushedTip = null } = {}) {
   let head = "";
   try { head = git(["rev-parse", "HEAD"]).trim(); } catch { return []; }
@@ -1280,11 +1301,16 @@ export function readMergedUnits(git = defaultGit, { pushedTip = null } = {}) {
     tip = null; // the pushed tip can name a commit this clone doesn't have: HEAD alone
     try { raw = git(MERGED_LOG_ARGS); } catch { return cached?.units ?? []; }
   }
-  // Companion LOC pass (usa-10): merge first-parent diffs, keyed by sha. Optional: a git that only answers
-  // `rev-parse`/`log` (older fixtures) yields an empty map and units keep locAdded=0.
+  // Companion LOC pass (usa-10): merge first-parent diffs, keyed by sha. A timeout/failure keeps
+  // last-good LOC per sha, leaves unmeasured units locIncomplete (unknown), and is never cached (idea-3645).
   let numstatRaw = "";
-  try { numstatRaw = git([...NUMSTAT_LOG_ARGS, ...mergedRevs(head, tip)]); } catch { /* LOC is best-effort */ }
+  let numstatFailed = false;
+  try { numstatRaw = git([...NUMSTAT_LOG_ARGS, ...mergedRevs(head, tip)]); } catch { numstatFailed = true; }
   const units = buildMergedUnits([head, tip], raw, numstatRaw);
+  if (numstatFailed) {
+    if (cached && cached.head === head && cached.pushedTip === tip) return cached.units;
+    return preserveLocFromPrevious(units, cached?.units);
+  }
   mergedCache.set(git, { head, pushedTip: tip, units });
   return units;
 }
@@ -1691,9 +1717,15 @@ function refreshRepoMergedUnits(r, now, readHead) {
         if (raw === null && cached && cached.head === head && cached.pushedTip === null) units = cached.units;
         else {
           raw ??= await gitA(MERGED_LOG_ARGS);
-          const numstatRaw = await gitA([...NUMSTAT_LOG_ARGS, ...mergedRevs(head, tip)]).catch(() => "");
+          let numstatFailed = false;
+          const numstatRaw = await gitA([...NUMSTAT_LOG_ARGS, ...mergedRevs(head, tip)]).catch(() => { numstatFailed = true; return ""; });
           units = await drainSliced(mergedUnitsSteps([head, tip], raw, numstatRaw));
-          mergedCache.set(git, { head, pushedTip: tip, units });
+          if (numstatFailed) {
+            if (cached && cached.head === head && cached.pushedTip === tip) units = cached.units;
+            else preserveLocFromPrevious(units, cached?.units, repoHeadCheck.get(key)?.units);
+          } else {
+            mergedCache.set(git, { head, pushedTip: tip, units });
+          }
         }
       }
     } catch { /* rev-parse/log failed: the last good list stays for the TTL; a known head keeps it from retrying per request */ }
